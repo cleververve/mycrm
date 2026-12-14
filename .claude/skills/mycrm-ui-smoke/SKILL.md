@@ -1,6 +1,6 @@
 ---
 name: mycrm-ui-smoke
-description: Живая проверка интерфейса mycrm без браузера пользователя — запуск сервера и Vite, вход, headless-сценарии через cdp.cjs с готовыми помощниками (вход, клик по кнопке/вкладке, ввод в React-поле и select), селекторы карточки записи, уборка после себя. Читать перед любой проверкой карточки записи, редактора формы или списков mycrm «глазами», после того как тесты зелёные.
+description: Живая проверка интерфейса mycrm без браузера пользователя — запуск сервера и Vite (или переиспользование уже запущенных), вход, headless-сценарии через cdp.cjs с готовыми помощниками (вход, клик по кнопке/вкладке, ввод в React-поле и select), селекторы карточки записи и таблиц менеджера объектов, временные данные через API, проверка ширин грида, уборка после себя. Читать перед любой проверкой карточки записи, редактора формы, менеджера объектов или списков mycrm «глазами», после того как тесты зелёные.
 ---
 
 # Смоук интерфейса mycrm
@@ -10,6 +10,9 @@ description: Живая проверка интерфейса mycrm без бр�
 
 ## Запуск
 
+0. Сначала `ps -eo pid,args | grep -E 'mycrm-server|vite --host'`: сервер и Vite часто уже запущены прошлой сессией
+   из этого же дерева — Vite отдаёт текущие правки, их переиспользовать и не останавливать (не свои). Перезапуск
+   сервера нужен, только если менялся `server/`.
 1. `docker compose up -d` в корне; сервер: `cd server && cargo build`, затем в фоне
    `DATABASE_URL=postgres://mycrm:mycrm@127.0.0.1:5432/mycrm CRM_COOKIE_SECURE=false ./target/debug/mycrm-server`
    (при старте сам применяет новые миграции к базе `mycrm` — до этого снять дамп затрагиваемых таблиц:
@@ -19,6 +22,8 @@ description: Живая проверка интерфейса mycrm без бр�
 4. Учётка: пароля пользователя `admin` у агента нет. Свой администратор — пароль первой строкой stdin:
    `echo "$PW" | DATABASE_URL=… ./target/debug/mycrm-server create-admin <логин> "<Имя>"` (пароль хранить в
    scratchpad, логин и пароль назвать пользователю; удалить его агент не может — сказать пользователю).
+   Администратор `smoke` заведён 2026-12-14: его пароль ищется в scratchpad прошлых сессий —
+   `ls /tmp/claude-1000/s/*/scratchpad/smoke_pw` (скопировать в свой scratchpad); нет файла — завести нового.
    Сменить пароль `admin` пользователь может сам: `! … mycrm-server set-password admin`.
 
 ## Сценарий
@@ -30,9 +35,15 @@ description: Живая проверка интерфейса mycrm без бр�
 
 - Вход — `fetch('/api/auth/login')` из страницы (cookie сессионная: вход в начале КАЖДОГО сценария).
 - Записи: `GET /api/records/<object>?limit=50` → `records[].id/name`. Форма объекта: `GET|PUT|DELETE /api/objects/<object>/layout`.
+- Временный триггер (таблица триггеров пуста у всех стандартных объектов): `POST /api/objects/<object>/triggers`
+  `{label, active, timing:'before', events:['insert'], order, source:'// smoke'}` → 201 `{id}`; `import`/`export` в
+  `source` → 400 `invalid_script`. Удалить в `finally`: `DELETE …/triggers/<id>` → 204.
 - Селекторы: поле ввода карточки `#field-<api-имя>`; полоса вкладок `.tab-strip button` (`aria-selected`);
   метка ошибки на вкладке — в тексте кнопки («Details! 1 error»); баннер ошибки `.error-banner`.
 - Ширина: `Emulation.setDeviceMetricsOverride` (узкий экран — < 900px).
+- Ширины грида: горизонтальная прокрутка — `.dg-virtualScroller` с `scrollWidth > clientWidth` (у
+  `.dg-virtualScrollerRenderZone` `clientWidth` 0 — ложное срабатывание); обрезанный заголовок —
+  `.dg-columnHeaderTitle` с `scrollWidth > clientWidth`. Проверять на 1300px после любой смены колонок.
 
 ## Грабли
 
