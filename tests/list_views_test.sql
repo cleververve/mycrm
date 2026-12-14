@@ -61,6 +61,12 @@ BEGIN
     PERFORM pg_temp.expect_error(
         $q$INSERT INTO crm.list_view (object_rel, label, is_default) VALUES ('crm.lead', 'x', true)$q$, 'list_view_default_key');
 
+    -- Способ фильтрации: по умолчанию строка, других, кроме строки и панели, нет.
+    ASSERT (SELECT filter_mode FROM crm.list_view WHERE label = 'Everything' LIMIT 1) = 'row', 'row by default';
+    PERFORM pg_temp.expect_error(
+        $q$INSERT INTO crm.list_view (object_rel, label, filter_mode) VALUES ('crm.lead', 'x', 'columns')$q$,
+        'list_view_filter_mode_check');
+
     -- Вместе с пользователем окончательно удаляются его представления, и только они.
     PERFORM crm.delete_record(v_bob);
     ASSERT (SELECT count(*) FROM crm.list_view WHERE owner_id = v_bob) = 2, 'kept while the user is in the bin';

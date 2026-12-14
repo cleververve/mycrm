@@ -215,11 +215,14 @@ export function filterParam(filter: ListFilter, base: ListFilter): string | null
   return filter.conditions.length > 0 ? JSON.stringify(filter) : '';
 }
 
-/** Строка для сравнения фильтров: порядок ключей в JSON базы другой, чем в нашем. */
+/**
+ * Строка для сравнения фильтров: порядок ключей в JSON базы другой, чем в нашем, а
+ * порядок условий отбора не меняет (строка фильтров ставит условия ячеек первыми).
+ */
 export function filterKey(filter: ListFilter): string {
   return JSON.stringify([
     filter.conditions.length > 1 ? (filter.logic ?? 'and') : 'and',
-    ...filter.conditions.map((c) => [c.field, c.op, c.value]),
+    ...filter.conditions.map((c) => JSON.stringify([c.field, c.op, c.value])).sort(),
   ]);
 }
 

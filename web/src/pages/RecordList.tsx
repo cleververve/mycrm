@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import {
@@ -8,25 +8,34 @@ import {
   type GridPaginationModel,
 } from '@cleververve/datagrid';
 
-import { api, type FieldMeta, type ListFilter, type ListView, type ObjectDescribe, type RecordData } from '../api';
+import {
+  api,
+  type FieldMeta,
+  type FilterMode,
+  type ListFilter,
+  type ListView,
+  type ObjectDescribe,
+  type RecordData,
+} from '../api';
 import { useObjects } from '../App';
 import { ColumnsManagement } from '../components/ColumnsManagement';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { ListSettings } from '../components/ListSettings';
 import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
 import { lookupIds } from '../lib/fields';
+import { rowProblem } from '../lib/filterRow';
 import {
+  NO_FILTER,
   describeCondition,
   filterKey,
   filterParam,
   filterRecordIds,
   parseFilterParam,
-  toCondition,
-  toFilter,
-  toModel,
   type FilterModel,
 } from '../lib/filters';
 import { buildColumns } from '../lib/gridColumns';
+import { filterChips, nextShown, shownFilter, shownToFilter, withoutChip, type Chip, type ShownFilter } from '../lib/shownFilter';
 import {
   allListFields,
   canSort,
@@ -108,36 +117,81 @@ function useListParams(fields: ListFields, view: ListView) {
     );
 
   const columnsText = params.get('columns');
+  const modeText = params.get('filters');
+  const filterMode: FilterMode = modeText === 'row' || modeText === 'panel' ? modeText : view.filter_mode;
+  const modeParam = (mode: FilterMode) => (mode === view.filter_mode ? null : mode);
   return {
     filterText: params.get('filter'),
     setFilter: (filter: ListFilter) => set({ filter: filterParam(filter, view.filter) }),
+    filterMode,
+    setFilterMode: (mode: FilterMode) => set({ filters: modeParam(mode) }),
+    /** Другой способ фильтрации с пустым фильтром: прежний он показать не может. */
+    setFilterModeCleared: (mode: FilterMode) =>
+      set({ filters: modeParam(mode), filter: filterParam(NO_FILTER, view.filter) }),
     sort: params.get('sort') || view.sort,
     setSort: (sort: string) => set({ sort: sort === view.sort ? null : sort }),
     columns: useMemo(() => columnsFromParam(columnsText, view, fields), [columnsText, view, fields]),
     setColumns: (columns: string[]) => set({ columns: columnsParam(columns, view, fields) }),
-    reset: () => set({ filter: null, sort: null, columns: null }),
+    reset: () => set({ filter: null, sort: null, columns: null, filters: null }),
   };
 }
 
-/** Модель панели фильтров: готовые условия приходят из адреса, недописанные хранятся только здесь. */
-function useFilterModel(fromUrl: ListFilter, fields: FieldMeta[], save: (filter: ListFilter) => void) {
-  const [model, setModel] = useState<FilterModel>(() => toModel(fromUrl));
-  const filter = useMemo(() => toFilter(model, fields), [model, fields]);
+/**
+ * Модель фильтра: готовые условия приходят из адреса, недописанные хранятся только здесь.
+ * При способе «строка» условия раскладываются по ячейкам (docs/filter-row.md).
+ */
+function useFilterModel(
+  fromUrl: ListFilter,
+  fields: FieldMeta[],
+  mode: FilterMode,
+  save: (filter: ListFilter) => void,
+) {
+  const [shown, setShown] = useState<ShownFilter>(() => shownFilter(fromUrl, fields, mode));
+  const filter = useMemo(() => shownToFilter(shown, fields), [shown, fields]);
 
-  // Фильтр сменился не отсюда: кнопка «назад», ссылка, сброс к представлению.
-  const urlKey = filterKey(fromUrl);
+  // Фильтр или способ сменился не отсюда: кнопка «назад», ссылка, сброс к представлению, шестерёнка.
+  const urlKey = `${mode} ${filterKey(fromUrl)}`;
   const [seenKey, setSeenKey] = useState(urlKey);
   if (urlKey !== seenKey) {
     setSeenKey(urlKey);
-    if (urlKey !== filterKey(filter)) setModel(toModel(fromUrl));
+    if (mode !== shown.mode || filterKey(fromUrl) !== filterKey(filter)) setShown(shownFilter(fromUrl, fields, mode));
   }
 
-  const change = (next: FilterModel) => {
-    setModel(next);
-    const nextFilter = toFilter(next, fields);
+  const apply = (edited: ShownFilter) => {
+    const next = nextShown(edited, fields);
+    setShown(next);
+    const nextFilter = shownToFilter(next, fields);
     if (filterKey(nextFilter) !== filterKey(filter)) save(nextFilter);
   };
-  return { model, filter, change };
+  return {
+    shown,
+    filter,
+    change: (model: FilterModel) => apply({ ...shown, model }),
+    removeChip: (chip: Chip) => apply(withoutChip(shown, chip)),
+  };
+}
+
+const ROW_HIDDEN_KEY = 'mycrm.filterRow.hidden';
+
+/** Спрятана ли строка фильтров — выбор этого браузера для всех списков. */
+function useRowHidden(): [boolean, (hidden: boolean) => void] {
+  const [hidden, setHidden] = useState(() => {
+    try {
+      return localStorage.getItem(ROW_HIDDEN_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const change = (next: boolean) => {
+    setHidden(next);
+    try {
+      if (next) localStorage.setItem(ROW_HIDDEN_KEY, '1');
+      else localStorage.removeItem(ROW_HIDDEN_KEY);
+    } catch {
+      // Без хранилища выбор живёт до перезагрузки.
+    }
+  };
+  return [hidden, change];
 }
 
 interface TableProps {
@@ -162,11 +216,38 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     [saved, available, objects],
   );
   const url = useListParams(fields, view);
-  const { model, filter, change } = useFilterModel(
+  const mode = url.filterMode;
+  const { shown, filter, change, removeChip } = useFilterModel(
     parseFilterParam(url.filterText, view.filter),
     available,
+    mode,
     url.setFilter,
   );
+  const { model } = shown;
+  const [rowHidden, setRowHidden] = useRowHidden();
+  // Фильтр со связкой ИЛИ строка показать не может: его условия — плашками.
+  const rowShown = mode === 'row' && !rowHidden && !shown.or;
+  /**
+   * Вопрос «сбросить и перейти на строку»: почему фильтр в строку не ложится. Вопрос — про
+   * фильтр и способ, при которых его задали: сменились они иначе (кнопка «назад») — его нет.
+   */
+  const [switchAsk, setSwitchAsk] = useState<{ at: string; problem: string } | null>(null);
+  const askKey = `${mode} ${filterKey(filter)}`;
+  if (switchAsk && switchAsk.at !== askKey) setSwitchAsk(null);
+  const switchProblem = switchAsk?.at === askKey ? switchAsk.problem : null;
+  const orHintId = useId();
+  const settingsRef = useRef<HTMLButtonElement | null>(null);
+  const switchTextId = useId();
+  const closeSwitch = () => {
+    setSwitchAsk(null);
+    settingsRef.current?.focus();
+  };
+  const chooseMode = (next: FilterMode) => {
+    if (next === mode) return;
+    const problem = next === 'row' ? rowProblem(filter, available) : null;
+    if (problem) setSwitchAsk({ at: askKey, problem });
+    else url.setFilterMode(next);
+  };
   const sort = usableSort(url.sort, available, objects);
   const { columns: visible } = url;
   // Поля связанных записей запрашиваются, только когда показаны; от порядка колонок запрос не зависит.
@@ -210,8 +291,8 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     [available, visible],
   );
   const columns = useMemo(
-    () => buildColumns(object, ordered, names ?? {}, model, (field) => canSort(field, objects)),
-    [object, ordered, names, model, objects],
+    () => buildColumns(object, ordered, names ?? {}, model, (field) => canSort(field, objects), mode, available),
+    [object, ordered, names, model, objects, mode, available],
   );
   const slotProps = useMemo(
     () => ({ columnsManagement: { groups: fieldGroups(describe, available) } }),
@@ -224,7 +305,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     [sort],
   );
   const rows = page.data?.list.records ?? [];
-  const activeItems = model.items.filter((item) => toCondition(item) !== null);
+  const chips = filterChips(shown, available, rowShown ? visible : []);
 
   return (
     <div className="page list-page">
@@ -244,15 +325,58 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         <button type="button" aria-haspopup="dialog" onClick={() => apiRef.current?.showPreferences('columns')}>
           Columns
         </button>
-        <button type="button" aria-haspopup="dialog" onClick={() => apiRef.current?.showFilterPanel()}>
-          Filters{activeItems.length > 0 && ` (${activeItems.length})`}
-        </button>
+        {mode === 'row' ? (
+          <button
+            type="button"
+            aria-pressed={rowShown}
+            aria-disabled={shown.or || undefined}
+            aria-describedby={shown.or ? orHintId : undefined}
+            onClick={() => {
+              if (!shown.or) setRowHidden(!rowHidden);
+            }}
+          >
+            Filters{filter.conditions.length > 0 && ` (${filter.conditions.length})`}
+          </button>
+        ) : (
+          <button type="button" aria-haspopup="dialog" onClick={() => apiRef.current?.showFilterPanel()}>
+            Filters{filter.conditions.length > 0 && ` (${filter.conditions.length})`}
+          </button>
+        )}
         {describe.permissions.create && (
           <Link className="button primary" to={`/o/${object}/new`}>
             New
           </Link>
         )}
+        <ListSettings mode={mode} onMode={chooseMode} buttonRef={settingsRef} />
       </header>
+      {switchProblem && (
+        <div
+          className="form-actions"
+          role="alertdialog"
+          aria-label="Switch to the filter row"
+          aria-describedby={switchTextId}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') closeSwitch();
+          }}
+        >
+          <span id={switchTextId}>
+            This filter cannot be shown in the filter row: {switchProblem}. Clear it and switch?
+          </span>
+          <button
+            type="button"
+            className="danger"
+            onClick={() => {
+              closeSwitch();
+              url.setFilterModeCleared('row');
+            }}
+          >
+            Clear and switch
+          </button>
+          <button type="button" autoFocus onClick={closeSwitch}>
+            Cancel
+          </button>
+        </div>
+      )}
       {arrival?.notice && (
         <p className="notice" role="status">
           {arrival.notice}
@@ -274,27 +398,26 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         fields={fields}
         views={views}
         view={view}
-        state={{ filter, sort, columns: visible }}
+        state={{ filter, sort, columns: visible, filterMode: mode }}
         onSelect={onOpenView}
         onReset={url.reset}
         onChanged={onViewsChanged}
       />
-      {activeItems.length > 0 && (
+      {shown.or && (
+        <p className="hint" id={orHintId}>
+          Conditions joined with OR are shown as chips. The filter row returns when one condition is left.
+        </p>
+      )}
+      {chips.length > 0 && (
         <ul className="filter-chips" aria-label="Active filters">
-          {activeItems.map((item, index) => {
-            const condition = filter.conditions[index];
-            if (!condition) return null;
-            const text = describeCondition(condition, available, names ?? {});
+          {chips.map((chip, index) => {
+            const text = describeCondition(chip.condition, available, names ?? {});
             return (
-              <li key={item.id}>
+              <li key={chip.key}>
                 {index > 0 && <span className="filter-logic">{filter.logic ?? 'and'}</span>}
                 <span className="filter-chip">
                   {text}
-                  <button
-                    type="button"
-                    aria-label={`Remove filter: ${text}`}
-                    onClick={() => change({ ...model, items: model.items.filter((i) => i !== item) })}
-                  >
+                  <button type="button" aria-label={`Remove filter: ${text}`} onClick={() => removeChip(chip)}>
                     ×
                   </button>
                 </span>
@@ -332,6 +455,8 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
           filterMode="server"
           filterModel={model as GridFilterModel}
           onFilterModelChange={change}
+          headerFilters={rowShown}
+          disableColumnFilter={mode === 'row'}
           pagination
           paginationMode="server"
           paginationModel={pagination}

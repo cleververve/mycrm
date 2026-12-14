@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { FieldMeta } from '../api';
-import { fieldTags, fieldTypeLabel, nextPanel, objectNameKind, searchWords } from './setup';
+import { distinctValues, fieldTags, fieldTypeLabel, nextPanel, objectNameKind, searchWords, textMatcher } from './setup';
 
 const field = (props: Partial<FieldMeta>) => ({ name: 'x', label: 'X', custom: true, system: false, ...props }) as FieldMeta;
 
@@ -57,5 +57,23 @@ describe('nextPanel', () => {
     expect(nextPanel(['a'], 'a')).toBe('a');
     expect(nextPanel([], 'a')).toBeNull();
     expect(nextPanel([], null)).toBeNull();
+  });
+});
+
+describe('textMatcher', () => {
+  it('finds a substring regardless of the case and of the stars at the edges', () => {
+    const match = textMatcher(' *ACC* ');
+    expect(match?.('Account')).toBe(true);
+    expect(match?.('Contact')).toBe(false);
+    expect(match?.(null)).toBe(false);
+    expect(textMatcher('  ')).toBeNull();
+    expect(textMatcher(undefined)).toBeNull();
+  });
+});
+
+describe('distinctValues', () => {
+  it('lists every value once, sorted, without the empty one', () => {
+    const rows = [{ tags: ['System'] }, { tags: [] }, { tags: ['Standard', 'Not on the form'] }, { tags: ['', 'System'] }];
+    expect(distinctValues(rows, (r) => r.tags)).toEqual(['Not on the form', 'Standard', 'System']);
   });
 });

@@ -3,7 +3,7 @@
 // Адрес списка — `/o/:object?view=…` плюс параметры `filter`, `sort` и
 // `columns`, но только те, что отличаются от сохранённых в представлении.
 
-import type { ListFilter, ListView, ListViewInput } from '../api';
+import type { FilterMode, ListFilter, ListView, ListViewInput } from '../api';
 import { ALL_VIEW_ID, NO_FILTER, filterKey } from './filters';
 import type { ListFields } from './relatedFields';
 
@@ -17,6 +17,7 @@ export const ALL_VIEW: ListView = {
   filter: NO_FILTER,
   sort: 'name',
   columns: null,
+  filter_mode: 'row',
 };
 
 /**
@@ -65,6 +66,7 @@ export interface ListState {
   filter: ListFilter;
   sort: string;
   columns: string[];
+  filterMode: FilterMode;
 }
 
 /** Отличается ли список от сохранённого представления. */
@@ -72,6 +74,7 @@ export function isModified(state: ListState, view: ListView, fields: ListFields)
   return (
     filterKey(state.filter) !== filterKey(view.filter) ||
     state.sort !== view.sort ||
+    state.filterMode !== view.filter_mode ||
     columnsParam(state.columns, view, fields) !== null
   );
 }
@@ -89,5 +92,6 @@ export function viewInput(
     filter: state.filter,
     sort: state.sort,
     columns: columnsToSave(state.columns, fields),
+    filter_mode: state.filterMode,
   };
 }

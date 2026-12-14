@@ -4,17 +4,21 @@ import { Link } from 'react-router-dom';
 
 import {
   GridFilterInputBoolean,
+  GridFilterInputDate,
   GridFilterInputMultipleSingleSelect,
   GridFilterInputSingleSelect,
+  GridFilterInputTriState,
   GridFilterInputValue,
   type GridColDef,
   type GridFilterOperator,
 } from '@cleververve/datagrid';
 
-import type { FieldMeta, NameMap, RecordData } from '../api';
+import type { FieldMeta, FilterMode, NameMap, RecordData } from '../api';
 import { DateFilterInput } from '../components/DateFilterInput';
+import { EnumFilterInput } from '../components/EnumFilterInput';
 import { recordFilterInput } from '../components/RecordFilterInput';
 import { formatValue, isReference } from './fields';
+import { rowKind, rowOperators } from './filterRow';
 import { filterOperators, filterOptions, type FilterInputKind, type FilterModel } from './filters';
 import { isRelated } from './relatedFields';
 
@@ -71,20 +75,63 @@ function gridFilterOperators(field: FieldMeta): GridFilterOperator[] {
   }));
 }
 
+/**
+ * Операции ячейки строки фильтров (docs/filter-row.md); `null` — колонку строкой не фильтруют.
+ * У текста, ссылки, списка и флажка операция одна, и меню операции в ячейке нет.
+ */
+function rowFilterOperators(field: FieldMeta, available: FieldMeta[]): GridFilterOperator[] | null {
+  const kind = rowKind(field, available);
+  if (kind === null) return null;
+  const operators = rowOperators(field, kind);
+  return operators.map(({ op, label, input }) => {
+    const operator: GridFilterOperator = {
+      value: op,
+      label,
+      requiresFilterValue: input !== 'none',
+      hideHeaderFilterMenu: operators.length === 1,
+      getApplyFilterFn: () => null,
+    };
+    switch (kind) {
+      case 'text':
+      case 'reference':
+        operator.InputComponent = GridFilterInputValue;
+        operator.InputComponentProps = { placeholder: field.label, 'aria-label': `Filter ${field.label}` };
+        break;
+      case 'options':
+        operator.InputComponent = EnumFilterInput;
+        break;
+      case 'checkbox':
+        operator.InputComponent = GridFilterInputTriState;
+        break;
+      case 'date':
+        // Периоды — в панели: ячейке хватает места только на день.
+        operator.InputComponent = input === 'none' ? undefined : GridFilterInputDate;
+        break;
+      default:
+        operator.InputComponent = filterInput(input, field);
+    }
+    return operator;
+  });
+}
+
 export function buildColumns(
   object: string,
   fields: FieldMeta[],
   names: NameMap,
   filterModel: FilterModel,
   sortable: (field: FieldMeta) => boolean,
+  mode: FilterMode = 'panel',
+  available: FieldMeta[] = fields,
 ): GridColDef<RecordData>[] {
   return fields.map((field) => {
+    const rowOps = mode === 'row' ? rowFilterOperators(field, available) : null;
     const column: GridColDef<RecordData> = {
       field: field.name,
       headerName: field.label,
       width: columnWidth(field),
       sortable: sortable(field),
-      filterOperators: gridFilterOperators(field),
+      filterable: mode === 'panel' || rowOps !== null,
+      filterOperators: rowOps ?? gridFilterOperators(field),
     };
     if (field.name === 'name') {
       column.hideable = false;

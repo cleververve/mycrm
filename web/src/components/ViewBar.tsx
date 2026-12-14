@@ -113,8 +113,10 @@ export function ViewBar({ describe, fields, views, view, state, onSelect, onRese
                 return onChanged((await api.createView(object, viewInput(state, fields, props))).id);
               }
               // Свойства меняются отдельно от содержимого: несохранённый отбор остаётся несохранённым.
-              const { filter, sort, columns } = view;
-              return onChanged((await api.replaceView(object, view.id, { ...props, filter, sort, columns })).id);
+              const { filter, sort, columns, filter_mode } = view;
+              return onChanged(
+                (await api.replaceView(object, view.id, { ...props, filter, sort, columns, filter_mode })).id,
+              );
             })
           }
           onDelete={() =>

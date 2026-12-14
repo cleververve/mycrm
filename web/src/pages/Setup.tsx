@@ -1,19 +1,17 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 
-import type { GridColDef } from '@cleververve/datagrid';
-
 import { api, type ObjectInfo } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { SetupGrid } from '../components/SetupGrid';
+import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
 import { sharingLabel } from '../lib/access';
 import { suggestApiName } from '../lib/fields';
 import { objectNameKind } from '../lib/setup';
 
 const objectId = (o: ObjectInfo) => o.name;
 
-const columns: GridColDef<ObjectInfo>[] = [
+const columns: SetupColumn<ObjectInfo>[] = [
   {
     field: 'label',
     headerName: 'Label',
@@ -24,8 +22,21 @@ const columns: GridColDef<ObjectInfo>[] = [
   },
   { field: 'name', headerName: 'API name', width: 180, renderCell: ({ value }) => <code>{String(value)}</code> },
   { field: 'key_prefix', headerName: 'Id prefix', width: 120, renderCell: ({ value }) => <code>{String(value)}</code> },
-  { field: 'name_format', headerName: 'Name', width: 190, valueGetter: (_, row) => objectNameKind(row) },
-  { field: 'sharing', headerName: 'Records of other users', flex: 1, minWidth: 200, valueGetter: (_, row) => sharingLabel(row) },
+  {
+    field: 'name_format',
+    headerName: 'Name',
+    width: 190,
+    valueGetter: (_, row) => objectNameKind(row),
+    filter: { values: (row) => [row.name_format ? 'Auto number' : 'Text'] },
+  },
+  {
+    field: 'sharing',
+    headerName: 'Records of other users',
+    flex: 1,
+    minWidth: 200,
+    valueGetter: (_, row) => sharingLabel(row),
+    filter: { values: (row) => [sharingLabel(row)] },
+  },
   {
     field: 'custom',
     headerName: 'Kind',
@@ -33,6 +44,7 @@ const columns: GridColDef<ObjectInfo>[] = [
     // Поиск находит то, что видно: у своего объекта ячейка пустая.
     valueGetter: (_, row) => (row.custom ? '' : 'Standard'),
     renderCell: ({ row }) => !row.custom && <span className="tag">Standard</span>,
+    filter: { values: (row) => [row.custom ? 'Custom' : 'Standard'] },
   },
 ];
 

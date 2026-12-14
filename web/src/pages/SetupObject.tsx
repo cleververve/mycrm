@@ -1,8 +1,6 @@
 import { useCallback, useMemo, useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
 
-import type { GridColDef } from '@cleververve/datagrid';
-
 import {
   api,
   type FieldMeta,
@@ -19,7 +17,7 @@ import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FieldEditor } from '../components/FieldEditor';
 import { ObjectSettings } from '../components/ObjectSettings';
-import { SetupGrid } from '../components/SetupGrid';
+import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
 import { useAsync } from '../hooks';
 import { SHARING_OPTIONS, isAdminObject } from '../lib/access';
 import { formatDateTime, rollupSourceFields, suggestFieldName } from '../lib/fields';
@@ -138,12 +136,25 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
     [describe, layout],
   );
 
-  const columns = useMemo<GridColDef<FieldMeta>[]>(
+  const columns = useMemo<SetupColumn<FieldMeta>[]>(
     () => [
       { field: 'label', headerName: 'Label', width: 190, rowHeader: true, hideable: false },
       { field: 'name', headerName: 'API name', width: 180, renderCell: codeCell },
-      { field: 'type', headerName: 'Type', flex: 1, minWidth: 170, valueGetter: (_, field) => fieldTypeLabel(field) },
-      { field: 'required', headerName: 'Required', width: 120, valueGetter: (_, field) => (field.required ? 'Yes' : '') },
+      {
+        field: 'type',
+        headerName: 'Type',
+        flex: 1,
+        minWidth: 170,
+        valueGetter: (_, field) => fieldTypeLabel(field),
+        filter: { values: (field) => [fieldTypeLabel(field)] },
+      },
+      {
+        field: 'required',
+        headerName: 'Required',
+        width: 130,
+        valueGetter: (_, field) => (field.required ? 'Yes' : ''),
+        filter: { values: (field) => [field.required ? 'Yes' : 'No'] },
+      },
       {
         field: 'tags',
         headerName: 'Tags',
@@ -155,6 +166,7 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
               {tag}
             </span>
           )),
+        filter: { values: (field) => fieldTags(field, !offForm.has(field.name)) },
       },
       {
         field: 'actions',
@@ -164,6 +176,7 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
         sortable: false,
         hideable: false,
         disableColumnMenu: true,
+        filterable: false,
         getApplyQuickFilterFn: () => null,
         renderCell: ({ row }) => (
           <span className="field-actions">
@@ -251,7 +264,7 @@ function LayoutSummary({ object, layout, offForm }: { object: string; layout: Sa
 
 const triggerId = (trigger: Trigger) => trigger.id;
 
-function triggerColumns(object: string): GridColDef<Trigger>[] {
+function triggerColumns(object: string): SetupColumn<Trigger>[] {
   return [
     {
       field: 'label',
@@ -278,6 +291,7 @@ function triggerColumns(object: string): GridColDef<Trigger>[] {
       width: 110,
       // Поиск находит то, что видно: у активного триггера ячейка пустая.
       valueGetter: (_, trigger) => (trigger.active ? '' : 'Inactive'),
+      filter: { values: (trigger) => [trigger.active ? 'Active' : 'Inactive'] },
       renderCell: ({ row }) => !row.active && <span className="tag">Inactive</span>,
     },
   ];

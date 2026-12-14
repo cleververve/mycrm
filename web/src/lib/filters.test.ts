@@ -135,6 +135,14 @@ describe('page address', () => {
     const two: ListFilter = { conditions: [...some.conditions, ...some.conditions] };
     expect(filterKey({ ...two, logic: 'or' })).not.toBe(filterKey(two));
     expect(filterKey({ conditions: [{ field: 'note', op: 'eq', value: 'y' }] })).not.toBe(filterKey(some));
+    // Порядок условий отбора не меняет.
+    const pair: ListFilter = {
+      conditions: [
+        { field: 'note', op: 'eq', value: 'x' },
+        { field: 'phone', op: 'empty' },
+      ],
+    };
+    expect(filterKey({ conditions: [...pair.conditions].reverse() })).toBe(filterKey(pair));
   });
 
   it('ignores a broken parameter', () => {

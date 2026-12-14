@@ -1442,3 +1442,120 @@ fieldset.events > label {
 .removal .field {
   max-width: 320px;
 }
+
+/* --- Строка фильтров (docs/filter-row.md) ---------------------------------- */
+
+/* Перечисление в ячейке строки: кнопка во всю ячейку, как поле ввода грида. */
+.dg-headerFilterCell > .enum-filter-button {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.dg-headerFilterCell > .enum-filter-button:hover {
+  color: var(--accent);
+}
+
+.enum-filter-popup {
+  position: fixed;
+  z-index: 1400;
+  max-width: 320px;
+  max-height: min(360px, 60vh);
+  padding: 6px 0;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 25%);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.enum-filter-popup .hint {
+  margin: 4px 12px;
+}
+
+.enum-filter-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.enum-filter-option:hover {
+  background: var(--bg);
+}
+
+/* Шестерёнка списка — правее New. */
+.list-settings {
+  position: relative;
+}
+
+.page-header .list-settings .icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 8px;
+}
+
+.list-settings-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 1400;
+  width: max-content;
+  max-width: 360px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 25%);
+}
+
+.list-settings-legend {
+  margin-bottom: 6px;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.list-settings-menu .list-settings-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.list-settings-menu .list-settings-item:is(:hover, :focus-visible) {
+  background: var(--bg);
+}
+
+.list-settings-mark {
+  color: var(--accent);
+}
+
+/* Filters при фильтре по ИЛИ: в фокусе и с пояснением, но не нажимается. */
+.page-header button[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

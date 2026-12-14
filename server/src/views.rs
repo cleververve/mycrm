@@ -25,7 +25,7 @@ use crate::{AppState, begin_as};
 const VIEW_JSON: &str = "jsonb_build_object(
     'id', v.id, 'label', v.label, 'shared', v.owner_id IS NULL, 'default', v.is_default,
     'editable', v.owner_id IS NOT NULL OR $1,
-    'filter', v.filter, 'sort', v.sort, 'columns', v.columns)";
+    'filter', v.filter, 'sort', v.sort, 'columns', v.columns, 'filter_mode', v.filter_mode)";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +43,8 @@ pub struct ViewBody {
     sort: Option<String>,
     /// Поля в порядке показа, в том числе связанных записей; без них — стандартный набор колонок.
     columns: Option<Vec<String>>,
+    /// Как фильтруют список: `row` — строка под заголовками (по умолчанию), `panel` — панель.
+    filter_mode: Option<String>,
 }
 
 /// Проверенное определение представления, готовое к записи в базу.
@@ -51,6 +53,7 @@ struct Definition {
     filter: Value,
     sort: String,
     columns: Option<Vec<String>>,
+    filter_mode: String,
 }
 
 impl ViewBody {
@@ -109,7 +112,15 @@ impl ViewBody {
                 }
             }
         }
-        Ok(Definition { label, filter, sort, columns: self.columns.clone() })
+        let filter_mode = self.filter_mode.clone().unwrap_or_else(|| "row".to_string());
+        if !matches!(filter_mode.as_str(), "row" | "panel") {
+            return Err(ApiError::bad_request(
+                "invalid_filter_mode",
+                format!("unknown filter mode \"{filter_mode}\": use \"row\" or \"panel\""),
+            )
+            .with_field("filter_mode"));
+        }
+        Ok(Definition { label, filter, sort, columns: self.columns.clone(), filter_mode })
     }
 }
 
@@ -207,8 +218,8 @@ pub async fn create(
         clear_default(&mut tx, &obj).await?;
     }
     let created: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO crm.list_view AS v (object_rel, owner_id, is_default, label, filter, sort, columns)
-         VALUES ($2::regclass, $3, $4, $5, $6, $7, $8)
+        "INSERT INTO crm.list_view AS v (object_rel, owner_id, is_default, label, filter, sort, columns, filter_mode)
+         VALUES ($2::regclass, $3, $4, $5, $6, $7, $8, $9)
          RETURNING {VIEW_JSON}"
     )))
     .bind(user.is_admin)
@@ -219,6 +230,7 @@ pub async fn create(
     .bind(&view.filter)
     .bind(&view.sort)
     .bind(&view.columns)
+    .bind(&view.filter_mode)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| save_error(e, &view.label))?;
@@ -248,7 +260,7 @@ pub async fn replace(
     }
     let updated: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE crm.list_view AS v
-            SET owner_id = $3, is_default = $4, label = $5, filter = $6, sort = $7, columns = $8
+            SET owner_id = $3, is_default = $4, label = $5, filter = $6, sort = $7, columns = $8, filter_mode = $9
           WHERE v.id::text = $2
          RETURNING {VIEW_JSON}"
     )))
@@ -260,6 +272,7 @@ pub async fn replace(
     .bind(&view.filter)
     .bind(&view.sort)
     .bind(&view.columns)
+    .bind(&view.filter_mode)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| save_error(e, &view.label))?;

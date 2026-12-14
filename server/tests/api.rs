@@ -2166,6 +2166,18 @@ async fn list_views(db: PgPool) {
     assert_eq!(banks["label"], "My banks");
     assert_eq!((&banks["filter"], &banks["sort"]), (&filter, &json!("-annual_revenue")));
     assert_eq!(banks["columns"], json!(["name", "industry"]));
+    assert_eq!(banks["filter_mode"], "row", "the filter row is the default way to filter");
+    let (status, paneled) = call_as(
+        &dana,
+        "POST",
+        "account/views",
+        Some(json!({ "label": "Paneled", "filter": filter, "filter_mode": "panel" })),
+    )
+    .await;
+    assert_eq!((status, &paneled["filter_mode"]), (StatusCode::CREATED, &json!("panel")), "{paneled}");
+    let (status, _) =
+        call_as(&dana, "DELETE", &format!("account/views/{}", paneled["id"].as_str().unwrap()), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!((&banks["shared"], &banks["default"], &banks["editable"]), (&json!(false), &json!(false), &json!(true)));
     let banks = format!("account/views/{}", banks["id"].as_str().unwrap());
     assert_eq!(labels(&dana, "account").await, "My banks editable");
@@ -2217,10 +2229,16 @@ async fn list_views(db: PgPool) {
     assert_eq!(labels(&eve, "account").await, "All of us shared default");
     assert_eq!(labels(&admin, "account").await, "All of us shared default editable, Big ones editable");
 
+    // Способ фильтрации хранится в представлении.
+    let (status, body) =
+        call_as(&dana, "PUT", &banks, Some(json!({ "label": "My banks", "filter_mode": "panel" }))).await;
+    assert_eq!((status, &body["filter_mode"]), (StatusCode::OK, &json!("panel")), "{body}");
+
     // Замена целиком: чего нет в запросе, возвращается к умолчанию.
     let (status, body) = call_as(&dana, "PUT", &banks, Some(json!({ "label": "Mine" }))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!((&body["label"], &body["sort"], &body["columns"]), (&json!("Mine"), &json!("name"), &Value::Null));
+    assert_eq!(body["filter_mode"], "row");
 
     // Имя не повторяется среди своих, но может совпасть с общим.
     let (status, body) = call_as(&dana, "POST", "account/views", Some(json!({ "label": "MINE" }))).await;
@@ -2237,6 +2255,7 @@ async fn list_views(db: PgPool) {
         (json!({ "label": "x".repeat(81) }), "validation_failed", json!("label")),
         (json!({ "label": "x", "default": true }), "validation_failed", json!("default")),
         (json!({ "label": "x", "filter": { "conditions": 1 } }), "invalid_filter", Value::Null),
+        (json!({ "label": "x", "filter_mode": "columns" }), "invalid_filter_mode", json!("filter_mode")),
         (json!({ "label": "x", "filter": condition("nope", "empty") }), "unknown_field", json!("nope")),
         (json!({ "label": "x", "filter": condition("name", "me") }), "invalid_filter", json!("name")),
         (json!({ "label": "x", "filter": condition("parent_id", "me") }), "invalid_filter", json!("parent_id")),

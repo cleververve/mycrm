@@ -268,7 +268,11 @@ export interface ListViewInput {
   sort: string;
   /** Поля, свои и связанных записей, в порядке показа; `null` — стандартный набор. */
   columns: string[] | null;
+  /** Как фильтруют список: строкой под заголовками колонок или панелью (docs/filter-row.md). */
+  filter_mode: FilterMode;
 }
+
+export type FilterMode = 'row' | 'panel';
 
 export interface ListView extends ListViewInput {
   id: string;

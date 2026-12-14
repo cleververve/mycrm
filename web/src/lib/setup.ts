@@ -2,6 +2,7 @@
 
 import type { FieldMeta, FieldType, ObjectInfo } from '../api';
 import { rollupSummary } from './fields';
+import { rowText } from './filterRow';
 
 export const FIELD_TYPES: { value: FieldType; label: string }[] = [
   { value: 'text', label: 'Text' },
@@ -65,4 +66,17 @@ export function searchWords(search: string): string[] {
 export function nextPanel(ids: Iterable<unknown>, current: string | null): string | null {
   const all = [...ids].map(String);
   return all.find((id) => id !== current) ?? (current !== null && all.includes(current) ? current : null);
+}
+
+/** Проверка ячейки текстовой колонки строки фильтров: подстрока без учёта регистра; `null` — фильтра нет. */
+export function textMatcher(search: unknown): ((value: unknown) => boolean) | null {
+  const text = rowText(typeof search === 'string' ? search : '').toLowerCase();
+  if (text === '') return null;
+  return (value) => String(value ?? '').toLowerCase().includes(text);
+}
+
+/** Значения колонки-перечисления, которые есть в строках таблицы, по алфавиту. */
+export function distinctValues<R>(rows: readonly R[], values: (row: R) => string[]): string[] {
+  const all = new Set(rows.flatMap(values).filter((v) => v !== ''));
+  return [...all].sort((a, b) => a.localeCompare(b));
 }
