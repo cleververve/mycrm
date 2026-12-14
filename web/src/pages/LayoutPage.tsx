@@ -18,9 +18,11 @@ import {
 } from '../api';
 import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { DragHandle, LayoutDrag, dragMark, type DragItem, type Drop } from '../components/LayoutDrag';
 import { RelatedListEditor } from '../components/RelatedListEditor';
 import { useAsync } from '../hooks';
 import { formatDateTime } from '../lib/fields';
+import { keyOf, moveBlockByKey, moveTabBefore, withKeys } from '../lib/layoutDrag';
 import {
   COLUMN_CHOICES,
   describeVisibility,
@@ -29,6 +31,7 @@ import {
   newSection,
   patchSection,
   placeField,
+  placeFieldBefore,
   placeableFields,
   removeField,
   setFieldVisibility,
@@ -99,33 +102,6 @@ export function LayoutPage() {
   return <LayoutEditor key={object} describe={describe} saved={saved} names={names} childObjects={childObjects} />;
 }
 
-/**
- * Ключ блока или вкладки в редакторе: переживает перестановки, переименования
- * и переезды в другой контейнер. На сервер не уходит (`savedPage`).
- */
-type Keyed = { key?: number };
-const keyOf = (item: object) => (item as Keyed).key ?? 0;
-
-/** Ставит ключ каждому блоку и каждой вкладке, у которых его ещё нет. */
-function withKeys(page: RecordPageLayout, next: () => number): RecordPageLayout {
-  const keyed = <T extends object>(item: T): T => ((item as Keyed).key === undefined ? { ...item, key: next() } : item);
-  const regions: RecordPageLayout['regions'] = {};
-  for (const region of Object.keys(page.regions) as PageRegion[]) {
-    regions[region] = regionBlocks(page, region).map((block) => {
-      const own = keyed(block);
-      if (own.type !== 'tabs') return own;
-      return {
-        ...own,
-        tabs: own.tabs.map((tab) => {
-          const keyedTab = keyed(tab);
-          return { ...keyedTab, blocks: keyedTab.blocks.map(keyed) };
-        }),
-      };
-    });
-  }
-  return { ...page, regions };
-}
-
 const columnsStyle = (columns: number) => ({ '--columns': columns }) as CSSProperties;
 
 const count = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
@@ -189,6 +165,7 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
   })();
 
   const change = (next: RecordPageLayout) => {
+    if (next === page) return;
     setPage(withKeys(next, fresh));
     setNotice(null);
     setError(null);
@@ -232,6 +209,21 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
       setNotice('The object uses the standard form again.');
     });
 
+  /** Перетаскивание: поле в секцию или с формы, блок в область или вкладку, вкладка в наборе. */
+  const applyDrop = (item: DragItem, drop: Drop) => {
+    if (item.kind === 'field' && drop.kind === 'remove') {
+      change(editSections(page, (l) => removeField(l, item.name)));
+      if (open === `f:${item.name}`) setOpen(null);
+    } else if (item.kind === 'field' && drop.kind === 'field') {
+      const index = sectionIndex.get(drop.section);
+      if (index !== undefined) change(editSections(page, (l) => placeFieldBefore(l, item.name, index, drop.before)));
+    } else if (item.kind === 'block' && drop.kind === 'block') {
+      change(moveBlockByKey(page, item.key, drop.target, drop.before));
+    } else if (item.kind === 'tab' && drop.kind === 'tab') {
+      change(moveTabBefore(page, item.region, item.set, item.index, drop.before));
+    }
+  };
+
   const chooseTemplate = (template: PageTemplate) => {
     const { page: next, moved } = changeTemplate(page, template);
     change(next);
@@ -269,9 +261,16 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
   const tile = (section: SectionBlock, at: number, field: FieldMeta, filter: ListFilter | null, index: number) => {
     const id = `f:${field.name}`;
     const [earlier, later] = section.columns > 1 ? ['←', '→'] : ['↑', '↓'];
+    const drag: DragItem = { kind: 'field', name: field.name, label: field.label, placed: true };
     return (
-      <div className={`layout-tile${field.type === 'textarea' || open === id ? ' wide' : ''}`} key={field.name}>
+      <div
+        className={`layout-tile${field.type === 'textarea' || open === id ? ' wide' : ''}`}
+        key={field.name}
+        data-drag-field={field.name}
+        {...dragMark(drag)}
+      >
         <div className="layout-tile-head">
+          <DragHandle item={drag} />
           <span className="layout-tile-label">
             {field.label}
             {field.required && !field.read_only && (
@@ -364,9 +363,12 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
           {visibility(id, `section ${section.label}`, section.visibility, (next) => patch({ visibility: next }))}
         </div>
         {section.fields.length === 0 ? (
-          <p className="hint">No fields here yet. Add them from “Not on the form” or move them from another section.</p>
+          <p className="hint" data-field-area>
+            No fields here yet. Drag them here, move them here from another section or add them from “Not on the
+            form”.
+          </p>
         ) : (
-          <div className="fields columns" style={columnsStyle(section.columns)}>
+          <div className="fields columns" style={columnsStyle(section.columns)} data-field-area>
             {section.fields.map((item, index) => {
               const field = byName.get(item.field);
               return field ? tile(section, at, field, item.visibility, index) : null;
@@ -464,13 +466,23 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
   };
 
   const tabsEditor = (region: PageRegion, set: number, block: TabsBlock) => (
-    <div className="layout-tabs">
+    <div className="layout-tabs" data-tabset={`${region}:${set}`}>
       {block.tabs.map((tab, t) => {
         const container = { region, set, tab: t };
         const id = `t:${keyOf(tab)}`;
+        const label = `Tab ${tab.label.trim() || t + 1}`;
+        const drag: DragItem = { kind: 'tab', key: keyOf(tab), label, region, set, index: t };
         return (
-          <div className="layout-tab" key={keyOf(tab)} role="group" aria-label={`Tab ${tab.label}`}>
+          <div
+            className="layout-tab"
+            key={keyOf(tab)}
+            role="group"
+            aria-label={`Tab ${tab.label}`}
+            data-drop-tab={keyOf(tab)}
+            {...dragMark(drag)}
+          >
             <div className="layout-section-head">
+              {block.tabs.length > 1 && <DragHandle item={drag} />}
               <input
                 type="text"
                 aria-label="Tab name"
@@ -525,7 +537,9 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
               )}
             </div>
             {tab.blocks.length === 0 && (
-              <p className="hint warning">This tab is empty: add a section or a related list to it, or remove it.</p>
+              <p className="hint warning" data-drop-empty>
+                This tab is empty: add a section or a related list to it, or remove it.
+              </p>
             )}
             {tab.blocks.map((inner, i) => blockEditor(container, inner, i, tab.blocks.length))}
             {addBar(container)}
@@ -557,9 +571,22 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
       (c) => !sameContainer(c.container, container) && (block.type !== 'tabs' || c.container.set === undefined),
     );
     const only = topBlocks === 1 && container.set === undefined;
+    const label = title.charAt(0).toUpperCase() + title.slice(1);
+    const drag: DragItem = { kind: 'block', key: keyOf(block), label, tabs: block.type === 'tabs' };
+    // В секцию бросают поля: их сетка берёт число колонок секции.
+    const fieldDrop = block.type === 'section' ? { 'data-drop-section': keyOf(block), 'data-columns': block.columns } : {};
     return (
-      <div className={`layout-block layout-block-${block.type}`} key={keyOf(block)} role="group" aria-label={title}>
+      <div
+        className={`layout-block layout-block-${block.type}`}
+        key={keyOf(block)}
+        role="group"
+        aria-label={title}
+        data-block-key={keyOf(block)}
+        {...fieldDrop}
+        {...dragMark(drag)}
+      >
         <div className="layout-block-bar">
+          <DragHandle item={drag} />
           <span className="layout-block-kind">
             {block.type === 'section' ? 'Section' : block.type === 'related_list' ? 'Related list' : 'Tab set'}
           </span>
@@ -706,79 +733,94 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
         </p>
       </section>
 
-      {templateRegions(page.template).map((region) => {
-        const container = { region };
-        const blocks = regionBlocks(page, region);
-        return (
-          <section className="card layout-region" key={region} aria-label={`${REGION_LABELS[region]} region`}>
-            <h2>{REGION_LABELS[region]}</h2>
-            {blocks.length === 0 && <p className="hint">Nothing here yet: the region is not shown.</p>}
-            {blocks.map((block, index) => blockEditor(container, block, index, blocks.length))}
-            {addBar(container)}
-          </section>
-        );
-      })}
+      <LayoutDrag onDrop={applyDrop}>
+        {templateRegions(page.template).map((region) => {
+          const container = { region };
+          const blocks = regionBlocks(page, region);
+          return (
+            <section
+              className="card layout-region"
+              key={region}
+              aria-label={`${REGION_LABELS[region]} region`}
+              data-drop-region={region}
+            >
+              <h2>{REGION_LABELS[region]}</h2>
+              {blocks.length === 0 && (
+                <p className="hint" data-drop-empty>
+                  Nothing here yet: the region is not shown.
+                </p>
+              )}
+              {blocks.map((block, index) => blockEditor(container, block, index, blocks.length))}
+              {addBar(container)}
+            </section>
+          );
+        })}
 
-      <section className="card layout-palette" aria-label="Not on the form">
-        <h2>Not on the form</h2>
-        {missing.length > 0 && (
-          <p className="hint warning" role="alert">
-            Required and not on the form: {missing.map((f) => f.label).join(', ')}. A new record cannot be saved without{' '}
-            {missing.length === 1 ? 'it' : 'them'}, unless a trigger fills {missing.length === 1 ? 'it' : 'them'} in.
-          </p>
-        )}
-        {unplaced.length === 0 ? (
-          <p className="hint">Every field is on the form.</p>
-        ) : sections.length === 0 ? (
-          <p className="hint">
-            Fields not on the form: {unplaced.map((f) => f.label).join(', ')}. Add a section to put them on the form.
-          </p>
-        ) : (
-          <>
-            {sections.length > 1 && (
-              <p className="hint">
-                <label>
-                  Add to section{' '}
-                  <select value={target} onChange={(e) => setTargetKey(keyOf(sections[Number(e.target.value)] ?? {}))}>
-                    {sections.map((s, i) => (
-                      <option key={keyOf(s)} value={i}>
-                        {sectionNames[i]}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </p>
-            )}
-            <ul className="layout-palette-list">
-              {unplaced.map((field) => (
-                <li key={field.name}>
-                  <button
-                    type="button"
-                    aria-label={`Add ${field.label} to the form`}
-                    onClick={() => change(editSections(page, (l) => placeField(l, field.name, target)))}
-                  >
-                    + {field.label}
-                    {field.required && !field.read_only && <span className="required"> *</span>}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-        {describe.child_relationships.length > 0 && (
-          <p className="hint">
-            {unusedLists.length === 0
-              ? 'Every related list is on the form.'
-              : `Related lists not on the form: ${unusedLists
-                  .map((r) => {
-                    const child = childObjects.get(r.object);
-                    return child ? listTitle({ ...r, label: null }, describe, child) : `${r.object}.${r.field}`;
-                  })
-                  .join(', ')}. Add them with “+ Related list” in a region or a tab.`}{' '}
-            A list for a new relationship is added next to the last related list by itself.
-          </p>
-        )}
-      </section>
+        <section className="card layout-palette" aria-label="Not on the form" data-drop-palette>
+          <h2>Not on the form</h2>
+          {missing.length > 0 && (
+            <p className="hint warning" role="alert">
+              Required and not on the form: {missing.map((f) => f.label).join(', ')}. A new record cannot be saved without{' '}
+              {missing.length === 1 ? 'it' : 'them'}, unless a trigger fills {missing.length === 1 ? 'it' : 'them'} in.
+            </p>
+          )}
+          {unplaced.length === 0 ? (
+            <p className="hint">Every field is on the form.</p>
+          ) : sections.length === 0 ? (
+            <p className="hint">
+              Fields not on the form: {unplaced.map((f) => f.label).join(', ')}. Add a section to put them on the form.
+            </p>
+          ) : (
+            <>
+              {sections.length > 1 && (
+                <p className="hint">
+                  <label>
+                    Add to section{' '}
+                    <select value={target} onChange={(e) => setTargetKey(keyOf(sections[Number(e.target.value)] ?? {}))}>
+                      {sections.map((s, i) => (
+                        <option key={keyOf(s)} value={i}>
+                          {sectionNames[i]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </p>
+              )}
+              <ul className="layout-palette-list">
+                {unplaced.map((field) => {
+                  const drag: DragItem = { kind: 'field', name: field.name, label: field.label, placed: false };
+                  return (
+                    <li key={field.name} {...dragMark(drag)}>
+                      <DragHandle item={drag} />
+                      <button
+                        type="button"
+                        aria-label={`Add ${field.label} to the form`}
+                        onClick={() => change(editSections(page, (l) => placeField(l, field.name, target)))}
+                      >
+                        + {field.label}
+                        {field.required && !field.read_only && <span className="required"> *</span>}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          )}
+          {describe.child_relationships.length > 0 && (
+            <p className="hint">
+              {unusedLists.length === 0
+                ? 'Every related list is on the form.'
+                : `Related lists not on the form: ${unusedLists
+                    .map((r) => {
+                      const child = childObjects.get(r.object);
+                      return child ? listTitle({ ...r, label: null }, describe, child) : `${r.object}.${r.field}`;
+                    })
+                    .join(', ')}. Add them with “+ Related list” in a region or a tab.`}{' '}
+              A list for a new relationship is added next to the last related list by itself.
+            </p>
+          )}
+        </section>
+      </LayoutDrag>
     </div>
   );
 }

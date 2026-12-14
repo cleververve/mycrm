@@ -210,6 +210,28 @@ export function placeField<S extends LayoutSection>(layout: Layout<S>, name: str
   }));
 }
 
+/**
+ * Ставит поле в секцию `section` перед полем `before` (`null` — в конец): так его кладёт
+ * перетаскивание. Стоявшее на форме поле переезжает со своими условиями, новое встаёт без них.
+ */
+export function placeFieldBefore<S extends LayoutSection>(
+  layout: Layout<S>,
+  name: string,
+  section: number,
+  before: string | null,
+): Layout<S> {
+  if (before === name || !layout.sections[section]) return layout;
+  const at = locate(layout, name);
+  const item = (at && layout.sections[at.section]?.fields[at.index]) || { field: name, visibility: null };
+  const without = removeField(layout, name);
+  return mapSection(without, section, (s) => {
+    const fields = [...s.fields];
+    const index = before === null ? -1 : fields.findIndex((f) => f.field === before);
+    fields.splice(index < 0 ? fields.length : index, 0, item);
+    return { ...s, fields };
+  });
+}
+
 /** Убирает поле с формы. */
 export function removeField<S extends LayoutSection>(layout: Layout<S>, name: string): Layout<S> {
   const at = locate(layout, name);
