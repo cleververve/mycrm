@@ -1,0 +1,694 @@
+// Клиент HTTP API сервера mycrm.
+
+export type FieldType =
+  | 'id'
+  | 'autonumber'
+  | 'text'
+  | 'textarea'
+  | 'integer'
+  | 'decimal'
+  | 'checkbox'
+  | 'date'
+  | 'datetime'
+  | 'picklist'
+  | 'multipicklist'
+  | 'lookup'
+  | 'masterdetail';
+
+export interface PicklistValue {
+  value: string;
+  label: string;
+  active: boolean;
+  default: boolean;
+}
+
+export type RollupFunction = 'count' | 'sum' | 'min' | 'max';
+
+/** Что считает сводное поле: итог по записям дочернего объекта. */
+export interface RollupInfo {
+  object: string;
+  /** Поле дочернего объекта, которое ссылается на этот. */
+  relationship: string;
+  function: RollupFunction;
+  /** Поле, по которому считается итог; у `count` его нет. */
+  field: string | null;
+}
+
+export interface FieldMeta {
+  name: string;
+  label: string;
+  type: FieldType;
+  required: boolean;
+  read_only: boolean;
+  system: boolean;
+  /** Создано в менеджере объектов: можно удалить и менять не только подпись. */
+  custom: boolean;
+  length: number | null;
+  precision: number | null;
+  scale: number | null;
+  /** Для lookup и master-detail: объект, на запись которого ссылается поле. */
+  references: string | null;
+  controlling_field: string | null;
+  picklist_values: PicklistValue[] | null;
+  /** Значение управляющего поля -> доступные значения этого пиклиста. */
+  dependencies: Record<string, string[]> | null;
+  /** Заполнено у сводного поля (roll-up summary); его `type` — тип результата. */
+  rollup: RollupInfo | null;
+  /** У флажка: отмечен ли он у новой записи по умолчанию. */
+  default_checked: boolean | null;
+}
+
+/** Права на записи объекта: в роли либо у текущего пользователя. */
+export interface Permissions {
+  read: boolean;
+  create: boolean;
+  edit: boolean;
+  delete: boolean;
+  /** Видеть чужие записи независимо от настройки объекта. */
+  view_all: boolean;
+  /** Менять и удалять чужие записи независимо от настройки объекта. */
+  modify_all: boolean;
+}
+
+/** Доступ к записям, которыми владеет другой: скрыты, только чтение, чтение и правка. */
+export type Sharing = 'private' | 'read' | 'read_write';
+
+export interface ObjectInfo {
+  name: string;
+  label: string;
+  key_prefix: string;
+  name_format: string | null;
+  /** Создан в менеджере объектов: его можно удалить. */
+  custom: boolean;
+  /** `master` — дочерний объект master-detail: доступ как у главной записи. */
+  sharing: Sharing | 'master';
+  /** Права текущего пользователя. */
+  permissions: Permissions;
+}
+
+/** Поле другого объекта, ссылающееся на этот. */
+export interface ChildRelationship {
+  object: string;
+  field: string;
+  type: 'lookup' | 'masterdetail';
+}
+
+export interface ObjectDescribe extends ObjectInfo {
+  fields: FieldMeta[];
+  child_relationships: ChildRelationship[];
+}
+
+/** Что текущий пользователь может делать с этой записью. */
+export interface RecordAccess {
+  /** `false` только в ответе на сохранение: запись отдана другому и больше не видна. */
+  read: boolean;
+  edit: boolean;
+  delete: boolean;
+}
+
+export type RecordData = Record<string, unknown> & {
+  id: string;
+  name: string;
+  /** Есть у одной записи, в списках не приходит. */
+  _access?: RecordAccess;
+};
+
+export interface RecordList {
+  records: RecordData[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+/** Запись в корзине. */
+export interface BinRecord {
+  id: string;
+  object: string;
+  name: string;
+  deleted_by: { id: string; name: string };
+  deleted_date: string;
+  /** Сколько дочерних записей удалено вместе с этой. */
+  details: number;
+}
+
+export interface BinList {
+  records: BinRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface BinQuery {
+  limit?: number;
+  offset?: number;
+  /** `name`, `object`, `deleted_by` или `deleted_date`; с минусом впереди — по убыванию. */
+  sort?: string;
+  q?: string;
+  object?: string;
+  /** Только удалённые самим пользователем. */
+  mine?: boolean;
+}
+
+export interface RecordName {
+  name: string;
+  object: string;
+}
+
+export type NameMap = Record<string, RecordName>;
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    /** Поле, к которому относится ошибка, если сервер его назвал. */
+    readonly field: string | null,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+let onUnauthorized: (() => void) | null = null;
+
+/** Что делать, когда сервер перестал узнавать сессию: приложение показывает вход. */
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorized = handler;
+}
+
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    method,
+    signal,
+    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  const text = await response.text();
+  let payload: unknown = null;
+  try {
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    // Не JSON: например, прокси ответил страницей ошибки, пока сервер не запущен.
+  }
+  if (!response.ok) {
+    const error = (payload as { error?: { code?: string; message?: string; field?: string | null } } | null)?.error;
+    // 401 с этим кодом — сессии нет или она кончилась; неверный пароль приходит с другим кодом.
+    if (response.status === 401 && error?.code === 'unauthorized') onUnauthorized?.();
+    throw new ApiError(
+      response.status,
+      error?.code ?? 'http_error',
+      error?.message ?? `Request failed with status ${response.status}`,
+      error?.field ?? null,
+    );
+  }
+  return payload as T;
+}
+
+export interface ListQuery {
+  limit?: number;
+  offset?: number;
+  /**
+   * Имя поля, своего или связанной записи (`account_id.industry`); с минусом
+   * впереди — по убыванию. Ссылка сортируется по названию записи за ней.
+   */
+  sort?: string;
+  q?: string;
+  filter?: ListFilter;
+  /** Поля связанных записей: придут в каждой записи под своими составными именами. */
+  include?: string[];
+}
+
+/** Операции условий; какие подходят полю, зависит от его типа (см. `lib/filters.ts`). */
+export type FilterOp =
+  | 'contains'
+  | 'not_contains'
+  | 'starts_with'
+  | 'ends_with'
+  | 'eq'
+  | 'ne'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'in'
+  | 'not_in'
+  | 'empty'
+  | 'not_empty'
+  | 'me';
+
+export interface FilterCondition {
+  /** Поле объекта или, через точку, записи, на которую он ссылается: `account_id.industry`. */
+  field: string;
+  op: FilterOp;
+  /**
+   * Нет у `empty`, `not_empty` и `me`; список — у `in` и `not_in`. У даты — день
+   * или период: `this_month`, `last_n_days:30` (см. `lib/periods.ts`).
+   */
+  value?: string | number | boolean | string[];
+}
+
+export interface ListFilter {
+  /** По умолчанию `and`. */
+  logic?: 'and' | 'or';
+  conditions: FilterCondition[];
+}
+
+/** Определение сохранённого представления списка. */
+export interface ListViewInput {
+  label: string;
+  /** Общее: видят все, меняет администратор. */
+  shared: boolean;
+  /** С него открывается список объекта; только для общего. */
+  default: boolean;
+  filter: ListFilter;
+  /** Имя поля; с минусом впереди — по убыванию. */
+  sort: string;
+  /** Поля, свои и связанных записей, в порядке показа; `null` — стандартный набор. */
+  columns: string[] | null;
+}
+
+export interface ListView extends ListViewInput {
+  id: string;
+  /** Может ли текущий пользователь его менять. */
+  editable: boolean;
+}
+
+/** Поле на форме записи. */
+export interface LayoutField {
+  field: string;
+  /** Когда поле показано: условия по полям самой записи; `null` — всегда. */
+  visibility: ListFilter | null;
+}
+
+/** Секция формы записи: заголовок и поля в порядке показа. */
+export interface LayoutSection {
+  label: string;
+  /** Во сколько колонок идут поля на широком экране. */
+  columns: number;
+  /** Когда секция показана; `null` — всегда. */
+  visibility: ListFilter | null;
+  fields: LayoutField[];
+}
+
+/** Секции формы по порядку: так с ними работают правки полей (`lib/layouts.ts`). */
+export interface RecordLayout {
+  sections: LayoutSection[];
+}
+
+/** Связанный список на форме: записи другого объекта, которые ссылаются на эту. */
+export interface RelatedListItem {
+  /** Дочерний объект и его поле-ссылка на объект формы. */
+  object: string;
+  field: string;
+  /** Заголовок; `null` — подпись дочернего объекта. */
+  label: string | null;
+  /** Поля дочернего объекта по порядку; `null` — стандартный набор. */
+  columns: string[] | null;
+  /** Поле дочернего объекта; с минусом впереди — по убыванию. */
+  sort: string;
+  /** Сколько записей показывать. */
+  rows: number;
+  /** Когда список показан, условия по главной записи; `null` — всегда. */
+  visibility: ListFilter | null;
+}
+
+/** Блок страницы записи — секция. */
+export interface SectionBlock extends LayoutSection {
+  type: 'section';
+}
+
+/** Блок страницы записи — связанный список. */
+export interface RelatedListBlock extends RelatedListItem {
+  type: 'related_list';
+}
+
+/** Блок, который может стоять во вкладке: вкладки внутри вкладок не бывает. */
+export type TabContentBlock = SectionBlock | RelatedListBlock;
+
+/** Вкладка набора: подпись, условия видимости и блоки по порядку. */
+export interface PageTab {
+  /** `^[a-z0-9][a-z0-9_-]{0,39}$`, уникален на всей странице; по нему вкладку открывает адрес `?tab=`. */
+  id: string;
+  label: string;
+  /** Когда вкладка показана; `null` — всегда. */
+  visibility: ListFilter | null;
+  blocks: TabContentBlock[];
+}
+
+/** Блок страницы записи — набор вкладок. */
+export interface TabsBlock {
+  type: 'tabs';
+  /** Вкладка, открытая сразу; `null` — первая видимая. */
+  default: string | null;
+  tabs: PageTab[];
+}
+
+export type PageBlock = SectionBlock | RelatedListBlock | TabsBlock;
+
+/** Шаблон раскладки страницы записи; набор фиксированный. */
+export type PageTemplate = 'one_column' | 'main_side' | 'header_main_side' | 'header_two_columns';
+
+/** Области страницы; называются одинаково во всех шаблонах. */
+export type PageRegion = 'header' | 'main' | 'side';
+
+/** Форма записи объекта — страница: шаблон и блоки его областей (`docs/record-page-tabs.md`). */
+export interface RecordPageLayout {
+  template: PageTemplate;
+  /** Отсутствующая область — пустая. */
+  regions: Partial<Record<PageRegion, PageBlock[]>>;
+}
+
+/** Форма для сохранения. */
+export interface LayoutInput {
+  page: RecordPageLayout;
+}
+
+/** Форма, настроенная администратором. */
+export interface SavedLayout extends LayoutInput {
+  last_modified_by: string | null;
+  last_modified_date: string;
+}
+
+export interface NewObject {
+  name: string;
+  label: string;
+  name_format?: string;
+  /** Добавить записям владельца. */
+  owner?: boolean;
+}
+
+export interface NewField {
+  name: string;
+  /** `rollup` — сводное поле: тип хранения определит сервер по тому, что считается. */
+  type: FieldType | 'rollup';
+  label: string;
+  required?: boolean;
+  length?: number;
+  precision?: number;
+  scale?: number;
+  references?: string;
+  rollup?: { object: string; function: RollupFunction; field?: string; relationship?: string };
+}
+
+/** Что изменить у объекта; чего нет, то остаётся прежним. Имя объекта не меняется. */
+export interface ObjectChanges {
+  label?: string;
+  /** Только у объекта, записи которого уже нумеруются. */
+  name_format?: string;
+}
+
+/** Что изменить у поля; чего нет, то остаётся прежним. Имя и тип не меняются. */
+export interface FieldChanges {
+  label?: string;
+  required?: boolean;
+  /** `null` — без ограничения (только у текстовой области). */
+  length?: number | null;
+  precision?: number;
+  scale?: number;
+}
+
+/** Триггер, в коде которого встречается имя удаляемого поля или объекта. */
+export interface TriggerMention {
+  id: string;
+  object: string;
+  object_label: string;
+  label: string;
+}
+
+/** Где поле упоминается и что мешает его удалить. */
+export interface FieldUsage {
+  /** В скольких записях, считая корзину, поле заполнено; у сводного поля — `null`. */
+  records: number | null;
+  /** Причины, по которым удалить нельзя; пусто — можно. */
+  blockers: string[];
+  /** Настроенная форма записи; `null` — форма стандартная. */
+  layout: { placed: boolean; conditions: number } | null;
+  /** Общие представления списков, которые перестанут упоминать поле. */
+  views: { object: string; object_label: string; label: string; filter: boolean; sort: boolean; columns: boolean }[];
+  /** Связанные списки на формах других объектов, где поле — колонка или порядок. */
+  related_lists: { object: string; object_label: string; columns: boolean; sort: boolean }[];
+  /** Сколько таких же личных представлений. */
+  personal_views: number;
+  triggers: TriggerMention[];
+}
+
+/** Что уйдёт вместе с объектом и что мешает его удалить. */
+export interface ObjectUsage {
+  records: number;
+  deleted_records: number;
+  blockers: string[];
+  /** Свои, не системные поля. */
+  fields: number;
+  views: number;
+  triggers: number;
+  /** Роли с правами на объект. */
+  roles: number;
+  /** Настроена ли форма записи. */
+  layout: boolean;
+  /** Триггеры других объектов, упоминающие этот. */
+  mentions: TriggerMention[];
+}
+
+export interface PicklistValueInput {
+  value: string;
+  label?: string;
+  active?: boolean;
+  default?: boolean;
+}
+
+/** Параметры конвертации лида; без `account_id` и `contact_id` записи создаются. */
+export interface ConvertLeadRequest {
+  account_id?: string;
+  contact_id?: string;
+  create_opportunity?: boolean;
+  opportunity_name?: string;
+  status?: string;
+}
+
+/** Записи, которыми стал лид. */
+export interface ConvertLeadResult {
+  account_id: string;
+  contact_id: string;
+  opportunity_id: string | null;
+}
+
+export type TriggerTiming = 'before' | 'after';
+export type TriggerEvent = 'insert' | 'update' | 'delete' | 'undelete';
+
+/** Пользовательский триггер: код, который сервер выполняет при операциях с записями. */
+export interface TriggerInput {
+  label: string;
+  active: boolean;
+  timing: TriggerTiming;
+  events: TriggerEvent[];
+  /** Порядок среди триггеров объекта: меньшие — раньше. */
+  order: number;
+  source: string;
+}
+
+export interface Trigger extends TriggerInput {
+  id: string;
+  last_modified_by: string | null;
+  last_modified_date: string;
+}
+
+/** Пробный запуск черновика: операция выполняется по-настоящему и отменяется. */
+export interface TriggerTest {
+  /** Сохранённый триггер, вместо которого работает черновик. */
+  id?: string;
+  timing: TriggerTiming;
+  event: TriggerEvent;
+  source: string;
+  record_id?: string;
+  values?: Record<string, unknown>;
+}
+
+export interface TriggerTestResult {
+  /** `line` — строка черновика, с единицы. */
+  error: { message: string; line: number | null; field: string | null } | null;
+  log: { trigger: string; text: string }[];
+  changes: { field: string; from: unknown; to: unknown }[];
+}
+
+export interface CurrentUser {
+  id: string;
+  name: string;
+  username: string;
+  /** Администратор меняет схему и управляет пользователями. */
+  is_admin: boolean;
+}
+
+const enc = encodeURIComponent;
+
+/** Сколько названий сервер отдаёт за один запрос. */
+const MAX_NAMES = 500;
+
+export const api = {
+  me: (signal?: AbortSignal) => request<CurrentUser>('GET', '/me', undefined, signal),
+
+  login: (username: string, password: string) =>
+    request<CurrentUser>('POST', '/auth/login', { username, password }),
+
+  logout: () => request<void>('POST', '/auth/logout'),
+
+  /** Администратор задаёт пароль пользователю. */
+  setUserPassword: (userId: string, password: string) =>
+    request<void>('PUT', `/users/${enc(userId)}/password`, { password }),
+
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<void>('POST', '/auth/password', { current_password: currentPassword, new_password: newPassword }),
+
+  listObjects: (signal?: AbortSignal) =>
+    request<{ objects: ObjectInfo[] }>('GET', '/objects', undefined, signal).then((r) => r.objects),
+
+  describe: (object: string, signal?: AbortSignal) =>
+    request<ObjectDescribe>('GET', `/objects/${enc(object)}`, undefined, signal),
+
+  createObject: (body: NewObject) => request<ObjectDescribe>('POST', '/objects', body),
+
+  updateObject: (object: string, changes: ObjectChanges) =>
+    request<ObjectDescribe>('PATCH', `/objects/${enc(object)}`, changes),
+
+  objectUsage: (object: string, signal?: AbortSignal) =>
+    request<ObjectUsage>('GET', `/objects/${enc(object)}/usage`, undefined, signal),
+
+  /** Удаляет объект насовсем, вместе с записями и настройками. */
+  deleteObject: (object: string) => request<void>('DELETE', `/objects/${enc(object)}`),
+
+  createField: (object: string, body: NewField) =>
+    request<ObjectDescribe>('POST', `/objects/${enc(object)}/fields`, body),
+
+  updateField: (object: string, field: string, changes: FieldChanges) =>
+    request<ObjectDescribe>('PATCH', `/objects/${enc(object)}/fields/${enc(field)}`, changes),
+
+  fieldUsage: (object: string, field: string, signal?: AbortSignal) =>
+    request<FieldUsage>('GET', `/objects/${enc(object)}/fields/${enc(field)}/usage`, undefined, signal),
+
+  /** Удаляет поле вместе со значениями; возвращает объект уже без него. */
+  deleteField: (object: string, field: string) =>
+    request<ObjectDescribe>('DELETE', `/objects/${enc(object)}/fields/${enc(field)}`),
+
+  replacePicklistValues: (object: string, field: string, values: PicklistValueInput[]) =>
+    request<ObjectDescribe>('PUT', `/objects/${enc(object)}/fields/${enc(field)}/picklist-values`, values),
+
+  setSharing: (object: string, sharing: Sharing) =>
+    request<ObjectDescribe>('PUT', `/objects/${enc(object)}/sharing`, { sharing }),
+
+  /** Даёт записям объекта владельца; у существующих им становится автор. */
+  addOwner: (object: string) => request<ObjectDescribe>('POST', `/objects/${enc(object)}/owner`),
+
+  rolePermissions: (role: string, signal?: AbortSignal) =>
+    request<{ permissions: Record<string, Permissions> }>(
+      'GET',
+      `/roles/${enc(role)}/permissions`,
+      undefined,
+      signal,
+    ).then((r) => r.permissions),
+
+  /** Заменяет права роли целиком. */
+  replaceRolePermissions: (role: string, permissions: Record<string, Permissions>) =>
+    request<{ permissions: Record<string, Permissions> }>('PUT', `/roles/${enc(role)}/permissions`, {
+      permissions,
+    }).then((r) => r.permissions),
+
+  listViews: (object: string, signal?: AbortSignal) =>
+    request<{ views: ListView[] }>('GET', `/objects/${enc(object)}/views`, undefined, signal).then((r) => r.views),
+
+  createView: (object: string, body: ListViewInput) =>
+    request<ListView>('POST', `/objects/${enc(object)}/views`, body),
+
+  replaceView: (object: string, id: string, body: ListViewInput) =>
+    request<ListView>('PUT', `/objects/${enc(object)}/views/${enc(id)}`, body),
+
+  deleteView: (object: string, id: string) => request<void>('DELETE', `/objects/${enc(object)}/views/${enc(id)}`),
+
+  /** Настроенная форма записи; `null` — форма стандартная (см. `standardPage` в `lib/page.ts`). */
+  getLayout: (object: string, signal?: AbortSignal) =>
+    request<{ layout: SavedLayout | null }>('GET', `/objects/${enc(object)}/layout`, undefined, signal).then(
+      (r) => r.layout,
+    ),
+
+  replaceLayout: (object: string, layout: LayoutInput) =>
+    request<{ layout: SavedLayout }>('PUT', `/objects/${enc(object)}/layout`, layout).then((r) => r.layout),
+
+  /** Возвращает объекту стандартную форму. */
+  deleteLayout: (object: string) => request<void>('DELETE', `/objects/${enc(object)}/layout`),
+
+  listTriggers: (object: string, signal?: AbortSignal) =>
+    request<{ triggers: Trigger[] }>('GET', `/objects/${enc(object)}/triggers`, undefined, signal).then(
+      (r) => r.triggers,
+    ),
+
+  createTrigger: (object: string, body: TriggerInput) =>
+    request<Trigger>('POST', `/objects/${enc(object)}/triggers`, body),
+
+  replaceTrigger: (object: string, id: string, body: TriggerInput) =>
+    request<Trigger>('PUT', `/objects/${enc(object)}/triggers/${enc(id)}`, body),
+
+  deleteTrigger: (object: string, id: string) =>
+    request<void>('DELETE', `/objects/${enc(object)}/triggers/${enc(id)}`),
+
+  testTrigger: (object: string, body: TriggerTest) =>
+    request<TriggerTestResult>('POST', `/objects/${enc(object)}/triggers/test`, body),
+
+  listRecords: (object: string, query: ListQuery = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    if (query.offset !== undefined) params.set('offset', String(query.offset));
+    if (query.sort) params.set('sort', query.sort);
+    if (query.q) params.set('q', query.q);
+    if (query.include && query.include.length > 0) params.set('include', query.include.join(','));
+    if (query.filter && query.filter.conditions.length > 0) {
+      params.set('filter', JSON.stringify(query.filter));
+      // Дни, в том числе сегодняшний, отсчитываются в поясе пользователя.
+      params.set('tz', Intl.DateTimeFormat().resolvedOptions().timeZone);
+    }
+    const suffix = params.size > 0 ? `?${params}` : '';
+    return request<RecordList>('GET', `/records/${enc(object)}${suffix}`, undefined, signal);
+  },
+
+  getRecord: (object: string, id: string, signal?: AbortSignal) =>
+    request<RecordData>('GET', `/records/${enc(object)}/${enc(id)}`, undefined, signal),
+
+  createRecord: (object: string, body: Record<string, unknown>) =>
+    request<RecordData>('POST', `/records/${enc(object)}`, body),
+
+  updateRecord: (object: string, id: string, body: Record<string, unknown>) =>
+    request<RecordData>('PATCH', `/records/${enc(object)}/${enc(id)}`, body),
+
+  deleteRecord: (object: string, id: string) =>
+    request<void>('DELETE', `/records/${enc(object)}/${enc(id)}`),
+
+  listRecycleBin: (query: BinQuery = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    for (const [name, value] of Object.entries(query)) {
+      if (value !== undefined && value !== '' && value !== false) params.set(name, String(value));
+    }
+    const suffix = params.size > 0 ? `?${params}` : '';
+    return request<BinList>('GET', `/recycle-bin${suffix}`, undefined, signal);
+  },
+
+  /** Возвращает запись из корзины. */
+  undeleteRecord: (object: string, id: string) =>
+    request<RecordData>('POST', `/records/${enc(object)}/${enc(id)}/undelete`),
+
+  /** Удаляет запись из корзины насовсем. */
+  purgeRecord: (object: string, id: string) =>
+    request<void>('DELETE', `/records/${enc(object)}/${enc(id)}?permanent=true`),
+
+  convertLead: (id: string, body: ConvertLeadRequest) =>
+    request<ConvertLeadResult>('POST', `/leads/${enc(id)}/convert`, body),
+
+  /** Названия записей по Id; удалённые, недоступные и неизвестные Id в ответ не попадают. */
+  names: async (ids: string[], signal?: AbortSignal): Promise<NameMap> => {
+    const requests: Promise<{ names: NameMap }>[] = [];
+    for (let i = 0; i < ids.length; i += MAX_NAMES) {
+      requests.push(request('POST', '/names', { ids: ids.slice(i, i + MAX_NAMES) }, signal));
+    }
+    const parts = await Promise.all(requests);
+    return Object.assign({}, ...parts.map((part) => part.names)) as NameMap;
+  },
+};

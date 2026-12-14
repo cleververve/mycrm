@@ -1,0 +1,129 @@
+use axum::Json;
+use axum::extract::{FromRequest, Request};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use sqlx::postgres::PgDatabaseError;
+
+/// Ошибка API. Тело ответа: `{"error": {"code", "message", "field"}}`.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+    pub field: Option<String>,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self { status, code, message: message.into(), field: None }
+    }
+
+    pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message)
+    }
+
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "forbidden", message)
+    }
+
+    pub fn with_field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = json!({
+            "error": { "code": self.code, "message": self.message, "field": self.field }
+        });
+        (self.status, Json(body)).into_response()
+    }
+}
+
+/// JSON-тело запроса. В отличие от `axum::Json`, отвечает на негодное тело
+/// ошибкой в общем формате API, а не текстом.
+pub struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(ApiJson(value)),
+            Err(rejection) => {
+                Err(ApiError::new(rejection.status(), "invalid_body", rejection.body_text()))
+            }
+        }
+    }
+}
+
+/// Ошибки базы, вызванные данными запроса, становятся ответами 4xx;
+/// всё остальное — 500 с записью в журнал.
+impl From<sqlx::Error> for ApiError {
+    fn from(err: sqlx::Error) -> Self {
+        if let sqlx::Error::Database(db) = &err {
+            let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
+            let message = db.message().to_string();
+            let column = db
+                .try_downcast_ref::<PgDatabaseError>()
+                .and_then(|e| e.column())
+                .map(str::to_string);
+
+            match code.as_str() {
+                // not_null_violation
+                "23502" => {
+                    let mut e = ApiError::bad_request("required_field", message);
+                    if let Some(column) = column {
+                        e.message = format!("field \"{column}\" is required");
+                        e.field = Some(column);
+                    }
+                    return e;
+                }
+                // check_violation
+                "23514" => return ApiError::bad_request("validation_failed", message),
+                // foreign_key_violation: неверная ссылка либо запись, на которую ссылаются
+                "23503" => {
+                    return if message.starts_with("insert or update") {
+                        ApiError::bad_request("invalid_reference", message)
+                    } else {
+                        ApiError::conflict("record_in_use", message)
+                    };
+                }
+                // unique_violation
+                "23505" => return ApiError::conflict("duplicate_value", message),
+                // duplicate_table, duplicate_column
+                "42P07" | "42701" => return ApiError::conflict("already_exists", message),
+                // undefined_table: ссылка на несуществующий объект
+                "42P01" => return ApiError::bad_request("unknown_object", message),
+                // RAISE EXCEPTION из функций и триггеров схемы crm
+                "P0001" => return ApiError::bad_request("rejected", message),
+                // класс 22 — ошибки данных: неверный формат, переполнение и т. п.
+                c if c.starts_with("22") => {
+                    return ApiError::bad_request("invalid_value", message);
+                }
+                _ => {}
+            }
+        }
+        tracing::error!(error = %err, "database error");
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "internal server error")
+    }
+}

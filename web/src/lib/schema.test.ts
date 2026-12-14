@@ -1,0 +1,290 @@
+import { describe, expect, it } from 'vitest';
+
+import type { FieldMeta, FieldType, FieldUsage, ObjectInfo, ObjectUsage } from '../api';
+import {
+  counted,
+  fieldAbilities,
+  fieldChanges,
+  fieldForm,
+  fieldRemovalEffects,
+  hasChanges,
+  objectChanges,
+  objectForm,
+  objectRemovalEffects,
+} from './schema';
+
+function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): FieldMeta {
+  return {
+    name,
+    label: name,
+    type,
+    required: false,
+    read_only: false,
+    system: false,
+    custom: true,
+    length: null,
+    precision: null,
+    scale: null,
+    references: null,
+    controlling_field: null,
+    picklist_values: null,
+    dependencies: null,
+    rollup: null,
+    default_checked: null,
+    ...extra,
+  };
+}
+
+function object(extra: Partial<ObjectInfo> = {}): ObjectInfo {
+  return {
+    name: 'project',
+    label: 'Project',
+    key_prefix: 'a00',
+    name_format: null,
+    custom: true,
+    sharing: 'read_write',
+    permissions: { read: true, create: true, edit: true, delete: true, view_all: false, modify_all: false },
+    ...extra,
+  };
+}
+
+const NOTHING: FieldUsage = {
+  records: 0,
+  blockers: [],
+  layout: null,
+  views: [],
+  personal_views: 0,
+  triggers: [],
+  related_lists: [],
+};
+
+describe('what can be changed in a field', () => {
+  const abilities = (f: FieldMeta) => {
+    const { required, length, digits, remove } = fieldAbilities(f);
+    return [required && 'required', length && 'length', digits && 'digits', remove && 'remove'].filter(Boolean).join(' ');
+  };
+
+  it('opens every property that fits the type of a custom field', () => {
+    expect(abilities(field('code', 'text', { length: 20 }))).toBe('required length remove');
+    expect(abilities(field('notes', 'textarea'))).toBe('required length remove');
+    expect(abilities(field('budget', 'decimal', { precision: 10, scale: 2 }))).toBe('required digits remove');
+    expect(abilities(field('due', 'date'))).toBe('required remove');
+    expect(abilities(field('account_id', 'lookup', { references: 'account' }))).toBe('required remove');
+    expect(fieldAbilities(field('due', 'date')).note).toBeNull();
+  });
+
+  it('keeps required as it is where it has no choice', () => {
+    expect(abilities(field('is_internal', 'checkbox'))).toBe('remove');
+    expect(abilities(field('order_id', 'masterdetail', { references: 'order', required: true }))).toBe('remove');
+    expect(abilities(field('owner_id', 'lookup', { references: 'app_user', required: true }))).toBe('remove');
+    // Обычная ссылка на пользователя — не владелец.
+    expect(abilities(field('reviewer_id', 'lookup', { references: 'app_user' }))).toBe('required remove');
+    expect(fieldAbilities(field('order_id', 'masterdetail')).note).toMatch(/always required/);
+    expect(fieldAbilities(field('owner_id', 'lookup', { references: 'app_user' })).note).toMatch(/owner/);
+  });
+
+  it('leaves only the label of system, standard and roll-up fields', () => {
+    expect(abilities(field('name', 'text', { system: true, custom: false }))).toBe('');
+    expect(abilities(field('industry', 'picklist', { custom: false }))).toBe('');
+    const rollup = field('total', 'decimal', {
+      read_only: true,
+      precision: 18,
+      scale: 2,
+      rollup: { object: 'line', relationship: 'order_id', function: 'sum', field: 'amount' },
+    });
+    expect(abilities(rollup)).toBe('remove');
+    expect(fieldAbilities(rollup).note).toMatch(/calculated/);
+    expect(fieldAbilities(field('industry', 'picklist', { custom: false })).note).toMatch(/standard/i);
+    expect(fieldAbilities(field('name', 'text', { system: true, custom: false })).note).toMatch(/system/i);
+  });
+});
+
+describe('changes of a field', () => {
+  const code = field('code', 'text', { label: 'Code', length: 20 });
+
+  it('sends nothing while the form repeats the field', () => {
+    const result = fieldChanges(code, fieldForm(code));
+    expect(result).toEqual({ changes: {}, problem: null });
+    expect(hasChanges(result.changes)).toBe(false);
+  });
+
+  it('sends only what differs', () => {
+    expect(fieldChanges(code, { ...fieldForm(code), label: '  Project Code ' }).changes).toEqual({
+      label: 'Project Code',
+    });
+    expect(fieldChanges(code, { ...fieldForm(code), required: true, length: ' 40 ' }).changes).toEqual({
+      required: true,
+      length: 40,
+    });
+    const budget = field('budget', 'decimal', { precision: 10, scale: 2 });
+    expect(fieldChanges(budget, { ...fieldForm(budget), precision: '12' }).changes).toEqual({ precision: 12 });
+    expect(fieldChanges(budget, { ...fieldForm(budget), scale: '0' }).changes).toEqual({ scale: 0 });
+    expect(hasChanges({ scale: 0 })).toBe(true);
+  });
+
+  it('lifts and sets the limit of a text area', () => {
+    const notes = field('notes', 'textarea', { length: 100 });
+    expect(fieldChanges(notes, { ...fieldForm(notes), length: '' }).changes).toEqual({ length: null });
+    const free = field('notes', 'textarea');
+    expect(fieldForm(free).length).toBe('');
+    expect(fieldChanges(free, fieldForm(free)).changes).toEqual({});
+    expect(fieldChanges(free, { ...fieldForm(free), length: '500' }).changes).toEqual({ length: 500 });
+  });
+
+  it('names what is wrong in the form', () => {
+    const problem = (f: FieldMeta, change: Partial<ReturnType<typeof fieldForm>>) =>
+      fieldChanges(f, { ...fieldForm(f), ...change });
+    expect(problem(code, { label: '  ' })).toEqual({ changes: {}, problem: 'Enter a label.' });
+    expect(problem(code, { length: '' }).problem).toMatch(/1 to 255/);
+    expect(problem(code, { length: '0' }).problem).toMatch(/1 or more/);
+    expect(problem(code, { length: '1.5' }).problem).toMatch(/whole number/);
+    expect(problem(code, { length: 'ten' }).problem).toMatch(/whole number/);
+    expect(problem(code, { length: '256' }).problem).toMatch(/255/);
+    expect(problem(field('notes', 'textarea'), { length: '100000' }).problem).toBeNull();
+    const budget = field('budget', 'decimal', { precision: 10, scale: 2 });
+    expect(problem(budget, { precision: '39' }).problem).toMatch(/1 to 38/);
+    expect(problem(budget, { precision: '' }).problem).toMatch(/1 to 38/);
+    expect(problem(budget, { scale: '11' }).problem).toMatch(/Decimal places/);
+    expect(problem(budget, { scale: '-1' }).problem).toMatch(/Decimal places/);
+    // Ошибка не даёт отправить и то, что в форме верно.
+    expect(problem(code, { label: 'New', length: 'x' }).changes).toEqual({});
+  });
+
+  it('never sends what the field does not allow to change', () => {
+    const industry = field('industry', 'picklist', { custom: false, label: 'Industry' });
+    expect(fieldChanges(industry, { ...fieldForm(industry), label: 'Sector', required: true, length: '5' })).toEqual({
+      changes: { label: 'Sector' },
+      problem: null,
+    });
+    const flag = field('is_internal', 'checkbox');
+    expect(fieldChanges(flag, { ...fieldForm(flag), required: true, precision: '3' }).changes).toEqual({});
+  });
+});
+
+describe('changes of an object', () => {
+  it('sends the label and, for numbered records, the format', () => {
+    const plain = object();
+    expect(objectChanges(plain, objectForm(plain))).toEqual({ changes: {}, problem: null });
+    expect(objectChanges(plain, { label: ' Initiative ', nameFormat: 'X-{0}' }).changes).toEqual({
+      label: 'Initiative',
+    });
+    const numbered = object({ name_format: 'P-{000}' });
+    expect(objectForm(numbered).nameFormat).toBe('P-{000}');
+    expect(objectChanges(numbered, { label: 'Project', nameFormat: 'PRJ-{00000}' }).changes).toEqual({
+      name_format: 'PRJ-{00000}',
+    });
+  });
+
+  it('names what is wrong in the form', () => {
+    const numbered = object({ name_format: 'P-{000}' });
+    expect(objectChanges(numbered, { label: ' ', nameFormat: 'P-{000}' }).problem).toBe('Enter a label.');
+    expect(objectChanges(numbered, { label: 'New', nameFormat: 'P-000' })).toEqual({
+      changes: {},
+      problem: expect.stringMatching(/\{0000\}/),
+    });
+  });
+});
+
+describe('what deleting a field does', () => {
+  const code = field('code', 'text');
+
+  it('says what happens to the values', () => {
+    expect(fieldRemovalEffects(code, 'Project', NOTHING)).toEqual(['No record has a value in this field.']);
+    expect(fieldRemovalEffects(code, 'Project', { ...NOTHING, records: 1 })[0]).toMatch(/^The values in 1 record are deleted/);
+    expect(fieldRemovalEffects(code, 'Project', { ...NOTHING, records: 12 })[0]).toMatch(/12 records/);
+    expect(fieldRemovalEffects(code, 'Project', { ...NOTHING, records: null })[0]).toMatch(/calculated/);
+  });
+
+  it('lists the form and the list views that lose the field', () => {
+    const usage: FieldUsage = {
+      ...NOTHING,
+      records: 2,
+      layout: { placed: true, conditions: 2 },
+      views: [
+        { object: 'project', object_label: 'Project', label: 'By code', filter: true, sort: true, columns: true },
+        { object: 'task', object_label: 'Task', label: 'Coded', filter: false, sort: false, columns: true },
+      ],
+      personal_views: 3,
+    };
+    expect(fieldRemovalEffects(code, 'Project', usage).slice(1)).toEqual([
+      'The record form loses the field itself and 2 visibility conditions that use it.',
+      'List view “By code” of Project loses its conditions on this field, its sort order and the column.',
+      'List view “Coded” of Task loses the column.',
+      '3 personal list views lose it the same way.',
+    ]);
+    const quiet = fieldRemovalEffects(code, 'Project', {
+      ...NOTHING,
+      layout: { placed: false, conditions: 1 },
+      personal_views: 1,
+    });
+    expect(quiet.slice(1)).toEqual([
+      'The record form loses 1 visibility condition that uses it.',
+      '1 personal list view loses it the same way.',
+    ]);
+    // Форма настроена, но поле на ней не стоит — говорить не о чем.
+    expect(fieldRemovalEffects(code, 'Project', { ...NOTHING, layout: { placed: false, conditions: 0 } })).toHaveLength(1);
+  });
+
+  it('lists the related lists that lose the field', () => {
+    const usage: FieldUsage = {
+      ...NOTHING,
+      related_lists: [
+        { object: 'account', object_label: 'Account', columns: true, sort: true },
+        { object: 'contact', object_label: 'Contact', columns: false, sort: true },
+      ],
+    };
+    expect(fieldRemovalEffects(code, 'Project', usage).slice(1)).toEqual([
+      'The Project related list on the Account record form loses the column and its sort order.',
+      'The Project related list on the Contact record form loses its sort order.',
+    ]);
+  });
+
+  it('warns that detail records become independent', () => {
+    const master = field('order_id', 'masterdetail', { references: 'order', required: true });
+    expect(fieldRemovalEffects(master, 'Order Line', { ...NOTHING, records: 4 })[1]).toMatch(
+      /^Order Line records stop following their master record/,
+    );
+  });
+});
+
+describe('what deleting an object does', () => {
+  const EMPTY: ObjectUsage = {
+    records: 0,
+    deleted_records: 0,
+    blockers: [],
+    fields: 0,
+    views: 0,
+    triggers: 0,
+    roles: 0,
+    layout: false,
+    mentions: [],
+  };
+
+  it('counts the records, the recycle bin included', () => {
+    expect(objectRemovalEffects(EMPTY)).toEqual(['The object has no records.']);
+    expect(objectRemovalEffects({ ...EMPTY, records: 1 })).toEqual([
+      '1 record is deleted for good and cannot be restored.',
+    ]);
+    expect(objectRemovalEffects({ ...EMPTY, deleted_records: 1 })).toEqual([
+      '1 record, 1 of them in the recycle bin, is deleted for good and cannot be restored.',
+    ]);
+    expect(objectRemovalEffects({ ...EMPTY, records: 3, deleted_records: 2 })[0]).toBe(
+      '5 records, 2 of them in the recycle bin, are deleted for good and cannot be restored.',
+    );
+  });
+
+  it('lists what goes with the object', () => {
+    expect(
+      objectRemovalEffects({ ...EMPTY, fields: 4, views: 1, triggers: 2, roles: 3, layout: true })[1],
+    ).toBe('Deleted with it: 4 fields, the record form, 1 list view, 2 triggers and permissions in 3 roles.');
+    expect(objectRemovalEffects({ ...EMPTY, fields: 1 })[1]).toBe('Deleted with it: 1 field.');
+  });
+
+  it('counts with the right noun', () => {
+    expect([counted(0, 'record'), counted(1, 'record'), counted(2, 'record')]).toEqual([
+      '0 records',
+      '1 record',
+      '2 records',
+    ]);
+  });
+});

@@ -1,0 +1,100 @@
+//! HTTP API mycrm поверх схемы `crm` в PostgreSQL.
+//!
+//! Вся работа с записями идёт через модуль [`records`]: это единственное место,
+//! где сервер пишет данные объектов, и оттуда же вызываются пользовательские
+//! триггеры (модуль [`triggers`], движок скриптов — [`script`]). Права на
+//! объекты и записи — модуль [`access`]; база их не проверяет.
+
+pub mod access;
+pub mod auth;
+pub mod error;
+pub mod filter;
+pub mod layouts;
+pub mod leads;
+pub mod meta;
+pub mod records;
+pub mod recycle_bin;
+pub mod script;
+pub mod source;
+pub mod triggers;
+pub mod views;
+
+use axum::Router;
+use axum::routing::{get, patch, post, put};
+use sqlx::migrate::Migrator;
+use sqlx::{PgPool, Postgres, Transaction};
+
+use crate::error::ApiError;
+
+/// Миграции из каталога `migrations/` в корне проекта.
+pub static MIGRATOR: Migrator = sqlx::migrate!("../migrations");
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: PgPool,
+    /// Ставить cookie сессии с признаком `Secure` (только по HTTPS).
+    /// Выключается лишь для работы по обычному HTTP, например при разработке.
+    pub secure_cookies: bool,
+}
+
+pub fn app(state: AppState) -> Router {
+    Router::new()
+        .route("/api/objects", get(meta::list_objects).post(meta::create_object))
+        .route(
+            "/api/objects/{object}",
+            get(meta::describe_object).patch(meta::update_object).delete(meta::delete_object),
+        )
+        .route("/api/objects/{object}/usage", get(meta::object_usage))
+        .route("/api/objects/{object}/fields", post(meta::create_field))
+        .route(
+            "/api/objects/{object}/fields/{field}",
+            patch(meta::update_field).delete(meta::delete_field),
+        )
+        .route("/api/objects/{object}/fields/{field}/usage", get(meta::field_usage))
+        .route(
+            "/api/objects/{object}/fields/{field}/picklist-values",
+            put(meta::replace_picklist_values),
+        )
+        .route("/api/objects/{object}/sharing", put(access::set_sharing))
+        .route("/api/objects/{object}/owner", post(access::add_owner))
+        .route("/api/roles/{id}/permissions", get(access::get_permissions).put(access::replace_permissions))
+        .route("/api/objects/{object}/triggers", get(triggers::list).post(triggers::create))
+        .route("/api/objects/{object}/triggers/test", post(triggers::test))
+        .route("/api/objects/{object}/triggers/{id}", put(triggers::replace).delete(triggers::delete))
+        .route(
+            "/api/objects/{object}/layout",
+            get(layouts::get).put(layouts::replace).delete(layouts::delete),
+        )
+        .route("/api/objects/{object}/views", get(views::list).post(views::create))
+        .route("/api/objects/{object}/views/{id}", put(views::replace).delete(views::delete))
+        .route("/api/records/{object}", get(records::list).post(records::create))
+        .route(
+            "/api/records/{object}/{id}",
+            get(records::get_one).patch(records::update).delete(records::delete),
+        )
+        .route("/api/records/{object}/{id}/undelete", post(records::undelete))
+        .route("/api/recycle-bin", get(recycle_bin::list))
+        .route("/api/leads/{id}/convert", post(leads::convert))
+        .route("/api/names", post(records::names))
+        .route("/api/me", get(auth::me))
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/logout", post(auth::logout))
+        .route("/api/auth/password", post(auth::change_password))
+        .route("/api/users/{id}/password", put(auth::set_user_password))
+        .layer(axum::middleware::from_fn(auth::reject_cross_site))
+        .with_state(state)
+}
+
+/// Открывает транзакцию от имени пользователя: триггеры схемы `crm` берут из
+/// настройки `crm.user_id` автора изменений, представления — «чьи» просмотры.
+pub async fn begin_as(
+    db: &PgPool,
+    user_id: &str,
+) -> Result<Transaction<'static, Postgres>, ApiError> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT set_config('crm.user_id', $1, true)")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}

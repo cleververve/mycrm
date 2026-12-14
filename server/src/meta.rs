@@ -1,0 +1,608 @@
+//! Метаданные: объекты, поля, значения пиклистов (менеджер объектов).
+
+use std::collections::HashSet;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use serde_json::Value;
+use sqlx::PgConnection;
+
+use crate::access::{Access, Action, add_owner_field};
+use crate::auth::CurrentUser;
+use crate::error::{ApiError, ApiJson};
+use crate::{AppState, begin_as};
+
+/// Поле объекта в объёме, нужном для работы с записями.
+#[derive(Debug, sqlx::FromRow)]
+pub struct FieldMeta {
+    pub name: String,
+    pub field_type: String,
+    pub read_only: bool,
+    pub system: bool,
+    /// Для ссылок: имя объекта, на запись которого ссылается поле.
+    pub references: Option<String>,
+}
+
+/// Объект и его поля; имя взято из реестра, поэтому его можно подставлять в SQL.
+#[derive(Debug)]
+pub struct ObjectMeta {
+    pub name: String,
+    pub fields: Vec<FieldMeta>,
+}
+
+impl ObjectMeta {
+    pub fn field(&self, name: &str) -> Option<&FieldMeta> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Таблица объекта: все записи, включая корзину.
+    pub fn table(&self) -> String {
+        format!("crm.{}", quote_ident(&self.name))
+    }
+
+    /// Представление объекта: записи не из корзины и поля просмотров.
+    pub fn view(&self) -> String {
+        format!("crm.{}", quote_ident(&format!("v_{}", self.name)))
+    }
+}
+
+pub fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Объекты схемы `crm` из реестра `crm.object_type`.
+const OBJECTS_FROM: &str = "
+    FROM crm.object_type o
+    JOIN pg_class c ON c.oid = o.rel
+    JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'crm'";
+
+pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMeta, ApiError> {
+    let found: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT c.relname::text {OBJECTS_FROM} WHERE c.relname = $1"
+    )))
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let name = found.ok_or_else(|| ApiError::not_found(format!("object \"{name}\" not found")))?;
+
+    let fields: Vec<FieldMeta> = sqlx::query_as(
+        "SELECT f.column_name AS name, f.type AS field_type, f.is_read_only AS read_only, f.is_system AS system,
+                rc.relname::text AS \"references\"
+           FROM crm.field f
+           LEFT JOIN pg_class rc ON rc.oid = f.references_rel
+          WHERE f.object_rel = ('crm.' || quote_ident($1))::regclass",
+    )
+    .bind(&name)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    Ok(ObjectMeta { name, fields })
+}
+
+/// Полное описание объекта для клиента: поля в порядке создания колонок,
+/// значения пиклистов и матрица зависимостей, а также `child_relationships` —
+/// поля других объектов, ссылающиеся на этот (lookup и master-detail).
+/// `custom` у объекта и поля — создано в менеджере объектов, а не миграцией:
+/// такое можно удалить, а у поля — менять не только подпись.
+/// У сводного поля заполнен `rollup`, у флажка — `default_checked` (значение
+/// новой записи по умолчанию). `permissions` — права того, кто спрашивает;
+/// связи с объектами, которые ему не видны, в описание не попадают.
+pub async fn describe(
+    conn: &mut PgConnection,
+    user: &CurrentUser,
+    name: &str,
+) -> Result<Value, ApiError> {
+    let described: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT jsonb_build_object(
+            'name', c.relname,
+            'label', o.label,
+            'key_prefix', o.key_prefix,
+            'name_format', o.name_format,
+            'custom', o.is_custom,
+            'child_relationships', (
+                SELECT coalesce(jsonb_agg(jsonb_build_object(
+                           'object', cc.relname, 'field', rl.column_name, 'type', rl.type)
+                           ORDER BY cc.relname, rl.column_name), '[]'::jsonb)
+                  FROM crm.relationship rl
+                  JOIN pg_class cc ON cc.oid = rl.child_rel
+                 WHERE rl.parent_rel = o.rel),
+            'fields', (
+                SELECT coalesce(jsonb_agg(jsonb_build_object(
+                    'name', f.column_name,
+                    'label', f.label,
+                    'type', f.type,
+                    'required', f.is_required,
+                    'read_only', f.is_read_only,
+                    'system', f.is_system,
+                    'custom', f.is_custom,
+                    'length', f.length,
+                    'precision', f.precision,
+                    'scale', f.scale,
+                    'references', (SELECT rc.relname FROM pg_class rc WHERE rc.oid = f.references_rel),
+                    'controlling_field', f.controlling_field,
+                    'default_checked', CASE WHEN f.type = 'checkbox' THEN coalesce((
+                        SELECT pg_get_expr(ad.adbin, ad.adrelid) = 'true'
+                          FROM pg_attribute a
+                          JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                         WHERE a.attrelid = f.object_rel AND a.attname = f.column_name), false) END,
+                    'rollup', (
+                        SELECT jsonb_build_object(
+                                   'object', rc.relname, 'relationship', ru.relationship_column,
+                                   'function', ru.function, 'field', ru.summarized_column)
+                          FROM crm.rollup ru JOIN pg_class rc ON rc.oid = ru.child_rel
+                         WHERE ru.object_rel = f.object_rel AND ru.column_name = f.column_name),
+                    'picklist_values', CASE WHEN f.type IN ('picklist', 'multipicklist') THEN (
+                        SELECT coalesce(jsonb_agg(jsonb_build_object(
+                                   'value', v.value, 'label', v.label,
+                                   'active', v.is_active, 'default', v.is_default)
+                                   ORDER BY v.sort_order, v.value), '[]'::jsonb)
+                          FROM crm.picklist_value v
+                         WHERE v.object_rel = f.object_rel AND v.column_name = f.column_name) END,
+                    'dependencies', CASE WHEN f.controlling_field IS NOT NULL THEN (
+                        SELECT coalesce(jsonb_object_agg(d.controlling_value, d.vals), '{{}}'::jsonb)
+                          FROM (SELECT pd.controlling_value, jsonb_agg(pd.value ORDER BY pd.value) AS vals
+                                  FROM crm.picklist_dependency pd
+                                 WHERE pd.object_rel = f.object_rel AND pd.column_name = f.column_name
+                                 GROUP BY pd.controlling_value) d) END
+                ) ORDER BY a.attnum NULLS LAST, f.column_name), '[]'::jsonb)
+                  FROM crm.field f
+                  LEFT JOIN pg_attribute a
+                    ON a.attrelid = f.object_rel AND a.attname = f.column_name AND NOT a.attisdropped
+                 WHERE f.object_rel = o.rel)
+         )
+         {OBJECTS_FROM}
+         WHERE c.relname = $1"
+    )))
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let mut described =
+        described.ok_or_else(|| ApiError::not_found(format!("object \"{name}\" not found")))?;
+    let access = Access::load(conn, user).await?;
+    access.require(name, Action::Read)?;
+    add_access(&mut described, &access);
+    if let Some(children) = described["child_relationships"].as_array_mut() {
+        children.retain(|r| r["object"].as_str().is_some_and(|o| access.can(o, Action::Read)));
+    }
+    Ok(described)
+}
+
+/// Дополняет описание объекта правами пользователя и доступом к чужим записям.
+fn add_access(object: &mut Value, access: &Access) {
+    let name = object["name"].as_str().unwrap_or_default().to_string();
+    object["sharing"] = access.sharing(&name).into();
+    object["permissions"] =
+        serde_json::to_value(access.permissions(&name)).expect("permissions serialize to JSON");
+}
+
+fn regclass_text(object_name: &str) -> String {
+    format!("crm.{}", quote_ident(object_name))
+}
+
+// ---------------------------------------------------------------------------
+// Обработчики
+// ---------------------------------------------------------------------------
+
+/// Объекты, записи которых пользователю можно читать.
+pub async fn list_objects(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let mut objects: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT coalesce(jsonb_agg(jsonb_build_object(
+                    'name', c.relname, 'label', o.label,
+                    'key_prefix', o.key_prefix, 'name_format', o.name_format,
+                    'custom', o.is_custom)
+                    ORDER BY o.label, c.relname), '[]'::jsonb)
+         {OBJECTS_FROM}"
+    )))
+    .fetch_one(&mut *tx)
+    .await?;
+    let access = Access::load(&mut tx, &user).await?;
+    tx.commit().await?;
+    if let Some(objects) = objects.as_array_mut() {
+        objects.retain(|o| o["name"].as_str().is_some_and(|name| access.can(name, Action::Read)));
+        objects.iter_mut().for_each(|o| add_access(o, &access));
+    }
+    Ok(Json(serde_json::json!({ "objects": objects })))
+}
+
+pub async fn describe_object(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let described = describe(&mut tx, &user, &object).await?;
+    tx.commit().await?;
+    Ok(Json(described))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewObject {
+    name: String,
+    label: String,
+    /// Формат автонумерации Name, например `INV-{0000}`.
+    name_format: Option<String>,
+    /// Добавить записям владельца (поле `owner_id`); без него чужие записи не закрыть.
+    #[serde(default)]
+    owner: bool,
+}
+
+pub async fn create_object(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ApiJson(body): ApiJson<NewObject>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    sqlx::query("SELECT crm.create_object($1, $2, $3)")
+        .bind(&body.name)
+        .bind(&body.label)
+        .bind(&body.name_format)
+        .execute(&mut *tx)
+        .await?;
+    if body.owner {
+        add_owner_field(&mut tx, &regclass_text(&body.name)).await?;
+    }
+    let described = describe(&mut tx, &user, &body.name).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(described)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewField {
+    name: String,
+    #[serde(rename = "type")]
+    field_type: String,
+    label: String,
+    #[serde(default)]
+    required: bool,
+    length: Option<i32>,
+    precision: Option<i32>,
+    scale: Option<i32>,
+    /// Для lookup и master-detail: имя объекта, на запись которого ссылается поле.
+    references: Option<String>,
+    /// Для `"type": "rollup"`: что и по каким дочерним записям считать.
+    rollup: Option<NewRollup>,
+}
+
+/// Сводное поле: итог по записям дочернего объекта `object`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewRollup {
+    object: String,
+    /// `count`, `sum`, `min` или `max`.
+    function: String,
+    /// Поле дочернего объекта, по которому считается итог (не нужно для `count`).
+    field: Option<String>,
+    /// Поле-связь дочернего объекта; нужно, только если связей с этим объектом несколько.
+    relationship: Option<String>,
+}
+
+pub async fn create_field(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+    ApiJson(body): ApiJson<NewField>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    user.require_admin()?;
+    // `tab` — параметр адреса записи: `/o/child/new?tab=…` не отличил бы поле от вкладки.
+    if body.name == "tab" {
+        return Err(ApiError::bad_request("validation_failed", "\"tab\" is reserved").with_field("name"));
+    }
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    if body.field_type == "rollup" || body.rollup.is_some() {
+        // Сводное поле — не тип хранения: его тип определяется тем, что считается.
+        let rollup = match (&body.rollup, body.field_type.as_str()) {
+            (Some(rollup), "rollup") => rollup,
+            (None, _) => return Err(ApiError::bad_request("validation_failed", "a rollup field needs \"rollup\"")),
+            (Some(_), _) => {
+                return Err(ApiError::bad_request("validation_failed", "\"rollup\" applies only to type \"rollup\""));
+            }
+        };
+        let child = regclass_text(&load_object(&mut tx, &rollup.object).await?.name);
+        sqlx::query(
+            "SELECT crm.add_rollup(
+                p_object => $1::regclass, p_column => $2, p_label => $3, p_child => $4::regclass,
+                p_function => $5, p_summarized => $6, p_relationship => $7, p_custom => true)",
+        )
+        .bind(regclass_text(&obj.name))
+        .bind(&body.name)
+        .bind(&body.label)
+        .bind(child)
+        .bind(&rollup.function)
+        .bind(&rollup.field)
+        .bind(&rollup.relationship)
+        .execute(&mut *tx)
+        .await?;
+        let described = describe(&mut tx, &user, &obj.name).await?;
+        tx.commit().await?;
+        return Ok((StatusCode::CREATED, Json(described)));
+    }
+
+    let parent = match &body.references {
+        Some(name) => Some(regclass_text(&load_object(&mut tx, name).await?.name)),
+        None => None,
+    };
+    sqlx::query(
+        "SELECT crm.add_field(
+            p_object => $1::regclass, p_column => $2, p_type => $3, p_label => $4,
+            p_required => $5, p_length => $6, p_precision => $7, p_scale => $8,
+            p_parent => $9::regclass, p_custom => true)",
+    )
+    .bind(regclass_text(&obj.name))
+    .bind(&body.name)
+    .bind(&body.field_type)
+    .bind(&body.label)
+    .bind(body.required)
+    .bind(body.length)
+    .bind(body.precision)
+    .bind(body.scale)
+    .bind(parent)
+    .execute(&mut *tx)
+    .await?;
+    let described = describe(&mut tx, &user, &obj.name).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(described)))
+}
+
+/// Что можно изменить у объекта; чего в запросе нет, то остаётся прежним.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectChanges {
+    label: Option<String>,
+    /// Формат автонумерации Name — только у объекта, который уже нумеруется.
+    name_format: Option<String>,
+}
+
+/// `PATCH /api/objects/{object}` — подпись и формат нумерации. Имя объекта не меняется.
+pub async fn update_object(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+    ApiJson(body): ApiJson<ObjectChanges>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    sqlx::query("SELECT crm.alter_object($1::regclass, p_label => $2, p_name_format => $3)")
+        .bind(obj.table())
+        .bind(&body.label)
+        .bind(&body.name_format)
+        .execute(&mut *tx)
+        .await?;
+    let described = describe(&mut tx, &user, &obj.name).await?;
+    tx.commit().await?;
+    Ok(Json(described))
+}
+
+/// `GET /api/objects/{object}/usage` — что уйдёт вместе с объектом и что мешает
+/// его удалить (`crm.object_usage`).
+pub async fn object_usage(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let usage: Value = sqlx::query_scalar("SELECT crm.object_usage($1::regclass)")
+        .bind(obj.table())
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(usage))
+}
+
+/// `DELETE /api/objects/{object}` — удаляет свой объект насовсем: с записями,
+/// корзиной, представлениями, формой, триггерами и правами ролей.
+pub async fn delete_object(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    sqlx::query("SELECT crm.drop_object($1::regclass)").bind(obj.table()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Отличает «не меняй» (ключа нет) от «сними ограничение» (`null`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Что можно изменить у поля; чего в запросе нет, то остаётся прежним. Имя и тип
+/// не меняются. У системных, стандартных и сводных полей меняется только подпись.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldChanges {
+    label: Option<String>,
+    required: Option<bool>,
+    /// `null` — без ограничения длины (только textarea).
+    #[serde(default, deserialize_with = "present")]
+    length: Option<Option<i32>>,
+    precision: Option<i32>,
+    scale: Option<i32>,
+}
+
+fn field_of<'a>(obj: &'a ObjectMeta, field: &str) -> Result<&'a FieldMeta, ApiError> {
+    obj.field(field).ok_or_else(|| ApiError::not_found(format!("field \"{field}\" not found")))
+}
+
+/// `PATCH /api/objects/{object}/fields/{field}`. Уже введённые данные не
+/// портятся: обязательным поле не станет, пока есть записи без значения, а
+/// длина и разрядность не уменьшатся ниже того, что хранится.
+pub async fn update_field(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, field)): Path<(String, String)>,
+    ApiJson(body): ApiJson<FieldChanges>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    // В базе 0 означает «снять ограничение», поэтому как длина он не годится.
+    let length = match body.length {
+        None => None,
+        Some(None) => Some(0),
+        Some(Some(length)) if length >= 1 => Some(length),
+        Some(Some(_)) => {
+            return Err(ApiError::bad_request("validation_failed", "length must be positive").with_field("length"));
+        }
+    };
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let name = &field_of(&obj, &field)?.name;
+    sqlx::query(
+        "SELECT crm.alter_field(
+            $1::regclass, $2, p_label => $3, p_required => $4, p_length => $5,
+            p_precision => $6, p_scale => $7)",
+    )
+    .bind(obj.table())
+    .bind(name)
+    .bind(&body.label)
+    .bind(body.required)
+    .bind(length)
+    .bind(body.precision)
+    .bind(body.scale)
+    .execute(&mut *tx)
+    .await?;
+    let described = describe(&mut tx, &user, &obj.name).await?;
+    tx.commit().await?;
+    Ok(Json(described))
+}
+
+/// `GET /api/objects/{object}/fields/{field}/usage` — где поле упоминается и что
+/// мешает его удалить (`crm.field_usage`).
+pub async fn field_usage(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, field)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let name = &field_of(&obj, &field)?.name;
+    let usage: Value = sqlx::query_scalar("SELECT crm.field_usage($1::regclass, $2)")
+        .bind(obj.table())
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(usage))
+}
+
+/// `DELETE /api/objects/{object}/fields/{field}` — удаляет своё поле вместе со
+/// значениями; формы и представления списков перестают его упоминать.
+pub async fn delete_field(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, field)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let name = &field_of(&obj, &field)?.name;
+    sqlx::query("SELECT crm.drop_field($1::regclass, $2)")
+        .bind(obj.table())
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    let described = describe(&mut tx, &user, &obj.name).await?;
+    tx.commit().await?;
+    Ok(Json(described))
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PicklistValue {
+    value: String,
+    /// Подпись для пользователя; по умолчанию совпадает со значением.
+    label: Option<String>,
+    active: Option<bool>,
+    default: Option<bool>,
+}
+
+/// Заменяет весь список значений пиклиста; порядок в запросе — порядок показа.
+/// Значения, которых нет в новом списке, удаляются вместе со своими зависимостями;
+/// данные записей при этом не меняются.
+pub async fn replace_picklist_values(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, field)): Path<(String, String)>,
+    ApiJson(values): ApiJson<Vec<PicklistValue>>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut seen = HashSet::new();
+    for v in &values {
+        if v.value.trim().is_empty() {
+            return Err(ApiError::bad_request("invalid_value", "picklist value cannot be empty"));
+        }
+        if !seen.insert(v.value.as_str()) {
+            return Err(ApiError::bad_request(
+                "duplicate_value",
+                format!("picklist value \"{}\" is listed twice", v.value),
+            ));
+        }
+    }
+
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let meta = obj
+        .field(&field)
+        .ok_or_else(|| ApiError::not_found(format!("field \"{field}\" not found")))?;
+    if !matches!(meta.field_type.as_str(), "picklist" | "multipicklist") {
+        return Err(ApiError::bad_request(
+            "not_a_picklist",
+            format!("field \"{field}\" is not a picklist"),
+        )
+        .with_field(field));
+    }
+
+    let rel = regclass_text(&obj.name);
+    let payload = serde_json::to_value(&values).expect("picklist values serialize to JSON");
+    sqlx::query(
+        "DELETE FROM crm.picklist_value
+          WHERE object_rel = $1::regclass AND column_name = $2
+            AND value NOT IN (SELECT e->>'value' FROM jsonb_array_elements($3) AS e)",
+    )
+    .bind(&rel)
+    .bind(&field)
+    .bind(&payload)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO crm.picklist_value AS pv
+                (object_rel, column_name, value, label, sort_order, is_active, is_default)
+         SELECT $1::regclass, $2, x.e->>'value',
+                coalesce(nullif(btrim(x.e->>'label'), ''), x.e->>'value'),
+                x.ord::integer,
+                coalesce((x.e->>'active')::boolean, true),
+                coalesce((x.e->>'default')::boolean, false)
+           FROM jsonb_array_elements($3) WITH ORDINALITY AS x (e, ord)
+         ON CONFLICT (object_rel, column_name, value) DO UPDATE
+            SET label = excluded.label, sort_order = excluded.sort_order,
+                is_active = excluded.is_active, is_default = excluded.is_default",
+    )
+    .bind(&rel)
+    .bind(&field)
+    .bind(&payload)
+    .execute(&mut *tx)
+    .await?;
+
+    let described = describe(&mut tx, &user, &obj.name).await?;
+    tx.commit().await?;
+    Ok(Json(described))
+}

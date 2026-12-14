@@ -1,0 +1,445 @@
+import { useEffect, useId, useMemo, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+
+import {
+  api,
+  ApiError,
+  type ObjectDescribe,
+  type Trigger,
+  type TriggerEvent,
+  type TriggerInput,
+  type TriggerTestResult,
+} from '../api';
+import { useObjects } from '../App';
+import { CodeEditor } from '../components/CodeEditor';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { LookupInput } from '../components/LookupInput';
+import { useAsync } from '../hooks';
+import {
+  NEW_TRIGGER,
+  TRIGGER_EVENTS,
+  errorLine,
+  eventsFor,
+  isChanged,
+  newTrigger,
+  parseValues,
+  shownValue,
+} from '../lib/triggers';
+
+/** Ошибка в коде, показанная на своей строке. */
+type CodeError = { line: number; message: string } | null;
+
+const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
+
+/** Триггер объекта: когда срабатывает, код и пробный запуск. */
+export default function TriggerPage() {
+  const { object = '', id = NEW_TRIGGER } = useParams();
+  const navigate = useNavigate();
+  const describe = useAsync((signal) => api.describe(object, signal), [object]);
+  const triggers = useAsync((signal) => api.listTriggers(object, signal), [object]);
+
+  const error = describe.error ?? triggers.error;
+  if (error) return <ErrorBanner error={error} />;
+  if (!describe.data || !triggers.data) return <p className="empty">Loading…</p>;
+  const list = triggers.data;
+  const trigger = list.find((t) => t.id === id) ?? null;
+  if (!trigger && id !== NEW_TRIGGER) return <p className="empty">Trigger not found.</p>;
+
+  return (
+    <TriggerForm
+      // Другой триггер — другое состояние формы и редактора.
+      key={id}
+      describe={describe.data}
+      saved={trigger}
+      onSaved={(next) => {
+        triggers.setData([...list.filter((t) => t.id !== next.id), next]);
+        if (!trigger) navigate(`/setup/${object}/triggers/${next.id}`, { replace: true });
+      }}
+      onDeleted={() => navigate(`/setup/${object}`)}
+    />
+  );
+}
+
+interface FormProps {
+  describe: ObjectDescribe;
+  /** Сохранённый триггер; `null` — новый. */
+  saved: Trigger | null;
+  onSaved: (trigger: Trigger) => void;
+  onDeleted: () => void;
+}
+
+function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
+  const { objects } = useObjects();
+  const [draft, setDraft] = useState<TriggerInput>(() => saved ?? newTrigger());
+  const [order, setOrder] = useState(String(draft.order));
+  const [busy, setBusy] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const [codeError, setCodeError] = useState<CodeError>(null);
+  const changed = isChanged(draft, saved);
+  const fieldError = error instanceof ApiError ? error.field : null;
+  const vocabulary = useMemo(() => ({ fields: describe.fields, objects }), [describe, objects]);
+
+  // Закрытие вкладки не должно молча терять написанный код.
+  useEffect(() => {
+    if (!changed) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [changed]);
+
+  const patch = (change: Partial<TriggerInput>) => setDraft((current) => ({ ...current, ...change }));
+
+  const toggleEvent = (event: TriggerEvent, on: boolean) =>
+    patch({ events: on ? [...draft.events, event] : draft.events.filter((e) => e !== event) });
+
+  const run = async (action: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+    } catch (e) {
+      setError(asError(e));
+      const line = e instanceof ApiError && e.code === 'invalid_script' ? errorLine(e.message) : null;
+      if (line !== null) setCodeError({ line, message: e instanceof Error ? e.message : '' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const save = () =>
+    run(async () => {
+      setCodeError(null);
+      const body: TriggerInput = {
+        label: draft.label.trim(),
+        active: draft.active,
+        timing: draft.timing,
+        events: draft.events,
+        order: draft.order,
+        source: draft.source,
+      };
+      const next = saved
+        ? await api.replaceTrigger(describe.name, saved.id, body)
+        : await api.createTrigger(describe.name, body);
+      onSaved(next);
+    });
+
+  const remove = () =>
+    run(async () => {
+      if (!saved) return;
+      await api.deleteTrigger(describe.name, saved.id);
+      onDeleted();
+    });
+
+  return (
+    <div className="page">
+      <header className="page-header">
+        <div className="titles">
+          <Link className="crumb" to={`/setup/${describe.name}`}>
+            {describe.label}: triggers
+          </Link>
+          <h1>{saved ? saved.label : 'New trigger'}</h1>
+        </div>
+        {saved && !confirmingDelete && (
+          <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
+            Delete…
+          </button>
+        )}
+        {confirmingDelete && (
+          <>
+            <span className="hint">Delete this trigger?</span>
+            <button type="button" className="danger" disabled={busy} onClick={remove}>
+              Delete
+            </button>
+            <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
+              Cancel
+            </button>
+          </>
+        )}
+        <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
+          {busy ? 'Saving…' : 'Save'}
+        </button>
+      </header>
+      <ErrorBanner error={error} />
+
+      <section className="card fields">
+        <div className="field">
+          <label htmlFor="trigger-label">Name</label>
+          <input
+            id="trigger-label"
+            value={draft.label}
+            maxLength={80}
+            aria-invalid={fieldError === 'label'}
+            onChange={(e) => patch({ label: e.target.value })}
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="trigger-timing">Runs</label>
+          <select
+            id="trigger-timing"
+            value={draft.timing}
+            onChange={(e) => {
+              const timing = e.target.value as TriggerInput['timing'];
+              const allowed = eventsFor(timing);
+              patch({ timing, events: draft.events.filter((event) => allowed.includes(event)) });
+            }}
+          >
+            <option value="before">Before the record is saved</option>
+            <option value="after">After the record is saved</option>
+          </select>
+          <div className="hint">
+            {draft.timing === 'before'
+              ? 'Can change fields of the record or reject the save.'
+              : 'For changes in other records. An error still cancels everything.'}
+          </div>
+        </div>
+        <fieldset className="field events" aria-invalid={fieldError === 'events'}>
+          <legend>On</legend>
+          {TRIGGER_EVENTS.map(({ value, label }) => (
+            <label key={value}>
+              <input
+                type="checkbox"
+                checked={draft.events.includes(value)}
+                disabled={!eventsFor(draft.timing).includes(value)}
+                onChange={(e) => toggleEvent(value, e.target.checked)}
+              />{' '}
+              {label}
+            </label>
+          ))}
+        </fieldset>
+        <div className="field">
+          <label htmlFor="trigger-order">Order</label>
+          <input
+            id="trigger-order"
+            inputMode="numeric"
+            value={order}
+            onChange={(e) => {
+              setOrder(e.target.value);
+              const number = Number(e.target.value);
+              if (Number.isInteger(number) && Math.abs(number) < 1e9) patch({ order: number });
+            }}
+            onBlur={() => setOrder(String(draft.order))}
+          />
+          <div className="hint">Triggers of one object run from the lowest number to the highest.</div>
+        </div>
+        <div className="field">
+          <label htmlFor="trigger-active">
+            <input
+              id="trigger-active"
+              type="checkbox"
+              checked={draft.active}
+              onChange={(e) => patch({ active: e.target.checked })}
+            />{' '}
+            Active
+          </label>
+        </div>
+      </section>
+
+      <section className="card">
+        <h2>Code</h2>
+        <CodeEditor
+          initial={draft.source}
+          vocabulary={vocabulary}
+          error={codeError}
+          onChange={(source) => {
+            patch({ source });
+            setCodeError(null);
+          }}
+          onSave={() => {
+            if (changed) void save();
+          }}
+        />
+        <p className="hint">JavaScript or TypeScript; types are not checked. To leave the editor with the keyboard, press Esc, then Tab.</p>
+        <Reference />
+      </section>
+
+      <TestPanel describe={describe} draft={draft} triggerId={saved?.id} onCodeError={setCodeError} />
+    </div>
+  );
+}
+
+interface TestProps {
+  describe: ObjectDescribe;
+  draft: TriggerInput;
+  triggerId: string | undefined;
+  onCodeError: (error: CodeError) => void;
+}
+
+/** Пробный запуск черновика на выбранной записи. */
+function TestPanel({ describe, draft, triggerId, onCodeError }: TestProps) {
+  const id = useId();
+  const [chosen, setChosen] = useState<TriggerEvent>('update');
+  const [record, setRecord] = useState({ id: '', name: '' });
+  const [values, setValues] = useState('');
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const [result, setResult] = useState<TriggerTestResult | null>(null);
+
+  const events = TRIGGER_EVENTS.filter((e) => draft.events.includes(e.value));
+  const event = draft.events.includes(chosen) ? chosen : events[0]?.value;
+  const withValues = event === 'insert' || event === 'update';
+  const label = (name: string) => describe.fields.find((f) => f.name === name)?.label ?? name;
+
+  const run = async (submit: FormEvent) => {
+    submit.preventDefault();
+    if (!event) return;
+    setRunning(true);
+    setError(null);
+    setResult(null);
+    onCodeError(null);
+    try {
+      const answer = await api.testTrigger(describe.name, {
+        id: triggerId,
+        timing: draft.timing,
+        event,
+        source: draft.source,
+        record_id: record.id || undefined,
+        values: withValues ? parseValues(values) : undefined,
+      });
+      setResult(answer);
+      if (answer.error?.line) onCodeError({ line: answer.error.line, message: answer.error.message });
+    } catch (e) {
+      setError(asError(e));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <section className="card">
+      <h2>Test</h2>
+      <p className="hint">
+        Runs the code above, saved or not, together with the other active triggers. Nothing is saved: all changes are
+        undone at the end.
+      </p>
+      <ErrorBanner error={error} />
+      <form onSubmit={run}>
+        <div className="fields">
+          <div className="field">
+            <label htmlFor={`${id}-event`}>Event</label>
+            <select id={`${id}-event`} value={event ?? ''} onChange={(e) => setChosen(e.target.value as TriggerEvent)}>
+              {events.map((e) => (
+                <option key={e.value} value={e.value}>
+                  {e.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor={`${id}-record`}>{event === 'insert' ? 'Copy values from (optional)' : 'Record'}</label>
+            <LookupInput
+              id={`${id}-record`}
+              object={describe.name}
+              value={record.id}
+              displayName={record.name}
+              invalid={error instanceof ApiError && error.field === 'record_id'}
+              onChange={(recordId, name) => setRecord({ id: recordId, name })}
+            />
+          </div>
+          {withValues && (
+            <div className="field">
+              <label htmlFor={`${id}-values`}>{event === 'insert' ? 'Field values, JSON' : 'Changes, JSON'}</label>
+              <textarea
+                id={`${id}-values`}
+                rows={2}
+                spellCheck={false}
+                placeholder='{ "phone": "555" }'
+                value={values}
+                onChange={(e) => setValues(e.target.value)}
+              />
+            </div>
+          )}
+        </div>
+        <div className="form-actions">
+          <button type="submit" disabled={running || !event}>
+            {running ? 'Running…' : 'Run test'}
+          </button>
+          {!event && <span className="hint">Choose at least one event above.</span>}
+        </div>
+      </form>
+      {result && (
+        <div className="test-result" role="status">
+          {result.error ? (
+            <p className="field-error">
+              {result.error.line !== null && `Line ${result.error.line}: `}
+              {result.error.message}
+              {result.error.field !== null && ` (${label(result.error.field)})`}
+            </p>
+          ) : (
+            <p>Completed without errors.</p>
+          )}
+          {result.changes.length > 0 && (
+            <table className="plain">
+              <thead>
+                <tr>
+                  <th>Field</th>
+                  <th>Before</th>
+                  <th>After</th>
+                </tr>
+              </thead>
+              <tbody>
+                {result.changes.map((change) => (
+                  <tr key={change.field}>
+                    <td>{label(change.field)}</td>
+                    <td>{shownValue(change.from)}</td>
+                    <td>{shownValue(change.to)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {result.log.length > 0 && (
+            <pre className="log" aria-label="Log">
+              {result.log.map((entry) => `${entry.trigger}: ${entry.text}`).join('\n')}
+            </pre>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+const REFERENCE: { code: string; text: string }[] = [
+  { code: 'record', text: 'The record. Before insert and update its fields can be changed; fields are named by API name.' },
+  { code: 'old', text: 'The values before an update, otherwise null.' },
+  { code: "changed('phone')", text: 'Whether the field differs from its previous value.' },
+  { code: "fail('Message', 'phone')", text: 'Rejects the save and shows the message, next to the field if one is given.' },
+  { code: 'event, user', text: "'insert', 'update', 'delete' or 'undelete'; the user: id, name, username, role, is_admin." },
+  { code: 'today(7)', text: 'A date in the format of date fields, here a week from now (UTC).' },
+  { code: "db.get('contact', id)", text: 'A record or null.' },
+  {
+    code: "db.query('contact', { where: { account_id: record.id }, sort: '-name', limit: 10 })",
+    text: 'Up to 500 records. Other conditions: filter: [{ field, op, value }] and logic: "or". A date can be compared with "today", "this_month", "last_n_days:30" (UTC). Conditions and sort can use a field of a related record: "account_id.industry".',
+  },
+  { code: "db.count('contact', { where: { account_id: record.id } })", text: 'The number of records.' },
+  {
+    code: "db.insert('contact', values), db.update('contact', id, values), db.delete('contact', id)",
+    text: 'Change other records; their triggers run too.',
+  },
+  { code: 'console.log(record)', text: 'Shows a value in the test results and writes it to the server log.' },
+];
+
+function Reference() {
+  return (
+    <details className="reference">
+      <summary>What is available in the code</summary>
+      <dl>
+        {REFERENCE.map(({ code, text }) => (
+          <div key={code}>
+            <dt>
+              <code>{code}</code>
+            </dt>
+            <dd>{text}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="hint">
+        The code sees all records whatever the user may access. Everything happens together with the save: if a trigger
+        fails, nothing is changed. All triggers of one save may take up to 10 seconds and 1000 db calls. Records deleted
+        along with their master and recalculated roll-ups do not run triggers. There is no access to the network, and
+        async code is not needed: db functions return the result directly.
+      </p>
+    </details>
+  );
+}

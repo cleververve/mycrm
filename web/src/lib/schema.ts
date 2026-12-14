@@ -1,0 +1,224 @@
+// Правка и удаление полей и объектов в менеджере объектов: что можно менять,
+// что уйдёт на сервер и чем обернётся удаление. Без React и без сети.
+
+import type {
+  FieldChanges,
+  FieldMeta,
+  FieldUsage,
+  ObjectChanges,
+  ObjectInfo,
+  ObjectUsage,
+} from '../api';
+
+/** Что у поля разрешено менять кроме подписи. Те же правила — в `crm.alter_field` и `crm.drop_field`. */
+export interface FieldAbilities {
+  required: boolean;
+  length: boolean;
+  digits: boolean;
+  remove: boolean;
+  /** Почему остальное закрыто; `null` — поле своё и обычное. */
+  note: string | null;
+}
+
+/** Поле владельца записи: без него нет закрытого доступа, и пустым оно не бывает. */
+function isOwner(field: FieldMeta): boolean {
+  return field.name === 'owner_id' && field.references === 'app_user';
+}
+
+export function fieldAbilities(field: FieldMeta): FieldAbilities {
+  const locked = (remove: boolean, note: string): FieldAbilities => ({
+    required: false,
+    length: false,
+    digits: false,
+    remove,
+    note,
+  });
+  if (field.system) return locked(false, 'A system field: only its label can be changed.');
+  if (!field.custom) return locked(false, 'A standard field: its label can be changed, and it cannot be deleted.');
+  if (field.rollup) return locked(true, 'A roll-up summary field is calculated, so only its label can be changed.');
+  return {
+    required: field.type !== 'checkbox' && field.type !== 'masterdetail' && !isOwner(field),
+    length: field.type === 'text' || field.type === 'textarea',
+    digits: field.type === 'decimal',
+    remove: true,
+    note:
+      field.type === 'masterdetail'
+        ? 'A master-detail field is always required.'
+        : isOwner(field)
+          ? 'A record always has an owner, so the field stays required.'
+          : null,
+  };
+}
+
+/** Состояние формы правки поля: числа — текстом, как их вводят. */
+export interface FieldForm {
+  label: string;
+  required: boolean;
+  length: string;
+  precision: string;
+  scale: string;
+}
+
+export function fieldForm(field: FieldMeta): FieldForm {
+  return {
+    label: field.label,
+    required: field.required,
+    length: field.length === null ? '' : String(field.length),
+    precision: field.precision === null ? '' : String(field.precision),
+    scale: field.scale === null ? '' : String(field.scale),
+  };
+}
+
+/** Целое из текста формы; `null` — не целое. */
+function wholeNumber(text: string): number | null {
+  const trimmed = text.trim();
+  return /^\d{1,9}$/.test(trimmed) ? Number(trimmed) : null;
+}
+
+/**
+ * Что отправить серверу: только отличия от поля. `problem` — что в форме не
+ * так; с ней отправлять нечего.
+ */
+export function fieldChanges(field: FieldMeta, form: FieldForm): { changes: FieldChanges; problem: string | null } {
+  const abilities = fieldAbilities(field);
+  const changes: FieldChanges = {};
+  const fail = (problem: string) => ({ changes: {}, problem });
+
+  const label = form.label.trim();
+  if (label === '') return fail('Enter a label.');
+  if (label !== field.label) changes.label = label;
+
+  if (abilities.required && form.required !== field.required) changes.required = form.required;
+
+  if (abilities.length) {
+    const blank = form.length.trim() === '';
+    const length = wholeNumber(form.length);
+    if (blank && field.type === 'text') return fail('Enter a max length from 1 to 255.');
+    if (!blank && (length === null || length < 1)) return fail('Max length must be a whole number, 1 or more.');
+    if (field.type === 'text' && length !== null && length > 255) {
+      return fail('A text field holds up to 255 characters; use a text area for longer text.');
+    }
+    if (length !== field.length) changes.length = length;
+  }
+
+  if (abilities.digits) {
+    const precision = wholeNumber(form.precision);
+    const scale = wholeNumber(form.scale);
+    if (precision === null || precision < 1 || precision > 38) return fail('Total digits must be from 1 to 38.');
+    if (scale === null || scale > precision) return fail('Decimal places must be from 0 to the total digits.');
+    if (precision !== field.precision) changes.precision = precision;
+    if (scale !== field.scale) changes.scale = scale;
+  }
+  return { changes, problem: null };
+}
+
+/** Состояние формы правки объекта. */
+export interface ObjectForm {
+  label: string;
+  /** Не используется, если записи объекта называют вручную. */
+  nameFormat: string;
+}
+
+export function objectForm(object: ObjectInfo): ObjectForm {
+  return { label: object.label, nameFormat: object.name_format ?? '' };
+}
+
+export function objectChanges(object: ObjectInfo, form: ObjectForm): { changes: ObjectChanges; problem: string | null } {
+  const changes: ObjectChanges = {};
+  const label = form.label.trim();
+  if (label === '') return { changes, problem: 'Enter a label.' };
+  if (label !== object.label) changes.label = label;
+  if (object.name_format !== null && form.nameFormat !== object.name_format) {
+    if (!/\{0+\}/.test(form.nameFormat)) {
+      return { changes: {}, problem: 'The name format needs a place for the number, such as {0000}.' };
+    }
+    changes.name_format = form.nameFormat;
+  }
+  return { changes, problem: null };
+}
+
+/** Есть ли что отправлять. */
+export function hasChanges(changes: FieldChanges | ObjectChanges): boolean {
+  return Object.keys(changes).length > 0;
+}
+
+/** «1 record», «3 records». */
+export function counted(count: number, noun: string): string {
+  return `${count} ${count === 1 ? noun : `${noun}s`}`;
+}
+
+/** «a», «a and b», «a, b and c». */
+function listed(parts: string[]): string {
+  if (parts.length <= 1) return parts.join('');
+  return `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+}
+
+/** Чем обернётся удаление поля: по строке на каждое последствие. Триггеры показываются отдельно. */
+export function fieldRemovalEffects(field: FieldMeta, objectLabel: string, usage: FieldUsage): string[] {
+  const effects: string[] = [];
+  if (usage.records === null) {
+    effects.push('The field is calculated, so no entered data is lost.');
+  } else if (usage.records === 0) {
+    effects.push('No record has a value in this field.');
+  } else {
+    effects.push(
+      `The values in ${counted(usage.records, 'record')} are deleted for good: fields have no recycle bin.`,
+    );
+  }
+  if (field.type === 'masterdetail') {
+    effects.push(
+      `${objectLabel} records stop following their master record: they are no longer deleted with it, and access to them is set on its own.`,
+    );
+  }
+  if (usage.layout?.placed || (usage.layout?.conditions ?? 0) > 0) {
+    const conditions = usage.layout?.conditions ?? 0;
+    const parts = [
+      ...(usage.layout?.placed ? ['the field itself'] : []),
+      ...(conditions > 0
+        ? [`${counted(conditions, 'visibility condition')} that ${conditions === 1 ? 'uses' : 'use'} it`]
+        : []),
+    ];
+    effects.push(`The record form loses ${listed(parts)}.`);
+  }
+  for (const view of usage.views) {
+    const parts = [
+      ...(view.filter ? ['its conditions on this field'] : []),
+      ...(view.sort ? ['its sort order'] : []),
+      ...(view.columns ? ['the column'] : []),
+    ];
+    effects.push(`List view “${view.label}” of ${view.object_label} loses ${listed(parts)}.`);
+  }
+  if (usage.personal_views > 0) {
+    effects.push(
+      `${counted(usage.personal_views, 'personal list view')} ${usage.personal_views === 1 ? 'loses' : 'lose'} it the same way.`,
+    );
+  }
+  for (const list of usage.related_lists) {
+    const parts = [...(list.columns ? ['the column'] : []), ...(list.sort ? ['its sort order'] : [])];
+    effects.push(`The ${objectLabel} related list on the ${list.object_label} record form loses ${listed(parts)}.`);
+  }
+  return effects;
+}
+
+/** Чем обернётся удаление объекта. */
+export function objectRemovalEffects(usage: ObjectUsage): string[] {
+  const effects: string[] = [];
+  const total = usage.records + usage.deleted_records;
+  if (total === 0) {
+    effects.push('The object has no records.');
+  } else {
+    const binned = usage.deleted_records > 0 ? `, ${usage.deleted_records} of them in the recycle bin,` : '';
+    effects.push(
+      `${counted(total, 'record')}${binned} ${total === 1 ? 'is' : 'are'} deleted for good and cannot be restored.`,
+    );
+  }
+  const parts = [
+    ...(usage.fields > 0 ? [counted(usage.fields, 'field')] : []),
+    ...(usage.layout ? ['the record form'] : []),
+    ...(usage.views > 0 ? [counted(usage.views, 'list view')] : []),
+    ...(usage.triggers > 0 ? [counted(usage.triggers, 'trigger')] : []),
+    ...(usage.roles > 0 ? [`permissions in ${counted(usage.roles, 'role')}`] : []),
+  ];
+  if (parts.length > 0) effects.push(`Deleted with it: ${listed(parts)}.`);
+  return effects;
+}

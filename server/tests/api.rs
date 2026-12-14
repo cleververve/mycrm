@@ -1,0 +1,4694 @@
+//! Интеграционные тесты API на настоящем PostgreSQL.
+//!
+//! Запуск: `DATABASE_URL=postgres://... cargo test`. Каждый тест получает свою
+//! чистую базу с применёнными миграциями (её создаёт и удаляет `sqlx::test`).
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Request as AxumRequest;
+use axum::http::header::{COOKIE, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
+use http_body_util::BodyExt;
+use mycrm_server::{AppState, app, auth};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+
+async fn system_user(db: &PgPool) -> String {
+    sqlx::query_scalar("SELECT crm.system_user_id()::text").fetch_one(db).await.unwrap()
+}
+
+/// Приложение без сессии: так его видит тот, кто ещё не вошёл.
+fn anonymous_app(db: &PgPool) -> Router {
+    app(AppState { db: db.clone(), secure_cookies: true })
+}
+
+/// Выполняет команду с параметром-id пользователя от имени системного пользователя.
+async fn as_system(db: &PgPool, sql: &'static str, id: &str) {
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(sql).bind(id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Приложение, где все запросы идут в сессии системного пользователя с правами
+/// администратора: её cookie добавляется к каждому запросу, у которого своей нет.
+async fn test_app(db: &PgPool) -> Router {
+    let system = system_user(db).await;
+    as_system(db, "UPDATE crm.app_user SET is_admin = true WHERE id = $1", &system).await;
+    let token = auth::create_session(db, &system).await.unwrap();
+    let cookie = HeaderValue::from_str(&format!("{}={token}", auth::SESSION_COOKIE)).unwrap();
+    anonymous_app(db).layer(middleware::from_fn(move |mut request: AxumRequest, next: Next| {
+        let cookie = cookie.clone();
+        async move {
+            request.headers_mut().entry(COOKIE).or_insert(cookie);
+            next.run(request).await
+        }
+    }))
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let (status, _, json) = call_with(app, method, uri, body, &[]).await;
+    (status, json)
+}
+
+/// Запрос с дополнительными заголовками; возвращает и заголовки ответа.
+async fn call_with(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, Value) {
+    let mut request = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+        None => request.body(Body::empty()).unwrap(),
+    };
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, headers, json)
+}
+
+/// Создаёт пользователя с паролем и ролью «Standard User»; возвращает его id.
+async fn user_with_password(db: &PgPool, username: &str, password: &str) -> String {
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let id: String =
+        sqlx::query_scalar(
+            "INSERT INTO crm.app_user (name, username, role_id)
+             SELECT $1, $1, id FROM crm.role WHERE name = 'Standard User' RETURNING id::text",
+        )
+        .bind(username)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    auth::set_password(db, &id, password, None).await.unwrap();
+    id
+}
+
+/// Входит и возвращает заголовок `Cookie` новой сессии.
+async fn sign_in(app: &Router, username: &str, password: &str) -> String {
+    let body = json!({ "username": username, "password": password });
+    let (status, headers, body) = call_with(app, "POST", "/api/auth/login", Some(body), &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cookie = headers[SET_COOKIE].to_str().unwrap();
+    cookie.split(';').next().unwrap().to_string()
+}
+
+async fn me_status(app: &Router, cookie: &str) -> StatusCode {
+    call_with(app, "GET", "/api/me", None, &[("cookie", cookie)]).await.0
+}
+
+/// Значение для строки запроса: всё, кроме букв и цифр, — в виде `%XX`.
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+/// Параметр `filter` из списка условий, соединённых «и».
+fn filter_param(conditions: Value) -> String {
+    format!("filter={}", percent_encode(&json!({ "conditions": conditions }).to_string()))
+}
+
+fn field<'a>(described: &'a Value, name: &str) -> &'a Value {
+    described["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == name)
+        .unwrap_or_else(|| panic!("field {name} not described"))
+}
+
+fn error_code(body: &Value) -> &str {
+    body["error"]["code"].as_str().unwrap_or_else(|| panic!("not an error body: {body}"))
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn requests_need_a_session(db: PgPool) {
+    let app = anonymous_app(&db);
+    let user = system_user(&db).await;
+    let record = format!("/api/records/app_user/{user}");
+    let undelete = format!("{record}/undelete");
+    let routes = [
+        ("GET", "/api/objects"),
+        ("POST", "/api/objects"),
+        ("GET", "/api/objects/account"),
+        ("POST", "/api/objects/account/fields"),
+        ("PUT", "/api/objects/account/fields/type/picklist-values"),
+        ("GET", "/api/records/account"),
+        ("POST", "/api/records/account"),
+        ("GET", record.as_str()),
+        ("PATCH", record.as_str()),
+        ("DELETE", record.as_str()),
+        ("POST", undelete.as_str()),
+        ("GET", "/api/recycle-bin"),
+        ("POST", "/api/names"),
+        ("GET", "/api/me"),
+        ("POST", "/api/auth/password"),
+        ("PUT", "/api/users/005000000000001AAA/password"),
+    ];
+    for (method, uri) in routes {
+        let (status, body) = call(&app, method, uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        assert_eq!(error_code(&body), "unauthorized", "{method} {uri}");
+    }
+
+    // Cookie, которую сервер не выдавал, сессией не считается.
+    let made_up = format!("{}={}", auth::SESSION_COOKIE, "ab".repeat(32));
+    for cookie in [made_up.as_str(), "mycrm_session=", "mycrm_session=' OR 1=1 --", "other=1"] {
+        assert_eq!(me_status(&app, cookie).await, StatusCode::UNAUTHORIZED, "{cookie}");
+    }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn sign_in_and_out(db: PgPool) {
+    let app = anonymous_app(&db);
+    let id = user_with_password(&db, "Dana", "correct horse").await;
+
+    for (username, password) in [("dana", "wrong horse"), ("nobody", "correct horse"), ("dana", "")] {
+        let body = json!({ "username": username, "password": password });
+        let (status, headers, body) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{username}");
+        assert_eq!(error_code(&body), "invalid_credentials", "same answer for any wrong pair");
+        assert!(!headers.contains_key(SET_COOKIE));
+    }
+
+    // Имя пользователя — без учёта регистра и пробелов по краям.
+    let body = json!({ "username": " DANA ", "password": "correct horse" });
+    let (status, headers, body) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({ "id": id, "name": "Dana", "username": "Dana", "is_admin": false }));
+    let set_cookie = headers[SET_COOKIE].to_str().unwrap();
+    for attribute in ["Path=/", "HttpOnly", "SameSite=Strict", "Secure", "Max-Age=2592000"] {
+        assert!(set_cookie.split("; ").any(|a| a == attribute), "{attribute} in {set_cookie}");
+    }
+    let cookie = set_cookie.split(';').next().unwrap();
+    let token = cookie.strip_prefix("mycrm_session=").unwrap();
+    assert_eq!(token.len(), 64);
+
+    let (status, _, me) = call_with(&app, "GET", "/api/me", None, &[("cookie", cookie)]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["username"], "Dana");
+
+    // Записи создаются от имени вошедшего.
+    let (status, _, account) = call_with(
+        &app,
+        "POST",
+        "/api/records/account",
+        Some(json!({ "name": "Acme" })),
+        &[("cookie", cookie)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{account}");
+    assert_eq!(account["created_by_id"], id.as_str());
+    assert_eq!(account["owner_id"], id.as_str());
+
+    // В базе нет ни пароля, ни токена в открытом виде.
+    let (hash, sessions_with_raw_token): (String, i64) = sqlx::query_as(
+        "SELECT (SELECT password_hash FROM crm.user_password WHERE user_id = $1),
+                (SELECT count(*) FROM crm.session
+                  WHERE encode(token_hash, 'hex') = $2 OR token_hash = convert_to($2, 'UTF8'))",
+    )
+    .bind(&id)
+    .bind(token)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(hash.starts_with("$argon2id$"), "{hash}");
+    assert!(!hash.contains("correct horse"));
+    assert_eq!(sessions_with_raw_token, 0);
+
+    // Вторая сессия того же пользователя живёт сама по себе.
+    let other = sign_in(&app, "dana", "correct horse").await;
+    assert_ne!(other, cookie);
+
+    let (status, headers, _) =
+        call_with(&app, "POST", "/api/auth/logout", None, &[("cookie", cookie)]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cleared = headers[SET_COOKIE].to_str().unwrap();
+    assert!(cleared.starts_with("mycrm_session=;") && cleared.contains("Max-Age=0"), "{cleared}");
+    assert_eq!(me_status(&app, cookie).await, StatusCode::UNAUTHORIZED, "the cookie no longer works");
+    assert_eq!(me_status(&app, &other).await, StatusCode::OK);
+
+    // Выход без сессии — не ошибка.
+    let (status, _, _) = call_with(&app, "POST", "/api/auth/logout", None, &[]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn plain_http_cookie_is_opt_in(db: PgPool) {
+    user_with_password(&db, "dana", "correct horse").await;
+    let app = app(AppState { db, secure_cookies: false });
+    let body = json!({ "username": "dana", "password": "correct horse" });
+    let (_, headers, _) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
+    let set_cookie = headers[SET_COOKIE].to_str().unwrap();
+    assert!(set_cookie.contains("HttpOnly") && !set_cookie.contains("Secure"), "{set_cookie}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn failed_sign_ins_lock_the_account(db: PgPool) {
+    let app = anonymous_app(&db);
+    let id = user_with_password(&db, "dana", "correct horse").await;
+    let attempt = |password: &'static str| {
+        let app = app.clone();
+        async move {
+            let body = json!({ "username": "dana", "password": password });
+            let (status, _, body) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
+            (status, body)
+        }
+    };
+
+    // Четыре промаха, затем верный пароль: счётчик сбрасывается.
+    for _ in 0..4 {
+        assert_eq!(attempt("wrong").await.0, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(attempt("correct horse").await.0, StatusCode::OK);
+
+    for _ in 0..5 {
+        assert_eq!(attempt("wrong").await.0, StatusCode::UNAUTHORIZED);
+    }
+    let (status, body) = attempt("correct horse").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "even the right password waits");
+    assert_eq!(error_code(&body), "too_many_attempts");
+
+    // Чужое имя блокировку не задевает, а несуществующее не блокируется вовсе.
+    user_with_password(&db, "eve", "another pass").await;
+    assert_eq!(sign_in(&app, "eve", "another pass").await.len(), "mycrm_session=".len() + 64);
+    for _ in 0..6 {
+        let body = json!({ "username": "ghost", "password": "wrong" });
+        let (status, _, _) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // Пауза прошла — верный пароль снова подходит.
+    sqlx::query("UPDATE crm.user_password SET locked_until = now() - interval '1 second' WHERE user_id = $1")
+        .bind(&id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(attempt("correct horse").await.0, StatusCode::OK);
+    let (failed, locked): (i32, bool) = sqlx::query_as(
+        "SELECT failed_attempts, locked_until IS NOT NULL FROM crm.user_password WHERE user_id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((failed, locked), (0, false));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn sessions_end(db: PgPool) {
+    let app = anonymous_app(&db);
+    let id = user_with_password(&db, "dana", "correct horse").await;
+    // Выполняет команду с параметром-id пользователя от имени системного пользователя.
+    let set = |sql: &'static str| {
+        let db = db.clone();
+        let id = id.clone();
+        async move {
+            let mut tx = db.begin().await.unwrap();
+            sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(sql).bind(&id).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+
+    // Срок жизни.
+    let cookie = sign_in(&app, "dana", "correct horse").await;
+    set("UPDATE crm.session SET expires_at = now() + interval '1 minute' WHERE user_id = $1").await;
+    assert_eq!(me_status(&app, &cookie).await, StatusCode::OK);
+    set("UPDATE crm.session SET expires_at = now() - interval '1 second' WHERE user_id = $1").await;
+    assert_eq!(me_status(&app, &cookie).await, StatusCode::UNAUTHORIZED);
+
+    // Простой: запрос продлевает сессию, неделя без запросов её закрывает.
+    let cookie = sign_in(&app, "dana", "correct horse").await;
+    set("UPDATE crm.session SET last_seen_at = now() - interval '6 days' WHERE user_id = $1").await;
+    assert_eq!(me_status(&app, &cookie).await, StatusCode::OK);
+    let fresh: bool = sqlx::query_scalar(
+        "SELECT bool_and(last_seen_at > now() - interval '1 minute') FROM crm.session
+          WHERE user_id = $1 AND expires_at > now()",
+    )
+    .bind(&id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(fresh, "the request moved last_seen_at");
+    set("UPDATE crm.session SET last_seen_at = now() - interval '8 days' WHERE user_id = $1").await;
+    assert_eq!(me_status(&app, &cookie).await, StatusCode::UNAUTHORIZED);
+
+    // Следующий вход убирает отжившие сессии.
+    let cookie = sign_in(&app, "dana", "correct horse").await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.session").fetch_one(&db).await.unwrap();
+    assert_eq!(left, 1);
+
+    // Отключённый пользователь: сессия не работает, войти нельзя.
+    set("UPDATE crm.app_user SET is_active = false WHERE id = $1").await;
+    assert_eq!(me_status(&app, &cookie).await, StatusCode::UNAUTHORIZED);
+    let body = json!({ "username": "dana", "password": "correct horse" });
+    let (status, _, body) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error_code(&body), "invalid_credentials");
+
+    // Включили обратно, отправили в корзину: то же самое.
+    set("UPDATE crm.app_user SET is_active = true WHERE id = $1").await;
+    assert_eq!(me_status(&app, &cookie).await, StatusCode::OK);
+    set("SELECT crm.delete_record($1)").await;
+    assert_eq!(me_status(&app, &cookie).await, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn password_change(db: PgPool) {
+    let app = anonymous_app(&db);
+    user_with_password(&db, "dana", "correct horse").await;
+    let here = sign_in(&app, "dana", "correct horse").await;
+    let elsewhere = sign_in(&app, "dana", "correct horse").await;
+    let change = |current: &'static str, new: &'static str| {
+        let app = app.clone();
+        let here = here.clone();
+        async move {
+            let body = json!({ "current_password": current, "new_password": new });
+            let (status, _, body) =
+                call_with(&app, "POST", "/api/auth/password", Some(body), &[("cookie", &here)]).await;
+            (status, body)
+        }
+    };
+
+    let (status, body) = change("wrong horse", "battery staple").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "wrong_password");
+    assert_eq!(body["error"]["field"], "current_password");
+
+    let (status, body) = change("correct horse", "short").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "weak_password");
+    assert_eq!(body["error"]["field"], "new_password");
+
+    assert_eq!(me_status(&app, &elsewhere).await, StatusCode::OK, "nothing changed yet");
+
+    let (status, body) = change("correct horse", "battery staple").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(me_status(&app, &here).await, StatusCode::OK, "this session stays");
+    assert_eq!(me_status(&app, &elsewhere).await, StatusCode::UNAUTHORIZED, "the others are closed");
+
+    let body = json!({ "username": "dana", "password": "correct horse" });
+    let (status, _, _) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the old password is gone");
+    sign_in(&app, "dana", "battery staple").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn only_administrators_manage_schema_and_users(db: PgPool) {
+    let app = anonymous_app(&db);
+    let admin_id = user_with_password(&db, "root", "admin password").await;
+    as_system(&db, "UPDATE crm.app_user SET is_admin = true WHERE id = $1", &admin_id).await;
+    let dana_id = user_with_password(&db, "dana", "correct horse").await;
+    let admin = sign_in(&app, "root", "admin password").await;
+    let dana = sign_in(&app, "dana", "correct horse").await;
+    let call_as = |cookie: &str, method: &'static str, uri: String, body: Option<Value>| {
+        let app = app.clone();
+        let cookie = cookie.to_string();
+        async move {
+            let (status, _, body) = call_with(&app, method, &uri, body, &[("cookie", &cookie)]).await;
+            (status, body)
+        }
+    };
+    let dana_record = format!("/api/records/app_user/{dana_id}");
+    let admin_record = format!("/api/records/app_user/{admin_id}");
+
+    // Обычный пользователь: схема и пользователи закрыты для записи.
+    let denied = [
+        ("POST", "/api/objects".to_string(), json!({ "name": "project", "label": "Project" })),
+        ("POST", "/api/objects/account/fields".to_string(), json!({ "name": "tier", "type": "text", "label": "Tier" })),
+        ("PUT", "/api/objects/account/fields/type/picklist-values".to_string(), json!([{ "value": "x" }])),
+        ("POST", "/api/records/app_user".to_string(), json!({ "name": "Eve", "username": "eve" })),
+        ("PATCH", dana_record.clone(), json!({ "is_admin": true })),
+        ("PATCH", dana_record.clone(), json!({ "name": "Dana R." })),
+        ("PATCH", admin_record.clone(), json!({ "is_active": false })),
+        ("DELETE", admin_record.clone(), Value::Null),
+        ("POST", format!("{admin_record}/undelete"), Value::Null),
+        ("PUT", format!("/api/users/{admin_id}/password"), json!({ "password": "taken over 1" })),
+        ("PUT", format!("/api/users/{dana_id}/password"), json!({ "password": "my new pass" })),
+    ];
+    for (method, uri, body) in denied {
+        let body = if body.is_null() { None } else { Some(body) };
+        let (status, answer) = call_as(&dana, method, uri.clone(), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {answer}");
+        assert_eq!(error_code(&answer), "forbidden", "{method} {uri}");
+    }
+    let (_, me) = call_as(&dana, "GET", "/api/me".into(), None).await;
+    assert_eq!(me["is_admin"], false, "nothing was granted");
+    assert_eq!(me["name"], "dana");
+    sign_in(&app, "root", "admin password").await;
+
+    // Читать схему и пользователей, работать с остальными записями может каждый.
+    for uri in ["/api/objects", "/api/objects/app_user", "/api/records/app_user", dana_record.as_str()] {
+        let (status, _) = call_as(&dana, "GET", uri.to_string(), None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+    }
+    let (status, account) =
+        call_as(&dana, "POST", "/api/records/account".into(), Some(json!({ "name": "Acme" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{account}");
+
+    // Администратор: схема.
+    let (status, body) = call_as(
+        &admin,
+        "POST",
+        "/api/objects/account/fields".into(),
+        Some(json!({ "name": "tier", "type": "text", "label": "Tier" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Администратор заводит пользователя и задаёт ему пароль.
+    let (status, eve) = call_as(
+        &admin,
+        "POST",
+        "/api/records/app_user".into(),
+        Some(json!({ "name": "Eve", "username": "eve" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{eve}");
+    assert_eq!(eve["is_admin"], false);
+    let eve_id = eve["id"].as_str().unwrap();
+    let eve_password = format!("/api/users/{eve_id}/password");
+
+    let (status, body) = call_as(&admin, "PUT", eve_password.clone(), Some(json!({ "password": "short" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "weak_password");
+    assert_eq!(body["error"]["field"], "password");
+    let (status, _) = call_as(
+        &admin,
+        "PUT",
+        "/api/users/005000000000999AAA/password".into(),
+        Some(json!({ "password": "long enough" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) =
+        call_as(&admin, "PUT", eve_password.clone(), Some(json!({ "password": "first password" }))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let eve_cookie = sign_in(&app, "eve", "first password").await;
+
+    // Новый пароль закрывает сессии этого пользователя и снимает блокировку.
+    for _ in 0..5 {
+        let body = json!({ "username": "eve", "password": "wrong" });
+        call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
+    }
+    let (status, _) =
+        call_as(&admin, "PUT", eve_password.clone(), Some(json!({ "password": "second password" }))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(me_status(&app, &eve_cookie).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(me_status(&app, &admin).await, StatusCode::OK, "the administrator stays signed in");
+    let eve_cookie = sign_in(&app, "eve", "second password").await;
+
+    // Права выдаются и отзываются сразу, без повторного входа.
+    let eve_record = format!("/api/records/app_user/{eve_id}");
+    let new_object = json!({ "name": "project", "label": "Project" });
+    let (status, _) = call_as(&eve_cookie, "POST", "/api/objects".into(), Some(new_object.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = call_as(&admin, "PATCH", eve_record.clone(), Some(json!({ "is_admin": true }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call_as(&eve_cookie, "POST", "/api/objects".into(), Some(new_object)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _) = call_as(&admin, "PATCH", eve_record.clone(), Some(json!({ "is_admin": false }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call_as(
+        &eve_cookie,
+        "POST",
+        "/api/objects".into(),
+        Some(json!({ "name": "task", "label": "Task" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Себя администратор не может ни отключить, ни лишить прав, ни удалить.
+    for body in [json!({ "is_admin": false }), json!({ "is_active": false }), json!({ "is_admin": true })] {
+        let (status, answer) = call_as(&admin, "PATCH", admin_record.clone(), Some(body.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}: {answer}");
+    }
+    let (status, _) = call_as(&admin, "DELETE", admin_record.clone(), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = call_as(&admin, "PATCH", admin_record.clone(), Some(json!({ "name": "Root" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["is_admin"], true);
+
+    // Свой пароль этим же путём: текущая сессия остаётся.
+    let (status, _) = call_as(
+        &admin,
+        "PUT",
+        format!("/api/users/{admin_id}/password"),
+        Some(json!({ "password": "new admin password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(me_status(&app, &admin).await, StatusCode::OK);
+
+    // Другого пользователя — можно и отключить, и удалить.
+    let (status, _) = call_as(&admin, "PATCH", dana_record.clone(), Some(json!({ "is_active": false }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me_status(&app, &dana).await, StatusCode::UNAUTHORIZED);
+    let (status, _) = call_as(&admin, "DELETE", eve_record, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn master_detail(db: PgPool) {
+    let app = test_app(&db).await;
+    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Invoice Line"), ("line_note", "Line Note")] {
+        let (status, body) =
+            call(&app, "POST", "/api/objects", Some(json!({ "name": name, "label": label }))).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let master_field = |parent: &str| {
+        json!({ "name": format!("{parent}_id"), "type": "masterdetail", "label": "Master", "references": parent })
+    };
+    let (status, line) =
+        call(&app, "POST", "/api/objects/invoice_line/fields", Some(master_field("invoice"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{line}");
+    let described = field(&line, "invoice_id");
+    assert_eq!(described["type"], "masterdetail");
+    assert_eq!(described["references"], "invoice");
+    assert_eq!(described["required"], true, "required even though the request did not say so");
+    let (status, body) =
+        call(&app, "POST", "/api/objects/line_note/fields", Some(master_field("invoice_line"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Главный объект знает своих дочерних.
+    let (_, invoice) = call(&app, "GET", "/api/objects/invoice", None).await;
+    assert_eq!(
+        invoice["child_relationships"],
+        json!([{ "object": "invoice_line", "field": "invoice_id", "type": "masterdetail" }])
+    );
+    let (_, account) = call(&app, "GET", "/api/objects/account", None).await;
+    let children = account["child_relationships"].as_array().unwrap();
+    assert!(children.contains(&json!({ "object": "contact", "field": "account_id", "type": "lookup" })));
+
+    // Связь без объекта, с собой и по кругу.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/objects/invoice/fields",
+        Some(json!({ "name": "x_id", "type": "masterdetail", "label": "X" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    for parent in ["invoice", "line_note"] {
+        let (status, body) = call(&app, "POST", "/api/objects/invoice/fields", Some(master_field(parent))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{parent}: {body}");
+        assert_eq!(error_code(&body), "rejected");
+    }
+
+    let create = |object: &'static str, body: Value| {
+        let app = app.clone();
+        async move { call(&app, "POST", &format!("/api/records/{object}"), Some(body)).await }
+    };
+    let (_, first) = create("invoice", json!({ "name": "INV-1" })).await;
+    let (_, second) = create("invoice", json!({ "name": "INV-2" })).await;
+    let (first, second) = (first["id"].as_str().unwrap(), second["id"].as_str().unwrap());
+
+    // Дочерняя запись: главная обязательна, должна существовать и не меняется.
+    let (status, body) = create("invoice_line", json!({ "name": "orphan" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "required_field");
+    assert_eq!(body["error"]["field"], "invoice_id");
+    let (status, body) = create("invoice_line", json!({ "name": "x", "invoice_id": "a00000000000999AAA" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, line) = create("invoice_line", json!({ "name": "Line 1", "invoice_id": first })).await;
+    assert_eq!(status, StatusCode::CREATED, "{line}");
+    let line_id = line["id"].as_str().unwrap();
+    let (_, other_line) = create("invoice_line", json!({ "name": "Line 2", "invoice_id": second })).await;
+    let other_line_id = other_line["id"].as_str().unwrap();
+    let (status, note) = create("line_note", json!({ "name": "Note", "invoice_line_id": line_id })).await;
+    assert_eq!(status, StatusCode::CREATED, "{note}");
+    let note_id = note["id"].as_str().unwrap();
+
+    let line_uri = format!("/api/records/invoice_line/{line_id}");
+    let note_uri = format!("/api/records/line_note/{note_id}");
+    let invoice_uri = format!("/api/records/invoice/{first}");
+    let (status, body) = call(&app, "PATCH", &line_uri, Some(json!({ "invoice_id": second }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "rejected");
+    let (status, body) =
+        call(&app, "PATCH", &line_uri, Some(json!({ "name": "Line 1a", "invoice_id": first }))).await;
+    assert_eq!(status, StatusCode::OK, "the same master is not a change: {body}");
+
+    // Главная в корзину — дочерние всех уровней следом; чужие остаются.
+    let (status, _) = call(&app, "DELETE", &invoice_uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, "GET", &line_uri, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "GET", &note_uri, None).await.0, StatusCode::NOT_FOUND);
+    let (_, lines) = call(&app, "GET", "/api/records/invoice_line", None).await;
+    assert_eq!(lines["total"], 1);
+    assert_eq!(lines["records"][0]["id"], other_line_id);
+
+    // Пока главная в корзине: дочернюю не восстановить и новую не создать.
+    let (status, body) = call(&app, "POST", &format!("{line_uri}/undelete"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(error_code(&body), "master_in_recycle_bin");
+    let (status, _) = create("invoice_line", json!({ "name": "late", "invoice_id": first })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Восстановление главной возвращает всех.
+    let (status, _) = call(&app, "POST", &format!("{invoice_uri}/undelete"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, line) = call(&app, "GET", &line_uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(line["name"], "Line 1a");
+    assert_eq!(call(&app, "GET", &note_uri, None).await.0, StatusCode::OK);
+
+    // Окончательное удаление главной уносит дочерних насовсем.
+    call(&app, "DELETE", &invoice_uri, None).await;
+    let (status, body) = call(&app, "DELETE", &format!("{invoice_uri}?permanent=true"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM crm.invoice_line), (SELECT count(*) FROM crm.line_note)",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(left, (1, 0), "only the other invoice's line is left");
+
+    // К объекту с записями связь master-detail уже не добавить.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/objects/invoice_line/fields",
+        Some(json!({ "name": "account_id", "type": "masterdetail", "label": "Account", "references": "account" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("has records"), "{body}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn cross_site_writes_are_rejected(db: PgPool) {
+    let app = test_app(&db).await;
+    let account = json!({ "name": "Acme" });
+
+    for site in ["cross-site", "same-site"] {
+        let headers = [("sec-fetch-site", site)];
+        let (status, _, body) =
+            call_with(&app, "POST", "/api/records/account", Some(account.clone()), &headers).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{site}");
+        assert_eq!(error_code(&body), "cross_site_request");
+        let (status, _, _) = call_with(&app, "POST", "/api/auth/logout", None, &headers).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{site}");
+    }
+    let (_, list) = call(&app, "GET", "/api/records/account", None).await;
+    assert_eq!(list["total"], 0, "nothing was created");
+    assert_eq!(call(&app, "GET", "/api/me", None).await.0, StatusCode::OK, "nobody was signed out");
+
+    // Свой сайт, адресная строка и клиенты вне браузера проходят; чтение — всегда.
+    for site in ["same-origin", "none"] {
+        let (status, _, _) = call_with(
+            &app,
+            "POST",
+            "/api/records/account",
+            Some(account.clone()),
+            &[("sec-fetch-site", site)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{site}");
+    }
+    let (status, _, _) =
+        call_with(&app, "GET", "/api/records/account", None, &[("sec-fetch-site", "cross-site")]).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn standard_objects_are_described(db: PgPool) {
+    let app = test_app(&db).await;
+
+    let (status, body) = call(&app, "GET", "/api/objects", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<&str> =
+        body["objects"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "account",
+            "contact",
+            "lead",
+            "opportunity",
+            "opportunity_product",
+            "pricebook",
+            "pricebook_entry",
+            "product",
+            "role",
+            "app_user"
+        ],
+        "sorted by label"
+    );
+
+    let (status, account) = call(&app, "GET", "/api/objects/account", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(account["label"], "Account");
+    assert_eq!(account["key_prefix"], "001");
+    // Поля идут в порядке колонок, поля просмотров — в конце.
+    let order: Vec<&str> =
+        account["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(&order[..3], ["id", "name", "is_deleted"]);
+    assert_eq!(&order[order.len() - 2..], ["last_referenced_date", "last_viewed_date"]);
+
+    let revenue = field(&account, "annual_revenue");
+    assert_eq!(revenue["type"], "decimal");
+    assert_eq!(revenue["precision"], 18);
+    assert_eq!(revenue["scale"], 2);
+    assert_eq!(field(&account, "parent_id")["references"], "account");
+    assert_eq!(field(&account, "owner_id")["references"], "app_user");
+    assert_eq!(field(&account, "id")["read_only"], true);
+    assert_eq!(field(&account, "type")["picklist_values"][0]["value"], "Prospect");
+    assert_eq!(field(&account, "annual_revenue")["rollup"], Value::Null);
+    assert_eq!(field(&account, "phone")["picklist_values"], Value::Null);
+
+    let (_, contact) = call(&app, "GET", "/api/objects/contact", None).await;
+    assert_eq!(field(&contact, "last_name")["required"], true);
+    assert_eq!(field(&contact, "last_name")["length"], 80);
+    assert_eq!(field(&contact, "name")["read_only"], true);
+
+    let (status, body) = call(&app, "GET", "/api/objects/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "not_found");
+    // Служебные таблицы схемы объектами не являются.
+    let (status, _) = call(&app, "GET", "/api/objects/field", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, "GET", "/api/records/object_type", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_name_tab_is_reserved(db: PgPool) {
+    let app = test_app(&db).await;
+    let (status, _) = call(&app, "POST", "/api/objects", Some(json!({ "name": "gadget", "label": "Gadget" }))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    for kind in ["text", "integer"] {
+        let field = json!({ "name": "tab", "type": kind, "label": "Tab" });
+        let (status, body) = call(&app, "POST", "/api/objects/gadget/fields", Some(field)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(error_code(&body), "validation_failed");
+        assert_eq!(body["error"]["message"], "\"tab\" is reserved", "{body}");
+    }
+    // Похожее имя допустимо.
+    let field = json!({ "name": "tab_field", "type": "text", "label": "Tab" });
+    let (status, body) = call(&app, "POST", "/api/objects/gadget/fields", Some(field)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn rollup_fields(db: PgPool) {
+    let app = test_app(&db).await;
+    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Invoice Line")] {
+        let (status, body) =
+            call(&app, "POST", "/api/objects", Some(json!({ "name": name, "label": label }))).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    for body in [
+        json!({ "name": "invoice_id", "type": "masterdetail", "label": "Invoice", "references": "invoice" }),
+        json!({ "name": "amount", "type": "decimal", "label": "Amount", "precision": 10, "scale": 2 }),
+        json!({ "name": "note", "type": "text", "label": "Note" }),
+    ] {
+        let (status, body) = call(&app, "POST", "/api/objects/invoice_line/fields", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let add = |body: Value| call(&app, "POST", "/api/objects/invoice/fields", Some(body));
+
+    // Сводное поле описывается типом результата и тем, что оно считает.
+    let (status, invoice) = add(json!({
+        "name": "total", "type": "rollup", "label": "Total",
+        "rollup": { "object": "invoice_line", "function": "sum", "field": "amount" }
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{invoice}");
+    let total = field(&invoice, "total");
+    assert_eq!(total["type"], "decimal");
+    assert_eq!(total["scale"], 2);
+    assert_eq!(total["read_only"], true);
+    assert_eq!(total["required"], false);
+    assert_eq!(
+        total["rollup"],
+        json!({ "object": "invoice_line", "relationship": "invoice_id", "function": "sum", "field": "amount" })
+    );
+    assert_eq!(field(&invoice, "name")["rollup"], Value::Null);
+    let (status, invoice) = add(json!({
+        "name": "line_count", "type": "rollup", "label": "Lines",
+        "rollup": { "object": "invoice_line", "function": "count", "relationship": "invoice_id" }
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{invoice}");
+    assert_eq!(field(&invoice, "line_count")["type"], "integer");
+    assert_eq!(field(&invoice, "line_count")["rollup"]["field"], Value::Null);
+
+    // Неверные описания отклоняются и ничего не создают.
+    let rejected = [
+        (json!({ "name": "x", "type": "rollup", "label": "X" }), StatusCode::BAD_REQUEST, "validation_failed"),
+        (
+            json!({ "name": "x", "type": "decimal", "label": "X",
+                    "rollup": { "object": "invoice_line", "function": "count" } }),
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+        ),
+        (
+            json!({ "name": "x", "type": "rollup", "label": "X",
+                    "rollup": { "object": "nope", "function": "count" } }),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            json!({ "name": "x", "type": "rollup", "label": "X",
+                    "rollup": { "object": "account", "function": "count" } }),
+            StatusCode::BAD_REQUEST,
+            "rejected",
+        ),
+        (
+            json!({ "name": "x", "type": "rollup", "label": "X",
+                    "rollup": { "object": "invoice_line", "function": "sum", "field": "note" } }),
+            StatusCode::BAD_REQUEST,
+            "rejected",
+        ),
+        (
+            json!({ "name": "x", "type": "rollup", "label": "X",
+                    "rollup": { "object": "invoice_line", "function": "avg", "field": "amount" } }),
+            StatusCode::BAD_REQUEST,
+            "rejected",
+        ),
+        (
+            json!({ "name": "total", "type": "rollup", "label": "Again",
+                    "rollup": { "object": "invoice_line", "function": "count" } }),
+            StatusCode::BAD_REQUEST,
+            "rejected",
+        ),
+    ];
+    for (body, expected_status, expected_code) in rejected {
+        let (status, response) = add(body.clone()).await;
+        assert_eq!(status, expected_status, "{body} -> {response}");
+        assert_eq!(error_code(&response), expected_code, "{body} -> {response}");
+    }
+    let (_, invoice) = call(&app, "GET", "/api/objects/invoice", None).await;
+    assert!(invoice["fields"].as_array().unwrap().iter().all(|f| f["name"] != "x"));
+
+    // Значение считает база; записать его нельзя.
+    let (status, inv) = call(&app, "POST", "/api/records/invoice", Some(json!({ "name": "INV-1" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{inv}");
+    let inv_id = inv["id"].as_str().unwrap().to_string();
+    assert_eq!(inv["total"], json!(0.0));
+    assert_eq!(inv["line_count"], 0);
+    let inv_path = format!("/api/records/invoice/{inv_id}");
+    let (status, body) = call(&app, "PATCH", &inv_path, Some(json!({ "total": 5 }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "read_only_field");
+    let (status, body) =
+        call(&app, "POST", "/api/records/invoice", Some(json!({ "name": "INV-2", "line_count": 3 }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let mut lines = Vec::new();
+    for amount in [10.5, 4.25] {
+        let (status, line) = call(
+            &app,
+            "POST",
+            "/api/records/invoice_line",
+            Some(json!({ "name": "L", "invoice_id": inv_id, "amount": amount })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{line}");
+        lines.push(line["id"].as_str().unwrap().to_string());
+    }
+    let totals = || async {
+        let (_, inv) = call(&app, "GET", &inv_path, None).await;
+        (inv["total"].as_f64().unwrap(), inv["line_count"].as_i64().unwrap())
+    };
+    assert_eq!(totals().await, (14.75, 2));
+    let line_path = format!("/api/records/invoice_line/{}", lines[0]);
+    let (status, _) = call(&app, "PATCH", &line_path, Some(json!({ "amount": 20 }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(totals().await, (24.25, 2));
+    let (status, _) = call(&app, "DELETE", &line_path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(totals().await, (4.25, 1));
+    let (status, _) = call(&app, "POST", &format!("{line_path}/undelete"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(totals().await, (24.25, 2));
+
+    // По сводному полю можно сортировать список, как по обычному числу.
+    let (status, list) = call(&app, "GET", "/api/records/invoice?sort=-total", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["records"][0]["total"], json!(24.25));
+
+    // Две связи с одним объектом: без названия поля-связи сводное поле не создать.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/objects/invoice_line/fields",
+        Some(json!({ "name": "corrects_id", "type": "lookup", "label": "Corrects", "references": "invoice" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = add(json!({
+        "name": "corrections", "type": "rollup", "label": "Corrections",
+        "rollup": { "object": "invoice_line", "function": "count" }
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "rejected");
+    let (status, invoice) = add(json!({
+        "name": "corrections", "type": "rollup", "label": "Corrections",
+        "rollup": { "object": "invoice_line", "function": "count", "relationship": "corrects_id" }
+    }))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{invoice}");
+    assert_eq!(field(&invoice, "corrections")["rollup"]["relationship"], "corrects_id");
+    let (status, _) = call(&app, "PATCH", &line_path, Some(json!({ "corrects_id": inv_id }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, inv) = call(&app, "GET", &inv_path, None).await;
+    assert_eq!((inv["corrections"].as_i64(), inv["line_count"].as_i64()), (Some(1), Some(2)));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn related_records(db: PgPool) {
+    let app = test_app(&db).await;
+    let create = |object: &'static str, body: Value| {
+        let app = &app;
+        async move {
+            let (status, record) = call(app, "POST", &format!("/api/records/{object}"), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{object}: {record}");
+            record["id"].as_str().unwrap().to_string()
+        }
+    };
+    let acme = create("account", json!({ "name": "Acme" })).await;
+    let globex = create("account", json!({ "name": "Globex" })).await;
+    let ann = create("contact", json!({ "last_name": "Ann", "account_id": acme })).await;
+    let bob = create("contact", json!({ "last_name": "Bob", "account_id": acme, "reports_to_id": ann })).await;
+    create("contact", json!({ "last_name": "Cid", "account_id": globex })).await;
+    create("contact", json!({ "last_name": "Dee" })).await;
+    let binned = create("contact", json!({ "last_name": "Eve", "account_id": acme })).await;
+    let (status, _) = call(&app, "DELETE", &format!("/api/records/contact/{binned}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let names = |list: &Value| -> Vec<String> {
+        list["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect()
+    };
+    let by = |field: &str, id: &str| filter_param(json!([{ "field": field, "op": "eq", "value": id }]));
+    let by_acme = by("account_id", &acme);
+    let (status, list) = call(&app, "GET", &format!("/api/records/contact?{by_acme}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(names(&list), ["Ann", "Bob"]);
+    assert_eq!(list["total"], 2);
+    // Вместе с поиском, сортировкой и страницами.
+    let (_, list) =
+        call(&app, "GET", &format!("/api/records/contact?{by_acme}&sort=-name&limit=1"), None).await;
+    assert_eq!(names(&list), ["Bob"]);
+    assert_eq!(list["total"], 2);
+    let (_, list) = call(&app, "GET", &format!("/api/records/contact?{by_acme}&q=an"), None).await;
+    assert_eq!(names(&list), ["Ann"]);
+    // Другое поле-связь того же объекта.
+    let (_, list) =
+        call(&app, "GET", &format!("/api/records/contact?{}", by("reports_to_id", &ann)), None).await;
+    assert_eq!(names(&list), ["Bob"]);
+    let (_, list) =
+        call(&app, "GET", &format!("/api/records/contact?{}", by("reports_to_id", &bob)), None).await;
+    assert_eq!(list["total"], 0);
+    // Без фильтра — все записи.
+    let (_, list) = call(&app, "GET", "/api/records/contact", None).await;
+    assert_eq!(list["total"], 4);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn sales_objects(db: PgPool) {
+    let app = test_app(&db).await;
+    let create = |object: &'static str, body: Value| {
+        let app = &app;
+        async move {
+            let (status, record) = call(app, "POST", &format!("/api/records/{object}"), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{object}: {record}");
+            record
+        }
+    };
+
+    // Описание: сумма сделки — сводное поле, вычисляемые поля строки — только для чтения.
+    let (_, opportunity) = call(&app, "GET", "/api/objects/opportunity", None).await;
+    assert_eq!(opportunity["key_prefix"], "006");
+    assert_eq!(
+        field(&opportunity, "amount")["rollup"],
+        json!({ "object": "opportunity_product", "relationship": "opportunity_id",
+                "function": "sum", "field": "total_price" })
+    );
+    assert_eq!(field(&opportunity, "amount")["read_only"], true);
+    assert_eq!(field(&opportunity, "stage")["required"], true);
+    let stages = field(&opportunity, "stage")["picklist_values"].as_array().unwrap();
+    assert_eq!(stages.len(), 10);
+    assert_eq!(stages[0]["value"], "Prospecting");
+    assert_eq!(stages[0]["default"], true);
+    assert!(opportunity["child_relationships"].as_array().unwrap().contains(
+        &json!({ "object": "opportunity_product", "field": "opportunity_id", "type": "masterdetail" })
+    ));
+    let (_, line_meta) = call(&app, "GET", "/api/objects/opportunity_product", None).await;
+    assert_eq!(field(&line_meta, "opportunity_id")["type"], "masterdetail");
+    assert_eq!(field(&line_meta, "pricebook_entry_id")["required"], true);
+    assert_eq!(field(&line_meta, "total_price")["read_only"], true);
+    assert_eq!(field(&line_meta, "product_id")["read_only"], true);
+    assert_eq!(field(&line_meta, "unit_price")["required"], false, "defaults to the list price");
+    let (_, entry_meta) = call(&app, "GET", "/api/objects/pricebook_entry", None).await;
+    assert_eq!(field(&entry_meta, "pricebook_id")["type"], "masterdetail");
+    assert_eq!(field(&entry_meta, "product_id")["type"], "masterdetail");
+    assert_eq!(field(&entry_meta, "name")["read_only"], true);
+    let (_, lead_meta) = call(&app, "GET", "/api/objects/lead", None).await;
+    assert_eq!(field(&lead_meta, "name")["read_only"], true);
+    assert_eq!(field(&lead_meta, "company")["required"], true);
+
+    // Lead.
+    let lead = create("lead", json!({ "first_name": "Ann", "last_name": "Lee", "company": "Globex" })).await;
+    assert_eq!(lead["name"], "Ann Lee");
+    assert_eq!(lead["status"], "Open - Not Contacted");
+    let (_, me) = call(&app, "GET", "/api/me", None).await;
+    assert_eq!(lead["owner_id"], me["id"], "the owner defaults to the current user");
+    let (status, body) = call(&app, "POST", "/api/records/lead", Some(json!({ "last_name": "Lee" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["field"], "company", "{body}");
+
+    // Продукт, цена в стандартном прайс-листе, сделка.
+    let (_, books) = call(&app, "GET", "/api/records/pricebook", None).await;
+    assert_eq!(books["records"].as_array().unwrap().len(), 1);
+    assert_eq!(books["records"][0]["name"], "Standard Price Book");
+    let book_id = books["records"][0]["id"].as_str().unwrap().to_string();
+    let (_, product_meta) = call(&app, "GET", "/api/objects/product", None).await;
+    assert_eq!(field(&product_meta, "is_active")["default_checked"], true);
+    assert_eq!(field(&product_meta, "is_deleted")["default_checked"], false);
+    assert_eq!(field(&product_meta, "name")["default_checked"], Value::Null);
+    let product = create("product", json!({ "name": "Laptop", "product_code": "LT-1" })).await;
+    assert_eq!(product["is_active"], true);
+    let product_id = product["id"].as_str().unwrap().to_string();
+    let entry = create(
+        "pricebook_entry",
+        json!({ "pricebook_id": book_id, "product_id": product_id, "unit_price": 1000 }),
+    )
+    .await;
+    assert_eq!(entry["name"], "Laptop (Standard Price Book)");
+    let entry_id = entry["id"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/records/pricebook_entry",
+        Some(json!({ "pricebook_id": book_id, "product_id": product_id, "unit_price": 5 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "one price per product and price book: {body}");
+    // Строку прайс-листа находит поиск по названию продукта.
+    let (_, found) = call(&app, "GET", "/api/records/pricebook_entry?q=lapt", None).await;
+    assert_eq!(found["records"][0]["id"], entry_id.as_str(), "{found}");
+
+    let account = create("account", json!({ "name": "Acme" })).await;
+    let opp = create(
+        "opportunity",
+        json!({ "name": "Big deal", "account_id": account["id"], "close_date": "2027-03-31",
+                "stage": "Prospecting", "pricebook_id": book_id }),
+    )
+    .await;
+    assert_eq!(opp["amount"], json!(0.0));
+    let opp_id = opp["id"].as_str().unwrap().to_string();
+    let opp_path = format!("/api/records/opportunity/{opp_id}");
+    let amount = || async {
+        let (_, opp) = call(&app, "GET", &opp_path, None).await;
+        opp["amount"].as_f64().unwrap()
+    };
+
+    // Строки сделки: цена и продукт приходят из прайс-листа, сумма сделки — из строк.
+    let line = create(
+        "opportunity_product",
+        json!({ "opportunity_id": opp_id, "pricebook_entry_id": entry_id, "quantity": 2 }),
+    )
+    .await;
+    assert_eq!(line["product_id"], product_id.as_str());
+    assert_eq!(line["unit_price"], json!(1000.0));
+    assert_eq!(line["total_price"], json!(2000.0));
+    assert_eq!(amount().await, 2000.0);
+    let line_path = format!("/api/records/opportunity_product/{}", line["id"].as_str().unwrap());
+    let (status, line) =
+        call(&app, "PATCH", &line_path, Some(json!({ "unit_price": 900, "discount": 10, "quantity": 3 }))).await;
+    assert_eq!(status, StatusCode::OK, "{line}");
+    assert_eq!(line["total_price"], json!(2430.0));
+    assert_eq!(amount().await, 2430.0);
+    let (status, body) = call(&app, "PATCH", &line_path, Some(json!({ "total_price": 1 }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "read_only_field");
+    let (status, body) = call(&app, "PATCH", &opp_path, Some(json!({ "amount": 1 }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "read_only_field");
+    let (status, body) = call(&app, "PATCH", &line_path, Some(json!({ "quantity": 0 }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    create(
+        "opportunity_product",
+        json!({ "opportunity_id": opp_id, "pricebook_entry_id": entry_id, "quantity": 1, "unit_price": 70 }),
+    )
+    .await;
+    assert_eq!(amount().await, 2500.0);
+    let (status, _) = call(&app, "DELETE", &line_path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(amount().await, 70.0);
+    let (status, _) = call(&app, "POST", &format!("{line_path}/undelete"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(amount().await, 2500.0);
+
+    // Сделка в корзину — строки следом; обратно — с той же суммой.
+    let (status, _) = call(&app, "DELETE", &opp_path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&app, "GET", &line_path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, opp) = call(&app, "POST", &format!("{opp_path}/undelete"), None).await;
+    assert_eq!(status, StatusCode::OK, "{opp}");
+    assert_eq!(amount().await, 2500.0);
+    let (status, _) = call(&app, "GET", &line_path, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn lead_conversion(db: PgPool) {
+    let app = test_app(&db).await;
+    let create = |object: &'static str, body: Value| {
+        let app = &app;
+        async move {
+            let (status, record) = call(app, "POST", &format!("/api/records/{object}"), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{object}: {record}");
+            record["id"].as_str().unwrap().to_string()
+        }
+    };
+    let get = |object: &'static str, id: String| {
+        let app = &app;
+        async move {
+            let (status, record) = call(app, "GET", &format!("/api/records/{object}/{id}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{object}: {record}");
+            record
+        }
+    };
+    let count = |object: &'static str| {
+        let app = &app;
+        async move {
+            let (_, list) = call(app, "GET", &format!("/api/records/{object}"), None).await;
+            list["total"].as_i64().unwrap()
+        }
+    };
+
+    // Поля конвертации описаны и доступны только для чтения.
+    let (_, meta) = call(&app, "GET", "/api/objects/lead", None).await;
+    for name in ["is_converted", "converted_date", "converted_account_id", "converted_contact_id", "converted_opportunity_id"] {
+        assert_eq!(field(&meta, name)["read_only"], true, "{name}");
+    }
+    assert_eq!(field(&meta, "converted_account_id")["references"], "account");
+
+    let lead = create(
+        "lead",
+        json!({ "first_name": "Ann", "last_name": "Lee", "company": "Globex", "email": "ann@globex.test",
+                "phone": "555", "city": "Springfield", "lead_source": "Web" }),
+    )
+    .await;
+    let lead_path = format!("/api/records/lead/{lead}");
+    let convert_path = format!("/api/leads/{lead}/convert");
+    let (status, body) = call(&app, "PATCH", &lead_path, Some(json!({ "is_converted": true }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "read_only_field");
+
+    // Неверные запросы ничего не создают.
+    let acme = create("account", json!({ "name": "Acme" })).await;
+    let smith = create("contact", json!({ "last_name": "Smith", "account_id": acme })).await;
+    let other = create("account", json!({ "name": "Other" })).await;
+    let before = (count("account").await, count("contact").await, count("opportunity").await);
+    let rejected = [
+        (json!({ "account_id": other, "contact_id": smith }), StatusCode::BAD_REQUEST, "rejected"),
+        (json!({ "account_id": "001000000000000AAA" }), StatusCode::BAD_REQUEST, "invalid_reference"),
+        (json!({ "contact_id": "003000000000000AAA" }), StatusCode::BAD_REQUEST, "invalid_reference"),
+        (json!({ "account_id": "nope" }), StatusCode::BAD_REQUEST, "invalid_reference"),
+        (json!({ "surprise": 1 }), StatusCode::UNPROCESSABLE_ENTITY, "invalid_body"),
+    ];
+    for (body, expected_status, expected_code) in rejected {
+        let (status, response) = call(&app, "POST", &convert_path, Some(body.clone())).await;
+        assert_eq!(status, expected_status, "{body} -> {response}");
+        assert_eq!(error_code(&response), expected_code, "{body} -> {response}");
+    }
+    let (status, _) = call(&app, "POST", "/api/leads/00Q000000000000AAA/convert", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(before, (count("account").await, count("contact").await, count("opportunity").await));
+    assert_eq!(get("lead", lead.clone()).await["is_converted"], false);
+
+    // Конвертация «всё создать»: пустые строки формы — то же, что отсутствие значений.
+    let (status, result) = call(
+        &app,
+        "POST",
+        &convert_path,
+        Some(json!({ "account_id": "", "contact_id": " ", "opportunity_name": "", "status": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let id = |key: &str| result[key].as_str().unwrap().to_string();
+    let account = get("account", id("account_id")).await;
+    assert_eq!(account["name"], "Globex");
+    assert_eq!(account["phone"], "555");
+    assert_eq!(account["billing_city"], "Springfield");
+    let contact = get("contact", id("contact_id")).await;
+    assert_eq!(contact["name"], "Ann Lee");
+    assert_eq!(contact["email"], "ann@globex.test");
+    assert_eq!(contact["account_id"], account["id"]);
+    let opportunity = get("opportunity", id("opportunity_id")).await;
+    assert_eq!(opportunity["name"], "Globex-");
+    assert_eq!(opportunity["account_id"], account["id"]);
+    assert_eq!(opportunity["stage"], "Prospecting");
+    assert_eq!(opportunity["lead_source"], "Web");
+    let converted = get("lead", lead.clone()).await;
+    assert_eq!(converted["is_converted"], true);
+    assert_eq!(converted["status"], "Closed - Converted");
+    assert_eq!(converted["converted_account_id"], account["id"]);
+    assert_eq!(converted["converted_contact_id"], contact["id"]);
+    assert_eq!(converted["converted_opportunity_id"], opportunity["id"]);
+
+    // Конвертированный лид: повторить нельзя, править нельзя, в корзину — можно.
+    let (status, body) = call(&app, "POST", &convert_path, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error_code(&body), "already_converted");
+    let (status, body) = call(&app, "PATCH", &lead_path, Some(json!({ "title": "CEO" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(error_code(&body), "rejected");
+    assert_eq!(before.0 + 1, count("account").await);
+    let (status, _) = call(&app, "DELETE", &lead_path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&app, "POST", &convert_path, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a lead in the recycle bin");
+
+    // В существующие записи, без сделки, со своим статусом и названием сделки не нужно.
+    let second = create("lead", json!({ "last_name": "Smith", "company": "ACME Inc" })).await;
+    let before = (count("account").await, count("contact").await, count("opportunity").await);
+    let (status, result) = call(
+        &app,
+        "POST",
+        &format!("/api/leads/{second}/convert"),
+        Some(json!({ "account_id": acme, "contact_id": smith, "create_opportunity": false, "status": "Qualified" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result, json!({ "account_id": acme, "contact_id": smith, "opportunity_id": null }));
+    assert_eq!(before, (count("account").await, count("contact").await, count("opportunity").await));
+    assert_eq!(get("lead", second).await["status"], "Qualified");
+
+    // Существующий Account, новый Contact, своё название сделки.
+    let third = create("lead", json!({ "last_name": "Brown", "company": "ACME Inc" })).await;
+    let (status, result) = call(
+        &app,
+        "POST",
+        &format!("/api/leads/{third}/convert"),
+        Some(json!({ "account_id": acme, "opportunity_name": "Acme renewal" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["account_id"], acme.as_str());
+    let id = |key: &str| result[key].as_str().unwrap().to_string();
+    assert_eq!(get("contact", id("contact_id")).await["account_id"], acme.as_str());
+    assert_eq!(get("opportunity", id("opportunity_id")).await["name"], "Acme renewal");
+
+    // Без сессии конвертации нет.
+    let (status, _) = call(&anonymous_app(&db), "POST", &convert_path, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn record_lifecycle(db: PgPool) {
+    let app = test_app(&db).await;
+    let user = system_user(&db).await;
+
+    // Создание.
+    let (status, acme) = call(
+        &app,
+        "POST",
+        "/api/records/account",
+        Some(json!({ "name": "Acme", "phone": "+1 555 0100", "annual_revenue": 1234567.891,
+                     "number_of_employees": 42, "type": "Anything goes" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{acme}");
+    let acme_id = acme["id"].as_str().unwrap().to_string();
+    assert!(acme_id.starts_with("001") && acme_id.len() == 18);
+    assert_eq!(acme["owner_id"], user.as_str(), "owner defaults to the current user");
+    assert_eq!(acme["created_by_id"], user.as_str());
+    assert_eq!(acme["annual_revenue"], 1234567.89, "rounded to the field scale");
+    assert_eq!(acme["type"], "Anything goes", "picklist values are not restricted");
+    assert_eq!(acme["is_deleted"], false);
+    assert_eq!(acme["last_viewed_date"], Value::Null);
+
+    // Контакт со ссылкой на Account; Name собирается из имени и фамилии.
+    let (status, john) = call(
+        &app,
+        "POST",
+        "/api/records/contact",
+        Some(json!({ "first_name": "John", "last_name": "Smith", "account_id": acme_id,
+                     "birthdate": "1990-05-17" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{john}");
+    let john_id = john["id"].as_str().unwrap().to_string();
+    assert!(john_id.starts_with("003"));
+    assert_eq!(john["name"], "John Smith");
+    assert_eq!(john["birthdate"], "1990-05-17");
+
+    // Чтение.
+    let uri = format!("/api/records/account/{acme_id}");
+    let (status, got) = call(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["name"], "Acme");
+
+    // Изменение: одно поле и несколько, в том числе очистка значения.
+    let (status, updated) = call(&app, "PATCH", &uri, Some(json!({ "phone": "+1 555 0199" }))).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["phone"], "+1 555 0199");
+    assert_eq!(updated["name"], "Acme", "untouched fields stay");
+    let (status, updated) =
+        call(&app, "PATCH", &uri, Some(json!({ "name": "Acme Corp", "phone": null, "website": "acme.test" })))
+            .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["name"], "Acme Corp");
+    assert_eq!(updated["phone"], Value::Null);
+    assert_eq!(updated["website"], "acme.test");
+    assert_eq!(updated["number_of_employees"], 42);
+
+    // Корзина.
+    let (status, _) = call(&app, "DELETE", &format!("{uri}?permanent=true"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a live record cannot be purged");
+    let (status, _) = call(&app, "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, "PATCH", &uri, Some(json!({ "phone": "1" }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "already in the bin");
+    let (_, listed) = call(&app, "GET", "/api/records/account", None).await;
+    assert_eq!(listed["total"], 0);
+
+    let (status, restored) = call(&app, "POST", &format!("{uri}/undelete"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored["name"], "Acme Corp");
+    let (status, _) = call(&app, "POST", &format!("{uri}/undelete"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "not in the bin any more");
+
+    // Окончательное удаление очищает lookup у контакта.
+    let (status, _) = call(&app, "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&app, "DELETE", &format!("{uri}?permanent=true"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&app, "POST", &format!("{uri}/undelete"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, john) = call(&app, "GET", &format!("/api/records/contact/{john_id}"), None).await;
+    assert_eq!(john["account_id"], Value::Null);
+    assert_eq!(john["name"], "John Smith");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn list_sorts_and_pages(db: PgPool) {
+    let app = test_app(&db).await;
+    for (name, employees) in [("Charlie", 30), ("alpha", 10), ("Bravo", 20)] {
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/api/records/account",
+            Some(json!({ "name": name, "number_of_employees": employees })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let names = |body: &Value| -> Vec<String> {
+        body["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect()
+    };
+
+    let (status, body) = call(&app, "GET", "/api/records/account", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(names(&body), ["alpha", "Bravo", "Charlie"], "by name, ignoring case, by default");
+    let (_, body) = call(&app, "GET", "/api/records/account?sort=-name", None).await;
+    assert_eq!(names(&body), ["Charlie", "Bravo", "alpha"]);
+    assert_eq!(body["total"], 3);
+    assert_eq!(body["limit"], 50);
+
+    let (_, body) = call(&app, "GET", "/api/records/account?sort=-number_of_employees&limit=2", None).await;
+    assert_eq!(names(&body), ["Charlie", "Bravo"]);
+    assert_eq!(body["total"], 3, "total ignores paging");
+
+    let (_, body) =
+        call(&app, "GET", "/api/records/account?sort=-number_of_employees&limit=2&offset=2", None).await;
+    assert_eq!(names(&body), ["alpha"]);
+
+    for uri in [
+        "/api/records/account?sort=nope",
+        "/api/records/account?sort=name%22%3B%20DROP",
+        "/api/records/account?limit=0",
+        "/api/records/account?limit=501",
+        "/api/records/account?offset=-1",
+    ] {
+        let (status, body) = call(&app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+    }
+    let (status, _) = call(&app, "GET", "/api/records/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn list_filters(db: PgPool) {
+    let app = test_app(&db).await;
+    let (status, body) =
+        call(&app, "POST", "/api/objects", Some(json!({ "name": "gadget", "label": "Gadget" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for (name, kind) in [
+        ("note", "text"),
+        ("story", "textarea"),
+        ("amount", "decimal"),
+        ("qty", "integer"),
+        ("active", "checkbox"),
+        ("due", "date"),
+        ("seen", "datetime"),
+        ("color", "picklist"),
+        ("tags", "multipicklist"),
+    ] {
+        let field = json!({ "name": name, "type": kind, "label": name });
+        let (status, body) = call(&app, "POST", "/api/objects/gadget/fields", Some(field)).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
+    }
+    let field = json!({ "name": "maker_id", "type": "lookup", "label": "Maker", "references": "account" });
+    let (status, body) = call(&app, "POST", "/api/objects/gadget/fields", Some(field)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let create = |object: &'static str, body: Value| {
+        let app = &app;
+        async move {
+            let (status, record) = call(app, "POST", &format!("/api/records/{object}"), Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{object}: {record}");
+            record["id"].as_str().unwrap().to_string()
+        }
+    };
+    let acme = create("account", json!({ "name": "Acme" })).await;
+    let globex = create("account", json!({ "name": "Globex" })).await;
+    let a = create(
+        "gadget",
+        json!({
+            "name": "A", "note": "Red Door", "story": "100% wool", "amount": "10.50", "qty": 1, "active": true,
+            "due": "2026-03-01", "seen": "2026-03-01T22:30:00Z", "color": "red", "tags": ["x", "y"],
+            "maker_id": acme
+        }),
+    )
+    .await;
+    create(
+        "gadget",
+        json!({
+            "name": "B", "note": "red", "story": "a_b", "amount": "10.51", "qty": 2,
+            "due": "2026-03-02", "seen": "2026-03-02T12:00:00Z", "color": "Red", "tags": ["y"],
+            "maker_id": globex
+        }),
+    )
+    .await;
+    // C — все поля пустые; пустой список и пустая строка тоже считаются пустыми.
+    create("gadget", json!({ "name": "C", "note": "", "tags": [] })).await;
+    let binned = create("gadget", json!({ "name": "D", "note": "red", "qty": 1 })).await;
+    let (status, _) = call(&app, "DELETE", &format!("/api/records/gadget/{binned}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let list = |query: String| {
+        let app = &app;
+        async move {
+            let (status, body) = call(app, "GET", &format!("/api/records/gadget?{query}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            let names: Vec<&str> =
+                body["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+            assert_eq!(body["total"], names.len(), "{query}");
+            names.concat()
+        }
+    };
+
+    for (field, op, value, expected) in [
+        ("note", "contains", json!("RED"), "AB"),
+        ("note", "contains", json!("d d"), "A"),
+        ("note", "not_contains", json!("door"), "BC"),
+        ("note", "eq", json!("RED"), "B"),
+        ("note", "ne", json!("Red"), "AC"),
+        ("note", "starts_with", json!("red "), "A"),
+        ("note", "ends_with", json!("DOOR"), "A"),
+        ("note", "ends_with", json!("red"), "B"),
+        ("note", "empty", Value::Null, "C"),
+        ("note", "not_empty", Value::Null, "AB"),
+        ("name", "eq", json!("b"), "B"),
+        // Знаки шаблонов LIKE и кавычка — обычные символы.
+        ("story", "contains", json!("%"), "A"),
+        ("story", "contains", json!("_"), "B"),
+        ("story", "contains", json!("' OR true --"), ""),
+        ("amount", "eq", json!("10.5"), "A"),
+        ("amount", "eq", json!(10.51), "B"),
+        ("amount", "ne", json!("10.5"), "BC"),
+        ("amount", "gt", json!("10.5"), "B"),
+        ("amount", "gte", json!("10.5"), "AB"),
+        ("amount", "lt", json!("10.51"), "A"),
+        ("amount", "lte", json!("10.51"), "AB"),
+        ("amount", "empty", Value::Null, "C"),
+        // Целое поле можно сравнить и с дробным числом.
+        ("qty", "gt", json!("1.5"), "B"),
+        ("qty", "eq", json!(2), "B"),
+        ("active", "eq", json!(true), "A"),
+        ("active", "eq", json!(false), "BC"),
+        ("due", "eq", json!("2026-03-01"), "A"),
+        ("due", "ne", json!("2026-03-01"), "BC"),
+        ("due", "gt", json!("2026-03-01"), "B"),
+        ("due", "gte", json!("2026-03-01"), "AB"),
+        ("due", "lt", json!("2026-03-02"), "A"),
+        ("due", "lte", json!("2026-03-02"), "AB"),
+        ("due", "not_empty", Value::Null, "AB"),
+        ("seen", "eq", json!("2026-03-01"), "A"),
+        ("seen", "gt", json!("2026-03-01"), "B"),
+        ("seen", "empty", Value::Null, "C"),
+        ("color", "eq", json!("red"), "A"),
+        ("color", "ne", json!("red"), "BC"),
+        ("color", "in", json!(["red", "Red"]), "AB"),
+        ("color", "in", json!(["Red", "blue"]), "B"),
+        ("color", "not_in", json!(["red"]), "BC"),
+        ("color", "not_empty", Value::Null, "AB"),
+        ("tags", "in", json!(["x", "z"]), "A"),
+        ("tags", "in", json!(["y"]), "AB"),
+        ("tags", "not_in", json!(["x"]), "BC"),
+        ("tags", "empty", Value::Null, "C"),
+        ("tags", "not_empty", Value::Null, "AB"),
+        ("maker_id", "eq", json!(acme), "A"),
+        ("maker_id", "ne", json!(acme), "BC"),
+        ("maker_id", "empty", Value::Null, "C"),
+        ("id", "eq", json!(a), "A"),
+    ] {
+        let condition = if value.is_null() {
+            json!([{ "field": field, "op": op }])
+        } else {
+            json!([{ "field": field, "op": op, "value": value }])
+        };
+        assert_eq!(list(filter_param(condition.clone())).await, expected, "{condition}");
+    }
+
+    // Дата со временем делится на дни по поясу клиента: 22:30 UTC в Киеве — уже следующий день.
+    let first_of_march = filter_param(json!([{ "field": "seen", "op": "eq", "value": "2026-03-01" }]));
+    assert_eq!(list(format!("{first_of_march}&tz=Europe%2FKyiv")).await, "");
+    let second_of_march = filter_param(json!([{ "field": "seen", "op": "eq", "value": "2026-03-02" }]));
+    assert_eq!(list(format!("{second_of_march}&tz=Europe%2FKyiv")).await, "AB");
+
+    // Несколько условий; поиск по названию сужает результат при любой связке.
+    let conditions = json!([
+        { "field": "color", "op": "eq", "value": "red" },
+        { "field": "qty", "op": "eq", "value": 2 }
+    ]);
+    let logic = |logic: &str| {
+        format!("filter={}", percent_encode(&json!({ "logic": logic, "conditions": conditions }).to_string()))
+    };
+    assert_eq!(list(filter_param(conditions.clone())).await, "");
+    assert_eq!(list(logic("and")).await, "");
+    assert_eq!(list(logic("or")).await, "AB");
+    assert_eq!(list(format!("{}&q=a", logic("or"))).await, "A");
+    assert_eq!(list(filter_param(json!([]))).await, "ABC");
+    assert_eq!(list("filter=".to_string()).await, "ABC");
+    // `total` считает все подходящие записи, а не только страницу.
+    let uri = format!("/api/records/gadget?{}&limit=1&offset=1", logic("or"));
+    let (_, body) = call(&app, "GET", &uri, None).await;
+    assert_eq!((body["records"][0]["name"].as_str(), body["total"].as_i64()), (Some("B"), Some(2)));
+
+    for (condition, code) in [
+        (json!({ "field": "nope", "op": "eq", "value": "x" }), "unknown_field"),
+        (json!({ "field": "note\" IS NULL OR \"note", "op": "eq", "value": "x" }), "unknown_field"),
+        (json!({ "field": "note", "op": "gt", "value": "x" }), "invalid_filter"),
+        (json!({ "field": "note", "op": "in", "value": ["x"] }), "invalid_filter"),
+        (json!({ "field": "amount", "op": "contains", "value": "1" }), "invalid_filter"),
+        (json!({ "field": "active", "op": "empty" }), "invalid_filter"),
+        (json!({ "field": "active", "op": "eq", "value": "yes" }), "invalid_filter"),
+        (json!({ "field": "maker_id", "op": "contains", "value": "A" }), "invalid_filter"),
+        (json!({ "field": "tags", "op": "eq", "value": "x" }), "invalid_filter"),
+        (json!({ "field": "note", "op": "eq" }), "invalid_filter"),
+        (json!({ "field": "note", "op": "eq", "value": "" }), "invalid_filter"),
+        (json!({ "field": "note", "op": "eq", "value": ["x"] }), "invalid_filter"),
+        (json!({ "field": "note", "op": "empty", "value": "x" }), "invalid_filter"),
+        (json!({ "field": "color", "op": "in", "value": [] }), "invalid_filter"),
+        (json!({ "field": "color", "op": "in", "value": "red" }), "invalid_filter"),
+        (json!({ "field": "note", "op": "eq", "value": "x", "extra": 1 }), "invalid_filter"),
+        (json!({ "field": "amount", "op": "gt", "value": "abc" }), "invalid_value"),
+        (json!({ "field": "due", "op": "gt", "value": "2026-02-30" }), "invalid_value"),
+    ] {
+        let uri = format!("/api/records/gadget?{}", filter_param(json!([condition])));
+        let (status, body) = call(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{condition}: {body}");
+        assert_eq!(error_code(&body), code, "{condition}: {body}");
+    }
+    for query in ["filter=%7B".to_string(), "filter=%5B%5D".to_string(), format!("{first_of_march}&tz=Nowhere")] {
+        let (status, body) = call(&app, "GET", &format!("/api/records/gadget?{query}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    }
+}
+
+/// Границы периодов на датах, где легко ошибиться: концы месяца, квартала и года, воскресенье.
+#[sqlx::test(migrations = false)]
+async fn period_bounds(db: PgPool) {
+    for (today, period, first, last) in [
+        ("2026-03-31", "today", "2026-03-31", "2026-03-31"),
+        ("2026-03-01", "yesterday", "2026-02-28", "2026-02-28"),
+        ("2026-12-31", "tomorrow", "2027-01-01", "2027-01-01"),
+        // 2026-03-01 — воскресенье, последний день недели.
+        ("2026-03-01", "this_week", "2026-02-23", "2026-03-01"),
+        ("2026-03-02", "this_week", "2026-03-02", "2026-03-08"),
+        ("2026-03-01", "last_week", "2026-02-16", "2026-02-22"),
+        ("2026-03-01", "next_week", "2026-03-02", "2026-03-08"),
+        ("2026-03-31", "this_month", "2026-03-01", "2026-03-31"),
+        ("2026-03-31", "last_month", "2026-02-01", "2026-02-28"),
+        ("2028-01-31", "next_month", "2028-02-01", "2028-02-29"),
+        ("2026-05-31", "this_quarter", "2026-04-01", "2026-06-30"),
+        ("2026-01-01", "last_quarter", "2025-10-01", "2025-12-31"),
+        ("2026-12-31", "next_quarter", "2027-01-01", "2027-03-31"),
+        ("2026-12-31", "this_year", "2026-01-01", "2026-12-31"),
+        ("2026-01-01", "last_year", "2025-01-01", "2025-12-31"),
+        ("2026-01-01", "next_year", "2027-01-01", "2027-12-31"),
+        // Сегодняшний день — один из названного числа дней.
+        ("2026-03-07", "last_n_days:7", "2026-03-01", "2026-03-07"),
+        ("2026-03-07", "last_n_days:1", "2026-03-07", "2026-03-07"),
+        ("2026-12-31", "next_n_days:2", "2026-12-31", "2027-01-01"),
+        ("2026-12-31", "next_n_days:9999", "2026-12-31", "2054-05-16"),
+    ] {
+        let (start, end) = mycrm_server::filter::period_bounds(period, &format!("DATE '{today}'")).unwrap();
+        let found: (String, String) =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT ({start})::text, ({end} - 1)::text")))
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!((found.0.as_str(), found.1.as_str()), (first, last), "{period} on {today}");
+    }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn relative_dates_in_filters(db: PgPool) {
+    let app = test_app(&db).await;
+    let (status, body) =
+        call(&app, "POST", "/api/objects", Some(json!({ "name": "gadget", "label": "Gadget" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    for (name, kind) in [("due", "date"), ("seen", "datetime"), ("note", "text")] {
+        let field = json!({ "name": name, "type": kind, "label": name });
+        let (status, body) = call(&app, "POST", "/api/objects/gadget/fields", Some(field)).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
+    }
+    // Дни отсчитываются от сегодняшнего в Киеве; seen — полчаса после киевской полуночи,
+    // то есть по UTC ещё предыдущий день.
+    for (name, shift) in [("A", -2), ("B", -1), ("C", 0), ("D", 1), ("E", 2)] {
+        let (due, seen): (String, String) = sqlx::query_as(
+            "SELECT d::text, to_char((d + time '00:30') AT TIME ZONE 'Europe/Kyiv' AT TIME ZONE 'UTC',
+                                     'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+               FROM (SELECT (now() AT TIME ZONE 'Europe/Kyiv')::date + $1 AS d) s",
+        )
+        .bind(shift)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let body = json!({ "name": name, "due": due, "seen": seen, "note": "today" });
+        let (status, body) = call(&app, "POST", "/api/records/gadget", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, body) = call(&app, "POST", "/api/records/gadget", Some(json!({ "name": "Z" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let list = |condition: Value, time_zone: &'static str| {
+        let app = &app;
+        async move {
+            let uri = format!("/api/records/gadget?{}&tz={time_zone}", filter_param(json!([condition])));
+            let (status, body) = call(app, "GET", &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{condition}: {body}");
+            let names: Vec<&str> =
+                body["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+            names.concat()
+        }
+    };
+    for field in ["due", "seen"] {
+        for (op, value, expected) in [
+            ("eq", "today", "C"),
+            ("eq", "yesterday", "B"),
+            ("eq", "tomorrow", "D"),
+            ("eq", "last_n_days:2", "BC"),
+            ("eq", "next_n_days:2", "CD"),
+            ("ne", "last_n_days:2", "ADEZ"),
+            ("lt", "last_n_days:2", "A"),
+            ("lte", "last_n_days:2", "ABC"),
+            ("gt", "last_n_days:2", "DE"),
+            ("gte", "last_n_days:2", "BCDE"),
+            ("lt", "today", "AB"),
+            ("gte", "next_n_days:2", "CDE"),
+            ("gt", "next_n_days:2", "E"),
+        ] {
+            let condition = json!({ "field": field, "op": op, "value": value });
+            assert_eq!(list(condition.clone(), "Europe%2FKyiv").await, expected, "{condition}");
+        }
+        // Все пять дней не дальше двух от сегодняшнего, а значит, в этом году или в соседних.
+        let years = json!([
+            { "field": field, "op": "gte", "value": "last_year" }, { "field": field, "op": "lte", "value": "next_year" }
+        ]);
+        let uri = format!("/api/records/gadget?{}&tz=Europe%2FKyiv", filter_param(years));
+        assert_eq!(call(&app, "GET", &uri, None).await.1["total"], 5);
+    }
+
+    // Сегодняшний день — по поясу клиента: между этими поясами всегда не меньше суток.
+    let east: String = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'Pacific/Kiritimati')::date::text")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let body = json!({ "name": "Y", "due": east });
+    assert_eq!(call(&app, "POST", "/api/records/gadget", Some(body)).await.0, StatusCode::CREATED);
+    let today = json!({ "field": "due", "op": "eq", "value": "today" });
+    assert!(list(today.clone(), "Pacific%2FKiritimati").await.contains('Y'));
+    assert!(!list(today.clone(), "Pacific%2FPago_Pago").await.contains('Y'));
+
+    // В других полях это обычный текст.
+    assert_eq!(list(json!({ "field": "note", "op": "eq", "value": "today" }), "UTC").await, "ABCDE");
+
+    for value in [
+        "this_decade", "some_week", "week", "this_", "Today", "now", "infinity", "last_n_days", "last_n_days:",
+        "last_n_days:0", "last_n_days:-1", "last_n_days:10000", "last_n_days:1.5", "last_n_weeks:2", "this_week:2",
+        "today'",
+    ] {
+        let condition = json!({ "field": "due", "op": "eq", "value": value });
+        let uri = format!("/api/records/gadget?{}", filter_param(json!([condition])));
+        let (status, body) = call(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}: {body}");
+        assert_eq!((error_code(&body), &body["error"]["field"]), ("invalid_filter", &json!("due")), "{value}: {body}");
+        // Представление с негодным периодом не сохраняется.
+        let view = json!({ "label": "x", "filter": { "conditions": [condition] } });
+        let (status, body) = call(&app, "POST", "/api/objects/gadget/views", Some(view)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}: {body}");
+    }
+
+    // Представление хранит сам период, а не даты, в которые он превратился.
+    let conditions = json!({ "conditions": [{ "field": "due", "op": "lt", "value": "this_quarter" }] });
+    let view = json!({ "label": "Overdue", "filter": conditions });
+    let (status, body) = call(&app, "POST", "/api/objects/gadget/views", Some(view)).await;
+    assert_eq!((status, &body["filter"]), (StatusCode::CREATED, &conditions), "{body}");
+}
+
+/// Названия записей, отобранных условиями, в порядке Name.
+async fn filtered(u: &Users, who: &str, object: &str, conditions: Value) -> String {
+    let uri = format!("records/{object}?{}&tz=UTC", filter_param(conditions.clone()));
+    let body = u.ok(who, "GET", &uri, None).await;
+    let names: Vec<&str> =
+        body["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(body["total"], names.len(), "{conditions}");
+    names.join(",")
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn filters_by_related_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let holding = u.create("root", "account", json!({ "name": "Holding", "industry": "Energy" })).await;
+    let acme = u
+        .create(
+            "root",
+            "account",
+            json!({ "name": "Acme", "industry": "Banking", "annual_revenue": 2000000, "parent_id": holding }),
+        )
+        .await;
+    let plain = u.create("dana", "account", json!({ "name": "Plain" })).await;
+    let binned = u.create("root", "account", json!({ "name": "Binned", "industry": "Banking" })).await;
+    for (name, account) in
+        [("A", Some(&acme)), ("B", Some(&acme)), ("C", Some(&plain)), ("D", Some(&binned)), ("E", None)]
+    {
+        u.create("root", "contact", json!({ "last_name": name, "account_id": account })).await;
+    }
+    u.ok("root", "DELETE", &format!("records/account/{binned}"), None).await;
+
+    for (field, op, value, expected) in [
+        ("account_id.industry", "eq", json!("Banking"), "A,B"),
+        // Отрицание подходит и тем, у кого связанной записи нет или она в корзине.
+        ("account_id.industry", "ne", json!("Banking"), "C,D,E"),
+        ("account_id.industry", "in", json!(["Banking", "Energy"]), "A,B"),
+        ("account_id.industry", "not_in", json!(["Banking"]), "C,D,E"),
+        ("account_id.industry", "empty", Value::Null, "C,D,E"),
+        ("account_id.industry", "not_empty", Value::Null, "A,B"),
+        ("account_id.name", "contains", json!("LAI"), "C"),
+        ("account_id.name", "not_contains", json!("acme"), "C,D,E"),
+        ("account_id.name", "empty", Value::Null, "D,E"),
+        ("account_id.annual_revenue", "gt", json!(1000000), "A,B"),
+        ("account_id.created_date", "eq", json!("last_n_days:2"), "A,B,C"),
+        ("account_id.parent_id", "eq", json!(holding), "A,B"),
+        ("account_id.owner_id", "eq", json!(u.ids["dana"]), "C"),
+        ("account_id.owner_id", "me", Value::Null, "A,B"),
+        ("owner_id.username", "eq", json!("root"), "A,B,C,D,E"),
+        ("owner_id.is_admin", "eq", json!(false), ""),
+    ] {
+        let condition = if value.is_null() {
+            json!([{ "field": field, "op": op }])
+        } else {
+            json!([{ "field": field, "op": op, "value": value }])
+        };
+        assert_eq!(filtered(&u, "root", "contact", condition.clone()).await, expected, "{condition}");
+    }
+    // Ссылка объекта на самого себя.
+    let parent = json!([{ "field": "parent_id.industry", "op": "eq", "value": "Energy" }]);
+    assert_eq!(filtered(&u, "root", "account", parent).await, "Acme");
+    // Разные связи и собственное поле вместе; поиск и страницы работают как обычно.
+    let several = json!([
+        { "field": "account_id.industry", "op": "eq", "value": "Banking" },
+        { "field": "owner_id.username", "op": "eq", "value": "root" },
+        { "field": "account_id.name", "op": "eq", "value": "acme" },
+        { "field": "last_name", "op": "ne", "value": "B" }
+    ]);
+    assert_eq!(filtered(&u, "root", "contact", several.clone()).await, "A");
+    let either = json!({ "logic": "or", "conditions": [
+        { "field": "account_id.industry", "op": "eq", "value": "Banking" },
+        { "field": "last_name", "op": "eq", "value": "E" }
+    ]});
+    let uri = format!("records/contact?filter={}&sort=-name&limit=1&offset=1", percent_encode(&either.to_string()));
+    let body = u.ok("root", "GET", &uri, None).await;
+    assert_eq!((&body["records"][0]["name"], &body["total"]), (&json!("B"), &json!(3)));
+    let body = u.ok("root", "GET", &format!("{uri}&q=a"), None).await;
+    assert_eq!(body["total"], 1);
+
+    for field in [
+        "account_id.nope", "nope.name", "last_name.name", "account_id.", ".name", "account_id.owner_id.name",
+        "account_id.name\" IS NULL OR \"name",
+    ] {
+        let uri = format!("records/contact?{}", filter_param(json!([{ "field": field, "op": "eq", "value": "x" }])));
+        assert_eq!(u.refused("root", "GET", &uri, None, "unknown_field").await, field);
+    }
+    let bad = filter_param(json!([{ "field": "account_id.industry", "op": "gt", "value": "x" }]));
+    let field = u.refused("root", "GET", &format!("records/contact?{bad}"), None, "invalid_filter").await;
+    assert_eq!(field, "account_id.industry");
+
+    // Представление хранит такое условие и проверяет его.
+    let view = |field: &str| json!({ "label": field, "filter": { "conditions": [{ "field": field, "op": "not_empty" }] } });
+    let saved = u.ok("dana", "POST", "objects/contact/views", Some(view("account_id.industry"))).await;
+    assert_eq!(saved["filter"]["conditions"][0]["field"], "account_id.industry");
+    let path = format!("objects/contact/views/{}", saved["id"].as_str().unwrap());
+    u.ok("dana", "PUT", &path, Some(view("owner_id.name"))).await;
+    u.refused("dana", "PUT", &path, Some(view("account_id.nope")), "unknown_field").await;
+    u.refused("dana", "POST", "objects/contact/views", Some(view("account_id.nope")), "unknown_field").await;
+
+    // И запросы из триггеров.
+    let source = "const a = db.query('contact', { where: { 'account_id.industry': 'Banking' }, \
+                  filter: [{ field: 'account_id.name', op: 'eq', value: 'acme' }] }); \
+                  console.log(a.map(c => c.name)); console.log(db.count('contact', { where: { 'account_id.name': null } }));";
+    let body = json!({ "timing": "before", "event": "insert", "source": source, "values": { "name": "X" } });
+    let answer = u.ok("root", "POST", "objects/account/triggers/test", Some(body)).await;
+    let log = [&answer["log"][0]["text"], &answer["log"][1]["text"]];
+    assert_eq!(log, [&json!(r#"["A","B"]"#), &json!("2")], "{answer}");
+}
+
+/// Фильтр не выдаёт того, чего пользователь не видит в самих связанных записях.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn related_filters_follow_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let secret = u.create("root", "account", json!({ "name": "Secret", "industry": "Banking" })).await;
+    let own = u.create("dana", "account", json!({ "name": "Own", "industry": "Banking" })).await;
+    u.create("root", "contact", json!({ "last_name": "A", "account_id": secret })).await;
+    u.create("root", "contact", json!({ "last_name": "B", "account_id": own })).await;
+    let banks = json!([{ "field": "account_id.industry", "op": "eq", "value": "Banking" }]);
+    let others = json!([{ "field": "account_id.industry", "op": "ne", "value": "Banking" }]);
+    assert_eq!(filtered(&u, "dana", "contact", banks.clone()).await, "A,B");
+
+    u.share("account", "private").await;
+    assert_eq!(filtered(&u, "dana", "contact", banks.clone()).await, "B");
+    // Невидимая компания неотличима от отсутствующей, что бы в ней ни было.
+    assert_eq!(filtered(&u, "dana", "contact", others.clone()).await, "A");
+    assert_eq!(filtered(&u, "dana", "contact", json!([{ "field": "account_id.name", "op": "empty" }])).await, "A");
+    assert_eq!(filtered(&u, "root", "contact", banks.clone()).await, "A,B");
+
+    // Связанная запись может сама быть дочерней: тогда её видимость решает главная.
+    let product = u.create("root", "product", json!({ "name": "Gadget" })).await;
+    let book = u.create("root", "pricebook", json!({ "name": "Retail" })).await;
+    let entry = json!({ "pricebook_id": book, "product_id": product, "unit_price": 10 });
+    let entry = u.create("root", "pricebook_entry", entry).await;
+    let deal = json!({ "name": "Deal", "stage": "Prospecting", "close_date": "2027-01-01" });
+    let deal = u.create("dana", "opportunity", deal).await;
+    let line = json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": 1 });
+    u.create("root", "opportunity_product", line).await;
+    let priced = json!([{ "field": "pricebook_entry_id.unit_price", "op": "eq", "value": 10 }]);
+    assert!(!filtered(&u, "dana", "opportunity_product", priced.clone()).await.is_empty());
+    u.ok("root", "POST", "objects/product/owner", None).await;
+    u.share("product", "private").await;
+    assert_eq!(filtered(&u, "dana", "opportunity_product", priced.clone()).await, "");
+    assert!(!filtered(&u, "root", "opportunity_product", priced).await.is_empty());
+
+    // Без права читать объект отбор по его полям — отказ, а не неполный список.
+    u.give_role("eve", "Contacts only", json!({ "contact": { "read": true } })).await;
+    let uri = format!("records/contact?{}", filter_param(banks.clone()));
+    assert_eq!(u.refused("eve", "GET", &uri, None, "forbidden").await, "account_id.industry");
+    let view = json!({ "label": "Banks", "filter": { "conditions": banks } });
+    u.refused("eve", "POST", "objects/contact/views", Some(view), "forbidden").await;
+    // Пользователей видят все.
+    let by_owner = json!([{ "field": "owner_id.username", "op": "eq", "value": "root" }]);
+    assert_eq!(filtered(&u, "eve", "contact", by_owner).await, "A,B");
+}
+
+/// Названия записей списка по порядку.
+async fn listed(u: &Users, who: &str, object: &str, query: &str) -> String {
+    let body = u.ok(who, "GET", &format!("records/{object}?{query}"), None).await;
+    let names: Vec<&str> =
+        body["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    names.join(",")
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn related_columns_and_order(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let holding = u.create("root", "account", json!({ "name": "Holding", "industry": "Energy" })).await;
+    let acme = u
+        .create(
+            "root",
+            "account",
+            json!({ "name": "acme", "industry": "Banking", "annual_revenue": 100.5, "parent_id": holding }),
+        )
+        .await;
+    let plain = u.create("dana", "account", json!({ "name": "Plain", "annual_revenue": 20 })).await;
+    let binned = u.create("root", "account", json!({ "name": "Binned", "industry": "Apparel" })).await;
+    for (name, account) in
+        [("A", Some(&plain)), ("B", Some(&acme)), ("C", Some(&holding)), ("D", Some(&binned)), ("E", None)]
+    {
+        u.create("root", "contact", json!({ "last_name": name, "account_id": account })).await;
+    }
+    u.ok("root", "DELETE", &format!("records/account/{binned}"), None).await;
+
+    // Поля связанных записей приходят рядом с собственными, типы — как у самой записи.
+    let fields = "account_id.industry,account_id.annual_revenue,account_id.parent_id,owner_id.is_admin";
+    let body = u.ok("root", "GET", &format!("records/contact?include={fields}"), None).await;
+    let values = |index: usize| {
+        let record = &body["records"][index];
+        fields.split(',').map(|f| record.get(f).unwrap().clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(values(0), [Value::Null, json!(20.0), Value::Null, json!(true)]);
+    assert_eq!(values(1), [json!("Banking"), json!(100.50), json!(holding), json!(true)]);
+    // Запись в корзине — как будто её нет.
+    assert_eq!(values(3), [Value::Null, Value::Null, Value::Null, json!(true)]);
+    assert_eq!(values(4), [Value::Null, Value::Null, Value::Null, json!(true)]);
+    assert_eq!((&body["records"][1]["last_name"], &body["total"]), (&json!("B"), &json!(5)));
+    let body = u.ok("root", "GET", "records/contact", None).await;
+    assert!(body["records"][0].get("account_id.industry").is_none());
+
+    // Полей больше, чем помещается в один вызов функции базы.
+    let account = u.ok("root", "GET", "objects/account", None).await;
+    let every: Vec<String> = account["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| format!("account_id.{}", f["name"].as_str().unwrap()))
+        .collect();
+    let many = every.join(",");
+    assert!(every.len() * 5 > 100);
+    let body = u.ok("root", "GET", &format!("records/contact?include={many},{many},{many},{many},{many}"), None).await;
+    for name in &every {
+        assert!(body["records"][1].get(name).is_some(), "{name}");
+    }
+
+    for (sort, expected) in [
+        ("account_id.industry", "B,C,A,D,E"),
+        ("-account_id.industry", "C,B,A,D,E"),
+        ("account_id.annual_revenue", "A,B,C,D,E"),
+        ("-account_id.annual_revenue", "B,A,C,D,E"),
+        // Ссылка — по названию записи за ней, без учёта регистра.
+        ("account_id", "B,C,A,D,E"),
+        ("-account_id", "A,C,B,D,E"),
+        ("account_id.name", "B,C,A,D,E"),
+        ("account_id.parent_id", "B,A,C,D,E"),
+        ("account_id.owner_id", "A,B,C,D,E"),
+        ("-account_id.owner_id", "B,C,A,D,E"),
+    ] {
+        assert_eq!(listed(&u, "root", "contact", &format!("sort={sort}")).await, expected, "{sort}");
+    }
+    // Вместе с отбором, поиском и страницами; одна связь нужна сразу для всего.
+    let banks = json!([{ "field": "account_id.industry", "op": "not_empty" }]);
+    let uri = format!(
+        "records/contact?{}&sort=-account_id.industry&include=account_id.industry&limit=1&offset=1",
+        filter_param(banks)
+    );
+    let body = u.ok("root", "GET", &uri, None).await;
+    assert_eq!((&body["records"][0]["account_id.industry"], &body["total"]), (&json!("Banking"), &json!(2)));
+
+    for field in ["account_id.nope", "nope.name", "last_name.name", "nope", "account_id.owner_id.name", "account_id.", "x'"] {
+        for parameter in ["include", "sort"] {
+            let uri = format!("records/contact?{parameter}={}", percent_encode(field));
+            assert_eq!(u.refused("root", "GET", &uri, None, "unknown_field").await, field, "{parameter}");
+        }
+    }
+
+    // Представление хранит и такие колонки, и такой порядок.
+    let view = |sort: &str, column: &str| json!({ "label": "Mine", "sort": sort, "columns": ["name", column] });
+    let saved =
+        u.ok("dana", "POST", "objects/contact/views", Some(view("-account_id.industry", "account_id.industry"))).await;
+    assert_eq!(saved["sort"], "-account_id.industry");
+    assert_eq!(saved["columns"], json!(["name", "account_id.industry"]));
+    let path = format!("objects/contact/views/{}", saved["id"].as_str().unwrap());
+    for (sort, column) in [("account_id.nope", "phone"), ("name", "account_id.nope"), ("name", "phone.name")] {
+        u.refused("dana", "PUT", &path, Some(view(sort, column)), "unknown_field").await;
+    }
+    let twice = json!({ "label": "Mine", "columns": ["account_id.industry", "account_id.industry"] });
+    u.refused("dana", "PUT", &path, Some(twice), "validation_failed").await;
+
+    // Запросы из триггеров сортируются так же.
+    let source = "console.log(db.query('contact', { sort: '-account_id.industry' }).map(c => c.name));";
+    let body = json!({ "timing": "before", "event": "insert", "source": source, "values": { "name": "X" } });
+    let answer = u.ok("root", "POST", "objects/account/triggers/test", Some(body)).await;
+    assert_eq!(answer["log"][0]["text"], r#"["C","B","A","D","E"]"#, "{answer}");
+}
+
+/// Ни колонка, ни порядок не выдают того, чего пользователь не видит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn related_columns_follow_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let zeta = u.create("dana", "account", json!({ "name": "Zeta", "industry": "Banking" })).await;
+    let secret = u.create("root", "account", json!({ "name": "Alpha", "industry": "Apparel" })).await;
+    u.create("root", "contact", json!({ "last_name": "A", "account_id": secret })).await;
+    u.create("root", "contact", json!({ "last_name": "B", "account_id": zeta })).await;
+    let list = "records/contact?include=account_id.industry,account_id.name&sort=name";
+    assert_eq!(listed(&u, "dana", "contact", "sort=account_id").await, "A,B");
+
+    u.share("account", "private").await;
+    let body = u.ok("dana", "GET", list, None).await;
+    assert_eq!(body["total"], 2);
+    let first = &body["records"][0];
+    assert_eq!((&first["account_id.industry"], &first["account_id.name"]), (&Value::Null, &Value::Null));
+    assert_eq!(body["records"][1]["account_id.industry"], "Banking");
+    // Невидимая компания идёт в конце при любом порядке, как пустая.
+    for sort in ["account_id", "-account_id", "account_id.industry", "-account_id.industry"] {
+        assert_eq!(listed(&u, "dana", "contact", &format!("sort={sort}")).await, "B,A", "{sort}");
+    }
+    assert_eq!(listed(&u, "root", "contact", "sort=account_id").await, "A,B");
+
+    u.give_role("eve", "Contacts only", json!({ "contact": { "read": true } })).await;
+    for (query, field) in [
+        ("include=account_id.industry", "account_id.industry"),
+        ("sort=-account_id.industry", "account_id.industry"),
+        ("sort=account_id", "account_id"),
+    ] {
+        let uri = format!("records/contact?{query}");
+        assert_eq!(u.refused("eve", "GET", &uri, None, "forbidden").await, field);
+    }
+    let view = json!({ "label": "Banks", "columns": ["name", "account_id.industry"] });
+    u.refused("eve", "POST", "objects/contact/views", Some(view), "forbidden").await;
+    assert_eq!(listed(&u, "eve", "contact", "include=owner_id.username&sort=owner_id").await, "A,B");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn list_views(db: PgPool) {
+    let app = anonymous_app(&db);
+    let admin_id = user_with_password(&db, "root", "admin password").await;
+    as_system(&db, "UPDATE crm.app_user SET is_admin = true WHERE id = $1", &admin_id).await;
+    user_with_password(&db, "dana", "correct horse").await;
+    user_with_password(&db, "eve", "correct horse").await;
+    let admin = sign_in(&app, "root", "admin password").await;
+    let dana = sign_in(&app, "dana", "correct horse").await;
+    let eve = sign_in(&app, "eve", "correct horse").await;
+    let call_as = |cookie: &str, method: &'static str, path: &str, body: Option<Value>| {
+        let app = app.clone();
+        let cookie = cookie.to_string();
+        let uri = format!("/api/objects/{path}");
+        async move {
+            let (status, _, body) = call_with(&app, method, &uri, body, &[("cookie", &cookie)]).await;
+            (status, body)
+        }
+    };
+    let labels = |cookie: &str, object: &str| {
+        let request = call_as(cookie, "GET", &format!("{object}/views"), None);
+        async move {
+            let (status, body) = request.await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let mark = |v: &Value, key: &str, mark: &'static str| if v[key] == true { mark } else { "" };
+            let views: Vec<String> = body["views"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| {
+                    let label = v["label"].as_str().unwrap();
+                    format!(
+                        "{label}{}{}{}",
+                        mark(v, "shared", " shared"),
+                        mark(v, "default", " default"),
+                        mark(v, "editable", " editable")
+                    )
+                })
+                .collect();
+            views.join(", ")
+        }
+    };
+
+    // Лиды открываются без конвертированных; менять общее может только администратор.
+    assert_eq!(labels(&dana, "lead").await, "Open Leads shared default");
+    assert_eq!(labels(&admin, "lead").await, "Open Leads shared default editable");
+    assert_eq!(labels(&dana, "account").await, "");
+
+    // Личное представление видит только владелец.
+    let filter = json!({ "logic": "or", "conditions": [
+        { "field": "industry", "op": "in", "value": ["Banking"] },
+        { "field": "owner_id", "op": "me" }
+    ] });
+    let body = json!({
+        "label": "  My banks ", "filter": filter, "sort": "-annual_revenue", "columns": ["name", "industry"]
+    });
+    let (status, banks) = call_as(&dana, "POST", "account/views", Some(body.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{banks}");
+    assert_eq!(banks["label"], "My banks");
+    assert_eq!((&banks["filter"], &banks["sort"]), (&filter, &json!("-annual_revenue")));
+    assert_eq!(banks["columns"], json!(["name", "industry"]));
+    assert_eq!((&banks["shared"], &banks["default"], &banks["editable"]), (&json!(false), &json!(false), &json!(true)));
+    let banks = format!("account/views/{}", banks["id"].as_str().unwrap());
+    assert_eq!(labels(&dana, "account").await, "My banks editable");
+    for other in [&eve, &admin] {
+        assert_eq!(labels(other, "account").await, "");
+        for (method, body) in [("PUT", Some(json!({ "label": "Taken over" }))), ("DELETE", None)] {
+            let (status, answer) = call_as(other, method, &banks, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}: {answer}");
+        }
+    }
+
+    // Общие — только от администратора; личное общим тоже делает только он.
+    let shared = json!({ "label": "All of us", "shared": true });
+    let (status, _) = call_as(&dana, "POST", "account/views", Some(shared.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call_as(&dana, "PUT", &banks, Some(shared.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, us) = call_as(&admin, "POST", "account/views", Some(shared)).await;
+    assert_eq!(status, StatusCode::CREATED, "{us}");
+    assert_eq!(
+        (&us["filter"], &us["sort"], &us["columns"]),
+        (&json!({ "conditions": [] }), &json!("name"), &Value::Null)
+    );
+    let us = format!("account/views/{}", us["id"].as_str().unwrap());
+    assert_eq!(labels(&dana, "account").await, "All of us shared, My banks editable");
+    for (method, body) in [("PUT", Some(json!({ "label": "Mine now" }))), ("DELETE", None)] {
+        let (status, answer) = call_as(&dana, method, &us, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {answer}");
+    }
+
+    // По умолчанию — одно на объект: новое сменяет прежнее.
+    let (status, _) =
+        call_as(&admin, "PUT", &us, Some(json!({ "label": "All of us", "shared": true, "default": true }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let second = json!({ "label": "Big ones", "shared": true, "default": true });
+    let (status, big) = call_as(&admin, "POST", "account/views", Some(second)).await;
+    assert_eq!(status, StatusCode::CREATED, "{big}");
+    assert_eq!(labels(&eve, "account").await, "All of us shared, Big ones shared default");
+    let (status, _) =
+        call_as(&admin, "PUT", &us, Some(json!({ "label": "All of us", "shared": true, "default": true }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(labels(&eve, "account").await, "All of us shared default, Big ones shared");
+    assert_eq!(labels(&eve, "lead").await, "Open Leads shared default", "other objects keep theirs");
+
+    // Переставшее быть общим становится личным того, кто это сделал.
+    let big = format!("account/views/{}", big["id"].as_str().unwrap());
+    let (status, body) = call_as(&admin, "PUT", &big, Some(json!({ "label": "Big ones" }))).await;
+    assert_eq!((status, &body["shared"]), (StatusCode::OK, &json!(false)), "{body}");
+    assert_eq!(labels(&eve, "account").await, "All of us shared default");
+    assert_eq!(labels(&admin, "account").await, "All of us shared default editable, Big ones editable");
+
+    // Замена целиком: чего нет в запросе, возвращается к умолчанию.
+    let (status, body) = call_as(&dana, "PUT", &banks, Some(json!({ "label": "Mine" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((&body["label"], &body["sort"], &body["columns"]), (&json!("Mine"), &json!("name"), &Value::Null));
+
+    // Имя не повторяется среди своих, но может совпасть с общим.
+    let (status, body) = call_as(&dana, "POST", "account/views", Some(json!({ "label": "MINE" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!((error_code(&body), &body["error"]["field"]), ("duplicate_value", &json!("label")));
+    let (status, body) = call_as(&dana, "POST", "account/views", Some(json!({ "label": "All of us" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call_as(&dana, "PUT", &banks, Some(json!({ "label": "all of us" }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let condition = |field: &str, op: &str| json!({ "conditions": [{ "field": field, "op": op }] });
+    for (body, code, field) in [
+        (json!({ "label": "  " }), "validation_failed", json!("label")),
+        (json!({ "label": "x".repeat(81) }), "validation_failed", json!("label")),
+        (json!({ "label": "x", "default": true }), "validation_failed", json!("default")),
+        (json!({ "label": "x", "filter": { "conditions": 1 } }), "invalid_filter", Value::Null),
+        (json!({ "label": "x", "filter": condition("nope", "empty") }), "unknown_field", json!("nope")),
+        (json!({ "label": "x", "filter": condition("name", "me") }), "invalid_filter", json!("name")),
+        (json!({ "label": "x", "filter": condition("parent_id", "me") }), "invalid_filter", json!("parent_id")),
+        (json!({ "label": "x", "sort": "-nope" }), "unknown_field", json!("nope")),
+        (json!({ "label": "x", "columns": [] }), "validation_failed", json!("columns")),
+        (json!({ "label": "x", "columns": ["name", "nope"] }), "unknown_field", json!("nope")),
+        (json!({ "label": "x", "columns": ["name", "name"] }), "validation_failed", json!("name")),
+        (json!({ "label": "x", "owner_id": "x" }), "invalid_body", Value::Null),
+    ] {
+        let (_, answer) = call_as(&admin, "POST", "account/views", Some(body.clone())).await;
+        assert_eq!((error_code(&answer), &answer["error"]["field"]), (code, &field), "{body}: {answer}");
+    }
+
+    // Представление принадлежит своему объекту.
+    let elsewhere = banks.replace("account/", "contact/");
+    let (status, _) = call_as(&dana, "DELETE", &elsewhere, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call_as(&dana, "DELETE", "account/views/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call_as(&dana, "DELETE", &banks, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(labels(&dana, "account").await, "All of us shared default, All of us editable");
+
+    // «is me» — каждый видит свои записи по одному и тому же фильтру.
+    for (cookie, name) in [(&dana, "Of Dana"), (&eve, "Of Eve")] {
+        let record = Some(json!({ "name": name }));
+        let (status, _, body) =
+            call_with(&app, "POST", "/api/records/account", record, &[("cookie", cookie)]).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let uri = format!("/api/records/account?{}", filter_param(json!([{ "field": "owner_id", "op": "me" }])));
+        let (_, _, body) = call_with(&app, "GET", &uri, None, &[("cookie", cookie)]).await;
+        assert_eq!((&body["total"], &body["records"][0]["name"]), (&json!(1), &json!(name)), "{body}");
+    }
+    let uri = format!(
+        "/api/records/account?{}",
+        filter_param(json!([{ "field": "owner_id", "op": "me", "value": "x" }]))
+    );
+    let (_, _, body) = call_with(&app, "GET", &uri, None, &[("cookie", &dana)]).await;
+    assert_eq!(error_code(&body), "invalid_filter");
+}
+
+/// Страница формы шаблона `one_column` с блоками области main — тело PUT.
+fn one_column(blocks: Value) -> Option<Value> {
+    Some(json!({ "page": { "template": "one_column", "regions": { "main": blocks } } }))
+}
+
+/// Секции и списки страницы в порядке обхода: области header, main, side; блоки
+/// вкладок — на месте своего набора.
+fn page_blocks(layout: &Value) -> Vec<&Value> {
+    let mut found = Vec::new();
+    for region in ["header", "main", "side"] {
+        for block in layout["page"]["regions"][region].as_array().into_iter().flatten() {
+            if block["type"] == "tabs" {
+                for tab in block["tabs"].as_array().unwrap() {
+                    found.extend(tab["blocks"].as_array().unwrap());
+                }
+            } else {
+                found.push(block);
+            }
+        }
+    }
+    found
+}
+
+/// Поля формы по секциям: `Details: name, industry? | More: phone`; знак вопроса — у поля или секции есть условие.
+fn form_text(layout: &Value) -> String {
+    let mark = |v: &Value| if v["visibility"].is_null() { "" } else { "?" };
+    page_blocks(layout)
+        .into_iter()
+        .filter(|b| b["type"] == "section")
+        .map(|s| {
+            let fields: Vec<String> = s["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| format!("{}{}", f["field"].as_str().unwrap(), mark(f)))
+                .collect();
+            format!("{}{}/{}: {}", s["label"].as_str().unwrap(), mark(s), s["columns"], fields.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Устройство страницы одной строкой:
+/// `header: S(Main) / main: T[details](details: S(More); related?: L(contact.account_id)) / side: `;
+/// S — секция, L — список, T[default] — набор вкладок (`-` — без default), `?` — у вкладки есть условия.
+fn outline(layout: &Value) -> String {
+    let leaf = |b: &Value| match b["type"].as_str().unwrap() {
+        "section" => format!("S({})", b["label"].as_str().unwrap()),
+        "related_list" => format!("L({}.{})", b["object"].as_str().unwrap(), b["field"].as_str().unwrap()),
+        other => panic!("unexpected block {other}"),
+    };
+    let regions = layout["page"]["regions"].as_object().unwrap();
+    ["header", "main", "side"]
+        .into_iter()
+        .filter(|region| regions.contains_key(*region))
+        .map(|region| {
+            let blocks: Vec<String> = regions[region]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    if b["type"] != "tabs" {
+                        return leaf(b);
+                    }
+                    let tabs: Vec<String> = b["tabs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|t| {
+                            let mark = if t["visibility"].is_null() { "" } else { "?" };
+                            let inner: Vec<String> = t["blocks"].as_array().unwrap().iter().map(leaf).collect();
+                            format!("{}{mark}: {}", t["id"].as_str().unwrap(), inner.join("; "))
+                        })
+                        .collect();
+                    format!("T[{}]({})", b["default"].as_str().unwrap_or("-"), tabs.join("; "))
+                })
+                .collect();
+            format!("{region}: {}", blocks.join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn record_layouts(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let path = "objects/account/layout";
+
+    // Пока форму не настроили, её нет: клиент строит стандартную.
+    assert_eq!(u.ok("dana", "GET", path, None).await, json!({ "layout": null }));
+
+    let banking = json!({ "conditions": [{ "field": "industry", "op": "eq", "value": "Banking" }] });
+    let body = one_column(json!([
+        { "type": "section", "label": "  Main  ", "columns": 2, "fields": [
+            { "field": "name" },
+            { "field": "industry", "visibility": { "conditions": [] } },
+            { "field": "annual_revenue", "visibility": banking },
+        ] },
+        { "type": "section", "label": "Mine", "columns": 1, "fields": [{ "field": "phone", "visibility": null }],
+          "visibility": { "logic": "or", "conditions": [
+              { "field": "owner_id", "op": "me" },
+              { "field": "created_date", "op": "eq", "value": "this_month" },
+          ] } },
+        { "type": "section", "label": "Empty", "fields": [] },
+    ]));
+
+    // Настраивает администратор, видит всякий, кто читает записи объекта.
+    u.refused("dana", "PUT", path, body.clone(), "forbidden").await;
+    u.refused("dana", "DELETE", path, None, "forbidden").await;
+    let saved = u.ok("root", "PUT", path, body.clone()).await;
+    assert_eq!(
+        form_text(&saved["layout"]),
+        "Main/2: name, industry, annual_revenue? | Mine?/1: phone | Empty/2: "
+    );
+    assert_eq!(saved["layout"]["last_modified_by"], "root");
+    assert!(saved["layout"]["last_modified_date"].is_string());
+    let main = &saved["layout"]["page"]["regions"]["main"];
+    assert_eq!(main[0]["fields"][2]["visibility"], banking);
+    assert_eq!(main[1]["visibility"]["logic"], "or");
+    assert_eq!(saved["layout"]["page"]["template"], "one_column");
+    assert_eq!(u.ok("dana", "GET", path, None).await, saved);
+    // У других объектов форма осталась стандартной.
+    assert_eq!(u.ok("dana", "GET", "objects/contact/layout", None).await["layout"], Value::Null);
+
+    // Форма заменяется целиком.
+    let simple = one_column(json!([{ "type": "section", "label": "Only", "columns": 3, "fields": [{ "field": "name" }] }]));
+    let replaced = u.ok("root", "PUT", path, simple.clone()).await;
+    assert_eq!(form_text(&replaced["layout"]), "Only/3: name");
+
+    // Новое поле объекта встаёт в конец первой секции; системные и чужие — нет.
+    let field = json!({ "name": "tier", "type": "picklist", "label": "Tier" });
+    u.ok("root", "POST", "objects/account/fields", Some(field)).await;
+    let field = json!({ "name": "nickname", "type": "text", "label": "Nickname" });
+    u.ok("root", "POST", "objects/contact/fields", Some(field)).await;
+    assert_eq!(form_text(&u.ok("eve", "GET", path, None).await["layout"]), "Only/3: name, tier");
+
+    // Негодные формы.
+    let section = |extra: Value| {
+        let mut section = json!({ "type": "section", "label": "S", "fields": [{ "field": "name" }] });
+        section.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        one_column(json!([section]))
+    };
+    let rejected = [
+        (one_column(json!([])), "validation_failed", Value::Null),
+        (section(json!({ "label": "   " })), "validation_failed", Value::Null),
+        (section(json!({ "label": "x".repeat(81) })), "validation_failed", Value::Null),
+        (section(json!({ "columns": 0 })), "validation_failed", Value::Null),
+        (section(json!({ "columns": 4 })), "validation_failed", Value::Null),
+        (section(json!({ "fields": [{ "field": "nope" }] })), "unknown_field", json!("nope")),
+        (
+            section(json!({ "fields": [{ "field": "name" }, { "field": "phone" }, { "field": "name" }] })),
+            "validation_failed",
+            json!("name"),
+        ),
+        // Условия видимости проверяются так же, как условия списка.
+        (
+            section(json!({ "visibility": { "conditions": [{ "field": "nope", "op": "eq", "value": "x" }] } })),
+            "unknown_field",
+            json!("nope"),
+        ),
+        (
+            section(json!({ "visibility": { "conditions": [{ "field": "name", "op": "gt", "value": "x" }] } })),
+            "invalid_filter",
+            json!("name"),
+        ),
+        (
+            section(json!({ "fields": [{ "field": "name", "visibility": {
+                "conditions": [{ "field": "created_date", "op": "eq", "value": "this_decade" }] } }] })),
+            "invalid_filter",
+            json!("created_date"),
+        ),
+        (section(json!({ "visibility": { "rules": [] } })), "invalid_filter", Value::Null),
+        // Только поля самой записи: связанных записей у формы под рукой нет.
+        (
+            section(json!({ "visibility": {
+                "conditions": [{ "field": "owner_id.username", "op": "eq", "value": "dana" }] } })),
+            "invalid_filter",
+            json!("owner_id.username"),
+        ),
+    ];
+    for (body, code, field) in rejected {
+        let (status, answer) = u.call("root", "PUT", path, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}: {answer}");
+        assert_eq!(error_code(&answer), code, "{body:?}: {answer}");
+        assert_eq!(answer["error"]["field"], field, "{body:?}: {answer}");
+    }
+    // Одно и то же поле в двух секциях — тоже дважды.
+    let twice = one_column(json!([
+        { "type": "section", "label": "A", "fields": [{ "field": "name" }] },
+        { "type": "section", "label": "B", "fields": [{ "field": "name" }] },
+    ]));
+    u.refused("root", "PUT", path, twice, "validation_failed").await;
+    // Негодное тело: секция без полей, прежний формат формы.
+    for body in [
+        one_column(json!([{ "type": "section", "label": "S" }])),
+        Some(json!({ "sections": [{ "label": "S", "fields": [{ "field": "name" }] }] })),
+    ] {
+        let (status, answer) = u.call("root", "PUT", path, body).await;
+        assert_eq!((status, error_code(&answer)), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_body"), "{answer}");
+    }
+    u.refused("root", "PUT", "objects/nope/layout", simple.clone(), "not_found").await;
+    u.refused("root", "GET", "objects/nope/layout", None, "not_found").await;
+    // Отказы форму не тронули.
+    assert_eq!(form_text(&u.ok("eve", "GET", path, None).await["layout"]), "Only/3: name, tier");
+
+    // Кому не видны записи объекта, тому не видна и его форма.
+    u.give_role("eve", "Contacts only", json!({ "contact": full() })).await;
+    u.refused("eve", "GET", path, None, "forbidden").await;
+    u.ok("eve", "GET", "objects/contact/layout", None).await;
+
+    // Сброс возвращает стандартную форму; повторный — не ошибка.
+    let (status, _) = u.call("root", "DELETE", path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = u.call("root", "DELETE", path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(u.ok("dana", "GET", path, None).await, json!({ "layout": null }));
+
+    // Без сессии формы не отдаются.
+    let (status, _) = call(&u.app, "GET", "/api/objects/account/layout", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn record_page_templates_and_tabs(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let path = "objects/account/layout";
+    let section = |label: &str, fields: &[&str]| {
+        let fields: Vec<Value> = fields.iter().map(|f| json!({ "field": f })).collect();
+        json!({ "type": "section", "label": label, "fields": fields })
+    };
+    let list = |object: &str| json!({ "type": "related_list", "object": object, "field": "account_id" });
+    let page = |template: &str, regions: Value| Some(json!({ "page": { "template": template, "regions": regions } }));
+
+    // Шапка, вкладки в основной области, список сбоку; сервер хранит нормализованно.
+    let industrial = json!({ "conditions": [{ "field": "industry", "op": "eq", "value": "Industrial" }] });
+    let body = page("header_main_side", json!({
+        "header": [section("Key", &["name"])],
+        "main": [{ "type": "tabs", "default": "related", "tabs": [
+            { "id": "details", "label": " Details ", "blocks": [section("More", &["industry", "phone"])] },
+            { "id": "related", "label": "Related", "visibility": industrial,
+              "blocks": [list("contact"), section("Notes", &["description"])] },
+        ] }],
+        "side": [list("opportunity")],
+    }));
+    u.refused("dana", "PUT", path, body.clone(), "forbidden").await;
+    let saved = u.ok("root", "PUT", path, body).await;
+    assert_eq!(
+        outline(&saved["layout"]),
+        "header: S(Key) / main: T[related](details: S(More); related?: L(contact.account_id); S(Notes)) \
+         / side: L(opportunity.account_id)"
+    );
+    assert_eq!(
+        saved["layout"]["page"]["regions"]["main"][0]["tabs"][0],
+        json!({ "id": "details", "label": "Details", "visibility": null, "blocks": [
+            { "type": "section", "label": "More", "columns": 2, "visibility": null, "fields": [
+                { "field": "industry", "visibility": null }, { "field": "phone", "visibility": null }] }] })
+    );
+    assert_eq!(saved["layout"]["page"]["regions"]["main"][0]["tabs"][1]["visibility"], industrial);
+    assert_eq!(
+        saved["layout"]["page"]["regions"]["side"][0],
+        json!({ "type": "related_list", "object": "opportunity", "field": "account_id", "label": null,
+                "columns": null, "sort": "created_date", "rows": 10, "visibility": null })
+    );
+    assert_eq!(u.ok("dana", "GET", path, None).await, saved);
+
+    // В regions — ровно области шаблона: недостающие пустые.
+    let saved = u.ok("root", "PUT", path, page("main_side", json!({ "main": [section("Main", &["name"])] }))).await;
+    assert_eq!(saved["layout"]["page"]["regions"], json!({
+        "main": [{ "type": "section", "label": "Main", "columns": 2, "visibility": null,
+                   "fields": [{ "field": "name", "visibility": null }] }],
+        "side": [] }));
+    let saved = u.ok("root", "PUT", path, page("header_two_columns", json!({ "side": [list("contact")] }))).await;
+    assert_eq!(outline(&saved["layout"]), "header:  / main:  / side: L(contact.account_id)");
+    // Набор без default, условия вкладки без условий — null; id из цифр, «_» и «-» длиной 40.
+    let long_id = format!("0_{}-", "a".repeat(37));
+    let saved = u
+        .ok("root", "PUT", path, one_column(json!([{ "type": "tabs", "tabs": [
+            { "id": long_id, "label": "Long", "visibility": { "conditions": [] }, "blocks": [list("contact")] },
+        ] }])))
+        .await;
+    assert_eq!(saved["layout"]["page"]["regions"]["main"][0]["default"], Value::Null);
+    assert_eq!(saved["layout"]["page"]["regions"]["main"][0]["tabs"][0]["visibility"], Value::Null);
+    assert_eq!(saved["layout"]["page"]["regions"]["main"][0]["tabs"][0]["id"], long_id.as_str());
+
+    // Негодные страницы.
+    let tab = |id: &str, blocks: Value| json!({ "id": id, "label": "Tab", "blocks": blocks });
+    let tabs = |default: Value, tabs: Value| json!({ "type": "tabs", "default": default, "tabs": tabs });
+    let one_tab = |tab: Value| one_column(json!([tabs(Value::Null, json!([tab]))]));
+    let main = json!([section("Main", &["name"])]);
+    let many_tabs: Vec<Value> = (0..21).map(|n| tab(&format!("t{n}"), json!([section(&format!("S{n}"), &[])]))).collect();
+    let many_sets: Vec<Value> =
+        (0..11).map(|n| tabs(Value::Null, json!([tab(&format!("t{n}"), json!([section(&format!("S{n}"), &[])]))]))).collect();
+    let many_sections: Vec<Value> = (0..51).map(|n| section(&format!("S{n}"), &[])).collect();
+    let rejected = [
+        (page("three_columns", json!({ "main": main })), "validation_failed", Value::Null),
+        (page("", json!({ "main": main })), "validation_failed", Value::Null),
+        // Области, которых в шаблоне нет.
+        (page("one_column", json!({ "main": main, "side": [] })), "validation_failed", Value::Null),
+        (page("main_side", json!({ "header": [], "main": main })), "validation_failed", Value::Null),
+        (page("one_column", json!({ "footer": main })), "validation_failed", Value::Null),
+        // На странице хотя бы один блок.
+        (page("main_side", json!({ "main": [], "side": [] })), "validation_failed", Value::Null),
+        (page("one_column", json!({})), "validation_failed", Value::Null),
+        // Вкладки во вкладке.
+        (one_tab(tab("outer", json!([tabs(Value::Null, json!([tab("inner", main.clone())]))]))), "validation_failed", Value::Null),
+        // id вкладки.
+        (one_tab(tab("Details", main.clone())), "validation_failed", Value::Null),
+        (one_tab(tab("", main.clone())), "validation_failed", Value::Null),
+        (one_tab(tab("-details", main.clone())), "validation_failed", Value::Null),
+        (one_tab(tab("_details", main.clone())), "validation_failed", Value::Null),
+        (one_tab(tab("my details", main.clone())), "validation_failed", Value::Null),
+        (one_tab(tab("détails", main.clone())), "validation_failed", Value::Null),
+        (one_tab(tab(&"a".repeat(41), main.clone())), "validation_failed", Value::Null),
+        (
+            one_column(json!([tabs(Value::Null, json!([tab("same", main.clone()), tab("same", json!([list("contact")]))]))])),
+            "validation_failed",
+            Value::Null,
+        ),
+        // Уникален на всей странице, а не только в наборе.
+        (
+            page("main_side", json!({
+                "main": [tabs(Value::Null, json!([tab("same", main.clone())]))],
+                "side": [tabs(Value::Null, json!([tab("same", json!([list("contact")]))]))],
+            })),
+            "validation_failed",
+            Value::Null,
+        ),
+        // Подпись вкладки.
+        (one_tab(json!({ "id": "t", "label": "  ", "blocks": main })), "validation_failed", Value::Null),
+        (one_tab(json!({ "id": "t", "label": "x".repeat(81), "blocks": main })), "validation_failed", Value::Null),
+        // Пустая вкладка, пустой набор, слишком много вкладок и наборов.
+        (one_tab(tab("empty", json!([]))), "validation_failed", Value::Null),
+        (one_column(json!([tabs(Value::Null, json!([]))])), "validation_failed", Value::Null),
+        (one_column(json!([tabs(Value::Null, json!(many_tabs))])), "validation_failed", Value::Null),
+        (one_column(json!(many_sets)), "validation_failed", Value::Null),
+        (one_column(json!(many_sections)), "validation_failed", Value::Null),
+        // default — вкладка этого набора.
+        (one_column(json!([tabs(json!("other"), json!([tab("details", main.clone())]))])), "validation_failed", Value::Null),
+        (
+            page("main_side", json!({
+                "main": [tabs(json!("notes"), json!([tab("details", main.clone())]))],
+                "side": [tabs(Value::Null, json!([tab("notes", json!([list("contact")]))]))],
+            })),
+            "validation_failed",
+            Value::Null,
+        ),
+        (one_column(json!([tabs(json!(""), json!([tab("details", main.clone())]))])), "validation_failed", Value::Null),
+        // Условия вкладки — как у секций.
+        (
+            one_tab(json!({ "id": "t", "label": "T", "blocks": main,
+                            "visibility": { "conditions": [{ "field": "nope", "op": "not_empty" }] } })),
+            "unknown_field",
+            json!("nope"),
+        ),
+        (
+            one_tab(json!({ "id": "t", "label": "T", "blocks": main,
+                            "visibility": { "conditions": [{ "field": "owner_id.username", "op": "not_empty" }] } })),
+            "invalid_filter",
+            json!("owner_id.username"),
+        ),
+        // Поле и связь — не более раза на всей странице, хоть и на разных вкладках.
+        (
+            one_column(json!([tabs(Value::Null, json!([
+                tab("a", json!([section("A", &["name", "phone"])])),
+                tab("b", json!([section("B", &["phone"])])),
+            ]))])),
+            "validation_failed",
+            json!("phone"),
+        ),
+        (
+            page("header_main_side", json!({
+                "header": [section("Key", &["name"])],
+                "main": [tabs(Value::Null, json!([tab("a", json!([section("A", &["name"])]))]))],
+            })),
+            "validation_failed",
+            json!("name"),
+        ),
+        (
+            one_column(json!([tabs(Value::Null, json!([
+                tab("a", json!([list("contact")])),
+                tab("b", json!([list("opportunity"), list("contact")])),
+            ]))])),
+            "validation_failed",
+            json!("contact.account_id"),
+        ),
+        (
+            page("main_side", json!({ "main": [list("contact")],
+                                      "side": [tabs(Value::Null, json!([tab("a", json!([list("contact")]))]))] })),
+            "validation_failed",
+            json!("contact.account_id"),
+        ),
+        // Блоки во вкладке проверяются так же, как в области.
+        (one_tab(tab("t", json!([section("S", &["nope"])]))), "unknown_field", json!("nope")),
+        (
+            one_tab(tab("t", json!([{ "type": "related_list", "object": "nope", "field": "account_id" }]))),
+            "unknown_relationship",
+            json!("nope.account_id"),
+        ),
+    ];
+    for (body, code, field) in rejected {
+        let (status, answer) = u.call("root", "PUT", path, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}: {answer}");
+        assert_eq!(error_code(&answer), code, "{body:?}: {answer}");
+        assert_eq!(answer["error"]["field"], field, "{body:?}: {answer}");
+    }
+    // Тело, которое не разобрать: без type, неизвестный type, лишний ключ.
+    for body in [
+        one_column(json!([{ "label": "S", "fields": [] }])),
+        one_column(json!([{ "type": "chart", "label": "S" }])),
+        one_column(json!([tabs(Value::Null, json!([{ "id": "t", "label": "T", "blocks": main, "icon": "x" }]))])),
+        one_column(json!([{ "type": "tabs", "tabs": [tab("t", main.clone())], "style": "pills" }])),
+        Some(json!({ "page": { "template": "one_column", "regions": { "main": main }, "theme": "dark" } })),
+    ] {
+        let (status, answer) = u.call("root", "PUT", path, body.clone()).await;
+        assert_eq!((status, error_code(&answer)), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_body"), "{body:?}: {answer}");
+    }
+    // Отказы форму не тронули.
+    assert_eq!(u.ok("dana", "GET", path, None).await, saved);
+}
+
+/// Связанные списки формы одной строкой, в порядке обхода страницы:
+/// «contact.account_id[Staff] name,email -last_name 5? | opportunity.account_id * created_date 10».
+fn lists_text(layout: &Value) -> String {
+    let texts: Vec<String> = page_blocks(layout)
+        .into_iter()
+        .filter(|b| b["type"] == "related_list")
+        .map(|list| {
+            let text = |key: &str| list[key].as_str().unwrap().to_string();
+            let label = list["label"].as_str().map(|label| format!("[{label}]")).unwrap_or_default();
+            let columns = match list["columns"].as_array() {
+                Some(columns) => columns.iter().map(|c| c.as_str().unwrap()).collect::<Vec<_>>().join(","),
+                None => "*".to_string(),
+            };
+            let conditional = if list["visibility"].is_null() { "" } else { "?" };
+            format!("{}.{}{label} {columns} {} {}{conditional}", text("object"), text("field"), text("sort"), list["rows"])
+        })
+        .collect();
+    texts.join(" | ")
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn related_lists_on_forms(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let path = "objects/account/layout";
+    // Секция Main, за ней списки — в области main.
+    let form = |lists: Value| {
+        let mut blocks = vec![json!({ "type": "section", "label": "Main", "fields": [{ "field": "name" }] })];
+        for mut list in lists.as_array().cloned().unwrap_or_default() {
+            list["type"] = json!("related_list");
+            blocks.push(list);
+        }
+        one_column(Value::Array(blocks))
+    };
+
+    // Без списков их на форме нет.
+    let saved = u.ok("root", "PUT", path, form(json!([]))).await;
+    assert_eq!(lists_text(&saved["layout"]), "");
+
+    // Какие списки, в каком порядке и что в них показано.
+    let banking = json!({ "conditions": [{ "field": "industry", "op": "eq", "value": "Banking" }] });
+    let lists = json!([
+        { "object": "contact", "field": "account_id", "label": "  Staff ", "columns": ["name", "email"],
+          "sort": "-last_name", "rows": 5, "visibility": banking },
+        { "object": "opportunity", "field": "account_id", "label": "  ", "visibility": { "conditions": [] } },
+    ]);
+    u.refused("dana", "PUT", path, form(lists.clone()), "forbidden").await;
+    let saved = u.ok("root", "PUT", path, form(lists.clone())).await;
+    assert_eq!(
+        lists_text(&saved["layout"]),
+        "contact.account_id[Staff] name,email -last_name 5? | opportunity.account_id * created_date 10"
+    );
+    let main = &saved["layout"]["page"]["regions"]["main"];
+    assert_eq!(main[1]["visibility"], banking);
+    assert_eq!(main[2]["label"], Value::Null);
+    assert_eq!(u.ok("dana", "GET", path, None).await, saved);
+
+    // Негодные списки.
+    let list = |extra: Value| {
+        let mut list = json!({ "object": "contact", "field": "account_id" });
+        list.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        form(json!([list]))
+    };
+    let many: Vec<String> = (0..16).map(|n| format!("c{n}")).collect();
+    let rejected = [
+        (list(json!({ "object": "nope" })), "unknown_relationship", json!("nope.account_id")),
+        // Поле есть, но ссылается не на этот объект.
+        (list(json!({ "field": "owner_id" })), "unknown_relationship", json!("contact.owner_id")),
+        (list(json!({ "field": "email" })), "unknown_relationship", json!("contact.email")),
+        (list(json!({ "label": "x".repeat(81) })), "validation_failed", json!("contact.account_id")),
+        (list(json!({ "columns": [] })), "validation_failed", json!("contact.account_id")),
+        (list(json!({ "columns": many })), "validation_failed", json!("contact.account_id")),
+        (list(json!({ "columns": ["name", "nope"] })), "unknown_field", json!("nope")),
+        (list(json!({ "columns": ["name", "email", "name"] })), "validation_failed", json!("name")),
+        // Колонки — только поля самих записей списка.
+        (list(json!({ "columns": ["owner_id.username"] })), "unknown_field", json!("owner_id.username")),
+        (list(json!({ "sort": "nope" })), "unknown_field", json!("nope")),
+        (list(json!({ "sort": "-nope" })), "unknown_field", json!("nope")),
+        (list(json!({ "rows": 0 })), "validation_failed", json!("contact.account_id")),
+        (list(json!({ "rows": 51 })), "validation_failed", json!("contact.account_id")),
+        // Условия видимости — по главной записи, а не по записям списка.
+        (
+            list(json!({ "visibility": { "conditions": [{ "field": "email", "op": "not_empty" }] } })),
+            "unknown_field",
+            json!("email"),
+        ),
+        (
+            form(json!([
+                { "object": "contact", "field": "account_id" },
+                { "object": "contact", "field": "account_id", "label": "Again" },
+            ])),
+            "validation_failed",
+            json!("contact.account_id"),
+        ),
+    ];
+    for (body, code, field) in rejected {
+        let (status, answer) = u.call("root", "PUT", path, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}: {answer}");
+        assert_eq!(error_code(&answer), code, "{body:?}: {answer}");
+        assert_eq!(answer["error"]["field"], field, "{body:?}: {answer}");
+    }
+    let (status, answer) = u.call("root", "PUT", path, list(json!({ "limit": 5 }))).await;
+    assert_eq!((status, error_code(&answer)), (StatusCode::UNPROCESSABLE_ENTITY, "invalid_body"), "{answer}");
+    assert_eq!(u.ok("dana", "GET", path, None).await, saved, "refusals leave the form alone");
+
+    // О списках объектов, которые роль читать не разрешает, пользователь не узнаёт.
+    u.give_role("eve", "No contacts", json!({ "account": { "read": true }, "opportunity": { "read": true } })).await;
+    assert_eq!(lists_text(&u.ok("eve", "GET", path, None).await["layout"]), "opportunity.account_id * created_date 10");
+
+    // Новая связь встаёт сразу за последним списком; на форме без списков и
+    // вкладок — в конец main.
+    u.ok("root", "PUT", "objects/contact/layout", form(json!([]))).await;
+    u.ok("root", "PUT", path, form(lists.clone())).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "visit", "label": "Visit" }))).await;
+    for field in [
+        json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" }),
+        json!({ "name": "contact_id", "type": "lookup", "label": "Contact", "references": "contact" }),
+        json!({ "name": "code", "type": "text", "label": "Code" }),
+    ] {
+        u.ok("root", "POST", "objects/visit/fields", Some(field)).await;
+    }
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "tier", "type": "text", "label": "Tier" }))).await;
+    let layout = u.ok("root", "GET", path, None).await["layout"].clone();
+    assert_eq!(
+        lists_text(&layout),
+        "contact.account_id[Staff] name,email -last_name 5? | opportunity.account_id * created_date 10 \
+         | visit.account_id * created_date 10"
+    );
+    assert_eq!(
+        outline(&u.ok("root", "GET", "objects/contact/layout", None).await["layout"]),
+        "main: S(Main) L(visit.contact_id)"
+    );
+
+    // Удаление поля: списки перестают его упоминать, и об этом сказано заранее.
+    let by_tier = json!({ "conditions": [{ "field": "tier", "op": "not_empty" }] });
+    let lists = json!([
+        { "object": "visit", "field": "account_id", "columns": ["code", "name"], "sort": "-code" },
+        { "object": "contact", "field": "account_id", "visibility": by_tier },
+    ]);
+    let saved = u.ok("root", "PUT", path, form(lists)).await;
+    assert_eq!(
+        lists_text(&saved["layout"]),
+        "visit.account_id code,name -code 10 | contact.account_id * created_date 10?"
+    );
+    let usage = u.ok("root", "GET", "objects/visit/fields/code/usage", None).await;
+    assert_eq!(
+        usage["related_lists"],
+        json!([{ "object": "account", "object_label": "Account", "columns": true, "sort": true }])
+    );
+    let usage = u.ok("root", "GET", "objects/visit/fields/contact_id/usage", None).await;
+    assert_eq!(usage["related_lists"], json!([]));
+    let usage = u.ok("root", "GET", "objects/account/fields/tier/usage", None).await;
+    assert_eq!(usage["layout"], json!({ "placed": false, "conditions": 1 }));
+    u.ok("root", "DELETE", "objects/visit/fields/code", None).await;
+    u.ok("root", "DELETE", "objects/account/fields/tier", None).await;
+    assert_eq!(
+        lists_text(&u.ok("root", "GET", path, None).await["layout"]),
+        "visit.account_id name created_date 10 | contact.account_id * created_date 10"
+    );
+
+    // Удаление объекта уносит и его список.
+    let (status, answer) = u.call("root", "DELETE", "objects/visit", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    assert_eq!(
+        lists_text(&u.ok("root", "GET", path, None).await["layout"]),
+        "contact.account_id * created_date 10"
+    );
+
+    // Сброс формы возвращает и стандартные списки.
+    u.ok("root", "DELETE", path, None).await;
+    assert_eq!(u.ok("dana", "GET", path, None).await, json!({ "layout": null }));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn related_lists_on_tabs(db: PgPool) {
+    let u = Users::new(&db, &["root", "eve"]).await;
+    let path = "objects/account/layout";
+    let list = |object: &str, field: &str| json!({ "type": "related_list", "object": object, "field": field });
+    let tab = |id: &str, blocks: Value| json!({ "id": id, "label": id, "blocks": blocks });
+    let main = json!({ "type": "section", "label": "Main", "fields": [{ "field": "name" }] });
+
+    // Списков на странице нет, набор вкладок есть: новая связь приходит своей вкладкой Related.
+    let body = json!({ "page": { "template": "one_column", "regions": { "main": [
+        { "type": "tabs", "default": "details", "tabs": [tab("details", json!([main]))] }] } } });
+    u.ok("root", "PUT", path, Some(body)).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "visit", "label": "Visit" }))).await;
+    let lookup = json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" });
+    u.ok("root", "POST", "objects/visit/fields", Some(lookup)).await;
+    let layout = u.ok("root", "GET", path, None).await["layout"].clone();
+    assert_eq!(outline(&layout), "main: T[details](details: S(Main); related: L(visit.account_id))");
+    assert_eq!(layout["page"]["regions"]["main"][0]["tabs"][1]["label"], "Related");
+
+    // Читающему не видны списки объектов, которых его роль не читает; вкладки и
+    // наборы, опустевшие от этого, тоже; default на убранную вкладку — null.
+    let body = json!({ "page": { "template": "header_main_side", "regions": {
+        "header": [list("account", "parent_id")],
+        "main": [{ "type": "tabs", "default": "staff", "tabs": [
+            tab("details", json!([main, list("visit", "account_id")])),
+            tab("staff", json!([list("contact", "account_id")])),
+            tab("deals", json!([list("opportunity", "account_id")])),
+        ] }],
+        "side": [{ "type": "tabs", "default": "leads", "tabs": [
+            tab("leads", json!([list("lead", "converted_account_id")])),
+        ] }],
+    } } });
+    let saved = u.ok("root", "PUT", path, Some(body.clone())).await;
+    let everything = "header: L(account.parent_id) \
+        / main: T[staff](details: S(Main); L(visit.account_id); staff: L(contact.account_id); deals: L(opportunity.account_id)) \
+        / side: T[leads](leads: L(lead.converted_account_id))";
+    assert_eq!(outline(&saved["layout"]), everything);
+    u.give_role("eve", "Accounts and deals", json!({ "account": { "read": true }, "opportunity": { "read": true } })).await;
+    let seen = u.ok("eve", "GET", path, None).await;
+    assert_eq!(
+        outline(&seen["layout"]),
+        "header: L(account.parent_id) / main: T[-](details: S(Main); deals: L(opportunity.account_id)) / side: "
+    );
+    assert_eq!(seen["layout"]["last_modified_by"], "root");
+    // Хранится всё: администратор видит страницу целиком.
+    assert_eq!(u.ok("root", "GET", path, None).await, saved);
+
+    // default на оставшуюся вкладку остаётся.
+    let mut body = body;
+    body["page"]["regions"]["main"][0]["default"] = json!("deals");
+    u.ok("root", "PUT", path, Some(body)).await;
+    assert_eq!(
+        outline(&u.ok("eve", "GET", path, None).await["layout"]),
+        "header: L(account.parent_id) / main: T[deals](details: S(Main); deals: L(opportunity.account_id)) / side: "
+    );
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn invalid_writes_are_rejected(db: PgPool) {
+    let app = test_app(&db).await;
+    let user = system_user(&db).await;
+    let (_, acme) = call(&app, "POST", "/api/records/account", Some(json!({ "name": "Acme" }))).await;
+    let acme_id = acme["id"].as_str().unwrap();
+    let uri = format!("/api/records/account/{acme_id}");
+
+    let cases: Vec<(&str, &str, Value, &str, Option<&str>)> = vec![
+        ("POST", "/api/records/account", json!({ "name": "x", "nope": 1 }), "unknown_field", Some("nope")),
+        ("POST", "/api/records/account", json!({ "name": "x", "id": "001000000000000AAA" }), "read_only_field", Some("id")),
+        ("POST", "/api/records/account", json!({ "name": "x", "created_by_id": user }), "read_only_field", Some("created_by_id")),
+        ("POST", "/api/records/account", json!({ "phone": "1" }), "required_field", Some("name")),
+        ("POST", "/api/records/account", json!({ "name": "   " }), "validation_failed", None),
+        ("POST", "/api/records/account", json!({ "name": "x", "number_of_employees": "many" }), "invalid_value", None),
+        ("POST", "/api/records/account", json!({ "name": "x", "parent_id": "001zzzzzzzzzzzzAAA" }), "invalid_reference", Some("parent_id")),
+        ("POST", "/api/records/account", json!({ "name": "x", "parent_id": "short" }), "invalid_reference", Some("parent_id")),
+        ("POST", "/api/records/account", json!({ "name": "x", "parent_id": 1 }), "invalid_value", Some("parent_id")),
+        ("POST", "/api/records/account", json!([1, 2]), "invalid_body", None),
+        ("POST", "/api/records/contact", json!({ "first_name": "NoLast" }), "required_field", Some("last_name")),
+        ("POST", "/api/records/contact", json!({ "last_name": "x", "name": "Custom" }), "read_only_field", Some("name")),
+        ("POST", "/api/records/contact", json!({ "last_name": "x", "account_id": user }), "invalid_reference", Some("account_id")),
+        ("POST", "/api/records/contact", json!({ "last_name": "x", "birthdate": "not a date" }), "invalid_value", None),
+        ("PATCH", uri.as_str(), json!({}), "invalid_body", None),
+        ("PATCH", uri.as_str(), json!({ "name": null }), "required_field", Some("name")),
+        ("PATCH", uri.as_str(), json!({ "system_modstamp": "2020-01-01T00:00:00Z" }), "read_only_field", Some("system_modstamp")),
+        ("PATCH", uri.as_str(), json!({ "parent_id": acme_id }), "validation_failed", None),
+    ];
+    for (method, uri, body, code, field) in cases {
+        let (status, response) = call(&app, method, uri, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri} {body}: {response}");
+        assert_eq!(error_code(&response), code, "{method} {uri} {body}: {response}");
+        assert_eq!(response["error"]["field"].as_str(), field, "{method} {uri} {body}: {response}");
+    }
+
+    // Чужой или испорченный Id — это «не найдено», а не ошибка сервера.
+    for id in [user.as_str(), "001zzzzzzzzzzzzAAA", "short", "001000000000000AA%27"] {
+        let uri = format!("/api/records/account/{id}");
+        for method in ["GET", "DELETE"] {
+            let (status, body) = call(&app, method, &uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {body}");
+        }
+        let (status, body) = call(&app, "PATCH", &uri, Some(json!({ "phone": "1" }))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "PATCH {uri}: {body}");
+    }
+
+    // Неудачные запросы ничего не изменили.
+    let (_, listed) = call(&app, "GET", "/api/records/account", None).await;
+    assert_eq!(listed["total"], 1);
+    let (_, got) = call(&app, "GET", &uri, None).await;
+    assert_eq!(got["name"], "Acme");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn object_manager(db: PgPool) {
+    let app = test_app(&db).await;
+
+    // Новый объект с автонумерацией Name.
+    let (status, project) = call(
+        &app,
+        "POST",
+        "/api/objects",
+        Some(json!({ "name": "project", "label": "Project", "name_format": "PRJ-{000}" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    assert_eq!(project["name"], "project");
+    let prefix = project["key_prefix"].as_str().unwrap().to_string();
+    assert!(prefix.starts_with('a') && prefix.len() == 3, "custom prefix: {prefix}");
+    assert_eq!(field(&project, "name")["type"], "autonumber");
+    assert_eq!(field(&project, "name")["read_only"], true);
+    assert_eq!(project["fields"].as_array().unwrap().len(), 10, "system fields only");
+
+    // Поля разных типов.
+    let fields = [
+        json!({ "name": "budget", "type": "decimal", "label": "Budget", "precision": 12, "scale": 2 }),
+        json!({ "name": "code", "type": "text", "label": "Code", "required": true, "length": 8 }),
+        json!({ "name": "stage", "type": "picklist", "label": "Stage" }),
+        json!({ "name": "tags", "type": "multipicklist", "label": "Tags" }),
+        json!({ "name": "is_internal", "type": "checkbox", "label": "Internal" }),
+        json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" }),
+    ];
+    let mut described = Value::Null;
+    for body in fields {
+        let (status, response) = call(&app, "POST", "/api/objects/project/fields", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}: {response}");
+        described = response;
+    }
+    assert_eq!(described["fields"].as_array().unwrap().len(), 16);
+    assert_eq!(field(&described, "budget")["precision"], 12);
+    assert_eq!(field(&described, "code")["required"], true);
+    assert_eq!(field(&described, "code")["length"], 8);
+    assert_eq!(field(&described, "account_id")["references"], "account");
+    assert_eq!(field(&described, "stage")["picklist_values"], json!([]));
+
+    // Значения пиклиста: замена списка сохраняет порядок и убирает лишнее.
+    let values_uri = "/api/objects/project/fields/stage/picklist-values";
+    let (status, described) = call(
+        &app,
+        "PUT",
+        values_uri,
+        Some(json!([{ "value": "new", "label": "New", "default": true },
+                    { "value": "active" },
+                    { "value": "done", "label": "Done" }])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{described}");
+    assert_eq!(
+        field(&described, "stage")["picklist_values"],
+        json!([{ "value": "new", "label": "New", "active": true, "default": true },
+               { "value": "active", "label": "active", "active": true, "default": false },
+               { "value": "done", "label": "Done", "active": true, "default": false }])
+    );
+    let (status, described) = call(
+        &app,
+        "PUT",
+        values_uri,
+        Some(json!([{ "value": "done", "label": "Closed", "active": false }, { "value": "new", "label": "New" }])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        field(&described, "stage")["picklist_values"],
+        json!([{ "value": "done", "label": "Closed", "active": false, "default": false },
+               { "value": "new", "label": "New", "active": true, "default": false }])
+    );
+
+    // Записи нового объекта.
+    let (_, acme) = call(&app, "POST", "/api/records/account", Some(json!({ "name": "Acme" }))).await;
+    let (status, record) = call(
+        &app,
+        "POST",
+        "/api/records/project",
+        Some(json!({ "code": "APOLLO", "budget": 1500.5, "stage": "new", "tags": ["a", "b"],
+                     "account_id": acme["id"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{record}");
+    assert_eq!(record["name"], "PRJ-001");
+    assert!(record["id"].as_str().unwrap().starts_with(&prefix));
+    assert_eq!(record["budget"], 1500.5);
+    assert_eq!(record["tags"], json!(["a", "b"]));
+    assert_eq!(record["is_internal"], false);
+    assert_eq!(record["account_id"], acme["id"]);
+
+    let (status, body) = call(&app, "POST", "/api/records/project", Some(json!({ "budget": 1 }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["field"], "code");
+    let (status, body) =
+        call(&app, "POST", "/api/records/project", Some(json!({ "code": "TOO-LONG-CODE" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "validation_failed");
+    let (status, body) =
+        call(&app, "POST", "/api/records/project", Some(json!({ "code": "X", "name": "Mine" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "read_only_field");
+
+    // Объект с пустым телом записи: все поля необязательны, Name нумеруется.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/objects",
+        Some(json!({ "name": "ticket", "label": "Ticket", "name_format": "T-{0}" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, ticket) = call(&app, "POST", "/api/records/ticket", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{ticket}");
+    assert_eq!(ticket["name"], "T-1");
+
+    // Ошибки менеджера объектов.
+    let bad_objects = [
+        json!({ "name": "project", "label": "Again" }),
+        json!({ "name": "Bad Name", "label": "x" }),
+        json!({ "name": "v_thing", "label": "x" }),
+        json!({ "name": "field", "label": "x" }),
+        json!({ "name": "thing", "label": "  " }),
+        json!({ "name": "thing", "label": "x", "name_format": "no-number" }),
+    ];
+    for body in bad_objects {
+        let (status, response) = call(&app, "POST", "/api/objects", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {response}");
+    }
+    let bad_fields = [
+        json!({ "name": "code", "type": "text", "label": "Dup" }),
+        json!({ "name": "name", "type": "text", "label": "Dup" }),
+        json!({ "name": "x1", "type": "json", "label": "x" }),
+        json!({ "name": "x1", "type": "lookup", "label": "x" }),
+        json!({ "name": "x1", "type": "integer", "label": "x", "length": 3 }),
+        json!({ "name": "Bad Name", "type": "text", "label": "x" }),
+    ];
+    for body in bad_fields {
+        let (status, response) = call(&app, "POST", "/api/objects/project/fields", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {response}");
+    }
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/objects/project/fields",
+        Some(json!({ "name": "x1", "type": "lookup", "label": "x", "references": "nope" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/objects/nope/fields",
+        Some(json!({ "name": "x1", "type": "text", "label": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) =
+        call(&app, "PUT", "/api/objects/project/fields/code/picklist-values", Some(json!([]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "not_a_picklist");
+    let (status, _) =
+        call(&app, "PUT", "/api/objects/project/fields/nope/picklist-values", Some(json!([]))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) =
+        call(&app, "PUT", values_uri, Some(json!([{ "value": "a" }, { "value": "a" }]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "duplicate_value");
+
+    // Неудачные попытки не оставили следов: полей столько же, новых объектов нет.
+    let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
+    assert_eq!(described["fields"].as_array().unwrap().len(), 16);
+    let (_, objects) = call(&app, "GET", "/api/objects", None).await;
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 12);
+}
+
+/// Представление списка одной строкой: «поля условий | сортировка | колонки».
+fn view_text(view: &Value) -> String {
+    let fields: Vec<&str> =
+        view["filter"]["conditions"].as_array().unwrap().iter().map(|c| c["field"].as_str().unwrap()).collect();
+    let columns = match view["columns"].as_array() {
+        Some(columns) => columns.iter().map(|c| c.as_str().unwrap()).collect::<Vec<_>>().join(","),
+        None => "-".to_string(),
+    };
+    format!("{} | {} | {columns}", fields.join(","), view["sort"].as_str().unwrap())
+}
+
+/// Представление объекта с таким названием, каким его видит пользователь.
+async fn view_of(u: &Users, who: &str, object: &str, label: &str) -> String {
+    let views = u.ok(who, "GET", &format!("objects/{object}/views"), None).await;
+    let view = views["views"].as_array().unwrap().iter().find(|v| v["label"] == label);
+    view_text(view.unwrap_or_else(|| panic!("{who} sees no view \"{label}\" of {object}: {views}")))
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn schema_changes(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+
+    // Стандартное и своё: описание говорит, что можно менять и удалять.
+    let account = u.ok("dana", "GET", "objects/account", None).await;
+    assert_eq!(account["custom"], false);
+    assert_eq!(field(&account, "industry")["custom"], false);
+    assert_eq!(field(&account, "name")["custom"], false);
+    let gadget =
+        u.ok("root", "POST", "objects", Some(json!({ "name": "gadget", "label": "Gadget", "owner": true }))).await;
+    assert_eq!(gadget["custom"], true);
+    assert_eq!(field(&gadget, "owner_id")["custom"], true);
+    assert_eq!(field(&gadget, "name")["custom"], false, "system fields are not custom");
+    u.ok("root", "POST", "objects", Some(json!({ "name": "part", "label": "Part", "name_format": "P-{00}" }))).await;
+    let new_fields = [
+        ("gadget", json!({ "name": "code", "type": "text", "label": "Code", "length": 10 })),
+        ("gadget", json!({ "name": "weight", "type": "decimal", "label": "Weight", "precision": 8, "scale": 2 })),
+        ("gadget", json!({ "name": "notes", "type": "textarea", "label": "Notes" })),
+        ("gadget", json!({ "name": "color", "type": "picklist", "label": "Color" })),
+        ("gadget", json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" })),
+        ("part", json!({ "name": "gadget_id", "type": "masterdetail", "label": "Gadget", "references": "gadget" })),
+        ("part", json!({ "name": "qty", "type": "integer", "label": "Quantity" })),
+        ("gadget", json!({ "name": "part_qty", "type": "rollup", "label": "Parts",
+                           "rollup": { "object": "part", "function": "sum", "field": "qty" } })),
+        ("account", json!({ "name": "tier", "type": "text", "label": "Tier" })),
+    ];
+    for (object, body) in new_fields {
+        let described = u.ok("root", "POST", &format!("objects/{object}/fields"), Some(body.clone())).await;
+        assert_eq!(field(&described, body["name"].as_str().unwrap())["custom"], true, "{object} {body}");
+    }
+    let objects = u.ok("root", "GET", "objects", None).await;
+    let custom: Vec<&str> = objects["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["custom"] == true)
+        .map(|o| o["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(custom, ["gadget", "part"]);
+    let access = json!({ "gadget": full(), "part": full(), "account": full() });
+    let builder = u.give_role("dana", "Builder", access).await;
+
+    // Схему меняет и её зависимости смотрит только администратор.
+    for (method, path, body) in [
+        ("PATCH", "objects/gadget", Some(json!({ "label": "X" }))),
+        ("DELETE", "objects/gadget", None),
+        ("GET", "objects/gadget/usage", None),
+        ("PATCH", "objects/gadget/fields/code", Some(json!({ "label": "X" }))),
+        ("DELETE", "objects/gadget/fields/code", None),
+        ("GET", "objects/gadget/fields/code/usage", None),
+    ] {
+        u.refused("dana", method, path, body, "forbidden").await;
+    }
+
+    // Объект: подпись и формат нумерации; имя не меняется.
+    let described = u.ok("root", "PATCH", "objects/gadget", Some(json!({ "label": " Widget " }))).await;
+    assert_eq!((&described["label"], &described["name"]), (&json!("Widget"), &json!("gadget")));
+    let described = u.ok("root", "PATCH", "objects/part", Some(json!({ "name_format": "PART-{000}" }))).await;
+    assert_eq!(described["name_format"], "PART-{000}");
+    assert_eq!(u.ok("root", "PATCH", "objects/account", Some(json!({ "label": "Company" }))).await["label"], "Company");
+    assert_eq!(u.ok("root", "PATCH", "objects/gadget", Some(json!({}))).await["label"], "Widget");
+    for (path, body, code, text) in [
+        ("objects/gadget", json!({ "label": "  " }), "rejected", "label is required"),
+        ("objects/gadget", json!({ "name_format": "G-{0}" }), "rejected", "named by hand"),
+        ("objects/part", json!({ "name_format": "nope" }), "rejected", "place for the number"),
+        ("objects/gadget", json!({ "name": "thing" }), "invalid_body", "unknown field"),
+        ("objects/nope", json!({ "label": "x" }), "not_found", "not found"),
+    ] {
+        let message = refusal(&u, "root", "PATCH", path, Some(body.clone()), code).await;
+        assert!(message.contains(text), "{path} {body}: {message}");
+    }
+
+    let acme = u.create("root", "account", json!({ "name": "Acme", "tier": "gold" })).await;
+    let g1 = u
+        .create(
+            "dana",
+            "gadget",
+            json!({ "name": "G1", "code": "ALPHA", "weight": 1.25, "notes": "some long notes", "color": "red",
+                    "account_id": acme }),
+        )
+        .await;
+    let g2 = u.create("dana", "gadget", json!({ "name": "G2" })).await;
+    let p1 = u.ok("dana", "POST", "records/part", Some(json!({ "gadget_id": g1, "qty": 3 }))).await;
+    assert_eq!(p1["name"], "PART-001", "the new format numbers new records");
+
+    // Поле: подпись, обязательность, длина, разрядность. Введённое не портится.
+    let code = "objects/gadget/fields/code";
+    let described = u.ok("root", "PATCH", code, Some(json!({ "label": "Gadget Code" }))).await;
+    assert_eq!(field(&described, "code")["label"], "Gadget Code");
+    let message = refusal(&u, "root", "PATCH", code, Some(json!({ "required": true })), "rejected").await;
+    assert!(message.contains("1 record without a value (out of 2"), "{message}");
+    u.ok("dana", "PATCH", &format!("records/gadget/{g2}"), Some(json!({ "code": "BETA" }))).await;
+    let described = u.ok("root", "PATCH", code, Some(json!({ "required": true, "length": 20 }))).await;
+    assert_eq!((&field(&described, "code")["required"], &field(&described, "code")["length"]), (&json!(true), &json!(20)));
+    assert_eq!(u.refused("dana", "POST", "records/gadget", Some(json!({ "name": "G3" })), "required_field").await, "code");
+    let notes = "objects/gadget/fields/notes";
+    let weight = "objects/gadget/fields/weight";
+    for (path, body, code, text) in [
+        (code, json!({ "length": 3 }), "rejected", "2 records with longer text"),
+        (code, json!({ "length": 0 }), "validation_failed", "must be positive"),
+        (code, json!({ "length": null }), "rejected", "between 1 and 255"),
+        (code, json!({ "precision": 5 }), "rejected", "only to decimal"),
+        (code, json!({ "type": "integer" }), "invalid_body", "unknown field"),
+        (notes, json!({ "length": 5 }), "rejected", "1 record with longer text"),
+        (weight, json!({ "scale": 1 }), "rejected", "1 record with values that do not fit"),
+        (weight, json!({ "precision": 1 }), "rejected", "scale 0..precision"),
+        ("objects/gadget/fields/nope", json!({ "label": "x" }), "not_found", "not found"),
+        ("objects/nope/fields/code", json!({ "label": "x" }), "not_found", "not found"),
+        // У системных, стандартных и сводных полей меняется только подпись.
+        ("objects/gadget/fields/name", json!({ "required": false }), "rejected", "a system field"),
+        ("objects/account/fields/industry", json!({ "required": true }), "rejected", "a standard field"),
+        ("objects/gadget/fields/part_qty", json!({ "required": true }), "rejected", "a roll-up summary field"),
+        ("objects/part/fields/gadget_id", json!({ "required": false }), "rejected", "always required"),
+        ("objects/gadget/fields/owner_id", json!({ "required": false }), "rejected", "always has an owner"),
+    ] {
+        let message = refusal(&u, "root", "PATCH", path, Some(body.clone()), code).await;
+        assert!(message.contains(text), "{path} {body}: {message}");
+    }
+    assert_eq!(field(&u.ok("root", "PATCH", notes, Some(json!({ "length": 100 }))).await, "notes")["length"], 100);
+    assert_eq!(field(&u.ok("root", "PATCH", notes, Some(json!({ "length": null }))).await, "notes")["length"], Value::Null);
+    let described = u.ok("root", "PATCH", weight, Some(json!({ "precision": 10, "scale": 3 }))).await;
+    assert_eq!((&field(&described, "weight")["precision"], &field(&described, "weight")["scale"]), (&json!(10), &json!(3)));
+    assert_eq!(u.ok("dana", "GET", &format!("records/gadget/{g1}"), None).await["weight"], 1.25);
+    for (path, label) in [
+        ("objects/gadget/fields/name", "Gadget Name"),
+        ("objects/account/fields/industry", "Sector"),
+        ("objects/gadget/fields/part_qty", "Parts in total"),
+    ] {
+        let described = u.ok("root", "PATCH", path, Some(json!({ "label": label }))).await;
+        assert_eq!(field(&described, path.rsplit('/').next().unwrap())["label"], label);
+    }
+
+    // Где поле упоминается: форма, общие и личные представления, триггеры.
+    let coded = json!({ "conditions": [{ "field": "code", "op": "not_empty" }] });
+    let alpha_red = json!({ "conditions": [{ "field": "code", "op": "eq", "value": "ALPHA" },
+                                           { "field": "color", "op": "eq", "value": "red" }] });
+    let layout = one_column(json!([
+        { "type": "section", "label": "Main", "columns": 2, "fields": [
+            { "field": "name" }, { "field": "code" }, { "field": "weight", "visibility": coded },
+            { "field": "color" }] },
+        { "type": "section", "label": "More", "columns": 1, "visibility": alpha_red,
+          "fields": [{ "field": "notes" }, { "field": "account_id" }] },
+    ]));
+    u.ok("root", "PUT", "objects/gadget/layout", layout).await;
+    let views = [
+        ("root", "gadget", json!({ "label": "By code", "shared": true, "sort": "-code",
+            "filter": { "logic": "or", "conditions": [{ "field": "code", "op": "starts_with", "value": "A" },
+                                                      { "field": "color", "op": "eq", "value": "red" }] },
+            "columns": ["name", "code", "color"] })),
+        ("root", "gadget", json!({ "label": "Gold", "shared": true, "sort": "account_id.tier",
+            "filter": { "conditions": [{ "field": "account_id.tier", "op": "eq", "value": "gold" }] },
+            "columns": ["name", "account_id.tier", "account_id"] })),
+        ("root", "part", json!({ "label": "Coded parts", "shared": true, "sort": "gadget_id.code",
+            "filter": { "conditions": [{ "field": "gadget_id.code", "op": "not_empty" }] },
+            "columns": ["name", "gadget_id.code", "qty"] })),
+        ("dana", "gadget", json!({ "label": "Mine", "columns": ["code"] })),
+    ];
+    for (who, object, body) in views {
+        u.ok(who, "POST", &format!("objects/{object}/views"), Some(body)).await;
+    }
+    add_trigger(&u, "gadget", "Default code", "before insert", "if (record.code === null) record.code = 'NEW';").await;
+    add_trigger(&u, "part", "Barcode", "before insert", "const barcode = record.qty;").await;
+
+    let usage = u.ok("root", "GET", "objects/gadget/fields/code/usage", None).await;
+    assert_eq!(usage["records"], 2, "{usage}");
+    assert_eq!(usage["blockers"], json!([]), "{usage}");
+    assert_eq!(usage["layout"], json!({ "placed": true, "conditions": 2 }), "{usage}");
+    let used: Vec<String> = usage["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| format!("{}/{}:{}{}{}", v["object"].as_str().unwrap(), v["label"].as_str().unwrap(),
+                         v["filter"], v["sort"], v["columns"]))
+        .collect();
+    assert_eq!(used, ["part/Coded parts:truetruetrue", "gadget/By code:truetruetrue"], "{usage}");
+    assert_eq!(usage["personal_views"], 1, "{usage}");
+    assert_eq!(usage["triggers"].as_array().unwrap().len(), 1, "{usage}");
+    assert_eq!(usage["triggers"][0]["label"], "Default code", "{usage}");
+    assert_eq!(usage["triggers"][0]["object"], "gadget", "{usage}");
+
+    // Что удалить нельзя — и почему.
+    for (path, text) in [
+        ("objects/gadget/fields/name", "it is a system field"),
+        ("objects/account/fields/industry", "it is a standard field"),
+        ("objects/part/fields/qty", "roll-up summary field \"Parts in total\" of Widget is calculated from it"),
+        ("objects/part/fields/gadget_id", "roll-up summary field \"Parts in total\" of Widget is calculated from it"),
+    ] {
+        let usage = u.ok("root", "GET", &format!("{path}/usage"), None).await;
+        assert_eq!(usage["blockers"], json!([text]), "{path}");
+        let message = refusal(&u, "root", "DELETE", path, None, "rejected").await;
+        assert!(message.contains("cannot be deleted") && message.contains(text), "{path}: {message}");
+    }
+    u.share("gadget", "private").await;
+    let message = refusal(&u, "root", "DELETE", "objects/gadget/fields/owner_id", None, "rejected").await;
+    assert!(message.contains("records of other users are private"), "{message}");
+    u.share("gadget", "read_write").await;
+    u.refused("root", "DELETE", "objects/gadget/fields/nope", None, "not_found").await;
+    u.refused("root", "GET", "objects/gadget/fields/nope/usage", None, "not_found").await;
+
+    // Удаление поля: значения, колонка и упоминания пропадают, остальное на месте.
+    let described = u.ok("root", "DELETE", code, None).await;
+    assert!(described["fields"].as_array().unwrap().iter().all(|f| f["name"] != "code"), "{described}");
+    let record = u.ok("dana", "GET", &format!("records/gadget/{g1}"), None).await;
+    assert!(record.get("code").is_none() && record["color"] == "red", "{record}");
+    let saved = u.ok("dana", "GET", "objects/gadget/layout", None).await;
+    assert_eq!(form_text(&saved["layout"]), "Main/2: name, weight, color | More?/1: notes, account_id");
+    assert_eq!(
+        saved["layout"]["page"]["regions"]["main"][1]["visibility"],
+        json!({ "conditions": [{ "field": "color", "op": "eq", "value": "red" }] })
+    );
+    assert_eq!(view_of(&u, "dana", "gadget", "By code").await, "color | name | name,color");
+    assert_eq!(view_of(&u, "dana", "gadget", "Mine").await, " | name | -");
+    assert_eq!(view_of(&u, "dana", "part", "Coded parts").await, " | name | name,qty");
+    assert_eq!(view_of(&u, "dana", "gadget", "Gold").await, "account_id.tier | account_id.tier | name,account_id.tier,account_id");
+    // Удалённое поле больше не поле; запись создаётся и без него, хотя оно было обязательным.
+    u.refused("dana", "PATCH", &format!("records/gadget/{g1}"), Some(json!({ "code": "X" })), "unknown_field").await;
+    let by_code = format!("records/gadget?{}", filter_param(json!([{ "field": "code", "op": "eq", "value": "X" }])));
+    u.refused("dana", "GET", &by_code, None, "unknown_field").await;
+    // Триггер, упоминавший поле, никто не правил: его код теперь ошибается, и сервер об этом скажет.
+    let message = refusal(&u, "dana", "POST", "records/gadget", Some(json!({ "name": "G3" })), "trigger_failed").await;
+    assert!(message.contains("unknown field \"code\""), "{message}");
+    let triggers = u.ok("root", "GET", "objects/gadget/triggers", None).await;
+    let trigger = triggers["triggers"][0]["id"].as_str().unwrap();
+    u.ok("root", "DELETE", &format!("objects/gadget/triggers/{trigger}"), None).await;
+    u.create("dana", "gadget", json!({ "name": "G3" })).await;
+
+    // Поле связанного объекта: представления, смотревшие на него через ссылку, тоже чистятся.
+    let usage = u.ok("root", "GET", "objects/account/fields/tier/usage", None).await;
+    assert_eq!(usage["views"][0]["label"], "Gold", "{usage}");
+    assert_eq!(usage["records"], 1, "{usage}");
+    u.ok("root", "DELETE", "objects/account/fields/tier", None).await;
+    assert_eq!(view_of(&u, "dana", "gadget", "Gold").await, " | name | name,account_id");
+    // Ссылка: без неё пропадает и связанный список у Account.
+    let account = u.ok("root", "GET", "objects/account", None).await;
+    assert!(account["child_relationships"].as_array().unwrap().iter().any(|r| r["object"] == "gadget"));
+    u.ok("root", "DELETE", "objects/gadget/fields/account_id", None).await;
+    let account = u.ok("root", "GET", "objects/account", None).await;
+    assert!(account["child_relationships"].as_array().unwrap().iter().all(|r| r["object"] != "gadget"));
+    assert_eq!(view_of(&u, "dana", "gadget", "Gold").await, " | name | name");
+
+    // Объект: пока на него ссылаются или по нему считают, удалить нельзя.
+    let usage = u.ok("root", "GET", "objects/gadget/usage", None).await;
+    assert_eq!(usage["blockers"], json!(["field \"Gadget\" of Part refers to it"]), "{usage}");
+    assert_eq!((&usage["records"], &usage["deleted_records"]), (&json!(3), &json!(0)), "{usage}");
+    let message = refusal(&u, "root", "DELETE", "objects/gadget", None, "rejected").await;
+    assert!(message.contains("object \"Widget\" cannot be deleted: field \"Gadget\" of Part refers to it"), "{message}");
+    let usage = u.ok("root", "GET", "objects/part/usage", None).await;
+    assert_eq!(
+        usage["blockers"],
+        json!(["roll-up summary field \"Parts in total\" of Widget is calculated from its records"]),
+        "{usage}"
+    );
+    let message = refusal(&u, "root", "DELETE", "objects/account", None, "rejected").await;
+    assert!(message.contains("it is a standard object"), "{message}");
+    u.refused("root", "DELETE", "objects/nope", None, "not_found").await;
+    u.refused("root", "GET", "objects/nope/usage", None, "not_found").await;
+
+    // Сводное поле убрано — дочерний объект свободен; с ним уходят записи, корзина и настройки.
+    u.ok("root", "DELETE", "objects/gadget/fields/part_qty", None).await;
+    let p2 = u.create("dana", "part", json!({ "gadget_id": g2, "qty": 1 })).await;
+    u.ok("dana", "DELETE", &format!("records/part/{p2}"), None).await;
+    let usage = u.ok("root", "GET", "objects/part/usage", None).await;
+    assert_eq!(
+        usage,
+        json!({ "records": 1, "deleted_records": 1, "blockers": [], "fields": 2, "views": 1, "triggers": 1,
+                "roles": 1, "layout": false, "mentions": [] })
+    );
+    assert_eq!(binned(&u, "dana", "").await.len(), 1);
+    let (status, _) = u.call("root", "DELETE", "objects/part", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    u.refused("root", "GET", "objects/part", None, "not_found").await;
+    u.refused("dana", "GET", "records/part", None, "not_found").await;
+    u.refused("dana", "GET", &format!("records/part/{}", p1["id"].as_str().unwrap()), None, "not_found").await;
+    assert!(binned(&u, "dana", "").await.is_empty(), "its deleted records left the recycle bin");
+    let objects = u.ok("dana", "GET", "objects", None).await;
+    assert!(objects["objects"].as_array().unwrap().iter().all(|o| o["name"] != "part"), "{objects}");
+    // Роль пережила объект, на который давала права.
+    let granted = u.ok("root", "GET", &format!("roles/{builder}/permissions"), None).await;
+    assert!(granted["permissions"].get("part").is_none(), "{granted}");
+    assert_eq!(granted["permissions"]["gadget"]["read"], true, "{granted}");
+    assert_eq!(u.listed("dana", "gadget").await, ["G1", "G2", "G3"]);
+
+    // Теперь свободен и главный объект; имя можно занять заново.
+    assert_eq!(u.ok("root", "GET", "objects/gadget/usage", None).await["blockers"], json!([]));
+    assert_eq!(u.call("root", "DELETE", "objects/gadget", None).await.0, StatusCode::NO_CONTENT);
+    u.refused("dana", "GET", "records/gadget", None, "not_found").await;
+    let again = u.ok("root", "POST", "objects", Some(json!({ "name": "gadget", "label": "Gadget" }))).await;
+    assert_ne!(again["key_prefix"], gadget["key_prefix"], "an Id prefix is never given out twice");
+    assert_eq!(again["fields"].as_array().unwrap().len(), 10, "nothing of the old object is left");
+    assert_eq!(u.ok("root", "GET", "objects/gadget/views", None).await["views"], json!([]));
+    assert_eq!(u.ok("root", "GET", "objects/gadget/layout", None).await, json!({ "layout": null }));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn malformed_bodies_get_json_errors(db: PgPool) {
+    let app = test_app(&db).await;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/records/account")
+        .header("content-type", "application/json")
+        .body(Body::from("{oops"))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).expect("error body is JSON");
+    assert_eq!(error_code(&body), "invalid_body");
+
+    // Лишний или недостающий ключ в запросе к менеджеру объектов.
+    for body in [json!({ "name": "thing" }), json!({ "name": "thing", "label": "x", "extra": 1 })] {
+        let (status, response) = call(&app, "POST", "/api/objects", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {response}");
+        assert_eq!(error_code(&response), "invalid_body");
+    }
+    let (_, objects) = call(&app, "GET", "/api/objects", None).await;
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 10);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn search_and_names(db: PgPool) {
+    let app = test_app(&db).await;
+    let user = system_user(&db).await;
+    let mut ids = Vec::new();
+    for name in ["Acme Corp", "ACME West", "Globex", "100% Pure_Co"] {
+        let (_, record) = call(&app, "POST", "/api/records/account", Some(json!({ "name": name }))).await;
+        ids.push(record["id"].as_str().unwrap().to_string());
+    }
+    let (_, john) = call(
+        &app,
+        "POST",
+        "/api/records/contact",
+        Some(json!({ "first_name": "John", "last_name": "Smith" })),
+    )
+    .await;
+    let john_id = john["id"].as_str().unwrap().to_string();
+    let names = |body: &Value| -> Vec<String> {
+        body["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect()
+    };
+
+    // Поиск по вхождению в Name без учёта регистра; total считает найденное.
+    let (status, body) = call(&app, "GET", "/api/records/account?q=acme", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(names(&body), ["Acme Corp", "ACME West"]);
+    assert_eq!(body["total"], 2);
+    let (_, body) = call(&app, "GET", "/api/records/account?q=acme&limit=1&offset=1", None).await;
+    assert_eq!(names(&body), ["ACME West"]);
+    assert_eq!(body["total"], 2);
+    // Знаки % и _ ищутся буквально.
+    let (_, body) = call(&app, "GET", "/api/records/account?q=%25", None).await;
+    assert_eq!(names(&body), ["100% Pure_Co"]);
+    let (_, body) = call(&app, "GET", "/api/records/account?q=_", None).await;
+    assert_eq!(names(&body), ["100% Pure_Co"]);
+    let (_, body) = call(&app, "GET", "/api/records/account?q=nothing", None).await;
+    assert_eq!(body["total"], 0);
+    let (_, body) = call(&app, "GET", "/api/records/account?q=", None).await;
+    assert_eq!(body["total"], 4);
+
+    // Названия записей разных объектов одним запросом.
+    call(&app, "DELETE", &format!("/api/records/account/{}", ids[2]), None).await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/names",
+        Some(json!({ "ids": [ids[0], ids[2], john_id, user, "001zzzzzzzzzzzzAAA", "garbage"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["names"],
+        json!({
+            ids[0].as_str(): { "name": "Acme Corp", "object": "account" },
+            john_id.as_str(): { "name": "John Smith", "object": "contact" },
+            user.as_str(): { "name": "System", "object": "app_user" },
+        }),
+        "deleted and unknown ids are left out"
+    );
+    let (status, me) = call(&app, "GET", "/api/me", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me, json!({ "id": user, "name": "System", "username": "system", "is_admin": true }));
+
+    let (status, body) = call(&app, "POST", "/api/names", Some(json!({ "ids": [] }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["names"], json!({}));
+    let too_many: Vec<String> = (0..501).map(|i| format!("001{i:015}")).collect();
+    let (status, _) = call(&app, "POST", "/api/names", Some(json!({ "ids": too_many }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Клиенты разных пользователей над одним приложением.
+struct Users {
+    app: Router,
+    cookies: std::collections::HashMap<&'static str, String>,
+    ids: std::collections::HashMap<&'static str, String>,
+}
+
+impl Users {
+    /// `root` — администратор, остальные — с ролью «Standard User».
+    async fn new(db: &PgPool, names: &[&'static str]) -> Self {
+        let app = anonymous_app(db);
+        let (mut cookies, mut ids) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        for name in names {
+            let id = user_with_password(db, name, "correct horse").await;
+            if *name == "root" {
+                as_system(db, "UPDATE crm.app_user SET is_admin = true WHERE id = $1", &id).await;
+            }
+            cookies.insert(*name, sign_in(&app, name, "correct horse").await);
+            ids.insert(*name, id);
+        }
+        Users { app, cookies, ids }
+    }
+
+    async fn call(&self, who: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let uri = format!("/api/{path}");
+        let (status, _, body) = call_with(&self.app, method, &uri, body, &[("cookie", &self.cookies[who])]).await;
+        (status, body)
+    }
+
+    /// Запрос, который обязан удаться.
+    async fn ok(&self, who: &str, method: &str, path: &str, body: Option<Value>) -> Value {
+        let (status, answer) = self.call(who, method, path, body).await;
+        assert!(status.is_success(), "{who} {method} {path}: {status} {answer}");
+        answer
+    }
+
+    async fn create(&self, who: &str, object: &str, body: Value) -> String {
+        let record = self.ok(who, "POST", &format!("records/{object}"), Some(body)).await;
+        record["id"].as_str().unwrap().to_string()
+    }
+
+    /// Запрос, который обязан получить отказ; возвращает поле ошибки.
+    async fn refused(&self, who: &str, method: &str, path: &str, body: Option<Value>, code: &str) -> Value {
+        let (_, answer) = self.call(who, method, path, body).await;
+        assert_eq!(error_code(&answer), code, "{who} {method} {path}: {answer}");
+        answer["error"]["field"].clone()
+    }
+
+    /// Названия записей, которые пользователь видит в списке; общее число должно с ними сойтись.
+    async fn listed(&self, who: &str, object: &str) -> Vec<String> {
+        let list = self.ok(who, "GET", &format!("records/{object}"), None).await;
+        let names: Vec<String> =
+            list["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(list["total"], names.len(), "{who} {object}");
+        names
+    }
+
+    async fn share(&self, object: &str, sharing: &str) {
+        let described =
+            self.ok("root", "PUT", &format!("objects/{object}/sharing"), Some(json!({ "sharing": sharing }))).await;
+        assert_eq!(described["sharing"], sharing);
+    }
+
+    /// Заводит роль с правами и назначает её пользователю.
+    async fn give_role(&self, who: &str, name: &str, permissions: Value) -> String {
+        let role = self.create("root", "role", json!({ "name": name })).await;
+        let body = json!({ "permissions": permissions });
+        self.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(body)).await;
+        let user = format!("records/app_user/{}", self.ids[who]);
+        self.ok("root", "PATCH", &user, Some(json!({ "role_id": role }))).await;
+        role
+    }
+}
+
+fn full() -> Value {
+    json!({ "read": true, "create": true, "edit": true, "delete": true })
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn roles_limit_objects(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    let binned = u.create("dana", "account", json!({ "name": "Binned" })).await;
+    u.ok("dana", "DELETE", &format!("records/account/{binned}"), None).await;
+
+    // Без роли: видны только пользователи и роли.
+    let eve = format!("records/app_user/{}", u.ids["eve"]);
+    u.ok("root", "PATCH", &eve, Some(json!({ "role_id": null }))).await;
+    let objects = u.ok("eve", "GET", "objects", None).await;
+    let names: Vec<&str> = objects["objects"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["role", "app_user"]);
+    let body = || Some(json!({ "name": "x" }));
+    let attempts = [
+        ("GET", "objects/account".to_string(), None),
+        ("GET", "objects/account/views".to_string(), None),
+        ("POST", "objects/account/views".to_string(), Some(json!({ "label": "Mine" }))),
+        ("GET", "records/account".to_string(), None),
+        ("GET", acme_path.clone(), None),
+        ("POST", "records/account".to_string(), body()),
+        ("PATCH", acme_path.clone(), body()),
+        ("DELETE", acme_path.clone(), None),
+        ("DELETE", format!("records/account/{binned}?permanent=true"), None),
+        ("POST", format!("records/account/{binned}/undelete"), None),
+    ];
+    for (method, path, body) in attempts.clone() {
+        u.refused("eve", method, &path, body, "forbidden").await;
+    }
+    let names = u.ok("eve", "POST", "names", Some(json!({ "ids": [acme, u.ids["dana"]] }))).await;
+    assert_eq!(names["names"], json!({ u.ids["dana"].clone(): { "name": "dana", "object": "app_user" } }));
+
+    // Только чтение: список и карточка открыты, остальное — нет.
+    let role = u.give_role("eve", "Reader", json!({ "account": { "read": true } })).await;
+    assert_eq!(u.listed("eve", "account").await, ["Acme"]);
+    let record = u.ok("eve", "GET", &acme_path, None).await;
+    assert_eq!(record["_access"], json!({ "read": true, "edit": false, "delete": false }));
+    let described = u.ok("eve", "GET", "objects/account", None).await;
+    assert_eq!(
+        described["permissions"],
+        json!({ "read": true, "create": false, "edit": false, "delete": false, "view_all": false, "modify_all": false })
+    );
+    assert_eq!(described["sharing"], "read_write");
+    // Связанные списки — только объектов, которые видны.
+    let children: Vec<&str> =
+        described["child_relationships"].as_array().unwrap().iter().map(|r| r["object"].as_str().unwrap()).collect();
+    assert_eq!(children, ["account"]);
+    for (method, path, body) in attempts.into_iter().skip(5) {
+        u.refused("eve", method, &path, body, "forbidden").await;
+    }
+
+    // Права действуют сразу и по отдельности.
+    let role_path = format!("roles/{role}/permissions");
+    let set = |p: Value| u.ok("root", "PUT", &role_path, Some(json!({ "permissions": { "account": p } })));
+    set(json!({ "read": true, "create": true })).await;
+    u.create("eve", "account", json!({ "name": "Eve Ltd" })).await;
+    u.refused("eve", "PATCH", &acme_path, body(), "forbidden").await;
+    set(json!({ "read": true, "edit": true })).await;
+    u.refused("eve", "POST", "records/account", body(), "forbidden").await;
+    u.ok("eve", "PATCH", &acme_path, Some(json!({ "phone": "1" }))).await;
+    u.refused("eve", "DELETE", &acme_path, None, "forbidden").await;
+    set(json!({ "read": true, "edit": true, "delete": true })).await;
+    u.ok("eve", "DELETE", &acme_path, None).await;
+    u.ok("eve", "POST", &format!("{acme_path}/undelete"), None).await;
+    u.ok("eve", "DELETE", &format!("records/account/{binned}?permanent=true"), None).await;
+
+    // Замена прав — целиком: прежних не остаётся.
+    let answer = u.ok("root", "PUT", &role_path, Some(json!({ "permissions": { "lead": { "read": true } } }))).await;
+    assert_eq!(answer["permissions"]["account"]["read"], false);
+    assert_eq!(answer["permissions"]["lead"]["read"], true);
+    assert!(answer["permissions"].get("app_user").is_none() && answer["permissions"].get("role").is_none());
+    assert_eq!(u.ok("root", "GET", &role_path, None).await, answer);
+    u.refused("eve", "GET", "records/account", None, "forbidden").await;
+
+    // Негодные права ничего не меняют.
+    for p in [
+        json!({ "account": { "create": true } }),
+        json!({ "account": { "edit": true } }),
+        json!({ "account": { "view_all": true } }),
+        json!({ "account": { "read": true, "delete": true } }),
+        json!({ "account": { "read": true, "edit": true, "delete": true, "modify_all": true } }),
+        json!({ "app_user": { "read": true } }),
+        json!({ "role": full() }),
+    ] {
+        u.refused("root", "PUT", &role_path, Some(json!({ "permissions": p })), "validation_failed").await;
+    }
+    u.refused("root", "PUT", &role_path, Some(json!({ "permissions": { "nope": full() } })), "not_found").await;
+    u.refused("root", "GET", &format!("roles/{acme}/permissions"), None, "not_found").await;
+    assert_eq!(u.ok("root", "GET", &role_path, None).await, answer);
+
+    // Ролями и доступом распоряжается только администратор.
+    let permissions = json!({ "permissions": {} });
+    for (method, path, body) in [
+        ("GET", role_path.clone(), None),
+        ("PUT", role_path.clone(), Some(permissions)),
+        ("PUT", "objects/account/sharing".to_string(), Some(json!({ "sharing": "private" }))),
+        ("POST", "objects/product/owner".to_string(), None),
+        ("POST", "records/role".to_string(), body()),
+        ("PATCH", format!("records/role/{role}"), body()),
+        ("DELETE", format!("records/role/{role}"), None),
+        ("PATCH", eve.clone(), Some(json!({ "role_id": null }))),
+    ] {
+        u.refused("dana", method, &path, body, "forbidden").await;
+    }
+
+    // Назначенную роль удалить нельзя, свободную — можно; без роли доступа нет.
+    u.refused("root", "DELETE", &format!("records/role/{role}"), None, "record_in_use").await;
+    u.ok("root", "PATCH", &eve, Some(json!({ "role_id": null }))).await;
+    u.ok("root", "DELETE", &format!("records/role/{role}"), None).await;
+    u.refused("root", "GET", &role_path, None, "not_found").await;
+    assert_eq!(u.refused("root", "PATCH", &eve, Some(json!({ "role_id": role })), "invalid_reference").await, "role_id");
+    u.refused("eve", "GET", "records/lead", None, "forbidden").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn sharing_limits_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "mark"]).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    let globex = u.create("eve", "account", json!({ "name": "Globex" })).await;
+    let phone = || Some(json!({ "phone": "1" }));
+
+    // Чужие записи открыты: так было до появления прав.
+    u.ok("eve", "PATCH", &acme_path, phone()).await;
+    assert_eq!(u.ok("eve", "GET", &acme_path, None).await["_access"]["delete"], true);
+
+    // Только чтение чужих.
+    u.share("account", "read").await;
+    assert_eq!(u.listed("eve", "account").await, ["Acme", "Globex"]);
+    assert_eq!(
+        u.ok("eve", "GET", &acme_path, None).await["_access"],
+        json!({ "read": true, "edit": false, "delete": false })
+    );
+    u.refused("eve", "PATCH", &acme_path, phone(), "forbidden").await;
+    u.refused("eve", "DELETE", &acme_path, None, "forbidden").await;
+    u.ok("dana", "PATCH", &acme_path, phone()).await;
+
+    // Чужие скрыты: их нет ни в списке, ни по ссылке, ни по названию, ни в корзине.
+    u.share("account", "private").await;
+    assert_eq!(u.listed("eve", "account").await, ["Globex"]);
+    assert_eq!(u.listed("root", "account").await, ["Acme", "Globex"]);
+    u.refused("eve", "GET", &acme_path, None, "not_found").await;
+    u.refused("eve", "PATCH", &acme_path, phone(), "not_found").await;
+    u.refused("eve", "DELETE", &acme_path, None, "not_found").await;
+    let found = u.ok("eve", "GET", "records/account?q=acm", None).await;
+    assert_eq!(found["total"], 0);
+    let any = percent_encode(
+        &json!({ "logic": "or", "conditions": [{ "field": "name", "op": "eq", "value": "Acme" },
+                                              { "field": "phone", "op": "not_empty" }] }).to_string());
+    assert_eq!(u.ok("eve", "GET", &format!("records/account?filter={any}"), None).await["total"], 0);
+    let names = u.ok("eve", "POST", "names", Some(json!({ "ids": [acme, globex] }))).await;
+    assert_eq!(names["names"], json!({ globex.clone(): { "name": "Globex", "object": "account" } }));
+    u.ok("dana", "DELETE", &acme_path, None).await;
+    u.refused("eve", "POST", &format!("{acme_path}/undelete"), None, "not_found").await;
+    u.refused("eve", "DELETE", &format!("{acme_path}?permanent=true"), None, "not_found").await;
+    u.ok("dana", "POST", &format!("{acme_path}/undelete"), None).await;
+    u.refused("dana", "DELETE", &format!("{acme_path}?permanent=true"), None, "not_in_recycle_bin").await;
+
+    // Сослаться на невидимую запись нельзя; ответ не выдаёт, что она есть.
+    let contact = |account: &str| Some(json!({ "last_name": "Lee", "account_id": account }));
+    assert_eq!(
+        u.refused("eve", "POST", "records/contact", contact(&acme), "invalid_reference").await,
+        u.refused("eve", "POST", "records/contact", contact("001zzzzzzzzzzzzAAA"), "invalid_reference").await
+    );
+    // Но ссылка, поставленная другим, правке остальных полей не мешает.
+    let lee = u.create("dana", "contact", json!({ "last_name": "Lee", "account_id": acme })).await;
+    let lee_path = format!("records/contact/{lee}");
+    u.ok("eve", "PATCH", &lee_path, Some(json!({ "title": "CTO", "account_id": acme }))).await;
+    u.ok("eve", "PATCH", &lee_path, Some(json!({ "account_id": globex }))).await;
+    u.refused("eve", "PATCH", &lee_path, Some(json!({ "account_id": acme })), "invalid_reference").await;
+
+    // Отданная другому запись перестаёт быть видна прежнему владельцу.
+    let given = u.ok("dana", "PATCH", &acme_path, Some(json!({ "owner_id": u.ids["eve"] }))).await;
+    assert_eq!(given["_access"], json!({ "read": false, "edit": false, "delete": false }));
+    u.refused("dana", "GET", &acme_path, None, "not_found").await;
+    u.ok("eve", "PATCH", &acme_path, Some(json!({ "owner_id": u.ids["dana"] }))).await;
+
+    // View all показывает чужие записи, Modify all — даёт их менять.
+    let see = json!({ "account": { "read": true, "create": true, "edit": true, "delete": true, "view_all": true } });
+    let role = u.give_role("mark", "Manager", see).await;
+    assert_eq!(u.listed("mark", "account").await, ["Acme", "Globex"]);
+    u.refused("mark", "PATCH", &acme_path, phone(), "forbidden").await;
+    u.refused("mark", "DELETE", &acme_path, None, "forbidden").await;
+    let all = json!({ "permissions": { "account": { "read": true, "edit": true, "delete": true,
+                                                    "view_all": true, "modify_all": true } } });
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(all)).await;
+    u.ok("mark", "PATCH", &acme_path, phone()).await;
+    u.ok("mark", "DELETE", &acme_path, None).await;
+
+    // Настройка: только там, где есть смысл.
+    for (object, sharing, code) in [
+        ("product", "private", "rejected"),
+        ("opportunity_product", "read", "rejected"),
+        ("app_user", "read", "rejected"),
+        ("account", "public", "invalid_value"),
+    ] {
+        let path = format!("objects/{object}/sharing");
+        u.refused("root", "PUT", &path, Some(json!({ "sharing": sharing })), code).await;
+    }
+    // У объекта без владельца «только чтение» значит: меняет лишь тот, у кого Modify all.
+    let gadget = u.create("dana", "product", json!({ "name": "Gadget" })).await;
+    u.share("product", "read").await;
+    let gadget_path = format!("records/product/{gadget}");
+    u.refused("dana", "PATCH", &gadget_path, Some(json!({ "name": "x" })), "forbidden").await;
+    u.ok("root", "PATCH", &gadget_path, Some(json!({ "name": "Gizmo" }))).await;
+
+    // Владелец: у существующего объекта — добавить, у нового — сразу.
+    let described = u.ok("root", "POST", "objects/product/owner", None).await;
+    assert_eq!(field(&described, "owner_id")["label"], "Product Owner");
+    u.share("product", "private").await;
+    assert_eq!(u.listed("dana", "product").await, ["Gizmo"], "the creator became the owner");
+    assert!(u.listed("eve", "product").await.is_empty());
+    u.refused("root", "POST", "objects/role/owner", None, "validation_failed").await;
+    u.refused("root", "POST", "objects/opportunity_product/owner", None, "rejected").await;
+    let body = json!({ "name": "project", "label": "Project", "owner": true });
+    let described = u.ok("root", "POST", "objects", Some(body)).await;
+    assert_eq!(field(&described, "owner_id")["required"], true);
+    u.share("project", "private").await;
+    // Новый объект закрыт, пока роль не получит на него прав.
+    u.refused("dana", "GET", "records/project", None, "forbidden").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn detail_records_follow_the_master(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let product = u.create("root", "product", json!({ "name": "Gadget" })).await;
+    let book = u.create("root", "pricebook", json!({ "name": "Retail" })).await;
+    let entry = u
+        .create("root", "pricebook_entry", json!({ "pricebook_id": book, "product_id": product, "unit_price": 10 }))
+        .await;
+    let deal = u
+        .create("dana", "opportunity", json!({ "name": "Deal", "stage": "Prospecting", "close_date": "2027-01-01" }))
+        .await;
+    let line = |quantity: i32| json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": quantity });
+    let first = u.create("eve", "opportunity_product", line(1)).await;
+    let first_path = format!("records/opportunity_product/{first}");
+    assert_eq!(u.ok("eve", "GET", "objects/opportunity_product", None).await["sharing"], "master");
+
+    // Чужую сделку видно, но не изменить — так же и её строки.
+    u.share("opportunity", "read").await;
+    assert_eq!(u.listed("eve", "opportunity_product").await.len(), 1);
+    assert_eq!(
+        u.ok("eve", "GET", &first_path, None).await["_access"],
+        json!({ "read": true, "edit": false, "delete": false })
+    );
+    let field = u.refused("eve", "POST", "records/opportunity_product", Some(line(2)), "forbidden").await;
+    assert_eq!(field, "opportunity_id");
+    u.refused("eve", "PATCH", &first_path, Some(json!({ "quantity": 5 })), "forbidden").await;
+    u.refused("eve", "DELETE", &first_path, None, "forbidden").await;
+    u.ok("dana", "PATCH", &first_path, Some(json!({ "quantity": 5 }))).await;
+
+    // Скрытая сделка скрывает и строки.
+    u.share("opportunity", "private").await;
+    assert!(u.listed("eve", "opportunity_product").await.is_empty());
+    u.refused("eve", "GET", &first_path, None, "not_found").await;
+    u.refused("eve", "POST", "records/opportunity_product", Some(line(2)), "invalid_reference").await;
+    let names = u.ok("eve", "POST", "names", Some(json!({ "ids": [first] }))).await;
+    assert_eq!(names["names"], json!({}));
+    assert_eq!(u.listed("dana", "opportunity_product").await.len(), 1);
+
+    // Строка в корзине вместе со сделкой по-прежнему принадлежит владельцу сделки.
+    u.ok("dana", "DELETE", &first_path, None).await;
+    u.refused("eve", "POST", &format!("{first_path}/undelete"), None, "not_found").await;
+    u.ok("dana", "POST", &format!("{first_path}/undelete"), None).await;
+
+    // Права на строки без прав на сделку ничего не открывают; без права менять
+    // сделку её строки доступны только для чтения.
+    u.give_role("dana", "Lines only", json!({ "opportunity_product": full() })).await;
+    assert!(u.listed("dana", "opportunity_product").await.is_empty());
+    u.give_role("dana", "Deals read", json!({ "opportunity_product": full(), "opportunity": { "read": true } })).await;
+    assert_eq!(u.listed("dana", "opportunity_product").await.len(), 1);
+    u.refused("dana", "PATCH", &first_path, Some(json!({ "quantity": 6 })), "forbidden").await;
+
+    // У строки прайс-листа две главные записи: нужен доступ к обеим.
+    u.ok("root", "POST", "objects/product/owner", None).await;
+    u.share("product", "private").await;
+    assert!(u.listed("eve", "pricebook_entry").await.is_empty());
+    u.ok("root", "PATCH", &format!("records/product/{product}"), Some(json!({ "owner_id": u.ids["eve"] }))).await;
+    assert_eq!(u.listed("eve", "pricebook_entry").await.len(), 1);
+    u.share("pricebook", "read").await;
+    let entry_path = format!("records/pricebook_entry/{entry}");
+    u.refused("eve", "PATCH", &entry_path, Some(json!({ "unit_price": 11 })), "forbidden").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn lead_conversion_needs_permissions(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let person = json!({ "last_name": "Lee", "company": "Globex" });
+    let lead = u.create("dana", "lead", person.clone()).await;
+    let path = format!("leads/{lead}/convert");
+    let hidden = u.create("dana", "account", json!({ "name": "Hidden" })).await;
+    let hidden_contact = u.create("dana", "contact", json!({ "last_name": "Ray", "account_id": hidden })).await;
+    for object in ["account", "contact"] {
+        u.share(object, "private").await;
+    }
+
+    u.share("lead", "private").await;
+    u.refused("eve", "POST", &path, Some(json!({})), "not_found").await;
+    u.share("lead", "read").await;
+    u.refused("eve", "POST", &path, Some(json!({})), "forbidden").await;
+    u.share("lead", "read_write").await;
+
+    let field = u.refused("eve", "POST", &path, Some(json!({ "account_id": hidden })), "invalid_reference").await;
+    assert_eq!(field, "account_id");
+    let field =
+        u.refused("eve", "POST", &path, Some(json!({ "contact_id": hidden_contact })), "invalid_reference").await;
+    assert_eq!(field, "contact_id");
+
+    // Без права создавать объект его запись не появится и через конвертацию.
+    let read = json!({ "read": true });
+    let own = u.create("eve", "account", json!({ "name": "Own" })).await;
+    let own_contact = u.create("eve", "contact", json!({ "last_name": "Own", "account_id": own })).await;
+    u.give_role("eve", "No accounts", json!({ "lead": full(), "account": read, "contact": full(), "opportunity": full() }))
+        .await;
+    u.refused("eve", "POST", &path, Some(json!({})), "forbidden").await;
+    u.give_role("eve", "No contacts", json!({ "lead": full(), "account": full(), "contact": read, "opportunity": full() }))
+        .await;
+    u.refused("eve", "POST", &path, Some(json!({ "account_id": own })), "forbidden").await;
+    u.give_role("eve", "No deals", json!({ "lead": full(), "account": read, "contact": read })).await;
+    u.refused("eve", "POST", &path, Some(json!({ "contact_id": own_contact })), "forbidden").await;
+    let chosen = json!({ "contact_id": own_contact, "create_opportunity": false });
+    let converted = u.ok("eve", "POST", &path, Some(chosen)).await;
+    assert_eq!(converted["account_id"], own.as_str());
+}
+
+/// Добавляет триггер от имени администратора; возвращает его id.
+async fn add_trigger(u: &Users, object: &str, label: &str, when: &str, source: &str) -> String {
+    let (timing, events) = when.split_once(' ').unwrap();
+    let events: Vec<&str> = events.split(',').collect();
+    let body = json!({ "label": label, "timing": timing, "events": events, "source": source });
+    let created = u.ok("root", "POST", &format!("objects/{object}/triggers"), Some(body)).await;
+    created["id"].as_str().unwrap().to_string()
+}
+
+/// Запрос, который обязан получить отказ; возвращает текст ошибки.
+async fn refusal(u: &Users, who: &str, method: &str, path: &str, body: Option<Value>, code: &str) -> String {
+    let (_, answer) = u.call(who, method, path, body).await;
+    assert_eq!(error_code(&answer), code, "{who} {method} {path}: {answer}");
+    answer["error"]["message"].as_str().unwrap().to_string()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn triggers_are_managed_by_administrators(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let body = json!({ "label": " Check name ", "timing": "before", "events": ["insert", "update"],
+                       "source": "const x: string = record.name;" });
+    let path = "objects/account/triggers";
+    let created = u.ok("root", "POST", path, Some(body.clone())).await;
+    assert_eq!(created["label"], "Check name");
+    assert_eq!((&created["active"], &created["order"]), (&json!(true), &json!(0)));
+    assert_eq!(created["last_modified_by"], "root");
+    let one = format!("{path}/{}", created["id"].as_str().unwrap());
+
+    // Список — по порядку выполнения, у каждого объекта свой.
+    let mut second = body.clone();
+    second["label"] = json!("Another");
+    second["order"] = json!(-1);
+    u.ok("root", "POST", path, Some(second)).await;
+    u.ok("root", "POST", "objects/contact/triggers", Some(body.clone())).await;
+    let labels = |list: &Value| -> Vec<String> {
+        list["triggers"].as_array().unwrap().iter().map(|t| t["label"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(labels(&u.ok("root", "GET", path, None).await), ["Another", "Check name"]);
+
+    let with = |key: &str, value: Value| {
+        let mut changed = body.clone();
+        changed[key] = value;
+        Some(changed)
+    };
+    let invalid = [
+        ("label", json!(" "), "validation_failed", "label"),
+        ("label", json!("x".repeat(81)), "validation_failed", "label"),
+        ("label", json!("another"), "duplicate_value", "label"),
+        ("timing", json!("during"), "validation_failed", "timing"),
+        ("events", json!([]), "validation_failed", "events"),
+        ("events", json!(["merge"]), "validation_failed", "events"),
+        ("events", json!(["insert", "insert"]), "validation_failed", "events"),
+        ("events", json!(["undelete"]), "validation_failed", "events"),
+        ("source", json!("let a = ;"), "invalid_script", "source"),
+        ("source", json!(format!("//{}", "x".repeat(100_000))), "validation_failed", "source"),
+    ];
+    for (key, value, code, field) in invalid {
+        assert_eq!(u.refused("root", "POST", path, with(key, value.clone()), code).await, field);
+        assert_eq!(u.refused("root", "PUT", &one, with(key, value), code).await, field);
+    }
+    assert_eq!(
+        refusal(&u, "root", "POST", path, with("source", json!("let a = 1;\nlet b = ;")), "invalid_script").await,
+        "line 2: Unexpected token"
+    );
+
+    let changed = u.ok("root", "PUT", &one, with("active", json!(false))).await;
+    assert_eq!((&changed["active"], &changed["id"]), (&json!(false), &created["id"]));
+
+    // Чужой объект, чужой id, чужие права.
+    let foreign = one.replace("account", "contact");
+    for (method, path) in [("PUT", foreign.as_str()), ("DELETE", &foreign), ("DELETE", "objects/account/triggers/nope")] {
+        let body = (method == "PUT").then(|| body.clone());
+        u.refused("root", method, path, body, "not_found").await;
+    }
+    u.refused("root", "GET", "objects/nope/triggers", None, "not_found").await;
+    let test = json!({ "timing": "before", "event": "insert", "source": "" });
+    for (method, path, body) in [
+        ("GET", path, None),
+        ("POST", path, Some(body.clone())),
+        ("PUT", &one, Some(body.clone())),
+        ("DELETE", &one, None),
+        ("POST", "objects/account/triggers/test", Some(test)),
+    ] {
+        u.refused("dana", method, path, body, "forbidden").await;
+    }
+    assert_eq!(u.call("root", "DELETE", &one, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(labels(&u.ok("root", "GET", path, None).await), ["Another"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn before_triggers_change_and_reject(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let accounts = "records/account";
+    // Виден и набор значений по умолчанию, и то, чего ещё нет.
+    add_trigger(
+        &u,
+        "account",
+        "1 Defaults",
+        "before insert",
+        "if (record.id !== null || old !== null || event !== 'insert') fail('wrong input');
+         if (record.owner_id !== user.id) fail(`owner is ${record.owner_id}`);
+         if (record.annual_revenue === null) record.annual_revenue = '1000.50' as any;",
+    )
+    .await;
+    // Следующий триггер получает уже число, а не строку.
+    add_trigger(
+        &u,
+        "account",
+        "2 Tier",
+        "before insert,update",
+        "if (typeof record.annual_revenue !== 'number') fail('not a number');
+         record.description = `${record.name}: ${record.annual_revenue + 1}`;
+         if (changed('phone') && record.phone === '13') fail('Bad luck', 'phone');",
+    )
+    .await;
+    let acme = u.ok("dana", "POST", accounts, Some(json!({ "name": "Acme" }))).await;
+    assert_eq!(acme["annual_revenue"], json!(1000.5));
+    assert_eq!(acme["description"], "Acme: 1001.5");
+    let path = format!("{accounts}/{}", acme["id"].as_str().unwrap());
+
+    let field = u.refused("dana", "PATCH", &path, Some(json!({ "phone": "13" })), "trigger_rejected").await;
+    assert_eq!(field, "phone");
+    assert_eq!(refusal(&u, "dana", "POST", accounts, Some(json!({ "name": "A", "phone": "13" })), "trigger_rejected").await, "Bad luck");
+    assert_eq!(u.listed("dana", "account").await, ["Acme"], "a rejected record is not saved");
+    // Значение триггера важнее присланного; автор изменений — пользователь.
+    let updated = u.ok("dana", "PATCH", &path, Some(json!({ "annual_revenue": 5, "description": "mine" }))).await;
+    assert_eq!(updated["description"], "Acme: 6");
+    assert_eq!(updated["last_modified_by_id"], u.ids["dana"].as_str());
+
+    // Негодные значения — ошибка с именем триггера, а не испорченная запись.
+    let bad = add_trigger(&u, "account", "3 Bad", "before update", "record.industry = record.site_visits;").await;
+    let message = refusal(&u, "dana", "PATCH", &path, Some(json!({ "phone": "1" })), "trigger_failed").await;
+    assert!(message.starts_with("trigger \"3 Bad\" failed on line 1: unknown field \"site_visits\""), "{message}");
+    for (source, code, field) in [
+        ("record.annual_revenue = 'lots' as any;", "invalid_value", json!(null)),
+        ("record.industry = { a: 1 } as any;", "invalid_value", json!("industry")),
+        ("record.owner_id = '005000000000000AAA';", "invalid_reference", json!("owner_id")),
+        ("record.name = null;", "required_field", json!("name")),
+        ("record.number_of_employees = 0 / 0;", "trigger_failed", json!(null)),
+    ] {
+        let body = json!({ "label": "3 Bad", "timing": "before", "events": ["update"], "source": source });
+        u.ok("root", "PUT", &format!("objects/account/triggers/{bad}"), Some(body)).await;
+        assert_eq!(u.refused("dana", "PATCH", &path, Some(json!({ "phone": "1" })), code).await, field, "{source}");
+    }
+    let body = json!({ "label": "3 Bad", "timing": "before", "events": ["update"], "active": false, "source": "fail('x')" });
+    u.ok("root", "PUT", &format!("objects/account/triggers/{bad}"), Some(body)).await;
+    u.ok("dana", "PATCH", &path, Some(json!({ "phone": "1" }))).await;
+
+    // Триггер передаёт запись другому владельцу; создавший её больше не видит,
+    // но сохранение удаётся.
+    u.share("account", "private").await;
+    let eve = &u.ids["eve"];
+    add_trigger(&u, "account", "4 Assign", "before insert", &format!("record.owner_id = '{eve}';")).await;
+    let assigned = u.ok("dana", "POST", accounts, Some(json!({ "name": "Globex" }))).await;
+    assert_eq!(assigned["owner_id"], eve.as_str());
+    assert_eq!(assigned["_access"]["read"], false);
+    assert_eq!(u.listed("eve", "account").await, ["Globex"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn after_triggers_work_with_other_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    // Скриптам доступно всё, даже если пользователю — нет; автор — пользователь.
+    u.give_role("dana", "Accounts only", json!({ "account": full() })).await;
+    add_trigger(
+        &u,
+        "account",
+        "Contact",
+        "after insert,update,delete,undelete",
+        "const main = db.query('contact', { where: { account_id: record.id }, sort: '-last_name', limit: 1 })[0];
+         if (event === 'insert') {
+             const made = db.insert('contact', { last_name: record.name, account_id: record.id });
+             if (made.name !== record.name || '_access' in made) fail('wrong answer');
+         } else if (event === 'update' && changed('phone')) {
+             db.update('contact', main.id, { phone: record.phone, title: `was ${old!.phone}` });
+         } else if (event === 'delete') {
+             if (db.get('account', record.id) !== null) fail('still there');
+             for (const c of db.query('contact', { where: { last_name: record.name } })) db.delete('contact', c.id);
+         } else if (event === 'undelete') {
+             db.insert('contact', { last_name: 'Back', account_id: record.id });
+         }",
+    )
+    .await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme", "phone": "1" })).await;
+    let path = format!("records/account/{acme}");
+    u.refused("dana", "GET", "records/contact", None, "forbidden").await;
+    let contact = async || u.ok("root", "GET", "records/contact", None).await["records"][0].clone();
+    assert_eq!(contact().await["last_name"], "Acme");
+    assert_eq!(contact().await["created_by_id"], u.ids["dana"].as_str());
+    u.ok("dana", "PATCH", &path, Some(json!({ "phone": "2" }))).await;
+    assert_eq!((&contact().await["phone"], &contact().await["title"]), (&json!("2"), &json!("was 1")));
+    u.ok("dana", "DELETE", &path, None).await;
+    assert_eq!(u.listed("root", "contact").await, Vec::<String>::new());
+    u.ok("dana", "POST", &format!("{path}/undelete"), None).await;
+    assert_eq!(u.listed("root", "contact").await, ["Back"]);
+
+    // Ошибка после записи отменяет всё: и запись, и то, что сделал скрипт.
+    add_trigger(
+        &u,
+        "opportunity",
+        "Strict",
+        "after insert",
+        "db.update('account', record.account_id!, { phone: 'lost' });\n\nif (record.name === 'Bad') throw new Error('no');",
+    )
+    .await;
+    let deal = |name: &str| json!({ "name": name, "account_id": acme, "stage": "Prospecting", "close_date": "2026-12-31" });
+    let message = refusal(&u, "root", "POST", "records/opportunity", Some(deal("Bad")), "trigger_failed").await;
+    assert_eq!(message, "trigger \"Strict\" failed on line 3: no");
+    assert_eq!(u.listed("root", "opportunity").await, Vec::<String>::new());
+    assert_eq!(u.ok("dana", "GET", &path, None).await["phone"], "2");
+
+    // Перехваченная ошибка базы не мешает остальному, а её следов не остаётся.
+    add_trigger(
+        &u,
+        "contact",
+        "Veto",
+        "after insert",
+        "if (record.last_name !== 'Veto') return;
+         if (record.account_id) db.update('account', record.account_id, { phone: 'veto' });
+         fail('No', 'last_name');",
+    )
+    .await;
+    add_trigger(
+        &u,
+        "opportunity",
+        "Careful",
+        "after insert",
+        "const seen: string[] = [];
+         for (const values of [{ last_name: 'Veto', account_id: record.account_id }, { title: 'x' }, { nope: 1 }])
+             try { db.insert('contact', values); } catch (e: any) { seen.push(e.code); }
+         try { db.update('account', '001000000000000AAA', { phone: 1 }); } catch (e: any) { seen.push(e.code); }
+         db.update('opportunity', record.id, { description: seen.join() });",
+    )
+    .await;
+    let saved = u.ok("root", "POST", "records/opportunity", Some(deal("Good"))).await;
+    assert_eq!(saved["description"], "trigger_rejected,required_field,unknown_field,not_found");
+    assert_eq!(u.ok("dana", "GET", &path, None).await["phone"], "lost");
+    assert_eq!(u.listed("root", "contact").await, ["Back"]);
+
+    // Отказ вложенного триггера доходит до пользователя как отказ, без поля чужой записи.
+    add_trigger(&u, "account", "Veto", "after update", "if (record.description === 'x') db.insert('contact', { last_name: 'Veto' });")
+        .await;
+    let (_, answer) = u.call("dana", "PATCH", &path, Some(json!({ "description": "x" }))).await;
+    assert_eq!(answer["error"], json!({ "code": "trigger_rejected", "message": "No", "field": null }));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn trigger_queries(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme", "annual_revenue": 5, "number_of_employees": 7 })).await;
+    u.create("root", "account", json!({ "name": "Globex", "annual_revenue": 10 })).await;
+    u.create("root", "account", json!({ "name": "Initech", "industry": "Technology" })).await;
+    let binned = u.create("root", "account", json!({ "name": "Binned" })).await;
+    u.ok("root", "DELETE", &format!("records/account/{binned}"), None).await;
+    u.create("root", "opportunity", json!({ "name": "Deal", "account_id": acme, "stage": "Closed Won", "close_date": "2026-12-31" })).await;
+    let found = async |query: &str| {
+        let source = format!("{query}\nconsole.log(Array.isArray(r) ? r.map((x: any) => x.name) : r);");
+        let body = json!({ "timing": "before", "event": "insert", "source": source, "values": { "name": "X" } });
+        let answer = u.ok("root", "POST", "objects/account/triggers/test", Some(body)).await;
+        match &answer["error"]["message"] {
+            Value::Null => answer["log"][0]["text"].as_str().unwrap().to_string(),
+            message => message.as_str().unwrap().to_string(),
+        }
+    };
+    for (query, expected) in [
+        ("const r = db.query('account');", r#"["Acme","Globex","Initech"]"#),
+        ("const r = db.query('account', { sort: '-name', limit: 1, offset: 1 });", r#"["Globex"]"#),
+        ("const r = db.query('account', { where: { name: 'Acme', annual_revenue: 5 } });", r#"["Acme"]"#),
+        ("const r = db.query('account', { where: { name: 'acm' } });", "[]"),
+        ("const r = db.query('account', { where: { annual_revenue: null } });", r#"["Initech"]"#),
+        ("const r = db.query('account', { where: { id: user.id } });", "[]"),
+        (
+            "const r = db.query('account', { logic: 'or', filter: [{ field: 'annual_revenue', op: 'gt', value: 5 }, { field: 'industry', op: 'not_empty' }] });",
+            r#"["Globex","Initech"]"#,
+        ),
+        (
+            "const r = db.query('account', { where: { name: 'Globex' }, logic: 'or', filter: [{ field: 'annual_revenue', op: 'gt', value: 5 }, { field: 'industry', op: 'not_empty' }] });",
+            r#"["Globex"]"#,
+        ),
+        ("const r = db.query('opportunity', { where: { close_date: '2026-12-31' } });", r#"["Deal"]"#),
+        (
+            "const r = db.query('opportunity', { filter: [{ field: 'created_date', op: 'eq', value: 'last_n_days:2' }] });",
+            r#"["Deal"]"#,
+        ),
+        ("const r = db.query('opportunity', { where: { created_date: 'tomorrow' } });", "[]"),
+        ("const r = db.query('app_user', { where: { username: 'root', is_admin: true } });", r#"["root"]"#),
+        ("const r = db.query('app_user', { where: { username: 'root', is_admin: false } });", "[]"),
+        ("const r = db.count('account', { where: { annual_revenue: 5 } });", "1"),
+        ("const r = db.count('account');", "3"),
+        ("const r = db.get('account', '001000000000000AAA');", "null"),
+        ("const r = db.query('account', { limit: 501 });", "limit must be between 1 and 500"),
+        ("const r = db.query('account', { where: { nope: 1 } });", "unknown filter field \"nope\""),
+        ("const r = db.query('nope');", "object \"nope\" not found"),
+        ("const r = db.query('account', { sort: 'nope' });", "unknown sort field \"nope\""),
+    ] {
+        assert_eq!(found(query).await, expected, "{query}");
+    }
+    assert!(found(&format!("const r = db.get('account', '{acme}');")).await.contains(r#""name":"Acme""#));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn triggers_are_limited(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let create = async |source: &str| {
+        let id = add_trigger(&u, "account", "T", "after insert,update", source).await;
+        let path = format!("objects/account/triggers/{id}");
+        let (_, answer) = u.call("root", "POST", "records/account", Some(json!({ "name": "Acme" }))).await;
+        u.ok("root", "DELETE", &path, None).await;
+        answer
+    };
+    let answer = create("db.insert('account', { name: record.name + '!' });").await;
+    assert_eq!(
+        answer["error"]["message"],
+        "trigger \"T\" was not run: triggers call each other more than 10 levels deep"
+    );
+
+    let answer = create("for (let i = 0; i < 1001; i++) db.count('account');").await;
+    assert!(answer["error"]["message"].as_str().unwrap().contains("at most 1000 db calls"), "{answer}");
+    // Обращения в журнал в счёт не идут.
+    let answer = create("for (let i = 0; i < 1001; i++) console.log(i);").await;
+    assert_eq!(answer["name"], "Acme");
+
+    // Сохранённую и удаляемую запись через record не изменить.
+    let answer = create("record.phone = '1';").await;
+    assert!(answer["error"]["message"].as_str().unwrap().contains("already saved, use db.update"), "{answer}");
+
+    let answer = create("db.delete('account', record.id);").await;
+    assert!(answer["error"]["message"].as_str().unwrap().contains("deleted this record"), "{answer}");
+    assert_eq!(u.listed("root", "account").await, ["Acme"]);
+
+    // Запись, которую сейчас сохраняют, меняют через record.
+    let id = u.create("root", "account", json!({ "name": "Globex" })).await;
+    for source in ["db.update('account', record.id, { phone: '1' });", "db.delete('account', record.id);"] {
+        let trigger = add_trigger(&u, "account", "T", "before update,delete", source).await;
+        for method in ["PATCH", "DELETE"] {
+            let body = (method == "PATCH").then(|| json!({ "phone": "2" }));
+            let message = refusal(&u, "root", method, &format!("records/account/{id}"), body, "trigger_failed").await;
+            assert!(message.contains("change the fields of `record` instead"), "{message}");
+        }
+        u.ok("root", "DELETE", &format!("objects/account/triggers/{trigger}"), None).await;
+    }
+}
+
+/// Ждёт, пока выйдет время на триггеры, поэтому отдельно от остальных.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn endless_triggers_are_stopped(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    add_trigger(&u, "account", "Endless", "before insert", "for (;;) { try { db.count('account'); } catch {} }").await;
+    let started = std::time::Instant::now();
+    let message =
+        refusal(&u, "root", "POST", "records/account", Some(json!({ "name": "Acme" })), "trigger_failed").await;
+    assert!(message.contains("at most 10 seconds"), "{message}");
+    assert!((9..15).contains(&started.elapsed().as_secs()), "{:?}", started.elapsed());
+    // Соединение возвращается в пул без ограничения времени.
+    let timeout: String = sqlx::query_scalar("SHOW statement_timeout").fetch_one(&db).await.unwrap();
+    assert_eq!(timeout, "0");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn trigger_drafts_are_tested_without_saving(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme", "phone": "1" })).await;
+    let id = add_trigger(&u, "account", "Saved", "before update", "record.description = 'saved';").await;
+    add_trigger(&u, "account", "Other", "after update", "console.log('other', record.description, old!.phone);").await;
+    let test = async |body: Value| u.ok("root", "POST", "objects/account/triggers/test", Some(body)).await;
+
+    // Черновик встаёт на место сохранённого, остальные триггеры работают как обычно.
+    let draft = json!({ "id": id, "timing": "before", "event": "update", "record_id": acme,
+                        "values": { "phone": "2" },
+                        "source": "console.log({ a: [1, null] }, 'x');\nrecord.description = 'draft';" });
+    let answer = test(draft.clone()).await;
+    assert_eq!(answer["error"], Value::Null, "{answer}");
+    assert_eq!(
+        answer["log"],
+        json!([{ "trigger": "Draft", "text": "{\"a\":[1,null]} x" }, { "trigger": "Other", "text": "other draft 1" }])
+    );
+    let mut changes = answer["changes"].as_array().unwrap().clone();
+    changes.sort_by_key(|c| c["field"].as_str().unwrap().to_string());
+    assert_eq!(
+        json!(changes),
+        json!([{ "field": "description", "from": null, "to": "draft" }, { "field": "phone", "from": "1", "to": "2" }])
+    );
+    // Без новых значений запись сохраняется как есть.
+    let mut same = draft.clone();
+    same["values"] = json!({});
+    assert_eq!(test(same).await["changes"], json!([{ "field": "description", "from": null, "to": "draft" }]));
+    let record = u.ok("root", "GET", &format!("records/account/{acme}"), None).await;
+    assert_eq!((&record["phone"], &record["description"]), (&json!("1"), &Value::Null), "nothing is saved");
+
+    // Ошибка чужого триггера показывает и виновника, и строку черновика, которая его вызвала.
+    let broken = add_trigger(&u, "contact", "Broken", "after insert", "missing();").await;
+    let body = json!({ "timing": "after", "event": "update", "record_id": acme,
+                       "source": "\ndb.insert('contact', { last_name: 'X' });" });
+    assert_eq!(
+        test(body).await["error"],
+        json!({ "message": "trigger \"Broken\" failed on line 1: missing is not defined", "line": 2, "field": null })
+    );
+    u.ok("root", "DELETE", &format!("objects/contact/triggers/{broken}"), None).await;
+
+    // Ошибки приходят со строкой черновика.
+    let failing = |event: &str, source: &str| {
+        json!({ "timing": "after", "event": event, "record_id": acme, "source": source })
+    };
+    let answer = test(failing("update", "type A = string;\n\nmissing();")).await;
+    assert_eq!(answer["error"], json!({ "message": "missing is not defined", "line": 3, "field": null }));
+    assert_eq!(answer["log"], json!([{ "trigger": "Other", "text": "other saved 1" }]), "the saved one still runs");
+    // Перехваченная ошибка черновика не подменяет настоящую причину.
+    let source = "if (record.name === 'Inner') missing();
+                  try { db.insert('account', { name: 'Inner' }); } catch {}
+                  fail('Outer');";
+    let answer = test(json!({ "timing": "after", "event": "insert", "values": { "name": "X" }, "source": source })).await;
+    assert_eq!(answer["error"], json!({ "message": "Outer", "line": null, "field": null }));
+    let answer = test(failing("update", "let a = ;")).await;
+    assert_eq!(answer["error"]["line"], 1);
+    let answer = test(failing("update", "fail('No', 'phone')")).await;
+    assert_eq!(answer["error"], json!({ "message": "No", "line": null, "field": "phone" }));
+
+    // Остальные события.
+    for event in ["delete", "undelete"] {
+        let answer = test(failing(event, "console.log(event, record.name, old);")).await;
+        assert_eq!(answer["error"], Value::Null, "{answer}");
+        assert_eq!(answer["log"][0]["text"], format!("{event} Acme null"));
+        assert_eq!(answer["changes"], json!([]));
+    }
+    let answer = test(json!({ "timing": "before", "event": "insert", "record_id": acme, "values": { "name": "Copy" },
+                              "source": "record.description = record.phone;" }))
+        .await;
+    let field = |name: &str| answer["changes"].as_array().unwrap().iter().find(|c| c["field"] == name).cloned();
+    assert_eq!(field("name").unwrap()["to"], "Copy");
+    assert_eq!(field("description").unwrap()["to"], "1");
+    assert_eq!(u.listed("root", "account").await, ["Acme"]);
+
+    let path = "objects/account/triggers/test";
+    let no_record = json!({ "timing": "after", "event": "update", "source": "" });
+    assert_eq!(u.refused("root", "POST", path, Some(no_record), "validation_failed").await, "record_id");
+    let unknown = json!({ "timing": "after", "event": "update", "source": "", "record_id": "nope" });
+    assert_eq!(u.refused("root", "POST", path, Some(unknown), "not_found").await, "record_id");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn lead_conversion_runs_triggers(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let person = json!({ "last_name": "Lee", "company": "Globex" });
+    let lead = u.create("dana", "lead", person.clone()).await;
+    add_trigger(&u, "account", "A", "before insert", "record.description = 'by trigger';").await;
+    add_trigger(
+        &u,
+        "opportunity",
+        "O",
+        "after insert",
+        "db.update('account', record.account_id!, { phone: record.name });",
+    )
+    .await;
+    add_trigger(
+        &u,
+        "lead",
+        "L",
+        "before update",
+        "if (changed('is_converted') && record.is_converted) record.title = `${old!.is_converted} ${record.status}`;",
+    )
+    .await;
+    add_trigger(
+        &u,
+        "lead",
+        "L2",
+        "after update",
+        "if (!record.is_converted) return;
+         let title = 'changed';
+         try { db.update('lead', record.id, { title: 'x' }); } catch (e: any) { title = e.code; }
+         db.update('contact', record.converted_contact_id!, { title });",
+    )
+    .await;
+    // Конвертирует другой пользователь: владелец — прежний, автор — он.
+    let body = json!({ "opportunity_name": " Big ", "status": "Qualified" });
+    let converted = u.ok("eve", "POST", &format!("leads/{lead}/convert"), Some(body)).await;
+    let get = async |object: &str, key: &str| {
+        u.ok("root", "GET", &format!("records/{object}/{}", converted[key].as_str().unwrap()), None).await
+    };
+    let account = get("account", "account_id").await;
+    assert_eq!((&account["description"], &account["phone"]), (&json!("by trigger"), &json!("Big")));
+    assert_eq!(account["owner_id"], u.ids["dana"].as_str());
+    assert_eq!(account["created_by_id"], u.ids["eve"].as_str());
+    // Уже конвертированный лид не может изменить и триггер самой конвертации.
+    assert_eq!(get("contact", "contact_id").await["title"], "rejected");
+    let saved = u.ok("root", "GET", &format!("records/lead/{lead}"), None).await;
+    assert_eq!((&saved["title"], &saved["is_converted"]), (&json!("false Qualified"), &json!(true)));
+    // Режим конвертации не остаётся включённым для остальных операций.
+    u.refused("root", "PATCH", &format!("records/lead/{lead}"), Some(json!({ "title": "x" })), "rejected").await;
+
+    // Отказ триггера отменяет конвертацию целиком.
+    let second = u.create("dana", "lead", person).await;
+    add_trigger(&u, "opportunity", "No", "before insert", "fail('Not today', 'stage')").await;
+    let field =
+        u.refused("eve", "POST", &format!("leads/{second}/convert"), Some(json!({})), "trigger_rejected").await;
+    assert_eq!(field, Value::Null, "the conversion form has no such field");
+    assert_eq!(u.listed("root", "account").await, ["Globex"]);
+    let saved = u.ok("root", "GET", &format!("records/lead/{second}"), None).await;
+    assert_eq!(saved["is_converted"], false);
+
+    // Контакт без Account и контакт другого Account для конвертации не годятся.
+    let loner = u.create("dana", "contact", json!({ "last_name": "Loner" })).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    for body in [json!({ "contact_id": loner }), json!({ "contact_id": loner, "account_id": acme })] {
+        u.refused("eve", "POST", &format!("leads/{second}/convert"), Some(body), "rejected").await;
+    }
+    // Account берётся у выбранного контакта.
+    let smith = u.create("dana", "contact", json!({ "last_name": "Smith", "account_id": acme })).await;
+    let body = json!({ "contact_id": smith, "create_opportunity": false });
+    let converted = u.ok("eve", "POST", &format!("leads/{second}/convert"), Some(body)).await;
+    assert_eq!(converted, json!({ "account_id": acme, "contact_id": smith, "opportunity_id": null }));
+}
+
+/// Названия записей в корзине пользователя; общее число должно с ними сойтись.
+async fn binned(u: &Users, who: &str, query: &str) -> Vec<String> {
+    let bin = u.ok(who, "GET", &format!("recycle-bin{query}"), None).await;
+    let names: Vec<String> =
+        bin["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(bin["total"], names.len(), "{who} {query}");
+    names
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recycle_bin_lists_deleted_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    assert!(binned(&u, "dana", "").await.is_empty());
+
+    let mut ids = std::collections::HashMap::new();
+    for (who, object, name) in [
+        ("root", "account", "beta"),
+        ("dana", "contact", "Alpha"),
+        ("root", "account", "Gamma 100%"),
+        ("dana", "lead", "delta"),
+    ] {
+        let body = match object {
+            "account" => json!({ "name": name }),
+            "contact" => json!({ "last_name": name }),
+            _ => json!({ "last_name": name, "company": "X" }),
+        };
+        let id = u.create("root", object, body).await;
+        u.ok(who, "DELETE", &format!("records/{object}/{id}"), None).await;
+        ids.insert(name, id);
+    }
+    u.create("root", "account", json!({ "name": "alive" })).await;
+
+    // Сначала удалённые последними, кто бы их ни удалил и ни создал.
+    let all = ["delta", "Gamma 100%", "Alpha", "beta"];
+    assert_eq!(binned(&u, "dana", "").await, all);
+    assert_eq!(binned(&u, "root", "").await, all);
+    let bin = u.ok("root", "GET", "recycle-bin", None).await;
+    let first = &bin["records"][0];
+    assert_eq!(first["id"], ids["delta"]);
+    assert_eq!(first["object"], "lead");
+    assert_eq!(first["deleted_by"], json!({ "id": u.ids["dana"], "name": "dana" }));
+    assert_eq!(first["details"], 0);
+    assert!(first["deleted_date"].is_string());
+
+    for (query, expected) in [
+        ("?sort=name", vec!["Alpha", "beta", "delta", "Gamma 100%"]),
+        ("?sort=-name", vec!["Gamma 100%", "delta", "beta", "Alpha"]),
+        ("?sort=deleted_date", vec!["beta", "Alpha", "Gamma 100%", "delta"]),
+        ("?object=account", vec!["Gamma 100%", "beta"]),
+        ("?mine=true", vec!["delta", "Alpha"]),
+        ("?mine=true&object=account", vec![]),
+        ("?q=%20LTA%20", vec!["delta"]),
+        ("?q=%25", vec!["Gamma 100%"]),
+    ] {
+        assert_eq!(binned(&u, "dana", query).await, expected, "{query}");
+    }
+    let objects = |bin: &Value| -> Vec<String> {
+        bin["records"].as_array().unwrap().iter().map(|r| r["object"].as_str().unwrap().to_string()).collect()
+    };
+    let bin = u.ok("dana", "GET", "recycle-bin?sort=object", None).await;
+    assert_eq!(objects(&bin), ["account", "account", "contact", "lead"]);
+    let bin = u.ok("dana", "GET", "recycle-bin?sort=deleted_by", None).await;
+    let by: Vec<&Value> = bin["records"].as_array().unwrap().iter().map(|r| &r["deleted_by"]["name"]).collect();
+    assert_eq!(by, ["dana", "dana", "root", "root"]);
+
+    let page = u.ok("dana", "GET", "recycle-bin?sort=name&limit=2&offset=1", None).await;
+    assert_eq!(page["total"], 4);
+    assert_eq!(page["records"][0]["name"], "beta");
+    assert_eq!(page["records"].as_array().unwrap().len(), 2);
+
+    for (query, code) in [
+        ("?sort=id", "unknown_field"),
+        ("?limit=0", "invalid_parameter"),
+        ("?limit=501", "invalid_parameter"),
+        ("?offset=-1", "invalid_parameter"),
+        ("?object=nothing", "not_found"),
+        ("?object=app_user", "forbidden"),
+    ] {
+        u.refused("dana", "GET", &format!("recycle-bin{query}"), None, code).await;
+    }
+
+    // Восстановленное и удалённое насовсем из корзины уходит; удалённое заново
+    // считается удалённым тем, кто удалил последним.
+    u.ok("dana", "POST", &format!("records/account/{}/undelete", ids["beta"]), None).await;
+    u.ok("dana", "DELETE", &format!("records/lead/{}?permanent=true", ids["delta"]), None).await;
+    assert_eq!(binned(&u, "dana", "").await, ["Gamma 100%", "Alpha"]);
+    u.ok("dana", "DELETE", &format!("records/account/{}", ids["beta"]), None).await;
+    assert_eq!(binned(&u, "dana", "?mine=true").await, ["beta", "Alpha"]);
+
+    // Объект, созданный в менеджере, — тоже; пользователи — только у администратора.
+    u.ok("root", "POST", "objects", Some(json!({ "name": "project", "label": "Project" }))).await;
+    let project = u.create("root", "project", json!({ "name": "Moon" })).await;
+    u.ok("root", "DELETE", &format!("records/project/{project}"), None).await;
+    let guest = u.create("root", "app_user", json!({ "name": "Guest", "username": "guest" })).await;
+    u.ok("root", "DELETE", &format!("records/app_user/{guest}"), None).await;
+    assert_eq!(binned(&u, "root", "").await, ["Guest", "Moon", "beta", "Gamma 100%", "Alpha"]);
+    assert_eq!(binned(&u, "dana", "").await, ["beta", "Gamma 100%", "Alpha"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recycle_bin_follows_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let deal = |name: &str| json!({ "name": name, "stage": "Prospecting", "close_date": "2027-01-01" });
+    for (who, name) in [("dana", "Dana deal"), ("eve", "Eve deal")] {
+        let id = u.create(who, "opportunity", deal(name)).await;
+        u.ok(who, "DELETE", &format!("records/opportunity/{id}"), None).await;
+    }
+    let contact = u.create("eve", "contact", json!({ "last_name": "Ann" })).await;
+    u.ok("eve", "DELETE", &format!("records/contact/{contact}"), None).await;
+    assert_eq!(binned(&u, "dana", "").await, ["Ann", "Eve deal", "Dana deal"]);
+
+    // Чужую запись не вернуть ни когда она видна, ни когда скрыта.
+    for sharing in ["read", "private"] {
+        u.share("opportunity", sharing).await;
+        assert_eq!(binned(&u, "dana", "").await, ["Ann", "Dana deal"], "{sharing}");
+        assert_eq!(binned(&u, "root", "").await, ["Ann", "Eve deal", "Dana deal"], "{sharing}");
+    }
+
+    // Без права удалять объект его записей в корзине нет.
+    u.give_role("dana", "Deals", json!({ "opportunity": full(), "contact": { "read": true, "edit": true } })).await;
+    assert_eq!(binned(&u, "dana", "").await, ["Dana deal"]);
+    u.refused("dana", "GET", "recycle-bin?object=contact", None, "forbidden").await;
+    u.give_role("dana", "Nothing", json!({})).await;
+    assert!(binned(&u, "dana", "").await.is_empty());
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recycle_bin_and_detail_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let field = |name: &str, master: &str| {
+        json!({ "name": name, "label": name, "type": "masterdetail", "references": master })
+    };
+    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Line"), ("line_note", "Note")] {
+        u.ok("root", "POST", "objects", Some(json!({ "name": name, "label": label }))).await;
+    }
+    u.ok("root", "POST", "objects/invoice_line/fields", Some(field("invoice_id", "invoice"))).await;
+    u.ok("root", "POST", "objects/line_note/fields", Some(field("line_id", "invoice_line"))).await;
+
+    let invoice = u.create("root", "invoice", json!({ "name": "Inv 1" })).await;
+    let mut lines = Vec::new();
+    for name in ["Line 1", "Line 2", "Line 3"] {
+        lines.push(u.create("root", "invoice_line", json!({ "name": name, "invoice_id": invoice })).await);
+    }
+    u.create("root", "line_note", json!({ "name": "Note 1", "line_id": lines[0] })).await;
+
+    // Строка удалена сама, затем счёт увёл за собой остальные и примечание.
+    u.ok("root", "DELETE", &format!("records/invoice_line/{}", lines[2]), None).await;
+    u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
+    assert_eq!(binned(&u, "root", "").await, ["Inv 1", "Line 3"]);
+    let bin = u.ok("root", "GET", "recycle-bin", None).await;
+    assert_eq!(bin["records"][0]["details"], 3, "two lines and the note of one of them");
+    assert_eq!(bin["records"][1]["details"], 0);
+
+    let undelete = format!("records/invoice_line/{}/undelete", lines[2]);
+    let (_, answer) = u.call("root", "POST", &undelete, None).await;
+    assert_eq!(answer["error"]["message"], "Invoice \"Inv 1\" is in the recycle bin; restore it first");
+    u.ok("root", "POST", &format!("records/invoice/{invoice}/undelete"), None).await;
+    assert_eq!(binned(&u, "root", "").await, ["Line 3"]);
+    u.ok("root", "POST", &undelete, None).await;
+    assert_eq!(u.listed("root", "invoice_line").await.len(), 3);
+    assert_eq!(u.listed("root", "line_note").await.len(), 1);
+
+    // Окончательное удаление счёта забирает и строку, удалённую раньше сама.
+    u.ok("root", "DELETE", &format!("records/invoice_line/{}", lines[2]), None).await;
+    u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
+    u.ok("root", "DELETE", &format!("records/invoice/{invoice}?permanent=true"), None).await;
+    assert!(binned(&u, "root", "").await.is_empty());
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recycle_bin_refusals_are_explained(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let message = async |method: &str, path: String, code: &str| {
+        let (status, answer) = u.call("root", method, &path, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(error_code(&answer), code, "{answer}");
+        assert_eq!(answer["error"]["field"], Value::Null);
+        answer["error"]["message"].as_str().unwrap().to_string()
+    };
+
+    // Автора записей насовсем не удалить: на него ссылаются системные поля. Как и
+    // владельца, даже если все записи создал кто-то другой.
+    u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let owner = u.create("root", "app_user", json!({ "name": "Owner", "username": "owner" })).await;
+    u.create("root", "account", json!({ "name": "Owned", "owner_id": owner })).await;
+    for id in [&u.ids["dana"], &owner] {
+        u.ok("root", "DELETE", &format!("records/app_user/{id}"), None).await;
+        let text = message("DELETE", format!("records/app_user/{id}?permanent=true"), "record_in_use").await;
+        assert!(text.contains("can only stay in the recycle bin"), "{text}");
+    }
+    assert_eq!(binned(&u, "root", "").await, ["Owner", "dana"], "nothing was lost");
+
+    // Место записи занято: одинаковых строк в прайс-листе не бывает.
+    let product = u.create("root", "product", json!({ "name": "Gadget" })).await;
+    let book = u.create("root", "pricebook", json!({ "name": "Retail" })).await;
+    let entry = json!({ "pricebook_id": book, "product_id": product, "unit_price": 10 });
+    let old = u.create("root", "pricebook_entry", entry.clone()).await;
+    u.ok("root", "DELETE", &format!("records/pricebook_entry/{old}"), None).await;
+    let entry = u.create("root", "pricebook_entry", entry).await;
+    let text = message("POST", format!("records/pricebook_entry/{old}/undelete"), "duplicate_value").await;
+    assert_eq!(text, "another record now has the same values, and they must be unique");
+
+    // Обязательный lookup: строка сделки не живёт без своей строки прайс-листа.
+    let deal = json!({ "name": "Deal", "stage": "Prospecting", "close_date": "2027-01-01" });
+    let deal = u.create("root", "opportunity", deal).await;
+    let line = json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": 1 });
+    u.create("root", "opportunity_product", line).await;
+    u.ok("root", "DELETE", &format!("records/pricebook_entry/{entry}"), None).await;
+    let text = message("DELETE", format!("records/pricebook_entry/{entry}?permanent=true"), "record_in_use").await;
+    assert!(text.contains("can only stay in the recycle bin"), "{text}");
+}

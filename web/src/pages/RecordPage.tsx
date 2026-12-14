@@ -1,0 +1,626 @@
+import { useEffect, useState, type CSSProperties, type FormEvent } from "react";
+import {
+  Link,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "react-router-dom";
+
+import {
+  api,
+  ApiError,
+  type NameMap,
+  type ObjectDescribe,
+  type RecordData,
+  type RecordPageLayout,
+} from "../api";
+import { useObjects } from "../App";
+import { ErrorBanner } from "../components/ErrorBanner";
+import { FieldInput } from "../components/FieldInput";
+import { FieldValue } from "../components/FieldValue";
+import { RelatedList } from "../components/RelatedLists";
+import { RolePermissions } from "../components/RolePermissions";
+import { useAsync } from "../hooks";
+import {
+  ROLE_OBJECT,
+  USER_OBJECT,
+  isAdminObject,
+  isOwnUser,
+  newRecordPreset,
+  withoutOwnAccess,
+} from "../lib/access";
+import {
+  applyChange,
+  buildPayload,
+  detailObjects,
+  formFields,
+  initialFormValues,
+  lookupIds,
+  presetFromParams,
+  validateValues,
+  type FormValues,
+} from "../lib/fields";
+import { formRecord, type ShownSection } from "../lib/layouts";
+import { LEAD_OBJECT, isConvertedLead } from "../lib/leads";
+import {
+  activeTab,
+  parseTabParam,
+  shownPage,
+  standardPage,
+  tabErrors,
+  selectedTabParam,
+  withoutUnknown,
+  type ShownBlock,
+  type ShownContent,
+  type ShownTabs,
+} from "../lib/page";
+import { listKey } from "../lib/relatedLists";
+
+/** Параметр адреса с открытыми вкладками: `?tab=details,billing`. */
+const TAB_PARAM = "tab";
+
+interface Loaded {
+  describe: ObjectDescribe;
+  /** Страница записи: настроенная администратором либо стандартная. */
+  page: RecordPageLayout;
+  record: RecordData | null;
+  names: NameMap;
+  /** Значения новой записи из адреса страницы, например главная запись. */
+  preset: Record<string, string>;
+}
+
+/** Карточка записи: просмотр, правка и создание (маршрут `/o/:object/new`). */
+export function RecordPage() {
+  const { object = "", id } = useParams();
+  const [searchParams] = useSearchParams();
+  // Значения новой записи берутся из адреса; открытая вкладка к ним не относится,
+  // и её переключение не должно перезагружать форму с уже введённым.
+  const presetParams = new URLSearchParams(searchParams);
+  presetParams.delete(TAB_PARAM);
+  const query = id ? "" : presetParams.toString();
+  const loaded = useAsync<Loaded>(
+    async (signal) => {
+      const [describe, saved] = await Promise.all([
+        api.describe(object, signal),
+        api.getLayout(object, signal),
+      ]);
+      const page = withoutUnknown(
+        saved?.page ?? standardPage(describe),
+        describe,
+      );
+      const record = id ? await api.getRecord(object, id, signal) : null;
+      const preset = record
+        ? {}
+        : presetFromParams(describe, new URLSearchParams(query));
+      const ids = record
+        ? lookupIds(describe.fields, [record])
+        : Object.values(preset);
+      const names = await api.names(ids, signal);
+      return { describe, page, record, names, preset };
+    },
+    [object, id, query],
+  );
+
+  if (loaded.error) {
+    return (
+      <div className="page">
+        <ErrorBanner error={loaded.error} />
+        <Link to={`/o/${object}`}>Back to list</Link>
+      </div>
+    );
+  }
+  if (!loaded.data || loaded.loading) return <p className="empty">Loading…</p>;
+
+  const { describe, page, record, names, preset } = loaded.data;
+  if (!record && !describe.permissions.create) {
+    const name = describe.label.toLowerCase();
+    return (
+      <p className="empty">
+        {isAdminObject(object)
+          ? `Only an administrator can add a ${name}.`
+          : `Your role does not allow you to create ${describe.label} records.`}
+      </p>
+    );
+  }
+  return (
+    <RecordView
+      // Новая запись или другая запись — новое состояние формы.
+      key={record?.id ?? "new"}
+      describe={describe}
+      page={page}
+      record={record}
+      names={names}
+      preset={preset}
+      onSaved={(saved, savedNames) =>
+        loaded.setData({
+          describe,
+          page,
+          record: saved,
+          names: savedNames,
+          preset: {},
+        })
+      }
+    />
+  );
+}
+
+interface ViewProps {
+  describe: ObjectDescribe;
+  page: RecordPageLayout;
+  record: RecordData | null;
+  names: NameMap;
+  preset: Record<string, string>;
+  onSaved: (record: RecordData, names: NameMap) => void;
+}
+
+/** Сетка полей секции: не больше стольких колонок, сколько задано в форме. */
+const columnsStyle = (columns: number) =>
+  ({ "--columns": columns }) as CSSProperties;
+
+function RecordView({
+  describe,
+  page,
+  record,
+  names: loadedNames,
+  preset,
+  onSaved,
+}: ViewProps) {
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { me, objects } = useObjects();
+  const object = describe.name;
+  const [editing, setEditing] = useState(record === null);
+  // Владелец новой записи — текущий пользователь, как и поставила бы база.
+  const [initial, setInitial] = useState<FormValues>(() =>
+    initialFormValues(describe, record, {
+      ...newRecordPreset(me, object),
+      ...preset,
+    }),
+  );
+  const [values, setValues] = useState<FormValues>(initial);
+  const [names, setNames] = useState<NameMap>(() =>
+    me
+      ? { [me.id]: { name: me.name, object: "app_user" }, ...loadedNames }
+      : loadedNames,
+  );
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<ApiError | Error | null>(null);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+
+  useEffect(
+    () => setNames((current) => ({ ...current, ...loadedNames })),
+    [loadedNames],
+  );
+
+  const fieldError = error instanceof ApiError ? error.field : null;
+  const ownUser = isOwnUser(me, object, record?.id);
+  const converted = isConvertedLead(object, record);
+  const canEdit = record?._access?.edit === true && !converted;
+  const canDelete = record?._access?.delete === true && !ownUser;
+  const editable = withoutOwnAccess(
+    formFields(describe, record === null),
+    ownUser,
+  );
+  // Условия видимости считаются по тому, что сейчас в форме: поля появляются и
+  // прячутся по мере ввода. Спрятанное поле своё значение сохраняет.
+  const context = { userId: me?.id ?? null };
+  const regions =
+    editing || record
+      ? shownPage(
+          page,
+          describe,
+          editing ? formRecord(describe, record, values) : (record ?? {}),
+          context,
+          // Связанные списки в правке не показываются, как и раньше.
+          editing ? { fields: editable, lists: false } : {},
+        )
+      : [];
+  // Открытые вкладки: из адреса, иначе по умолчанию, иначе первая видимая.
+  const requested = parseTabParam(searchParams.get(TAB_PARAM));
+  const opened = (set: ShownTabs) => activeTab(set, requested);
+  const onScreen = (blocks: ShownBlock[]): ShownContent[] =>
+    blocks.flatMap((b) =>
+      b.type === "tabs"
+        ? (b.tabs.find((t) => t.id === opened(b))?.blocks ?? [])
+        : [b],
+    );
+  const sectionsOf = (blocks: ShownBlock[]): ShownSection[] =>
+    blocks.flatMap((b) =>
+      b.type === "tabs"
+        ? sectionsOf(b.tabs.flatMap((t) => t.blocks))
+        : b.type === "section"
+          ? [b.section]
+          : [],
+    );
+  /** Поля, которые сейчас на экране: в областях и на открытых вкладках. */
+  const shownNames = new Set(
+    regions
+      .flatMap((r) => onScreen(r.blocks))
+      .flatMap((b) =>
+        b.type === "section" ? b.section.fields.map((f) => f.name) : [],
+      ),
+  );
+  /** Показанные поля каждой секции страницы, на всех вкладках, по номеру секции. */
+  const sectionFields = new Map(
+    regions
+      .flatMap((r) => sectionsOf(r.blocks))
+      .map((s) => [s.index, s.fields.map((f) => f.name)] as const),
+  );
+  // Дочерние записи master-detail уходят в корзину вместе с этой: об этом стоит сказать заранее.
+  const details = detailObjects(describe).map(
+    (name) => objects.find((o) => o.name === name)?.label ?? name,
+  );
+
+  const startEdit = () => {
+    const fresh = initialFormValues(describe, record);
+    setInitial(fresh);
+    setValues(fresh);
+    setError(null);
+    setEditing(true);
+  };
+
+  const cancel = () => {
+    if (record === null) {
+      navigate(`/o/${object}`);
+      return;
+    }
+    setError(null);
+    setEditing(false);
+  };
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    const invalid = validateValues(describe, values);
+    if (invalid) {
+      // Ошибка поля, которого сейчас не видно, покажется над формой: без названия поля её не понять.
+      const label =
+        describe.fields.find((f) => f.name === invalid.field)?.label ??
+        invalid.field;
+      const message = shownNames.has(invalid.field)
+        ? invalid.message
+        : `${label}: ${invalid.message}`;
+      setError(new ApiError(400, "invalid_value", message, invalid.field));
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const payload = buildPayload(describe, values, record ? initial : null);
+      if (record && Object.keys(payload).length === 0) {
+        setEditing(false);
+        return;
+      }
+      const saved = record
+        ? await api.updateRecord(object, record.id, payload)
+        : await api.createRecord(object, payload);
+      if (saved._access?.read === false) {
+        // Запись отдана другому владельцу, а чужие записи этого объекта скрыты.
+        const notice = `${saved.name} was saved. It now belongs to another user and is no longer visible to you.`;
+        navigate(`/o/${object}`, { state: { notice } });
+        return;
+      }
+      const savedNames = await api.names(lookupIds(describe.fields, [saved]));
+      if (record) {
+        onSaved(saved, savedNames);
+        setEditing(false);
+      } else {
+        navigate(`/o/${object}/${saved.id}`, { replace: true });
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!record) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.deleteRecord(object, record.id);
+      navigate(`/o/${object}`, {
+        state: {
+          notice: `“${record.name}” was moved to the recycle bin.`,
+          binned: true,
+        },
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+      setSaving(false);
+      setConfirmingDelete(false);
+    }
+  };
+
+  const fieldMessage =
+    error instanceof ApiError && error.code === "required_field"
+      ? "This field is required"
+      : error?.message;
+  const title = record ? record.name : `New ${describe.label}`;
+  // Ошибку конкретного поля показываем под ним, остальное — над формой.
+  const bannerError =
+    error && !(editing && fieldError && shownNames.has(fieldError))
+      ? error
+      : null;
+  // Ошибка поля на закрытой вкладке отмечается у заголовка вкладки.
+  const errorsByTab =
+    editing && fieldError
+      ? tabErrors(page, [fieldError], (_, i) => sectionFields.get(i) ?? [])
+      : new Map<string, number>();
+
+  const selectTab = (set: ShownTabs, id: string) =>
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.set(
+          TAB_PARAM,
+          selectedTabParam(
+            page,
+            set.index,
+            parseTabParam(current.get(TAB_PARAM)),
+            id,
+          ),
+        );
+        return next;
+      },
+      { replace: true },
+    );
+
+  const sectionView = (section: ShownSection) => (
+    <section className="card" key={`s${section.index}`}>
+      <h2>{section.label}</h2>
+      {editing ? (
+        <div className="fields columns" style={columnsStyle(section.columns)}>
+          {section.fields.map((field) => (
+            <FieldInput
+              key={field.name}
+              field={field}
+              values={values}
+              names={names}
+              error={fieldError === field.name ? fieldMessage : undefined}
+              onChange={(value, lookupName) => {
+                setValues((current) =>
+                  applyChange(describe, current, field.name, value),
+                );
+                // Поле исправляют — его ошибка больше не актуальна.
+                if (fieldError === field.name) setError(null);
+                if (lookupName && typeof value === "string" && value !== "") {
+                  setNames((current) => ({
+                    ...current,
+                    [value]: {
+                      name: lookupName,
+                      object: field.references ?? "",
+                    },
+                  }));
+                }
+              }}
+            />
+          ))}
+        </div>
+      ) : (
+        record && (
+          <dl className="fields columns" style={columnsStyle(section.columns)}>
+            {section.fields.map((field) => (
+              <div
+                className={`field${field.type === "textarea" ? " wide" : ""}`}
+                key={field.name}
+              >
+                <dt>{field.label}</dt>
+                <dd>
+                  <FieldValue
+                    field={field}
+                    value={record[field.name]}
+                    names={names}
+                  />
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )
+      )}
+    </section>
+  );
+
+  const contentView = (block: ShownContent) =>
+    block.type === "section"
+      ? sectionView(block.section)
+      : record && (
+          <RelatedList
+            key={listKey(block.list)}
+            item={block.list}
+            describe={describe}
+            record={record}
+          />
+        );
+
+  const tabsView = (set: ShownTabs) => {
+    const current = opened(set);
+    const tab = set.tabs.find((t) => t.id === current);
+    return (
+      <div className="record-tabs" key={`t${set.index}`}>
+        <div className="tab-strip" role="tablist">
+          {set.tabs.map((t) => {
+            const selected = t.id === current;
+            const errors = selected ? 0 : (errorsByTab.get(t.id) ?? 0);
+            return (
+              <button
+                type="button"
+                role="tab"
+                key={t.id}
+                id={`record-tab-${t.id}`}
+                aria-selected={selected}
+                aria-controls={selected ? `record-tabpanel-${t.id}` : undefined}
+                className={selected ? "selected" : undefined}
+                onClick={() => selectTab(set, t.id)}
+              >
+                {t.label}
+                {errors > 0 && (
+                  <span
+                    className="tab-error"
+                    title={
+                      errors === 1
+                        ? "A field here has an error"
+                        : `${errors} fields here have errors`
+                    }
+                  >
+                    <span aria-hidden="true">!</span> {errors}
+                    <span className="visually-hidden">
+                      {errors === 1 ? " error" : " errors"}
+                    </span>
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+        {tab && (
+          <div
+            className="tab-panel"
+            role="tabpanel"
+            id={`record-tabpanel-${tab.id}`}
+            aria-labelledby={`record-tab-${tab.id}`}
+          >
+            {tab.blocks.length === 0 ? (
+              <p className="hint">
+                {editing
+                  ? "Nothing to fill in on this tab."
+                  : "Nothing to show on this tab."}
+              </p>
+            ) : (
+              tab.blocks.map(contentView)
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // Основная и боковая области встают рядом, только когда обе есть; на узком экране — друг под другом.
+  const shownRegions = new Set(regions.map((r) => r.region));
+  const split = shownRegions.has("main") && shownRegions.has("side");
+  const layoutView = (
+    <div
+      className={`record-layout${split ? (page.template === "header_two_columns" ? " split-even" : " split-wide") : ""}`}
+    >
+      {regions.map((r) => (
+        <div
+          className={`record-region record-region-${r.region}`}
+          key={r.region}
+        >
+          {r.blocks.map((block) =>
+            block.type === "tabs" ? tabsView(block) : contentView(block),
+          )}
+        </div>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="page">
+      <header className="page-header">
+        <div className="titles">
+          <Link className="crumb" to={`/o/${object}`}>
+            {describe.label}
+          </Link>
+          <h1>{title}</h1>
+        </div>
+        {record && !editing && (canEdit || canDelete) && (
+          <div className="actions">
+            {confirmingDelete ? (
+              <>
+                <span className="hint">
+                  {details.length > 0
+                    ? `Move to the recycle bin together with its detail records (${details.join(", ")})?`
+                    : "Move to the recycle bin?"}
+                </span>
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={saving}
+                  onClick={remove}
+                >
+                  Delete
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setConfirmingDelete(false)}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <>
+                {canEdit && (
+                  <button type="button" className="primary" onClick={startEdit}>
+                    Edit
+                  </button>
+                )}
+                {object === LEAD_OBJECT && canEdit && (
+                  <Link
+                    className="button"
+                    to={`/o/${object}/${record.id}/convert`}
+                  >
+                    Convert
+                  </Link>
+                )}
+                {object === USER_OBJECT && canEdit && (
+                  <Link
+                    className="button"
+                    to={`/o/${object}/${record.id}/password`}
+                  >
+                    Set password
+                  </Link>
+                )}
+                {canDelete && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingDelete(true)}
+                  >
+                    Delete
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </header>
+
+      <ErrorBanner error={bannerError} />
+
+      {editing ? (
+        <form className="record-form" onSubmit={save} noValidate>
+          {sectionFields.size === 0 ? (
+            <p className="empty">
+              The form of this object has no fields to fill in.
+            </p>
+          ) : (
+            layoutView
+          )}
+          <div className="form-actions">
+            <button type="submit" className="primary" disabled={saving}>
+              {saving ? "Saving…" : "Save"}
+            </button>
+            <button type="button" disabled={saving} onClick={cancel}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      ) : (
+        record && (
+          <>
+            {converted && (
+              <p className="notice" role="status">
+                This lead has been converted and can no longer be edited.
+              </p>
+            )}
+            {layoutView}
+            {object === ROLE_OBJECT && me?.is_admin && (
+              <RolePermissions roleId={record.id} />
+            )}
+          </>
+        )
+      )}
+    </div>
+  );
+}

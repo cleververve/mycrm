@@ -1,0 +1,93 @@
+// Представления списков: чистая логика, без React и без сети.
+//
+// Адрес списка — `/o/:object?view=…` плюс параметры `filter`, `sort` и
+// `columns`, но только те, что отличаются от сохранённых в представлении.
+
+import type { ListFilter, ListView, ListViewInput } from '../api';
+import { ALL_VIEW_ID, NO_FILTER, filterKey } from './filters';
+import type { ListFields } from './relatedFields';
+
+/** Встроенное представление: есть у каждого объекта, изменить его нельзя. */
+export const ALL_VIEW: ListView = {
+  id: ALL_VIEW_ID,
+  label: 'All records',
+  shared: true,
+  default: false,
+  editable: false,
+  filter: NO_FILTER,
+  sort: 'name',
+  columns: null,
+};
+
+/**
+ * Представление по параметру `view` адреса. Без параметра — представление
+ * объекта по умолчанию. `missing` — указанного нет: оно удалено или чужое.
+ */
+export function chooseView(views: ListView[], param: string | null): { view: ListView; missing: boolean } {
+  if (param === ALL_VIEW_ID) return { view: ALL_VIEW, missing: false };
+  const asked = views.find((v) => v.id === param);
+  if (asked) return { view: asked, missing: false };
+  return { view: views.find((v) => v.default) ?? ALL_VIEW, missing: param !== null };
+}
+
+/**
+ * Колонки списка: доступные пользователю поля в заданном порядке; `null` —
+ * стандартный набор. Колонок, которых ему не видно, в списке просто нет.
+ */
+export function viewColumns(columns: string[] | null, fields: ListFields): string[] {
+  if (columns === null) return fields.standard;
+  const known = new Set(fields.available.map((f) => f.name));
+  const chosen = [...new Set(columns)].filter((name) => known.has(name));
+  // Name ведёт на карточку записи, поэтому есть в списке всегда.
+  return chosen.includes('name') ? chosen : ['name', ...chosen];
+}
+
+function sameColumns(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((name, i) => name === b[i]);
+}
+
+/** Колонки для сохранения: стандартный набор хранится как `null` и пополняется новыми полями сам. */
+export function columnsToSave(columns: string[], fields: ListFields): string[] | null {
+  return sameColumns(columns, viewColumns(null, fields)) ? null : columns;
+}
+
+export function columnsFromParam(param: string | null, view: ListView, fields: ListFields): string[] {
+  return viewColumns(param === null ? view.columns : param.split(','), fields);
+}
+
+/** Значение параметра `columns`; `null` — колонки те же, что у представления. */
+export function columnsParam(columns: string[], view: ListView, fields: ListFields): string | null {
+  return sameColumns(columns, viewColumns(view.columns, fields)) ? null : columns.join(',');
+}
+
+/** Что сейчас показывает список. */
+export interface ListState {
+  filter: ListFilter;
+  sort: string;
+  columns: string[];
+}
+
+/** Отличается ли список от сохранённого представления. */
+export function isModified(state: ListState, view: ListView, fields: ListFields): boolean {
+  return (
+    filterKey(state.filter) !== filterKey(view.filter) ||
+    state.sort !== view.sort ||
+    columnsParam(state.columns, view, fields) !== null
+  );
+}
+
+/** Определение представления из того, что сейчас на экране. */
+export function viewInput(
+  state: ListState,
+  fields: ListFields,
+  props: Pick<ListViewInput, 'label' | 'shared' | 'default'>,
+): ListViewInput {
+  return {
+    label: props.label.trim(),
+    shared: props.shared,
+    default: props.shared && props.default,
+    filter: state.filter,
+    sort: state.sort,
+    columns: columnsToSave(state.columns, fields),
+  };
+}

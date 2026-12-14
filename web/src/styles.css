@@ -1,0 +1,1440 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --text: #1c1f24;
+  --text-muted: #5f6672;
+  --border: #d9dde3;
+  --accent: #1463d8;
+  --accent-text: #ffffff;
+  --accent-soft: #e6effc;
+  --danger: #c0291f;
+  --danger-soft: #fdecea;
+  --radius: 6px;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171b;
+    --surface: #1e2127;
+    --text: #e6e8ec;
+    --text-muted: #9aa2af;
+    --border: #343943;
+    --accent: #6aa5ff;
+    --accent-text: #10141a;
+    --accent-soft: #1f2e45;
+    --danger: #ff8a80;
+    --danger-soft: #3a1f1d;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+h2 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+code {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+/* --- Каркас -------------------------------------------------------------- */
+
+.shell {
+  display: flex;
+  height: 100%;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 200px;
+  padding: 12px 8px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+.brand {
+  padding: 4px 10px 12px;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.sidebar ul {
+  flex: 1;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sidebar a {
+  display: block;
+  padding: 7px 10px;
+  border-radius: var(--radius);
+  color: var(--text);
+}
+
+.sidebar a:hover {
+  background: var(--bg);
+  text-decoration: none;
+}
+
+.sidebar a.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.sidebar-footer {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.whoami {
+  padding: 8px 10px 2px;
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* «Sign out» — кнопка, а выглядит как соседние ссылки. */
+.sidebar-footer button {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--radius);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sidebar-footer button:hover {
+  background: var(--bg);
+}
+
+/* --- Вход и смена пароля -------------------------------------------------- */
+
+.login {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: 16px;
+}
+
+.login .card {
+  width: min(340px, 100%);
+}
+
+.login h1 {
+  margin: 0 0 14px;
+  font-size: 20px;
+}
+
+:is(.login, .narrow) .card > .field {
+  margin-bottom: 14px;
+}
+
+.login .card > .error-banner {
+  margin-bottom: 14px;
+}
+
+.login .form-actions button {
+  width: 100%;
+  justify-content: center;
+}
+
+.page.narrow {
+  max-width: 460px;
+}
+
+.notice {
+  margin: 0 0 14px;
+  color: var(--text-muted);
+}
+
+.content {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+}
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 1100px;
+  padding: 18px 22px 32px;
+}
+
+.list-page {
+  max-width: none;
+  height: 100%;
+  padding-bottom: 18px;
+}
+
+.grid-box {
+  flex: 1;
+  min-height: 240px;
+  background: var(--surface);
+  border-radius: var(--radius);
+}
+
+.page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.page-header h1,
+.page-header .titles {
+  flex: 1;
+  min-width: 0;
+}
+
+.crumb {
+  font-size: 13px;
+}
+
+.actions,
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.form-actions {
+  margin-top: 14px;
+}
+
+/* Прямо в странице отступ между частями уже есть. */
+.page > .form-actions {
+  margin-top: 0;
+}
+
+.empty {
+  padding: 28px 22px;
+  color: var(--text-muted);
+}
+
+/* --- Элементы управления ------------------------------------------------- */
+
+/* Стили привязаны к своим контейнерам, чтобы не задевать кнопки и поля таблицы datagrid. */
+:is(.page-header, .form-actions, table.plain, .lookup-chip) button,
+.button {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.button:hover {
+  text-decoration: none;
+}
+
+:is(.page-header, .form-actions, table.plain, .lookup-chip) button:hover:not(:disabled),
+.button:hover {
+  border-color: var(--accent);
+}
+
+:is(.page-header, .form-actions, table.plain, .lookup-chip) button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+:is(.page-header, .form-actions) button.primary,
+.button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+:is(.page-header, .form-actions) button.danger {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: var(--surface);
+}
+
+table.plain button.link,
+.hint button.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+}
+
+.hint button.link {
+  font: inherit;
+  cursor: pointer;
+}
+
+.hint button.link:hover {
+  text-decoration: underline;
+}
+
+table.plain .check {
+  text-align: center;
+}
+
+/* Широкая таблица прокручивается сама, а не вместе со страницей. */
+:is(.role-permissions, .related-list) {
+  overflow-x: auto;
+}
+
+.role-permissions .hint {
+  margin: 14px 0 0;
+}
+
+.role-permissions td.hint {
+  margin: 0;
+}
+
+.role-permissions .form-actions {
+  margin-top: 14px;
+}
+
+:is(.field, table.plain) :is(input[type='text'], input[type='password'], input[type='date'], input[type='datetime-local'], input:not([type]), select, textarea),
+.search {
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+textarea {
+  resize: vertical;
+}
+
+:is(.sidebar, .page-header, .card, .form-actions) :is(input, select, textarea, button, a):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.field [aria-invalid='true'],
+.lookup-chip.invalid {
+  border-color: var(--danger);
+}
+
+.page-header .search {
+  flex: 0 1 260px;
+}
+
+/* --- Карточки и поля ----------------------------------------------------- */
+
+.card {
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px 24px;
+  margin: 0;
+}
+
+/* Секция формы записи: не больше --columns колонок, на узком экране — меньше. */
+.fields.columns {
+  grid-template-columns: repeat(
+    auto-fill,
+    minmax(max(min(280px, 100%), calc((100% - (var(--columns) - 1) * 24px) / var(--columns) - 1px)), 1fr)
+  );
+}
+
+/* Форма правки — те же карточки секций, что и при просмотре, с тем же шагом. */
+.record-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.record-form > .form-actions {
+  margin-top: 0;
+}
+
+.record-form > .empty {
+  margin: 0;
+  padding: 0;
+}
+
+.field {
+  min-width: 0;
+}
+
+.wide {
+  grid-column: 1 / -1;
+}
+
+.field > label,
+.field > dt {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.field > dd {
+  min-height: 21px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.multiline {
+  white-space: pre-wrap;
+}
+
+.required,
+.field-error {
+  color: var(--danger);
+}
+
+.field-error {
+  margin-top: 4px;
+  font-size: 13px;
+}
+
+.hint {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+p.hint {
+  margin: 0 0 12px;
+}
+
+.multi {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.multi label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.error-banner {
+  padding: 10px 14px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: var(--danger-soft);
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.error-banner ul {
+  margin: 4px 0 0;
+  padding-left: 20px;
+}
+
+.card > .error-banner {
+  margin-bottom: 12px;
+}
+
+.choices {
+  margin: 0 0 14px;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.choices legend {
+  padding: 0;
+  margin-bottom: 6px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.choices .choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: var(--text);
+  font-size: 14px;
+}
+
+.choices .choice input {
+  width: auto;
+}
+
+.related-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.related-list table.plain {
+  width: 100%;
+}
+
+.tag {
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* --- Lookup -------------------------------------------------------------- */
+
+.lookup {
+  position: relative;
+}
+
+.lookup-list {
+  position: absolute;
+  z-index: 10;
+  top: calc(100% + 2px);
+  right: 0;
+  left: 0;
+  max-height: 260px;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.18);
+  list-style: none;
+}
+
+.lookup-list li {
+  padding: 6px 9px;
+  border-radius: 4px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.lookup-list li.active {
+  background: var(--accent-soft);
+}
+
+.lookup-list li.lookup-empty {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.lookup-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.lookup-chip span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lookup-chip.lookup-chip button {
+  padding: 0 8px;
+  border: 0;
+  font-size: 16px;
+}
+
+/* В панели фильтров таблицы список раздвигает панель: поверх неё он бы обрезался. */
+.dg-panel .lookup input {
+  width: 100%;
+  padding: 2px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.dg-panel .lookup-list {
+  position: static;
+  max-height: 180px;
+  margin-top: 4px;
+  box-shadow: none;
+}
+
+.dg-filterForm:has(.lookup-list) {
+  align-items: flex-start;
+}
+
+/* У поля связанной записи подпись длинная: «Account › Annual Revenue». */
+.dg-panel .dg-filterFormColumnInput {
+  width: 220px;
+}
+
+/* Чьи поля показаны в выборе колонок: самой записи или связанной. */
+.columns-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 0;
+}
+
+.columns-group select {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Дата в условии фильтра: точный день или период, под ним — день или число дней. */
+.date-filter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.date-filter > * {
+  width: 100%;
+}
+
+.date-filter-days {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.date-filter-days input {
+  width: 70px;
+}
+
+/* --- Представления списка ------------------------------------------------- */
+
+.view-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.view-bar :is(select, button) {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.view-bar select {
+  max-width: 100%;
+  font-weight: 600;
+}
+
+.view-bar button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.view-bar :is(select, button):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.view-form .field {
+  max-width: 360px;
+  margin-bottom: 12px;
+}
+
+/* --- Активные фильтры списка ---------------------------------------------- */
+
+.filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.filter-chips li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.filter-logic {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.filter-chip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 4px 2px 10px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.filter-chip button {
+  padding: 0 6px;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.filter-chip button:hover {
+  color: var(--text);
+}
+
+.filter-chip button:focus-visible {
+  outline: 2px solid var(--accent);
+}
+
+/* --- Таблицы настроек ---------------------------------------------------- */
+
+table.plain {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+table.plain th,
+table.plain td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+table.plain th {
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+table.plain tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.row-actions {
+  white-space: nowrap;
+}
+
+table.plain .row-actions button {
+  margin-left: 4px;
+  padding: 2px 8px;
+}
+
+@media (max-width: 720px) {
+  .shell {
+    flex-direction: column;
+  }
+
+  .sidebar {
+    flex: none;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sidebar ul {
+    display: flex;
+    flex-wrap: wrap;
+  }
+}
+
+/* --- Триггеры ------------------------------------------------------------- */
+
+:root {
+  --code-keyword: #8a2da5;
+  --code-string: #1f7a3d;
+  --code-number: #a5500b;
+  --code-type: #0b6b8a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --code-keyword: #d7a1ec;
+    --code-string: #93d6a3;
+    --code-number: #f0b37e;
+    --code-type: #82cfe6;
+  }
+}
+
+.trigger-list {
+  overflow-x: auto;
+}
+
+.trigger-list .form-actions {
+  justify-content: flex-start;
+}
+
+fieldset.events {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+fieldset.events legend {
+  margin-bottom: 4px;
+  padding: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+fieldset.events > label {
+  margin: 0;
+  color: inherit;
+  font-size: inherit;
+}
+
+.code-editor .cm-editor {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.code-editor .cm-editor.cm-focused {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Высота — у содержимого: щелчок в пустое место тоже ставит курсор. */
+.code-editor :is(.cm-content, .cm-gutter) {
+  min-height: 240px;
+}
+
+.code-editor .cm-scroller {
+  max-height: 60vh;
+  overflow: auto;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+}
+
+.code-editor .cm-content {
+  caret-color: var(--text);
+}
+
+.code-editor .cm-cursor {
+  border-left-color: var(--text);
+}
+
+.code-editor .cm-gutters {
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+}
+
+.code-editor :is(.cm-activeLine, .cm-activeLineGutter) {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.code-editor .cm-tooltip {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.code-editor .cm-tooltip-autocomplete ul li[aria-selected] {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.reference summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.reference dl > div {
+  margin: 10px 0;
+}
+
+.reference dd {
+  margin: 2px 0 0;
+  color: var(--text-muted);
+}
+
+.reference code,
+.log {
+  overflow-wrap: anywhere;
+}
+
+.test-result {
+  margin-top: 14px;
+  overflow-x: auto;
+}
+
+.log {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+
+/* --- Редактор формы записи ------------------------------------------------ */
+
+:is(.layout-region, .layout-palette, .layout-templates) :is(button, select, input[type='text'], input[type='date'], input[type='number']) {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+:is(.layout-region, .layout-palette, .layout-templates) button {
+  cursor: pointer;
+}
+
+:is(.layout-region, .layout-palette, .layout-templates) button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+:is(.layout-region, .layout-palette, .layout-templates) button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.layout-region button.link {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: 13px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.layout-region button.link:hover {
+  text-decoration: underline;
+}
+
+.layout-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.layout-section-head input {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.layout-section-visibility {
+  margin: 8px 0 14px;
+}
+
+.layout-moves {
+  display: inline-flex;
+  flex: none;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.layout-moves button {
+  padding: 2px 8px;
+}
+
+.layout-tile {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.layout-tile-head,
+.layout-tile-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.layout-tile-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.layout-tile .tag {
+  white-space: nowrap;
+}
+
+.layout-tile-foot {
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.layout-tile-foot select {
+  max-width: 100%;
+  padding: 2px 6px;
+  font-size: 13px;
+}
+
+.conditions {
+  flex-basis: 100%;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.conditions .hint {
+  margin: 8px 0 0;
+}
+
+.condition-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.condition-row + .condition-row {
+  margin-top: 8px;
+}
+
+.condition-row > :is(select, input[type='text']) {
+  flex: 0 1 200px;
+  min-width: 0;
+}
+
+.condition-record {
+  flex: 0 1 240px;
+  min-width: 160px;
+}
+
+.condition-record input {
+  width: 100%;
+}
+
+.condition-days {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.condition-days input {
+  width: 80px;
+}
+
+.layout-palette-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.warning {
+  color: var(--danger);
+}
+
+/* Связанный список в редакторе формы: рамку и место даёт блок вокруг него. */
+.layout-list {
+  min-width: 0;
+}
+
+.layout-list-head,
+.layout-list-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.layout-list-head input {
+  flex: 0 1 260px;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.layout-list-head .hint {
+  margin: 0;
+}
+
+.layout-list-row {
+  margin-top: 8px;
+}
+
+.layout-list-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.layout-list-caption {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.layout-list-row select {
+  max-width: 100%;
+  padding: 2px 6px;
+  font-size: 13px;
+}
+
+/* Колонка списка: название и кнопки «раньше», «позже», «убрать». */
+.layout-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 2px 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.layout-chip span {
+  margin-right: 4px;
+}
+
+.layout-region .layout-chip button {
+  padding: 0 5px;
+  border-color: transparent;
+  background: none;
+}
+
+/* Шаблон страницы: четыре варианта со схемкой областей. */
+.layout-template-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.layout-template {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 150px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 13px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.layout-template.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.layout-template:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Сама радиокнопка не видна: выбор показывает рамка вокруг схемки. */
+.layout-template input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.layout-scheme {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 3px;
+  width: 72px;
+  height: 46px;
+}
+
+.layout-scheme > span {
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  background: var(--surface);
+}
+
+.scheme-main_side,
+.scheme-header_main_side {
+  grid-template-columns: 2fr 1fr;
+}
+
+.scheme-header_two_columns {
+  grid-template-columns: 1fr 1fr;
+}
+
+.scheme-header_main_side,
+.scheme-header_two_columns {
+  grid-template-rows: 1fr 2fr;
+}
+
+.layout-scheme .scheme-region-header {
+  grid-column: 1 / -1;
+}
+
+/* Блок области или вкладки: секция, связанный список, набор вкладок. */
+.layout-block {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.layout-block-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.layout-block-kind {
+  color: var(--text-muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.layout-block-bar select {
+  padding: 2px 6px;
+  font-size: 13px;
+}
+
+.layout-tab {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.layout-tab:first-child {
+  margin-top: 0;
+}
+
+.layout-tab .layout-section-head .tag {
+  font-family: ui-monospace, monospace;
+}
+
+.layout-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+/* Что можно добавить в область, во вкладку, в набор. */
+.layout-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.layout-add .hint {
+  margin: 0;
+}
+
+/* --- Страница записи: шаблон, области, вкладки ------------------------------ */
+
+.record-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 14px;
+}
+
+.record-layout.split-wide {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+}
+
+.record-layout.split-even {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+/* Шапка — во всю ширину, над основной и боковой областями. */
+.record-region-header {
+  grid-column: 1 / -1;
+}
+
+.record-region,
+.tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* На узком экране области встают друг под другом: шапка, основная, боковая. */
+@media (max-width: 899px) {
+  .record-layout.split-wide,
+  .record-layout.split-even {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.tab-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tab-strip button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: -1px;
+  padding: 8px 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.tab-strip button:hover {
+  color: var(--text);
+}
+
+.tab-strip button.selected {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.tab-strip button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Метка ошибки на закрытой вкладке: там поле, которое не дало сохранить запись. */
+.tab-error {
+  padding: 0 7px;
+  border-radius: 10px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Текст для экранного диктора, которого не видно. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* --- Правка и удаление полей и объектов ----------------------------------- */
+
+/* Теги и действия в строке поля не слипаются. */
+table.plain .field-actions > * {
+  margin-right: 10px;
+}
+
+table.plain .field-actions > :last-child {
+  margin-right: 0;
+}
+
+/* Форма правки поля раскрывается строкой под самим полем. */
+table.plain tr.expanded > td {
+  padding: 14px 16px 16px;
+  background: var(--bg);
+}
+
+.removal {
+  max-width: 720px;
+  margin-top: 16px;
+  padding: 12px 16px 14px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: var(--danger-soft);
+}
+
+.removal h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.removal p {
+  margin: 0 0 6px;
+}
+
+.removal ul {
+  margin: 0 0 10px;
+  padding-left: 20px;
+}
+
+.removal li {
+  margin-bottom: 3px;
+}
+
+.removal .field {
+  max-width: 320px;
+}

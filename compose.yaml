@@ -1,0 +1,16 @@
+# PostgreSQL для разработки: docker compose up -d
+# Строка подключения: postgres://mycrm:mycrm@127.0.0.1:5432/mycrm
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: mycrm
+      POSTGRES_PASSWORD: mycrm
+      POSTGRES_DB: mycrm
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - mycrm-db:/var/lib/postgresql/data
+
+volumes:
+  mycrm-db:

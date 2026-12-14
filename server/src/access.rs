@@ -1,0 +1,458 @@
+//! Права доступа: что пользователь может делать с объектами и какие записи видит.
+//!
+//! Права складываются из двух частей (миграция 0013):
+//!
+//! - роль пользователя — чтение, создание, изменение и удаление по каждому объекту;
+//! - настройка объекта `sharing` — доступны ли записи, которыми владеет кто-то другой.
+//!
+//! Записи дочернего объекта master-detail доступны так же, как главная: строку
+//! видит тот, кто видит главную запись, а меняет тот, кто может менять главную.
+//! Администратору доступно всё. Пользователей и роли видят все, меняет их
+//! администратор.
+//!
+//! Доступ к записям выражен условием SQL ([`Access::condition`]): им же
+//! отбираются списки, названия и проверяются ссылки, так что правило одно.
+
+use std::collections::{BTreeMap, HashMap};
+
+use axum::Json;
+use axum::extract::{Path, State};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+
+use crate::auth::CurrentUser;
+use crate::error::{ApiError, ApiJson};
+use crate::meta::{self, load_object, quote_ident};
+use crate::{AppState, begin_as};
+
+/// Объект пользователей.
+pub const USER_OBJECT: &str = "app_user";
+/// Объект ролей.
+pub const ROLE_OBJECT: &str = "role";
+
+/// Объекты, которыми управляет администратор: видят их все, права роли на них не действуют.
+pub fn is_admin_object(object: &str) -> bool {
+    matches!(object, USER_OBJECT | ROLE_OBJECT)
+}
+
+/// Права роли на один объект.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Permissions {
+    pub read: bool,
+    pub create: bool,
+    pub edit: bool,
+    pub delete: bool,
+    /// Видеть чужие записи независимо от настройки объекта.
+    pub view_all: bool,
+    /// Менять и удалять чужие записи независимо от настройки объекта.
+    pub modify_all: bool,
+}
+
+impl Permissions {
+    const ALL: Permissions = Permissions {
+        read: true,
+        create: true,
+        edit: true,
+        delete: true,
+        view_all: true,
+        modify_all: true,
+    };
+
+    /// Право, которому не хватает другого: `(что, чего)`. Те же правила — в
+    /// ограничении `object_permission_implied_check`.
+    fn missing(&self) -> Option<(&'static str, &'static str)> {
+        [
+            (self.create, self.read, ("create", "read")),
+            (self.edit, self.read, ("edit", "read")),
+            (self.delete, self.edit, ("delete", "edit")),
+            (self.view_all, self.read, ("view_all", "read")),
+            (self.modify_all, self.edit, ("modify_all", "edit")),
+            (self.modify_all, self.delete, ("modify_all", "delete")),
+            (self.modify_all, self.view_all, ("modify_all", "view_all")),
+        ]
+        .into_iter()
+        .find_map(|(given, needed, names)| (given && !needed).then_some(names))
+    }
+}
+
+/// Действие над записями объекта.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Read,
+    Create,
+    Edit,
+    Delete,
+}
+
+impl Action {
+    fn verb(self) -> &'static str {
+        match self {
+            Action::Read => "view",
+            Action::Create => "create",
+            Action::Edit => "edit",
+            Action::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ObjectAccess {
+    label: String,
+    key_prefix: String,
+    sharing: String,
+    has_owner: bool,
+    /// Поля master-detail: (поле, главный объект).
+    masters: Vec<(String, String)>,
+    permissions: Permissions,
+}
+
+/// Права одного пользователя на все объекты; загружаются на каждый запрос,
+/// поэтому смена роли или её прав действует сразу.
+#[derive(Debug)]
+pub struct Access {
+    objects: HashMap<String, ObjectAccess>,
+}
+
+#[derive(sqlx::FromRow)]
+struct AccessRow {
+    name: String,
+    label: String,
+    key_prefix: String,
+    sharing: String,
+    has_owner: bool,
+    master_columns: Vec<String>,
+    master_objects: Vec<String>,
+    can_read: bool,
+    can_create: bool,
+    can_edit: bool,
+    can_delete: bool,
+    view_all: bool,
+    modify_all: bool,
+}
+
+impl Access {
+    pub async fn load(conn: &mut PgConnection, user: &CurrentUser) -> Result<Self, ApiError> {
+        let rows: Vec<AccessRow> = sqlx::query_as(
+            "SELECT c.relname::text AS name, o.label, o.key_prefix, o.sharing,
+                    crm.has_owner(o.rel) AS has_owner,
+                    coalesce(m.columns, '{}') AS master_columns, coalesce(m.objects, '{}') AS master_objects,
+                    coalesce(p.can_read, false) AS can_read, coalesce(p.can_create, false) AS can_create,
+                    coalesce(p.can_edit, false) AS can_edit, coalesce(p.can_delete, false) AS can_delete,
+                    coalesce(p.view_all, false) AS view_all, coalesce(p.modify_all, false) AS modify_all
+               FROM crm.object_type o
+               JOIN pg_class c ON c.oid = o.rel
+               JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'crm'
+               LEFT JOIN LATERAL (
+                    SELECT array_agg(rl.column_name ORDER BY rl.column_name) AS columns,
+                           array_agg(pc.relname::text ORDER BY rl.column_name) AS objects
+                      FROM crm.relationship rl
+                      JOIN pg_class pc ON pc.oid = rl.parent_rel
+                     WHERE rl.child_rel = o.rel AND rl.type = 'masterdetail') m ON true
+               LEFT JOIN (
+                    SELECT op.*
+                      FROM crm.app_user u
+                      JOIN crm.role r ON r.id = u.role_id AND NOT r.is_deleted
+                      JOIN crm.object_permission op ON op.role_id = r.id
+                     WHERE u.id = $1) p ON p.object_rel = o.rel",
+        )
+        .bind(&user.id)
+        .fetch_all(conn)
+        .await?;
+        let objects = rows
+            .into_iter()
+            .map(|row| {
+                let permissions = if user.is_admin {
+                    Permissions::ALL
+                } else if is_admin_object(&row.name) {
+                    Permissions { read: true, view_all: true, ..Default::default() }
+                } else {
+                    Permissions {
+                        read: row.can_read,
+                        create: row.can_create,
+                        edit: row.can_edit,
+                        delete: row.can_delete,
+                        view_all: row.view_all,
+                        modify_all: row.modify_all,
+                    }
+                };
+                let access = ObjectAccess {
+                    label: row.label,
+                    key_prefix: row.key_prefix,
+                    sharing: row.sharing,
+                    has_owner: row.has_owner,
+                    masters: row.master_columns.into_iter().zip(row.master_objects).collect(),
+                    permissions,
+                };
+                (row.name, access)
+            })
+            .collect();
+        Ok(Access { objects })
+    }
+
+    /// Разрешает ли роль действие над объектом. Доступ к самой записи —
+    /// отдельно, см. [`Access::condition`].
+    pub fn can(&self, object: &str, action: Action) -> bool {
+        self.objects.get(object).is_some_and(|o| match action {
+            Action::Read => o.permissions.read,
+            Action::Create => o.permissions.create,
+            Action::Edit => o.permissions.edit,
+            Action::Delete => o.permissions.delete,
+        })
+    }
+
+    /// Объекты, с записями которых роль разрешает действие, по имени.
+    pub fn objects_allowing(&self, action: Action) -> Vec<&str> {
+        let mut names: Vec<&str> =
+            self.objects.keys().map(String::as_str).filter(|name| self.can(name, action)).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Подпись объекта для сообщений.
+    pub fn label<'a>(&'a self, object: &'a str) -> &'a str {
+        self.objects.get(object).map_or(object, |o| &o.label)
+    }
+
+    pub fn require(&self, object: &str, action: Action) -> Result<(), ApiError> {
+        if self.can(object, action) {
+            return Ok(());
+        }
+        if is_admin_object(object) {
+            return Err(ApiError::forbidden("administrator rights are required"));
+        }
+        let label = self.label(object);
+        Err(ApiError::forbidden(format!("your role does not allow you to {} {label} records", action.verb())))
+    }
+
+    /// Условие `WHERE` над записями объекта с псевдонимом `t`: к каким из них
+    /// пользователь допущен (администратор — ко всем: у него все права). Подходит
+    /// и таблице, и представлению объекта.
+    pub fn condition(&self, object: &str, action: Action) -> String {
+        let Some(o) = self.objects.get(object).filter(|_| self.can(object, action)) else {
+            return "false".to_string();
+        };
+        if !o.masters.is_empty() {
+            let master_action = if action == Action::Read { Action::Read } else { Action::Edit };
+            let parts: Vec<String> = o
+                .masters
+                .iter()
+                .map(|(column, master)| (column, master, self.condition(master, master_action)))
+                // Доступны все главные записи — незачем их и перебирать.
+                .filter(|(_, _, condition)| condition != "true")
+                .map(|(column, master, condition)| {
+                    format!(
+                        "t.{} IN (SELECT t.id FROM crm.{} t WHERE {condition})",
+                        quote_ident(column),
+                        quote_ident(master)
+                    )
+                })
+                .collect();
+            return if parts.is_empty() { "true".to_string() } else { format!("({})", parts.join(" AND ")) };
+        }
+        let open = if action == Action::Read {
+            o.permissions.view_all || o.sharing != "private"
+        } else {
+            o.permissions.modify_all || o.sharing == "read_write"
+        };
+        match (open, o.has_owner) {
+            (true, _) => "true".to_string(),
+            (false, true) => "t.owner_id = (SELECT crm.current_user_id())".to_string(),
+            (false, false) => "false".to_string(),
+        }
+    }
+
+    /// Доступ к записям объекта для клиента: `private`, `read`, `read_write`
+    /// либо `master` — как у главной записи.
+    pub fn sharing(&self, object: &str) -> &str {
+        match self.objects.get(object) {
+            Some(o) if !o.masters.is_empty() => "master",
+            Some(o) => &o.sharing,
+            None => "private",
+        }
+    }
+
+    pub fn permissions(&self, object: &str) -> Permissions {
+        self.objects.get(object).map(|o| o.permissions).unwrap_or_default()
+    }
+
+    /// Объекты, записям которых могут принадлежать эти Id, если пользователь их читает.
+    pub fn readable_objects_of<'a>(&'a self, ids: &[String]) -> Vec<&'a str> {
+        let mut names: Vec<&str> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| o.permissions.read && ids.iter().any(|id| id.starts_with(&o.key_prefix)))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Настройка прав; всё — только для администратора
+// ---------------------------------------------------------------------------
+
+async fn require_role(conn: &mut PgConnection, id: &str) -> Result<(), ApiError> {
+    let found: Option<bool> =
+        sqlx::query_scalar("SELECT true FROM crm.role WHERE id = $1 AND NOT is_deleted FOR NO KEY UPDATE")
+            .bind(id)
+            .fetch_optional(conn)
+            .await?;
+    found.map(|_| ()).ok_or_else(|| ApiError::not_found(format!("role \"{id}\" not found")))
+}
+
+/// Права роли: `{"permissions": {объект: {"read", "create", …}}}`, по всем
+/// объектам, на которые они бывают.
+async fn role_permissions(conn: &mut PgConnection, id: &str) -> Result<Value, ApiError> {
+    let permissions: Value = sqlx::query_scalar(
+        "SELECT coalesce(jsonb_object_agg(c.relname, jsonb_build_object(
+                    'read', coalesce(p.can_read, false), 'create', coalesce(p.can_create, false),
+                    'edit', coalesce(p.can_edit, false), 'delete', coalesce(p.can_delete, false),
+                    'view_all', coalesce(p.view_all, false), 'modify_all', coalesce(p.modify_all, false))),
+                    '{}'::jsonb)
+           FROM crm.object_type o
+           JOIN pg_class c ON c.oid = o.rel
+           LEFT JOIN crm.object_permission p ON p.object_rel = o.rel AND p.role_id = $1
+          WHERE c.relname <> ALL($2)",
+    )
+    .bind(id)
+    .bind([USER_OBJECT, ROLE_OBJECT])
+    .fetch_one(conn)
+    .await?;
+    Ok(json!({ "permissions": permissions }))
+}
+
+/// `GET /api/roles/{id}/permissions`
+pub async fn get_permissions(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    require_role(&mut tx, &id).await?;
+    let permissions = role_permissions(&mut tx, &id).await?;
+    tx.commit().await?;
+    Ok(Json(permissions))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionsBody {
+    permissions: BTreeMap<String, Permissions>,
+}
+
+/// `PUT /api/roles/{id}/permissions` — заменяет права роли целиком; на объекты,
+/// которых нет в запросе, прав не остаётся.
+pub async fn replace_permissions(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PermissionsBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    require_role(&mut tx, &id).await?;
+    sqlx::query("DELETE FROM crm.object_permission WHERE role_id = $1").bind(&id).execute(&mut *tx).await?;
+    for (object, p) in &body.permissions {
+        if is_admin_object(object) {
+            return Err(ApiError::bad_request(
+                "validation_failed",
+                format!("permissions on \"{object}\" cannot be changed"),
+            ));
+        }
+        if let Some((given, needed)) = p.missing() {
+            return Err(ApiError::bad_request(
+                "validation_failed",
+                format!("{object}: \"{given}\" needs \"{needed}\""),
+            ));
+        }
+        let obj = load_object(&mut tx, object).await?;
+        if !p.read {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO crm.object_permission
+                    (role_id, object_rel, can_read, can_create, can_edit, can_delete, view_all, modify_all)
+             VALUES ($1, $2::regclass, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(&id)
+        .bind(obj.table())
+        .bind(p.read)
+        .bind(p.create)
+        .bind(p.edit)
+        .bind(p.delete)
+        .bind(p.view_all)
+        .bind(p.modify_all)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let permissions = role_permissions(&mut tx, &id).await?;
+    tx.commit().await?;
+    Ok(Json(permissions))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharingBody {
+    /// `private`, `read` или `read_write`.
+    sharing: String,
+}
+
+/// `PUT /api/objects/{object}/sharing` — доступ к чужим записям объекта.
+pub async fn set_sharing(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+    ApiJson(body): ApiJson<SharingBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    if !matches!(body.sharing.as_str(), "private" | "read" | "read_write") {
+        return Err(ApiError::bad_request(
+            "invalid_value",
+            "sharing must be \"private\", \"read\" or \"read_write\"",
+        )
+        .with_field("sharing"));
+    }
+    sqlx::query("SELECT crm.set_sharing($1::regclass, $2)")
+        .bind(obj.table())
+        .bind(&body.sharing)
+        .execute(&mut *tx)
+        .await?;
+    let described = meta::describe(&mut tx, &user, &obj.name).await?;
+    tx.commit().await?;
+    Ok(Json(described))
+}
+
+/// `POST /api/objects/{object}/owner` — даёт записям объекта владельца; у уже
+/// созданных им становится автор записи.
+pub async fn add_owner(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    if is_admin_object(&obj.name) {
+        return Err(ApiError::bad_request("validation_failed", "users and roles have no owner"));
+    }
+    add_owner_field(&mut tx, &obj.table()).await?;
+    let described = meta::describe(&mut tx, &user, &obj.name).await?;
+    tx.commit().await?;
+    Ok(Json(described))
+}
+
+/// Добавляет объекту поле владельца с подписью «<объект> Owner». Поле своё:
+/// появилось в менеджере объектов, там же его можно удалить.
+pub async fn add_owner_field(conn: &mut PgConnection, table: &str) -> Result<(), ApiError> {
+    sqlx::query("SELECT crm.add_owner_field(rel, label || ' Owner', true) FROM crm.object_type WHERE rel = $1::regclass")
+        .bind(table)
+        .execute(conn)
+        .await?;
+    Ok(())
+}

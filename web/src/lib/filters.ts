@@ -1,0 +1,278 @@
+// Фильтр списка записей: чистая логика, без React и без сети.
+//
+// Панель фильтров таблицы хранит модель, где условие может быть не дописано
+// (поле выбрано, значения ещё нет). Серверу и в адрес страницы уходят только
+// готовые условия — `ListFilter`.
+
+import type { FieldMeta, FieldType, FilterCondition, FilterOp, ListFilter, NameMap } from '../api';
+import { USER_OBJECT } from './access';
+import { formatValue, isReference, picklistLabel } from './fields';
+import { describePeriod } from './periods';
+
+/** Чем вводится значение условия. */
+export type FilterInputKind = 'text' | 'number' | 'date' | 'boolean' | 'option' | 'options' | 'record' | 'none';
+
+export interface FilterOperator {
+  op: FilterOp;
+  label: string;
+  input: FilterInputKind;
+}
+
+/** Условие в панели фильтров; форма та же, что у `GridFilterItem`. */
+export interface FilterItem {
+  id?: number | string;
+  field: string;
+  operator: string;
+  value?: unknown;
+}
+
+export interface FilterModel {
+  items: FilterItem[];
+  logicOperator?: 'and' | 'or';
+}
+
+const EMPTY: FilterOperator[] = [
+  { op: 'empty', label: 'is empty', input: 'none' },
+  { op: 'not_empty', label: 'is not empty', input: 'none' },
+];
+
+const TEXT: FilterOperator[] = [
+  { op: 'contains', label: 'contains', input: 'text' },
+  { op: 'not_contains', label: 'does not contain', input: 'text' },
+  { op: 'eq', label: 'equals', input: 'text' },
+  { op: 'ne', label: 'does not equal', input: 'text' },
+  { op: 'starts_with', label: 'starts with', input: 'text' },
+  { op: 'ends_with', label: 'ends with', input: 'text' },
+  ...EMPTY,
+];
+
+const NUMBER: FilterOperator[] = [
+  { op: 'eq', label: '=', input: 'number' },
+  { op: 'ne', label: '≠', input: 'number' },
+  { op: 'gt', label: '>', input: 'number' },
+  { op: 'gte', label: '≥', input: 'number' },
+  { op: 'lt', label: '<', input: 'number' },
+  { op: 'lte', label: '≤', input: 'number' },
+  ...EMPTY,
+];
+
+const DATE: FilterOperator[] = [
+  { op: 'eq', label: 'is', input: 'date' },
+  { op: 'ne', label: 'is not', input: 'date' },
+  { op: 'gt', label: 'is after', input: 'date' },
+  { op: 'gte', label: 'is on or after', input: 'date' },
+  { op: 'lt', label: 'is before', input: 'date' },
+  { op: 'lte', label: 'is on or before', input: 'date' },
+  ...EMPTY,
+];
+
+const RECORD: FilterOperator[] = [
+  { op: 'eq', label: 'is', input: 'record' },
+  { op: 'ne', label: 'is not', input: 'record' },
+];
+
+const REFERENCE: FilterOperator[] = [...RECORD, ...EMPTY];
+
+/** Операции, которые сервер понимает для поля этого типа; первая — по умолчанию. */
+const OPERATORS: Record<FieldType, FilterOperator[]> = {
+  text: TEXT,
+  textarea: TEXT,
+  autonumber: TEXT,
+  integer: NUMBER,
+  decimal: NUMBER,
+  date: DATE,
+  datetime: DATE,
+  checkbox: [{ op: 'eq', label: 'is', input: 'boolean' }],
+  picklist: [
+    { op: 'eq', label: 'is', input: 'option' },
+    { op: 'ne', label: 'is not', input: 'option' },
+    { op: 'in', label: 'is any of', input: 'options' },
+    { op: 'not_in', label: 'is none of', input: 'options' },
+    ...EMPTY,
+  ],
+  multipicklist: [
+    { op: 'in', label: 'includes any of', input: 'options' },
+    { op: 'not_in', label: 'includes none of', input: 'options' },
+    ...EMPTY,
+  ],
+  lookup: REFERENCE,
+  masterdetail: REFERENCE,
+  id: [],
+};
+
+/**
+ * «Я» — тот, кто смотрит список: одно общее представление показывает каждому
+ * своё. Не первая: без значения она отобрала бы записи сразу при выборе колонки.
+ */
+const USER_REFERENCE: FilterOperator[] = [...RECORD, { op: 'me', label: 'is me', input: 'none' }, ...EMPTY];
+
+export function filterOperators(field: FieldMeta): FilterOperator[] {
+  return isReference(field) && field.references === USER_OBJECT ? USER_REFERENCE : OPERATORS[field.type];
+}
+
+const WITHOUT_VALUE = new Set<FilterOp>(['empty', 'not_empty', 'me']);
+
+/** Готовое условие из строки панели либо `null`, если она ещё не дописана. */
+export function toCondition(item: FilterItem): FilterCondition | null {
+  const condition = { field: item.field, op: item.operator as FilterOp };
+  if (WITHOUT_VALUE.has(condition.op)) return condition;
+  let value = item.value;
+  if (typeof value === 'string') value = value.trim();
+  if (value === undefined || value === null || value === '') return null;
+  if (Array.isArray(value)) {
+    return value.length > 0 ? { ...condition, value: value.map(String) } : null;
+  }
+  // Период, у которого не указано число дней.
+  if (typeof value === 'object') return null;
+  return { ...condition, value: value as string | number | boolean };
+}
+
+/** Фильтр для сервера из модели панели: только готовые условия. */
+export function toFilter(model: FilterModel, fields: FieldMeta[]): ListFilter {
+  const checkboxes = new Set(fields.filter((f) => f.type === 'checkbox').map((f) => f.name));
+  const conditions = model.items.flatMap((item) => {
+    const condition = toCondition(item);
+    if (!condition) return [];
+    // Список «да / нет» отдаёт строку.
+    return checkboxes.has(item.field) ? [{ ...condition, value: String(condition.value) === 'true' }] : [condition];
+  });
+  // Связка имеет смысл только между условиями.
+  return model.logicOperator === 'or' && conditions.length > 1 ? { logic: 'or', conditions } : { conditions };
+}
+
+/** Модель панели из готового фильтра. */
+export function toModel(filter: ListFilter): FilterModel {
+  return {
+    items: filter.conditions.map((c, index) => ({ id: index + 1, field: c.field, operator: c.op, value: c.value })),
+    logicOperator: filter.logic ?? 'and',
+  };
+}
+
+/** Значение, с которого начинается условие: у флажка — «да», остальным его ещё предстоит ввести. */
+const initialValue = (operator: FilterOperator | undefined) => (operator?.input === 'boolean' ? 'true' : undefined);
+
+/** Условие по другому полю: операция — первая из подходящих ему, прежнее значение уже не годится. */
+export function withField(item: FilterItem, field: FieldMeta): FilterItem {
+  const [first] = filterOperators(field);
+  return { ...item, field: field.name, operator: first?.op ?? '', value: initialValue(first) };
+}
+
+/** Другая операция того же поля; значение остаётся, если вводится тем же способом. */
+export function withOperator(item: FilterItem, field: FieldMeta, op: string): FilterItem {
+  const operators = filterOperators(field);
+  const before = operators.find((o) => o.op === item.operator);
+  const after = operators.find((o) => o.op === op);
+  return { ...item, operator: op, value: before?.input === after?.input ? item.value : initialValue(after) };
+}
+
+const NUMBER_TEXT = /^[+-]?(\d+([.,]\d*)?|[.,]\d+)$/;
+
+/**
+ * Модель, в которой числа записаны так, как их поймёт любой, кто сравнивает:
+ * с точкой. То, что числом не является, значением не считается — такое условие
+ * ещё не дописано.
+ */
+export function withNumbers(model: FilterModel, fields: FieldMeta[]): FilterModel {
+  const numeric = new Set(fields.filter((f) => f.type === 'integer' || f.type === 'decimal').map((f) => f.name));
+  const items = model.items.map((item) => {
+    if (!numeric.has(item.field) || typeof item.value !== 'string') return item;
+    const text = item.value.trim();
+    return { ...item, value: NUMBER_TEXT.test(text) ? text.replace(',', '.') : undefined };
+  });
+  return { ...model, items };
+}
+
+/** Id встроенного представления «все записи» в адресе страницы. */
+export const ALL_VIEW_ID = 'all';
+
+export const NO_FILTER: ListFilter = { conditions: [] };
+
+function isCondition(value: unknown): value is FilterCondition {
+  const condition = value as Partial<FilterCondition> | null;
+  return typeof condition?.field === 'string' && typeof condition.op === 'string';
+}
+
+/**
+ * Фильтр из параметра `filter` адреса страницы. Параметра нет — фильтр самого
+ * представления, `base`; пустой или испорченный — без фильтра.
+ */
+export function parseFilterParam(param: string | null, base: ListFilter): ListFilter {
+  if (param === null) return base;
+  let parsed: Partial<ListFilter> | null;
+  try {
+    parsed = JSON.parse(param) as Partial<ListFilter> | null;
+  } catch {
+    return NO_FILTER;
+  }
+  if (!Array.isArray(parsed?.conditions) || !parsed.conditions.every(isCondition)) return NO_FILTER;
+  const { conditions } = parsed;
+  return parsed.logic === 'or' && conditions.length > 1 ? { logic: 'or', conditions } : { conditions };
+}
+
+/** Значение параметра `filter` для адреса; `null` — фильтр тот же, что у представления. */
+export function filterParam(filter: ListFilter, base: ListFilter): string | null {
+  if (filterKey(filter) === filterKey(base)) return null;
+  return filter.conditions.length > 0 ? JSON.stringify(filter) : '';
+}
+
+/** Строка для сравнения фильтров: порядок ключей в JSON базы другой, чем в нашем. */
+export function filterKey(filter: ListFilter): string {
+  return JSON.stringify([
+    filter.conditions.length > 1 ? (filter.logic ?? 'and') : 'and',
+    ...filter.conditions.map((c) => [c.field, c.op, c.value]),
+  ]);
+}
+
+/**
+ * Адрес списка записей, отобранных по одному полю-ссылке: «View all» связанного
+ * списка. Основа — все записи, а не представление по умолчанию с его отбором.
+ */
+export function relatedListUrl(object: string, field: string, id: string): string {
+  const param = JSON.stringify({ conditions: [{ field, op: 'eq', value: id }] });
+  return `/o/${object}?${new URLSearchParams({ view: ALL_VIEW_ID, filter: param })}`;
+}
+
+/** Id записей из условий по ссылкам: их названия нужны, чтобы показать условие словами. */
+export function filterRecordIds(filter: ListFilter, fields: FieldMeta[]): string[] {
+  const references = new Set(fields.filter(isReference).map((f) => f.name));
+  return filter.conditions.flatMap((c) =>
+    references.has(c.field) && typeof c.value === 'string' ? [c.value] : [],
+  );
+}
+
+/** Условие словами: «Converted is No», «Industry is any of Banking, Retail». */
+export function describeCondition(condition: FilterCondition, fields: FieldMeta[], names: NameMap): string {
+  const field = fields.find((f) => f.name === condition.field);
+  // Поле из чужого или устаревшего адреса: показываем как есть, ошибку назовёт сервер.
+  if (!field) return `${condition.field} ${condition.op} ${String(condition.value ?? '')}`.trim();
+  const label = filterOperators(field).find((o) => o.op === condition.op)?.label ?? condition.op;
+  const { value } = condition;
+  if (field.type === 'date' || field.type === 'datetime') {
+    const period = describePeriod(value, condition.op === 'eq' || condition.op === 'ne');
+    if (period !== null) return `${field.label} ${label} ${period}`;
+  }
+  const one = (v: string | number | boolean): string => {
+    if (isReference(field)) return names[String(v)]?.name ?? String(v);
+    if (field.type === 'multipicklist') return picklistLabel(field, String(v));
+    // Условие по дате со временем задаёт день.
+    if (field.type === 'datetime') return formatValue({ ...field, type: 'date' }, v);
+    // Число показывается так, как его ввели, без округления до точности поля.
+    if (field.type === 'integer' || field.type === 'decimal') return String(v);
+    return formatValue(field, v);
+  };
+  const text = value === undefined ? '' : Array.isArray(value) ? value.map(one).join(', ') : one(value);
+  return `${field.label} ${label} ${text}`.trim();
+}
+
+/**
+ * Варианты для условия по пиклисту: все значения списка, в том числе
+ * неактивные (они остались в старых записях), и те, что уже выбраны в фильтре.
+ */
+export function filterOptions(field: FieldMeta, model: FilterModel): { value: string; label: string }[] {
+  const options = (field.picklist_values ?? []).map((v) => ({ value: v.value, label: v.label }));
+  const chosen = model.items.filter((i) => i.field === field.name).flatMap((i) => i.value ?? []);
+  for (const value of chosen.map(String)) {
+    if (value !== '' && !options.some((o) => o.value === value)) options.push({ value, label: value });
+  }
+  return options;
+}

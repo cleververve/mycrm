@@ -1,0 +1,387 @@
+// Чистая логика форм и отображения полей: без React и без сети.
+
+import type { FieldMeta, FieldType, ObjectDescribe, PicklistValue, RecordData, RollupFunction, RollupInfo } from '../api';
+
+/** Значение поля в состоянии формы. */
+export type FormValue = string | boolean | string[];
+export type FormValues = Record<string, FormValue>;
+
+const SYSTEM_INFO_FIELDS = ['created_by_id', 'created_date', 'last_modified_by_id', 'last_modified_date'];
+const HIDDEN_FIELDS = ['id', 'is_deleted', 'system_modstamp', 'last_viewed_date', 'last_referenced_date'];
+
+/** Поля основной части карточки: Name первым, дальше в порядке описания объекта. */
+export function detailFields(describe: ObjectDescribe): FieldMeta[] {
+  return describe.fields.filter(
+    (f) => !HIDDEN_FIELDS.includes(f.name) && !SYSTEM_INFO_FIELDS.includes(f.name),
+  );
+}
+
+/** Поля блока «кто и когда создал и изменил». */
+export function systemInfoFields(describe: ObjectDescribe): FieldMeta[] {
+  return SYSTEM_INFO_FIELDS.flatMap((name) => describe.fields.filter((f) => f.name === name));
+}
+
+/** Поля, которые пользователь заполняет в форме. */
+export function editableFields(describe: ObjectDescribe): FieldMeta[] {
+  return detailFields(describe).filter((f) => !f.read_only);
+}
+
+/** Поле-ссылка на запись другого объекта: lookup или master-detail. */
+export function isReference(field: FieldMeta): boolean {
+  return field.type === 'lookup' || field.type === 'masterdetail';
+}
+
+/**
+ * Поля формы. Главная запись master-detail выбирается один раз, при создании:
+ * у существующей записи её не меняют, поэтому в форме правки поля нет.
+ */
+export function formFields(describe: ObjectDescribe, isNew: boolean): FieldMeta[] {
+  return editableFields(describe).filter((f) => isNew || f.type !== 'masterdetail');
+}
+
+/** Объекты, записи которых уходят в корзину вместе с записью этого объекта. */
+export function detailObjects(describe: ObjectDescribe): string[] {
+  return [...new Set(describe.child_relationships.filter((r) => r.type === 'masterdetail').map((r) => r.object))];
+}
+
+/** Колонки списка записей: Name, затем остальные поля карточки, кроме длинного текста. */
+export function listFields(describe: ObjectDescribe): FieldMeta[] {
+  return [
+    ...detailFields(describe).filter((f) => f.type !== 'textarea'),
+    ...systemInfoFields(describe).filter((f) => f.name.endsWith('_date')),
+  ];
+}
+
+/** Все поля, которые можно сделать колонкой списка; стандартные — в `listFields`. */
+export function availableListFields(describe: ObjectDescribe): FieldMeta[] {
+  return [...detailFields(describe), ...systemInfoFields(describe)];
+}
+
+// --- Сводные поля и связанные списки -----------------------------------------
+
+/** Поля дочернего объекта, по которым функция может считать итог. */
+export function rollupSourceFields(child: ObjectDescribe, fn: RollupFunction): FieldMeta[] {
+  if (fn === 'count') return [];
+  const types: FieldType[] = fn === 'sum' ? ['integer', 'decimal'] : ['integer', 'decimal', 'date', 'datetime'];
+  return child.fields.filter((f) => types.includes(f.type));
+}
+
+/** Что считает сводное поле, одной фразой: «sum of invoice_line.amount». */
+export function rollupSummary(rollup: RollupInfo): string {
+  return rollup.field ? `${rollup.function} of ${rollup.object}.${rollup.field}` : `count of ${rollup.object}`;
+}
+
+const RELATED_COLUMNS = 7;
+
+/**
+ * Колонки связанного списка на карточке главной записи: первые поля дочернего
+ * объекта без самой ссылки на главную запись — она у всех строк одна.
+ */
+export function relatedListFields(child: ObjectDescribe, relationshipField: string): FieldMeta[] {
+  return detailFields(child)
+    .filter((f) => f.type !== 'textarea' && f.name !== relationshipField)
+    .slice(0, RELATED_COLUMNS);
+}
+
+/**
+ * Значения полей-ссылок новой записи из адреса страницы: так «New» в связанном
+ * списке открывает форму с уже выбранной главной записью.
+ */
+export function presetFromParams(describe: ObjectDescribe, params: URLSearchParams): Record<string, string> {
+  const preset: Record<string, string> = {};
+  for (const field of editableFields(describe)) {
+    const value = isReference(field) ? params.get(field.name) : null;
+    if (value) preset[field.name] = value;
+  }
+  return preset;
+}
+
+// --- Дата и время -----------------------------------------------------------
+
+function pad(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+/** ISO-строка сервера -> значение для `<input type="datetime-local">` в местном времени. */
+export function toLocalInput(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Значение `<input type="datetime-local">` -> ISO-строка в UTC. */
+export function fromLocalInput(local: string): string | null {
+  const d = new Date(local);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+// --- Форма <-> запись --------------------------------------------------------
+
+/** Значение поля записи -> значение формы. */
+export function toFormValue(field: FieldMeta, value: unknown): FormValue {
+  switch (field.type) {
+    case 'checkbox':
+      return value === true;
+    case 'multipicklist':
+      return Array.isArray(value) ? value.map(String) : [];
+    case 'datetime':
+      return typeof value === 'string' ? toLocalInput(value) : '';
+    default:
+      return value === null || value === undefined ? '' : String(value);
+  }
+}
+
+/** Значение формы -> значение для API. Пустое превращается в null. */
+export function fromFormValue(field: FieldMeta, value: FormValue): unknown {
+  switch (field.type) {
+    case 'checkbox':
+      return value === true;
+    case 'multipicklist':
+      return Array.isArray(value) && value.length > 0 ? value : null;
+    case 'datetime':
+      return typeof value === 'string' && value !== '' ? fromLocalInput(value) : null;
+    case 'textarea':
+      // Многострочный текст сохраняется как есть, пустой — как отсутствие значения.
+      return typeof value === 'string' && value.trim() !== '' ? value : null;
+    default: {
+      // Числа уходят строкой: база сама приведёт их к типу колонки без потери точности.
+      const text = typeof value === 'string' ? value.trim() : '';
+      if (text === '') return null;
+      // Дробную часть можно отделять запятой.
+      return field.type === 'decimal' ? text.replace(',', '.') : text;
+    }
+  }
+}
+
+const INTEGER = /^[+-]?\d+$/;
+const DECIMAL = /^[+-]?(\d+([.,]\d*)?|[.,]\d+)$/;
+
+/** Первая ошибка формата в форме: то, что видно без обращения к серверу. */
+export function validateValues(
+  describe: ObjectDescribe,
+  values: FormValues,
+): { field: string; message: string } | null {
+  for (const field of editableFields(describe)) {
+    const value = values[field.name];
+    const text = typeof value === 'string' ? value.trim() : '';
+    if (text === '') continue;
+    if (field.type === 'integer' && !INTEGER.test(text)) {
+      return { field: field.name, message: 'Enter a whole number' };
+    }
+    if (field.type === 'decimal' && !DECIMAL.test(text)) {
+      return { field: field.name, message: 'Enter a number' };
+    }
+  }
+  return null;
+}
+
+function defaultFormValue(field: FieldMeta): FormValue {
+  // Форма новой записи отправляет флажки всегда, поэтому показывает то же, что поставила бы база.
+  if (field.type === 'checkbox') return field.default_checked === true;
+  if (field.type === 'multipicklist') {
+    return (field.picklist_values ?? []).filter((v) => v.default && v.active).map((v) => v.value);
+  }
+  if (field.type === 'picklist') {
+    return field.picklist_values?.find((v) => v.default && v.active)?.value ?? '';
+  }
+  return '';
+}
+
+/**
+ * Начальное состояние формы: значения записи либо значения по умолчанию для новой.
+ * `preset` задаёт значения новой записи поверх умолчаний, например владельца.
+ */
+export function initialFormValues(
+  describe: ObjectDescribe,
+  record: RecordData | null,
+  preset: FormValues = {},
+): FormValues {
+  const values: FormValues = {};
+  for (const field of editableFields(describe)) {
+    values[field.name] = record
+      ? toFormValue(field, record[field.name])
+      : (preset[field.name] ?? defaultFormValue(field));
+  }
+  return values;
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, i) => item === b[i]);
+  }
+  return a === b;
+}
+
+/**
+ * Тело запроса на сохранение. Для новой записи — все заполненные поля
+ * (незаполненным база поставит значения по умолчанию), для существующей —
+ * только изменённые.
+ */
+export function buildPayload(
+  describe: ObjectDescribe,
+  values: FormValues,
+  initial: FormValues | null,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  for (const field of editableFields(describe)) {
+    const value = values[field.name];
+    if (value === undefined) continue;
+    const next = fromFormValue(field, value);
+    if (initial === null) {
+      // Флажок уходит и снятым: запись получает то, что видно в форме,
+      // а не умолчание колонки.
+      if (next !== null) payload[field.name] = next;
+      continue;
+    }
+    const before = initial[field.name];
+    const previous = before === undefined ? null : fromFormValue(field, before);
+    if (!sameValue(next, previous)) {
+      payload[field.name] = next;
+    }
+  }
+  return payload;
+}
+
+// --- Пиклисты ----------------------------------------------------------------
+
+/** Ключ значения управляющего поля в матрице зависимостей. */
+function controllingKey(value: FormValue | undefined): string | null {
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'string' && value !== '') return value;
+  return null;
+}
+
+/**
+ * Значения, которые можно выбрать в пиклисте: активные, а для зависимого
+ * пиклиста — ещё и разрешённые текущим значением управляющего поля.
+ */
+export function allowedPicklistValues(field: FieldMeta, values: FormValues): PicklistValue[] {
+  const active = (field.picklist_values ?? []).filter((v) => v.active);
+  if (!field.controlling_field || !field.dependencies) {
+    return active;
+  }
+  const key = controllingKey(values[field.controlling_field]);
+  const allowed = key === null ? [] : (field.dependencies[key] ?? []);
+  return active.filter((v) => allowed.includes(v.value));
+}
+
+/**
+ * Варианты для выпадающего списка: разрешённые значения плюс уже сохранённые
+ * в записи, которых среди них нет (списки база не ограничивает).
+ */
+export function picklistOptions(field: FieldMeta, values: FormValues): { value: string; label: string }[] {
+  const options = allowedPicklistValues(field, values).map((v) => ({ value: v.value, label: v.label }));
+  const current = values[field.name];
+  const selected = Array.isArray(current) ? current : typeof current === 'string' && current !== '' ? [current] : [];
+  for (const value of selected) {
+    if (!options.some((o) => o.value === value)) {
+      options.push({ value, label: picklistLabel(field, value) });
+    }
+  }
+  return options;
+}
+
+/** Подпись значения пиклиста; неизвестное значение показывается как есть. */
+export function picklistLabel(field: FieldMeta, value: string): string {
+  return field.picklist_values?.find((v) => v.value === value)?.label ?? value;
+}
+
+/**
+ * Изменение поля формы. Если от него зависят пиклисты, их значения,
+ * ставшие недопустимыми, сбрасываются.
+ */
+export function applyChange(
+  describe: ObjectDescribe,
+  values: FormValues,
+  name: string,
+  value: FormValue,
+): FormValues {
+  const next: FormValues = { ...values, [name]: value };
+  for (const field of describe.fields) {
+    if (field.controlling_field !== name || !field.dependencies) continue;
+    const allowed = new Set(allowedPicklistValues(field, next).map((v) => v.value));
+    const current = next[field.name];
+    if (Array.isArray(current)) {
+      const kept = current.filter((v) => allowed.has(v));
+      if (kept.length !== current.length) next[field.name] = kept;
+    } else if (typeof current === 'string' && current !== '' && !allowed.has(current)) {
+      next[field.name] = '';
+    }
+  }
+  return next;
+}
+
+// --- Отображение -------------------------------------------------------------
+
+/** Момент времени в часовом поясе пользователя. */
+export function formatDateTime(value: unknown, locale?: string): string {
+  const date = new Date(String(value));
+  return Number.isNaN(date.getTime())
+    ? String(value)
+    : date.toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+/** Текст значения поля для карточки и списка (lookup показывается отдельно). */
+export function formatValue(field: FieldMeta, value: unknown, locale?: string): string {
+  if (value === null || value === undefined || value === '') return '';
+  switch (field.type) {
+    case 'checkbox':
+      return value === true ? 'Yes' : 'No';
+    case 'date': {
+      // Дата без времени: разбирается как местная, чтобы день не съехал из-за пояса.
+      const [y, m, d] = String(value).split('-').map(Number);
+      if (!y || !m || !d) return String(value);
+      return new Date(y, m - 1, d).toLocaleDateString(locale);
+    }
+    case 'datetime':
+      return formatDateTime(value, locale);
+    case 'integer':
+      return typeof value === 'number' ? value.toLocaleString(locale) : String(value);
+    case 'decimal':
+      return typeof value === 'number'
+        ? value.toLocaleString(locale, {
+            minimumFractionDigits: field.scale ?? 0,
+            maximumFractionDigits: field.scale ?? 20,
+          })
+        : String(value);
+    case 'picklist':
+      return picklistLabel(field, String(value));
+    case 'multipicklist':
+      return Array.isArray(value) ? value.map((v) => picklistLabel(field, String(v))).join('; ') : String(value);
+    default:
+      return String(value);
+  }
+}
+
+/** Id записей, на которые ссылаются поля lookup и master-detail; нужны, чтобы запросить их названия. */
+export function lookupIds(fields: FieldMeta[], records: Record<string, unknown>[]): string[] {
+  const ids = new Set<string>();
+  for (const field of fields) {
+    if (!isReference(field)) continue;
+    for (const record of records) {
+      const value = record[field.name];
+      if (typeof value === 'string' && value !== '') ids.add(value);
+    }
+  }
+  return [...ids];
+}
+
+/** Имя объекта или поля из подписи: «Annual Revenue» -> `annual_revenue`. */
+export function suggestApiName(label: string): string {
+  return label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .replace(/^(\d)/, 'n$1')
+    .slice(0, 40);
+}
+
+/** Имена полей, которые занимает сам интерфейс: `tab` — параметр адреса записи. */
+export const RESERVED_FIELD_NAMES = ['tab'];
+
+/** Имя поля из подписи: как suggestApiName, но без зарезервированных имён («Tab» -> `tab_field`). */
+export function suggestFieldName(label: string): string {
+  const name = suggestApiName(label);
+  return RESERVED_FIELD_NAMES.includes(name) ? `${name}_field` : name;
+}

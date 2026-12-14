@@ -1,0 +1,537 @@
+//! Формы записей: страница карточки — шаблон раскладки, секции с полями,
+//! связанные списки и наборы вкладок, условия видимости.
+//!
+//! У объекта одна форма на всех. Пока её не настроили, сервер отвечает
+//! `"layout": null`, а клиент строит стандартную форму из описания объекта.
+//! Настраивает форму администратор, читает всякий, кому видны записи объекта.
+//! Общий контракт базы, сервера и клиента — `docs/record-page-tabs.md`.
+//!
+//! Форма — страница `{"template", "regions": {"header", "main", "side"}}`.
+//! Шаблон задаёт области: `one_column` — `main`; `main_side` — `main` и `side`;
+//! `header_main_side` и `header_two_columns` — `header`, `main` и `side`.
+//! Область, которой в шаблоне нет, сервер отклоняет; хранит в `regions` ровно
+//! области шаблона (отсутствующая — пустая). Область — блоки по порядку:
+//!
+//! - секция `{"type": "section", "label", "columns": 1..3, "visibility",
+//!   "fields": [{"field", "visibility"}]}`;
+//! - связанный список — записи других объектов, ссылающиеся на эту:
+//!   `{"type": "related_list", "object", "field", "label", "columns", "sort",
+//!   "rows", "visibility"}`, где `object` и `field` называют связь (поле
+//!   дочернего объекта), `columns` и `sort` — поля дочернего объекта
+//!   (`columns: null` — стандартные колонки), а `visibility` — условия по
+//!   главной записи;
+//! - набор вкладок `{"type": "tabs", "default", "tabs": [{"id", "label",
+//!   "visibility", "blocks"}]}`; во вкладке — только секции и списки.
+//!
+//! `visibility` — условия в формате фильтра списка (см. [`crate::filter`]) по
+//! полям самой записи; `null` — показывать всегда. Условия вычисляет клиент —
+//! и по сохранённой записи, и по тому, что введено в форму. Это удобство формы,
+//! а не защита: значения скрытых полей API отдаёт и принимает как обычно.
+//!
+//! Поле и связь стоят на странице не более одного раза. Поле, которого на
+//! форме нет, в карточке не показывается. База сама держит страницу в согласии
+//! со схемой (миграция `0019`): новое поле встаёт в первую секцию, новая связь —
+//! к последнему списку, удалённые поля и связи пропадают, опустевшие вкладки и
+//! наборы — следом. Читающий форму видит только списки объектов, записи которых
+//! ему доступны; вкладки и наборы, опустевшие от этого, ему не показываются.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
+
+use crate::access::{Access, Action};
+use crate::auth::CurrentUser;
+use crate::error::{ApiError, ApiJson};
+use crate::filter::Filter;
+use crate::meta::{ObjectMeta, load_object};
+use crate::source::Source;
+use crate::{AppState, begin_as};
+
+/// Шаблоны страницы и их области, в порядке обхода.
+const TEMPLATES: [(&str, &[&str]); 4] = [
+    ("one_column", &["main"]),
+    ("main_side", &["main", "side"]),
+    ("header_main_side", &["header", "main", "side"]),
+    ("header_two_columns", &["header", "main", "side"]),
+];
+
+const MAX_SECTIONS: usize = 50;
+const MAX_COLUMNS: u8 = 3;
+
+const MAX_RELATED_LISTS: usize = 50;
+const MAX_LIST_COLUMNS: usize = 15;
+const MAX_LIST_ROWS: i64 = 50;
+/// Столько записей и в таком порядке показывает список, которому не задали иного.
+const DEFAULT_LIST_ROWS: i64 = 10;
+const DEFAULT_LIST_SORT: &str = "created_date";
+
+const MAX_TAB_SETS: usize = 10;
+const MAX_TABS: usize = 20;
+const MAX_TAB_ID: usize = 40;
+
+const LAYOUT_JSON: &str = "jsonb_build_object(
+    'page', l.page,
+    'last_modified_date', l.last_modified_date,
+    'last_modified_by', (SELECT u.name FROM crm.app_user u WHERE u.id = l.last_modified_by_id))";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutBody {
+    page: PageBody,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageBody {
+    template: String,
+    /// Блоки по областям; области нет — она пустая.
+    #[serde(default)]
+    regions: BTreeMap<String, Vec<Block>>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Block {
+    Section(SectionBody),
+    RelatedList(RelatedListBody),
+    Tabs(TabsBody),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TabsBody {
+    /// Вкладка, открытая, пока не выбрана другая; без неё — первая видимая.
+    #[serde(default)]
+    default: Option<String>,
+    tabs: Vec<TabBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TabBody {
+    /// Уникален на странице; им вкладка названа в адресе карточки.
+    id: String,
+    label: String,
+    /// Когда вкладка показана; без условий — всегда.
+    #[serde(default)]
+    visibility: Option<Value>,
+    /// Секции и связанные списки.
+    blocks: Vec<Block>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelatedListBody {
+    /// Дочерний объект и его поле, которое ссылается на объект формы.
+    object: String,
+    field: String,
+    /// Заголовок списка; без него — подпись дочернего объекта.
+    #[serde(default)]
+    label: Option<String>,
+    /// Поля дочернего объекта по порядку; без них — стандартный набор.
+    #[serde(default)]
+    columns: Option<Vec<String>>,
+    /// Поле дочернего объекта; с минусом впереди — по убыванию.
+    #[serde(default)]
+    sort: Option<String>,
+    /// Сколько записей показывать.
+    #[serde(default)]
+    rows: Option<i64>,
+    /// Когда список показан: условия по полям главной записи.
+    #[serde(default)]
+    visibility: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SectionBody {
+    label: String,
+    /// Во сколько колонок идут поля секции на широком экране.
+    #[serde(default = "default_columns")]
+    columns: u8,
+    /// Когда секция показана; без условий — всегда.
+    #[serde(default)]
+    visibility: Option<Value>,
+    fields: Vec<FieldBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FieldBody {
+    field: String,
+    /// Когда поле показано; без условий — всегда.
+    #[serde(default)]
+    visibility: Option<Value>,
+}
+
+fn default_columns() -> u8 {
+    2
+}
+
+fn invalid(message: impl Into<String>) -> ApiError {
+    ApiError::bad_request("validation_failed", message)
+}
+
+/// Условия видимости в том виде, в каком они лягут в базу; без условий — `null`.
+fn check_visibility(source: &Source, visibility: Option<&Value>) -> Result<Value, ApiError> {
+    let Some(value) = visibility else { return Ok(Value::Null) };
+    let filter = Filter::from_json(value.clone())?;
+    if filter.is_empty() {
+        return Ok(Value::Null);
+    }
+    for field in filter.fields() {
+        // Условия считает клиент по одной записи: связанных записей у него под рукой нет.
+        if field.contains('.') {
+            return Err(ApiError::bad_request(
+                "invalid_filter",
+                format!("visibility cannot depend on \"{field}\": only fields of the record itself can be used"),
+            )
+            .with_field(field));
+        }
+    }
+    // Неизвестное поле или негодная операция обнаружатся сейчас, а не в карточке.
+    filter.to_sql(source, "UTC", &mut Vec::new())?;
+    Ok(value.clone())
+}
+
+/// `id` вкладки: строчные латинские буквы, цифры, `_` и `-`, не с `_` или `-`, до 40 символов.
+fn is_tab_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id.len() <= MAX_TAB_ID
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// Проверка страницы: что на ней уже встретилось, по порядку обхода.
+struct PageCheck<'a> {
+    obj: &'a ObjectMeta,
+    source: Source<'a>,
+    /// Связи объекта: (дочерний объект, поле).
+    relationships: Vec<(String, String)>,
+    children: HashMap<String, ObjectMeta>,
+    fields: HashSet<String>,
+    lists: HashSet<(String, String)>,
+    tab_ids: HashSet<String>,
+    sections: usize,
+    tab_sets: usize,
+}
+
+impl<'a> PageCheck<'a> {
+    async fn new(conn: &mut PgConnection, obj: &'a ObjectMeta) -> Result<Self, ApiError> {
+        let relationships = sqlx::query_as(
+            "SELECT c.relname::text, r.column_name
+               FROM crm.relationship r
+               JOIN pg_class c ON c.oid = r.child_rel
+              WHERE r.parent_rel = $1::regclass",
+        )
+        .bind(obj.table())
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(PageCheck {
+            obj,
+            source: Source::new(obj),
+            relationships,
+            children: HashMap::new(),
+            fields: HashSet::new(),
+            lists: HashSet::new(),
+            tab_ids: HashSet::new(),
+            sections: 0,
+            tab_sets: 0,
+        })
+    }
+
+    /// Проверенная страница, готовая к записи в базу.
+    async fn page(&mut self, conn: &mut PgConnection, page: &PageBody) -> Result<Value, ApiError> {
+        let Some((template, regions)) = TEMPLATES.iter().find(|(name, _)| *name == page.template) else {
+            let names: Vec<&str> = TEMPLATES.iter().map(|(name, _)| *name).collect();
+            return Err(invalid(format!(
+                "unknown template \"{}\": use one of {}",
+                page.template,
+                names.join(", ")
+            )));
+        };
+        if let Some(region) = page.regions.keys().find(|region| !regions.contains(&region.as_str())) {
+            return Err(invalid(format!("template \"{template}\" has no region \"{region}\"")));
+        }
+        if page.regions.values().all(Vec::is_empty) {
+            return Err(invalid("a form has at least one block"));
+        }
+        let mut checked = Map::new();
+        // Порядок обхода — порядок областей шаблона: так «дважды» говорится о втором по порядку.
+        for region in *regions {
+            let mut blocks = Vec::new();
+            for block in page.regions.get(*region).into_iter().flatten() {
+                blocks.push(self.block(conn, block).await?);
+            }
+            checked.insert(region.to_string(), Value::Array(blocks));
+        }
+        Ok(json!({ "template": template, "regions": checked }))
+    }
+
+    /// Блок области: секция, список или набор вкладок.
+    async fn block(&mut self, conn: &mut PgConnection, block: &Block) -> Result<Value, ApiError> {
+        match block {
+            Block::Tabs(tabs) => self.tabs(conn, tabs).await,
+            _ => self.leaf(conn, block).await,
+        }
+    }
+
+    /// Блок, который может стоять и во вкладке: секция или список.
+    async fn leaf(&mut self, conn: &mut PgConnection, block: &Block) -> Result<Value, ApiError> {
+        match block {
+            Block::Section(section) => self.section(section),
+            Block::RelatedList(list) => self.related_list(conn, list).await,
+            Block::Tabs(_) => Err(invalid("a set of tabs cannot be placed on a tab")),
+        }
+    }
+
+    fn section(&mut self, section: &SectionBody) -> Result<Value, ApiError> {
+        self.sections += 1;
+        if self.sections > MAX_SECTIONS {
+            return Err(invalid(format!("a form has at most {MAX_SECTIONS} sections")));
+        }
+        let label = section.label.trim();
+        if !(1..=80).contains(&label.chars().count()) {
+            return Err(invalid(format!("section {}: the name must have 1 to 80 characters", self.sections)));
+        }
+        if !(1..=MAX_COLUMNS).contains(&section.columns) {
+            return Err(invalid(format!(
+                "section \"{label}\": the number of columns must be from 1 to {MAX_COLUMNS}"
+            )));
+        }
+        let visibility = check_visibility(&self.source, section.visibility.as_ref())?;
+        let mut fields = Vec::with_capacity(section.fields.len());
+        for item in &section.fields {
+            if self.obj.field(&item.field).is_none() {
+                return Err(ApiError::bad_request("unknown_field", format!("unknown field \"{}\"", item.field))
+                    .with_field(&item.field));
+            }
+            if !self.fields.insert(item.field.clone()) {
+                return Err(invalid(format!("field \"{}\" is on the form twice", item.field)).with_field(&item.field));
+            }
+            let visibility = check_visibility(&self.source, item.visibility.as_ref())?;
+            fields.push(json!({ "field": item.field, "visibility": visibility }));
+        }
+        Ok(json!({
+            "type": "section", "label": label, "columns": section.columns, "visibility": visibility, "fields": fields,
+        }))
+    }
+
+    async fn related_list(&mut self, conn: &mut PgConnection, item: &RelatedListBody) -> Result<Value, ApiError> {
+        let name = format!("{}.{}", item.object, item.field);
+        if !self.relationships.iter().any(|(object, field)| *object == item.object && *field == item.field) {
+            return Err(ApiError::bad_request(
+                "unknown_relationship",
+                format!("\"{name}\" is not a field that refers to \"{}\"", self.obj.name),
+            )
+            .with_field(&name));
+        }
+        if !self.lists.insert((item.object.clone(), item.field.clone())) {
+            return Err(invalid(format!("related list \"{name}\" is on the form twice")).with_field(&name));
+        }
+        if self.lists.len() > MAX_RELATED_LISTS {
+            return Err(invalid(format!("a form has at most {MAX_RELATED_LISTS} related lists")));
+        }
+        let label = item.label.as_deref().map(str::trim).filter(|label| !label.is_empty());
+        if label.is_some_and(|label| label.chars().count() > 80) {
+            return Err(invalid(format!("related list \"{name}\": the title must have at most 80 characters"))
+                .with_field(&name));
+        }
+        if !self.children.contains_key(&item.object) {
+            let child = load_object(conn, &item.object).await?;
+            self.children.insert(item.object.clone(), child);
+        }
+        let child = &self.children[&item.object];
+        if let Some(columns) = &item.columns {
+            if !(1..=MAX_LIST_COLUMNS).contains(&columns.len()) {
+                return Err(invalid(format!("related list \"{name}\": choose 1 to {MAX_LIST_COLUMNS} columns"))
+                    .with_field(&name));
+            }
+            let mut seen = HashSet::new();
+            for column in columns {
+                if child.field(column).is_none() {
+                    return Err(ApiError::bad_request(
+                        "unknown_field",
+                        format!("related list \"{name}\": unknown column \"{column}\""),
+                    )
+                    .with_field(column));
+                }
+                if !seen.insert(column) {
+                    return Err(invalid(format!("related list \"{name}\": column \"{column}\" is listed twice"))
+                        .with_field(column));
+                }
+            }
+        }
+        let sort = item.sort.as_deref().filter(|sort| !sort.is_empty()).unwrap_or(DEFAULT_LIST_SORT);
+        let sort_field = sort.strip_prefix('-').unwrap_or(sort);
+        if child.field(sort_field).is_none() {
+            return Err(ApiError::bad_request(
+                "unknown_field",
+                format!("related list \"{name}\": unknown sort field \"{sort_field}\""),
+            )
+            .with_field(sort_field));
+        }
+        let rows = item.rows.unwrap_or(DEFAULT_LIST_ROWS);
+        if !(1..=MAX_LIST_ROWS).contains(&rows) {
+            return Err(invalid(format!(
+                "related list \"{name}\": the number of rows must be from 1 to {MAX_LIST_ROWS}"
+            ))
+            .with_field(&name));
+        }
+        let visibility = check_visibility(&self.source, item.visibility.as_ref())?;
+        Ok(json!({
+            "type": "related_list", "object": item.object, "field": item.field, "label": label,
+            "columns": item.columns, "sort": sort, "rows": rows, "visibility": visibility,
+        }))
+    }
+
+    async fn tabs(&mut self, conn: &mut PgConnection, set: &TabsBody) -> Result<Value, ApiError> {
+        self.tab_sets += 1;
+        if self.tab_sets > MAX_TAB_SETS {
+            return Err(invalid(format!("a form has at most {MAX_TAB_SETS} sets of tabs")));
+        }
+        if !(1..=MAX_TABS).contains(&set.tabs.len()) {
+            return Err(invalid(format!("a set of tabs has 1 to {MAX_TABS} tabs")));
+        }
+        let mut tabs = Vec::with_capacity(set.tabs.len());
+        for tab in &set.tabs {
+            if !is_tab_id(&tab.id) {
+                return Err(invalid(format!(
+                    "tab id \"{}\" must have 1 to {MAX_TAB_ID} characters: lowercase letters, digits, \"_\" \
+                     and \"-\", starting with a letter or a digit",
+                    tab.id
+                )));
+            }
+            if !self.tab_ids.insert(tab.id.clone()) {
+                return Err(invalid(format!("tab id \"{}\" is on the form twice", tab.id)));
+            }
+            let label = tab.label.trim();
+            if !(1..=80).contains(&label.chars().count()) {
+                return Err(invalid(format!("tab \"{}\": the name must have 1 to 80 characters", tab.id)));
+            }
+            let visibility = check_visibility(&self.source, tab.visibility.as_ref())?;
+            if tab.blocks.is_empty() {
+                return Err(invalid(format!("tab \"{label}\" has no sections or related lists")));
+            }
+            let mut blocks = Vec::with_capacity(tab.blocks.len());
+            for block in &tab.blocks {
+                blocks.push(self.leaf(conn, block).await?);
+            }
+            tabs.push(json!({ "id": tab.id, "label": label, "visibility": visibility, "blocks": blocks }));
+        }
+        if let Some(default) = &set.default
+            && !set.tabs.iter().any(|tab| tab.id == *default)
+        {
+            return Err(invalid(format!("the default tab \"{default}\" is not in its set of tabs")));
+        }
+        Ok(json!({ "type": "tabs", "default": set.default, "tabs": tabs }))
+    }
+}
+
+/// Убирает со страницы списки объектов, которые роль читать не разрешает, а
+/// с ними — вкладки и наборы вкладок, оставшиеся от этого пустыми. `default`,
+/// указывавший на убранную вкладку, становится `null`.
+fn hide_unreadable(page: &mut Value, access: &Access) {
+    let readable = |block: &Value| {
+        block["type"] != "related_list" || block["object"].as_str().is_some_and(|o| access.can(o, Action::Read))
+    };
+    let Some(regions) = page.get_mut("regions").and_then(Value::as_object_mut) else { return };
+    for blocks in regions.values_mut().filter_map(Value::as_array_mut) {
+        blocks.retain_mut(|block| {
+            if block["type"] != "tabs" {
+                return readable(block);
+            }
+            let default = block["default"].clone();
+            let Some(tabs) = block.get_mut("tabs").and_then(Value::as_array_mut) else { return true };
+            let before = tabs.len();
+            tabs.retain_mut(|tab| {
+                let Some(inner) = tab.get_mut("blocks").and_then(Value::as_array_mut) else { return true };
+                let before = inner.len();
+                inner.retain(readable);
+                !(inner.is_empty() && inner.len() < before)
+            });
+            if tabs.is_empty() && tabs.len() < before {
+                return false;
+            }
+            if !tabs.iter().any(|tab| tab["id"] == default) {
+                block["default"] = Value::Null;
+            }
+            true
+        });
+    }
+}
+
+/// Настроенная форма объекта; `"layout": null` — форма стандартная.
+pub async fn get(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    access.require(&obj.name, Action::Read)?;
+    let mut layout: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {LAYOUT_JSON} FROM crm.record_layout l WHERE l.object_rel = $1::regclass"
+    )))
+    .bind(obj.table())
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    // Как и в описании объекта: о связях с объектами, которые роль читать не
+    // разрешает, пользователь не узнаёт.
+    if let Some(page) = layout.as_mut().and_then(|l| l.get_mut("page")) {
+        hide_unreadable(page, &access);
+    }
+    Ok(Json(json!({ "layout": layout })))
+}
+
+/// Заменяет форму объекта целиком.
+pub async fn replace(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+    ApiJson(body): ApiJson<LayoutBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let page = PageCheck::new(&mut tx, &obj).await?.page(&mut tx, &body.page).await?;
+    let layout: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO crm.record_layout AS l (object_rel, page, last_modified_by_id)
+         VALUES ($1::regclass, $2, $3)
+         ON CONFLICT (object_rel) DO UPDATE
+            SET page = excluded.page,
+                last_modified_by_id = excluded.last_modified_by_id, last_modified_date = now()
+         RETURNING {LAYOUT_JSON}"
+    )))
+    .bind(obj.table())
+    .bind(&page)
+    .bind(&user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "layout": layout })))
+}
+
+/// Возвращает объекту стандартную форму.
+pub async fn delete(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    sqlx::query("DELETE FROM crm.record_layout WHERE object_rel = $1::regclass")
+        .bind(obj.table())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
