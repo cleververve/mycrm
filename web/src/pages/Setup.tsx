@@ -1,11 +1,40 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 
-import { api } from '../api';
+import type { GridColDef } from '@cleververve/datagrid';
+
+import { api, type ObjectInfo } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { SetupGrid } from '../components/SetupGrid';
 import { sharingLabel } from '../lib/access';
 import { suggestApiName } from '../lib/fields';
+import { objectNameKind } from '../lib/setup';
+
+const objectId = (o: ObjectInfo) => o.name;
+
+const columns: GridColDef<ObjectInfo>[] = [
+  {
+    field: 'label',
+    headerName: 'Label',
+    width: 200,
+    rowHeader: true,
+    hideable: false,
+    renderCell: ({ row }) => <Link to={`/setup/${row.name}`}>{row.label}</Link>,
+  },
+  { field: 'name', headerName: 'API name', width: 180, renderCell: ({ value }) => <code>{String(value)}</code> },
+  { field: 'key_prefix', headerName: 'Id prefix', width: 120, renderCell: ({ value }) => <code>{String(value)}</code> },
+  { field: 'name_format', headerName: 'Name', width: 190, valueGetter: (_, row) => objectNameKind(row) },
+  { field: 'sharing', headerName: 'Records of other users', flex: 1, minWidth: 200, valueGetter: (_, row) => sharingLabel(row) },
+  {
+    field: 'custom',
+    headerName: 'Kind',
+    width: 110,
+    // Поиск находит то, что видно: у своего объекта ячейка пустая.
+    valueGetter: (_, row) => (row.custom ? '' : 'Standard'),
+    renderCell: ({ row }) => !row.custom && <span className="tag">Standard</span>,
+  },
+];
 
 /** Менеджер объектов: список объектов и создание нового. */
 export function Setup() {
@@ -49,36 +78,13 @@ export function Setup() {
 
       <section className="card">
         <h2>Objects</h2>
-        <table className="plain">
-          <thead>
-            <tr>
-              <th>Label</th>
-              <th>API name</th>
-              <th>Id prefix</th>
-              <th>Name</th>
-              <th>Records of other users</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {objects.map((o) => (
-              <tr key={o.name}>
-                <td>
-                  <Link to={`/setup/${o.name}`}>{o.label}</Link>
-                </td>
-                <td>
-                  <code>{o.name}</code>
-                </td>
-                <td>
-                  <code>{o.key_prefix}</code>
-                </td>
-                <td>{o.name_format ? `Auto number ${o.name_format}` : 'Text'}</td>
-                <td>{sharingLabel(o)}</td>
-                <td>{!o.custom && <span className="tag">Standard</span>}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <SetupGrid<ObjectInfo>
+          label="Objects"
+          rows={objects}
+          columns={columns}
+          getRowId={objectId}
+          noRowsLabel="No objects."
+        />
       </section>
 
       <section className="card">

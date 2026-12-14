@@ -1,0 +1,68 @@
+// Тексты таблиц менеджера объектов: по ним таблица и сортирует, и ищет.
+
+import type { FieldMeta, FieldType, ObjectInfo } from '../api';
+import { rollupSummary } from './fields';
+
+export const FIELD_TYPES: { value: FieldType; label: string }[] = [
+  { value: 'text', label: 'Text' },
+  { value: 'textarea', label: 'Text area' },
+  { value: 'integer', label: 'Integer' },
+  { value: 'decimal', label: 'Decimal' },
+  { value: 'checkbox', label: 'Checkbox' },
+  { value: 'date', label: 'Date' },
+  { value: 'datetime', label: 'Date and time' },
+  { value: 'picklist', label: 'Picklist' },
+  { value: 'multipicklist', label: 'Multi-select picklist' },
+  { value: 'lookup', label: 'Lookup' },
+  { value: 'masterdetail', label: 'Master-detail relationship' },
+];
+
+export function fieldTypeLabel(field: FieldMeta): string {
+  if (field.rollup) return `Roll-up summary (${rollupSummary(field.rollup)})`;
+  switch (field.type) {
+    case 'text':
+      return field.length ? `Text (${field.length})` : 'Text';
+    case 'textarea':
+      return field.length ? `Text area (${field.length})` : 'Text area';
+    case 'decimal':
+      return `Decimal (${field.precision ?? '?'}, ${field.scale ?? '?'})`;
+    case 'lookup':
+      return `Lookup (${field.references ?? '?'})`;
+    case 'masterdetail':
+      return `Master-detail (${field.references ?? '?'})`;
+    case 'autonumber':
+      return 'Auto number';
+    case 'id':
+      return 'Id';
+    default:
+      return FIELD_TYPES.find((t) => t.value === field.type)?.label ?? field.type;
+  }
+}
+
+/** Метки поля в таблице полей: чьё оно и стоит ли на форме записи. */
+export function fieldTags(field: FieldMeta, onForm: boolean): string[] {
+  const tags: string[] = [];
+  if (field.system) tags.push('System');
+  else if (!field.custom) tags.push('Standard');
+  if (!onForm) tags.push('Not on the form');
+  return tags;
+}
+
+/** Как получается имя записи объекта. */
+export function objectNameKind(object: Pick<ObjectInfo, 'name_format'>): string {
+  return object.name_format ? `Auto number ${object.name_format}` : 'Text';
+}
+
+/** Слова поиска над таблицей: строка подходит, если в ней есть каждое. */
+export function searchWords(search: string): string[] {
+  return search.split(/\s+/).filter((word) => word !== '');
+}
+
+/**
+ * Какая панель под строкой раскрыта после того, как грид прислал новый набор раскрытых:
+ * не больше одной — только что раскрытая, а если ничего не раскрывали, прежняя, пока она в наборе.
+ */
+export function nextPanel(ids: Iterable<unknown>, current: string | null): string | null {
+  const all = [...ids].map(String);
+  return all.find((id) => id !== current) ?? (current !== null && all.includes(current) ? current : null);
+}

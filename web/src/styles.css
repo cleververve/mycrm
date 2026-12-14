@@ -302,6 +302,7 @@ code {
 }
 
 table.plain button.link,
+.setup-grid button.link,
 .hint button.link {
   padding: 0;
   border: 0;
@@ -309,12 +310,12 @@ table.plain button.link,
   color: var(--accent);
 }
 
-.hint button.link {
+:is(.hint, .setup-grid) button.link {
   font: inherit;
   cursor: pointer;
 }
 
-.hint button.link:hover {
+:is(.hint, .setup-grid) button.link:hover {
   text-decoration: underline;
 }
 
@@ -366,6 +367,12 @@ textarea {
 
 .page-header .search {
   flex: 0 1 260px;
+}
+
+/* Таблица настройки: поиск над гридом. */
+.setup-grid .search {
+  max-width: 320px;
+  margin-bottom: 10px;
 }
 
 /* --- Карточки и поля ----------------------------------------------------- */
@@ -809,10 +816,6 @@ table.plain .row-actions button {
     --code-number: #f0b37e;
     --code-type: #82cfe6;
   }
-}
-
-.trigger-list {
-  overflow-x: auto;
 }
 
 .trigger-list .form-actions {
@@ -1394,16 +1397,17 @@ fieldset.events > label {
 /* --- Правка и удаление полей и объектов ----------------------------------- */
 
 /* Теги и действия в строке поля не слипаются. */
-table.plain .field-actions > * {
-  margin-right: 10px;
+.setup-grid .tag + .tag {
+  margin-left: 6px;
 }
 
-table.plain .field-actions > :last-child {
-  margin-right: 0;
+.setup-grid .field-actions {
+  display: inline-flex;
+  gap: 12px;
 }
 
-/* Форма правки поля раскрывается строкой под самим полем. */
-table.plain tr.expanded > td {
+/* Форма правки поля раскрывается панелью под самим полем. */
+.field-panel {
   padding: 14px 16px 16px;
   background: var(--bg);
 }

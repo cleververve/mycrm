@@ -1,5 +1,7 @@
-import { Fragment, useState, type FormEvent } from 'react';
+import { useCallback, useMemo, useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
+
+import type { GridColDef } from '@cleververve/datagrid';
 
 import {
   api,
@@ -11,31 +13,20 @@ import {
   type RollupFunction,
   type SavedLayout,
   type Sharing,
+  type Trigger,
 } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FieldEditor } from '../components/FieldEditor';
 import { ObjectSettings } from '../components/ObjectSettings';
+import { SetupGrid } from '../components/SetupGrid';
 import { useAsync } from '../hooks';
 import { SHARING_OPTIONS, isAdminObject } from '../lib/access';
-import { formatDateTime, rollupSourceFields, rollupSummary, suggestFieldName } from '../lib/fields';
+import { formatDateTime, rollupSourceFields, suggestFieldName } from '../lib/fields';
 import { placedNames, unplacedFields } from '../lib/layouts';
 import { pageLayout, pageLists, pageSections, pageTabs, templateLabel } from '../lib/page';
+import { FIELD_TYPES, fieldTags, fieldTypeLabel } from '../lib/setup';
 import { NEW_TRIGGER, triggerMoment } from '../lib/triggers';
-
-const FIELD_TYPES: { value: FieldType; label: string }[] = [
-  { value: 'text', label: 'Text' },
-  { value: 'textarea', label: 'Text area' },
-  { value: 'integer', label: 'Integer' },
-  { value: 'decimal', label: 'Decimal' },
-  { value: 'checkbox', label: 'Checkbox' },
-  { value: 'date', label: 'Date' },
-  { value: 'datetime', label: 'Date and time' },
-  { value: 'picklist', label: 'Picklist' },
-  { value: 'multipicklist', label: 'Multi-select picklist' },
-  { value: 'lookup', label: 'Lookup' },
-  { value: 'masterdetail', label: 'Master-detail relationship' },
-];
 
 const ROLLUP_FUNCTIONS: { value: RollupFunction; label: string }[] = [
   { value: 'count', label: 'Count' },
@@ -44,28 +35,6 @@ const ROLLUP_FUNCTIONS: { value: RollupFunction; label: string }[] = [
   { value: 'max', label: 'Max' },
 ];
 
-function typeLabel(field: FieldMeta): string {
-  if (field.rollup) return `Roll-up summary (${rollupSummary(field.rollup)})`;
-  switch (field.type) {
-    case 'text':
-      return field.length ? `Text (${field.length})` : 'Text';
-    case 'textarea':
-      return field.length ? `Text area (${field.length})` : 'Text area';
-    case 'decimal':
-      return `Decimal (${field.precision ?? '?'}, ${field.scale ?? '?'})`;
-    case 'lookup':
-      return `Lookup (${field.references ?? '?'})`;
-    case 'masterdetail':
-      return `Master-detail (${field.references ?? '?'})`;
-    case 'autonumber':
-      return 'Auto number';
-    case 'id':
-      return 'Id';
-    default:
-      return FIELD_TYPES.find((t) => t.value === field.type)?.label ?? field.type;
-  }
-}
-
 /** Настройка объекта: он сам, его поля (правка, удаление, добавление), форма записи, значения пиклистов. */
 export function SetupObject() {
   const { object = '' } = useParams();
@@ -73,14 +42,22 @@ export function SetupObject() {
   // Настроенная форма записи: по ней видно, какие поля в карточке не показаны.
   const layout = useAsync((signal) => api.getLayout(object, signal), [object]);
   const [picklistField, setPicklistField] = useState<string | null>(null);
-  // Поле, которое сейчас правят: его форма раскрыта прямо под строкой таблицы.
-  const [editedField, setEditedField] = useState<string | null>(null);
+  const { setData } = describe;
+  const { reload: reloadLayout } = layout;
+  const onFieldDeleted = useCallback(
+    (next: ObjectDescribe) => {
+      setData(next);
+      // База сама убрала поле с настроенной формы.
+      reloadLayout();
+    },
+    [setData, reloadLayout],
+  );
 
   if (describe.error) return <ErrorBanner error={describe.error} />;
   if (!describe.data) return <p className="empty">Loading…</p>;
   const data = describe.data;
   const editedPicklist = data.fields.find((f) => f.name === picklistField) ?? null;
-  const offForm = new Set(layout.data ? unplacedFields(data, pageLayout(layout.data.page)).map((f) => f.name) : []);
+  const offForm = layout.data ? unplacedFields(data, pageLayout(layout.data.page)).length : 0;
 
   return (
     <div className="page">
@@ -101,71 +78,15 @@ export function SetupObject() {
 
       <section className="card">
         <h2>Fields</h2>
-        <table className="plain">
-          <thead>
-            <tr>
-              <th>Label</th>
-              <th>API name</th>
-              <th>Type</th>
-              <th>Required</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.fields.map((field) => (
-              <Fragment key={field.name}>
-                <tr>
-                  <td>{field.label}</td>
-                  <td>
-                    <code>{field.name}</code>
-                  </td>
-                  <td>{typeLabel(field)}</td>
-                  <td>{field.required ? 'Yes' : ''}</td>
-                  <td className="field-actions">
-                    {field.system ? (
-                      <span className="tag">System</span>
-                    ) : (
-                      !field.custom && <span className="tag">Standard</span>
-                    )}
-                    {offForm.has(field.name) && <span className="tag">Not on the form</span>}
-                    {field.picklist_values && (
-                      <button type="button" className="link" onClick={() => setPicklistField(field.name)}>
-                        Values ({field.picklist_values.length})
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="link"
-                      aria-label={`Edit field ${field.label}`}
-                      aria-expanded={editedField === field.name}
-                      onClick={() => setEditedField(editedField === field.name ? null : field.name)}
-                    >
-                      Edit
-                    </button>
-                  </td>
-                </tr>
-                {editedField === field.name && (
-                  <tr className="expanded">
-                    <td colSpan={5}>
-                      <FieldEditor
-                        describe={data}
-                        field={field}
-                        onSaved={describe.setData}
-                        onDeleted={(next) => {
-                          describe.setData(next);
-                          setEditedField(null);
-                          // База сама убрала поле с настроенной формы.
-                          layout.reload();
-                        }}
-                        onClose={() => setEditedField(null)}
-                      />
-                    </td>
-                  </tr>
-                )}
-              </Fragment>
-            ))}
-          </tbody>
-        </table>
+        {/* Другой объект — другие поиск и раскрытая панель. */}
+        <FieldList
+          key={data.name}
+          describe={data}
+          layout={layout.data}
+          onSaved={describe.setData}
+          onDeleted={onFieldDeleted}
+          onPicklist={setPicklistField}
+        />
       </section>
 
       {editedPicklist && (
@@ -179,9 +100,9 @@ export function SetupObject() {
         />
       )}
 
-      {!layout.loading && !layout.error && <LayoutSummary object={data.name} layout={layout.data} offForm={offForm.size} />}
+      {!layout.loading && !layout.error && <LayoutSummary object={data.name} layout={layout.data} offForm={offForm} />}
 
-      <TriggerList object={data.name} />
+      <TriggerList key={`triggers-${data.name}`} object={data.name} />
 
       {!isAdminObject(data.name) && <SharingForm describe={data} onSaved={describe.setData} />}
 
@@ -194,6 +115,106 @@ export function SetupObject() {
         }}
       />
     </div>
+  );
+}
+
+const fieldId = (field: FieldMeta) => field.name;
+const codeCell = ({ value }: { value?: unknown }) => <code>{String(value)}</code>;
+
+interface FieldListProps {
+  describe: ObjectDescribe;
+  /** Настроенная форма записи: по ней видно, каких полей в карточке нет. */
+  layout: SavedLayout | null;
+  onSaved: (describe: ObjectDescribe) => void;
+  onDeleted: (describe: ObjectDescribe) => void;
+  onPicklist: (field: string) => void;
+}
+
+/** Поля объекта; форма правки поля раскрывается панелью прямо под его строкой. */
+function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldListProps) {
+  const [edited, setEdited] = useState<string | null>(null);
+  const offForm = useMemo(
+    () => new Set(layout ? unplacedFields(describe, pageLayout(layout.page)).map((f) => f.name) : []),
+    [describe, layout],
+  );
+
+  const columns = useMemo<GridColDef<FieldMeta>[]>(
+    () => [
+      { field: 'label', headerName: 'Label', width: 190, rowHeader: true, hideable: false },
+      { field: 'name', headerName: 'API name', width: 180, renderCell: codeCell },
+      { field: 'type', headerName: 'Type', flex: 1, minWidth: 170, valueGetter: (_, field) => fieldTypeLabel(field) },
+      { field: 'required', headerName: 'Required', width: 120, valueGetter: (_, field) => (field.required ? 'Yes' : '') },
+      {
+        field: 'tags',
+        headerName: 'Tags',
+        width: 180,
+        valueGetter: (_, field) => fieldTags(field, !offForm.has(field.name)).join(', '),
+        renderCell: ({ row }) =>
+          fieldTags(row, !offForm.has(row.name)).map((tag) => (
+            <span key={tag} className="tag">
+              {tag}
+            </span>
+          )),
+      },
+      {
+        field: 'actions',
+        headerName: 'Actions',
+        renderHeader: () => null,
+        width: 140,
+        sortable: false,
+        hideable: false,
+        disableColumnMenu: true,
+        getApplyQuickFilterFn: () => null,
+        renderCell: ({ row }) => (
+          <span className="field-actions">
+            <button
+              type="button"
+              className="link"
+              aria-label={`Edit field ${row.label}`}
+              aria-expanded={edited === row.name}
+              onClick={() => setEdited(edited === row.name ? null : row.name)}
+            >
+              Edit
+            </button>
+            {row.picklist_values && (
+              <button type="button" className="link" onClick={() => onPicklist(row.name)}>
+                Values ({row.picklist_values.length})
+              </button>
+            )}
+          </span>
+        ),
+      },
+    ],
+    [offForm, onPicklist, edited],
+  );
+
+  const content = useCallback(
+    (field: FieldMeta) => (
+      <div className="field-panel">
+        <FieldEditor
+          describe={describe}
+          field={field}
+          onSaved={onSaved}
+          onDeleted={(next) => {
+            setEdited(null);
+            onDeleted(next);
+          }}
+          onClose={() => setEdited(null)}
+        />
+      </div>
+    ),
+    [describe, onSaved, onDeleted],
+  );
+
+  return (
+    <SetupGrid<FieldMeta>
+      label="Fields"
+      rows={describe.fields}
+      columns={columns}
+      getRowId={fieldId}
+      noRowsLabel="No fields."
+      detailPanel={{ rowId: edited, content, onChange: setEdited }}
+    />
   );
 }
 
@@ -228,41 +249,56 @@ function LayoutSummary({ object, layout, offForm }: { object: string; layout: Sa
   );
 }
 
+const triggerId = (trigger: Trigger) => trigger.id;
+
+function triggerColumns(object: string): GridColDef<Trigger>[] {
+  return [
+    {
+      field: 'label',
+      headerName: 'Name',
+      width: 220,
+      rowHeader: true,
+      hideable: false,
+      renderCell: ({ row }) => <Link to={`/setup/${object}/triggers/${row.id}`}>{row.label}</Link>,
+    },
+    { field: 'timing', headerName: 'Runs', flex: 1, minWidth: 220, valueGetter: (_, trigger) => triggerMoment(trigger) },
+    { field: 'order', headerName: 'Order', width: 100, type: 'number' },
+    {
+      field: 'last_modified_date',
+      headerName: 'Last modified',
+      width: 180,
+      type: 'dateTime',
+      valueGetter: (value: string) => new Date(value),
+      valueFormatter: (value: unknown) => formatDateTime(value),
+    },
+    { field: 'last_modified_by', headerName: 'Modified by', width: 160 },
+    {
+      field: 'active',
+      headerName: 'Status',
+      width: 110,
+      // Поиск находит то, что видно: у активного триггера ячейка пустая.
+      valueGetter: (_, trigger) => (trigger.active ? '' : 'Inactive'),
+      renderCell: ({ row }) => !row.active && <span className="tag">Inactive</span>,
+    },
+  ];
+}
+
 /** Триггеры объекта в порядке выполнения. */
 function TriggerList({ object }: { object: string }) {
   const triggers = useAsync((signal) => api.listTriggers(object, signal), [object]);
+  const columns = useMemo(() => triggerColumns(object), [object]);
   return (
     <section className="card trigger-list">
       <h2>Triggers</h2>
       <ErrorBanner error={triggers.error} />
       {triggers.data && triggers.data.length > 0 ? (
-        <table className="plain">
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>Runs</th>
-              <th>Order</th>
-              <th>Last modified</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {triggers.data.map((trigger) => (
-              <tr key={trigger.id}>
-                <td>
-                  <Link to={`/setup/${object}/triggers/${trigger.id}`}>{trigger.label}</Link>
-                </td>
-                <td>{triggerMoment(trigger)}</td>
-                <td>{trigger.order}</td>
-                <td>
-                  {new Date(trigger.last_modified_date).toLocaleString()}
-                  {trigger.last_modified_by && `, ${trigger.last_modified_by}`}
-                </td>
-                <td>{!trigger.active && <span className="tag">Inactive</span>}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <SetupGrid<Trigger>
+          label="Triggers"
+          rows={triggers.data}
+          columns={columns}
+          getRowId={triggerId}
+          noRowsLabel="No triggers."
+        />
       ) : (
         triggers.data && (
           <p className="hint">
