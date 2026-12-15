@@ -142,7 +142,7 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
   const columns = useMemo<SetupColumn<FieldMeta>[]>(
     () => [
       // Сумма min-ширин — 900 px: в карточке настройки при окне 1200 px гриду остаётся ~900 px.
-      // История (MC-5) и поиск (MC-7) — метки в Tags, а не свои колонки.
+      // История (MC-5), поиск (MC-7) и свой ключ (MC-12) — метки в Tags, а не свои колонки.
       { field: 'label', headerName: 'Label', width: 150, rowHeader: true, hideable: false },
       { field: 'name', headerName: 'API name', width: 180, renderCell: codeCell },
       {

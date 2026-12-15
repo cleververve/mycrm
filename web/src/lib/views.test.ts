@@ -24,6 +24,7 @@ function field(name: string, type: FieldType): FieldMeta {
     default_checked: null,
     track_history: false,
     searchable: false,
+    external_id: false,
   };
 }
 

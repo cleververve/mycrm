@@ -14,7 +14,8 @@ import { alwaysSearched, canSearch } from './search';
 
 /**
  * Что у поля разрешено менять кроме подписи. Те же правила — в `crm.alter_field`,
- * `crm.drop_field`, `crm.set_field_history` и `crm.set_field_searchable`.
+ * `crm.drop_field`, `crm.set_field_history`, `crm.set_field_searchable` и
+ * `crm.set_field_external_id`.
  */
 export interface FieldAbilities {
   required: boolean;
@@ -25,6 +26,8 @@ export interface FieldAbilities {
   history: boolean;
   /** Флажок «Searchable»: есть у полей text и textarea, кроме системных, в том числе у стандартных. */
   search: boolean;
+  /** Флажок «External ID»: есть у полей text и integer, которые вводят, в том числе у стандартных. */
+  externalId: boolean;
   /** Почему остальное закрыто; `null` — поле своё и обычное. */
   note: string | null;
 }
@@ -34,9 +37,25 @@ function isOwner(field: FieldMeta): boolean {
   return field.name === 'owner_id' && field.references === 'app_user';
 }
 
+/**
+ * Может ли поле быть своим ключом записи (External ID, docs/import-by-key.md): текст
+ * или целое, которое вводят, — не Name, не системное, не сводное и не только для
+ * чтения. Те же правила — в `crm.set_field_external_id`.
+ */
+export function canBeExternalId(field: FieldMeta): boolean {
+  return (
+    (field.type === 'text' || field.type === 'integer') &&
+    !field.system &&
+    !field.read_only &&
+    !field.rollup &&
+    field.name !== 'name'
+  );
+}
+
 export function fieldAbilities(field: FieldMeta): FieldAbilities {
   const history = canTrackHistory(field);
   const search = canSearch(field);
+  const externalId = canBeExternalId(field);
   const locked = (remove: boolean, note: string): FieldAbilities => ({
     required: false,
     length: false,
@@ -44,9 +63,15 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
     remove,
     history,
     search,
+    externalId,
     note,
   });
-  const what = `its ${listed(['label', ...(history ? ['history tracking'] : []), ...(search ? ['search'] : [])])}`;
+  const what = `its ${listed([
+    'label',
+    ...(history ? ['history tracking'] : []),
+    ...(search ? ['search'] : []),
+    ...(externalId ? ['external ID'] : []),
+  ])}`;
   if (field.system) return locked(false, `A system field: only ${what} can be changed.`);
   if (!field.custom) return locked(false, `A standard field: ${what} can be changed, and it cannot be deleted.`);
   if (field.rollup) return locked(true, 'A roll-up summary field is calculated, so only its label can be changed.');
@@ -57,6 +82,7 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
     remove: true,
     history,
     search,
+    externalId,
     note:
       field.type === 'masterdetail'
         ? 'A master-detail field is always required.'
@@ -92,6 +118,10 @@ export function searchOption(field: FieldMeta): { locked: boolean; hint: string 
   return { locked: false, hint: 'Global search in the header finds records by this field too.' };
 }
 
+/** Подсказка флажка «External ID» в панели правки поля. */
+export const EXTERNAL_ID_HINT =
+  'Unique, case-insensitive. Import can find records by it, and lookups can refer to records by it.';
+
 /** Состояние формы правки поля: числа — текстом, как их вводят. */
 export interface FieldForm {
   label: string;
@@ -101,6 +131,7 @@ export interface FieldForm {
   scale: string;
   trackHistory: boolean;
   searchable: boolean;
+  externalId: boolean;
 }
 
 export function fieldForm(field: FieldMeta): FieldForm {
@@ -109,6 +140,7 @@ export function fieldForm(field: FieldMeta): FieldForm {
     required: field.required,
     trackHistory: field.track_history,
     searchable: field.searchable,
+    externalId: field.external_id,
     length: field.length === null ? '' : String(field.length),
     precision: field.precision === null ? '' : String(field.precision),
     scale: field.scale === null ? '' : String(field.scale),
@@ -137,6 +169,7 @@ export function fieldChanges(field: FieldMeta, form: FieldForm): { changes: Fiel
   if (abilities.required && form.required !== field.required) changes.required = form.required;
   if (abilities.history && form.trackHistory !== field.track_history) changes.track_history = form.trackHistory;
   if (abilities.search && form.searchable !== field.searchable) changes.searchable = form.searchable;
+  if (abilities.externalId && form.externalId !== field.external_id) changes.external_id = form.externalId;
 
   if (abilities.length) {
     const blank = form.length.trim() === '';

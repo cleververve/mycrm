@@ -6,6 +6,10 @@
 //! каждую строку обычной вставкой или правкой из [`crate::records`]: с теми же
 //! правами и триггерами. Строка — в своей точке сохранения: её ошибка
 //! откатывает только её.
+//!
+//! В режиме `upsert` запись ищется по Id либо по своему ключу объекта
+//! (External ID, `key`; контракт — `docs/import-by-key.md`). Ссылки ищутся по Id,
+//! затем по ключам связанного объекта, затем по названию.
 
 use std::collections::HashMap;
 
@@ -35,6 +39,9 @@ pub struct ImportRequest {
     mode: String,
     /// Пояс, в котором читается дата со временем без пояса; по умолчанию UTC.
     time_zone: Option<String>,
+    /// Только в `upsert`: поле-ключ (External ID), по которому ищется запись строки,
+    /// вместо Id.
+    key: Option<String>,
     rows: Vec<Map<String, Value>>,
 }
 
@@ -76,8 +83,12 @@ struct Context<'a> {
     fields: HashMap<String, ImportField>,
     mode: Mode,
     time_zone: String,
-    /// Найденные по названию записи: (объект, название в нижнем регистре) → Id.
+    /// Поле-ключ, по которому ищется запись строки (`upsert` с `key`).
+    key: Option<String>,
+    /// Найденные по ключу или названию записи: (объект, текст в нижнем регистре) → Id.
     names: HashMap<(String, String), String>,
+    /// Ключи объектов, на которые ссылаются поля: объект → (колонка, тип).
+    keys: HashMap<String, Vec<(String, String)>>,
 }
 
 pub async fn import(
@@ -91,6 +102,12 @@ pub async fn import(
         "upsert" => Mode::Upsert,
         _ => return Err(ApiError::bad_request("invalid_body", "mode must be \"insert\" or \"upsert\"")),
     };
+    if body.key.is_some() && mode == Mode::Insert {
+        return Err(ApiError::bad_request("invalid_body", "\"key\" applies only to mode \"upsert\""));
+    }
+    if body.key.is_some() && body.rows.iter().any(|r| r.contains_key("id")) {
+        return Err(ApiError::bad_request("invalid_body", "match by Id or by key, not both").with_field("id"));
+    }
     if body.rows.is_empty() || body.rows.len() > MAX_ROWS {
         return Err(ApiError::bad_request(
             "invalid_body",
@@ -108,13 +125,32 @@ pub async fn import(
     let time_zone = body.time_zone.filter(|z| !z.is_empty()).unwrap_or_else(|| "UTC".to_string());
 
     let fields: HashMap<String, ImportField> = fields.into_iter().map(|f| (f.name.clone(), f)).collect();
+    if let Some(key) = &body.key
+        && !obj.field(key).is_some_and(|f| f.external_id)
+    {
+        return Err(ApiError::bad_request(
+            "invalid_key",
+            format!("\"{key}\" is not an external ID of {}", access.label(&obj.name)),
+        )
+        .with_field("key"));
+    }
     check_columns(&body.rows, &fields, mode)?;
 
     // Смены руководителей идут под одной блокировкой; импорт берёт её заранее, до блокировок строк.
     if object == "app_user" && body.rows.iter().any(|r| r.contains_key("manager_id")) {
         sqlx::query("SELECT crm.lock_manager_hierarchy()").execute(&mut *tx).await?;
     }
-    let mut ctx = Context { user: &user, access: &access, obj: &obj, fields, mode, time_zone, names: HashMap::new() };
+    let mut ctx = Context {
+        user: &user,
+        access: &access,
+        obj: &obj,
+        fields,
+        mode,
+        time_zone,
+        key: body.key,
+        names: HashMap::new(),
+        keys: HashMap::new(),
+    };
     let mut results = Vec::with_capacity(body.rows.len());
     for row in &body.rows {
         sqlx::query("SAVEPOINT import_row").execute(&mut *tx).await?;
@@ -183,33 +219,104 @@ async fn import_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<St
         }
     }
 
-    let (obj, access) = (ctx.obj, ctx.access);
+    if let Some(key) = ctx.key.clone() {
+        // Пустой ключ, как и пустой Id, — новая запись.
+        let Some(value) = values.get(&key).cloned() else { return create_row(conn, ctx, values).await };
+        let Some(id) = find_by_key(conn, ctx, &key, &value).await? else {
+            return create_row(conn, ctx, values).await;
+        };
+        // Ключ не пишется: регистр и пробелы из файла не меняют хранимое значение.
+        values.remove(&key);
+        return update_row(conn, ctx, &id, values, &key).await;
+    }
     match id {
         Some(id) => {
             if !is_record_id(id) {
                 return Err(ApiError::not_found(format!("record \"{id}\" not found")).with_field("id"));
             }
-            let body = Value::Object(values);
-            check_own_user(ctx.user, obj, id, Some(&body))?;
-            // Записи нет или её не видно — это про колонку Id.
-            require_record(conn, access, obj, id, Action::Edit, false)
-                .await
-                .map_err(|e| if e.status == StatusCode::NOT_FOUND { e.with_field("id") } else { e })?;
-            if body.as_object().is_some_and(Map::is_empty) {
-                return Ok(json!({ "id": id, "action": "unchanged" }));
-            }
-            let current = raw_record(conn, obj, id).await?.unwrap_or(Value::Null);
-            check_dependencies(ctx, &body, Some(&current))?;
-            let record = update_record(conn, &mut Run::new(ctx.user).in_time_zone(&ctx.time_zone), access, obj, id, &body).await?;
-            Ok(json!({ "id": record["id"], "action": "updated" }))
+            update_row(conn, ctx, id, values, "id").await
         }
-        None => {
-            let mut body = Value::Object(values);
-            add_picklist_defaults(ctx, &mut body);
-            check_dependencies(ctx, &body, None)?;
-            let record = insert_record(conn, &mut Run::new(ctx.user).in_time_zone(&ctx.time_zone), access, obj, &body).await?;
-            Ok(json!({ "id": record["id"], "action": "created" }))
-        }
+        None => create_row(conn, ctx, values).await,
+    }
+}
+
+/// Правка записи `id` значениями строки; `matched_by` — поле, по которому её нашли
+/// (`id` или ключ): к нему относится ответ «записи нет».
+async fn update_row(
+    conn: &mut PgConnection,
+    ctx: &mut Context<'_>,
+    id: &str,
+    values: Map<String, Value>,
+    matched_by: &str,
+) -> Result<Value, ApiError> {
+    let (obj, access) = (ctx.obj, ctx.access);
+    let body = Value::Object(values);
+    check_own_user(ctx.user, obj, id, Some(&body))?;
+    // Записи нет или её не видно — это про колонку, по которой её искали.
+    require_record(conn, access, obj, id, Action::Edit, false)
+        .await
+        .map_err(|e| if e.status == StatusCode::NOT_FOUND { e.with_field(matched_by) } else { e })?;
+    if body.as_object().is_some_and(Map::is_empty) {
+        return Ok(json!({ "id": id, "action": "unchanged" }));
+    }
+    let current = raw_record(conn, obj, id).await?.unwrap_or(Value::Null);
+    check_dependencies(ctx, &body, Some(&current))?;
+    let record = update_record(conn, &mut Run::new(ctx.user).in_time_zone(&ctx.time_zone), access, obj, id, &body).await?;
+    Ok(json!({ "id": record["id"], "action": "updated" }))
+}
+
+async fn create_row(conn: &mut PgConnection, ctx: &mut Context<'_>, values: Map<String, Value>) -> Result<Value, ApiError> {
+    let mut body = Value::Object(values);
+    add_picklist_defaults(ctx, &mut body);
+    check_dependencies(ctx, &body, None)?;
+    let record =
+        insert_record(conn, &mut Run::new(ctx.user).in_time_zone(&ctx.time_zone), ctx.access, ctx.obj, &body).await?;
+    Ok(json!({ "id": record["id"], "action": "created" }))
+}
+
+/// Сравнение колонки-ключа `t.<column>` с параметром `$<n>` так же, как его видит
+/// уникальный индекс: текст — без учёта регистра и пробелов по краям.
+fn key_matches(column: &str, field_type: &str, n: usize) -> String {
+    let column = quote_ident(column);
+    if field_type == "text" {
+        format!("lower(btrim(t.{column})) = lower(btrim(${n}::text))")
+    } else {
+        format!("t.{column} = ${n}::bigint")
+    }
+}
+
+/// Запись строки по значению ключа `key`, уже приведённому к типу поля. Ищется без
+/// условия доступа и с корзиной: ключ уникален по всей таблице, поэтому запись,
+/// которую нельзя менять или которая в корзине, — ошибка строки, а не новая запись.
+async fn find_by_key(conn: &mut PgConnection, ctx: &Context<'_>, key: &str, value: &Value) -> Result<Option<String>, ApiError> {
+    let (obj, access) = (ctx.obj, ctx.access);
+    let field = obj.field(key).ok_or_else(|| ApiError::bad_request("invalid_key", "unknown key").with_field("key"))?;
+    let text = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    let sql = format!(
+        "SELECT t.id::text, t.is_deleted, ({}) AND ({}) FROM {} t WHERE {} LIMIT 1",
+        access.condition(&obj.name, Action::Read),
+        access.condition(&obj.name, Action::Edit),
+        obj.table(),
+        key_matches(key, &field.field_type, 1)
+    );
+    let found: Option<(String, bool, bool)> =
+        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(&text).fetch_optional(&mut *conn).await?;
+    match found {
+        None => Ok(None),
+        Some((_, true, _)) => Err(ApiError::conflict(
+            "deleted_record",
+            format!("the record with this {} is in the Recycle Bin; restore it or change the key", field.label),
+        )
+        .with_field(key)),
+        Some((_, false, false)) => Err(ApiError::forbidden(format!(
+            "a record with this {} exists, but you cannot edit it",
+            field.label
+        ))
+        .with_field(key)),
+        Some((id, false, true)) => Ok(Some(id)),
     }
 }
 
@@ -490,8 +597,26 @@ fn add_picklist_defaults(ctx: &Context<'_>, body: &mut Value) {
     }
 }
 
-/// Id записи объекта `target` по её Id или названию (у пользователей — ещё и по
-/// логину). Ищется среди видимых пользователю записей не из корзины.
+/// Ключи объекта `target`: (колонка, тип) — один раз на пачку.
+async fn target_keys(conn: &mut PgConnection, ctx: &mut Context<'_>, target: &str) -> Result<Vec<(String, String)>, ApiError> {
+    if let Some(keys) = ctx.keys.get(target) {
+        return Ok(keys.clone());
+    }
+    let keys: Vec<(String, String)> = sqlx::query_as(
+        "SELECT column_name, type FROM crm.field
+          WHERE object_rel = ('crm.' || quote_ident($1))::regclass AND is_external_id
+          ORDER BY column_name",
+    )
+    .bind(target)
+    .fetch_all(&mut *conn)
+    .await?;
+    ctx.keys.insert(target.to_string(), keys.clone());
+    Ok(keys)
+}
+
+/// Id записи объекта `target` по её Id, по ключам объекта (External ID) или
+/// названию (у пользователей — ещё и по логину). Ищется среди видимых пользователю
+/// записей не из корзины. Целочисленный ключ участвует, только если текст — целое.
 async fn resolve_reference(
     conn: &mut PgConnection,
     ctx: &mut Context<'_>,
@@ -515,6 +640,60 @@ async fn resolve_reference(
     if let Some(id) = ctx.names.get(&key) {
         return Ok(id.clone());
     }
+    let label = ctx.access.label(target).to_string();
+
+    // Целочисленный ключ — только если текст — целое число; параметры — по порядку:
+    // текст, затем число (неиспользованный параметр база не примет).
+    let number = parse_integer(text).ok();
+    let keys: Vec<(String, String)> = target_keys(conn, ctx, target)
+        .await?
+        .into_iter()
+        .filter(|(_, field_type)| field_type == "text" || number.is_some())
+        .collect();
+    let mut binds: Vec<String> = Vec::new();
+    if keys.iter().any(|(_, t)| t == "text") {
+        binds.push(text.to_string());
+    }
+    if let Some(number) = number.filter(|_| keys.iter().any(|(_, t)| t != "text")) {
+        binds.push(number.to_string());
+    }
+    let matches: Vec<String> = keys
+        .iter()
+        .map(|(column, field_type)| {
+            let n = if field_type == "text" { 1 } else { binds.len() };
+            key_matches(column, field_type, n)
+        })
+        .collect();
+    if !matches.is_empty() {
+        // У каждого ключа не больше одной записи; разные ключи могут найти разные.
+        let sql = format!(
+            "SELECT DISTINCT t.id::text FROM crm.{} t
+              WHERE NOT t.is_deleted AND ({}) AND {}
+              LIMIT 2",
+            quote_ident(target),
+            matches.join(" OR "),
+            ctx.access.condition(target, Action::Read)
+        );
+        let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false);
+        for value in &binds {
+            query = query.bind(value);
+        }
+        let found: Vec<String> = query.fetch_all(&mut *conn).await?;
+        match &found[..] {
+            [id] => {
+                ctx.names.insert(key, id.clone());
+                return Ok(id.clone());
+            }
+            [] => {}
+            _ => {
+                return Err(ApiError::bad_request(
+                    "ambiguous_reference",
+                    format!("\"{text}\" matches several {label} records by different keys; use the Id"),
+                ));
+            }
+        }
+    }
+
     let by_login = if target == USER_OBJECT { " OR lower(t.username) = lower($1)" } else { "" };
     let sql = format!(
         "SELECT t.id::text FROM crm.{} t
@@ -524,7 +703,6 @@ async fn resolve_reference(
         ctx.access.condition(target, Action::Read)
     );
     let found: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(text).fetch_all(&mut *conn).await?;
-    let label = ctx.access.label(target).to_string();
     match &found[..] {
         [id] => {
             ctx.names.insert(key, id.clone());

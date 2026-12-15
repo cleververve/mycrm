@@ -60,6 +60,8 @@ export interface FieldMeta {
   track_history: boolean;
   /** Поле участвует в глобальном поиске (`docs/global-search.md`); у Name — всегда. */
   searchable: boolean;
+  /** Свой ключ записи — External ID (`docs/import-by-key.md`): уникален без учёта регистра и пробелов по краям. */
+  external_id: boolean;
 }
 
 /** Права на записи объекта: в роли либо у текущего пользователя. */
@@ -171,6 +173,8 @@ export type ImportMode = 'insert' | 'upsert';
 /** Пачка строк импорта: текст ячеек по API-именам полей (docs/csv-import-export.md). */
 export interface ImportRequest {
   mode: ImportMode;
+  /** Только в `upsert`: поле-ключ, по которому ищется запись строки вместо Id (docs/import-by-key.md). */
+  key?: string;
   /** Пояс, в котором читается дата со временем без пояса. */
   time_zone: string;
   rows: Record<string, string>[];
@@ -485,6 +489,8 @@ export interface FieldChanges {
   track_history?: boolean;
   /** Искать ли по полю в глобальном поиске; только у полей text и textarea, кроме системных. */
   searchable?: boolean;
+  /** Ключ ли поле (External ID); только у полей text и integer, кроме системных и вычисляемых. */
+  external_id?: boolean;
 }
 
 /** Где в записи нашлось слово запроса, которого нет в Name. */

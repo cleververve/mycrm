@@ -3,6 +3,7 @@ import { useState, type FormEvent } from 'react';
 import { api, ApiError, type FieldMeta, type ObjectDescribe } from '../api';
 import { useAsync } from '../hooks';
 import {
+  EXTERNAL_ID_HINT,
   fieldAbilities,
   fieldChanges,
   fieldForm,
@@ -23,12 +24,12 @@ interface FieldEditorProps {
   onClose: () => void;
 }
 
-/** Отказ сервера, относящийся к флажку (`track_history`, `searchable`): его показывают у флажка. */
+/** Отказ сервера, относящийся к флажку (`track_history`, `searchable`, `external_id`): его показывают у флажка. */
 const boxError = (error: Error | null, box: string) => (error instanceof ApiError && error.field === box ? error : null);
 
 /**
- * Правка поля в менеджере объектов: подпись, свойства, «Track history» и «Searchable»,
- * а у своего поля ещё и удаление.
+ * Правка поля в менеджере объектов: подпись, свойства, «Track history», «Searchable»
+ * и «External ID», а у своего поля ещё и удаление.
  */
 export function FieldEditor({ describe, field, onSaved, onDeleted, onClose }: FieldEditorProps) {
   const [form, setForm] = useState<FieldForm>(() => fieldForm(field));
@@ -40,6 +41,7 @@ export function FieldEditor({ describe, field, onSaved, onDeleted, onClose }: Fi
   const trackError = boxError(error, 'track_history');
   const search = searchOption(field);
   const searchError = boxError(error, 'searchable');
+  const keyError = boxError(error, 'external_id');
   const { changes, problem } = fieldChanges(field, form);
   const id = (part: string) => `edit-${field.name}-${part}`;
   const patch = (change: Partial<FieldForm>) => setForm((current) => ({ ...current, ...change }));
@@ -63,7 +65,7 @@ export function FieldEditor({ describe, field, onSaved, onDeleted, onClose }: Fi
 
   return (
     <div className="field-editor">
-      <ErrorBanner error={trackError || searchError ? null : error} />
+      <ErrorBanner error={trackError || searchError || keyError ? null : error} />
       <form onSubmit={save} className="fields">
         <div className="field">
           <label htmlFor={id('label')}>Label</label>
@@ -178,6 +180,32 @@ export function FieldEditor({ describe, field, onSaved, onDeleted, onClose }: Fi
             {searchError && (
               <div className="field-error" role="alert">
                 {searchError.message}
+              </div>
+            )}
+          </div>
+        )}
+        {abilities.externalId && (
+          <div className="field" data-external-id>
+            <label htmlFor={id('external-id')}>
+              <input
+                id={id('external-id')}
+                type="checkbox"
+                checked={form.externalId}
+                aria-describedby={id('external-id-hint')}
+                aria-invalid={keyError ? true : undefined}
+                onChange={(e) => {
+                  patch({ externalId: e.target.checked });
+                  if (keyError) setError(null);
+                }}
+              />{' '}
+              External ID
+            </label>
+            <div className="hint" id={id('external-id-hint')}>
+              {EXTERNAL_ID_HINT}
+            </div>
+            {keyError && (
+              <div className="field-error" role="alert">
+                {keyError.message}
               </div>
             )}
           </div>

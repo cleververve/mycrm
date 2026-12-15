@@ -19,12 +19,15 @@ import {
   SHOWN_ERRORS,
   autoMapping,
   batchOutcomes,
+  externalIdFields,
   failedRows,
   importTargets,
+  keyProblem,
   makeBatches,
   mappingForMode,
   mappingProblem,
   readImportFile,
+  rowsMayCreate,
   summarize,
   unmappedRequired,
   type ImportFile,
@@ -32,7 +35,7 @@ import {
   type Target,
 } from '../lib/csvImport';
 
-/** Мастер импорта CSV в объект (docs/csv-import-export.md). */
+/** Мастер импорта CSV в объект (docs/csv-import-export.md, поиск по ключу — docs/import-by-key.md). */
 export function ImportPage() {
   const { object = '' } = useParams();
   const loaded = useAsync((signal) => api.describe(object, signal), [object]);
@@ -91,6 +94,10 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
   const [encoding, setEncoding] = useState<CsvEncoding>('auto');
   const [delimiter, setDelimiter] = useState<CsvDelimiter | 'auto'>('auto');
   const [mode, setMode] = useState<ImportMode>(create ? 'insert' : 'upsert');
+  /** «Match by»: API-имя поля-ключа; пусто — по Id. Действует только во втором режиме. */
+  const [matchBy, setMatchBy] = useState('');
+  const keys = externalIdFields(describe);
+  const key = mode === 'upsert' && matchBy !== '' ? matchBy : null;
   const [mapping, setMapping] = useState<Target[]>([]);
   const [run, setRun] = useState<Run | null>(null);
   const cancelled = useRef(false);
@@ -113,7 +120,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
   const [mappedFor, setMappedFor] = useState('');
   if (file && headersKey !== mappedFor) {
     setMappedFor(headersKey);
-    setMapping(autoMapping(file.headers, describe, mode));
+    setMapping(autoMapping(file.headers, describe, mode, key));
   }
 
   const running = run !== null && !run.finished;
@@ -124,10 +131,11 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
     return () => window.removeEventListener('beforeunload', warn);
   }, [running]);
 
-  const targets = importTargets(describe, mode);
+  const targets = importTargets(describe, mode, key);
   const problem = file ? mappingProblem(mapping, describe) : null;
+  const keyMissing = file ? keyProblem(mapping, describe, key) : null;
   const missing = file ? unmappedRequired(describe, mapping) : [];
-  const willCreate = mode === 'insert' || !mapping.includes('id');
+  const willCreate = rowsMayCreate(mode, key, mapping);
 
   const chooseFile = async (chosen: File | undefined) => {
     const mine = ++choice.current;
@@ -145,11 +153,17 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
 
   const chooseMode = (next: ImportMode) => {
     setMode(next);
-    setMapping((current) => mappingForMode(current, next, file?.headers ?? []));
+    const nextKey = next === 'upsert' && matchBy !== '' ? matchBy : null;
+    setMapping((current) => mappingForMode(current, next, file?.headers ?? [], nextKey));
+  };
+
+  const chooseKey = (next: string) => {
+    setMatchBy(next);
+    setMapping((current) => mappingForMode(current, mode, file?.headers ?? [], next === '' ? null : next));
   };
 
   const start = async () => {
-    if (!file || problem) return;
+    if (!file || problem || keyMissing) return;
     cancelled.current = false;
     const batches = makeBatches(file.rows, mapping);
     const outcomes: RowOutcome[] = file.problems.map((p) => ({ row: p.row, error: { field: '', message: p.message } }));
@@ -165,7 +179,12 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
         stopped = 'You stopped the import.';
       } else {
         try {
-          const { results } = await api.importRecords(object, { mode, time_zone: timeZone, rows: batch.values });
+          const { results } = await api.importRecords(object, {
+            mode,
+            ...(key !== null && { key }),
+            time_zone: timeZone,
+            rows: batch.values,
+          });
           outcomes.push(...batchOutcomes(batch.rows, results, describe));
           done += batch.rows.length;
           setRun({ done, total, outcomes: [...outcomes], finished: false, stopped });
@@ -283,6 +302,34 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                 />
                 Create and update records: a row with an Id updates that record, a row without one creates a new record
               </label>
+              {mode === 'upsert' && keys.length > 0 && (
+                <div className="match-by">
+                  <label htmlFor={`${ids}-match`}>Match by</label>
+                  <select
+                    id={`${ids}-match`}
+                    value={matchBy}
+                    disabled={running}
+                    onChange={(e) => chooseKey(e.target.value)}
+                  >
+                    <option value="">Id</option>
+                    {keys.map((f) => (
+                      <option key={f.name} value={f.name}>
+                        {f.label}
+                      </option>
+                    ))}
+                  </select>
+                  {keyMissing ? (
+                    <p className="field-error">{keyMissing}</p>
+                  ) : (
+                    key !== null && (
+                      <p className="hint">
+                        A row whose {describe.fields.find((f) => f.name === key)?.label} matches a record updates it;
+                        other rows create new records.
+                      </p>
+                    )
+                  )}
+                </div>
+              )}
               {mode === 'upsert' && (
                 <p className="hint">Empty cells leave the field as it is: an import cannot clear a field.</p>
               )}
@@ -366,7 +413,12 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
               </button>
             ) : (
               <>
-                <button type="button" className="primary" disabled={!file || problem !== null} onClick={() => void start()}>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={!file || problem !== null || keyMissing !== null}
+                  onClick={() => void start()}
+                >
                   Import
                 </button>
                 <Link className="button" to={back}>

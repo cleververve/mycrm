@@ -1745,6 +1745,25 @@ fieldset.events > label {
   min-width: 16em;
 }
 
+.match-by {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  margin: 0 0 6px 24px;
+  font-size: 14px;
+}
+
+.match-by select {
+  width: auto;
+  min-width: 12em;
+}
+
+.match-by p {
+  flex-basis: 100%;
+  margin: 0;
+}
+
 .import-mapping td.hint {
   overflow-wrap: anywhere;
 }

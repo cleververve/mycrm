@@ -1,5 +1,6 @@
 // Импорт CSV: строки файла, сопоставление колонок полям, пачки для сервера и отчёт
-// (docs/csv-import-export.md). Без React и без сети.
+// (docs/csv-import-export.md; поиск записи по своему ключу — docs/import-by-key.md).
+// Без React и без сети.
 
 import type { FieldMeta, ImportMode, ImportResult, ObjectDescribe } from '../api';
 import { editableFields } from './fields';
@@ -12,7 +13,10 @@ export const BATCH_BYTES = 1_000_000;
 /** Сколько ошибок показывать на странице; в скачанном файле — все. */
 export const SHOWN_ERRORS = 200;
 
-/** Куда идёт колонка: API-имя поля, `id` (только «создать или обновить») или никуда. */
+/**
+ * Куда идёт колонка: API-имя поля, `id` (только «создать или обновить» с поиском по Id)
+ * или никуда.
+ */
 export type Target = string | null;
 export const ID_TARGET = 'id';
 
@@ -51,23 +55,46 @@ export function readImportFile(records: string[][]): ImportFile {
   return { headers, rows, problems };
 }
 
-/** Что можно выбрать для колонки: поля, доступные для записи, и Id во втором режиме. */
-export function importTargets(describe: ObjectDescribe, mode: ImportMode): { value: string; label: string }[] {
+/**
+ * Свои ключи объекта (External ID), по которым «создать или обновить» может искать
+ * запись строки вместо Id: поля, доступные для записи.
+ */
+export function externalIdFields(describe: ObjectDescribe): FieldMeta[] {
+  return editableFields(describe).filter((f) => f.external_id);
+}
+
+/**
+ * Ищется ли запись строки по Id: во втором режиме, если не выбран ключ (`key` — API-имя
+ * поля-ключа или `null`).
+ */
+const matchesById = (mode: ImportMode, key: string | null) => mode === 'upsert' && key === null;
+
+/** Что можно выбрать для колонки: поля, доступные для записи, и Id во втором режиме без ключа. */
+export function importTargets(
+  describe: ObjectDescribe,
+  mode: ImportMode,
+  key: string | null = null,
+): { value: string; label: string }[] {
   const fields = editableFields(describe).map((f) => ({ value: f.name, label: f.label }));
-  return mode === 'upsert' ? [{ value: ID_TARGET, label: 'Id (record to update)' }, ...fields] : fields;
+  return matchesById(mode, key) ? [{ value: ID_TARGET, label: 'Id (record to update)' }, ...fields] : fields;
 }
 
 const normalize = (text: string) => text.trim().toLowerCase();
 
 /** Колонка сопоставляется полю, чья подпись или API-имя совпадает с её заголовком; каждое поле — одной колонке. */
-export function autoMapping(headers: string[], describe: ObjectDescribe, mode: ImportMode): Target[] {
+export function autoMapping(
+  headers: string[],
+  describe: ObjectDescribe,
+  mode: ImportMode,
+  key: string | null = null,
+): Target[] {
   const taken = new Set<string>();
   const fields = editableFields(describe);
   return headers.map((header) => {
-    const key = normalize(header);
+    const name = normalize(header);
     let target: string | null = null;
-    if (key === ID_TARGET) target = mode === 'upsert' ? ID_TARGET : null;
-    else target = fields.find((f) => normalize(f.label) === key || f.name === key)?.name ?? null;
+    if (name === ID_TARGET) target = matchesById(mode, key) ? ID_TARGET : null;
+    else target = fields.find((f) => normalize(f.label) === name || f.name === name)?.name ?? null;
     if (target === null || taken.has(target)) return null;
     taken.add(target);
     return target;
@@ -75,12 +102,18 @@ export function autoMapping(headers: string[], describe: ObjectDescribe, mode: I
 }
 
 /**
- * Смена режима: в режиме создания Id не сопоставляется; в режиме обновления
- * колонка с заголовком Id, если она свободна, сопоставляется с Id сама —
- * иначе файл экспорта, загруженный до смены режима, создал бы дубликаты.
+ * Смена режима или ключа: в режиме создания и при поиске по ключу Id не
+ * сопоставляется; при поиске по Id колонка с заголовком Id, если она свободна,
+ * сопоставляется с Id сама — иначе файл экспорта, загруженный до смены режима,
+ * создал бы дубликаты. Колонка ключа сопоставлена с ним как с обычным полем.
  */
-export function mappingForMode(mapping: Target[], mode: ImportMode, headers: string[]): Target[] {
-  if (mode === 'insert') return mapping.map((t) => (t === ID_TARGET ? null : t));
+export function mappingForMode(
+  mapping: Target[],
+  mode: ImportMode,
+  headers: string[],
+  key: string | null = null,
+): Target[] {
+  if (!matchesById(mode, key)) return mapping.map((t) => (t === ID_TARGET ? null : t));
   if (mapping.includes(ID_TARGET)) return mapping;
   const column = headers.findIndex((h, i) => normalize(h) === ID_TARGET && mapping[i] === null);
   return column < 0 ? mapping : mapping.map((t, i) => (i === column ? ID_TARGET : t));
@@ -98,6 +131,24 @@ export function mappingProblem(mapping: Target[], describe: ObjectDescribe): str
     seen.add(target);
   }
   return seen.size === 0 ? 'Map at least one column to a field' : null;
+}
+
+/**
+ * Почему по выбранному ключу искать нельзя: ни одна колонка с ним не сопоставлена.
+ * `null` — ключ не выбран или сопоставлен.
+ */
+export function keyProblem(mapping: Target[], describe: ObjectDescribe, key: string | null): string | null {
+  if (key === null || mapping.includes(key)) return null;
+  const label = describe.fields.find((f) => f.name === key)?.label ?? key;
+  return `Map a column to ${label} to match records by it`;
+}
+
+/**
+ * Могут ли строки создавать записи: в режиме создания, при поиске по ключу (строка
+ * без совпадения создаёт запись) и при поиске по Id без колонки Id.
+ */
+export function rowsMayCreate(mode: ImportMode, key: string | null, mapping: Target[]): boolean {
+  return mode === 'insert' || key !== null || !mapping.includes(ID_TARGET);
 }
 
 /**

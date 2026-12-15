@@ -6998,3 +6998,371 @@ async fn manager_cycles_are_refused(db: PgPool) {
     let error = mycrm_server::error::ApiError::from(error);
     assert_eq!((error.code.as_ref(), error.field.as_deref()), ("manager_cycle", Some("manager_id")));
 }
+
+// ---------------------------------------------------------------------------
+// Свой ключ записи — External ID (MC-12, docs/import-by-key.md)
+// ---------------------------------------------------------------------------
+
+async fn external_id(u: &Users, object: &str, field: &str, on: bool) -> Value {
+    u.ok("root", "PATCH", &format!("objects/{object}/fields/{field}"), Some(json!({ "external_id": on }))).await
+}
+
+/// Определение уникального индекса ключа на колонке объекта, если он есть.
+async fn key_index(db: &PgPool, object: &str, column: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT pg_get_indexdef(i.indexrelid)
+           FROM pg_index i
+           JOIN pg_class ic ON ic.oid = i.indexrelid
+          WHERE i.indrelid = ('crm.' || $1)::regclass AND i.indisunique
+            AND ic.relname = crm.external_id_index_name(('crm.' || $1)::regclass, $2)",
+    )
+    .bind(object)
+    .bind(column)
+    .fetch_optional(db)
+    .await
+    .unwrap()
+}
+
+/// Поля-ключи объекта по описанию.
+fn external_ids(described: &Value) -> Vec<String> {
+    described["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["external_id"] == true)
+        .map(|f| f["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn external_id_flag_is_chosen_per_field(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    let described = u.ok("root", "GET", "objects/gizmo", None).await;
+    assert!(described["fields"].as_array().unwrap().iter().all(|f| f["external_id"] == false), "{described}");
+
+    // Текст — без учёта регистра и пробелов по краям; целое — как есть.
+    let described = external_id(&u, "gizmo", "code", true).await;
+    assert_eq!(external_ids(&described), ["code"]);
+    assert!(key_index(&db, "gizmo", "code").await.unwrap().contains("(lower(btrim(code)))"));
+    let described = external_id(&u, "gizmo", "qty", true).await;
+    assert_eq!(external_ids(&described), ["qty", "code"]);
+    assert!(key_index(&db, "gizmo", "qty").await.unwrap().ends_with("(qty)"));
+    // Повтор ничего не меняет.
+    external_id(&u, "gizmo", "code", true).await;
+    let body = |on: bool| Some(json!({ "external_id": on }));
+    u.refused("dana", "PATCH", "objects/gizmo/fields/code", body(true), "forbidden").await;
+
+    // Не текст и не целое, Name, системные — ни включить, ни выключить.
+    for name in ["price", "active", "made", "seen", "kind", "tags", "account_id", "name", "id", "created_date"] {
+        let path = format!("objects/gizmo/fields/{name}");
+        for on in [true, false] {
+            assert_eq!(u.refused("root", "PATCH", &path, body(on), "not_external_id").await, "external_id", "{name}");
+        }
+    }
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/price", body(true), "not_external_id").await;
+    assert_eq!(message, "field \"Price\" cannot be an external ID: only text and integer fields can");
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/name", body(true), "not_external_id").await;
+    assert_eq!(message, "field \"Name\" cannot be an external ID: it is a system field");
+    // Сводное поле (целое, только для чтения) — тоже нет.
+    u.ok("root", "POST", "objects", Some(json!({ "name": "part", "label": "Part" }))).await;
+    let detail = json!({ "name": "gizmo_id", "type": "masterdetail", "label": "Gizmo", "references": "gizmo" });
+    u.ok("root", "POST", "objects/part/fields", Some(detail)).await;
+    let rollup = json!({ "name": "parts", "type": "rollup", "label": "Parts",
+                         "rollup": { "object": "part", "function": "count", "relationship": "gizmo_id" } });
+    u.ok("root", "POST", "objects/gizmo/fields", Some(rollup)).await;
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/parts", body(true), "not_external_id").await;
+    assert_eq!(message, "field \"Parts\" cannot be an external ID: its value is set by the system");
+
+    // Стандартное поле — можно, вместе с подписью.
+    let changes = json!({ "label": "E-mail", "external_id": true });
+    let described = u.ok("root", "PATCH", "objects/contact/fields/email", Some(changes)).await;
+    assert_eq!((&field(&described, "email")["label"], &field(&described, "email")["external_id"]),
+               (&json!("E-mail"), &json!(true)));
+    assert!(key_index(&db, "contact", "email").await.is_some());
+
+    // Не больше трёх ключей на объект.
+    u.ok("root", "POST", "objects/gizmo/fields", Some(json!({ "name": "sku", "type": "text", "label": "SKU" }))).await;
+    u.ok("root", "POST", "objects/gizmo/fields", Some(json!({ "name": "ean", "type": "integer", "label": "EAN" }))).await;
+    external_id(&u, "gizmo", "sku", true).await;
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/ean", body(true), "too_many_keys").await;
+    assert_eq!(message, "an object can have at most 3 external IDs: switch it off for another field first");
+    assert_eq!(u.refused("root", "PATCH", "objects/gizmo/fields/ean", body(true), "too_many_keys").await, "external_id");
+    assert!(key_index(&db, "gizmo", "ean").await.is_none());
+    // Отмеченное поле при пределе отмечается повторно без отказа; снятый флажок освобождает место.
+    external_id(&u, "gizmo", "sku", true).await;
+    let described = external_id(&u, "gizmo", "sku", false).await;
+    assert_eq!(external_ids(&described), ["qty", "code"]);
+    assert!(key_index(&db, "gizmo", "sku").await.is_none());
+    // Выключение — без индекса уникальности нет.
+    u.create("root", "gizmo", json!({ "name": "S1", "sku": "x" })).await;
+    u.create("root", "gizmo", json!({ "name": "S2", "sku": " X" })).await;
+    external_id(&u, "gizmo", "sku", false).await;
+
+    // Одинаковые ключи, считая корзину, не дают включить флажок.
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/sku", body(true), "duplicate_key").await;
+    assert_eq!(message, "2 records share \"x\"; make the values unique first");
+    let s2 = u.create("root", "gizmo", json!({ "name": "S3", "sku": "y" })).await;
+    u.create("root", "gizmo", json!({ "name": "S4", "sku": "Y " })).await;
+    u.ok("root", "DELETE", &format!("records/gizmo/{s2}"), None).await;
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/sku", body(true), "duplicate_key").await;
+    assert_eq!(message, "2 records share \"x\"; make the values unique first");
+    assert_eq!(u.refused("root", "PATCH", "objects/gizmo/fields/sku", body(true), "duplicate_key").await, "external_id");
+    let described = u.ok("root", "GET", "objects/gizmo", None).await;
+    assert_eq!(external_ids(&described), ["qty", "code"]);
+    assert!(key_index(&db, "gizmo", "sku").await.is_none());
+    // Целые: те же значения.
+    u.create("root", "gizmo", json!({ "name": "E1", "ean": 7 })).await;
+    u.create("root", "gizmo", json!({ "name": "E2", "ean": 7 })).await;
+    external_id(&u, "gizmo", "qty", false).await;
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/ean", body(true), "duplicate_key").await;
+    assert_eq!(message, "2 records share \"7\"; make the values unique first");
+
+    // Длина текста-ключа меняется, индекс остаётся; тип поля не меняется вовсе.
+    let described = u.ok("root", "PATCH", "objects/gizmo/fields/code", Some(json!({ "length": 20 }))).await;
+    assert_eq!((&field(&described, "code")["length"], &field(&described, "code")["external_id"]), (&json!(20), &json!(true)));
+    assert!(key_index(&db, "gizmo", "code").await.is_some());
+    u.refused("root", "PATCH", "objects/gizmo/fields/code", Some(json!({ "type": "decimal" })), "invalid_body").await;
+    // И в обход сервера база не даст ключу другой тип.
+    let retyped = sqlx::query("UPDATE crm.field SET type = 'textarea' WHERE object_rel = 'crm.gizmo'::regclass AND column_name = 'code'")
+        .execute(&db)
+        .await;
+    assert!(retyped.unwrap_err().to_string().contains("field_external_id_check"));
+
+    // Удалённое поле уносит индекс.
+    let index_name: String =
+        sqlx::query_scalar("SELECT crm.external_id_index_name('crm.gizmo', 'code')").fetch_one(&db).await.unwrap();
+    u.ok("root", "DELETE", "objects/gizmo/fields/code", None).await;
+    let left: bool = sqlx::query_scalar("SELECT to_regclass('crm.' || $1) IS NOT NULL")
+        .bind(&index_name)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(!left, "{index_name}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn external_id_duplicates_are_refused_on_save(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    external_id(&u, "gizmo", "code", true).await;
+    external_id(&u, "gizmo", "qty", true).await;
+    let first = u.create("root", "gizmo", json!({ "name": "First", "code": "A-1", "qty": 1 })).await;
+    let second = u.create("root", "gizmo", json!({ "name": "Second", "code": "B-1" })).await;
+
+    let (status, answer) = u.call("root", "POST", "records/gizmo", Some(json!({ "name": "Dup", "code": " a-1 " }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"], json!({ "code": "duplicate_value", "field": "code",
+                                        "message": "another record already has this Code: \" a-1 \"" }));
+    let path = format!("records/gizmo/{second}");
+    let (status, answer) = u.call("root", "PATCH", &path, Some(json!({ "qty": 1 }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!((error_code(&answer), &answer["error"]["field"]), ("duplicate_value", &json!("qty")));
+    assert_eq!(answer["error"]["message"], "another record already has this Quantity: \"1\"");
+    // Своё же значение — не дубль.
+    u.ok("root", "PATCH", &format!("records/gizmo/{first}"), Some(json!({ "code": "a-1" }))).await;
+
+    // Владелец ключа в корзине — ключ всё равно занят, и об этом сказано.
+    u.ok("root", "DELETE", &format!("records/gizmo/{first}"), None).await;
+    let (_, answer) = u.call("root", "PATCH", &path, Some(json!({ "code": "A-1" }))).await;
+    assert_eq!(error_code(&answer), "duplicate_value");
+    assert_eq!(answer["error"]["message"], "another record already has this Code: \"A-1\" (it is in the Recycle Bin)");
+    // Возврат из корзины в дубль не упирается.
+    u.ok("root", "POST", &format!("records/gizmo/{first}/undelete"), None).await;
+
+    // Прочие нарушения уникальности — как раньше.
+    let (_, answer) = u.call("root", "POST", "records/app_user", Some(json!({ "name": "Root 2", "username": "root" }))).await;
+    assert_eq!(error_code(&answer), "duplicate_value");
+    assert_eq!(answer["error"]["field"], Value::Null);
+
+    // Из триггера: db.insert получает ту же ошибку.
+    add_trigger(
+        &u,
+        "account",
+        "Gizmo",
+        "after insert",
+        "try { db.insert('gizmo', { name: record.name, code: 'B-1' }); } catch (e) { fail(e.code + '|' + e.message); }",
+    )
+    .await;
+    let (_, answer) = u.call("root", "POST", "records/account", Some(json!({ "name": "Acme" }))).await;
+    assert_eq!(error_code(&answer), "trigger_rejected");
+    assert_eq!(answer["error"]["message"], "duplicate_value|another record already has this Code: \"B-1\"");
+}
+
+async fn import_by_key(u: &Users, who: &str, object: &str, key: &str, rows: Value) -> Vec<Value> {
+    let body = json!({ "mode": "upsert", "key": key, "time_zone": "UTC", "rows": rows });
+    let answer = u.ok(who, "POST", &format!("records/{object}/import"), Some(body)).await;
+    answer["results"].as_array().unwrap().clone()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_upserts_by_key(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    external_id(&u, "gizmo", "code", true).await;
+    external_id(&u, "gizmo", "qty", true).await;
+    let first = u.create("root", "gizmo", json!({ "name": "First", "code": "A-1", "qty": 1 })).await;
+    let binned = u.create("root", "gizmo", json!({ "name": "Binned", "code": "D-1" })).await;
+    u.ok("root", "DELETE", &format!("records/gizmo/{binned}"), None).await;
+
+    let results = import_by_key(&u, "root", "gizmo", "code", json!([
+        { "code": " a-1 ", "name": "First!" },
+        { "code": "A-1", "name": "" },
+        { "code": "N-1", "name": "New" },
+        { "code": "n-1", "qty": "5" },
+        { "code": "", "name": "Blank" },
+        { "name": "No key" },
+        { "code": "toolong", "name": "Long" },
+        { "code": "d-1", "name": "Back" },
+        { "code": "A-1", "qty": "x" },
+    ])).await;
+    assert_eq!(results[0], json!({ "id": first, "action": "updated" }));
+    assert_eq!(results[1], json!({ "id": first, "action": "unchanged" }));
+    assert_eq!(results[2]["action"], "created", "{:?}", results[2]);
+    // Вторая строка с тем же ключом меняет запись, которую создала первая.
+    assert_eq!(results[3], json!({ "id": results[2]["id"], "action": "updated" }));
+    assert_eq!(results[4]["action"], "created", "{:?}", results[4]);
+    assert_eq!(results[5]["action"], "created", "{:?}", results[5]);
+    assert_eq!(row_error(&results[6]), ("invalid_value", "code"));
+    assert_eq!(row_error(&results[7]), ("deleted_record", "code"));
+    assert_eq!(results[7]["error"]["message"], "the record with this Code is in the Recycle Bin; restore it or change the key");
+    assert_eq!(row_error(&results[8]), ("invalid_value", "qty"));
+
+    // Ключ при обновлении не пишется: хранится как был.
+    let updated = u.ok("root", "GET", &format!("records/gizmo/{first}"), None).await;
+    assert_eq!((&updated["name"], &updated["code"], &updated["qty"]), (&json!("First!"), &json!("A-1"), &json!(1)));
+    let created = u.ok("root", "GET", &format!("records/gizmo/{}", results[2]["id"].as_str().unwrap()), None).await;
+    // Новая запись — как при создании: ключ как есть, умолчания пиклистов.
+    assert_eq!((&created["code"], &created["qty"], &created["tags"]), (&json!("N-1"), &json!(5), &json!(["b"])));
+    // Дубль другого ключа — ошибка только этой строки.
+    let results = import_by_key(&u, "root", "gizmo", "code", json!([
+        { "code": "N-1", "qty": "1" },
+        { "code": "N-2", "qty": "1", "name": "Other" },
+        { "code": "N-1", "name": "New!" },
+    ])).await;
+    assert_eq!(row_error(&results[0]), ("duplicate_value", "qty"));
+    assert_eq!(results[0]["error"]["message"], "another record already has this Quantity: \"1\"");
+    assert_eq!(row_error(&results[1]), ("duplicate_value", "qty"));
+    assert_eq!(results[2]["action"], "updated");
+    assert_eq!(u.ok("root", "GET", &format!("records/gizmo/{}", created["id"].as_str().unwrap()), None).await["qty"], 5);
+
+    // Целочисленный ключ: пробелы внутри числа не в счёт.
+    let results = import_by_key(&u, "root", "gizmo", "qty", json!([
+        { "qty": " 1 ", "name": "By qty" },
+        { "qty": "x", "name": "Bad" },
+        { "qty": "77", "name": "Seventy-seven" },
+    ])).await;
+    assert_eq!(results[0], json!({ "id": first, "action": "updated" }));
+    assert_eq!(row_error(&results[1]), ("invalid_value", "qty"));
+    assert_eq!(results[2]["action"], "created");
+    assert_eq!(u.ok("root", "GET", &format!("records/gizmo/{first}"), None).await["name"], "By qty");
+
+    // Ошибки всего запроса.
+    let refuse = |body: Value, code: &'static str| {
+        let u = &u;
+        async move {
+            let (status, answer) = u.call("root", "POST", "records/gizmo/import", Some(body)).await;
+            assert_eq!((status, error_code(&answer)), (StatusCode::BAD_REQUEST, code), "{answer}");
+            answer["error"].clone()
+        }
+    };
+    refuse(json!({ "mode": "insert", "key": "code", "rows": [{ "name": "X" }] }), "invalid_body").await;
+    for key in ["name", "price", "nope", "id"] {
+        let error = refuse(json!({ "mode": "upsert", "key": key, "rows": [{ "name": "X" }] }), "invalid_key").await;
+        assert_eq!(error["field"], "key", "{key}");
+    }
+    let error = refuse(json!({ "mode": "upsert", "key": "code", "rows": [{ "id": "", "code": "Z" }] }), "invalid_body").await;
+    assert_eq!(error["message"], "match by Id or by key, not both");
+    // Ключ, который сняли, больше не ключ.
+    external_id(&u, "gizmo", "qty", false).await;
+    refuse(json!({ "mode": "upsert", "key": "qty", "rows": [{ "qty": "1" }] }), "invalid_key").await;
+    assert_eq!(u.listed("root", "gizmo").await, vec!["Blank", "By qty", "New!", "No key", "Seventy-seven"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_by_key_respects_record_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    external_id(&u, "account", "account_number", true).await;
+    let hidden = u.create("root", "account", json!({ "name": "Hidden", "account_number": "H-1" })).await;
+    let own = u.create("dana", "account", json!({ "name": "Own", "account_number": "D-1" })).await;
+
+    // Не видна, затем видна без права правки: ошибка строки, записи-дубля нет.
+    for sharing in ["private", "read"] {
+        u.share("account", sharing).await;
+        let results = import_by_key(&u, "dana", "account", "account_number", json!([
+            { "account_number": "h-1", "name": "Mine now" },
+            { "account_number": "D-1", "name": "Own!" },
+        ])).await;
+        assert_eq!(row_error(&results[0]), ("forbidden", "account_number"), "{sharing}");
+        assert_eq!(results[0]["error"]["message"], "a record with this Account Number exists, but you cannot edit it");
+        assert_eq!(results[1], json!({ "id": own, "action": "updated" }));
+    }
+    let account = u.ok("root", "GET", &format!("records/account/{hidden}"), None).await;
+    assert_eq!(account["name"], "Hidden");
+    assert_eq!(u.listed("root", "account").await, vec!["Hidden", "Own!"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_resolves_references_by_key(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "ext_no", "type": "integer", "label": "Ext No" })))
+        .await;
+    external_id(&u, "account", "account_number", true).await;
+    external_id(&u, "account", "ext_no", true).await;
+    let alpha = u.create("root", "account", json!({ "name": "Alpha", "account_number": "AC-1" })).await;
+    // Name совпадает с чужим ключом: ключ важнее.
+    u.create("root", "account", json!({ "name": "ac-1" })).await;
+    let named = u.create("root", "account", json!({ "name": "AC-2", "account_number": "BX" })).await;
+    let gamma = u.create("root", "account", json!({ "name": "Gamma", "ext_no": 42 })).await;
+    u.create("root", "account", json!({ "name": "Seven", "account_number": "77" })).await;
+    u.create("root", "account", json!({ "name": "Other seven", "ext_no": 77 })).await;
+    let gone = u.create("root", "account", json!({ "name": "Gone", "account_number": "G-1" })).await;
+    u.ok("root", "DELETE", &format!("records/account/{gone}"), None).await;
+
+    let results = import(&u, "root", "gizmo", "insert", json!([
+        { "name": "By key", "account_id": " ac-1 " },
+        { "name": "By name", "account_id": "AC-2" },
+        { "name": "By number", "account_id": "4 2" },
+        { "name": "By name, not a number", "account_id": "gamma" },
+        { "name": "Two keys", "account_id": "77" },
+        { "name": "Binned", "account_id": "G-1" },
+        { "name": "Cached", "account_id": "AC-1" },
+    ])).await;
+    let account_of = |i: usize| {
+        let u = &u;
+        let id = results[i]["id"].as_str().map(str::to_string);
+        async move {
+            let id = id.unwrap_or_else(|| panic!("row {i} failed"));
+            u.ok("root", "GET", &format!("records/gizmo/{id}"), None).await["account_id"].clone()
+        }
+    };
+    assert_eq!(account_of(0).await, alpha.as_str());
+    assert_eq!(account_of(1).await, named.as_str());
+    assert_eq!(account_of(2).await, gamma.as_str());
+    assert_eq!(account_of(3).await, gamma.as_str());
+    assert_eq!(row_error(&results[4]), ("ambiguous_reference", "account_id"));
+    assert_eq!(results[4]["error"]["message"], "\"77\" matches several Account records by different keys; use the Id");
+    assert_eq!(row_error(&results[5]), ("invalid_reference", "account_id"));
+    assert_eq!(account_of(6).await, alpha.as_str());
+
+    // Только целочисленный ключ: текст, который не число, ищется по названию.
+    u.ok("root", "POST", "objects", Some(json!({ "name": "part", "label": "Part" }))).await;
+    let lookup = json!({ "name": "gizmo_id", "type": "lookup", "label": "Gizmo", "references": "gizmo" });
+    u.ok("root", "POST", "objects/part/fields", Some(lookup)).await;
+    external_id(&u, "gizmo", "qty", true).await;
+    let five = u.create("root", "gizmo", json!({ "name": "Five", "qty": 5 })).await;
+    let results = import(&u, "root", "part", "insert", json!([
+        { "name": "P1", "gizmo_id": "5" },
+        { "name": "P2", "gizmo_id": "five" },
+    ])).await;
+    for result in &results {
+        let id = result["id"].as_str().unwrap_or_else(|| panic!("{result}"));
+        assert_eq!(u.ok("root", "GET", &format!("records/part/{id}"), None).await["gizmo_id"], five.as_str());
+    }
+
+    // Ключ ищет среди видимых: чужая закрытая запись — как несуществующая.
+    u.share("account", "private").await;
+    let results = import(&u, "dana", "contact", "insert", json!([{ "last_name": "Zed", "account_id": "AC-1" }])).await;
+    assert_eq!(row_error(&results[0]), ("invalid_reference", "account_id"));
+}

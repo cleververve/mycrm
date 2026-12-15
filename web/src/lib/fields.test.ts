@@ -47,6 +47,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     default_checked: null,
     track_history: false,
     searchable: false,
+    external_id: false,
     ...extra,
   };
 }

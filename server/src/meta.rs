@@ -19,11 +19,15 @@ use crate::{AppState, begin_as};
 #[derive(Debug, sqlx::FromRow)]
 pub struct FieldMeta {
     pub name: String,
+    pub label: String,
     pub field_type: String,
     pub read_only: bool,
     pub system: bool,
     /// Для ссылок: имя объекта, на запись которого ссылается поле.
     pub references: Option<String>,
+    /// Свой ключ записи (External ID, `docs/import-by-key.md`): уникален без учёта
+    /// регистра и пробелов по краям.
+    pub external_id: bool,
 }
 
 /// Объект и его поля; имя взято из реестра, поэтому его можно подставлять в SQL.
@@ -36,6 +40,11 @@ pub struct ObjectMeta {
 impl ObjectMeta {
     pub fn field(&self, name: &str) -> Option<&FieldMeta> {
         self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Поля-ключи объекта (External ID).
+    pub fn external_ids(&self) -> impl Iterator<Item = &FieldMeta> {
+        self.fields.iter().filter(|f| f.external_id)
     }
 
     /// Таблица объекта: все записи, включая корзину.
@@ -74,8 +83,8 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
     let name = found.ok_or_else(|| ApiError::not_found(format!("object \"{name}\" not found")))?;
 
     let fields: Vec<FieldMeta> = sqlx::query_as(
-        "SELECT f.column_name AS name, f.type AS field_type, f.is_read_only AS read_only, f.is_system AS system,
-                rc.relname::text AS \"references\"
+        "SELECT f.column_name AS name, f.label, f.type AS field_type, f.is_read_only AS read_only,
+                f.is_system AS system, f.is_external_id AS external_id, rc.relname::text AS \"references\"
            FROM crm.field f
            LEFT JOIN pg_class rc ON rc.oid = f.references_rel
           WHERE f.object_rel = ('crm.' || quote_ident($1))::regclass",
@@ -95,7 +104,8 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 /// У сводного поля заполнен `rollup`, у флажка — `default_checked` (значение
 /// новой записи по умолчанию); `track_history` — изменения поля пишутся в историю
 /// записи (`docs/field-history.md`); `searchable` — поле участвует в глобальном
-/// поиске (`docs/global-search.md`), у Name — всегда. `permissions` — права того, кто спрашивает;
+/// поиске (`docs/global-search.md`), у Name — всегда; `external_id` — поле —
+/// свой ключ записи (`docs/import-by-key.md`). `permissions` — права того, кто спрашивает;
 /// связи с объектами, которые ему не видны, в описание не попадают.
 pub async fn describe(
     conn: &mut PgConnection,
@@ -127,6 +137,7 @@ pub async fn describe(
                     'custom', f.is_custom,
                     'track_history', f.track_history,
                     'searchable', f.is_searchable OR f.column_name = 'name',
+                    'external_id', f.is_external_id,
                     'length', f.length,
                     'precision', f.precision,
                     'scale', f.scale,
@@ -437,7 +448,8 @@ where
 
 /// Что можно изменить у поля; чего в запросе нет, то остаётся прежним. Имя и тип
 /// не меняются. У системных, стандартных и сводных полей меняется только подпись
-/// и, если поле можно отслеживать, `track_history`; у стандартных — и `searchable`.
+/// и, если поле можно отслеживать, `track_history`; у стандартных — и `searchable`
+/// и `external_id`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldChanges {
@@ -452,6 +464,10 @@ pub struct FieldChanges {
     track_history: Option<bool>,
     /// Участвует ли поле в глобальном поиске (`crm.set_field_searchable`).
     searchable: Option<bool>,
+    /// Свой ключ записи (`crm.set_field_external_id`). Отказы базы приходят с кодом
+    /// из HINT и полем `external_id` (общее правило `error.rs`): `not_external_id`,
+    /// `too_many_keys`, `duplicate_key`.
+    external_id: Option<bool>,
 }
 
 fn field_of<'a>(obj: &'a ObjectMeta, field: &str) -> Result<&'a FieldMeta, ApiError> {
@@ -499,6 +515,14 @@ pub async fn update_field(
     }
     if let Some(on) = body.searchable {
         set_field_searchable(&mut tx, &obj, name, on).await?;
+    }
+    if let Some(on) = body.external_id {
+        sqlx::query("SELECT crm.set_field_external_id($1::regclass, $2, $3)")
+            .bind(obj.table())
+            .bind(name)
+            .bind(on)
+            .execute(&mut *tx)
+            .await?;
     }
     let described = describe(&mut tx, &user, &obj.name).await?;
     tx.commit().await?;

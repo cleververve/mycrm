@@ -49,6 +49,11 @@ describe('fieldTags', () => {
     // Name ищется всегда: метка не говорила бы ничего.
     expect(fieldTags(field({ system: true, searchable: true }), true)).toEqual(['System']);
   });
+
+  it('marks external IDs', () => {
+    expect(fieldTags(field({ custom: false, external_id: true }), true)).toEqual(['Standard', 'External ID']);
+    expect(fieldTags(field({ external_id: true, searchable: true }), true)).toEqual(['Search', 'External ID']);
+  });
 });
 
 describe('objectNameKind', () => {

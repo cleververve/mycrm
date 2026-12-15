@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { FieldMeta, FieldType, FieldUsage, ObjectInfo, ObjectUsage } from '../api';
 import {
+  canBeExternalId,
   counted,
   fieldAbilities,
   fieldChanges,
@@ -35,6 +36,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     default_checked: null,
     track_history: false,
     searchable: false,
+    external_id: false,
     ...extra,
   };
 }
@@ -355,6 +357,9 @@ describe('the Searchable box of a field', () => {
     const phone = field('phone', 'text', { custom: false });
     expect(fieldAbilities(phone).search).toBe(true);
     expect(fieldAbilities(phone).note).toBe(
+      'A standard field: its label, history tracking, search and external ID can be changed, and it cannot be deleted.',
+    );
+    expect(fieldAbilities(field('notes', 'textarea', { custom: false })).note).toBe(
       'A standard field: its label, history tracking and search can be changed, and it cannot be deleted.',
     );
     expect(searchOption(phone)).toEqual({ locked: false, hint: expect.stringMatching(/Global search/) });
@@ -394,5 +399,39 @@ describe('the Searchable box of a field', () => {
     // У поля, где флажка нет, он в запрос не попадает.
     const amount = field('amount', 'decimal', { precision: 10, scale: 2 });
     expect(fieldChanges(amount, { ...fieldForm(amount), searchable: true }).changes).toEqual({});
+  });
+});
+
+describe('the External ID box of a field', () => {
+  it('is offered for text and integer fields that are typed in, own and standard ones', () => {
+    expect(canBeExternalId(field('code', 'text'))).toBe(true);
+    expect(canBeExternalId(field('legacy_no', 'integer'))).toBe(true);
+    expect(canBeExternalId(field('email', 'text', { custom: false }))).toBe(true);
+    expect(fieldAbilities(field('email', 'text', { custom: false })).externalId).toBe(true);
+  });
+
+  it('is not offered for other types, Name, system, read-only and roll-up fields', () => {
+    for (const type of ['textarea', 'decimal', 'checkbox', 'date', 'datetime', 'picklist', 'multipicklist', 'lookup'] as const) {
+      expect(canBeExternalId(field('f', type)), type).toBe(false);
+    }
+    expect(canBeExternalId(field('name', 'text', { system: true, custom: false }))).toBe(false);
+    expect(canBeExternalId(field('name', 'text'))).toBe(false);
+    expect(canBeExternalId(field('created_by', 'text', { system: true }))).toBe(false);
+    expect(canBeExternalId(field('total', 'integer', { read_only: true }))).toBe(false);
+    const rollup = { object: 'line', relationship: 'order_id', function: 'count', field: null } as FieldMeta['rollup'];
+    expect(canBeExternalId(field('lines', 'integer', { rollup }))).toBe(false);
+    expect(fieldAbilities(field('lines', 'integer', { rollup, read_only: true })).externalId).toBe(false);
+  });
+
+  it('sends the box only when it changes', () => {
+    const code = field('code', 'text', { label: 'Code', length: 20 });
+    expect(fieldForm(code).externalId).toBe(false);
+    expect(fieldChanges(code, fieldForm(code)).changes).toEqual({});
+    expect(fieldChanges(code, { ...fieldForm(code), externalId: true }).changes).toEqual({ external_id: true });
+    const keyed = field('code', 'text', { label: 'Code', length: 20, external_id: true });
+    expect(fieldChanges(keyed, { ...fieldForm(keyed), externalId: false }).changes).toEqual({ external_id: false });
+    // У поля, которое ключом быть не может, флажок в запрос не попадает.
+    const amount = field('amount', 'decimal', { precision: 10, scale: 2 });
+    expect(fieldChanges(amount, { ...fieldForm(amount), externalId: true }).changes).toEqual({});
   });
 });

@@ -16,7 +16,7 @@ use crate::access::{Access, Action, ROLE_OBJECT, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
-use crate::meta::{ObjectMeta, load_object, quote_ident};
+use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
 use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
@@ -263,6 +263,103 @@ async fn add_changes(
 }
 
 // ---------------------------------------------------------------------------
+// Дубль своего ключа (External ID, docs/import-by-key.md). Уникальность ключа
+// держит индекс базы; его нарушение прерывает транзакцию, а чтобы назвать поле и
+// сказать, не в корзине ли запись с этим ключом, нужен ещё запрос. Поэтому
+// INSERT/UPDATE объекта с ключами идёт в своей точке сохранения.
+// ---------------------------------------------------------------------------
+
+/// Ставит точку сохранения перед записью, если у объекта есть ключи.
+async fn begin_keyed_write(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<bool, ApiError> {
+    let keyed = obj.external_ids().next().is_some();
+    if keyed {
+        sqlx::query("SAVEPOINT external_id_write").execute(conn).await?;
+    }
+    Ok(keyed)
+}
+
+/// Итог INSERT/UPDATE: нарушение индекса ключа — 409 `duplicate_value` с полем-ключом.
+/// `body` — записанные значения, `id` — запись, которую меняли.
+async fn end_keyed_write<T>(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    keyed: bool,
+    written: Result<T, sqlx::Error>,
+    body: &Value,
+    id: Option<&str>,
+) -> Result<T, ApiError> {
+    if !keyed {
+        return Ok(written?);
+    }
+    let error = match written {
+        Ok(value) => {
+            sqlx::query("RELEASE SAVEPOINT external_id_write").execute(conn).await?;
+            return Ok(value);
+        }
+        Err(error) => error,
+    };
+    let index = match &error {
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => db.constraint().map(str::to_string),
+        _ => None,
+    };
+    let Some(index) = index else { return Err(error.into()) };
+    sqlx::query("ROLLBACK TO SAVEPOINT external_id_write").execute(&mut *conn).await?;
+    sqlx::query("RELEASE SAVEPOINT external_id_write").execute(&mut *conn).await?;
+    // Имя индекса ключа однозначно называет таблицу и колонку (crm.external_id_index_name).
+    let column: Option<String> = sqlx::query_scalar(
+        "SELECT column_name FROM crm.field
+          WHERE object_rel = $1::regclass AND is_external_id
+            AND crm.external_id_index_name(object_rel, column_name) = $2",
+    )
+    .bind(obj.table())
+    .bind(&index)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(field) = column.as_deref().and_then(|c| obj.field(c)) else { return Err(error.into()) };
+    Err(duplicate_key(conn, obj, field, body, id).await?)
+}
+
+/// Ошибка «ключ уже занят»: значение, которое пытались записать, и где лежит запись
+/// с этим ключом.
+async fn duplicate_key(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    field: &FieldMeta,
+    body: &Value,
+    id: Option<&str>,
+) -> Result<ApiError, ApiError> {
+    let column = quote_ident(&field.name);
+    let matches = if field.field_type == "text" {
+        format!("lower(btrim(o.{column})) = lower(btrim(r.{column}))")
+    } else {
+        format!("o.{column} = r.{column}")
+    };
+    let sql = format!(
+        "SELECT r.{column}::text, o.is_deleted
+           FROM jsonb_populate_record(NULL::{view}, $1) r
+           LEFT JOIN {table} o ON {matches} AND o.id IS DISTINCT FROM $2
+          LIMIT 1",
+        view = obj.view(),
+        table = obj.table(),
+    );
+    let found: Option<(Option<String>, Option<bool>)> = sqlx::query_as(AssertSqlSafe(sql))
+        .persistent(false)
+        .bind(body)
+        .bind(id)
+        .fetch_optional(conn)
+        .await?;
+    let (value, deleted) = found.unwrap_or_default();
+    let mut message = format!("another record already has this {}", field.label);
+    if let Some(value) = value {
+        message.push_str(&format!(": \"{value}\""));
+    }
+    if deleted == Some(true) {
+        message.push_str(" (it is in the Recycle Bin)");
+    }
+    Ok(ApiError::conflict("duplicate_value", message).with_field(&field.name))
+}
+
+// ---------------------------------------------------------------------------
 // Операции над записями. Здесь вызываются пользовательские триггеры.
 // ---------------------------------------------------------------------------
 
@@ -300,7 +397,9 @@ pub async fn insert_record(
     if !columns.is_empty() {
         query = query.bind(&body);
     }
-    let id: String = query.fetch_one(&mut *conn).await?;
+    let keyed = begin_keyed_write(conn, obj).await?;
+    let written = query.fetch_one(&mut *conn).await;
+    let id: String = end_keyed_write(conn, obj, keyed, written, &body, None).await?;
     rules::check(conn, run, obj, &id, None).await?;
 
     if run.has(conn, obj, Timing::After, Event::Insert).await? {
@@ -380,7 +479,9 @@ async fn save_update(
     if conversion {
         sqlx::query("SELECT set_config('crm.lead_conversion', 'on', true)").execute(&mut *conn).await?;
     }
-    sqlx::query(AssertSqlSafe(sql)).persistent(false).bind(&body).bind(id).execute(&mut *conn).await?;
+    let keyed = begin_keyed_write(conn, obj).await?;
+    let written = sqlx::query(AssertSqlSafe(sql)).persistent(false).bind(&body).bind(id).execute(&mut *conn).await;
+    end_keyed_write(conn, obj, keyed, written, &body, Some(id)).await?;
     if conversion {
         sqlx::query("SELECT set_config('crm.lead_conversion', 'off', true)").execute(&mut *conn).await?;
     }

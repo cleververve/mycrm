@@ -140,7 +140,8 @@ impl From<sqlx::Error> for ApiError {
                         ApiError::conflict("record_in_use", message)
                     };
                 }
-                // unique_violation
+                // unique_violation. Дубль своего ключа (External ID) поле и сообщение
+                // получают в records.rs (`end_keyed_write`): там есть соединение.
                 "23505" => return ApiError::conflict("duplicate_value", message),
                 // duplicate_table, duplicate_column
                 "42P07" | "42701" => return ApiError::conflict("already_exists", message),

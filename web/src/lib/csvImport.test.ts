@@ -6,13 +6,16 @@ import {
   MAX_ROWS,
   autoMapping,
   batchOutcomes,
+  externalIdFields,
   failedRows,
   importTargets,
+  keyProblem,
   makeBatches,
   mappingForMode,
   mappingProblem,
   readImportFile,
   rowValues,
+  rowsMayCreate,
   summarize,
   unmappedRequired,
 } from './csvImport';
@@ -37,6 +40,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     default_checked: null,
     track_history: false,
     searchable: false,
+    external_id: false,
     ...extra,
   } as FieldMeta;
 }
@@ -113,6 +117,48 @@ describe('mapping', () => {
       ],
     } as ObjectDescribe;
     expect(unmappedRequired(withPicklists, []).map((f) => f.name)).toEqual(['status']);
+  });
+});
+
+describe('matching by an external ID', () => {
+  const KEYED = {
+    ...DESCRIBE,
+    fields: [
+      ...DESCRIBE.fields,
+      field('code', 'text', { label: 'Contact Code', external_id: true }),
+      field('legacy_no', 'integer', { label: 'Legacy No', external_id: true, read_only: true }),
+    ],
+  } as ObjectDescribe;
+
+  it('offers the writable keys of the object', () => {
+    expect(externalIdFields(KEYED).map((f) => f.name)).toEqual(['code']);
+    expect(externalIdFields(DESCRIBE)).toEqual([]);
+  });
+
+  it('takes Id out of the targets and the mapping, and maps the key column as a field', () => {
+    expect(importTargets(KEYED, 'upsert', 'code').map((t) => t.value)).not.toContain('id');
+    expect(importTargets(KEYED, 'upsert', null)[0]?.value).toBe('id');
+    const headers = ['Id', 'Contact Code', 'Email'];
+    expect(autoMapping(headers, KEYED, 'upsert', 'code')).toEqual([null, 'code', 'email']);
+    expect(autoMapping(headers, KEYED, 'upsert')).toEqual(['id', 'code', 'email']);
+    // Выбран ключ: Id снимается с сопоставления; снова Id — колонка Id сопоставлена сама.
+    expect(mappingForMode(['id', 'code', 'email'], 'upsert', headers, 'code')).toEqual([null, 'code', 'email']);
+    expect(mappingForMode([null, 'code', 'email'], 'upsert', headers, null)).toEqual(['id', 'code', 'email']);
+    // Режим создания ключа не знает: Id не сопоставляется и без него.
+    expect(mappingForMode(['id', 'code'], 'insert', headers, null)).toEqual([null, 'code']);
+  });
+
+  it('blocks the import until a column is mapped to the key', () => {
+    expect(keyProblem([null, 'email'], KEYED, 'code')).toBe('Map a column to Contact Code to match records by it');
+    expect(keyProblem(['code', 'email'], KEYED, 'code')).toBeNull();
+    expect(keyProblem([null, 'email'], KEYED, null)).toBeNull();
+  });
+
+  it('warns about required fields, because rows without a match create records', () => {
+    expect(rowsMayCreate('upsert', 'code', ['code', 'email'])).toBe(true);
+    expect(rowsMayCreate('upsert', null, ['id', 'email'])).toBe(false);
+    expect(rowsMayCreate('upsert', null, ['email'])).toBe(true);
+    expect(rowsMayCreate('insert', null, ['email'])).toBe(true);
   });
 });
 
