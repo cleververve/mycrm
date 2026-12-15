@@ -185,13 +185,13 @@ impl Run {
         self.writes
     }
 
-    /// Ставит предел времени запроса заново на остаток срока: откат точки сохранения
-    /// снимает `statement_timeout`, который поставили внутри неё, а срок на пачку идёт.
+    /// Ставит предел времени одного запроса к базе заново: откат точки сохранения снимает
+    /// `statement_timeout`, который поставили внутри неё, а срок пачки (`deadline`)
+    /// идёт дальше. Предел — на один оператор, поэтому полный, как у `execute`.
     pub(crate) async fn rearm_timeout(&self, conn: &mut PgConnection) -> Result<(), ApiError> {
-        if let Some(deadline) = self.deadline {
-            let left = deadline.saturating_duration_since(Instant::now()).as_millis().max(1);
+        if self.deadline.is_some() {
             sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-                .bind(left.to_string())
+                .bind(TIME_LIMIT.as_millis().to_string())
                 .execute(conn)
                 .await?;
         }
@@ -667,6 +667,7 @@ impl Run {
                 return Err(error);
             }
             let mutating = matches!(call, Call::Insert { .. } | Call::Update { .. } | Call::Delete { .. });
+            let writes = self.writes;
             let mut savepoint = conn.begin().await?;
             let result = self.perform(&mut savepoint, trigger, call).await;
             match result {
@@ -680,6 +681,8 @@ impl Run {
                 }
                 Err(e) => {
                     savepoint.rollback().await?;
+                    // Откатанные вложенные изменения не в счёт.
+                    self.writes = writes;
                     Err(e)
                 }
             }

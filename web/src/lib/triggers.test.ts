@@ -111,6 +111,7 @@ describe('triggers', () => {
     expect(batch('  y.', 'records.filter((x) => x.phone)\n.forEach(function (y) {\n')).toBe(null);
     expect(batch('  r.')).toBe(null);
     expect(batch('r.', 'for (const r of other) {\n')).toBe(null);
+    expect(recordNames('records.forEach(function (f) {}); records.map(async function named(g) {})')).toEqual(['f', 'g']);
     expect(recordNames('records.some(async (a) => a); for (let b of records) {}')).toEqual(['a', 'b']);
   });
 

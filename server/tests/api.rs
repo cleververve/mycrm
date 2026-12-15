@@ -8001,3 +8001,26 @@ async fn import_resolves_a_manager_created_earlier_in_the_file(db: PgPool) {
     assert_eq!(find("intern")["manager_id"], find("emp")["id"]);
 }
 
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_goes_on_after_a_trigger_ran_out_of_time(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let spin = u.create("root", "gizmo", json!({ "name": "Spin", "qty": 0 })).await;
+    let names: Vec<Value> = (0..100).map(|i| json!({ "name": format!("Acme {i}") })).collect();
+    batch(&u, "root", "account", false, json!(names)).await;
+    add_trigger(&u, "gizmo", "Spin", "before update", "if (record.name === 'Spin!') { while (true) {} }").await;
+    // Строка 0 исчерпывает срок триггеров, строка 1 с тем же Id режет пачку, дальше — ссылки по названию.
+    let mut rows = vec![json!({ "id": spin, "name": "Spin!" }), json!({ "id": spin, "qty": "1" })];
+    rows.extend((0..100).map(|i| json!({ "id": "", "name": format!("G{i}"), "account_id": format!("acme {i}") })));
+    let results = import(&u, "root", "gizmo", "upsert", json!(rows)).await;
+    assert_eq!(results.len(), 102);
+    assert_eq!(results[0]["error"]["code"], "trigger_failed", "{:?}", results[0]);
+    // Срок пачки запроса вышел, и это отвечает `deadline`: строки следующей подпачки отклоняются
+    // как строки (200), с той же ошибкой срока, а не «the save took too long» от обрезанного
+    // `statement_timeout` и не 500.
+    for result in &results[1..] {
+        assert_eq!(result["error"]["code"], "trigger_failed", "{result}");
+        assert!(result["error"]["message"].as_str().unwrap().contains("at most 10 seconds"), "{result}");
+    }
+}
+

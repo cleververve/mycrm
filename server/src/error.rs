@@ -157,6 +157,8 @@ impl From<sqlx::Error> for ApiError {
                 "40P01" | "40001" => {
                     return ApiError::conflict("conflict", "the save collided with another one; try again");
                 }
+                // query_canceled: сработал statement_timeout (срок триггеров на пачку).
+                "57014" => return ApiError::bad_request("trigger_limit", "the save took too long"),
                 // duplicate_table, duplicate_column
                 "42P07" | "42701" => return ApiError::conflict("already_exists", message),
                 // undefined_table: ссылка на несуществующий объект

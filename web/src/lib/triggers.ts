@@ -158,7 +158,7 @@ const USER: Suggestion[] = ['id', 'name', 'username', 'role', 'is_admin'].map((l
  */
 export function recordNames(text: string): string[] {
   const names = new Set<string>();
-  const callback = /\brecords\s*\.\s*\w+\(\s*(?:async\s+)?\(?\s*([A-Za-z_$][\w$]*)/g;
+  const callback = /\brecords\s*\.\s*\w+\(\s*(?:async\s+)?(?:function\s*[\w$]*\s*)?\(?\s*([A-Za-z_$][\w$]*)/g;
   const loop = /\bfor\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+records\s*\)/g;
   for (const pattern of [callback, loop]) {
     for (const found of text.matchAll(pattern)) names.add(found[1]!);
