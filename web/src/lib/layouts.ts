@@ -116,19 +116,6 @@ export function shownSection(
   return fields.length > 0 ? { index, label: section.label, columns: section.columns, fields } : null;
 }
 
-/** Что показывают секции по порядку: только видимые, с их номерами. */
-export function shownSections(
-  layout: RecordLayout,
-  describe: ObjectDescribe,
-  record: Record<string, unknown>,
-  context: VisibilityContext,
-  shown: FieldMeta[] = describe.fields,
-): ShownSection[] {
-  return layout.sections.flatMap(
-    (section, index) => shownSection(section, index, describe, record, context, shown) ?? [],
-  );
-}
-
 /**
  * Запись, какой она станет, если форму сохранить: по ней условия видимости
  * считаются во время правки. Поля, которых в форме нет, остаются как в записи.

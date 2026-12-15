@@ -46,8 +46,10 @@ import {
   shownPage,
   standardPage,
   tabErrors,
+  tabForKey,
   tabId,
   selectedTabParam,
+  withOpenedTabs,
   withTab,
   withoutUnknown,
   type ShownBlock,
@@ -530,6 +532,51 @@ describe("the open tab", () => {
   });
 });
 
+describe("the tab strip from the keyboard", () => {
+  const ids = ["a", "b", "c"];
+
+  it("opens the next or the previous tab with the arrows, round the ends", () => {
+    expect(tabForKey(ids, "a", "ArrowRight")).toBe("b");
+    expect(tabForKey(ids, "c", "ArrowRight")).toBe("a");
+    expect(tabForKey(ids, "b", "ArrowLeft")).toBe("a");
+    expect(tabForKey(ids, "a", "ArrowLeft")).toBe("c");
+    expect(tabForKey(["a"], "a", "ArrowRight")).toBe("a");
+  });
+
+  it("opens the first and the last tab with Home and End", () => {
+    expect(tabForKey(ids, "b", "Home")).toBe("a");
+    expect(tabForKey(ids, "b", "End")).toBe("c");
+  });
+
+  it("leaves other keys alone", () => {
+    expect(tabForKey(ids, "b", "ArrowDown")).toBeNull();
+    expect(tabForKey(ids, "b", "Enter")).toBeNull();
+    expect(tabForKey(ids, "b", "Tab")).toBeNull();
+    expect(tabForKey([], "b", "Home")).toBeNull();
+  });
+
+  it("starts from an end when the focused tab is not among the shown ones", () => {
+    expect(tabForKey(ids, "gone", "ArrowRight")).toBe("a");
+    expect(tabForKey(ids, "gone", "ArrowLeft")).toBe("c");
+  });
+});
+
+describe("tab panels kept on the record page", () => {
+  it("adds the tabs open now to the ones opened before", () => {
+    const kept = withOpenedTabs(new Set(["a"]), ["b", null, "b"]);
+    expect([...kept]).toEqual(["a", "b"]);
+  });
+
+  it("gives back the same set when nothing new is open", () => {
+    const before = new Set(["a", "b"]);
+    expect(withOpenedTabs(before, ["b", null])).toBe(before);
+    expect(withOpenedTabs(before, [])).toBe(before);
+    // Прежний набор не меняется.
+    withOpenedTabs(before, ["c"]);
+    expect([...before]).toEqual(["a", "b"]);
+  });
+});
+
 describe("tabs with errors", () => {
   it("counts the fields with errors on each tab", () => {
     expect([...tabErrors(PAGE, ["amount", "industry", "name"])]).toEqual([
@@ -704,11 +751,13 @@ describe("editing tabs", () => {
 
   it("adds an empty tab with a new label and an id not used on the page", () => {
     const page = addTab(PAGE, ...at);
+    // `added` — признак редактора «ещё не сохранена»; на сервер он не уходит.
     expect((page.regions.main?.[0] as TabsBlock).tabs[2]).toEqual({
       id: "new-tab",
       label: "New Tab",
       visibility: null,
       blocks: [],
+      added: true,
     });
     const twice = addTab(page, ...at);
     expect((twice.regions.main?.[0] as TabsBlock).tabs[3]).toMatchObject({
@@ -720,9 +769,18 @@ describe("editing tabs", () => {
       type: "tabs",
       default: null,
       tabs: [
-        { id: "new-tab-3", label: "New Tab", visibility: null, blocks: [] },
+        {
+          id: "new-tab-3",
+          label: "New Tab",
+          visibility: null,
+          blocks: [],
+          added: true,
+        },
       ],
     });
+    expect(
+      (savedPage(page).regions.main?.[0] as TabsBlock).tabs[2],
+    ).not.toHaveProperty("added");
   });
 
   it("renames a tab: a new one takes its id from the label, a saved one keeps it", () => {
@@ -743,6 +801,24 @@ describe("editing tabs", () => {
           .main?.[0] as TabsBlock
       ).tabs[1]?.id,
     ).toBe("lists");
+  });
+
+  it("lets a new tab follow its label after its id passed through the id of a removed saved tab", () => {
+    // На действующей странице есть вкладки info и lists; lists убрали, добавили новую.
+    const fixed = new Set(["info", "lists"]);
+    const added = addTab(removeTab(PAGE, ...at, 1), ...at);
+    const typed = (page: RecordPageLayout, label: string) =>
+      renameTab(page, ...at, 1, label, fixed);
+    const idOf = (page: RecordPageLayout) =>
+      (page.regions.main?.[0] as TabsBlock).tabs[1]?.id;
+    // Набор подписи проходит через «Lists»: id совпадает с id убранной вкладки…
+    const passed = typed(typed(added, "List"), "Lists");
+    expect(idOf(passed)).toBe("lists");
+    // …и дальше всё равно следует за подписью, не задевая id других вкладок.
+    expect(idOf(typed(passed, "Lists 2"))).toBe("lists-2");
+    expect(idOf(typed(passed, "Info"))).toBe("info-2");
+    // Сохранённая вкладка свой id по-прежнему держит.
+    expect(idOf(renameTab(PAGE, ...at, 1, "Contacts", fixed))).toBe("lists");
   });
 
   it("sets the conditions and the default tab, and moves tabs", () => {

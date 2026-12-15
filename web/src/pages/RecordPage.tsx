@@ -1,4 +1,10 @@
-import { useEffect, useState, type CSSProperties, type FormEvent } from "react";
+import {
+  useEffect,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import {
   Link,
   useNavigate,
@@ -49,7 +55,9 @@ import {
   shownPage,
   standardPage,
   tabErrors,
+  tabForKey,
   selectedTabParam,
+  withOpenedTabs,
   withoutUnknown,
   type ShownBlock,
   type ShownContent,
@@ -155,6 +163,10 @@ interface ViewProps {
   onSaved: (record: RecordData, names: NameMap) => void;
 }
 
+/** Id вкладки и её панели в DOM: id вкладок уникальны на всей странице. */
+const tabElementId = (id: string) => `record-tab-${id}`;
+const panelElementId = (id: string) => `record-tabpanel-${id}`;
+
 /** Сетка полей секции: не больше стольких колонок, сколько задано в форме. */
 const columnsStyle = (columns: number) =>
   ({ "--columns": columns }) as CSSProperties;
@@ -188,6 +200,12 @@ function RecordView({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ApiError | Error | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // Вкладки, которые уже открывали на этой странице записи: их панели остаются
+  // смонтированными (скрытыми), и списки на них не грузятся заново при каждом
+  // переключении. Другая запись — новый `RecordView` (ключ) и пустой набор.
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
   useEffect(
     () => setNames((current) => ({ ...current, ...loadedNames })),
@@ -219,6 +237,15 @@ function RecordView({
   // Открытые вкладки: из адреса, иначе по умолчанию, иначе первая видимая.
   const requested = parseTabParam(searchParams.get(TAB_PARAM));
   const opened = (set: ShownTabs) => activeTab(set, requested);
+  // Открытая сейчас вкладка запоминается в этом же проходе: панель, ушедшая из
+  // открытых, не размонтируется ни на один коммит.
+  const keptTabs = withOpenedTabs(
+    visitedTabs,
+    regions
+      .flatMap((r) => r.blocks)
+      .flatMap((b) => (b.type === "tabs" ? [opened(b)] : [])),
+  );
+  if (keptTabs !== visitedTabs) setVisitedTabs(keptTabs);
   const onScreen = (blocks: ShownBlock[]): ShownContent[] =>
     blocks.flatMap((b) =>
       b.type === "tabs"
@@ -304,6 +331,9 @@ function RecordView({
       if (record) {
         onSaved(saved, savedNames);
         setEditing(false);
+        // Сохранённая запись — списки и история заново: сейчас на открытых
+        // вкладках, на остальных — когда их откроют.
+        setVisitedTabs(new Set());
       } else {
         navigate(`/o/${object}/${saved.id}`, { replace: true });
       }
@@ -363,6 +393,26 @@ function RecordView({
       },
       { replace: true },
     );
+
+  /** Клавиатура полосы вкладок: стрелки и Home/End открывают вкладку и переводят на неё фокус. */
+  const tabKeyDown = (
+    event: KeyboardEvent<HTMLButtonElement>,
+    set: ShownTabs,
+    id: string,
+  ) => {
+    // Alt+← — «назад» браузера, с модификаторами клавиши не наши.
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+      return;
+    const next = tabForKey(
+      set.tabs.map((t) => t.id),
+      id,
+      event.key,
+    );
+    if (next === null) return;
+    event.preventDefault();
+    if (next !== id) selectTab(set, next);
+    document.getElementById(tabElementId(next))?.focus();
+  };
 
   const sectionView = (section: ShownSection) => (
     <section className="card" key={`s${section.index}`}>
@@ -441,7 +491,10 @@ function RecordView({
 
   const tabsView = (set: ShownTabs) => {
     const current = opened(set);
-    const tab = set.tabs.find((t) => t.id === current);
+    // Панели открытой вкладки и тех, что открывали раньше; остальные не рисуются и не грузятся.
+    const panels = set.tabs.filter(
+      (t) => t.id === current || keptTabs.has(t.id),
+    );
     return (
       <div className="record-tabs" key={`t${set.index}`}>
         <div className="tab-strip" role="tablist">
@@ -453,11 +506,16 @@ function RecordView({
                 type="button"
                 role="tab"
                 key={t.id}
-                id={`record-tab-${t.id}`}
+                id={tabElementId(t.id)}
                 aria-selected={selected}
-                aria-controls={selected ? `record-tabpanel-${t.id}` : undefined}
+                aria-controls={
+                  panels.includes(t) ? panelElementId(t.id) : undefined
+                }
+                // Фокус в полосе — только у открытой вкладки, по остальным ходят стрелками.
+                tabIndex={selected ? 0 : -1}
                 className={selected ? "selected" : undefined}
                 onClick={() => selectTab(set, t.id)}
+                onKeyDown={(event) => tabKeyDown(event, set, t.id)}
               >
                 {t.label}
                 {errors > 0 && (
@@ -479,12 +537,16 @@ function RecordView({
             );
           })}
         </div>
-        {tab && (
+        {panels.map((tab) => (
           <div
             className="tab-panel"
             role="tabpanel"
-            id={`record-tabpanel-${tab.id}`}
-            aria-labelledby={`record-tab-${tab.id}`}
+            key={tab.id}
+            id={panelElementId(tab.id)}
+            aria-labelledby={tabElementId(tab.id)}
+            hidden={tab.id !== current}
+            // Tab с полосы ведёт в содержимое, даже если в панели нечего фокусировать.
+            tabIndex={0}
           >
             {tab.blocks.length === 0 ? (
               <p className="hint">
@@ -496,7 +558,7 @@ function RecordView({
               tab.blocks.map(contentView)
             )}
           </div>
-        )}
+        ))}
       </div>
     );
   };

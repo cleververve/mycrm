@@ -10,7 +10,8 @@
 //
 // Редактор хранит при блоках и вкладках свой ключ для React (`key`). Операции
 // здесь копируют блоки целиком, поэтому ключ переживает перестановки; в то, что
-// уходит на сервер (`savedPage`), он не попадает.
+// уходит на сервер (`savedPage`), он не попадает. Так же при вкладке, добавленной
+// в редакторе, хранится признак `added` (см. `renameTab`).
 
 import type {
   FieldMeta,
@@ -485,6 +486,52 @@ export function selectedTabParam(
 }
 
 /**
+ * Какую вкладку открыть клавишей `key` в полосе вкладок (шаблон WAI-ARIA Tabs):
+ * ←/→ — соседнюю по кругу, Home/End — первую/последнюю. `ids` — видимые вкладки
+ * набора по порядку, `current` — вкладка, на которой фокус. `null` — клавиша не
+ * про вкладки (или вкладок нет).
+ */
+export function tabForKey(
+  ids: readonly string[],
+  current: string,
+  key: string,
+): string | null {
+  const count = ids.length;
+  if (count === 0) return null;
+  const at = ids.indexOf(current);
+  switch (key) {
+    case "ArrowRight":
+      return ids[at < 0 ? 0 : (at + 1) % count] ?? null;
+    case "ArrowLeft":
+      return ids[at < 0 ? count - 1 : (at - 1 + count) % count] ?? null;
+    case "Home":
+      return ids[0] ?? null;
+    case "End":
+      return ids[count - 1] ?? null;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Вкладки, чьи панели карточка держит на странице: открывавшиеся раньше (`kept`)
+ * и открытые сейчас (`opened`). Списки на них загружены и показываются из памяти.
+ * Нового нет — возвращается тот же `kept`: по ссылке видно, что менять нечего.
+ */
+export function withOpenedTabs(
+  kept: ReadonlySet<string>,
+  opened: Iterable<string | null>,
+): ReadonlySet<string> {
+  let next: Set<string> | null = null;
+  for (const id of opened) {
+    if (id === null || kept.has(id) || next?.has(id)) continue;
+    next ??= new Set(kept);
+    next.add(id);
+  }
+  return next ?? kept;
+}
+
+/**
  * Сколько полей с ошибками стоит на каждой вкладке страницы, по id вкладки.
  * `fieldsOf` — поля секции, которые сейчас показаны (номер — в порядке обхода);
  * по умолчанию — все поля секции.
@@ -721,9 +768,17 @@ function newTabLabel(set: TabsBlock): string {
   return label;
 }
 
+/**
+ * Вкладка, добавленная в редакторе и ещё не сохранённая. Признак — только для
+ * редактора: в `savedPage` он не попадает, а после сохранения редактор начинает
+ * со страницы сервера, где его нет.
+ */
+type Added = { added?: true };
+const isAdded = (tab: PageTab) => (tab as Added).added === true;
+
 /** Новая пустая вкладка: id выведен из подписи и не повторяет id других вкладок страницы. */
 function newTab(page: RecordPageLayout, label: string): PageTab {
-  return {
+  const tab: PageTab & Added = {
     id: tabId(
       label,
       pageTabs(page).map((t) => t.id),
@@ -731,7 +786,9 @@ function newTab(page: RecordPageLayout, label: string): PageTab {
     label,
     visibility: null,
     blocks: [],
+    added: true,
   };
+  return tab;
 }
 
 /** Новый набор с одной пустой вкладкой: блоки в неё добавляет администратор. */
@@ -757,7 +814,9 @@ export function addTab(
 /**
  * Переименовывает вкладку. Id новой вкладки следует за подписью; вкладка из
  * `fixed` (она уже есть на действующей странице, и адреса с её id могут где-то
- * лежать) свой id сохраняет. Вкладка по умолчанию остаётся ею и под новым id.
+ * лежать) свой id сохраняет. Вкладка, добавленная в редакторе, следует за
+ * подписью до сохранения, даже если её id совпал с id убранной сохранённой
+ * вкладки из `fixed`. Вкладка по умолчанию остаётся ею и под новым id.
  */
 export function renameTab(
   page: RecordPageLayout,
@@ -772,7 +831,8 @@ export function renameTab(
   const others = pageTabs(page)
     .filter((t) => t !== tab)
     .map((t) => t.id);
-  const id = fixed.has(tab.id) ? tab.id : tabId(label, others);
+  const id =
+    fixed.has(tab.id) && !isAdded(tab) ? tab.id : tabId(label, others);
   return mapTabSet(page, region, set, (s) => ({
     ...s,
     default: s.default === tab.id ? id : s.default,

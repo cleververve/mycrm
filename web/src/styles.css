@@ -1427,6 +1427,18 @@ fieldset.events > label {
   min-width: 0;
 }
 
+/* Панель вкладки, которую уже открывали, остаётся на странице скрытой: `display: flex` выше перебил бы `hidden`. */
+.tab-panel[hidden] {
+  display: none;
+}
+
+/* Tab с полосы вкладок приводит в панель: кольцо вокруг карточек, в отступе страницы. */
+.tab-panel:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: var(--radius);
+}
+
 /* На узком экране области встают друг под другом: шапка, основная, боковая. */
 @media (max-width: 899px) {
   .record-layout.split-wide,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { FieldMeta, FieldType, ListFilter, ObjectDescribe, RecordLayout } from '../api';
+import type { FieldMeta, FieldType, ListFilter, ObjectDescribe, RecordLayout, RecordPageLayout } from '../api';
 import {
   defaultLayout,
   describeVisibility,
@@ -14,9 +14,11 @@ import {
   removeField,
   setFieldVisibility,
   shownSection,
-  shownSections,
   unplacedFields,
+  type ShownSection,
 } from './layouts';
+import { asSectionBlock, shownPage } from './page';
+import type { VisibilityContext } from './visibility';
 
 function field(name: string, type: FieldType = 'text', extra: Partial<FieldMeta> = {}): FieldMeta {
   return {
@@ -84,6 +86,21 @@ function text(layout: RecordLayout): string {
   return layout.sections
     .map((s) => `${s.label}${mark(s.visibility)}/${s.columns}: ${s.fields.map((f) => f.field + mark(f.visibility)).join(', ')}`)
     .join(' | ');
+}
+
+/** Секции, которые карточка покажет на странице из одной области с секциями формы (`shownPage`). */
+function shownSections(
+  layout: RecordLayout,
+  describe: ObjectDescribe,
+  record: Record<string, unknown>,
+  context: VisibilityContext,
+  fields?: FieldMeta[],
+): ShownSection[] {
+  const page: RecordPageLayout = { template: 'one_column', regions: { main: layout.sections.map(asSectionBlock) } };
+  return shownPage(page, describe, record, context, { fields })
+    .flatMap((r) => r.blocks)
+    .flatMap((b) => (b.type === 'tabs' ? b.tabs.flatMap((t) => t.blocks) : [b]))
+    .flatMap((b) => (b.type === 'section' ? [b.section] : []));
 }
 
 const section = (label: string, fields: string[], visibility: ListFilter | null = null) => ({
