@@ -238,13 +238,16 @@ function RecordView({
   const requested = parseTabParam(searchParams.get(TAB_PARAM));
   const opened = (set: ShownTabs) => activeTab(set, requested);
   // Открытая сейчас вкладка запоминается в этом же проходе: панель, ушедшая из
-  // открытых, не размонтируется ни на один коммит.
-  const keptTabs = withOpenedTabs(
-    visitedTabs,
-    regions
-      .flatMap((r) => r.blocks)
-      .flatMap((b) => (b.type === "tabs" ? [opened(b)] : [])),
-  );
+  // открытых, не размонтируется ни на один коммит. В правке списков нет и
+  // запоминать нечего: иначе после неё загрузились бы вкладки, открытые в правке.
+  const keptTabs = editing
+    ? visitedTabs
+    : withOpenedTabs(
+        visitedTabs,
+        regions
+          .flatMap((r) => r.blocks)
+          .flatMap((b) => (b.type === "tabs" ? [opened(b)] : [])),
+      );
   if (keptTabs !== visitedTabs) setVisitedTabs(keptTabs);
   const onScreen = (blocks: ShownBlock[]): ShownContent[] =>
     blocks.flatMap((b) =>
