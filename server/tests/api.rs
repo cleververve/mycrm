@@ -166,6 +166,7 @@ async fn requests_need_a_session(db: PgPool) {
         ("DELETE", record.as_str()),
         ("POST", undelete.as_str()),
         ("GET", "/api/recycle-bin"),
+        ("GET", "/api/recycle-bin/deleted-by"),
         ("POST", "/api/names"),
         ("GET", "/api/me"),
         ("POST", "/api/auth/password"),
@@ -4897,6 +4898,186 @@ async fn recycle_bin_and_detail_records(db: PgPool) {
     u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
     u.ok("root", "DELETE", &format!("records/invoice/{invoice}?permanent=true"), None).await;
     assert!(binned(&u, "root", "").await.is_empty());
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recycle_bin_filters_by_objects_and_who_deleted(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    for (who, object, name) in [
+        ("root", "account", "beta"),
+        ("dana", "contact", "Alpha"),
+        ("eve", "account", "Gamma"),
+        ("dana", "lead", "delta"),
+    ] {
+        let body = match object {
+            "account" => json!({ "name": name }),
+            "contact" => json!({ "last_name": name }),
+            _ => json!({ "last_name": name, "company": "X" }),
+        };
+        let id = u.create("root", object, body).await;
+        u.ok(who, "DELETE", &format!("records/{object}/{id}"), None).await;
+    }
+    let (root, dana, eve) = (&u.ids["root"], &u.ids["dana"], &u.ids["eve"]);
+
+    for (query, expected) in [
+        ("?object=account,contact".to_string(), vec!["Gamma", "Alpha", "beta"]),
+        ("?object=account,%20contact,account,".to_string(), vec!["Gamma", "Alpha", "beta"]),
+        ("?object=account,lead&sort=name".to_string(), vec!["beta", "delta", "Gamma"]),
+        ("?object=".to_string(), vec!["delta", "Gamma", "Alpha", "beta"]),
+        (format!("?deleted_by={eve}"), vec!["Gamma"]),
+        (format!("?deleted_by={root},%20{eve}"), vec!["Gamma", "beta"]),
+        (format!("?deleted_by={root},{eve}&object=account,lead"), vec!["Gamma", "beta"]),
+        (format!("?deleted_by={root}&object=contact,lead"), vec![]),
+        // С «только мои» действуют оба отбора.
+        (format!("?deleted_by={root},{eve}&mine=true"), vec![]),
+        (format!("?deleted_by={dana},{eve}&mine=true"), vec!["delta", "Alpha"]),
+        (format!("?deleted_by={dana},{eve}&q=A&object=account,contact"), vec!["Gamma", "Alpha"]),
+        ("?deleted_by=".to_string(), vec!["delta", "Gamma", "Alpha", "beta"]),
+    ] {
+        assert_eq!(binned(&u, "dana", &query).await, expected, "{query}");
+    }
+
+    // Неверный Id в SQL не попадает: отказ с полем.
+    for ids in ["abc".to_string(), format!("{root},x"), format!("{root}'%20OR%20true%20--"), "%25".to_string()] {
+        let field = u.refused("dana", "GET", &format!("recycle-bin?deleted_by={ids}"), None, "invalid_value").await;
+        assert_eq!(field, "deleted_by", "{ids}");
+    }
+    u.refused("dana", "GET", "recycle-bin?object=account,nothing", None, "not_found").await;
+    u.refused("dana", "GET", "recycle-bin?object=account,app_user", None, "forbidden").await;
+
+    // Один объект без права удалять — отказ всему запросу, а не тихий пропуск.
+    u.give_role("dana", "Accounts", json!({ "account": full(), "contact": { "read": true, "edit": true } })).await;
+    assert_eq!(binned(&u, "dana", "?object=account").await, ["Gamma", "beta"]);
+    u.refused("dana", "GET", "recycle-bin?object=account,contact", None, "forbidden").await;
+    u.refused("dana", "GET", "recycle-bin?object=contact,account", None, "forbidden").await;
+}
+
+/// Названия записей в корзине пользователя, запрошенной из часового пояса `zone`.
+async fn binned_in(u: &Users, who: &str, zone: Option<&str>, query: &str) -> Vec<String> {
+    let cookie = u.cookies[who].as_str();
+    let mut headers = vec![("cookie", cookie)];
+    headers.extend(zone.map(|zone| ("x-time-zone", zone)));
+    let uri = format!("/api/recycle-bin{query}");
+    let (status, _, bin) = call_with(&u.app, "GET", &uri, None, &headers).await;
+    assert_eq!(status, StatusCode::OK, "{query}: {bin}");
+    bin["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recycle_bin_filters_by_days_in_the_client_time_zone(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let id = u.create("root", "account", json!({ "name": "Old" })).await;
+    u.ok("root", "DELETE", &format!("records/account/{id}"), None).await;
+    u.create("root", "account", json!({ "name": "alive" })).await;
+    // День удаления в поясе, со сдвигом на `shift` дней. Между Киритимати (UTC+14) и
+    // Паго-Паго (UTC−11) 25 часов: там день удаления всегда позже, чем здесь.
+    let day = async |zone: &str, shift: i32| -> String {
+        sqlx::query_scalar(
+            "SELECT ((last_modified_date AT TIME ZONE $2)::date + $3)::text FROM crm.account WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(zone)
+        .bind(shift)
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    let (kiritimati, pago) = ("Pacific/Kiritimati", "Pacific/Pago_Pago");
+    let k = day(kiritimati, 0).await;
+    let p = day(pago, 0).await;
+    let u0 = day("UTC", 0).await;
+    let found = vec!["Old".to_string()];
+    let none: Vec<String> = vec![];
+    for (zone, query, expected) in [
+        // Границы включительно: день удаления — и первый, и последний.
+        (Some(kiritimati), format!("?deleted_from={k}&deleted_to={k}"), &found),
+        (Some(kiritimati), format!("?deleted_from={k}"), &found),
+        (Some(kiritimati), format!("?deleted_to={k}"), &found),
+        (Some(kiritimati), format!("?deleted_from={}", day(kiritimati, 1).await), &none),
+        (Some(kiritimati), format!("?deleted_to={}", day(kiritimati, -1).await), &none),
+        (Some(kiritimati), format!("?deleted_to={p}"), &none),
+        (Some(pago), format!("?deleted_from={p}&deleted_to={p}"), &found),
+        (Some(pago), format!("?deleted_from={k}"), &none),
+        (Some(pago), format!("?deleted_to={}", day(pago, -1).await), &none),
+        // Незнакомый базе пояс и пояса нет — UTC.
+        (Some("Mars/Base"), format!("?deleted_from={u0}&deleted_to={u0}"), &found),
+        (Some("Mars/Base"), format!("?deleted_to={}", day("UTC", -1).await), &none),
+        (None, format!("?deleted_from={u0}&deleted_to={u0}"), &found),
+        (None, format!("?deleted_from={}", day("UTC", 1).await), &none),
+        // С другими отборами — по И.
+        (Some(pago), format!("?deleted_from={p}&q=ol&object=account"), &found),
+        (Some(pago), format!("?deleted_from={p}&q=nothing"), &none),
+    ] {
+        assert_eq!(&binned_in(&u, "root", zone, &query).await, expected, "{zone:?} {query}");
+    }
+
+    for (query, field) in [
+        ("deleted_from=2026-02-30", "deleted_from"),
+        ("deleted_from=2026-1-05", "deleted_from"),
+        ("deleted_to=05.01.2026", "deleted_to"),
+        ("deleted_to=today", "deleted_to"),
+        ("deleted_from=2026-01-01'", "deleted_from"),
+        ("deleted_from=2026-01-01&deleted_to=2026-13-01", "deleted_to"),
+    ] {
+        let path = format!("recycle-bin?{query}");
+        assert_eq!(u.refused("root", "GET", &path, None, "invalid_value").await, field, "{query}");
+    }
+}
+
+/// Кто удалил записи из корзины пользователя: Id по порядку ответа.
+async fn deleters(u: &Users, who: &str) -> Vec<String> {
+    let answer = u.ok(who, "GET", "recycle-bin/deleted-by", None).await;
+    answer["users"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recycle_bin_lists_who_deleted_what_the_user_sees(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let (root, dana, eve) = (u.ids["root"].clone(), u.ids["dana"].clone(), u.ids["eve"].clone());
+    assert!(deleters(&u, "dana").await.is_empty());
+
+    // Имена без учёта регистра, при равных — по Id.
+    for (id, name) in [(&root, "Root"), (&eve, "DANA")] {
+        u.ok("root", "PATCH", &format!("records/app_user/{id}"), Some(json!({ "name": name }))).await;
+    }
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "DELETE", &format!("records/account/{account}"), None).await;
+    let contact = u.create("dana", "contact", json!({ "last_name": "Ann" })).await;
+    u.ok("dana", "DELETE", &format!("records/contact/{contact}"), None).await;
+    // Сделку Евы Дана не видит.
+    u.share("opportunity", "private").await;
+    let deal = json!({ "name": "Eve deal", "stage": "Prospecting", "close_date": "2027-01-01" });
+    let deal = u.create("eve", "opportunity", deal).await;
+    u.ok("eve", "DELETE", &format!("records/opportunity/{deal}"), None).await;
+
+    assert_eq!(deleters(&u, "dana").await, [dana.clone(), root.clone()]);
+    let same_name = if dana < eve { [dana.clone(), eve.clone()] } else { [eve.clone(), dana.clone()] };
+    assert_eq!(deleters(&u, "root").await, [same_name[0].clone(), same_name[1].clone(), root.clone()]);
+    let answer = u.ok("root", "GET", "recycle-bin/deleted-by", None).await;
+    assert_eq!(answer["users"][2], json!({ "id": root, "name": "Root" }));
+    // Восстановленное больше не считается.
+    u.ok("root", "POST", &format!("records/account/{account}/undelete"), None).await;
+    assert_eq!(deleters(&u, "dana").await, std::slice::from_ref(&dana));
+
+    // Дочерние записи, ушедшие за главной, не считаются: их отдельно в корзине нет.
+    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Line")] {
+        u.ok("root", "POST", "objects", Some(json!({ "name": name, "label": label }))).await;
+    }
+    let field = json!({ "name": "invoice_id", "label": "Invoice", "type": "masterdetail", "references": "invoice" });
+    u.ok("root", "POST", "objects/invoice_line/fields", Some(field)).await;
+    u.share("invoice", "read_write").await;
+    let invoice = u.create("root", "invoice", json!({ "name": "Inv 1" })).await;
+    u.create("root", "invoice_line", json!({ "name": "Line 1", "invoice_id": invoice })).await;
+    u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
+    let edit = json!({ "read": true, "edit": true });
+    let rights = json!({ "invoice": edit, "invoice_line": full(), "contact": full() });
+    u.give_role("dana", "Lines", rights).await;
+    assert_eq!(binned(&u, "dana", "").await, ["Ann"]);
+    assert_eq!(deleters(&u, "dana").await, std::slice::from_ref(&dana));
+
+    // Ни одного объекта, который можно удалять, — никого.
+    u.give_role("dana", "Nothing", json!({})).await;
+    assert!(deleters(&u, "dana").await.is_empty());
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

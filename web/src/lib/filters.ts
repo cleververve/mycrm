@@ -56,7 +56,8 @@ const NUMBER: FilterOperator[] = [
   ...EMPTY,
 ];
 
-const DATE: FilterOperator[] = [
+/** Операции над датой; строка фильтров корзины берёт из них свои. */
+export const DATE_OPERATORS: FilterOperator[] = [
   { op: 'eq', label: 'is', input: 'date' },
   { op: 'ne', label: 'is not', input: 'date' },
   { op: 'gt', label: 'is after', input: 'date' },
@@ -80,8 +81,8 @@ const OPERATORS: Record<FieldType, FilterOperator[]> = {
   autonumber: TEXT,
   integer: NUMBER,
   decimal: NUMBER,
-  date: DATE,
-  datetime: DATE,
+  date: DATE_OPERATORS,
+  datetime: DATE_OPERATORS,
   checkbox: [{ op: 'eq', label: 'is', input: 'boolean' }],
   picklist: [
     { op: 'eq', label: 'is', input: 'option' },

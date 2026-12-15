@@ -1,6 +1,8 @@
 // Корзина: порядок и итоги операций над выбранными записями, без React.
 
-import { ApiError, type BinRecord, type ObjectInfo } from '../api';
+import { ApiError, type BinDeleter, type BinQuery, type BinRecord, type ObjectInfo } from '../api';
+import { rowText } from './filterRow';
+import { DATE_OPERATORS, type FilterItem, type FilterOperator } from './filters';
 
 export type BinAction = 'restore' | 'purge';
 
@@ -72,4 +74,120 @@ export function purgeQuestion(records: BinRecord[]): string {
   const details = records.reduce((sum, r) => sum + r.details, 0);
   const together = details === 0 ? '' : ` together with ${details} detail record${details === 1 ? '' : 's'}`;
   return `Delete ${subject(records)} permanently${together}? This cannot be undone.`;
+}
+
+// ---------------------------------------------------------------------------
+// Строка фильтров корзины (docs/recycle-bin-filters.md): ячейки грида → параметры сервера.
+// ---------------------------------------------------------------------------
+
+/** Отбор корзины в параметрах `GET /api/recycle-bin`; нет параметра — нет отбора. */
+export type BinFilter = Pick<BinQuery, 'q' | 'object' | 'deleted_by' | 'deleted_from' | 'deleted_to'>;
+
+/** Операции ячейки «Deleted»: день, после, с, до, по — без «не», пустых и периодов. */
+export const BIN_DATE_OPERATORS: FilterOperator[] = DATE_OPERATORS.filter((o) =>
+  ['eq', 'gt', 'gte', 'lt', 'lte'].includes(o.op),
+);
+
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** День `YYYY-MM-DD`, сдвинутый на `days`. */
+export function shiftDay(day: string, days: number): string {
+  const date = new Date(`${day}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+const list = (value: unknown): string =>
+  Array.isArray(value) ? value.map(String).filter((v) => v !== '').join(',') : '';
+
+/**
+ * Параметры сервера из ячеек строки: Name — вхождение без `*` по краям, Object и Deleted by —
+ * списки через запятую, операция над днём удаления — границы `deleted_from` / `deleted_to`
+ * включительно. Недописанная ячейка (операция без дня) отбора не даёт.
+ */
+export function binFilter(items: readonly FilterItem[]): BinFilter {
+  const filter: BinFilter = {};
+  for (const item of items) {
+    switch (item.field) {
+      case 'name': {
+        const text = typeof item.value === 'string' ? rowText(item.value) : '';
+        if (item.operator === 'contains' && text !== '') filter.q = text;
+        break;
+      }
+      case 'object':
+      case 'deleted_by': {
+        const values = item.operator === 'in' ? list(item.value) : '';
+        if (values !== '') filter[item.field] = values;
+        break;
+      }
+      case 'deleted_date': {
+        const day = typeof item.value === 'string' ? item.value.trim() : '';
+        if (!DAY.test(day)) break;
+        const [from, to] = dayBounds(item.operator, day);
+        // Двух условий у колонки не бывает, но и тогда отбор — их пересечение.
+        if (from !== undefined && (filter.deleted_from === undefined || from > filter.deleted_from)) {
+          filter.deleted_from = from;
+        }
+        if (to !== undefined && (filter.deleted_to === undefined || to < filter.deleted_to)) filter.deleted_to = to;
+        break;
+      }
+    }
+  }
+  return filter;
+}
+
+function dayBounds(operator: string, day: string): [string | undefined, string | undefined] {
+  switch (operator) {
+    case 'eq':
+      return [day, day];
+    case 'gt':
+      return [shiftDay(day, 1), undefined];
+    case 'gte':
+      return [day, undefined];
+    case 'lt':
+      return [undefined, shiftDay(day, -1)];
+    case 'lte':
+      return [undefined, day];
+    default:
+      return [undefined, undefined];
+  }
+}
+
+/** Ключ отбора: другой ключ — другой список корзины. */
+export function binFilterKey(filter: BinFilter): string {
+  const names = ['q', 'object', 'deleted_by', 'deleted_from', 'deleted_to'] as const;
+  return JSON.stringify(names.map((name) => filter[name] ?? null));
+}
+
+export interface BinOption {
+  value: string;
+  label: string;
+}
+
+/** Значения ячейки «Object»: объекты, записи которых пользователь может удалять, по подписи. */
+export function binObjectOptions(objects: ObjectInfo[]): BinOption[] {
+  return binObjects(objects)
+    .map((o) => ({ value: o.name, label: o.label }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/**
+ * Значения ячейки «Deleted by»: первым — сам пользователь с подписью «Me», за ним — кто удалил
+ * видимое в корзине, в порядке сервера (по имени). Выбранный, которого в ответе уже нет (его
+ * записи вернули), остаётся в конце под прежним именем из `seen`.
+ */
+export function deletedByOptions(
+  users: readonly BinDeleter[],
+  me: string | null,
+  chosen: readonly string[],
+  seen: ReadonlyMap<string, string>,
+): BinOption[] {
+  const options: BinOption[] = me === null ? [] : [{ value: me, label: 'Me' }];
+  for (const user of users) {
+    if (user.id !== me) options.push({ value: user.id, label: user.name });
+  }
+  for (const id of chosen) {
+    if (!options.some((o) => o.value === id)) options.push({ value: id, label: seen.get(id) ?? id });
+  }
+  return options;
 }

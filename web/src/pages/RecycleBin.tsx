@@ -1,26 +1,76 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 
-import { DataGrid, type GridColDef, type GridPaginationModel, type GridRowSelectionModel } from '@cleververve/datagrid';
+import {
+  DataGrid,
+  GridFilterInputDate,
+  GridFilterInputValue,
+  type GridColDef,
+  type GridFilterModel,
+  type GridFilterOperator,
+  type GridPaginationModel,
+  type GridRowSelectionModel,
+} from '@cleververve/datagrid';
 
 import { api, type BinRecord } from '../api';
 import { useObjects } from '../App';
+import { EnumFilterInput } from '../components/EnumFilterInput';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { useAsync, useDebounced } from '../hooks';
+import { useAsync } from '../hooks';
 import { formatDateTime } from '../lib/fields';
-import { binObjects, doneText, purgeQuestion, runOnAll, type BinAction, type BinResult } from '../lib/recycleBin';
+import {
+  BIN_DATE_OPERATORS,
+  binFilter,
+  binFilterKey,
+  binObjectOptions,
+  deletedByOptions,
+  doneText,
+  purgeQuestion,
+  runOnAll,
+  type BinAction,
+  type BinResult,
+} from '../lib/recycleBin';
 
 const PAGE_SIZES = [25, 50, 100];
 const DEFAULT_SORT = '-deleted_date';
 const NO_ROWS: BinRecord[] = [];
+const NO_FILTER: GridFilterModel = { items: [] };
+/** Текст в ячейке Name уходит на сервер с той же задержкой, что прежний поиск над таблицей. */
+const TEXT_DELAY_MS = 250;
+
+// Ячейки строки фильтров (docs/recycle-bin-filters.md); отбирает сервер, страница грид не фильтрует.
+const NAME_OPERATORS: GridFilterOperator[] = [
+  {
+    value: 'contains',
+    label: 'contains',
+    hideHeaderFilterMenu: true,
+    InputComponent: GridFilterInputValue,
+    InputComponentProps: { placeholder: 'Name', 'aria-label': 'Filter Name' },
+    getApplyFilterFn: () => null,
+  },
+];
+const LIST_OPERATORS: GridFilterOperator[] = [
+  {
+    value: 'in',
+    label: 'is any of',
+    hideHeaderFilterMenu: true,
+    InputComponent: EnumFilterInput,
+    getApplyFilterFn: () => null,
+  },
+];
+const DATE_OPERATORS: GridFilterOperator[] = BIN_DATE_OPERATORS.map(({ op, label }) => ({
+  value: op,
+  label,
+  InputComponent: GridFilterInputDate,
+  getApplyFilterFn: () => null,
+}));
 
 /** Корзина: удалённые записи всех объектов, которые пользователь вправе вернуть. */
 export function RecycleBin() {
-  const { objects } = useObjects();
-  const available = useMemo(() => binObjects(objects), [objects]);
-  const [object, setObject] = useState('');
-  const [mine, setMine] = useState(false);
-  const [search, setSearch] = useState('');
-  const query = useDebounced(search.trim(), 250);
+  const { objects, me } = useObjects();
+  const objectOptions = useMemo(() => binObjectOptions(objects), [objects]);
+  const [filterModel, setFilterModel] = useState<GridFilterModel>(NO_FILTER);
+  const filter = useMemo(() => binFilter(filterModel.items), [filterModel]);
+  const filterKey = binFilterKey(filter);
   const [sort, setSort] = useState(DEFAULT_SORT);
   const [pagination, setPagination] = useState<GridPaginationModel>({ page: 0, pageSize: 50 });
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -31,15 +81,26 @@ export function RecycleBin() {
   const page = useAsync(
     (signal) =>
       api.listRecycleBin(
-        { limit: pagination.pageSize, offset: pagination.page * pagination.pageSize, sort, q: query, object, mine },
+        { limit: pagination.pageSize, offset: pagination.page * pagination.pageSize, sort, ...filter },
         signal,
       ),
-    [pagination.page, pagination.pageSize, sort, query, object, mine],
+    [pagination.page, pagination.pageSize, sort, filterKey],
   );
   const rows = page.data?.records ?? NO_ROWS;
   const total = page.data?.total ?? 0;
   // Выбрано может быть только то, что видно: с другой страницей выбор начинается заново.
   const chosen = rows.filter((r) => selected.has(r.id));
+
+  // Кто удалял — с сервера; после Restore и Delete permanently список перечитывается.
+  const deleters = useAsync((signal) => api.recycleBinDeletedBy(signal), []);
+  const seenNames = useRef(new Map<string, string>());
+  const chosenDeleters = filter.deleted_by ?? '';
+  const deleterOptions = useMemo(() => {
+    const users = deleters.data?.users ?? [];
+    for (const user of users) seenNames.current.set(user.id, user.name);
+    const chosenIds = chosenDeleters === '' ? [] : chosenDeleters.split(',');
+    return deletedByOptions(users, me?.id ?? null, chosenIds, seenNames.current);
+  }, [deleters.data, me, chosenDeleters]);
 
   const select = (ids: ReadonlySet<string>) => {
     setSelected(ids);
@@ -54,12 +115,14 @@ export function RecycleBin() {
 
   const columns = useMemo<GridColDef<BinRecord>[]>(
     () => [
-      { field: 'name', headerName: 'Name', width: 240 },
+      { field: 'name', headerName: 'Name', flex: 1, minWidth: 200, filterOperators: NAME_OPERATORS },
       {
         field: 'object',
         headerName: 'Object',
-        width: 170,
+        width: 150,
         valueFormatter: (value: unknown) => objects.find((o) => o.name === value)?.label ?? String(value),
+        valueOptions: objectOptions,
+        filterOperators: LIST_OPERATORS,
       },
       {
         field: 'details',
@@ -67,17 +130,26 @@ export function RecycleBin() {
         width: 130,
         type: 'number',
         sortable: false,
+        filterable: false,
         valueFormatter: (value: unknown) => (value === 0 ? '' : String(value)),
       },
-      { field: 'deleted_by', headerName: 'Deleted by', width: 160, valueGetter: (_, row) => row.deleted_by.name },
+      {
+        field: 'deleted_by',
+        headerName: 'Deleted by',
+        width: 160,
+        valueGetter: (_, row) => row.deleted_by.name,
+        valueOptions: deleterOptions,
+        filterOperators: LIST_OPERATORS,
+      },
       {
         field: 'deleted_date',
         headerName: 'Deleted',
         width: 190,
         valueFormatter: (value: unknown) => formatDateTime(value),
+        filterOperators: DATE_OPERATORS,
       },
     ],
-    [objects],
+    [objects, objectOptions, deleterOptions],
   );
   const selectionModel = useMemo<GridRowSelectionModel>(
     () => ({ type: 'include', ids: new Set(rows.filter((r) => selected.has(r.id)).map((r) => r.id)) }),
@@ -87,7 +159,7 @@ export function RecycleBin() {
     () => [{ field: sort.replace(/^-/, ''), sort: sort.startsWith('-') ? ('desc' as const) : ('asc' as const) }],
     [sort],
   );
-  const filtered = object !== '' || mine || query !== '';
+  const filtered = Object.keys(filter).length > 0;
   const localeText = useMemo(
     () => ({ noRowsLabel: filtered ? 'No deleted records match.' : 'The recycle bin is empty.' }),
     [filtered],
@@ -104,6 +176,7 @@ export function RecycleBin() {
     // Те, с которыми не вышло, остаются выбранными.
     setSelected(new Set(outcome.failed.map((f) => f.record.id)));
     setRunning(null);
+    deleters.reload();
     // С последней страницы ушли все записи — показать предыдущую.
     if (outcome.done.length === rows.length && pagination.page > 0) {
       setPagination((p) => ({ ...p, page: p.page - 1 }));
@@ -118,18 +191,6 @@ export function RecycleBin() {
     <div className="page list-page">
       <header className="page-header">
         <h1>Recycle Bin</h1>
-        <input
-          type="search"
-          className="search"
-          placeholder="Search by name…"
-          aria-label="Search by name"
-          value={search}
-          disabled={running !== null}
-          onChange={(e) => {
-            setSearch(e.target.value);
-            restart();
-          }}
-        />
         <button
           type="button"
           className="primary"
@@ -147,34 +208,6 @@ export function RecycleBin() {
         </button>
       </header>
       <div className="view-bar">
-        <select
-          aria-label="Object"
-          value={object}
-          disabled={running !== null}
-          onChange={(e) => {
-            setObject(e.target.value);
-            restart();
-          }}
-        >
-          <option value="">All objects</option>
-          {available.map((o) => (
-            <option key={o.name} value={o.name}>
-              {o.label}
-            </option>
-          ))}
-        </select>
-        <select
-          aria-label="Deleted by"
-          value={mine ? 'me' : ''}
-          disabled={running !== null}
-          onChange={(e) => {
-            setMine(e.target.value === 'me');
-            restart();
-          }}
-        >
-          <option value="">Deleted by anyone</option>
-          <option value="me">Deleted by me</option>
-        </select>
         <span className="hint">Detail records are restored and deleted together with their master record.</span>
       </div>
       {confirming && (
@@ -205,7 +238,7 @@ export function RecycleBin() {
           </ul>
         </div>
       )}
-      <ErrorBanner error={page.error} />
+      <ErrorBanner error={page.error ?? deleters.error} />
       <div className="grid-box">
         <DataGrid<BinRecord>
           rows={rows}
@@ -223,6 +256,15 @@ export function RecycleBin() {
             select(new Set(listed.filter((id) => model.ids.has(id) === (model.type === 'include'))));
           }}
           disableColumnFilter
+          headerFilters
+          filterMode="server"
+          filterModel={filterModel}
+          onFilterModelChange={(next) => {
+            const changed = binFilterKey(binFilter(next.items)) !== filterKey;
+            setFilterModel(next);
+            if (changed) restart();
+          }}
+          filterDebounceMs={TEXT_DELAY_MS}
           sortingMode="server"
           sortModel={sortModel}
           onSortModelChange={([next]) => {

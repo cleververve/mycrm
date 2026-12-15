@@ -213,7 +213,7 @@ async fn import_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<St
 }
 
 /// Id записи: 18 латинских букв и цифр (домен `crm.record_id`).
-fn is_record_id(text: &str) -> bool {
+pub(crate) fn is_record_id(text: &str) -> bool {
     text.len() == 18 && text.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -358,7 +358,7 @@ fn days_in_month(year: u32, month: u32) -> u32 {
 }
 
 /// Год, месяц и день из `YYYY-MM-DD` или `DD.MM.YYYY`.
-fn date_parts(text: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn date_parts(text: &str) -> Option<(u32, u32, u32)> {
     let number = |part: &str, len: std::ops::RangeInclusive<usize>| {
         (len.contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse::<u32>().ok()).flatten()
     };

@@ -1,7 +1,19 @@
 import { describe, expect, it } from 'vitest';
 
 import { ApiError, type BinRecord, type ObjectInfo } from '../api';
-import { binObjects, doneText, inOrder, purgeQuestion, runOnAll } from './recycleBin';
+import {
+  BIN_DATE_OPERATORS,
+  binFilter,
+  binFilterKey,
+  binObjectOptions,
+  binObjects,
+  deletedByOptions,
+  doneText,
+  inOrder,
+  purgeQuestion,
+  runOnAll,
+  shiftDay,
+} from './recycleBin';
 
 function record(name: string, deleted_date: string, details = 0): BinRecord {
   return { id: name, name, object: 'account', deleted_by: { id: 'u', name: 'Dana' }, deleted_date, details };
@@ -69,4 +81,118 @@ describe('texts', () => {
 it('binObjects keeps the objects whose records the user may delete', () => {
   const object = (name: string, del: boolean) => ({ name, permissions: { read: true, delete: del } }) as ObjectInfo;
   expect(binObjects([object('account', true), object('lead', false)]).map((o) => o.name)).toEqual(['account']);
+});
+
+describe('binFilter', () => {
+  const cell = (field: string, operator: string, value?: unknown) => ({ field, operator, value });
+
+  it('searches Name without * and spaces at the edges', () => {
+    expect(binFilter([cell('name', 'contains', '  *acme*  ')])).toEqual({ q: 'acme' });
+    expect(binFilter([cell('name', 'contains', '**a*b**')])).toEqual({ q: 'a*b' });
+    expect(binFilter([cell('name', 'contains', ' * ')])).toEqual({});
+    expect(binFilter([cell('name', 'contains', '')])).toEqual({});
+    expect(binFilter([cell('name', 'contains')])).toEqual({});
+  });
+
+  it('joins chosen objects and users with commas', () => {
+    expect(binFilter([cell('object', 'in', ['account', 'lead'])])).toEqual({ object: 'account,lead' });
+    expect(binFilter([cell('deleted_by', 'in', ['005A', '005B'])])).toEqual({ deleted_by: '005A,005B' });
+    expect(binFilter([cell('object', 'in', [])])).toEqual({});
+    expect(binFilter([cell('deleted_by', 'in')])).toEqual({});
+  });
+
+  it('turns the day operations into inclusive bounds', () => {
+    const date = (operator: string) => binFilter([cell('deleted_date', operator, '2026-03-01')]);
+    expect(date('eq')).toEqual({ deleted_from: '2026-03-01', deleted_to: '2026-03-01' });
+    expect(date('gt')).toEqual({ deleted_from: '2026-03-02' });
+    expect(date('gte')).toEqual({ deleted_from: '2026-03-01' });
+    expect(date('lt')).toEqual({ deleted_to: '2026-02-28' });
+    expect(date('lte')).toEqual({ deleted_to: '2026-03-01' });
+  });
+
+  it('waits for a whole day', () => {
+    for (const value of [undefined, '', '2026-3-1', 'today', { period: 'last_n_days' }]) {
+      expect(binFilter([cell('deleted_date', 'eq', value)])).toEqual({});
+    }
+  });
+
+  it('combines the cells and keeps the narrowest bounds', () => {
+    const items = [
+      cell('name', 'contains', 'a'),
+      cell('object', 'in', ['account']),
+      cell('deleted_date', 'gte', '2026-01-10'),
+      cell('deleted_date', 'lte', '2026-01-20'),
+      cell('deleted_date', 'gt', '2026-01-05'),
+      cell('details', 'eq', '1'),
+    ];
+    expect(binFilter(items)).toEqual({
+      q: 'a',
+      object: 'account',
+      deleted_from: '2026-01-10',
+      deleted_to: '2026-01-20',
+    });
+  });
+
+  it('gives a key that changes with the filter only', () => {
+    expect(binFilterKey({ q: 'a', object: 'lead' })).toBe(binFilterKey({ object: 'lead', q: 'a' }));
+    expect(binFilterKey({ q: 'a' })).not.toBe(binFilterKey({ object: 'a' }));
+    expect(binFilterKey({})).toBe(binFilterKey(binFilter([cell('name', 'contains', '*')])));
+  });
+});
+
+it('shiftDay crosses months, years and leap days', () => {
+  expect(shiftDay('2026-03-01', -1)).toBe('2026-02-28');
+  expect(shiftDay('2024-03-01', -1)).toBe('2024-02-29');
+  expect(shiftDay('2026-12-31', 1)).toBe('2027-01-01');
+  expect(shiftDay('2026-01-01', -1)).toBe('2025-12-31');
+});
+
+it('the date cell offers is, after, on or after, before, on or before', () => {
+  expect(BIN_DATE_OPERATORS.map((o) => o.label)).toEqual([
+    'is',
+    'is after',
+    'is on or after',
+    'is before',
+    'is on or before',
+  ]);
+});
+
+it('binObjectOptions offers the objects the user may delete, by label', () => {
+  const object = (name: string, label: string, del: boolean) =>
+    ({ name, label, permissions: { read: true, delete: del } }) as ObjectInfo;
+  const objects = [object('lead', 'Lead', true), object('account', 'Account', true), object('role', 'Role', false)];
+  expect(binObjectOptions(objects)).toEqual([
+    { value: 'account', label: 'Account' },
+    { value: 'lead', label: 'Lead' },
+  ]);
+});
+
+describe('deletedByOptions', () => {
+  const users = [
+    { id: '005B', name: 'Bob' },
+    { id: '005M', name: 'Mia' },
+    { id: '005Z', name: 'zed' },
+  ];
+
+  it('puts the user first as Me, the others in the server order', () => {
+    expect(deletedByOptions(users, '005M', [], new Map())).toEqual([
+      { value: '005M', label: 'Me' },
+      { value: '005B', label: 'Bob' },
+      { value: '005Z', label: 'zed' },
+    ]);
+  });
+
+  it('offers Me even when the user deleted nothing', () => {
+    expect(deletedByOptions([], '005M', [], new Map())).toEqual([{ value: '005M', label: 'Me' }]);
+  });
+
+  it('keeps a chosen user who is gone from the answer under the name seen before', () => {
+    const seen = new Map([['005Q', 'Quinn']]);
+    expect(deletedByOptions(users.slice(0, 1), '005M', ['005Q', '005B', '005X'], seen)).toEqual([
+      { value: '005M', label: 'Me' },
+      { value: '005B', label: 'Bob' },
+      { value: '005Q', label: 'Quinn' },
+      { value: '005X', label: '005X' },
+    ]);
+  });
 });

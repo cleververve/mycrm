@@ -82,6 +82,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/records/{object}/{id}/undelete", post(records::undelete))
         .route("/api/records/{object}/{id}/history", get(history::list))
         .route("/api/recycle-bin", get(recycle_bin::list))
+        .route("/api/recycle-bin/deleted-by", get(recycle_bin::deleted_by))
         .route("/api/leads/{id}/convert", post(leads::convert))
         .route("/api/names", post(records::names))
         .route("/api/search", get(search::search))

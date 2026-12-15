@@ -148,9 +148,21 @@ export interface BinQuery {
   /** `name`, `object`, `deleted_by` или `deleted_date`; с минусом впереди — по убыванию. */
   sort?: string;
   q?: string;
+  /** Имена объектов через запятую. */
   object?: string;
   /** Только удалённые самим пользователем. */
   mine?: boolean;
+  /** Id удаливших через запятую. */
+  deleted_by?: string;
+  /** Дни `YYYY-MM-DD` включительно, по часовому поясу клиента. */
+  deleted_from?: string;
+  deleted_to?: string;
+}
+
+/** Пользователь, удаливший что-то из того, что видно в корзине. */
+export interface BinDeleter {
+  id: string;
+  name: string;
 }
 
 /** Импорт CSV: `insert` — каждая строка создаёт запись, `upsert` — строка с Id меняет её. */
@@ -845,6 +857,10 @@ export const api = {
     const suffix = params.size > 0 ? `?${params}` : '';
     return request<BinList>('GET', `/recycle-bin${suffix}`, undefined, signal);
   },
+
+  /** Кто удалил записи, видимые пользователю в корзине, по имени. */
+  recycleBinDeletedBy: (signal?: AbortSignal) =>
+    request<{ users: BinDeleter[] }>('GET', '/recycle-bin/deleted-by', undefined, signal),
 
   /** Возвращает запись из корзины. */
   undeleteRecord: (object: string, id: string) =>

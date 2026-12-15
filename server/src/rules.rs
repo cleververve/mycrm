@@ -178,7 +178,7 @@ const MAX_ZONES: usize = 1000;
 
 /// Пояс, если база его знает, иначе UTC: незнакомый пояс клиента не должен
 /// ломать сохранение записей.
-async fn known_zone<'a>(conn: &mut PgConnection, zone: &'a str) -> Result<&'a str, ApiError> {
+pub(crate) async fn known_zone<'a>(conn: &mut PgConnection, zone: &'a str) -> Result<&'a str, ApiError> {
     if zone == "UTC" {
         return Ok(zone);
     }
