@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import {
   DataGrid,
@@ -24,10 +24,12 @@ import {
   binObjectOptions,
   deletedByOptions,
   doneText,
+  listAfterRun,
   purgeQuestion,
   runOnAll,
   type BinAction,
   type BinResult,
+  type BinView,
 } from '../lib/recycleBin';
 
 const PAGE_SIZES = [25, 50, 100];
@@ -57,10 +59,11 @@ const LIST_OPERATORS: GridFilterOperator[] = [
     getApplyFilterFn: () => null,
   },
 ];
-const DATE_OPERATORS: GridFilterOperator[] = BIN_DATE_OPERATORS.map(({ op, label }) => ({
+const DELETED_OPERATORS: GridFilterOperator[] = BIN_DATE_OPERATORS.map(({ op, label }) => ({
   value: op,
   label,
   InputComponent: GridFilterInputDate,
+  InputComponentProps: { 'aria-label': 'Filter Deleted' },
   getApplyFilterFn: () => null,
 }));
 
@@ -94,13 +97,26 @@ export function RecycleBin() {
   // Кто удалял — с сервера; после Restore и Delete permanently список перечитывается.
   const deleters = useAsync((signal) => api.recycleBinDeletedBy(signal), []);
   const seenNames = useRef(new Map<string, string>());
-  const chosenDeleters = filter.deleted_by ?? '';
-  const deleterOptions = useMemo(() => {
-    const users = deleters.data?.users ?? [];
-    for (const user of users) seenNames.current.set(user.id, user.name);
-    const chosenIds = chosenDeleters === '' ? [] : chosenDeleters.split(',');
-    return deletedByOptions(users, me?.id ?? null, chosenIds, seenNames.current);
-  }, [deleters.data, me, chosenDeleters]);
+  const deleterUsers = deleters.data?.users;
+  useEffect(() => {
+    for (const user of deleterUsers ?? []) seenNames.current.set(user.id, user.name);
+  }, [deleterUsers]);
+  // Выбранные, которых в ответе уже нет: только они зависят от выбора, поэтому колонки
+  // не пересобираются на каждый флажок.
+  const missingDeleters = (filter.deleted_by ?? '')
+    .split(',')
+    .filter((id) => id !== '' && id !== me?.id && !deleterUsers?.some((u) => u.id === id))
+    .join(',');
+  const deleterOptions = useMemo(
+    () =>
+      deletedByOptions(
+        deleterUsers ?? [],
+        me?.id ?? null,
+        missingDeleters === '' ? [] : missingDeleters.split(','),
+        seenNames.current,
+      ),
+    [deleterUsers, me, missingDeleters],
+  );
 
   const select = (ids: ReadonlySet<string>) => {
     setSelected(ids);
@@ -146,7 +162,7 @@ export function RecycleBin() {
         headerName: 'Deleted',
         width: 190,
         valueFormatter: (value: unknown) => formatDateTime(value),
-        filterOperators: DATE_OPERATORS,
+        filterOperators: DELETED_OPERATORS,
       },
     ],
     [objects, objectOptions, deleterOptions],
@@ -165,7 +181,13 @@ export function RecycleBin() {
     [filtered],
   );
 
+  // Что показано сейчас: операция идёт долго, а отбор и страницу за это время могут сменить.
+  const view: BinView = { filterKey, sort, page: pagination.page, pageSize: pagination.pageSize };
+  const viewRef = useRef(view);
+  viewRef.current = view;
+
   const run = async (action: BinAction) => {
+    const started = viewRef.current;
     setRunning(action);
     setConfirming(false);
     setResult(null);
@@ -177,12 +199,10 @@ export function RecycleBin() {
     setSelected(new Set(outcome.failed.map((f) => f.record.id)));
     setRunning(null);
     deleters.reload();
-    // С последней страницы ушли все записи — показать предыдущую.
-    if (outcome.done.length === rows.length && pagination.page > 0) {
-      setPagination((p) => ({ ...p, page: p.page - 1 }));
-    } else {
-      page.reload();
-    }
+    // С последней страницы ушли все записи — показать предыдущую. Сменился вид — новый запрос уже идёт.
+    const next = listAfterRun(started, viewRef.current, outcome.done.length, rows.length);
+    if (next === 'back') setPagination((p) => (p.page > 0 ? { ...p, page: p.page - 1 } : p));
+    else if (next === 'reload') page.reload();
   };
 
   const busy = running !== null || page.loading;

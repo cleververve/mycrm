@@ -21,6 +21,7 @@ pub mod script;
 pub mod search;
 pub mod source;
 pub mod triggers;
+pub mod values;
 pub mod views;
 
 use axum::Router;

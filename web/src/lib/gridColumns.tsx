@@ -106,6 +106,7 @@ function rowFilterOperators(field: FieldMeta, available: FieldMeta[]): GridFilte
       case 'date':
         // Периоды — в панели: ячейке хватает места только на день.
         operator.InputComponent = input === 'none' ? undefined : GridFilterInputDate;
+        operator.InputComponentProps = { 'aria-label': `Filter ${field.label}` };
         break;
       default:
         operator.InputComponent = filterInput(input, field);

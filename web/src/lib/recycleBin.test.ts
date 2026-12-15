@@ -10,6 +10,7 @@ import {
   deletedByOptions,
   doneText,
   inOrder,
+  listAfterRun,
   purgeQuestion,
   runOnAll,
   shiftDay,
@@ -186,6 +187,13 @@ describe('deletedByOptions', () => {
     expect(deletedByOptions([], '005M', [], new Map())).toEqual([{ value: '005M', label: 'Me' }]);
   });
 
+  it('has no Me when the user is unknown, and still lists the others and the chosen', () => {
+    expect(deletedByOptions(users.slice(0, 1), null, ['005X'], new Map())).toEqual([
+      { value: '005B', label: 'Bob' },
+      { value: '005X', label: '005X' },
+    ]);
+  });
+
   it('keeps a chosen user who is gone from the answer under the name seen before', () => {
     const seen = new Map([['005Q', 'Quinn']]);
     expect(deletedByOptions(users.slice(0, 1), '005M', ['005Q', '005B', '005X'], seen)).toEqual([
@@ -194,5 +202,29 @@ describe('deletedByOptions', () => {
       { value: '005Q', label: 'Quinn' },
       { value: '005X', label: '005X' },
     ]);
+  });
+});
+
+describe('listAfterRun', () => {
+  const view = { filterKey: 'k', sort: '-deleted_date', page: 2, pageSize: 50 };
+
+  it('steps back when everything went from the last page and the view is the same', () => {
+    expect(listAfterRun(view, { ...view }, 3, 3)).toBe('back');
+  });
+
+  it('reloads the same page when some records stay or the page is the first', () => {
+    expect(listAfterRun(view, { ...view }, 2, 3)).toBe('reload');
+    const first = { ...view, page: 0 };
+    expect(listAfterRun(first, { ...first }, 3, 3)).toBe('reload');
+  });
+
+  it('does nothing when the filter was typed during the run: the page was reset, a new query runs itself', () => {
+    expect(listAfterRun(view, { ...view, filterKey: 'other', page: 0 }, 3, 3)).toBe('none');
+  });
+
+  it('does nothing when the sort, the page or the page size changed', () => {
+    expect(listAfterRun(view, { ...view, sort: 'name', page: 0 }, 3, 3)).toBe('none');
+    expect(listAfterRun(view, { ...view, page: 1 }, 3, 3)).toBe('none');
+    expect(listAfterRun(view, { ...view, pageSize: 25 }, 3, 3)).toBe('none');
   });
 });

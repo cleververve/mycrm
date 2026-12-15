@@ -4960,7 +4960,10 @@ async fn binned_in(u: &Users, who: &str, zone: Option<&str>, query: &str) -> Vec
     let uri = format!("/api/recycle-bin{query}");
     let (status, _, bin) = call_with(&u.app, "GET", &uri, None, &headers).await;
     assert_eq!(status, StatusCode::OK, "{query}: {bin}");
-    bin["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect()
+    let names: Vec<String> =
+        bin["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(bin["total"], names.len(), "{who} {zone:?} {query}");
+    names
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -5022,6 +5025,46 @@ async fn recycle_bin_filters_by_days_in_the_client_time_zone(db: PgPool) {
         let path = format!("recycle-bin?{query}");
         assert_eq!(u.refused("root", "GET", &path, None, "invalid_value").await, field, "{query}");
     }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recycle_bin_day_filter_follows_a_short_dst_day(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    // Берлин 2026-03-29 — 23 часа: с 2026-03-28 23:00 UTC до 2026-03-29 22:00 UTC (не включая).
+    let moments = [
+        ("before", "2026-03-28 22:59:59+00"),
+        ("first", "2026-03-28 23:00:00+00"),
+        ("midday", "2026-03-29 12:00:00+00"),
+        ("last", "2026-03-29 21:59:59+00"),
+        ("after", "2026-03-29 22:00:00+00"),
+    ];
+    for (name, at) in moments {
+        let id = u.create("root", "account", json!({ "name": name })).await;
+        u.ok("root", "DELETE", &format!("records/account/{id}"), None).await;
+        // Время удаления — время последнего изменения удалённой записи.
+        let mut tx = db.begin().await.unwrap();
+        // Триггеры не пускают правку удалённой записи: на время правки они отключены.
+        sqlx::query("SET LOCAL session_replication_role = replica").execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE crm.account SET last_modified_date = $2::timestamptz WHERE id = $1")
+            .bind(&id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let berlin = Some("Europe/Berlin");
+    let sorted = async |zone, query: &str| {
+        let mut names = binned_in(&u, "root", zone, query).await;
+        names.sort();
+        names
+    };
+    assert_eq!(
+        sorted(berlin, "?deleted_from=2026-03-29&deleted_to=2026-03-29").await,
+        ["first", "last", "midday"]
+    );
+    assert_eq!(sorted(berlin, "?deleted_to=2026-03-28").await, ["before"]);
+    assert_eq!(sorted(berlin, "?deleted_from=2026-03-30").await, ["after"]);
 }
 
 /// Кто удалил записи из корзины пользователя: Id по порядку ответа.

@@ -153,6 +153,30 @@ function dayBounds(operator: string, day: string): [string | undefined, string |
   }
 }
 
+/** Что показывает страница корзины: от этого зависит, какой список запрошен. */
+export interface BinView {
+  filterKey: string;
+  sort: string;
+  page: number;
+  pageSize: number;
+}
+
+/**
+ * Что делать со списком после Restore / Delete permanently, которое шло, пока пользователь мог
+ * менять отбор, порядок и страницу. `back` — с последней страницы ушли все записи, показать
+ * предыдущую; `reload` — перечитать ту же страницу; `none` — вид сменился, и новый запрос уже
+ * идёт сам: сдвиг по устаревшему номеру страницы дал бы страницу −1, а перечитывание — лишний запрос.
+ */
+export function listAfterRun(started: BinView, now: BinView, done: number, shown: number): 'back' | 'reload' | 'none' {
+  const same =
+    started.filterKey === now.filterKey &&
+    started.sort === now.sort &&
+    started.page === now.page &&
+    started.pageSize === now.pageSize;
+  if (!same) return 'none';
+  return done === shown && now.page > 0 ? 'back' : 'reload';
+}
+
 /** Ключ отбора: другой ключ — другой список корзины. */
 export function binFilterKey(filter: BinFilter): string {
   const names = ['q', 'object', 'deleted_by', 'deleted_from', 'deleted_to'] as const;

@@ -14,7 +14,7 @@ use sqlx::AssertSqlSafe;
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
-use crate::import::{date_parts, is_record_id};
+use crate::values::{date_parts, is_record_id};
 use crate::meta::{load_object, quote_ident};
 use crate::records::page_bounds;
 use crate::rules::{self, ClientTimeZone};
@@ -127,7 +127,10 @@ pub async fn list(
     let search = params.q.as_deref().map(str::trim).unwrap_or("");
     let deleted_by = split_list(params.deleted_by.as_deref());
     if let Some(bad) = deleted_by.iter().find(|id| !is_record_id(id)) {
-        return Err(ApiError::bad_request("invalid_value", format!("deleted_by: \"{bad}\" is not a user id"))
+        // Значение из запроса не повторяется целиком: длина сообщения не зависит от него.
+        let shown: String = bad.chars().take(40).collect();
+        let ellipsis = if shown.len() < bad.len() { "…" } else { "" };
+        return Err(ApiError::bad_request("invalid_value", format!("deleted_by: \"{shown}{ellipsis}\" is not a user id"))
             .with_field("deleted_by"));
     }
     let from = day(params.deleted_from.as_deref(), "deleted_from")?;
