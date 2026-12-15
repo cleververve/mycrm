@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import {
@@ -23,6 +23,8 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { ListSettings } from '../components/ListSettings';
 import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
+import { downloadCsv } from '../lib/csv';
+import { EXPORT_LIMIT, exportFileName, exportList } from '../lib/csvExport';
 import { lookupIds } from '../lib/fields';
 import { rowProblem } from '../lib/filterRow';
 import {
@@ -305,6 +307,42 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     [sort],
   );
   const rows = page.data?.list.records ?? [];
+
+  /** Выгрузка идёт: сколько записей получено из скольких; итог — сообщение или ошибка. */
+  const [exporting, setExporting] = useState<{ done: number; total: number } | null>(null);
+  const [exported, setExported] = useState<{ notice: string | null; error: Error | null } | null>(null);
+  // Ушли со списка — выгрузка прерывается, файл не скачивается.
+  const exportAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => exportAbort.current?.abort(), []);
+  const exportCsv = async () => {
+    const controller = new AbortController();
+    exportAbort.current = controller;
+    setExporting({ done: 0, total: page.data?.list.total ?? 0 });
+    setExported(null);
+    const shownFields = visible.flatMap((name) => available.find((f) => f.name === name) ?? []);
+    try {
+      const result = await exportList(
+        object,
+        { sort, q: query, filter, include },
+        shownFields,
+        (done, total) => setExporting({ done, total }),
+        controller.signal,
+      );
+      downloadCsv(exportFileName(object), result.csv);
+      setExported({
+        notice:
+          result.total > result.exported
+            ? `The list has ${result.total.toLocaleString()} records; the file has the first ${EXPORT_LIMIT.toLocaleString()}.`
+            : null,
+        error: null,
+      });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setExported({ notice: null, error: error instanceof Error ? error : new Error(String(error)) });
+    } finally {
+      if (!controller.signal.aborted) setExporting(null);
+    }
+  };
   const chips = filterChips(shown, available, rowShown ? visible : []);
 
   return (
@@ -341,6 +379,16 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
           <button type="button" aria-haspopup="dialog" onClick={() => apiRef.current?.showFilterPanel()}>
             Filters{filter.conditions.length > 0 && ` (${filter.conditions.length})`}
           </button>
+        )}
+        <button type="button" disabled={exporting !== null} onClick={() => void exportCsv()}>
+          {exporting
+            ? `Exporting${exporting.total > 0 ? ` ${Math.round((exporting.done / Math.min(exporting.total, EXPORT_LIMIT)) * 100)}%` : ''}…`
+            : 'Export'}
+        </button>
+        {(describe.permissions.create || describe.permissions.edit) && (
+          <Link className="button" to={`/o/${object}/import`}>
+            Import
+          </Link>
         )}
         {describe.permissions.create && (
           <Link className="button primary" to={`/o/${object}/new`}>
@@ -426,7 +474,12 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
           })}
         </ul>
       )}
-      <ErrorBanner error={page.error} />
+      {exported?.notice && (
+        <p className="notice" role="status">
+          {exported.notice}
+        </p>
+      )}
+      <ErrorBanner error={page.error ?? exported?.error ?? null} />
       <div className="grid-box">
         <DataGrid<RecordData>
           apiRef={apiRef}

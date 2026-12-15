@@ -149,6 +149,22 @@ export interface BinQuery {
   mine?: boolean;
 }
 
+/** Импорт CSV: `insert` — каждая строка создаёт запись, `upsert` — строка с Id меняет её. */
+export type ImportMode = 'insert' | 'upsert';
+
+/** Пачка строк импорта: текст ячеек по API-именам полей (docs/csv-import-export.md). */
+export interface ImportRequest {
+  mode: ImportMode;
+  /** Пояс, в котором читается дата со временем без пояса. */
+  time_zone: string;
+  rows: Record<string, string>[];
+}
+
+/** Итог строки импорта. */
+export type ImportResult =
+  | { id: string; action: 'created' | 'updated' | 'unchanged' }
+  | { error: { code: string; message: string; field: string | null } };
+
 export interface RecordName {
   name: string;
   object: string;
@@ -653,6 +669,10 @@ export const api = {
     const suffix = params.size > 0 ? `?${params}` : '';
     return request<RecordList>('GET', `/records/${enc(object)}${suffix}`, undefined, signal);
   },
+
+  /** Пачка строк импорта CSV: по итогу на строку, в том же порядке. */
+  importRecords: (object: string, body: ImportRequest, signal?: AbortSignal) =>
+    request<{ results: ImportResult[] }>('POST', `/records/${enc(object)}/import`, body, signal),
 
   getRecord: (object: string, id: string, signal?: AbortSignal) =>
     request<RecordData>('GET', `/records/${enc(object)}/${enc(id)}`, undefined, signal),

@@ -9,6 +9,7 @@ pub mod access;
 pub mod auth;
 pub mod error;
 pub mod filter;
+pub mod import;
 pub mod layouts;
 pub mod leads;
 pub mod meta;
@@ -68,6 +69,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/objects/{object}/views", get(views::list).post(views::create))
         .route("/api/objects/{object}/views/{id}", put(views::replace).delete(views::delete))
         .route("/api/records/{object}", get(records::list).post(records::create))
+        .route("/api/records/{object}/import", post(import::import))
         .route(
             "/api/records/{object}/{id}",
             get(records::get_one).patch(records::update).delete(records::delete),

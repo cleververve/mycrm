@@ -1631,3 +1631,28 @@ fieldset.events > label {
   outline: 2px dashed var(--accent);
   outline-offset: -2px;
 }
+
+/* --- Импорт CSV ------------------------------------------------------------ */
+
+.import-page.narrow {
+  max-width: 900px;
+}
+
+.import-mapping select {
+  min-width: 16em;
+}
+
+.import-mapping td.hint {
+  overflow-wrap: anywhere;
+}
+
+.import-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.import-progress progress {
+  flex: 1;
+}

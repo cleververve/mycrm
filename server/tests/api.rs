@@ -4711,3 +4711,302 @@ async fn recycle_bin_refusals_are_explained(db: PgPool) {
     let text = message("DELETE", format!("records/pricebook_entry/{entry}?permanent=true"), "record_in_use").await;
     assert!(text.contains("can only stay in the recycle bin"), "{text}");
 }
+
+// ---------------------------------------------------------------------------
+// Импорт CSV (docs/csv-import-export.md)
+// ---------------------------------------------------------------------------
+
+/// Объект `gizmo` с полями всех типов, которые приводит импорт.
+async fn gizmo(u: &Users) {
+    u.ok("root", "POST", "objects", Some(json!({ "name": "gizmo", "label": "Gizmo" }))).await;
+    let fields = [
+        json!({ "name": "qty", "type": "integer", "label": "Quantity" }),
+        json!({ "name": "price", "type": "decimal", "label": "Price", "precision": 8, "scale": 2 }),
+        json!({ "name": "active", "type": "checkbox", "label": "Active" }),
+        json!({ "name": "made", "type": "date", "label": "Made" }),
+        json!({ "name": "seen", "type": "datetime", "label": "Seen" }),
+        json!({ "name": "kind", "type": "picklist", "label": "Kind" }),
+        json!({ "name": "tags", "type": "multipicklist", "label": "Tags" }),
+        json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" }),
+        json!({ "name": "code", "type": "text", "label": "Code", "length": 5 }),
+    ];
+    for body in fields {
+        u.ok("root", "POST", "objects/gizmo/fields", Some(body)).await;
+    }
+    let values = json!([{ "value": "a", "label": "Alpha" }, { "value": "b", "label": "Beta" },
+                        { "value": "old", "label": "Old", "active": false }, { "value": "dash", "label": "-Dash" }]);
+    u.ok("root", "PUT", "objects/gizmo/fields/kind/picklist-values", Some(values.clone())).await;
+    let mut tags = values;
+    tags[1]["default"] = json!(true);
+    u.ok("root", "PUT", "objects/gizmo/fields/tags/picklist-values", Some(tags)).await;
+}
+
+async fn import(u: &Users, who: &str, object: &str, mode: &str, rows: Value) -> Vec<Value> {
+    let body = json!({ "mode": mode, "time_zone": "Europe/Moscow", "rows": rows });
+    let answer = u.ok(who, "POST", &format!("records/{object}/import"), Some(body)).await;
+    answer["results"].as_array().unwrap().clone()
+}
+
+/// Код и поле ошибки строки импорта.
+fn row_error(result: &Value) -> (&str, &str) {
+    let error = &result["error"];
+    assert!(error.is_object(), "not an error: {result}");
+    (error["code"].as_str().unwrap(), error["field"].as_str().unwrap_or(""))
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_converts_cells_row_by_row(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.create("root", "account", json!({ "name": "Twin" })).await;
+    u.create("root", "account", json!({ "name": "twin" })).await;
+    let plus = u.create("root", "account", json!({ "name": "+7 Group" })).await;
+
+    let results = import(&u, "root", "gizmo", "insert", json!([
+        { "name": "Full", "qty": "1 200", "price": "1 234,5", "active": "yes", "made": "05.03.2024",
+          "seen": "2026-12-15 09:30", "kind": "beta", "tags": "Alpha; b; alpha", "account_id": " acme ",
+          "code": "'=1+2" },
+        { "name": "Bad qty", "qty": "many" },
+        { "name": "Inactive", "kind": "Old" },
+        { "name": "No account", "account_id": "Globex" },
+        { "name": "Twin", "account_id": "TWIN" },
+        { "name": "Long", "code": "abcdef" },
+        { "name": "Too big", "price": "1000000" },
+        { "name": "By id", "account_id": acme, "made": "", "seen": "2026-12-15T09:30:00Z", "active": "0" },
+        { "name": "Bad date", "made": "31.02.2024" },
+        // Так экспорт выгружает «формулы»: апостроф снимается у ссылок и пиклистов тоже.
+        { "name": "Escaped", "account_id": "'+7 Group", "kind": "'-Dash", "tags": "'-Dash; Beta", "code": " ab " },
+        { "name": "Bad zone", "seen": "2026-12-15 09:30" },
+    ])).await;
+    assert_eq!(results.len(), 11);
+    assert_eq!(results[0]["action"], "created", "{:?}", results[0]);
+    assert_eq!(row_error(&results[1]), ("invalid_value", "qty"));
+    assert_eq!(row_error(&results[2]), ("invalid_value", "kind"));
+    assert_eq!(row_error(&results[3]), ("invalid_reference", "account_id"));
+    assert_eq!(row_error(&results[4]), ("ambiguous_reference", "account_id"));
+    assert_eq!(row_error(&results[5]), ("invalid_value", "code"));
+    assert_eq!(row_error(&results[6]), ("invalid_value", "price"));
+    assert_eq!(results[7]["action"], "created", "{:?}", results[7]);
+    assert_eq!(row_error(&results[8]), ("invalid_value", "made"));
+    let escaped = u.ok("root", "GET", &format!("records/gizmo/{}", results[9]["id"].as_str().unwrap()), None).await;
+    assert_eq!(escaped["account_id"], plus.as_str());
+    assert_eq!((&escaped["kind"], &escaped["tags"]), (&json!("dash"), &json!(["dash", "b"])));
+    // Текст — как есть, с пробелами по краям.
+    assert_eq!(escaped["code"], " ab ");
+    assert_eq!(results[10]["action"], "created");
+
+    let full = u.ok("root", "GET", &format!("records/gizmo/{}", results[0]["id"].as_str().unwrap()), None).await;
+    assert_eq!(full["qty"], 1200);
+    assert_eq!(full["price"], json!(1234.5));
+    assert_eq!(full["active"], true);
+    assert_eq!(full["made"], "2024-03-05");
+    assert_eq!(full["kind"], "b");
+    assert_eq!(full["tags"], json!(["a", "b"]));
+    assert_eq!(full["account_id"], acme.as_str());
+    assert_eq!(full["code"], "=1+2");
+    // Время без пояса — в поясе из запроса (Москва, UTC+3).
+    let seen: String = sqlx::query_scalar("SELECT seen::text FROM crm.gizmo WHERE name = 'Full'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let utc: String = sqlx::query_scalar("SELECT ($1::timestamptz AT TIME ZONE 'UTC')::text")
+        .bind(&seen)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(utc, "2026-12-15 06:30:00");
+
+    let by_id = u.ok("root", "GET", &format!("records/gizmo/{}", results[7]["id"].as_str().unwrap()), None).await;
+    assert_eq!(by_id["account_id"], acme.as_str());
+    assert_eq!(by_id["active"], false);
+    assert_eq!(by_id["made"], Value::Null);
+    // Умолчание пиклиста ставится, как в форме новой записи.
+    assert_eq!(by_id["tags"], json!(["b"]));
+    assert_eq!(by_id["kind"], Value::Null);
+    // Плохие строки не сохранились.
+    assert_eq!(u.listed("root", "gizmo").await, vec!["Bad zone", "By id", "Escaped", "Full"]);
+
+    // Неизвестный базе пояс — ошибка только строк со временем без пояса.
+    let body = json!({ "mode": "insert", "time_zone": "Mars/Base",
+                       "rows": [{ "name": "Zoned", "seen": "2026-12-15 09:30" }, { "name": "Plain" }] });
+    let results = u.ok("root", "POST", "records/gizmo/import", Some(body)).await["results"].clone();
+    assert_eq!(row_error(&results[0]), ("invalid_value", "seen"));
+    assert_eq!(results[1]["action"], "created");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_upserts_by_id(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    let first = u.create("root", "gizmo", json!({ "name": "First", "qty": 1, "code": "A" })).await;
+    let second = u.create("root", "gizmo", json!({ "name": "Second", "qty": 2 })).await;
+
+    let results = import(&u, "root", "gizmo", "upsert", json!([
+        { "id": first, "name": "First!", "qty": "", "code": "B" },
+        { "id": second, "name": "", "qty": "" },
+        { "id": "", "name": "Third", "qty": "3" },
+        { "name": "Fourth" },
+        { "id": "001000000000000XYZ", "name": "Ghost" },
+        { "id": "not an id", "name": "Ghost" },
+        // Мульти-пиклист из одних разделителей — значения нет: поле не очищается.
+        { "id": second, "tags": " ; " },
+    ])).await;
+    assert_eq!(results[6]["action"], "unchanged", "{:?}", results[6]);
+    assert_eq!(results[0]["action"], "updated", "{:?}", results[0]);
+    assert_eq!(results[1], json!({ "id": second, "action": "unchanged" }));
+    assert_eq!(results[2]["action"], "created");
+    assert_eq!(results[3]["action"], "created");
+    assert_eq!(row_error(&results[4]), ("not_found", "id"));
+    assert_eq!(row_error(&results[5]), ("not_found", "id"));
+    let updated = u.ok("root", "GET", &format!("records/gizmo/{first}"), None).await;
+    // Пустая ячейка поле не меняет.
+    assert_eq!((&updated["name"], &updated["qty"], &updated["code"]), (&json!("First!"), &json!(1), &json!("B")));
+
+    // Ошибки сопоставления отказывают всему запросу.
+    let refuse = |body: Value, code: &'static str| {
+        let u = &u;
+        async move { u.refused("root", "POST", "records/gizmo/import", Some(body), code).await }
+    };
+    let field = refuse(json!({ "mode": "insert", "rows": [{ "id": first, "name": "X" }] }), "read_only_field").await;
+    assert_eq!(field, "id");
+    let field = refuse(json!({ "mode": "upsert", "rows": [{ "nope": "X" }] }), "unknown_field").await;
+    assert_eq!(field, "nope");
+    refuse(json!({ "mode": "upsert", "rows": [{ "created_date": "2026-01-01" }] }), "read_only_field").await;
+    refuse(json!({ "mode": "merge", "rows": [{ "name": "X" }] }), "invalid_body").await;
+    refuse(json!({ "mode": "insert", "rows": [] }), "invalid_body").await;
+    let many: Vec<Value> = (0..201).map(|i| json!({ "name": format!("N{i}") })).collect();
+    refuse(json!({ "mode": "insert", "rows": many }), "invalid_body").await;
+    refuse(json!({ "mode": "insert", "rows": [{ "qty": 5 }] }), "invalid_body").await;
+    assert_eq!(u.listed("root", "gizmo").await.len(), 4);
+
+    // Права — как у обычного сохранения: роль dana объект не видит вовсе.
+    u.refused("dana", "POST", "records/gizmo/import", Some(json!({ "mode": "insert", "rows": [{ "name": "D" }] })), "forbidden")
+        .await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_respects_record_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.share("account", "private").await;
+    let hidden = u.create("root", "account", json!({ "name": "Hidden" })).await;
+    let own = u.create("dana", "account", json!({ "name": "Own" })).await;
+
+    let missing = "001000000000000XYZ";
+    let results = import(&u, "dana", "contact", "insert", json!([
+        { "last_name": "One", "account_id": "own" },
+        { "last_name": "Two", "account_id": "Hidden" },
+        { "last_name": "Three", "account_id": hidden },
+        { "last_name": "Four", "account_id": missing },
+        // Ошибка самой базы (NOT NULL) прерывает транзакцию; точка сохранения её возвращает.
+        { "first_name": "No last name" },
+        { "last_name": "Five" },
+    ])).await;
+    assert_eq!(results[0]["action"], "created", "{:?}", results[0]);
+    assert_eq!(row_error(&results[1]), ("invalid_reference", "account_id"));
+    assert_eq!(row_error(&results[2]), ("invalid_reference", "account_id"));
+    // Невидимая запись и несуществующая дают один и тот же ответ.
+    let message = |r: &Value, id: &str| r["error"]["message"].as_str().unwrap().replace(id, "<id>");
+    assert_eq!(message(&results[2], &hidden), message(&results[3], missing));
+    assert_eq!(row_error(&results[4]), ("required_field", "last_name"));
+    assert_eq!(results[5]["action"], "created", "{:?}", results[5]);
+    let contact = u.ok("dana", "GET", &format!("records/contact/{}", results[0]["id"].as_str().unwrap()), None).await;
+    assert_eq!(contact["account_id"], own.as_str());
+
+    let results = import(&u, "dana", "account", "upsert", json!([
+        { "id": hidden, "name": "Mine now" },
+        { "id": own, "name": "Own!" },
+    ])).await;
+    assert_eq!(row_error(&results[0]).0, "not_found");
+    assert_eq!(results[1]["action"], "updated");
+
+    // Пользователь в ссылке — по имени или логину.
+    let results = import(&u, "root", "account", "upsert", json!([{ "id": own, "owner_id": "ROOT" }])).await;
+    assert_eq!(results[0]["action"], "updated", "{:?}", results[0]);
+    let account = u.ok("root", "GET", &format!("records/account/{own}"), None).await;
+    assert_eq!(account["owner_id"], u.ids["root"].as_str());
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_runs_triggers_and_rolls_back_failed_rows(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    add_trigger(&u, "gizmo", "Default code", "before insert", "if (record.code === null) record.code = 'NEW';").await;
+    add_trigger(
+        &u,
+        "gizmo",
+        "Audit",
+        "after insert",
+        "db.insert('account', { name: 'Audit ' + record.name }); if (record.qty === 13) fail('unlucky', 'qty');",
+    )
+    .await;
+
+    let results = import(&u, "root", "gizmo", "insert", json!([
+        { "name": "Lucky", "qty": "7" },
+        { "name": "Unlucky", "qty": "13" },
+    ])).await;
+    assert_eq!(results[0]["action"], "created");
+    assert_eq!(row_error(&results[1]), ("trigger_rejected", "qty"));
+    let lucky = u.ok("root", "GET", &format!("records/gizmo/{}", results[0]["id"].as_str().unwrap()), None).await;
+    assert_eq!(lucky["code"], "NEW");
+    // Запись, сделанная триггером отклонённой строки, откатилась вместе с ней.
+    assert_eq!(u.listed("root", "account").await, vec!["Audit Lucky"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_checks_dependent_picklists(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    // Kind зависит от флажка Active: при true — только Alpha, при false — только Beta.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)").execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE crm.field SET controlling_field = 'active' WHERE object_rel = 'crm.gizmo'::regclass AND column_name = 'kind'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO crm.picklist_dependency VALUES ('crm.gizmo', 'kind', 'true', 'a'), ('crm.gizmo', 'kind', 'false', 'b')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    // Умолчание Alpha ставится, только где оно разрешено.
+    u.ok("root", "PUT", "objects/gizmo/fields/kind/picklist-values",
+        Some(json!([{ "value": "a", "label": "Alpha", "default": true }, { "value": "b", "label": "Beta" }]))).await;
+    let existing = u.create("root", "gizmo", json!({ "name": "On", "active": true, "kind": "a" })).await;
+
+    let results = import(&u, "root", "gizmo", "upsert", json!([
+        { "name": "Default off", "kind": "Beta" },
+        { "name": "Default off, Alpha", "kind": "Alpha" },
+        { "name": "On", "active": "yes", "kind": "Alpha" },
+        { "id": existing, "kind": "Beta" },
+        { "id": existing, "active": "no", "kind": "Beta" },
+        // Kind теперь Beta: включить флажок нельзя — оставшийся Kind при нём недопустим.
+        { "id": existing, "active": "yes" },
+        { "id": existing, "active": "no" },
+    ])).await;
+    assert_eq!(row_error(&results[5]), ("invalid_value", "kind"));
+    assert_eq!(results[6]["action"], "updated", "{:?}", results[6]);
+    assert_eq!(results[0]["action"], "created", "{:?}", results[0]);
+    assert_eq!(row_error(&results[1]), ("invalid_value", "kind"));
+    assert_eq!(results[2]["action"], "created", "{:?}", results[2]);
+    assert_eq!(row_error(&results[3]), ("invalid_value", "kind"));
+    assert_eq!(results[4]["action"], "updated", "{:?}", results[4]);
+
+    let results = import(&u, "root", "gizmo", "insert", json!([
+        { "name": "Defaults on", "active": "yes" },
+        { "name": "Defaults off" },
+    ])).await;
+    let kinds: Vec<Value> = created_kinds(&u, &results).await;
+    assert_eq!(kinds, vec![json!("a"), Value::Null]);
+}
+
+async fn created_kinds(u: &Users, results: &[Value]) -> Vec<Value> {
+    let mut kinds = Vec::new();
+    for result in results {
+        let id = result["id"].as_str().unwrap_or_else(|| panic!("not created: {result}"));
+        kinds.push(u.ok("root", "GET", &format!("records/gizmo/{id}"), None).await["kind"].clone());
+    }
+    kinds
+}

@@ -8,6 +8,7 @@ import './styles.css';
 import { AdminOnly, App, Home } from './App';
 import { ChangePassword } from './pages/ChangePassword';
 import { ConvertLead } from './pages/ConvertLead';
+import { ImportPage } from './pages/ImportPage';
 import { LayoutPage } from './pages/LayoutPage';
 import { RecordList } from './pages/RecordList';
 import { RecordPage } from './pages/RecordPage';
@@ -27,6 +28,7 @@ createRoot(document.getElementById('root')!).render(
           <Route index element={<Home />} />
           <Route path="o/:object" element={<RecordList />} />
           <Route path="o/:object/new" element={<RecordPage />} />
+          <Route path="o/:object/import" element={<ImportPage />} />
           <Route path="o/:object/:id" element={<RecordPage />} />
           <Route path="o/lead/:id/convert" element={<ConvertLead />} />
           <Route element={<AdminOnly />}>
