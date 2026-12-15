@@ -143,6 +143,11 @@ impl From<sqlx::Error> for ApiError {
                 // unique_violation. Дубль своего ключа (External ID) поле и сообщение
                 // получают в records.rs (`end_keyed_write`): там есть соединение.
                 "23505" => return ApiError::conflict("duplicate_value", message),
+                // deadlock_detected, serialization_failure: параллельная запись столкнулась
+                // с другой (например, импорты с одними ключами в разном порядке).
+                "40P01" | "40001" => {
+                    return ApiError::conflict("conflict", "the save collided with another one; try again");
+                }
                 // duplicate_table, duplicate_column
                 "42P07" | "42701" => return ApiError::conflict("already_exists", message),
                 // undefined_table: ссылка на несуществующий объект

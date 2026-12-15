@@ -305,11 +305,14 @@ async fn end_keyed_write<T>(
     let Some(index) = index else { return Err(error.into()) };
     sqlx::query("ROLLBACK TO SAVEPOINT external_id_write").execute(&mut *conn).await?;
     sqlx::query("RELEASE SAVEPOINT external_id_write").execute(&mut *conn).await?;
-    // Имя индекса ключа однозначно называет таблицу и колонку (crm.external_id_index_name).
+    // Колонку называет сам индекс (crm.external_id_index), а не его имя: после
+    // pg_dump/restore имена и номера колонок расходятся.
     let column: Option<String> = sqlx::query_scalar(
-        "SELECT column_name FROM crm.field
-          WHERE object_rel = $1::regclass AND is_external_id
-            AND crm.external_id_index_name(object_rel, column_name) = $2",
+        "SELECT f.column_name FROM crm.field f
+           JOIN pg_class t ON t.oid = f.object_rel
+           JOIN pg_class ic ON ic.relnamespace = t.relnamespace AND ic.relname = $2
+          WHERE f.object_rel = $1::regclass AND f.is_external_id
+            AND crm.external_id_index(f.object_rel, f.column_name) = ic.oid",
     )
     .bind(obj.table())
     .bind(&index)
@@ -317,6 +320,17 @@ async fn end_keyed_write<T>(
     .await?;
     let Some(field) = column.as_deref().and_then(|c| obj.field(c)) else { return Err(error.into()) };
     Err(duplicate_key(conn, obj, field, body, id).await?)
+}
+
+/// Равенство значений ключа так, как его видит уникальный индекс: текст — без учёта
+/// регистра и пробелов по краям, целое — как есть. Совпадает с выражением индекса и
+/// проверки дублей в crm.set_field_external_id (migrations/0027_external_id.sql).
+pub fn key_equals(field_type: &str, left: &str, right: &str) -> String {
+    if field_type == "text" {
+        format!("lower(btrim({left})) = lower(btrim({right}))")
+    } else {
+        format!("{left} = {right}")
+    }
 }
 
 /// Ошибка «ключ уже занят»: значение, которое пытались записать, и где лежит запись
@@ -329,11 +343,7 @@ async fn duplicate_key(
     id: Option<&str>,
 ) -> Result<ApiError, ApiError> {
     let column = quote_ident(&field.name);
-    let matches = if field.field_type == "text" {
-        format!("lower(btrim(o.{column})) = lower(btrim(r.{column}))")
-    } else {
-        format!("o.{column} = r.{column}")
-    };
+    let matches = key_equals(&field.field_type, &format!("o.{column}"), &format!("r.{column}"));
     let sql = format!(
         "SELECT r.{column}::text, o.is_deleted
            FROM jsonb_populate_record(NULL::{view}, $1) r

@@ -21,24 +21,56 @@ COMMENT ON COLUMN crm.field.is_external_id IS
     'Поле — свой ключ записи (External ID): уникально без учёта регистра и пробелов по краям; меняется только через crm.set_field_external_id.';
 
 -- ---------------------------------------------------------------------------
--- Индекс ключа: <таблица>_<номер колонки>_extid. Номер колонки, а не имя:
--- <таблица>_<колонка> разных объектов может совпасть (account + y_x и
--- account_y + x), а номер — число без подчёркиваний, так что имя однозначно
--- делится на таблицу и колонку. Таблица — не длиннее 40 знаков (create_object),
--- номер — не больше 1600, поэтому до предела Postgres в 63 байта имя не
--- обрезается. Суффикс _extid не встречается у других индексов и ограничений
--- (_idx, _trgm, _key, _pkey, _check).
+-- Индекс ключа: уникальный индекс на таблице объекта с именем на _extid.
+-- Колонку индекса определяет сам индекс (pg_depend), а не его имя: после
+-- pg_dump/restore номера колонок (attnum) перенумеровываются, а имена индексов
+-- остаются, и имя с номером указывало бы на чужое поле. Имя — только для людей:
+-- <таблица>_<номер колонки>[_<счётчик>]_extid; если оно занято чем-то в схеме
+-- (таблицей, представлением, индексом), берётся следующий счётчик. Суффикс
+-- _extid не встречается у других индексов и ограничений (_idx, _trgm, _key,
+-- _pkey, _check).
 --
--- По имени индекса из ответа базы на нарушение уникальности сервер находит
--- поле-ключ (server/src/records.rs).
+-- По нарушенному индексу сервер находит поле-ключ тем же crm.external_id_index
+-- (server/src/records.rs).
 -- ---------------------------------------------------------------------------
 
-CREATE FUNCTION crm.external_id_index_name(p_rel regclass, p_column text) RETURNS text
+-- Индекс ключа на колонке: уникальный, с суффиксом _extid, зависит от этой колонки
+-- (для lower(btrim(c)) запись в pg_depend тоже есть). Нет индекса — NULL.
+CREATE FUNCTION crm.external_id_index(p_rel regclass, p_column text) RETURNS oid
 LANGUAGE sql STABLE AS $$
-    SELECT c.relname || '_' || a.attnum || '_extid'
+    SELECT i.indexrelid
+      FROM pg_index i
+      JOIN pg_class ic ON ic.oid = i.indexrelid
+      JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid
+                      AND d.refclassid = 'pg_class'::regclass AND d.refobjid = i.indrelid
+      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = d.refobjsubid AND NOT a.attisdropped
+     WHERE i.indrelid = p_rel AND i.indisunique AND ic.relname LIKE '%\_extid'
+       AND a.attname = p_column
+     ORDER BY i.indexrelid
+     LIMIT 1
+$$;
+
+-- Свободное имя для нового индекса ключа.
+CREATE FUNCTION crm.external_id_index_name(p_rel regclass, p_column text) RETURNS text
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_table text;
+    v_space oid;
+    v_num   smallint;
+    v_name  text;
+    v_n     integer := 0;
+BEGIN
+    SELECT c.relname, c.relnamespace, a.attnum INTO STRICT v_table, v_space, v_num
       FROM pg_class c
       JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = p_column AND NOT a.attisdropped
-     WHERE c.oid = p_rel
+     WHERE c.oid = p_rel;
+    LOOP
+        v_name := v_table || '_' || v_num || CASE WHEN v_n = 0 THEN '' ELSE '_' || v_n END || '_extid';
+        EXIT WHEN NOT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace = v_space AND relname = v_name);
+        v_n := v_n + 1;
+    END LOOP;
+    RETURN v_name;
+END;
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -84,11 +116,9 @@ BEGIN
     SELECT n.nspname INTO STRICT v_schema
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE c.oid = p_object;
-    v_index := crm.external_id_index_name(p_object, p_column);
-    -- Индекс именно этой таблицы с этим именем.
-    SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
-                    WHERE i.indrelid = p_object AND ic.relname = v_index)
-      INTO v_exists;
+    -- Индекс этой колонки определяется по зависимости, а не по имени.
+    SELECT ic.relname INTO v_index FROM pg_class ic WHERE ic.oid = crm.external_id_index(p_object, p_column);
+    v_exists := v_index IS NOT NULL;
 
     IF NOT p_on THEN
         IF f.is_external_id THEN
@@ -117,6 +147,7 @@ BEGIN
     EXECUTE format(
         'SELECT k, count(*) FROM (SELECT %s AS k FROM %s WHERE %I IS NOT NULL) d
           GROUP BY k HAVING count(*) > 1 ORDER BY count(*) DESC, k LIMIT 1',
+        -- Ключ «как видит индекс»: см. records::key_equals (server/src/records.rs).
         CASE WHEN f.type = 'text' THEN format('lower(btrim(%I))', p_column) ELSE format('%I::text', p_column) END,
         p_object, p_column)
        INTO v_value, v_count;
@@ -124,7 +155,8 @@ BEGIN
         RAISE EXCEPTION '% share "%"; make the values unique first', crm.counted(v_count, 'record'), v_value
             USING HINT = 'duplicate_key', COLUMN = 'external_id';
     END IF;
-    EXECUTE format('CREATE UNIQUE INDEX %I ON %s (%s)', v_index, p_object,
+    -- Выражение — то же, что в records::key_equals (server/src/records.rs).
+    EXECUTE format('CREATE UNIQUE INDEX %I ON %s (%s)', crm.external_id_index_name(p_object, p_column), p_object,
                    CASE WHEN f.type = 'text' THEN format('lower(btrim(%I))', p_column) ELSE format('%I', p_column) END);
 END;
 $$;

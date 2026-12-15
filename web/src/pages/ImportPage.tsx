@@ -98,6 +98,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
   const [matchBy, setMatchBy] = useState('');
   const keys = externalIdFields(describe);
   const key = mode === 'upsert' && matchBy !== '' ? matchBy : null;
+  const keyLabel = describe.fields.find((f) => f.name === key)?.label ?? key;
   const [mapping, setMapping] = useState<Target[]>([]);
   const [run, setRun] = useState<Run | null>(null);
   const cancelled = useRef(false);
@@ -300,7 +301,8 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                   disabled={running}
                   onChange={() => chooseMode('upsert')}
                 />
-                Create and update records: a row with an Id updates that record, a row without one creates a new record
+                Create and update records: a row with {key === null ? 'an Id' : `a matching ${keyLabel}`} updates that
+                record, a row without one creates a new record
               </label>
               {mode === 'upsert' && keys.length > 0 && (
                 <div className="match-by">

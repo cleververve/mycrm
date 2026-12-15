@@ -274,15 +274,10 @@ async fn create_row(conn: &mut PgConnection, ctx: &mut Context<'_>, values: Map<
     Ok(json!({ "id": record["id"], "action": "created" }))
 }
 
-/// Сравнение колонки-ключа `t.<column>` с параметром `$<n>` так же, как его видит
-/// уникальный индекс: текст — без учёта регистра и пробелов по краям.
+/// Сравнение колонки-ключа `t.<column>` с параметром `$<n>`; как видит индекс — `records::key_equals`.
 fn key_matches(column: &str, field_type: &str, n: usize) -> String {
-    let column = quote_ident(column);
-    if field_type == "text" {
-        format!("lower(btrim(t.{column})) = lower(btrim(${n}::text))")
-    } else {
-        format!("t.{column} = ${n}::bigint")
-    }
+    let cast = if field_type == "text" { "text" } else { "bigint" };
+    crate::records::key_equals(field_type, &format!("t.{}", quote_ident(column)), &format!("${n}::{cast}"))
 }
 
 /// Запись строки по значению ключа `key`, уже приведённому к типу поля. Ищется без

@@ -7014,7 +7014,7 @@ async fn key_index(db: &PgPool, object: &str, column: &str) -> Option<String> {
            FROM pg_index i
            JOIN pg_class ic ON ic.oid = i.indexrelid
           WHERE i.indrelid = ('crm.' || $1)::regclass AND i.indisunique
-            AND ic.relname = crm.external_id_index_name(('crm.' || $1)::regclass, $2)",
+            AND ic.oid = crm.external_id_index(('crm.' || $1)::regclass, $2)",
     )
     .bind(object)
     .bind(column)
@@ -7095,7 +7095,7 @@ async fn external_id_flag_is_chosen_per_field(db: PgPool) {
     assert_eq!(external_ids(&described), ["qty", "code"]);
     assert!(key_index(&db, "gizmo", "sku").await.is_none());
     // Выключение — без индекса уникальности нет.
-    u.create("root", "gizmo", json!({ "name": "S1", "sku": "x" })).await;
+    let s1 = u.create("root", "gizmo", json!({ "name": "S1", "sku": "x" })).await;
     u.create("root", "gizmo", json!({ "name": "S2", "sku": " X" })).await;
     external_id(&u, "gizmo", "sku", false).await;
 
@@ -7107,6 +7107,10 @@ async fn external_id_flag_is_chosen_per_field(db: PgPool) {
     u.ok("root", "DELETE", &format!("records/gizmo/{s2}"), None).await;
     let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/sku", body(true), "duplicate_key").await;
     assert_eq!(message, "2 records share \"x\"; make the values unique first");
+    // Дубль "x" убран, остался "y": одна из двух записей в корзине, и она тоже считается.
+    u.ok("root", "PATCH", &format!("records/gizmo/{s1}"), Some(json!({ "sku": "x1" }))).await;
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/sku", body(true), "duplicate_key").await;
+    assert_eq!(message, "2 records share \"y\"; make the values unique first");
     assert_eq!(u.refused("root", "PATCH", "objects/gizmo/fields/sku", body(true), "duplicate_key").await, "external_id");
     let described = u.ok("root", "GET", "objects/gizmo", None).await;
     assert_eq!(external_ids(&described), ["qty", "code"]);
@@ -7131,9 +7135,9 @@ async fn external_id_flag_is_chosen_per_field(db: PgPool) {
 
     // Удалённое поле уносит индекс.
     let index_name: String =
-        sqlx::query_scalar("SELECT crm.external_id_index_name('crm.gizmo', 'code')").fetch_one(&db).await.unwrap();
+        sqlx::query_scalar("SELECT crm.external_id_index('crm.gizmo', 'code')::regclass::text").fetch_one(&db).await.unwrap();
     u.ok("root", "DELETE", "objects/gizmo/fields/code", None).await;
-    let left: bool = sqlx::query_scalar("SELECT to_regclass('crm.' || $1) IS NOT NULL")
+    let left: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
         .bind(&index_name)
         .fetch_one(&db)
         .await
@@ -7170,7 +7174,13 @@ async fn external_id_duplicates_are_refused_on_save(db: PgPool) {
     // Возврат из корзины в дубль не упирается.
     u.ok("root", "POST", &format!("records/gizmo/{first}/undelete"), None).await;
 
-    // Прочие нарушения уникальности — как раньше.
+    // Прочие нарушения уникальности — как раньше, и на объекте с ключом (свой text-ключ у app_user).
+    u.ok("root", "POST", "objects/app_user/fields", Some(json!({ "name": "badge", "type": "text", "label": "Badge" }))).await;
+    external_id(&u, "app_user", "badge", true).await;
+    let (_, answer) = u.call("root", "POST", "records/app_user", Some(json!({ "name": "Root 3", "username": "root", "badge": "b-1" }))).await;
+    assert_eq!(error_code(&answer), "duplicate_value");
+    assert_eq!(answer["error"]["field"], Value::Null);
+    external_id(&u, "app_user", "badge", false).await;
     let (_, answer) = u.call("root", "POST", "records/app_user", Some(json!({ "name": "Root 2", "username": "root" }))).await;
     assert_eq!(error_code(&answer), "duplicate_value");
     assert_eq!(answer["error"]["field"], Value::Null);
@@ -7187,6 +7197,47 @@ async fn external_id_duplicates_are_refused_on_save(db: PgPool) {
     let (_, answer) = u.call("root", "POST", "records/account", Some(json!({ "name": "Acme" }))).await;
     assert_eq!(error_code(&answer), "trigger_rejected");
     assert_eq!(answer["error"]["message"], "duplicate_value|another record already has this Code: \"B-1\"");
+}
+
+/// Индекс ключа находят по зависимости от колонки, а не по имени: имя, чужое и не
+/// совпадающее с номером колонки (как после pg_dump/restore), ничего не ломает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn external_id_index_is_found_by_its_column_not_its_name(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    external_id(&u, "gizmo", "code", true).await;
+    external_id(&u, "gizmo", "qty", true).await;
+    // Имена индексов меняются местами: каждый называется как индекс другой колонки.
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT ic.relname::text FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+          WHERE i.indrelid = 'crm.gizmo'::regclass AND ic.relname LIKE '%\\_extid' ORDER BY ic.relname",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(names.len(), 2, "{names:?}");
+    sqlx::query(sqlx::AssertSqlSafe(format!("ALTER INDEX crm.{} RENAME TO tmp_swap", names[0]))).execute(&db).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("ALTER INDEX crm.{} RENAME TO {}", names[1], names[0]))).execute(&db).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("ALTER INDEX crm.tmp_swap RENAME TO {}", names[1]))).execute(&db).await.unwrap();
+
+    u.create("root", "gizmo", json!({ "name": "First", "code": "A-1", "qty": 1 })).await;
+    let (status, answer) = u.call("root", "POST", "records/gizmo", Some(json!({ "name": "Dup", "code": "a-1", "qty": 2 }))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["field"], "code", "{answer}");
+    let (_, answer) = u.call("root", "POST", "records/gizmo", Some(json!({ "name": "Dup", "code": "B-1", "qty": 1 }))).await;
+    assert_eq!(answer["error"]["field"], "qty", "{answer}");
+
+    // Выключение снимает индекс именно этой колонки; другой остаётся.
+    external_id(&u, "gizmo", "code", false).await;
+    assert!(key_index(&db, "gizmo", "code").await.is_none());
+    assert!(key_index(&db, "gizmo", "qty").await.is_some());
+    // Включение ставит индекс снова под свободным именем, даже если нужное занято (здесь — таблицей).
+    let taken: String = sqlx::query_scalar("SELECT crm.external_id_index_name('crm.gizmo', 'code')").fetch_one(&db).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TABLE crm.{taken} (id int)"))).execute(&db).await.unwrap();
+    external_id(&u, "gizmo", "code", true).await;
+    assert!(key_index(&db, "gizmo", "code").await.is_some());
+    let (_, answer) = u.call("root", "POST", "records/gizmo", Some(json!({ "name": "Dup", "code": " A-1 " }))).await;
+    assert_eq!(answer["error"]["field"], "code", "{answer}");
 }
 
 async fn import_by_key(u: &Users, who: &str, object: &str, key: &str, rows: Value) -> Vec<Value> {
