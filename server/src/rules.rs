@@ -1,9 +1,9 @@
 //! Правила проверки записей (MC-6, `docs/validation-rules.md`): условие ошибки в
 //! формате фильтра списка и сообщение.
 //!
-//! Проверяют их операции [`crate::records`] сразу после записи в базу и до
-//! after-триггеров: сработало правило — операция возвращает ошибку, и вызвавший
-//! откатывает её вместе со всем, что успели сделать before-триггеры. Поля
+//! Проверяет их пакетное сохранение ([`crate::batch`]) сразу после записи в базу и
+//! до after-триггеров, одним запросом на все записанные записи: сработало правило —
+//! запись получает ошибку, её запись откатывается, остальные пишутся заново. Поля
 //! связанных записей правило видит независимо от прав пользователя.
 
 use std::sync::Arc;
@@ -143,31 +143,21 @@ pub async fn failures(
     Ok(found)
 }
 
-/// Значения записи до правки для [`check`]; `None` — у объекта нет действующих
-/// правил, проверять нечего.
-pub async fn snapshot(
+/// Значения записей до правки для [`failures`]: Id → JSON строки из базы как есть.
+/// `None` — у объекта нет действующих правил, проверять нечего.
+pub async fn snapshots(
     conn: &mut PgConnection,
     run: &mut Run,
     obj: &ObjectMeta,
-    id: &str,
-) -> Result<Option<String>, ApiError> {
+    ids: &[String],
+) -> Result<Option<std::collections::HashMap<String, String>>, ApiError> {
     if active_rules(conn, run, obj).await?.is_empty() {
         return Ok(None);
     }
-    let sql = format!("SELECT to_jsonb(t)::text FROM {} t WHERE t.id = $1", obj.view());
-    Ok(sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(&mut *conn).await?)
-}
-
-/// Проверяет одну сохранённую запись: сработали правила — ошибка со всеми их сообщениями.
-pub async fn check(
-    conn: &mut PgConnection,
-    run: &mut Run,
-    obj: &ObjectMeta,
-    id: &str,
-    old: Option<&str>,
-) -> Result<(), ApiError> {
-    let errors = failures(conn, run, obj, &[Saved { id, old }]).await?.pop().unwrap_or_default();
-    if errors.is_empty() { Ok(()) } else { Err(ApiError::several("validation_failed", errors)) }
+    let sql = format!("SELECT t.id::text, to_jsonb(t)::text FROM {} t WHERE t.id = ANY($1)", obj.view());
+    let rows: Vec<(String, String)> =
+        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(ids).fetch_all(&mut *conn).await?;
+    Ok(Some(rows.into_iter().collect()))
 }
 
 /// Пояса, о которых база уже ответила, знает ли она их: заголовок шлёт каждый

@@ -185,6 +185,26 @@ export type ImportResult =
   | { id: string; action: 'created' | 'updated' | 'unchanged' }
   | { error: { code: string; message: string; field: string | null } };
 
+/** Пакетное сохранение (docs/bulk-save.md): запись с `id` меняется, без него создаётся. */
+export interface BatchRequest {
+  /** Первая же ошибка отменяет всю пачку (`rolled_back` у остальных); по умолчанию сохраняется всё, что можно. */
+  all_or_none?: boolean;
+  /** От 1 до 200 записей; значения — как в `createRecord`/`updateRecord`. */
+  records: Record<string, unknown>[];
+}
+
+/** Итог записи пачки; ошибка устроена как тело обычной ошибки ответа. */
+export type BatchResult =
+  | { id: string; action: 'created' | 'updated' }
+  | {
+      error: {
+        code: string;
+        message: string;
+        field: string | null;
+        errors?: FieldError[];
+      };
+    };
+
 export interface RecordName {
   name: string;
   object: string;
@@ -623,6 +643,8 @@ export interface ConvertLeadResult {
 }
 
 export type TriggerTiming = 'before' | 'after';
+/** `record` — для каждой записи пачки, `batch` — один раз на всю пачку (`records`). */
+export type TriggerScope = 'record' | 'batch';
 export type TriggerEvent = 'insert' | 'update' | 'delete' | 'undelete';
 
 /** Пользовательский триггер: код, который сервер выполняет при операциях с записями. */
@@ -631,6 +653,7 @@ export interface TriggerInput {
   active: boolean;
   timing: TriggerTiming;
   events: TriggerEvent[];
+  scope: TriggerScope;
   /** Порядок среди триггеров объекта: меньшие — раньше. */
   order: number;
   source: string;
@@ -665,6 +688,8 @@ export interface TriggerTest {
   id?: string;
   timing: TriggerTiming;
   event: TriggerEvent;
+  /** Пакетный черновик получает `records` из одной записи-образца. */
+  scope: TriggerScope;
   source: string;
   record_id?: string;
   values?: Record<string, unknown>;
@@ -830,6 +855,10 @@ export const api = {
   /** Пачка строк импорта CSV: по итогу на строку, в том же порядке. */
   importRecords: (object: string, body: ImportRequest, signal?: AbortSignal) =>
     request<{ results: ImportResult[] }>('POST', `/records/${enc(object)}/import`, body, signal),
+
+  /** Пакетное сохранение: по итогу на запись, в том же порядке. */
+  saveRecords: (object: string, body: BatchRequest) =>
+    request<{ results: BatchResult[] }>('POST', `/records/${enc(object)}/batch`, body).then((r) => r.results),
 
   getRecord: (object: string, id: string, signal?: AbortSignal) =>
     request<RecordData>('GET', `/records/${enc(object)}/${enc(id)}`, undefined, signal),

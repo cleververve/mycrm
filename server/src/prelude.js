@@ -23,6 +23,7 @@
       const error = new Error(answer.error.message);
       error.code = answer.error.code;
       error.field = answer.error.field;
+      if (answer.error.index !== null && answer.error.index !== undefined) error.index = answer.error.index;
       // Отказ вложенного триггера остаётся отказом, а не ошибкой этого скрипта.
       if (error.code === 'trigger_rejected') error.rejected = { message: error.message, field: null };
       error.nested = error.code === 'trigger_failed';
@@ -62,16 +63,17 @@
 
   const fetched = (record, object) => wrap(record, object, null, `use db.update('${object}', id, values)`);
 
+  // Пакетный триггер (`scope: 'batch'`) получает все записи пачки разом: `records`.
+  const batch = input.scope === 'batch';
   const saving = input.writable ? new Set(input.writable) : null;
-  const record = wrap(
-    input.record,
-    input.object,
-    saving,
-    input.timing === 'after' ? 'the record is already saved, use db.update' : 'the record is being deleted',
-  );
+  const whyNot = input.timing === 'after' ? 'the record is already saved, use db.update' : 'the record is being deleted';
+  const sources = batch ? input.records : [input.record];
   // Значения до скрипта: массивы он может менять на месте.
-  const initial = Object.fromEntries(Object.entries(input.record).map(([name, value]) => [name, toJson(value)]));
-  const old = wrap(input.old, input.object, null, 'these are the previous values');
+  const initial = sources.map((source) =>
+    Object.fromEntries(Object.entries(source).map(([name, value]) => [name, toJson(value)])),
+  );
+  const wrapped = sources.map((source) => wrap(source, input.object, saving, whyNot));
+  const previous = (values) => wrap(values, input.object, null, 'these are the previous values');
 
   /** `where` — равенство полей, `filter` — условия в формате фильтров списка. */
   const selection = (options = {}) => {
@@ -92,32 +94,69 @@
     };
   };
 
+  // Массив в db.insert / db.update — одна пачка: всё или ничего, ошибка называет `index`.
   const db = Object.freeze({
     get: (object, id) => fetched(call({ op: 'get', object, id }), object),
     query: (object, options) =>
       call({ op: 'query', object, ...selection(options) }).map((found) => fetched(found, object)),
     count: (object, options) => call({ op: 'count', object, ...selection(options) }),
-    insert: (object, values) => fetched(call({ op: 'insert', object, values }), object),
-    update: (object, id, values) => fetched(call({ op: 'update', object, id, values }), object),
+    insert: (object, values) => {
+      const saved = call({ op: 'insert', object, values });
+      return Array.isArray(values) ? saved.map((one) => fetched(one, object)) : fetched(saved, object);
+    },
+    update: (object, id, values) =>
+      Array.isArray(id)
+        ? call({ op: 'update', object, values: id }).map((one) => fetched(one, object))
+        : fetched(call({ op: 'update', object, id, values }), object),
     delete: (object, id) => {
       call({ op: 'delete', object, id });
     },
   });
 
-  const fail = (message, field) => {
+  const needsMessage = (message) => {
     if (typeof message !== 'string' || message.trim() === '') throw new TypeError('fail() needs a message');
-    if (field !== undefined && field !== null && !Object.hasOwn(input.record, field)) {
+  };
+  const knownField = (source, field) => {
+    if (field !== undefined && field !== null && !Object.hasOwn(source, field)) {
       throw new TypeError(`fail(): unknown field "${field}"`);
     }
+  };
+  const differs = (source, before, field) => {
+    if (!Object.hasOwn(source, field)) throw new TypeError(`changed(): unknown field "${field}"`);
+    const was = before ? before[field] : null;
+    return toJson(source[field] ?? null) !== toJson(was ?? null);
+  };
+
+  // Построчный: `fail()` прерывает скрипт.
+  const failRecord = (message, field) => {
+    needsMessage(message);
+    knownField(input.record, field);
     const error = new Error(message);
     error.rejected = { message, field: field ?? null };
     throw error;
   };
 
-  const changed = (field) => {
-    if (!Object.hasOwn(input.record, field)) throw new TypeError(`changed(): unknown field "${field}"`);
-    const before = input.old ? input.old[field] : null;
-    return toJson(input.record[field] ?? null) !== toJson(before ?? null);
+  // Пакетный: `fail(record, …)` отклоняет одну запись, и скрипт идёт дальше.
+  const positions = new Map(wrapped.map((one, index) => [one, index]));
+  const position = (record, name) => {
+    const index = positions.get(record);
+    if (index === undefined) throw new TypeError(`${name}(): the first argument must be one of records`);
+    return index;
+  };
+  const rejected = new Map();
+  const failOne = (record, message, field) => {
+    const index = position(record, 'fail');
+    needsMessage(message);
+    knownField(sources[index], field);
+    const rejection = rejected.get(index) ?? { index, messages: [], field: null };
+    rejection.messages.push(message);
+    if (rejection.field === null && field !== undefined && field !== null) rejection.field = field;
+    rejected.set(index, rejection);
+  };
+  const olds = input.old ?? {};
+  const changedOne = (record, field) => {
+    const source = sources[position(record, 'changed')];
+    return differs(source, source.id === null ? null : olds[source.id], field);
   };
 
   const today = (days = 0) => {
@@ -136,22 +175,40 @@
   };
 
   Object.assign(globalThis, {
-    record,
-    old,
     event: input.event,
     user: Object.freeze(input.user),
     db,
-    fail,
-    changed,
     today,
     console: Object.freeze({ log, info: log, warn: log, error: log, debug: log }),
   });
+  if (batch) {
+    Object.assign(globalThis, {
+      records: Object.freeze(wrapped),
+      old: Object.freeze(Object.fromEntries(Object.entries(olds).map(([id, values]) => [id, previous(values)]))),
+      fail: failOne,
+      changed: changedOne,
+    });
+    Object.defineProperty(globalThis, 'record', {
+      get() {
+        throw new ReferenceError('record is not defined in a batch trigger: use records');
+      },
+    });
+  } else {
+    Object.assign(globalThis, {
+      record: wrapped[0],
+      old: previous(input.old),
+      fail: failRecord,
+      changed: (field) => differs(input.record, input.old, field),
+    });
+  }
 
-  // Итог для сервера: только изменённые поля.
+  // Итог для сервера: только изменённые поля; у пакетного — по каждой записи и отказы.
   return () => {
-    // Сначала вся запись: так ошибка назовёт поле с негодным числом.
-    toJson(input.record);
-    const changes = Object.entries(input.record).filter(([name, value]) => toJson(value) !== initial[name]);
-    return toJson(Object.fromEntries(changes));
+    // Сначала записи целиком: так ошибка назовёт поле с негодным числом.
+    for (const source of sources) toJson(source);
+    const changes = sources.map((source, index) =>
+      Object.fromEntries(Object.entries(source).filter(([name, value]) => toJson(value) !== initial[index][name])),
+    );
+    return toJson(batch ? { changes, rejected: [...rejected.values()] } : changes[0]);
   };
 });

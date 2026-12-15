@@ -138,6 +138,9 @@ pub enum Outcome {
     Failed(ScriptError),
     /// Не перехватил ошибку другого триггера; сообщение уже называет виновника.
     Nested(ScriptError),
+    /// Не перехватил отказ в обращении к базе из-за лимита на сохранение (`trigger_limit`),
+    /// своём или вложенного триггера.
+    Limit(ScriptError),
 }
 
 /// Выполняет скрипт в новом движке. Блокирует поток, поэтому из асинхронного кода
@@ -205,6 +208,12 @@ fn describe(script: &Compiled, caught: Option<Value<'_>>) -> Outcome {
         let text = value.ctx().json_stringify(&value).ok().flatten().and_then(|s| s.to_string().ok());
         return failed(format!("it threw {}", text.unwrap_or_else(|| "undefined".to_string())), None);
     };
+    let code: Option<String> = object.get("code").unwrap_or_default();
+    if code.as_deref() == Some("trigger_limit") {
+        let stack: String = object.get("stack").unwrap_or_default();
+        let line = position(&stack).and_then(|(line, column)| script.source_line(line, column));
+        return Outcome::Limit(ScriptError { message: object.get("message").unwrap_or_default(), line });
+    }
     if let Ok(rejected) = object.get::<_, Object>("rejected") {
         return Outcome::Rejected {
             message: rejected.get("message").unwrap_or_default(),
@@ -359,6 +368,135 @@ mod tests {
         assert!(message.contains("memory"), "{message}");
         assert!(matches!(run("new ArrayBuffer(70 * 1024 * 1024)"), Outcome::Failed(_)), "over the limit at once");
         done("new ArrayBuffer(40 * 1024 * 1024)");
+    }
+
+    fn batch(source: &str, timing: &str, event: &str) -> Outcome {
+        let writable = if timing == "before" { r#"["name","revenue"]"# } else { "null" };
+        let old = if event == "insert" { "{}" } else { r#"{"1":{"id":"1","name":"Old","revenue":10},"2":{"id":"2","name":"Two","revenue":20}}"# };
+        let records = if event == "insert" {
+            r#"[{"id":null,"name":"Acme","revenue":10},{"id":null,"name":"Globex","revenue":20}]"#
+        } else {
+            r#"[{"id":"1","name":"Acme","revenue":10},{"id":"2","name":"Two","revenue":21}]"#
+        };
+        run_with(
+            source,
+            &format!(
+                r#"{{"object":"account","timing":"{timing}","event":"{event}","scope":"batch","user":{{"id":"U"}},
+                    "records":{records},"old":{old},"writable":{writable}}}"#
+            ),
+        )
+    }
+
+    fn report(outcome: Outcome) -> serde_json::Value {
+        match outcome {
+            Outcome::Done(report) => serde_json::from_str(&report).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_batch_trigger_sees_all_records() {
+        // Поля меняются у каждой записи, отказ не прерывает скрипт, повторный добавляет сообщение.
+        let source = "for (const r of records) {
+                          if (changed(r, 'name')) r.revenue = old[r.id!].revenue + 1;
+                          if (changed(r, 'revenue') && r.revenue > 20) { fail(r, 'Too much', 'revenue'); fail(r, 'Really', 'name'); }
+                      }
+                      records[0].name = `${records.length} ${event}`;";
+        assert_eq!(
+            report(batch(source, "before", "update")),
+            serde_json::json!({
+                "changes": [{ "name": "2 update", "revenue": 11 }, {}],
+                "rejected": [{ "index": 1, "messages": ["Too much", "Really"], "field": "revenue" }],
+            })
+        );
+        // При создании `old` пуст, а изменилось всё, что задано.
+        let source = "if (Object.keys(old).length !== 0 || !changed(records[1], 'name')) fail(records[0], 'wrong');
+                      records[1].name = 'G';";
+        assert_eq!(
+            report(batch(source, "before", "insert")),
+            serde_json::json!({ "changes": [{}, { "name": "G" }], "rejected": [] })
+        );
+    }
+
+    #[test]
+    fn a_batch_trigger_has_no_single_record() {
+        for (source, text) in [
+            ("record.name = 'x';", "use records"),
+            ("const r = record;", "use records"),
+            ("fail({ id: '1' }, 'No');", "must be one of records"),
+            ("changed(records[0], 'nmae');", "unknown field \"nmae\""),
+            ("fail(records[0], 'No', 'nmae');", "unknown field \"nmae\""),
+            ("fail(records[0], '');", "needs a message"),
+            ("records.push(records[0]);", "not extensible"),
+            ("old['1'].name = 'x';", "previous values"),
+        ] {
+            match batch(source, "before", "update") {
+                Outcome::Failed(e) => assert!(e.message.contains(text), "{source}: {e:?}"),
+                other => panic!("{source}: {other:?}"),
+            }
+        }
+        // После записи поля не меняются; исключение — не отказ одной записи.
+        assert!(matches!(batch("records[0].name = 'x';", "after", "insert"), Outcome::Failed(_)));
+        assert!(matches!(batch("throw new Error('all');", "after", "insert"), Outcome::Failed(_)));
+        // Построчному `records` не дан.
+        assert!(failure("records.length;").0.contains("records is not defined"));
+    }
+
+    #[test]
+    fn host_errors_keep_the_index_and_the_limit() {
+        let input = r#"{"object":"account","timing":"after","event":"insert","user":{},
+            "record":{"id":"1","name":"Acme"},"old":null,"writable":null}"#;
+        let limit = Duration::from_millis(500);
+        let execute_with = |source: &str, answer: &'static str| {
+            let script = compile(source).unwrap();
+            execute(&script, input, Instant::now() + limit, limit, move |_| Some(answer.to_string()))
+        };
+        let answer = r#"{"error":{"message":"x is required","code":"required_field","field":"x","index":2}}"#;
+        match execute_with("try { db.insert('a', [{}, {}, {}]); } catch (e: any) { fail(`${e.index} ${e.code}`); }", answer) {
+            Outcome::Rejected { message, .. } => assert_eq!(message, "2 required_field"),
+            other => panic!("{other:?}"),
+        }
+        let answer = r#"{"error":{"message":"one save may make at most 1000 db calls in triggers","code":"trigger_limit","field":null}}"#;
+        match execute_with("\ndb.count('a');", answer) {
+            Outcome::Limit(e) => assert_eq!(e.line, Some(2), "{e:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn arrays_go_to_the_host_as_one_call() {
+        let input = r#"{"object":"account","timing":"after","event":"insert","user":{},
+            "record":{"id":"1","name":"Acme"},"old":null,"writable":null}"#;
+        let limit = Duration::from_millis(500);
+        let script = compile(
+            "const made = db.insert('contact', [{ last_name: 'A' }, { last_name: 'B' }]);
+             const changed = db.update('contact', made.map((c) => ({ id: c.id, title: 'T' })));
+             db.update('contact', '5', { title: 'U' });
+             if (made.length !== 2 || changed[1].id !== 'B') fail('wrong');
+             made[0].id = 'x';",
+        )
+        .unwrap();
+        // Хост отвечает записями с Id, равным фамилии или Id в запросе.
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = requests.clone();
+        let outcome = execute(&script, input, Instant::now() + limit, limit, move |request| {
+            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+            seen.borrow_mut().push(request.clone());
+            let one = |v: &serde_json::Value| serde_json::json!({ "id": v.get("id").or(v.get("last_name")).cloned() });
+            let value = match &request["values"] {
+                serde_json::Value::Array(list) => list.iter().map(one).collect(),
+                _ => one(&serde_json::json!({ "id": request["id"] })),
+            };
+            Some(serde_json::json!({ "value": value }).to_string())
+        });
+        // Записи из db.* не меняются через свойства.
+        assert!(matches!(&outcome, Outcome::Failed(e) if e.message.contains("use db.update")), "{outcome:?}");
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[0]["op"], "insert");
+        assert_eq!(requests[1], serde_json::json!({ "op": "update", "object": "contact",
+            "values": [{ "id": "A", "title": "T" }, { "id": "B", "title": "T" }] }));
+        assert_eq!(requests[2], serde_json::json!({ "op": "update", "object": "contact", "id": "5", "values": { "title": "U" } }));
     }
 
     #[test]

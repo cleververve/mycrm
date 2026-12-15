@@ -280,7 +280,25 @@ function triggerColumns(object: string): SetupColumn<Trigger>[] {
       hideable: false,
       renderCell: ({ row }) => <Link to={`/setup/${object}/triggers/${row.id}`}>{row.label}</Link>,
     },
-    { field: 'timing', headerName: 'Runs', flex: 1, minWidth: 220, valueGetter: (_, trigger) => triggerMoment(trigger) },
+    {
+      field: 'timing',
+      headerName: 'Runs',
+      flex: 1,
+      minWidth: 220,
+      // Поиск находит и метку пакетного триггера.
+      valueGetter: (_, trigger) => `${triggerMoment(trigger)}${trigger.scope === 'batch' ? ' Batch' : ''}`,
+      renderCell: ({ row }) => (
+        <>
+          {triggerMoment(row)}
+          {row.scope === 'batch' && (
+            <>
+              {' '}
+              <span className="tag">Batch</span>
+            </>
+          )}
+        </>
+      ),
+    },
     { field: 'order', headerName: 'Order', width: 100, type: 'number' },
     {
       field: 'last_modified_date',

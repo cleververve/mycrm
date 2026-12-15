@@ -8,6 +8,7 @@ import {
   type Trigger,
   type TriggerEvent,
   type TriggerInput,
+  type TriggerScope,
   type TriggerTestResult,
 } from '../api';
 import { useObjects } from '../App';
@@ -18,12 +19,14 @@ import { useAsync } from '../hooks';
 import {
   NEW_TRIGGER,
   TRIGGER_EVENTS,
+  TRIGGER_SCOPES,
   errorLine,
   eventsFor,
   isChanged,
   newTrigger,
   parseValues,
   shownValue,
+  withScope,
 } from '../lib/triggers';
 
 /** Ошибка в коде, показанная на своей строке. */
@@ -78,7 +81,10 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
   const [codeError, setCodeError] = useState<CodeError>(null);
   const changed = isChanged(draft, saved);
   const fieldError = error instanceof ApiError ? error.field : null;
-  const vocabulary = useMemo(() => ({ fields: describe.fields, objects }), [describe, objects]);
+  const vocabulary = useMemo(
+    () => ({ fields: describe.fields, objects, scope: draft.scope }),
+    [describe, objects, draft.scope],
+  );
 
   // Закрытие вкладки не должно молча терять написанный код.
   useEffect(() => {
@@ -116,6 +122,7 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
         active: draft.active,
         timing: draft.timing,
         events: draft.events,
+        scope: draft.scope,
         order: draft.order,
         source: draft.source,
       };
@@ -175,7 +182,7 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
           />
         </div>
         <div className="field">
-          <label htmlFor="trigger-timing">Runs</label>
+          <label htmlFor="trigger-timing">When</label>
           <select
             id="trigger-timing"
             value={draft.timing}
@@ -192,6 +199,26 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
             {draft.timing === 'before'
               ? 'Can change fields of the record or reject the save.'
               : 'For changes in other records. An error still cancels everything.'}
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor="trigger-scope">Runs</label>
+          <select
+            id="trigger-scope"
+            value={draft.scope}
+            aria-invalid={fieldError === 'scope'}
+            onChange={(e) => setDraft((current) => withScope(current, e.target.value as TriggerScope))}
+          >
+            {TRIGGER_SCOPES.map(({ value, label }) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+          <div className="hint">
+            {draft.scope === 'batch'
+              ? 'Gets all records saved together (an import, a batch request) as records; fail(record, …) rejects one of them.'
+              : 'Runs for each record in turn; a form saves one record.'}
           </div>
         </div>
         <fieldset className="field events" aria-invalid={fieldError === 'events'}>
@@ -251,7 +278,7 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
           }}
         />
         <p className="hint">JavaScript or TypeScript; types are not checked. To leave the editor with the keyboard, press Esc, then Tab.</p>
-        <Reference />
+        <Reference scope={draft.scope} />
       </section>
 
       <TestPanel describe={describe} draft={draft} triggerId={saved?.id} onCodeError={setCodeError} />
@@ -293,6 +320,7 @@ function TestPanel({ describe, draft, triggerId, onCodeError }: TestProps) {
         id: triggerId,
         timing: draft.timing,
         event,
+        scope: draft.scope,
         source: draft.source,
         record_id: record.id || undefined,
         values: withValues ? parseValues(values) : undefined,
@@ -400,11 +428,27 @@ function TestPanel({ describe, draft, triggerId, onCodeError }: TestProps) {
   );
 }
 
-const REFERENCE: { code: string; text: string }[] = [
+const RECORD_REFERENCE: { code: string; text: string }[] = [
   { code: 'record', text: 'The record. Before insert and update its fields can be changed; fields are named by API name.' },
   { code: 'old', text: 'The values before an update, otherwise null.' },
   { code: "changed('phone')", text: 'Whether the field differs from its previous value.' },
   { code: "fail('Message', 'phone')", text: 'Rejects the save and shows the message, next to the field if one is given.' },
+];
+
+const BATCH_REFERENCE: { code: string; text: string }[] = [
+  {
+    code: 'records',
+    text: 'The records saved together, as an array. Before insert and update their fields can be changed; a form saves one record.',
+  },
+  { code: 'old[r.id]', text: 'The values of a record before an update, by its Id; empty on insert.' },
+  { code: "changed(r, 'phone')", text: 'Whether the field of this record differs from its previous value.' },
+  {
+    code: "fail(r, 'Message', 'phone')",
+    text: 'Rejects this record only, next to the field if one is given; the code goes on with the others.',
+  },
+];
+
+const COMMON_REFERENCE: { code: string; text: string }[] = [
   { code: 'event, user', text: "'insert', 'update', 'delete' or 'undelete'; the user: id, name, username, role, is_admin." },
   { code: 'today(7)', text: 'A date in the format of date fields, here a week from now (UTC).' },
   { code: "db.get('contact', id)", text: 'A record or null.' },
@@ -417,15 +461,20 @@ const REFERENCE: { code: string; text: string }[] = [
     code: "db.insert('contact', values), db.update('contact', id, values), db.delete('contact', id)",
     text: 'Change other records; their triggers run too.',
   },
+  {
+    code: "db.insert('contact', [values, …]), db.update('contact', [{ id, …values }, …])",
+    text: 'Up to 200 records at once, all or none, as one db call; an error tells the failed one in error.index.',
+  },
   { code: 'console.log(record)', text: 'Shows a value in the test results and writes it to the server log.' },
 ];
 
-function Reference() {
+function Reference({ scope }: { scope: TriggerScope }) {
+  const items = [...(scope === 'batch' ? BATCH_REFERENCE : RECORD_REFERENCE), ...COMMON_REFERENCE];
   return (
     <details className="reference">
       <summary>What is available in the code</summary>
       <dl>
-        {REFERENCE.map(({ code, text }) => (
+        {items.map(({ code, text }) => (
           <div key={code}>
             <dt>
               <code>{code}</code>
@@ -436,9 +485,10 @@ function Reference() {
       </dl>
       <p className="hint">
         The code sees all records whatever the user may access. Everything happens together with the save: if a trigger
-        fails, nothing is changed. All triggers of one save may take up to 10 seconds and 1000 db calls. Records deleted
-        along with their master and recalculated roll-ups do not run triggers. There is no access to the network, and
-        async code is not needed: db functions return the result directly.
+        fails, nothing is changed. All triggers of one save may take up to 10 seconds and 1000 db calls; when records are
+        saved together, these limits are for all of them. Records deleted along with their master and recalculated
+        roll-ups do not run triggers. There is no access to the network, and async code is not needed: db functions
+        return the result directly.
       </p>
     </details>
   );

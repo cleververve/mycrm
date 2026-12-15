@@ -1,5 +1,8 @@
 //! Записи объектов: чтение, создание, изменение, корзина.
 //!
+//! Создание и изменение — пачка из одной записи в режиме «всё или ничего»: путь
+//! записи один, он в [`crate::batch`].
+//!
 //! Типы значений приводит сама база: тело запроса целиком передаётся как JSON,
 //! а `jsonb_populate_record` раскладывает его по колонкам представления.
 //! Сервер проверяет, что каждое поле существует и доступно для записи, а
@@ -16,8 +19,9 @@ use crate::access::{Access, Action, ROLE_OBJECT, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
-use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
-use crate::rules::{self, ClientTimeZone};
+use crate::batch::{self, Done, Entry, Options};
+use crate::meta::{ObjectMeta, load_object, quote_ident};
+use crate::rules::ClientTimeZone;
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
 use crate::{AppState, begin_as};
@@ -26,7 +30,7 @@ const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
 
 /// Колонки из тела запроса, проверенные по реестру полей.
-fn writable_columns(obj: &ObjectMeta, body: &Value) -> Result<Vec<String>, ApiError> {
+pub(crate) fn writable_columns(obj: &ObjectMeta, body: &Value) -> Result<Vec<String>, ApiError> {
     let map = body
         .as_object()
         .ok_or_else(|| ApiError::bad_request("invalid_body", "request body must be a JSON object"))?;
@@ -47,7 +51,7 @@ fn writable_columns(obj: &ObjectMeta, body: &Value) -> Result<Vec<String>, ApiEr
     Ok(columns)
 }
 
-fn record_not_found(id: &str) -> ApiError {
+pub(crate) fn record_not_found(id: &str) -> ApiError {
     ApiError::not_found(format!("record \"{id}\" not found"))
 }
 
@@ -152,7 +156,7 @@ pub async fn check_reference(
 
 /// Проверяет ссылки из тела запроса; `current` — запись до правки: ссылку,
 /// которая не меняется, можно оставить и без доступа к записи за ней.
-async fn check_references(
+pub(crate) async fn check_references(
     conn: &mut PgConnection,
     access: &Access,
     obj: &ObjectMeta,
@@ -210,118 +214,6 @@ pub async fn typed(
     Ok(map.keys().map(|name| (name.clone(), row[name.as_str()].take())).collect())
 }
 
-/// Будущая запись для before-триггеров вставки: значения из запроса, остальное —
-/// по умолчанию. Чего до вставки ещё нет (Id, номер, даты), пусто.
-async fn upcoming_record(conn: &mut PgConnection, obj: &ObjectMeta, body: &Value) -> Result<Value, ApiError> {
-    let defaults: Vec<(String, String)> = sqlx::query_as(
-        "SELECT a.attname::text, pg_get_expr(d.adbin, d.adrelid)
-           FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
-          WHERE d.adrelid = $1::regclass",
-    )
-    .bind(obj.table())
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut sql = String::from("SELECT to_jsonb(r) FROM jsonb_populate_record(NULL::");
-    sql.push_str(&obj.view());
-    sql.push_str(", jsonb_build_object(");
-    let given: Vec<String> = defaults
-        .iter()
-        .filter(|(name, _)| obj.field(name).is_some_and(|f| !f.read_only) && body.get(name).is_none())
-        .map(|(name, default)| format!("'{}', {default}", name.replace('\'', "''")))
-        .collect();
-    sql.push_str(&given.join(", "));
-    sql.push_str(") || $1) r");
-    Ok(sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(body).fetch_one(conn).await?)
-}
-
-/// Поля, которые before-триггеры изменили в записи.
-fn changed_fields(obj: &ObjectMeta, before: &Value, after: &Value) -> Map<String, Value> {
-    obj.fields
-        .iter()
-        .filter(|f| before.get(&f.name) != after.get(&f.name))
-        .map(|f| (f.name.clone(), after[&f.name].clone()))
-        .collect()
-}
-
-/// Добавляет к телу запроса то, что поставили триггеры. Ссылки проверяются: они
-/// должны вести на существующие записи.
-async fn add_changes(
-    conn: &mut PgConnection,
-    run: &mut Run,
-    obj: &ObjectMeta,
-    body: &Value,
-    changes: Map<String, Value>,
-) -> Result<Value, ApiError> {
-    let changes = Value::Object(changes);
-    let system = run.system_access(conn).await?;
-    check_references(conn, &system, obj, &changes, None).await?;
-    let mut body = body.clone();
-    if let (Some(body), Value::Object(changes)) = (body.as_object_mut(), changes) {
-        body.extend(changes);
-    }
-    Ok(body)
-}
-
-// ---------------------------------------------------------------------------
-// Дубль своего ключа (External ID, docs/import-by-key.md). Уникальность ключа
-// держит индекс базы; его нарушение прерывает транзакцию, а чтобы назвать поле и
-// сказать, не в корзине ли запись с этим ключом, нужен ещё запрос. Поэтому
-// INSERT/UPDATE объекта с ключами идёт в своей точке сохранения.
-// ---------------------------------------------------------------------------
-
-/// Ставит точку сохранения перед записью, если у объекта есть ключи.
-async fn begin_keyed_write(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<bool, ApiError> {
-    let keyed = obj.external_ids().next().is_some();
-    if keyed {
-        sqlx::query("SAVEPOINT external_id_write").execute(conn).await?;
-    }
-    Ok(keyed)
-}
-
-/// Итог INSERT/UPDATE: нарушение индекса ключа — 409 `duplicate_value` с полем-ключом.
-/// `body` — записанные значения, `id` — запись, которую меняли.
-async fn end_keyed_write<T>(
-    conn: &mut PgConnection,
-    obj: &ObjectMeta,
-    keyed: bool,
-    written: Result<T, sqlx::Error>,
-    body: &Value,
-    id: Option<&str>,
-) -> Result<T, ApiError> {
-    if !keyed {
-        return Ok(written?);
-    }
-    let error = match written {
-        Ok(value) => {
-            sqlx::query("RELEASE SAVEPOINT external_id_write").execute(conn).await?;
-            return Ok(value);
-        }
-        Err(error) => error,
-    };
-    let index = match &error {
-        sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => db.constraint().map(str::to_string),
-        _ => None,
-    };
-    let Some(index) = index else { return Err(error.into()) };
-    sqlx::query("ROLLBACK TO SAVEPOINT external_id_write").execute(&mut *conn).await?;
-    sqlx::query("RELEASE SAVEPOINT external_id_write").execute(&mut *conn).await?;
-    // Колонку называет сам индекс (crm.external_id_index), а не его имя: после
-    // pg_dump/restore имена и номера колонок расходятся.
-    let column: Option<String> = sqlx::query_scalar(
-        "SELECT f.column_name FROM crm.field f
-           JOIN pg_class t ON t.oid = f.object_rel
-           JOIN pg_class ic ON ic.relnamespace = t.relnamespace AND ic.relname = $2
-          WHERE f.object_rel = $1::regclass AND f.is_external_id
-            AND crm.external_id_index(f.object_rel, f.column_name) = ic.oid",
-    )
-    .bind(obj.table())
-    .bind(&index)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some(field) = column.as_deref().and_then(|c| obj.field(c)) else { return Err(error.into()) };
-    Err(duplicate_key(conn, obj, field, body, id).await?)
-}
-
 /// Равенство значений ключа так, как его видит уникальный индекс: текст — без учёта
 /// регистра и пробелов по краям, целое — как есть. Совпадает с выражением индекса и
 /// проверки дублей в crm.set_field_external_id (migrations/0027_external_id.sql).
@@ -333,45 +225,21 @@ pub fn key_equals(field_type: &str, left: &str, right: &str) -> String {
     }
 }
 
-/// Ошибка «ключ уже занят»: значение, которое пытались записать, и где лежит запись
-/// с этим ключом.
-async fn duplicate_key(
-    conn: &mut PgConnection,
-    obj: &ObjectMeta,
-    field: &FieldMeta,
-    body: &Value,
-    id: Option<&str>,
-) -> Result<ApiError, ApiError> {
-    let column = quote_ident(&field.name);
-    let matches = key_equals(&field.field_type, &format!("o.{column}"), &format!("r.{column}"));
-    let sql = format!(
-        "SELECT r.{column}::text, o.is_deleted
-           FROM jsonb_populate_record(NULL::{view}, $1) r
-           LEFT JOIN {table} o ON {matches} AND o.id IS DISTINCT FROM $2
-          LIMIT 1",
-        view = obj.view(),
-        table = obj.table(),
-    );
-    let found: Option<(Option<String>, Option<bool>)> = sqlx::query_as(AssertSqlSafe(sql))
-        .persistent(false)
-        .bind(body)
-        .bind(id)
-        .fetch_optional(conn)
-        .await?;
-    let (value, deleted) = found.unwrap_or_default();
-    let mut message = format!("another record already has this {}", field.label);
-    if let Some(value) = value {
-        message.push_str(&format!(": \"{value}\""));
-    }
-    if deleted == Some(true) {
-        message.push_str(" (it is in the Recycle Bin)");
-    }
-    Ok(ApiError::conflict("duplicate_value", message).with_field(&field.name))
-}
-
 // ---------------------------------------------------------------------------
 // Операции над записями. Здесь вызываются пользовательские триггеры.
 // ---------------------------------------------------------------------------
+
+/// Сохраняет одну запись как пачку из одной: все ошибки — те же, что у пачки.
+async fn save_one(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    options: &Options<'_>,
+    entry: Entry,
+) -> Result<Done, ApiError> {
+    let mut results = batch::save(conn, run, obj, options, std::slice::from_ref(&entry)).await?;
+    results.pop().expect("one record, one result")
+}
 
 pub async fn insert_record(
     conn: &mut PgConnection,
@@ -380,43 +248,9 @@ pub async fn insert_record(
     obj: &ObjectMeta,
     body: &Value,
 ) -> Result<Value, ApiError> {
-    access.require(&obj.name, Action::Create)?;
-    writable_columns(obj, body)?;
-    check_references(conn, access, obj, body, None).await?;
-
-    let mut body = body.clone();
-    if run.has(conn, obj, Timing::Before, Event::Insert).await? {
-        let record = upcoming_record(conn, obj, &body).await?;
-        let result = run.fire(conn, obj, Timing::Before, Event::Insert, record.clone(), None).await?;
-        body = add_changes(conn, run, obj, &body, changed_fields(obj, &record, &result)).await?;
-    }
-
-    let columns = writable_columns(obj, &body)?;
-    let view = obj.view();
-    let sql = if columns.is_empty() {
-        format!("INSERT INTO {view} AS t DEFAULT VALUES RETURNING t.id::text")
-    } else {
-        let list = columns.join(", ");
-        format!(
-            "INSERT INTO {view} AS t ({list})
-             SELECT {list} FROM jsonb_populate_record(NULL::{view}, $1)
-             RETURNING t.id::text"
-        )
-    };
-    let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false);
-    if !columns.is_empty() {
-        query = query.bind(&body);
-    }
-    let keyed = begin_keyed_write(conn, obj).await?;
-    let written = query.fetch_one(&mut *conn).await;
-    let id: String = end_keyed_write(conn, obj, keyed, written, &body, None).await?;
-    rules::check(conn, run, obj, &id, None).await?;
-
-    if run.has(conn, obj, Timing::After, Event::Insert).await? {
-        let record = raw_record(conn, obj, &id).await?.ok_or_else(|| record_not_found(&id))?;
-        run.fire(conn, obj, Timing::After, Event::Insert, record, None).await?;
-    }
-    saved_record(conn, access, obj, &id).await
+    let entry = Entry { id: None, body: body.clone() };
+    let done = save_one(conn, run, obj, &Options::all_or_none(access), entry).await?;
+    saved_record(conn, access, obj, &done.id).await
 }
 
 pub async fn update_record(
@@ -427,13 +261,8 @@ pub async fn update_record(
     id: &str,
     body: &Value,
 ) -> Result<Value, ApiError> {
-    require_record(conn, access, obj, id, Action::Edit, false).await?;
-    if writable_columns(obj, body)?.is_empty() {
-        return Err(ApiError::bad_request("invalid_body", "no fields to update"));
-    }
-    let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-    check_references(conn, access, obj, body, Some(&current)).await?;
-    save_update(conn, run, obj, id, body, current, false).await?;
+    let entry = Entry { id: Some(id.to_string()), body: body.clone() };
+    save_one(conn, run, obj, &Options::all_or_none(access), entry).await?;
     saved_record(conn, access, obj, id).await
 }
 
@@ -446,63 +275,9 @@ pub async fn mark_converted(
     id: &str,
     values: &Value,
 ) -> Result<(), ApiError> {
-    let current = raw_record(conn, lead, id).await?.ok_or_else(|| record_not_found(id))?;
-    save_update(conn, run, lead, id, values, current, true).await
-}
-
-/// Триггеры и сама запись изменений; всё, что касается прав, уже проверено.
-async fn save_update(
-    conn: &mut PgConnection,
-    run: &mut Run,
-    obj: &ObjectMeta,
-    id: &str,
-    body: &Value,
-    current: Value,
-    conversion: bool,
-) -> Result<(), ApiError> {
-    let view = obj.view();
-    let mut body = body.clone();
-    if run.has(conn, obj, Timing::Before, Event::Update).await? {
-        let sql = format!(
-            "SELECT to_jsonb(r) FROM {view} t, LATERAL jsonb_populate_record(t, $1) r WHERE t.id = $2"
-        );
-        let record: Value = sqlx::query_scalar(AssertSqlSafe(sql))
-            .persistent(false)
-            .bind(&body)
-            .bind(id)
-            .fetch_one(&mut *conn)
-            .await?;
-        let result =
-            run.fire(conn, obj, Timing::Before, Event::Update, record.clone(), Some(&current)).await?;
-        body = add_changes(conn, run, obj, &body, changed_fields(obj, &record, &result)).await?;
-    }
-
-    // Отметку лида конвертированным правила не проверяют, как и в Salesforce.
-    let old = if conversion { None } else { rules::snapshot(conn, run, obj, id).await? };
-    let names = body.as_object().into_iter().flat_map(|m| m.keys());
-    let list = names.map(|name| quote_ident(name)).collect::<Vec<_>>().join(", ");
-    let sql = format!(
-        "UPDATE {view} AS t
-            SET ({list}) = (SELECT {list} FROM jsonb_populate_record(NULL::{view}, $1))
-          WHERE t.id = $2"
-    );
-    if conversion {
-        sqlx::query("SELECT set_config('crm.lead_conversion', 'on', true)").execute(&mut *conn).await?;
-    }
-    let keyed = begin_keyed_write(conn, obj).await?;
-    let written = sqlx::query(AssertSqlSafe(sql)).persistent(false).bind(&body).bind(id).execute(&mut *conn).await;
-    end_keyed_write(conn, obj, keyed, written, &body, Some(id)).await?;
-    if conversion {
-        sqlx::query("SELECT set_config('crm.lead_conversion', 'off', true)").execute(&mut *conn).await?;
-    }
-    if let Some(old) = &old {
-        rules::check(conn, run, obj, id, Some(old)).await?;
-    }
-
-    if run.has(conn, obj, Timing::After, Event::Update).await? {
-        let record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-        run.fire(conn, obj, Timing::After, Event::Update, record, Some(&current)).await?;
-    }
+    let system = run.system_access(conn).await?;
+    let options = Options { conversion: true, ..Options::all_or_none(&system) };
+    save_one(conn, run, lead, &options, Entry { id: Some(id.to_string()), body: values.clone() }).await?;
     Ok(())
 }
 
@@ -518,7 +293,11 @@ pub async fn delete_record(
     require_record(conn, access, obj, id, Action::Delete, false).await?;
     check_role_unused(conn, obj, id).await?;
     let record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-    run.fire(conn, obj, Timing::Before, Event::Delete, record.clone(), None).await?;
+    // Удаляемую запись before-триггер меняет только через `record`.
+    let mark = run.hold_saving([id.to_string()]);
+    let fired = run.fire(conn, obj, Timing::Before, Event::Delete, record.clone(), None).await;
+    run.release_saving(mark);
+    fired?;
     sqlx::query("SELECT crm.delete_record($1)").bind(id).execute(&mut *conn).await?;
     run.fire(conn, obj, Timing::After, Event::Delete, record, None).await?;
     Ok(())

@@ -1,0 +1,956 @@
+//! Пакетное сохранение записей (MC-13, контракт — `docs/bulk-save.md`).
+//!
+//! Это единственный путь записи данных объектов. Через него идут форма и
+//! `POST`/`PATCH` (пачка из одной записи: [`crate::records::insert_record`],
+//! [`crate::records::update_record`]), `db.insert`/`db.update` из скриптов, импорт,
+//! пакетный API `POST /api/records/{object}/batch` и конвертация лида.
+//!
+//! Пачка — до 200 записей одного объекта; запись с Id меняется, без него создаётся.
+//! Сначала все создания, затем все правки; каждая группа проходит этапы:
+//! 1. проверки до триггеров, по записи: права, поля, ссылки;
+//! 2. before-триггеры, построчные и пакетные, в порядке `order`;
+//! 3. запись одним оператором; если база отказала, — по одной записи;
+//! 4. правила проверки одним запросом: сработало правило — запись выпадает, а
+//!    остальные пишутся заново, без повторного вызова before-триггеров;
+//! 5. after-триггеры.
+//!
+//! Отказ после записи (after-триггер) откатывает попытку, и оставшиеся записи
+//! сохраняются заново — не больше двух повторов. Превышенный лимит триггеров роняет
+//! попытку целиком. В режиме «всё или ничего» первая же ошибка откатывает всю пачку.
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+
+use crate::access::{Access, Action, USER_OBJECT};
+use crate::auth::CurrentUser;
+use crate::error::{ApiError, ApiJson};
+use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
+use crate::records::{
+    check_own_user, check_references, key_equals, raw_record, record_not_found, require_record, writable_columns,
+};
+use crate::rules::{self, ClientTimeZone, Saved};
+use crate::triggers::{Event, Run, Subject, Timing};
+use crate::{AppState, begin_as};
+
+/// Записей в одной пачке.
+pub const MAX_RECORDS: usize = 200;
+/// Код ошибки записи, которую не сохранили из-за чужой ошибки в режиме «всё или ничего».
+pub const ROLLED_BACK: &str = "rolled_back";
+/// Попыток сохранить пачку: первая и два повтора.
+const ATTEMPTS: usize = 3;
+
+/// Запись пачки: с `id` — правка этой записи, без него — новая.
+pub struct Entry {
+    pub id: Option<String>,
+    pub body: Value,
+}
+
+/// Сохранённая запись.
+#[derive(Debug, Clone)]
+pub struct Done {
+    pub id: String,
+    pub created: bool,
+}
+
+impl Done {
+    /// Элемент ответа пакетного API и импорта.
+    pub fn to_json(&self) -> Value {
+        json!({ "id": self.id, "action": if self.created { "created" } else { "updated" } })
+    }
+}
+
+/// Как сохранять пачку.
+pub struct Options<'a> {
+    /// Права, с которыми проверяются записи и ссылки.
+    pub access: &'a Access,
+    /// Первая же ошибка откатывает всю пачку, без повторов.
+    pub all_or_none: bool,
+    /// Кто сохраняет: свою учётку он не лишит прав (`check_own_user`). Нет —
+    /// это проверил вызывающий.
+    pub user: Option<&'a CurrentUser>,
+    /// Отметка лида конвертированным: поля конвертации закрыты для записи, поэтому
+    /// права и поля не проверяются, а правила проверки, как и в Salesforce, — тоже.
+    pub conversion: bool,
+}
+
+impl<'a> Options<'a> {
+    pub fn all_or_none(access: &'a Access) -> Self {
+        Options { access, all_or_none: true, user: None, conversion: false }
+    }
+
+    pub fn partial(access: &'a Access) -> Self {
+        Options { all_or_none: false, ..Options::all_or_none(access) }
+    }
+}
+
+/// Номера двух записей с одним Id, если такие есть.
+pub fn repeated_id(entries: &[Entry]) -> Option<(usize, usize)> {
+    let mut seen = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(id) = &entry.id
+            && let Some(first) = seen.insert(id.as_str(), index)
+        {
+            return Some((first, index));
+        }
+    }
+    None
+}
+
+fn rolled_back() -> ApiError {
+    ApiError::bad_request(ROLLED_BACK, "not saved because other records in the batch failed")
+}
+
+fn batch_failed() -> ApiError {
+    ApiError::bad_request("batch_failed", "not saved: the batch failed three times; save this record again")
+}
+
+/// Сохраняет пачку. Ответ — по элементу на запись в порядке `entries`: сохранённая
+/// запись или её ошибка. `Err` — ошибка всей пачки: повтор Id или ошибка сервера;
+/// тогда пачка не оставляет следов.
+pub async fn save(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    options: &Options<'_>,
+    entries: &[Entry],
+) -> Result<Vec<Result<Done, ApiError>>, ApiError> {
+    if let Some((first, second)) = repeated_id(entries) {
+        return Err(ApiError::bad_request("duplicate_id", format!("records {first} and {second} have the same id")));
+    }
+    let mut results: Vec<Option<Result<Done, ApiError>>> = entries.iter().map(|_| None).collect();
+    let mut live: Vec<usize> = (0..entries.len()).collect();
+    let mut attempt = 0;
+    while !live.is_empty() {
+        attempt += 1;
+        if attempt > 1 {
+            run.reset_budget();
+        }
+        let mut savepoint = conn.begin().await?;
+        let mut state = Attempt { options, failed: Vec::new(), after: false, saved: Vec::new() };
+        let halt = state.run(&mut savepoint, run, obj, entries, &live).await;
+        let mut failed: HashMap<usize, ApiError> = HashMap::new();
+        for (index, error) in state.failed {
+            failed.entry(index).or_insert(error);
+        }
+        match halt {
+            Err(Halt::Fatal(error)) => {
+                let _ = savepoint.rollback().await;
+                return Err(error);
+            }
+            Err(Halt::Limit(limit)) => {
+                savepoint.rollback().await?;
+                for &i in &live {
+                    results[i] = Some(Err(failed.remove(&i).unwrap_or_else(|| limit.clone())));
+                }
+                live.clear();
+            }
+            Err(Halt::First) => {
+                savepoint.rollback().await?;
+                for &i in &live {
+                    results[i] = Some(Err(failed.remove(&i).unwrap_or_else(rolled_back)));
+                }
+                live.clear();
+            }
+            Ok(()) if !state.after => {
+                savepoint.commit().await?;
+                for (i, error) in failed {
+                    results[i] = Some(Err(error));
+                }
+                for (i, done) in state.saved {
+                    results[i] = Some(Ok(done));
+                }
+                live.clear();
+            }
+            Ok(()) => {
+                // Отказ после записи: попытка откатывается, упавшие выпадают, остальные — заново.
+                savepoint.rollback().await?;
+                for (i, error) in failed {
+                    results[i] = Some(Err(error));
+                }
+                live.retain(|&i| results[i].is_none());
+                if attempt == ATTEMPTS {
+                    for &i in &live {
+                        results[i] = Some(Err(batch_failed()));
+                    }
+                    live.clear();
+                }
+            }
+        }
+    }
+    Ok(results.into_iter().map(|r| r.expect("every record of the batch has a result")).collect())
+}
+
+/// Почему попытка остановилась раньше конца.
+enum Halt {
+    /// Ошибка сервера: пачка не сохраняется.
+    Fatal(ApiError),
+    /// Превышен лимит триггеров: попытка падает целиком, без повтора.
+    Limit(ApiError),
+    /// «Всё или ничего»: первая ошибка.
+    First,
+}
+
+impl From<ApiError> for Halt {
+    fn from(error: ApiError) -> Self {
+        Halt::Fatal(error)
+    }
+}
+
+impl From<sqlx::Error> for Halt {
+    fn from(error: sqlx::Error) -> Self {
+        Halt::Fatal(error.into())
+    }
+}
+
+/// Одна попытка сохранить пачку.
+struct Attempt<'o, 'a> {
+    options: &'o Options<'a>,
+    /// Отказы записей: (номер в пачке, ошибка).
+    failed: Vec<(usize, ApiError)>,
+    /// Был ли отказ после записи в базу.
+    after: bool,
+    saved: Vec<(usize, Done)>,
+}
+
+/// Запись пачки на пути в базу.
+struct Item {
+    index: usize,
+    id: Option<String>,
+    /// Значения из запроса вместе с тем, что поставили before-триггеры.
+    body: Value,
+    /// Запись до правки.
+    current: Option<Value>,
+}
+
+/// Значения по умолчанию колонок таблицы: имя → (выражение, тип).
+type Defaults = HashMap<String, (String, String)>;
+
+impl Attempt<'_, '_> {
+    /// Отказ записи. Ошибка сервера останавливает пачку.
+    fn fail(&mut self, index: usize, error: ApiError, after: bool) -> Result<(), Halt> {
+        if error.status.is_server_error() {
+            return Err(Halt::Fatal(error));
+        }
+        self.after |= after;
+        self.failed.push((index, error));
+        Ok(())
+    }
+
+    /// Можно ли продолжать попытку: лимит не превышен, а «всё или ничего» без ошибок.
+    fn check(&self, run: &Run) -> Result<(), Halt> {
+        if let Some(limit) = run.limit() {
+            return Err(Halt::Limit(limit.clone()));
+        }
+        if self.options.all_or_none && !self.failed.is_empty() {
+            return Err(Halt::First);
+        }
+        Ok(())
+    }
+
+    async fn run(
+        &mut self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        entries: &[Entry],
+        live: &[usize],
+    ) -> Result<(), Halt> {
+        let (creates, updates): (Vec<usize>, Vec<usize>) = live.iter().partition(|&&i| entries[i].id.is_none());
+        // Пока идут before-триггеры, все записи пачки сохраняются: менять их через db.* нельзя.
+        let saving: Vec<String> = updates.iter().filter_map(|&i| entries[i].id.clone()).collect();
+        self.group(conn, run, obj, entries, &creates, Event::Insert, &saving).await?;
+        self.group(conn, run, obj, entries, &updates, Event::Update, &saving).await
+    }
+
+    /// Этапы 1–5 для созданий или для правок.
+    #[allow(clippy::too_many_arguments)]
+    async fn group(
+        &mut self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        entries: &[Entry],
+        indices: &[usize],
+        event: Event,
+        saving: &[String],
+    ) -> Result<(), Halt> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let mut items = Vec::with_capacity(indices.len());
+        for &index in indices {
+            match self.prepare(conn, obj, index, &entries[index]).await {
+                Ok(item) => items.push(item),
+                Err(error) => {
+                    self.fail(index, error, false)?;
+                    self.check(run)?;
+                }
+            }
+        }
+        if !items.is_empty() && run.has(conn, obj, Timing::Before, event).await? {
+            let mark = run.hold_saving(saving.iter().cloned());
+            let result = self.before(conn, run, obj, event, &mut items).await;
+            run.release_saving(mark);
+            result?;
+        }
+        let defaults = if event == Event::Insert { column_defaults(conn, obj).await? } else { Defaults::new() };
+        let written = self.write(conn, run, obj, event, &defaults, items).await?;
+        self.after(conn, run, obj, event, written).await
+    }
+
+    /// Этап 1: права на объект и запись, поля, ссылки, своя учётка.
+    async fn prepare(
+        &self,
+        conn: &mut PgConnection,
+        obj: &ObjectMeta,
+        index: usize,
+        entry: &Entry,
+    ) -> Result<Item, ApiError> {
+        let access = self.options.access;
+        let body = entry.body.clone();
+        let Some(id) = &entry.id else {
+            access.require(&obj.name, Action::Create)?;
+            writable_columns(obj, &body)?;
+            check_references(conn, access, obj, &body, None).await?;
+            return Ok(Item { index, id: None, body, current: None });
+        };
+        if !self.options.conversion {
+            access.require(&obj.name, Action::Edit)?;
+            if let Some(user) = self.options.user {
+                check_own_user(user, obj, id, Some(&body))?;
+            }
+            require_record(conn, access, obj, id, Action::Edit, false).await?;
+            if writable_columns(obj, &body)?.is_empty() {
+                return Err(ApiError::bad_request("invalid_body", "no fields to update"));
+            }
+        }
+        let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
+        if !self.options.conversion {
+            check_references(conn, access, obj, &body, Some(&current)).await?;
+        }
+        Ok(Item { index, id: Some(id.clone()), body, current: Some(current) })
+    }
+
+    /// Этап 2: before-триггеры. То, что они поменяли в записи, добавляется к её значениям.
+    async fn before(
+        &mut self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        event: Event,
+        items: &mut Vec<Item>,
+    ) -> Result<(), Halt> {
+        let records = if event == Event::Insert {
+            upcoming_records(conn, obj, items).await?
+        } else {
+            edited_records(conn, obj, items).await?
+        };
+        let mut kept = Vec::with_capacity(items.len());
+        let mut subjects = Vec::with_capacity(items.len());
+        for (item, record) in items.drain(..).zip(records) {
+            match record {
+                Ok(record) => {
+                    subjects.push(Subject::new(record, item.current.clone()));
+                    kept.push(item);
+                }
+                Err(error) => self.fail(item.index, error, false)?,
+            }
+        }
+        self.check(run)?;
+        let originals: Vec<Value> = subjects.iter().map(|s| s.record.clone()).collect();
+        run.fire_all(conn, obj, Timing::Before, event, &mut subjects, self.options.all_or_none).await?;
+        let mut survivors = Vec::with_capacity(kept.len());
+        for ((item, subject), original) in kept.into_iter().zip(subjects).zip(originals) {
+            match subject.error {
+                Some(error) => self.fail(item.index, error, false)?,
+                None => survivors.push((item, changed_fields(obj, &original, &subject.record))),
+            }
+        }
+        self.check(run)?;
+        for (item, changes) in survivors {
+            match add_changes(conn, run, obj, &item.body, changes).await {
+                Ok(body) => items.push(Item { body, ..item }),
+                Err(error) => self.fail(item.index, error, false)?,
+            }
+        }
+        self.check(run)
+    }
+
+    /// Этапы 3 и 4: запись и правила проверки. Возвращает записанные записи с их Id.
+    async fn write(
+        &mut self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        event: Event,
+        defaults: &Defaults,
+        items: Vec<Item>,
+    ) -> Result<Vec<(Item, String)>, Halt> {
+        let conversion = self.options.conversion;
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            // Поля, которые поставили триггеры, тоже должны быть доступны для записи.
+            match if conversion { Ok(Vec::new()) } else { writable_columns(obj, &item.body) } {
+                Ok(_) => rows.push(item),
+                Err(error) => self.fail(item.index, error, false)?,
+            }
+        }
+        self.check(run)?;
+        let ids: Vec<String> = rows.iter().filter_map(|item| item.id.clone()).collect();
+        let olds = if conversion || ids.is_empty() { None } else { rules::snapshots(conn, run, obj, &ids).await? };
+        loop {
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut savepoint = conn.begin().await?;
+            let written = write_rows(&mut savepoint, obj, event, conversion, defaults, &rows).await?;
+            let mut saved = Vec::with_capacity(rows.len());
+            let mut refused = Vec::new();
+            for (item, result) in rows.into_iter().zip(written) {
+                match result {
+                    Ok(id) => saved.push((item, id)),
+                    Err(error) => refused.push((item.index, error)),
+                }
+            }
+            let stop = self.options.all_or_none && !refused.is_empty();
+            let fired = if conversion || saved.is_empty() || stop {
+                Ok(Vec::new())
+            } else {
+                let list: Vec<Saved> = saved
+                    .iter()
+                    .map(|(item, id)| Saved {
+                        id,
+                        old: item.id.as_ref().and_then(|i| olds.as_ref()?.get(i)).map(String::as_str),
+                    })
+                    .collect();
+                rules::failures(&mut savepoint, run, obj, &list).await
+            };
+            let fired = match fired {
+                Ok(fired) => fired,
+                Err(error) => {
+                    // Не выполнилось само условие правила: ни одна запись группы не проходит.
+                    savepoint.rollback().await?;
+                    for (index, error) in refused {
+                        self.fail(index, error, false)?;
+                    }
+                    for (item, _) in saved {
+                        self.fail(item.index, error.clone(), false)?;
+                    }
+                    self.check(run)?;
+                    return Ok(Vec::new());
+                }
+            };
+            if fired.iter().all(Vec::is_empty) {
+                if stop {
+                    savepoint.rollback().await?;
+                } else {
+                    savepoint.commit().await?;
+                }
+                for (index, error) in refused {
+                    self.fail(index, error, false)?;
+                }
+                self.check(run)?;
+                return Ok(saved);
+            }
+            // Сработало правило: записи с ошибками выпадают, остальные пишутся заново.
+            savepoint.rollback().await?;
+            for (index, error) in refused {
+                self.fail(index, error, false)?;
+            }
+            rows = Vec::with_capacity(saved.len());
+            for ((item, _), errors) in saved.into_iter().zip(fired) {
+                if errors.is_empty() {
+                    rows.push(item);
+                } else {
+                    self.fail(item.index, ApiError::several("validation_failed", errors), false)?;
+                }
+            }
+            self.check(run)?;
+        }
+    }
+
+    /// Этап 5: after-триггеры. Их отказ — отказ после записи.
+    async fn after(
+        &mut self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        event: Event,
+        written: Vec<(Item, String)>,
+    ) -> Result<(), Halt> {
+        let mut survivors = written;
+        if !survivors.is_empty() && run.has(conn, obj, Timing::After, event).await? {
+            let ids: Vec<String> = survivors.iter().map(|(_, id)| id.clone()).collect();
+            let mut records = read_records(conn, obj, &ids).await?;
+            let mut kept = Vec::with_capacity(survivors.len());
+            let mut subjects = Vec::with_capacity(survivors.len());
+            for (item, id) in survivors {
+                match records.remove(&id) {
+                    Some(record) => {
+                        subjects.push(Subject::new(record, item.current.clone()));
+                        kept.push((item, id));
+                    }
+                    None => self.fail(item.index, record_not_found(&id), true)?,
+                }
+            }
+            run.fire_all(conn, obj, Timing::After, event, &mut subjects, self.options.all_or_none).await?;
+            survivors = Vec::with_capacity(kept.len());
+            for ((item, id), subject) in kept.into_iter().zip(subjects) {
+                match subject.error {
+                    Some(error) => self.fail(item.index, error, true)?,
+                    None => survivors.push((item, id)),
+                }
+            }
+            self.check(run)?;
+        }
+        let created = event == Event::Insert;
+        self.saved.extend(survivors.into_iter().map(|(item, id)| (item.index, Done { id, created })));
+        Ok(())
+    }
+}
+
+/// Записи по Id, как их видят триггеры: без `_access` и без проверки прав.
+pub async fn read_records(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    ids: &[String],
+) -> Result<HashMap<String, Value>, ApiError> {
+    let sql = format!("SELECT t.id::text, to_jsonb(t) FROM {} t WHERE t.id = ANY($1)", obj.view());
+    let rows: Vec<(String, Value)> =
+        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(ids).fetch_all(conn).await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Запрос по всем записям разом: `$1` — массив их значений, ответ — пары (номер с
+/// единицы, значение). Если база отказала из-за значений одной из записей, — по
+/// одной, каждая в своей точке сохранения: ошибка достаётся только ей. Нет строки
+/// ответа — `None`.
+async fn each_or_all(
+    conn: &mut PgConnection,
+    sql: &str,
+    items: Vec<Value>,
+) -> Result<Vec<Result<Option<Value>, ApiError>>, ApiError> {
+    let mut savepoint = conn.begin().await?;
+    match numbered(&mut savepoint, sql, Value::Array(items.clone())).await {
+        Ok(rows) => {
+            savepoint.commit().await?;
+            let mut found = vec![Ok(None); items.len()];
+            for (n, value) in rows {
+                if let Some(slot) = usize::try_from(n - 1).ok().and_then(|i| found.get_mut(i)) {
+                    *slot = Ok(Some(value));
+                }
+            }
+            return Ok(found);
+        }
+        Err(error) if items.len() == 1 => {
+            savepoint.rollback().await?;
+            return Ok(vec![Err(error.into())]);
+        }
+        Err(_) => savepoint.rollback().await?,
+    }
+    let mut found = Vec::with_capacity(items.len());
+    for item in items {
+        let mut savepoint = conn.begin().await?;
+        match numbered(&mut savepoint, sql, json!([item])).await {
+            Ok(rows) => {
+                savepoint.commit().await?;
+                found.push(Ok(rows.into_iter().next().map(|(_, value)| value)));
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                found.push(Err(error.into()));
+            }
+        }
+    }
+    Ok(found)
+}
+
+async fn numbered(conn: &mut PgConnection, sql: &str, items: Value) -> Result<Vec<(i32, Value)>, sqlx::Error> {
+    sqlx::query_as(AssertSqlSafe(sql.to_string())).persistent(false).bind(items).fetch_all(conn).await
+}
+
+/// Значения по умолчанию колонок таблицы объекта.
+async fn column_defaults(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<Defaults, ApiError> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT a.attname::text, pg_get_expr(d.adbin, d.adrelid), format_type(a.atttypid, a.atttypmod)
+           FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+          WHERE d.adrelid = $1::regclass",
+    )
+    .bind(obj.table())
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|(name, expr, sql_type)| (name, (expr, sql_type))).collect())
+}
+
+/// Будущие записи для before-триггеров вставки: значения из запроса, остальное — по
+/// умолчанию. Чего до вставки ещё нет (Id, номер, даты), пусто.
+async fn upcoming_records(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    items: &[Item],
+) -> Result<Vec<Result<Value, ApiError>>, ApiError> {
+    let defaults = column_defaults(conn, obj).await?;
+    let given: Vec<String> = defaults
+        .iter()
+        .filter(|(name, _)| obj.field(name).is_some_and(|f| !f.read_only))
+        .map(|(name, (default, _))| format!("'{}', {default}", name.replace('\'', "''")))
+        .collect();
+    let sql = format!(
+        "SELECT x.n::int, to_jsonb(r) FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n)
+          CROSS JOIN LATERAL jsonb_populate_record(NULL::{}, jsonb_build_object({}) || x.item) r",
+        obj.view(),
+        given.join(", ")
+    );
+    let found = each_or_all(conn, &sql, items.iter().map(|item| item.body.clone()).collect()).await?;
+    Ok(found.into_iter().map(|r| r.map(|v| v.unwrap_or_default())).collect())
+}
+
+/// Записи с новыми значениями для before-триггеров правки.
+async fn edited_records(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    items: &[Item],
+) -> Result<Vec<Result<Value, ApiError>>, ApiError> {
+    let sql = format!(
+        "SELECT x.n::int, to_jsonb(r) FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n)
+           JOIN {} t ON t.id = x.item ->> 'id'
+          CROSS JOIN LATERAL jsonb_populate_record(t, x.item -> 'values') r",
+        obj.view()
+    );
+    let list = items.iter().map(|item| json!({ "id": item.id, "values": item.body })).collect();
+    let found = each_or_all(conn, &sql, list).await?;
+    Ok(items
+        .iter()
+        .zip(found)
+        .map(|(item, r)| r.and_then(|v| v.ok_or_else(|| record_not_found(item.id.as_deref().unwrap_or_default()))))
+        .collect())
+}
+
+/// Поля, которые before-триггеры изменили в записи.
+fn changed_fields(obj: &ObjectMeta, before: &Value, after: &Value) -> Map<String, Value> {
+    obj.fields
+        .iter()
+        .filter(|f| before.get(&f.name) != after.get(&f.name))
+        .map(|f| (f.name.clone(), after[&f.name].clone()))
+        .collect()
+}
+
+/// Добавляет к значениям записи то, что поставили триггеры. Ссылки проверяются: они
+/// должны вести на существующие записи.
+async fn add_changes(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    body: &Value,
+    changes: Map<String, Value>,
+) -> Result<Value, ApiError> {
+    if changes.is_empty() {
+        return Ok(body.clone());
+    }
+    let changes = Value::Object(changes);
+    let system = run.system_access(conn).await?;
+    check_references(conn, &system, obj, &changes, None).await?;
+    let mut body = body.clone();
+    if let (Some(body), Value::Object(changes)) = (body.as_object_mut(), changes) {
+        body.extend(changes);
+    }
+    Ok(body)
+}
+
+/// Колонки записей по порядку первого появления.
+fn columns_of(bodies: &[&Map<String, Value>]) -> Vec<String> {
+    let mut columns: Vec<String> = Vec::new();
+    for body in bodies {
+        for name in body.keys() {
+            if !columns.contains(name) {
+                columns.push(name.clone());
+            }
+        }
+    }
+    columns
+}
+
+fn literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Пишет записи одним оператором; если база отказала, — по одной, каждую в своей
+/// точке сохранения: упавшая получает свою ошибку, остальные остаются записанными.
+async fn write_rows(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    event: Event,
+    conversion: bool,
+    defaults: &Defaults,
+    items: &[Item],
+) -> Result<Vec<Result<String, ApiError>>, ApiError> {
+    let mut savepoint = conn.begin().await?;
+    let error = match write_statement(&mut savepoint, obj, event, conversion, defaults, items).await {
+        Ok(ids) => {
+            savepoint.commit().await?;
+            return Ok(ids);
+        }
+        Err(error) => error,
+    };
+    savepoint.rollback().await?;
+    if let [item] = items {
+        return Ok(vec![Err(write_error(conn, obj, error, item).await?)]);
+    }
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        let mut savepoint = conn.begin().await?;
+        match write_statement(&mut savepoint, obj, event, conversion, defaults, std::slice::from_ref(item)).await {
+            Ok(ids) => {
+                savepoint.commit().await?;
+                results.extend(ids);
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                results.push(Err(write_error(conn, obj, error, item).await?));
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// Один INSERT или UPDATE на все записи. Значения разбирает база: записи передаются
+/// JSON-массивом, `jsonb_populate_record` раскладывает их по колонкам представления.
+async fn write_statement(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    event: Event,
+    conversion: bool,
+    defaults: &Defaults,
+    items: &[Item],
+) -> Result<Vec<Result<String, ApiError>>, sqlx::Error> {
+    let view = obj.view();
+    let bodies: Vec<&Map<String, Value>> = items.iter().filter_map(|item| item.body.as_object()).collect();
+    let columns = columns_of(&bodies);
+    // Поле, которого у записи нет, получает значение по умолчанию (у правки — остаётся как было).
+    let everywhere = |name: &String| bodies.iter().all(|body| body.contains_key(name));
+    if event == Event::Insert {
+        let values: Vec<String> = columns
+            .iter()
+            .map(|name| {
+                let column = quote_ident(name);
+                if everywhere(name) {
+                    return format!("r.{column}");
+                }
+                let default = defaults
+                    .get(name)
+                    .map_or("NULL".to_string(), |(expr, sql_type)| format!("CAST(({expr}) AS {sql_type})"));
+                format!("CASE WHEN x.item ? {} THEN r.{column} ELSE {default} END", literal(name))
+            })
+            .collect();
+        // Строки вставляются по порядку x.n, в том же порядке их Id возвращает RETURNING.
+        let (target, values, populate) = if columns.is_empty() {
+            (String::new(), String::new(), String::new())
+        } else {
+            let list = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+            let populate = format!("CROSS JOIN LATERAL jsonb_populate_record(NULL::{view}, x.item) r");
+            (format!(" ({list})"), values.join(", "), populate)
+        };
+        let sql = format!(
+            "INSERT INTO {view} AS t{target}
+             SELECT {values} FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n) {populate}
+              ORDER BY x.n
+             RETURNING t.id::text"
+        );
+        let list: Vec<&Value> = items.iter().map(|item| &item.body).collect();
+        let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(json!(list)).fetch_all(conn).await?;
+        if ids.len() != items.len() {
+            return Err(sqlx::Error::Protocol(format!("{} records inserted instead of {}", ids.len(), items.len())));
+        }
+        return Ok(ids.into_iter().map(Ok).collect());
+    }
+    let ids: Vec<String> = if columns.is_empty() {
+        items.iter().filter_map(|item| item.id.clone()).collect()
+    } else {
+        let sets: Vec<String> = columns
+            .iter()
+            .map(|name| {
+                let column = quote_ident(name);
+                if everywhere(name) {
+                    format!("{column} = r.{column}")
+                } else {
+                    format!("{column} = CASE WHEN x.item -> 'values' ? {} THEN r.{column} ELSE t.{column} END", literal(name))
+                }
+            })
+            .collect();
+        let sql = format!(
+            "UPDATE {view} AS t SET {}
+               FROM jsonb_array_elements($1::jsonb) AS x (item)
+              CROSS JOIN LATERAL jsonb_populate_record(NULL::{view}, x.item -> 'values') r
+             WHERE t.id = x.item ->> 'id'
+             RETURNING t.id::text",
+            sets.join(", ")
+        );
+        let list: Vec<Value> = items.iter().map(|item| json!({ "id": item.id, "values": item.body })).collect();
+        if conversion {
+            sqlx::query("SELECT set_config('crm.lead_conversion', 'on', true)").execute(&mut *conn).await?;
+        }
+        let ids = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(json!(list)).fetch_all(&mut *conn).await?;
+        if conversion {
+            sqlx::query("SELECT set_config('crm.lead_conversion', 'off', true)").execute(&mut *conn).await?;
+        }
+        ids
+    };
+    Ok(items
+        .iter()
+        .map(|item| {
+            let id = item.id.clone().unwrap_or_default();
+            if ids.contains(&id) {
+                Ok(id)
+            } else {
+                Err(ApiError::bad_request("trigger_failed", "a trigger deleted this record while it was being saved"))
+            }
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Дубль своего ключа (External ID, docs/import-by-key.md). Уникальность ключа
+// держит индекс базы; его нарушение прерывает оператор, а чтобы назвать поле и
+// сказать, не в корзине ли запись с этим ключом, нужен ещё запрос — после отката
+// точки сохранения записи.
+// ---------------------------------------------------------------------------
+
+/// Ошибка записи одной записи: нарушение индекса ключа — 409 `duplicate_value` с
+/// полем-ключом, остальное — по общему правилу (`error.rs`).
+async fn write_error(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    error: sqlx::Error,
+    item: &Item,
+) -> Result<ApiError, ApiError> {
+    let index = match &error {
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => db.constraint().map(str::to_string),
+        _ => None,
+    };
+    let Some(index) = index.filter(|_| obj.external_ids().next().is_some()) else { return Ok(error.into()) };
+    // Колонку называет сам индекс (crm.external_id_index), а не его имя: после
+    // pg_dump/restore имена и номера колонок расходятся.
+    let column: Option<String> = sqlx::query_scalar(
+        "SELECT f.column_name FROM crm.field f
+           JOIN pg_class t ON t.oid = f.object_rel
+           JOIN pg_class ic ON ic.relnamespace = t.relnamespace AND ic.relname = $2
+          WHERE f.object_rel = $1::regclass AND f.is_external_id
+            AND crm.external_id_index(f.object_rel, f.column_name) = ic.oid",
+    )
+    .bind(obj.table())
+    .bind(&index)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(field) = column.as_deref().and_then(|c| obj.field(c)) else { return Ok(error.into()) };
+    duplicate_key(conn, obj, field, &item.body, item.id.as_deref()).await
+}
+
+/// Ошибка «ключ уже занят»: значение, которое пытались записать, и где лежит запись
+/// с этим ключом.
+async fn duplicate_key(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    field: &FieldMeta,
+    body: &Value,
+    id: Option<&str>,
+) -> Result<ApiError, ApiError> {
+    let column = quote_ident(&field.name);
+    let matches = key_equals(&field.field_type, &format!("o.{column}"), &format!("r.{column}"));
+    let sql = format!(
+        "SELECT r.{column}::text, o.is_deleted
+           FROM jsonb_populate_record(NULL::{view}, $1) r
+           LEFT JOIN {table} o ON {matches} AND o.id IS DISTINCT FROM $2
+          LIMIT 1",
+        view = obj.view(),
+        table = obj.table(),
+    );
+    let found: Option<(Option<String>, Option<bool>)> = sqlx::query_as(AssertSqlSafe(sql))
+        .persistent(false)
+        .bind(body)
+        .bind(id)
+        .fetch_optional(conn)
+        .await?;
+    let (value, deleted) = found.unwrap_or_default();
+    let mut message = format!("another record already has this {}", field.label);
+    if let Some(value) = value {
+        message.push_str(&format!(": \"{value}\""));
+    }
+    if deleted == Some(true) {
+        message.push_str(" (it is in the Recycle Bin)");
+    }
+    Ok(ApiError::conflict("duplicate_value", message).with_field(&field.name))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/records/{object}/batch
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchRequest {
+    /// Первая же ошибка отменяет всю пачку; по умолчанию сохраняется всё, что можно.
+    #[serde(default)]
+    all_or_none: bool,
+    /// Записи: с `id` — правка, без него — создание. Значения — как в `POST`/`PATCH`.
+    records: Vec<Value>,
+}
+
+/// `POST /api/records/{object}/batch` — сохраняет до 200 записей. Ответ —
+/// `{"results": [{"id", "action"} | {"error": {…}}]}` в порядке запроса.
+pub async fn save_records(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
+    Path(object): Path<String>,
+    ApiJson(body): ApiJson<BatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if body.records.is_empty() || body.records.len() > MAX_RECORDS {
+        return Err(ApiError::bad_request("invalid_body", format!("send from 1 to {MAX_RECORDS} records")));
+    }
+    let mut entries = Vec::with_capacity(body.records.len());
+    for (index, record) in body.records.into_iter().enumerate() {
+        let Value::Object(mut values) = record else {
+            return Err(ApiError::bad_request("invalid_body", format!("record {index} must be a JSON object")));
+        };
+        let id = match values.remove("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => Some(id),
+            Some(_) => {
+                return Err(ApiError::bad_request("invalid_body", format!("the id of record {index} must be text"))
+                    .with_field("id"));
+            }
+        };
+        entries.push(Entry { id, body: Value::Object(values) });
+    }
+    if let Some((first, second)) = repeated_id(&entries) {
+        return Err(ApiError::bad_request(
+            "duplicate_id",
+            format!("record {second} has the same id as record {first}"),
+        ));
+    }
+
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    // Смены руководителей идут под одной блокировкой; пачка берёт её заранее, до блокировок строк.
+    if obj.name == USER_OBJECT && entries.iter().any(|e| e.body.get("manager_id").is_some()) {
+        sqlx::query("SELECT crm.lock_manager_hierarchy()").execute(&mut *tx).await?;
+    }
+    let mut run = Run::new(&user).in_time_zone(&zone);
+    let options = Options { access: &access, all_or_none: body.all_or_none, user: Some(&user), conversion: false };
+    let results = save(&mut tx, &mut run, &obj, &options, &entries).await?;
+    tx.commit().await?;
+    let results: Vec<Value> = results
+        .into_iter()
+        .map(|result| match result {
+            Ok(done) => done.to_json(),
+            Err(error) => json!({ "error": error.body() }),
+        })
+        .collect();
+    Ok(Json(json!({ "results": results })))
+}

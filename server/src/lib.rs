@@ -1,12 +1,14 @@
 //! HTTP API mycrm поверх схемы `crm` в PostgreSQL.
 //!
-//! Вся работа с записями идёт через модуль [`records`]: это единственное место,
-//! где сервер пишет данные объектов, и оттуда же вызываются пользовательские
-//! триггеры (модуль [`triggers`], движок скриптов — [`script`]). Права на
+//! Вся работа с записями идёт через модуль [`records`], а пишет их пакетное
+//! сохранение [`batch`] — единственное место, где сервер пишет данные объектов, и
+//! оттуда же вызываются пользовательские триггеры (модуль [`triggers`], движок
+//! скриптов — [`script`]). Права на
 //! объекты и записи — модуль [`access`]; база их не проверяет.
 
 pub mod access;
 pub mod auth;
+pub mod batch;
 pub mod error;
 pub mod filter;
 pub mod history;
@@ -76,6 +78,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/objects/{object}/views/{id}", put(views::replace).delete(views::delete))
         .route("/api/records/{object}", get(records::list).post(records::create))
         .route("/api/records/{object}/import", post(import::import))
+        .route("/api/records/{object}/batch", post(batch::save_records))
         .route(
             "/api/records/{object}/{id}",
             get(records::get_one).patch(records::update).delete(records::delete),

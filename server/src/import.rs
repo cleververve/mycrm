@@ -2,16 +2,16 @@
 //!
 //! Файл разбирает и сопоставляет колонки полям клиент; сюда приходят пачки
 //! строк — текст ячеек по API-именам полей. Сервер приводит текст к типам полей
-//! (подписи пиклистов — к значениям, названия записей — к Id) и сохраняет
-//! каждую строку обычной вставкой или правкой из [`crate::records`]: с теми же
-//! правами и триггерами. Строка — в своей точке сохранения: её ошибка
-//! откатывает только её.
+//! (подписи пиклистов — к значениям, названия записей — к Id) — ошибка здесь
+//! откатывает только свою строку — и сохраняет строки пакетным сохранением
+//! [`crate::batch`] в режиме частичного успеха: с теми же правами и триггерами, что
+//! форма, и лимитами триггеров на пачку.
 //!
 //! В режиме `upsert` запись ищется по Id либо по своему ключу объекта
 //! (External ID, `key`; контракт — `docs/import-by-key.md`). Ссылки ищутся по Id,
 //! затем по ключам связанного объекта, затем по названию.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -22,9 +22,10 @@ use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::access::{Access, Action, USER_OBJECT};
 use crate::auth::CurrentUser;
+use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
 use crate::meta::{ObjectMeta, describe, load_object, quote_ident};
-use crate::records::{check_own_user, insert_record, raw_record, require_record, update_record};
+use crate::records::{check_own_user, raw_record, require_record};
 use crate::triggers::Run;
 use crate::values::{date_parts, is_record_id};
 use crate::{AppState, begin_as};
@@ -151,26 +152,98 @@ pub async fn import(
         names: HashMap::new(),
         keys: HashMap::new(),
     };
-    let mut results = Vec::with_capacity(body.rows.len());
-    for row in &body.rows {
-        sqlx::query("SAVEPOINT import_row").execute(&mut *tx).await?;
-        match import_row(&mut tx, &mut ctx, row).await {
-            Ok(result) => {
-                sqlx::query("RELEASE SAVEPOINT import_row").execute(&mut *tx).await?;
-                // Строка могла добавить запись с тем же названием: найденное раньше стало бы неоднозначным.
-                let saved = ctx.obj.name.clone();
-                ctx.names.retain(|(object, _), _| *object != saved);
-                results.push(result);
-            }
-            Err(error) if error.status.is_server_error() => return Err(error),
-            Err(error) => {
-                sqlx::query("ROLLBACK TO SAVEPOINT import_row").execute(&mut *tx).await?;
-                results.push(json!({ "error": { "code": error.code, "message": error.message, "field": error.field } }));
+    let rows = &body.rows;
+    let identities = row_identities(&mut tx, &ctx, rows).await?;
+    // Одна пачка запроса — один ход: лимиты триггеров считаются на пачку.
+    let mut run = Run::new(&user).in_time_zone(&ctx.time_zone);
+    let mut results = vec![Value::Null; rows.len()];
+    let mut start = 0;
+    while start < rows.len() {
+        // Повтор Id или ключа режет пачку: подпачки сохраняются по порядку, поэтому
+        // вторая строка с тем же ключом обновит запись, которую создала первая.
+        let mut seen = HashSet::new();
+        let end = (start..rows.len())
+            .find(|&i| identities[i].as_ref().is_some_and(|k| !seen.insert(k.as_str())))
+            .unwrap_or(rows.len());
+        let mut indices = Vec::new();
+        let mut entries = Vec::new();
+        for (i, row) in rows.iter().enumerate().take(end).skip(start) {
+            sqlx::query("SAVEPOINT import_row").execute(&mut *tx).await?;
+            match prepare_row(&mut tx, &mut ctx, row).await {
+                Ok(prepared) => {
+                    sqlx::query("RELEASE SAVEPOINT import_row").execute(&mut *tx).await?;
+                    match prepared {
+                        Prepared::Done(result) => results[i] = result,
+                        Prepared::Save(entry) => {
+                            indices.push(i);
+                            entries.push(entry);
+                        }
+                    }
+                }
+                Err(error) if error.status.is_server_error() => return Err(error),
+                Err(error) => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT import_row").execute(&mut *tx).await?;
+                    sqlx::query("RELEASE SAVEPOINT import_row").execute(&mut *tx).await?;
+                    results[i] = row_error(&error);
+                }
             }
         }
+        if !entries.is_empty() {
+            let saved = batch::save(&mut tx, &mut run, &obj, &Options::partial(&access), &entries).await?;
+            for (i, result) in indices.into_iter().zip(saved) {
+                results[i] = match result {
+                    Ok(done) => done.to_json(),
+                    Err(error) => row_error(&error),
+                };
+            }
+            // Строки могли добавить записи с теми же названиями: найденное раньше стало бы неоднозначным.
+            ctx.names.retain(|(object, _), _| *object != obj.name);
+        }
+        start = end;
     }
     tx.commit().await?;
     Ok(Json(json!({ "results": results })))
+}
+
+fn row_error(error: &ApiError) -> Value {
+    json!({ "error": { "code": error.code, "message": error.message, "field": error.field } })
+}
+
+/// Чем строка находит свою запись: Id или значение ключа — так, как значения
+/// сравнивает индекс ключа (`lower(btrim(…))` у текста). Нет — строка создаёт запись.
+async fn row_identities(
+    conn: &mut PgConnection,
+    ctx: &Context<'_>,
+    rows: &[Map<String, Value>],
+) -> Result<Vec<Option<String>>, ApiError> {
+    if ctx.mode != Mode::Upsert {
+        return Ok(vec![None; rows.len()]);
+    }
+    let cell_of = |row: &Map<String, Value>, key: &str| -> Option<String> {
+        let text = row.get(key)?.as_str()?;
+        (!text.trim().is_empty()).then(|| text.to_string())
+    };
+    let Some(key) = &ctx.key else {
+        return Ok(rows.iter().map(|row| cell_of(row, "id").map(|id| id.trim().to_string())).collect());
+    };
+    let cells: Vec<Option<String>> = rows.iter().map(|row| cell_of(row, key)).collect();
+    if ctx.fields.get(key).is_some_and(|f| f.field_type == "text") {
+        let texts: Vec<Option<String>> = cells.iter().map(|c| c.as_deref().map(|t| unescape_formula(t).to_string())).collect();
+        return Ok(sqlx::query_scalar("SELECT lower(btrim(x)) FROM unnest($1::text[]) WITH ORDINALITY AS u (x, n) ORDER BY n")
+            .bind(&texts)
+            .fetch_all(&mut *conn)
+            .await?);
+    }
+    Ok(cells
+        .iter()
+        .map(|c| c.as_deref().and_then(|t| parse_integer(unescape_formula(t.trim())).ok()).map(|n| n.to_string()))
+        .collect())
+}
+
+/// Строка, готовая к сохранению, или её итог без сохранения (`unchanged`).
+enum Prepared {
+    Done(Value),
+    Save(Entry),
 }
 
 /// Колонки, куда писать нельзя, и значения не текстом — ошибка сопоставления
@@ -200,7 +273,8 @@ fn cell<'a>(value: &'a Value, key: &str) -> Result<&'a str, ApiError> {
     }
 }
 
-async fn import_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<String, Value>) -> Result<Value, ApiError> {
+/// Приводит ячейки строки к значениям и находит её запись; ошибка — ошибка строки до сохранения.
+async fn prepare_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<String, Value>) -> Result<Prepared, ApiError> {
     let id = match (ctx.mode, row.get("id")) {
         (Mode::Upsert, Some(value)) => Some(cell(value, "id")?.trim()).filter(|id| !id.is_empty()),
         _ => None,
@@ -221,9 +295,9 @@ async fn import_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<St
 
     if let Some(key) = ctx.key.clone() {
         // Пустой ключ, как и пустой Id, — новая запись.
-        let Some(value) = values.get(&key).cloned() else { return create_row(conn, ctx, values).await };
+        let Some(value) = values.get(&key).cloned() else { return create_row(ctx, values) };
         let Some(id) = find_by_key(conn, ctx, &key, &value).await? else {
-            return create_row(conn, ctx, values).await;
+            return create_row(ctx, values);
         };
         // Ключ не пишется: регистр и пробелы из файла не меняют хранимое значение.
         values.remove(&key);
@@ -236,7 +310,7 @@ async fn import_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<St
             }
             update_row(conn, ctx, id, values, "id").await
         }
-        None => create_row(conn, ctx, values).await,
+        None => create_row(ctx, values),
     }
 }
 
@@ -248,7 +322,7 @@ async fn update_row(
     id: &str,
     values: Map<String, Value>,
     matched_by: &str,
-) -> Result<Value, ApiError> {
+) -> Result<Prepared, ApiError> {
     let (obj, access) = (ctx.obj, ctx.access);
     let body = Value::Object(values);
     check_own_user(ctx.user, obj, id, Some(&body))?;
@@ -257,21 +331,18 @@ async fn update_row(
         .await
         .map_err(|e| if e.status == StatusCode::NOT_FOUND { e.with_field(matched_by) } else { e })?;
     if body.as_object().is_some_and(Map::is_empty) {
-        return Ok(json!({ "id": id, "action": "unchanged" }));
+        return Ok(Prepared::Done(json!({ "id": id, "action": "unchanged" })));
     }
     let current = raw_record(conn, obj, id).await?.unwrap_or(Value::Null);
     check_dependencies(ctx, &body, Some(&current))?;
-    let record = update_record(conn, &mut Run::new(ctx.user).in_time_zone(&ctx.time_zone), access, obj, id, &body).await?;
-    Ok(json!({ "id": record["id"], "action": "updated" }))
+    Ok(Prepared::Save(Entry { id: Some(id.to_string()), body }))
 }
 
-async fn create_row(conn: &mut PgConnection, ctx: &mut Context<'_>, values: Map<String, Value>) -> Result<Value, ApiError> {
+fn create_row(ctx: &Context<'_>, values: Map<String, Value>) -> Result<Prepared, ApiError> {
     let mut body = Value::Object(values);
     add_picklist_defaults(ctx, &mut body);
     check_dependencies(ctx, &body, None)?;
-    let record =
-        insert_record(conn, &mut Run::new(ctx.user).in_time_zone(&ctx.time_zone), ctx.access, ctx.obj, &body).await?;
-    Ok(json!({ "id": record["id"], "action": "created" }))
+    Ok(Prepared::Save(Entry { id: None, body }))
 }
 
 /// Сравнение колонки-ключа `t.<column>` с параметром `$<n>`; как видит индекс — `records::key_equals`.

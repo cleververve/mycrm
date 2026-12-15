@@ -10,7 +10,7 @@ use sqlx::postgres::PgDatabaseError;
 
 /// Ошибка API. Тело ответа: `{"error": {"code", "message", "field"}}`, а когда
 /// ошибок несколько (сработали правила проверки), ещё и `"errors": [{"message", "field"}]`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ApiError {
     pub status: StatusCode,
     /// Код ошибки; обычно постоянный, но код отказа базы приходит в HINT (см. `From<sqlx::Error>`).
@@ -19,6 +19,9 @@ pub struct ApiError {
     pub field: Option<String>,
     /// Все ошибки по отдельности; пусто — ошибка одна, `message` и `field`.
     pub errors: Vec<FieldError>,
+    /// Номер записи в массиве `db.insert`/`db.update`, на которой упала пачка; в ответ
+    /// API не попадает.
+    pub index: Option<usize>,
 }
 
 /// Одна из нескольких ошибок: сообщение и поле, к которому оно относится.
@@ -30,14 +33,14 @@ pub struct FieldError {
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code: Cow::Borrowed(code), message: message.into(), field: None, errors: Vec::new() }
+        Self { status, code: Cow::Borrowed(code), message: message.into(), field: None, errors: Vec::new(), index: None }
     }
 
     /// Несколько ошибок разом: `message` — все сообщения через `; `, `field` — поле первой.
     pub fn several(code: &'static str, errors: Vec<FieldError>) -> Self {
         let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
         let field = errors.first().and_then(|e| e.field.clone());
-        Self { status: StatusCode::BAD_REQUEST, code: Cow::Borrowed(code), message, field, errors }
+        Self { status: StatusCode::BAD_REQUEST, code: Cow::Borrowed(code), message, field, errors, index: None }
     }
 
     /// Та же ошибка без полей: они относятся не к той форме, что её покажет.
@@ -75,15 +78,21 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    /// Тело ошибки так, как его отдаёт ответ: `{"code", "message", "field", "errors"?}`.
+    /// Им же описана ошибка записи в ответе пакетного сохранения.
+    pub fn body(&self) -> serde_json::Value {
+        let mut body = json!({ "code": self.code, "message": self.message, "field": self.field });
+        if !self.errors.is_empty() {
+            body["errors"] = json!(self.errors);
+        }
+        body
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut body = json!({
-            "error": { "code": self.code, "message": self.message, "field": self.field }
-        });
-        if !self.errors.is_empty() {
-            body["error"]["errors"] = json!(self.errors);
-        }
-        (self.status, Json(body)).into_response()
+        (self.status, Json(json!({ "error": self.body() }))).into_response()
     }
 }
 
@@ -141,7 +150,7 @@ impl From<sqlx::Error> for ApiError {
                     };
                 }
                 // unique_violation. Дубль своего ключа (External ID) поле и сообщение
-                // получают в records.rs (`end_keyed_write`): там есть соединение.
+                // получают в batch.rs (`write_error`): там есть соединение.
                 "23505" => return ApiError::conflict("duplicate_value", message),
                 // deadlock_detected, serialization_failure: параллельная запись столкнулась
                 // с другой (например, импорты с одними ключами в разном порядке).

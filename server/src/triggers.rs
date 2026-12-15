@@ -1,10 +1,12 @@
 //! Пользовательские триггеры: скрипты, которые выполняются при создании,
 //! изменении, удалении и восстановлении записей.
 //!
-//! Вызывают их операции модуля [`crate::records`], поэтому триггеры срабатывают
-//! на любую запись через сервер: из формы, из конвертации лида, из другого
-//! триггера. Не срабатывают они на то, что база делает сама: каскадное удаление
-//! дочерних записей и пересчёт сводных полей.
+//! Вызывают их операции модулей [`crate::records`] и [`crate::batch`], поэтому
+//! триггеры срабатывают на любую запись через сервер: из формы, импорта, пакетного
+//! API, конвертации лида, другого триггера. Сохраняются записи пачкой
+//! (`docs/bulk-save.md`): построчный триггер вызывается для каждой записи пачки,
+//! пакетный (`scope: batch`) — один раз со всеми. Не срабатывают триггеры на то, что
+//! база делает сама: каскадное удаление дочерних записей и пересчёт сводных полей.
 //!
 //! Скрипт выполняется в транзакции операции: ошибка в нём отменяет всё, что было
 //! сделано. Внутри него доступны все записи, какие бы права ни были у
@@ -25,7 +27,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::access::Access;
 use crate::auth::CurrentUser;
-use crate::error::{ApiError, ApiJson};
+use crate::batch::{self, Entry};
+use crate::error::{ApiError, ApiJson, FieldError};
 use crate::filter::Filter;
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::{self, Selection};
@@ -33,10 +36,12 @@ use crate::rules::ClientTimeZone;
 use crate::script::{self, Outcome, ScriptError};
 use crate::{AppState, begin_as};
 
-/// Время на все триггеры одного запроса, вместе с их обращениями к базе.
+/// Время на все триггеры одной пачки, вместе с их обращениями к базе.
 const TIME_LIMIT: Duration = Duration::from_secs(10);
-/// Обращений к базе из триггеров за один запрос.
+/// Обращений к базе из триггеров за одну пачку.
 const MAX_CALLS: usize = 1000;
+/// Отказ в обращении сверх [`MAX_CALLS`]; так его и узнают, когда он доходит до скрипта.
+const CALLS_MESSAGE: &str = "one save may make at most 1000 db calls in triggers";
 /// Глубина, на которой триггеры могут вызывать друг друга.
 const MAX_DEPTH: usize = 10;
 const MAX_QUERY: i64 = 500;
@@ -85,10 +90,29 @@ struct Trigger {
     timing: String,
     events: Vec<String>,
     source: String,
+    /// Пакетный: вызывается один раз на всю пачку.
+    batch: bool,
+}
+
+/// Запись пачки, как её видят триггеры.
+pub struct Subject {
+    /// Запись; before-триггеры вставки и обновления меняют её поля.
+    pub record: Value,
+    /// Запись до правки.
+    pub old: Option<Value>,
+    /// Отказ: запись выпала, следующие триггеры её не видят.
+    pub error: Option<ApiError>,
+}
+
+impl Subject {
+    pub fn new(record: Value, old: Option<Value>) -> Self {
+        Subject { record, old, error: None }
+    }
 }
 
 /// Ход одного запроса: сколько времени и обращений потратили триггеры, как
-/// глубоко они вложены. Создаётся на каждый запрос, меняющий записи.
+/// глубоко они вложены. Создаётся на каждый запрос, меняющий записи. Лимиты — на
+/// пачку: повтор пачки ([`crate::batch`]) начинает их заново.
 pub struct Run {
     user_id: String,
     user: Option<Value>,
@@ -98,7 +122,10 @@ pub struct Run {
     deadline: Option<Instant>,
     calls: usize,
     depth: usize,
-    /// Записи, которые сейчас обрабатывают before-триггеры.
+    /// Превышенный лимит (обращений, времени, глубины): попытка сохранить пачку
+    /// падает целиком, даже если скрипт перехватил отказ.
+    limit: Option<ApiError>,
+    /// Записи пачек, которые сейчас обрабатывают before-триггеры.
     saving: Vec<String>,
     /// Проверяемый черновик: его объект и сам триггер.
     draft: Option<(String, Trigger)>,
@@ -123,6 +150,7 @@ impl Run {
             deadline: None,
             calls: 0,
             depth: 0,
+            limit: None,
             saving: Vec::new(),
             draft: None,
             log: Vec::new(),
@@ -136,6 +164,30 @@ impl Run {
     pub fn in_time_zone(mut self, zone: &str) -> Self {
         self.time_zone = zone.to_string();
         self
+    }
+
+    /// Новая попытка сохранить пачку: новый срок и счётчик обращений с нуля.
+    pub(crate) fn reset_budget(&mut self) {
+        self.deadline = None;
+        self.calls = 0;
+        self.limit = None;
+    }
+
+    /// Превышенный лимит, если он был.
+    pub(crate) fn limit(&self) -> Option<&ApiError> {
+        self.limit.as_ref()
+    }
+
+    /// Отмечает записи пачки как сохраняемые, пока идут её before-триггеры: менять их
+    /// через `db.update`/`db.delete` нельзя. Возвращает метку для [`Run::release_saving`].
+    pub(crate) fn hold_saving(&mut self, ids: impl IntoIterator<Item = String>) -> usize {
+        let mark = self.saving.len();
+        self.saving.extend(ids);
+        mark
+    }
+
+    pub(crate) fn release_saving(&mut self, mark: usize) {
+        self.saving.truncate(mark);
     }
 
     /// Права, с которыми работают скрипты и конвертация: доступны все записи.
@@ -184,7 +236,7 @@ impl Run {
             return Ok(triggers.clone());
         }
         let mut triggers: Vec<Trigger> = sqlx::query_as(
-            "SELECT id::text, label, timing, events, source FROM crm.record_trigger
+            "SELECT id::text, label, timing, events, source, scope = 'batch' AS batch FROM crm.record_trigger
               WHERE object_rel = $1::regclass AND (is_active OR id::text = $2)
               ORDER BY sort_order, lower(label)",
         )
@@ -216,62 +268,247 @@ impl Run {
         Ok(self.triggers(conn, obj).await?.iter().any(|t| t.fires(timing, event)))
     }
 
-    /// Выполняет триггеры объекта на событие. `record` — запись после операции,
-    /// `old` — до неё. Возвращает запись с изменениями, которые сделали
-    /// before-триггеры вставки и обновления.
+    /// Выполняет триггеры объекта на событие для одной записи: удаление,
+    /// восстановление. `record` — запись после операции, `old` — до неё. Отказ — ошибка.
     pub async fn fire(
         &mut self,
         conn: &mut PgConnection,
         obj: &ObjectMeta,
         timing: Timing,
         event: Event,
-        mut record: Value,
+        record: Value,
         old: Option<&Value>,
     ) -> Result<Value, ApiError> {
+        let mut subjects = [Subject::new(record, old.cloned())];
+        self.fire_all(conn, obj, timing, event, &mut subjects, true).await?;
+        let [subject] = subjects;
+        match (subject.error, &self.limit) {
+            (Some(error), _) => Err(error),
+            (None, Some(limit)) => Err(limit.clone()),
+            (None, None) => Ok(subject.record),
+        }
+    }
+
+    /// Выполняет триггеры объекта на событие для записей пачки в общем порядке
+    /// `order`: построчный — для каждой ещё не отклонённой записи, пакетный — один раз
+    /// со всеми. Отказ записи ложится в её `error`, и следующие триггеры её не видят;
+    /// before-триггеры вставки и обновления меняют поля `record`.
+    ///
+    /// Останавливается после первого отказа, если `stop_at_error`, и после
+    /// превышения лимита ([`Run::limit`]). `Err` — только ошибка сервера.
+    pub async fn fire_all(
+        &mut self,
+        conn: &mut PgConnection,
+        obj: &ObjectMeta,
+        timing: Timing,
+        event: Event,
+        subjects: &mut [Subject],
+        stop_at_error: bool,
+    ) -> Result<(), ApiError> {
         let triggers = self.triggers(conn, obj).await?;
         let editable = timing == Timing::Before && event != Event::Delete;
+        let stop = |run: &Run, subjects: &[Subject]| {
+            run.limit.is_some() || stop_at_error && subjects.iter().any(|s| s.error.is_some())
+        };
         for trigger in triggers.iter().filter(|t| t.fires(timing, event)) {
-            if self.depth >= MAX_DEPTH {
-                return Err(ApiError::bad_request(
-                    "trigger_failed",
-                    format!(
-                        "trigger \"{}\" was not run: triggers call each other more than {MAX_DEPTH} levels deep",
-                        trigger.label
-                    ),
-                ));
+            let live: Vec<usize> = (0..subjects.len()).filter(|&i| subjects[i].error.is_none()).collect();
+            if live.is_empty() {
+                break;
             }
-            let writable: Option<Vec<&str>> = editable
-                .then(|| obj.fields.iter().filter(|f| !f.read_only).map(|f| f.name.as_str()).collect());
-            let input = json!({
-                "object": obj.name,
-                "timing": timing.name(),
-                "event": event.name(),
-                "record": record,
-                "old": old,
-                "writable": writable,
-                "user": self.user(conn).await?,
-            });
-            let saving = (timing == Timing::Before).then(|| record["id"].as_str().map(str::to_string)).flatten();
-            self.depth += 1;
-            let pushed = saving.map(|id| self.saving.push(id)).is_some();
-            let outcome = self.execute(conn, trigger, input).await;
-            if pushed {
-                self.saving.pop();
+            let moment = Moment { obj, trigger, timing, event, editable };
+            if trigger.batch {
+                self.invoke_batch(conn, &moment, subjects, &live).await?;
+            } else {
+                for i in live {
+                    let result = self.invoke_row(conn, &moment, &mut subjects[i]).await;
+                    if let Err(error) = result {
+                        if error.status.is_server_error() {
+                            return Err(error);
+                        }
+                        subjects[i].error = Some(error);
+                    }
+                    if stop(self, subjects) {
+                        return Ok(());
+                    }
+                }
             }
-            self.depth -= 1;
-            let changes = self.settle(trigger, outcome?)?;
-            if editable && changes.as_object().is_some_and(|c| !c.is_empty()) {
-                // Следующий триггер получит значения такими, какими их сохранит база.
-                let typed = records::typed(conn, obj, &changes).await.map_err(|e| trigger.blame(e))?;
-                for (name, value) in typed {
-                    record[name] = value;
+            if stop(self, subjects) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Отказ «слишком глубоко»; он же — превышенный лимит.
+    fn too_deep(&mut self, trigger: &Trigger) -> Option<ApiError> {
+        if self.depth < MAX_DEPTH {
+            return None;
+        }
+        let error = ApiError::bad_request(
+            "trigger_failed",
+            format!(
+                "trigger \"{}\" was not run: triggers call each other more than {MAX_DEPTH} levels deep",
+                trigger.label
+            ),
+        );
+        self.limit.get_or_insert_with(|| error.clone());
+        Some(error)
+    }
+
+    /// Вход скрипта: общее для построчного и пакетного.
+    async fn input(&mut self, conn: &mut PgConnection, moment: &Moment<'_>) -> Result<Value, ApiError> {
+        let Moment { obj, trigger, timing, event, editable } = *moment;
+        let writable: Option<Vec<&str>> =
+            editable.then(|| obj.fields.iter().filter(|f| !f.read_only).map(|f| f.name.as_str()).collect());
+        Ok(json!({
+            "object": obj.name,
+            "timing": timing.name(),
+            "event": event.name(),
+            "scope": if trigger.batch { "batch" } else { "record" },
+            "writable": writable,
+            "user": self.user(conn).await?,
+        }))
+    }
+
+    /// Построчный триггер на одной записи.
+    async fn invoke_row(
+        &mut self,
+        conn: &mut PgConnection,
+        moment: &Moment<'_>,
+        subject: &mut Subject,
+    ) -> Result<(), ApiError> {
+        let trigger = moment.trigger;
+        if let Some(error) = self.too_deep(trigger) {
+            return Err(error);
+        }
+        let mut input = self.input(conn, moment).await?;
+        input["record"] = subject.record.clone();
+        input["old"] = subject.old.clone().unwrap_or(Value::Null);
+        let outcome = self.run_script(conn, trigger, input).await?;
+        let changes = self.settle(trigger, outcome)?;
+        if moment.editable {
+            self.apply(conn, moment, &mut subject.record, &changes).await?;
+        }
+        Ok(())
+    }
+
+    /// Пакетный триггер: один вызов со всеми живыми записями `live`. Исключение
+    /// скрипта (не `fail`) роняет все записи, которые он получил.
+    async fn invoke_batch(
+        &mut self,
+        conn: &mut PgConnection,
+        moment: &Moment<'_>,
+        subjects: &mut [Subject],
+        live: &[usize],
+    ) -> Result<(), ApiError> {
+        let report = match self.run_batch(conn, moment, subjects, live).await {
+            Ok(report) => report,
+            Err(error) if error.status.is_server_error() => return Err(error),
+            Err(error) => {
+                for &i in live {
+                    subjects[i].error = Some(error.clone());
+                }
+                return Ok(());
+            }
+        };
+        for rejection in report["rejected"].as_array().into_iter().flatten() {
+            let Some(&i) = rejection["index"].as_u64().and_then(|k| live.get(k as usize)) else { continue };
+            let field = rejection["field"].as_str().map(str::to_string);
+            let messages: Vec<String> =
+                rejection["messages"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).map(str::to_string).collect();
+            let mut error = if messages.len() == 1 {
+                ApiError::bad_request("trigger_rejected", messages[0].clone())
+            } else {
+                let errors = messages.into_iter().map(|message| FieldError { message, field: field.clone() }).collect();
+                ApiError::several("trigger_rejected", errors)
+            };
+            error.field = field;
+            subjects[i].error = Some(error);
+        }
+        if moment.editable {
+            for (k, &i) in live.iter().enumerate() {
+                if subjects[i].error.is_some() {
+                    continue;
+                }
+                let changes = &report["changes"][k];
+                let mut record = std::mem::take(&mut subjects[i].record);
+                let applied = self.apply(conn, moment, &mut record, changes).await;
+                subjects[i].record = record;
+                match applied {
+                    Ok(()) => {}
+                    Err(error) if error.status.is_server_error() => return Err(error),
+                    Err(error) => subjects[i].error = Some(error),
                 }
             }
         }
-        Ok(record)
+        Ok(())
     }
 
-    /// Превращает итог скрипта в изменения полей или в ошибку операции.
+    async fn run_batch(
+        &mut self,
+        conn: &mut PgConnection,
+        moment: &Moment<'_>,
+        subjects: &[Subject],
+        live: &[usize],
+    ) -> Result<Value, ApiError> {
+        let trigger = moment.trigger;
+        if let Some(error) = self.too_deep(trigger) {
+            return Err(error);
+        }
+        let mut input = self.input(conn, moment).await?;
+        input["records"] = live.iter().map(|&i| subjects[i].record.clone()).collect();
+        let old: Map<String, Value> = live
+            .iter()
+            .filter_map(|&i| {
+                let old = subjects[i].old.as_ref()?;
+                Some((old["id"].as_str()?.to_string(), old.clone()))
+            })
+            .collect();
+        input["old"] = Value::Object(old);
+        let outcome = self.run_script(conn, trigger, input).await?;
+        self.settle(trigger, outcome)
+    }
+
+    /// Выполняет скрипт на одну ступень глубже.
+    async fn run_script(&mut self, conn: &mut PgConnection, trigger: &Trigger, input: Value) -> Result<Outcome, ApiError> {
+        self.depth += 1;
+        let outcome = self.execute(conn, trigger, input).await;
+        self.depth -= 1;
+        outcome
+    }
+
+    /// Ставит в запись поля, которые изменил before-триггер, — такими, какими их
+    /// сохранит база: следующий триггер получит число, а не строку. Негодное значение
+    /// — ошибка триггера; точка сохранения оставляет транзакцию годной для остальных
+    /// записей пачки.
+    async fn apply(
+        &mut self,
+        conn: &mut PgConnection,
+        moment: &Moment<'_>,
+        record: &mut Value,
+        changes: &Value,
+    ) -> Result<(), ApiError> {
+        if changes.as_object().is_none_or(|c| c.is_empty()) {
+            return Ok(());
+        }
+        let mut savepoint = conn.begin().await?;
+        match records::typed(&mut savepoint, moment.obj, changes).await {
+            Ok(typed) => {
+                savepoint.commit().await?;
+                for (name, value) in typed {
+                    record[name] = value;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                Err(moment.trigger.blame(error))
+            }
+        }
+    }
+
+    /// Превращает итог скрипта в изменения полей (у пакетного — в отчёт
+    /// `{changes, rejected}`) или в ошибку операции.
     fn settle(&mut self, trigger: &Trigger, outcome: Outcome) -> Result<Value, ApiError> {
         match outcome {
             Outcome::Done(changes) => Ok(serde_json::from_str(&changes).expect("the prelude returns JSON")),
@@ -285,12 +522,33 @@ impl Run {
                 let message = format!("trigger \"{}\" failed{place}: {}", trigger.label, error.message);
                 tracing::warn!("{message}");
                 self.note_draft_error(trigger, error);
-                Err(ApiError::bad_request("trigger_failed", message))
+                let error = ApiError::bad_request("trigger_failed", message);
+                // Скрипт остановлен по времени: срок на пачку вышел.
+                if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    self.limit.get_or_insert_with(|| error.clone());
+                }
+                Err(error)
             }
             Outcome::Nested(error) => {
                 let message = error.message.clone();
                 self.note_draft_error(trigger, error);
                 Err(ApiError::bad_request("trigger_failed", message))
+            }
+            Outcome::Limit(error) => {
+                // Своё обращение сверх лимита называет этот триггер, вложенное уже названо.
+                let message = if error.message == CALLS_MESSAGE {
+                    let place = error.line.map(|line| format!(" on line {line}")).unwrap_or_default();
+                    format!("trigger \"{}\" failed{place}: {}", trigger.label, error.message)
+                } else {
+                    error.message.clone()
+                };
+                self.note_draft_error(trigger, error);
+                let error = ApiError::bad_request("trigger_limit", message);
+                // Остальные записи пачки получат ошибку с именем триггера, а не голый отказ.
+                if self.limit.as_ref().is_none_or(|limit| limit.message == CALLS_MESSAGE) {
+                    self.limit = Some(error.clone());
+                }
+                Err(error)
             }
         }
     }
@@ -336,7 +594,7 @@ impl Run {
         while let Some((request, reply)) = requests.recv().await {
             let answer = match self.call(conn, trigger, &request).await {
                 Ok(value) => json!({ "value": value }),
-                Err(e) => json!({ "error": { "message": e.message, "code": e.code, "field": e.field } }),
+                Err(e) => json!({ "error": { "message": e.message, "code": e.code, "field": e.field, "index": e.index } }),
             };
             let _ = reply.send(answer.to_string());
         }
@@ -365,13 +623,12 @@ impl Run {
             }
             self.calls += 1;
             if self.calls > MAX_CALLS {
-                return Err(ApiError::bad_request(
-                    "trigger_limit",
-                    format!("one save may make at most {MAX_CALLS} db calls in triggers"),
-                ));
+                let error = ApiError::bad_request("trigger_limit", CALLS_MESSAGE);
+                self.limit.get_or_insert_with(|| error.clone());
+                return Err(error);
             }
             let mut savepoint = conn.begin().await?;
-            let result = self.perform(&mut savepoint, call).await;
+            let result = self.perform(&mut savepoint, trigger, call).await;
             match result {
                 Ok(value) => {
                     savepoint.commit().await?;
@@ -385,13 +642,14 @@ impl Run {
         })
     }
 
-    async fn perform(&mut self, conn: &mut PgConnection, call: Call) -> Result<Value, ApiError> {
+    async fn perform(&mut self, conn: &mut PgConnection, trigger: &Trigger, call: Call) -> Result<Value, ApiError> {
         let access = self.system_access(conn).await?;
+        let own = if trigger.batch { "records" } else { "record" };
         let check_free = |run: &Run, id: &str| {
             if run.saving.iter().any(|s| s == id) {
                 return Err(ApiError::bad_request(
                     "trigger_failed",
-                    "this record is being saved right now: change the fields of `record` instead",
+                    format!("this record is being saved right now: change the fields of `{own}` instead"),
                 ));
             }
             Ok(())
@@ -437,14 +695,38 @@ impl Run {
                     .await?;
                 Ok(count.into())
             }
+            Call::Insert { object, values: Value::Array(list) } => {
+                let obj = self.object(conn, &object).await?;
+                let entries = list.into_iter().map(|body| Entry { id: None, body }).collect();
+                self.save_many(conn, &access, &obj, entries).await
+            }
             Call::Insert { object, values } => {
                 let obj = self.object(conn, &object).await?;
                 Ok(without_access(records::insert_record(conn, self, &access, &obj, &values).await?))
             }
-            Call::Update { object, id, values } => {
+            Call::Update { object, id: Some(id), values } => {
                 check_free(self, &id)?;
                 let obj = self.object(conn, &object).await?;
                 Ok(without_access(records::update_record(conn, self, &access, &obj, &id, &values).await?))
+            }
+            Call::Update { object, id: None, values } => {
+                let Value::Array(list) = values else {
+                    return Err(ApiError::bad_request("invalid_body", "db.update needs the id of the record"));
+                };
+                let mut entries = Vec::with_capacity(list.len());
+                for (index, item) in list.into_iter().enumerate() {
+                    let at = |error: ApiError| ApiError { index: Some(index), ..error };
+                    let Value::Object(mut body) = item else {
+                        return Err(at(ApiError::bad_request("invalid_body", "each record must be an object with an id")));
+                    };
+                    let Some(Value::String(id)) = body.remove("id") else {
+                        return Err(at(ApiError::bad_request("invalid_body", "each record must have the id as text")));
+                    };
+                    check_free(self, &id).map_err(at)?;
+                    entries.push(Entry { id: Some(id), body: Value::Object(body) });
+                }
+                let obj = self.object(conn, &object).await?;
+                self.save_many(conn, &access, &obj, entries).await
             }
             Call::Delete { object, id } => {
                 check_free(self, &id)?;
@@ -453,6 +735,53 @@ impl Run {
                 Ok(Value::Null)
             }
         }
+    }
+
+    /// `db.insert`/`db.update` с массивом: одна пачка, всё или ничего. Ошибка — первой
+    /// упавшей записи, с её номером `index`; ответ — сохранённые записи по порядку.
+    async fn save_many(
+        &mut self,
+        conn: &mut PgConnection,
+        access: &Access,
+        obj: &ObjectMeta,
+        entries: Vec<Entry>,
+    ) -> Result<Value, ApiError> {
+        if entries.is_empty() {
+            return Ok(json!([]));
+        }
+        if entries.len() > batch::MAX_RECORDS {
+            return Err(ApiError::bad_request(
+                "invalid_body",
+                format!("db.insert and db.update take at most {} records at once", batch::MAX_RECORDS),
+            ));
+        }
+        if let Some((first, second)) = batch::repeated_id(&entries) {
+            let error = ApiError::bad_request("duplicate_id", format!("records {first} and {second} have the same id"));
+            return Err(ApiError { index: Some(second), ..error });
+        }
+        let results = batch::save(conn, self, obj, &batch::Options::all_or_none(access), &entries).await?;
+        let mut ids = Vec::with_capacity(results.len());
+        let mut rolled_back = None;
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Ok(done) => ids.push(done.id),
+                Err(error) if error.code == batch::ROLLED_BACK => rolled_back = rolled_back.or(Some((index, error))),
+                Err(error) => return Err(ApiError { index: Some(index), ..error }),
+            }
+        }
+        if let Some((index, error)) = rolled_back {
+            return Err(ApiError { index: Some(index), ..error });
+        }
+        let saved = batch::read_records(conn, obj, &ids).await?;
+        let mut list = Vec::with_capacity(ids.len());
+        for (index, id) in ids.iter().enumerate() {
+            let record = saved.get(id).cloned().ok_or_else(|| ApiError {
+                index: Some(index),
+                ..ApiError::bad_request("trigger_failed", "a trigger deleted this record while it was being saved")
+            })?;
+            list.push(record);
+        }
+        Ok(Value::Array(list))
     }
 
     fn write_log(&mut self, trigger: &str, text: String) {
@@ -470,6 +799,17 @@ fn without_access(mut record: Value) -> Value {
         fields.remove("_access");
     }
     record
+}
+
+/// Где и когда вызывается триггер.
+#[derive(Clone, Copy)]
+struct Moment<'a> {
+    obj: &'a ObjectMeta,
+    trigger: &'a Trigger,
+    timing: Timing,
+    event: Event,
+    /// Можно ли менять поля записи: before-триггеры вставки и обновления.
+    editable: bool,
 }
 
 impl Trigger {
@@ -508,9 +848,11 @@ enum Call {
         object: String,
         values: Value,
     },
+    /// Без `id`, с массивом `values` — правка нескольких записей, у каждой свой `id`.
     Update {
         object: String,
-        id: String,
+        #[serde(default)]
+        id: Option<String>,
         values: Value,
     },
     Delete {
@@ -540,7 +882,7 @@ impl CallSelection {
 // ---------------------------------------------------------------------------
 
 const TRIGGER_JSON: &str = "jsonb_build_object(
-    'id', t.id, 'label', t.label, 'active', t.is_active, 'timing', t.timing, 'events', t.events,
+    'id', t.id, 'label', t.label, 'active', t.is_active, 'timing', t.timing, 'events', t.events, 'scope', t.scope,
     'order', t.sort_order, 'source', t.source, 'last_modified_date', t.last_modified_date,
     'last_modified_by', (SELECT u.name FROM crm.app_user u WHERE u.id = t.last_modified_by_id))";
 
@@ -561,7 +903,22 @@ pub struct TriggerBody {
     /// Порядок среди триггеров объекта.
     #[serde(default)]
     order: i32,
+    /// `record` — для каждой записи пачки, `batch` — один раз на всю пачку.
+    #[serde(default = "record_scope")]
+    scope: String,
     source: String,
+}
+
+fn record_scope() -> String {
+    "record".to_string()
+}
+
+fn check_scope(scope: &str) -> Result<(), ApiError> {
+    if matches!(scope, "record" | "batch") {
+        Ok(())
+    } else {
+        Err(invalid("scope must be \"record\" or \"batch\"", "scope"))
+    }
 }
 
 fn invalid(message: impl Into<String>, field: &str) -> ApiError {
@@ -608,6 +965,7 @@ impl TriggerBody {
             return Err(invalid("the name must have 1 to 80 characters", "label"));
         }
         check_moment(&self.timing, &self.events)?;
+        check_scope(&self.scope)?;
         check_source(&self.source)?;
         Ok(label)
     }
@@ -656,8 +1014,8 @@ pub async fn create(
     let obj = load_object(&mut tx, &object).await?;
     let created: Value = sqlx::query_scalar(AssertSqlSafe(format!(
         "INSERT INTO crm.record_trigger AS t
-                (object_rel, label, is_active, timing, events, sort_order, source, last_modified_by_id)
-         VALUES ($1::regclass, $2, $3, $4, $5, $6, $7, $8)
+                (object_rel, label, is_active, timing, events, sort_order, source, last_modified_by_id, scope)
+         VALUES ($1::regclass, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING {TRIGGER_JSON}"
     )))
     .bind(obj.table())
@@ -668,6 +1026,7 @@ pub async fn create(
     .bind(body.order)
     .bind(&body.source)
     .bind(&user.id)
+    .bind(&body.scope)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| save_error(e, &label))?;
@@ -688,7 +1047,7 @@ pub async fn replace(
     let updated: Option<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
         "UPDATE crm.record_trigger AS t
             SET label = $3, is_active = $4, timing = $5, events = $6, sort_order = $7, source = $8,
-                last_modified_by_id = $9, last_modified_date = now()
+                last_modified_by_id = $9, last_modified_date = now(), scope = $10
           WHERE t.id::text = $1 AND t.object_rel = $2::regclass
          RETURNING {TRIGGER_JSON}"
     )))
@@ -701,6 +1060,7 @@ pub async fn replace(
     .bind(body.order)
     .bind(&body.source)
     .bind(&user.id)
+    .bind(&body.scope)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| save_error(e, &label))?;
@@ -735,6 +1095,10 @@ pub struct TestBody {
     timing: String,
     /// Событие, которое надо воспроизвести.
     event: String,
+    /// Вид черновика: `record` (по умолчанию) или `batch` — тогда он получит
+    /// `records` из одной записи-образца.
+    #[serde(default = "record_scope")]
+    scope: String,
     source: String,
     /// Запись: её меняют, удаляют или, при `insert`, берут за образец новой.
     record_id: Option<String>,
@@ -755,6 +1119,7 @@ pub async fn test(
 ) -> Result<Json<Value>, ApiError> {
     user.require_admin()?;
     check_moment(&body.timing, std::slice::from_ref(&body.event))?;
+    check_scope(&body.scope)?;
     if let Err(error) = script::compile(&body.source) {
         return Ok(Json(json!({
             "error": { "message": error.message, "line": error.line, "field": null }, "log": [], "changes": [],
@@ -783,6 +1148,7 @@ pub async fn test(
         timing: body.timing,
         events: vec![body.event.clone()],
         source: body.source,
+        batch: body.scope == "batch",
     };
     run.draft = Some((obj.name.clone(), draft));
     let mut values = body.values;

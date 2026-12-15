@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest';
 
-import { errorLine, eventsFor, isChanged, newTrigger, parseValues, shownValue, suggest, triggerMoment } from './triggers';
+import {
+  errorLine,
+  eventsFor,
+  isChanged,
+  newTrigger,
+  parseValues,
+  shownValue,
+  suggest,
+  templateFor,
+  triggerMoment,
+  withScope,
+} from './triggers';
 
 const vocabulary = {
   fields: [
@@ -30,6 +41,7 @@ describe('triggers', () => {
       { timing: 'after' as const },
       { events: ['insert' as const] },
       { order: 1 },
+      { scope: 'batch' as const },
       { source: '' },
     ]) {
       expect(isChanged({ ...saved, ...change }, saved)).toBe(true);
@@ -61,6 +73,31 @@ describe('triggers', () => {
     expect(labels('user.')).toContain('role');
     expect(labels('re')).toContain('record');
     expect(labels('if (cha')).toContain('changed');
+  });
+
+  it('starts a batch trigger with an example over records', () => {
+    const batch = withScope(newTrigger(), 'batch');
+    expect(batch.scope).toBe('batch');
+    expect(batch.source).toBe(templateFor('batch'));
+    expect(batch.source).toContain('records.forEach((r) =>');
+    expect(withScope(batch, 'record').source).toBe(newTrigger().source);
+    // Свой код при смене вида остаётся.
+    expect(withScope({ ...newTrigger(), source: 'record.name = 1;' }, 'batch').source).toBe('record.name = 1;');
+  });
+
+  it('suggests what a batch trigger has', () => {
+    const batch = (before: string) => suggest(before, { ...vocabulary, scope: 'batch' })?.options.map((o) => o.label) ?? null;
+    expect(batch('re')).toContain('records');
+    expect(batch('re')).not.toContain('record');
+    expect(labels('re')).not.toContain('records');
+    expect(suggest('fa', { ...vocabulary, scope: 'batch' })?.options.find((o) => o.label === 'fail')?.detail).toBe(
+      '(record, message, field?)',
+    );
+    expect(batch('records[0].')).toEqual(['phone', 'name']);
+    expect(batch('old[r.id!].')).toEqual(['phone', 'name']);
+    expect(batch("changed(r, 'p")).toEqual(['phone', 'name']);
+    expect(batch('record.')).toBe(null);
+    expect(labels("changed(r, '")).toBe(null);
   });
 
   it('stays silent elsewhere', () => {
