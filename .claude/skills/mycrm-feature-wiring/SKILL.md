@@ -52,10 +52,15 @@ description: Куда и как встраивать новую функцию m
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
   `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `field_blockers` — 0022, `tg_before_delete` — 0023,
   `page_condition_fields` — 0023, `register_object` — 0024 (ставит на новую таблицу и индекс поиска).
+- Доступ к записям — только `Access::condition` (`access.rs`): списки, карточка, `/api/names`, колонки связанных
+  записей, поиск, история, корзина, проверка ссылок, импорт. Своих проверок `owner_id = current_user` не писать —
+  их не увидит иерархия руководителей (MC-8, `docs/role-hierarchy.md`).
 - Новый флажок у поля (образцы `track_history` 0023, `is_searchable` 0024): колонка `crm.field` + своя
   функция `crm.set_field_<x>(regclass, text, bool)`, вызываемая из `meta::update_field` ПОСЛЕ
   `crm.alter_field` (тот у стандартных/системных полей разрешает только подпись). Отказ — `RAISE … USING
-  HINT = '<код>'`, сервер читает `PgDatabaseError::hint()` (`meta.rs`), не текст сообщения. Триггер или
+  HINT = '<код>'`, не текст сообщения: с MC-8 общий `From<sqlx::Error>` (`error.rs`, ветка P0001) сам
+  делает однословный HINT (`[a-z_]+`) кодом ответа, а `COLUMN = '<поле>'` — `error.field`; своего
+  разбора не нужно (`meta.rs` разбирает HINT только ради `field` = имя флажка). HINT-фраза с пробелами → `rejected`. Триггер или
   индекс на таблице объекта ставить/снимать по факту наличия (`pg_trigger`, `pg_index` с `indrelid`), не по
   счётчику; конкурентные PATCH и удаление поля сериализовать `FOR NO KEY UPDATE` на `crm.object_type`.
 - Имена своих индексов не должны совпадать по схеме с индексами связей `<таблица>_<колонка>_idx`
