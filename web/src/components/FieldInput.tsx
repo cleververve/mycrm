@@ -14,15 +14,58 @@ interface Props {
 /** Поле ввода под тип поля объекта. */
 export function FieldInput({ field, values, names, error, onChange }: Props) {
   const id = `field-${field.name}`;
+  return (
+    <div className={`field${field.type === 'textarea' ? ' wide' : ''}`}>
+      <label htmlFor={id} id={`${id}-label`}>
+        {field.label}
+        {field.required && (
+          <span className="required" title="Required">
+            {' '}
+            *
+          </span>
+        )}
+      </label>
+      <FieldControl
+        id={id}
+        field={field}
+        values={values}
+        names={names}
+        invalid={error !== undefined}
+        onChange={onChange}
+      />
+      {error && <div className="field-error">{error}</div>}
+    </div>
+  );
+}
+
+interface ControlProps {
+  id: string;
+  field: FieldMeta;
+  values: FormValues;
+  names: NameMap;
+  invalid: boolean;
+  onChange: (value: FormValue, lookupName?: string) => void;
+  /**
+   * Подпись для скринридера, когда у поля нет своего `<label>` (редактор в ячейке списка);
+   * без неё группа флажков подписана элементом `${id}-label`.
+   */
+  label?: string;
+  /** Id элемента с сообщением об ошибке. */
+  describedBy?: string;
+}
+
+/** Сам элемент ввода под тип поля: на форме записи и в ячейке списка. */
+export function FieldControl({ id, field, values, names, invalid, onChange, label, describedBy }: ControlProps) {
   const value = values[field.name];
   const text = typeof value === 'string' ? value : '';
-  const invalid = error !== undefined;
+  const a11y = { 'aria-label': label, 'aria-describedby': describedBy };
 
   let control;
   switch (field.type) {
     case 'textarea':
       control = (
         <textarea
+          {...a11y}
           id={id}
           rows={4}
           value={text}
@@ -34,13 +77,20 @@ export function FieldInput({ field, values, names, error, onChange }: Props) {
       break;
     case 'checkbox':
       control = (
-        <input id={id} type="checkbox" checked={value === true} onChange={(e) => onChange(e.target.checked)} />
+        <input
+          {...a11y}
+          id={id}
+          type="checkbox"
+          checked={value === true}
+          onChange={(e) => onChange(e.target.checked)}
+        />
       );
       break;
     case 'integer':
     case 'decimal':
       control = (
         <input
+          {...a11y}
           id={id}
           type="text"
           inputMode={field.type === 'integer' ? 'numeric' : 'decimal'}
@@ -52,12 +102,20 @@ export function FieldInput({ field, values, names, error, onChange }: Props) {
       break;
     case 'date':
       control = (
-        <input id={id} type="date" value={text} aria-invalid={invalid} onChange={(e) => onChange(e.target.value)} />
+        <input
+          {...a11y}
+          id={id}
+          type="date"
+          value={text}
+          aria-invalid={invalid}
+          onChange={(e) => onChange(e.target.value)}
+        />
       );
       break;
     case 'datetime':
       control = (
         <input
+          {...a11y}
           id={id}
           type="datetime-local"
           value={text}
@@ -68,7 +126,7 @@ export function FieldInput({ field, values, names, error, onChange }: Props) {
       break;
     case 'picklist':
       control = (
-        <select id={id} value={text} aria-invalid={invalid} onChange={(e) => onChange(e.target.value)}>
+        <select {...a11y} id={id} value={text} aria-invalid={invalid} onChange={(e) => onChange(e.target.value)}>
           <option value="">— None —</option>
           {picklistOptions(field, values).map((o) => (
             <option key={o.value} value={o.value}>
@@ -85,7 +143,12 @@ export function FieldInput({ field, values, names, error, onChange }: Props) {
         options.length === 0 ? (
           <span className="hint">No values available</span>
         ) : (
-          <div className="multi" role="group" aria-labelledby={`${id}-label`}>
+          <div
+            className="multi"
+            role="group"
+            aria-labelledby={label === undefined ? `${id}-label` : undefined}
+            {...a11y}
+          >
             {options.map((o) => (
               <label key={o.value}>
                 <input
@@ -111,6 +174,8 @@ export function FieldInput({ field, values, names, error, onChange }: Props) {
           value={text}
           displayName={names[text]?.name}
           invalid={invalid}
+          label={label}
+          describedBy={describedBy}
           onChange={(recordId, name) => onChange(recordId, name)}
         />
       );
@@ -118,6 +183,7 @@ export function FieldInput({ field, values, names, error, onChange }: Props) {
     default:
       control = (
         <input
+          {...a11y}
           id={id}
           type="text"
           value={text}
@@ -128,19 +194,5 @@ export function FieldInput({ field, values, names, error, onChange }: Props) {
       );
   }
 
-  return (
-    <div className={`field${field.type === 'textarea' ? ' wide' : ''}`}>
-      <label htmlFor={id} id={`${id}-label`}>
-        {field.label}
-        {field.required && (
-          <span className="required" title="Required">
-            {' '}
-            *
-          </span>
-        )}
-      </label>
-      {control}
-      {error && <div className="field-error">{error}</div>}
-    </div>
-  );
+  return control;
 }

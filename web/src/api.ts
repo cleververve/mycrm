@@ -115,7 +115,7 @@ export interface RecordAccess {
 export type RecordData = Record<string, unknown> & {
   id: string;
   name: string;
-  /** Есть у одной записи, в списках не приходит. */
+  /** Есть у одной записи; в списке — только если его попросили (`ListQuery.access`). */
   _access?: RecordAccess;
 };
 
@@ -293,6 +293,8 @@ export interface ListQuery {
   filter?: ListFilter;
   /** Поля связанных записей: придут в каждой записи под своими составными именами. */
   include?: string[];
+  /** У каждой записи будет `_access`: что пользователь может с ней делать (правка в ячейках списка). */
+  access?: boolean;
 }
 
 /** Операции условий; какие подходят полю, зависит от его типа (см. `lib/filters.ts`). */
@@ -843,6 +845,7 @@ export const api = {
     if (query.sort) params.set('sort', query.sort);
     if (query.q) params.set('q', query.q);
     if (query.include && query.include.length > 0) params.set('include', query.include.join(','));
+    if (query.access) params.set('access', 'true');
     if (query.filter && query.filter.conditions.length > 0) {
       params.set('filter', JSON.stringify(query.filter));
       // Дни, в том числе сегодняшний, отсчитываются в поясе пользователя.

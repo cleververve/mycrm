@@ -1,0 +1,471 @@
+// Правка записей прямо в ячейках списка (MC-11, docs/inline-edit.md): чистая логика без React и без сети.
+//
+// Правки живут здесь, а не в гриде: грид показывает строки сервера с правками поверх, а сохраняются
+// они кнопкой Save пакетным API (docs/bulk-save.md).
+
+import type { BatchResult, CurrentUser, FieldError, FieldMeta, ObjectDescribe, RecordData } from '../api';
+import { isOwnUser, withoutOwnAccess } from './access';
+import {
+  allowedPicklistValues,
+  applyChange,
+  formFields,
+  fromFormValue,
+  toFormValue,
+  validateValues,
+  type FormValues,
+} from './fields';
+import { isConvertedLead } from './leads';
+
+/** Сколько записей уходит в одном запросе пакетного API. */
+export const BATCH_SIZE = 200;
+
+/** Правки одной записи поверх её значений с сервера. */
+export interface RowEdit {
+  /** Запись, как её прислал сервер; с ней сравниваются правки. */
+  base: RecordData;
+  /** Поле → новое значение в виде для API; только те, что отличаются от `base`. */
+  values: Record<string, unknown>;
+}
+
+/** Id записи → её правки; порядок — в каком записи начинали править. */
+export type Edits = ReadonlyMap<string, RowEdit>;
+
+/** Ошибки сохранения записи: у полей и без поля. */
+export interface RowErrors {
+  /** Поле → сообщение. */
+  cells: Readonly<Record<string, string>>;
+  /** Сообщения без поля. */
+  row: readonly string[];
+}
+
+/** Id записи → ошибки её последнего сохранения. */
+export type SaveErrors = ReadonlyMap<string, RowErrors>;
+
+/** Что нужно знать о списке, чтобы решить, какие ячейки правятся. */
+export interface EditContext {
+  describe: ObjectDescribe;
+  me: CurrentUser | null;
+}
+
+// --- Какие ячейки правятся ----------------------------------------------------
+
+/**
+ * Поля, которые в принципе правятся в ячейке: как на форме существующей записи — без
+ * только для чтения, системных, формул, сводных, автономера и главного поля master-detail.
+ */
+export function cellFields(describe: ObjectDescribe): FieldMeta[] {
+  return formFields(describe, false);
+}
+
+/** Можно ли править запись: её право, как на карточке, и не конвертированный лид. */
+export function canEditRow(ctx: EditContext, row: RecordData): boolean {
+  return row._access?.edit === true && !isConvertedLead(ctx.describe.name, row);
+}
+
+/** Поля, которые правятся у этой записи; у своей учётки — без доступа к системе. */
+export function rowFields(ctx: EditContext, row: RecordData): FieldMeta[] {
+  if (!canEditRow(ctx, row)) return [];
+  return withoutOwnAccess(cellFields(ctx.describe), isOwnUser(ctx.me, ctx.describe.name, row.id));
+}
+
+export function isCellEditable(ctx: EditContext, row: RecordData, field: string): boolean {
+  return rowFields(ctx, row).some((f) => f.name === field);
+}
+
+// --- Значения -----------------------------------------------------------------
+
+/** Число без знака «+», ведущих нулей и нулей в конце дробной части: «+01,50» → «1.5». */
+function numberKey(text: string): string {
+  const match = /^([+-]?)(\d*)(?:[.,](\d*))?$/.exec(text.trim());
+  if (!match) return text.trim();
+  const whole = (match[2] ?? '').replace(/^0+(?=\d)/, '') || '0';
+  const fraction = (match[3] ?? '').replace(/0+$/, '');
+  const sign = match[1] === '-' && (whole !== '0' || fraction !== '') ? '-' : '';
+  return `${sign}${whole}${fraction ? `.${fraction}` : ''}`;
+}
+
+/** Значение поля в виде, по которому сравнивают «то же самое или нет». */
+function valueKey(field: FieldMeta, value: unknown): string {
+  const form = toFormValue(field, value);
+  switch (field.type) {
+    case 'multipicklist':
+      return JSON.stringify(Array.isArray(form) ? [...form].sort() : []);
+    case 'integer':
+    case 'decimal': {
+      const text = typeof form === 'string' ? form.trim() : '';
+      return text === '' ? 'null' : numberKey(text);
+    }
+    case 'checkbox':
+    case 'datetime':
+      return JSON.stringify(form);
+    default:
+      return JSON.stringify(fromFormValue(field, form) ?? null);
+  }
+}
+
+/** Одно и то же ли значение поля: «12.50» и 12.5, пустая строка и null, флажки в другом порядке. */
+export function sameFieldValue(field: FieldMeta, a: unknown, b: unknown): boolean {
+  return valueKey(field, a) === valueKey(field, b);
+}
+
+/** Строка, какой её показывает грид: запись сервера с правками поверх. */
+export function displayRow(row: RecordData, edit: RowEdit | undefined): RecordData {
+  return edit ? { ...row, ...edit.values } : row;
+}
+
+/** Значения формы записи с правками: от них зависят варианты зависимых пиклистов. */
+export function rowFormValues(ctx: EditContext, row: RecordData, edit: RowEdit | undefined): FormValues {
+  const shown = displayRow(row, edit);
+  const values: FormValues = {};
+  for (const field of rowFields(ctx, row)) values[field.name] = toFormValue(field, shown[field.name]);
+  return values;
+}
+
+/** Допустимо ли значение зависимого пиклиста при значении управляющего поля этой записи. */
+function allowedHere(field: FieldMeta, form: FormValues, value: unknown): boolean {
+  if (!field.controlling_field || !field.dependencies) return true;
+  const chosen = toFormValue(field, value);
+  const list = Array.isArray(chosen) ? chosen : chosen === '' ? [] : [String(chosen)];
+  if (list.length === 0) return true;
+  const allowed = new Set(allowedPicklistValues(field, form).map((v) => v.value));
+  return list.every((v) => allowed.has(v));
+}
+
+// --- Выбранные строки ----------------------------------------------------------
+
+/** Выбранные строки страницы по модели выбора грида, в порядке страницы. */
+export function selectedIds(model: { type: 'include' | 'exclude'; ids: ReadonlySet<unknown> }, rowIds: string[]): string[] {
+  return rowIds.filter((id) => model.ids.has(id) === (model.type === 'include'));
+}
+
+/** Сколько записей предложить в «Apply to N selected records»; `null` — флажка нет. */
+export function applyOffer(selected: string[], id: string): number | null {
+  return selected.length > 1 && selected.includes(id) ? selected.length : null;
+}
+
+/** Итог «Apply to N selected records». */
+export interface ApplySummary {
+  applied: number;
+  total: number;
+  skipped: number;
+}
+
+/** Правка одной ячейки, которую завершил пользователь. */
+export interface CellCommit {
+  id: string;
+  field: string;
+  /** Значение в виде для API. */
+  value: unknown;
+  /** Отмечен ли флажок «Apply to N selected records». */
+  apply: boolean;
+}
+
+/**
+ * Каким записям достанется значение: самой правимой и, с флажком, выбранным, где ячейка правится —
+ * есть право и значение зависимого пиклиста допустимо при управляющем поле записи. Этой же функцией
+ * считается итог под редактором до завершения правки.
+ */
+export function applyTargets(
+  ctx: EditContext,
+  rows: RecordData[],
+  edits: Edits,
+  commit: CellCommit,
+  selected: string[],
+): { targets: RecordData[]; summary: ApplySummary | null } {
+  const own = rows.find((r) => r.id === commit.id);
+  if (!own) return { targets: [], summary: null };
+  if (!commit.apply || applyOffer(selected, commit.id) === null) return { targets: [own], summary: null };
+  const chosen = rows.filter((r) => selected.includes(r.id));
+  const targets = chosen.filter((row) => {
+    if (row.id === commit.id) return true;
+    const field = rowFields(ctx, row).find((f) => f.name === commit.field);
+    return field !== undefined && allowedHere(field, rowFormValues(ctx, row, edits.get(row.id)), commit.value);
+  });
+  return {
+    targets,
+    summary: { applied: targets.length, total: chosen.length, skipped: chosen.length - targets.length },
+  };
+}
+
+export function applySummaryText(summary: ApplySummary): string {
+  const text = `Applied to ${summary.applied} of ${summary.total} records`;
+  return summary.skipped > 0 ? `${text}; ${summary.skipped} cannot be edited` : text;
+}
+
+/**
+ * Завершённая правка ячейки. Значение ставится каждой записи из `applyTargets`; ставшие недопустимыми
+ * значения зависимых пиклистов очищаются, как на форме, и тоже становятся правками. Значение, равное
+ * исходному, правкой быть перестаёт. Ошибка сохранения снимается с ячеек, значение которых поменялось.
+ */
+export function commitCell(
+  ctx: EditContext,
+  rows: RecordData[],
+  edits: Edits,
+  errors: SaveErrors,
+  commit: CellCommit,
+  selected: string[],
+): { edits: Edits; errors: SaveErrors; summary: ApplySummary | null } {
+  const { targets, summary } = applyTargets(ctx, rows, edits, commit, selected);
+  const nextEdits = new Map(edits);
+  const nextErrors = new Map(errors);
+  for (const row of targets) {
+    const fields = rowFields(ctx, row);
+    const meta = fields.find((f) => f.name === commit.field);
+    if (!meta) continue;
+    const edit = edits.get(row.id);
+    const base = edit?.base ?? row;
+    const before = rowFormValues(ctx, row, edit);
+    const after = applyChange(ctx.describe, before, commit.field, toFormValue(meta, commit.value));
+    const values = { ...edit?.values };
+    const fixed: string[] = [];
+    for (const field of fields) {
+      const name = field.name;
+      if (name !== commit.field && after[name] === before[name]) continue;
+      const next = name === commit.field ? commit.value : fromFormValue(field, after[name] ?? '');
+      const previous = name in values ? values[name] : base[name];
+      if (!sameFieldValue(field, next, previous)) fixed.push(name);
+      if (sameFieldValue(field, next, base[name])) delete values[name];
+      else values[name] = next;
+    }
+    if (Object.keys(values).length === 0) {
+      nextEdits.delete(row.id);
+      nextErrors.delete(row.id);
+      continue;
+    }
+    nextEdits.set(row.id, { base, values });
+    const rowErrors = nextErrors.get(row.id);
+    if (rowErrors && fixed.some((name) => name in rowErrors.cells)) {
+      const cells = { ...rowErrors.cells };
+      for (const name of fixed) delete cells[name];
+      nextErrors.set(row.id, { ...rowErrors, cells });
+    }
+  }
+  return { edits: nextEdits, errors: nextErrors, summary };
+}
+
+// --- Ошибки ----------------------------------------------------------------------
+
+/** Ошибки формата, которые видны без сервера, — как на форме: поле → сообщение. */
+export function clientErrors(ctx: EditContext, edit: RowEdit | undefined): Record<string, string> {
+  const found: Record<string, string> = {};
+  if (!edit) return found;
+  for (const field of cellFields(ctx.describe)) {
+    if (!(field.name in edit.values)) continue;
+    const problem = validateValues(ctx.describe, { [field.name]: toFormValue(field, edit.values[field.name]) });
+    if (problem) found[field.name] = problem.message;
+  }
+  return found;
+}
+
+/** Сообщение у ячейки: ошибка формата важнее ошибки прошлого сохранения. */
+export function cellError(
+  ctx: EditContext,
+  edits: Edits,
+  errors: SaveErrors,
+  id: string,
+  field: string,
+): string | null {
+  return clientErrors(ctx, edits.get(id))[field] ?? errors.get(id)?.cells[field] ?? null;
+}
+
+/**
+ * Сообщения у отметки строки: ошибки без поля и ошибки полей, колонок которых не видно, —
+ * с подписью поля, чтобы было понятно, о чём речь.
+ */
+export function markerMessages(
+  ctx: EditContext,
+  edits: Edits,
+  errors: SaveErrors,
+  id: string,
+  visible: ReadonlySet<string>,
+  labelOf: (name: string) => string,
+): string[] {
+  const saved = errors.get(id);
+  const cells = { ...saved?.cells, ...clientErrors(ctx, edits.get(id)) };
+  const hidden = Object.entries(cells)
+    .filter(([field]) => !visible.has(field))
+    .map(([field, message]) => `${labelOf(field)}: ${message}`);
+  return [...(saved?.row ?? []), ...hidden];
+}
+
+/** Записи с ошибками: формата или прошлого сохранения. */
+export function errorIds(ctx: EditContext, edits: Edits, errors: SaveErrors): string[] {
+  return [...edits.keys()].filter((id) => {
+    const saved = errors.get(id);
+    if (saved && (saved.row.length > 0 || Object.keys(saved.cells).length > 0)) return true;
+    return Object.keys(clientErrors(ctx, edits.get(id))).length > 0;
+  });
+}
+
+/**
+ * Где первая ошибка на странице: ячейка (`field`) или отметка строки (`field: null`).
+ * Строки — в порядке страницы, ячейки — в порядке видимых колонок.
+ */
+export function firstError(
+  ctx: EditContext,
+  rows: RecordData[],
+  edits: Edits,
+  errors: SaveErrors,
+  columns: string[],
+): { id: string; field: string | null } | null {
+  const visible = new Set(columns);
+  for (const row of rows) {
+    if (!edits.has(row.id)) continue;
+    const field = columns.find((name) => cellError(ctx, edits, errors, row.id, name) !== null);
+    if (field) return { id: row.id, field };
+    if (markerMessages(ctx, edits, errors, row.id, visible, (name) => name).length > 0) return { id: row.id, field: null };
+  }
+  return null;
+}
+
+/** Ошибки записи из ответа пакета: каждая у своего поля, без поля — у строки. */
+export function rowErrorsFrom(error: { code: string; message: string; field: string | null; errors?: FieldError[] }): RowErrors {
+  const cells: Record<string, string> = {};
+  const row: string[] = [];
+  const several = error.errors ?? [];
+  if (several.length === 0) {
+    if (error.field === null) row.push(error.message);
+    else cells[error.field] = error.code === 'required_field' ? 'This field is required' : error.message;
+    return { cells, row };
+  }
+  for (const { message, field } of several) {
+    if (field === null) row.push(message);
+    else cells[field] = field in cells ? `${cells[field]} ${message}` : message;
+  }
+  return { cells, row };
+}
+
+// --- Сохранение ---------------------------------------------------------------------
+
+/** Записи, которые уходят в пакетный API: у каждой Id и только изменённые поля. */
+export interface SaveRecord {
+  id: string;
+  [field: string]: unknown;
+}
+
+/**
+ * Что отправить по Save: пачки до `BATCH_SIZE` записей. Записи с ошибками формата не уходят —
+ * сервер их всё равно не примет, — и остаются с правками, как упавшие.
+ */
+export function saveBatches(ctx: EditContext, edits: Edits, size = BATCH_SIZE): { batches: SaveRecord[][]; invalid: string[] } {
+  const ready: SaveRecord[] = [];
+  const invalid: string[] = [];
+  for (const [id, edit] of edits) {
+    if (Object.keys(clientErrors(ctx, edit)).length > 0) invalid.push(id);
+    else ready.push({ ...edit.values, id });
+  }
+  const batches: SaveRecord[][] = [];
+  for (let start = 0; start < ready.length; start += size) batches.push(ready.slice(start, start + size));
+  return { batches, invalid };
+}
+
+/**
+ * Ответ одной пачки: сохранённые записи перестают быть изменёнными и теряют прежние ошибки,
+ * упавшие остаются с правками и получают ошибки ответа.
+ */
+export function applyBatchResults(
+  edits: Edits,
+  errors: SaveErrors,
+  sent: SaveRecord[],
+  results: BatchResult[],
+): { edits: Edits; errors: SaveErrors; saved: string[]; failed: string[] } {
+  const nextEdits = new Map(edits);
+  const nextErrors = new Map(errors);
+  const saved: string[] = [];
+  const failed: string[] = [];
+  sent.forEach((record, index) => {
+    const result = results[index];
+    if (result && 'error' in result) {
+      failed.push(record.id);
+      nextErrors.set(record.id, rowErrorsFrom(result.error));
+    } else if (result) {
+      saved.push(record.id);
+      nextEdits.delete(record.id);
+      nextErrors.delete(record.id);
+    }
+  });
+  return { edits: nextEdits, errors: nextErrors, saved, failed };
+}
+
+/**
+ * Свежая страница после сохранения: правки остаются поверх новых значений сервера; правка,
+ * которая с ними совпала, перестаёт быть правкой. Записи, которой на странице больше нет,
+ * правки остаются как были.
+ */
+export function rebaseEdits(ctx: EditContext, edits: Edits, errors: SaveErrors, rows: RecordData[]): { edits: Edits; errors: SaveErrors } {
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const nextEdits = new Map<string, RowEdit>();
+  const nextErrors = new Map(errors);
+  for (const [id, edit] of edits) {
+    const fresh = byId.get(id);
+    if (!fresh) {
+      nextEdits.set(id, edit);
+      continue;
+    }
+    const values: Record<string, unknown> = {};
+    for (const field of cellFields(ctx.describe)) {
+      if (field.name in edit.values && !sameFieldValue(field, edit.values[field.name], fresh[field.name])) {
+        values[field.name] = edit.values[field.name];
+      }
+    }
+    if (Object.keys(values).length > 0) nextEdits.set(id, { base: fresh, values });
+    else nextErrors.delete(id);
+  }
+  return { edits: nextEdits, errors: nextErrors };
+}
+
+// --- Тексты ----------------------------------------------------------------------------
+
+function records(count: number): string {
+  return `${count} ${count === 1 ? 'record' : 'records'}`;
+}
+
+export function changedText(count: number): string {
+  return `${records(count)} changed`;
+}
+
+export function errorsText(count: number): string {
+  return `${records(count)} ${count === 1 ? 'has' : 'have'} errors`;
+}
+
+export function savedText(saved: number, failed: number): string {
+  const text = `Saved ${records(saved)}`;
+  return failed > 0 ? `${text}; ${failed} ${failed === 1 ? 'has' : 'have'} errors` : text;
+}
+
+export function discardText(count: number): string {
+  return `${records(count)} ${count === 1 ? 'has' : 'have'} unsaved changes.`;
+}
+
+// --- Уход со списка -----------------------------------------------------------------------
+
+/** Параметры адреса, смена которых не меняет записи на странице: колонки и способ фильтрации. */
+const VIEW_ONLY_PARAMS = new Set(['columns', 'filters']);
+
+/**
+ * Уходит ли переход с этого списка: другой адрес, другие отбор, порядок или представление. Смена
+ * колонок и способа фильтрации — не уход. `shownView` — Id показанного представления: адрес,
+ * который называет его самого, — тот же список (так его запоминает сохранение представления).
+ */
+export function isLeaving(
+  from: { pathname: string; search: string },
+  to: { pathname: string; search: string },
+  shownView: string,
+): boolean {
+  if (from.pathname !== to.pathname) return true;
+  const before = new URLSearchParams(from.search);
+  const after = new URLSearchParams(to.search);
+  const names = new Set([...before.keys(), ...after.keys()]);
+  for (const name of names) {
+    if (VIEW_ONLY_PARAMS.has(name)) continue;
+    if (name === 'view') {
+      const was = before.get('view') ?? shownView;
+      // Без параметра откроется представление по умолчанию: какое оно, здесь не знают.
+      const will = after.get('view') ?? (before.get('view') === null ? shownView : null);
+      if (was !== will) return true;
+      continue;
+    }
+    if (before.getAll(name).join('\n') !== after.getAll(name).join('\n')) return true;
+  }
+  return false;
+}

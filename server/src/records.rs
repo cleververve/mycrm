@@ -426,13 +426,26 @@ impl<'a> Selection<'a> {
         Ok(self)
     }
 
+    /// Добавляет к каждой записи ключ `_access`, как у карточки: `{"read", "edit", "delete"}`.
+    /// Его спрашивает список, в котором записи правятся прямо в ячейках (MC-11).
+    fn with_access(mut self, obj: &ObjectMeta) -> Self {
+        self.output = format!(
+            "{} || jsonb_build_object('_access', jsonb_build_object('read', {}, 'edit', {}, 'delete', {}))",
+            self.output,
+            self.access.condition(&obj.name, Action::Read),
+            self.access.condition(&obj.name, Action::Edit),
+            self.access.condition(&obj.name, Action::Delete),
+        );
+        self
+    }
+
     /// Добавляет к каждой записи поля связанных: ключ `account_id.industry`.
     async fn include(mut self, conn: &mut PgConnection, fields: &[&str]) -> Result<Self, ApiError> {
         if !fields.is_empty() {
             for field in fields {
                 self.source.connect(conn, self.access, field).await?;
             }
-            self.output = format!("to_jsonb(t) || {}", self.source.json(fields)?);
+            self.output = format!("{} || {}", self.output, self.source.json(fields)?);
         }
         Ok(self)
     }
@@ -487,6 +500,8 @@ pub struct ListParams {
     /// Часовой пояс, по которому даты со временем делятся на дни и определяется
     /// сегодняшний день; по умолчанию UTC.
     tz: Option<String>,
+    /// `true` — у каждой записи ключ `_access`: что пользователь может с ней делать.
+    access: Option<bool>,
 }
 
 /// Размер и начало страницы списка из параметров запроса.
@@ -537,8 +552,11 @@ pub async fn list(
     // Число записей от порядка и колонок не зависит: считается без них.
     let total = selection.count(&mut tx).await?;
     let include: Vec<&str> = params.include.as_deref().unwrap_or("").split(',').filter(|f| !f.is_empty()).collect();
-    let records =
-        selection.sort(&mut tx, sort).await?.include(&mut tx, &include).await?.fetch(&mut tx, limit, offset).await?;
+    let mut selection = selection.sort(&mut tx, sort).await?.include(&mut tx, &include).await?;
+    if params.access == Some(true) {
+        selection = selection.with_access(&obj);
+    }
+    let records = selection.fetch(&mut tx, limit, offset).await?;
     tx.commit().await?;
 
     Ok(Json(json!({ "records": records, "total": total, "limit": limit, "offset": offset })))

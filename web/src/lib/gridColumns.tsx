@@ -2,15 +2,21 @@
 
 import { Link } from 'react-router-dom';
 
+import type { ReactNode } from 'react';
+
 import {
+  GRID_BOOLEAN_COL_DEF,
   GridFilterInputBoolean,
   GridFilterInputDate,
   GridFilterInputMultipleSingleSelect,
   GridFilterInputSingleSelect,
   GridFilterInputTriState,
   GridFilterInputValue,
+  gridClasses,
   type GridColDef,
   type GridFilterOperator,
+  type GridRenderCellParams,
+  type GridRenderEditCellParams,
 } from '@cleververve/datagrid';
 
 import type { FieldMeta, FilterMode, NameMap, RecordData } from '../api';
@@ -115,6 +121,16 @@ function rowFilterOperators(field: FieldMeta, available: FieldMeta[]): GridFilte
   });
 }
 
+/** Правка в ячейках (docs/inline-edit.md): какие колонки правятся и чем рисуются. */
+export interface ColumnEditing {
+  /** Поля, которые правятся в ячейке; право на запись проверяет `isCellEditable` грида. */
+  fields: ReadonlySet<string>;
+  /** Редактор ячейки. */
+  editor: (field: FieldMeta, params: GridRenderEditCellParams<RecordData>) => ReactNode;
+  /** Ячейка с отметками правки и ошибки вокруг обычного содержимого. */
+  view: (field: FieldMeta, row: RecordData, content: ReactNode) => ReactNode;
+}
+
 export function buildColumns(
   object: string,
   fields: FieldMeta[],
@@ -123,6 +139,7 @@ export function buildColumns(
   sortable: (field: FieldMeta) => boolean,
   mode: FilterMode = 'panel',
   available: FieldMeta[] = fields,
+  editing: ColumnEditing | null = null,
 ): GridColDef<RecordData>[] {
   return fields.map((field) => {
     const rowOps = mode === 'row' ? rowFilterOperators(field, available) : null;
@@ -151,6 +168,17 @@ export function buildColumns(
       if (field.picklist_values) column.valueOptions = filterOptions(field, filterModel);
       column.valueFormatter = (value: unknown) => formatValue(field, value);
     }
+    if (editing?.fields.has(field.name)) {
+      column.editable = true;
+      column.renderEditCell = (params) => editing.editor(field, params);
+      const content = column.renderCell ?? (field.type === 'checkbox' ? GRID_BOOLEAN_COL_DEF.renderCell : plainCell);
+      column.renderCell = (params) => editing.view(field, params.row, content?.(params) ?? null);
+    }
     return column;
   });
+}
+
+/** Содержимое ячейки без своего `renderCell`, как его рисует грид: показанный текст. */
+function plainCell(params: GridRenderCellParams<RecordData>): ReactNode {
+  return <span className={gridClasses.cellContent}>{String(params.formattedValue ?? '')}</span>;
 }

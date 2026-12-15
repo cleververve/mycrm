@@ -1,11 +1,22 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  Link,
+  useBlocker,
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+  type BlockerFunction,
+} from 'react-router-dom';
 
 import {
   DataGrid,
   useGridApiRef,
+  type GridColDef,
   type GridFilterModel,
   type GridPaginationModel,
+  type GridRowId,
+  type GridRowSelectionModel,
 } from '@cleververve/datagrid';
 
 import {
@@ -14,12 +25,14 @@ import {
   type FilterMode,
   type ListFilter,
   type ListView,
+  type NameMap,
   type ObjectDescribe,
   type RecordData,
 } from '../api';
 import { useObjects } from '../App';
 import { ColumnsManagement } from '../components/ColumnsManagement';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { CellEditor, CellView, InlineEditContext, RowMarker, type InlineEditValue, type OpenEditor } from '../components/InlineCells';
 import { ListSettings } from '../components/ListSettings';
 import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
@@ -36,7 +49,30 @@ import {
   parseFilterParam,
   type FilterModel,
 } from '../lib/filters';
-import { buildColumns } from '../lib/gridColumns';
+import { buildColumns, type ColumnEditing } from '../lib/gridColumns';
+import {
+  applyBatchResults,
+  applyOffer,
+  applySummaryText,
+  applyTargets,
+  cellFields,
+  changedText,
+  commitCell,
+  discardText,
+  displayRow,
+  errorIds,
+  errorsText,
+  firstError,
+  isCellEditable,
+  isLeaving,
+  rebaseEdits,
+  rowFormValues,
+  saveBatches,
+  savedText,
+  selectedIds,
+  type Edits,
+  type SaveErrors,
+} from '../lib/inlineEdit';
 import { filterChips, nextShown, shownFilter, shownToFilter, withoutChip, type Chip, type ShownFilter } from '../lib/shownFilter';
 import {
   allListFields,
@@ -206,12 +242,42 @@ interface TableProps {
   onViewsChanged: (id: string | null) => Promise<void>;
 }
 
+/** Колонка отметок строк с правками: перед ячейками, её не прячут и не двигают. */
+const MARKER_FIELD = '__changes';
+const MARKER_COLUMN: GridColDef<RecordData> = {
+  field: MARKER_FIELD,
+  headerName: 'Changes',
+  width: 36,
+  minWidth: 36,
+  align: 'center',
+  sortable: false,
+  filterable: false,
+  hideable: false,
+  resizable: false,
+  disableReorder: true,
+  disableColumnMenu: true,
+  renderHeader: () => null,
+  renderCell: (params) => <RowMarker row={params.row} />,
+};
+const NO_SELECTION: GridRowSelectionModel = { type: 'include', ids: new Set() };
+
+/** Клавиша, которая начинает правку набором текста. */
+function isPrintable(event: { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean }): boolean {
+  return event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.metaKey && !event.altKey;
+}
+
+/** Ставит фокус грида туда, где он был, — когда кнопка с фокусом пропадает вместе с панелью. */
+function focusGrid(box: HTMLElement | null) {
+  const cell = box?.querySelector<HTMLElement>('[role="gridcell"][tabindex="0"], [role="columnheader"][tabindex="0"]');
+  (cell ?? box)?.focus();
+}
+
 function RecordTable({ describe, fields, views, view: saved, missing, onOpenView, onViewsChanged }: TableProps) {
   const object = describe.name;
   /** С чем сюда привели: что стало с записью, карточка которой была открыта. */
   const arrival = useLocation().state as { notice?: string; binned?: boolean } | null;
   const apiRef = useGridApiRef();
-  const { objects } = useObjects();
+  const { objects, me } = useObjects();
   const { available } = fields;
   const view = useMemo(
     () => ({ ...saved, sort: usableSort(saved.sort, available, objects) }),
@@ -266,22 +332,155 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     setPagination((p) => ({ ...p, page: 0 }));
   }
 
+  // --- Правка в ячейках (docs/inline-edit.md) ---
+  const ctx = useMemo(() => ({ describe, me }), [describe, me]);
+  const editableNames = useMemo(() => new Set(cellFields(describe).map((f) => f.name)), [describe]);
+  const canEdit = describe.permissions.edit && editableNames.size > 0;
+  const [edits, setEdits] = useState<Edits>(() => new Map());
+  const [errors, setErrors] = useState<SaveErrors>(() => new Map());
+  // Грид завершает правку и Save читает правки между рендерами: последние — здесь.
+  const editsRef = useRef(edits);
+  editsRef.current = edits;
+  const errorsRef = useRef(errors);
+  errorsRef.current = errors;
+  const dirty = edits.size > 0;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const editorRef = useRef<OpenEditor | null>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [saveError, setSaveError] = useState<Error | null>(null);
+  /** Живая область под списком: итог сохранения или «Apply to N». */
+  const [status, setStatus] = useState('');
+  /** Названия записей, выбранных в ячейках-ссылках: их ещё нет среди названий страницы. */
+  const [pickedNames, setPickedNames] = useState<NameMap>({});
+  const gridBoxRef = useRef<HTMLDivElement | null>(null);
+
+  // Выбор строк живёт в пределах страницы.
+  const [selection, setSelection] = useState<GridRowSelectionModel>(NO_SELECTION);
+  const pageKey = `${listKey}|${query}|${pagination.page}|${pagination.pageSize}`;
+  const [selectedFor, setSelectedFor] = useState(pageKey);
+  if (pageKey !== selectedFor) {
+    setSelectedFor(pageKey);
+    setSelection(NO_SELECTION);
+  }
+
+  /** Вопрос «Discard changes?»: что сделать, если согласятся, и что — если нет. */
+  const [asking, setAskingState] = useState<{ proceed: () => void; cancel: () => void } | null>(null);
+  const askingRef = useRef(asking);
+  /** Новый вопрос заменяет прежний — прежний отменяется (заблокированный переход не повиснет). */
+  const setAsking = (next: { proceed: () => void; cancel: () => void } | null) => {
+    if (next !== null && askingRef.current !== null) askingRef.current.cancel();
+    askingRef.current = next;
+    setAskingState(next);
+  };
+  const askingFocus = useRef<HTMLElement | null>(null);
+  const discardTextId = useId();
+  /** Растёт, когда правки выбрасывают: ответ сохранения, начатого до этого, их не возвращает. */
+  const editsEpoch = useRef(0);
+  const forgetEdits = () => {
+    editsEpoch.current += 1;
+    editsRef.current = new Map();
+    errorsRef.current = new Map();
+    dirtyRef.current = false;
+    setEdits(editsRef.current);
+    setErrors(errorsRef.current);
+    setSaveError(null);
+    setStatus('');
+  };
+  /** Действие, которое уводит с несохранённых правок: сначала вопрос; `onKeep` — если остались. */
+  const guard = (action: () => void, onKeep: () => void = () => {}) => {
+    if (!dirtyRef.current) {
+      action();
+      return;
+    }
+    askingFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setAsking({ proceed: action, cancel: onKeep });
+  };
+  /**
+   * Отказ от нового фильтра: поля строки и панели фильтров держат набранный текст сами и с прежней
+   * моделью его не сбрасывают. Панель закрывается, строка снимается на один проход — и рисуется
+   * заново по модели, до отрисовки на экране.
+   */
+  const [filterRowReset, setFilterRowReset] = useState(false);
+  useLayoutEffect(() => {
+    if (filterRowReset) setFilterRowReset(false);
+  }, [filterRowReset]);
+  const keepFilter = () => {
+    apiRef.current?.hideFilterPanel();
+    setFilterRowReset(true);
+  };
+  const discardAndGo = () => {
+    if (!asking) return;
+    setAsking(null);
+    forgetEdits();
+    asking.proceed();
+  };
+  const keepEditing = () => {
+    if (!asking) return;
+    setAsking(null);
+    asking.cancel();
+    const back = askingFocus.current;
+    const label = back?.getAttribute('aria-label');
+    // После прохода, в котором вопрос пропал: поле строки фильтров к этому времени пересоздано —
+    // оно находится по своей подписи.
+    queueMicrotask(() => {
+      const again = label ? document.querySelector<HTMLElement>(`[aria-label="${CSS.escape(label)}"]`) : null;
+      const target = back?.isConnected ? back : again;
+      if (target) target.focus();
+      else focusGrid(gridBoxRef.current);
+    });
+  };
+
+  // Переходы внутри приложения: меню, поиск, ссылки, «назад» браузера.
+  const viewId = view.id;
+  const blocker = useBlocker(
+    useCallback(
+      (({ currentLocation, nextLocation }) =>
+        dirtyRef.current && isLeaving(currentLocation, nextLocation, viewId)) satisfies BlockerFunction,
+      [viewId],
+    ),
+  );
+  useEffect(() => {
+    if (blocker.state !== 'blocked') return;
+    askingFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setAsking({ proceed: () => blocker.proceed(), cancel: () => blocker.reset() });
+  }, [blocker]);
+
+  // Закрытие и перезагрузка вкладки — предупреждение браузера.
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
+
+  const loadPage = async (signal?: AbortSignal) => {
+    const list = await api.listRecords(
+      object,
+      {
+        limit: pagination.pageSize,
+        offset: pagination.page * pagination.pageSize,
+        sort,
+        q: query,
+        filter,
+        include,
+        access: canEdit,
+      },
+      signal,
+    );
+    // Названия связанных записей нужны и скрытым колонкам: их могут включить.
+    const ids = new Set([...lookupIds(available, list.records), ...filterRecordIds(filter, available)]);
+    const names = await api.names([...ids], signal);
+    return { list, names };
+  };
   const page = useAsync(
-    async (signal) => {
-      const list = await api.listRecords(
-        object,
-        { limit: pagination.pageSize, offset: pagination.page * pagination.pageSize, sort, q: query, filter, include },
-        signal,
-      );
-      // Названия связанных записей нужны и скрытым колонкам: их могут включить.
-      const ids = new Set([...lookupIds(available, list.records), ...filterRecordIds(filter, available)]);
-      const names = await api.names([...ids], signal);
-      return { list, names };
-    },
-    [object, pagination.page, pagination.pageSize, listKey, query, available, include.join()],
+    (signal) => loadPage(signal),
+    [object, pagination.page, pagination.pageSize, listKey, query, available, include.join(), canEdit],
   );
 
-  const names = page.data?.names;
+  const pageNames = page.data?.names;
+  const names = useMemo(() => (pageNames ? { ...pageNames, ...pickedNames } : undefined), [pageNames, pickedNames]);
   // Сначала показанные колонки в своём порядке, за ними скрытые: включённая встаёт в конец.
   const ordered = useMemo(() => {
     const byName = new Map(available.map((f) => [f.name, f]));
@@ -292,10 +491,34 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     () => Object.fromEntries(available.filter((f) => !visible.includes(f.name)).map((f) => [f.name, false])),
     [available, visible],
   );
-  const columns = useMemo(
-    () => buildColumns(object, ordered, names ?? {}, model, (field) => canSort(field, objects), mode, available),
-    [object, ordered, names, model, objects, mode, available],
+  const editing = useMemo<ColumnEditing | null>(
+    () =>
+      canEdit
+        ? {
+            fields: editableNames,
+            editor: (field, params) => <CellEditor params={params} field={field} />,
+            view: (field, row, content) => (
+              <CellView row={row} field={field}>
+                {content}
+              </CellView>
+            ),
+          }
+        : null,
+    [canEdit, editableNames],
   );
+  const columns = useMemo(() => {
+    const built = buildColumns(
+      object,
+      ordered,
+      names ?? {},
+      model,
+      (field) => canSort(field, objects),
+      mode,
+      available,
+      editing,
+    );
+    return editing ? [MARKER_COLUMN, ...built] : built;
+  }, [object, ordered, names, model, objects, mode, available, editing]);
   const slotProps = useMemo(
     () => ({ columnsManagement: { groups: fieldGroups(describe, available) } }),
     [describe, available],
@@ -306,7 +529,145 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     ],
     [sort],
   );
-  const rows = page.data?.list.records ?? [];
+  const serverRows = useMemo(() => page.data?.list.records ?? [], [page.data]);
+  const rows = useMemo(() => serverRows.map((row) => displayRow(row, edits.get(row.id))), [serverRows, edits]);
+  const serverRowsRef = useRef(serverRows);
+  serverRowsRef.current = serverRows;
+  const selected = useMemo(() => selectedIds(selection, serverRows.map((r) => r.id)), [selection, serverRows]);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const visibleSet = useMemo(() => new Set(visible), [visible]);
+  const labelOf = useCallback(
+    (name: string) => available.find((f) => f.name === name)?.label ?? describe.fields.find((f) => f.name === name)?.label ?? name,
+    [available, describe],
+  );
+  const inline = useMemo<InlineEditValue>(
+    () => ({
+      ctx,
+      names: names ?? {},
+      edits,
+      errors,
+      visible: visibleSet,
+      labelOf,
+      rowValues: (id) => {
+        const row = serverRows.find((r) => r.id === id);
+        return row ? rowFormValues(ctx, row, edits.get(id)) : {};
+      },
+      applyOffer: (id) => applyOffer(selected, id),
+      previewApply: (commit) => applyTargets(ctx, serverRows, edits, commit, selected).summary,
+      editor: editorRef,
+    }),
+    [ctx, names, edits, errors, visibleSet, labelOf, serverRows, selected],
+  );
+  const errorCount = useMemo(() => errorIds(ctx, edits, errors).length, [ctx, edits, errors]);
+
+  /** Грид завершил правку ячейки: значение уходит в правки списка, а не на сервер. */
+  const processRowUpdate = (newRow: RecordData, oldRow: RecordData, { rowId }: { rowId: GridRowId }) => {
+    const id = String(rowId);
+    const server = serverRowsRef.current.find((r) => r.id === id);
+    const open = editorRef.current?.id === id ? editorRef.current : null;
+    const field = open?.field ?? [...editableNames].find((name) => !Object.is(newRow[name], oldRow[name]));
+    if (!server || !field) return oldRow;
+    const result = commitCell(
+      ctx,
+      serverRowsRef.current,
+      editsRef.current,
+      errorsRef.current,
+      { id, field, value: newRow[field], apply: open?.apply ?? false },
+      selectedRef.current,
+    );
+    editsRef.current = result.edits;
+    errorsRef.current = result.errors;
+    setEdits(result.edits);
+    setErrors(result.errors);
+    const picked = open?.picked;
+    if (picked) setPickedNames((current) => ({ ...current, [picked.id]: { name: picked.name, object: picked.object } }));
+    setStatus(result.summary ? applySummaryText(result.summary) : '');
+    return displayRow(server, result.edits.get(id));
+  };
+
+  /** Открытый редактор завершается: его значение должно попасть в правки до Save. */
+  const finishOpenEditor = () => {
+    const open = editorRef.current;
+    const grid = apiRef.current;
+    if (open && grid && grid.getCellMode(open.id, open.field) === 'edit') {
+      grid.stopCellEditMode({ id: open.id, field: open.field });
+    }
+  };
+
+  const save = async () => {
+    if (savingRef.current) return;
+    finishOpenEditor();
+    const start = editsRef.current;
+    if (start.size === 0) return;
+    const panelHadFocus = (document.activeElement?.closest('.edit-panel') ?? null) !== null;
+    const epoch = editsEpoch.current;
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError(null);
+    setStatus('');
+    const { batches, invalid } = saveBatches(ctx, start);
+    let nextEdits = start;
+    let nextErrors = errorsRef.current;
+    let savedCount = 0;
+    let failedCount = invalid.length;
+    let failure: Error | null = null;
+    try {
+      for (const batch of batches) {
+        const results = await api.saveRecords(object, { all_or_none: false, records: batch });
+        const applied = applyBatchResults(nextEdits, nextErrors, batch, results);
+        nextEdits = applied.edits;
+        nextErrors = applied.errors;
+        savedCount += applied.saved.length;
+        failedCount += applied.failed.length;
+      }
+    } catch (error) {
+      // Упала пачка целиком (сеть, 5xx): её правки остаются, как и всех следующих.
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+    if (savedCount > 0) {
+      // Триггеры могли поменять и другие поля: та же страница перечитывается, правки — поверх неё.
+      try {
+        const fresh = await loadPage();
+        const rebased = rebaseEdits(ctx, nextEdits, nextErrors, fresh.list.records);
+        nextEdits = rebased.edits;
+        nextErrors = rebased.errors;
+        if (editsEpoch.current === epoch) page.setData(fresh);
+      } catch {
+        page.reload();
+      }
+    }
+    savingRef.current = false;
+    setSaving(false);
+    // Пока сохраняли, правки выбросили (Discard ушёл на другую страницу): возвращать нечего.
+    if (editsEpoch.current !== epoch) return;
+    editsRef.current = nextEdits;
+    errorsRef.current = nextErrors;
+    setEdits(nextEdits);
+    setErrors(nextErrors);
+    setSaveError(failure);
+    if (failure === null || savedCount > 0) setStatus(savedText(savedCount, failedCount));
+    if (nextEdits.size === 0 && panelHadFocus) focusGrid(gridBoxRef.current);
+  };
+
+  const cancelEdits = () => {
+    if (savingRef.current) return;
+    finishOpenEditor();
+    forgetEdits();
+    focusGrid(gridBoxRef.current);
+  };
+
+  const focusFirstError = () => {
+    const grid = apiRef.current;
+    const target = firstError(ctx, serverRows, edits, errors, visible);
+    if (!grid || !target) return;
+    const field = target.field ?? MARKER_FIELD;
+    grid.scrollToIndexes({
+      rowIndex: grid.getRowIndexRelativeToVisibleRows(target.id),
+      colIndex: grid.getColumnIndexRelativeToVisibleColumns(field),
+    });
+    grid.setCellFocus(target.id, field);
+  };
 
   /** Выгрузка идёт: сколько записей получено из скольких; итог — сообщение или ошибка. */
   const [exporting, setExporting] = useState<{ done: number; total: number } | null>(null);
@@ -346,7 +707,16 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   const chips = filterChips(shown, available, rowShown ? visible : []);
 
   return (
-    <div className="page list-page">
+    <div
+      className="page list-page"
+      onKeyDown={(event) => {
+        // Ctrl+S внутри списка — Save; браузерное «Сохранить страницу» здесь не нужно.
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's') {
+          event.preventDefault();
+          if (canEdit) void save();
+        }
+      }}
+    >
       <header className="page-header">
         <h1>{describe.label}</h1>
         <input
@@ -356,8 +726,11 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
           aria-label="Search by name"
           value={search}
           onChange={(e) => {
-            setSearch(e.target.value);
-            setPagination((p) => ({ ...p, page: 0 }));
+            const text = e.target.value;
+            guard(() => {
+              setSearch(text);
+              setPagination((p) => ({ ...p, page: 0 }));
+            });
           }}
         />
         <button type="button" aria-haspopup="dialog" onClick={() => apiRef.current?.showPreferences('columns')}>
@@ -380,7 +753,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
             Filters{filter.conditions.length > 0 && ` (${filter.conditions.length})`}
           </button>
         )}
-        <button type="button" disabled={exporting !== null} onClick={() => void exportCsv()}>
+        <button type="button" disabled={exporting !== null} onClick={() => guard(() => void exportCsv())}>
           {exporting
             ? `Exporting${exporting.total > 0 ? ` ${Math.round((exporting.done / Math.min(exporting.total, EXPORT_LIMIT)) * 100)}%` : ''}…`
             : 'Export'}
@@ -415,7 +788,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
             className="danger"
             onClick={() => {
               closeSwitch();
-              url.setFilterModeCleared('row');
+              guard(() => url.setFilterModeCleared('row'));
             }}
           >
             Clear and switch
@@ -447,8 +820,8 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         views={views}
         view={view}
         state={{ filter, sort, columns: visible, filterMode: mode }}
-        onSelect={onOpenView}
-        onReset={url.reset}
+        onSelect={(id) => guard(() => onOpenView(id))}
+        onReset={() => guard(url.reset)}
         onChanged={onViewsChanged}
       />
       {shown.or && (
@@ -465,7 +838,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
                 {index > 0 && <span className="filter-logic">{filter.logic ?? 'and'}</span>}
                 <span className="filter-chip">
                   {text}
-                  <button type="button" aria-label={`Remove filter: ${text}`} onClick={() => removeChip(chip)}>
+                  <button type="button" aria-label={`Remove filter: ${text}`} onClick={() => guard(() => removeChip(chip))}>
                     ×
                   </button>
                 </span>
@@ -479,46 +852,107 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
           {exported.notice}
         </p>
       )}
-      <ErrorBanner error={page.error ?? exported?.error ?? null} />
-      <div className="grid-box">
-        <DataGrid<RecordData>
-          apiRef={apiRef}
-          rows={rows}
-          columns={columns}
-          columnVisibilityModel={visibilityModel}
-          onColumnVisibilityModelChange={(next) =>
-            url.setColumns(ordered.map((f) => f.name).filter((name) => next[name] !== false))
-          }
-          onColumnOrderChange={() => {
-            const order = apiRef.current?.getAllColumns().map((c) => c.field) ?? [];
-            url.setColumns(order.filter((name) => visible.includes(name)));
+      <ErrorBanner error={saveError ?? page.error ?? exported?.error ?? null} />
+      {asking && (
+        <div
+          className="form-actions"
+          role="alertdialog"
+          aria-label="Discard changes?"
+          aria-describedby={discardTextId}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') keepEditing();
           }}
-          loading={page.loading}
-          colorScheme="auto"
-          density="compact"
-          localeText={LOCALE_TEXT}
-          slots={SLOTS}
-          slotProps={slotProps}
-          sortingMode="server"
-          sortModel={sortModel}
-          onSortModelChange={([next]) =>
-            url.setSort(next ? `${next.sort === 'desc' ? '-' : ''}${next.field}` : view.sort)
-          }
-          disableMultipleColumnsSorting
-          filterMode="server"
-          filterModel={model as GridFilterModel}
-          onFilterModelChange={change}
-          headerFilters={rowShown}
-          disableColumnFilter={mode === 'row'}
-          pagination
-          paginationMode="server"
-          paginationModel={pagination}
-          onPaginationModelChange={setPagination}
-          pageSizeOptions={PAGE_SIZES}
-          rowCount={page.data?.list.total ?? 0}
-          disableRowSelectionOnClick
-        />
+        >
+          <span id={discardTextId}>Discard changes? {discardText(edits.size)}</span>
+          <button type="button" className="danger" onClick={discardAndGo}>
+            Discard changes
+          </button>
+          <button type="button" autoFocus onClick={keepEditing}>
+            Keep editing
+          </button>
+        </div>
+      )}
+      <div className="grid-box" ref={gridBoxRef} tabIndex={-1}>
+        <InlineEditContext.Provider value={inline}>
+          <DataGrid<RecordData>
+            apiRef={apiRef}
+            rows={rows}
+            columns={columns}
+            columnVisibilityModel={visibilityModel}
+            onColumnVisibilityModelChange={(next) =>
+              url.setColumns(ordered.map((f) => f.name).filter((name) => next[name] !== false))
+            }
+            onColumnOrderChange={() => {
+              const order = apiRef.current?.getAllColumns().map((c) => c.field) ?? [];
+              url.setColumns(order.filter((name) => visible.includes(name)));
+            }}
+            loading={page.loading}
+            colorScheme="auto"
+            density="compact"
+            localeText={LOCALE_TEXT}
+            slots={SLOTS}
+            slotProps={slotProps}
+            sortingMode="server"
+            sortModel={sortModel}
+            onSortModelChange={([next]) =>
+              guard(() => url.setSort(next ? `${next.sort === 'desc' ? '-' : ''}${next.field}` : view.sort))
+            }
+            disableMultipleColumnsSorting
+            filterMode="server"
+            filterModel={model as GridFilterModel}
+            onFilterModelChange={(next) => guard(() => change(next as FilterModel), keepFilter)}
+            headerFilters={rowShown && !filterRowReset}
+            disableColumnFilter={mode === 'row'}
+            pagination
+            paginationMode="server"
+            paginationModel={pagination}
+            onPaginationModelChange={(next) => guard(() => setPagination(next))}
+            pageSizeOptions={PAGE_SIZES}
+            rowCount={page.data?.list.total ?? 0}
+            disableRowSelectionOnClick
+            checkboxSelection={canEdit}
+            disableRowSelectionExcludeModel
+            rowSelectionModel={selection}
+            onRowSelectionModelChange={setSelection}
+            editMode="cell"
+            isCellEditable={(params) => !saving && isCellEditable(ctx, params.row, params.field)}
+            processRowUpdate={processRowUpdate}
+            onCellKeyDown={(params, event) => {
+              // Флажок и список флажков от набранной буквы не очищаются: редактор открывается со значением.
+              if (params.cellMode !== 'view' || !params.isEditable || !isPrintable(event)) return;
+              const type = describe.fields.find((f) => f.name === params.field)?.type;
+              if (type !== 'checkbox' && type !== 'multipicklist') return;
+              event.defaultMuiPrevented = true;
+              event.preventDefault();
+              apiRef.current?.startCellEditMode({ id: params.id, field: params.field });
+            }}
+            // Вставки из буфера, протягивания и отмены шаг за шагом в списке нет (docs/inline-edit.md).
+            disableClipboardPaste
+            historyStackSize={0}
+          />
+        </InlineEditContext.Provider>
       </div>
+      {(dirty || saving) && (
+        <div className="edit-panel form-actions" role="region" aria-label="Unsaved changes">
+          <span>{changedText(edits.size)}</span>
+          {errorCount > 0 && (
+            <button type="button" className="link" onClick={focusFirstError}>
+              {errorsText(errorCount)}
+            </button>
+          )}
+          <span className="edit-panel-actions">
+            <button type="button" aria-disabled={saving || undefined} onClick={cancelEdits}>
+              Cancel
+            </button>
+            <button type="button" className="primary" aria-disabled={saving || undefined} onClick={() => void save()}>
+              {saving ? 'Saving…' : 'Save'}
+            </button>
+          </span>
+        </div>
+      )}
+      <p className="edit-status" role="status">
+        {status}
+      </p>
     </div>
   );
 }

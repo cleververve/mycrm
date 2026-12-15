@@ -4116,6 +4116,38 @@ async fn sharing_limits_records(db: PgPool) {
     u.refused("dana", "GET", "records/project", None, "forbidden").await;
 }
 
+/// Список по просьбе говорит про каждую запись, что с ней можно делать: так правка
+/// в ячейках списка (MC-11) знает, какие строки править нельзя.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn list_tells_what_may_be_done_with_each_record(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme", "industry": "Banking" })).await;
+    u.create("eve", "account", json!({ "name": "Globex", "parent_id": acme })).await;
+    u.share("account", "read").await;
+    let access = |body: &Value| -> Vec<Value> {
+        body["records"].as_array().unwrap().iter().map(|r| r["_access"].clone()).collect()
+    };
+
+    let body = u.ok("eve", "GET", "records/account?sort=name&access=true", None).await;
+    assert_eq!(
+        access(&body),
+        [
+            json!({ "read": true, "edit": false, "delete": false }),
+            json!({ "read": true, "edit": true, "delete": true }),
+        ]
+    );
+    // Вместе с полями связанных записей.
+    let body = u.ok("eve", "GET", "records/account?sort=name&access=true&include=parent_id.industry", None).await;
+    assert_eq!(body["records"][1]["parent_id.industry"], "Banking");
+    assert_eq!(body["records"][1]["_access"]["edit"], true);
+    assert_eq!(body["records"][0]["_access"]["edit"], false);
+    // Без просьбы ключа нет.
+    let body = u.ok("eve", "GET", "records/account?sort=name", None).await;
+    assert!(body["records"][0].get("_access").is_none());
+    let body = u.ok("eve", "GET", "records/account?sort=name&access=false", None).await;
+    assert!(body["records"][0].get("_access").is_none());
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn detail_records_follow_the_master(db: PgPool) {
     let u = Users::new(&db, &["root", "dana", "eve"]).await;

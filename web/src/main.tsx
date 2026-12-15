@@ -1,6 +1,6 @@
 import { StrictMode, Suspense, lazy } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { Route, RouterProvider, createBrowserRouter, createRoutesFromElements } from 'react-router-dom';
 
 import '@cleververve/datagrid/style.css';
 import './styles.css';
@@ -22,38 +22,42 @@ import { SetUserPassword } from './pages/SetUserPassword';
 // Вместе с редактором кода, который нужен только здесь.
 const TriggerPage = lazy(() => import('./pages/TriggerPage'));
 
+// Роутер с данными: только он умеет `useBlocker` — список с несохранёнными правками в ячейках
+// спрашивает, уходить ли с него (docs/inline-edit.md).
+const router = createBrowserRouter(
+  createRoutesFromElements(
+    <Route element={<App />}>
+      <Route index element={<Home />} />
+      <Route path="o/:object" element={<RecordList />} />
+      <Route path="o/:object/new" element={<RecordPage />} />
+      <Route path="o/:object/import" element={<ImportPage />} />
+      <Route path="o/:object/:id" element={<RecordPage />} />
+      <Route path="o/lead/:id/convert" element={<ConvertLead />} />
+      <Route element={<AdminOnly />}>
+        <Route path="setup" element={<Setup />} />
+        <Route path="setup/:object" element={<SetupObject />} />
+        <Route path="setup/:object/form" element={<LayoutPage />} />
+        <Route
+          path="setup/:object/triggers/:id"
+          element={
+            <Suspense fallback={<p className="empty">Loading…</p>}>
+              <TriggerPage />
+            </Suspense>
+          }
+        />
+        <Route path="setup/:object/rules/:id" element={<RulePage />} />
+        <Route path="o/app_user/:id/password" element={<SetUserPassword />} />
+      </Route>
+      <Route path="search" element={<SearchPage />} />
+      <Route path="recycle-bin" element={<RecycleBin />} />
+      <Route path="password" element={<ChangePassword />} />
+      <Route path="*" element={<p className="empty">Page not found.</p>} />
+    </Route>
+  ),
+);
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <BrowserRouter>
-      <Routes>
-        <Route element={<App />}>
-          <Route index element={<Home />} />
-          <Route path="o/:object" element={<RecordList />} />
-          <Route path="o/:object/new" element={<RecordPage />} />
-          <Route path="o/:object/import" element={<ImportPage />} />
-          <Route path="o/:object/:id" element={<RecordPage />} />
-          <Route path="o/lead/:id/convert" element={<ConvertLead />} />
-          <Route element={<AdminOnly />}>
-            <Route path="setup" element={<Setup />} />
-            <Route path="setup/:object" element={<SetupObject />} />
-            <Route path="setup/:object/form" element={<LayoutPage />} />
-            <Route
-              path="setup/:object/triggers/:id"
-              element={
-                <Suspense fallback={<p className="empty">Loading…</p>}>
-                  <TriggerPage />
-                </Suspense>
-              }
-            />
-            <Route path="setup/:object/rules/:id" element={<RulePage />} />
-            <Route path="o/app_user/:id/password" element={<SetUserPassword />} />
-          </Route>
-          <Route path="search" element={<SearchPage />} />
-          <Route path="recycle-bin" element={<RecycleBin />} />
-          <Route path="password" element={<ChangePassword />} />
-          <Route path="*" element={<p className="empty">Page not found.</p>} />
-        </Route>
-      </Routes>
-    </BrowserRouter>
+    <RouterProvider router={router} />
   </StrictMode>,
 );

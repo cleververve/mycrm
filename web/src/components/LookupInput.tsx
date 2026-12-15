@@ -13,12 +13,16 @@ interface Props {
   displayName: string | undefined;
   invalid: boolean;
   onChange: (id: string, name: string) => void;
+  /** Подпись для скринридера, когда у поля нет своего `<label>` (редактор в ячейке списка). */
+  label?: string;
+  /** Id элемента с сообщением об ошибке. */
+  describedBy?: string;
 }
 
 const RESULT_LIMIT = 8;
 
 /** Выбор записи для lookup-поля: поиск по названию с выпадающим списком. */
-export function LookupInput({ id, object, value, displayName, invalid, onChange }: Props) {
+export function LookupInput({ id, object, value, displayName, invalid, onChange, label, describedBy }: Props) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
   const [results, setResults] = useState<RecordData[]>([]);
@@ -51,7 +55,12 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange 
 
   if (value !== '') {
     return (
-      <div className={`lookup-chip${invalid ? ' invalid' : ''}`}>
+      <div
+        className={`lookup-chip${invalid ? ' invalid' : ''}`}
+        role={label === undefined ? undefined : 'group'}
+        aria-label={label}
+        aria-describedby={describedBy}
+      >
         <span>{displayName ?? value}</span>
         <button
           type="button"
@@ -87,6 +96,8 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange 
         id={id}
         type="text"
         role="combobox"
+        aria-label={label}
+        aria-describedby={describedBy}
         aria-expanded={open}
         aria-controls={`${id}-list`}
         aria-autocomplete="list"
