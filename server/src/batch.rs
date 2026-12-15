@@ -14,8 +14,9 @@
 //!    остальные пишутся заново, без повторного вызова before-триггеров;
 //! 5. after-триггеры.
 //!
-//! Отказ после записи (after-триггер) откатывает попытку, и оставшиеся записи
-//! сохраняются заново — не больше двух повторов. Превышенный лимит триггеров роняет
+//! Отказ после записи (after-триггер), а также отказ записи на этапах 2–4 после
+//! изменяющих обращений триггеров (`db.insert`/`update`/`delete`) откатывает попытку,
+//! и оставшиеся записи сохраняются заново — не больше двух повторов. Превышенный лимит триггеров роняет
 //! попытку целиком. В режиме «всё или ничего» первая же ошибка откатывает всю пачку.
 
 use std::collections::HashMap;
@@ -101,6 +102,11 @@ pub fn repeated_id(entries: &[Entry]) -> Option<(usize, usize)> {
     None
 }
 
+/// Ошибка «один Id дважды»; номера записей — с нуля.
+pub fn duplicate_id(first: usize, second: usize) -> ApiError {
+    ApiError::bad_request("duplicate_id", format!("record {second} has the same id as record {first}"))
+}
+
 fn rolled_back() -> ApiError {
     ApiError::bad_request(ROLLED_BACK, "not saved because other records in the batch failed")
 }
@@ -120,23 +126,31 @@ pub async fn save(
     entries: &[Entry],
 ) -> Result<Vec<Result<Done, ApiError>>, ApiError> {
     if let Some((first, second)) = repeated_id(entries) {
-        return Err(ApiError::bad_request("duplicate_id", format!("records {first} and {second} have the same id")));
+        return Err(duplicate_id(first, second));
     }
     let mut results: Vec<Option<Result<Done, ApiError>>> = entries.iter().map(|_| None).collect();
     let mut live: Vec<usize> = (0..entries.len()).collect();
+    // Пачка из одной записи — всё или ничего: другой записи, ради которой стоило бы
+    // повторять, нет, а ошибка остаётся исходной, как у поштучного сохранения.
+    let all_or_none = options.all_or_none || entries.len() == 1;
     let mut attempt = 0;
     while !live.is_empty() {
         attempt += 1;
         if attempt > 1 {
             run.reset_budget();
         }
+        let writes = run.writes();
         let mut savepoint = conn.begin().await?;
-        let mut state = Attempt { options, failed: Vec::new(), after: false, saved: Vec::new() };
+        let mut state =
+            Attempt { options, all_or_none, failed: Vec::new(), after: false, early: false, saved: Vec::new() };
         let halt = state.run(&mut savepoint, run, obj, entries, &live).await;
         let mut failed: HashMap<usize, ApiError> = HashMap::new();
         for (index, error) in state.failed {
             failed.entry(index).or_insert(error);
         }
+        // Попытка с отказом записи до записи в базу откатывается и повторяется без неё, если
+        // триггеры успели изменить данные: упавшая запись не должна оставить следов.
+        let retry = state.after || (state.early && run.writes() > writes);
         match halt {
             Err(Halt::Fatal(error)) => {
                 let _ = savepoint.rollback().await;
@@ -144,6 +158,7 @@ pub async fn save(
             }
             Err(Halt::Limit(limit)) => {
                 savepoint.rollback().await?;
+                run.rearm_timeout(conn).await?;
                 for &i in &live {
                     results[i] = Some(Err(failed.remove(&i).unwrap_or_else(|| limit.clone())));
                 }
@@ -151,12 +166,13 @@ pub async fn save(
             }
             Err(Halt::First) => {
                 savepoint.rollback().await?;
+                run.rearm_timeout(conn).await?;
                 for &i in &live {
                     results[i] = Some(Err(failed.remove(&i).unwrap_or_else(rolled_back)));
                 }
                 live.clear();
             }
-            Ok(()) if !state.after => {
+            Ok(()) if !retry => {
                 savepoint.commit().await?;
                 for (i, error) in failed {
                     results[i] = Some(Err(error));
@@ -167,8 +183,10 @@ pub async fn save(
                 live.clear();
             }
             Ok(()) => {
-                // Отказ после записи: попытка откатывается, упавшие выпадают, остальные — заново.
+                // Отказ после записи или отказ с побочными действиями триггеров: попытка
+                // откатывается, упавшие выпадают, остальные — заново.
                 savepoint.rollback().await?;
+                run.rearm_timeout(conn).await?;
                 for (i, error) in failed {
                     results[i] = Some(Err(error));
                 }
@@ -212,9 +230,24 @@ struct Attempt<'o, 'a> {
     options: &'o Options<'a>,
     /// Отказы записей: (номер в пачке, ошибка).
     failed: Vec<(usize, ApiError)>,
+    /// «Всё или ничего»: параметр пачки или пачка из одной записи.
+    all_or_none: bool,
     /// Был ли отказ после записи в базу.
     after: bool,
+    /// Была ли запись, выпавшая на этапах 2–4 (before-триггер, правило, отказ базы).
+    early: bool,
     saved: Vec<(usize, Done)>,
+}
+
+/// Где выпала запись.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// Этап 1 или разбор значений до триггеров.
+    Prepare,
+    /// Этапы 2–4: before-триггер, правило проверки, отказ базы.
+    Early,
+    /// Этап 5: after-триггер.
+    After,
 }
 
 /// Запись пачки на пути в базу.
@@ -232,11 +265,15 @@ type Defaults = HashMap<String, (String, String)>;
 
 impl Attempt<'_, '_> {
     /// Отказ записи. Ошибка сервера останавливает пачку.
-    fn fail(&mut self, index: usize, error: ApiError, after: bool) -> Result<(), Halt> {
+    fn fail(&mut self, index: usize, error: ApiError, stage: Stage) -> Result<(), Halt> {
         if error.status.is_server_error() {
             return Err(Halt::Fatal(error));
         }
-        self.after |= after;
+        match stage {
+            Stage::Prepare => {}
+            Stage::Early => self.early = true,
+            Stage::After => self.after = true,
+        }
         self.failed.push((index, error));
         Ok(())
     }
@@ -246,7 +283,7 @@ impl Attempt<'_, '_> {
         if let Some(limit) = run.limit() {
             return Err(Halt::Limit(limit.clone()));
         }
-        if self.options.all_or_none && !self.failed.is_empty() {
+        if self.all_or_none && !self.failed.is_empty() {
             return Err(Halt::First);
         }
         Ok(())
@@ -287,7 +324,7 @@ impl Attempt<'_, '_> {
             match self.prepare(conn, obj, index, &entries[index]).await {
                 Ok(item) => items.push(item),
                 Err(error) => {
-                    self.fail(index, error, false)?;
+                    self.fail(index, error, Stage::Prepare)?;
                     self.check(run)?;
                 }
             }
@@ -358,16 +395,16 @@ impl Attempt<'_, '_> {
                     subjects.push(Subject::new(record, item.current.clone()));
                     kept.push(item);
                 }
-                Err(error) => self.fail(item.index, error, false)?,
+                Err(error) => self.fail(item.index, error, Stage::Prepare)?,
             }
         }
         self.check(run)?;
         let originals: Vec<Value> = subjects.iter().map(|s| s.record.clone()).collect();
-        run.fire_all(conn, obj, Timing::Before, event, &mut subjects, self.options.all_or_none).await?;
+        run.fire_all(conn, obj, Timing::Before, event, &mut subjects, self.all_or_none).await?;
         let mut survivors = Vec::with_capacity(kept.len());
         for ((item, subject), original) in kept.into_iter().zip(subjects).zip(originals) {
             match subject.error {
-                Some(error) => self.fail(item.index, error, false)?,
+                Some(error) => self.fail(item.index, error, Stage::Early)?,
                 None => survivors.push((item, changed_fields(obj, &original, &subject.record))),
             }
         }
@@ -375,7 +412,7 @@ impl Attempt<'_, '_> {
         for (item, changes) in survivors {
             match add_changes(conn, run, obj, &item.body, changes).await {
                 Ok(body) => items.push(Item { body, ..item }),
-                Err(error) => self.fail(item.index, error, false)?,
+                Err(error) => self.fail(item.index, error, Stage::Early)?,
             }
         }
         self.check(run)
@@ -397,7 +434,7 @@ impl Attempt<'_, '_> {
             // Поля, которые поставили триггеры, тоже должны быть доступны для записи.
             match if conversion { Ok(Vec::new()) } else { writable_columns(obj, &item.body) } {
                 Ok(_) => rows.push(item),
-                Err(error) => self.fail(item.index, error, false)?,
+                Err(error) => self.fail(item.index, error, Stage::Early)?,
             }
         }
         self.check(run)?;
@@ -417,7 +454,7 @@ impl Attempt<'_, '_> {
                     Err(error) => refused.push((item.index, error)),
                 }
             }
-            let stop = self.options.all_or_none && !refused.is_empty();
+            let stop = self.all_or_none && !refused.is_empty();
             let fired = if conversion || saved.is_empty() || stop {
                 Ok(Vec::new())
             } else {
@@ -436,10 +473,10 @@ impl Attempt<'_, '_> {
                     // Не выполнилось само условие правила: ни одна запись группы не проходит.
                     savepoint.rollback().await?;
                     for (index, error) in refused {
-                        self.fail(index, error, false)?;
+                        self.fail(index, error, Stage::Early)?;
                     }
                     for (item, _) in saved {
-                        self.fail(item.index, error.clone(), false)?;
+                        self.fail(item.index, error.clone(), Stage::Early)?;
                     }
                     self.check(run)?;
                     return Ok(Vec::new());
@@ -452,7 +489,7 @@ impl Attempt<'_, '_> {
                     savepoint.commit().await?;
                 }
                 for (index, error) in refused {
-                    self.fail(index, error, false)?;
+                    self.fail(index, error, Stage::Early)?;
                 }
                 self.check(run)?;
                 return Ok(saved);
@@ -460,14 +497,14 @@ impl Attempt<'_, '_> {
             // Сработало правило: записи с ошибками выпадают, остальные пишутся заново.
             savepoint.rollback().await?;
             for (index, error) in refused {
-                self.fail(index, error, false)?;
+                self.fail(index, error, Stage::Early)?;
             }
             rows = Vec::with_capacity(saved.len());
             for ((item, _), errors) in saved.into_iter().zip(fired) {
                 if errors.is_empty() {
                     rows.push(item);
                 } else {
-                    self.fail(item.index, ApiError::several("validation_failed", errors), false)?;
+                    self.fail(item.index, ApiError::several("validation_failed", errors), Stage::Early)?;
                 }
             }
             self.check(run)?;
@@ -495,14 +532,14 @@ impl Attempt<'_, '_> {
                         subjects.push(Subject::new(record, item.current.clone()));
                         kept.push((item, id));
                     }
-                    None => self.fail(item.index, record_not_found(&id), true)?,
+                    None => self.fail(item.index, record_not_found(&id), Stage::After)?,
                 }
             }
-            run.fire_all(conn, obj, Timing::After, event, &mut subjects, self.options.all_or_none).await?;
+            run.fire_all(conn, obj, Timing::After, event, &mut subjects, self.all_or_none).await?;
             survivors = Vec::with_capacity(kept.len());
             for ((item, id), subject) in kept.into_iter().zip(subjects) {
                 match subject.error {
-                    Some(error) => self.fail(item.index, error, true)?,
+                    Some(error) => self.fail(item.index, error, Stage::After)?,
                     None => survivors.push((item, id)),
                 }
             }
@@ -711,7 +748,12 @@ async fn write_rows(
             }
             Err(error) => {
                 savepoint.rollback().await?;
-                results.push(Err(write_error(conn, obj, error, item).await?));
+                let error = write_error(conn, obj, error, item).await?;
+                // Сервер или время, а не данные: остальные записи не пишутся, пачка падает.
+                if error.status.is_server_error() {
+                    return Err(error);
+                }
+                results.push(Err(error));
             }
         }
     }
@@ -747,7 +789,10 @@ async fn write_statement(
                 format!("CASE WHEN x.item ? {} THEN r.{column} ELSE {default} END", literal(name))
             })
             .collect();
-        // Строки вставляются по порядку x.n, в том же порядке их Id возвращает RETURNING.
+        // Строки вставляются по порядку x.n, и Id возвращаются в том же порядке. Допущение:
+        // Postgres порядок RETURNING не документирует, но ModifyTable отдаёт строки по мере
+        // вставки, а параллельного INSERT … SELECT нет, поэтому порядок ORDER BY x.n
+        // сохраняется. Проверка длины ниже ловит потерю строки, но не перестановку.
         let (target, values, populate) = if columns.is_empty() {
             (String::new(), String::new(), String::new())
         } else {
@@ -928,10 +973,7 @@ pub async fn save_records(
         entries.push(Entry { id, body: Value::Object(values) });
     }
     if let Some((first, second)) = repeated_id(&entries) {
-        return Err(ApiError::bad_request(
-            "duplicate_id",
-            format!("record {second} has the same id as record {first}"),
-        ));
+        return Err(duplicate_id(first, second));
     }
 
     let mut tx = begin_as(&state.db, &user.id).await?;

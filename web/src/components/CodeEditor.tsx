@@ -43,7 +43,8 @@ export function CodeEditor({ initial, vocabulary, error, onChange, onSave }: Pro
     const language = javascript({ typescript: true });
     const complete = (context: CompletionContext): CompletionResult | null => {
       const line = context.state.doc.lineAt(context.pos);
-      const found = suggest(line.text.slice(0, context.pos - line.from), latest.current.vocabulary);
+      const before = line.text.slice(0, context.pos - line.from);
+      const found = suggest(before, latest.current.vocabulary, context.state.doc.sliceString(0, line.from));
       return found && { from: context.pos - found.typed.length, options: found.options, validFor: /^\w*$/ };
     };
     const editor = new EditorView({

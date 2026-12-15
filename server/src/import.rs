@@ -153,6 +153,7 @@ pub async fn import(
         keys: HashMap::new(),
     };
     let rows = &body.rows;
+    let own_keys = target_keys(&mut tx, &mut ctx, &obj.name).await?;
     let identities = row_identities(&mut tx, &ctx, rows).await?;
     // Одна пачка запроса — один ход: лимиты триггеров считаются на пачку.
     let mut run = Run::new(&user).in_time_zone(&ctx.time_zone);
@@ -162,12 +163,20 @@ pub async fn import(
         // Повтор Id или ключа режет пачку: подпачки сохраняются по порядку, поэтому
         // вторая строка с тем же ключом обновит запись, которую создала первая.
         let mut seen = HashSet::new();
-        let end = (start..rows.len())
+        let mut end = (start..rows.len())
             .find(|&i| identities[i].as_ref().is_some_and(|k| !seen.insert(k.as_str())))
             .unwrap_or(rows.len());
         let mut indices = Vec::new();
         let mut entries = Vec::new();
+        // Чем строки выше в подпачке можно назвать в ссылке на свой объект.
+        let mut claimed: HashSet<String> = HashSet::new();
         for (i, row) in rows.iter().enumerate().take(end).skip(start) {
+            // Ссылка по названию или ключу на запись, которую создаёт или меняет строка выше,
+            // не найдётся, пока та не сохранена: подпачка режется перед такой строкой.
+            if !claimed.is_empty() && refers_to(&ctx, row, &claimed) {
+                end = i;
+                break;
+            }
             sqlx::query("SAVEPOINT import_row").execute(&mut *tx).await?;
             match prepare_row(&mut tx, &mut ctx, row).await {
                 Ok(prepared) => {
@@ -175,6 +184,7 @@ pub async fn import(
                     match prepared {
                         Prepared::Done(result) => results[i] = result,
                         Prepared::Save(entry) => {
+                            claimed.extend(claims(&ctx, &own_keys, row));
                             indices.push(i);
                             entries.push(entry);
                         }
@@ -203,6 +213,43 @@ pub async fn import(
     }
     tx.commit().await?;
     Ok(Json(json!({ "results": results })))
+}
+
+/// Как ссылку или название сравнивают при поиске записи: без регистра и пробелов по краям.
+fn reference_forms(text: &str) -> Vec<String> {
+    let text = unescape_formula(text.trim());
+    let mut forms = vec![text.trim().to_lowercase()];
+    if let Ok(number) = parse_integer(text) {
+        forms.push(number.to_string());
+    }
+    forms
+}
+
+/// Тексты, которыми другая строка назовёт запись этой строки: её название, значения ключей,
+/// у пользователей — логин.
+fn claims(ctx: &Context<'_>, keys: &[(String, String)], row: &Map<String, Value>) -> Vec<String> {
+    let mut columns: Vec<&str> = keys.iter().map(|(column, _)| column.as_str()).collect();
+    columns.push("name");
+    if ctx.obj.name == USER_OBJECT {
+        columns.push("username");
+    }
+    columns
+        .into_iter()
+        .filter_map(|column| row.get(column)?.as_str())
+        .flat_map(reference_forms)
+        .filter(|form| !form.is_empty())
+        .collect()
+}
+
+/// Ссылается ли строка полем на свой объект по названию или ключу, которые назвали строки выше.
+fn refers_to(ctx: &Context<'_>, row: &Map<String, Value>, claimed: &HashSet<String>) -> bool {
+    row.iter().any(|(name, value)| {
+        let own_reference = ctx.fields.get(name).is_some_and(|f| {
+            matches!(f.field_type.as_str(), "lookup" | "masterdetail") && f.references.as_deref() == Some(&ctx.obj.name)
+        });
+        let Some(text) = value.as_str().filter(|_| own_reference) else { return false };
+        !is_record_id(text.trim()) && reference_forms(text).iter().any(|form| claimed.contains(form))
+    })
 }
 
 fn row_error(error: &ApiError) -> Value {

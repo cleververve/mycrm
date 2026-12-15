@@ -8,9 +8,12 @@
 //! пакетный (`scope: batch`) — один раз со всеми. Не срабатывают триггеры на то, что
 //! база делает сама: каскадное удаление дочерних записей и пересчёт сводных полей.
 //!
-//! Скрипт выполняется в транзакции операции: ошибка в нём отменяет всё, что было
-//! сделано. Внутри него доступны все записи, какие бы права ни были у
-//! пользователя; автором изменений остаётся пользователь.
+//! Скрипт выполняется в транзакции операции. Ошибка в поштучном сохранении и в пачке
+//! «всё или ничего» отменяет всё, что было сделано. В пачке с частичным успехом
+//! отклонённая запись не остаётся с половиной дела: если триггеры успели изменить
+//! данные через `db.insert`/`update`/`delete`, попытка откатывается и пачка
+//! сохраняется заново без неё (`docs/bulk-save.md`). Внутри скрипта доступны все
+//! записи, какие бы права ни были у пользователя; автором изменений остаётся пользователь.
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
@@ -121,6 +124,9 @@ pub struct Run {
     triggers: HashMap<String, Arc<Vec<Trigger>>>,
     deadline: Option<Instant>,
     calls: usize,
+    /// Сколько раз скрипты успешно изменили данные (`db.insert`/`update`/`delete`) за
+    /// ход; пачка по нему узнаёт, что отказавшая запись оставила следы.
+    writes: usize,
     depth: usize,
     /// Превышенный лимит (обращений, времени, глубины): попытка сохранить пачку
     /// падает целиком, даже если скрипт перехватил отказ.
@@ -149,6 +155,7 @@ impl Run {
             triggers: HashMap::new(),
             deadline: None,
             calls: 0,
+            writes: 0,
             depth: 0,
             limit: None,
             saving: Vec::new(),
@@ -171,6 +178,24 @@ impl Run {
         self.deadline = None;
         self.calls = 0;
         self.limit = None;
+    }
+
+    /// Сколько изменяющих обращений скриптов уже было (вложенные пачки тоже считаются).
+    pub(crate) fn writes(&self) -> usize {
+        self.writes
+    }
+
+    /// Ставит предел времени запроса заново на остаток срока: откат точки сохранения
+    /// снимает `statement_timeout`, который поставили внутри неё, а срок на пачку идёт.
+    pub(crate) async fn rearm_timeout(&self, conn: &mut PgConnection) -> Result<(), ApiError> {
+        if let Some(deadline) = self.deadline {
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis().max(1);
+            sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                .bind(left.to_string())
+                .execute(conn)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Превышенный лимит, если он был.
@@ -315,11 +340,17 @@ impl Run {
             if live.is_empty() {
                 break;
             }
+            if self.limit.is_some() {
+                return Ok(());
+            }
             let moment = Moment { obj, trigger, timing, event, editable };
             if trigger.batch {
                 self.invoke_batch(conn, &moment, subjects, &live).await?;
             } else {
                 for i in live {
+                    if self.limit.is_some() {
+                        return Ok(());
+                    }
                     let result = self.invoke_row(conn, &moment, &mut subjects[i]).await;
                     if let Err(error) = result {
                         if error.status.is_server_error() {
@@ -413,16 +444,24 @@ impl Run {
         };
         for rejection in report["rejected"].as_array().into_iter().flatten() {
             let Some(&i) = rejection["index"].as_u64().and_then(|k| live.get(k as usize)) else { continue };
-            let field = rejection["field"].as_str().map(str::to_string);
-            let messages: Vec<String> =
-                rejection["messages"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).map(str::to_string).collect();
-            let mut error = if messages.len() == 1 {
-                ApiError::bad_request("trigger_rejected", messages[0].clone())
+            // У каждого сообщения своё поле: у сообщения без поля чужого нет.
+            let mut errors: Vec<FieldError> = rejection["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    Some(FieldError {
+                        message: m["message"].as_str()?.to_string(),
+                        field: m["field"].as_str().map(str::to_string),
+                    })
+                })
+                .collect();
+            let error = if errors.len() == 1 {
+                let FieldError { message, field } = errors.remove(0);
+                ApiError { field, ..ApiError::bad_request("trigger_rejected", message) }
             } else {
-                let errors = messages.into_iter().map(|message| FieldError { message, field: field.clone() }).collect();
                 ApiError::several("trigger_rejected", errors)
             };
-            error.field = field;
             subjects[i].error = Some(error);
         }
         if moment.editable {
@@ -627,11 +666,16 @@ impl Run {
                 self.limit.get_or_insert_with(|| error.clone());
                 return Err(error);
             }
+            let mutating = matches!(call, Call::Insert { .. } | Call::Update { .. } | Call::Delete { .. });
             let mut savepoint = conn.begin().await?;
             let result = self.perform(&mut savepoint, trigger, call).await;
             match result {
                 Ok(value) => {
                     savepoint.commit().await?;
+                    // Пустой массив ничего не меняет.
+                    if mutating && value.as_array().is_none_or(|list| !list.is_empty()) {
+                        self.writes += 1;
+                    }
                     Ok(value)
                 }
                 Err(e) => {
@@ -756,8 +800,7 @@ impl Run {
             ));
         }
         if let Some((first, second)) = batch::repeated_id(&entries) {
-            let error = ApiError::bad_request("duplicate_id", format!("records {first} and {second} have the same id"));
-            return Err(ApiError { index: Some(second), ..error });
+            return Err(ApiError { index: Some(second), ..batch::duplicate_id(first, second) });
         }
         let results = batch::save(conn, self, obj, &batch::Options::all_or_none(access), &entries).await?;
         let mut ids = Vec::with_capacity(results.len());

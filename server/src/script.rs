@@ -406,7 +406,7 @@ mod tests {
             report(batch(source, "before", "update")),
             serde_json::json!({
                 "changes": [{ "name": "2 update", "revenue": 11 }, {}],
-                "rejected": [{ "index": 1, "messages": ["Too much", "Really"], "field": "revenue" }],
+                "rejected": [{ "index": 1, "messages": [{ "message": "Too much", "field": "revenue" }, { "message": "Really", "field": "name" }] }],
             })
         );
         // При создании `old` пуст, а изменилось всё, что задано.

@@ -152,20 +152,41 @@ const DB: Suggestion[] = [
 const USER: Suggestion[] = ['id', 'name', 'username', 'role', 'is_admin'].map((label) => ({ label, type: 'property' }));
 
 /**
+ * Имена, связанные с элементом `records` в `records.forEach((r) => …)` (и `map`, `filter`,
+ * …) и в `for (const r of records)`. Ищутся в тексте до курсора; о границах блоков
+ * подсказка не знает, поэтому имя действует до конца текста.
+ */
+export function recordNames(text: string): string[] {
+  const names = new Set<string>();
+  const callback = /\brecords\s*\.\s*\w+\(\s*(?:async\s+)?\(?\s*([A-Za-z_$][\w$]*)/g;
+  const loop = /\bfor\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+records\s*\)/g;
+  for (const pattern of [callback, loop]) {
+    for (const found of text.matchAll(pattern)) names.add(found[1]!);
+  }
+  return [...names];
+}
+
+const escapeRegExp = (text: string) => text.replace(/[$^\\.*+?()[\]{}|]/g, '\\$&');
+
+/**
  * Подсказки для места, перед которым стоит `before` (текст строки до курсора).
+ * `earlier` — текст до этой строки: из него берутся имена элементов `records`.
  * `typed` — уже набранная часть слова; `null` — подсказывать нечего.
  */
 export function suggest(
   before: string,
   { fields, objects, scope = 'record' }: Vocabulary,
+  earlier = '',
 ): { typed: string; options: Suggestion[] } | null {
   const named = (items: { name: string; label: string }[], type: Suggestion['type']): Suggestion[] =>
     items.map((item) => ({ label: item.name, detail: item.label, type }));
 
-  // У пакетного поля есть у элементов `records` и `old[id]`.
+  // У пакетного поля есть у элементов `records`, у `old[id]` и у имён, связанных с записью пачки.
+  const bound = scope === 'batch' ? recordNames(earlier + before).map(escapeRegExp) : [];
+  const owners = ['records\\[[^\\]]*\\]', 'old\\[[^\\]]*\\]', 'db', 'user', ...bound].join('|');
   const member =
     scope === 'batch'
-      ? /(^|[^\w$.])(records\[[^\]]*\]|old\[[^\]]*\]|db|user)(?:[!?]?\.)(\w*)$/.exec(before)
+      ? new RegExp(`(^|[^\\w$.])(${owners})(?:[!?]?\\.)(\\w*)$`).exec(before)
       : /(^|[^\w$.])(record|old|db|user)(?:[!?]?\.)(\w*)$/.exec(before);
   if (member) {
     const options = member[2] === 'db' ? DB : member[2] === 'user' ? USER : named(fields, 'property');

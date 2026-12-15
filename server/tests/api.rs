@@ -7579,8 +7579,8 @@ async fn batch_retries_after_failures_after_the_write(db: PgPool) {
     add_rule(&u, "gizmo", "Three", json!([{ "field": "qty", "op": "eq", "value": 3 }]), "rule", Some("qty")).await;
     let row = |name: &str, qty: i64| json!({ "name": name, "qty": qty });
 
-    // Отказ до записи и правило — без повтора; after-отказ — повтор без упавшей,
-    // с before-триггерами заново: 5 вызовов в первой попытке и 2 во второй.
+    // Отказ до записи и правило падают вместе с after-отказом в одной попытке: повтор
+    // без упавших, с before-триггерами заново — 5 вызовов в первой попытке и 2 во второй.
     let start = ticks(&u).await;
     let results = batch(&u, "root", "gizmo", false, json!([row("A", 0), row("B", 1), row("C", 2), row("D", 3), row("E", 0)])).await;
     assert_eq!(ticks(&u).await - start - 1, 7);
@@ -7595,15 +7595,17 @@ async fn batch_retries_after_failures_after_the_write(db: PgPool) {
     // Ticks из откаченной попытки ушли вместе с ней.
     assert_eq!(u.listed("root", "tick").await.len(), 2 + 2);
 
-    // Правило не вызывает before-триггеры заново: остальные пишутся с итоговыми значениями.
+    // Before-триггер делает db.insert, поэтому выпавшая по правилу запись откатывает попытку:
+    // повтор без неё — 2 вызова и ещё 1.
     let start = ticks(&u).await;
     let results = batch(&u, "root", "gizmo", false, json!([row("F", 0), row("G", 3)])).await;
-    assert_eq!(ticks(&u).await - start - 1, 2);
+    assert_eq!(ticks(&u).await - start - 1, 3);
     assert_eq!((&results[0]["action"], record_error(&results[1]).0), (&json!("created"), "validation_failed"));
-    // Отказ before-триггера — тоже не повтор.
+    // Отказ before-триггера после db.insert — тоже повтор; без db.* повтора нет
+    // (`dropped_records_without_db_calls_are_not_retried`).
     let start = ticks(&u).await;
     let results = batch(&u, "root", "gizmo", false, json!([row("J", 0), row("K", 1)])).await;
-    assert_eq!(ticks(&u).await - start - 1, 2);
+    assert_eq!(ticks(&u).await - start - 1, 3);
     assert_eq!((&results[0]["action"], record_error(&results[1]).0), (&json!("created"), "trigger_rejected"));
 
     // Всё или ничего: без повторов.
@@ -7680,7 +7682,7 @@ async fn batch_triggers_get_all_records(db: PgPool) {
     ])).await;
     // Отказ не прерывает скрипт; два сообщения одной записи — оба.
     assert_eq!(results[1]["error"], json!({ "code": "trigger_rejected", "field": "phone", "message": "Unlucky; Really",
-        "errors": [{ "message": "Unlucky", "field": "phone" }, { "message": "Really", "field": "phone" }] }));
+        "errors": [{ "message": "Unlucky", "field": "phone" }, { "message": "Really", "field": null }] }));
     let a = results[0]["id"].as_str().unwrap().to_string();
     let c = results[2]["id"].as_str().unwrap().to_string();
     let description = async |id: &str| u.ok("root", "GET", &format!("records/account/{id}"), None).await["description"].clone();
@@ -7814,3 +7816,188 @@ async fn batches_recalculate_rollups_and_keep_history(db: PgPool) {
     assert_eq!(history(&u, "invoice_line", &ids[1]).await, ["changed amount: 2.0 -> 20.0", "created"]);
     assert_eq!(history(&u, "invoice_line", &ids[2]).await, ["created"]);
 }
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn dropped_records_leave_no_side_effects_of_their_triggers(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    ticker(&u).await;
+    add_trigger(&u, "gizmo", "Before", "before insert", "db.insert('tick', {}); if (record.qty === 1) fail('before', 'qty');").await;
+    add_rule(&u, "gizmo", "Three", json!([{ "field": "qty", "op": "eq", "value": 3 }]), "rule", Some("qty")).await;
+    let row = |name: &str, qty: i64| json!({ "name": name, "qty": qty });
+
+    // A сохранена, B упала в before-триггере, D — на правиле: от B и D tick не остаётся.
+    let results = batch(&u, "root", "gizmo", false, json!([row("A", 0), row("B", 1), row("D", 3)])).await;
+    assert_eq!(results[0]["action"], "created", "{:?}", results[0]);
+    assert_eq!(record_error(&results[1]), ("trigger_rejected", "qty"));
+    assert_eq!(record_error(&results[2]), ("validation_failed", "qty"));
+    assert_eq!(u.listed("root", "gizmo").await, ["A"]);
+    assert_eq!(u.listed("root", "tick").await.len(), 1);
+
+    // Импорт — тот же путь.
+    let cells = json!([{ "name": "X", "qty": "0" }, { "name": "Y", "qty": "1" }, { "name": "Z", "qty": "3" }]);
+    let results = import(&u, "root", "gizmo", "insert", cells).await;
+    assert_eq!(results[0]["action"], "created", "{:?}", results[0]);
+    assert_eq!(row_error(&results[1]), ("trigger_rejected", "qty"));
+    assert_eq!(row_error(&results[2]), ("validation_failed", "qty"));
+    assert_eq!(u.listed("root", "gizmo").await, ["A", "X"]);
+    assert_eq!(u.listed("root", "tick").await.len(), 2);
+
+    // Отказ базы (нет обязательного поля) тоже откатывает попытку.
+    let results = batch(&u, "root", "gizmo", false, json!([row("E", 0), { "name": "F", "qty": "many" }])).await;
+    assert_eq!(results[0]["action"], "created", "{:?}", results[0]);
+    assert_eq!(record_error(&results[1]).0, "invalid_value");
+    assert_eq!(u.listed("root", "tick").await.len(), 3);
+
+    // Три неудачи подряд — batch_failed, и следов нет. Пакетный after-триггер каждый раз
+    // отклоняет первую запись, а before-триггер вставляет tick.
+    add_scoped_trigger(&u, "gizmo", "First", "after insert", "batch", 5,
+        "const mine = records.filter((r) => r.name!.startsWith('R')); if (mine.length > 0) fail(mine[0], 'first');").await;
+    let results = batch(&u, "root", "gizmo", false, json!([row("R1", 0), row("R2", 0), row("R3", 0), row("R4", 0)])).await;
+    assert_eq!(results[3]["error"]["code"], "batch_failed", "{:?}", results[3]);
+    assert_eq!(u.listed("root", "tick").await.len(), 3);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn dropped_records_without_db_calls_are_not_retried(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    // Номер Name берёт последовательность базы, а она не откатывается: повтор записи A
+    // сдвинул бы номер следующей записи.
+    u.ok("root", "POST", "objects", Some(json!({ "name": "counted", "label": "Counted", "name_format": "C-{0}" }))).await;
+    u.ok("root", "POST", "objects/counted/fields", Some(json!({ "name": "flag", "type": "integer", "label": "Flag" }))).await;
+    add_trigger(&u, "counted", "Before", "before insert", "if (record.flag === 1) fail('no', 'flag');").await;
+    let results = batch(&u, "root", "counted", false, json!([{ "flag": 0 }, { "flag": 1 }])).await;
+    assert_eq!(results[0]["action"], "created", "{:?}", results[0]);
+    assert_eq!(record_error(&results[1]), ("trigger_rejected", "flag"));
+    let id = u.create("root", "counted", json!({ "flag": 0 })).await;
+    let next = u.ok("root", "GET", &format!("records/counted/{id}"), None).await;
+    assert_eq!(next["name"], "C-2");
+
+    // Чтение (db.query, db.count) — не изменение.
+    add_trigger(&u, "counted", "Reads", "before insert", "db.count('account'); db.query('account', { limit: 1 });").await;
+    let results = batch(&u, "root", "counted", false, json!([{ "flag": 0 }, { "flag": 1 }])).await;
+    assert_eq!(record_error(&results[1]), ("trigger_rejected", "flag"));
+    let id = u.create("root", "counted", json!({ "flag": 0 })).await;
+    assert_eq!(u.ok("root", "GET", &format!("records/counted/{id}"), None).await["name"], "C-4");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_batch_of_one_record_is_all_or_nothing(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    add_trigger(&u, "gizmo", "After", "after insert", "if (record.qty === 2) fail('after', 'qty');").await;
+    // Исходная ошибка, без повторов и без batch_failed, — как у поштучного POST.
+    let results = batch(&u, "root", "gizmo", false, json!([{ "name": "One", "qty": 2 }])).await;
+    assert_eq!(record_error(&results[0]), ("trigger_rejected", "qty"));
+    assert_eq!(results[0]["error"]["message"], "after");
+    let (_, single) = u.call("root", "POST", "records/gizmo", Some(json!({ "name": "One", "qty": 2 }))).await;
+    assert_eq!(single["error"]["message"], "after");
+    let results = import(&u, "root", "gizmo", "insert", json!([{ "name": "One", "qty": "2" }])).await;
+    assert_eq!(row_error(&results[0]), ("trigger_rejected", "qty"));
+    assert_eq!(u.listed("root", "gizmo").await.len(), 0);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn batch_api_retries_creates_and_updates_together(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let first = u.create("root", "gizmo", json!({ "name": "First", "qty": 0 })).await;
+    let second = u.create("root", "gizmo", json!({ "name": "Second", "qty": 0 })).await;
+    add_trigger(&u, "gizmo", "After", "after insert,update", "if (record.qty === 2) fail('after', 'qty');").await;
+    let results = batch(&u, "root", "gizmo", false, json!([
+        { "name": "A" },
+        { "id": first, "qty": 1 },
+        { "name": "C", "qty": 2 },
+        { "id": second, "qty": 2 },
+        { "name": "E" },
+    ])).await;
+    assert_eq!(results[0]["action"], "created", "{:?}", results[0]);
+    assert_eq!(results[1], json!({ "id": first, "action": "updated" }));
+    assert_eq!(record_error(&results[2]), ("trigger_rejected", "qty"));
+    assert_eq!(record_error(&results[3]), ("trigger_rejected", "qty"));
+    assert_eq!(results[4]["action"], "created", "{:?}", results[4]);
+    assert_eq!(u.listed("root", "gizmo").await, ["A", "E", "First", "Second"]);
+    assert_eq!(u.ok("root", "GET", &format!("records/gizmo/{first}"), None).await["qty"], 1);
+    assert_eq!(u.ok("root", "GET", &format!("records/gizmo/{second}"), None).await["qty"], 0);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn batch_triggers_on_delete_and_undelete_get_one_record(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    add_scoped_trigger(&u, "account", "Del", "before delete", "batch", 0,
+        "fail(records[0], `delete of ${records.length}`);").await;
+    let path = format!("records/account/{acme}");
+    assert_eq!(refusal(&u, "root", "DELETE", &path, None, "trigger_rejected").await, "delete of 1");
+    u.ok("root", "GET", &path, None).await;
+    let list = u.ok("root", "GET", "objects/account/triggers", None).await;
+    let id = list["triggers"][0]["id"].as_str().unwrap().to_string();
+    u.ok("root", "DELETE", &format!("objects/account/triggers/{id}"), None).await;
+    u.ok("root", "DELETE", &path, None).await;
+    add_scoped_trigger(&u, "account", "Undel", "after undelete", "batch", 0,
+        "fail(records[0], `undelete of ${records.length}`);").await;
+    assert_eq!(refusal(&u, "root", "POST", &format!("{path}/undelete"), None, "trigger_rejected").await, "undelete of 1");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_resolves_references_to_records_created_earlier_in_the_file(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "boss_id", "type": "lookup", "label": "Boss", "references": "account" }))).await;
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "ext_no", "type": "integer", "label": "Ext No" }))).await;
+    external_id(&u, "account", "account_number", true).await;
+    external_id(&u, "account", "ext_no", true).await;
+    let boss_of = async |name: &str| {
+        let list = u.ok("root", "GET", "records/account?limit=50", None).await;
+        let found = list["records"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().clone();
+        found["boss_id"].as_str().map(str::to_string)
+    };
+    let id_of = async |name: &str| {
+        let list = u.ok("root", "GET", "records/account?limit=50", None).await;
+        list["records"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["id"].as_str().unwrap().to_string()
+    };
+
+    // По названию, по тексту и по целому ключу, без учёта регистра и пробелов.
+    let results = import(&u, "root", "account", "insert", json!([
+        { "name": "Parent Co", "account_number": "P-1", "ext_no": "7" },
+        { "name": "Child Co", "boss_id": " parent co " },
+        { "name": "Keyed Child", "boss_id": "p-1" },
+        { "name": "Numbered Child", "boss_id": "7" },
+        { "name": "Grandchild", "boss_id": "child co" },
+        { "name": "Orphan", "boss_id": "Nobody" },
+    ])).await;
+    for result in &results[..5] {
+        assert_eq!(result["action"], "created", "{results:?}");
+    }
+    assert_eq!(row_error(&results[5]), ("invalid_reference", "boss_id"));
+    let parent = id_of("Parent Co").await;
+    assert_eq!(boss_of("Child Co").await.as_deref(), Some(parent.as_str()));
+    assert_eq!(boss_of("Keyed Child").await.as_deref(), Some(parent.as_str()));
+    assert_eq!(boss_of("Numbered Child").await.as_deref(), Some(parent.as_str()));
+    assert_eq!(boss_of("Grandchild").await, Some(id_of("Child Co").await));
+
+    // Правка по ключу в той же подпачке: ссылка на только что поменявшееся название.
+    let results = import_by_key(&u, "root", "account", "account_number", json!([
+        { "account_number": "P-1", "name": "Renamed Co" },
+        { "name": "Late Child", "account_number": "L-1", "boss_id": "renamed co" },
+    ])).await;
+    assert_eq!((&results[0]["action"], &results[1]["action"]), (&json!("updated"), &json!("created")), "{results:?}");
+    assert_eq!(boss_of("Late Child").await.as_deref(), Some(parent.as_str()));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_resolves_a_manager_created_earlier_in_the_file(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let results = import(&u, "root", "app_user", "insert", json!([
+        { "name": "Big Boss", "username": "bigboss" },
+        { "name": "Employee", "username": "emp", "manager_id": "BigBoss" },
+        { "name": "Intern", "username": "intern", "manager_id": "Employee" },
+    ])).await;
+    for result in &results {
+        assert_eq!(result["action"], "created", "{results:?}");
+    }
+    let users = u.ok("root", "GET", "records/app_user?limit=50", None).await;
+    let find = |username: &str| users["records"].as_array().unwrap().iter().find(|r| r["username"] == username).unwrap().clone();
+    assert_eq!(find("emp")["manager_id"], find("bigboss")["id"]);
+    assert_eq!(find("intern")["manager_id"], find("emp")["id"]);
+}
+

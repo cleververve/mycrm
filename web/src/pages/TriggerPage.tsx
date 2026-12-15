@@ -484,8 +484,9 @@ function Reference({ scope }: { scope: TriggerScope }) {
         ))}
       </dl>
       <p className="hint">
-        The code sees all records whatever the user may access. Everything happens together with the save: if a trigger
-        fails, nothing is changed. All triggers of one save may take up to 10 seconds and 1000 db calls; when records are
+        The code sees all records whatever the user may access. If a trigger rejects a record, that record is not
+        saved, and what its triggers did to other records through db is undone: the save is repeated without it. A
+        trigger that only reads leaves the other records as they are. All triggers of one save may take up to 10 seconds and 1000 db calls; when records are
         saved together, these limits are for all of them. Records deleted along with their master and recalculated
         roll-ups do not run triggers. There is no access to the network, and async code is not needed: db functions
         return the result directly.

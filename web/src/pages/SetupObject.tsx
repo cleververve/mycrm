@@ -282,7 +282,7 @@ function triggerColumns(object: string): SetupColumn<Trigger>[] {
     },
     {
       field: 'timing',
-      headerName: 'Runs',
+      headerName: 'When',
       flex: 1,
       minWidth: 220,
       // Поиск находит и метку пакетного триггера.

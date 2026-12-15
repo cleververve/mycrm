@@ -148,9 +148,8 @@
     const index = position(record, 'fail');
     needsMessage(message);
     knownField(sources[index], field);
-    const rejection = rejected.get(index) ?? { index, messages: [], field: null };
-    rejection.messages.push(message);
-    if (rejection.field === null && field !== undefined && field !== null) rejection.field = field;
+    const rejection = rejected.get(index) ?? { index, messages: [] };
+    rejection.messages.push({ message, field: field ?? null });
     rejected.set(index, rejection);
   };
   const olds = input.old ?? {};

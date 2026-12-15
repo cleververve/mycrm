@@ -6,6 +6,7 @@ import {
   isChanged,
   newTrigger,
   parseValues,
+  recordNames,
   shownValue,
   suggest,
   templateFor,
@@ -98,6 +99,19 @@ describe('triggers', () => {
     expect(batch("changed(r, 'p")).toEqual(['phone', 'name']);
     expect(batch('record.')).toBe(null);
     expect(labels("changed(r, '")).toBe(null);
+  });
+
+  it('suggests fields for names bound to records', () => {
+    const batch = (before: string, earlier = '') =>
+      suggest(before, { ...vocabulary, scope: 'batch' }, earlier)?.options.map((o) => o.label) ?? null;
+    expect(batch('records.forEach((r) => r.')).toEqual(['phone', 'name']);
+    expect(batch('records.map(rec => rec.na')).toEqual(['phone', 'name']);
+    expect(batch('  r.', 'for (const r of records) {\n')).toEqual(['phone', 'name']);
+    expect(batch('  x?.', 'records.filter((x) => x.phone)\n.forEach(function (y) {\n')).toEqual(['phone', 'name']);
+    expect(batch('  y.', 'records.filter((x) => x.phone)\n.forEach(function (y) {\n')).toBe(null);
+    expect(batch('  r.')).toBe(null);
+    expect(batch('r.', 'for (const r of other) {\n')).toBe(null);
+    expect(recordNames('records.some(async (a) => a); for (let b of records) {}')).toEqual(['a', 'b']);
   });
 
   it('stays silent elsewhere', () => {
