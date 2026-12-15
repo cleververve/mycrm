@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 
 import { api } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -22,6 +22,7 @@ import {
  */
 export function SearchPage() {
   const [params] = useSearchParams();
+  const location = useLocation();
   const q = searchText(params.get('q') ?? '');
   return (
     <div className="page">
@@ -29,8 +30,8 @@ export function SearchPage() {
         <h1>Search results</h1>
       </header>
       {isSearchable(q) ? (
-        // Новый запрос — всё заново: догрузки прежнего отменяются вместе с ним.
-        <Results key={q} q={q} />
+        // Новый запрос или повторный Enter с тем же — всё заново: догрузки прежнего отменяются вместе с ним.
+        <Results key={`${location.key}:${q}`} q={q} />
       ) : (
         <p className="hint">Type at least {MIN_QUERY_CHARS} characters in the search box above.</p>
       )}
@@ -50,7 +51,9 @@ function Results({ q }: { q: string }) {
   useEffect(() => {
     const controller = new AbortController();
     api.search(q, { limit: PAGE_LIMIT }, controller.signal).then(
-      (results) => setLoaded({ groups: firstResults(results), error: null }),
+      (results) => {
+        if (!controller.signal.aborted) setLoaded({ groups: firstResults(results), error: null });
+      },
       (e: unknown) => {
         if (!controller.signal.aborted) setLoaded({ groups: null, error: asError(e) });
       },

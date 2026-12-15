@@ -145,7 +145,7 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
       // Ширины в сумме не больше прежних (1110 px) с колонкой Search: таблица и так шире карточки
       // при окне 1200 px и прокручивается вбок.
       { field: 'label', headerName: 'Label', width: 160, rowHeader: true, hideable: false },
-      { field: 'name', headerName: 'API name', width: 155, renderCell: codeCell },
+      { field: 'name', headerName: 'API name', width: 180, renderCell: codeCell },
       {
         field: 'type',
         headerName: 'Type',
@@ -157,14 +157,14 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
       {
         field: 'required',
         headerName: 'Required',
-        width: 120,
+        width: 105,
         valueGetter: (_, field) => (field.required ? 'Yes' : ''),
         filter: { values: (field) => [field.required ? 'Yes' : 'No'] },
       },
       {
         field: 'track_history',
         headerName: 'History',
-        width: 115,
+        width: 110,
         valueGetter: (_, field) => historyMark(field),
         renderCell: ({ row }) =>
           row.track_history ? <span title="Changes are tracked in the record history">{historyMark(row)}</span> : null,
@@ -173,7 +173,7 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
       {
         field: 'searchable',
         headerName: 'Search',
-        width: 110,
+        width: 105,
         valueGetter: (_, field) => searchMark(field),
         renderCell: ({ row }) =>
           row.searchable ? <span title="Global search finds records by this field">{searchMark(row)}</span> : null,

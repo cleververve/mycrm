@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 
 import { api, type SearchResults } from '../api';
@@ -38,6 +38,11 @@ export function GlobalSearch() {
   const id = useId();
   const listId = `${id}-list`;
   const optionId = (index: number) => `${id}-option-${index}`;
+  const groupId = (object: string) => `${id}-group-${object}`;
+  // Последний ответ: повторное открытие списка на тот же текст не спрашивает сервер заново.
+  const answerRef = useRef<Answer | null>(null);
+  // Выбор сделан стрелками — тогда выбранную строку прокручиваем в видимую часть списка.
+  const keyboardMove = useRef(false);
 
   // Страница результатов: в поле — её запрос, в том числе после «Назад» и «Вперёд».
   const pageQuery = location.pathname === '/search' ? (new URLSearchParams(location.search).get('q') ?? '') : null;
@@ -47,14 +52,24 @@ export function GlobalSearch() {
     setOpen(false);
   }, [pageQuery]);
 
+  // Смена маршрута (в том числе «Назад»/«Вперёд» при фокусе в поле) закрывает список.
+  useEffect(() => {
+    setOpen(false);
+    setActive(null);
+  }, [location.key]);
+
   useEffect(() => {
     if (!open || !isSearchable(asked)) return;
+    if (answerRef.current?.for === asked && answerRef.current.error === null) return;
     const controller = new AbortController();
+    const answered = (a: Answer) => {
+      if (controller.signal.aborted) return;
+      answerRef.current = a;
+      setAnswer(a);
+    };
     api.search(asked, { limit: SUGGEST_LIMIT }, controller.signal).then(
-      (results) => setAnswer({ for: asked, results, error: null }),
-      () => {
-        if (!controller.signal.aborted) setAnswer({ for: asked, results: null, error: 'Search failed. Try again.' });
-      },
+      (results) => answered({ for: asked, results, error: null }),
+      () => answered({ for: asked, results: null, error: 'Search failed. Try again.' }),
     );
     return () => controller.abort();
   }, [open, asked]);
@@ -65,6 +80,12 @@ export function GlobalSearch() {
   const rows = suggestRows(fresh?.results ?? null);
   const shown = open && isSearchable(text);
   const current = active !== null && active.of === fresh && active.index < rows.length ? active.index : null;
+  useEffect(() => {
+    if (!keyboardMove.current) return;
+    keyboardMove.current = false;
+    if (current !== null) document.getElementById(optionId(current))?.scrollIntoView?.({ block: 'nearest' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current]);
   const choose = (index: number | null) => setActive(index === null ? null : { index, of: fresh });
 
   const close = () => {
@@ -72,9 +93,9 @@ export function GlobalSearch() {
     setActive(null);
   };
 
-  const go = (path: string) => {
+  const go = (path: string, replace: boolean) => {
     close();
-    navigate(path);
+    navigate(path, { replace });
   };
 
   const status = !fresh
@@ -90,12 +111,16 @@ export function GlobalSearch() {
     <Link
       key={key}
       to={path}
+      replace={path === location.pathname + location.search}
       id={optionId(at)}
       role="option"
       tabIndex={-1}
       aria-selected={at === current}
       className={['global-search-option', className, at === current ? 'active' : ''].filter(Boolean).join(' ')}
-      onMouseEnter={() => choose(at)}
+      // mousemove, не mouseenter: прокрутка списка стрелками сдвигает строки под неподвижным указателем.
+      onMouseMove={() => {
+        if (at !== current) choose(at);
+      }}
       onClick={close}
     >
       {content}
@@ -105,18 +130,18 @@ export function GlobalSearch() {
   const starts = groups.map((_, i) => groups.slice(0, i).reduce((sum, g) => sum + g.records.length, 0));
 
   return (
-    <div className="global-search">
+    <div className="global-search" role="search">
       <input
         type="search"
         className="search"
         role="combobox"
         aria-label="Search records"
-        aria-expanded={shown}
+        aria-expanded={shown && rows.length > 0}
         aria-controls={shown && rows.length > 0 ? listId : undefined}
         aria-autocomplete="list"
         aria-activedescendant={shown && current !== null ? optionId(current) : undefined}
         autoComplete="off"
-        placeholder="Search…"
+        placeholder="Search records…"
         value={text}
         onChange={(e) => {
           setText(e.target.value);
@@ -136,11 +161,12 @@ export function GlobalSearch() {
               setOpen(true);
               return;
             }
+            keyboardMove.current = true;
             choose(moveActive(current, rows.length, e.key === 'ArrowDown' ? 1 : -1));
           } else if (e.key === 'Enter') {
             e.preventDefault();
             const path = enterTarget(rows, shown ? current : null, text);
-            if (path) go(path);
+            if (path) go(path, path === location.pathname + location.search);
           } else if (e.key === 'Escape' && shown) {
             // Иначе браузер ещё и сотрёт текст поля поиска.
             e.preventDefault();
@@ -148,19 +174,20 @@ export function GlobalSearch() {
           }
         }}
       />
+      <div className="visually-hidden" role="status">
+        {shown ? status : ''}
+      </div>
       {shown && (
         // mousedown раньше blur поля: иначе список закроется до перехода по ссылке.
         <div className="global-search-popup" onMouseDown={(e) => e.preventDefault()}>
           {status && (
-            <p className="global-search-status" role="status">
-              {status}
-            </p>
+            <p className="global-search-status">{status}</p>
           )}
           {rows.length > 0 && (
             <div id={listId} role="listbox" aria-label="Search results">
               {groups.map((group, g) => (
-                <div key={group.object} role="group" aria-labelledby={`${id}-${group.object}`}>
-                  <div className="global-search-group" id={`${id}-${group.object}`}>
+                <div key={group.object} role="group" aria-labelledby={groupId(group.object)}>
+                  <div className="global-search-group" id={groupId(group.object)}>
                     {group.label} <span className="hint">{group.total}</span>
                   </div>
                   {group.records.map((record, i) =>
