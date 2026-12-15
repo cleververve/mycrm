@@ -5903,3 +5903,283 @@ async fn field_history_flag_restores_a_lost_trigger(db: PgPool) {
     track(&u, "gizmo", "price", false).await;
     assert!(history_trigger(&db, "gizmo").await);
 }
+
+// ---------------------------------------------------------------------------
+// Глобальный поиск (docs/global-search.md)
+// ---------------------------------------------------------------------------
+
+/// Отмечает поле для поиска или снимает отметку; возвращает описание объекта.
+async fn searchable(u: &Users, object: &str, field: &str, on: bool) -> Value {
+    u.ok("root", "PATCH", &format!("objects/{object}/fields/{field}"), Some(json!({ "searchable": on }))).await
+}
+
+/// Стоит ли на колонке объекта индекс поиска (GIN, `gin_trgm_ops`).
+async fn search_index(db: &PgPool, object: &str, column: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_indexes
+                         WHERE schemaname = 'crm' AND tablename = $1
+                           AND indexdef LIKE '%USING gin (' || $2 || ' %gin_trgm_ops)')",
+    )
+    .bind(object)
+    .bind(column)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// Отмеченные для поиска поля объекта по описанию, кроме Name.
+fn searchable_fields(described: &Value) -> Vec<String> {
+    described["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["searchable"] == true && f["name"] != "name")
+        .map(|f| f["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Ответ поиска; `params` — строка запроса после `search?`.
+async fn search(u: &Users, who: &str, params: &str) -> Value {
+    u.ok(who, "GET", &format!("search?{params}"), None).await
+}
+
+/// Найденное текстом: `account (2): Acme, Acme West` по группе на строку.
+async fn found(u: &Users, who: &str, query: &str) -> Vec<String> {
+    let answer = search(u, who, &format!("q={}", percent_encode(query))).await;
+    assert_eq!(answer["q"], query);
+    groups_text(&answer)
+}
+
+fn groups_text(answer: &Value) -> Vec<String> {
+    answer["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            let names: Vec<&str> = g["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+            format!("{} ({}): {}", g["object"].as_str().unwrap(), g["total"], names.join(", "))
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn search_flag_is_chosen_per_field(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    // Name ищется всегда, и у нового объекта у него сразу есть индекс.
+    let described = u.ok("root", "GET", "objects/gizmo", None).await;
+    assert_eq!(field(&described, "name")["searchable"], true);
+    assert!(searchable_fields(&described).is_empty(), "{described}");
+    assert!(search_index(&db, "gizmo", "name").await);
+    assert!(!search_index(&db, "gizmo", "code").await);
+
+    let described = searchable(&u, "gizmo", "code", true).await;
+    assert_eq!(searchable_fields(&described), ["code"]);
+    assert!(search_index(&db, "gizmo", "code").await);
+    // Повтор ничего не меняет.
+    searchable(&u, "gizmo", "code", true).await;
+    let body = || Some(json!({ "searchable": true }));
+    u.refused("dana", "PATCH", "objects/gizmo/fields/code", body(), "forbidden").await;
+
+    // Только текст, который вводят; Name снять нельзя, отметить — можно, это ничего не меняет.
+    for name in ["qty", "price", "active", "made", "kind", "tags", "account_id", "id", "created_date", "is_deleted"] {
+        let path = format!("objects/gizmo/fields/{name}");
+        assert_eq!(u.refused("root", "PATCH", &path, body(), "not_searchable").await, "searchable", "{name}");
+    }
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/qty", body(), "not_searchable").await;
+    assert_eq!(message, "field \"Quantity\" cannot be searched: only text and text area fields can");
+    let off = Some(json!({ "searchable": false }));
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/name", off, "not_searchable").await;
+    assert_eq!(message, "field \"Name\" is always searched");
+    assert_eq!(field(&searchable(&u, "gizmo", "name", true).await, "name")["searchable"], true);
+    assert!(search_index(&db, "gizmo", "name").await);
+    let described = u.ok("root", "GET", "objects/gizmo", None).await;
+    assert_eq!(searchable_fields(&described), ["code"]);
+
+    // Стандартные поля — можно, и вместе с подписью; textarea — тоже.
+    let changes = json!({ "label": "Fax Number", "searchable": true });
+    let described = u.ok("root", "PATCH", "objects/account/fields/fax", Some(changes)).await;
+    assert_eq!((&field(&described, "fax")["label"], &field(&described, "fax")["searchable"]),
+               (&json!("Fax Number"), &json!(true)));
+    assert!(search_index(&db, "account", "fax").await);
+    u.ok("root", "POST", "objects/gizmo/fields", Some(json!({ "name": "notes", "type": "textarea", "label": "Notes" }))).await;
+    assert_eq!(searchable_fields(&searchable(&u, "gizmo", "notes", true).await), ["code", "notes"]);
+    assert!(search_index(&db, "gizmo", "notes").await);
+
+    // Снятый флажок снимает индекс.
+    let described = searchable(&u, "gizmo", "code", false).await;
+    assert_eq!(searchable_fields(&described), ["notes"]);
+    assert!(!search_index(&db, "gizmo", "code").await);
+    // Удалённое поле уносит индекс.
+    u.ok("root", "DELETE", "objects/gizmo/fields/notes", None).await;
+    assert!(!search_index(&db, "gizmo", "notes").await);
+    assert!(search_index(&db, "gizmo", "name").await);
+
+    // Повторная отметка ставит пропавший индекс обратно.
+    searchable(&u, "gizmo", "code", true).await;
+    let index: String = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE tablename = 'gizmo' AND indexdef LIKE '%(code gin_trgm_ops)'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX crm.{index}"))).execute(&db).await.unwrap();
+    assert!(!search_index(&db, "gizmo", "code").await);
+    searchable(&u, "gizmo", "code", true).await;
+    assert!(search_index(&db, "gizmo", "code").await);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn search_defaults_of_standard_objects(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    for (object, fields) in [
+        ("account", vec!["account_number", "phone", "website"]),
+        ("contact", vec!["email", "phone", "mobile_phone"]),
+        ("lead", vec!["company", "email", "phone", "mobile_phone"]),
+        ("product", vec!["product_code"]),
+        ("app_user", vec!["username", "email"]),
+        ("opportunity", vec![]),
+        ("role", vec![]),
+    ] {
+        let described = u.ok("root", "GET", &format!("objects/{object}"), None).await;
+        assert_eq!(searchable_fields(&described), fields, "{object}");
+        for column in fields.iter().chain(&["name"]) {
+            assert!(search_index(&db, object, column).await, "{object}.{column}");
+        }
+    }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn global_search_finds_every_word(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    searchable(&u, "account", "description", true).await;
+    let long = format!("Notes about zephyr {}", "x".repeat(300));
+    u.create("root", "account", json!({ "name": "Zephyr Labs", "phone": "555-0100" })).await;
+    u.create("root", "account", json!({ "name": "Old Zephyr" })).await;
+    let bluebird = u.create("root", "account", json!({ "name": "Bluebird", "website": "zephyr.example" })).await;
+    u.create("root", "account", json!({ "name": "Kite", "description": long })).await;
+    // Неотмеченное поле не ищется.
+    u.create("root", "account", json!({ "name": "Crow", "billing_city": "Zephyrville" })).await;
+    u.create("root", "contact", json!({ "first_name": "Ann", "last_name": "Zephyr" })).await;
+
+    // Подстрока без учёта регистра; группы — в порядке навигации. Внутри объекта:
+    // Name начинается с запроса, Name содержит, остальные — новые сверху.
+    assert_eq!(
+        found(&u, "root", "ZEPHYR").await,
+        ["account (4): Zephyr Labs, Old Zephyr, Kite, Bluebird", "contact (1): Ann Zephyr"]
+    );
+    u.ok("root", "PATCH", &format!("records/account/{bluebird}"), Some(json!({ "phone": "1" }))).await;
+    assert_eq!(found(&u, "root", "zephyr").await[0], "account (4): Zephyr Labs, Old Zephyr, Bluebird, Kite");
+
+    // match: null — все слова в Name; иначе первое отмеченное поле, где нашлось
+    // слово, которого нет в Name; textarea — до 200 символов.
+    let answer = search(&u, "root", "q=zephyr").await;
+    let records = answer["groups"][0]["records"].as_array().unwrap();
+    assert_eq!(records[0]["match"], Value::Null);
+    assert_eq!(records[1]["match"], Value::Null);
+    assert_eq!(records[2]["match"], json!({ "field": "website", "label": "Website", "value": "zephyr.example" }));
+    let chars: String = long.chars().take(200).collect();
+    assert_eq!(records[3]["match"], json!({ "field": "description", "label": "Description", "value": chars }));
+    assert_eq!(answer["groups"][0]["label"], "Account");
+    assert!(records[0]["id"].as_str().unwrap().starts_with("001"), "{answer}");
+
+    // Каждое слово — хотя бы в одном поле, слова — в разных полях.
+    let answer = search(&u, "root", "q=zephyr+0100").await;
+    assert_eq!(groups_text(&answer), ["account (1): Zephyr Labs"]);
+    assert_eq!(answer["groups"][0]["records"][0]["match"],
+               json!({ "field": "phone", "label": "Phone", "value": "555-0100" }));
+    assert_eq!(found(&u, "root", "labs  555").await, ["account (1): Zephyr Labs"]);
+    // Слово, найденное и в Name, не делает поле найденным: Account Number стоит раньше Website.
+    let body = json!({ "name": "Vega", "account_number": "VEGA-7", "website": "orbit.example" });
+    u.create("root", "account", body).await;
+    let answer = search(&u, "root", "q=vega+orbit").await;
+    assert_eq!(answer["groups"][0]["records"][0]["match"],
+               json!({ "field": "website", "label": "Website", "value": "orbit.example" }));
+    assert_eq!(search(&u, "root", "q=vega").await["groups"][0]["records"][0]["match"], Value::Null);
+    assert!(found(&u, "root", "zephyr nowhere").await.is_empty());
+    // Больше 10 слов — лишние отбрасываются.
+    assert_eq!(found(&u, "root", &format!("labs{} nowhere", " zephyr".repeat(9))).await, ["account (1): Zephyr Labs"]);
+
+    // Знаки %, _ и \ запроса — буквально.
+    for name in ["100% Pure_Co", "1000 Pure Co", "A\\B Corp", "AB Corp"] {
+        u.create("root", "account", json!({ "name": name })).await;
+    }
+    assert_eq!(found(&u, "root", "0%").await, ["account (1): 100% Pure_Co"]);
+    assert_eq!(found(&u, "root", "e_c").await, ["account (1): 100% Pure_Co"]);
+    assert_eq!(found(&u, "root", "a\\b").await, ["account (1): A\\B Corp"]);
+
+    // Корзина не ищется.
+    let old = search(&u, "root", "q=old+zeph").await;
+    let old = old["groups"][0]["records"][0]["id"].as_str().unwrap().to_string();
+    u.ok("root", "DELETE", &format!("records/account/{old}"), None).await;
+    assert!(found(&u, "root", "old zeph").await.is_empty());
+
+    // Короткий запрос — пустой ответ, не ошибка.
+    for q in ["", "z", "%20z%20", "%20"] {
+        let answer = u.ok("root", "GET", &format!("search?q={q}"), None).await;
+        assert_eq!(answer["groups"], json!([]), "{q}");
+    }
+    assert_eq!(u.ok("root", "GET", "search", None).await, json!({ "q": "", "groups": [] }));
+    assert_eq!(found(&u, "root", "z y").await.len(), 2, "two letters in two words are enough");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn global_search_pages_one_object(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    for name in ["Nimbus 1", "Nimbus 2", "Nimbus 3", "Nimbus 4"] {
+        u.create("root", "account", json!({ "name": name })).await;
+    }
+    u.create("root", "lead", json!({ "last_name": "Nimbus", "company": "Nimbus Inc" })).await;
+
+    // limit — записей на объект, total — всё найденное.
+    let answer = search(&u, "root", "q=nimbus&limit=2").await;
+    assert_eq!(groups_text(&answer), ["account (4): Nimbus 4, Nimbus 3", "lead (1): Nimbus"]);
+    assert_eq!(groups_text(&search(&u, "root", "q=nimbus").await)[0], "account (4): Nimbus 4, Nimbus 3, Nimbus 2, Nimbus 1");
+
+    // Один объект — страницами.
+    let answer = search(&u, "root", "q=nimbus&object=account&offset=1&limit=2").await;
+    assert_eq!(groups_text(&answer), ["account (4): Nimbus 3, Nimbus 2"]);
+    let answer = search(&u, "root", "q=nimbus&object=account&offset=4").await;
+    assert_eq!(groups_text(&answer), ["account (4): "]);
+    assert!(search(&u, "root", "q=nimbus&object=contact").await["groups"].as_array().unwrap().is_empty());
+
+    for params in ["q=nimbus&limit=0", "q=nimbus&limit=51", "q=nimbus&offset=-1"] {
+        u.refused("root", "GET", &format!("search?{params}"), None, "invalid_parameter").await;
+    }
+    assert_eq!(search(&u, "root", "q=nimbus&limit=50").await["groups"][0]["total"], 4);
+    u.refused("root", "GET", "search?q=nimbus&object=nope", None, "not_found").await;
+
+    // Name с автонумерацией ищется так же.
+    let body = json!({ "name": "invoice", "label": "Invoice", "name_format": "INV-{0000}" });
+    u.ok("root", "POST", "objects", Some(body)).await;
+    u.create("root", "invoice", json!({})).await;
+    assert_eq!(found(&u, "root", "inv-00").await, ["invoice (1): INV-0001"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn global_search_follows_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.create("dana", "account", json!({ "name": "Quasar One" })).await;
+    u.create("eve", "account", json!({ "name": "Quasar Two" })).await;
+    u.create("root", "lead", json!({ "last_name": "Quasar", "company": "Quasar Co" })).await;
+    gizmo(&u).await;
+    u.create("root", "gizmo", json!({ "name": "Quasar Gizmo" })).await;
+    assert_eq!(
+        found(&u, "root", "quasar").await,
+        ["account (2): Quasar Two, Quasar One", "gizmo (1): Quasar Gizmo", "lead (1): Quasar"]
+    );
+
+    // Объект без права Read пропускается молча, а спрошенный прямо — отказ.
+    assert_eq!(found(&u, "eve", "quasar").await, ["account (2): Quasar Two, Quasar One", "lead (1): Quasar"]);
+    u.refused("eve", "GET", "search?q=quasar&object=gizmo", None, "forbidden").await;
+    u.give_role("eve", "Reader", json!({ "account": { "read": true } })).await;
+    assert_eq!(found(&u, "eve", "quasar").await, ["account (2): Quasar Two, Quasar One"]);
+    u.refused("eve", "GET", "search?q=quasar&object=lead", None, "forbidden").await;
+
+    // Чужие записи закрытого объекта не находятся.
+    u.share("account", "private").await;
+    assert_eq!(found(&u, "eve", "quasar").await, ["account (1): Quasar Two"]);
+    assert_eq!(found(&u, "dana", "quasar").await, ["account (1): Quasar One", "lead (1): Quasar"]);
+    let answer = search(&u, "eve", "q=quasar&object=account").await;
+    assert_eq!(groups_text(&answer), ["account (1): Quasar Two"]);
+}

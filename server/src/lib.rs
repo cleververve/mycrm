@@ -18,6 +18,7 @@ pub mod records;
 pub mod recycle_bin;
 pub mod rules;
 pub mod script;
+pub mod search;
 pub mod source;
 pub mod triggers;
 pub mod views;
@@ -83,6 +84,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/recycle-bin", get(recycle_bin::list))
         .route("/api/leads/{id}/convert", post(leads::convert))
         .route("/api/names", post(records::names))
+        .route("/api/search", get(search::search))
         .route("/api/me", get(auth::me))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))

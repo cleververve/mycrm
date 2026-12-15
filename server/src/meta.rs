@@ -89,7 +89,8 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 /// такое можно удалить, а у поля — менять не только подпись.
 /// У сводного поля заполнен `rollup`, у флажка — `default_checked` (значение
 /// новой записи по умолчанию); `track_history` — изменения поля пишутся в историю
-/// записи (`docs/field-history.md`). `permissions` — права того, кто спрашивает;
+/// записи (`docs/field-history.md`); `searchable` — поле участвует в глобальном
+/// поиске (`docs/global-search.md`), у Name — всегда. `permissions` — права того, кто спрашивает;
 /// связи с объектами, которые ему не видны, в описание не попадают.
 pub async fn describe(
     conn: &mut PgConnection,
@@ -120,6 +121,7 @@ pub async fn describe(
                     'system', f.is_system,
                     'custom', f.is_custom,
                     'track_history', f.track_history,
+                    'searchable', f.is_searchable OR f.column_name = 'name',
                     'length', f.length,
                     'precision', f.precision,
                     'scale', f.scale,
@@ -430,7 +432,7 @@ where
 
 /// Что можно изменить у поля; чего в запросе нет, то остаётся прежним. Имя и тип
 /// не меняются. У системных, стандартных и сводных полей меняется только подпись
-/// и, если поле можно отслеживать, `track_history`.
+/// и, если поле можно отслеживать, `track_history`; у стандартных — и `searchable`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldChanges {
@@ -443,6 +445,8 @@ pub struct FieldChanges {
     scale: Option<i32>,
     /// Писать ли изменения поля в историю записи (`crm.set_field_history`).
     track_history: Option<bool>,
+    /// Участвует ли поле в глобальном поиске (`crm.set_field_searchable`).
+    searchable: Option<bool>,
 }
 
 fn field_of<'a>(obj: &'a ObjectMeta, field: &str) -> Result<&'a FieldMeta, ApiError> {
@@ -488,6 +492,9 @@ pub async fn update_field(
     if let Some(on) = body.track_history {
         set_field_history(&mut tx, &obj, name, on).await?;
     }
+    if let Some(on) = body.searchable {
+        set_field_searchable(&mut tx, &obj, name, on).await?;
+    }
     let described = describe(&mut tx, &user, &obj.name).await?;
     tx.commit().await?;
     Ok(Json(described))
@@ -514,6 +521,31 @@ async fn set_field_history(conn: &mut PgConnection, obj: &ObjectMeta, name: &str
                 _ => return ApiError::from(e),
             };
             ApiError::bad_request(code, ApiError::from(e).message).with_field("track_history")
+        })?;
+    Ok(())
+}
+
+/// Отмечает поле для глобального поиска или снимает отметку. Отказ базы
+/// `not_searchable` — поле не текст, системное или это Name (оно ищется всегда).
+async fn set_field_searchable(conn: &mut PgConnection, obj: &ObjectMeta, name: &str, on: bool) -> Result<(), ApiError> {
+    sqlx::query("SELECT crm.set_field_searchable($1::regclass, $2, $3)")
+        .bind(obj.table())
+        .bind(name)
+        .bind(on)
+        .execute(conn)
+        .await
+        .map_err(|e| {
+            // Признак отказа — HINT из RAISE в crm.set_field_searchable.
+            let hint = match &e {
+                sqlx::Error::Database(db) => db.try_downcast_ref::<PgDatabaseError>().and_then(|p| p.hint()),
+                _ => None,
+            };
+            match hint {
+                Some("not_searchable") => {
+                    ApiError::bad_request("not_searchable", ApiError::from(e).message).with_field("searchable")
+                }
+                _ => ApiError::from(e),
+            }
         })?;
     Ok(())
 }
