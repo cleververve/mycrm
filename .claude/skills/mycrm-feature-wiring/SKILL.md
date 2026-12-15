@@ -51,7 +51,9 @@ description: Куда и как встраивать новую функцию m
 
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
   `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `field_blockers` — 0022, `tg_before_delete` — 0023,
-  `page_condition_fields` — 0023, `register_object` — 0024 (ставит на новую таблицу и индекс поиска).
+  `page_condition_fields` — 0023, `register_object` — 0024 (ставит на новую таблицу и индекс поиска),
+  `tg_relationship_join_layout` и `set_field_history` — 0026 (пределы страницы: 50 списков, 20 вкладок —
+  `crm.page_lists_full`, те же числа, что `MAX_RELATED_LISTS`/`MAX_TABS` в `layouts.rs`).
 - Доступ к записям — только `Access::condition` (`access.rs`): списки, карточка, `/api/names`, колонки связанных
   записей, поиск, история, корзина, проверка ссылок, импорт. Своих проверок `owner_id = current_user` не писать —
   их не увидит иерархия руководителей (MC-8, `docs/role-hierarchy.md`).

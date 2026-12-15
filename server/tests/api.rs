@@ -2341,11 +2341,12 @@ fn form_text(layout: &Value) -> String {
 
 /// Устройство страницы одной строкой:
 /// `header: S(Main) / main: T[details](details: S(More); related?: L(contact.account_id)) / side: `;
-/// S — секция, L — список, T[default] — набор вкладок (`-` — без default), `?` — у вкладки есть условия.
+/// S — секция, L — список, H — история, T[default] — набор вкладок (`-` — без default), `?` — у вкладки есть условия.
 fn outline(layout: &Value) -> String {
     let leaf = |b: &Value| match b["type"].as_str().unwrap() {
         "section" => format!("S({})", b["label"].as_str().unwrap()),
         "related_list" => format!("L({}.{})", b["object"].as_str().unwrap(), b["field"].as_str().unwrap()),
+        "history" => "H".to_string(),
         other => panic!("unexpected block {other}"),
     };
     let regions = layout["page"]["regions"].as_object().unwrap();
@@ -2944,6 +2945,160 @@ async fn related_lists_on_tabs(db: PgPool) {
         outline(&u.ok("eve", "GET", path, None).await["layout"]),
         "header: L(account.parent_id) / main: T[deals](details: S(Main); deals: L(opportunity.account_id)) / side: "
     );
+}
+
+/// Новая связь встаёт сразу за последним списком: блок History и секция, стоявшие
+/// за списками в том же контейнере, остаются ниже (MC-9).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn new_relationship_lands_right_after_the_last_list(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let path = "objects/account/layout";
+    let list = |object: &str, field: &str| json!({ "type": "related_list", "object": object, "field": field });
+    let body = json!({ "page": { "template": "main_side", "regions": {
+        "main": [{ "type": "tabs", "default": "details", "tabs": [
+            { "id": "details", "label": "Details", "blocks": [section_with("Main", "name")] },
+            { "id": "related", "label": "Related", "blocks": [
+                list("contact", "account_id"), { "type": "history" }, section_with("More", "phone")] },
+        ] }],
+        "side": [list("opportunity", "account_id"), section_with("Side", "industry")],
+    } } });
+    u.ok("root", "PUT", path, Some(body)).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "visit", "label": "Visit" }))).await;
+    for name in ["account_id", "other_id"] {
+        let lookup = json!({ "name": name, "type": "lookup", "label": name, "references": "account" });
+        u.ok("root", "POST", "objects/visit/fields", Some(lookup)).await;
+    }
+    // Последний при обходе список — в side: новые встают за ним, перед секцией Side.
+    let layout = u.ok("root", "GET", path, None).await["layout"].clone();
+    assert_eq!(
+        outline(&layout),
+        "main: T[details](details: S(Main); related: L(contact.account_id); H; S(More)) \
+         / side: L(opportunity.account_id) L(visit.account_id) L(visit.other_id) S(Side)"
+    );
+
+    // Последний список — на вкладке перед History: новый встаёт между ними.
+    let body = json!({ "page": { "template": "one_column", "regions": { "main": [
+        { "type": "tabs", "default": "details", "tabs": [
+            { "id": "details", "label": "Details", "blocks": [section_with("Main", "name")] },
+            { "id": "related", "label": "Related", "blocks": [
+                list("contact", "account_id"), { "type": "history" }, section_with("More", "phone")] },
+        ] },
+        section_with("Bottom", "industry"),
+    ] } } });
+    u.ok("root", "PUT", path, Some(body)).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "call", "label": "Call" }))).await;
+    let lookup = json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" });
+    u.ok("root", "POST", "objects/call/fields", Some(lookup)).await;
+    let layout = u.ok("root", "GET", path, None).await["layout"].clone();
+    assert_eq!(
+        outline(&layout),
+        "main: T[details](details: S(Main); related: L(contact.account_id); L(call.account_id); H; S(More)) S(Bottom)"
+    );
+}
+
+/// Объект `item` со ссылками `a0`…`a{count-1}` на Account; форма Account ещё стандартная,
+/// поэтому новые связи на неё не попадают.
+async fn item_with_lookups(u: &Users, count: usize) {
+    u.ok("root", "POST", "objects", Some(json!({ "name": "item", "label": "Item" }))).await;
+    for n in 0..count {
+        add_item_lookup(u, n).await;
+    }
+}
+
+async fn add_item_lookup(u: &Users, n: usize) {
+    let body = json!({ "name": format!("a{n}"), "type": "lookup", "label": format!("A{n}"), "references": "account" });
+    u.ok("root", "POST", "objects/item/fields", Some(body)).await;
+}
+
+/// Списки `item.a{from}`…`item.a{to-1}` — блоки формы.
+fn item_lists(from: usize, to: usize) -> Vec<Value> {
+    (from..to).map(|n| json!({ "type": "related_list", "object": "item", "field": format!("a{n}") })).collect()
+}
+
+/// Сохранённая форма объекта по-прежнему проходит проверку сервера: GET → PUT того же page.
+async fn form_still_saves(u: &Users, object: &str) -> Value {
+    let path = format!("objects/{object}/layout");
+    let page = u.ok("root", "GET", &path, None).await["layout"]["page"].clone();
+    let saved = u.ok("root", "PUT", &path, Some(json!({ "page": page.clone() }))).await;
+    assert_eq!(saved["layout"]["page"], page, "the form was saved as it was");
+    page
+}
+
+/// Пределы формы в триггере новой связи (MC-9): на странице с 50 списками
+/// (связанные и History вместе) новый список не встаёт.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn new_relationship_respects_the_list_limit(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let path = "objects/account/layout";
+    item_with_lookups(&u, 49).await;
+    let count = |page: &Value| {
+        let layout = json!({ "page": page });
+        page_blocks(&layout).iter().filter(|b| b["type"] == "related_list").count()
+    };
+
+    // 49 списков — пятидесятый ещё встаёт.
+    u.ok("root", "PUT", path, one_column(json!(item_lists(0, 49)))).await;
+    add_item_lookup(&u, 49).await;
+    assert_eq!(count(&form_still_saves(&u, "account").await), 50);
+
+    // 50 списков — следующий не встаёт, форма остаётся допустимой.
+    add_item_lookup(&u, 50).await;
+    let page = form_still_saves(&u, "account").await;
+    assert_eq!(count(&page), 50);
+    assert_eq!(page["regions"]["main"].as_array().unwrap().last().unwrap()["field"], "a49");
+
+    // History считается списком: 49 списков и History — тоже предел.
+    let mut blocks = item_lists(0, 49);
+    blocks.push(json!({ "type": "history" }));
+    u.ok("root", "PUT", path, one_column(json!(blocks))).await;
+    add_item_lookup(&u, 51).await;
+    let page = form_still_saves(&u, "account").await;
+    assert_eq!(count(&page), 49);
+    assert!(!page.to_string().contains("\"a51\""), "{page}");
+}
+
+/// Пределы формы в триггере новой связи (MC-9): вкладка Related не становится
+/// 21-й в первом наборе — список уходит в конец main.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn new_relationship_respects_the_tab_limit(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let path = "objects/account/layout";
+    item_with_lookups(&u, 0).await;
+    let tabs = |count: usize| {
+        let tabs: Vec<Value> = (0..count)
+            .map(|n| json!({ "id": format!("t{n}"), "label": format!("T{n}"),
+                             "blocks": [{ "type": "section", "label": format!("S{n}"), "fields": [] }] }))
+            .collect();
+        json!({ "type": "tabs", "default": null, "tabs": tabs })
+    };
+    let tab_ids = |page: &Value| {
+        page["regions"]["main"][0]["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // 19 вкладок — Related встаёт двадцатой.
+    u.ok("root", "PUT", path, one_column(json!([tabs(19), section_with("After", "name")]))).await;
+    add_item_lookup(&u, 0).await;
+    let page = form_still_saves(&u, "account").await;
+    assert_eq!(tab_ids(&page).len(), 20);
+    assert_eq!(tab_ids(&page)[19], "related");
+    assert_eq!(page["regions"]["main"][0]["tabs"][19]["blocks"][0]["field"], "a0");
+
+    // 20 вкладок и ни одного списка — список в конец main, за секцией.
+    u.ok("root", "PUT", path, one_column(json!([tabs(20), section_with("After", "name")]))).await;
+    add_item_lookup(&u, 1).await;
+    let page = form_still_saves(&u, "account").await;
+    assert_eq!(tab_ids(&page).len(), 20);
+    assert!(!tab_ids(&page).contains(&"related".to_string()));
+    let main = page["regions"]["main"].as_array().unwrap();
+    assert_eq!(main.len(), 3, "{page}");
+    assert_eq!(main[1]["label"], "After");
+    assert_eq!(main[2], json!({ "type": "related_list", "object": "item", "field": "a1", "label": null,
+                                "columns": null, "sort": "created_date", "rows": 10, "visibility": null }));
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -5853,6 +6008,32 @@ async fn history_block_counts_as_a_related_list(db: PgPool) {
     u.ok("root", "PUT", "objects/account/layout", one_column(json!(lists(50)))).await;
     u.ok("root", "PUT", "objects/account/layout", page(49, history.clone())).await;
     u.refused("root", "PUT", "objects/account/layout", page(50, history), "validation_failed").await;
+}
+
+/// Предел списков в Track history (MC-9): на странице с 50 списками блок History не встаёт.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn history_block_respects_the_list_limit(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let path = "objects/account/layout";
+    item_with_lookups(&u, 50).await;
+    let has_history = |page: &Value| {
+        let layout = json!({ "page": page });
+        page_blocks(&layout).iter().any(|b| b["type"] == "history")
+    };
+
+    // 50 списков — History не добавляется, форма остаётся допустимой; флажок стоит.
+    u.ok("root", "PUT", path, one_column(json!(item_lists(0, 50)))).await;
+    let described = track(&u, "account", "phone", true).await;
+    let phone = described["fields"].as_array().unwrap().iter().find(|f| f["name"] == "phone").unwrap();
+    assert_eq!(phone["track_history"], true, "{phone}");
+    assert!(history_trigger(&db, "account").await);
+    assert!(!has_history(&form_still_saves(&u, "account").await));
+
+    // 49 списков — History встаёт пятидесятым.
+    track(&u, "account", "phone", false).await;
+    u.ok("root", "PUT", path, one_column(json!(item_lists(0, 49)))).await;
+    track(&u, "account", "phone", true).await;
+    assert!(has_history(&form_still_saves(&u, "account").await));
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
