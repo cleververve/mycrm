@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use axum::Json;
 use axum::extract::{FromRequest, Request};
 use axum::http::StatusCode;
@@ -11,7 +13,8 @@ use sqlx::postgres::PgDatabaseError;
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
-    pub code: &'static str,
+    /// Код ошибки; обычно постоянный, но код отказа базы приходит в HINT (см. `From<sqlx::Error>`).
+    pub code: Cow<'static, str>,
     pub message: String,
     pub field: Option<String>,
     /// Все ошибки по отдельности; пусто — ошибка одна, `message` и `field`.
@@ -27,14 +30,14 @@ pub struct FieldError {
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code, message: message.into(), field: None, errors: Vec::new() }
+        Self { status, code: Cow::Borrowed(code), message: message.into(), field: None, errors: Vec::new() }
     }
 
     /// Несколько ошибок разом: `message` — все сообщения через `; `, `field` — поле первой.
     pub fn several(code: &'static str, errors: Vec<FieldError>) -> Self {
         let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
         let field = errors.first().and_then(|e| e.field.clone());
-        Self { status: StatusCode::BAD_REQUEST, code, message, field, errors }
+        Self { status: StatusCode::BAD_REQUEST, code: Cow::Borrowed(code), message, field, errors }
     }
 
     /// Та же ошибка без полей: они относятся не к той форме, что её покажет.
@@ -143,8 +146,18 @@ impl From<sqlx::Error> for ApiError {
                 "42P07" | "42701" => return ApiError::conflict("already_exists", message),
                 // undefined_table: ссылка на несуществующий объект
                 "42P01" => return ApiError::bad_request("unknown_object", message),
-                // RAISE EXCEPTION из функций и триггеров схемы crm
-                "P0001" => return ApiError::bad_request("rejected", message),
+                // RAISE EXCEPTION из функций и триггеров схемы crm. HINT одним словом
+                // (`manager_cycle`) — код ошибки, COLUMN — поле; HINT-фраза — подсказка
+                // человеку, код тогда `rejected`.
+                "P0001" => {
+                    let hint = db.try_downcast_ref::<PgDatabaseError>().and_then(|p| p.hint());
+                    let mut e = ApiError::bad_request("rejected", message);
+                    if let Some(hint) = hint.filter(|h| is_error_code(h)) {
+                        e.code = Cow::Owned(hint.to_string());
+                    }
+                    e.field = column;
+                    return e;
+                }
                 // класс 22 — ошибки данных: неверный формат, переполнение и т. п.
                 c if c.starts_with("22") => {
                     return ApiError::bad_request("invalid_value", message);
@@ -155,4 +168,9 @@ impl From<sqlx::Error> for ApiError {
         tracing::error!(error = %err, "database error");
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "internal server error")
     }
+}
+
+/// Код ошибки в HINT: строчные латинские буквы и подчёркивания, без пробелов.
+fn is_error_code(hint: &str) -> bool {
+    !hint.is_empty() && hint.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }

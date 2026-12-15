@@ -6241,3 +6241,238 @@ async fn global_search_follows_access(db: PgPool) {
     let answer = search(&u, "eve", "q=quasar&object=account").await;
     assert_eq!(groups_text(&answer), ["account (1): Quasar Two"]);
 }
+
+// ---------------------------------------------------------------------------
+// Иерархия руководителей (docs/role-hierarchy.md)
+// ---------------------------------------------------------------------------
+
+/// Администратор назначает пользователю руководителя (`None` — снимает).
+async fn set_manager(u: &Users, who: &str, manager: Option<&str>) -> (StatusCode, Value) {
+    let body = json!({ "manager_id": manager.map(|m| u.ids[m].clone()) });
+    u.call("root", "PATCH", &format!("records/app_user/{}", u.ids[who]), Some(body)).await
+}
+
+/// Названия записей в списке пользователя по алфавиту.
+async fn listed_sorted(u: &Users, who: &str, object: &str) -> Vec<String> {
+    let mut names = u.listed(who, object).await;
+    names.sort();
+    names
+}
+
+/// Отказ из-за цикла руководителей: 400, код `manager_cycle`, поле `manager_id`.
+fn assert_manager_cycle((status, answer): (StatusCode, Value)) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(error_code(&answer), "manager_cycle", "{answer}");
+    assert_eq!(answer["error"]["field"], "manager_id", "{answer}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn managers_reach_records_of_their_subordinates(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "lead", "dana", "eve"]).await;
+    // boss ← lead ← dana, eve: eve — коллега dana того же уровня.
+    for (who, manager) in [("lead", "boss"), ("dana", "lead"), ("eve", "lead")] {
+        let (status, answer) = set_manager(&u, who, Some(manager)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["manager_id"], u.ids[manager].as_str());
+    }
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    let lead_ltd = u.create("lead", "account", json!({ "name": "Lead Ltd" })).await;
+    u.create("eve", "account", json!({ "name": "Eve Co" })).await;
+
+    // Руководитель и руководитель руководителя видят записи подчинённых; коллега и
+    // подчинённый (запись руководителя) — нет.
+    assert_eq!(listed_sorted(&u, "boss", "account").await, ["Acme", "Eve Co", "Lead Ltd"]);
+    assert_eq!(listed_sorted(&u, "lead", "account").await, ["Acme", "Eve Co", "Lead Ltd"]);
+    assert_eq!(listed_sorted(&u, "dana", "account").await, ["Acme"]);
+    assert_eq!(listed_sorted(&u, "eve", "account").await, ["Eve Co"]);
+    for who in ["boss", "lead"] {
+        let record = u.ok(who, "GET", &acme_path, None).await;
+        assert_eq!(record["_access"], json!({ "read": true, "edit": true, "delete": true }), "{who}");
+    }
+    u.refused("eve", "GET", &acme_path, None, "not_found").await;
+    u.refused("dana", "GET", &format!("records/account/{lead_ltd}"), None, "not_found").await;
+    let names = u.ok("boss", "POST", "names", Some(json!({ "ids": [acme] }))).await;
+    assert_eq!(names["names"][&acme]["name"], "Acme");
+
+    // Глобальный поиск и история полей — по тем же правилам.
+    assert_eq!(found(&u, "boss", "acme").await, ["account (1): Acme"]);
+    assert!(found(&u, "eve", "acme").await.is_empty());
+    track(&u, "account", "phone", true).await;
+    u.ok("dana", "PATCH", &acme_path, Some(json!({ "phone": "1" }))).await;
+    let history = u.ok("boss", "GET", &format!("{acme_path}/history"), None).await;
+    assert_eq!(history["rows"][0]["event"], "changed", "{history}");
+    u.refused("eve", "GET", &format!("{acme_path}/history"), None, "not_found").await;
+
+    // Ссылка на запись подчинённого проходит проверку при сохранении.
+    let contact = || Some(json!({ "last_name": "Lee", "account_id": acme }));
+    u.ok("lead", "POST", "records/contact", contact()).await;
+    u.refused("eve", "POST", "records/contact", contact(), "invalid_reference").await;
+
+    // Руководитель меняет и удаляет запись подчинённого; удалённая подчинённым — в его корзине.
+    u.ok("lead", "PATCH", &acme_path, Some(json!({ "phone": "2" }))).await;
+    u.ok("dana", "DELETE", &acme_path, None).await;
+    assert_eq!(binned(&u, "boss", "?object=account").await, ["Acme"]);
+    assert!(binned(&u, "eve", "?object=account").await.is_empty());
+    u.ok("boss", "POST", &format!("{acme_path}/undelete"), None).await;
+    u.ok("lead", "DELETE", &acme_path, None).await;
+    u.ok("lead", "POST", &format!("{acme_path}/undelete"), None).await;
+
+    // Дочерние записи master-detail следуют за главной.
+    let product = u.create("root", "product", json!({ "name": "Gadget" })).await;
+    let book = u.create("root", "pricebook", json!({ "name": "Retail" })).await;
+    let entry = u
+        .create("root", "pricebook_entry", json!({ "pricebook_id": book, "product_id": product, "unit_price": 10 }))
+        .await;
+    let deal = u
+        .create("dana", "opportunity", json!({ "name": "Deal", "stage": "Prospecting", "close_date": "2027-01-01" }))
+        .await;
+    let line = json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": 1 });
+    let line = u.create("dana", "opportunity_product", line).await;
+    let line_path = format!("records/opportunity_product/{line}");
+    u.share("opportunity", "private").await;
+    assert_eq!(u.listed("lead", "opportunity_product").await.len(), 1);
+    u.ok("lead", "PATCH", &line_path, Some(json!({ "quantity": 2 }))).await;
+    assert!(u.listed("eve", "opportunity_product").await.is_empty());
+    u.refused("eve", "GET", &line_path, None, "not_found").await;
+
+    // Пользователь в корзине остаётся звеном цепочки.
+    let lead_user = format!("records/app_user/{}", u.ids["lead"]);
+    u.ok("root", "DELETE", &lead_user, None).await;
+    assert_eq!(listed_sorted(&u, "boss", "account").await, ["Acme", "Eve Co", "Lead Ltd"]);
+    u.ok("root", "POST", &format!("{lead_user}/undelete"), None).await;
+
+    // Снятый руководитель теряет доступ сразу, и его руководитель — тоже.
+    let (status, answer) = set_manager(&u, "dana", None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(listed_sorted(&u, "lead", "account").await, ["Eve Co", "Lead Ltd"]);
+    assert_eq!(listed_sorted(&u, "boss", "account").await, ["Eve Co", "Lead Ltd"]);
+    u.refused("lead", "GET", &acme_path, None, "not_found").await;
+    assert!(u.listed("lead", "opportunity_product").await.is_empty());
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn managers_change_subordinates_records_as_their_role_allows(db: PgPool) {
+    let u = Users::new(&db, &["root", "lead", "dana", "eve"]).await;
+    for (who, manager) in [("dana", "lead"), ("eve", "lead")] {
+        assert_eq!(set_manager(&u, who, Some(manager)).await.0, StatusCode::OK);
+    }
+    u.share("account", "read").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    let lead_ltd = format!("records/account/{}", u.create("lead", "account", json!({ "name": "Lead Ltd" })).await);
+    let phone = || Some(json!({ "phone": "1" }));
+
+    // Все видят все записи; меняют и удаляют владелец и его руководители.
+    assert_eq!(
+        u.ok("eve", "GET", &acme_path, None).await["_access"],
+        json!({ "read": true, "edit": false, "delete": false })
+    );
+    u.refused("eve", "PATCH", &acme_path, phone(), "forbidden").await;
+    u.refused("eve", "DELETE", &acme_path, None, "forbidden").await;
+    u.refused("dana", "PATCH", &lead_ltd, phone(), "forbidden").await;
+    assert_eq!(
+        u.ok("lead", "GET", &acme_path, None).await["_access"],
+        json!({ "read": true, "edit": true, "delete": true })
+    );
+    u.ok("lead", "PATCH", &acme_path, phone()).await;
+    u.ok("lead", "DELETE", &acme_path, None).await;
+    u.ok("lead", "POST", &format!("{acme_path}/undelete"), None).await;
+
+    // Права роли решают по-прежнему: без Edit руководитель запись подчинённого не меняет.
+    u.give_role("lead", "Reader", json!({ "account": { "read": true } })).await;
+    assert_eq!(
+        u.ok("lead", "GET", &acme_path, None).await["_access"],
+        json!({ "read": true, "edit": false, "delete": false })
+    );
+    u.refused("lead", "PATCH", &acme_path, phone(), "forbidden").await;
+    u.refused("lead", "DELETE", &acme_path, None, "forbidden").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn manager_cycles_are_refused(db: PgPool) {
+    let u = Users::new(&db, &["root", "ann", "bob", "cy", "dana"]).await;
+
+    // Сам себе, A → B → A, цепочка из трёх с замыканием.
+    assert_manager_cycle(set_manager(&u, "ann", Some("ann")).await);
+    assert_eq!(set_manager(&u, "ann", Some("bob")).await.0, StatusCode::OK);
+    assert_manager_cycle(set_manager(&u, "bob", Some("ann")).await);
+    assert_eq!(set_manager(&u, "bob", Some("cy")).await.0, StatusCode::OK);
+    let (status, answer) = set_manager(&u, "cy", Some("ann")).await;
+    assert!(answer["error"]["message"].as_str().unwrap().contains("subordinates"), "{answer}");
+    assert_manager_cycle((status, answer));
+    // Без цикла — можно; тот же руководитель ещё раз — не изменение.
+    assert_eq!(set_manager(&u, "cy", Some("dana")).await.0, StatusCode::OK);
+    assert_eq!(set_manager(&u, "ann", Some("bob")).await.0, StatusCode::OK);
+    let body = json!({ "name": "Fay", "username": "fay", "manager_id": u.ids["ann"] });
+    assert_eq!(u.ok("root", "POST", "records/app_user", Some(body)).await["manager_id"], u.ids["ann"].as_str());
+
+    // Руководителя назначает администратор: себе и другим пользователь его не меняет.
+    for who in ["dana", "ann"] {
+        let path = format!("records/app_user/{}", u.ids[who]);
+        u.refused("dana", "PATCH", &path, Some(json!({ "manager_id": u.ids["cy"] })), "forbidden").await;
+    }
+    let dana = u.ok("root", "GET", &format!("records/app_user/{}", u.ids["dana"]), None).await;
+    assert_eq!(dana["manager_id"], Value::Null);
+
+    // Импорт: цикл — ошибка строки, остальные строки проходят.
+    let results = import(&u, "root", "app_user", "upsert", json!([
+        { "id": u.ids["dana"], "manager_id": "ann" },
+        { "id": u.ids["bob"], "manager_id": "root" },
+    ])).await;
+    assert_eq!(row_error(&results[0]), ("manager_cycle", "manager_id"));
+    assert_eq!(results[1]["action"], "updated", "{:?}", results[1]);
+
+    // Встречные правки двух транзакций: вторая ждёт первую и видит цикл.
+    let assign = |who: &str, manager: &str| {
+        let (db, who, manager) = (db.clone(), u.ids[who].clone(), u.ids[manager].clone());
+        async move {
+            let mut tx = db.begin().await.unwrap();
+            sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let updated = sqlx::query("UPDATE crm.app_user SET manager_id = $2 WHERE id = $1")
+                .bind(who)
+                .bind(manager)
+                .execute(&mut *tx)
+                .await;
+            (tx, updated)
+        }
+    };
+    // dana и root ничем не связаны (bob → root, cy → dana).
+    let (first, updated) = assign("dana", "root").await;
+    updated.unwrap();
+    let second = tokio::spawn({
+        let assign = assign("root", "dana");
+        async move {
+            let (tx, updated) = assign.await;
+            match updated {
+                Ok(_) => tx.commit().await,
+                Err(e) => Err(e),
+            }
+        }
+    });
+    // Ждём, пока вторая встанет на блокировку (или, без неё, пройдёт насквозь).
+    // pg_locks — на весь сервер: свою базу отбираем явно.
+    let mut polls = 0;
+    while !second.is_finished() {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+                             WHERE d.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted)",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        polls += 1;
+        assert!(polls < 100_000, "the second change neither waits nor finishes");
+    }
+    first.commit().await.unwrap();
+    let error = second.await.unwrap().expect_err("the second change closes a cycle");
+    let error = mycrm_server::error::ApiError::from(error);
+    assert_eq!((error.code.as_ref(), error.field.as_deref()), ("manager_cycle", Some("manager_id")));
+}

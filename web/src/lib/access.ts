@@ -47,8 +47,8 @@ export function togglePermission(current: Permissions, key: keyof Permissions, o
 }
 
 export const SHARING_OPTIONS: { value: Sharing; label: string; hint: string }[] = [
-  { value: 'private', label: 'Private', hint: 'Only the owner sees a record.' },
-  { value: 'read', label: 'Read only', hint: 'Everyone sees all records, only the owner changes them.' },
+  { value: 'private', label: 'Private', hint: 'Only the owner and their managers see a record.' },
+  { value: 'read', label: 'Read only', hint: 'Everyone sees all records; only the owner and their managers change them.' },
   { value: 'read_write', label: 'Read and edit', hint: 'Everyone sees and changes all records.' },
 ];
 

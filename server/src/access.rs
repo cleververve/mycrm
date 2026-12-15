@@ -5,6 +5,11 @@
 //! - роль пользователя — чтение, создание, изменение и удаление по каждому объекту;
 //! - настройка объекта `sharing` — доступны ли записи, которыми владеет кто-то другой.
 //!
+//! Запись, которой владеет подчинённый пользователя (поле Manager, на любой
+//! глубине, миграция 0025), для него — как своя: где настройка открывает запись
+//! только владельцу, она открыта и его руководителям (`docs/role-hierarchy.md`).
+//! Права роли при этом решают по-прежнему.
+//!
 //! Записи дочернего объекта master-detail доступны так же, как главная: строку
 //! видит тот, кто видит главную запись, а меняет тот, кто может менять главную.
 //! Администратору доступно всё. Пользователей и роли видят все, меняет их
@@ -109,10 +114,12 @@ struct ObjectAccess {
 }
 
 /// Права одного пользователя на все объекты; загружаются на каждый запрос,
-/// поэтому смена роли или её прав действует сразу.
+/// поэтому смена роли, её прав или руководителя действует сразу.
 #[derive(Debug)]
 pub struct Access {
     objects: HashMap<String, ObjectAccess>,
+    /// Пользователь — чей-то руководитель: ему доступны и записи подчинённых.
+    manages: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -158,7 +165,7 @@ impl Access {
                      WHERE u.id = $1) p ON p.object_rel = o.rel",
         )
         .bind(&user.id)
-        .fetch_all(conn)
+        .fetch_all(&mut *conn)
         .await?;
         let objects = rows
             .into_iter()
@@ -188,7 +195,14 @@ impl Access {
                 (row.name, access)
             })
             .collect();
-        Ok(Access { objects })
+        // Администратору подчинённые ничего не добавят. Пользователь в корзине —
+        // тоже подчинённый: звено цепочки остаётся, пока его не удалят насовсем.
+        let manages = !user.is_admin
+            && sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.app_user WHERE manager_id = $1)")
+                .bind(&user.id)
+                .fetch_one(conn)
+                .await?;
+        Ok(Access { objects, manages })
     }
 
     /// Разрешает ли роль действие над объектом. Доступ к самой записи —
@@ -228,7 +242,10 @@ impl Access {
 
     /// Условие `WHERE` над записями объекта с псевдонимом `t`: к каким из них
     /// пользователь допущен (администратор — ко всем: у него все права). Подходит
-    /// и таблице, и представлению объекта.
+    /// и таблице, и представлению объекта. Записи с владельцем, закрытые от
+    /// чужих, доступны владельцу и его руководителям: у руководителя список
+    /// владельцев (он и `crm.subordinate_ids`) считается один раз на запрос
+    /// (InitPlan), а не на строку.
     pub fn condition(&self, object: &str, action: Action) -> String {
         let Some(o) = self.objects.get(object).filter(|_| self.can(object, action)) else {
             return "false".to_string();
@@ -258,6 +275,9 @@ impl Access {
         };
         match (open, o.has_owner) {
             (true, _) => "true".to_string(),
+            (false, true) if self.manages => "t.owner_id = ANY (ARRAY(SELECT crm.current_user_id() \
+                 UNION ALL SELECT crm.subordinate_ids(crm.current_user_id())))"
+                .to_string(),
             (false, true) => "t.owner_id = (SELECT crm.current_user_id())".to_string(),
             (false, false) => "false".to_string(),
         }

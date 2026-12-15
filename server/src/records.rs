@@ -468,7 +468,7 @@ async fn check_masters_alive(
 async fn purge_record(conn: &mut PgConnection, id: &str) -> Result<(), ApiError> {
     sqlx::query("SELECT crm.purge_record($1)").bind(id).execute(conn).await.map_err(|e| {
         let error = ApiError::from(e);
-        match error.code {
+        match error.code.as_ref() {
             // Ссылку не дал очистить NOT NULL либо её держит внешний ключ: поля
             // автора записи и владельца, которых нет среди связей lookup.
             "required_field" | "record_in_use" => ApiError::conflict(

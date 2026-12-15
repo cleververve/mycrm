@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { CurrentUser, FieldMeta, ObjectInfo, Permissions } from '../api';
 import {
   PERMISSIONS,
+  SHARING_OPTIONS,
   isOwnUser,
   menuObjects,
   newRecordPreset,
@@ -53,6 +54,14 @@ describe('access', () => {
     expect(sharingLabel({ name: 'opportunity_product', sharing: 'master' })).toBe('Same as the master record');
     // У пользователей и ролей настройка не действует, что бы в ней ни было.
     expect(sharingLabel({ name: 'app_user', sharing: 'read_write' })).toBe('Read only');
+  });
+
+  it('tells that managers have the owner\'s access', () => {
+    // Иерархия руководителей (docs/role-hierarchy.md): где запись открыта только владельцу, она открыта и его руководителям.
+    const hint = (value: string) => SHARING_OPTIONS.find((o) => o.value === value)?.hint;
+    expect(hint('private')).toBe('Only the owner and their managers see a record.');
+    expect(hint('read')).toBe('Everyone sees all records; only the owner and their managers change them.');
+    expect(hint('read_write')).toBe('Everyone sees and changes all records.');
   });
 
   it('recognises the own user record', () => {
