@@ -11,7 +11,6 @@ import {
   matchText,
   moveActive,
   recordPath,
-  searchMark,
   searchPath,
   suggestRows,
   withMoreResults,
@@ -38,11 +37,6 @@ describe('which fields can be searched', () => {
   it('always searches Name', () => {
     expect(alwaysSearched({ name: 'name' })).toBe(true);
     expect(alwaysSearched({ name: 'company' })).toBe(false);
-  });
-
-  it('ticks the searched fields in the field table', () => {
-    expect(searchMark({ searchable: true })).toBe('✓');
-    expect(searchMark({ searchable: false })).toBe('');
   });
 });
 

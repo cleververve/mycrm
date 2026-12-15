@@ -28,9 +28,6 @@ export const canSearch = (field: Pick<FieldMeta, 'type' | 'system'>) =>
 /** Name ищется всегда: его флажок отмечен и не меняется. */
 export const alwaysSearched = (field: Pick<FieldMeta, 'name'>) => field.name === 'name';
 
-/** Колонка Search таблицы полей: ✓ у поля, по которому ищет глобальный поиск. */
-export const searchMark = (field: Pick<FieldMeta, 'searchable'>) => (field.searchable ? '✓' : '');
-
 // --- Запрос -----------------------------------------------------------------------
 
 /**

@@ -41,14 +41,18 @@ export function fieldTypeLabel(field: FieldMeta): string {
 }
 
 /** Колонка History таблицы полей: ✓ у поля, изменения которого пишутся в историю записи. */
-export const historyMark = (field: Pick<FieldMeta, 'track_history'>) => (field.track_history ? '✓' : '');
-
-/** Метки поля в таблице полей: чьё оно и стоит ли на форме записи. */
+/**
+ * Метки поля в таблице полей: чьё оно, стоит ли на форме записи, пишется ли его история
+ * (MC-5) и ищет ли по нему глобальный поиск (MC-7). Name ищется всегда — метку Search
+ * получают только поля, где её поставил администратор.
+ */
 export function fieldTags(field: FieldMeta, onForm: boolean): string[] {
   const tags: string[] = [];
   if (field.system) tags.push('System');
   else if (!field.custom) tags.push('Standard');
   if (!onForm) tags.push('Not on the form');
+  if (field.track_history) tags.push('History');
+  if (field.searchable && !field.system) tags.push('Search');
   return tags;
 }
 

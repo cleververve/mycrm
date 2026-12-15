@@ -87,8 +87,9 @@ Name и полям, отмеченным «Searchable»; результаты с
 - Панель правки поля: флажок «Searchable» у полей `text`/`textarea`, кроме системных (свои и
   стандартные; у стандартного поля пояснение — «its label, history tracking and search can be
   changed»); у Name — отмечен и недоступен, с пояснением «Name is always searched.»; отказ сервера
-  (`field: "searchable"`) — под флажком. В таблице полей — колонка «Search» (✓) с фильтром
-  «Searched»/«Not searched». Ширины колонок таблицы сужены так, что с новой колонкой их сумма не
-  больше прежней (1110 px; таблица и раньше была шире карточки при окне 1200 px).
+  (`field: "searchable"`) — под флажком. В таблице полей — метка «Search» в колонке Tags (у
+  Name её нет: он ищется всегда); отобрать такие поля — фильтром Tags. Своей колонки нет: с колонками
+  History и Search таблица (1110 px) была шире карточки и прокручивалась вбок даже на широком окне,
+  теперь сумма min-ширин — 900 px.
 - Логика без React — `web/src/lib/search.ts` (тесты `search.test.ts`), флажок — `searchOption` и
   `fieldAbilities` в `web/src/lib/schema.ts`.

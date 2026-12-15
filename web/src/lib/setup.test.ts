@@ -5,7 +5,6 @@ import {
   distinctValues,
   fieldTags,
   fieldTypeLabel,
-  historyMark,
   nextPanel,
   objectNameKind,
   searchWords,
@@ -39,6 +38,16 @@ describe('fieldTags', () => {
   it('marks a field that is not on the record form', () => {
     expect(fieldTags(field({ custom: false }), false)).toEqual(['Standard', 'Not on the form']);
     expect(fieldTags(field({}), false)).toEqual(['Not on the form']);
+  });
+
+  it('marks fields whose history is tracked and fields the global search looks in', () => {
+    expect(fieldTags(field({ custom: false, track_history: true, searchable: true }), true)).toEqual([
+      'Standard',
+      'History',
+      'Search',
+    ]);
+    // Name ищется всегда: метка не говорила бы ничего.
+    expect(fieldTags(field({ system: true, searchable: true }), true)).toEqual(['System']);
   });
 });
 
@@ -87,9 +96,4 @@ describe('distinctValues', () => {
   });
 });
 
-describe('historyMark', () => {
-  it('ticks the fields that track history', () => {
-    expect(historyMark(field({ track_history: true }))).toBe('✓');
-    expect(historyMark(field({ track_history: false }))).toBe('');
-  });
-});
+
