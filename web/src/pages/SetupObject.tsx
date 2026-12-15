@@ -25,7 +25,7 @@ import { formatDateTime, rollupSourceFields, suggestFieldName } from '../lib/fie
 import { placedNames, unplacedFields } from '../lib/layouts';
 import { pageLayout, pageLists, pageSections, pageTabs, templateLabel } from '../lib/page';
 import { NEW_RULE, ruleLocation } from '../lib/rules';
-import { FIELD_TYPES, fieldTags, fieldTypeLabel } from '../lib/setup';
+import { FIELD_TYPES, fieldTags, fieldTypeLabel, historyMark } from '../lib/setup';
 import { NEW_TRIGGER, triggerMoment } from '../lib/triggers';
 
 const ROLLUP_FUNCTIONS: { value: RollupFunction; label: string }[] = [
@@ -159,6 +159,15 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
         filter: { values: (field) => [field.required ? 'Yes' : 'No'] },
       },
       {
+        field: 'track_history',
+        headerName: 'History',
+        width: 120,
+        valueGetter: (_, field) => historyMark(field),
+        renderCell: ({ row }) =>
+          row.track_history ? <span title="Changes are tracked in the record history">{historyMark(row)}</span> : null,
+        filter: { values: (field) => [field.track_history ? 'Tracked' : 'Not tracked'] },
+      },
+      {
         field: 'tags',
         headerName: 'Tags',
         width: 180,
@@ -252,7 +261,7 @@ function LayoutSummary({ object, layout, offForm }: { object: string; layout: Sa
             }. Last changed ${formatDateTime(layout.last_modified_date)}${
               layout.last_modified_by ? ` by ${layout.last_modified_by}` : ''
             }.`
-          : 'Standard: a Details tab with every field, in the order the fields were created, and a Related tab with every related list.'}{' '}
+          : 'Standard: a Details tab with every field, in the order the fields were created, and a Related tab with every related list, and the History list when fields track history.'}{' '}
         The form sets which fields and related lists a record page shows, where, in which order and under which
         conditions.
       </p>

@@ -36,6 +36,7 @@ function field(name: string, type: FieldType = 'text', extra: Partial<FieldMeta>
     dependencies: null,
     rollup: null,
     default_checked: null,
+    track_history: false,
     ...extra,
   };
 }

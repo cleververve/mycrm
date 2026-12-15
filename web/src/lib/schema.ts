@@ -9,13 +9,19 @@ import type {
   ObjectInfo,
   ObjectUsage,
 } from '../api';
+import { MAX_TRACKED_FIELDS, canTrackHistory, trackedCount } from './history';
 
-/** Что у поля разрешено менять кроме подписи. Те же правила — в `crm.alter_field` и `crm.drop_field`. */
+/**
+ * Что у поля разрешено менять кроме подписи. Те же правила — в `crm.alter_field`,
+ * `crm.drop_field` и `crm.set_field_history`.
+ */
 export interface FieldAbilities {
   required: boolean;
   length: boolean;
   digits: boolean;
   remove: boolean;
+  /** Флажок «Track history»: есть у поля, значение которого вводят, в том числе стандартного и системного. */
+  history: boolean;
   /** Почему остальное закрыто; `null` — поле своё и обычное. */
   note: string | null;
 }
@@ -26,27 +32,47 @@ function isOwner(field: FieldMeta): boolean {
 }
 
 export function fieldAbilities(field: FieldMeta): FieldAbilities {
+  const history = canTrackHistory(field);
   const locked = (remove: boolean, note: string): FieldAbilities => ({
     required: false,
     length: false,
     digits: false,
     remove,
+    history,
     note,
   });
-  if (field.system) return locked(false, 'A system field: only its label can be changed.');
-  if (!field.custom) return locked(false, 'A standard field: its label can be changed, and it cannot be deleted.');
+  const what = history ? 'its label and history tracking' : 'its label';
+  if (field.system) return locked(false, `A system field: only ${what} can be changed.`);
+  if (!field.custom) return locked(false, `A standard field: ${what} can be changed, and it cannot be deleted.`);
   if (field.rollup) return locked(true, 'A roll-up summary field is calculated, so only its label can be changed.');
   return {
     required: field.type !== 'checkbox' && field.type !== 'masterdetail' && !isOwner(field),
     length: field.type === 'text' || field.type === 'textarea',
     digits: field.type === 'decimal',
     remove: true,
+    history,
     note:
       field.type === 'masterdetail'
         ? 'A master-detail field is always required.'
         : isOwner(field)
           ? 'A record always has an owner, so the field stays required.'
           : null,
+  };
+}
+
+/**
+ * Флажок «Track history» поля, которое можно отслеживать: подсказка со счётом
+ * отмеченных полей объекта и, когда отмечено уже предельное число, а это поле нет, —
+ * почему флажок недоступен.
+ */
+export function historyTracking(field: FieldMeta, fields: readonly FieldMeta[]): { hint: string; blocked: string | null } {
+  const count = trackedCount(fields);
+  return {
+    hint: `${count} of ${MAX_TRACKED_FIELDS} fields track history`,
+    blocked:
+      !field.track_history && count >= MAX_TRACKED_FIELDS
+        ? `At most ${MAX_TRACKED_FIELDS} fields of an object can track history: switch it off for another field first.`
+        : null,
   };
 }
 
@@ -57,12 +83,14 @@ export interface FieldForm {
   length: string;
   precision: string;
   scale: string;
+  trackHistory: boolean;
 }
 
 export function fieldForm(field: FieldMeta): FieldForm {
   return {
     label: field.label,
     required: field.required,
+    trackHistory: field.track_history,
     length: field.length === null ? '' : String(field.length),
     precision: field.precision === null ? '' : String(field.precision),
     scale: field.scale === null ? '' : String(field.scale),
@@ -89,6 +117,7 @@ export function fieldChanges(field: FieldMeta, form: FieldForm): { changes: Fiel
   if (label !== field.label) changes.label = label;
 
   if (abilities.required && form.required !== field.required) changes.required = form.required;
+  if (abilities.history && form.trackHistory !== field.track_history) changes.track_history = form.trackHistory;
 
   if (abilities.length) {
     const blank = form.length.trim() === '';

@@ -8,6 +8,7 @@ import {
   fieldForm,
   fieldRemovalEffects,
   hasChanges,
+  historyTracking,
   objectChanges,
   objectForm,
   objectRemovalEffects,
@@ -31,6 +32,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     dependencies: null,
     rollup: null,
     default_checked: null,
+    track_history: false,
     ...extra,
   };
 }
@@ -286,5 +288,60 @@ describe('what deleting an object does', () => {
       '1 record',
       '2 records',
     ]);
+  });
+});
+
+describe('tracking the history of a field', () => {
+  const rollup = field('total', 'decimal', {
+    read_only: true,
+    rollup: { object: 'line', relationship: 'order_id', function: 'sum', field: 'amount' },
+  });
+
+  it('is offered for fields whose value is entered, standard and system ones too', () => {
+    expect(fieldAbilities(field('code', 'text')).history).toBe(true);
+    expect(fieldAbilities(field('phone', 'text', { custom: false })).history).toBe(true);
+    const name = field('name', 'text', { system: true, custom: false });
+    expect(fieldAbilities(name).history).toBe(true);
+    // У стандартного и системного поля, кроме подписи, меняется и это.
+    expect(fieldAbilities(name).note).toBe('A system field: only its label and history tracking can be changed.');
+    expect(fieldAbilities(field('phone', 'text', { custom: false })).note).toMatch(/label and history tracking/);
+  });
+
+  it('is not offered for values the system sets or calculates', () => {
+    const created = field('created_date', 'datetime', { system: true, custom: false, read_only: true });
+    expect(fieldAbilities(created).history).toBe(false);
+    expect(fieldAbilities(created).note).toBe('A system field: only its label can be changed.');
+    expect(fieldAbilities(field('number', 'autonumber', { system: true, custom: false, read_only: true })).history).toBe(
+      false,
+    );
+    expect(fieldAbilities(rollup).history).toBe(false);
+    // Сводное поле без признака «только для чтения» всё равно вычисляется.
+    expect(fieldAbilities({ ...rollup, read_only: false }).history).toBe(false);
+  });
+
+  it('counts the tracked fields and closes the box on the 21st', () => {
+    const others = (n: number) => Array.from({ length: n }, (_, i) => field(`f${i}`, 'text', { track_history: true }));
+    const phone = field('phone', 'text');
+    expect(historyTracking(phone, [phone, ...others(3)])).toEqual({ hint: '3 of 20 fields track history', blocked: null });
+    expect(historyTracking(phone, [phone, ...others(19)]).blocked).toBeNull();
+    const full = historyTracking(phone, [phone, ...others(20)]);
+    expect(full.hint).toBe('20 of 20 fields track history');
+    expect(full.blocked).toMatch(/^At most 20 fields of an object can track history/);
+    // Отмеченное поле из двадцати можно снять.
+    const twentieth = field('f19', 'text', { track_history: true });
+    expect(historyTracking(twentieth, others(20)).blocked).toBeNull();
+  });
+
+  it('sends the box only when it changes, alone or with other changes', () => {
+    const phone = field('phone', 'text', { custom: false, label: 'Phone' });
+    expect(fieldChanges(phone, fieldForm(phone)).changes).toEqual({});
+    expect(fieldChanges(phone, { ...fieldForm(phone), trackHistory: true }).changes).toEqual({ track_history: true });
+    const tracked = field('code', 'text', { label: 'Code', length: 20, track_history: true });
+    expect(fieldChanges(tracked, { ...fieldForm(tracked), trackHistory: false, label: 'Code 2' }).changes).toEqual({
+      label: 'Code 2',
+      track_history: false,
+    });
+    // У поля, которое отслеживать нельзя, флажка нет — и в запрос он не попадает.
+    expect(fieldChanges(rollup, { ...fieldForm(rollup), trackHistory: true }).changes).toEqual({});
   });
 });

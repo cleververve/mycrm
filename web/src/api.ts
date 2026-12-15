@@ -56,6 +56,8 @@ export interface FieldMeta {
   rollup: RollupInfo | null;
   /** У флажка: отмечен ли он у новой записи по умолчанию. */
   default_checked: boolean | null;
+  /** Изменения поля пишутся в историю записи (`docs/field-history.md`). */
+  track_history: boolean;
 }
 
 /** Права на записи объекта: в роли либо у текущего пользователя. */
@@ -368,8 +370,22 @@ export interface RelatedListBlock extends RelatedListItem {
   type: 'related_list';
 }
 
+/**
+ * Блок страницы записи — история изменений записи (`docs/field-history.md`): не
+ * больше одного на странице, считается в предел связанных списков.
+ */
+export interface HistoryBlock {
+  type: 'history';
+  /** Заголовок; `null` — «History». */
+  label: string | null;
+  /** Сколько событий показывать сразу и догружать по «Show more». */
+  rows: number;
+  /** Когда история показана, условия по записи; `null` — всегда. */
+  visibility: ListFilter | null;
+}
+
 /** Блок, который может стоять во вкладке: вкладки внутри вкладок не бывает. */
-export type TabContentBlock = SectionBlock | RelatedListBlock;
+export type TabContentBlock = SectionBlock | RelatedListBlock | HistoryBlock;
 
 /** Вкладка набора: подпись, условия видимости и блоки по порядку. */
 export interface PageTab {
@@ -389,7 +405,7 @@ export interface TabsBlock {
   tabs: PageTab[];
 }
 
-export type PageBlock = SectionBlock | RelatedListBlock | TabsBlock;
+export type PageBlock = SectionBlock | RelatedListBlock | HistoryBlock | TabsBlock;
 
 /** Шаблон раскладки страницы записи; набор фиксированный. */
 export type PageTemplate = 'one_column' | 'main_side' | 'header_main_side' | 'header_two_columns';
@@ -451,6 +467,31 @@ export interface FieldChanges {
   length?: number | null;
   precision?: number;
   scale?: number;
+  /** Писать ли изменения поля в историю записи; можно и у стандартных и системных полей. */
+  track_history?: boolean;
+}
+
+/** Событие истории записи: создание, правка отслеживаемого поля, корзина и возврат из неё. */
+export type HistoryEvent = 'created' | 'changed' | 'deleted' | 'restored';
+
+/** Строка истории записи, новые — сверху. */
+export interface HistoryRow {
+  id: number;
+  /** ISO-строка с поясом. */
+  date: string;
+  event: HistoryEvent;
+  /** Поле; есть только у `changed`. */
+  field: string | null;
+  /** Значения как в записи: multipicklist — массив, ссылка — Id; пусто — `null`. */
+  old: unknown;
+  new: unknown;
+  /** Кто; `null` — пользователя уже нет. */
+  by: { id: string; name: string } | null;
+}
+
+export interface HistoryPage {
+  total: number;
+  rows: HistoryRow[];
 }
 
 /** Триггер, в коде которого встречается имя удаляемого поля или объекта. */
@@ -735,6 +776,18 @@ export const api = {
 
   updateRecord: (object: string, id: string, body: Record<string, unknown>) =>
     request<RecordData>('PATCH', `/records/${enc(object)}/${enc(id)}`, body),
+
+  /** История записи, новые события сверху; `limit` — 1..200. */
+  recordHistory: (object: string, id: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
+    request<HistoryPage>(
+      'GET',
+      `/records/${enc(object)}/${enc(id)}/history?${new URLSearchParams({
+        offset: String(query.offset),
+        limit: String(query.limit),
+      })}`,
+      undefined,
+      signal,
+    ),
 
   deleteRecord: (object: string, id: string) =>
     request<void>('DELETE', `/records/${enc(object)}/${enc(id)}`),

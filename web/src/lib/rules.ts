@@ -30,6 +30,7 @@ export const RECORD_META: FieldMeta = {
   dependencies: null,
   rollup: null,
   default_checked: null,
+  track_history: false,
 };
 
 const RECORD_OPERATORS: FilterOperator[] = [

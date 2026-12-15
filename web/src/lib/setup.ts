@@ -40,6 +40,9 @@ export function fieldTypeLabel(field: FieldMeta): string {
   }
 }
 
+/** Колонка History таблицы полей: ✓ у поля, изменения которого пишутся в историю записи. */
+export const historyMark = (field: Pick<FieldMeta, 'track_history'>) => (field.track_history ? '✓' : '');
+
 /** Метки поля в таблице полей: чьё оно и стоит ли на форме записи. */
 export function fieldTags(field: FieldMeta, onForm: boolean): string[] {
   const tags: string[] = [];

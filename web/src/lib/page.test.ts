@@ -4,6 +4,7 @@ import type {
   ChildRelationship,
   FieldMeta,
   FieldType,
+  HistoryBlock,
   ListFilter,
   ObjectDescribe,
   PageBlock,
@@ -17,6 +18,7 @@ import { moveField, placeField, setFieldVisibility } from "./layouts";
 import {
   activeTab,
   addTab,
+  canAddHistory,
   changeTemplate,
   containerKey,
   editSections,
@@ -26,6 +28,7 @@ import {
   moveTab,
   newTabSet,
   pageContainers,
+  pageHistory,
   pageLists,
   pageProblem,
   pageRecordIds,
@@ -49,6 +52,8 @@ import {
   withoutUnknown,
   type ShownBlock,
 } from "./page";
+import { newHistoryBlock } from "./history";
+import { moveBlockByKey, withKeys } from "./layoutDrag";
 import { standardList } from "./relatedLists";
 
 function field(
@@ -73,6 +78,7 @@ function field(
     dependencies: null,
     rollup: null,
     default_checked: null,
+    track_history: false,
     ...extra,
   };
 }
@@ -183,6 +189,7 @@ function text(page: RecordPageLayout): string {
     if (b.type === "section")
       return `[${b.label}: ${b.fields.map((f) => f.field).join(", ")}]`;
     if (b.type === "related_list") return `[${b.object}.${b.field}]`;
+    if (b.type === "history") return `[History${b.label ? ` ${b.label}` : ""}]`;
     return `{${b.tabs
       .map(
         (t) =>
@@ -375,6 +382,7 @@ describe("what a record page shows", () => {
   const describeBlock = (b: ShownBlock): string => {
     if (b.type === "section") return `${b.section.index} ${b.section.label}`;
     if (b.type === "related_list") return `${b.list.object}.${b.list.field}`;
+    if (b.type === "history") return "History";
     return `#${b.index} {${b.tabs.map((t) => `${t.id}: ${t.blocks.map(describeBlock).join(", ")}`).join(" | ")}}`;
   };
   const shown = (
@@ -1119,5 +1127,192 @@ describe("saving and comparing", () => {
     );
     expect(pageRecordIds(page, fields)).toEqual(["005T", "005S", "001F"]);
     expect(pageRecordIds(PAGE, fields)).toEqual([]);
+  });
+});
+
+describe("the History block", () => {
+  const history = (extra: Partial<HistoryBlock> = {}): HistoryBlock => ({
+    ...newHistoryBlock(),
+    ...extra,
+  });
+  /** Account, у которого отслеживается телефон. */
+  const tracked = (described: ObjectDescribe): ObjectDescribe => ({
+    ...described,
+    fields: [
+      ...described.fields,
+      field("phone", "text", { track_history: true }),
+    ],
+  });
+  const info = { region: "main" as const, set: 0, tab: 0 };
+
+  it("is not on the standard page while no field of the object tracks history", () => {
+    expect(pageHistory(standardPage(ACCOUNT))).toEqual([]);
+    expect(pageHistory(standardPage(object("note", [field("name")])))).toEqual(
+      [],
+    );
+  });
+
+  it("closes the Related tab of the standard page once a field tracks history", () => {
+    const page = standardPage(tracked(ACCOUNT));
+    expect(text(page)).toMatch(
+      /related: \[contact\.account_id\] \[invoice\.account_id\] \[invoice\.payer_id\] \[History\]\}$/,
+    );
+    expect(pageHistory(page)).toEqual([
+      { type: "history", label: null, rows: 10, visibility: null },
+    ]);
+    expect(pageProblem(page)).toBeNull();
+  });
+
+  it("ends Main of the standard page when there is no Related tab", () => {
+    const note = tracked(object("note", [field("name")]));
+    expect(text(standardPage(note))).toMatch(
+      /^main: \{details\*: [^|]*\} \[History\]$/,
+    );
+    expect(pageProblem(standardPage(note))).toBeNull();
+  });
+
+  it("is offered to add while it is not on the page and a field tracks history", () => {
+    const fields = tracked(ACCOUNT).fields;
+    expect(canAddHistory(PAGE, fields)).toBe(true);
+    expect(canAddHistory(PAGE, ACCOUNT.fields)).toBe(false);
+    const placed = insertBlock(PAGE, info, history());
+    expect(canAddHistory(placed, fields)).toBe(false);
+    expect(canAddHistory(removeBlock(placed, info, 2), fields)).toBe(true);
+  });
+
+  it("is inserted, moved and removed like a related list", () => {
+    const added = insertBlock(PAGE, info, history(), 1);
+    expect(text(added)).toContain(
+      "info*: [Main: industry, owner_id] [History] [Money: amount] |",
+    );
+    expect(text(moveBlock(added, info, 1, 1))).toContain(
+      "info*: [Main: industry, owner_id] [Money: amount] [History] |",
+    );
+    expect(text(moveBlockTo(added, info, 1, { region: "side" }))).toMatch(
+      /side: \{billing: .*\} \[History\]$/,
+    );
+    expect(pageHistory(removeBlock(added, info, 1))).toEqual([]);
+    const titled = patchBlock(
+      added,
+      info,
+      1,
+      (b) => ({ ...b, label: "Changes", rows: 25 }) as PageBlock,
+    );
+    expect(pageHistory(titled)).toEqual([
+      history({ label: "Changes", rows: 25 }),
+    ]);
+  });
+
+  it("is dragged by its key into a tab of another region", () => {
+    let n = 0;
+    const page = withKeys(
+      insertBlock(PAGE, { region: "header" }, history()),
+      () => (n += 1),
+    );
+    const key = (page.regions.header?.[1] as { key?: number }).key!;
+    const payers = (page.regions.side?.[0] as TabsBlock).tabs[1] as {
+      key?: number;
+    };
+    expect(
+      text(moveBlockByKey(page, key, { tab: payers.key! }, null)),
+    ).toContain("payers: [invoice.payer_id] [History]}");
+  });
+
+  it("stays on a page whose object no longer tracks any field, and keeps its conditions", () => {
+    const page = insertBlock(
+      PAGE,
+      { region: "side" },
+      history({ visibility: BANKING }),
+    );
+    expect(pageHistory(withoutUnknown(page, ACCOUNT))).toEqual([
+      history({ visibility: BANKING }),
+    ]);
+  });
+
+  it("is shown when its conditions hold and only when lists are", () => {
+    const page: RecordPageLayout = {
+      template: "one_column",
+      regions: {
+        main: [section("Main", ["name"]), history({ visibility: BANKING })],
+      },
+    };
+    const kinds = (record: Record<string, unknown>, options = {}) =>
+      shownPage(page, ACCOUNT, record, { userId: null }, options).flatMap(
+        (r) => r.blocks.map((b) => b.type),
+      );
+    expect(kinds({ industry: "Banking" })).toEqual(["section", "history"]);
+    expect(kinds({ industry: "Retail" })).toEqual(["section"]);
+    expect(kinds({ industry: "Banking" }, { lists: false })).toEqual([
+      "section",
+    ]);
+  });
+
+  it("is allowed once a page, counts as a related list and has its settings checked", () => {
+    const once = insertBlock(PAGE, { region: "header" }, history());
+    expect(pageProblem(once)).toBeNull();
+    expect(pageProblem(insertBlock(once, info, history()))).toBe(
+      "The History list is on the form twice",
+    );
+    const lists = Array.from({ length: 50 }, (_, i) => list("child", `f${i}`));
+    expect(
+      pageProblem({ template: "one_column", regions: { main: lists } }),
+    ).toBeNull();
+    expect(
+      pageProblem({
+        template: "one_column",
+        regions: { main: [...lists, history()] },
+      }),
+    ).toBe("A form has at most 50 related lists");
+    expect(
+      pageProblem(insertBlock(PAGE, info, history({ rows: 51 }))),
+    ).toBe("The History list: the number of rows must be from 1 to 50");
+    expect(
+      pageProblem(insertBlock(PAGE, info, history({ label: "x".repeat(81) }))),
+    ).toBe("The History list: the title must have at most 80 characters");
+  });
+
+  it("is saved tidied up, and its conditions name records to look up", () => {
+    const messy: RecordPageLayout = {
+      template: "one_column",
+      regions: {
+        main: [
+          section("Main", ["name"]),
+          {
+            ...history({ label: "  ", visibility: { conditions: [] } }),
+            key: 7,
+          } as HistoryBlock,
+        ],
+      },
+    };
+    expect(savedPage(messy).regions.main?.[1]).toEqual(history());
+    expect(
+      savedPage(
+        insertBlock(PAGE, info, history({ label: " Changes " })),
+      ).regions.main,
+    ).toContainEqual(
+      expect.objectContaining({
+        tabs: expect.arrayContaining([
+          expect.objectContaining({
+            blocks: expect.arrayContaining([history({ label: "Changes" })]),
+          }),
+        ]),
+      }),
+    );
+    const owned = insertBlock(
+      PAGE,
+      info,
+      history({
+        visibility: {
+          conditions: [{ field: "parent_id", op: "eq", value: "001000000000001" }],
+        },
+      }),
+    );
+    expect(pageRecordIds(owned, ACCOUNT.fields)).toContain("001000000000001");
+    expect(
+      samePage(
+        owned,
+        patchBlock(owned, info, 2, (b) => ({ ...b, rows: 5 }) as PageBlock),
+      ),
+    ).toBe(false);
   });
 });

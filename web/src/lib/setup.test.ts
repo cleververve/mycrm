@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
 import type { FieldMeta } from '../api';
-import { distinctValues, fieldTags, fieldTypeLabel, nextPanel, objectNameKind, searchWords, textMatcher } from './setup';
+import {
+  distinctValues,
+  fieldTags,
+  fieldTypeLabel,
+  historyMark,
+  nextPanel,
+  objectNameKind,
+  searchWords,
+  textMatcher,
+} from './setup';
 
 const field = (props: Partial<FieldMeta>) => ({ name: 'x', label: 'X', custom: true, system: false, ...props }) as FieldMeta;
 
@@ -75,5 +84,12 @@ describe('distinctValues', () => {
   it('lists every value once, sorted, without the empty one', () => {
     const rows = [{ tags: ['System'] }, { tags: [] }, { tags: ['Standard', 'Not on the form'] }, { tags: ['', 'System'] }];
     expect(distinctValues(rows, (r) => r.tags)).toEqual(['Not on the form', 'Standard', 'System']);
+  });
+});
+
+describe('historyMark', () => {
+  it('ticks the fields that track history', () => {
+    expect(historyMark(field({ track_history: true }))).toBe('✓');
+    expect(historyMark(field({ track_history: false }))).toBe('');
   });
 });

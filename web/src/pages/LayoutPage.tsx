@@ -4,6 +4,7 @@ import { Link, useParams } from 'react-router-dom';
 import {
   api,
   type FieldMeta,
+  type HistoryBlock,
   type ListFilter,
   type NameMap,
   type ObjectDescribe,
@@ -18,10 +19,12 @@ import {
 } from '../api';
 import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { HistoryEditor } from '../components/HistoryEditor';
 import { DragHandle, LayoutDrag, dragMark, type DragItem, type Drop } from '../components/LayoutDrag';
 import { RelatedListEditor } from '../components/RelatedListEditor';
 import { useAsync } from '../hooks';
 import { formatDateTime } from '../lib/fields';
+import { HISTORY_TITLE, historyTitle, newHistoryBlock, tracksHistory } from '../lib/history';
 import { keyOf, moveBlockByKey, moveTabBefore, withKeys } from '../lib/layoutDrag';
 import {
   COLUMN_CHOICES,
@@ -45,6 +48,7 @@ import {
   addTab,
   asListBlock,
   asSectionBlock,
+  canAddHistory,
   changeTemplate,
   containerKey,
   editSections,
@@ -106,6 +110,9 @@ const columnsStyle = (columns: number) => ({ '--columns': columns }) as CSSPrope
 
 const count = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
 
+/** Значение History в «+ Related list»: у списков связей в значении всегда точка, у него — нет. */
+const HISTORY_OPTION = 'history';
+
 interface EditorProps {
   describe: ObjectDescribe;
   saved: SavedLayout | null;
@@ -145,6 +152,8 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
   const unplaced = unplacedFields(describe, layout);
   const missing = missingRequired(describe, layout);
   const unusedLists = unusedRelationships(describe, pageLists(page));
+  const tracked = tracksHistory(describe.fields);
+  const historyAddable = canAddHistory(page, describe.fields);
   const containers = pageContainers(page);
   const containerLabel = (c: Container) =>
     containers.find((other) => sameContainer(other.container, c))?.label ?? REGION_LABELS[c.region];
@@ -395,14 +404,29 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
     );
   };
 
+  const historyEditor = (container: Container, index: number, block: HistoryBlock) => (
+    <HistoryEditor
+      block={block}
+      tracked={tracked}
+      fields={fields}
+      names={names}
+      onNames={(more) => setNames((current) => ({ ...current, ...more }))}
+      onChange={(patch) => change(patchBlock(page, container, index, (b) => ({ ...b, ...patch }) as PageBlock))}
+    />
+  );
+
   const blockTitle = (block: PageBlock) => {
     if (block.type === 'section') return `section ${block.label.trim() || 'without a name'}`;
     if (block.type === 'tabs') return `tab set ${block.tabs.map((t) => t.label.trim()).join(', ')}`;
+    if (block.type === 'history') return `related list ${historyTitle(block)}`;
     const child = childObjects.get(block.object);
     return `related list ${child ? listTitle(block, describe, child) : block.object}`;
   };
 
-  /** Что можно добавить в контейнер: секцию, список ещё не размещённой связи, в область — набор вкладок. */
+  /**
+   * Что можно добавить в контейнер: секцию, список ещё не размещённой связи или History,
+   * в область — набор вкладок.
+   */
   const addBar = (container: Container) => {
     const place = containerLabel(container);
     const inRegion = container.set === undefined;
@@ -415,11 +439,15 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
         >
           + Section
         </button>
-        {unusedLists.length > 0 && (
+        {(unusedLists.length > 0 || historyAddable) && (
           <select
             aria-label={`Add a related list to ${place}`}
             value=""
             onChange={(e) => {
+              if (e.target.value === HISTORY_OPTION) {
+                change(insertBlock(page, container, newHistoryBlock()));
+                return;
+              }
               const relationship = unusedLists.find((r) => `${r.object}.${r.field}` === e.target.value);
               if (relationship) change(insertBlock(page, container, asListBlock(standardList(relationship))));
             }}
@@ -434,6 +462,7 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
                 </option>
               );
             })}
+            {historyAddable && <option value={HISTORY_OPTION}>{HISTORY_TITLE}</option>}
           </select>
         )}
         {inRegion && (
@@ -588,7 +617,13 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
         <div className="layout-block-bar">
           <DragHandle item={drag} />
           <span className="layout-block-kind">
-            {block.type === 'section' ? 'Section' : block.type === 'related_list' ? 'Related list' : 'Tab set'}
+            {block.type === 'section'
+              ? 'Section'
+              : block.type === 'related_list'
+                ? 'Related list'
+                : block.type === 'history'
+                  ? HISTORY_TITLE
+                  : 'Tab set'}
           </span>
           {targets.length > 0 && (
             <select
@@ -640,6 +675,7 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
         </div>
         {block.type === 'section' && sectionEditor(block)}
         {block.type === 'related_list' && listEditor(container, index, block)}
+        {block.type === 'history' && historyEditor(container, index, block)}
         {block.type === 'tabs' && tabsEditor(container.region, index, block)}
       </div>
     );
@@ -694,7 +730,9 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
               ? `Customized form, last changed ${formatDateTime(saved.last_modified_date)}${
                   saved.last_modified_by ? ` by ${saved.last_modified_by}` : ''
                 }.`
-              : 'This object uses the standard form: a Details tab with every field, in the order the fields were created, and a Related tab with every related list.')}
+              : `This object uses the standard form: a Details tab with every field, in the order the fields were created, and a Related tab with every related list${
+                  tracked ? ', and the History list' : ''
+                }.`)}
       </p>
       <ErrorBanner error={error} />
       {dirty && problem && <p className="hint warning">Cannot be saved yet: {problem}.</p>}
@@ -806,16 +844,17 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
               </ul>
             </>
           )}
-          {describe.child_relationships.length > 0 && (
-            <p className="hint">
-              {unusedLists.length === 0
+          {(describe.child_relationships.length > 0 || historyAddable) && (
+            <p className="hint" data-palette-lists>
+              {unusedLists.length === 0 && !historyAddable
                 ? 'Every related list is on the form.'
-                : `Related lists not on the form: ${unusedLists
-                    .map((r) => {
+                : `Related lists not on the form: ${[
+                    ...unusedLists.map((r) => {
                       const child = childObjects.get(r.object);
                       return child ? listTitle({ ...r, label: null }, describe, child) : `${r.object}.${r.field}`;
-                    })
-                    .join(', ')}. Add them with “+ Related list” in a region or a tab.`}{' '}
+                    }),
+                    ...(historyAddable ? [HISTORY_TITLE] : []),
+                  ].join(', ')}. Add them with “+ Related list” in a region or a tab.`}{' '}
               A list for a new relationship is added next to the last related list by itself.
             </p>
           )}

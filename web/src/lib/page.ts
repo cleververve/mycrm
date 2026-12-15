@@ -3,9 +3,10 @@
 //
 // Страница — шаблон (`one_column`, `main_side`, `header_main_side`,
 // `header_two_columns`) и области `header`, `main`, `side` с блоками: секция,
-// связанный список, набор вкладок. Во вкладке — только секции и списки. Секции
-// и поля в них правит `lib/layouts.ts`, списки — `lib/relatedLists.ts`; здесь —
-// то, что их объединяет: обход, проверки, вкладки и перестановки блоков.
+// связанный список, история записи (History), набор вкладок. Во вкладке — только
+// секции, списки и история. Секции и поля в них правит `lib/layouts.ts`, списки —
+// `lib/relatedLists.ts`, историю — `lib/history.ts`; здесь — то, что их
+// объединяет: обход, проверки, вкладки и перестановки блоков.
 //
 // Редактор хранит при блоках и вкладках свой ключ для React (`key`). Операции
 // здесь копируют блоки целиком, поэтому ключ переживает перестановки; в то, что
@@ -13,6 +14,7 @@
 
 import type {
   FieldMeta,
+  HistoryBlock,
   LayoutSection,
   ListFilter,
   ObjectDescribe,
@@ -28,6 +30,12 @@ import type {
   TabsBlock,
 } from "../api";
 import { filterKey, filterRecordIds } from "./filters";
+import {
+  HISTORY_TITLE,
+  newHistoryBlock,
+  storedHistory,
+  tracksHistory,
+} from "./history";
 import { defaultLayout, shownSection, type ShownSection } from "./layouts";
 import { listKey, standardLists, storedList } from "./relatedLists";
 import { matchesFilter, type VisibilityContext } from "./visibility";
@@ -107,6 +115,9 @@ export const asListBlock = (item: RelatedListItem): RelatedListBlock => ({
  * Страница объекта, форму которого не настраивали: одна колонка, в ней набор
  * вкладок — Details со стандартными секциями и Related со стандартными
  * списками. Списков нет (у пользователя или у объекта без связей) — нет и Related.
+ * Если у объекта отслеживается хоть одно поле, после списков стоит History: на
+ * вкладке Related, а без неё — в конце `main`, как его ставит на сохранённую
+ * форму сервер (`crm.set_field_history`).
  */
 export function standardPage(describe: ObjectDescribe): RecordPageLayout {
   const tabs: PageTab[] = [
@@ -118,16 +129,18 @@ export function standardPage(describe: ObjectDescribe): RecordPageLayout {
     },
   ];
   const lists = standardLists(describe);
+  const history = tracksHistory(describe.fields) ? [newHistoryBlock()] : [];
   if (lists.length > 0)
     tabs.push({
       id: "related",
       label: "Related",
       visibility: null,
-      blocks: lists.map(asListBlock),
+      blocks: [...lists.map(asListBlock), ...history],
     });
+  const main: PageBlock[] = [{ type: "tabs", default: "details", tabs }];
   return {
     template: "one_column",
-    regions: { main: [{ type: "tabs", default: "details", tabs }] },
+    regions: { main: lists.length > 0 ? main : [...main, ...history] },
   };
 }
 
@@ -143,7 +156,7 @@ export interface Container {
   tab?: number;
 }
 
-/** Секция или список на своём месте страницы. */
+/** Секция, список или история на своём месте страницы. */
 export interface PlacedBlock {
   block: TabContentBlock;
   container: Container;
@@ -154,7 +167,7 @@ export interface PlacedBlock {
 }
 
 /**
- * Секции и списки страницы в порядке обхода: области header, main, side; в
+ * Секции, списки и история страницы в порядке обхода: области header, main, side; в
  * области блоки по порядку; в наборе вкладки по порядку, во вкладке блоки по порядку.
  */
 export function pageContent(page: RecordPageLayout): PlacedBlock[] {
@@ -187,6 +200,22 @@ export function pageLists(page: RecordPageLayout): RelatedListBlock[] {
   );
 }
 
+/** Блоки History страницы; сохранить можно не больше одного. */
+export function pageHistory(page: RecordPageLayout): HistoryBlock[] {
+  return pageContent(page).flatMap(({ block }) =>
+    block.type === "history" ? [block] : [],
+  );
+}
+
+/**
+ * Предлагать ли History в «+ Related list»: его ещё нет на странице, и у объекта
+ * отслеживается хоть одно поле. Стоящий блок остаётся и без отмеченных полей.
+ */
+export const canAddHistory = (
+  page: RecordPageLayout,
+  fields: readonly FieldMeta[],
+) => tracksHistory(fields) && pageHistory(page).length === 0;
+
 export function pageTabSets(page: RecordPageLayout): TabsBlock[] {
   return REGION_ORDER.flatMap((region) =>
     regionBlocks(page, region).filter((b): b is TabsBlock => b.type === "tabs"),
@@ -201,7 +230,7 @@ export const pageLayout = (
   page: RecordPageLayout,
 ): { sections: SectionBlock[] } => ({ sections: pageSections(page) });
 
-/** Страница, в которой каждая секция и каждый список заменены по `change`; `null` — убрать. */
+/** Страница, в которой каждая секция, каждый список и история заменены по `change`; `null` — убрать. */
 function mapContent(
   page: RecordPageLayout,
   change: (block: TabContentBlock) => TabContentBlock | null,
@@ -283,6 +312,7 @@ function withoutEmptyTabs(page: RecordPageLayout): RecordPageLayout {
 /**
  * Страница без полей, которых у объекта уже нет, и без списков связей, которых
  * нет или которые не видны; вкладки и наборы, оставшиеся от этого пустыми, уходят.
+ * History остаётся и тогда, когда полей с историей больше нет: прежняя история видна.
  */
 export function withoutUnknown(
   page: RecordPageLayout,
@@ -293,6 +323,7 @@ export function withoutUnknown(
   const known = mapContent(page, (block) => {
     if (block.type === "related_list")
       return relationships.has(listKey(block)) ? block : null;
+    if (block.type === "history") return block;
     return {
       ...block,
       fields: block.fields.filter((f) => fields.has(f.field)),
@@ -305,7 +336,8 @@ export function withoutUnknown(
 
 export type ShownContent =
   | { type: "section"; section: ShownSection }
-  | { type: "related_list"; list: RelatedListBlock };
+  | { type: "related_list"; list: RelatedListBlock }
+  | { type: "history"; history: HistoryBlock };
 
 export interface ShownTab {
   id: string;
@@ -332,7 +364,7 @@ export interface ShownRegion {
 export interface ShowOptions {
   /** Поля, которые показываются; условия считаются по всем полям объекта. */
   fields?: FieldMeta[];
-  /** Показывать ли связанные списки: в правке их нет. */
+  /** Показывать ли связанные списки и историю: в правке их нет. */
   lists?: boolean;
 }
 
@@ -359,6 +391,11 @@ export function shownPage(
     if (block.type === "related_list") {
       return withLists && visible(block.visibility)
         ? [{ type: "related_list", list: block }]
+        : [];
+    }
+    if (block.type === "history") {
+      return withLists && visible(block.visibility)
+        ? [{ type: "history", history: block }]
         : [];
     }
     const section = shownSection(
@@ -919,7 +956,9 @@ export function pageProblem(page: RecordPageLayout): string | null {
   }
 
   const lists = pageLists(page);
-  if (lists.length > MAX_LISTS)
+  const history = pageHistory(page);
+  // History — тоже связанный список: считается в предел.
+  if (lists.length + history.length > MAX_LISTS)
     return `A form has at most ${MAX_LISTS} related lists`;
   const placed = new Set<string>();
   for (const item of lists) {
@@ -937,6 +976,20 @@ export function pageProblem(page: RecordPageLayout): string | null {
       return `Related list “${key}”: the number of rows must be from 1 to ${MAX_ROWS}`;
     }
   }
+  if (history.length > 1)
+    return `The ${HISTORY_TITLE} list is on the form twice`;
+  for (const item of history) {
+    if (labelLength(item.label ?? "") > MAX_LABEL) {
+      return `The ${HISTORY_TITLE} list: the title must have at most ${MAX_LABEL} characters`;
+    }
+    if (!(
+      Number.isInteger(item.rows) &&
+      item.rows >= 1 &&
+      item.rows <= MAX_ROWS
+    )) {
+      return `The ${HISTORY_TITLE} list: the number of rows must be from 1 to ${MAX_ROWS}`;
+    }
+  }
   return null;
 }
 
@@ -947,6 +1000,7 @@ const storedVisibility = (filter: ListFilter | null) =>
 
 function storedContent(block: TabContentBlock): TabContentBlock {
   if (block.type === "related_list") return asListBlock(storedList(block));
+  if (block.type === "history") return storedHistory(block);
   return {
     type: "section",
     label: block.label.trim(),

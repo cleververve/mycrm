@@ -18,6 +18,7 @@ import { useObjects } from "../App";
 import { ErrorBanner } from "../components/ErrorBanner";
 import { FieldInput } from "../components/FieldInput";
 import { FieldValue } from "../components/FieldValue";
+import { HistoryList } from "../components/HistoryList";
 import { RelatedList } from "../components/RelatedLists";
 import { RolePermissions } from "../components/RolePermissions";
 import { useAsync } from "../hooks";
@@ -418,17 +419,25 @@ function RecordView({
     </section>
   );
 
-  const contentView = (block: ShownContent) =>
-    block.type === "section"
-      ? sectionView(block.section)
-      : record && (
-          <RelatedList
-            key={listKey(block.list)}
-            item={block.list}
-            describe={describe}
-            record={record}
-          />
-        );
+  const contentView = (block: ShownContent) => {
+    if (block.type === "section") return sectionView(block.section);
+    if (!record) return null;
+    return block.type === "history" ? (
+      <HistoryList
+        key="history"
+        block={block.history}
+        describe={describe}
+        record={record}
+      />
+    ) : (
+      <RelatedList
+        key={listKey(block.list)}
+        item={block.list}
+        describe={describe}
+        record={record}
+      />
+    );
+  };
 
   const tabsView = (set: ShownTabs) => {
     const current = opened(set);

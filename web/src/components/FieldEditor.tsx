@@ -1,8 +1,16 @@
 import { useState, type FormEvent } from 'react';
 
-import { api, type FieldMeta, type ObjectDescribe } from '../api';
+import { api, ApiError, type FieldMeta, type ObjectDescribe } from '../api';
 import { useAsync } from '../hooks';
-import { fieldAbilities, fieldChanges, fieldForm, fieldRemovalEffects, hasChanges, type FieldForm } from '../lib/schema';
+import {
+  fieldAbilities,
+  fieldChanges,
+  fieldForm,
+  fieldRemovalEffects,
+  hasChanges,
+  historyTracking,
+  type FieldForm,
+} from '../lib/schema';
 import { ErrorBanner } from './ErrorBanner';
 import { RemovalPanel } from './RemovalPanel';
 
@@ -14,13 +22,22 @@ interface FieldEditorProps {
   onClose: () => void;
 }
 
-/** Правка поля в менеджере объектов: подпись и свойства, а у своего поля ещё и удаление. */
+/** Отказ сервера, относящийся к флажку «Track history»: его показывают у флажка. */
+const historyError = (error: Error | null) =>
+  error instanceof ApiError && error.field === 'track_history' ? error : null;
+
+/**
+ * Правка поля в менеджере объектов: подпись, свойства и «Track history», а у своего
+ * поля ещё и удаление.
+ */
 export function FieldEditor({ describe, field, onSaved, onDeleted, onClose }: FieldEditorProps) {
   const [form, setForm] = useState<FieldForm>(() => fieldForm(field));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [removing, setRemoving] = useState(false);
   const abilities = fieldAbilities(field);
+  const tracking = abilities.history ? historyTracking(field, describe.fields) : null;
+  const trackError = historyError(error);
   const { changes, problem } = fieldChanges(field, form);
   const id = (part: string) => `edit-${field.name}-${part}`;
   const patch = (change: Partial<FieldForm>) => setForm((current) => ({ ...current, ...change }));
@@ -44,7 +61,7 @@ export function FieldEditor({ describe, field, onSaved, onDeleted, onClose }: Fi
 
   return (
     <div className="field-editor">
-      <ErrorBanner error={error} />
+      <ErrorBanner error={trackError ? null : error} />
       <form onSubmit={save} className="fields">
         <div className="field">
           <label htmlFor={id('label')}>Label</label>
@@ -106,6 +123,34 @@ export function FieldEditor({ describe, field, onSaved, onDeleted, onClose }: Fi
             <div className="hint">
               Can be switched on once every record, the recycle bin included, has a value in this field.
             </div>
+          </div>
+        )}
+        {tracking && (
+          <div className="field" data-track-history>
+            <label htmlFor={id('history')}>
+              <input
+                id={id('history')}
+                type="checkbox"
+                checked={form.trackHistory}
+                // Отмечено уже предельное число полей: это можно только снять с другого.
+                disabled={tracking.blocked !== null && !form.trackHistory}
+                aria-describedby={id('history-hint')}
+                aria-invalid={trackError ? true : undefined}
+                onChange={(e) => {
+                  patch({ trackHistory: e.target.checked });
+                  if (trackError) setError(null);
+                }}
+              />{' '}
+              Track history
+            </label>
+            <div className="hint" id={id('history-hint')}>
+              {tracking.hint}. {tracking.blocked ?? 'Changes are listed in the History list on the record page.'}
+            </div>
+            {trackError && (
+              <div className="field-error" role="alert">
+                {trackError.message}
+              </div>
+            )}
           </div>
         )}
         {abilities.note && (
