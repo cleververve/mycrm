@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { BatchResult, FieldMeta, FieldType, ObjectDescribe, RecordData } from '../api';
 import {
   applyBatchResults,
+  NO_ANSWER,
   applyOffer,
   applySummaryText,
   applyTargets,
@@ -17,8 +18,11 @@ import {
   errorsText,
   firstError,
   isCellEditable,
+  isGridClamp,
   isLeaving,
   markerMessages,
+  pickedName,
+  pinnedRows,
   rebaseEdits,
   rowErrorsFrom,
   sameFieldValue,
@@ -420,6 +424,69 @@ describe('saving', () => {
     const { batches, invalid } = saveBatches(ctx, edits);
     expect(batches).toEqual([[{ id: '2', qty: '2' }]]);
     expect(invalid).toEqual(['1']);
+  });
+
+  it('counts a record without an answer as failed and says so on its row', () => {
+    const edits: Edits = new Map([
+      ['1', { base: row('1'), values: { name: 'A' } }],
+      ['2', { base: row('2'), values: { name: 'B' } }],
+    ]);
+    const sent = [{ id: '1', name: 'A' }, { id: '2', name: 'B' }];
+    const outcome = applyBatchResults(edits, NO_ERRORS, sent, [{ id: '1', action: 'updated' }]);
+    expect(outcome.saved).toEqual(['1']);
+    expect(outcome.failed).toEqual(['2']);
+    expect([...outcome.edits.keys()]).toEqual(['2']);
+    expect(outcome.errors.get('2')).toEqual({ cells: {}, row: ['No answer from the server for this record'] });
+    expect(NO_ANSWER).toBe('No answer from the server for this record');
+    const none = applyBatchResults(edits, NO_ERRORS, sent, []);
+    expect(none.saved).toEqual([]);
+    expect(none.failed).toEqual(['1', '2']);
+  });
+
+  it('drops the error of a cell whose edit the fresh page made moot, and keeps the error of a kept edit', () => {
+    const edits: Edits = new Map([
+      ['1', { base: row('1'), values: { name: 'Same' } }],
+      ['2', { base: row('2'), values: { name: 'Other' } }],
+    ]);
+    const errors: SaveErrors = new Map([
+      ['1', { cells: { name: 'Taken' }, row: [] }],
+      ['2', { cells: { name: 'Taken' }, row: [] }],
+    ]);
+    const rebased = rebaseEdits(ctx, edits, errors, [row('1', { name: 'Same' }), row('2')]);
+    expect(rebased.edits.has('1')).toBe(false);
+    expect(rebased.errors.has('1')).toBe(false);
+    expect(rebased.edits.has('2')).toBe(true);
+    expect(rebased.errors.get('2')).toEqual({ cells: { name: 'Taken' }, row: [] });
+  });
+
+  it('keeps the rows with errors that are not on the page, in front of it', () => {
+    const edits: Edits = new Map([
+      ['8', { base: row('8'), values: { name: 'A' } }],
+      ['9', { base: row('9'), values: { name: 'B' } }],
+      ['1', { base: row('1'), values: { name: 'C' } }],
+      ['7', { base: row('7'), values: { qty: 'x' } }],
+    ]);
+    const errors: SaveErrors = new Map([
+      ['8', { cells: {}, row: ['No way'] }],
+      ['1', { cells: {}, row: ['No way'] }],
+    ]);
+    expect(pinnedRows(ctx, edits, errors, [row('1')]).map((r) => r.id)).toEqual(['8', '7']);
+    expect(pinnedRows(ctx, NONE, NO_ERRORS, [row('1')])).toEqual([]);
+  });
+
+  it('tells the page the grid clamped from the page the user chose', () => {
+    // 41 записей по 20: последняя страница — 2. Пользователь на 3-й после сохранения.
+    expect(isGridClamp({ page: 3, pageSize: 20 }, { page: 2, pageSize: 20 }, 41)).toBe(true);
+    expect(isGridClamp({ page: 3, pageSize: 20 }, { page: 0, pageSize: 20 }, 15)).toBe(true);
+    expect(isGridClamp({ page: 2, pageSize: 20 }, { page: 1, pageSize: 20 }, 41)).toBe(false);
+    expect(isGridClamp({ page: 3, pageSize: 20 }, { page: 2, pageSize: 50 }, 41)).toBe(false);
+    expect(isGridClamp({ page: 3, pageSize: 20 }, { page: 1, pageSize: 20 }, 41)).toBe(false);
+  });
+
+  it('names a record picked in a lookup cell right away', () => {
+    const lookup = FIELDS.find((f) => f.name === 'deal_id')!;
+    expect(pickedName(lookup, 'd2', 'Deal 2')).toEqual({ d2: { name: 'Deal 2', object: lookup.references ?? '' } });
+    expect(pickedName(lookup, '', '')).toEqual({});
   });
 
   it('keeps the failed edits over the fresh page and drops the ones it now matches', () => {

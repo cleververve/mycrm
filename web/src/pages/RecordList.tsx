@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Link,
   useBlocker,
@@ -64,7 +64,9 @@ import {
   errorsText,
   firstError,
   isCellEditable,
+  isGridClamp,
   isLeaving,
+  pinnedRows,
   rebaseEdits,
   rowFormValues,
   saveBatches,
@@ -259,6 +261,10 @@ const MARKER_COLUMN: GridColDef<RecordData> = {
   renderHeader: () => null,
   renderCell: (params) => <RowMarker row={params.row} />,
 };
+function errorText(count: number): string {
+  return count === 1 ? '1 record with errors is' : `${count} records with errors are`;
+}
+const WAIT_SAVING = 'Saving… wait until it finishes';
 const NO_SELECTION: GridRowSelectionModel = { type: 'include', ids: new Set() };
 
 /** Клавиша, которая начинает правку набором текста. */
@@ -366,15 +372,22 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   }
 
   /** Вопрос «Discard changes?»: что сделать, если согласятся, и что — если нет. */
-  const [asking, setAskingState] = useState<{ proceed: () => void; cancel: () => void } | null>(null);
+  type Asking = { proceed: () => void; cancel: () => void; /** Уход со страницы: фокус потом не возвращается. */ leaves: boolean };
+  const [asking, setAskingState] = useState<Asking | null>(null);
   const askingRef = useRef(asking);
   /** Новый вопрос заменяет прежний — прежний отменяется (заблокированный переход не повиснет). */
-  const setAsking = (next: { proceed: () => void; cancel: () => void } | null) => {
+  const setAsking = (next: Asking | null) => {
     if (next !== null && askingRef.current !== null) askingRef.current.cancel();
     askingRef.current = next;
     setAskingState(next);
   };
   const askingFocus = useRef<HTMLElement | null>(null);
+  /** Где был фокус, когда спросили: при замене вопроса фокус уже в окне — прежнее место не теряем. */
+  const rememberFocus = () => {
+    if (askingRef.current === null) askingFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  };
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  const keepButtonRef = useRef<HTMLButtonElement | null>(null);
   const discardTextId = useId();
   /** Растёт, когда правки выбрасывают: ответ сохранения, начатого до этого, их не возвращает. */
   const editsEpoch = useRef(0);
@@ -394,8 +407,14 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
       action();
       return;
     }
-    askingFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setAsking({ proceed: action, cancel: onKeep });
+    // Пока идёт Save, правки не выбрасывают и не спрашивают: действие отменено, кроме сообщения — ничего.
+    if (savingRef.current) {
+      setStatus(WAIT_SAVING);
+      onKeep();
+      return;
+    }
+    rememberFocus();
+    setAsking({ proceed: action, cancel: onKeep, leaves: false });
   };
   /**
    * Отказ от нового фильтра: поля строки и панели фильтров держат набранный текст сами и с прежней
@@ -410,26 +429,66 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     apiRef.current?.hideFilterPanel();
     setFilterRowReset(true);
   };
+  /** Фокус возвращается туда, откуда спросили; нет его больше — на грид. */
+  const restoreFocus = () => {
+    const back = askingFocus.current;
+    const label = back?.getAttribute('aria-label');
+    // После прохода, в котором вопрос пропал: поле строки фильтров к этому времени пересоздано —
+    // оно находится по своей подписи среди элементов страницы списка.
+    queueMicrotask(() => {
+      // Страница могла ещё не отрисоваться без вопроса: недоступной для фокуса её держит `inert`.
+      for (const child of pageRef.current?.children ?? []) child.removeAttribute('inert');
+      const again = label ? pageRef.current?.querySelector<HTMLElement>(`[aria-label="${CSS.escape(label)}"]`) : null;
+      const target = back?.isConnected ? back : again;
+      if (target) target.focus();
+      else focusGrid(gridBoxRef.current);
+    });
+  };
+  // Вопрос — модальный: остальное на странице недоступно, фокус всякий раз ставится на «Keep editing».
+  useLayoutEffect(() => {
+    const page = pageRef.current;
+    if (!asking || !page) return;
+    const dialog = page.querySelector('[role="alertdialog"][aria-modal="true"]');
+    const outside = [...page.children].filter((child) => child !== dialog && !child.hasAttribute('inert'));
+    for (const child of outside) child.setAttribute('inert', '');
+    keepButtonRef.current?.focus();
+    return () => {
+      for (const child of outside) child.removeAttribute('inert');
+    };
+  }, [asking]);
+  const trapTab = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== 'Tab') return;
+    const buttons = [...event.currentTarget.querySelectorAll<HTMLElement>('button')];
+    const first = buttons[0];
+    const last = buttons[buttons.length - 1];
+    if (!first || !last) return;
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
   const discardAndGo = () => {
     if (!asking) return;
     setAsking(null);
+    // Save начали, пока вопрос был открыт: правки трогать нельзя.
+    if (savingRef.current) {
+      setStatus(WAIT_SAVING);
+      asking.cancel();
+      restoreFocus();
+      return;
+    }
     forgetEdits();
     asking.proceed();
+    if (!asking.leaves) restoreFocus();
   };
   const keepEditing = () => {
     if (!asking) return;
     setAsking(null);
     asking.cancel();
-    const back = askingFocus.current;
-    const label = back?.getAttribute('aria-label');
-    // После прохода, в котором вопрос пропал: поле строки фильтров к этому времени пересоздано —
-    // оно находится по своей подписи.
-    queueMicrotask(() => {
-      const again = label ? document.querySelector<HTMLElement>(`[aria-label="${CSS.escape(label)}"]`) : null;
-      const target = back?.isConnected ? back : again;
-      if (target) target.focus();
-      else focusGrid(gridBoxRef.current);
-    });
+    restoreFocus();
   };
 
   // Переходы внутри приложения: меню, поиск, ссылки, «назад» браузера.
@@ -443,8 +502,15 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   );
   useEffect(() => {
     if (blocker.state !== 'blocked') return;
-    askingFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setAsking({ proceed: () => blocker.proceed(), cancel: () => blocker.reset() });
+    // Идёт Save: переход отменяется, а правки остаются (список после Save может и не отпустить).
+    if (savingRef.current) {
+      blocker.reset();
+      setStatus(WAIT_SAVING);
+      return;
+    }
+    rememberFocus();
+    setAsking({ proceed: () => blocker.proceed(), cancel: () => blocker.reset(), leaves: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [blocker]);
 
   // Закрытие и перезагрузка вкладки — предупреждение браузера.
@@ -478,6 +544,10 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     (signal) => loadPage(signal),
     [object, pagination.page, pagination.pageSize, listKey, query, available, include.join(), canEdit],
   );
+  /** Ключ запроса страницы: перечитывание после Save не должно затереть более свежую загрузку. */
+  const loadKey = `${object}|${pagination.page}|${pagination.pageSize}|${listKey}|${query}|${include.join()}|${canEdit}`;
+  const loadKeyRef = useRef(loadKey);
+  loadKeyRef.current = loadKey;
 
   const pageNames = page.data?.names;
   const names = useMemo(() => (pageNames ? { ...pageNames, ...pickedNames } : undefined), [pageNames, pickedNames]);
@@ -497,8 +567,8 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         ? {
             fields: editableNames,
             editor: (field, params) => <CellEditor params={params} field={field} />,
-            view: (field, row, content) => (
-              <CellView row={row} field={field}>
+            view: (field, params, content) => (
+              <CellView row={params.row} field={field} api={params.api} editable={params.isEditable}>
                 {content}
               </CellView>
             ),
@@ -529,7 +599,10 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     ],
     [sort],
   );
-  const serverRows = useMemo(() => page.data?.list.records ?? [], [page.data]);
+  const pageRows = useMemo(() => page.data?.list.records ?? [], [page.data]);
+  // Записи с ошибками, которых нет на странице, остаются в списке перед ней: ошибку видно и можно поправить.
+  const pinned = useMemo(() => pinnedRows(ctx, edits, errors, pageRows), [ctx, edits, errors, pageRows]);
+  const serverRows = useMemo(() => (pinned.length > 0 ? [...pinned, ...pageRows] : pageRows), [pinned, pageRows]);
   const rows = useMemo(() => serverRows.map((row) => displayRow(row, edits.get(row.id))), [serverRows, edits]);
   const serverRowsRef = useRef(serverRows);
   serverRowsRef.current = serverRows;
@@ -627,12 +700,18 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     }
     if (savedCount > 0) {
       // Триггеры могли поменять и другие поля: та же страница перечитывается, правки — поверх неё.
+      const askedFor = loadKey;
       try {
         const fresh = await loadPage();
-        const rebased = rebaseEdits(ctx, nextEdits, nextErrors, fresh.list.records);
-        nextEdits = rebased.edits;
-        nextErrors = rebased.errors;
-        if (editsEpoch.current === epoch) page.setData(fresh);
+        if (loadKeyRef.current === askedFor) {
+          const rebased = rebaseEdits(ctx, nextEdits, nextErrors, fresh.list.records);
+          nextEdits = rebased.edits;
+          nextErrors = rebased.errors;
+          if (editsEpoch.current === epoch) page.setData(fresh);
+        } else {
+          // Страница, вид или набор колонок за это время сменились: свежее — их загрузка, а не эта.
+          page.reload();
+        }
       } catch {
         page.reload();
       }
@@ -660,12 +739,14 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   const focusFirstError = () => {
     const grid = apiRef.current;
     const target = firstError(ctx, serverRows, edits, errors, visible);
-    if (!grid || !target) return;
+    const rowIndex = target ? grid?.getRowIndexRelativeToVisibleRows(target.id) ?? -1 : -1;
+    if (!grid || !target || rowIndex < 0) {
+      // Не молчим: к записи не перейти.
+      setStatus(`${errorText(errorCount)} not on this page; Discard or go back`);
+      return;
+    }
     const field = target.field ?? MARKER_FIELD;
-    grid.scrollToIndexes({
-      rowIndex: grid.getRowIndexRelativeToVisibleRows(target.id),
-      colIndex: grid.getColumnIndexRelativeToVisibleColumns(field),
-    });
+    grid.scrollToIndexes({ rowIndex, colIndex: grid.getColumnIndexRelativeToVisibleColumns(field) });
     grid.setCellFocus(target.id, field);
   };
 
@@ -709,9 +790,11 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   return (
     <div
       className="page list-page"
+      ref={pageRef}
       onKeyDown={(event) => {
-        // Ctrl+S внутри списка — Save; браузерное «Сохранить страницу» здесь не нужно.
-        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's') {
+        // Ctrl+S внутри списка — Save; браузерное «Сохранить страницу» здесь не нужно. Клавиша — по
+        // положению (`code`): в русской раскладке `key` — «ы».
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && (event.code === 'KeyS' || event.key.toLowerCase() === 's')) {
           event.preventDefault();
           if (canEdit) void save();
         }
@@ -859,15 +942,17 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
           role="alertdialog"
           aria-label="Discard changes?"
           aria-describedby={discardTextId}
+          aria-modal="true"
           onKeyDown={(event) => {
             if (event.key === 'Escape') keepEditing();
+            trapTab(event);
           }}
         >
           <span id={discardTextId}>Discard changes? {discardText(edits.size)}</span>
           <button type="button" className="danger" onClick={discardAndGo}>
             Discard changes
           </button>
-          <button type="button" autoFocus onClick={keepEditing}>
+          <button type="button" ref={keepButtonRef} onClick={keepEditing}>
             Keep editing
           </button>
         </div>
@@ -906,7 +991,10 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
             pagination
             paginationMode="server"
             paginationModel={pagination}
-            onPaginationModelChange={(next) => guard(() => setPagination(next))}
+            onPaginationModelChange={(next) =>
+              // Страницу за последней грид возвращает сам; правки по Id такую смену переживают.
+              isGridClamp(pagination, next, page.data?.list.total ?? 0) ? setPagination(next) : guard(() => setPagination(next))
+            }
             pageSizeOptions={PAGE_SIZES}
             rowCount={page.data?.list.total ?? 0}
             disableRowSelectionOnClick

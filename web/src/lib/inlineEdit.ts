@@ -3,7 +3,7 @@
 // Правки живут здесь, а не в гриде: грид показывает строки сервера с правками поверх, а сохраняются
 // они кнопкой Save пакетным API (docs/bulk-save.md).
 
-import type { BatchResult, CurrentUser, FieldError, FieldMeta, ObjectDescribe, RecordData } from '../api';
+import type { BatchResult, CurrentUser, FieldError, FieldMeta, NameMap, ObjectDescribe, RecordData } from '../api';
 import { isOwnUser, withoutOwnAccess } from './access';
 import {
   allowedPicklistValues,
@@ -54,8 +54,16 @@ export interface EditContext {
  * только для чтения, системных, формул, сводных, автономера и главного поля master-detail.
  */
 export function cellFields(describe: ObjectDescribe): FieldMeta[] {
-  return formFields(describe, false);
+  let fields = cellFieldsCache.get(describe);
+  if (!fields) {
+    fields = formFields(describe, false);
+    cellFieldsCache.set(describe, fields);
+  }
+  return fields;
 }
+
+/** `isCellEditable` спрашивают на каждую ячейку: поля одного описания считаются один раз. */
+const cellFieldsCache = new WeakMap<ObjectDescribe, FieldMeta[]>();
 
 /** Можно ли править запись: её право, как на карточке, и не конвертированный лид. */
 export function canEditRow(ctx: EditContext, row: RecordData): boolean {
@@ -359,6 +367,8 @@ export function saveBatches(ctx: EditContext, edits: Edits, size = BATCH_SIZE): 
   return { batches, invalid };
 }
 
+export const NO_ANSWER = 'No answer from the server for this record';
+
 /**
  * Ответ одной пачки: сохранённые записи перестают быть изменёнными и теряют прежние ошибки,
  * упавшие остаются с правками и получают ошибки ответа.
@@ -382,6 +392,10 @@ export function applyBatchResults(
       saved.push(record.id);
       nextEdits.delete(record.id);
       nextErrors.delete(record.id);
+    } else {
+      // Ответ короче пачки: о записи ничего не известно — она считается упавшей, а не сохранённой.
+      failed.push(record.id);
+      nextErrors.set(record.id, { cells: {}, row: [NO_ANSWER] });
     }
   });
   return { edits: nextEdits, errors: nextErrors, saved, failed };
@@ -412,6 +426,31 @@ export function rebaseEdits(ctx: EditContext, edits: Edits, errors: SaveErrors, 
     else nextErrors.delete(id);
   }
   return { edits: nextEdits, errors: nextErrors };
+}
+
+/**
+ * Строки с ошибками, которых нет на странице (после перечитывания их вытеснили или страница
+ * сменилась): они остаются в списке, чтобы ошибку было видно и поправить.
+ */
+export function pinnedRows(ctx: EditContext, edits: Edits, errors: SaveErrors, rows: RecordData[]): RecordData[] {
+  const onPage = new Set(rows.map((r) => r.id));
+  return errorIds(ctx, edits, errors)
+    .filter((id) => !onPage.has(id))
+    .flatMap((id) => edits.get(id)?.base ?? []);
+}
+
+/**
+ * Страницу сменил сам грид, а не пользователь: после сохранения записей стало меньше, и текущая
+ * страница оказалась за последней. Правки хранятся по Id и такую смену переживают — вопрос не нужен.
+ */
+export function isGridClamp(current: { page: number; pageSize: number }, next: { page: number; pageSize: number }, total: number): boolean {
+  const last = Math.max(0, Math.ceil(total / next.pageSize) - 1);
+  return next.pageSize === current.pageSize && current.page > last && next.page === last;
+}
+
+/** Запись, выбранная в поиске ссылки в ячейке: её название сразу показывается в плашке. */
+export function pickedName(field: FieldMeta, id: string, name: string): NameMap {
+  return id === '' ? {} : { [id]: { name, object: field.references ?? '' } };
 }
 
 // --- Тексты ----------------------------------------------------------------------------

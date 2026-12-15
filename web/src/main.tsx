@@ -19,6 +19,18 @@ import { Setup } from './pages/Setup';
 import { SetupObject } from './pages/SetupObject';
 import { SetUserPassword } from './pages/SetUserPassword';
 
+/** Непойманная ошибка отрисовки: страница вместо пустого экрана и технического текста роутера. */
+function RouteError() {
+  return (
+    <div className="page">
+      <h1>Something went wrong</h1>
+      <p>
+        <a href="/">Go to the home page</a>
+      </p>
+    </div>
+  );
+}
+
 // Вместе с редактором кода, который нужен только здесь.
 const TriggerPage = lazy(() => import('./pages/TriggerPage'));
 
@@ -26,7 +38,7 @@ const TriggerPage = lazy(() => import('./pages/TriggerPage'));
 // спрашивает, уходить ли с него (docs/inline-edit.md).
 const router = createBrowserRouter(
   createRoutesFromElements(
-    <Route element={<App />}>
+    <Route element={<App />} errorElement={<RouteError />}>
       <Route index element={<Home />} />
       <Route path="o/:object" element={<RecordList />} />
       <Route path="o/:object/new" element={<RecordPage />} />

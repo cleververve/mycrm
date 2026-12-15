@@ -128,7 +128,7 @@ export interface ColumnEditing {
   /** Редактор ячейки. */
   editor: (field: FieldMeta, params: GridRenderEditCellParams<RecordData>) => ReactNode;
   /** Ячейка с отметками правки и ошибки вокруг обычного содержимого. */
-  view: (field: FieldMeta, row: RecordData, content: ReactNode) => ReactNode;
+  view: (field: FieldMeta, params: GridRenderCellParams<RecordData>, content: ReactNode) => ReactNode;
 }
 
 export function buildColumns(
@@ -171,8 +171,10 @@ export function buildColumns(
     if (editing?.fields.has(field.name)) {
       column.editable = true;
       column.renderEditCell = (params) => editing.editor(field, params);
+      // Редактор отдаёт значение сразу в виде для API: разбор типа колонки (число — `Number`) его бы испортил.
+      column.valueParser = (value: unknown) => value;
       const content = column.renderCell ?? (field.type === 'checkbox' ? GRID_BOOLEAN_COL_DEF.renderCell : plainCell);
-      column.renderCell = (params) => editing.view(field, params.row, content?.(params) ?? null);
+      column.renderCell = (params) => editing.view(field, params, content?.(params) ?? null);
     }
     return column;
   });

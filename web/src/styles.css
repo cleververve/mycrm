@@ -1798,13 +1798,30 @@ fieldset.events > label {
   outline: none;
 }
 
-/* Правимая ячейка: карандаш при наведении. */
-.grid-box .dg-cell--editable:not(.dg-cell--editing):hover::after {
-  content: '✎';
+/* Правимая ячейка: кнопка-карандаш при наведении и при фокусе ячейки. */
+.cell-with-pencil {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: inherit;
+  min-width: 0;
+}
+
+.cell-pencil {
   flex-shrink: 0;
   margin-left: auto;
-  padding-left: 4px;
+  padding: 0 2px 0 4px;
+  border: 0;
+  background: transparent;
   color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.dg-cell:hover .cell-pencil,
+.dg-cell:focus-within .cell-pencil,
+.cell-pencil:focus-visible {
+  opacity: 1;
 }
 
 /* Изменённая ячейка заливается целиком, с ошибкой — в красной рамке. */

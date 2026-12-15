@@ -13,6 +13,7 @@ import {
   applySummaryText,
   cellError,
   markerMessages,
+  pickedName,
   sameFieldValue,
   type ApplySummary,
   type CellCommit,
@@ -80,6 +81,10 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
   const id = String(rowId);
   const [form, setForm] = useState<FormValue>(() => toFormValue(field, params.value));
   const [apply, setApply] = useState(false);
+  /** Записи, выбранные здесь: их названия видны сразу, а не после завершения правки. */
+  const [pickedNames, setPickedNames] = useState<NameMap>({});
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const refocus = useRef(false);
   const [anchor, setAnchor] = useState<HTMLDivElement | null>(null);
   const anchorRef = useCallback((node: HTMLDivElement | null) => setAnchor(node), []);
   const inputId = useId();
@@ -110,14 +115,26 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
     }
   }, []);
 
+  // Выбранная запись заменила поле поиска плашкой: фокус, который был в поле, ушёл бы на `body`,
+  // и Enter и Escape окна перестали бы работать. Он переходит на само окно.
+  useLayoutEffect(() => {
+    if (!refocus.current) return;
+    refocus.current = false;
+    bodyRef.current?.focus({ preventScroll: true });
+  }, [form]);
+
   const change = (next: FormValue, lookupName?: string) => {
     setForm(next);
     const current = editor.current;
-    if (current && typeof next === 'string' && lookupName !== undefined) {
-      current.picked = next === '' ? null : { id: next, name: lookupName, object: field.references ?? '' };
+    if (typeof next === 'string' && lookupName !== undefined) {
+      if (current) current.picked = next === '' ? null : { id: next, name: lookupName, object: field.references ?? '' };
+      if (next !== '') {
+        setPickedNames((names) => ({ ...names, ...pickedName(field, next, lookupName) }));
+        refocus.current = true;
+      }
     }
-    // Значение уже в виде для API: разбор колонки грида (число — `Number`) его бы испортил.
-    void api.setEditCellValue({ id: rowId, field: field.name, value: fromFormValue(field, next), unstable_skipValueParser: true });
+    // Колонка правимых полей не разбирает значение (`valueParser` в `buildColumns`): оно уже в виде для API.
+    void api.setEditCellValue({ id: rowId, field: field.name, value: fromFormValue(field, next) });
   };
 
   const control = (
@@ -125,7 +142,7 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
       id={inputId}
       field={field}
       values={{ ...inline.rowValues(id), [field.name]: form }}
-      names={inline.names}
+      names={{ ...inline.names, ...pickedNames }}
       invalid={problem !== null}
       label={field.label}
       describedBy={problem === null ? undefined : errorId}
@@ -160,6 +177,12 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
       // Tab ходит по флажкам окна; за последним (перед первым) — завершает правку.
       const focusable = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE));
       const index = focusable.indexOf(target);
+      if (index === -1 && focusable.length > 0) {
+        // Фокус на самом окне (после выбора записи): Tab входит в окно, а не завершает правку.
+        event.preventDefault();
+        focusable[event.shiftKey ? focusable.length - 1 : 0]?.focus();
+        return;
+      }
       const inside = event.shiftKey ? index > 0 : index !== -1 && index < focusable.length - 1;
       if (inside) return;
       event.preventDefault();
@@ -187,7 +210,7 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
         }}
         onKeyDown={onKeyDown}
       >
-        <div className="cell-editor-body">
+        <div className="cell-editor-body" ref={bodyRef} tabIndex={-1}>
           {control}
           {problem && (
             <div className="field-error" id={errorId}>
@@ -237,7 +260,20 @@ function useCellDescription(ref: MutableRefObject<HTMLElement | null>, described
 }
 
 /** Ячейка правимой колонки: изменённая — подсвечена, с ошибкой — в красной рамке и с подсказкой. */
-export function CellView({ row, field, children }: { row: RecordData; field: FieldMeta; children: ReactNode }) {
+export function CellView({
+  row,
+  field,
+  api,
+  editable,
+  children,
+}: {
+  row: RecordData;
+  field: FieldMeta;
+  api: GridApi;
+  /** Правится ли эта ячейка этой записи: у чужой или конвертированной карандаша нет. */
+  editable: boolean;
+  children: ReactNode;
+}) {
   const inline = useInlineEdit();
   const edit = inline.edits.get(row.id);
   const changed = edit !== undefined && field.name in edit.values && !sameFieldValue(field, edit.values[field.name], edit.base[field.name]);
@@ -245,7 +281,34 @@ export function CellView({ row, field, children }: { row: RecordData; field: Fie
   const ref = useRef<HTMLSpanElement | null>(null);
   const errorId = useId();
   useCellDescription(ref, error === null ? null : errorId);
-  if (!changed && error === null) return <>{children}</>;
+  // Карандаш — настоящая кнопка: правка мышью и там, где двойной щелчок занят ссылкой. С клавиатуры —
+  // Enter и F2, поэтому из порядка Tab кнопка исключена: он не должен ломать ходьбу по гриду.
+  const pencil = editable && (
+    <button
+      type="button"
+      className="cell-pencil"
+      tabIndex={-1}
+      aria-label={`Edit ${field.label}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        api.setCellFocus(row.id, field.name);
+        api.startCellEditMode({ id: row.id, field: field.name });
+      }}
+      onDoubleClick={(event) => event.stopPropagation()}
+    >
+      ✎
+    </button>
+  );
+  if (!changed && error === null) {
+    return pencil ? (
+      <span className="cell-with-pencil">
+        <span className="cell-edited-value">{children}</span>
+        {pencil}
+      </span>
+    ) : (
+      <>{children}</>
+    );
+  }
   return (
     <span
       ref={ref}
@@ -260,6 +323,7 @@ export function CellView({ row, field, children }: { row: RecordData; field: Fie
           {error}
         </span>
       )}
+      {pencil}
     </span>
   );
 }
