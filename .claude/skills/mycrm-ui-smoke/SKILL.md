@@ -1,6 +1,6 @@
 ---
 name: mycrm-ui-smoke
-description: Живая проверка интерфейса mycrm без браузера пользователя — запуск сервера и Vite (или переиспользование уже запущенных), вход, headless-сценарии через cdp.cjs с готовыми помощниками (вход, клик по кнопке/вкладке, ввод в React-поле и select), селекторы карточки записи и таблиц менеджера объектов, временные данные через API, проверка ширин грида, уборка после себя. Читать перед любой проверкой карточки записи, редактора формы, менеджера объектов или списков mycrm «глазами», после того как тесты зелёные.
+description: Живая проверка интерфейса mycrm без браузера пользователя — запуск сервера и Vite (или переиспользование уже запущенных), вход, headless-сценарии через cdp.cjs с готовыми помощниками (вход, клик по кнопке/вкладке, ввод в React-поле и select, перетаскивание за ручку в редакторе формы), селекторы карточки записи и таблиц менеджера объектов, временные данные через API, проверка ширин грида, уборка после себя. Читать перед любой проверкой карточки записи, редактора формы, менеджера объектов или списков mycrm «глазами», после того как тесты зелёные.
 ---
 
 # Смоук интерфейса mycrm
@@ -12,7 +12,9 @@ description: Живая проверка интерфейса mycrm без бр�
 
 0. Сначала `ps -eo pid,args | grep -E 'mycrm-server|vite --host'`: сервер и Vite часто уже запущены прошлой сессией
    из этого же дерева — Vite отдаёт текущие правки, их переиспользовать и не останавливать (не свои). Перезапуск
-   сервера нужен, только если менялся `server/`.
+   сервера нужен, только если менялся `server/`; чужой сервер на 8080 со старой сборкой не трогать — поднять свой
+   рядом: `CRM_BIND=127.0.0.1:8081 … ./target/debug/mycrm-server`, Vite к нему
+   `CRM_API=http://127.0.0.1:8081 npx vite --host 127.0.0.1 --port 5174 --strictPort`, сценарий с `MYCRM_WEB=http://127.0.0.1:5174`.
 1. `docker compose up -d` в корне; сервер: `cd server && cargo build`, затем в фоне
    `DATABASE_URL=postgres://mycrm:mycrm@127.0.0.1:5432/mycrm CRM_COOKIE_SECURE=false ./target/debug/mycrm-server`
    (при старте сам применяет новые миграции к базе `mycrm` — до этого снять дамп затрагиваемых таблиц:
@@ -31,7 +33,8 @@ description: Живая проверка интерфейса mycrm без бр�
 Запуск из `web/` (там Node 20 без `ws`):
 `CDP_PROFILE=<scratchpad>/cdp-profile node --experimental-websocket ~/.claude/skills/claude-in-chrome-local-smoke/scripts/cdp.cjs <сценарий.cjs>`.
 Помощники — `scripts/smoke-lib.cjs` этого скилла (`const h = require('<путь>/smoke-lib.cjs')(b)`):
-`login`, `btn('Edit')`, `tab(/Contacts/)`, `tabs()`, `setValue('#field-website', v)`, `selectValue(sel, v)`, `shot(путь)`.
+`login`, `btn('Edit')`, `tab(/Contacts/)`, `tabs()`, `setValue('#field-website', v)`, `selectValue(sel, v)`, `shot(путь)`,
+`pos(expr)`, `drag(exprРучки, async () => ({x, y}), {escape, shot})`, `layoutTree()` (черновик редактора формы строкой).
 
 - Вход — `fetch('/api/auth/login')` из страницы (cookie сессионная: вход в начале КАЖДОГО сценария).
 - Записи: `GET /api/records/<object>?limit=50` → `records[].id/name`. Форма объекта: `GET|PUT|DELETE /api/objects/<object>/layout`.
@@ -40,6 +43,9 @@ description: Живая проверка интерфейса mycrm без бр�
   `source` → 400 `invalid_script`. Удалить в `finally`: `DELETE …/triggers/<id>` → 204.
 - Селекторы: поле ввода карточки `#field-<api-имя>`; полоса вкладок `.tab-strip button` (`aria-selected`);
   метка ошибки на вкладке — в тексте кнопки («Details! 1 error»); баннер ошибки `.error-banner`.
+- Редактор формы (`/setup/<object>/form`): ручка `.drag-handle` внутри `[data-drag-field]`, `.layout-block-bar`,
+  `.layout-tabs > .layout-tab`, `.layout-palette-list li`; цели и их атрибуты — `docs/layout-drag.md`. Во время жеста
+  есть `.drag-ghost` и `.drop-line` (над палитрой линии нет — подсветка `.palette-target`). Сохранение — кнопка Save.
 - Ширина: `Emulation.setDeviceMetricsOverride` (узкий экран — < 900px).
 - Ширины грида: горизонтальная прокрутка — `.dg-virtualScroller` с `scrollWidth > clientWidth` (у
   `.dg-virtualScrollerRenderZone` `clientWidth` 0 — ложное срабатывание); обрезанный заголовок —
@@ -53,4 +59,6 @@ description: Живая проверка интерфейса mycrm без бр�
   2026-12-14 такой снимок был пропущен, дефект нашло только ревью.
 - `b.click(sel)` кликает по координатам и сам прокручивает к элементу за краем окна (глобальный скилл). Таблицы настройки (`.setup-grid`, грид с `autoHeight`) рисуют все
   строки: `[role=row][data-id=<api-имя>]`; в заголовке колонки первая кнопка — сортировка, меню — `.dg-menuIconButton`.
+- Перетаскивание — только помощником `drag`: без `buttons: 1` в `mouseMoved` dnd-kit не начинает жест; цель за краем
+  окна уезжает при автопрокрутке, помощник ведёт указатель в зону прокрутки и доводит до цели повторно.
 - После проверки вернуть настройку, которую менял (форма: `DELETE …/layout`), и остановить свои фоновые процессы по id задачи.

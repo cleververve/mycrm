@@ -1,5 +1,5 @@
 // Помощники смоука mycrm для сценариев cdp.cjs: const h = require(__dirname_скилла + '/scripts/smoke-lib.cjs')(b);
-// Проверено 2026-12-14 (вкладки формы записи).
+// Проверено 2026-12-14 (вкладки формы записи; drag — перетаскивание в редакторе формы).
 const fs = require('fs');
 const BASE = process.env.MYCRM_WEB || 'http://127.0.0.1:5173';
 
@@ -25,5 +25,41 @@ module.exports = (b) => {
       fs.writeFileSync(path, Buffer.from(s.data, 'base64'));
     },
     errors: () => b.consoleMsgs.filter((m) => !/\[vite\]|DevTools/.test(m)),
+    // Центр и рамка элемента; expr — JS-выражение, возвращающее элемент (или null).
+    pos: (expr) => b.eval(`(()=>{const e=${expr}; if(!e) return null; const r=e.getBoundingClientRect(); return {x:r.left+r.width/2, y:r.top+r.height/2, top:r.top, left:r.left, w:r.width, h:r.height}})()`),
+    // Перетаскивание за ручку (редактор формы, dnd-kit; проверено 2026-12-14). from — JS-выражение элемента-ручки,
+    // to() → {x, y} цели в координатах окна (зовётся заново после прокрутки). opts.escape — Escape перед отпусканием,
+    // opts.shot — снимок в момент над целью. Возвращает {line, ghost}: была ли линия вставки и текст призрака.
+    async drag(from, to, opts = {}) {
+      const mouse = (type, x, y) =>
+        b.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
+      const a = await b.eval(`(()=>{const e=${from}; if(!e) return null; e.scrollIntoView({block:'center'}); const r=e.getBoundingClientRect(); return {x:r.left+r.width/2, y:r.top+r.height/2}})()`);
+      if (!a) throw new Error('no drag source ' + from);
+      const height = await b.eval('innerHeight');
+      await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y });
+      await mouse('mousePressed', a.x, a.y);
+      await mouse('mouseMoved', a.x + 3, a.y + 3); await b.sleep(30);
+      await mouse('mouseMoved', a.x + 8, a.y + 8); await b.sleep(80); // порог PointerSensor — 4 px
+      let t = await to();
+      let cur = { x: a.x + 8, y: a.y + 8 };
+      // Цель у края или за ним: указатель в зону автопрокрутки, пока цель не окажется в середине окна.
+      for (let n = 0; n < 60 && (t.y > height - 150 || t.y < 150); n++) {
+        cur = { x: a.x + 8, y: t.y > height - 150 ? height - 5 : 3 };
+        await mouse('mouseMoved', cur.x, cur.y); await b.sleep(100);
+        t = await to();
+      }
+      for (let i = 1; i <= 8; i++) { await mouse('mouseMoved', cur.x + ((t.x - cur.x) * i) / 8, cur.y + ((t.y - cur.y) * i) / 8); await b.sleep(30); }
+      // Доводка: прокрутка может ещё идти — повторять, пока цель не перестанет сдвигаться.
+      for (let n = 0; n < 5; n++) { await b.sleep(150); const t2 = await to(); if (Math.abs(t2.y - t.y) < 2) break; t = t2; await mouse('mouseMoved', t.x, t.y); }
+      await b.sleep(150);
+      if (opts.shot) await this.shot(opts.shot);
+      const line = await b.eval(`!!document.querySelector('.drop-line')`);
+      const ghost = await b.eval(`document.querySelector('.drag-ghost')?.textContent`);
+      if (opts.escape) { await b.key('Escape'); await b.sleep(100); }
+      await mouse('mouseReleased', t.x, t.y); await b.sleep(300);
+      return { line, ghost };
+    },
+    // Черновик редактора формы одной строкой на область: [секция: поля] {вкладка: блоки | …} <связанный список>.
+    layoutTree: () => b.eval(`[...document.querySelectorAll('.layout-region')].map(r=>r.getAttribute('data-drop-region')+': '+[...r.querySelectorAll(':scope > .layout-block')].map(function blk(bl){ if (bl.classList.contains('layout-block-tabs')) return '{'+[...bl.querySelectorAll(':scope .layout-tabs > .layout-tab')].map(t=>t.querySelector('input').value+': '+[...t.querySelectorAll(':scope > .layout-block')].map(blk).join(' ')).join(' | ')+'}'; if (bl.classList.contains('layout-block-section')) return '['+bl.querySelector('input').value+': '+[...bl.querySelectorAll('[data-drag-field]')].map(f=>f.dataset.dragField).join(',')+']'; return '<'+(bl.getAttribute('aria-label')||'').replace('related list ','')+'>'}).join(' ')).join('\\n')`),
   };
 };
