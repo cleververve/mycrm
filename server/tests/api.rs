@@ -5985,6 +5985,9 @@ async fn search_flag_is_chosen_per_field(db: PgPool) {
     for name in ["qty", "price", "active", "made", "kind", "tags", "account_id", "id", "created_date", "is_deleted"] {
         let path = format!("objects/gizmo/fields/{name}");
         assert_eq!(u.refused("root", "PATCH", &path, body(), "not_searchable").await, "searchable", "{name}");
+        // Отказ и при false: у такого поля флажок не бывает ни включён, ни выключен.
+        let off = Some(json!({ "searchable": false }));
+        assert_eq!(u.refused("root", "PATCH", &path, off, "not_searchable").await, "searchable", "{name}");
     }
     let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/qty", body(), "not_searchable").await;
     assert_eq!(message, "field \"Quantity\" cannot be searched: only text and text area fields can");
@@ -6121,6 +6124,61 @@ async fn global_search_finds_every_word(db: PgPool) {
     }
     assert_eq!(u.ok("root", "GET", "search", None).await, json!({ "q": "", "groups": [] }));
     assert_eq!(found(&u, "root", "z y").await.len(), 2, "two letters in two words are enough");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn global_search_cuts_long_text_and_query(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    u.ok("root", "POST", "objects/gizmo/fields", Some(json!({ "name": "blurb", "type": "text", "label": "Blurb", "length": 255 }))).await;
+    searchable(&u, "gizmo", "blurb", true).await;
+    // Значение text обрезается до 200 символов (по символам, не по байтам).
+    let value = format!("щука {}", "ж".repeat(250));
+    u.create("root", "gizmo", json!({ "name": "Pike", "blurb": value })).await;
+    let answer = search(&u, "root", "q=%D1%89%D1%83%D0%BA%D0%B0").await;
+    let expected: String = value.chars().take(200).collect();
+    assert_eq!(answer["groups"][0]["records"][0]["match"], json!({ "field": "blurb", "label": "Blurb", "value": expected }));
+
+    // Запрос обрезается до 200 символов (по символам, не по байтам): слова за пределом
+    // отбрасываются, а слово на границе укорачивается.
+    let cut = format!("pike{}nowhere", " ".repeat(200));
+    assert_eq!(found(&u, "root", &cut).await, ["gizmo (1): Pike"]);
+    let cyrillic = format!("pike {}", "щ".repeat(150));
+    assert!(found(&u, "root", &cyrillic).await.is_empty(), "150 letters of a word nobody has");
+    let edge = format!("щука {} nowhere", "ж".repeat(194));
+    assert_eq!(found(&u, "root", &edge).await, ["gizmo (1): Pike"], "the tail past 200 characters is dropped");
+    let edge = format!("щука {} nowhere", "ж".repeat(193));
+    assert!(found(&u, "root", &edge).await.is_empty(), "a word inside 200 characters still counts");
+
+    // Короткий запрос с object: объект проверяется всё равно.
+    u.refused("root", "GET", "search?q=a&object=nope", None, "not_found").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn global_search_checks_object_of_short_query(db: PgPool) {
+    let u = Users::new(&db, &["root", "eve"]).await;
+    gizmo(&u).await;
+    u.refused("root", "GET", "search?q=&object=nope", None, "not_found").await;
+    u.refused("eve", "GET", "search?q=z&object=gizmo", None, "forbidden").await;
+    assert_eq!(u.ok("root", "GET", "search?q=z&object=gizmo", None).await["groups"], json!([]));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn global_search_marks_fields_named_like_sql_keywords(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    for name in ["select", "order"] {
+        u.ok("root", "POST", "objects/gizmo/fields", Some(json!({ "name": name, "type": "text", "label": name }))).await;
+        searchable(&u, "gizmo", name, true).await;
+        assert!(search_index(&db, "gizmo", &format!("\"{name}\"")).await, "{name}");
+    }
+    u.create("root", "gizmo", json!({ "name": "Kw", "select": "needle-one", "order": "haystack-two" })).await;
+    let answer = search(&u, "root", "q=needle").await;
+    assert_eq!(answer["groups"][0]["records"][0]["match"],
+               json!({ "field": "select", "label": "select", "value": "needle-one" }));
+    let answer = search(&u, "root", "q=haystack").await;
+    assert_eq!(answer["groups"][0]["records"][0]["match"],
+               json!({ "field": "order", "label": "order", "value": "haystack-two" }));
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

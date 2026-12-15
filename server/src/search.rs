@@ -12,7 +12,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
-use crate::meta::{ObjectMeta, load_object, quote_ident};
+use crate::meta::{load_object, quote_ident, view_name};
 use crate::records::page_bounds_within;
 use crate::{AppState, begin_as};
 
@@ -22,8 +22,10 @@ const MAX_LIMIT: i64 = 50;
 const MIN_CHARS: usize = 2;
 /// Слова сверх этого числа отбрасываются.
 const MAX_WORDS: usize = 10;
-/// Столько символов значения textarea попадает в `match`.
+/// Столько символов значения поля попадает в `match`.
 const MATCH_CHARS: i32 = 200;
+/// Запрос длиннее (в символах) обрезается до разбора на слова.
+const MAX_QUERY_CHARS: usize = 200;
 
 #[derive(Deserialize)]
 pub struct SearchParams {
@@ -41,7 +43,6 @@ struct Searched {
     label: String,
     columns: Vec<String>,
     labels: Vec<String>,
-    types: Vec<String>,
 }
 
 /// Объекты из реестра в порядке навигации (как `GET /api/objects`); с `only` — один.
@@ -51,9 +52,7 @@ async fn searched_objects(conn: &mut PgConnection, only: Option<&str>) -> Result
                 coalesce(array_agg(f.column_name ORDER BY a.attnum, f.column_name)
                          FILTER (WHERE f.column_name IS NOT NULL), '{}') AS columns,
                 coalesce(array_agg(f.label ORDER BY a.attnum, f.column_name)
-                         FILTER (WHERE f.column_name IS NOT NULL), '{}') AS labels,
-                coalesce(array_agg(f.type ORDER BY a.attnum, f.column_name)
-                         FILTER (WHERE f.column_name IS NOT NULL), '{}') AS types
+                         FILTER (WHERE f.column_name IS NOT NULL), '{}') AS labels
            FROM crm.object_type o
            JOIN pg_class c ON c.oid = o.rel
            JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'crm'
@@ -103,46 +102,44 @@ async fn search_object(
         .collect::<Vec<_>>()
         .join(" AND ");
     let all_in_name = words.clone().map(|n| has("name", n)).collect::<Vec<_>>().join(" AND ");
-    // Первое отмеченное поле, где нашлось слово, которого нет в Name.
-    let (mut match_index, mut match_value) = (String::new(), String::new());
-    for (i, (column, field_type)) in object.columns.iter().zip(&object.types).enumerate() {
+    // Индекс первого отмеченного поля, где нашлось слово, которого нет в Name;
+    // считается только для строк страницы.
+    let mut match_index = String::new();
+    let mut match_value = String::new();
+    for (i, column) in object.columns.iter().enumerate() {
         let condition = words
             .clone()
             .map(|n| format!("({} AND NOT {})", has(column, n), has("name", n)))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let value = if field_type == "textarea" {
-            format!("left(t.{}, {MATCH_CHARS})", quote_ident(column))
-        } else {
-            format!("t.{}::text", quote_ident(column))
-        };
         match_index.push_str(&format!(" WHEN {condition} THEN {i}"));
-        match_value.push_str(&format!(" WHEN {condition} THEN {value}"));
+        match_value.push_str(&format!(" WHEN {i} THEN left(t.{}, {MATCH_CHARS})", quote_ident(column)));
     }
     let (match_index, match_value) = if object.columns.is_empty() {
         ("NULL::integer".to_string(), "NULL::text".to_string())
     } else {
         (
             format!("CASE WHEN {all_in_name} THEN NULL{match_index} END"),
-            format!("CASE WHEN {all_in_name} THEN NULL{match_value} END"),
+            format!("CASE m.i{match_value} END"),
         )
     };
-    let view = ObjectMeta { name: object.name.clone(), fields: Vec::new() }.view();
+    let view = view_name(&object.name);
     let condition = access.condition(&object.name, Action::Read);
-    // Найденные считаются один раз; строки страницы — только из них.
+    // Найденные считаются один раз и хранят только ключи сортировки; поля
+    // совпадения — лишь у строк страницы.
     let sql = format!(
         "WITH hits AS MATERIALIZED (
-             SELECT t.id, t.name, t.last_modified_date,
-                    CASE WHEN t.name ILIKE $1 THEN 0 WHEN {all_in_name} THEN 1 ELSE 2 END AS rank,
-                    {match_index} AS match_index, {match_value} AS match_value
+             SELECT t.id, t.last_modified_date,
+                    CASE WHEN t.name ILIKE $1 THEN 0 WHEN {all_in_name} THEN 1 ELSE 2 END AS rank
                FROM {view} t
-              WHERE {condition} AND {found})
+              WHERE {condition} AND {found}),
+         page AS (SELECT * FROM hits ORDER BY rank, last_modified_date DESC, id LIMIT {limit} OFFSET {offset})
          SELECT (SELECT count(*) FROM hits),
-                coalesce((SELECT jsonb_agg(jsonb_build_array(p.id, p.name, p.match_index, p.match_value)
+                coalesce((SELECT jsonb_agg(jsonb_build_array(t.id, t.name, m.i, {match_value})
                                            ORDER BY p.rank, p.last_modified_date DESC, p.id)
-                            FROM (SELECT * FROM hits
-                                   ORDER BY rank, last_modified_date DESC, id
-                                   LIMIT {limit} OFFSET {offset}) p), '[]'::jsonb)"
+                            FROM page p
+                            JOIN {view} t ON t.id = p.id
+                           CROSS JOIN LATERAL (SELECT {match_index} AS i) m), '[]'::jsonb)"
     );
     let mut query = sqlx::query_as::<_, (i64, Value)>(AssertSqlSafe(sql)).persistent(false);
     for pattern in patterns {
@@ -179,7 +176,8 @@ pub async fn search(
 ) -> Result<Json<Value>, ApiError> {
     let (limit, offset) = page_bounds_within(params.limit, params.offset, DEFAULT_LIMIT, MAX_LIMIT)?;
     let q = params.q.unwrap_or_default();
-    let words: Vec<&str> = q.split_whitespace().take(MAX_WORDS).collect();
+    let cut = q.char_indices().nth(MAX_QUERY_CHARS).map_or(q.len(), |(i, _)| i);
+    let words: Vec<&str> = q[..cut].split_whitespace().take(MAX_WORDS).collect();
 
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;

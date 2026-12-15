@@ -45,8 +45,13 @@ impl ObjectMeta {
 
     /// Представление объекта: записи не из корзины и поля просмотров.
     pub fn view(&self) -> String {
-        format!("crm.{}", quote_ident(&format!("v_{}", self.name)))
+        view_name(&self.name)
     }
+}
+
+/// Представление объекта по его имени (см. `ObjectMeta::view`).
+pub fn view_name(object: &str) -> String {
+    format!("crm.{}", quote_ident(&format!("v_{object}")))
 }
 
 pub fn quote_ident(name: &str) -> String {
