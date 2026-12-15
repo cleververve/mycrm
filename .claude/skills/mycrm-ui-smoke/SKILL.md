@@ -34,13 +34,19 @@ description: Живая проверка интерфейса mycrm без бр�
 `CDP_PROFILE=<scratchpad>/cdp-profile node --experimental-websocket ~/.claude/skills/claude-in-chrome-local-smoke/scripts/cdp.cjs <сценарий.cjs>`.
 Помощники — `scripts/smoke-lib.cjs` этого скилла (`const h = require('<путь>/smoke-lib.cjs')(b)`):
 `login`, `btn('Edit')`, `tab(/Contacts/)`, `tabs()`, `setValue('#field-website', v)`, `selectValue(sel, v)`, `shot(путь)`,
-`pos(expr)`, `drag(exprРучки, async () => ({x, y}), {escape, shot})`, `layoutTree()` (черновик редактора формы строкой).
+`pos(expr)`, `drag(exprРучки, async () => ({x, y}), {escape, shot})`, `layoutTree()` (черновик редактора формы строкой),
+`api(method, '/objects/…', body)` → `{status, body}` (тело текстом), `errors()` — консоль без шума Vite.
 
 - Вход — `fetch('/api/auth/login')` из страницы (cookie сессионная: вход в начале КАЖДОГО сценария).
 - Записи: `GET /api/records/<object>?limit=50` → `records[].id/name`. Форма объекта: `GET|PUT|DELETE /api/objects/<object>/layout`.
 - Временный триггер (таблица триггеров пуста у всех стандартных объектов): `POST /api/objects/<object>/triggers`
   `{label, active, timing:'before', events:['insert'], order, source:'// smoke'}` → 201 `{id}`; `import`/`export` в
   `source` → 400 `invalid_script`. Удалить в `finally`: `DELETE …/triggers/<id>` → 204.
+- Временное правило проверки: `POST /api/objects/<object>/rules` `{label, message, error_field, condition:{conditions:[…]}}`
+  → 201 `{id}`; действует сразу на все сохранения объекта в общей базе — удалить в `finally` (`DELETE …/rules/<id>` → 204).
+  Страница правила: `#rule-label`, `#rule-message`, `#rule-error-field`, условия — `select[aria-label=Field]`,
+  `select[aria-label=Operator]`, значение `.condition-row input`; список — `.rule-list`; ошибка под полем карточки — `.field-error`.
+- Свою тестовую запись убрать: одиночный `DELETE /api/records/<object>/<id>` → 204 (в корзину) проходит; массовое — нет.
 - Селекторы: поле ввода карточки `#field-<api-имя>`; полоса вкладок `.tab-strip button` (`aria-selected`);
   метка ошибки на вкладке — в тексте кнопки («Details! 1 error»); баннер ошибки `.error-banner`.
 - Редактор формы (`/setup/<object>/form`): ручка `.drag-handle` внутри `[data-drag-field]`, `.layout-block-bar`,
@@ -49,7 +55,9 @@ description: Живая проверка интерфейса mycrm без бр�
 - Ширина: `Emulation.setDeviceMetricsOverride` (узкий экран — < 900px).
 - Ширины грида: горизонтальная прокрутка — `.dg-virtualScroller` с `scrollWidth > clientWidth` (у
   `.dg-virtualScrollerRenderZone` `clientWidth` 0 — ложное срабатывание); обрезанный заголовок —
-  `.dg-columnHeaderTitle` с `scrollWidth > clientWidth`. Проверять на 1300px после любой смены колонок.
+  `.dg-columnHeaderTitle` с `scrollWidth > clientWidth`. Проверять на 1300 и 1200px после любой смены колонок:
+  в карточке настройки объекта при окне 1200px гриду остаётся ~900px — сумма min-ширин колонок ≤ ~870
+  (2026-12-15: таблица правил с 930 прокручивалась вбок).
 
 ## Грабли
 
