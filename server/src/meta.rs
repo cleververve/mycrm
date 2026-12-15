@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgConnection;
+use sqlx::postgres::PgDatabaseError;
 
 use crate::access::{Access, Action, add_owner_field};
 use crate::auth::CurrentUser;
@@ -502,18 +503,17 @@ async fn set_field_history(conn: &mut PgConnection, obj: &ObjectMeta, name: &str
         .execute(conn)
         .await
         .map_err(|e| {
-            let error = ApiError::from(e);
-            if error.code != "rejected" {
-                return error;
-            }
-            let code = if error.message.contains("cannot track history") {
-                "not_trackable"
-            } else if error.message.contains("can track history") {
-                "history_limit"
-            } else {
-                return error;
+            // Признак отказа — HINT из RAISE в crm.set_field_history, не текст сообщения.
+            let hint = match &e {
+                sqlx::Error::Database(db) => db.try_downcast_ref::<PgDatabaseError>().and_then(|p| p.hint()),
+                _ => None,
             };
-            ApiError::bad_request(code, error.message).with_field("track_history")
+            let code = match hint {
+                Some("not_trackable") => "not_trackable",
+                Some("history_limit") => "history_limit",
+                _ => return ApiError::from(e),
+            };
+            ApiError::bad_request(code, ApiError::from(e).message).with_field("track_history")
         })?;
     Ok(())
 }

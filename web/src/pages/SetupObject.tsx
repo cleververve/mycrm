@@ -23,7 +23,7 @@ import { useAsync } from '../hooks';
 import { SHARING_OPTIONS, isAdminObject } from '../lib/access';
 import { formatDateTime, rollupSourceFields, suggestFieldName } from '../lib/fields';
 import { placedNames, unplacedFields } from '../lib/layouts';
-import { pageLayout, pageLists, pageSections, pageTabs, templateLabel } from '../lib/page';
+import { pageHistory, pageLayout, pageLists, pageSections, pageTabs, templateLabel } from '../lib/page';
 import { NEW_RULE, ruleLocation } from '../lib/rules';
 import { FIELD_TYPES, fieldTags, fieldTypeLabel, historyMark } from '../lib/setup';
 import { NEW_TRIGGER, triggerMoment } from '../lib/triggers';
@@ -256,7 +256,7 @@ function LayoutSummary({ object, layout, offForm }: { object: string; layout: Sa
               'section',
             )}, ${count(placedNames(pageLayout(layout.page)).size, 'field')}${
               offForm > 0 ? `, ${count(offForm, 'field')} not on the form` : ''
-            }, ${count(pageLists(layout.page).length, 'related list')}${
+            }, ${count(pageLists(layout.page).length + pageHistory(layout.page).length, 'related list')}${
               pageTabs(layout.page).length > 0 ? `, ${count(pageTabs(layout.page).length, 'tab')}` : ''
             }. Last changed ${formatDateTime(layout.last_modified_date)}${
               layout.last_modified_by ? ` by ${layout.last_modified_by}` : ''

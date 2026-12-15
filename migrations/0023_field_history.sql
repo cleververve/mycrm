@@ -42,6 +42,13 @@ COMMENT ON TABLE crm.field_history IS
 -- Карточка показывает историю записи, новые сверху.
 CREATE INDEX field_history_record_idx ON crm.field_history (record_id, id DESC);
 
+-- Внешние ключи растущей таблицы: без индексов удаление поля (каскад) или
+-- пользователя (SET NULL) читало бы её целиком.
+CREATE INDEX field_history_field_idx ON crm.field_history (object_rel, column_name)
+    WHERE column_name IS NOT NULL;
+CREATE INDEX field_history_user_idx ON crm.field_history (created_by_id)
+    WHERE created_by_id IS NOT NULL;
+
 -- ---------------------------------------------------------------------------
 -- Запись истории. Кто — crm.user_id транзакции, без него — системный
 -- пользователь; когда — clock_timestamp(), чтобы события одной транзакции
@@ -100,6 +107,7 @@ LANGUAGE plpgsql AS $$
 DECLARE
     f       crm.field;
     v_count integer;
+    v_has_trigger boolean;
     v_page  jsonb;
     v_path  text[];
     v_block jsonb := '{"type": "history", "label": null, "rows": 10, "visibility": null}';
@@ -110,33 +118,45 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'field %.% not found', p_object, p_column;
     END IF;
+    v_has_trigger := EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = p_object AND tgname = '_field_history');
     IF f.track_history = p_on THEN
+        -- Повторная отметка чинит пропавший триггер.
+        IF p_on AND NOT v_has_trigger THEN
+            EXECUTE format('CREATE TRIGGER _field_history AFTER INSERT OR UPDATE ON %s '
+                           'FOR EACH ROW EXECUTE FUNCTION crm.tg_field_history()', p_object);
+        END IF;
         RETURN;
     END IF;
     SELECT count(*) INTO v_count FROM crm.field WHERE object_rel = p_object AND track_history;
 
     IF p_on THEN
         IF EXISTS (SELECT 1 FROM crm.rollup WHERE object_rel = p_object AND column_name = p_column) THEN
-            RAISE EXCEPTION 'field "%" cannot track history: it is a roll-up summary field', f.label;
+            RAISE EXCEPTION 'field "%" cannot track history: it is a roll-up summary field', f.label
+                USING HINT = 'not_trackable';
         ELSIF f.is_read_only THEN
-            RAISE EXCEPTION 'field "%" cannot track history: its value is set by the system', f.label;
+            RAISE EXCEPTION 'field "%" cannot track history: its value is set by the system', f.label
+                USING HINT = 'not_trackable';
         ELSIF v_count >= 20 THEN
-            RAISE EXCEPTION 'at most 20 fields of an object can track history';
+            RAISE EXCEPTION 'at most 20 fields of an object can track history'
+                USING HINT = 'history_limit';
         END IF;
     END IF;
     UPDATE crm.field SET track_history = p_on WHERE object_rel = p_object AND column_name = p_column;
 
     IF NOT p_on THEN
-        IF v_count = 1 THEN
-            EXECUTE format('DROP TRIGGER IF EXISTS _field_history ON %s', p_object);
+        IF v_count = 1 AND v_has_trigger THEN
+            EXECUTE format('DROP TRIGGER _field_history ON %s', p_object);
         END IF;
         RETURN;
+    END IF;
+    -- Триггер ставится по его отсутствию, а не по счётчику: флажок чинит пропавший.
+    IF NOT v_has_trigger THEN
+        EXECUTE format('CREATE TRIGGER _field_history AFTER INSERT OR UPDATE ON %s '
+                       'FOR EACH ROW EXECUTE FUNCTION crm.tg_field_history()', p_object);
     END IF;
     IF v_count > 0 THEN
         RETURN;
     END IF;
-    EXECUTE format('CREATE OR REPLACE TRIGGER _field_history AFTER INSERT OR UPDATE ON %s '
-                   'FOR EACH ROW EXECUTE FUNCTION crm.tg_field_history()', p_object);
 
     SELECT page INTO v_page FROM crm.record_layout WHERE object_rel = p_object FOR UPDATE;
     IF NOT FOUND OR EXISTS (SELECT 1 FROM crm.page_blocks(v_page) b WHERE b.block ->> 'type' = 'history') THEN
@@ -166,9 +186,16 @@ $$;
 CREATE FUNCTION crm.tg_field_leave_history() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF EXISTS (SELECT 1 FROM pg_class WHERE oid = OLD.object_rel)
-       AND NOT EXISTS (SELECT 1 FROM crm.field WHERE object_rel = OLD.object_rel AND track_history) THEN
-        EXECUTE format('DROP TRIGGER IF EXISTS _field_history ON %s', OLD.object_rel);
+    IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = OLD.object_rel) THEN
+        RETURN NULL;
+    END IF;
+    -- Та же блокировка, что у crm.set_field_history: параллельная отметка другого
+    -- поля либо завершится до проверки, либо подождёт. Проверка — отдельной
+    -- командой, со свежим снимком.
+    PERFORM 1 FROM crm.object_type WHERE rel = OLD.object_rel FOR NO KEY UPDATE;
+    IF NOT EXISTS (SELECT 1 FROM crm.field WHERE object_rel = OLD.object_rel AND track_history)
+       AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = OLD.object_rel AND tgname = '_field_history') THEN
+        EXECUTE format('DROP TRIGGER _field_history ON %s', OLD.object_rel);
     END IF;
     RETURN NULL;
 END;

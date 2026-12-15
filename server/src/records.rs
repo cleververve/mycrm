@@ -601,11 +601,21 @@ pub struct ListParams {
 
 /// Размер и начало страницы списка из параметров запроса.
 pub fn page_bounds(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), ApiError> {
-    let limit = limit.unwrap_or(DEFAULT_LIMIT);
-    if !(1..=MAX_LIMIT).contains(&limit) {
+    page_bounds_within(limit, offset, DEFAULT_LIMIT, MAX_LIMIT)
+}
+
+/// То же с своими пределами размера страницы.
+pub fn page_bounds_within(
+    limit: Option<i64>,
+    offset: Option<i64>,
+    default_limit: i64,
+    max_limit: i64,
+) -> Result<(i64, i64), ApiError> {
+    let limit = limit.unwrap_or(default_limit);
+    if !(1..=max_limit).contains(&limit) {
         return Err(ApiError::bad_request(
             "invalid_parameter",
-            format!("limit must be between 1 and {MAX_LIMIT}"),
+            format!("limit must be between 1 and {max_limit}"),
         ));
     }
     let offset = offset.unwrap_or(0);

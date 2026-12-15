@@ -12,6 +12,7 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::meta::load_object;
+use crate::records::page_bounds_within;
 use crate::{AppState, begin_as};
 
 const DEFAULT_LIMIT: i64 = 10;
@@ -34,17 +35,7 @@ pub async fn list(
     Path((object, id)): Path<(String, String)>,
     Query(params): Query<HistoryParams>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let limit = params.limit.unwrap_or(DEFAULT_LIMIT);
-    if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(ApiError::bad_request(
-            "invalid_parameter",
-            format!("limit must be between 1 and {MAX_LIMIT}"),
-        ));
-    }
-    let offset = params.offset.unwrap_or(0);
-    if offset < 0 {
-        return Err(ApiError::bad_request("invalid_parameter", "offset cannot be negative"));
-    }
+    let (limit, offset) = page_bounds_within(params.limit, params.offset, DEFAULT_LIMIT, MAX_LIMIT)?;
 
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;

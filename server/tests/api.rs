@@ -5790,3 +5790,116 @@ async fn history_block_on_forms(db: PgPool) {
 fn section_with(label: &str, field: &str) -> Value {
     json!({ "type": "section", "label": label, "fields": [{ "field": field }] })
 }
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_history_follows_lead_conversion(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    track(&u, "lead", "status", true).await;
+    for (object, name) in [("account", "name"), ("contact", "last_name"), ("opportunity", "name")] {
+        track(&u, object, name, true).await;
+    }
+    let lead = u.create("dana", "lead", json!({ "last_name": "Lee", "company": "Globex" })).await;
+    let converted = u.ok("dana", "POST", &format!("leads/{lead}/convert"), Some(json!({ "status": "Qualified" }))).await;
+
+    let lead_history = history(&u, "lead", &lead).await;
+    assert_eq!(lead_history.len(), 2, "{lead_history:?}");
+    assert!(lead_history[0].starts_with("changed status: ") && lead_history[0].ends_with(" -> \"Qualified\""),
+            "{lead_history:?}");
+    assert_eq!(lead_history[1], "created");
+    for (object, key) in [("account", "account_id"), ("contact", "contact_id"), ("opportunity", "opportunity_id")] {
+        let id = converted[key].as_str().unwrap();
+        assert_eq!(history(&u, object, id).await, ["created"], "{object}");
+    }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_history_is_rolled_back_with_failed_trigger_calls(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    track(&u, "gizmo", "qty", true).await;
+    add_trigger(&u, "gizmo", "Veto", "after insert", "if (record.name === 'bad') fail('No', 'name');").await;
+    add_trigger(
+        &u,
+        "account",
+        "Make",
+        "after insert",
+        "try { db.insert('gizmo', { name: 'bad', qty: 1 }); } catch {}
+         db.insert('gizmo', { name: 'good', qty: 2 });",
+    )
+    .await;
+    u.create("root", "account", json!({ "name": "Acme" })).await;
+    let gizmos = u.listed("root", "gizmo").await;
+    assert_eq!(gizmos, ["good"]);
+    // Упавший вызов не оставил истории: только создание записи `good`.
+    assert_eq!(history_rows(&db, None).await, 1);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn history_block_counts_as_a_related_list(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "item", "label": "Item" }))).await;
+    for n in 0..50 {
+        let body = json!({ "name": format!("a{n}"), "type": "lookup", "label": format!("A{n}"), "references": "account" });
+        u.ok("root", "POST", "objects/item/fields", Some(body)).await;
+    }
+    let list = |n: usize| json!({ "type": "related_list", "object": "item", "field": format!("a{n}") });
+    let history = json!({ "type": "history" });
+    let lists = |count: usize| (0..count).map(list).collect::<Vec<_>>();
+    let page = |count: usize, extra: Value| {
+        let mut blocks = lists(count);
+        blocks.push(extra);
+        one_column(json!(blocks))
+    };
+    u.ok("root", "PUT", "objects/account/layout", one_column(json!(lists(50)))).await;
+    u.ok("root", "PUT", "objects/account/layout", page(49, history.clone())).await;
+    u.refused("root", "PUT", "objects/account/layout", page(50, history), "validation_failed").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_history_outlives_its_author(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    track(&u, "account", "phone", true).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme", "phone": "1" })).await;
+    sqlx::query("INSERT INTO crm.field_history (object_rel, record_id, event, created_by_id, created_date)
+                 SELECT 'crm.account'::regclass, $1, 'restored', $2, now()")
+        .bind(&acme)
+        .bind(&u.ids["dana"])
+        .execute(&db)
+        .await
+        .unwrap();
+    let by = || async { u.ok("root", "GET", &format!("records/account/{acme}/history"), None).await["rows"][0]["by"].clone() };
+    assert_eq!(by().await, json!({ "id": u.ids["dana"], "name": "dana" }));
+    let dana = format!("records/app_user/{}", u.ids["dana"]);
+    u.ok("root", "DELETE", &dana, None).await;
+    u.ok("root", "DELETE", &format!("{dana}?permanent=true"), None).await;
+    assert_eq!(by().await, Value::Null);
+    assert_eq!(history_rows(&db, Some(&acme)).await, 2);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_history_flag_restores_a_lost_trigger(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    track(&u, "gizmo", "qty", true).await;
+    track(&u, "gizmo", "price", true).await;
+    sqlx::query("DROP TRIGGER _field_history ON crm.gizmo").execute(&db).await.unwrap();
+    let g = u.create("root", "gizmo", json!({ "name": "G", "qty": 1 })).await;
+    assert_eq!(history_rows(&db, Some(&g)).await, 0);
+
+    // Повторная отметка уже отмеченного поля ставит триггер обратно.
+    track(&u, "gizmo", "qty", true).await;
+    assert!(history_trigger(&db, "gizmo").await);
+    u.ok("root", "PATCH", &format!("records/gizmo/{g}"), Some(json!({ "qty": 2 }))).await;
+    assert_eq!(history(&u, "gizmo", &g).await, ["changed qty: 1 -> 2"]);
+
+    // Снимается триггер только вместе с последним флажком, и без триггера — без ошибки.
+    track(&u, "gizmo", "qty", false).await;
+    assert!(history_trigger(&db, "gizmo").await);
+    sqlx::query("DROP TRIGGER _field_history ON crm.gizmo").execute(&db).await.unwrap();
+    track(&u, "gizmo", "price", false).await;
+    assert!(!history_trigger(&db, "gizmo").await);
+    // Снятый флажок на снятом поле не трогает триггер другого.
+    track(&u, "gizmo", "qty", true).await;
+    track(&u, "gizmo", "price", false).await;
+    assert!(history_trigger(&db, "gizmo").await);
+}
