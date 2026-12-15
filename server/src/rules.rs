@@ -1,0 +1,415 @@
+//! Правила проверки записей (MC-6, `docs/validation-rules.md`): условие ошибки в
+//! формате фильтра списка и сообщение.
+//!
+//! Проверяют их операции [`crate::records`] сразу после записи в базу и до
+//! after-триггеров: сработало правило — операция возвращает ошибку, и вызвавший
+//! откатывает её вместе со всем, что успели сделать before-триггеры. Поля
+//! связанных записей правило видит независимо от прав пользователя.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::StatusCode;
+use axum::http::request::Parts;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, PgConnection};
+
+use crate::access::Access;
+use crate::auth::CurrentUser;
+use crate::error::{ApiError, ApiJson, FieldError};
+use crate::filter::{Filter, Saving};
+use crate::meta::{ObjectMeta, load_object};
+use crate::source::Source;
+use crate::triggers::Run;
+use crate::{AppState, begin_as};
+
+/// Действующее правило объекта.
+pub struct Rule {
+    label: String,
+    condition: Filter,
+    message: String,
+    error_field: Option<String>,
+}
+
+/// Ошибка в сохранённом условии — ошибка этого правила, а не записи.
+fn blame(label: &str, error: ApiError) -> ApiError {
+    ApiError { message: format!("validation rule \"{label}\": {}", error.message), ..error }
+}
+
+impl Rule {
+    fn blame(&self, error: ApiError) -> ApiError {
+        blame(&self.label, error)
+    }
+}
+
+/// Сохранённая запись, которую проверяют правила: её Id и значения до правки —
+/// JSON строки из базы как есть (`None` — запись только что создана). Через
+/// `serde_json::Value` их не пропустить: длинное десятичное число стало бы `f64`
+/// и «изменилось» бы само.
+pub struct Saved<'a> {
+    pub id: &'a str,
+    pub old: Option<&'a str>,
+}
+
+/// Строка с прежними значениями и признак новой записи в запросе проверки.
+fn saving() -> Saving {
+    Saving { old: "o".to_string(), is_new: "(jsonb_typeof(x.item -> 'old') = 'null')".to_string() }
+}
+
+/// Действующие правила объекта по имени; за ход запроса читаются один раз.
+async fn active_rules(conn: &mut PgConnection, run: &mut Run, obj: &ObjectMeta) -> Result<Arc<Vec<Rule>>, ApiError> {
+    if let Some(rules) = run.rules.get(&obj.name) {
+        return Ok(rules.clone());
+    }
+    let rows: Vec<(String, Value, String, Option<String>)> = sqlx::query_as(
+        "SELECT label, condition, message, error_field FROM crm.validation_rule
+          WHERE object_rel = $1::regclass AND is_active
+          ORDER BY lower(label)",
+    )
+    .bind(obj.table())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut rules = Vec::with_capacity(rows.len());
+    for (label, condition, message, error_field) in rows {
+        let condition = Filter::from_json(condition).map_err(|e| blame(&label, e))?;
+        rules.push(Rule { label, condition, message, error_field });
+    }
+    let rules = Arc::new(rules);
+    run.rules.insert(obj.name.clone(), rules.clone());
+    Ok(rules)
+}
+
+/// Какие правила сработали у каждой из записей, в том же порядке, что `saved`.
+/// Все правила и все записи — одним запросом вместе со связанными записями.
+pub async fn failures(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    saved: &[Saved<'_>],
+) -> Result<Vec<Vec<FieldError>>, ApiError> {
+    let mut found = vec![Vec::new(); saved.len()];
+    let rules = active_rules(conn, run, obj).await?;
+    if rules.is_empty() || saved.is_empty() {
+        return Ok(found);
+    }
+    let access = run.system_access(conn).await?;
+    let time_zone = known_zone(conn, &run.time_zone).await?;
+    let mut source = Source::new(obj);
+    for rule in rules.iter() {
+        for field in rule.condition.fields() {
+            source.connect(conn, &access, field).await.map_err(|e| rule.blame(e))?;
+        }
+    }
+    let items: Vec<String> =
+        saved.iter().map(|s| format!("{{\"id\": {}, \"old\": {}}}", json!(s.id), s.old.unwrap_or("null"))).collect();
+    let mut binds = vec![format!("[{}]", items.join(", "))];
+    let saving = saving();
+    let mut checks = Vec::with_capacity(rules.len());
+    for (index, rule) in rules.iter().enumerate() {
+        let condition = rule
+            .condition
+            .to_rule_sql(&source, time_zone, &mut binds, &saving)
+            .map_err(|e| rule.blame(e))?;
+        checks.push(format!("CASE WHEN coalesce({condition}, false) THEN {index} END"));
+    }
+    let view = obj.view();
+    let sql = format!(
+        "SELECT x.n::int, array_remove(ARRAY[{}], NULL)
+           FROM {} JOIN jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n) ON t.id = x.item ->> 'id'
+          CROSS JOIN LATERAL jsonb_populate_record(
+                NULL::{view}, coalesce(nullif(x.item -> 'old', 'null'::jsonb), '{{}}'::jsonb)) o",
+        checks.join(", "),
+        source.from_sql(),
+    );
+    let mut query = sqlx::query_as::<_, (i32, Vec<i32>)>(AssertSqlSafe(sql)).persistent(false);
+    for value in &binds {
+        query = query.bind(value);
+    }
+    // Значения условий проверены при сохранении правил; если база всё же отказала,
+    // пусть будет понятно, откуда ошибка.
+    let rows = query.fetch_all(&mut *conn).await.map_err(|e| {
+        let error = ApiError::from(e);
+        ApiError { message: format!("validation rules of \"{}\": {}", obj.name, error.message), ..error }
+    })?;
+    for (n, fired) in rows {
+        let Some(slot) = usize::try_from(n - 1).ok().and_then(|i| found.get_mut(i)) else { continue };
+        for index in fired {
+            let rule = &rules[index as usize];
+            slot.push(FieldError { message: rule.message.clone(), field: rule.error_field.clone() });
+        }
+    }
+    Ok(found)
+}
+
+/// Значения записи до правки для [`check`]; `None` — у объекта нет действующих
+/// правил, проверять нечего.
+pub async fn snapshot(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    id: &str,
+) -> Result<Option<String>, ApiError> {
+    if active_rules(conn, run, obj).await?.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!("SELECT to_jsonb(t)::text FROM {} t WHERE t.id = $1", obj.view());
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(&mut *conn).await?)
+}
+
+/// Проверяет одну сохранённую запись: сработали правила — ошибка со всеми их сообщениями.
+pub async fn check(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    id: &str,
+    old: Option<&str>,
+) -> Result<(), ApiError> {
+    let errors = failures(conn, run, obj, &[Saved { id, old }]).await?.pop().unwrap_or_default();
+    if errors.is_empty() { Ok(()) } else { Err(ApiError::several("validation_failed", errors)) }
+}
+
+/// Пояса, о которых база уже ответила, знает ли она их: заголовок шлёт каждый
+/// запрос, а `pg_timezone_names` читается небыстро.
+static ZONES: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> = std::sync::Mutex::new(None);
+/// Больше поясов не запоминается: имена приходят от клиента.
+const MAX_ZONES: usize = 1000;
+
+/// Пояс, если база его знает, иначе UTC: незнакомый пояс клиента не должен
+/// ломать сохранение записей.
+async fn known_zone<'a>(conn: &mut PgConnection, zone: &'a str) -> Result<&'a str, ApiError> {
+    if zone == "UTC" {
+        return Ok(zone);
+    }
+    let cached = ZONES.lock().expect("zones lock").as_ref().and_then(|z| z.get(zone).copied());
+    let known = match cached {
+        Some(known) => known,
+        None => {
+            let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
+                .bind(zone)
+                .fetch_one(&mut *conn)
+                .await?;
+            let mut zones = ZONES.lock().expect("zones lock");
+            let zones = zones.get_or_insert_with(Default::default);
+            if zones.len() < MAX_ZONES {
+                zones.insert(zone.to_string(), known);
+            }
+            known
+        }
+    };
+    Ok(if known { zone } else { "UTC" })
+}
+
+/// Часовой пояс клиента из заголовка `X-Time-Zone`; нет его — UTC. Пояс,
+/// которого не знает база, правила тоже считают UTC.
+pub struct ClientTimeZone(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientTimeZone {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let zone = parts
+            .headers
+            .get("x-time-zone")
+            .and_then(|v| v.to_str().ok())
+            .filter(|z| {
+                (1..=64).contains(&z.len()) && z.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c))
+            })
+            .unwrap_or("UTC");
+        Ok(ClientTimeZone(zone.to_string()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Настройка правил: только администратор.
+// ---------------------------------------------------------------------------
+
+const RULE_JSON: &str = "jsonb_build_object(
+    'id', r.id, 'label', r.label, 'active', r.is_active, 'condition', r.condition,
+    'message', r.message, 'error_field', r.error_field, 'last_modified_date', r.last_modified_date,
+    'last_modified_by', (SELECT u.name FROM crm.app_user u WHERE u.id = r.last_modified_by_id))";
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleBody {
+    label: String,
+    #[serde(default = "yes")]
+    active: bool,
+    /// Условие ошибки в формате фильтра, см. [`crate::filter`].
+    condition: Value,
+    message: String,
+    /// Поле, у которого показать сообщение; нет — над формой.
+    error_field: Option<String>,
+}
+
+/// Проверенное правило, готовое к записи в базу.
+struct Definition {
+    label: String,
+    message: String,
+    error_field: Option<String>,
+}
+
+fn invalid(message: impl Into<String>, field: &str) -> ApiError {
+    ApiError::bad_request("validation_failed", message).with_field(field)
+}
+
+impl RuleBody {
+    async fn check(&self, conn: &mut PgConnection, access: &Access, obj: &ObjectMeta) -> Result<Definition, ApiError> {
+        let label = self.label.trim().to_string();
+        if !(1..=80).contains(&label.chars().count()) {
+            return Err(invalid("the name must have 1 to 80 characters", "label"));
+        }
+        let message = self.message.trim().to_string();
+        if !(1..=255).contains(&message.chars().count()) {
+            return Err(invalid("the error message must have 1 to 255 characters", "message"));
+        }
+        // Негодное условие обнаружится сейчас, а не при каждом сохранении записи.
+        let condition = Filter::from_json(self.condition.clone())?;
+        if condition.is_empty() {
+            return Err(invalid("add at least one condition", "condition"));
+        }
+        let mut source = Source::new(obj);
+        for field in condition.fields() {
+            source.connect(conn, access, field).await?;
+        }
+        condition.to_rule_sql(&source, "UTC", &mut Vec::new(), &saving())?;
+        condition.check_values(&source)?;
+        let error_field = self.error_field.as_deref().map(str::trim).filter(|f| !f.is_empty());
+        if let Some(name) = error_field {
+            let field = obj.field(name).ok_or_else(|| {
+                ApiError::bad_request("unknown_field", format!("unknown field \"{name}\"")).with_field("error_field")
+            })?;
+            if field.read_only {
+                return Err(invalid(
+                    format!("field \"{name}\" is read-only: show the message at a field users can change"),
+                    "error_field",
+                ));
+            }
+        }
+        Ok(Definition { label, message, error_field: error_field.map(str::to_string) })
+    }
+}
+
+fn rule_not_found(id: &str) -> ApiError {
+    ApiError::not_found(format!("validation rule \"{id}\" not found"))
+}
+
+/// Занятое имя — понятной фразой, остальные ошибки базы — общим порядком.
+fn save_error(err: sqlx::Error, label: &str) -> ApiError {
+    if err.as_database_error().and_then(|e| e.constraint()) == Some("validation_rule_label_key") {
+        return ApiError::conflict("duplicate_value", format!("a validation rule named \"{label}\" already exists"))
+            .with_field("label");
+    }
+    err.into()
+}
+
+/// `GET /api/objects/{object}/rules` — правила объекта по имени.
+pub async fn list(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let rules: Value = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT coalesce(jsonb_agg({RULE_JSON} ORDER BY lower(r.label)), '[]'::jsonb)
+           FROM crm.validation_rule r WHERE r.object_rel = $1::regclass"
+    )))
+    .bind(obj.table())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "rules": rules })))
+}
+
+/// `POST /api/objects/{object}/rules`.
+pub async fn create(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+    ApiJson(body): ApiJson<RuleBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let rule = body.check(&mut tx, &access, &obj).await?;
+    let created: Value = sqlx::query_scalar(AssertSqlSafe(format!(
+        "INSERT INTO crm.validation_rule AS r
+                (object_rel, label, is_active, condition, message, error_field, last_modified_by_id)
+         VALUES ($1::regclass, $2, $3, $4, $5, $6, $7)
+         RETURNING {RULE_JSON}"
+    )))
+    .bind(obj.table())
+    .bind(&rule.label)
+    .bind(body.active)
+    .bind(&body.condition)
+    .bind(&rule.message)
+    .bind(&rule.error_field)
+    .bind(&user.id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| save_error(e, &rule.label))?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// `PUT /api/objects/{object}/rules/{id}` — заменяет правило целиком.
+pub async fn replace(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, id)): Path<(String, String)>,
+    ApiJson(body): ApiJson<RuleBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let rule = body.check(&mut tx, &access, &obj).await?;
+    let updated: Option<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "UPDATE crm.validation_rule AS r
+            SET label = $3, is_active = $4, condition = $5, message = $6, error_field = $7,
+                last_modified_by_id = $8, last_modified_date = now()
+          WHERE r.id::text = $1 AND r.object_rel = $2::regclass
+         RETURNING {RULE_JSON}"
+    )))
+    .bind(&id)
+    .bind(obj.table())
+    .bind(&rule.label)
+    .bind(body.active)
+    .bind(&body.condition)
+    .bind(&rule.message)
+    .bind(&rule.error_field)
+    .bind(&user.id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| save_error(e, &rule.label))?;
+    let updated = updated.ok_or_else(|| rule_not_found(&id))?;
+    tx.commit().await?;
+    Ok(Json(updated))
+}
+
+/// `DELETE /api/objects/{object}/rules/{id}`.
+pub async fn delete(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let deleted = sqlx::query("DELETE FROM crm.validation_rule WHERE id::text = $1 AND object_rel = $2::regclass")
+        .bind(&id)
+        .bind(obj.table())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    if deleted == 0 { Err(rule_not_found(&id)) } else { Ok(StatusCode::NO_CONTENT) }
+}

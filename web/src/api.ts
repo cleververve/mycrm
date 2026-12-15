@@ -172,6 +172,12 @@ export interface RecordName {
 
 export type NameMap = Record<string, RecordName>;
 
+/** Одна из нескольких ошибок ответа: сработавшее правило проверки. */
+export interface FieldError {
+  message: string;
+  field: string | null;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -179,11 +185,16 @@ export class ApiError extends Error {
     message: string,
     /** Поле, к которому относится ошибка, если сервер его назвал. */
     readonly field: string | null,
+    /** Все ошибки по отдельности, когда их несколько; иначе пусто. */
+    readonly errors: FieldError[] = [],
   ) {
     super(message);
     this.name = 'ApiError';
   }
 }
+
+/** Часовой пояс браузера: в нём сервер считает дни в фильтрах и правилах проверки. */
+const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 let onUnauthorized: (() => void) | null = null;
 
@@ -193,10 +204,12 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 }
 
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const headers: Record<string, string> = { 'x-time-zone': timeZone() };
+  if (body !== undefined) headers['content-type'] = 'application/json';
   const response = await fetch(`/api${path}`, {
     method,
     signal,
-    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (response.status === 204) {
@@ -210,7 +223,11 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     // Не JSON: например, прокси ответил страницей ошибки, пока сервер не запущен.
   }
   if (!response.ok) {
-    const error = (payload as { error?: { code?: string; message?: string; field?: string | null } } | null)?.error;
+    const error = (
+      payload as {
+        error?: { code?: string; message?: string; field?: string | null; errors?: FieldError[] };
+      } | null
+    )?.error;
     // 401 с этим кодом — сессии нет или она кончилась; неверный пароль приходит с другим кодом.
     if (response.status === 401 && error?.code === 'unauthorized') onUnauthorized?.();
     throw new ApiError(
@@ -218,6 +235,7 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
       error?.code ?? 'http_error',
       error?.message ?? `Request failed with status ${response.status}`,
       error?.field ?? null,
+      Array.isArray(error?.errors) ? error.errors : [],
     );
   }
   return payload as T;
@@ -253,7 +271,12 @@ export type FilterOp =
   | 'not_in'
   | 'empty'
   | 'not_empty'
-  | 'me';
+  | 'me'
+  // Только в правилах проверки: прежнее значение поля и новизна записи (`$record`).
+  | 'changed'
+  | 'unchanged'
+  | 'new'
+  | 'existing';
 
 export interface FilterCondition {
   /** Поле объекта или, через точку, записи, на которую он ссылается: `account_id.industry`. */
@@ -515,6 +538,23 @@ export interface Trigger extends TriggerInput {
   last_modified_date: string;
 }
 
+/** Правило проверки (docs/validation-rules.md): при каком условии запись не сохраняется. */
+export interface ValidationRuleInput {
+  label: string;
+  active: boolean;
+  /** Условие ошибки в формате фильтра; `field: '$record'` — сама запись (`new`, `existing`). */
+  condition: ListFilter;
+  message: string;
+  /** Поле, у которого показать сообщение; `null` — над формой. */
+  error_field: string | null;
+}
+
+export interface ValidationRule extends ValidationRuleInput {
+  id: string;
+  last_modified_by: string | null;
+  last_modified_date: string;
+}
+
 /** Пробный запуск черновика: операция выполняется по-настоящему и отменяется. */
 export interface TriggerTest {
   /** Сохранённый триггер, вместо которого работает черновик. */
@@ -650,6 +690,19 @@ export const api = {
 
   deleteTrigger: (object: string, id: string) =>
     request<void>('DELETE', `/objects/${enc(object)}/triggers/${enc(id)}`),
+
+  listRules: (object: string, signal?: AbortSignal) =>
+    request<{ rules: ValidationRule[] }>('GET', `/objects/${enc(object)}/rules`, undefined, signal).then(
+      (r) => r.rules,
+    ),
+
+  createRule: (object: string, body: ValidationRuleInput) =>
+    request<ValidationRule>('POST', `/objects/${enc(object)}/rules`, body),
+
+  replaceRule: (object: string, id: string, body: ValidationRuleInput) =>
+    request<ValidationRule>('PUT', `/objects/${enc(object)}/rules/${enc(id)}`, body),
+
+  deleteRule: (object: string, id: string) => request<void>('DELETE', `/objects/${enc(object)}/rules/${enc(id)}`),
 
   testTrigger: (object: string, body: TriggerTest) =>
     request<TriggerTestResult>('POST', `/objects/${enc(object)}/triggers/test`, body),

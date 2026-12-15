@@ -15,6 +15,7 @@ pub mod leads;
 pub mod meta;
 pub mod records;
 pub mod recycle_bin;
+pub mod rules;
 pub mod script;
 pub mod source;
 pub mod triggers;
@@ -66,6 +67,8 @@ pub fn app(state: AppState) -> Router {
             "/api/objects/{object}/layout",
             get(layouts::get).put(layouts::replace).delete(layouts::delete),
         )
+        .route("/api/objects/{object}/rules", get(rules::list).post(rules::create))
+        .route("/api/objects/{object}/rules/{id}", put(rules::replace).delete(rules::delete))
         .route("/api/objects/{object}/views", get(views::list).post(views::create))
         .route("/api/objects/{object}/views/{id}", put(views::replace).delete(views::delete))
         .route("/api/records/{object}", get(records::list).post(records::create))

@@ -79,6 +79,35 @@ impl Filter {
         self.conditions.is_empty()
     }
 
+    /// Проверяет значения, которые база приводит к типу поля только при выполнении
+    /// запроса: числа и даты. Фильтр списка узнаёт о негодном значении от базы, а
+    /// правило проверки — при сохранении, иначе оно ломало бы каждую запись объекта.
+    pub fn check_values(&self, source: &Source) -> Result<(), ApiError> {
+        for condition in &self.conditions {
+            let Some((_, field)) = source.column(&condition.field) else { continue };
+            if matches!(condition.op.as_str(), "empty" | "not_empty" | "changed" | "unchanged") {
+                continue;
+            }
+            match field.field_type.as_str() {
+                "integer" | "decimal" => {
+                    let text = condition.text(&condition.value)?;
+                    if !is_number(&text) {
+                        return Err(condition.invalid(format!("\"{text}\" is not a number")));
+                    }
+                }
+                "date" | "datetime" => {
+                    let text = condition.text(&condition.value)?;
+                    // Период проверит `to_sql`: он начинается с буквы.
+                    if !text.starts_with(|c: char| c.is_alphabetic()) && !is_date(&text) {
+                        return Err(condition.invalid(format!("\"{text}\" is not a date: use YYYY-MM-DD")));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Поля, по которым отбирают условия.
     pub fn fields(&self) -> impl Iterator<Item = &str> {
         self.conditions.iter().map(|c| c.field.as_str())
@@ -91,11 +120,37 @@ impl Filter {
         time_zone: &str,
         binds: &mut Vec<String>,
     ) -> Result<String, ApiError> {
+        self.to_sql_in(source, time_zone, binds, None)
+    }
+
+    /// То же для правила проверки: ещё и условия о прежних значениях и новизне
+    /// записи, см. [`Saving`].
+    pub fn to_rule_sql(
+        &self,
+        source: &Source,
+        time_zone: &str,
+        binds: &mut Vec<String>,
+        saving: &Saving,
+    ) -> Result<String, ApiError> {
+        self.to_sql_in(source, time_zone, binds, Some(saving))
+    }
+
+    fn to_sql_in(
+        &self,
+        source: &Source,
+        time_zone: &str,
+        binds: &mut Vec<String>,
+        saving: Option<&Saving>,
+    ) -> Result<String, ApiError> {
         if self.conditions.is_empty() {
             return Ok("true".to_string());
         }
         let mut parts = Vec::with_capacity(self.conditions.len());
         for condition in &self.conditions {
+            if let Some(sql) = saving.map(|s| condition.saving_sql(source, s)).transpose()?.flatten() {
+                parts.push(format!("({sql})"));
+                continue;
+            }
             let (column, field) = source.column(&condition.field).ok_or_else(|| {
                 ApiError::bad_request(
                     "unknown_field",
@@ -111,6 +166,50 @@ impl Filter {
         };
         Ok(format!("({})", parts.join(glue)))
     }
+}
+
+/// Сохраняемая запись в правиле проверки: где её прежние значения и как узнать
+/// новую. Условия правил, которых нет в фильтре списка:
+///
+/// - `{"field": "<поле>", "op": "changed"}` — правка меняет значение своего поля
+///   объекта; у новой записи — никогда; `unchanged` — обратное;
+/// - `{"field": "$record", "op": "new"}` — запись создаётся; `existing` — правится.
+pub struct Saving {
+    /// Псевдоним строки с прежними значениями: `o.stage`.
+    pub old: String,
+    /// Выражение: истинно, когда запись создаётся.
+    pub is_new: String,
+}
+
+/// Имя записи в условиях правил: `{"field": "$record", "op": "new"}`.
+pub const RECORD: &str = "$record";
+
+/// Число так, как его поймёт `numeric`: `-12`, `3.5`, `.5`.
+fn is_number(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    !(whole.is_empty() && fraction.is_empty())
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && fraction.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Существующий день `YYYY-MM-DD`.
+fn is_date(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('-').collect();
+    let [y, m, d] = parts[..] else { return false };
+    let number = |part: &str, len: usize| {
+        (part.len() == len && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse::<u32>().ok()).flatten()
+    };
+    let (Some(y), Some(m), Some(d)) = (number(y, 4), number(m, 2), number(d, 2)) else { return false };
+    let leap = y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let days = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return false,
+    };
+    y >= 1 && (1..=days).contains(&d)
 }
 
 /// Больше дней в `last_n_days` и `next_n_days` не бывает.
@@ -158,6 +257,37 @@ fn bind(binds: &mut Vec<String>, value: String) -> String {
 }
 
 impl Condition {
+    /// Условие о сохраняемой записи; `None` — обычное условие фильтра.
+    fn saving_sql(&self, source: &Source, saving: &Saving) -> Result<Option<String>, ApiError> {
+        if self.field == RECORD {
+            let sql = match self.op.as_str() {
+                "new" => saving.is_new.clone(),
+                "existing" => format!("NOT {}", saving.is_new),
+                _ => return Err(self.invalid(format!("unknown operator \"{}\": use \"new\" or \"existing\"", self.op))),
+            };
+            if !self.value.is_null() {
+                return Err(self.invalid(format!("operator \"{}\" takes no value", self.op)));
+            }
+            return Ok(Some(sql));
+        }
+        if !matches!(self.op.as_str(), "changed" | "unchanged") {
+            return Ok(None);
+        }
+        if self.field.contains('.') {
+            return Err(self.invalid(format!("operator \"{}\" applies only to fields of the record itself", self.op)));
+        }
+        if !self.value.is_null() {
+            return Err(self.invalid(format!("operator \"{}\" takes no value", self.op)));
+        }
+        let (column, field) = source.column(&self.field).ok_or_else(|| {
+            ApiError::bad_request("unknown_field", format!("unknown filter field \"{}\"", self.field))
+                .with_field(&self.field)
+        })?;
+        let old = format!("{}.{}", saving.old, crate::meta::quote_ident(&field.name));
+        let changed = format!("NOT {} AND {column} IS DISTINCT FROM {old}", saving.is_new);
+        Ok(Some(if self.op == "changed" { changed } else { format!("NOT ({changed})") }))
+    }
+
     fn invalid(&self, message: impl std::fmt::Display) -> ApiError {
         ApiError::bad_request("invalid_filter", format!("filter by \"{}\": {message}", self.field))
             .with_field(&self.field)

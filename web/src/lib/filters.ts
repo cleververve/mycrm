@@ -110,7 +110,10 @@ export function filterOperators(field: FieldMeta): FilterOperator[] {
   return isReference(field) && field.references === USER_OBJECT ? USER_REFERENCE : OPERATORS[field.type];
 }
 
-const WITHOUT_VALUE = new Set<FilterOp>(['empty', 'not_empty', 'me']);
+const WITHOUT_VALUE = new Set<FilterOp>(['empty', 'not_empty', 'me', 'changed', 'unchanged', 'new', 'existing']);
+
+/** Какие операции доступны полю: в фильтре списка — [`filterOperators`], в правилах проверки — свои. */
+export type OperatorsOf = (field: FieldMeta) => FilterOperator[];
 
 /** Готовое условие из строки панели либо `null`, если она ещё не дописана. */
 export function toCondition(item: FilterItem): FilterCondition | null {
@@ -133,8 +136,9 @@ export function toFilter(model: FilterModel, fields: FieldMeta[]): ListFilter {
   const conditions = model.items.flatMap((item) => {
     const condition = toCondition(item);
     if (!condition) return [];
-    // Список «да / нет» отдаёт строку.
-    return checkboxes.has(item.field) ? [{ ...condition, value: String(condition.value) === 'true' }] : [condition];
+    // Список «да / нет» отдаёт строку; у операций без значения («изменилось») значения нет и у флажка.
+    if (!checkboxes.has(item.field) || WITHOUT_VALUE.has(condition.op)) return [condition];
+    return [{ ...condition, value: String(condition.value) === 'true' }];
   });
   // Связка имеет смысл только между условиями.
   return model.logicOperator === 'or' && conditions.length > 1 ? { logic: 'or', conditions } : { conditions };
@@ -152,14 +156,19 @@ export function toModel(filter: ListFilter): FilterModel {
 const initialValue = (operator: FilterOperator | undefined) => (operator?.input === 'boolean' ? 'true' : undefined);
 
 /** Условие по другому полю: операция — первая из подходящих ему, прежнее значение уже не годится. */
-export function withField(item: FilterItem, field: FieldMeta): FilterItem {
-  const [first] = filterOperators(field);
+export function withField(item: FilterItem, field: FieldMeta, operatorsOf: OperatorsOf = filterOperators): FilterItem {
+  const [first] = operatorsOf(field);
   return { ...item, field: field.name, operator: first?.op ?? '', value: initialValue(first) };
 }
 
 /** Другая операция того же поля; значение остаётся, если вводится тем же способом. */
-export function withOperator(item: FilterItem, field: FieldMeta, op: string): FilterItem {
-  const operators = filterOperators(field);
+export function withOperator(
+  item: FilterItem,
+  field: FieldMeta,
+  op: string,
+  operatorsOf: OperatorsOf = filterOperators,
+): FilterItem {
+  const operators = operatorsOf(field);
   const before = operators.find((o) => o.op === item.operator);
   const after = operators.find((o) => o.op === op);
   return { ...item, operator: op, value: before?.input === after?.input ? item.value : initialValue(after) };

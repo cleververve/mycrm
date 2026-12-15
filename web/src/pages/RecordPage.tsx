@@ -55,6 +55,7 @@ import {
   type ShownTabs,
 } from "../lib/page";
 import { listKey } from "../lib/relatedLists";
+import { formErrors, withoutFieldError } from "../lib/rules";
 
 /** Параметр адреса с открытыми вкладками: `?tab=details,billing`. */
 const TAB_PARAM = "tab";
@@ -192,7 +193,6 @@ function RecordView({
     [loadedNames],
   );
 
-  const fieldError = error instanceof ApiError ? error.field : null;
   const ownUser = isOwnUser(me, object, record?.id);
   const converted = isConvertedLead(object, record);
   const canEdit = record?._access?.edit === true && !converted;
@@ -332,20 +332,17 @@ function RecordView({
     }
   };
 
-  const fieldMessage =
-    error instanceof ApiError && error.code === "required_field"
-      ? "This field is required"
-      : error?.message;
   const title = record ? record.name : `New ${describe.label}`;
   // Ошибку конкретного поля показываем под ним, остальное — над формой.
-  const bannerError =
-    error && !(editing && fieldError && shownNames.has(fieldError))
-      ? error
-      : null;
+  const shownErrors = formErrors(
+    error,
+    editing ? shownNames : new Set<string>(),
+    (name) => describe.fields.find((f) => f.name === name)?.label ?? name,
+  );
   // Ошибка поля на закрытой вкладке отмечается у заголовка вкладки.
   const errorsByTab =
-    editing && fieldError
-      ? tabErrors(page, [fieldError], (_, i) => sectionFields.get(i) ?? [])
+    editing && shownErrors.fields.length > 0
+      ? tabErrors(page, shownErrors.fields, (_, i) => sectionFields.get(i) ?? [])
       : new Map<string, number>();
 
   const selectTab = (set: ShownTabs, id: string) =>
@@ -377,13 +374,13 @@ function RecordView({
               field={field}
               values={values}
               names={names}
-              error={fieldError === field.name ? fieldMessage : undefined}
+              error={shownErrors.byField.get(field.name)}
               onChange={(value, lookupName) => {
                 setValues((current) =>
                   applyChange(describe, current, field.name, value),
                 );
                 // Поле исправляют — его ошибка больше не актуальна.
-                if (fieldError === field.name) setError(null);
+                setError((current) => withoutFieldError(current, field.name));
                 if (lookupName && typeof value === "string" && value !== "") {
                   setNames((current) => ({
                     ...current,
@@ -586,7 +583,7 @@ function RecordView({
         )}
       </header>
 
-      <ErrorBanner error={bannerError} />
+      <ErrorBanner error={shownErrors.banner} />
 
       {editing ? (
         <form className="record-form" onSubmit={save} noValidate>

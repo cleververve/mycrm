@@ -479,6 +479,8 @@ p.hint {
   background: var(--danger-soft);
   color: var(--danger);
   overflow-wrap: anywhere;
+  /* Несколько сработавших правил проверки — по строке на каждое. */
+  white-space: pre-line;
 }
 
 .error-banner ul {
@@ -818,7 +820,8 @@ table.plain .row-actions button {
   }
 }
 
-.trigger-list .form-actions {
+.trigger-list .form-actions,
+.rule-list .form-actions {
   justify-content: flex-start;
 }
 

@@ -6,18 +6,44 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use sqlx::postgres::PgDatabaseError;
 
-/// Ошибка API. Тело ответа: `{"error": {"code", "message", "field"}}`.
+/// Ошибка API. Тело ответа: `{"error": {"code", "message", "field"}}`, а когда
+/// ошибок несколько (сработали правила проверки), ещё и `"errors": [{"message", "field"}]`.
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
     pub field: Option<String>,
+    /// Все ошибки по отдельности; пусто — ошибка одна, `message` и `field`.
+    pub errors: Vec<FieldError>,
+}
+
+/// Одна из нескольких ошибок: сообщение и поле, к которому оно относится.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FieldError {
+    pub message: String,
+    pub field: Option<String>,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code, message: message.into(), field: None }
+        Self { status, code, message: message.into(), field: None, errors: Vec::new() }
+    }
+
+    /// Несколько ошибок разом: `message` — все сообщения через `; `, `field` — поле первой.
+    pub fn several(code: &'static str, errors: Vec<FieldError>) -> Self {
+        let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
+        let field = errors.first().and_then(|e| e.field.clone());
+        Self { status: StatusCode::BAD_REQUEST, code, message, field, errors }
+    }
+
+    /// Та же ошибка без полей: они относятся не к той форме, что её покажет.
+    pub fn without_fields(mut self) -> Self {
+        self.field = None;
+        for error in &mut self.errors {
+            error.field = None;
+        }
+        self
     }
 
     pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
@@ -48,9 +74,12 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = json!({
+        let mut body = json!({
             "error": { "code": self.code, "message": self.message, "field": self.field }
         });
+        if !self.errors.is_empty() {
+            body["error"]["errors"] = json!(self.errors);
+        }
         (self.status, Json(body)).into_response()
     }
 }

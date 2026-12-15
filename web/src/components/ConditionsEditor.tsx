@@ -14,6 +14,7 @@ import {
   type FilterItem,
   type FilterModel,
   type FilterOperator,
+  type OperatorsOf,
 } from '../lib/filters';
 import {
   DAY_COUNT_PERIODS,
@@ -39,6 +40,10 @@ interface Props {
   onNames: (names: NameMap) => void;
   /** Готовые условия после каждой правки; `null` — их нет. */
   onChange: (filter: ListFilter | null) => void;
+  /** Операции поля; по умолчанию — те же, что в фильтре списка. */
+  operators?: OperatorsOf;
+  /** Что значит отсутствие условий. */
+  emptyHint?: string;
 }
 
 const BLANK: Omit<FilterItem, 'id'> = { field: '', operator: '' };
@@ -47,14 +52,23 @@ const BLANK: Omit<FilterItem, 'id'> = { field: '', operator: '' };
  * Условия по полям записи: те же операции, что в фильтре списка. Условие,
  * которое ещё не дописано, наружу не уходит.
  */
-export function ConditionsEditor({ id, fields, value, names, onNames, onChange }: Props) {
+export function ConditionsEditor({
+  id,
+  fields,
+  value,
+  names,
+  onNames,
+  onChange,
+  operators: operatorsOf = filterOperators,
+  emptyHint = 'No conditions: always shown.',
+}: Props) {
   const [model, setModel] = useState<FilterModel>(() => {
     const saved = toModel(value ?? NO_FILTER);
     // Открытый без условий редактор сразу предлагает первое.
     return saved.items.length > 0 ? saved : { ...saved, items: [{ ...BLANK, id: 1 }] };
   });
   const [nextId, setNextId] = useState(model.items.length + 1);
-  const candidates = fields.filter((f) => filterOperators(f).length > 0);
+  const candidates = fields.filter((f) => operatorsOf(f).length > 0);
 
   const change = (next: FilterModel) => {
     setModel(next);
@@ -70,7 +84,7 @@ export function ConditionsEditor({ id, fields, value, names, onNames, onChange }
     <div className="conditions">
       {model.items.map((item, index) => {
         const field = candidates.find((f) => f.name === item.field);
-        const operators = field ? filterOperators(field) : [];
+        const operators = field ? operatorsOf(field) : [];
         const operator = operators.find((o) => o.op === item.operator);
         return (
           <div className="condition-row" key={item.id}>
@@ -79,7 +93,7 @@ export function ConditionsEditor({ id, fields, value, names, onNames, onChange }
               value={field ? item.field : ''}
               onChange={(e) => {
                 const chosen = candidates.find((f) => f.name === e.target.value);
-                if (chosen) replace(item, withField(item, chosen));
+                if (chosen) replace(item, withField(item, chosen, operatorsOf));
               }}
             >
               <option value="" disabled>
@@ -95,7 +109,7 @@ export function ConditionsEditor({ id, fields, value, names, onNames, onChange }
               <select
                 aria-label="Operator"
                 value={item.operator}
-                onChange={(e) => replace(item, withOperator(item, field, e.target.value))}
+                onChange={(e) => replace(item, withOperator(item, field, e.target.value, operatorsOf))}
               >
                 {operators.map((o) => (
                   <option key={o.op} value={o.op}>
@@ -148,7 +162,7 @@ export function ConditionsEditor({ id, fields, value, names, onNames, onChange }
         )}
       </div>
       {model.items.length === 0 ? (
-        <p className="hint">No conditions: always shown.</p>
+        <p className="hint">{emptyHint}</p>
       ) : (
         unfinished && <p className="hint">A condition without a field or a usable value is ignored.</p>
       )}

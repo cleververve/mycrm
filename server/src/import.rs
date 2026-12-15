@@ -195,14 +195,14 @@ async fn import_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<St
             }
             let current = raw_record(conn, obj, id).await?.unwrap_or(Value::Null);
             check_dependencies(ctx, &body, Some(&current))?;
-            let record = update_record(conn, &mut Run::new(ctx.user), access, obj, id, &body).await?;
+            let record = update_record(conn, &mut Run::new(ctx.user).in_time_zone(&ctx.time_zone), access, obj, id, &body).await?;
             Ok(json!({ "id": record["id"], "action": "updated" }))
         }
         None => {
             let mut body = Value::Object(values);
             add_picklist_defaults(ctx, &mut body);
             check_dependencies(ctx, &body, None)?;
-            let record = insert_record(conn, &mut Run::new(ctx.user), access, obj, &body).await?;
+            let record = insert_record(conn, &mut Run::new(ctx.user).in_time_zone(&ctx.time_zone), access, obj, &body).await?;
             Ok(json!({ "id": record["id"], "action": "created" }))
         }
     }

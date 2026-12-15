@@ -5010,3 +5010,360 @@ async fn created_kinds(u: &Users, results: &[Value]) -> Vec<Value> {
     }
     kinds
 }
+
+// ---------------------------------------------------------------------------
+// Правила проверки (MC-6, docs/validation-rules.md).
+// ---------------------------------------------------------------------------
+
+async fn add_rule(u: &Users, object: &str, label: &str, conditions: Value, message: &str, field: Option<&str>) -> String {
+    let body = json!({ "label": label, "condition": { "conditions": conditions }, "message": message,
+                       "error_field": field });
+    let created = u.ok("root", "POST", &format!("objects/{object}/rules"), Some(body)).await;
+    created["id"].as_str().unwrap().to_string()
+}
+
+/// Сообщения и поля всех сработавших правил: «Quantity is at most 10 @qty».
+fn rule_errors(answer: &Value) -> Vec<String> {
+    assert_eq!(error_code(answer), "validation_failed", "{answer}");
+    answer["error"]["errors"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no errors: {answer}"))
+        .iter()
+        .map(|e| match e["field"].as_str() {
+            Some(field) => format!("{} @{field}", e["message"].as_str().unwrap()),
+            None => e["message"].as_str().unwrap().to_string(),
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn validation_rules_are_managed_by_administrators(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    let rules = "objects/gizmo/rules";
+    u.refused("dana", "GET", rules, None, "forbidden").await;
+    let body = |label: &str, conditions: Value, message: &str, field: Value| {
+        json!({ "label": label, "condition": { "conditions": conditions }, "message": message, "error_field": field })
+    };
+    let qty = json!([{ "field": "qty", "op": "gt", "value": 10 }]);
+    u.refused("dana", "POST", rules, Some(body("Qty", qty.clone(), "Too many", Value::Null)), "forbidden").await;
+
+    // Негодное правило не сохраняется, а ошибка указывает, что поправить.
+    let bad = [
+        (body(" ", qty.clone(), "Too many", Value::Null), "validation_failed", "label"),
+        (body("Qty", qty.clone(), "  ", Value::Null), "validation_failed", "message"),
+        (body("Qty", qty.clone(), &"x".repeat(256), Value::Null), "validation_failed", "message"),
+        (body("Qty", json!([]), "Too many", Value::Null), "validation_failed", "condition"),
+        (body("Qty", json!([{ "field": "weight", "op": "gt", "value": 1 }]), "m", Value::Null), "unknown_field", "weight"),
+        (body("Qty", json!([{ "field": "qty", "op": "contains", "value": 1 }]), "m", Value::Null), "invalid_filter", "qty"),
+        (body("Qty", json!([{ "field": "account_id.name", "op": "changed" }]), "m", Value::Null),
+         "invalid_filter", "account_id.name"),
+        (body("Qty", json!([{ "field": "qty", "op": "changed", "value": 1 }]), "m", Value::Null), "invalid_filter", "qty"),
+        (body("Qty", json!([{ "field": "$record", "op": "eq", "value": 1 }]), "m", Value::Null),
+         "invalid_filter", "$record"),
+        // Число и дату база проверила бы только при сохранении записи — и отказывала бы каждой.
+        (body("Qty", json!([{ "field": "qty", "op": "gt", "value": "ten" }]), "m", Value::Null), "invalid_filter", "qty"),
+        (body("Qty", json!([{ "field": "made", "op": "lt", "value": "2024-02-30" }]), "m", Value::Null),
+         "invalid_filter", "made"),
+        (body("Qty", json!([{ "field": "made", "op": "lt", "value": 5 }]), "m", Value::Null), "invalid_filter", "made"),
+        (body("Qty", json!([{ "field": "account_id.annual_revenue", "op": "gt", "value": "1e3" }]), "m", Value::Null),
+         "invalid_filter", "account_id.annual_revenue"),
+        (body("Qty", qty.clone(), "Too many", json!("weight")), "unknown_field", "error_field"),
+        (body("Qty", qty.clone(), "Too many", json!("created_date")), "validation_failed", "error_field"),
+    ];
+    for (body, code, field) in bad {
+        let got = u.refused("root", "POST", rules, Some(body.clone()), code).await;
+        assert_eq!(got, field, "{body}");
+    }
+    let message = refusal(&u, "root", "POST", rules,
+        Some(body("Qty", json!([{ "field": "$record", "op": "eq", "value": 1 }]), "m", Value::Null)), "invalid_filter").await;
+    assert!(message.contains("unknown operator \"eq\""), "{message}");
+    // Годные число и период проходят.
+    let fine = json!([{ "field": "price", "op": "gte", "value": "-1.5" }, { "field": "made", "op": "lt", "value": "last_n_days:7" }]);
+    let created = u.ok("root", "POST", rules, Some(body("Fine", fine, "m", Value::Null))).await;
+    u.ok("root", "DELETE", &format!("{rules}/{}", created["id"].as_str().unwrap()), None).await;
+    // Условий с особыми операциями фильтр списка не принимает.
+    let filter = filter_param(json!([{ "field": "qty", "op": "changed" }]));
+    u.refused("root", "GET", &format!("records/gizmo?filter={filter}"), None, "invalid_filter").await;
+
+    let created = u.ok("root", "POST", rules, Some(body(" Qty limit ", qty.clone(), " Too many ", json!("qty")))).await;
+    assert_eq!(created["label"], "Qty limit");
+    assert_eq!(created["message"], "Too many");
+    assert_eq!(created["active"], true);
+    assert_eq!(created["error_field"], "qty");
+    assert_eq!(created["last_modified_by"], "root");
+    let id = created["id"].as_str().unwrap();
+    let field = u.refused("root", "POST", rules, Some(body("QTY LIMIT", qty.clone(), "m", Value::Null)), "duplicate_value").await;
+    assert_eq!(field, "label");
+    add_rule(&u, "gizmo", "Another", json!([{ "field": "$record", "op": "new" }]), "Never", None).await;
+
+    let mut replaced = body("Big quantity", qty.clone(), "At most 10", Value::Null);
+    replaced["active"] = json!(false);
+    let updated = u.ok("root", "PUT", &format!("{rules}/{id}"), Some(replaced.clone())).await;
+    assert_eq!((updated["label"].as_str(), updated["active"].as_bool()), (Some("Big quantity"), Some(false)));
+    assert_eq!(updated["error_field"], Value::Null);
+    let listed = u.ok("root", "GET", rules, None).await;
+    let labels: Vec<&str> = listed["rules"].as_array().unwrap().iter().map(|r| r["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Another", "Big quantity"]);
+
+    u.refused("root", "PUT", &format!("{rules}/not-a-rule"), Some(replaced), "not_found").await;
+    let (status, _) = u.call("root", "DELETE", &format!("{rules}/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    u.refused("root", "DELETE", &format!("{rules}/{id}"), None, "not_found").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn validation_rules_reject_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    u.give_role("dana", "Gizmo maker", json!({ "gizmo": full(), "account": full() })).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let limit = add_rule(&u, "gizmo", "Qty limit", json!([{ "field": "qty", "op": "gt", "value": 10 }]),
+                         "Quantity is at most 10", Some("qty")).await;
+    add_rule(&u, "gizmo", "Beta needs an account",
+             json!([{ "field": "kind", "op": "eq", "value": "b" }, { "field": "account_id", "op": "empty" }]),
+             "Beta needs an account", None).await;
+
+    // Сработали оба правила: видны оба сообщения, по имени правила; ничего не сохранено.
+    let (status, answer) = u.call("dana", "POST", "records/gizmo", Some(json!({ "name": "G", "qty": 11, "kind": "b" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(rule_errors(&answer), ["Beta needs an account", "Quantity is at most 10 @qty"]);
+    assert_eq!(answer["error"]["message"], "Beta needs an account; Quantity is at most 10");
+    assert_eq!(answer["error"]["field"], Value::Null);
+    assert!(u.listed("dana", "gizmo").await.is_empty());
+
+    // Пустое значение условию не удовлетворяет: без количества правило молчит.
+    let g = u.create("dana", "gizmo", json!({ "name": "G", "kind": "b", "account_id": acme })).await;
+    let path = format!("records/gizmo/{g}");
+    let (_, answer) = u.call("dana", "PATCH", &path, Some(json!({ "qty": 20 }))).await;
+    assert_eq!(rule_errors(&answer), ["Quantity is at most 10 @qty"]);
+    assert_eq!(answer["error"]["field"], "qty");
+    assert_eq!(u.ok("dana", "GET", &path, None).await["qty"], Value::Null);
+    let (_, answer) = u.call("dana", "PATCH", &path, Some(json!({ "account_id": null }))).await;
+    assert_eq!(rule_errors(&answer), ["Beta needs an account"]);
+
+    // Выключенное правило не проверяется.
+    let body = json!({ "label": "Qty limit", "active": false, "message": "Quantity is at most 10",
+                       "condition": { "conditions": [{ "field": "qty", "op": "gt", "value": 10 }] } });
+    u.ok("root", "PUT", &format!("objects/gizmo/rules/{limit}"), Some(body)).await;
+    assert_eq!(u.ok("dana", "PATCH", &path, Some(json!({ "qty": 20 }))).await["qty"], 20);
+
+    // «Изменилось» и «новая запись»: новая запись не меняет полей, правка — меняет.
+    add_rule(&u, "gizmo", "Kind is locked",
+             json!([{ "field": "kind", "op": "changed" }, { "field": "active", "op": "eq", "value": true }]),
+             "Kind cannot change while active", Some("kind")).await;
+    add_rule(&u, "gizmo", "New ones need a code",
+             json!([{ "field": "$record", "op": "new" }, { "field": "code", "op": "empty" }]),
+             "Give new gizmos a code", Some("code")).await;
+    let (_, answer) = u.call("dana", "POST", "records/gizmo", Some(json!({ "name": "H", "active": true, "kind": "a" }))).await;
+    assert_eq!(rule_errors(&answer), ["Give new gizmos a code @code"]);
+    let h = u.create("dana", "gizmo", json!({ "name": "H", "active": true, "kind": "a", "code": "h1" })).await;
+    let path = format!("records/gizmo/{h}");
+    let (_, answer) = u.call("dana", "PATCH", &path, Some(json!({ "kind": "b", "account_id": acme }))).await;
+    assert_eq!(rule_errors(&answer), ["Kind cannot change while active @kind"]);
+    // Правка без кода и без смены вида проходит: правило «новых» к ней не относится.
+    u.ok("dana", "PATCH", &path, Some(json!({ "code": null, "qty": 1 }))).await;
+    // Правило видит запись целиком, после правки: неактивной можно сменить вид.
+    let changed = u.ok("dana", "PATCH", &path, Some(json!({ "active": false, "kind": "dash" }))).await;
+    assert_eq!(changed["kind"], "dash");
+    // Обратное условие: у новой записи поле считается неизменным.
+    add_rule(&u, "gizmo", "Price only with kind",
+             json!([{ "field": "price", "op": "not_empty" }, { "field": "kind", "op": "unchanged" }]),
+             "Set the price together with the kind", Some("price")).await;
+    let (_, answer) = u.call("dana", "POST", "records/gizmo", Some(json!({ "name": "P", "code": "p", "price": 5 }))).await;
+    assert_eq!(rule_errors(&answer), ["Set the price together with the kind @price"]);
+    let (_, answer) = u.call("dana", "PATCH", &path, Some(json!({ "price": 5 }))).await;
+    assert_eq!(rule_errors(&answer), ["Set the price together with the kind @price"]);
+    u.ok("dana", "PATCH", &path, Some(json!({ "price": 5, "kind": "a" }))).await;
+
+    // Импорт: строка, которую отклонило правило, уходит в отчёт, остальные сохраняются.
+    let results = import(&u, "dana", "gizmo", "insert", json!([
+        { "name": "I1", "code": "i1" }, { "name": "I2" }, { "name": "I3", "code": "i3" },
+    ])).await;
+    assert_eq!(results[0]["action"], "created");
+    assert_eq!(row_error(&results[1]), ("validation_failed", "code"));
+    assert_eq!(results[1]["error"]["message"], "Give new gizmos a code");
+    assert_eq!(results[2]["action"], "created");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn validation_rules_follow_triggers_and_related_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    u.give_role("dana", "Gizmo maker", json!({ "gizmo": full(), "account": full() })).await;
+    u.share("account", "private").await;
+    let bank = u.create("root", "account", json!({ "name": "Bank", "industry": "Banking" })).await;
+    let shop = u.create("dana", "account", json!({ "name": "Shop", "industry": "Retail" })).await;
+    add_rule(&u, "gizmo", "No banks", json!([{ "field": "account_id.industry", "op": "eq", "value": "Banking" }]),
+             "Gizmos are not sold to banks", Some("account_id")).await;
+    add_rule(&u, "gizmo", "Qty limit", json!([{ "field": "qty", "op": "gt", "value": 10 }]),
+             "Quantity is at most 10", Some("qty")).await;
+    // Before-триггер ставит значения до проверки и может сослаться на запись, которую
+    // пользователь не видит; его записи в другие объекты откатываются вместе с отказом.
+    add_trigger(&u, "gizmo", "Fill", "before insert",
+                "if (record.name === 'Big') record.qty = 100;
+                 if (record.name === 'For bank') record.account_id = db.query('account', { where: { name: 'Bank' } })[0].id;
+                 if (record.name !== 'Nested') db.insert('account', { name: `Made by ${record.name}` });").await;
+
+    let (_, answer) = u.call("dana", "POST", "records/gizmo", Some(json!({ "name": "Big", "code": "b" }))).await;
+    assert_eq!(rule_errors(&answer), ["Quantity is at most 10 @qty"]);
+    let (_, answer) = u.call("dana", "POST", "records/gizmo", Some(json!({ "name": "For bank" }))).await;
+    assert_eq!(rule_errors(&answer), ["Gizmos are not sold to banks @account_id"]);
+    let ok = u.create("dana", "gizmo", json!({ "name": "For shop", "account_id": shop })).await;
+    let mut accounts = u.listed("root", "account").await;
+    accounts.sort();
+    assert_eq!(accounts, ["Bank", "Made by For shop", "Shop"]);
+    // Связанная запись в корзине считается пустой.
+    u.ok("root", "PATCH", &format!("records/account/{shop}"), Some(json!({ "industry": "Banking" }))).await;
+    let path = format!("records/gizmo/{ok}");
+    let (_, answer) = u.call("dana", "PATCH", &path, Some(json!({ "qty": 1 }))).await;
+    assert_eq!(rule_errors(&answer), ["Gizmos are not sold to banks @account_id"]);
+    let (status, _) = u.call("root", "DELETE", &format!("records/account/{shop}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    u.ok("dana", "PATCH", &path, Some(json!({ "qty": 2 }))).await;
+    let _ = bank;
+
+    // Отказ правила во вложенной записи из триггера — отказ всей операции.
+    add_trigger(&u, "account", "Gizmo for each", "after insert",
+                "db.insert('gizmo', { name: record.name, qty: 50 });").await;
+    let (_, answer) = u.call("root", "POST", "records/account", Some(json!({ "name": "Nested" }))).await;
+    assert_eq!(error_code(&answer), "trigger_failed", "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap().contains("Quantity is at most 10"), "{answer}");
+    assert!(!u.listed("root", "account").await.contains(&"Nested".to_string()));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn validation_rules_count_days_in_the_client_time_zone(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    add_rule(&u, "gizmo", "Not in the future", json!([{ "field": "made", "op": "gt", "value": "today" }]),
+             "Made cannot be in the future", Some("made")).await;
+    // Между этими поясами 25 часов: сегодняшний день в Киритимати всегда завтра (или
+    // послезавтра) на Паго-Паго.
+    let kiritimati: String =
+        sqlx::query_scalar("SELECT (now() AT TIME ZONE 'Pacific/Kiritimati')::date::text").fetch_one(&db).await.unwrap();
+    let post = |zone: &'static str| {
+        let body = json!({ "name": "G", "made": kiritimati });
+        let cookie = u.cookies["root"].clone();
+        let app = u.app.clone();
+        async move {
+            let headers = [("cookie", cookie.as_str()), ("x-time-zone", zone)];
+            let (status, _, answer) = call_with(&app, "POST", "/api/records/gizmo", Some(body), &headers).await;
+            (status, answer)
+        }
+    };
+    assert_eq!(post("Pacific/Kiritimati").await.0, StatusCode::CREATED);
+    let (status, answer) = post("Pacific/Pago_Pago").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(rule_errors(&answer), ["Made cannot be in the future @made"]);
+    // Незнакомый базе пояс — UTC, а не отказ каждому сохранению. Сегодня на Паго-Паго
+    // ещё не позже, чем по UTC.
+    let pago: String =
+        sqlx::query_scalar("SELECT (now() AT TIME ZONE 'Pacific/Pago_Pago')::date::text").fetch_one(&db).await.unwrap();
+    let headers = [("cookie", u.cookies["root"].as_str()), ("x-time-zone", "Mars/Base")];
+    let body = json!({ "name": "H", "made": pago });
+    let (status, _, answer) = call_with(&u.app, "POST", "/api/records/gizmo", Some(body), &headers).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    // Импорт считает дни в поясе из своего тела.
+    let body = json!({ "mode": "insert", "time_zone": "Pacific/Pago_Pago", "rows": [{ "name": "I", "made": kiritimati }] });
+    let answer = u.ok("root", "POST", "records/gizmo/import", Some(body)).await;
+    assert_eq!(row_error(&answer["results"][0]), ("validation_failed", "made"));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn validation_rules_see_what_changed(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let big = json!({ "name": "big", "type": "decimal", "label": "Big", "precision": 18, "scale": 2 });
+    u.ok("root", "POST", "objects/gizmo/fields", Some(big)).await;
+    let changed = |field: &str| json!({ "field": field, "op": "changed" });
+    let body = json!({ "label": "Frozen", "message": "Frozen", "condition": { "logic": "or", "conditions": [
+        changed("made"), changed("seen"), changed("tags"), changed("big"), changed("price"), changed("account_id"),
+    ] } });
+    u.ok("root", "POST", "objects/gizmo/rules", Some(body)).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let g = u.create("root", "gizmo", json!({ "name": "G", "made": "2024-03-05", "seen": "2026-12-15T09:30:00Z",
+        "tags": ["b", "a"], "big": "1234567890123456.78", "price": 12.5, "account_id": acme })).await;
+    let path = format!("records/gizmo/{g}");
+    // Правка других полей ничего из этого не меняет, даже длинное число.
+    u.ok("root", "PATCH", &path, Some(json!({ "name": "G2", "qty": 1 }))).await;
+    for change in [json!({ "made": "2024-03-06" }), json!({ "tags": ["a"] }), json!({ "big": "1234567890123456.79" }),
+                   json!({ "account_id": null })] {
+        let (_, answer) = u.call("root", "PATCH", &path, Some(change.clone())).await;
+        assert_eq!(rule_errors(&answer), ["Frozen"], "{change}");
+    }
+    // То же значение — не изменение.
+    u.ok("root", "PATCH", &path, Some(json!({ "made": "2024-03-05", "price": "12.50" }))).await;
+
+    // Изменение, сделанное before-триггером правки, тоже изменение.
+    add_rule(&u, "gizmo", "Qty is locked", json!([{ "field": "qty", "op": "changed" }, { "field": "$record", "op": "existing" }]),
+             "Quantity is locked", Some("qty")).await;
+    add_trigger(&u, "gizmo", "Bump", "before update", "if (record.name === 'Bump') record.qty = 7;").await;
+    let (_, answer) = u.call("root", "PATCH", &path, Some(json!({ "name": "Bump" }))).await;
+    assert_eq!(rule_errors(&answer), ["Quantity is locked @qty"]);
+
+    // Скрипт, поймавший отказ правила, продолжает, но отклонённой записи нет.
+    add_rule(&u, "gizmo", "Qty limit", json!([{ "field": "qty", "op": "gt", "value": 100 }]), "At most 100", None).await;
+    add_trigger(&u, "account", "Try a gizmo", "after insert",
+                "try { db.insert('gizmo', { name: 'Caught', qty: 500 }); } catch (e) { console.log(String(e)); }").await;
+    u.create("root", "account", json!({ "name": "Caller" })).await;
+    let names = u.listed("root", "gizmo").await;
+    assert_eq!(names, ["G2"]);
+    // Правка из триггера проверяется так же.
+    let source = format!("db.update('gizmo', '{g}', {{ made: '2001-01-01' }});");
+    add_trigger(&u, "account", "Touch the gizmo", "after update", &source).await;
+    let (_, answer) = u.call("root", "PATCH", &format!("records/account/{acme}"), Some(json!({ "phone": "1" }))).await;
+    assert_eq!(error_code(&answer), "trigger_failed", "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap().contains("Frozen"), "{answer}");
+    assert_eq!(u.ok("root", "GET", &format!("records/account/{acme}"), None).await["phone"], Value::Null);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn validation_rules_skip_lead_conversion_mark(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    add_rule(&u, "lead", "Status is locked", json!([{ "field": "status", "op": "changed" }]),
+             "Status changes only by conversion", Some("status")).await;
+    let lead = u.create("root", "lead", json!({ "last_name": "Lee", "company": "Globex" })).await;
+    let (_, answer) = u.call("root", "PATCH", &format!("records/lead/{lead}"), Some(json!({ "status": "Working - Contacted" }))).await;
+    assert_eq!(rule_errors(&answer), ["Status changes only by conversion @status"]);
+    // Отметка лида конвертированным меняет статус, но правила её не проверяют.
+    u.ok("root", "POST", &format!("leads/{lead}/convert"), Some(json!({}))).await;
+    assert_eq!(u.ok("root", "GET", &format!("records/lead/{lead}"), None).await["is_converted"], true);
+
+    // Правило новой записи Account конвертацию останавливает; поля формы конвертации не указываются.
+    add_rule(&u, "account", "Needs a phone", json!([{ "field": "phone", "op": "empty" }]), "Account needs a phone",
+             Some("phone")).await;
+    let second = u.create("root", "lead", json!({ "last_name": "Kim", "company": "Initech" })).await;
+    let (status, answer) = u.call("root", "POST", &format!("leads/{second}/convert"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(rule_errors(&answer), ["Account needs a phone"]);
+    assert_eq!(answer["error"]["field"], Value::Null);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn fields_used_by_validation_rules_are_kept(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "tier", "type": "text", "label": "Tier" }))).await;
+    let by_tier = add_rule(&u, "gizmo", "Gold only", json!([{ "field": "account_id.tier", "op": "ne", "value": "Gold" }]),
+                           "Only for gold accounts", None).await;
+    add_rule(&u, "gizmo", "Code shown", json!([{ "field": "qty", "op": "gt", "value": 1 }]), "Too many", Some("code")).await;
+
+    for (object, field, rule) in [("account", "tier", "Gold only"), ("gizmo", "account_id", "Gold only"),
+                                  ("gizmo", "code", "Code shown"), ("gizmo", "qty", "Code shown")] {
+        let usage = u.ok("root", "GET", &format!("objects/{object}/fields/{field}/usage"), None).await;
+        let blocker = format!("validation rule \"{rule}\" of Gizmo uses it");
+        assert_eq!(usage["blockers"], json!([blocker]), "{object}.{field}");
+        let message = refusal(&u, "root", "DELETE", &format!("objects/{object}/fields/{field}"), None, "rejected").await;
+        assert!(message.contains(&blocker), "{message}");
+    }
+    let (status, _) = u.call("root", "DELETE", &format!("objects/gizmo/rules/{by_tier}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    u.ok("root", "DELETE", "objects/account/fields/tier", None).await;
+    u.ok("root", "DELETE", "objects/gizmo/fields/account_id", None).await;
+    // Объект уходит вместе со своими правилами.
+    let (status, _) = u.call("root", "DELETE", "objects/gizmo", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.validation_rule").fetch_one(&db).await.unwrap();
+    assert_eq!(left, 0);
+}

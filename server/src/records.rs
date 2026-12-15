@@ -17,6 +17,7 @@ use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
 use crate::meta::{ObjectMeta, load_object, quote_ident};
+use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
 use crate::{AppState, begin_as};
@@ -300,6 +301,7 @@ pub async fn insert_record(
         query = query.bind(&body);
     }
     let id: String = query.fetch_one(&mut *conn).await?;
+    rules::check(conn, run, obj, &id, None).await?;
 
     if run.has(conn, obj, Timing::After, Event::Insert).await? {
         let record = raw_record(conn, obj, &id).await?.ok_or_else(|| record_not_found(&id))?;
@@ -366,6 +368,8 @@ async fn save_update(
         body = add_changes(conn, run, obj, &body, changed_fields(obj, &record, &result)).await?;
     }
 
+    // Отметку лида конвертированным правила не проверяют, как и в Salesforce.
+    let old = if conversion { None } else { rules::snapshot(conn, run, obj, id).await? };
     let names = body.as_object().into_iter().flat_map(|m| m.keys());
     let list = names.map(|name| quote_ident(name)).collect::<Vec<_>>().join(", ");
     let sql = format!(
@@ -379,6 +383,9 @@ async fn save_update(
     sqlx::query(AssertSqlSafe(sql)).persistent(false).bind(&body).bind(id).execute(&mut *conn).await?;
     if conversion {
         sqlx::query("SELECT set_config('crm.lead_conversion', 'off', true)").execute(&mut *conn).await?;
+    }
+    if let Some(old) = &old {
+        rules::check(conn, run, obj, id, Some(old)).await?;
     }
 
     if run.has(conn, obj, Timing::After, Event::Update).await? {
@@ -681,13 +688,15 @@ pub fn check_own_user(
 pub async fn create(
     State(state): State<AppState>,
     user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
     Path(object): Path<String>,
     ApiJson(body): ApiJson<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
     let access = Access::load(&mut tx, &user).await?;
-    let record = insert_record(&mut tx, &mut Run::new(&user), &access, &obj, &body).await?;
+    let mut run = Run::new(&user).in_time_zone(&zone);
+    let record = insert_record(&mut tx, &mut run, &access, &obj, &body).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(record)))
 }
@@ -695,6 +704,7 @@ pub async fn create(
 pub async fn update(
     State(state): State<AppState>,
     user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
     Path((object, id)): Path<(String, String)>,
     ApiJson(body): ApiJson<Value>,
 ) -> Result<Json<Value>, ApiError> {
@@ -703,7 +713,8 @@ pub async fn update(
     let access = Access::load(&mut tx, &user).await?;
     access.require(&obj.name, Action::Edit)?;
     check_own_user(&user, &obj, &id, Some(&body))?;
-    let record = update_record(&mut tx, &mut Run::new(&user), &access, &obj, &id, &body).await?;
+    let mut run = Run::new(&user).in_time_zone(&zone);
+    let record = update_record(&mut tx, &mut run, &access, &obj, &id, &body).await?;
     tx.commit().await?;
     Ok(Json(record))
 }
@@ -760,6 +771,7 @@ pub struct DeleteParams {
 pub async fn delete(
     State(state): State<AppState>,
     user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
     Path((object, id)): Path<(String, String)>,
     Query(params): Query<DeleteParams>,
 ) -> Result<StatusCode, ApiError> {
@@ -769,7 +781,7 @@ pub async fn delete(
     access.require(&obj.name, Action::Delete)?;
     check_own_user(&user, &obj, &id, None)?;
     if !params.permanent {
-        delete_record(&mut tx, &mut Run::new(&user), &access, &obj, &id).await?;
+        delete_record(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &access, &obj, &id).await?;
     } else if let Err(error) = require_record(&mut tx, &access, &obj, &id, Action::Delete, true).await {
         // Запись есть, но не в корзине, — это другой случай, чем «нет такой».
         require_record(&mut tx, &access, &obj, &id, Action::Delete, false).await.map_err(|_| error)?;
@@ -806,6 +818,7 @@ async fn check_role_unused(conn: &mut PgConnection, obj: &ObjectMeta, id: &str) 
 pub async fn undelete(
     State(state): State<AppState>,
     user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
     Path((object, id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
@@ -813,7 +826,7 @@ pub async fn undelete(
     let access = Access::load(&mut tx, &user).await?;
     access.require(&obj.name, Action::Delete)?;
     check_own_user(&user, &obj, &id, None)?;
-    let record = undelete_record(&mut tx, &mut Run::new(&user), &access, &obj, &id).await?;
+    let record = undelete_record(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &access, &obj, &id).await?;
     tx.commit().await?;
     Ok(Json(record))
 }

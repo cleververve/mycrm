@@ -12,6 +12,7 @@ import {
   type SavedLayout,
   type Sharing,
   type Trigger,
+  type ValidationRule,
 } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -23,6 +24,7 @@ import { SHARING_OPTIONS, isAdminObject } from '../lib/access';
 import { formatDateTime, rollupSourceFields, suggestFieldName } from '../lib/fields';
 import { placedNames, unplacedFields } from '../lib/layouts';
 import { pageLayout, pageLists, pageSections, pageTabs, templateLabel } from '../lib/page';
+import { NEW_RULE, ruleLocation } from '../lib/rules';
 import { FIELD_TYPES, fieldTags, fieldTypeLabel } from '../lib/setup';
 import { NEW_TRIGGER, triggerMoment } from '../lib/triggers';
 
@@ -101,6 +103,7 @@ export function SetupObject() {
       {!layout.loading && !layout.error && <LayoutSummary object={data.name} layout={layout.data} offForm={offForm} />}
 
       <TriggerList key={`triggers-${data.name}`} object={data.name} />
+      <RuleList key={`rules-${data.name}`} describe={data} />
 
       {!isAdminObject(data.name) && <SharingForm describe={data} onSaved={describe.setData} />}
 
@@ -323,6 +326,76 @@ function TriggerList({ object }: { object: string }) {
       <div className="form-actions">
         <Link className="button" to={`/setup/${object}/triggers/${NEW_TRIGGER}`}>
           New trigger
+        </Link>
+      </div>
+    </section>
+  );
+}
+
+const ruleId = (rule: ValidationRule) => rule.id;
+
+function ruleColumns(describe: ObjectDescribe): SetupColumn<ValidationRule>[] {
+  return [
+    {
+      field: 'label',
+      headerName: 'Name',
+      width: 220,
+      rowHeader: true,
+      hideable: false,
+      renderCell: ({ row }) => <Link to={`/setup/${describe.name}/rules/${row.id}`}>{row.label}</Link>,
+    },
+    { field: 'message', headerName: 'Error message', flex: 1, minWidth: 200 },
+    {
+      field: 'error_field',
+      headerName: 'Shown at',
+      width: 160,
+      valueGetter: (_, rule) => ruleLocation(rule, describe),
+    },
+    {
+      field: 'last_modified_date',
+      headerName: 'Last modified',
+      width: 180,
+      type: 'dateTime',
+      valueGetter: (value: string) => new Date(value),
+      valueFormatter: (value: unknown) => formatDateTime(value),
+    },
+    {
+      field: 'active',
+      headerName: 'Status',
+      width: 110,
+      valueGetter: (_, rule) => (rule.active ? '' : 'Inactive'),
+      filter: { values: (rule) => [rule.active ? 'Active' : 'Inactive'] },
+      renderCell: ({ row }) => !row.active && <span className="tag">Inactive</span>,
+    },
+  ];
+}
+
+/** Правила проверки объекта по имени. */
+function RuleList({ describe }: { describe: ObjectDescribe }) {
+  const rules = useAsync((signal) => api.listRules(describe.name, signal), [describe.name]);
+  const columns = useMemo(() => ruleColumns(describe), [describe]);
+  return (
+    <section className="card rule-list">
+      <h2>Validation rules</h2>
+      <ErrorBanner error={rules.error} />
+      {rules.data && rules.data.length > 0 ? (
+        <SetupGrid<ValidationRule>
+          label="Validation rules"
+          rows={rules.data}
+          columns={columns}
+          getRowId={ruleId}
+          noRowsLabel="No validation rules."
+        />
+      ) : (
+        rules.data && (
+          <p className="hint">
+            Conditions under which a record is not saved, with the message the user sees. No code needed.
+          </p>
+        )
+      )}
+      <div className="form-actions">
+        <Link className="button" to={`/setup/${describe.name}/rules/${NEW_RULE}`}>
+          New rule
         </Link>
       </div>
     </section>

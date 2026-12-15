@@ -15,6 +15,7 @@ use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::meta::load_object;
 use crate::records::{check_reference, insert_record, mark_converted, raw_record, require_record};
+use crate::rules::ClientTimeZone;
 use crate::triggers::Run;
 use crate::{AppState, begin_as};
 
@@ -38,9 +39,9 @@ fn given(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
-/// Поле новой записи, на которое указал её триггер, — не поле формы конвертации.
+/// Поле новой записи, на которое указал её триггер или правило, — не поле формы конвертации.
 fn without_field(error: ApiError) -> ApiError {
-    ApiError { field: None, ..error }
+    error.without_fields()
 }
 
 async fn create(
@@ -62,6 +63,7 @@ async fn create(
 pub async fn convert(
     State(state): State<AppState>,
     user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<ConvertLead>,
 ) -> Result<Json<Value>, ApiError> {
@@ -97,7 +99,7 @@ pub async fn convert(
 
     // Записи создаёт конвертация, а не пользователь: владельцем станет владелец
     // лида, и новый Account самому пользователю может быть не виден.
-    let mut run = Run::new(&user);
+    let mut run = Run::new(&user).in_time_zone(&zone);
     let system = run.system_access(&mut tx).await?;
     let mut values: Value = sqlx::query_scalar("SELECT crm.lead_conversion_values($1)")
         .bind(&id)

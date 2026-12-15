@@ -29,6 +29,7 @@ use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::{self, Selection};
+use crate::rules::ClientTimeZone;
 use crate::script::{self, Outcome, ScriptError};
 use crate::{AppState, begin_as};
 
@@ -105,6 +106,10 @@ pub struct Run {
     log: Vec<(String, String)>,
     /// Ошибка черновика, чтобы показать её строку в редакторе.
     draft_error: Option<ScriptError>,
+    /// Часовой пояс клиента: в нём правила проверки считают дни и периоды дат.
+    pub(crate) time_zone: String,
+    /// Действующие правила проверки объектов, см. [`crate::rules`].
+    pub(crate) rules: HashMap<String, Arc<Vec<crate::rules::Rule>>>,
 }
 
 impl Run {
@@ -122,7 +127,15 @@ impl Run {
             draft: None,
             log: Vec::new(),
             draft_error: None,
+            time_zone: "UTC".to_string(),
+            rules: HashMap::new(),
         }
+    }
+
+    /// Тот же ход в часовом поясе клиента.
+    pub fn in_time_zone(mut self, zone: &str) -> Self {
+        self.time_zone = zone.to_string();
+        self
     }
 
     /// Права, с которыми работают скрипты и конвертация: доступны все записи.
@@ -736,6 +749,7 @@ pub struct TestBody {
 pub async fn test(
     State(state): State<AppState>,
     user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
     Path(object): Path<String>,
     ApiJson(body): ApiJson<TestBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -762,7 +776,7 @@ pub async fn test(
         sqlx::query("SELECT crm.delete_record($1)").bind(&id).execute(&mut *tx).await?;
     }
 
-    let mut run = Run::new(&user);
+    let mut run = Run::new(&user).in_time_zone(&zone);
     let draft = Trigger {
         id: body.id,
         label: "Draft".to_string(),
