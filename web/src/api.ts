@@ -58,6 +58,8 @@ export interface FieldMeta {
   default_checked: boolean | null;
   /** Изменения поля пишутся в историю записи (`docs/field-history.md`). */
   track_history: boolean;
+  /** Поле участвует в глобальном поиске (`docs/global-search.md`); у Name — всегда. */
+  searchable: boolean;
 }
 
 /** Права на записи объекта: в роли либо у текущего пользователя. */
@@ -469,6 +471,49 @@ export interface FieldChanges {
   scale?: number;
   /** Писать ли изменения поля в историю записи; можно и у стандартных и системных полей. */
   track_history?: boolean;
+  /** Искать ли по полю в глобальном поиске; только у полей text и textarea, кроме системных. */
+  searchable?: boolean;
+}
+
+/** Где в записи нашлось слово запроса, которого нет в Name. */
+export interface SearchMatch {
+  /** API-имя поля. */
+  field: string;
+  /** Подпись поля. */
+  label: string;
+  /** Значение поля целиком; у текстовой области — до 200 символов. */
+  value: string;
+}
+
+/** Найденная запись. */
+export interface SearchRecord {
+  id: string;
+  name: string;
+  /** `null` — все слова нашлись в Name. */
+  match: SearchMatch | null;
+}
+
+/** Найденное у одного объекта: `total` — сколько всего, `records` — запрошенная страница. */
+export interface SearchGroup {
+  object: string;
+  /** Подпись объекта. */
+  label: string;
+  total: number;
+  records: SearchRecord[];
+}
+
+/** Ответ глобального поиска: только объекты, где что-то нашлось, в порядке навигации. */
+export interface SearchResults {
+  /** Запрос как пришёл на сервер. */
+  q: string;
+  groups: SearchGroup[];
+}
+
+/** Страница глобального поиска: `limit` записей на объект (1..50); `object` — только этот объект. */
+export interface SearchQuery {
+  limit: number;
+  object?: string;
+  offset?: number;
 }
 
 /** Событие истории записи: создание, правка отслеживаемого поля, корзина и возврат из неё. */
@@ -811,6 +856,17 @@ export const api = {
 
   convertLead: (id: string, body: ConvertLeadRequest) =>
     request<ConvertLeadResult>('POST', `/leads/${enc(id)}/convert`, body),
+
+  /**
+   * Глобальный поиск по Name и полям «Searchable» всех читаемых объектов
+   * (`docs/global-search.md`). Запрос короче 2 символов — пустой ответ.
+   */
+  search: (q: string, query: SearchQuery, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ q, limit: String(query.limit) });
+    if (query.object !== undefined) params.set('object', query.object);
+    if (query.offset !== undefined) params.set('offset', String(query.offset));
+    return request<SearchResults>('GET', `/search?${params}`, undefined, signal);
+  },
 
   /** Названия записей по Id; удалённые, недоступные и неизвестные Id в ответ не попадают. */
   names: async (ids: string[], signal?: AbortSignal): Promise<NameMap> => {

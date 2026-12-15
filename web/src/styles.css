@@ -193,9 +193,97 @@ code {
 }
 
 .content {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-width: 0;
+  min-height: 0;
+}
+
+/* Шапка над страницей: поле глобального поиска. Прокручивается только страница под ней. */
+.topbar {
+  position: relative;
+  z-index: 20;
+  flex: none;
+  padding: 10px 22px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.content-body {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+}
+
+/* --- Глобальный поиск (docs/global-search.md) ------------------------------ */
+
+.global-search {
+  position: relative;
+  width: min(440px, 100%);
+}
+
+.global-search .search:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.global-search-popup {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  left: 0;
+  max-height: min(480px, 70vh);
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.18);
+}
+
+.global-search-status {
+  margin: 0;
+  padding: 6px 9px;
+  color: var(--text-muted);
+}
+
+.global-search-group {
+  padding: 8px 9px 2px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.global-search-option {
+  display: flex;
+  flex-direction: column;
+  padding: 5px 9px;
+  border-radius: 4px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.global-search-option:hover {
+  text-decoration: none;
+}
+
+.global-search-option.active {
+  background: var(--accent-soft);
+}
+
+.global-search-option .hint {
+  font-size: 12px;
+}
+
+.global-search-all {
+  margin-top: 4px;
+  color: var(--accent);
+}
+
+/* Страница результатов: имя записи и найденное поле. */
+.search-results td:first-child {
+  width: 40%;
 }
 
 .page {

@@ -30,6 +30,7 @@ function field(name: string, extra: Partial<FieldMeta> = {}): FieldMeta {
     rollup: null,
     default_checked: null,
     track_history: false,
+    searchable: false,
     ...extra,
   };
 }

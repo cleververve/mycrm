@@ -25,6 +25,7 @@ import { formatDateTime, rollupSourceFields, suggestFieldName } from '../lib/fie
 import { placedNames, unplacedFields } from '../lib/layouts';
 import { pageHistory, pageLayout, pageLists, pageSections, pageTabs, templateLabel } from '../lib/page';
 import { NEW_RULE, ruleLocation } from '../lib/rules';
+import { searchMark } from '../lib/search';
 import { FIELD_TYPES, fieldTags, fieldTypeLabel, historyMark } from '../lib/setup';
 import { NEW_TRIGGER, triggerMoment } from '../lib/triggers';
 
@@ -141,36 +142,47 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
 
   const columns = useMemo<SetupColumn<FieldMeta>[]>(
     () => [
-      { field: 'label', headerName: 'Label', width: 190, rowHeader: true, hideable: false },
-      { field: 'name', headerName: 'API name', width: 180, renderCell: codeCell },
+      // Ширины в сумме не больше прежних (1110 px) с колонкой Search: таблица и так шире карточки
+      // при окне 1200 px и прокручивается вбок.
+      { field: 'label', headerName: 'Label', width: 160, rowHeader: true, hideable: false },
+      { field: 'name', headerName: 'API name', width: 155, renderCell: codeCell },
       {
         field: 'type',
         headerName: 'Type',
         flex: 1,
-        minWidth: 170,
+        minWidth: 150,
         valueGetter: (_, field) => fieldTypeLabel(field),
         filter: { values: (field) => [fieldTypeLabel(field)] },
       },
       {
         field: 'required',
         headerName: 'Required',
-        width: 130,
+        width: 120,
         valueGetter: (_, field) => (field.required ? 'Yes' : ''),
         filter: { values: (field) => [field.required ? 'Yes' : 'No'] },
       },
       {
         field: 'track_history',
         headerName: 'History',
-        width: 120,
+        width: 115,
         valueGetter: (_, field) => historyMark(field),
         renderCell: ({ row }) =>
           row.track_history ? <span title="Changes are tracked in the record history">{historyMark(row)}</span> : null,
         filter: { values: (field) => [field.track_history ? 'Tracked' : 'Not tracked'] },
       },
       {
+        field: 'searchable',
+        headerName: 'Search',
+        width: 110,
+        valueGetter: (_, field) => searchMark(field),
+        renderCell: ({ row }) =>
+          row.searchable ? <span title="Global search finds records by this field">{searchMark(row)}</span> : null,
+        filter: { values: (field) => [field.searchable ? 'Searched' : 'Not searched'] },
+      },
+      {
         field: 'tags',
         headerName: 'Tags',
-        width: 180,
+        width: 160,
         valueGetter: (_, field) => fieldTags(field, !offForm.has(field.name)).join(', '),
         renderCell: ({ row }) =>
           fieldTags(row, !offForm.has(row.name)).map((tag) => (

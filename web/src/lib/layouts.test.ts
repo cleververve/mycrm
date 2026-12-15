@@ -37,6 +37,7 @@ function field(name: string, type: FieldType = 'text', extra: Partial<FieldMeta>
     rollup: null,
     default_checked: null,
     track_history: false,
+    searchable: false,
     ...extra,
   };
 }

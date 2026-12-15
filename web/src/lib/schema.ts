@@ -10,10 +10,11 @@ import type {
   ObjectUsage,
 } from '../api';
 import { MAX_TRACKED_FIELDS, canTrackHistory, trackedCount } from './history';
+import { alwaysSearched, canSearch } from './search';
 
 /**
  * Что у поля разрешено менять кроме подписи. Те же правила — в `crm.alter_field`,
- * `crm.drop_field` и `crm.set_field_history`.
+ * `crm.drop_field`, `crm.set_field_history` и `crm.set_field_searchable`.
  */
 export interface FieldAbilities {
   required: boolean;
@@ -22,6 +23,8 @@ export interface FieldAbilities {
   remove: boolean;
   /** Флажок «Track history»: есть у поля, значение которого вводят, в том числе стандартного и системного. */
   history: boolean;
+  /** Флажок «Searchable»: есть у полей text и textarea, кроме системных, в том числе у стандартных. */
+  search: boolean;
   /** Почему остальное закрыто; `null` — поле своё и обычное. */
   note: string | null;
 }
@@ -33,15 +36,17 @@ function isOwner(field: FieldMeta): boolean {
 
 export function fieldAbilities(field: FieldMeta): FieldAbilities {
   const history = canTrackHistory(field);
+  const search = canSearch(field);
   const locked = (remove: boolean, note: string): FieldAbilities => ({
     required: false,
     length: false,
     digits: false,
     remove,
     history,
+    search,
     note,
   });
-  const what = history ? 'its label and history tracking' : 'its label';
+  const what = `its ${listed(['label', ...(history ? ['history tracking'] : []), ...(search ? ['search'] : [])])}`;
   if (field.system) return locked(false, `A system field: only ${what} can be changed.`);
   if (!field.custom) return locked(false, `A standard field: ${what} can be changed, and it cannot be deleted.`);
   if (field.rollup) return locked(true, 'A roll-up summary field is calculated, so only its label can be changed.');
@@ -51,6 +56,7 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
     digits: field.type === 'decimal',
     remove: true,
     history,
+    search,
     note:
       field.type === 'masterdetail'
         ? 'A master-detail field is always required.'
@@ -76,6 +82,16 @@ export function historyTracking(field: FieldMeta, fields: readonly FieldMeta[]):
   };
 }
 
+/**
+ * Флажок «Searchable» в панели правки поля: `null` — его нет; `locked` — отмечен и
+ * не меняется (Name ищется всегда); `hint` — подсказка под ним.
+ */
+export function searchOption(field: FieldMeta): { locked: boolean; hint: string } | null {
+  if (alwaysSearched(field)) return { locked: true, hint: 'Name is always searched.' };
+  if (!canSearch(field)) return null;
+  return { locked: false, hint: 'Global search in the header finds records by this field too.' };
+}
+
 /** Состояние формы правки поля: числа — текстом, как их вводят. */
 export interface FieldForm {
   label: string;
@@ -84,6 +100,7 @@ export interface FieldForm {
   precision: string;
   scale: string;
   trackHistory: boolean;
+  searchable: boolean;
 }
 
 export function fieldForm(field: FieldMeta): FieldForm {
@@ -91,6 +108,7 @@ export function fieldForm(field: FieldMeta): FieldForm {
     label: field.label,
     required: field.required,
     trackHistory: field.track_history,
+    searchable: field.searchable,
     length: field.length === null ? '' : String(field.length),
     precision: field.precision === null ? '' : String(field.precision),
     scale: field.scale === null ? '' : String(field.scale),
@@ -118,6 +136,7 @@ export function fieldChanges(field: FieldMeta, form: FieldForm): { changes: Fiel
 
   if (abilities.required && form.required !== field.required) changes.required = form.required;
   if (abilities.history && form.trackHistory !== field.track_history) changes.track_history = form.trackHistory;
+  if (abilities.search && form.searchable !== field.searchable) changes.searchable = form.searchable;
 
   if (abilities.length) {
     const blank = form.length.trim() === '';

@@ -79,6 +79,7 @@ function field(
     rollup: null,
     default_checked: null,
     track_history: false,
+    searchable: false,
     ...extra,
   };
 }

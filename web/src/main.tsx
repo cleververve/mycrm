@@ -14,6 +14,7 @@ import { RecordList } from './pages/RecordList';
 import { RecordPage } from './pages/RecordPage';
 import { RecycleBin } from './pages/RecycleBin';
 import { RulePage } from './pages/RulePage';
+import { SearchPage } from './pages/SearchPage';
 import { Setup } from './pages/Setup';
 import { SetupObject } from './pages/SetupObject';
 import { SetUserPassword } from './pages/SetUserPassword';
@@ -47,6 +48,7 @@ createRoot(document.getElementById('root')!).render(
             <Route path="setup/:object/rules/:id" element={<RulePage />} />
             <Route path="o/app_user/:id/password" element={<SetUserPassword />} />
           </Route>
+          <Route path="search" element={<SearchPage />} />
           <Route path="recycle-bin" element={<RecycleBin />} />
           <Route path="password" element={<ChangePassword />} />
           <Route path="*" element={<p className="empty">Page not found.</p>} />

@@ -38,6 +38,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     rollup: null,
     default_checked: null,
     track_history: false,
+    searchable: false,
     ...extra,
   };
 }

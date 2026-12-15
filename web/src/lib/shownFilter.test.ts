@@ -22,6 +22,7 @@ function field(name: string, type: FieldType): FieldMeta {
     rollup: null,
     default_checked: null,
     track_history: false,
+    searchable: false,
   } as FieldMeta;
 }
 

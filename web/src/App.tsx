@@ -3,6 +3,7 @@ import { NavLink, Navigate, Outlet, useNavigate } from 'react-router-dom';
 
 import { api, ApiError, setUnauthorizedHandler, type CurrentUser, type ObjectInfo } from './api';
 import { ErrorBanner } from './components/ErrorBanner';
+import { GlobalSearch } from './components/GlobalSearch';
 import { useAsync } from './hooks';
 import { isAdminObject, menuObjects } from './lib/access';
 import { binObjects } from './lib/recycleBin';
@@ -119,7 +120,12 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
           </div>
         </nav>
         <main className="content">
-          {loading && !data ? <p className="empty">Loading…</p> : error ? <ErrorBanner error={error} /> : <Outlet />}
+          <header className="topbar">
+            <GlobalSearch />
+          </header>
+          <div className="content-body">
+            {loading && !data ? <p className="empty">Loading…</p> : error ? <ErrorBanner error={error} /> : <Outlet />}
+          </div>
         </main>
       </div>
     </ObjectsContext.Provider>

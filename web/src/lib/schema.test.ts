@@ -12,6 +12,7 @@ import {
   objectChanges,
   objectForm,
   objectRemovalEffects,
+  searchOption,
 } from './schema';
 
 function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): FieldMeta {
@@ -33,6 +34,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     rollup: null,
     default_checked: null,
     track_history: false,
+    searchable: false,
     ...extra,
   };
 }
@@ -304,7 +306,7 @@ describe('tracking the history of a field', () => {
     expect(fieldAbilities(name).history).toBe(true);
     // У стандартного и системного поля, кроме подписи, меняется и это.
     expect(fieldAbilities(name).note).toBe('A system field: only its label and history tracking can be changed.');
-    expect(fieldAbilities(field('phone', 'text', { custom: false })).note).toMatch(/label and history tracking/);
+    expect(fieldAbilities(field('rating', 'picklist', { custom: false })).note).toMatch(/label and history tracking/);
   });
 
   it('is not offered for values the system sets or calculates', () => {
@@ -343,5 +345,54 @@ describe('tracking the history of a field', () => {
     });
     // У поля, которое отслеживать нельзя, флажка нет — и в запрос он не попадает.
     expect(fieldChanges(rollup, { ...fieldForm(rollup), trackHistory: true }).changes).toEqual({});
+  });
+});
+
+describe('the Searchable box of a field', () => {
+  it('is offered for text and text area fields, own and standard ones', () => {
+    expect(fieldAbilities(field('code', 'text')).search).toBe(true);
+    expect(fieldAbilities(field('notes', 'textarea')).search).toBe(true);
+    const phone = field('phone', 'text', { custom: false });
+    expect(fieldAbilities(phone).search).toBe(true);
+    expect(fieldAbilities(phone).note).toBe(
+      'A standard field: its label, history tracking and search can be changed, and it cannot be deleted.',
+    );
+    expect(searchOption(phone)).toEqual({ locked: false, hint: expect.stringMatching(/Global search/) });
+  });
+
+  it('is not offered for other types and for system fields', () => {
+    for (const type of ['integer', 'decimal', 'checkbox', 'date', 'datetime', 'picklist', 'multipicklist', 'lookup'] as const) {
+      expect(fieldAbilities(field('f', type)).search, type).toBe(false);
+      expect(searchOption(field('f', type)), type).toBeNull();
+    }
+    const system = field('external_key', 'text', { system: true, custom: false });
+    expect(fieldAbilities(system).search).toBe(false);
+    expect(searchOption(system)).toBeNull();
+    expect(fieldAbilities(system).note).toBe('A system field: only its label and history tracking can be changed.');
+  });
+
+  it('is shown ticked and locked on Name, which is always searched', () => {
+    const name = field('name', 'text', { system: true, custom: false, searchable: true });
+    expect(searchOption(name)).toEqual({ locked: true, hint: 'Name is always searched.' });
+    const number = field('name', 'autonumber', { system: true, custom: false, read_only: true, searchable: true });
+    expect(searchOption(number)?.locked).toBe(true);
+    // Флажок Name в запрос не попадает, даже если форму подменили.
+    expect(fieldChanges(name, { ...fieldForm(name), searchable: false }).changes).toEqual({});
+  });
+
+  it('sends the box only when it changes, alone or with other changes', () => {
+    const phone = field('phone', 'text', { custom: false, label: 'Phone' });
+    expect(fieldForm(phone).searchable).toBe(false);
+    expect(fieldChanges(phone, fieldForm(phone)).changes).toEqual({});
+    expect(fieldChanges(phone, { ...fieldForm(phone), searchable: true }).changes).toEqual({ searchable: true });
+    const searched = field('code', 'text', { label: 'Code', length: 20, searchable: true });
+    expect(fieldForm(searched).searchable).toBe(true);
+    expect(fieldChanges(searched, { ...fieldForm(searched), searchable: false, label: 'Code 2' }).changes).toEqual({
+      label: 'Code 2',
+      searchable: false,
+    });
+    // У поля, где флажка нет, он в запрос не попадает.
+    const amount = field('amount', 'decimal', { precision: 10, scale: 2 });
+    expect(fieldChanges(amount, { ...fieldForm(amount), searchable: true }).changes).toEqual({});
   });
 });
