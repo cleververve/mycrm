@@ -284,6 +284,8 @@ function RecordView({
     setInitial(fresh);
     setValues(fresh);
     setError(null);
+    // Правка размонтирует списки: после неё (Cancel, Save) грузится только открытая вкладка.
+    setVisitedTabs(new Set());
     setEditing(true);
   };
 
@@ -331,9 +333,6 @@ function RecordView({
       if (record) {
         onSaved(saved, savedNames);
         setEditing(false);
-        // Сохранённая запись — списки и история заново: сейчас на открытых
-        // вкладках, на остальных — когда их откроют.
-        setVisitedTabs(new Set());
       } else {
         navigate(`/o/${object}/${saved.id}`, { replace: true });
       }

@@ -31,7 +31,8 @@ $$;
 
 -- ---------------------------------------------------------------------------
 -- Новая связь: её список встаёт сразу за последним при обходе списком, в тот же
--- контейнер (область или вкладку). Списков нет — в первый набор вкладок, если в
+-- контейнер (область или вкладку). Списков нет, но есть History — сразу перед
+-- ним, в его контейнер. Нет и History — в первый набор вкладок, если в
 -- нём меньше 20 вкладок, добавляется вкладка Related (id related, занят —
 -- related-2, related-3…); наборов нет или в первом уже 20 вкладок — список в
 -- конец main. На странице уже 50 списков — ничего не добавляется. Форме
@@ -72,6 +73,12 @@ BEGIN
      LIMIT 1;
     IF v_path IS NOT NULL THEN
         v_page := jsonb_insert(v_page, v_path, v_list, true);
+    ELSIF (SELECT b.path FROM crm.page_blocks(v_page) b WHERE b.block ->> 'type' = 'history'
+            ORDER BY b.n LIMIT 1) IS NOT NULL THEN
+        -- Связанных списков нет, но есть History: список встаёт сразу перед ним.
+        SELECT b.path INTO v_path FROM crm.page_blocks(v_page) b
+         WHERE b.block ->> 'type' = 'history' ORDER BY b.n LIMIT 1;
+        v_page := jsonb_insert(v_page, v_path, v_list, false);
     ELSE
         SELECT b.path || 'tabs'::text INTO v_path
           FROM crm.page_blocks(v_page) b

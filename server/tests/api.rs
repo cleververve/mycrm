@@ -3101,6 +3101,81 @@ async fn new_relationship_respects_the_tab_limit(db: PgPool) {
                                 "columns": null, "sort": "created_date", "rows": 10, "visibility": null }));
 }
 
+/// Новая связь на странице без связанных списков, но с History: список встаёт сразу
+/// перед History, в его контейнер — и в main, и на вкладке; вкладка Related не заводится (MC-9).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn new_relationship_lands_before_history_when_no_lists(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let path = "objects/account/layout";
+    item_with_lookups(&u, 0).await;
+
+    u.ok("root", "PUT", path, one_column(json!([section_with("Main", "name"), { "type": "history" },
+                                                section_with("After", "phone")]))).await;
+    add_item_lookup(&u, 0).await;
+    let layout = u.ok("root", "GET", path, None).await["layout"].clone();
+    assert_eq!(outline(&layout), "main: S(Main) L(item.a0) H S(After)");
+
+    let body = json!({ "page": { "template": "one_column", "regions": { "main": [
+        { "type": "tabs", "default": "details", "tabs": [
+            { "id": "details", "label": "Details", "blocks": [section_with("Main", "name")] },
+            { "id": "log", "label": "Log", "blocks": [section_with("Top", "phone"), { "type": "history" }] },
+        ] }] } } });
+    u.ok("root", "PUT", path, Some(body)).await;
+    add_item_lookup(&u, 1).await;
+    let layout = u.ok("root", "GET", path, None).await["layout"].clone();
+    assert_eq!(outline(&layout), "main: T[details](details: S(Main); log: S(Top); L(item.a1); H)");
+    form_still_saves(&u, "account").await;
+}
+
+/// Первый набор вкладок полон, на странице есть второй набор, списков нет: список уходит
+/// в конец main, а не во второй набор (MC-9).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn new_relationship_ignores_the_second_tab_set(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let path = "objects/account/layout";
+    item_with_lookups(&u, 0).await;
+    let tabs = |prefix: &str, count: usize| {
+        let tabs: Vec<Value> = (0..count)
+            .map(|n| json!({ "id": format!("{prefix}{n}"), "label": format!("T{n}"),
+                             "blocks": [{ "type": "section", "label": format!("S{n}"), "fields": [] }] }))
+            .collect();
+        json!({ "type": "tabs", "default": null, "tabs": tabs })
+    };
+    u.ok("root", "PUT", path, one_column(json!([tabs("a", 20), tabs("b", 2)]))).await;
+    add_item_lookup(&u, 0).await;
+    let page = form_still_saves(&u, "account").await;
+    let main = page["regions"]["main"].as_array().unwrap();
+    assert_eq!(main.len(), 3, "{page}");
+    assert_eq!(main[0]["tabs"].as_array().unwrap().len(), 20);
+    assert_eq!(main[1]["tabs"].as_array().unwrap().len(), 2);
+    assert_eq!(main[2]["field"], "a0");
+}
+
+/// Граница предела со списком History: 48 списков и History — новая связь встаёт (итого 50),
+/// следующая — нет (MC-9).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn new_relationship_limit_boundary_with_history(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let path = "objects/account/layout";
+    item_with_lookups(&u, 48).await;
+    let lists = |page: &Value| {
+        page_blocks(&json!({ "page": page })).iter().filter(|b| b["type"] != "section").count()
+    };
+    let mut blocks = item_lists(0, 48);
+    blocks.push(json!({ "type": "history" }));
+    u.ok("root", "PUT", path, one_column(json!(blocks))).await;
+
+    add_item_lookup(&u, 48).await;
+    let page = form_still_saves(&u, "account").await;
+    assert_eq!(lists(&page), 50);
+    assert!(page.to_string().contains("\"a48\""), "{page}");
+
+    add_item_lookup(&u, 49).await;
+    let page = form_still_saves(&u, "account").await;
+    assert_eq!(lists(&page), 50);
+    assert!(!page.to_string().contains("\"a49\""), "{page}");
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn invalid_writes_are_rejected(db: PgPool) {
     let app = test_app(&db).await;
