@@ -154,4 +154,12 @@ describe('loading more history', () => {
     expect(last.rows.map((r) => r.id)).toEqual([4, 3, 2, 1]);
     expect(hasMoreHistory(last)).toBe(false);
   });
+
+  it('does not put events newer than the shown ones at the bottom', () => {
+    const first = firstHistory({ total: 4, rows: rows([4, 3]) });
+    // Одно сохранение добавило шесть событий: со сдвигом 2 приходят новые 8 и 7.
+    const second = withMoreHistory(first, { total: 10, rows: rows([8, 7]) });
+    expect(second.rows.map((r) => r.id)).toEqual([4, 3]);
+    expect(second.next).toBe(4);
+  });
 });

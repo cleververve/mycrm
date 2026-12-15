@@ -52,7 +52,7 @@ export function HistoryList({ block, describe, record }: Props) {
       pending.current = null;
       setMore({ busy: false, error: null });
     },
-    [object, record, block.rows],
+    [object, record, block.rows, describe.fields],
   );
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
@@ -122,7 +122,7 @@ export function HistoryList({ block, describe, record }: Props) {
       {hasMoreHistory(shown) && (
         <p className="hint">
           Showing {shown.rows.length} of {shown.total}.{' '}
-          <button type="button" className="link" disabled={more.busy} onClick={() => void showMore()}>
+          <button type="button" className="link" disabled={more.busy || loaded.loading} onClick={() => void showMore()}>
             {more.busy ? 'Loading…' : 'Show more'}
           </button>
         </p>

@@ -208,13 +208,10 @@ export function pageHistory(page: RecordPageLayout): HistoryBlock[] {
 }
 
 /**
- * Предлагать ли History в «+ Related list»: его ещё нет на странице, и у объекта
- * отслеживается хоть одно поле. Стоящий блок остаётся и без отмеченных полей.
+ * Предлагать ли History в «+ Related list»: его ещё нет на странице. Отмеченные поля
+ * не нужны — записанная раньше история остаётся видна и после того, как флажки сняли.
  */
-export const canAddHistory = (
-  page: RecordPageLayout,
-  fields: readonly FieldMeta[],
-) => tracksHistory(fields) && pageHistory(page).length === 0;
+export const canAddHistory = (page: RecordPageLayout) => pageHistory(page).length === 0;
 
 export function pageTabSets(page: RecordPageLayout): TabsBlock[] {
   return REGION_ORDER.flatMap((region) =>

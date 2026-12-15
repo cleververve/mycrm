@@ -153,7 +153,7 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
   const missing = missingRequired(describe, layout);
   const unusedLists = unusedRelationships(describe, pageLists(page));
   const tracked = tracksHistory(describe.fields);
-  const historyAddable = canAddHistory(page, describe.fields);
+  const historyAddable = canAddHistory(page);
   const containers = pageContainers(page);
   const containerLabel = (c: Container) =>
     containers.find((other) => sameContainer(other.container, c))?.label ?? REGION_LABELS[c.region];

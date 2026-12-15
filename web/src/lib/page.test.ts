@@ -1171,13 +1171,11 @@ describe("the History block", () => {
     expect(pageProblem(standardPage(note))).toBeNull();
   });
 
-  it("is offered to add while it is not on the page and a field tracks history", () => {
-    const fields = tracked(ACCOUNT).fields;
-    expect(canAddHistory(PAGE, fields)).toBe(true);
-    expect(canAddHistory(PAGE, ACCOUNT.fields)).toBe(false);
+  it("is offered to add while it is not on the page, even with no field tracked now", () => {
+    expect(canAddHistory(PAGE)).toBe(true);
     const placed = insertBlock(PAGE, info, history());
-    expect(canAddHistory(placed, fields)).toBe(false);
-    expect(canAddHistory(removeBlock(placed, info, 2), fields)).toBe(true);
+    expect(canAddHistory(placed)).toBe(false);
+    expect(canAddHistory(removeBlock(placed, info, 2))).toBe(true);
   });
 
   it("is inserted, moved and removed like a related list", () => {

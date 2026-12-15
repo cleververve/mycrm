@@ -119,12 +119,14 @@ export const firstHistory = (page: HistoryPage): ShownHistory => ({
 /**
  * История после «Show more». Пока её листают, у записи могут появиться новые
  * события: они встают сверху и сдвигают остальные, поэтому часть догруженных
- * строк уже показана — повторы отбрасываются по `id`.
+ * строк уже показана, а часть — новее показанных. Догружаются только строки старше
+ * последней показанной (порядок — `id` по убыванию): новые события увидят, перечитав
+ * карточку, а не внизу списка.
  */
 export function withMoreHistory(shown: ShownHistory, page: HistoryPage): ShownHistory {
-  const seen = new Set(shown.rows.map((r) => r.id));
+  const last = shown.rows.at(-1)?.id ?? Infinity;
   return {
-    rows: [...shown.rows, ...page.rows.filter((r) => !seen.has(r.id))],
+    rows: [...shown.rows, ...page.rows.filter((r) => r.id < last)],
     total: page.total,
     next: shown.next + page.rows.length,
   };
