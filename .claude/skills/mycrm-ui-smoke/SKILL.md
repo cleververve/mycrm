@@ -38,7 +38,11 @@ description: Живая проверка интерфейса mycrm без бр�
 `api(method, '/objects/…', body)` → `{status, body}` (тело текстом), `errors()` — консоль без шума Vite.
 
 - Вход — `fetch('/api/auth/login')` из страницы (cookie сессионная: вход в начале КАЖДОГО сценария).
-- Записи: `GET /api/records/<object>?limit=50` → `records[].id/name`. Форма объекта: `GET|PUT|DELETE /api/objects/<object>/layout`.
+- Записи: `GET /api/records/<object>?limit=50` → `records[].id/name`. Форма объекта: `GET|PUT|DELETE /api/objects/<object>/layout`
+  (PUT — тело `{page}`, GET отдаёт `{layout: null | {page, …}}`; снимок «до» — сохранить и вернуть в `finally`:
+  был `null` → `DELETE`). Describe объекта — `GET /api/objects/<object>` (не `/describe`); свойство поля —
+  `PATCH /api/objects/<object>/fields/<field>` (`{track_history}`, `{searchable}`); история записи —
+  `GET /api/records/<object>/<id>/history`; поиск — `GET /api/search?q=`.
 - Временный триггер (таблица триггеров пуста у всех стандартных объектов): `POST /api/objects/<object>/triggers`
   `{label, active, timing:'before', events:['insert'], order, source:'// smoke'}` → 201 `{id}`; `import`/`export` в
   `source` → 400 `invalid_script`. Удалить в `finally`: `DELETE …/triggers/<id>` → 204.
@@ -52,12 +56,24 @@ description: Живая проверка интерфейса mycrm без бр�
 - Редактор формы (`/setup/<object>/form`): ручка `.drag-handle` внутри `[data-drag-field]`, `.layout-block-bar`,
   `.layout-tabs > .layout-tab`, `.layout-palette-list li`; цели и их атрибуты — `docs/layout-drag.md`. Во время жеста
   есть `.drag-ghost` и `.drop-line` (над палитрой линии нет — подсветка `.palette-target`). Сохранение — кнопка Save.
+- Панель поля в настройке объекта (`/setup/<object>`): кнопка Edit внутри `[role=row][data-id=<поле>]`; флажки —
+  `#edit-<поле>-history` (`[data-track-history]`), `#edit-<поле>-searchable` (`[data-searchable]`); сохранение —
+  `button[type=submit]` («Save field», не «Save»).
+- Карточка History: `[data-history]`, строки `tr[data-history-event=created|changed|deleted|restored]`, кнопка «Show
+  more»; на стандартной форме она на вкладке Related (`h.tab(/Related/)`). В редакторе формы — опция `History` в
+  `select[aria-label^="Add a related list"]`, удаление — кнопка `aria-label="Remove related list History"`.
+- Глобальный поиск (шапка `header.topbar`, прокручивается `.content-body`): `input[type=search][aria-label="Search
+  records"]`; вводить настоящими клавишами `b.type(...)` после `b.click(...)`, ответ ~250 мс задержки + запрос —
+  ждать ~900 мс; список `.global-search-popup`, строки `[role=option]`, выбранная — `aria-activedescendant` поля.
+  Прокрутку выбора проверять на низком окне (высота 450): иначе все строки влезают и `scrollTop` всегда 0.
 - Ширина: `Emulation.setDeviceMetricsOverride` (узкий экран — < 900px).
 - Ширины грида: горизонтальная прокрутка — `.dg-virtualScroller` с `scrollWidth > clientWidth` (у
   `.dg-virtualScrollerRenderZone` `clientWidth` 0 — ложное срабатывание); обрезанный заголовок —
-  `.dg-columnHeaderTitle` с `scrollWidth > clientWidth`. Проверять на 1300 и 1200px после любой смены колонок:
-  в карточке настройки объекта при окне 1200px гриду остаётся ~900px — сумма min-ширин колонок ≤ ~870
-  (2026-12-15: таблица правил с 930 прокручивалась вбок).
+  `.dg-columnHeaderTitle` с `scrollWidth > clientWidth` — НЕ ловит «Requir…» в заголовке колонки фиксированной
+  ширины (2026-12-15): заголовки смотреть ещё и на снимке. Проверять на 1300 и 1200px после любой смены колонок:
+  ширина грида таблицы полей (`.dg-virtualScroller` `clientWidth`) — 1016 / 1001 / 901 px при окне 1440 / 1300 /
+  1200 (содержимое не растёт шире ~1000), так что сумма min-ширин колонок ≤ ~900 (2026-12-15: таблица правил с
+  930 и таблица полей с 1110 прокручивались вбок; «Required» с меню и сортировкой — не уже 130 px).
 
 ## Грабли
 
