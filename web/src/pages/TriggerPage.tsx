@@ -74,6 +74,8 @@ interface FormProps {
 function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
   const { objects } = useObjects();
   const [draft, setDraft] = useState<TriggerInput>(() => saved ?? newTrigger());
+  /** Меняется, когда смена вида подставляет другую заготовку кода. */
+  const [editorKey, setEditorKey] = useState(0);
   const [order, setOrder] = useState(String(draft.order));
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -207,7 +209,12 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
             id="trigger-scope"
             value={draft.scope}
             aria-invalid={fieldError === 'scope'}
-            onChange={(e) => setDraft((current) => withScope(current, e.target.value as TriggerScope))}
+            onChange={(e) => {
+              const next = withScope(draft, e.target.value as TriggerScope);
+              // Редактор кода ведёт текст сам: новую заготовку он покажет только новым экземпляром.
+              if (next.source !== draft.source) setEditorKey((key) => key + 1);
+              setDraft(next);
+            }}
           >
             {TRIGGER_SCOPES.map(({ value, label }) => (
               <option key={value} value={value}>
@@ -266,6 +273,7 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
       <section className="card">
         <h2>Code</h2>
         <CodeEditor
+          key={editorKey}
           initial={draft.source}
           vocabulary={vocabulary}
           error={codeError}

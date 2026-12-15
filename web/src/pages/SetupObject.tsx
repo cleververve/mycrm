@@ -275,7 +275,7 @@ function triggerColumns(object: string): SetupColumn<Trigger>[] {
     {
       field: 'label',
       headerName: 'Name',
-      width: 220,
+      width: 170,
       rowHeader: true,
       hideable: false,
       renderCell: ({ row }) => <Link to={`/setup/${object}/triggers/${row.id}`}>{row.label}</Link>,
@@ -284,7 +284,7 @@ function triggerColumns(object: string): SetupColumn<Trigger>[] {
       field: 'timing',
       headerName: 'When',
       flex: 1,
-      minWidth: 220,
+      minWidth: 170,
       // Поиск находит и метку пакетного триггера.
       valueGetter: (_, trigger) => `${triggerMoment(trigger)}${trigger.scope === 'batch' ? ' Batch' : ''}`,
       renderCell: ({ row }) => (
@@ -299,16 +299,16 @@ function triggerColumns(object: string): SetupColumn<Trigger>[] {
         </>
       ),
     },
-    { field: 'order', headerName: 'Order', width: 100, type: 'number' },
+    { field: 'order', headerName: 'Order', width: 110, type: 'number' },
     {
       field: 'last_modified_date',
       headerName: 'Last modified',
-      width: 180,
+      width: 160,
       type: 'dateTime',
       valueGetter: (value: string) => new Date(value),
       valueFormatter: (value: unknown) => formatDateTime(value),
     },
-    { field: 'last_modified_by', headerName: 'Modified by', width: 160 },
+    { field: 'last_modified_by', headerName: 'Modified by', width: 150 },
     {
       field: 'active',
       headerName: 'Status',
