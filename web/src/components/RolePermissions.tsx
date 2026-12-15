@@ -84,8 +84,8 @@ export function RolePermissions({ roleId }: { roleId: string }) {
         </tbody>
       </table>
       <p className="hint">
-        “View all” and “Modify all” cover records of other users whatever the last column says. Details of another
-        object follow their master record. Changes apply to everyone with this role at once.
+        “View all” and “Modify all” cover records of other users whatever the last column says. Managers have the owner's access to records of their subordinates. Details of
+        another object follow their master record. Changes apply to everyone with this role at once.
       </p>
       {draft && (
         <div className="form-actions">

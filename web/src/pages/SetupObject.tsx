@@ -466,6 +466,8 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
         What a user can do with {describe.label} records at all is set in their <Link to="/o/role">role</Link>.
         {describe.sharing !== 'master' &&
           ' “View all” and “Modify all” in a role open the records of other users regardless of this setting.'}
+        {' '}
+        Managers have the owner's access to records of their subordinates.
       </p>
     </section>
   );

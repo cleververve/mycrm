@@ -6352,6 +6352,47 @@ async fn managers_reach_records_of_their_subordinates(db: PgPool) {
     assert!(u.listed("lead", "opportunity_product").await.is_empty());
 }
 
+/// Связи записей подчинённых: колонка связанной записи, импорт и дочерние записи master-detail.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn managers_reach_related_records_of_their_subordinates(db: PgPool) {
+    let u = Users::new(&db, &["root", "lead", "dana", "eve"]).await;
+    for (who, manager) in [("dana", "lead"), ("eve", "lead")] {
+        assert_eq!(set_manager(&u, who, Some(manager)).await.0, StatusCode::OK);
+    }
+    u.share("account", "private").await;
+    u.share("opportunity", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    u.create("root", "contact", json!({ "last_name": "Lee", "account_id": acme })).await;
+
+    // Колонка связанной записи: руководителю значение видно, коллеге — пусто.
+    let list = "records/contact?include=account_id.name";
+    let body = u.ok("lead", "GET", list, None).await;
+    assert_eq!(body["records"][0]["account_id.name"], "Acme", "{body}");
+    let body = u.ok("eve", "GET", list, None).await;
+    assert_eq!(body["records"][0]["account_id.name"], Value::Null, "{body}");
+
+    // Импорт не администратором: ссылка на запись подчинённого.
+    let rows = || json!([{ "last_name": "Kim", "account_id": acme }]);
+    let results = import(&u, "lead", "contact", "insert", rows()).await;
+    assert_eq!(results[0]["action"], "created", "{:?}", results[0]);
+    let results = import(&u, "eve", "contact", "insert", rows()).await;
+    assert_eq!(row_error(&results[0]), ("invalid_reference", "account_id"));
+
+    // Дочерняя запись под главной записью подчинённого: проверка ссылки с правом Edit.
+    let product = u.create("root", "product", json!({ "name": "Gadget" })).await;
+    let book = u.create("root", "pricebook", json!({ "name": "Retail" })).await;
+    let entry = u
+        .create("root", "pricebook_entry", json!({ "pricebook_id": book, "product_id": product, "unit_price": 10 }))
+        .await;
+    let deal = u
+        .create("dana", "opportunity", json!({ "name": "Deal", "stage": "Prospecting", "close_date": "2027-01-01" }))
+        .await;
+    let line = || Some(json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": 1 }));
+    u.ok("lead", "POST", "records/opportunity_product", line()).await;
+    let (status, answer) = u.call("eve", "POST", "records/opportunity_product", line()).await;
+    assert!(status.is_client_error(), "{status} {answer}");
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn managers_change_subordinates_records_as_their_role_allows(db: PgPool) {
     let u = Users::new(&db, &["root", "lead", "dana", "eve"]).await;
@@ -6469,7 +6510,8 @@ async fn manager_cycles_are_refused(db: PgPool) {
             break;
         }
         polls += 1;
-        assert!(polls < 100_000, "the second change neither waits nor finishes");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(polls < 2_000, "the second change neither waits nor finishes");
     }
     first.commit().await.unwrap();
     let error = second.await.unwrap().expect_err("the second change closes a cycle");

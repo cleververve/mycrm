@@ -38,6 +38,15 @@ $$;
 -- HINT — код ошибки API, COLUMN — поле (server/src/error.rs).
 -- ---------------------------------------------------------------------------
 
+-- Одна блокировка на все смены руководителей. Её зовут триггер и импорт
+-- пользователей: импорт берёт её до первой строки, чтобы два импорта не
+-- сошлись крест-накрест (строка уже заблокирована, блокировка — нет) и не
+-- получили взаимоблокировку.
+CREATE FUNCTION crm.lock_manager_hierarchy() RETURNS void
+LANGUAGE sql AS $$
+    SELECT pg_advisory_xact_lock(hashtext('crm.app_user.manager_id'))
+$$;
+
 CREATE FUNCTION crm.tg_manager_cycle() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -45,7 +54,7 @@ BEGIN
        OR (TG_OP = 'UPDATE' AND NEW.manager_id IS NOT DISTINCT FROM OLD.manager_id) THEN
         RETURN NEW;
     END IF;
-    PERFORM pg_advisory_xact_lock(hashtext('crm.app_user.manager_id'));
+    PERFORM crm.lock_manager_hierarchy();
     IF EXISTS (WITH RECURSIVE up (id) AS (
                    SELECT NEW.manager_id
                    UNION

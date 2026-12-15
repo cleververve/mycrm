@@ -109,6 +109,10 @@ pub async fn import(
     let fields: HashMap<String, ImportField> = fields.into_iter().map(|f| (f.name.clone(), f)).collect();
     check_columns(&body.rows, &fields, mode)?;
 
+    // Смены руководителей идут под одной блокировкой; импорт берёт её заранее, до блокировок строк.
+    if object == "app_user" && body.rows.iter().any(|r| r.contains_key("manager_id")) {
+        sqlx::query("SELECT crm.lock_manager_hierarchy()").execute(&mut *tx).await?;
+    }
     let mut ctx = Context { user: &user, access: &access, obj: &obj, fields, mode, time_zone, names: HashMap::new() };
     let mut results = Vec::with_capacity(body.rows.len());
     for row in &body.rows {
