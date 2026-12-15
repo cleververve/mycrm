@@ -5367,3 +5367,426 @@ async fn fields_used_by_validation_rules_are_kept(db: PgPool) {
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.validation_rule").fetch_one(&db).await.unwrap();
     assert_eq!(left, 0);
 }
+
+// ---------------------------------------------------------------------------
+// История полей (docs/field-history.md)
+// ---------------------------------------------------------------------------
+
+/// Отмечает поле для истории или снимает отметку; возвращает описание объекта.
+async fn track(u: &Users, object: &str, field: &str, on: bool) -> Value {
+    u.ok("root", "PATCH", &format!("objects/{object}/fields/{field}"), Some(json!({ "track_history": on }))).await
+}
+
+/// Стоит ли на таблице объекта триггер истории.
+async fn history_trigger(db: &PgPool, object: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = ('crm.' || $1)::regclass AND tgname = '_field_history')",
+    )
+    .bind(object)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// Сколько строк истории у записи; без Id — у всех записей.
+async fn history_rows(db: &PgPool, id: Option<&str>) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM crm.field_history WHERE $1::text IS NULL OR record_id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+/// История записи глазами root, новые сверху: `created`, `changed qty: 1 -> 2` и т. п.
+async fn history(u: &Users, object: &str, id: &str) -> Vec<String> {
+    let answer = u.ok("root", "GET", &format!("records/{object}/{id}/history?limit=200"), None).await;
+    let rows = answer["rows"].as_array().unwrap();
+    assert_eq!(answer["total"], rows.len(), "{answer}");
+    rows.iter()
+        .map(|r| match r["event"].as_str().unwrap() {
+            "changed" => format!("changed {}: {} -> {}", r["field"].as_str().unwrap(), r["old"], r["new"]),
+            event => {
+                assert_eq!((&r["field"], &r["old"], &r["new"]), (&Value::Null, &Value::Null, &Value::Null), "{r}");
+                event.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Ответ истории как есть, текстом, и его `Content-Type`.
+async fn history_text(u: &Users, object: &str, id: &str) -> (String, String) {
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/api/records/{object}/{id}/history"))
+        .header("cookie", &u.cookies["root"])
+        .body(Body::empty())
+        .unwrap();
+    let response = u.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response.headers()["content-type"].to_str().unwrap().to_string();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (String::from_utf8(bytes.to_vec()).unwrap(), content_type)
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_history_is_chosen_per_field(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    // Пока ничего не отмечено, триггера нет и история не пишется.
+    let g = u.create("root", "gizmo", json!({ "name": "G", "qty": 1 })).await;
+    u.ok("root", "PATCH", &format!("records/gizmo/{g}"), Some(json!({ "qty": 2 }))).await;
+    assert!(!history_trigger(&db, "gizmo").await);
+    assert_eq!(history_rows(&db, None).await, 0);
+    assert!(history(&u, "gizmo", &g).await.is_empty());
+
+    let described = track(&u, "gizmo", "qty", true).await;
+    assert_eq!(field(&described, "qty")["track_history"], true);
+    assert_eq!(field(&described, "price")["track_history"], false);
+    assert!(history_trigger(&db, "gizmo").await);
+    // Повтор ничего не меняет.
+    track(&u, "gizmo", "qty", true).await;
+    let body = || Some(json!({ "track_history": true }));
+    u.refused("dana", "PATCH", "objects/gizmo/fields/price", body(), "forbidden").await;
+
+    // Значения, которые ставит система или считает база, не отслеживаются.
+    for (object, name) in [("gizmo", "id"), ("gizmo", "created_date"), ("gizmo", "is_deleted"),
+                           ("gizmo", "last_modified_by_id"), ("contact", "name")] {
+        let path = format!("objects/{object}/fields/{name}");
+        assert_eq!(u.refused("root", "PATCH", &path, body(), "not_trackable").await, "track_history", "{object}.{name}");
+    }
+    u.ok("root", "POST", "objects", Some(json!({ "name": "part", "label": "Part" }))).await;
+    let master = json!({ "name": "gizmo_id", "type": "masterdetail", "label": "Gizmo", "references": "gizmo" });
+    u.ok("root", "POST", "objects/part/fields", Some(master)).await;
+    let rollup = json!({ "name": "parts", "type": "rollup", "label": "Parts", "rollup": { "object": "part", "function": "count" } });
+    u.ok("root", "POST", "objects/gizmo/fields", Some(rollup)).await;
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/parts", body(), "not_trackable").await;
+    assert_eq!(message, "field \"Parts\" cannot track history: it is a roll-up summary field");
+
+    // Стандартные поля — можно, и вместе с подписью.
+    let changes = json!({ "label": "Main Phone", "track_history": true });
+    let described = u.ok("root", "PATCH", "objects/account/fields/phone", Some(changes)).await;
+    assert_eq!((&field(&described, "phone")["label"], &field(&described, "phone")["track_history"]),
+               (&json!("Main Phone"), &json!(true)));
+    for name in ["name", "owner_id"] {
+        assert_eq!(field(&track(&u, "account", name, true).await, name)["track_history"], true);
+    }
+    // Чего у стандартного поля менять нельзя, то не меняется и вместе с флажком.
+    let changes = json!({ "required": true, "track_history": false });
+    u.refused("root", "PATCH", "objects/account/fields/phone", Some(changes), "rejected").await;
+    assert_eq!(field(&u.ok("root", "GET", "objects/account", None).await, "phone")["track_history"], true);
+
+    // Не больше 20 полей на объект.
+    for n in 1..=11 {
+        let body = json!({ "name": format!("f{n}"), "type": "text", "label": format!("F{n}") });
+        u.ok("root", "POST", "objects/gizmo/fields", Some(body)).await;
+    }
+    let mut names: Vec<String> =
+        ["name", "price", "active", "made", "seen", "kind", "tags", "account_id", "code"].map(String::from).into();
+    names.extend((1..=10).map(|n| format!("f{n}")));
+    for name in &names {
+        track(&u, "gizmo", name, true).await;
+    }
+    let message = refusal(&u, "root", "PATCH", "objects/gizmo/fields/f11", body(), "history_limit").await;
+    assert_eq!(message, "at most 20 fields of an object can track history");
+    track(&u, "gizmo", "f10", false).await;
+    track(&u, "gizmo", "f11", true).await;
+
+    // Снят последний флажок — триггера больше нет.
+    names.retain(|name| name != "f10");
+    names.extend(["qty".to_string(), "f11".to_string()]);
+    for name in &names {
+        track(&u, "gizmo", name, false).await;
+    }
+    let described = u.ok("root", "GET", "objects/gizmo", None).await;
+    assert!(described["fields"].as_array().unwrap().iter().all(|f| f["track_history"] == false), "{described}");
+    assert!(!history_trigger(&db, "gizmo").await);
+    let before = history_rows(&db, None).await;
+    u.create("root", "gizmo", json!({ "name": "Quiet" })).await;
+    assert_eq!(history_rows(&db, None).await, before);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_history_follows_every_way_of_saving(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    for name in ["qty", "tags", "account_id"] {
+        track(&u, "gizmo", name, true).await;
+    }
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let g = u.create("root", "gizmo", json!({ "name": "G", "qty": 1, "tags": ["a"] })).await;
+    let path = format!("records/gizmo/{g}");
+    assert_eq!(history(&u, "gizmo", &g).await, ["created"]);
+
+    // Неотмеченные поля и то же значение не пишутся; правки одного сохранения — в порядке полей.
+    u.ok("root", "PATCH", &path, Some(json!({ "name": "G2", "price": 3, "qty": 2, "tags": ["a", "b"] }))).await;
+    u.ok("root", "PATCH", &path, Some(json!({ "qty": 2, "tags": ["a", "b"], "code": "X" }))).await;
+    u.ok("root", "PATCH", &path, Some(json!({ "account_id": acme }))).await;
+    assert_eq!(history(&u, "gizmo", &g).await, [
+        format!("changed account_id: null -> \"{acme}\""),
+        "changed qty: 1 -> 2".to_string(),
+        "changed tags: [\"a\"] -> [\"a\",\"b\"]".to_string(),
+        "created".to_string(),
+    ]);
+    let answer = u.ok("root", "GET", &format!("{path}/history"), None).await;
+    assert_eq!(answer["rows"][0]["by"], json!({ "id": u.ids["root"], "name": "root" }));
+
+    // Импорт: принятая строка пишет историю, отклонённая — нет.
+    add_rule(&u, "gizmo", "Qty limit", json!([{ "field": "qty", "op": "gt", "value": 100 }]), "At most 100", Some("qty")).await;
+    let results = import(&u, "root", "gizmo", "upsert", json!([
+        { "id": g, "qty": "5" },
+        { "id": g, "qty": "500" },
+        { "name": "Too many", "qty": "500" },
+        { "name": "Imported", "qty": "6" },
+    ])).await;
+    assert_eq!(results[0]["action"], "updated", "{:?}", results[0]);
+    assert_eq!(row_error(&results[1]).0, "validation_failed");
+    assert_eq!(row_error(&results[2]).0, "validation_failed");
+    let imported = results[3]["id"].as_str().unwrap();
+    assert_eq!(history(&u, "gizmo", imported).await, ["created"]);
+    assert_eq!(history(&u, "gizmo", &g).await[0], "changed qty: 2 -> 5");
+    let created: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.field_history WHERE event = 'created'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(created, 2, "G and Imported");
+
+    // Правка из триггера другого объекта.
+    let source = format!("db.update('gizmo', '{g}', {{ qty: 7 }});");
+    add_trigger(&u, "account", "Touch the gizmo", "after update", &source).await;
+    u.ok("root", "PATCH", &format!("records/account/{acme}"), Some(json!({ "phone": "1" }))).await;
+    assert_eq!(history(&u, "gizmo", &g).await[0], "changed qty: 5 -> 7");
+    // Отказ правила откатывает и правку, и её историю.
+    let (status, _) = u.call("root", "PATCH", &path, Some(json!({ "qty": 700 }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(history(&u, "gizmo", &g).await.len(), 6);
+
+    // Снятый флажок останавливает запись, а записанное остаётся.
+    track(&u, "gizmo", "qty", false).await;
+    u.ok("root", "PATCH", &path, Some(json!({ "qty": 8 }))).await;
+    let seen = history(&u, "gizmo", &g).await;
+    assert_eq!(seen.len(), 6);
+    assert_eq!(seen[0], "changed qty: 5 -> 7");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_history_follows_the_recycle_bin(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Line")] {
+        u.ok("root", "POST", "objects", Some(json!({ "name": name, "label": label }))).await;
+    }
+    let master = json!({ "name": "invoice_id", "type": "masterdetail", "label": "Invoice", "references": "invoice" });
+    u.ok("root", "POST", "objects/invoice_line/fields", Some(master)).await;
+    track(&u, "invoice", "name", true).await;
+    track(&u, "invoice_line", "name", true).await;
+    let invoice = u.create("root", "invoice", json!({ "name": "Inv" })).await;
+    let line = u.create("root", "invoice_line", json!({ "name": "Line", "invoice_id": invoice })).await;
+
+    // Корзина и возвращение из неё, и каскадом у строки счёта.
+    u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
+    u.ok("root", "POST", &format!("records/invoice/{invoice}/undelete"), None).await;
+    assert_eq!(history(&u, "invoice", &invoice).await, ["restored", "deleted", "created"]);
+    assert_eq!(history(&u, "invoice_line", &line).await, ["restored", "deleted", "created"]);
+
+    // Окончательное удаление стирает историю записи и её строк.
+    u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
+    u.ok("root", "DELETE", &format!("records/invoice/{invoice}?permanent=true"), None).await;
+    assert_eq!(history_rows(&db, Some(&invoice)).await, 0);
+    assert_eq!(history_rows(&db, Some(&line)).await, 0);
+
+    // Очистка ссылки на удалённую насовсем запись — тоже изменение.
+    gizmo(&u).await;
+    track(&u, "gizmo", "account_id", true).await;
+    track(&u, "gizmo", "code", true).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let g = u.create("root", "gizmo", json!({ "name": "G", "account_id": acme, "code": "A" })).await;
+    u.ok("root", "PATCH", &format!("records/gizmo/{g}"), Some(json!({ "code": "B" }))).await;
+    u.ok("root", "DELETE", &format!("records/account/{acme}"), None).await;
+    u.ok("root", "DELETE", &format!("records/account/{acme}?permanent=true"), None).await;
+    assert_eq!(history(&u, "gizmo", &g).await, [
+        format!("changed account_id: \"{acme}\" -> null"),
+        "changed code: \"A\" -> \"B\"".to_string(),
+        "created".to_string(),
+    ]);
+
+    // Удалённое поле уносит свою историю; последнее отмеченное — и триггер.
+    u.ok("root", "DELETE", "objects/gizmo/fields/code", None).await;
+    assert_eq!(history(&u, "gizmo", &g).await.len(), 2);
+    assert!(history_trigger(&db, "gizmo").await);
+    u.ok("root", "DELETE", "objects/gizmo/fields/account_id", None).await;
+    assert_eq!(history(&u, "gizmo", &g).await, ["created"]);
+    assert!(!history_trigger(&db, "gizmo").await);
+
+    // Удалённый объект — всю.
+    track(&u, "gizmo", "qty", true).await;
+    u.create("root", "gizmo", json!({ "name": "G2" })).await;
+    let (status, _) = u.call("root", "DELETE", "objects/gizmo", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(history_rows(&db, None).await, 0);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_history_keeps_values_exact(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let big = json!({ "name": "big", "type": "decimal", "label": "Big", "precision": 18, "scale": 2 });
+    u.ok("root", "POST", "objects/gizmo/fields", Some(big)).await;
+    for name in ["big", "tags", "made", "active"] {
+        track(&u, "gizmo", name, true).await;
+    }
+    let g = u.create("root", "gizmo", json!({ "name": "G", "big": "1234567890123456.78", "tags": ["b"] })).await;
+    let changes = json!({ "big": "1234567890123456.79", "tags": ["a", "b"], "made": "2024-03-05", "active": true });
+    u.ok("root", "PATCH", &format!("records/gizmo/{g}"), Some(changes)).await;
+    let (text, content_type) = history_text(&u, "gizmo", &g).await;
+    assert_eq!(content_type, "application/json");
+    assert!(text.contains("\"new\": 1234567890123456.79"), "{text}");
+    assert!(text.contains("\"old\": 1234567890123456.78"), "{text}");
+    assert_eq!(history(&u, "gizmo", &g).await, [
+        "changed active: false -> true",
+        "changed made: null -> \"2024-03-05\"",
+        "changed tags: [\"b\"] -> [\"a\",\"b\"]",
+        "changed big: 1234567890123456.8 -> 1234567890123456.8",
+        "created",
+    ]);
+    // Правка другого поля длинное число не «меняет».
+    u.ok("root", "PATCH", &format!("records/gizmo/{g}"), Some(json!({ "name": "G2" }))).await;
+    assert_eq!(history(&u, "gizmo", &g).await.len(), 5);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_history_is_paged_and_follows_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "private").await;
+    track(&u, "account", "phone", true).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme", "phone": "0" })).await;
+    for n in 1..=12 {
+        u.ok("dana", "PATCH", &format!("records/account/{acme}"), Some(json!({ "phone": n.to_string() }))).await;
+    }
+    let path = format!("records/account/{acme}/history");
+
+    let page = u.ok("dana", "GET", &path, None).await;
+    assert_eq!(page["total"], 13);
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 10, "ten by default");
+    assert_eq!((&rows[0]["event"], &rows[0]["field"], &rows[0]["old"], &rows[0]["new"]),
+               (&json!("changed"), &json!("phone"), &json!("11"), &json!("12")));
+    assert_eq!(rows[0]["by"], json!({ "id": u.ids["dana"], "name": "dana" }));
+    assert!(rows[0]["date"].as_str().is_some(), "{}", rows[0]);
+    let ids: Vec<i64> = rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    assert!(ids.windows(2).all(|w| w[0] > w[1]), "newest first: {ids:?}");
+
+    let rest = u.ok("dana", "GET", &format!("{path}?offset=10&limit=10"), None).await;
+    assert_eq!(rest["total"], 13);
+    let rows = rest["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0]["id"].as_i64().unwrap() < ids[9]);
+    assert_eq!((&rows[2]["event"], &rows[2]["field"]), (&json!("created"), &Value::Null));
+    let far = u.ok("dana", "GET", &format!("{path}?offset=50&limit=200"), None).await;
+    assert_eq!(far, json!({ "total": 13, "rows": [] }));
+
+    for query in ["limit=0", "limit=201", "offset=-1"] {
+        u.refused("dana", "GET", &format!("{path}?{query}"), None, "invalid_parameter").await;
+    }
+    // Чужая закрытая запись и несуществующая неотличимы.
+    u.refused("eve", "GET", &path, None, "not_found").await;
+    u.refused("dana", "GET", "records/account/001000000000000XYZ/history", None, "not_found").await;
+    // Запись в корзине — как и сама карточка.
+    u.ok("dana", "DELETE", &format!("records/account/{acme}"), None).await;
+    u.refused("dana", "GET", &path, None, "not_found").await;
+    // Объект, который роль не читает.
+    u.give_role("eve", "Nothing", json!({})).await;
+    u.refused("eve", "GET", &path, None, "forbidden").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn history_block_on_forms(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    let path = "objects/gizmo/layout";
+    let section = json!({ "type": "section", "label": "Main", "fields": [{ "field": "name" }] });
+    let standard = json!({ "type": "history", "label": null, "rows": 10, "visibility": null });
+
+    // Стандартной форме блок не нужен: клиент покажет историю сам.
+    track(&u, "gizmo", "qty", true).await;
+    assert_eq!(u.ok("root", "GET", path, None).await, json!({ "layout": null }));
+    track(&u, "gizmo", "qty", false).await;
+
+    // Первое отмеченное поле ставит блок в конец main — один раз.
+    u.ok("root", "PUT", path, one_column(json!([section]))).await;
+    track(&u, "gizmo", "qty", true).await;
+    track(&u, "gizmo", "price", true).await;
+    let main = || async { u.ok("root", "GET", path, None).await["layout"]["page"]["regions"]["main"].clone() };
+    let types = |main: Value| main.as_array().unwrap().iter().map(|b| b["type"].clone()).collect::<Vec<_>>();
+    assert_eq!(types(main().await), ["section", "history"]);
+    assert_eq!(main().await[1], standard);
+    track(&u, "gizmo", "qty", false).await;
+    track(&u, "gizmo", "price", false).await;
+    track(&u, "gizmo", "qty", true).await;
+    assert_eq!(types(main().await), ["section", "history"]);
+
+    // Блок в области — с подписью, числом строк и условием.
+    let by_kind = json!({ "conditions": [{ "field": "kind", "op": "eq", "value": "a" }] });
+    let block = json!({ "type": "history", "label": "  Changes ", "rows": 5, "visibility": by_kind });
+    let saved = u.ok("root", "PUT", path, one_column(json!([section, block]))).await;
+    assert_eq!(saved["layout"]["page"]["regions"]["main"][1],
+               json!({ "type": "history", "label": "Changes", "rows": 5, "visibility": by_kind }));
+    let usage = u.ok("root", "GET", "objects/gizmo/fields/kind/usage", None).await;
+    assert_eq!(usage["layout"]["conditions"], 1, "{usage}");
+    // Удалённое поле уходит из условий блока.
+    u.ok("root", "DELETE", "objects/gizmo/fields/kind", None).await;
+    assert_eq!(main().await[1]["visibility"], Value::Null);
+
+    // Блок на вкладке, со значениями по умолчанию; страница из одной истории — тоже страница.
+    let tabs = |history: Value| json!({ "type": "tabs", "default": null, "tabs": [
+        { "id": "details", "label": "Details", "blocks": [section] },
+        { "id": "history", "label": "History", "blocks": [history] },
+    ] });
+    let saved = u.ok("root", "PUT", path, one_column(json!([tabs(json!({ "type": "history", "label": " " }))]))).await;
+    assert_eq!(saved["layout"]["page"]["regions"]["main"][0]["tabs"][1]["blocks"][0], standard);
+    u.ok("root", "PUT", path, one_column(json!([{ "type": "history" }]))).await;
+
+    // Негодные блоки.
+    let history = |extra: Value| {
+        let mut block = json!({ "type": "history" });
+        block.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        block
+    };
+    for (page, code) in [
+        (one_column(json!([section, history(json!({})), history(json!({}))])), "validation_failed"),
+        (one_column(json!([history(json!({})), tabs(history(json!({})))])), "validation_failed"),
+        (one_column(json!([history(json!({ "rows": 0 }))])), "validation_failed"),
+        (one_column(json!([history(json!({ "rows": 51 }))])), "validation_failed"),
+        (one_column(json!([history(json!({ "label": "x".repeat(81) }))])), "validation_failed"),
+        (one_column(json!([history(json!({ "object": "contact" }))])), "invalid_body"),
+        (one_column(json!([history(json!({ "visibility": { "conditions": [
+            { "field": "account_id.name", "op": "eq", "value": "A" }] } }))])), "invalid_filter"),
+    ] {
+        u.refused("root", "PUT", path, page.clone(), code).await;
+    }
+
+    // Читающий форму видит историю.
+    u.give_role("dana", "Gizmos", json!({ "gizmo": { "read": true } })).await;
+    let seen = u.ok("dana", "GET", path, None).await;
+    assert_eq!(seen["layout"]["page"]["regions"]["main"], json!([standard]));
+
+    // Есть связанные списки — блок встаёт к последнему из них.
+    let list = json!({ "type": "related_list", "object": "contact", "field": "account_id" });
+    let page = json!({ "page": { "template": "main_side", "regions": {
+        "main": [{ "type": "tabs", "default": "details", "tabs": [
+            { "id": "details", "label": "Details", "blocks": [section] },
+            { "id": "related", "label": "Related", "blocks": [list] },
+        ] }],
+        "side": [section_with("Side", "phone")],
+    } } });
+    u.ok("root", "PUT", "objects/account/layout", Some(page)).await;
+    track(&u, "account", "phone", true).await;
+    let layout = u.ok("root", "GET", "objects/account/layout", None).await;
+    let related = &layout["layout"]["page"]["regions"]["main"][0]["tabs"][1]["blocks"];
+    assert_eq!(related.as_array().unwrap().len(), 2, "{layout}");
+    assert_eq!(related[0]["type"], "related_list");
+    assert_eq!(related[1], standard);
+    assert_eq!(layout["layout"]["page"]["regions"]["side"].as_array().unwrap().len(), 1);
+}
+
+fn section_with(label: &str, field: &str) -> Value {
+    json!({ "type": "section", "label": label, "fields": [{ "field": field }] })
+}

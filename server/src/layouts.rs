@@ -20,8 +20,12 @@
 //!   дочернего объекта), `columns` и `sort` — поля дочернего объекта
 //!   (`columns: null` — стандартные колонки), а `visibility` — условия по
 //!   главной записи;
+//! - история записи `{"type": "history", "label", "rows", "visibility"}` —
+//!   связанный список History (`docs/field-history.md`): `label` — заголовок
+//!   (`null` — стандартный), `rows` — сколько событий показывать; не больше
+//!   одного на страницу, считается в предел связанных списков;
 //! - набор вкладок `{"type": "tabs", "default", "tabs": [{"id", "label",
-//!   "visibility", "blocks"}]}`; во вкладке — только секции и списки.
+//!   "visibility", "blocks"}]}`; во вкладке — секции, списки и история.
 //!
 //! `visibility` — условия в формате фильтра списка (см. [`crate::filter`]) по
 //! полям самой записи; `null` — показывать всегда. Условия вычисляет клиент —
@@ -99,6 +103,7 @@ struct PageBody {
 enum Block {
     Section(SectionBody),
     RelatedList(RelatedListBody),
+    History(HistoryBody),
     Tabs(TabsBody),
 }
 
@@ -120,7 +125,7 @@ struct TabBody {
     /// Когда вкладка показана; без условий — всегда.
     #[serde(default)]
     visibility: Option<Value>,
-    /// Секции и связанные списки.
+    /// Секции, связанные списки и история.
     blocks: Vec<Block>,
 }
 
@@ -143,6 +148,20 @@ struct RelatedListBody {
     #[serde(default)]
     rows: Option<i64>,
     /// Когда список показан: условия по полям главной записи.
+    #[serde(default)]
+    visibility: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryBody {
+    /// Заголовок; без него — стандартный («History»).
+    #[serde(default)]
+    label: Option<String>,
+    /// Сколько событий показывать.
+    #[serde(default)]
+    rows: Option<i64>,
+    /// Когда история показана: условия по полям записи.
     #[serde(default)]
     visibility: Option<Value>,
 }
@@ -216,6 +235,8 @@ struct PageCheck<'a> {
     children: HashMap<String, ObjectMeta>,
     fields: HashSet<String>,
     lists: HashSet<(String, String)>,
+    /// Блок истории уже встретился.
+    history: bool,
     tab_ids: HashSet<String>,
     sections: usize,
     tab_sets: usize,
@@ -239,6 +260,7 @@ impl<'a> PageCheck<'a> {
             children: HashMap::new(),
             fields: HashSet::new(),
             lists: HashSet::new(),
+            history: false,
             tab_ids: HashSet::new(),
             sections: 0,
             tab_sets: 0,
@@ -281,11 +303,12 @@ impl<'a> PageCheck<'a> {
         }
     }
 
-    /// Блок, который может стоять и во вкладке: секция или список.
+    /// Блок, который может стоять и во вкладке: секция, список или история.
     async fn leaf(&mut self, conn: &mut PgConnection, block: &Block) -> Result<Value, ApiError> {
         match block {
             Block::Section(section) => self.section(section),
             Block::RelatedList(list) => self.related_list(conn, list).await,
+            Block::History(history) => self.history(history),
             Block::Tabs(_) => Err(invalid("a set of tabs cannot be placed on a tab")),
         }
     }
@@ -334,7 +357,7 @@ impl<'a> PageCheck<'a> {
         if !self.lists.insert((item.object.clone(), item.field.clone())) {
             return Err(invalid(format!("related list \"{name}\" is on the form twice")).with_field(&name));
         }
-        if self.lists.len() > MAX_RELATED_LISTS {
+        if self.related_lists() > MAX_RELATED_LISTS {
             return Err(invalid(format!("a form has at most {MAX_RELATED_LISTS} related lists")));
         }
         let label = item.label.as_deref().map(str::trim).filter(|label| !label.is_empty());
@@ -390,6 +413,31 @@ impl<'a> PageCheck<'a> {
         }))
     }
 
+    /// Связанные списки страницы, встреченные до сих пор; история — тоже список.
+    fn related_lists(&self) -> usize {
+        self.lists.len() + usize::from(self.history)
+    }
+
+    fn history(&mut self, item: &HistoryBody) -> Result<Value, ApiError> {
+        if self.history {
+            return Err(invalid("the History list is on the form twice"));
+        }
+        self.history = true;
+        if self.related_lists() > MAX_RELATED_LISTS {
+            return Err(invalid(format!("a form has at most {MAX_RELATED_LISTS} related lists")));
+        }
+        let label = item.label.as_deref().map(str::trim).filter(|label| !label.is_empty());
+        if label.is_some_and(|label| label.chars().count() > 80) {
+            return Err(invalid("the History list: the title must have at most 80 characters"));
+        }
+        let rows = item.rows.unwrap_or(DEFAULT_LIST_ROWS);
+        if !(1..=MAX_LIST_ROWS).contains(&rows) {
+            return Err(invalid(format!("the History list: the number of rows must be from 1 to {MAX_LIST_ROWS}")));
+        }
+        let visibility = check_visibility(&self.source, item.visibility.as_ref())?;
+        Ok(json!({ "type": "history", "label": label, "rows": rows, "visibility": visibility }))
+    }
+
     async fn tabs(&mut self, conn: &mut PgConnection, set: &TabsBody) -> Result<Value, ApiError> {
         self.tab_sets += 1;
         if self.tab_sets > MAX_TAB_SETS {
@@ -435,7 +483,8 @@ impl<'a> PageCheck<'a> {
 
 /// Убирает со страницы списки объектов, которые роль читать не разрешает, а
 /// с ними — вкладки и наборы вкладок, оставшиеся от этого пустыми. `default`,
-/// указывавший на убранную вкладку, становится `null`.
+/// указывавший на убранную вкладку, становится `null`. История остаётся: она о
+/// самой записи, а запись читающему видна.
 fn hide_unreadable(page: &mut Value, access: &Access) {
     let readable = |block: &Value| {
         block["type"] != "related_list" || block["object"].as_str().is_some_and(|o| access.can(o, Action::Read))

@@ -87,7 +87,8 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 /// `custom` у объекта и поля — создано в менеджере объектов, а не миграцией:
 /// такое можно удалить, а у поля — менять не только подпись.
 /// У сводного поля заполнен `rollup`, у флажка — `default_checked` (значение
-/// новой записи по умолчанию). `permissions` — права того, кто спрашивает;
+/// новой записи по умолчанию); `track_history` — изменения поля пишутся в историю
+/// записи (`docs/field-history.md`). `permissions` — права того, кто спрашивает;
 /// связи с объектами, которые ему не видны, в описание не попадают.
 pub async fn describe(
     conn: &mut PgConnection,
@@ -117,6 +118,7 @@ pub async fn describe(
                     'read_only', f.is_read_only,
                     'system', f.is_system,
                     'custom', f.is_custom,
+                    'track_history', f.track_history,
                     'length', f.length,
                     'precision', f.precision,
                     'scale', f.scale,
@@ -426,7 +428,8 @@ where
 }
 
 /// Что можно изменить у поля; чего в запросе нет, то остаётся прежним. Имя и тип
-/// не меняются. У системных, стандартных и сводных полей меняется только подпись.
+/// не меняются. У системных, стандартных и сводных полей меняется только подпись
+/// и, если поле можно отслеживать, `track_history`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldChanges {
@@ -437,6 +440,8 @@ pub struct FieldChanges {
     length: Option<Option<i32>>,
     precision: Option<i32>,
     scale: Option<i32>,
+    /// Писать ли изменения поля в историю записи (`crm.set_field_history`).
+    track_history: Option<bool>,
 }
 
 fn field_of<'a>(obj: &'a ObjectMeta, field: &str) -> Result<&'a FieldMeta, ApiError> {
@@ -479,9 +484,38 @@ pub async fn update_field(
     .bind(body.scale)
     .execute(&mut *tx)
     .await?;
+    if let Some(on) = body.track_history {
+        set_field_history(&mut tx, &obj, name, on).await?;
+    }
     let described = describe(&mut tx, &user, &obj.name).await?;
     tx.commit().await?;
     Ok(Json(described))
+}
+
+/// Отмечает поле для истории или снимает отметку. Отказы базы получают свои коды:
+/// `not_trackable` — значение поля вычисляется, `history_limit` — отмечено уже 20 полей.
+async fn set_field_history(conn: &mut PgConnection, obj: &ObjectMeta, name: &str, on: bool) -> Result<(), ApiError> {
+    sqlx::query("SELECT crm.set_field_history($1::regclass, $2, $3)")
+        .bind(obj.table())
+        .bind(name)
+        .bind(on)
+        .execute(conn)
+        .await
+        .map_err(|e| {
+            let error = ApiError::from(e);
+            if error.code != "rejected" {
+                return error;
+            }
+            let code = if error.message.contains("cannot track history") {
+                "not_trackable"
+            } else if error.message.contains("can track history") {
+                "history_limit"
+            } else {
+                return error;
+            };
+            ApiError::bad_request(code, error.message).with_field("track_history")
+        })?;
+    Ok(())
 }
 
 /// `GET /api/objects/{object}/fields/{field}/usage` — где поле упоминается и что

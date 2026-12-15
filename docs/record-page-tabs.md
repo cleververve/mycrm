@@ -41,6 +41,9 @@
   `{"type":"related_list","object","field","label","columns","sort","rows","visibility"}`
   (`label: null` — подпись дочернего объекта, `columns: null` — стандартные колонки,
   `sort` по умолчанию `created_date`, `rows` 1..50, по умолчанию 10)
+- история записи (MC-5, `docs/field-history.md`):
+  `{"type":"history","label","rows","visibility"}` — не больше одного на странице,
+  в области или на вкладке, считается в предел списков
 - набор вкладок:
   `{"type":"tabs","default":"<id вкладки>"|null,"tabs":[{"id","label","visibility","blocks":[секция|список]}]}`
 

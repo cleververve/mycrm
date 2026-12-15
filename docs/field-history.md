@@ -41,13 +41,18 @@
 - `crm.field_history`: `id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY`, `object_rel` (FK на
   `crm.object_type ON DELETE CASCADE`), `record_id`, `event` (CHECK четырёх значений),
   `column_name` (FK `(object_rel, column_name)` на `crm.field ON DELETE CASCADE`; есть только у
-  `changed` — CHECK), `old_value jsonb`, `new_value jsonb`, `created_by_id`, `created_date`.
-  Индекс `(record_id, id DESC)`. Порядок показа — `id DESC`.
+  `changed` — CHECK), `old_value jsonb`, `new_value jsonb` (значения не было — SQL `NULL`),
+  `created_by_id` (FK на `crm.app_user ON DELETE SET NULL`: окончательно удалённый пользователь не
+  держит историю, его события остаются без автора), `created_date`.
+  Индекс `(record_id, id DESC)`. Порядок показа — `id DESC`; правки одного сохранения записываются
+  в обратном порядке полей, поэтому показываются в порядке полей.
 - `crm.set_field_history(p_object regclass, p_column text, p_on boolean)` — единственный способ
-  поменять флажок: проверяет, что поле можно отслеживать (`field cannot track history`) и предел
+  поменять флажок: проверяет, что поле можно отслеживать (`field "<подпись>" cannot track history:
+  it is a roll-up summary field` / `…: its value is set by the system`) и предел
   (`at most 20 fields of an object can track history`); ставит триггер `_field_history` на таблицу,
   когда отмечено первое поле, и снимает, когда снят последний (у объекта без истории запись не
-  дороже, чем до MC-5). При переходе 0 → 1 добавляет на сохранённую форму блок History, если его там
+  дороже, чем до MC-5). Повтор того же значения ничего не делает. Удаление последнего отмеченного
+  поля тоже снимает триггер (`crm.tg_field_leave_history`, `AFTER DELETE ON crm.field`). При переходе 0 → 1 добавляет на сохранённую форму блок History, если его там
   нет (место — как у новой связи в `tg_relationship_join_layout`: в контейнер последнего связанного
   списка, иначе в конец `main`).
 - Условия видимости блока History учитываются там же, где условия секций и списков
@@ -58,16 +63,23 @@
 - `describe`: у поля `track_history: bool`.
 - `PATCH /api/objects/{object}/fields/{field}` принимает `track_history: bool` (вместе с другими
   изменениями или отдельно, в т. ч. у стандартных и системных полей, где иначе меняется только
-  подпись). Отказы: `400 not_trackable`, `400 history_limit`.
+  подпись). Отказы: `400 not_trackable`, `400 history_limit` (оба с `field: "track_history"`);
+  отказ другого изменения в том же запросе (например, `required` у стандартного поля) не меняет и
+  флажок.
 - `GET /api/records/{object}/{id}/history?offset=0&limit=10` (`limit` 1..200): право чтения записи,
-  как у `GET /api/records/{object}/{id}`. Ответ
+  как у `GET /api/records/{object}/{id}`: объект не читается — `403 forbidden`; запись не видна, не
+  существует или в корзине — `404 not_found`; `limit` вне 1..200 или `offset < 0` —
+  `400 invalid_parameter`. Ответ
   `{"total": n, "rows": [{"id", "date", "event", "field", "old", "new", "by": {"id", "name"}}]}`,
-  новые сверху; JSON собирается в SQL и отдаётся текстом (точность чисел).
+  новые сверху; `id` — число, `date` — строка ISO с поясом, `field`/`old`/`new` — `null` у событий
+  без поля и у пустого значения, `by` — `null`, если пользователя уже нет. JSON собирается в SQL и
+  отдаётся текстом (точность чисел).
 
 ## Форма записи
 
 - Новый блок страницы `{"type": "history", "label": null | строка до 80, "rows": 1..50 (10),
-  "visibility": null | условия}` — в области или на вкладке, не больше одного на страницу, считается
+  "visibility": null | условия}` — в области или на вкладке, не больше одного на страницу (второй —
+  `400 validation_failed`), считается
   в предел связанных списков (50). Сохранять можно и у объекта без отмеченных полей (прежняя история
   остаётся видна).
 - Стандартная форма (`layout: null`) показывает History в конце `main`, после связанных списков,

@@ -9,6 +9,7 @@ pub mod access;
 pub mod auth;
 pub mod error;
 pub mod filter;
+pub mod history;
 pub mod import;
 pub mod layouts;
 pub mod leads;
@@ -78,6 +79,7 @@ pub fn app(state: AppState) -> Router {
             get(records::get_one).patch(records::update).delete(records::delete),
         )
         .route("/api/records/{object}/{id}/undelete", post(records::undelete))
+        .route("/api/records/{object}/{id}/history", get(history::list))
         .route("/api/recycle-bin", get(recycle_bin::list))
         .route("/api/leads/{id}/convert", post(leads::convert))
         .route("/api/names", post(records::names))
