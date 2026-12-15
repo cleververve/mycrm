@@ -50,6 +50,14 @@ description: Живая проверка интерфейса mycrm без бр�
   → 201 `{id}`; действует сразу на все сохранения объекта в общей базе — удалить в `finally` (`DELETE …/rules/<id>` → 204).
   Страница правила: `#rule-label`, `#rule-message`, `#rule-error-field`, условия — `select[aria-label=Field]`,
   `select[aria-label=Operator]`, значение `.condition-row input`; список — `.rule-list`; ошибка под полем карточки — `.field-error`.
+- Временная форма объекта (у которого формы нет — проверить `GET …/layout` → `layout: null`, иначе не трогать):
+  `PUT /api/objects/<o>/layout` `{page:{template:'one_column', regions:{main:[{type:'tabs', default:null, tabs:[{id,
+  label, visibility:null, blocks:[{type:'section', label, columns:2, visibility:null, fields:[{field, visibility:null}]},
+  {type:'related_list', object, field, label:null, columns:null, sort:'created_date', rows:10, visibility:null}]}]}]}}}`
+  → 200; в `finally` — `DELETE …/layout`. На стандартной форме в правке вкладка Related скрыта (на ней нет полей).
+- Сколько запросов делает страница (повторная загрузка списков): после `goto` обернуть `window.fetch` счётчиком
+  (`window.__calls.push(String(u))`), читать `window.__calls.splice(0)`; `goto` перезагружает страницу — обёртку заново.
+  Клавиатура — `b.key('ArrowRight'|'Home'|'End'|'Tab', {alt})` по сфокусированному элементу (`el.focus()` через eval).
 - Свою тестовую запись убрать: одиночный `DELETE /api/records/<object>/<id>` → 204 (в корзину) проходит; массовое — нет.
 - Селекторы: поле ввода карточки `#field-<api-имя>`; полоса вкладок `.tab-strip button` (`aria-selected`);
   метка ошибки на вкладке — в тексте кнопки («Details! 1 error»); баннер ошибки `.error-banner`.
