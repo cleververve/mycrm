@@ -141,8 +141,15 @@ pub async fn save(
         }
         let writes = run.writes();
         let mut savepoint = conn.begin().await?;
-        let mut state =
-            Attempt { options, all_or_none, failed: Vec::new(), after: false, early: false, saved: Vec::new() };
+        let mut state = Attempt {
+            options,
+            object: &obj.name,
+            all_or_none,
+            failed: Vec::new(),
+            after: false,
+            early: false,
+            saved: Vec::new(),
+        };
         let halt = state.run(&mut savepoint, run, obj, entries, &live).await;
         let mut failed: HashMap<usize, ApiError> = HashMap::new();
         for (index, error) in state.failed {
@@ -228,6 +235,8 @@ impl From<sqlx::Error> for Halt {
 /// Одна попытка сохранить пачку.
 struct Attempt<'o, 'a> {
     options: &'o Options<'a>,
+    /// Объект пачки.
+    object: &'o str,
     /// Отказы записей: (номер в пачке, ошибка).
     failed: Vec<(usize, ApiError)>,
     /// «Всё или ничего»: параметр пачки или пачка из одной записи.
@@ -269,11 +278,21 @@ impl Attempt<'_, '_> {
         if error.status.is_server_error() {
             return Err(Halt::Fatal(error));
         }
-        match stage {
-            Stage::Prepare => {}
-            Stage::Early => self.early = true,
-            Stage::After => self.after = true,
-        }
+        let error = match stage {
+            // Ошибки первого этапа — о теле, которое прислал сам пользователь.
+            Stage::Prepare => error,
+            // Дальше ошибку дают правила проверки, база и триггеры: поле, скрытое от
+            // того, кто сохраняет, она не называет. У системного доступа (вызовы `db.*`)
+            // скрытых полей нет — там ошибка как есть.
+            Stage::Early => {
+                self.early = true;
+                self.options.access.without_hidden_fields(self.object, error)
+            }
+            Stage::After => {
+                self.after = true;
+                self.options.access.without_hidden_fields(self.object, error)
+            }
+        };
         self.failed.push((index, error));
         Ok(())
     }
@@ -340,7 +359,8 @@ impl Attempt<'_, '_> {
         self.after(conn, run, obj, event, written).await
     }
 
-    /// Этап 1: права на объект и запись, поля, ссылки, своя учётка.
+    /// Этап 1: права на объект и запись, поля (и права на них — по телу, которое
+    /// прислал пользователь), ссылки, своя учётка.
     async fn prepare(
         &self,
         conn: &mut PgConnection,
@@ -352,7 +372,7 @@ impl Attempt<'_, '_> {
         let body = entry.body.clone();
         let Some(id) = &entry.id else {
             access.require(&obj.name, Action::Create)?;
-            writable_columns(obj, &body)?;
+            writable_columns(obj, Some(access), &body)?;
             check_references(conn, access, obj, &body, None).await?;
             return Ok(Item { index, id: None, body, current: None });
         };
@@ -362,7 +382,7 @@ impl Attempt<'_, '_> {
                 check_own_user(user, obj, id, Some(&body))?;
             }
             require_record(conn, access, obj, id, Action::Edit, false).await?;
-            if writable_columns(obj, &body)?.is_empty() {
+            if writable_columns(obj, Some(access), &body)?.is_empty() {
                 return Err(ApiError::bad_request("invalid_body", "no fields to update"));
             }
         }
@@ -431,8 +451,9 @@ impl Attempt<'_, '_> {
         let conversion = self.options.conversion;
         let mut rows = Vec::with_capacity(items.len());
         for item in items {
-            // Поля, которые поставили триггеры, тоже должны быть доступны для записи.
-            match if conversion { Ok(Vec::new()) } else { writable_columns(obj, &item.body) } {
+            // Поля, которые поставили триггеры, тоже должны быть доступны для записи — по
+            // своей природе: триггер вправе поставить поле, закрытое пользователю.
+            match if conversion { Ok(Vec::new()) } else { writable_columns(obj, None, &item.body) } {
                 Ok(_) => rows.push(item),
                 Err(error) => self.fail(item.index, error, Stage::Early)?,
             }

@@ -10,13 +10,13 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use sqlx::postgres::PgDatabaseError;
 
-use crate::access::{Access, Action, add_owner_field};
+use crate::access::{Access, Action, FieldAccess, add_owner_field};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::{AppState, begin_as};
 
 /// Поле объекта в объёме, нужном для работы с записями.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct FieldMeta {
     pub name: String,
     pub label: String,
@@ -31,7 +31,7 @@ pub struct FieldMeta {
 }
 
 /// Объект и его поля; имя взято из реестра, поэтому его можно подставлять в SQL.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ObjectMeta {
     pub name: String,
     pub fields: Vec<FieldMeta>,
@@ -106,7 +106,10 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 /// записи (`docs/field-history.md`); `searchable` — поле участвует в глобальном
 /// поиске (`docs/global-search.md`), у Name — всегда; `external_id` — поле —
 /// свой ключ записи (`docs/import-by-key.md`). `permissions` — права того, кто спрашивает;
-/// связи с объектами, которые ему не видны, в описание не попадают.
+/// связи с объектами, которые ему не видны, в описание не попадают. Описание —
+/// глазами спрашивающего (`docs/field-permissions.md`): скрытых от него полей нет,
+/// поля, которые он только читает, — `read_only`, а связи, чьё поле-ссылка у
+/// дочернего объекта от него скрыто, не попадают в `child_relationships`.
 pub async fn describe(
     conn: &mut PgConnection,
     user: &CurrentUser,
@@ -185,7 +188,19 @@ pub async fn describe(
     access.require(name, Action::Read)?;
     add_access(&mut described, &access);
     if let Some(children) = described["child_relationships"].as_array_mut() {
-        children.retain(|r| r["object"].as_str().is_some_and(|o| access.can(o, Action::Read)));
+        children.retain(|r| {
+            r["object"].as_str().is_some_and(|o| {
+                access.can(o, Action::Read) && !access.field_hidden(o, r["field"].as_str().unwrap_or_default())
+            })
+        });
+    }
+    if let Some(fields) = described["fields"].as_array_mut() {
+        fields.retain(|f| !access.field_hidden(name, f["name"].as_str().unwrap_or_default()));
+        for field in fields.iter_mut() {
+            if access.field_access(name, field["name"].as_str().unwrap_or_default()) == FieldAccess::Read {
+                field["read_only"] = true.into();
+            }
+        }
     }
     Ok(described)
 }

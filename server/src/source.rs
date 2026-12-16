@@ -4,6 +4,15 @@
 //! `account_id.industry`. Так оно пишется и в условиях отбора, и в сортировке, и
 //! среди дополнительных колонок. Если ссылка пуста, а запись за ней лежит в
 //! корзине или не видна пользователю, все её поля считаются пустыми.
+//!
+//! Источник смотрит глазами пользователя: поля, скрытого от него правами на поля
+//! (`docs/field-permissions.md`), для источника нет — ни своего, ни поля связанной
+//! записи, ни ссылки, через которую идёт путь. Отсюда `unknown_field` фильтру,
+//! сортировке и колонкам. Доверенный режим ([`Source::trusted`]) на время одного
+//! разбора видит и скрытые поля; записи за ссылками — по-прежнему по правам
+//! пользователя.
+
+use std::ops::{Deref, DerefMut};
 
 use sqlx::PgConnection;
 
@@ -17,7 +26,11 @@ const FIELDS_PER_CALL: usize = 50;
 /// Записи объекта — псевдоним `t`, связанные — `r0`, `r1`…
 pub struct Source<'a> {
     obj: &'a ObjectMeta,
+    /// Чьими глазами: какие записи за ссылками видны и каких полей нет.
+    access: &'a Access,
     related: Vec<Related>,
+    /// Видны и скрытые поля: идёт доверенный разбор.
+    trusted: bool,
 }
 
 struct Related {
@@ -31,34 +44,39 @@ struct Related {
 }
 
 impl<'a> Source<'a> {
-    pub fn new(obj: &'a ObjectMeta) -> Self {
-        Source { obj, related: Vec::new() }
+    /// Записи `obj` глазами владельца `access`. Системный доступ видит всё.
+    pub fn new(obj: &'a ObjectMeta, access: &'a Access) -> Self {
+        Source { obj, access, related: Vec::new(), trusted: false }
+    }
+
+    /// Доверенный разбор: пока жив ответ, источнику видны и скрытые от пользователя
+    /// поля (скрытые условия представления). Записи за ссылками видны по-прежнему
+    /// по правам пользователя. Разобранное в этом режиме выражение не должно
+    /// попадать пользователю иначе, чем условием отбора.
+    pub fn trusted(&mut self) -> Trusted<'_, 'a> {
+        self.trusted = true;
+        Trusted(self)
     }
 
     /// Подключает то, что нужно полю `path`; о неизвестном поле скажет [`Self::column`].
-    pub async fn connect(
-        &mut self,
-        conn: &mut PgConnection,
-        access: &Access,
-        path: &str,
-    ) -> Result<(), ApiError> {
+    pub async fn connect(&mut self, conn: &mut PgConnection, path: &str) -> Result<(), ApiError> {
         match path.split_once('.') {
-            Some((link, _)) => self.join(conn, access, link).await.map_err(|e| e.with_field(path)),
+            Some((link, _)) => self.join(conn, link).await.map_err(|e| e.with_field(path)),
             None => Ok(()),
         }
     }
 
     /// Подключает объект за ссылкой `link`. Объект, который роль не разрешает
     /// читать, — ошибка: иначе список молча оказался бы неполным.
-    async fn join(&mut self, conn: &mut PgConnection, access: &Access, link: &str) -> Result<(), ApiError> {
+    async fn join(&mut self, conn: &mut PgConnection, link: &str) -> Result<(), ApiError> {
         if self.related.iter().any(|r| r.link == link) {
             return Ok(());
         }
         let Some((column, field)) = self.column(link) else { return Ok(()) };
         let Some(target) = field.references.clone() else { return Ok(()) };
-        access.require(&target, Action::Read)?;
+        self.access.require(&target, Action::Read)?;
         let obj = load_object(conn, &target).await?;
-        let readable = access.condition(&target, Action::Read);
+        let readable = self.access.condition(&target, Action::Read);
         self.related.push(Related { link: link.to_string(), column, obj, readable });
         Ok(())
     }
@@ -86,25 +104,28 @@ impl<'a> Source<'a> {
                 (format!("r{index}"), &self.related[index].obj, name)
             }
         };
-        let field = obj.field(name)?;
+        let field = obj.field(name).filter(|f| self.trusted || !self.access.field_hidden(&obj.name, &f.name))?;
+        // Ссылка, скрытая от пользователя, закрывает и поля записи за ней.
+        if let Some((link, _)) = path.split_once('.')
+            && !self.trusted
+            && self.access.field_hidden(&self.obj.name, link)
+        {
+            return None;
+        }
         Some((format!("{alias}.{}", quote_ident(&field.name)), field))
     }
 
     /// `ORDER BY` из имени поля с минусом или без. Ссылка сортируется по названию
     /// записи, на которую ведёт: порядок Id никому ничего не говорит.
-    pub async fn order_by(
-        &mut self,
-        conn: &mut PgConnection,
-        access: &Access,
-        sort: &str,
-    ) -> Result<String, ApiError> {
+    pub async fn order_by(&mut self, conn: &mut PgConnection, sort: &str) -> Result<String, ApiError> {
         let (path, direction) = match sort.strip_prefix('-') {
             Some(path) => (path, "DESC"),
             None => (sort, "ASC"),
         };
-        self.connect(conn, access, path).await?;
-        self.join(conn, access, path).await.map_err(|e| e.with_field(path))?;
-        let target = self.related.iter().position(|r| r.link == path);
+        self.connect(conn, path).await?;
+        self.join(conn, path).await.map_err(|e| e.with_field(path))?;
+        // Ссылка, подключённая в доверенном разборе, сама может быть скрыта.
+        let target = self.related.iter().position(|r| r.link == path).filter(|_| self.column(path).is_some());
         let (column, field_type) = match target {
             Some(index) => (format!("r{index}.name"), "text"),
             None => {
@@ -136,5 +157,89 @@ impl<'a> Source<'a> {
         let calls: Vec<String> =
             parts.chunks(FIELDS_PER_CALL).map(|part| format!("jsonb_build_object({})", part.join(", "))).collect();
         Ok(calls.join(" || "))
+    }
+}
+
+/// Доверенный разбор источника; кончается вместе с этим значением.
+pub struct Trusted<'s, 'a>(&'s mut Source<'a>);
+
+impl<'a> Deref for Trusted<'_, 'a> {
+    type Target = Source<'a>;
+
+    fn deref(&self) -> &Source<'a> {
+        self.0
+    }
+}
+
+impl<'a> DerefMut for Trusted<'_, 'a> {
+    fn deref_mut(&mut self) -> &mut Source<'a> {
+        self.0
+    }
+}
+
+impl Drop for Trusted<'_, '_> {
+    fn drop(&mut self) {
+        self.0.trusted = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::FieldAccess;
+    use crate::meta::FieldMeta;
+
+    fn field(name: &str, references: Option<&str>) -> FieldMeta {
+        FieldMeta {
+            name: name.to_string(),
+            label: name.to_string(),
+            field_type: if references.is_some() { "lookup" } else { "text" }.to_string(),
+            read_only: false,
+            system: false,
+            references: references.map(str::to_string),
+            external_id: false,
+        }
+    }
+
+    fn object(name: &str, fields: Vec<FieldMeta>) -> ObjectMeta {
+        ObjectMeta { name: name.to_string(), fields }
+    }
+
+    #[test]
+    fn hidden_fields_are_unknown_outside_a_trusted_parse() {
+        let access = Access::for_tests(
+            &["contact", "account"],
+            &[("contact", "secret", FieldAccess::None), ("contact", "fax", FieldAccess::Read),
+              ("contact", "hidden_link", FieldAccess::None), ("account", "industry", FieldAccess::None)],
+        );
+        let contact = object(
+            "contact",
+            vec![field("name", None), field("secret", None), field("fax", None),
+                 field("account_id", Some("account")), field("hidden_link", Some("account"))],
+        );
+        let account = || object("account", vec![field("name", None), field("industry", None)]);
+        let mut source = Source::new(&contact, &access);
+        // Связанные объекты подключает `connect` из базы; здесь — сразу.
+        for link in ["account_id", "hidden_link"] {
+            let column = format!("t.{}", quote_ident(link));
+            source.related.push(Related { link: link.to_string(), column, obj: account(), readable: "true".into() });
+        }
+        let known = |source: &Source, path: &str| source.column(path).is_some();
+        assert!(known(&source, "name"));
+        assert!(known(&source, "fax"), "a read-only field is known");
+        assert!(known(&source, "account_id.name"));
+        for path in ["secret", "hidden_link", "hidden_link.name", "account_id.industry", "missing"] {
+            assert!(!known(&source, path), "{path}");
+        }
+        {
+            let trusted = source.trusted();
+            for path in ["secret", "hidden_link", "hidden_link.name", "account_id.industry"] {
+                assert!(known(&trusted, path), "{path} in a trusted parse");
+            }
+            assert!(!known(&trusted, "missing"));
+        }
+        for path in ["secret", "hidden_link.name", "account_id.industry"] {
+            assert!(!known(&source, path), "{path} after a trusted parse");
+        }
     }
 }

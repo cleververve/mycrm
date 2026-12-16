@@ -80,11 +80,71 @@ BEGIN
     PERFORM crm.set_sharing('crm.gear', 'private');
     PERFORM pg_temp.expect_error('SELECT crm.add_owner_field(''crm.opportunity_product'', ''Owner'')', 'no owner of their own');
 
+    -- Права на поля (0029): какие поля открыты всегда.
+    PERFORM crm.add_field('crm.gear', 'code', 'text', 'Code', p_custom => true);
+    ASSERT (SELECT array_agg(f.object_rel::text || '.' || f.column_name ORDER BY f.object_rel::text, f.column_name)
+              FROM crm.field f
+             WHERE crm.field_is_open(f)
+               AND (f.object_rel, f.column_name) IN (
+                   ('crm.gear'::regclass, 'code'), ('crm.gear'::regclass, 'name'), ('crm.gear'::regclass, 'owner_id'),
+                   ('crm.lead'::regclass, 'is_converted'), ('crm.lead'::regclass, 'converted_date'),
+                   ('crm.opportunity'::regclass, 'stage'), ('crm.opportunity_product'::regclass, 'opportunity_id'),
+                   ('crm.account'::regclass, 'industry'), ('crm.app_user'::regclass, 'manager_id'),
+                   ('crm.role'::regclass, 'description')))
+           = ARRAY['crm.app_user.manager_id', 'crm.gear.name', 'crm.gear.owner_id', 'crm.lead.is_converted',
+                   'crm.opportunity.stage', 'crm.opportunity_product.opportunity_id', 'crm.role.description'],
+        'system, required, master-detail, owner, lead conversion flag, users and roles are always open';
+
+    -- Миграция открыла роли, какие были, все настраиваемые поля; новое поле и новая роль — без прав.
+    ASSERT (SELECT fp.can_edit FROM crm.field_permission fp JOIN crm.role r ON r.id = fp.role_id
+             WHERE r.name = 'Standard User' AND fp.object_rel = 'crm.account'::regclass AND fp.column_name = 'industry'),
+        'the standard role edits standard fields';
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.field_permission WHERE role_id = v_role), 'a new role sees no fields';
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.field_permission WHERE object_rel = 'crm.gear'::regclass),
+        'a new field is hidden from every role';
+    PERFORM pg_temp.expect_error(format(
+        'INSERT INTO crm.field_permission (role_id, object_rel, column_name) VALUES (%L, ''crm.gear'', ''nope'')', v_role),
+        'field_permission_field_fkey');
+
+    -- Снятие обязательности: роли без настройки поля, в том числе в корзине, получают edit;
+    -- настроенное остаётся.
+    INSERT INTO crm.role (name) VALUES ('Binned') RETURNING id INTO v_bin;
+    PERFORM crm.delete_record(v_bin);
+    INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
+    VALUES (v_role, 'crm.gear', 'code', false);
+    UPDATE crm.field SET is_required = true WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code';
+    ASSERT (SELECT count(*) FROM crm.field_permission WHERE object_rel = 'crm.gear'::regclass) = 1,
+        'making a field required gives nothing';
+    UPDATE crm.field SET is_required = false WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code';
+    ASSERT (SELECT count(*) FROM crm.field_permission WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code')
+           = (SELECT count(*) FROM crm.role), 'every role has the field';
+    ASSERT NOT (SELECT can_edit FROM crm.field_permission WHERE role_id = v_role AND column_name = 'code'),
+        'a set level stays';
+    ASSERT (SELECT can_edit FROM crm.field_permission WHERE role_id = v_bin AND column_name = 'code'),
+        'a role in the recycle bin gets edit';
+    UPDATE crm.field SET is_required = false WHERE object_rel = 'crm.gear'::regclass AND column_name = 'owner_id';
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.field_permission
+                        WHERE object_rel = 'crm.gear'::regclass AND column_name = 'owner_id'),
+        'an always open field gets no rows';
+    UPDATE crm.field SET is_required = true WHERE object_rel = 'crm.gear'::regclass AND column_name = 'owner_id';
+
+    -- Права уходят вместе с полем и объектом.
+    PERFORM crm.drop_field('crm.gear', 'code');
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.field_permission WHERE object_rel = 'crm.gear'::regclass), 'gone with the field';
+    PERFORM crm.create_object('widget', 'Widget');
+    PERFORM crm.add_field('crm.widget', 'size', 'integer', 'Size');
+    INSERT INTO crm.field_permission (role_id, object_rel, column_name) VALUES (v_role, 'crm.widget', 'size');
+    PERFORM crm.drop_object('crm.widget');
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.field_permission fp WHERE NOT EXISTS (
+               SELECT 1 FROM crm.object_type o WHERE o.rel = fp.object_rel)), 'gone with the object';
+
     -- Права уходят вместе с окончательно удалённой ролью.
     INSERT INTO crm.object_permission (role_id, object_rel, can_read) VALUES (v_role, 'crm.lead', true);
+    INSERT INTO crm.field_permission (role_id, object_rel, column_name) VALUES (v_role, 'crm.account', 'industry');
     PERFORM crm.delete_record(v_role);
     PERFORM crm.purge_record(v_role);
     ASSERT NOT EXISTS (SELECT 1 FROM crm.object_permission WHERE role_id = v_role), 'permissions are gone';
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.field_permission WHERE role_id = v_role), 'field permissions are gone';
     RAISE NOTICE 'ok';
 END;
 $$;

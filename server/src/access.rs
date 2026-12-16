@@ -17,6 +17,11 @@
 //!
 //! Доступ к записям выражен условием SQL ([`Access::condition`]): им же
 //! отбираются списки, названия и проверяются ссылки, так что правило одно.
+//!
+//! Права на поля (миграция 0029, `docs/field-permissions.md`): роль открывает
+//! поле для чтения или для правки; поле без настройки скрыто. Некоторые поля
+//! открыты всегда (`crm.field_is_open`). Скрытого поля для пользователя нет:
+//! все вопросы о нём — к [`Access::field_access`] и соседним методам.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -28,7 +33,7 @@ use sqlx::PgConnection;
 
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::meta::{self, load_object, quote_ident};
+use crate::meta::{self, ObjectMeta, load_object, quote_ident};
 use crate::{AppState, begin_as};
 
 /// Объект пользователей.
@@ -102,6 +107,16 @@ impl Action {
     }
 }
 
+/// Что пользователь может с полем: `None` — поля для него нет, `Read` — видит, но не
+/// меняет, `Edit` — видит и меняет (если поле по природе не только для чтения).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldAccess {
+    None,
+    Read,
+    Edit,
+}
+
 #[derive(Debug)]
 struct ObjectAccess {
     label: String,
@@ -111,6 +126,9 @@ struct ObjectAccess {
     /// Поля master-detail: (поле, главный объект).
     masters: Vec<(String, String)>,
     permissions: Permissions,
+    /// Поля, закрытые для пользователя: скрытые (`None`) и только для чтения
+    /// (`Read`). Остальные он меняет. У администратора пусто.
+    closed: BTreeMap<String, FieldAccess>,
 }
 
 /// Права одного пользователя на все объекты; загружаются на каждый запрос,
@@ -137,6 +155,13 @@ struct AccessRow {
     can_delete: bool,
     view_all: bool,
     modify_all: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct ClosedFieldRow {
+    object: String,
+    column_name: String,
+    readable: bool,
 }
 
 impl Access {
@@ -191,18 +216,107 @@ impl Access {
                     has_owner: row.has_owner,
                     masters: row.master_columns.into_iter().zip(row.master_objects).collect(),
                     permissions,
+                    closed: BTreeMap::new(),
                 };
                 (row.name, access)
             })
             .collect();
+        let mut access = Access { objects, manages: false };
+        if !user.is_admin {
+            access.load_closed_fields(&mut *conn, user).await?;
+        }
         // Администратору подчинённые ничего не добавят. Пользователь в корзине —
         // тоже подчинённый: звено цепочки остаётся, пока его не удалят насовсем.
-        let manages = !user.is_admin
+        access.manages = !user.is_admin
             && sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.app_user WHERE manager_id = $1)")
                 .bind(&user.id)
                 .fetch_one(conn)
                 .await?;
-        Ok(Access { objects, manages })
+        Ok(access)
+    }
+
+    /// Поля всех объектов, закрытые для пользователя: не открытые всегда и без права
+    /// правки у его роли. Роль в корзине и пользователь без роли не открывают ничего.
+    async fn load_closed_fields(&mut self, conn: &mut PgConnection, user: &CurrentUser) -> Result<(), ApiError> {
+        let rows: Vec<ClosedFieldRow> = sqlx::query_as(
+            "SELECT c.relname::text AS object, f.column_name, fp.role_id IS NOT NULL AS readable
+               FROM crm.field f
+               JOIN pg_class c ON c.oid = f.object_rel
+               LEFT JOIN crm.field_permission fp
+                 ON fp.object_rel = f.object_rel AND fp.column_name = f.column_name
+                AND fp.role_id = (SELECT r.id FROM crm.app_user u
+                                    JOIN crm.role r ON r.id = u.role_id AND NOT r.is_deleted
+                                   WHERE u.id = $1)
+              WHERE NOT crm.field_is_open(f) AND fp.can_edit IS DISTINCT FROM true",
+        )
+        .bind(&user.id)
+        .fetch_all(conn)
+        .await?;
+        for row in rows {
+            if let Some(o) = self.objects.get_mut(&row.object) {
+                let level = if row.readable { FieldAccess::Read } else { FieldAccess::None };
+                o.closed.insert(row.column_name, level);
+            }
+        }
+        Ok(())
+    }
+
+    /// Что пользователь может с полем объекта. О неизвестном поле не судит: его
+    /// нет в реестре, и об этом скажет вызывающий.
+    pub fn field_access(&self, object: &str, field: &str) -> FieldAccess {
+        self.objects.get(object).and_then(|o| o.closed.get(field)).copied().unwrap_or(FieldAccess::Edit)
+    }
+
+    /// Скрыто ли поле от пользователя: для него этого поля нет.
+    pub fn field_hidden(&self, object: &str, field: &str) -> bool {
+        self.field_access(object, field) == FieldAccess::None
+    }
+
+    /// Скрытые от пользователя поля объекта, по имени.
+    pub fn hidden_fields(&self, object: &str) -> Vec<&str> {
+        self.objects.get(object).map_or_else(Vec::new, |o| {
+            o.closed.iter().filter(|(_, level)| **level == FieldAccess::None).map(|(name, _)| name.as_str()).collect()
+        })
+    }
+
+    /// Выражение SQL с JSON записи псевдонима `t` без ключей скрытых полей.
+    pub fn record_json(&self, object: &str) -> String {
+        let hidden = self.hidden_fields(object);
+        if hidden.is_empty() {
+            return "to_jsonb(t)".to_string();
+        }
+        let names: Vec<String> = hidden.iter().map(|name| format!("'{}'", name.replace('\'', "''"))).collect();
+        format!("(to_jsonb(t) - ARRAY[{}]::text[])", names.join(", "))
+    }
+
+    /// Объект глазами пользователя: без скрытых полей, а поля, которые он только
+    /// читает, — только для чтения.
+    pub fn narrow(&self, obj: &ObjectMeta) -> ObjectMeta {
+        let fields = obj
+            .fields
+            .iter()
+            .filter_map(|f| match self.field_access(&obj.name, &f.name) {
+                FieldAccess::None => None,
+                FieldAccess::Read => Some(meta::FieldMeta { read_only: true, ..f.clone() }),
+                FieldAccess::Edit => Some(f.clone()),
+            })
+            .collect();
+        ObjectMeta { name: obj.name.clone(), fields }
+    }
+
+    /// Ошибка для пользователя: поле, скрытое от него, она не называет (ошибка правила
+    /// проверки и дубль ключа по такому полю показываются без поля).
+    pub fn without_hidden_fields(&self, object: &str, mut error: ApiError) -> ApiError {
+        let hidden = |field: &Option<String>| field.as_deref().is_some_and(|f| self.field_hidden(object, f));
+        if hidden(&error.field) {
+            error.field = None;
+        }
+        for e in &mut error.errors {
+            if hidden(&e.field) {
+                e.field = None;
+            }
+        }
+        error
     }
 
     /// Разрешает ли роль действие над объектом. Доступ к самой записи —
@@ -310,6 +424,64 @@ impl Access {
     }
 }
 
+#[cfg(test)]
+impl Access {
+    /// Права для проверок модулей без базы: полные права на объекты `objects` и
+    /// закрытые поля `closed` — (объект, поле, уровень).
+    pub(crate) fn for_tests(objects: &[&str], closed: &[(&str, &str, FieldAccess)]) -> Self {
+        let mut objects: HashMap<String, ObjectAccess> = objects
+            .iter()
+            .map(|name| {
+                let access = ObjectAccess {
+                    label: name.to_string(),
+                    key_prefix: String::new(),
+                    sharing: "read_write".to_string(),
+                    has_owner: false,
+                    masters: Vec::new(),
+                    permissions: Permissions::ALL,
+                    closed: BTreeMap::new(),
+                };
+                (name.to_string(), access)
+            })
+            .collect();
+        for (object, field, level) in closed {
+            objects.get_mut(*object).expect("closed fields of a known object").closed.insert(field.to_string(), *level);
+        }
+        Access { objects, manages: false }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_levels_and_record_json() {
+        let access = Access::for_tests(
+            &["account", "contact"],
+            &[("account", "industry", FieldAccess::None), ("account", "it's", FieldAccess::None),
+              ("account", "fax", FieldAccess::Read)],
+        );
+        assert_eq!(access.field_access("account", "industry"), FieldAccess::None);
+        assert_eq!(access.field_access("account", "fax"), FieldAccess::Read);
+        assert_eq!(access.field_access("account", "phone"), FieldAccess::Edit);
+        assert_eq!(access.field_access("contact", "industry"), FieldAccess::Edit);
+        assert_eq!(access.hidden_fields("account"), ["industry", "it's"]);
+        assert_eq!(access.record_json("account"), "(to_jsonb(t) - ARRAY['industry', 'it''s']::text[])");
+        assert_eq!(access.record_json("contact"), "to_jsonb(t)");
+        let error = ApiError::several(
+            "validation_failed",
+            vec![
+                crate::error::FieldError { message: "a".into(), field: Some("industry".into()) },
+                crate::error::FieldError { message: "b".into(), field: Some("fax".into()) },
+            ],
+        );
+        let error = access.without_hidden_fields("account", error);
+        assert_eq!(error.field, None);
+        assert_eq!(error.errors.iter().map(|e| e.field.as_deref()).collect::<Vec<_>>(), [None, Some("fax")]);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Настройка прав; всё — только для администратора
 // ---------------------------------------------------------------------------
@@ -323,25 +495,42 @@ async fn require_role(conn: &mut PgConnection, id: &str) -> Result<(), ApiError>
     found.map(|_| ()).ok_or_else(|| ApiError::not_found(format!("role \"{id}\" not found")))
 }
 
-/// Права роли: `{"permissions": {объект: {"read", "create", …}}}`, по всем
-/// объектам, на которые они бывают.
+/// Права роли: `{"permissions": {объект: {"read", "create", …}}, "fields": {объект:
+/// [{"name", "label", "access", "read_only"}]}}`, по всем объектам, на которые они
+/// бывают. В `fields` — настраиваемые поля в порядке описания объекта; `access`
+/// поля, которое по природе только для чтения, не выше `read`.
 async fn role_permissions(conn: &mut PgConnection, id: &str) -> Result<Value, ApiError> {
-    let permissions: Value = sqlx::query_scalar(
+    let (permissions, fields): (Value, Value) = sqlx::query_as(
         "SELECT coalesce(jsonb_object_agg(c.relname, jsonb_build_object(
                     'read', coalesce(p.can_read, false), 'create', coalesce(p.can_create, false),
                     'edit', coalesce(p.can_edit, false), 'delete', coalesce(p.can_delete, false),
                     'view_all', coalesce(p.view_all, false), 'modify_all', coalesce(p.modify_all, false))),
-                    '{}'::jsonb)
+                    '{}'::jsonb),
+                coalesce(jsonb_object_agg(c.relname, coalesce(fl.fields, '[]'::jsonb)), '{}'::jsonb)
            FROM crm.object_type o
            JOIN pg_class c ON c.oid = o.rel
            LEFT JOIN crm.object_permission p ON p.object_rel = o.rel AND p.role_id = $1
+           LEFT JOIN LATERAL (
+                SELECT jsonb_agg(jsonb_build_object(
+                           'name', f.column_name, 'label', f.label,
+                           'access', CASE WHEN fp.role_id IS NULL THEN 'none'
+                                          WHEN fp.can_edit AND NOT f.is_read_only THEN 'edit'
+                                          ELSE 'read' END,
+                           'read_only', f.is_read_only)
+                           ORDER BY a.attnum NULLS LAST, f.column_name) AS fields
+                  FROM crm.field f
+                  LEFT JOIN pg_attribute a
+                    ON a.attrelid = f.object_rel AND a.attname = f.column_name AND NOT a.attisdropped
+                  LEFT JOIN crm.field_permission fp
+                    ON fp.role_id = $1 AND fp.object_rel = f.object_rel AND fp.column_name = f.column_name
+                 WHERE f.object_rel = o.rel AND NOT crm.field_is_open(f)) fl ON true
           WHERE c.relname <> ALL($2)",
     )
     .bind(id)
     .bind([USER_OBJECT, ROLE_OBJECT])
     .fetch_one(conn)
     .await?;
-    Ok(json!({ "permissions": permissions }))
+    Ok(json!({ "permissions": permissions, "fields": fields }))
 }
 
 /// `GET /api/roles/{id}/permissions`
@@ -362,10 +551,14 @@ pub async fn get_permissions(
 #[serde(deny_unknown_fields)]
 pub struct PermissionsBody {
     permissions: BTreeMap<String, Permissions>,
+    /// Права на поля: `{объект: {поле: "none" | "read" | "edit"}}`. Нет — права на
+    /// поля не меняются.
+    fields: Option<BTreeMap<String, BTreeMap<String, FieldAccess>>>,
 }
 
 /// `PUT /api/roles/{id}/permissions` — заменяет права роли целиком; на объекты,
-/// которых нет в запросе, прав не остаётся.
+/// которых нет в запросе, прав не остаётся. С `fields` так же заменяются права на
+/// поля: не названное поле скрыто.
 pub async fn replace_permissions(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -409,9 +602,69 @@ pub async fn replace_permissions(
         .execute(&mut *tx)
         .await?;
     }
+    if let Some(fields) = &body.fields {
+        replace_field_permissions(&mut tx, &id, fields).await?;
+    }
     let permissions = role_permissions(&mut tx, &id).await?;
     tx.commit().await?;
     Ok(Json(permissions))
+}
+
+/// Заменяет права роли на поля. Поля пользователей и ролей и всегда открытые поля не
+/// настраиваются.
+async fn replace_field_permissions(
+    conn: &mut PgConnection,
+    id: &str,
+    fields: &BTreeMap<String, BTreeMap<String, FieldAccess>>,
+) -> Result<(), ApiError> {
+    sqlx::query("DELETE FROM crm.field_permission WHERE role_id = $1").bind(id).execute(&mut *conn).await?;
+    for (object, levels) in fields {
+        let obj = load_object(&mut *conn, object).await?;
+        if is_admin_object(&obj.name) {
+            return Err(ApiError::bad_request(
+                "validation_failed",
+                format!("fields of \"{object}\" are always open"),
+            ));
+        }
+        let open: HashMap<String, bool> = sqlx::query_as(
+            "SELECT f.column_name, crm.field_is_open(f) FROM crm.field f WHERE f.object_rel = $1::regclass",
+        )
+        .bind(obj.table())
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        for (field, level) in levels {
+            match open.get(field) {
+                None => {
+                    return Err(ApiError::bad_request("unknown_field", format!("unknown field \"{field}\""))
+                        .with_field(field));
+                }
+                Some(true) => {
+                    return Err(ApiError::bad_request(
+                        "validation_failed",
+                        format!("{object}: field \"{field}\" is always open"),
+                    )
+                    .with_field(field));
+                }
+                Some(false) => {}
+            }
+            if *level == FieldAccess::None {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
+                 VALUES ($1, $2::regclass, $3, $4)",
+            )
+            .bind(id)
+            .bind(obj.table())
+            .bind(field)
+            .bind(*level == FieldAccess::Edit)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

@@ -96,10 +96,10 @@ pub async fn failures(
     }
     let access = run.system_access(conn).await?;
     let time_zone = known_zone(conn, &run.time_zone).await?;
-    let mut source = Source::new(obj);
+    let mut source = Source::new(obj, &access);
     for rule in rules.iter() {
         for field in rule.condition.fields() {
-            source.connect(conn, &access, field).await.map_err(|e| rule.blame(e))?;
+            source.connect(conn, field).await.map_err(|e| rule.blame(e))?;
         }
     }
     let items: Vec<String> =
@@ -263,9 +263,9 @@ impl RuleBody {
         if condition.is_empty() {
             return Err(invalid("add at least one condition", "condition"));
         }
-        let mut source = Source::new(obj);
+        let mut source = Source::new(obj, access);
         for field in condition.fields() {
-            source.connect(conn, access, field).await?;
+            source.connect(conn, field).await?;
         }
         condition.to_rule_sql(&source, "UTC", &mut Vec::new(), &saving())?;
         condition.check_values(&source)?;

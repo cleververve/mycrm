@@ -5,8 +5,9 @@
 //!
 //! Типы значений приводит сама база: тело запроса целиком передаётся как JSON,
 //! а `jsonb_populate_record` раскладывает его по колонкам представления.
-//! Сервер проверяет, что каждое поле существует и доступно для записи, а
-//! пользователю доступны и сама запись, и те, на которые она ссылается.
+//! Сервер проверяет, что каждое поле существует и доступно для записи (в том числе
+//! правами на поля), а пользователю доступны и сама запись, и те, на которые она
+//! ссылается. Скрытых от пользователя полей в ответах нет.
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -15,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 
-use crate::access::{Access, Action, ROLE_OBJECT, USER_OBJECT};
+use crate::access::{Access, Action, FieldAccess, ROLE_OBJECT, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
@@ -29,17 +30,24 @@ use crate::{AppState, begin_as};
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
 
-/// Колонки из тела запроса, проверенные по реестру полей.
-pub(crate) fn writable_columns(obj: &ObjectMeta, body: &Value) -> Result<Vec<String>, ApiError> {
+/// Колонки из тела запроса, проверенные по реестру полей. С `access` — ещё и по
+/// правам на поля: скрытого поля для пользователя нет, а поле, которое он только
+/// читает, — только для чтения. Без него — по природе поля (то, что поставили триггеры).
+pub(crate) fn writable_columns(
+    obj: &ObjectMeta,
+    access: Option<&Access>,
+    body: &Value,
+) -> Result<Vec<String>, ApiError> {
     let map = body
         .as_object()
         .ok_or_else(|| ApiError::bad_request("invalid_body", "request body must be a JSON object"))?;
     let mut columns = Vec::with_capacity(map.len());
     for key in map.keys() {
-        let field = obj.field(key).ok_or_else(|| {
+        let level = access.map_or(FieldAccess::Edit, |a| a.field_access(&obj.name, key));
+        let field = obj.field(key).filter(|_| level != FieldAccess::None).ok_or_else(|| {
             ApiError::bad_request("unknown_field", format!("unknown field \"{key}\"")).with_field(key)
         })?;
-        if field.read_only {
+        if field.read_only || level == FieldAccess::Read {
             return Err(ApiError::bad_request(
                 "read_only_field",
                 format!("field \"{key}\" is read-only"),
@@ -56,7 +64,8 @@ pub(crate) fn record_not_found(id: &str) -> ApiError {
 }
 
 /// Запись не из корзины вместе с ключом `_access`: `{"read", "edit", "delete"}` —
-/// что с ней может делать пользователь. Отбор по праву чтения — дело вызывающего.
+/// что с ней может делать пользователь. Скрытых от него полей в ней нет. Отбор по
+/// праву чтения — дело вызывающего.
 async fn fetch_record(
     conn: &mut PgConnection,
     access: &Access,
@@ -64,9 +73,10 @@ async fn fetch_record(
     id: &str,
 ) -> Result<Option<Value>, ApiError> {
     let sql = format!(
-        "SELECT to_jsonb(t) || jsonb_build_object('_access', jsonb_build_object(
+        "SELECT {} || jsonb_build_object('_access', jsonb_build_object(
                     'read', {}, 'edit', {}, 'delete', {}))
            FROM {} t WHERE t.id = $1",
+        access.record_json(&obj.name),
         access.condition(&obj.name, Action::Read),
         access.condition(&obj.name, Action::Edit),
         access.condition(&obj.name, Action::Delete),
@@ -379,7 +389,7 @@ pub struct Selection<'a> {
     matches: String,
     binds: Vec<String>,
     order: String,
-    /// Что попадает в ответ: выражение с JSON записи.
+    /// Что попадает в ответ: выражение с JSON записи, без скрытых от пользователя полей.
     output: String,
 }
 
@@ -387,11 +397,11 @@ impl<'a> Selection<'a> {
     pub fn new(obj: &'a ObjectMeta, access: &'a Access) -> Self {
         Selection {
             access,
-            source: Source::new(obj),
+            source: Source::new(obj, access),
             matches: access.condition(&obj.name, Action::Read),
             binds: Vec::new(),
             order: String::new(),
-            output: "to_jsonb(t)".to_string(),
+            output: access.record_json(&obj.name),
         }
     }
 
@@ -411,7 +421,7 @@ impl<'a> Selection<'a> {
         time_zone: &str,
     ) -> Result<Self, ApiError> {
         for field in filter.fields() {
-            self.source.connect(conn, self.access, field).await?;
+            self.source.connect(conn, field).await?;
         }
         let condition = filter.to_sql(&self.source, time_zone, &mut self.binds)?;
         self.matches.push_str(" AND ");
@@ -422,7 +432,7 @@ impl<'a> Selection<'a> {
     /// Порядок записей: имя поля, с минусом впереди — по убыванию. Одинаковые по
     /// этому полю идут по Id, чтобы страницы не пересекались.
     pub async fn sort(mut self, conn: &mut PgConnection, sort: &str) -> Result<Self, ApiError> {
-        self.order = self.source.order_by(conn, self.access, sort).await? + ", ";
+        self.order = self.source.order_by(conn, sort).await? + ", ";
         Ok(self)
     }
 
@@ -443,7 +453,7 @@ impl<'a> Selection<'a> {
     async fn include(mut self, conn: &mut PgConnection, fields: &[&str]) -> Result<Self, ApiError> {
         if !fields.is_empty() {
             for field in fields {
-                self.source.connect(conn, self.access, field).await?;
+                self.source.connect(conn, field).await?;
             }
             self.output = format!("{} || {}", self.output, self.source.json(fields)?);
         }

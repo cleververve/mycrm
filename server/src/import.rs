@@ -126,8 +126,9 @@ pub async fn import(
     let time_zone = body.time_zone.filter(|z| !z.is_empty()).unwrap_or_else(|| "UTC".to_string());
 
     let fields: HashMap<String, ImportField> = fields.into_iter().map(|f| (f.name.clone(), f)).collect();
+    // Ключ, скрытый от пользователя, для него не ключ: такого поля у него нет.
     if let Some(key) = &body.key
-        && !obj.field(key).is_some_and(|f| f.external_id)
+        && !obj.field(key).is_some_and(|f| f.external_id && !access.field_hidden(&obj.name, key))
     {
         return Err(ApiError::bad_request(
             "invalid_key",
@@ -710,12 +711,13 @@ fn add_picklist_defaults(ctx: &Context<'_>, body: &mut Value) {
     }
 }
 
-/// Ключи объекта `target`: (колонка, тип) — один раз на пачку.
+/// Ключи объекта `target`, видимые пользователю: (колонка, тип) — один раз на пачку.
+/// По скрытому от него ключу запись не ищется.
 async fn target_keys(conn: &mut PgConnection, ctx: &mut Context<'_>, target: &str) -> Result<Vec<(String, String)>, ApiError> {
     if let Some(keys) = ctx.keys.get(target) {
         return Ok(keys.clone());
     }
-    let keys: Vec<(String, String)> = sqlx::query_as(
+    let mut keys: Vec<(String, String)> = sqlx::query_as(
         "SELECT column_name, type FROM crm.field
           WHERE object_rel = ('crm.' || quote_ident($1))::regclass AND is_external_id
           ORDER BY column_name",
@@ -723,6 +725,7 @@ async fn target_keys(conn: &mut PgConnection, ctx: &mut Context<'_>, target: &st
     .bind(target)
     .fetch_all(&mut *conn)
     .await?;
+    keys.retain(|(column, _)| !ctx.access.field_hidden(target, column));
     ctx.keys.insert(target.to_string(), keys.clone());
     Ok(keys)
 }

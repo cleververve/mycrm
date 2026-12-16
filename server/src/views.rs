@@ -81,13 +81,13 @@ impl ViewBody {
         let filter = self.filter.clone().unwrap_or_else(|| json!({ "conditions": [] }));
         // Негодное условие обнаружится сейчас, а не при каждом открытии списка.
         let conditions = Filter::from_json(filter.clone())?;
-        let mut source = Source::new(obj);
+        let mut source = Source::new(obj, access);
         for field in conditions.fields() {
-            source.connect(conn, access, field).await?;
+            source.connect(conn, field).await?;
         }
         conditions.to_sql(&source, "UTC", &mut Vec::new())?;
         let sort = self.sort.clone().unwrap_or_else(|| "name".to_string());
-        source.order_by(conn, access, &sort).await?;
+        source.order_by(conn, &sort).await?;
         if let Some(columns) = &self.columns {
             if columns.is_empty() {
                 return Err(ApiError::bad_request("validation_failed", "choose at least one column")
@@ -95,7 +95,7 @@ impl ViewBody {
             }
             let mut seen = HashSet::new();
             for column in columns {
-                source.connect(conn, access, column).await?;
+                source.connect(conn, column).await?;
                 if source.column(column).is_none() {
                     return Err(ApiError::bad_request(
                         "unknown_field",

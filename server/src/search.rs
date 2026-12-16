@@ -1,7 +1,7 @@
 //! Глобальный поиск (MC-7, `docs/global-search.md`): подстрока без учёта
 //! регистра в Name и в полях, отмеченных «Searchable», по всем объектам, записи
-//! которых пользователь вправе читать. Ускоряют поиск индексы `pg_trgm`
-//! (миграция `0024`).
+//! которых пользователь вправе читать; поля, скрытые от него правами на поля, не
+//! участвуют. Ускоряют поиск индексы `pg_trgm` (миграция `0024`).
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -197,10 +197,16 @@ pub async fn search(
     let mut patterns = vec![format!("{}%", escape_like(&words.join(" ")))];
     patterns.extend(words.iter().map(|w| format!("%{}%", escape_like(w))));
     let mut groups = Vec::new();
-    for object in searched_objects(&mut tx, only.as_deref()).await? {
+    for mut object in searched_objects(&mut tx, only.as_deref()).await? {
         if !access.can(&object.name, Action::Read) {
             continue;
         }
+        // Поле, скрытое от пользователя, в поиске не участвует: ни в отборе, ни в ранге, ни в `match`.
+        let shown: Vec<bool> = object.columns.iter().map(|c| !access.field_hidden(&object.name, c)).collect();
+        let mut keep = shown.iter().copied();
+        object.columns.retain(|_| keep.next().unwrap_or(false));
+        let mut keep = shown.iter().copied();
+        object.labels.retain(|_| keep.next().unwrap_or(false));
         if let Some(group) = search_object(&mut tx, &access, &object, &patterns, limit, offset).await? {
             groups.push(group);
         }

@@ -246,7 +246,7 @@ struct PageCheck<'a> {
 }
 
 impl<'a> PageCheck<'a> {
-    async fn new(conn: &mut PgConnection, obj: &'a ObjectMeta) -> Result<Self, ApiError> {
+    async fn new(conn: &mut PgConnection, access: &'a Access, obj: &'a ObjectMeta) -> Result<Self, ApiError> {
         let relationships = sqlx::query_as(
             "SELECT c.relname::text, r.column_name
                FROM crm.relationship r
@@ -258,7 +258,7 @@ impl<'a> PageCheck<'a> {
         .await?;
         Ok(PageCheck {
             obj,
-            source: Source::new(obj),
+            source: Source::new(obj, access),
             relationships,
             children: HashMap::new(),
             fields: HashSet::new(),
@@ -553,7 +553,8 @@ pub async fn replace(
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
-    let page = PageCheck::new(&mut tx, &obj).await?.page(&mut tx, &body.page).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let page = PageCheck::new(&mut tx, &access, &obj).await?.page(&mut tx, &body.page).await?;
     let layout: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO crm.record_layout AS l (object_rel, page, last_modified_by_id)
          VALUES ($1::regclass, $2, $3)

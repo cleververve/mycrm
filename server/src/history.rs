@@ -27,7 +27,8 @@ pub struct HistoryParams {
 /// `GET /api/records/{object}/{id}/history?offset&limit` — события записи, новые
 /// сверху: `{"total", "rows": [{"id", "date", "event", "field", "old", "new",
 /// "by": {"id", "name"}}]}`. Видна тому, кто видит запись (как
-/// `GET /api/records/{object}/{id}`). Ответ собирает база и он уходит текстом:
+/// `GET /api/records/{object}/{id}`); строк о полях, скрытых от него, нет, события
+/// записи (без поля) остаются. Ответ собирает база и он уходит текстом:
 /// через `serde_json::Value` длинные числа потеряли бы точность.
 pub async fn list(
     State(state): State<AppState>,
@@ -44,7 +45,8 @@ pub async fn list(
     let sql = format!(
         "SELECT jsonb_build_object(
                     'total', (SELECT count(*) FROM crm.field_history h
-                               WHERE h.record_id = t.id AND h.object_rel = $2::regclass),
+                               WHERE h.record_id = t.id AND h.object_rel = $2::regclass
+                                 AND (h.column_name IS NULL OR h.column_name <> ALL ($5))),
                     'rows', (SELECT coalesce(jsonb_agg(jsonb_build_object(
                                         'id', h.id, 'date', h.created_date, 'event', h.event,
                                         'field', h.column_name, 'old', h.old_value, 'new', h.new_value,
@@ -53,6 +55,7 @@ pub async fn list(
                                         ORDER BY h.id DESC), '[]'::jsonb)
                                FROM (SELECT * FROM crm.field_history
                                       WHERE record_id = t.id AND object_rel = $2::regclass
+                                        AND (column_name IS NULL OR column_name <> ALL ($5))
                                       ORDER BY id DESC
                                       LIMIT $3 OFFSET $4) h
                                LEFT JOIN crm.app_user u ON u.id = h.created_by_id))::text
@@ -67,6 +70,7 @@ pub async fn list(
         .bind(obj.table())
         .bind(limit)
         .bind(offset)
+        .bind(access.hidden_fields(&obj.name))
         .fetch_optional(&mut *tx)
         .await?;
     tx.commit().await?;
