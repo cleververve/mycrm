@@ -112,18 +112,29 @@ pub async fn put(
                 .with_field("access"));
         }
     };
-    // Пользователи открыты всем на чтение: проверка ссылки отличает только тех, кого
-    // нет, и тех, кто в корзине.
-    check_reference(&mut tx, &access, USER_OBJECT, &user_id, Action::Read, "user_id").await?;
-    if user_id == owner {
-        return Err(ApiError::bad_request("invalid_value", "the owner already has access to this record")
-            .with_field("user_id"));
-    }
-    let is_system: bool =
-        sqlx::query_scalar("SELECT $1 = crm.system_user_id()").persistent(false).bind(&user_id).fetch_one(&mut *tx).await?;
-    if is_system {
-        return Err(ApiError::bad_request("invalid_value", "the system user cannot be given access to a record")
-            .with_field("user_id"));
+    // Получатель, уже стоящий в перечне (в том числе в корзине), только меняет уровень.
+    // Перечень записи держится под её блокировкой (`require_sharing`), поэтому строка
+    // не появится и не исчезнет между проверкой и записью.
+    let listed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.record_share WHERE record_id = $1 AND user_id = $2)")
+        .persistent(false)
+        .bind(&id)
+        .bind(&user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !listed {
+        // Пользователи открыты всем на чтение: проверка ссылки отличает только тех, кого
+        // нет, и тех, кто в корзине.
+        check_reference(&mut tx, &access, USER_OBJECT, &user_id, Action::Read, "user_id").await?;
+        if user_id == owner {
+            return Err(ApiError::bad_request("invalid_value", "the owner already has access to this record")
+                .with_field("user_id"));
+        }
+        let is_system: bool =
+            sqlx::query_scalar("SELECT $1 = crm.system_user_id()").persistent(false).bind(&user_id).fetch_one(&mut *tx).await?;
+        if is_system {
+            return Err(ApiError::bad_request("invalid_value", "the system user cannot be given access to a record")
+                .with_field("user_id"));
+        }
     }
     let sql = format!(
         "WITH s AS (

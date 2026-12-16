@@ -75,6 +75,18 @@ BEGIN
     ASSERT pg_temp.shares(v_acme) = 0, 'a new owner clears the shares';
     ASSERT pg_temp.shares(v_gear) = 1, 'other records keep theirs';
 
+    -- Владельца подменил BEFORE-триггер, а в SET его нет: перечень всё равно стёрт.
+    PERFORM set_config('test.new_owner', v_eve, true);
+    CREATE FUNCTION pg_temp.tg_swap_owner() RETURNS trigger LANGUAGE plpgsql AS
+        'BEGIN NEW.owner_id := current_setting(''test.new_owner''); RETURN NEW; END';
+    CREATE TRIGGER swap_owner BEFORE UPDATE ON crm.contact
+        FOR EACH ROW EXECUTE FUNCTION pg_temp.tg_swap_owner();
+    UPDATE crm.contact SET phone = '3' WHERE id = v_gear;
+    ASSERT (SELECT owner_id FROM crm.contact WHERE id = v_gear) = v_eve, 'the trigger changed the owner';
+    ASSERT pg_temp.shares(v_gear) = 0, 'an owner changed by a BEFORE trigger clears the shares';
+    DROP TRIGGER swap_owner ON crm.contact;
+    INSERT INTO crm.record_share (record_id, object_rel, user_id) VALUES (v_gear, 'crm.contact', v_bob);
+
     -- Окончательное удаление записи стирает её перечень.
     INSERT INTO crm.record_share (record_id, object_rel, user_id) VALUES (v_acme, 'crm.account', v_eve);
     PERFORM crm.delete_record(v_acme);

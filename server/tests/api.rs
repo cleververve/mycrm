@@ -9854,3 +9854,45 @@ async fn recipient_with_edit_converts_the_lead_for_its_owner(db: PgPool) {
     assert_eq!(shares_of(&u, "dana", "lead", &lead).await, ["eve:edit"]);
     assert_eq!(u.ok("eve", "GET", &format!("records/lead/{lead}"), None).await["is_converted"], true);
 }
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn ownerless_master_and_imported_key_answer_forbidden(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "memo", "label": "Memo" }))).await;
+    let owner = json!({ "name": "owner_id", "type": "lookup", "label": "Owner", "references": "app_user" });
+    u.ok("root", "POST", "objects/memo/fields", Some(owner)).await;
+    u.ok("root", "POST", "objects/memo/fields", Some(json!({ "name": "code", "type": "text", "label": "Code" }))).await;
+    external_id(&u, "memo", "code", true).await;
+    u.share("memo", "read").await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "note", "label": "Note" }))).await;
+    let master = json!({ "name": "memo_id", "type": "masterdetail", "label": "Memo", "references": "memo" });
+    u.ok("root", "POST", "objects/note/fields", Some(master)).await;
+    u.give_role("dana", "Memos", json!({ "memo": full(), "note": full() })).await;
+    let orphan = u.create("root", "memo", json!({ "name": "Orphan", "code": "K-1" })).await;
+
+    // Главная запись без владельца видна, но не меняется: отказ, не сбой.
+    let field = u.refused("dana", "POST", "records/note", Some(json!({ "name": "N", "memo_id": orphan })), "forbidden").await;
+    assert_eq!(field, "memo_id");
+    // Импорт по ключу, нашедший запись без владельца, — отказ строки.
+    let body = json!({ "mode": "upsert", "key": "code", "time_zone": "UTC", "rows": [{ "code": "k-1", "name": "X" }] });
+    let answer = u.ok("dana", "POST", "records/memo/import", Some(body)).await;
+    assert_eq!(row_error(&answer["results"][0]), ("forbidden", "code"), "{answer}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recipient_in_the_recycle_bin_keeps_a_changeable_level(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "finn"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    u.ok("root", "DELETE", &format!("records/app_user/{}", u.ids["eve"]), None).await;
+    u.ok("root", "DELETE", &format!("records/app_user/{}", u.ids["finn"]), None).await;
+
+    // Уже в перечне — уровень меняется; нового получателя из корзины открыть нельзя.
+    let share = share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    assert_eq!(share["access"], "edit");
+    assert_eq!(shares_of(&u, "dana", "account", &acme).await, ["eve:edit"]);
+    let to_finn = format!("records/account/{acme}/shares/{}", u.ids["finn"]);
+    let field = u.refused("dana", "PUT", &to_finn, Some(json!({ "access": "read" })), "invalid_reference").await;
+    assert_eq!(field, "user_id");
+}

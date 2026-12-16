@@ -53,11 +53,13 @@ END;
 $$;
 
 -- Ставит триггер смены владельца на таблицу объекта, если его там нет.
+-- Без `OF owner_id`: такой триггер не срабатывает, если владельца подменил BEFORE-
+-- триггер базы, а колонки в SET оператора нет. WHEN сам отсекает правки без смены.
 CREATE FUNCTION crm.add_owner_change_trigger(p_object regclass) RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = p_object AND tgname = '_owner_change') THEN
-        EXECUTE format('CREATE TRIGGER _owner_change AFTER UPDATE OF owner_id ON %s FOR EACH ROW '
+        EXECUTE format('CREATE TRIGGER _owner_change AFTER UPDATE ON %s FOR EACH ROW '
                        'WHEN (OLD.owner_id IS DISTINCT FROM NEW.owner_id) '
                        'EXECUTE FUNCTION crm.tg_owner_change()', p_object);
     END IF;
