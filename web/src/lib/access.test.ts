@@ -12,6 +12,7 @@ import {
   newRecordPreset,
   sharingLabel,
   openFields,
+  rolePermissionsInput,
   toggleFieldAccess,
   togglePermission,
   withAllFields,
@@ -180,5 +181,16 @@ describe('field permissions of a role', () => {
       contact: {},
       lead: {},
     });
+  });
+
+  it('sends field permissions only when the server has sent them', () => {
+    const permissions = { account: NONE };
+    expect(rolePermissionsInput({ permissions, fields: { account: FIELDS } })).toEqual({
+      permissions,
+      fields: { account: { industry: 'edit', fax: 'read', total: 'read' } },
+    });
+    expect(rolePermissionsInput({ permissions, fields: {} })).toEqual({ permissions, fields: {} });
+    // Без прав на поля в ответе их не трогают: пустой `fields` закрыл бы роли все поля.
+    expect('fields' in rolePermissionsInput({ permissions })).toBe(false);
   });
 });

@@ -95,10 +95,13 @@ export interface RolePermissions {
   fields: Record<string, RoleField[]>;
 }
 
-/** Тело сохранения прав роли: поле, которого нет в `fields`, получает `none`. */
+/**
+ * Тело сохранения прав роли. `fields` заменяет права на поля целиком: поле, которого там нет,
+ * получает `none`; без `fields` права на поля не меняются.
+ */
 export interface RolePermissionsInput {
   permissions: Record<string, Permissions>;
-  fields: Record<string, Record<string, 'read' | 'edit'>>;
+  fields?: Record<string, Record<string, 'read' | 'edit'>>;
 }
 
 /** Доступ к записям, которыми владеет другой: скрыты, только чтение, чтение и правка. */

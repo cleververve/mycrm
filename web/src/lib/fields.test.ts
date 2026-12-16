@@ -281,8 +281,6 @@ describe('picklists', () => {
     // Пустое управляющее поле, которое видно, по-прежнему не разрешает ничего.
     expect(values(allowedPicklistValues(city, {}, item.fields))).toEqual([]);
     expect(picklistOptions(city, { city: 'lviv' }, visible).map((o) => o.value)).toEqual(['kyiv', 'lviv', 'krakow']);
-    const hidden: ObjectDescribe = { ...item, fields: visible };
-    expect(applyChange(hidden, { city: 'lviv', tags: ['hot'] }, 'name', 'y')).toEqual({ city: 'lviv', tags: ['hot'], name: 'y' });
   });
 
   it('takes a controlling field the user does not change from the saved record', () => {

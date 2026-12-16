@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { listParams, type FieldMeta, type FieldType, type ListView } from '../api';
 import type { ListFields } from './relatedFields';
-import { ALL_VIEW, chooseView, columnsFromParam, columnsParam, columnsToSave, isModified, viewColumns, viewInput, viewParam } from './views';
+import { ALL_VIEW, chooseView, columnsFromParam, columnsParam, columnsToSave, isModified, listQuery, viewColumns, viewInput, viewParam } from './views';
 
 function field(name: string, type: FieldType): FieldMeta {
   return {
@@ -85,6 +85,34 @@ describe('viewParam', () => {
     expect(asked.get('filter')).toBe(JSON.stringify(filter));
     expect(listParams({ view: viewParam(ALL_VIEW), limit: 50 }).has('view')).toBe(false);
     expect([...listParams({}).keys()]).toEqual([]);
+  });
+});
+
+describe('listQuery', () => {
+  const filter = { conditions: [{ field: 'phone', op: 'contains' as const, value: '5' }] };
+  const selection = { sort: '-phone', q: 'acme', filter, include: ['parent_id.industry'] };
+
+  it('asks a page of the list with the chosen saved view', () => {
+    expect(listQuery({ ...selection, view: view('b') }, { limit: 50, offset: 100, access: true })).toEqual({
+      limit: 50,
+      offset: 100,
+      access: true,
+      sort: '-phone',
+      q: 'acme',
+      filter,
+      include: ['parent_id.industry'],
+      view: 'b',
+    });
+  });
+
+  it('asks the export with the chosen saved view and without a page', () => {
+    expect(listQuery({ ...selection, view: view('c', { shared: false }) })).toEqual({ ...selection, view: 'c' });
+  });
+
+  it('names no view for the list of all records', () => {
+    const asked = listQuery({ ...selection, view: ALL_VIEW }, { limit: 25, offset: 0, access: false });
+    expect(asked).toEqual({ limit: 25, offset: 0, access: false, ...selection });
+    expect('view' in asked).toBe(false);
   });
 });
 

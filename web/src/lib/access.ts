@@ -114,13 +114,26 @@ export function openFields(fields: RoleField[]): { open: number; total: number }
  * (`none`) поле не называется, сервер закроет его сам. Объекты, которые роль не читает, тоже
  * уходят: их настройки хранятся, хотя и не действуют.
  */
-export function fieldsInput(fields: Record<string, RoleField[]>): RolePermissionsInput['fields'] {
+export function fieldsInput(fields: Record<string, RoleField[]>): NonNullable<RolePermissionsInput['fields']> {
   return Object.fromEntries(
     Object.entries(fields).map(([object, list]) => [
       object,
       Object.fromEntries(list.flatMap((f) => (f.access === 'none' ? [] : [[f.name, f.access]]))),
     ]),
   );
+}
+
+/**
+ * Тело сохранения прав роли. Права на поля уходят, только если сервер их прислал: пустой
+ * `fields` закрыл бы роли все поля, а без ключа права на поля не меняются.
+ */
+export function rolePermissionsInput(rights: {
+  permissions: Record<string, Permissions>;
+  fields?: Record<string, RoleField[]>;
+}): RolePermissionsInput {
+  return rights.fields === undefined
+    ? { permissions: rights.permissions }
+    : { permissions: rights.permissions, fields: fieldsInput(rights.fields) };
 }
 
 export const SHARING_OPTIONS: { value: Sharing; label: string; hint: string }[] = [

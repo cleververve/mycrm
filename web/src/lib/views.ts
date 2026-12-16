@@ -3,7 +3,7 @@
 // Адрес списка — `/o/:object?view=…` плюс параметры `filter`, `sort` и
 // `columns`, но только те, что отличаются от сохранённых в представлении.
 
-import type { FilterMode, ListFilter, ListView, ListViewInput } from '../api';
+import type { FilterMode, ListFilter, ListQuery, ListView, ListViewInput } from '../api';
 import { ALL_VIEW_ID, NO_FILTER, filterKey } from './filters';
 import type { ListFields } from './relatedFields';
 
@@ -38,6 +38,30 @@ export function chooseView(views: ListView[], param: string | null): { view: Lis
  */
 export function viewParam(view: Pick<ListView, 'id'>): string | undefined {
   return view.id === ALL_VIEW_ID ? undefined : view.id;
+}
+
+/** Что отбирает и в каком порядке показывает страница списка. */
+export interface ListSelection {
+  view: Pick<ListView, 'id'>;
+  sort: string;
+  /** Строка поиска. */
+  q: string;
+  filter: ListFilter;
+  /** Поля связанных записей, показанные колонками. */
+  include: string[];
+}
+
+/**
+ * Запрос страницы списка — и страницы на экране, и экспорта CSV (тогда без `page`): выбранное
+ * сохранённое представление называется в каждом (`viewParam`).
+ */
+export function listQuery(
+  selection: ListSelection,
+  page?: Pick<ListQuery, 'limit' | 'offset' | 'access'>,
+): ListQuery {
+  const { view, ...rest } = selection;
+  const id = viewParam(view);
+  return { ...page, ...rest, ...(id === undefined ? {} : { view: id }) };
 }
 
 /**

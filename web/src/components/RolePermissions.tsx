@@ -7,8 +7,8 @@ import {
   PERMISSIONS,
   columnState,
   fieldChecked,
-  fieldsInput,
   openFields,
+  rolePermissionsInput,
   sharingLabel,
   togglePermission,
   withAllFields,
@@ -44,9 +44,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
     setSaving(true);
     setError(null);
     try {
-      saved.setData(
-        await api.replaceRolePermissions(roleId, { permissions, fields: fieldsInput(rights.fields ?? {}) }),
-      );
+      saved.setData(await api.replaceRolePermissions(roleId, rolePermissionsInput(rights)));
       setDraft(null);
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
@@ -159,6 +157,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
                         <button
                           type="button"
                           className="link"
+                          aria-label={`${object.label} fields: ${opened} of ${total} open`}
                           aria-expanded={open}
                           aria-controls={open ? fieldsId : undefined}
                           onClick={() => toggleExpanded(object.name)}

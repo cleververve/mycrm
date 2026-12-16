@@ -85,7 +85,7 @@ import {
   usableSort,
   type ListFields,
 } from '../lib/relatedFields';
-import { chooseView, columnsFromParam, columnsParam, viewParam } from '../lib/views';
+import { chooseView, columnsFromParam, columnsParam, listQuery, viewParam } from '../lib/views';
 
 const PAGE_SIZES = [25, 50, 100];
 const LOCALE_TEXT = { filterValueTrue: 'Yes', filterValueFalse: 'No' };
@@ -524,19 +524,15 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   // Выбранное сохранённое представление отбирает и условиями, которых пользователь не видит:
   // оно называется в каждом запросе списка — страницы, перечитывания после Save, экспорта.
   const savedView = viewParam(view);
+  const listed = { view, sort, q: query, filter, include };
   const loadPage = async (signal?: AbortSignal) => {
     const list = await api.listRecords(
       object,
-      {
+      listQuery(listed, {
         limit: pagination.pageSize,
         offset: pagination.page * pagination.pageSize,
-        sort,
-        q: query,
-        filter,
-        include,
         access: canEdit,
-        view: savedView,
-      },
+      }),
       signal,
     );
     // Названия связанных записей нужны и скрытым колонкам: их могут включить.
@@ -769,7 +765,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     try {
       const result = await exportList(
         object,
-        { sort, q: query, filter, include, view: savedView },
+        listQuery(listed),
         shownFields,
         (done, total) => setExporting({ done, total }),
         controller.signal,
