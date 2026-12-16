@@ -1,5 +1,5 @@
 // Помощники смоука mycrm для сценариев cdp.cjs: const h = require(__dirname_скилла + '/scripts/smoke-lib.cjs')(b);
-// Проверено 2026-12-14 (вкладки формы записи; drag — перетаскивание в редакторе формы), 2026-12-16 (json, ok, relogin, role, user, actions).
+// Проверено 2026-12-14 (вкладки формы записи; drag — перетаскивание в редакторе формы), 2026-12-16 (json, ok, relogin, role, user, actions, holdKey).
 const fs = require('fs');
 const BASE = process.env.MYCRM_WEB || 'http://127.0.0.1:5173';
 
@@ -44,6 +44,21 @@ module.exports = (b) => {
       const user = await this.ok('POST', '/records/app_user', { name, username, role_id: roleId, ...extra });
       await this.ok('PUT', `/users/${user.id}/password`, { password });
       return user.id;
+    },
+    // Удержанная клавиша на сфокусированном элементе: нажатие, пауза до автоповтора, повторы, отпускание.
+    // Ловит кнопки, на которые после действия переходит фокус (Add → Remove новой строки → …).
+    async holdKey(key = 'Enter', { delayMs = 500, repeats = 30, everyMs = 33 } = {}) {
+      const codes = { Enter: [13, '\r'], ' ': [32, ' '] };
+      const [vk, text] = codes[key] ?? [0, ''];
+      const ev = { key, code: key === ' ' ? 'Space' : key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, text, unmodifiedText: text };
+      await b.send('Input.dispatchKeyEvent', { type: 'keyDown', ...ev });
+      await b.sleep(delayMs);
+      for (let i = 0; i < repeats; i++) {
+        await b.send('Input.dispatchKeyEvent', { type: 'keyDown', autoRepeat: true, ...ev });
+        await b.sleep(everyMs);
+      }
+      await b.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: ev.code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+      await b.sleep(900);
     },
     // Подписи кнопок и ссылок панели действий карточки записи.
     actions: () => b.eval(`[...document.querySelectorAll('.actions button, .actions a')].map(e=>e.textContent.trim()).join(' | ')`),

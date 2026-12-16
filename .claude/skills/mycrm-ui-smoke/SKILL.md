@@ -38,7 +38,7 @@ description: Живая проверка интерфейса mycrm без бр�
 `api(method, '/objects/…', body)` → `{status, body}` (тело текстом), `errors()` — консоль без шума Vite;
 `json(…)` → `{status, body}` с разобранным телом (для отказов), `ok(…)` → тело, отказ — исключение (для подготовки
 данных), `relogin(user, pw)`, `role(name, permissions, fields?)` → id, `user(name, username, roleId, pw, extra?)` → id,
-`actions()` — подписи кнопок панели действий карточки. Заготовка сценария с ними — `scripts/scenario-template.cjs`
+`actions()` — подписи кнопок панели действий карточки, `holdKey('Enter')` — удержанная клавиша с автоповтором. Заготовка сценария с ними — `scripts/scenario-template.cjs`
 (проверена 2026-12-16): начинать новый сценарий с её копии, а не с чистого листа.
 
 - Вход — `fetch('/api/auth/login')` из страницы (cookie сессионная: вход в начале КАЖДОГО сценария).
@@ -90,6 +90,10 @@ description: Живая проверка интерфейса mycrm без бр�
   (`input[aria-label="User to add"]`); строки — `<панель> tbody tr`, кнопки «Add» и
   `button[aria-label="Remove <название>"]`. Выбор в поиске: `b.click(input)`, `b.type('Edi')`, ждать ~1100 мс,
   `b.key('Enter')`, затем кнопка. После Add фокус — на Remove новой строки, список поиска закрыт.
+- Кнопка, после которой фокус переходит на другую кнопку (Add → Remove новой строки, Remove → Remove
+  соседней), обязана пройти пробу удержанной клавишей: сфокусировать кнопку (`el.focus()`), `h.holdKey('Enter')`,
+  сверить перечень через API. На MC-16 удержанный Enter на Add добавлял строку и снимал весь перечень —
+  нашло только финальное ревью; защита — `onKeyDown={ignoreKeyRepeat}` (`web/src/lib/sharing.ts`).
 - Поле-ссылка формы с выбранным значением — не `input`, а `.lookup-chip` с кнопкой `aria-label="Clear"`;
   `#field-<имя>` появляется только после очистки: `document.querySelector('#field-<имя>-label')
   .parentElement.querySelector('button[aria-label=Clear]').click()`, затем ввод и Enter.
