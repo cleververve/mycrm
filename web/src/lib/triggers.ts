@@ -149,7 +149,7 @@ const DB: Suggestion[] = [
   { label: 'delete', detail: '(object, id)', type: 'function' },
 ];
 
-const USER: Suggestion[] = ['id', 'name', 'username', 'role', 'is_admin'].map((label) => ({ label, type: 'property' }));
+const USER: Suggestion[] = ['id', 'name', 'username', 'role', 'roles', 'is_admin'].map((label) => ({ label, type: 'property' }));
 
 /**
  * Имена, связанные с элементом `records` в `records.forEach((r) => …)` (и `map`, `filter`,

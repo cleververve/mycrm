@@ -72,6 +72,7 @@ describe('triggers', () => {
     expect(labels("db.query('co")).toEqual(['contact']);
     expect(labels('db.')).toContain('query');
     expect(labels('user.')).toContain('role');
+    expect(labels('user.')).toContain('roles');
     expect(labels('re')).toContain('record');
     expect(labels('if (cha')).toContain('changed');
   });
