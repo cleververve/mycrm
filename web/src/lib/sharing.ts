@@ -93,3 +93,37 @@ export function focusAfterRemove(shares: readonly RecordShare[], userId: string)
   if (at === -1) return null;
   return (shares[at + 1] ?? shares[at - 1])?.user_id ?? null;
 }
+
+/** Итог действия панели: `ok` — успех, иначе что сделано с ошибкой (`afterShareError`). */
+export type ActionOutcome = 'ok' | 'reload' | 'show';
+
+/** Куда перевести фокус: на Remove строки (`null` — в поиск строки добавления) или на кнопку добавления. */
+export type FocusTarget = { remove: string | null } | 'add';
+
+/**
+ * Куда перевести фокус после действия над строкой `key`: нажатая кнопка на время запроса
+ * заблокирована или ушла вместе со строкой, и фокус иначе потерялся бы. Добавили — на Remove новой
+ * строки; не добавилось — обратно на кнопку добавления. Сняли (или перечитываем перечень) — на
+ * Remove соседа `neighbour` (`focusAfterRemove`); не снялось — обратно на тот же Remove. После
+ * смены уровня фокус не переводится (`null`).
+ */
+export function focusAfterAction(
+  action: ShareAction,
+  outcome: ActionOutcome,
+  key: string,
+  neighbour: string | null,
+): FocusTarget | null {
+  if (action === 'add') return outcome === 'ok' ? { remove: key } : 'add';
+  if (action === 'remove') return { remove: outcome === 'show' ? key : neighbour };
+  return null;
+}
+
+/**
+ * Применять ли прочитанный перечень. Пока шло чтение, успели ответить действия панели —
+ * их итог может быть новее снимка, и снимок затёр бы его: такой ответ не применяется, перечень
+ * перечитывается. `answeredAtStart` и `answeredNow` — сколько действий ответило успехом к
+ * началу чтения и к его ответу.
+ */
+export function loadedListApplies(answeredAtStart: number, answeredNow: number): boolean {
+  return answeredAtStart === answeredNow;
+}

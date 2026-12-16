@@ -8,7 +8,9 @@ import {
   canShareRecord,
   canShareWith,
   compareShares,
+  focusAfterAction,
   focusAfterRemove,
+  loadedListApplies,
   ownerOf,
   shareProblem,
   sharedByName,
@@ -143,5 +145,30 @@ describe('sharing', () => {
     expect(focusAfterRemove(list, 'U3')).toBe('U2');
     expect(focusAfterRemove(frozen(DANA), 'U2')).toBeNull();
     expect(focusAfterRemove(list, 'U9')).toBeNull();
+  });
+
+  it('moves the focus to the Remove of the added row, back to the add button when adding failed', () => {
+    expect(focusAfterAction('add', 'ok', 'U4', null)).toEqual({ remove: 'U4' });
+    expect(focusAfterAction('add', 'show', 'U4', null)).toBe('add');
+  });
+
+  it('moves the focus to the neighbour after removing, back to the same Remove when removing failed', () => {
+    expect(focusAfterAction('remove', 'ok', 'U2', 'U3')).toEqual({ remove: 'U3' });
+    // Перечень перечитывается — строка, скорее всего, уйдёт и так.
+    expect(focusAfterAction('remove', 'reload', 'U2', 'U3')).toEqual({ remove: 'U3' });
+    expect(focusAfterAction('remove', 'ok', 'U2', null)).toEqual({ remove: null });
+    expect(focusAfterAction('remove', 'show', 'U2', 'U3')).toEqual({ remove: 'U2' });
+  });
+
+  it('leaves the focus alone after changing the access level', () => {
+    expect(focusAfterAction('change', 'ok', 'U2', null)).toBeNull();
+    expect(focusAfterAction('change', 'show', 'U2', null)).toBeNull();
+  });
+
+  it('applies a loaded list only when no action has answered while it was loading', () => {
+    expect(loadedListApplies(0, 0)).toBe(true);
+    expect(loadedListApplies(3, 3)).toBe(true);
+    expect(loadedListApplies(0, 1)).toBe(false);
+    expect(loadedListApplies(2, 4)).toBe(false);
   });
 });

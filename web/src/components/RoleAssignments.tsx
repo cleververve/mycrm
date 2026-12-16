@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { api, type RoleAssignment } from '../api';
 import { ROLE_OBJECT } from '../lib/access';
 import { formatDateTime } from '../lib/fields';
+import { focusAfterAction, loadedListApplies, type ActionOutcome, type FocusTarget } from '../lib/sharing';
 import {
   MAIN_ROLE_HINT,
   MAIN_ROW_HINT,
@@ -45,9 +46,6 @@ const NEW_ROW = '';
 /** Перечень после ответа сервера. */
 type Update = (current: RoleAssignment[]) => RoleAssignment[];
 
-/** Куда перевести фокус после действия: на Remove строки или (`null`) в поиск строки добавления. */
-type FocusTarget = { remove: string | null };
-
 const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
 const listOf = (panel: RolesPanel, recordId: string, signal: AbortSignal) =>
@@ -73,6 +71,9 @@ export function RoleAssignments(props: Props) {
   const [chosenName, setChosenName] = useState('');
   const [focusTo, setFocusTo] = useState<FocusTarget | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  /** Сколько действий ответило успехом: по нему видно, что чтение перечня устарело. */
+  const answered = useRef(0);
   const idBase = useId();
   const titleId = `${idBase}-title`;
   const searchId = `${idBase}-search`;
@@ -81,14 +82,21 @@ export function RoleAssignments(props: Props) {
 
   useEffect(() => {
     const controller = new AbortController();
+    const since = answered.current;
+    // Пока шло чтение, ответило действие: снимок мог устареть и затёр бы его итог — читаем заново.
+    const stale = () => {
+      if (loadedListApplies(since, answered.current)) return false;
+      setVersion((v) => v + 1);
+      return true;
+    };
     listOf(panel, recordId, controller.signal).then(
       (loaded) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || stale()) return;
         setList(loaded);
         setLoadError(null);
       },
       (e: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || stale()) return;
         // Перечитали, а пользователя или роли уже нет — ошибка вместо перечня.
         setList(null);
         setLoadError(toError(e));
@@ -103,7 +111,11 @@ export function RoleAssignments(props: Props) {
     if (focusTo === null) return;
     setFocusTo(null);
     const candidates = [
-      focusTo.remove === null ? null : document.getElementById(removeId(focusTo.remove)),
+      focusTo === 'add'
+        ? addButton.current
+        : focusTo.remove === null
+          ? null
+          : document.getElementById(removeId(focusTo.remove)),
       document.getElementById(searchId),
       headingRef.current,
     ];
@@ -119,11 +131,12 @@ export function RoleAssignments(props: Props) {
    * (обновлением от текущего, так что ответы подряд друг друга не затирают). Итог — `ok` или
    * что сделано с ошибкой (`afterRoleError`).
    */
-  const run = async (action: RoleAction, row: string, request: () => Promise<Update>) => {
+  const run = async (action: RoleAction, row: string, request: () => Promise<Update>): Promise<ActionOutcome> => {
     setPending((current) => new Set(current).add(row));
     setError(null);
     try {
       const update = await request();
+      answered.current += 1;
       setList((current) => current && update(current));
       return 'ok';
     } catch (e) {
@@ -147,8 +160,7 @@ export function RoleAssignments(props: Props) {
       await api.unassignRole(a.user_id, a.role_id);
       return (current) => withoutAssignment(panel, current, key);
     });
-    // Перечень перечитывается — строка, скорее всего, уйдёт и так.
-    if (outcome !== 'show') setFocusTo({ remove: neighbour });
+    setFocusTo(focusAfterAction('remove', outcome, key, neighbour));
   };
 
   const add = async () => {
@@ -160,8 +172,8 @@ export function RoleAssignments(props: Props) {
     if (outcome === 'ok') {
       setChosenId('');
       setChosenName('');
-      setFocusTo({ remove: null });
     }
+    setFocusTo(focusAfterAction('add', outcome, chosenId, null));
   };
 
   const adding = pending.has(NEW_ROW);
@@ -273,6 +285,7 @@ export function RoleAssignments(props: Props) {
                 <td className="row-actions">
                   <button
                     type="button"
+                    ref={addButton}
                     disabled={adding || !canAdd(panel, chosenId, rows, mainRoleId)}
                     aria-describedby={problem === null ? undefined : problemId}
                     onClick={add}

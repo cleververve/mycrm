@@ -9,11 +9,15 @@ import {
   SHARE_ACCESS_OPTIONS,
   afterShareError,
   canShareWith,
+  focusAfterAction,
   focusAfterRemove,
+  loadedListApplies,
   shareProblem,
   sharedByName,
   withShare,
   withoutShare,
+  type ActionOutcome,
+  type FocusTarget,
   type ShareAction,
 } from '../lib/sharing';
 import { ErrorBanner } from './ErrorBanner';
@@ -35,9 +39,6 @@ const NEW_ROW = '';
 /** Перечень после ответа сервера. */
 type Update = (current: RecordShare[]) => RecordShare[];
 
-/** Куда перевести фокус после действия: на Remove пользователя или (`null`) в поиск пользователя. */
-type FocusTarget = { remove: string | null };
-
 const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
 /** Панель «Sharing» карточки записи: кому запись открыта вручную (docs/record-sharing.md). */
@@ -57,6 +58,9 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
   const [access, setAccess] = useState<ShareAccess>('read');
   const [focusTo, setFocusTo] = useState<FocusTarget | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const shareButton = useRef<HTMLButtonElement>(null);
+  /** Сколько действий ответило успехом: по нему видно, что чтение перечня устарело. */
+  const answered = useRef(0);
   const idBase = useId();
   const titleId = `${idBase}-title`;
   const userFieldId = `${idBase}-user`;
@@ -68,14 +72,21 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
 
   useEffect(() => {
     const controller = new AbortController();
+    const since = answered.current;
+    // Пока шло чтение, ответило действие: снимок мог устареть и затёр бы его итог — читаем заново.
+    const stale = () => {
+      if (loadedListApplies(since, answered.current)) return false;
+      setVersion((v) => v + 1);
+      return true;
+    };
     api.listShares(object, recordId, controller.signal).then(
       (list) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || stale()) return;
         setShares(list);
         setLoadError(null);
       },
       (e: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || stale()) return;
         // Перечитали, а записи уже нет или она больше не видна — ошибка вместо перечня.
         setShares(null);
         setLoadError(toError(e));
@@ -90,7 +101,11 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
     if (focusTo === null) return;
     setFocusTo(null);
     const candidates = [
-      focusTo.remove === null ? null : document.getElementById(removeId(focusTo.remove)),
+      focusTo === 'add'
+        ? shareButton.current
+        : focusTo.remove === null
+          ? null
+          : document.getElementById(removeId(focusTo.remove)),
       document.getElementById(userFieldId),
       headingRef.current,
     ];
@@ -106,11 +121,12 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
    * (обновлением от текущего, так что ответы подряд друг друга не затирают). Итог — `ok` или
    * что сделано с ошибкой (`afterShareError`).
    */
-  const run = async (action: ShareAction, row: string, request: () => Promise<Update>) => {
+  const run = async (action: ShareAction, row: string, request: () => Promise<Update>): Promise<ActionOutcome> => {
     setPending((current) => new Set(current).add(row));
     setError(null);
     try {
       const update = await request();
+      answered.current += 1;
       setShares((current) => current && update(current));
       return 'ok';
     } catch (e) {
@@ -146,8 +162,7 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
       await api.removeShare(object, recordId, share.user_id);
       return (current) => withoutShare(current, share.user_id);
     });
-    // Перечень перечитывается — строка, скорее всего, уйдёт и так.
-    if (outcome !== 'show') setFocusTo({ remove: neighbour });
+    setFocusTo(focusAfterAction('remove', outcome, share.user_id, neighbour));
   };
 
   const add = async () => {
@@ -158,8 +173,8 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
     if (outcome === 'ok') {
       setUserId('');
       setUserName('');
-      setFocusTo({ remove: null });
     }
+    setFocusTo(focusAfterAction('add', outcome, userId, null));
   };
 
   const adding = pending.has(NEW_ROW);
@@ -289,6 +304,7 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
                 <td className="row-actions">
                   <button
                     type="button"
+                    ref={shareButton}
                     disabled={adding || !canShareWith(userId, ownerId, list)}
                     aria-describedby={problem === null ? undefined : problemId}
                     onClick={add}
