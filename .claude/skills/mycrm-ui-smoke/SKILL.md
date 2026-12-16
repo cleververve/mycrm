@@ -81,6 +81,13 @@ description: Живая проверка интерфейса mycrm без бр�
   «все» — `input[aria-label="Account: Read for all fields"]`; сохранение — кнопка «Save permissions» (не «Save»);
   проверка — `GET /api/roles/<id>/permissions` → `fields.<объект>[{name, access}]`. Роль и пользователь — обычные
   записи (`POST /api/records/role`, `/records/app_user` с `role_id`), пароль — `PUT /api/users/<id>/password`.
+- Панель Sharing карточки (MC-15): кнопка «Sharing» в `.actions` (есть при `_access.share`), панель
+  `.record-sharing`; строки получателей — `.record-sharing tbody tr`, уровень — `select[aria-label="Access for <Имя>"]`
+  (`h.selectValue(…, 'edit')`), снятие — `button[aria-label="Remove <Имя>"]`; добавление —
+  `b.click('input[aria-label="User to share with"]')`, `b.type('Rita')`, ждать ~1100 мс, `b.key('Enter')`, `h.btn('Share')`.
+  Проверка — `GET /api/records/<object>/<id>/shares`. Объект закрыть: `PUT /api/objects/<object>/sharing {sharing:'private'}`;
+  руководитель — `manager_id` у пользователя. Новая роль не видит настраиваемых полей (MC-14) — для проверки
+  доступа к записям хватает Name и владельца.
 - Вторая сессия (администратор меняет что-то, пока у пользователя открыта страница): `curl` из сценария через
   `execSync` со своим cookie-файлом (`-c jar` на `POST :8081/api/auth/login`, тело — из файла), страница не трогается.
   Смена пользователя в одной вкладке — `POST /api/auth/logout`, затем `h.login`.
