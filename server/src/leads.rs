@@ -40,19 +40,24 @@ fn given(value: &Option<String>) -> Option<&str> {
 }
 
 /// Поле новой записи, на которое указал её триггер или правило, — не поле формы конвертации.
-fn without_field(error: ApiError) -> ApiError {
-    error.without_fields()
+///
+/// Записи сохраняются системным доступом, у которого скрытых полей нет, поэтому текст
+/// ошибки сперва очищается от полей, скрытых от самого пользователя.
+fn without_field(access: &Access, object: &str, error: ApiError) -> ApiError {
+    access.without_hidden_fields(object, error).without_fields()
 }
 
 async fn create(
     conn: &mut PgConnection,
     run: &mut Run,
     access: &Access,
+    user: &Access,
     object: &str,
     values: &Value,
 ) -> Result<String, ApiError> {
     let obj = load_object(conn, object).await?;
-    let record = insert_record(conn, run, access, &obj, values).await.map_err(without_field)?;
+    let record =
+        insert_record(conn, run, access, &obj, values).await.map_err(|e| without_field(user, object, e))?;
     Ok(record["id"].as_str().unwrap_or_default().to_string())
 }
 
@@ -128,13 +133,13 @@ pub async fn convert(
             ));
         }
         (Some(account), _) | (None, Some(Some(account))) => account,
-        (None, None) => create(&mut tx, &mut run, &system, "account", &values["account"]).await?,
+        (None, None) => create(&mut tx, &mut run, &system, &access, "account", &values["account"]).await?,
     };
     let contact_id = match contact_id {
         Some(contact) => contact.to_string(),
         None => {
             values["contact"]["account_id"] = account_id.clone().into();
-            create(&mut tx, &mut run, &system, "contact", &values["contact"]).await?
+            create(&mut tx, &mut run, &system, &access, "contact", &values["contact"]).await?
         }
     };
     let opportunity_id = if create_opportunity {
@@ -142,7 +147,7 @@ pub async fn convert(
         if let Some(name) = given(&body.opportunity_name) {
             values["opportunity"]["name"] = name.into();
         }
-        Some(create(&mut tx, &mut run, &system, "opportunity", &values["opportunity"]).await?)
+        Some(create(&mut tx, &mut run, &system, &access, "opportunity", &values["opportunity"]).await?)
     } else {
         None
     };
@@ -155,7 +160,7 @@ pub async fn convert(
         "converted_opportunity_id": opportunity_id,
         "status": status,
     });
-    mark_converted(&mut tx, &mut run, &lead, &id, &converted).await.map_err(without_field)?;
+    mark_converted(&mut tx, &mut run, &lead, &id, &converted).await.map_err(|e| without_field(&access, "lead", e))?;
     tx.commit().await?;
     Ok(Json(json!({
         "account_id": account_id,

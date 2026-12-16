@@ -453,12 +453,13 @@ impl Run {
                     Some(FieldError {
                         message: m["message"].as_str()?.to_string(),
                         field: m["field"].as_str().map(str::to_string),
+                        authored: true,
                     })
                 })
                 .collect();
             let error = if errors.len() == 1 {
-                let FieldError { message, field } = errors.remove(0);
-                ApiError { field, ..ApiError::bad_request("trigger_rejected", message) }
+                let FieldError { message, field, .. } = errors.remove(0);
+                ApiError { field, ..ApiError::bad_request("trigger_rejected", message).authored() }
             } else {
                 ApiError::several("trigger_rejected", errors)
             };
@@ -552,7 +553,7 @@ impl Run {
         match outcome {
             Outcome::Done(changes) => Ok(serde_json::from_str(&changes).expect("the prelude returns JSON")),
             Outcome::Rejected { message, field } => {
-                let mut error = ApiError::bad_request("trigger_rejected", message);
+                let mut error = ApiError::bad_request("trigger_rejected", message).authored();
                 error.field = field;
                 Err(error)
             }

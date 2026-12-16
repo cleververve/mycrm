@@ -307,9 +307,12 @@ pub async fn delete_record(
     let mark = run.hold_saving([id.to_string()]);
     let fired = run.fire(conn, obj, Timing::Before, Event::Delete, record.clone(), None).await;
     run.release_saving(mark);
-    fired?;
+    // Ошибки триггеров, как и при сохранении, не называют скрытых полей.
+    fired.map_err(|e| access.without_hidden_fields(&obj.name, e))?;
     sqlx::query("SELECT crm.delete_record($1)").bind(id).execute(&mut *conn).await?;
-    run.fire(conn, obj, Timing::After, Event::Delete, record, None).await?;
+    run.fire(conn, obj, Timing::After, Event::Delete, record, None)
+        .await
+        .map_err(|e| access.without_hidden_fields(&obj.name, e))?;
     Ok(())
 }
 
@@ -328,10 +331,12 @@ pub async fn undelete_record(
         if error.code == "duplicate_value" {
             error.message = "another record now has the same values, and they must be unique".to_string();
         }
-        error
+        access.without_hidden_fields(&obj.name, error)
     })?;
     let record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-    run.fire(conn, obj, Timing::After, Event::Undelete, record, None).await?;
+    run.fire(conn, obj, Timing::After, Event::Undelete, record, None)
+        .await
+        .map_err(|e| access.without_hidden_fields(&obj.name, e))?;
     saved_record(conn, access, obj, id).await
 }
 
@@ -449,16 +454,11 @@ impl<'a> Selection<'a> {
             }
             request = Some(filter.to_sql(&self.source, time_zone, &mut self.binds)?);
         }
-        let unnamed = |mut error: ApiError| {
-            error.field = None;
-            error.errors.iter_mut().for_each(|e| e.field = None);
-            error
-        };
         let mut trusted = self.source.trusted();
         for field in hidden.fields() {
-            trusted.connect(conn, field).await.map_err(unnamed)?;
+            trusted.connect(conn, field).await.map_err(views::unavailable)?;
         }
-        let hidden_sql = hidden.to_sql(&trusted, time_zone, &mut self.binds).map_err(unnamed)?;
+        let hidden_sql = hidden.to_sql(&trusted, time_zone, &mut self.binds).map_err(views::unavailable)?;
         drop(trusted);
         let condition = match request {
             Some(request) => format!("({request}{}{hidden_sql})", hidden.glue()),

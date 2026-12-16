@@ -137,7 +137,7 @@ pub async fn failures(
         let Some(slot) = usize::try_from(n - 1).ok().and_then(|i| found.get_mut(i)) else { continue };
         for index in fired {
             let rule = &rules[index as usize];
-            slot.push(FieldError { message: rule.message.clone(), field: rule.error_field.clone() });
+            slot.push(FieldError { message: rule.message.clone(), field: rule.error_field.clone(), authored: true });
         }
     }
     Ok(found)

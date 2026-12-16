@@ -175,7 +175,18 @@ pub async fn hidden_conditions(
     if let Some(conditions) = filter.get_mut("conditions").and_then(Value::as_array_mut) {
         conditions.retain(|condition| condition["field"].as_str().is_some_and(|path| source.hides(path)));
     }
-    Filter::from_json(filter)
+    Filter::from_json(filter).map_err(unavailable)
+}
+
+/// Ошибка разбора скрытых условий представления: код прежний, но без поля и без текста,
+/// который назвал бы поле или значение, — пользователь этих условий не видит.
+pub fn unavailable(error: ApiError) -> ApiError {
+    ApiError {
+        message: "this list view cannot be shown: one of its conditions is not available to you".to_string(),
+        field: None,
+        errors: Vec::new(),
+        ..error
+    }
 }
 
 fn view_not_found(id: &str) -> ApiError {

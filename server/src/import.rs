@@ -656,6 +656,11 @@ fn check_dependencies(ctx: &Context<'_>, body: &Value, current: Option<&Value>) 
         let (Some(controlling), Some(dependencies)) = (&field.controlling_field, &field.dependencies) else {
             continue;
         };
+        // Управляющее поле скрыто от пользователя: значения зависимого не проверяются,
+        // иначе ошибка выдала бы, какие значения оно разрешает.
+        if !ctx.fields.contains_key(controlling) {
+            continue;
+        }
         let value = match (body.get(name), current) {
             (Some(value), _) => value,
             (None, Some(current)) if body.get(controlling).is_some() => &current[name.as_str()],

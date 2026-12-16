@@ -197,6 +197,23 @@ pub async fn describe(
     if let Some(fields) = described["fields"].as_array_mut() {
         fields.retain(|f| !access.field_hidden(name, f["name"].as_str().unwrap_or_default()));
         for field in fields.iter_mut() {
+            // Управляющее поле скрыто: для пользователя пиклист независим, ни имени
+            // управляющего поля, ни его значений в описании нет.
+            if field["controlling_field"].as_str().is_some_and(|c| access.field_hidden(name, c)) {
+                field["controlling_field"] = Value::Null;
+                field["dependencies"] = Value::Null;
+            }
+            // Сводное поле: суммируемое поле, связь или сам дочерний объект недоступны.
+            let rollup_hidden = field["rollup"].as_object().is_some_and(|r| {
+                let text = |key: &str| r.get(key).and_then(Value::as_str);
+                let child = text("object").unwrap_or_default();
+                !access.can(child, Action::Read)
+                    || text("relationship").is_some_and(|f| access.field_hidden(child, f))
+                    || text("field").is_some_and(|f| access.field_hidden(child, f))
+            });
+            if rollup_hidden {
+                field["rollup"] = Value::Null;
+            }
             if access.field_access(name, field["name"].as_str().unwrap_or_default()) == FieldAccess::Read {
                 field["read_only"] = true.into();
             }

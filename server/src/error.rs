@@ -22,6 +22,9 @@ pub struct ApiError {
     /// Номер записи в массиве `db.insert`/`db.update`, на которой упала пачка; в ответ
     /// API не попадает.
     pub index: Option<usize>,
+    /// Текст написал администратор (отказ триггера `fail()`, правило проверки), а не сервер:
+    /// при сокрытии поля он остаётся как есть. В ответ API не попадает.
+    pub authored: bool,
 }
 
 /// Одна из нескольких ошибок: сообщение и поле, к которому оно относится.
@@ -29,18 +32,21 @@ pub struct ApiError {
 pub struct FieldError {
     pub message: String,
     pub field: Option<String>,
+    /// Текст написал администратор, см. [`ApiError::authored`]. В ответ API не попадает.
+    #[serde(skip)]
+    pub authored: bool,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code: Cow::Borrowed(code), message: message.into(), field: None, errors: Vec::new(), index: None }
+        Self { status, code: Cow::Borrowed(code), message: message.into(), field: None, errors: Vec::new(), index: None, authored: false }
     }
 
     /// Несколько ошибок разом: `message` — все сообщения через `; `, `field` — поле первой.
     pub fn several(code: &'static str, errors: Vec<FieldError>) -> Self {
         let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
         let field = errors.first().and_then(|e| e.field.clone());
-        Self { status: StatusCode::BAD_REQUEST, code: Cow::Borrowed(code), message, field, errors, index: None }
+        Self { status: StatusCode::BAD_REQUEST, code: Cow::Borrowed(code), message, field, errors, index: None, authored: false }
     }
 
     /// Та же ошибка без полей: они относятся не к той форме, что её покажет.
@@ -49,6 +55,12 @@ impl ApiError {
         for error in &mut self.errors {
             error.field = None;
         }
+        self
+    }
+
+    /// Та же ошибка с текстом администратора: скрытое поле уберёт, текст оставит.
+    pub fn authored(mut self) -> Self {
+        self.authored = true;
         self
     }
 

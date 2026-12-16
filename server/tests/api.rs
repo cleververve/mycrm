@@ -8421,6 +8421,8 @@ async fn errors_do_not_name_hidden_fields(db: PgPool) {
     assert_eq!(answer["error"]["errors"], json!([{ "message": "No mining", "field": null },
                                                   { "message": "No mines", "field": "phone" }]));
     assert_eq!(answer["error"]["field"], Value::Null);
+    // Текст правила написал администратор: он остаётся, сводный текст согласован с элементами.
+    assert_eq!(answer["error"]["message"], "No mining; No mines");
     let (_, answer) = u.call("root", "POST", "records/account", Some(json!({ "name": "Mine" }))).await;
     assert_eq!(answer["error"]["field"], "industry");
     let results = batch(&u, "dana", "account", false, json!([{ "name": "Mine" }])).await;
@@ -8433,12 +8435,211 @@ async fn errors_do_not_name_hidden_fields(db: PgPool) {
     let (_, answer) = u.call("dana", "POST", "records/account", Some(json!({ "name": "Twin" }))).await;
     assert_eq!(error_code(&answer), "duplicate_value", "{answer}");
     assert_eq!(answer["error"]["field"], Value::Null);
+    // Текст сервера не называет ни поля, ни значения.
+    assert_eq!(answer["error"]["message"], "another record already has the same value in a field you have no access to");
     let (_, answer) = u.call("root", "POST", "records/account", Some(json!({ "name": "Twin" }))).await;
     assert_eq!(answer["error"]["field"], "account_number");
+    assert!(answer["error"]["message"].as_str().unwrap().contains("K-1"), "{answer}");
     add_trigger(&u, "contact", "Copy", "before insert",
         "try { db.insert('account', { name: 'Twin' }); } catch (e) { record.title = `${e.code}:${e.field}`; }").await;
     let contact = u.ok("dana", "POST", "records/contact", Some(json!({ "last_name": "Smith" }))).await;
     assert_eq!(contact["title"], "duplicate_value:account_number");
+}
+
+/// Описание поля `name` объекта.
+fn described_field<'a>(described: &'a Value, name: &str) -> &'a Value {
+    described["fields"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no {name}"))
+}
+
+/// Делает `kind` зависимым пиклистом с управляющим флажком `active`.
+async fn depend_kind_on_active(db: &PgPool) {
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)").execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "UPDATE crm.field SET controlling_field = 'active'
+          WHERE object_rel = 'crm.gizmo'::regclass AND column_name = 'kind'",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO crm.picklist_dependency
+         VALUES ('crm.gizmo', 'kind', 'true', 'a'), ('crm.gizmo', 'kind', 'false', 'b')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn describe_does_not_name_a_hidden_controlling_field(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    depend_kind_on_active(&db).await;
+    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full() })).await;
+
+    let seen = u.ok("dana", "GET", "objects/gizmo", None).await;
+    assert_eq!(described_field(&seen, "kind")["controlling_field"], "active");
+    assert_eq!(described_field(&seen, "kind")["dependencies"], json!({ "true": ["a"], "false": ["b"] }));
+
+    set_fields(&u, &role, "gizmo", json!({ "active": "none" })).await;
+    let seen = u.ok("dana", "GET", "objects/gizmo", None).await;
+    assert!(!field_names(&seen).contains(&"active".to_string()));
+    // Как у независимого пиклиста: ни имени управляющего поля, ни его значений.
+    let kind = described_field(&seen, "kind");
+    let independent = described_field(&seen, "tags");
+    assert_eq!((&kind["controlling_field"], &kind["dependencies"]), (&Value::Null, &Value::Null), "{kind}");
+    assert_eq!((&independent["controlling_field"], &independent["dependencies"]), (&Value::Null, &Value::Null));
+    assert!(!seen.to_string().contains("\"true\":[\"a\"]"), "{seen}");
+    let admin = u.ok("root", "GET", "objects/gizmo", None).await;
+    assert_eq!(described_field(&admin, "kind")["controlling_field"], "active");
+    assert_eq!(described_field(&admin, "kind")["dependencies"], json!({ "true": ["a"], "false": ["b"] }));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_does_not_check_a_hidden_controlling_field(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    depend_kind_on_active(&db).await;
+    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full() })).await;
+    let hidden_id = u.create("root", "gizmo", json!({ "name": "Old", "active": true })).await;
+    let rows = || json!([{ "name": "A", "kind": "a" }, { "name": "B", "kind": "b" }]);
+
+    // Видимое управляющее поле: «a» при снятом флажке — ошибка с его именем.
+    let results = import(&u, "dana", "gizmo", "insert", rows()).await;
+    assert_eq!(results[0]["error"]["code"], "invalid_value", "{results:?}");
+    assert!(results[0]["error"]["message"].as_str().unwrap().contains("\"active\""));
+    assert!(results[1].get("error").is_none(), "{results:?}");
+
+    // Скрытое: значения не проверяются, ошибки нет, имя поля недостижимо.
+    set_fields(&u, &role, "gizmo", json!({ "active": "none" })).await;
+    let results = import(&u, "dana", "gizmo", "insert", rows()).await;
+    assert!(results.iter().all(|r| r.get("error").is_none()), "{results:?}");
+    let rows = json!([{ "id": hidden_id, "kind": "b" }, { "id": hidden_id, "kind": "a" }]);
+    let results = import(&u, "dana", "gizmo", "upsert", rows).await;
+    assert!(results.iter().all(|r| r.get("error").is_none()), "{results:?}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn describe_hides_a_rollup_over_hidden_fields(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    let total = json!({ "name": "total", "type": "rollup", "label": "Total",
+                        "rollup": { "object": "gizmo", "relationship": "account_id", "function": "sum", "field": "qty" } });
+    u.ok("root", "POST", "objects/account/fields", Some(total)).await;
+    let role = u.give_role("dana", "Accounts", json!({ "account": full(), "gizmo": full() })).await;
+    let rollup_of = |seen: &Value| described_field(seen, "total").clone();
+
+    let seen = rollup_of(&u.ok("dana", "GET", "objects/account", None).await);
+    assert_eq!(seen["rollup"]["field"], "qty", "{seen}");
+    // Суммируемое поле, затем связь, затем весь дочерний объект скрыты.
+    set_fields(&u, &role, "gizmo", json!({ "qty": "none" })).await;
+    let seen = rollup_of(&u.ok("dana", "GET", "objects/account", None).await);
+    assert_eq!((&seen["rollup"], &seen["read_only"]), (&Value::Null, &json!(true)), "{seen}");
+    set_fields(&u, &role, "gizmo", json!({ "qty": "edit", "account_id": "none" })).await;
+    let seen = rollup_of(&u.ok("dana", "GET", "objects/account", None).await);
+    assert_eq!(seen["rollup"], Value::Null, "{seen}");
+    set_fields(&u, &role, "gizmo", json!({ "account_id": "edit" })).await;
+    assert_eq!(rollup_of(&u.ok("dana", "GET", "objects/account", None).await)["rollup"]["field"], "qty");
+    let path = format!("roles/{role}/permissions");
+    let current = u.ok("root", "GET", &path, None).await;
+    let mut permissions = current["permissions"].clone();
+    permissions["gizmo"] = json!({ "read": false, "create": false, "edit": false, "delete": false });
+    let fields: Value = serde_json::from_value(json!({ "account": current["fields"]["account"].as_array().unwrap().iter()
+        .map(|f| (f["name"].as_str().unwrap().to_string(), json!("edit"))).collect::<serde_json::Map<_, _>>() })).unwrap();
+    u.ok("root", "PUT", &path, Some(json!({ "permissions": permissions, "fields": fields }))).await;
+    let seen = rollup_of(&u.ok("dana", "GET", "objects/account", None).await);
+    assert_eq!(seen["rollup"], Value::Null, "{seen}");
+    // Администратору — как есть.
+    assert_eq!(rollup_of(&u.ok("root", "GET", "objects/account", None).await)["rollup"]["field"], "qty");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn trigger_rejections_after_save_keep_the_text_but_not_a_hidden_field(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
+    add_trigger(&u, "account", "Late", "after insert", "fail('Late says no', 'industry');").await;
+    let (_, answer) = u.call("dana", "POST", "records/account", Some(json!({ "name": "A" }))).await;
+    assert_eq!(error_code(&answer), "trigger_rejected", "{answer}");
+    assert_eq!((&answer["error"]["field"], &answer["error"]["message"]), (&Value::Null, &json!("Late says no")));
+    let (_, answer) = u.call("root", "POST", "records/account", Some(json!({ "name": "A" }))).await;
+    assert_eq!(answer["error"]["field"], "industry");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn server_texts_about_a_hidden_field_are_generic(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full() })).await;
+    set_fields(&u, &role, "gizmo", json!({ "qty": "none" })).await;
+    // Триггер поставил скрытому числу негодное значение: ошибка приведения типа.
+    add_trigger(&u, "gizmo", "Bad", "before insert", "if (record.name === 'Bad') record.qty = [1];").await;
+    let (_, answer) = u.call("dana", "POST", "records/gizmo", Some(json!({ "name": "Bad" }))).await;
+    assert_eq!(error_code(&answer), "invalid_value", "{answer}");
+    assert_eq!(answer["error"]["field"], Value::Null, "{answer}");
+    assert_eq!(answer["error"]["message"], "a value set automatically was rejected");
+    let (_, answer) = u.call("root", "POST", "records/gizmo", Some(json!({ "name": "Bad" }))).await;
+    assert_eq!(answer["error"]["field"], "qty", "{answer}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn delete_and_undelete_trigger_errors_do_not_name_hidden_fields(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
+    let before = add_trigger(&u, "account", "Keep", "before delete", "fail('Keep it', 'industry');").await;
+    let id = u.create("dana", "account", json!({ "name": "A" })).await;
+    let path = format!("records/account/{id}");
+    let (_, answer) = u.call("dana", "DELETE", &path, None).await;
+    assert_eq!(error_code(&answer), "trigger_rejected", "{answer}");
+    assert_eq!((&answer["error"]["field"], &answer["error"]["message"]), (&Value::Null, &json!("Keep it")));
+    let (_, answer) = u.call("root", "DELETE", &path, None).await;
+    assert_eq!(answer["error"]["field"], "industry");
+
+    // После удаления.
+    u.ok("root", "DELETE", &format!("objects/account/triggers/{before}"), None).await;
+    add_trigger(&u, "account", "Tell", "after delete", "fail('Tell it', 'industry');").await;
+    let (_, answer) = u.call("dana", "DELETE", &path, None).await;
+    assert_eq!((&answer["error"]["field"], &answer["error"]["message"]), (&Value::Null, &json!("Tell it")), "{answer}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn undelete_trigger_errors_do_not_name_hidden_fields(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
+    let id = u.create("dana", "account", json!({ "name": "A" })).await;
+    u.ok("dana", "DELETE", &format!("records/account/{id}"), None).await;
+    add_trigger(&u, "account", "Back", "after undelete", "fail('Stay away', 'industry');").await;
+    let path = format!("records/account/{id}/undelete");
+    let (_, answer) = u.call("dana", "POST", &path, None).await;
+    assert_eq!(error_code(&answer), "trigger_rejected", "{answer}");
+    assert_eq!((&answer["error"]["field"], &answer["error"]["message"]), (&Value::Null, &json!("Stay away")));
+    let (_, answer) = u.call("root", "POST", &path, None).await;
+    assert_eq!(answer["error"]["field"], "industry");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_hidden_view_condition_error_does_not_name_the_field(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    u.create("root", "account", json!({ "name": "Acme", "industry": "Banking" })).await;
+    let view = u.ok("root", "POST", "objects/account/views", Some(json!({ "label": "Shared", "shared": true,
+        "filter": { "conditions": [{ "field": "industry", "op": "eq", "value": "Banking" }] } }))).await;
+    let id = view["id"].as_str().unwrap();
+    set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
+    assert_eq!(shown(&u, "dana", "account", &format!("view={id}")).await, "Acme");
+    // Условие по полю, которого в объекте больше нет: ошибка разбора скрытых условий.
+    as_system(&db, "UPDATE crm.list_view SET filter = jsonb_set(filter, '{conditions,0,op}', '\"nonsense\"') WHERE id::text = $1", id).await;
+    let (_, answer) = u.call("dana", "GET", &format!("records/account?view={id}"), None).await;
+    let text = answer.to_string();
+    assert!(answer["error"].is_object(), "{answer}");
+    assert!(!text.contains("industry") && !text.contains("nonsense") && !text.contains("Banking"), "{answer}");
+    assert_eq!(answer["error"]["field"], Value::Null);
+    assert_eq!(answer["error"]["message"],
+        "this list view cannot be shown: one of its conditions is not available to you");
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

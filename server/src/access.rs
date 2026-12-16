@@ -308,14 +308,34 @@ impl Access {
     /// проверки и дубль ключа по такому полю показываются без поля).
     pub fn without_hidden_fields(&self, object: &str, mut error: ApiError) -> ApiError {
         let hidden = |field: &Option<String>| field.as_deref().is_some_and(|f| self.field_hidden(object, f));
-        if hidden(&error.field) {
-            error.field = None;
+        // Текст серверной ошибки подписывает поле и может приводить его значение, поэтому
+        // у убранного поля заменяется общим; текст администратора остаётся.
+        let generic = |code: &str| {
+            if code == "duplicate_value" {
+                "another record already has the same value in a field you have no access to"
+            } else {
+                "a value set automatically was rejected"
+            }
+        };
+        if error.errors.is_empty() {
+            if hidden(&error.field) {
+                error.field = None;
+                if !error.authored {
+                    error.message = generic(&error.code).to_string();
+                }
+            }
+            return error;
         }
         for e in &mut error.errors {
             if hidden(&e.field) {
                 e.field = None;
+                if !e.authored {
+                    e.message = generic(&error.code).to_string();
+                }
             }
         }
+        error.field = error.errors.first().and_then(|e| e.field.clone());
+        error.message = error.errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
         error
     }
 
@@ -472,13 +492,17 @@ mod tests {
         let error = ApiError::several(
             "validation_failed",
             vec![
-                crate::error::FieldError { message: "a".into(), field: Some("industry".into()) },
-                crate::error::FieldError { message: "b".into(), field: Some("fax".into()) },
+                crate::error::FieldError { message: "a".into(), field: Some("industry".into()), authored: false },
+                crate::error::FieldError { message: "b".into(), field: Some("fax".into()), authored: true },
             ],
         );
         let error = access.without_hidden_fields("account", error);
         assert_eq!(error.field, None);
         assert_eq!(error.errors.iter().map(|e| e.field.as_deref()).collect::<Vec<_>>(), [None, Some("fax")]);
+        // Серверный текст убранного поля заменён, текст администратора остался; сводный согласован.
+        assert_eq!(error.errors[0].message, "a value set automatically was rejected");
+        assert_eq!(error.errors[1].message, "b");
+        assert_eq!(error.message, "a value set automatically was rejected; b");
     }
 }
 

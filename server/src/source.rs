@@ -139,6 +139,11 @@ impl<'a> Source<'a> {
         };
         self.connect(conn, path).await?;
         self.join(conn, path).await.map_err(|e| e.with_field(path))?;
+        self.sort_expression(path, direction)
+    }
+
+    /// Выражение сортировки по уже подключённому полю.
+    fn sort_expression(&self, path: &str, direction: &str) -> Result<String, ApiError> {
         // Ссылка, подключённая в доверенном разборе, сама может быть скрыта.
         let target = self.related.iter().position(|r| r.link == path).filter(|_| self.column(path).is_some());
         let (column, field_type) = match target {
@@ -263,5 +268,21 @@ mod tests {
         for path in ["name", "fax", "account_id", "account_id.name", "missing", "account_id.missing"] {
             assert!(!source.hides(path), "{path}");
         }
+    }
+
+    #[test]
+    fn a_link_joined_in_a_trusted_parse_is_not_sortable_outside_it() {
+        let access = Access::for_tests(&["contact", "account"], &[("contact", "hidden_link", FieldAccess::None)]);
+        let contact = object("contact", vec![field("name", None), field("hidden_link", Some("account"))]);
+        let mut source = Source::new(&contact, &access);
+        let column = format!("t.{}", quote_ident("hidden_link"));
+        let account = object("account", vec![field("name", None)]);
+        source.related.push(Related { link: "hidden_link".into(), column, obj: account, readable: "true".into() });
+        let error = source.sort_expression("hidden_link", "ASC").unwrap_err();
+        assert_eq!((error.code.as_ref(), error.field.as_deref()), ("unknown_field", Some("hidden_link")));
+        assert!(source.sort_expression("name", "ASC").is_ok());
+        // В доверенном разборе та же ссылка сортируется по названию записи за ней.
+        let trusted = source.trusted();
+        assert!(trusted.sort_expression("hidden_link", "ASC").unwrap().contains(".name"));
     }
 }
