@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import { listParams, type FieldMeta, type FieldType, type ListView } from '../api';
+import { ApiError, listParams, type FieldMeta, type FieldType, type ListView } from '../api';
 import type { ListFields } from './relatedFields';
-import { ALL_VIEW, chooseView, columnsFromParam, columnsParam, columnsToSave, isModified, listQuery, viewColumns, viewInput, viewParam } from './views';
+import { ALL_VIEW, chooseView, columnsFromParam, columnsParam, columnsToSave, isModified, listQuery, viewColumns, viewInput, viewIsGone, viewParam } from './views';
 
 function field(name: string, type: FieldType): FieldMeta {
   return {
@@ -58,6 +58,25 @@ describe('chooseView', () => {
   it('tells when the asked view is gone', () => {
     expect(chooseView(views, 'deleted')).toEqual({ view: views[1], missing: true });
     expect(chooseView([], 'deleted')).toEqual({ view: ALL_VIEW, missing: true });
+  });
+});
+
+describe('viewIsGone', () => {
+  const notFound = new ApiError(404, 'not_found', 'list view "a" not found', null);
+
+  it('is a 404 of a request that names a saved view', () => {
+    expect(viewIsGone(notFound, 'a')).toBe(true);
+  });
+
+  it('is not an error of a list without a saved view', () => {
+    expect(viewIsGone(notFound, undefined)).toBe(false);
+  });
+
+  it('is no other error and no success', () => {
+    expect(viewIsGone(new ApiError(400, 'invalid_filter', 'the list view is not available', null), 'a')).toBe(false);
+    expect(viewIsGone(new ApiError(403, 'forbidden', 'no access', null), 'a')).toBe(false);
+    expect(viewIsGone(new Error('Failed to fetch'), 'a')).toBe(false);
+    expect(viewIsGone(null, 'a')).toBe(false);
   });
 });
 

@@ -85,7 +85,7 @@ import {
   usableSort,
   type ListFields,
 } from '../lib/relatedFields';
-import { chooseView, columnsFromParam, columnsParam, listQuery, viewParam } from '../lib/views';
+import { chooseView, columnsFromParam, columnsParam, listQuery, viewIsGone, viewParam } from '../lib/views';
 
 const PAGE_SIZES = [25, 50, 100];
 const LOCALE_TEXT = { filterValueTrue: 'Yes', filterValueFalse: 'No' };
@@ -123,6 +123,7 @@ export function RecordList() {
       view={view}
       missing={missing}
       onOpenView={openView}
+      onViewsGone={async () => loaded.setData({ describe, fields, views: await api.listViews(object) })}
       onViewsChanged={async (id) => {
         loaded.setData({ describe, fields, views: await api.listViews(object) });
         if (id !== view.id) openView(id);
@@ -241,6 +242,8 @@ interface TableProps {
   view: ListView;
   missing: boolean;
   onOpenView: (id: string | null) => void;
+  /** Открытого представления на сервере больше нет: перечень представлений нужно перечитать. */
+  onViewsGone: () => Promise<void>;
   onViewsChanged: (id: string | null) => Promise<void>;
 }
 
@@ -278,7 +281,7 @@ function focusGrid(box: HTMLElement | null) {
   (cell ?? box)?.focus();
 }
 
-function RecordTable({ describe, fields, views, view: saved, missing, onOpenView, onViewsChanged }: TableProps) {
+function RecordTable({ describe, fields, views, view: saved, missing, onOpenView, onViewsGone, onViewsChanged }: TableProps) {
   const object = describe.name;
   /** С чем сюда привели: что стало с записью, карточка которой была открыта. */
   const arrival = useLocation().state as { notice?: string; binned?: boolean } | null;
@@ -544,6 +547,16 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     (signal) => loadPage(signal),
     [object, savedView, pagination.page, pagination.pageSize, listKey, query, available, include.join(), canEdit],
   );
+  // Представление удалили, пока список открыт: сервер его не знает, и каждый запрос с ним отвергнут.
+  // Перечень перечитывается — список откроется с представления по умолчанию и скажет, что прежнего нет.
+  // С несохранёнными правками остаётся ошибка: переход на другое представление их бы стёр.
+  const gone = viewIsGone(page.error, savedView) && !dirty;
+  const onViewsGoneRef = useRef(onViewsGone);
+  onViewsGoneRef.current = onViewsGone;
+  useEffect(() => {
+    // Перечень не прочитался — остаётся ошибка самого списка.
+    if (gone) onViewsGoneRef.current().catch(() => undefined);
+  }, [gone]);
   /** Ключ запроса страницы: перечитывание после Save не должно затереть более свежую загрузку. */
   const loadKey = `${object}|${savedView}|${pagination.page}|${pagination.pageSize}|${listKey}|${query}|${include.join()}|${canEdit}`;
   const loadKeyRef = useRef(loadKey);

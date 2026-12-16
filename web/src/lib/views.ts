@@ -3,7 +3,7 @@
 // Адрес списка — `/o/:object?view=…` плюс параметры `filter`, `sort` и
 // `columns`, но только те, что отличаются от сохранённых в представлении.
 
-import type { FilterMode, ListFilter, ListQuery, ListView, ListViewInput } from '../api';
+import { ApiError, type FilterMode, type ListFilter, type ListQuery, type ListView, type ListViewInput } from '../api';
 import { ALL_VIEW_ID, NO_FILTER, filterKey } from './filters';
 import type { ListFields } from './relatedFields';
 
@@ -38,6 +38,14 @@ export function chooseView(views: ListView[], param: string | null): { view: Lis
  */
 export function viewParam(view: Pick<ListView, 'id'>): string | undefined {
   return view.id === ALL_VIEW_ID ? undefined : view.id;
+}
+
+/**
+ * Запрос списка отвергнут, потому что названного в нём представления больше нет: его удалили или
+ * перестали показывать, пока список был открыт. Перечень представлений пора перечитать.
+ */
+export function viewIsGone(error: unknown, view: string | undefined): boolean {
+  return view !== undefined && error instanceof ApiError && error.status === 404;
 }
 
 /** Что отбирает и в каком порядке показывает страница списка. */
