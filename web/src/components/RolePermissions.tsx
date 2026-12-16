@@ -1,31 +1,52 @@
-import { useState } from 'react';
+import { Fragment, useId, useState } from 'react';
 
-import { api, type Permissions } from '../api';
+import { api, type ObjectInfo, type RoleField, type RolePermissions as RoleRights } from '../api';
 import { useObjects } from '../App';
 import { useAsync } from '../hooks';
-import { PERMISSIONS, sharingLabel, togglePermission } from '../lib/access';
+import {
+  PERMISSIONS,
+  columnState,
+  fieldChecked,
+  fieldsInput,
+  openFields,
+  sharingLabel,
+  togglePermission,
+  withAllFields,
+  withFieldAccess,
+  type FieldColumn,
+} from '../lib/access';
 import { ErrorBanner } from './ErrorBanner';
 
-type PermissionMap = Record<string, Permissions>;
+const FIELD_COLUMNS: { key: FieldColumn; label: string }[] = [
+  { key: 'read', label: 'Read' },
+  { key: 'edit', label: 'Edit' },
+];
 
-/** Права роли на объекты: таблица флажков в карточке роли. */
+/** Права роли на объекты и их поля: таблица флажков в карточке роли. */
 export function RolePermissions({ roleId }: { roleId: string }) {
   const { objects } = useObjects();
   const saved = useAsync((signal) => api.rolePermissions(roleId, signal), [roleId]);
   /** Правки поверх сохранённого; `null` — правок нет. */
-  const [draft, setDraft] = useState<PermissionMap | null>(null);
+  const [draft, setDraft] = useState<RoleRights | null>(null);
+  /** Объекты, чьи поля раскрыты. */
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
+  const idBase = useId();
 
   if (saved.error) return <ErrorBanner error={saved.error} />;
   if (!saved.data) return null;
-  const permissions = draft ?? saved.data;
+  const rights = draft ?? saved.data;
+  const { permissions } = rights;
+  const fieldsOf = (object: string) => rights.fields?.[object] ?? [];
 
   const save = async () => {
     setSaving(true);
     setError(null);
     try {
-      saved.setData(await api.replaceRolePermissions(roleId, permissions));
+      saved.setData(
+        await api.replaceRolePermissions(roleId, { permissions, fields: fieldsInput(rights.fields ?? {}) }),
+      );
       setDraft(null);
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
@@ -33,6 +54,72 @@ export function RolePermissions({ roleId }: { roleId: string }) {
       setSaving(false);
     }
   };
+
+  const setFields = (object: string, fields: RoleField[]) =>
+    setDraft({ ...rights, fields: { ...rights.fields, [object]: fields } });
+  const toggleExpanded = (object: string) =>
+    setExpanded((current) => {
+      const next = new Set(current);
+      if (!next.delete(object)) next.add(object);
+      return next;
+    });
+
+  const fieldTable = (object: ObjectInfo, fields: RoleField[]) => (
+    <>
+      <table className="plain role-fields">
+        <thead>
+          <tr>
+            <th>Field</th>
+            <th>API name</th>
+            {FIELD_COLUMNS.map(({ key, label }) => {
+              const state = columnState(fields, key);
+              return (
+                <th key={key} className="check">
+                  <label>
+                    <input
+                      type="checkbox"
+                      aria-label={`${object.label}: ${label} for all fields`}
+                      checked={state === 'all'}
+                      ref={(input) => {
+                        if (input) input.indeterminate = state === 'some';
+                      }}
+                      disabled={saving || state === null}
+                      onChange={(e) => setFields(object.name, withAllFields(fields, key, e.target.checked))}
+                    />{' '}
+                    {label}
+                  </label>
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        <tbody>
+          {fields.map((field) => (
+            <tr key={field.name}>
+              <td>{field.label}</td>
+              <td>
+                <code>{field.name}</code>
+              </td>
+              {FIELD_COLUMNS.map(({ key, label }) => (
+                <td key={key} className="check">
+                  <input
+                    type="checkbox"
+                    aria-label={`${object.label} › ${field.label}: ${label}`}
+                    checked={fieldChecked(field, key)}
+                    // Поле, которое по природе только для чтения, не меняет никто.
+                    disabled={saving || (key === 'edit' && field.read_only)}
+                    title={key === 'edit' && field.read_only ? 'This field is read-only for everyone' : undefined}
+                    onChange={(e) => setFields(object.name, withFieldAccess(fields, field.name, key, e.target.checked))}
+                  />
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="hint">Name, required, master-detail, owner and system fields are always available.</p>
+    </>
+  );
 
   return (
     <section className="card role-permissions">
@@ -55,30 +142,64 @@ export function RolePermissions({ roleId }: { roleId: string }) {
             const row = permissions[object.name];
             // Пользователи и роли: права на них не настраиваются.
             if (!row) return null;
+            const fields = fieldsOf(object.name);
+            // Поля настраиваются у объекта, который роль читает; настройки остальных хранятся, но не действуют.
+            const configurable = row.read && fields.length > 0;
+            const open = configurable && expanded.has(object.name);
+            const fieldsId = `${idBase}-${object.name}-fields`;
+            const { open: opened, total } = openFields(fields);
             return (
-              <tr key={object.name}>
-                <td>{object.label}</td>
-                {PERMISSIONS.map(({ key, label }) => {
-                  // Строки видны вместе с главной записью: «все записи» здесь ничего не меняет.
-                  const follows = object.sharing === 'master' && (key === 'view_all' || key === 'modify_all');
-                  return (
-                    <td key={key} className="check">
-                      {!follows && (
-                        <input
-                          type="checkbox"
-                          aria-label={`${object.label}: ${label}`}
-                          checked={row[key]}
-                          disabled={saving}
-                          onChange={(e) =>
-                            setDraft({ ...permissions, [object.name]: togglePermission(row, key, e.target.checked) })
-                          }
-                        />
-                      )}
+              <Fragment key={object.name}>
+                <tr>
+                  <td>
+                    {object.label}
+                    {configurable && (
+                      <>
+                        {' '}
+                        <button
+                          type="button"
+                          className="link"
+                          aria-expanded={open}
+                          aria-controls={open ? fieldsId : undefined}
+                          onClick={() => toggleExpanded(object.name)}
+                        >
+                          Fields ({opened} of {total} open)
+                        </button>
+                      </>
+                    )}
+                  </td>
+                  {PERMISSIONS.map(({ key, label }) => {
+                    // Строки видны вместе с главной записью: «все записи» здесь ничего не меняет.
+                    const follows = object.sharing === 'master' && (key === 'view_all' || key === 'modify_all');
+                    return (
+                      <td key={key} className="check">
+                        {!follows && (
+                          <input
+                            type="checkbox"
+                            aria-label={`${object.label}: ${label}`}
+                            checked={row[key]}
+                            disabled={saving}
+                            onChange={(e) =>
+                              setDraft({
+                                ...rights,
+                                permissions: { ...permissions, [object.name]: togglePermission(row, key, e.target.checked) },
+                              })
+                            }
+                          />
+                        )}
+                      </td>
+                    );
+                  })}
+                  <td className="hint">{sharingLabel(object)}</td>
+                </tr>
+                {open && (
+                  <tr className="role-fields-row">
+                    <td id={fieldsId} colSpan={PERMISSIONS.length + 2}>
+                      {fieldTable(object, fields)}
                     </td>
-                  );
-                })}
-                <td className="hint">{sharingLabel(object)}</td>
-              </tr>
+                  </tr>
+                )}
+              </Fragment>
             );
           })}
         </tbody>

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import type { FieldMeta, FieldType, ListView } from '../api';
+import { listParams, type FieldMeta, type FieldType, type ListView } from '../api';
 import type { ListFields } from './relatedFields';
-import { ALL_VIEW, chooseView, columnsFromParam, columnsParam, columnsToSave, isModified, viewColumns, viewInput } from './views';
+import { ALL_VIEW, chooseView, columnsFromParam, columnsParam, columnsToSave, isModified, viewColumns, viewInput, viewParam } from './views';
 
 function field(name: string, type: FieldType): FieldMeta {
   return {
@@ -58,6 +58,33 @@ describe('chooseView', () => {
   it('tells when the asked view is gone', () => {
     expect(chooseView(views, 'deleted')).toEqual({ view: views[1], missing: true });
     expect(chooseView([], 'deleted')).toEqual({ view: ALL_VIEW, missing: true });
+  });
+});
+
+describe('viewParam', () => {
+  // Сервер добавляет к фильтру условия выбранного представления по полям, скрытым от пользователя
+  // (docs/field-permissions.md): каждый запрос списка называет выбранное сохранённое представление.
+  const views = [view('a'), view('b', { default: true }), view('c', { shared: false })];
+
+  it('names the chosen saved view, shared or private, and the default one opened without asking', () => {
+    expect(viewParam(chooseView(views, 'a').view)).toBe('a');
+    expect(viewParam(chooseView(views, 'c').view)).toBe('c');
+    expect(viewParam(chooseView(views, null).view)).toBe('b');
+    expect(viewParam(chooseView(views, 'deleted').view)).toBe('b');
+  });
+
+  it('names nothing for the built-in list of all records', () => {
+    expect(viewParam(chooseView(views, 'all').view)).toBeUndefined();
+    expect(viewParam(chooseView([], null).view)).toBeUndefined();
+  });
+
+  it('goes into the address of the list request with whatever else is asked', () => {
+    const filter = { conditions: [{ field: 'phone', op: 'contains' as const, value: '5' }] };
+    const asked = listParams({ view: 'b', filter, sort: '-phone', limit: 500, offset: 500 });
+    expect(asked.get('view')).toBe('b');
+    expect(asked.get('filter')).toBe(JSON.stringify(filter));
+    expect(listParams({ view: viewParam(ALL_VIEW), limit: 50 }).has('view')).toBe(false);
+    expect([...listParams({}).keys()]).toEqual([]);
   });
 });
 

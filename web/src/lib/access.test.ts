@@ -1,14 +1,21 @@
 import { describe, expect, it } from 'vitest';
 
-import type { CurrentUser, FieldMeta, ObjectInfo, Permissions } from '../api';
+import type { CurrentUser, FieldAccess, FieldMeta, ObjectInfo, Permissions, RoleField } from '../api';
 import {
   PERMISSIONS,
   SHARING_OPTIONS,
+  columnState,
+  fieldChecked,
+  fieldsInput,
   isOwnUser,
   menuObjects,
   newRecordPreset,
   sharingLabel,
+  openFields,
+  toggleFieldAccess,
   togglePermission,
+  withAllFields,
+  withFieldAccess,
   withoutOwnAccess,
 } from './access';
 
@@ -82,5 +89,96 @@ describe('access', () => {
     const fields = [field('name'), field('is_active'), field('is_admin')];
     expect(withoutOwnAccess(fields, true).map((f) => f.name)).toEqual(['name']);
     expect(withoutOwnAccess(fields, false)).toBe(fields);
+  });
+});
+
+describe('field permissions of a role', () => {
+  const roleField = (name: string, access: FieldAccess, read_only = false): RoleField => ({
+    name,
+    label: name,
+    access,
+    read_only,
+  });
+  const levels = (fields: RoleField[]) => fields.map((f) => `${f.name}:${f.access}`);
+  const FIELDS = [
+    roleField('industry', 'edit'),
+    roleField('fax', 'read'),
+    roleField('rating', 'none'),
+    roleField('total', 'read', true),
+    roleField('number', 'none', true),
+  ];
+
+  it('switches Read on and off; taking Read away takes Edit with it', () => {
+    expect(toggleFieldAccess(roleField('f', 'none'), 'read', true)).toBe('read');
+    expect(toggleFieldAccess(roleField('f', 'edit'), 'read', true)).toBe('edit');
+    expect(toggleFieldAccess(roleField('f', 'read'), 'read', false)).toBe('none');
+    expect(toggleFieldAccess(roleField('f', 'edit'), 'read', false)).toBe('none');
+    expect(toggleFieldAccess(roleField('f', 'none', true), 'read', true)).toBe('read');
+  });
+
+  it('switches Edit on together with Read; taking Edit away leaves Read', () => {
+    expect(toggleFieldAccess(roleField('f', 'none'), 'edit', true)).toBe('edit');
+    expect(toggleFieldAccess(roleField('f', 'read'), 'edit', true)).toBe('edit');
+    expect(toggleFieldAccess(roleField('f', 'edit'), 'edit', false)).toBe('read');
+    expect(toggleFieldAccess(roleField('f', 'none'), 'edit', false)).toBe('none');
+  });
+
+  it('never gives Edit to a field that is read-only by nature', () => {
+    expect(toggleFieldAccess(roleField('f', 'none', true), 'edit', true)).toBe('none');
+    expect(toggleFieldAccess(roleField('f', 'read', true), 'edit', true)).toBe('read');
+    expect(toggleFieldAccess(roleField('f', 'read', true), 'edit', false)).toBe('read');
+  });
+
+  it('shows Read for any open field and Edit only for an editable one', () => {
+    expect(['none', 'read', 'edit'].map((a) => fieldChecked({ access: a as FieldAccess }, 'read'))).toEqual([false, true, true]);
+    expect(['none', 'read', 'edit'].map((a) => fieldChecked({ access: a as FieldAccess }, 'edit'))).toEqual([false, false, true]);
+  });
+
+  it('changes one field of the object', () => {
+    expect(levels(withFieldAccess(FIELDS, 'rating', 'edit', true))).toEqual([
+      'industry:edit', 'fax:read', 'rating:edit', 'total:read', 'number:none',
+    ]);
+    expect(levels(withFieldAccess(FIELDS, 'industry', 'read', false))).toEqual([
+      'industry:none', 'fax:read', 'rating:none', 'total:read', 'number:none',
+    ]);
+  });
+
+  it('switches a column for all fields; Edit only where the field can be changed', () => {
+    expect(levels(withAllFields(FIELDS, 'read', true))).toEqual([
+      'industry:edit', 'fax:read', 'rating:read', 'total:read', 'number:read',
+    ]);
+    expect(levels(withAllFields(FIELDS, 'read', false))).toEqual([
+      'industry:none', 'fax:none', 'rating:none', 'total:none', 'number:none',
+    ]);
+    expect(levels(withAllFields(FIELDS, 'edit', true))).toEqual([
+      'industry:edit', 'fax:edit', 'rating:edit', 'total:read', 'number:none',
+    ]);
+    expect(levels(withAllFields(FIELDS, 'edit', false))).toEqual([
+      'industry:read', 'fax:read', 'rating:none', 'total:read', 'number:none',
+    ]);
+  });
+
+  it('tells whether all, some or none of a column are checked', () => {
+    expect(columnState(FIELDS, 'read')).toBe('some');
+    expect(columnState(withAllFields(FIELDS, 'read', true), 'read')).toBe('all');
+    expect(columnState(withAllFields(FIELDS, 'read', false), 'read')).toBe('none');
+    // Поля только для чтения в Edit не считаются: остальные открыты для правки — отмечено всё.
+    expect(columnState(withAllFields(FIELDS, 'edit', true), 'edit')).toBe('all');
+    expect(columnState(FIELDS, 'edit')).toBe('some');
+    expect(columnState([roleField('total', 'read', true)], 'edit')).toBeNull();
+    expect(columnState([], 'read')).toBeNull();
+  });
+
+  it('counts the open fields', () => {
+    expect(openFields(FIELDS)).toEqual({ open: 3, total: 5 });
+    expect(openFields([])).toEqual({ open: 0, total: 0 });
+  });
+
+  it('saves open fields with their level and leaves closed ones out', () => {
+    expect(fieldsInput({ account: FIELDS, contact: [roleField('fax', 'none')], lead: [] })).toEqual({
+      account: { industry: 'edit', fax: 'read', total: 'read' },
+      contact: {},
+      lead: {},
+    });
   });
 });

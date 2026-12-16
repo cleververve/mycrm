@@ -428,6 +428,28 @@ table.plain .check {
   margin-top: 14px;
 }
 
+/* Поля объекта в карточке роли: вложенная таблица под строкой объекта. */
+.role-permissions .role-fields-row > td {
+  padding: 4px 10px 12px 28px;
+  background: var(--bg);
+}
+
+.role-permissions table.role-fields {
+  width: auto;
+  min-width: 420px;
+}
+
+.role-permissions table.role-fields th label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.role-permissions .role-fields-row .hint {
+  margin: 6px 0 0;
+}
+
 :is(.field, table.plain) :is(input[type='text'], input[type='password'], input[type='date'], input[type='datetime-local'], input:not([type]), select, textarea),
 .search {
   width: 100%;

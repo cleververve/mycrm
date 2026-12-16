@@ -248,6 +248,26 @@ describe('dependent picklists', () => {
   });
 });
 
+describe('dependent picklist whose controlling field is hidden', () => {
+  // Скрытого правами роли поля нет в описании объекта и в записях (docs/field-permissions.md).
+  const hidden: EditContext = {
+    ...ctx,
+    describe: { ...ctx.describe, fields: FIELDS.filter((f) => f.name !== 'country') },
+  };
+  const rows = ['1', '2'].map((id) => {
+    const { country: _, ...rest } = row(id, { state: null });
+    return rest as RecordData;
+  });
+
+  it('takes any of its values, in one row and in every selected one', () => {
+    const one = commitCell(hidden, rows, NONE, NO_ERRORS, { id: '1', field: 'state', value: 'BY', apply: false }, []);
+    expect(one.edits.get('1')?.values).toEqual({ state: 'BY' });
+    const all = commitCell(hidden, rows, NONE, NO_ERRORS, { id: '1', field: 'state', value: 'NY', apply: true }, ['1', '2']);
+    expect([...all.edits.keys()]).toEqual(['1', '2']);
+    expect(all.summary).toEqual({ applied: 2, total: 2, skipped: 0 });
+  });
+});
+
 describe('Apply to N selected records', () => {
   const rows = [
     row('1'),

@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { FieldMeta, FieldType, RecordData } from '../api';
-import { exportCell, exportFileName, exportRows, localDateTime } from './csvExport';
+import { exportCell, exportFileName, exportList, exportRows, localDateTime } from './csvExport';
 
 function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): FieldMeta {
   return {
@@ -72,5 +72,27 @@ describe('exportRows', () => {
 describe('exportFileName', () => {
   it('names the file after the object and the day', () => {
     expect(exportFileName('account', new Date(2026, 11, 5))).toBe('account-2026-12-05.csv');
+  });
+});
+
+describe('exportList', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('asks every page of the export with the chosen view', async () => {
+    // Выбранное представление отбирает и условиями по скрытым полям (docs/field-permissions.md).
+    const asked: URL[] = [];
+    vi.stubGlobal('fetch', async (path: string) => {
+      const url = new URL(path, 'http://crm.test');
+      asked.push(url);
+      const offset = Number(url.searchParams.get('offset'));
+      const records = Array.from({ length: Math.min(500, 600 - offset) }, (_, i) => ({ id: `r${offset + i}`, name: 'n' }));
+      return new Response(JSON.stringify({ records, total: 600, limit: 500, offset }), { status: 200 });
+    });
+    const result = await exportList('account', { view: 'v1', sort: 'name' }, [field('name', 'text')], () => {});
+    expect(result.exported).toBe(600);
+    expect(asked.map((url) => [url.pathname, url.searchParams.get('offset'), url.searchParams.get('view')])).toEqual([
+      ['/api/records/account', '0', 'v1'],
+      ['/api/records/account', '500', 'v1'],
+    ]);
   });
 });

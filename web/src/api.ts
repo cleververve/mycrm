@@ -76,6 +76,31 @@ export interface Permissions {
   modify_all: boolean;
 }
 
+/** Доступ роли к полю (docs/field-permissions.md): нет поля, только чтение, чтение и правка. */
+export type FieldAccess = 'none' | 'read' | 'edit';
+
+/** Настраиваемое поле объекта в карточке роли. */
+export interface RoleField {
+  name: string;
+  label: string;
+  access: FieldAccess;
+  /** Поле по природе только для чтения: `edit` ему не дают. */
+  read_only: boolean;
+}
+
+/** Права роли: на объекты и на их настраиваемые поля (пользователей и ролей нет ни там, ни там). */
+export interface RolePermissions {
+  permissions: Record<string, Permissions>;
+  /** Поля в порядке описания объекта. */
+  fields: Record<string, RoleField[]>;
+}
+
+/** Тело сохранения прав роли: поле, которого нет в `fields`, получает `none`. */
+export interface RolePermissionsInput {
+  permissions: Record<string, Permissions>;
+  fields: Record<string, Record<string, 'read' | 'edit'>>;
+}
+
 /** Доступ к записям, которыми владеет другой: скрыты, только чтение, чтение и правка. */
 export type Sharing = 'private' | 'read' | 'read_write';
 
@@ -295,6 +320,29 @@ export interface ListQuery {
   include?: string[];
   /** У каждой записи будет `_access`: что пользователь может с ней делать (правка в ячейках списка). */
   access?: boolean;
+  /**
+   * Выбранное сохранённое представление (`viewParam` в `lib/views.ts`): сервер добавит к `filter` его
+   * условия по полям, скрытым от пользователя (docs/field-permissions.md).
+   */
+  view?: string;
+}
+
+/** Параметры адреса запроса списка. */
+export function listParams(query: ListQuery): URLSearchParams {
+  const params = new URLSearchParams();
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  if (query.offset !== undefined) params.set('offset', String(query.offset));
+  if (query.sort) params.set('sort', query.sort);
+  if (query.q) params.set('q', query.q);
+  if (query.include && query.include.length > 0) params.set('include', query.include.join(','));
+  if (query.access) params.set('access', 'true');
+  if (query.view) params.set('view', query.view);
+  if (query.filter && query.filter.conditions.length > 0) {
+    params.set('filter', JSON.stringify(query.filter));
+    // Дни, в том числе сегодняшний, отсчитываются в поясе пользователя.
+    params.set('tz', timeZone());
+  }
+  return params;
 }
 
 /** Операции условий; какие подходят полю, зависит от его типа (см. `lib/filters.ts`). */
@@ -772,18 +820,11 @@ export const api = {
   addOwner: (object: string) => request<ObjectDescribe>('POST', `/objects/${enc(object)}/owner`),
 
   rolePermissions: (role: string, signal?: AbortSignal) =>
-    request<{ permissions: Record<string, Permissions> }>(
-      'GET',
-      `/roles/${enc(role)}/permissions`,
-      undefined,
-      signal,
-    ).then((r) => r.permissions),
+    request<RolePermissions>('GET', `/roles/${enc(role)}/permissions`, undefined, signal),
 
-  /** Заменяет права роли целиком. */
-  replaceRolePermissions: (role: string, permissions: Record<string, Permissions>) =>
-    request<{ permissions: Record<string, Permissions> }>('PUT', `/roles/${enc(role)}/permissions`, {
-      permissions,
-    }).then((r) => r.permissions),
+  /** Заменяет права роли на объекты и на поля целиком. */
+  replaceRolePermissions: (role: string, body: RolePermissionsInput) =>
+    request<RolePermissions>('PUT', `/roles/${enc(role)}/permissions`, body),
 
   listViews: (object: string, signal?: AbortSignal) =>
     request<{ views: ListView[] }>('GET', `/objects/${enc(object)}/views`, undefined, signal).then((r) => r.views),
@@ -839,18 +880,7 @@ export const api = {
     request<TriggerTestResult>('POST', `/objects/${enc(object)}/triggers/test`, body),
 
   listRecords: (object: string, query: ListQuery = {}, signal?: AbortSignal) => {
-    const params = new URLSearchParams();
-    if (query.limit !== undefined) params.set('limit', String(query.limit));
-    if (query.offset !== undefined) params.set('offset', String(query.offset));
-    if (query.sort) params.set('sort', query.sort);
-    if (query.q) params.set('q', query.q);
-    if (query.include && query.include.length > 0) params.set('include', query.include.join(','));
-    if (query.access) params.set('access', 'true');
-    if (query.filter && query.filter.conditions.length > 0) {
-      params.set('filter', JSON.stringify(query.filter));
-      // Дни, в том числе сегодняшний, отсчитываются в поясе пользователя.
-      params.set('tz', Intl.DateTimeFormat().resolvedOptions().timeZone);
-    }
+    const params = listParams(query);
     const suffix = params.size > 0 ? `?${params}` : '';
     return request<RecordList>('GET', `/records/${enc(object)}${suffix}`, undefined, signal);
   },

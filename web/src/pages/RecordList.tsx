@@ -85,7 +85,7 @@ import {
   usableSort,
   type ListFields,
 } from '../lib/relatedFields';
-import { chooseView, columnsFromParam, columnsParam } from '../lib/views';
+import { chooseView, columnsFromParam, columnsParam, viewParam } from '../lib/views';
 
 const PAGE_SIZES = [25, 50, 100];
 const LOCALE_TEXT = { filterValueTrue: 'Yes', filterValueFalse: 'No' };
@@ -521,6 +521,9 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     return () => window.removeEventListener('beforeunload', warn);
   }, [dirty]);
 
+  // Выбранное сохранённое представление отбирает и условиями, которых пользователь не видит:
+  // оно называется в каждом запросе списка — страницы, перечитывания после Save, экспорта.
+  const savedView = viewParam(view);
   const loadPage = async (signal?: AbortSignal) => {
     const list = await api.listRecords(
       object,
@@ -532,6 +535,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         filter,
         include,
         access: canEdit,
+        view: savedView,
       },
       signal,
     );
@@ -542,10 +546,10 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   };
   const page = useAsync(
     (signal) => loadPage(signal),
-    [object, pagination.page, pagination.pageSize, listKey, query, available, include.join(), canEdit],
+    [object, savedView, pagination.page, pagination.pageSize, listKey, query, available, include.join(), canEdit],
   );
   /** Ключ запроса страницы: перечитывание после Save не должно затереть более свежую загрузку. */
-  const loadKey = `${object}|${pagination.page}|${pagination.pageSize}|${listKey}|${query}|${include.join()}|${canEdit}`;
+  const loadKey = `${object}|${savedView}|${pagination.page}|${pagination.pageSize}|${listKey}|${query}|${include.join()}|${canEdit}`;
   const loadKeyRef = useRef(loadKey);
   loadKeyRef.current = loadKey;
 
@@ -765,7 +769,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     try {
       const result = await exportList(
         object,
-        { sort, q: query, filter, include },
+        { sort, q: query, filter, include, view: savedView },
         shownFields,
         (done, total) => setExporting({ done, total }),
         controller.signal,

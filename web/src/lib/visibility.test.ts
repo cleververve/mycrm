@@ -238,4 +238,30 @@ describe('visibility filters', () => {
     expect(matchesFilter({ conditions: [{ field: 'gone', op: 'empty' }] }, record, FIELDS, CONTEXT)).toBe(false);
     expect(matchesFilter({ logic: 'or', conditions: [gone, yes] }, record, FIELDS, CONTEXT)).toBe(true);
   });
+
+  it('never meets a condition on a field hidden from the user, not even a negation', () => {
+    // Скрытого правами роли поля нет в описании (docs/field-permissions.md): это не пустое поле,
+    // а поле, которого пользователю не видно, — условие по нему не выполнено.
+    const visible = FIELDS.filter((f) => !['note', 'tags', 'color', 'owner_id'].includes(f.name));
+    const hidden: FilterCondition[] = [
+      { field: 'note', op: 'not_contains', value: 'x' },
+      { field: 'note', op: 'ne', value: 'x' },
+      { field: 'tags', op: 'not_in', value: ['x'] },
+      { field: 'color', op: 'not_in', value: ['x'] },
+      { field: 'color', op: 'empty' },
+      { field: 'color', op: 'not_empty' },
+      { field: 'owner_id', op: 'me' },
+    ];
+    // Те же условия по видимому полю выполнены: значения записи им подходят.
+    const all = { note: 'Hello', tags: ['a'], color: null, owner_id: ME };
+    expect(hidden.filter((c) => !matchesFilter({ conditions: [c] }, all, FIELDS, CONTEXT))).toEqual([
+      { field: 'color', op: 'not_empty' },
+    ]);
+    for (const condition of hidden) {
+      expect(matchesFilter({ conditions: [condition] }, all, visible, CONTEXT), JSON.stringify(condition)).toBe(false);
+      // При ИЛИ решают остальные условия.
+      expect(matchesFilter({ logic: 'or', conditions: [condition, yes] }, record, visible, CONTEXT)).toBe(true);
+      expect(matchesFilter({ logic: 'or', conditions: [condition, no] }, record, visible, CONTEXT)).toBe(false);
+    }
+  });
 });

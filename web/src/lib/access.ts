@@ -1,4 +1,13 @@
-import type { CurrentUser, FieldMeta, ObjectInfo, Permissions, Sharing } from '../api';
+import type {
+  CurrentUser,
+  FieldAccess,
+  FieldMeta,
+  ObjectInfo,
+  Permissions,
+  RoleField,
+  RolePermissionsInput,
+  Sharing,
+} from '../api';
 import type { FormValues } from './fields';
 
 /** Объект пользователей. */
@@ -44,6 +53,74 @@ export function togglePermission(current: Permissions, key: keyof Permissions, o
     if (!on && NEEDS[other].includes(key)) next[other] = false;
   }
   return next;
+}
+
+// --- Права роли на поля (docs/field-permissions.md) ------------------------------
+
+/** Флажок поля в карточке роли. */
+export type FieldColumn = 'read' | 'edit';
+
+/** Отмечен ли у поля флажок: Edit — только при `edit`, Read — при любом открытом уровне. */
+export function fieldChecked(field: Pick<RoleField, 'access'>, column: FieldColumn): boolean {
+  return column === 'read' ? field.access !== 'none' : field.access === 'edit';
+}
+
+/**
+ * Уровень поля после флажка: Edit включает и Read, снятие Read снимает и Edit, снятие Edit
+ * оставляет Read. Полю, которое по природе только для чтения, Edit не дают — уровень тот же.
+ */
+export function toggleFieldAccess(
+  field: Pick<RoleField, 'access' | 'read_only'>,
+  column: FieldColumn,
+  on: boolean,
+): FieldAccess {
+  if (column === 'read') return on ? (field.access === 'none' ? 'read' : field.access) : 'none';
+  if (field.read_only) return field.access;
+  return on ? 'edit' : field.access === 'none' ? 'none' : 'read';
+}
+
+/** Поля объекта после флажка одного поля. */
+export function withFieldAccess(fields: RoleField[], name: string, column: FieldColumn, on: boolean): RoleField[] {
+  return fields.map((f) => (f.name === name ? { ...f, access: toggleFieldAccess(f, column, on) } : f));
+}
+
+/** Поля, к которым относится флажок «все» колонки: Edit — только те, что можно менять. */
+const columnFields = (fields: RoleField[], column: FieldColumn) =>
+  column === 'edit' ? fields.filter((f) => !f.read_only) : fields;
+
+/** Поля объекта после флажка «все» в заголовке колонки. */
+export function withAllFields(fields: RoleField[], column: FieldColumn, on: boolean): RoleField[] {
+  return fields.map((f) => ({ ...f, access: toggleFieldAccess(f, column, on) }));
+}
+
+/**
+ * Флажок «все» колонки: `all` — отмечены все её поля, `some` — часть, `none` — ни одного;
+ * `null` — полей у колонки нет (Edit, когда все поля только для чтения).
+ */
+export function columnState(fields: RoleField[], column: FieldColumn): 'all' | 'some' | 'none' | null {
+  const own = columnFields(fields, column);
+  if (own.length === 0) return null;
+  const checked = own.filter((f) => fieldChecked(f, column)).length;
+  return checked === own.length ? 'all' : checked === 0 ? 'none' : 'some';
+}
+
+/** Сколько настраиваемых полей объекта роль открывает (читает или меняет) и сколько их всего. */
+export function openFields(fields: RoleField[]): { open: number; total: number } {
+  return { open: fields.filter((f) => f.access !== 'none').length, total: fields.length };
+}
+
+/**
+ * Права на поля для сохранения: по каждому объекту — открытые поля с их уровнем; закрытое
+ * (`none`) поле не называется, сервер закроет его сам. Объекты, которые роль не читает, тоже
+ * уходят: их настройки хранятся, хотя и не действуют.
+ */
+export function fieldsInput(fields: Record<string, RoleField[]>): RolePermissionsInput['fields'] {
+  return Object.fromEntries(
+    Object.entries(fields).map(([object, list]) => [
+      object,
+      Object.fromEntries(list.flatMap((f) => (f.access === 'none' ? [] : [[f.name, f.access]]))),
+    ]),
+  );
 }
 
 export const SHARING_OPTIONS: { value: Sharing; label: string; hint: string }[] = [

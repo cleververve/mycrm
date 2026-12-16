@@ -426,6 +426,7 @@ function RecordView({
               key={field.name}
               field={field}
               values={values}
+              fields={describe.fields}
               names={names}
               error={shownErrors.byField.get(field.name)}
               onChange={(value, lookupName) => {

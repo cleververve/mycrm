@@ -142,6 +142,7 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
       id={inputId}
       field={field}
       values={{ ...inline.rowValues(id), [field.name]: form }}
+      fields={inline.ctx.describe.fields}
       names={{ ...inline.names, ...pickedNames }}
       invalid={problem !== null}
       label={field.label}

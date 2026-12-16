@@ -6,13 +6,15 @@ interface Props {
   field: FieldMeta;
   /** Все значения формы: от них зависят варианты зависимых пиклистов. */
   values: FormValues;
+  /** Поля объекта: зависимый пиклист, чьё управляющее поле скрыто, предлагает все значения. */
+  fields: FieldMeta[];
   names: NameMap;
   error: string | undefined;
   onChange: (value: FormValue, lookupName?: string) => void;
 }
 
 /** Поле ввода под тип поля объекта. */
-export function FieldInput({ field, values, names, error, onChange }: Props) {
+export function FieldInput({ field, values, fields, names, error, onChange }: Props) {
   const id = `field-${field.name}`;
   return (
     <div className={`field${field.type === 'textarea' ? ' wide' : ''}`}>
@@ -29,6 +31,7 @@ export function FieldInput({ field, values, names, error, onChange }: Props) {
         id={id}
         field={field}
         values={values}
+        fields={fields}
         names={names}
         invalid={error !== undefined}
         onChange={onChange}
@@ -42,6 +45,8 @@ interface ControlProps {
   id: string;
   field: FieldMeta;
   values: FormValues;
+  /** Поля объекта: зависимый пиклист, чьё управляющее поле скрыто, предлагает все значения. */
+  fields: FieldMeta[];
   names: NameMap;
   invalid: boolean;
   onChange: (value: FormValue, lookupName?: string) => void;
@@ -55,7 +60,7 @@ interface ControlProps {
 }
 
 /** Сам элемент ввода под тип поля: на форме записи и в ячейке списка. */
-export function FieldControl({ id, field, values, names, invalid, onChange, label, describedBy }: ControlProps) {
+export function FieldControl({ id, field, values, fields, names, invalid, onChange, label, describedBy }: ControlProps) {
   const value = values[field.name];
   const text = typeof value === 'string' ? value : '';
   const a11y = { 'aria-label': label, 'aria-describedby': describedBy };
@@ -128,7 +133,7 @@ export function FieldControl({ id, field, values, names, invalid, onChange, labe
       control = (
         <select {...a11y} id={id} value={text} aria-invalid={invalid} onChange={(e) => onChange(e.target.value)}>
           <option value="">— None —</option>
-          {picklistOptions(field, values).map((o) => (
+          {picklistOptions(field, values, fields).map((o) => (
             <option key={o.value} value={o.value}>
               {o.label}
             </option>
@@ -138,7 +143,7 @@ export function FieldControl({ id, field, values, names, invalid, onChange, labe
       break;
     case 'multipicklist': {
       const selected = Array.isArray(value) ? value : [];
-      const options = picklistOptions(field, values);
+      const options = picklistOptions(field, values, fields);
       control =
         options.length === 0 ? (
           <span className="hint">No values available</span>

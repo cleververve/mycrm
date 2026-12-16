@@ -251,25 +251,37 @@ describe('picklists', () => {
   const values = (list: { value: string }[]) => list.map((v) => v.value);
 
   it('offers active values only', () => {
-    expect(values(allowedPicklistValues(country, {}))).toEqual(['ua', 'pl']);
+    expect(values(allowedPicklistValues(country, {}, item.fields))).toEqual(['ua', 'pl']);
   });
 
   it('keeps a saved value that is not in the list as an option', () => {
-    expect(picklistOptions(country, { country: 'old' })).toEqual([
+    expect(picklistOptions(country, { country: 'old' }, item.fields)).toEqual([
       { value: 'ua', label: 'UA' },
       { value: 'pl', label: 'PL' },
       { value: 'old', label: 'OLD' },
     ]);
-    expect(picklistOptions(country, { country: 'atlantis' }).at(-1)).toEqual({ value: 'atlantis', label: 'atlantis' });
+    expect(picklistOptions(country, { country: 'atlantis' }, item.fields).at(-1)).toEqual({ value: 'atlantis', label: 'atlantis' });
   });
 
   it('narrows a dependent picklist by the controlling value', () => {
-    expect(values(allowedPicklistValues(city, { country: 'ua' }))).toEqual(['kyiv', 'lviv']);
-    expect(values(allowedPicklistValues(city, { country: 'pl' }))).toEqual(['krakow']);
-    expect(values(allowedPicklistValues(city, { country: '' }))).toEqual([]);
-    expect(values(allowedPicklistValues(city, { country: 'old' }))).toEqual([]);
-    expect(values(allowedPicklistValues(tags, { is_active: false }))).toEqual(['cold']);
-    expect(values(allowedPicklistValues(tags, { is_active: true }))).toEqual(['hot', 'cold']);
+    expect(values(allowedPicklistValues(city, { country: 'ua' }, item.fields))).toEqual(['kyiv', 'lviv']);
+    expect(values(allowedPicklistValues(city, { country: 'pl' }, item.fields))).toEqual(['krakow']);
+    expect(values(allowedPicklistValues(city, { country: '' }, item.fields))).toEqual([]);
+    expect(values(allowedPicklistValues(city, { country: 'old' }, item.fields))).toEqual([]);
+    expect(values(allowedPicklistValues(tags, { is_active: false }, item.fields))).toEqual(['cold']);
+    expect(values(allowedPicklistValues(tags, { is_active: true }, item.fields))).toEqual(['hot', 'cold']);
+  });
+
+  it('offers every value of a dependent picklist whose controlling field is hidden', () => {
+    // Скрытого правами роли поля нет в описании объекта (docs/field-permissions.md).
+    const visible = item.fields.filter((f) => f.name !== 'country' && f.name !== 'is_active');
+    expect(values(allowedPicklistValues(city, {}, visible))).toEqual(['kyiv', 'lviv', 'krakow']);
+    expect(values(allowedPicklistValues(tags, {}, visible))).toEqual(['hot', 'cold']);
+    // Пустое управляющее поле, которое видно, по-прежнему не разрешает ничего.
+    expect(values(allowedPicklistValues(city, {}, item.fields))).toEqual([]);
+    expect(picklistOptions(city, { city: 'lviv' }, visible).map((o) => o.value)).toEqual(['kyiv', 'lviv', 'krakow']);
+    const hidden: ObjectDescribe = { ...item, fields: visible };
+    expect(applyChange(hidden, { city: 'lviv', tags: ['hot'] }, 'name', 'y')).toEqual({ city: 'lviv', tags: ['hot'], name: 'y' });
   });
 
   it('clears dependent values that the new controlling value does not allow', () => {

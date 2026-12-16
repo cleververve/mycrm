@@ -253,24 +253,35 @@ function controllingKey(value: FormValue | undefined): string | null {
 
 /**
  * Значения, которые можно выбрать в пиклисте: активные, а для зависимого
- * пиклиста — ещё и разрешённые текущим значением управляющего поля.
+ * пиклиста — ещё и разрешённые текущим значением управляющего поля. Управляющего
+ * поля нет среди полей объекта `fields` — оно скрыто от пользователя
+ * (docs/field-permissions.md): предлагаются все активные значения.
  */
-export function allowedPicklistValues(field: FieldMeta, values: FormValues): PicklistValue[] {
+export function allowedPicklistValues(
+  field: FieldMeta,
+  values: FormValues,
+  fields: readonly Pick<FieldMeta, 'name'>[],
+): PicklistValue[] {
   const active = (field.picklist_values ?? []).filter((v) => v.active);
-  if (!field.controlling_field || !field.dependencies) {
+  const controlling = field.controlling_field;
+  if (!controlling || !field.dependencies || !fields.some((f) => f.name === controlling)) {
     return active;
   }
-  const key = controllingKey(values[field.controlling_field]);
+  const key = controllingKey(values[controlling]);
   const allowed = key === null ? [] : (field.dependencies[key] ?? []);
   return active.filter((v) => allowed.includes(v.value));
 }
 
 /**
  * Варианты для выпадающего списка: разрешённые значения плюс уже сохранённые
- * в записи, которых среди них нет (списки база не ограничивает).
+ * в записи, которых среди них нет (списки база не ограничивает). `fields` — поля объекта.
  */
-export function picklistOptions(field: FieldMeta, values: FormValues): { value: string; label: string }[] {
-  const options = allowedPicklistValues(field, values).map((v) => ({ value: v.value, label: v.label }));
+export function picklistOptions(
+  field: FieldMeta,
+  values: FormValues,
+  fields: readonly Pick<FieldMeta, 'name'>[],
+): { value: string; label: string }[] {
+  const options = allowedPicklistValues(field, values, fields).map((v) => ({ value: v.value, label: v.label }));
   const current = values[field.name];
   const selected = Array.isArray(current) ? current : typeof current === 'string' && current !== '' ? [current] : [];
   for (const value of selected) {
@@ -299,7 +310,7 @@ export function applyChange(
   const next: FormValues = { ...values, [name]: value };
   for (const field of describe.fields) {
     if (field.controlling_field !== name || !field.dependencies) continue;
-    const allowed = new Set(allowedPicklistValues(field, next).map((v) => v.value));
+    const allowed = new Set(allowedPicklistValues(field, next, describe.fields).map((v) => v.value));
     const current = next[field.name];
     if (Array.isArray(current)) {
       const kept = current.filter((v) => allowed.has(v));

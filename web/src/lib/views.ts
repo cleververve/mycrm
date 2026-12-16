@@ -32,6 +32,15 @@ export function chooseView(views: ListView[], param: string | null): { view: Lis
 }
 
 /**
+ * Параметр `view` запросов списка: id выбранного сохранённого представления, общего или личного, —
+ * с правками на экране и без. Сервер добавит к фильтру его условия по полям, скрытым от пользователя
+ * (docs/field-permissions.md). У встроенного «All records» сохранённых условий нет — параметра нет.
+ */
+export function viewParam(view: Pick<ListView, 'id'>): string | undefined {
+  return view.id === ALL_VIEW_ID ? undefined : view.id;
+}
+
+/**
  * Колонки списка: доступные пользователю поля в заданном порядке; `null` —
  * стандартный набор. Колонок, которых ему не видно, в списке просто нет.
  */

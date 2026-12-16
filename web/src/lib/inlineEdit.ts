@@ -130,12 +130,12 @@ export function rowFormValues(ctx: EditContext, row: RecordData, edit: RowEdit |
 }
 
 /** Допустимо ли значение зависимого пиклиста при значении управляющего поля этой записи. */
-function allowedHere(field: FieldMeta, form: FormValues, value: unknown): boolean {
+function allowedHere(ctx: EditContext, field: FieldMeta, form: FormValues, value: unknown): boolean {
   if (!field.controlling_field || !field.dependencies) return true;
   const chosen = toFormValue(field, value);
   const list = Array.isArray(chosen) ? chosen : chosen === '' ? [] : [String(chosen)];
   if (list.length === 0) return true;
-  const allowed = new Set(allowedPicklistValues(field, form).map((v) => v.value));
+  const allowed = new Set(allowedPicklistValues(field, form, ctx.describe.fields).map((v) => v.value));
   return list.every((v) => allowed.has(v));
 }
 
@@ -187,7 +187,7 @@ export function applyTargets(
   const targets = chosen.filter((row) => {
     if (row.id === commit.id) return true;
     const field = rowFields(ctx, row).find((f) => f.name === commit.field);
-    return field !== undefined && allowedHere(field, rowFormValues(ctx, row, edits.get(row.id)), commit.value);
+    return field !== undefined && allowedHere(ctx, field, rowFormValues(ctx, row, edits.get(row.id)), commit.value);
   });
   return {
     targets,
