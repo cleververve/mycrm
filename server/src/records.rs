@@ -14,6 +14,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sqlx::Acquire;
 use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::access::{Access, Action, FieldAccess, ROLE_OBJECT, USER_OBJECT};
@@ -222,6 +223,32 @@ pub async fn typed(
     let mut row: Value =
         sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(values).fetch_one(conn).await?;
     Ok(map.keys().map(|name| (name.clone(), row[name.as_str()].take())).collect())
+}
+
+/// Какое из полей `candidates` приводится к типу с отказом: база при отказе колонку
+/// не называет. Вызывается после неудачного [`typed`] (уже откатанного).
+pub async fn failing_field(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    values: &Value,
+    candidates: &[&str],
+) -> Result<Option<String>, ApiError> {
+    let sql = format!("SELECT to_jsonb(jsonb_populate_record(NULL::{}, $1))", obj.view());
+    for name in candidates {
+        let Some(value) = values.get(name) else { continue };
+        let mut probe = conn.begin().await?;
+        let failed = sqlx::query_scalar::<_, Value>(AssertSqlSafe(sql.clone()))
+            .persistent(false)
+            .bind(json!({ *name: value }))
+            .fetch_one(&mut *probe)
+            .await
+            .is_err();
+        probe.rollback().await?;
+        if failed {
+            return Ok(Some(name.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// Равенство значений ключа так, как его видит уникальный индекс: текст — без учёта
@@ -458,6 +485,8 @@ impl<'a> Selection<'a> {
         for field in hidden.fields() {
             trusted.connect(conn, field).await.map_err(views::unavailable)?;
         }
+        // Негодное число или дата в сохранённом условии: база назвала бы значение.
+        hidden.check_values(&trusted).map_err(views::unavailable)?;
         let hidden_sql = hidden.to_sql(&trusted, time_zone, &mut self.binds).map_err(views::unavailable)?;
         drop(trusted);
         let condition = match request {

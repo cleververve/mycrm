@@ -306,7 +306,17 @@ impl Access {
 
     /// Ошибка для пользователя: поле, скрытое от него, она не называет (ошибка правила
     /// проверки и дубль ключа по такому полю показываются без поля).
-    pub fn without_hidden_fields(&self, object: &str, mut error: ApiError) -> ApiError {
+    pub fn without_hidden_fields(&self, object: &str, error: ApiError) -> ApiError {
+        self.redact(object, error, false)
+    }
+
+    /// То же, но поле остаётся в ошибке: его видит скрипт триггера, получивший отказ
+    /// вложенной операции (`e.field`); пользователю такой текст не уходит, только общий.
+    pub fn with_generic_text(&self, object: &str, error: ApiError) -> ApiError {
+        self.redact(object, error, true)
+    }
+
+    fn redact(&self, object: &str, mut error: ApiError, keep_field: bool) -> ApiError {
         let hidden = |field: &Option<String>| field.as_deref().is_some_and(|f| self.field_hidden(object, f));
         // Текст серверной ошибки подписывает поле и может приводить его значение, поэтому
         // у убранного поля заменяется общим; текст администратора остаётся.
@@ -319,23 +329,31 @@ impl Access {
         };
         if error.errors.is_empty() {
             if hidden(&error.field) {
-                error.field = None;
+                if !keep_field {
+                    error.field = None;
+                }
                 if !error.authored {
                     error.message = generic(&error.code).to_string();
                 }
             }
             return error;
         }
+        let mut changed = false;
         for e in &mut error.errors {
             if hidden(&e.field) {
-                e.field = None;
+                changed = true;
+                if !keep_field {
+                    e.field = None;
+                }
                 if !e.authored {
                     e.message = generic(&error.code).to_string();
                 }
             }
         }
-        error.field = error.errors.first().and_then(|e| e.field.clone());
-        error.message = error.errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
+        if changed {
+            error.field = error.errors.first().and_then(|e| e.field.clone());
+            error.message = error.errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
+        }
         error
     }
 

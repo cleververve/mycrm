@@ -744,7 +744,7 @@ impl ClosedPicklists {
             let mut merged = body.clone();
             merged[name.as_str()] = value;
             // Не прошло умолчание — его нет, как у импорта.
-            if self.dependencies_hold(&merged) {
+            if self.dependencies_hold(&merged, name) {
                 *body = merged;
             }
         }
@@ -752,8 +752,11 @@ impl ClosedPicklists {
 
     /// Значения зависимых пиклистов новой записи разрешены значением управляющего
     /// поля: из записи, у флажка — его умолчанием (как `import::check_dependencies`).
-    fn dependencies_hold(&self, body: &Value) -> bool {
-        self.fields.iter().all(|(name, field)| {
+    /// Смотрятся только зависимости, касающиеся кандидата `candidate` на умолчание: он
+    /// сам, если зависимый, и поля, зависимые от него; чужая зависимость умолчания не лишает.
+    fn dependencies_hold(&self, body: &Value, candidate: &str) -> bool {
+        let related = |name: &str, field: &ChoiceField| name == candidate || field.controlling.as_deref() == Some(candidate);
+        self.fields.iter().filter(|(name, field)| related(name, field)).all(|(name, field)| {
             let (Some(controlling), Some(dependencies), Some(value)) =
                 (&field.controlling, &field.dependencies, body.get(name))
             else {

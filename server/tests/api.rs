@@ -8582,6 +8582,18 @@ async fn server_texts_about_a_hidden_field_are_generic(db: PgPool) {
     assert_eq!(answer["error"]["message"], "a value set automatically was rejected");
     let (_, answer) = u.call("root", "POST", "records/gizmo", Some(json!({ "name": "Bad" }))).await;
     assert_eq!(answer["error"]["field"], "qty", "{answer}");
+
+    // Значение не того типа: база не называет колонку, сервер находит её сам.
+    add_trigger(&u, "gizmo", "Worse", "before insert", "if (record.name === 'Worse') record.qty = 'many';").await;
+    let (_, answer) = u.call("dana", "POST", "records/gizmo", Some(json!({ "name": "Worse" }))).await;
+    assert_eq!(error_code(&answer), "invalid_value", "{answer}");
+    assert_eq!(answer["error"]["field"], Value::Null, "{answer}");
+    assert_eq!(answer["error"]["message"], "a value set automatically was rejected");
+    assert!(!answer.to_string().contains("many"), "{answer}");
+    // Администратору, как и раньше, без поля, но с полным текстом.
+    let (_, answer) = u.call("root", "POST", "records/gizmo", Some(json!({ "name": "Worse" }))).await;
+    assert_eq!(answer["error"]["field"], Value::Null, "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap().contains("many"), "{answer}");
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -8712,6 +8724,9 @@ async fn list_views_hide_fields_but_keep_their_conditions(db: PgPool) {
     let own = u.ok("dana", "POST", "objects/account/views",
         Some(json!({ "label": "Mine", "filter": { "conditions": [retail, phone_1] } }))).await;
     let own_id = own["id"].as_str().unwrap().to_string();
+    let untouched = u.ok("dana", "POST", "objects/account/views",
+        Some(json!({ "label": "Untouched", "filter": { "conditions": [retail, phone_1] } }))).await;
+    let untouched_id = untouched["id"].as_str().unwrap().to_string();
     set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
 
     // Сохранить представление со скрытым полем нельзя: условие, сортировка, колонка.
@@ -8803,16 +8818,28 @@ async fn list_views_hide_fields_but_keep_their_conditions(db: PgPool) {
     assert_eq!(shown(&u, "eve", "account", &format!("view={}", others["id"].as_str().unwrap())).await,
                "Acme,Globex,Initech,Umbrella");
 
-    // Личное представление, чьё поле скрыли позже: GET чистит, view= отбирает, PUT сохраняет увиденное.
+    // Личное представление, чьё поле скрыли позже (замена прежних ассертов, где view= применял
+    // скрытое условие личного): GET чистит, view= по личному скрытого условия не применяет,
+    // PUT сохраняет присланное.
     let seen = seen_view(&u, "dana", "account", &own_id).await;
     assert_eq!(seen["filter"]["conditions"], json!([phone_1]));
     let in_own = format!("view={own_id}&{by_phone}");
-    assert_eq!(shown(&u, "dana", "account", &in_own).await, "Globex");
+    assert_eq!(shown(&u, "dana", "account", &in_own).await, "Acme,Globex", "a personal view has no hidden conditions");
+    assert_eq!(shown(&u, "dana", "account", &format!("view={own_id}")).await, "Acme,Globex,Initech,Umbrella");
     let saved = u.ok("dana", "PUT", &format!("objects/account/views/{own_id}"),
         Some(json!({ "label": "Mine", "filter": seen["filter"] }))).await;
     assert_eq!(saved["filter"]["conditions"], json!([phone_1]));
-    assert_eq!(shown(&u, "dana", "account", &in_own).await, "Acme,Globex", "the hidden condition is gone");
+    assert_eq!(shown(&u, "dana", "account", &in_own).await, "Acme,Globex");
+    // Не пересохранённое личное: условие в базе цело, но пока поле скрыто, не действует.
+    let in_untouched = format!("view={untouched_id}&{by_phone}");
+    assert_eq!(shown(&u, "dana", "account", &in_untouched).await, "Acme,Globex");
     set_fields(&u, &role, "account", json!({ "industry": "edit" })).await;
+    // Поле открыто снова: условие снова видно и действует.
+    assert_eq!(seen_view(&u, "dana", "account", &untouched_id).await["filter"]["conditions"], json!([retail, phone_1]));
+    // Видимые условия представления клиент присылает сам: сервер к ним ничего не добавляет.
+    assert_eq!(shown(&u, "dana", "account", &format!("view={untouched_id}")).await, "Acme,Globex,Initech,Umbrella");
+    assert_eq!(shown(&u, "dana", "account", &format!("view={untouched_id}&{}", filter_param(json!([retail, phone_1])))).await,
+               "Globex");
     assert_eq!(seen_view(&u, "dana", "account", &own_id).await["filter"]["conditions"], json!([phone_1]));
     // Поле снова открыто: представления те же, что у администратора, и view= ничего не добавляет.
     assert_eq!(seen_view(&u, "dana", "account", &banks_id).await["filter"], banks["filter"]);
@@ -9056,4 +9083,145 @@ async fn closed_picklists_get_their_defaults_on_create(db: PgPool) {
     // Администратору — как раньше.
     let id = u.create("root", "gizmo", json!({ "name": "Admin", "active": true })).await;
     assert_eq!(gizmo_choices(&u, id).await, (Value::Null, Value::Null));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_default_is_not_lost_to_an_unrelated_dependency(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    depend_kind_on_active(&db).await;
+    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full() })).await;
+    set_fields(&u, &role, "gizmo", json!({ "active": "none", "kind": "edit", "tags": "none" })).await;
+    // Kind зависит от скрытого Active, но Tags (умолчание Beta) от него не зависит.
+    let without = u.ok("dana", "POST", "records/gizmo", Some(json!({ "name": "P0" }))).await;
+    assert_eq!(gizmo_choices(&u, without["id"].as_str().unwrap().to_string()).await.0, json!(["b"]));
+    let with = u.ok("dana", "POST", "records/gizmo", Some(json!({ "name": "P", "kind": "a" }))).await;
+    assert_eq!(gizmo_choices(&u, with["id"].as_str().unwrap().to_string()).await, (json!(["b"]), json!("a")));
+    let results = batch(&u, "dana", "gizmo", false, json!([{ "name": "B", "kind": "a" }])).await;
+    assert_eq!(gizmo_choices(&u, results[0]["id"].as_str().unwrap().to_string()).await.0, json!(["b"]));
+
+    // Значение, которое поставил before-триггер, умолчание не затирает.
+    add_trigger(&u, "gizmo", "Tags", "before insert", "if (record.name === 'T') record.tags = ['a'];").await;
+    let set = u.ok("dana", "POST", "records/gizmo", Some(json!({ "name": "T" }))).await;
+    assert_eq!(gizmo_choices(&u, set["id"].as_str().unwrap().to_string()).await.0, json!(["a"]));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_nested_operation_error_reaches_a_user_without_the_hidden_text(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full(), "contact": full() })).await;
+    set_fields(&u, &role, "account", json!({ "account_number": "none" })).await;
+    external_id(&u, "account", "account_number", true).await;
+    u.create("root", "account", json!({ "name": "Acme", "account_number": "K-1" })).await;
+    add_trigger(&u, "account", "Key", "before insert", "if (record.name === 'Twin') record.account_number = 'K-1';").await;
+    add_trigger(&u, "contact", "Nest", "before insert", "db.insert('account', { name: 'Twin' });").await;
+    let body = || Some(json!({ "last_name": "Smith" }));
+    let (_, answer) = u.call("dana", "POST", "records/contact", body()).await;
+    assert_eq!(error_code(&answer), "trigger_failed", "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("K-1") && !message.contains("Account Number"), "{answer}");
+    assert!(message.contains("a field you have no access to"), "{answer}");
+    let (_, answer) = u.call("root", "POST", "records/contact", body()).await;
+    assert!(answer["error"]["message"].as_str().unwrap().contains("another record already has this Account Number: \"K-1\""), "{answer}");
+    // Скрипт видит код и поле отказа, текст у него общий.
+    add_trigger(&u, "contact", "Catch", "before insert",
+        "try { db.insert('account', { name: 'Twin' }); } catch (e) { record.title = `${e.code}:${e.field}:${e.message}`; }").await;
+    u.ok("root", "DELETE", &format!("objects/contact/triggers/{}", 
+        u.ok("root", "GET", "objects/contact/triggers", None).await["triggers"].as_array().unwrap().iter()
+            .find(|t| t["label"] == "Nest").unwrap()["id"].as_str().unwrap()), None).await;
+    let contact = u.ok("dana", "POST", "records/contact", Some(json!({ "last_name": "Smith" }))).await;
+    assert_eq!(contact["title"],
+        "duplicate_value:account_number:another record already has the same value in a field you have no access to");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_bad_value_in_a_hidden_view_condition_is_not_shown(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full() })).await;
+    u.create("root", "gizmo", json!({ "name": "G", "qty": 5 })).await;
+    set_fields(&u, &role, "gizmo", json!({ "qty": "none" })).await;
+    for (field, op) in [("qty", "gt")] {
+        let view = u.ok("root", "POST", "objects/gizmo/views", Some(json!({ "label": format!("Bad {field}"), "shared": true,
+            "filter": { "conditions": [{ "field": field, "op": op, "value": "abc" }] } }))).await;
+        let (_, answer) = u.call("dana", "GET", &format!("records/gizmo?view={}", view["id"].as_str().unwrap()), None).await;
+        let text = answer.to_string();
+        assert!(answer["error"].is_object(), "{answer}");
+        assert!(!text.contains("abc") && !text.contains(field), "{answer}");
+        assert_eq!(answer["error"]["field"], Value::Null);
+        assert!(answer["error"]["message"].as_str().unwrap().starts_with("this list view cannot be shown"), "{answer}");
+    }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn lead_conversion_errors_do_not_name_hidden_fields(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Sales",
+        json!({ "lead": full(), "account": full(), "contact": full(), "opportunity": full() })).await;
+    set_fields(&u, &role, "account", json!({ "account_number": "none" })).await;
+    external_id(&u, "account", "account_number", true).await;
+    u.create("root", "account", json!({ "name": "Taken", "account_number": "K-1" })).await;
+    add_trigger(&u, "account", "Key", "before insert", "if (record.name === 'Lee Co') record.account_number = 'K-1';").await;
+    let lead = u.create("root", "lead", json!({ "last_name": "Lee", "company": "Lee Co" })).await;
+    let path = format!("leads/{lead}/convert");
+    let (_, answer) = u.call("dana", "POST", &path, Some(json!({}))).await;
+    assert_eq!(error_code(&answer), "duplicate_value", "{answer}");
+    assert_eq!(answer["error"]["field"], Value::Null);
+    assert_eq!(answer["error"]["message"], "another record already has the same value in a field you have no access to");
+    let (_, answer) = u.call("root", "POST", &path, Some(json!({}))).await;
+    assert_eq!(error_code(&answer), "duplicate_value", "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap().contains("K-1"), "{answer}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn batch_trigger_rejections_keep_the_text_but_not_a_hidden_field(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
+    add_scoped_trigger(&u, "account", "Batch", "before insert", "batch", 0,
+        "for (const r of records) { if (r.name === 'One') fail(r, 'Just one', 'industry');
+           if (r.name === 'Two') { fail(r, 'First', 'industry'); fail(r, 'Second', 'phone'); } }").await;
+    let records = json!([{ "name": "One" }, { "name": "Two" }]);
+    let results = batch(&u, "dana", "account", false, records.clone()).await;
+    assert_eq!((&results[0]["error"]["field"], &results[0]["error"]["message"]), (&Value::Null, &json!("Just one")));
+    assert_eq!(results[1]["error"]["errors"], json!([{ "message": "First", "field": null },
+                                                      { "message": "Second", "field": "phone" }]));
+    assert_eq!(results[1]["error"]["message"], "First; Second");
+    let results = batch(&u, "root", "account", false, records).await;
+    assert_eq!(results[0]["error"]["field"], "industry");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn hidden_view_conditions_stay_inside_access_and_search(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    u.share("account", "private").await;
+    u.create("root", "account", json!({ "name": "Mine of root", "industry": "Banking", "phone": "9" })).await;
+    u.create("dana", "account", json!({ "name": "Mine one", "industry": "Banking", "phone": "9" })).await;
+    u.create("dana", "account", json!({ "name": "Other", "industry": "Banking", "phone": "9" })).await;
+    u.create("dana", "account", json!({ "name": "Mine two", "industry": "Retail", "phone": "1" })).await;
+    set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
+    let banking = json!({ "field": "industry", "op": "eq", "value": "Banking" });
+    let phone_1 = json!({ "field": "phone", "op": "eq", "value": "1" });
+    let view = u.ok("root", "POST", "objects/account/views", Some(json!({ "label": "Or", "shared": true,
+        "filter": { "logic": "or", "conditions": [banking, phone_1] } }))).await;
+    let id = view["id"].as_str().unwrap();
+    let own = filter_with("or", json!([phone_1]));
+    assert_eq!(shown(&u, "dana", "account", &format!("view={id}&{own}&q=Mine&sort=name")).await, "Mine one,Mine two");
+    assert_eq!(shown(&u, "dana", "account", &format!("view={id}&{own}&sort=name")).await, "Mine one,Mine two,Other");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn hidden_view_conditions_count_days_in_the_request_time_zone(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full() })).await;
+    u.create("root", "gizmo", json!({ "name": "Late", "seen": "2026-03-01T22:30:00Z" })).await;
+    set_fields(&u, &role, "gizmo", json!({ "seen": "none" })).await;
+    let view = u.ok("root", "POST", "objects/gizmo/views", Some(json!({ "label": "Second", "shared": true,
+        "filter": { "conditions": [{ "field": "seen", "op": "eq", "value": "2026-03-02" }] } }))).await;
+    let id = view["id"].as_str().unwrap();
+    // 22:30 UTC — уже 2 марта в Киеве.
+    assert_eq!(shown(&u, "dana", "gizmo", &format!("view={id}&tz=Europe%2FKyiv")).await, "Late");
+    assert_eq!(shown(&u, "dana", "gizmo", &format!("view={id}&tz=UTC")).await, "");
 }

@@ -161,8 +161,8 @@ pub async fn hidden_conditions(
     obj: &ObjectMeta,
     id: &str,
 ) -> Result<Filter, ApiError> {
-    let filter: Option<Value> = sqlx::query_scalar(
-        "SELECT filter FROM crm.list_view
+    let found: Option<(Value, bool)> = sqlx::query_as(
+        "SELECT filter, owner_id IS NULL FROM crm.list_view
           WHERE id::text = $1 AND object_rel = $2::regclass AND (owner_id IS NULL OR owner_id = $3)",
     )
     .bind(id)
@@ -170,7 +170,12 @@ pub async fn hidden_conditions(
     .bind(&user.id)
     .fetch_optional(conn)
     .await?;
-    let mut filter = filter.ok_or_else(|| view_not_found(id))?;
+    let (mut filter, shared) = found.ok_or_else(|| view_not_found(id))?;
+    // Личное представление принадлежит пользователю: скрытое от него условие в нём
+    // отключено, а не действует молча (в общем оно задано администратором).
+    if !shared {
+        return Filter::from_json(json!({ "conditions": [] }));
+    }
     let source = Source::new(obj, access);
     if let Some(conditions) = filter.get_mut("conditions").and_then(Value::as_array_mut) {
         conditions.retain(|condition| condition["field"].as_str().is_some_and(|path| source.hides(path)));

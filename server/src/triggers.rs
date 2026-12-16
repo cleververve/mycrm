@@ -120,6 +120,9 @@ pub struct Run {
     user_id: String,
     user: Option<Value>,
     system: Option<Arc<Access>>,
+    /// Права пользователя этого запуска (у администратора скрытых полей нет).
+    own: Option<Arc<Access>>,
+    is_admin: bool,
     objects: HashMap<String, Arc<ObjectMeta>>,
     triggers: HashMap<String, Arc<Vec<Trigger>>>,
     deadline: Option<Instant>,
@@ -151,6 +154,8 @@ impl Run {
             user_id: user.id.clone(),
             user: None,
             system: None,
+            own: None,
+            is_admin: user.is_admin,
             objects: HashMap::new(),
             triggers: HashMap::new(),
             deadline: None,
@@ -223,6 +228,38 @@ impl Run {
         let everyone = CurrentUser { id: self.user_id.clone(), is_admin: true };
         let access = Arc::new(Access::load(conn, &everyone).await?);
         self.system = Some(access.clone());
+        Ok(access)
+    }
+
+    /// Текст ошибки вложенной операции без скрытых от пользователя запуска подробностей.
+    /// Вынесено из рекурсивного `call`, чтобы его будущее не росло в стеке.
+    async fn generic_for_user(&mut self, conn: &mut PgConnection, object: String, e: ApiError) -> Result<ApiError, ApiError> {
+        let own = self.own_access(conn).await?;
+        Ok(own.with_generic_text(&object, e))
+    }
+
+    /// Поле, скрытое от пользователя запуска, которое не приводится к своему типу: база
+    /// при отказе колонку не называет. Видимым полям поле в ошибке не добавляется.
+    async fn hidden_failing_field(
+        &mut self,
+        conn: &mut PgConnection,
+        obj: &ObjectMeta,
+        changes: &Value,
+    ) -> Result<Option<String>, ApiError> {
+        let own = self.own_access(conn).await?;
+        let hidden: Vec<&str> =
+            own.hidden_fields(&obj.name).into_iter().filter(|f| changes.get(f).is_some()).collect();
+        records::failing_field(conn, obj, changes, &hidden).await
+    }
+
+    /// Права пользователя запуска, для текстов ошибок, которые уходят ему.
+    async fn own_access(&mut self, conn: &mut PgConnection) -> Result<Arc<Access>, ApiError> {
+        if let Some(access) = &self.own {
+            return Ok(access.clone());
+        }
+        let user = CurrentUser { id: self.user_id.clone(), is_admin: self.is_admin };
+        let access = Arc::new(Access::load(conn, &user).await?);
+        self.own = Some(access.clone());
         Ok(access)
     }
 
@@ -542,6 +579,10 @@ impl Run {
             }
             Err(error) => {
                 savepoint.rollback().await?;
+                let mut error = error;
+                if error.field.is_none() && !self.is_admin && !error.status.is_server_error() {
+                    error.field = Box::pin(self.hidden_failing_field(conn, moment.obj, changes)).await?;
+                }
                 Err(moment.trigger.blame(error))
             }
         }
@@ -669,8 +710,9 @@ impl Run {
             }
             let mutating = matches!(call, Call::Insert { .. } | Call::Update { .. } | Call::Delete { .. });
             let writes = self.writes;
+            let object = call.object().map(str::to_string);
             let mut savepoint = conn.begin().await?;
-            let result = self.perform(&mut savepoint, trigger, call).await;
+            let result = Box::pin(self.perform(&mut savepoint, trigger, call)).await;
             match result {
                 Ok(value) => {
                     savepoint.commit().await?;
@@ -684,7 +726,12 @@ impl Run {
                     savepoint.rollback().await?;
                     // Откатанные вложенные изменения не в счёт.
                     self.writes = writes;
-                    Err(e)
+                    // Скрипт видит код и поле отказа, но текст про поле, скрытое от пользователя
+                    // запуска, получает общий: иначе он дошёл бы до пользователя в `trigger_failed`.
+                    match object {
+                        Some(object) if !self.is_admin => Err(Box::pin(self.generic_for_user(conn, object, e)).await?),
+                        _ => Err(e),
+                    }
                 }
             }
         })
@@ -906,6 +953,21 @@ enum Call {
         object: String,
         id: String,
     },
+}
+
+impl Call {
+    /// Объект, к которому обращается скрипт.
+    fn object(&self) -> Option<&str> {
+        match self {
+            Call::Log { .. } => None,
+            Call::Get { object, .. }
+            | Call::Query { object, .. }
+            | Call::Count { object, .. }
+            | Call::Insert { object, .. }
+            | Call::Update { object, .. }
+            | Call::Delete { object, .. } => Some(object),
+        }
+    }
 }
 
 #[derive(Deserialize)]
