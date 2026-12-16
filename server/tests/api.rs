@@ -9896,3 +9896,385 @@ async fn recipient_in_the_recycle_bin_keeps_a_changeable_level(db: PgPool) {
     let field = u.refused("dana", "PUT", &to_finn, Some(json!({ "access": "read" })), "invalid_reference").await;
     assert_eq!(field, "user_id");
 }
+
+// ---------------------------------------------------------------------------
+// Несколько ролей у пользователя (MC-16, docs/user-roles.md).
+// ---------------------------------------------------------------------------
+
+/// Роль с правами на объекты; все поля этих объектов, какие уже есть, она видит и
+/// меняет (как у `give_role`). Никому не назначена.
+async fn role_with(u: &Users, name: &str, permissions: Value) -> String {
+    let role = u.create("root", "role", json!({ "name": name })).await;
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(json!({ "permissions": permissions }))).await;
+    u.open_fields(&role).await;
+    role
+}
+
+/// Назначает пользователю дополнительную роль; ответ — назначение.
+async fn add_role(u: &Users, who: &str, role: &str) -> Value {
+    u.ok("root", "PUT", &format!("users/{}/roles/{role}", u.ids[who]), None).await
+}
+
+async fn remove_role(u: &Users, who: &str, role: &str) {
+    u.ok("root", "DELETE", &format!("users/{}/roles/{role}", u.ids[who]), None).await;
+}
+
+/// Названия дополнительных ролей пользователя в порядке ответа.
+async fn extra_roles(u: &Users, who: &str) -> Vec<String> {
+    let answer = u.ok("root", "GET", &format!("users/{}/roles", u.ids[who]), None).await;
+    answer["roles"].as_array().unwrap().iter().map(|r| r["role_name"].as_str().unwrap().to_string()).collect()
+}
+
+/// Пользователи роли в порядке ответа: `имя:main` или `имя:extra`.
+async fn role_users(u: &Users, role: &str) -> Vec<String> {
+    let answer = u.ok("root", "GET", &format!("roles/{role}/users"), None).await;
+    answer["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| format!("{}:{}", a["user_name"].as_str().unwrap(), if a["main"] == true { "main" } else { "extra" }))
+        .collect()
+}
+
+/// Права пользователя на объект из его описания объекта.
+async fn rights_of(u: &Users, who: &str, object: &str) -> Value {
+    u.ok(who, "GET", &format!("objects/{object}"), None).await["permissions"].clone()
+}
+
+fn rights(names: &[&str]) -> Value {
+    let all = ["read", "create", "edit", "delete", "view_all", "modify_all"];
+    Value::Object(all.iter().map(|name| (name.to_string(), json!(names.contains(name)))).collect())
+}
+
+/// Уровни полей объекта для пользователя по его описанию объекта: `none`, `read`, `edit`.
+async fn levels_of(u: &Users, who: &str, object: &str, fields: &[&str]) -> Vec<&'static str> {
+    let described = u.ok(who, "GET", &format!("objects/{object}"), None).await;
+    let list = described["fields"].as_array().unwrap();
+    fields
+        .iter()
+        .map(|name| match list.iter().find(|f| f["name"] == *name) {
+            None => "none",
+            Some(f) if f["read_only"] == true => "read",
+            Some(_) => "edit",
+        })
+        .collect()
+}
+
+/// Строк `crm.user_role`, где пользователь или роль — `id`.
+async fn assignment_rows(db: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM crm.user_role WHERE user_id = $1 OR role_id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn object_rights_of_all_user_roles_add_up(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "private").await;
+    let eve_co = u.create("eve", "account", json!({ "name": "Eve Co" })).await;
+    let eve_co_path = format!("records/account/{eve_co}");
+    let reader = u.give_role("dana", "Reader", json!({ "account": { "read": true } })).await;
+    assert_eq!(rights_of(&u, "dana", "account").await, rights(&["read"]));
+    // Строка прав без единого права (её оставляет только SQL) права другой роли не отнимает.
+    sqlx::query("INSERT INTO crm.object_permission (role_id, object_rel) VALUES ($1, 'crm.lead')")
+        .bind(&reader)
+        .execute(&db)
+        .await
+        .unwrap();
+    u.refused("dana", "POST", "records/account", Some(json!({ "name": "X" })), "forbidden").await;
+    u.refused("dana", "GET", "records/lead", None, "forbidden").await;
+
+    // Read от основной и Edit от дополнительной: правка; объект другой роли тоже открыт.
+    let writer = role_with(&u, "Writer", json!({ "account": { "read": true, "create": true, "edit": true },
+                                                 "lead": { "read": true } })).await;
+    add_role(&u, "dana", &writer).await;
+    assert_eq!(rights_of(&u, "dana", "account").await, rights(&["read", "create", "edit"]));
+    let dana_co = u.create("dana", "account", json!({ "name": "Dana Co" })).await;
+    u.ok("dana", "PATCH", &format!("records/account/{dana_co}"), Some(json!({ "phone": "1" }))).await;
+    u.ok("dana", "GET", "records/lead", None).await;
+    assert_eq!(u.listed("dana", "account").await, ["Dana Co"]);
+    u.refused("dana", "GET", &eve_co_path, None, "not_found").await;
+
+    // View all от дополнительной: чужие записи видны, но не меняются.
+    let auditor = role_with(&u, "Auditor", json!({ "account": { "read": true, "view_all": true } })).await;
+    add_role(&u, "dana", &auditor).await;
+    let mut names = u.listed("dana", "account").await;
+    names.sort();
+    assert_eq!(names, ["Dana Co", "Eve Co"]);
+    u.refused("dana", "PATCH", &eve_co_path, Some(json!({ "phone": "2" })), "forbidden").await;
+
+    // Modify all от дополнительной: чужие записи меняются и удаляются.
+    let chief = role_with(&u, "Chief", json!({ "account": { "read": true, "edit": true, "delete": true,
+                                                            "view_all": true, "modify_all": true } })).await;
+    add_role(&u, "dana", &chief).await;
+    assert_eq!(rights_of(&u, "dana", "account").await,
+               rights(&["read", "create", "edit", "delete", "view_all", "modify_all"]));
+    let card = u.ok("dana", "GET", &eve_co_path, None).await;
+    assert_eq!(card["_access"], json!({ "read": true, "edit": true, "delete": true, "share": true }));
+    u.ok("dana", "PATCH", &eve_co_path, Some(json!({ "phone": "3" }))).await;
+
+    // Снятая роль не действует со следующего запроса.
+    remove_role(&u, "dana", &chief).await;
+    u.refused("dana", "PATCH", &eve_co_path, Some(json!({ "phone": "4" })), "forbidden").await;
+    remove_role(&u, "dana", &auditor).await;
+    u.refused("dana", "GET", &eve_co_path, None, "not_found").await;
+    assert_eq!(rights_of(&u, "dana", "account").await, rights(&["read", "create", "edit"]));
+
+    // Только дополнительная роль, без основной, — права те же.
+    let dana = format!("records/app_user/{}", u.ids["dana"]);
+    u.ok("root", "PATCH", &dana, Some(json!({ "role_id": null }))).await;
+    assert_eq!(rights_of(&u, "dana", "account").await, rights(&["read", "create", "edit"]));
+    assert_eq!(u.listed("dana", "account").await, ["Dana Co"]);
+    u.ok("dana", "GET", "records/lead", None).await;
+    remove_role(&u, "dana", &writer).await;
+    u.refused("dana", "GET", "records/account", None, "forbidden").await;
+    let objects = u.ok("dana", "GET", "objects", None).await;
+    let names: Vec<&str> = objects["objects"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["role", "app_user"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_rights_of_all_user_roles_add_up(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let fields = ["industry", "fax", "phone", "website"];
+    let main = u.give_role("dana", "Main", json!({ "account": full() })).await;
+    set_fields(&u, &main, "account", json!({ "industry": "none", "fax": "read", "phone": "read", "website": "none" }))
+        .await;
+    let extra = role_with(&u, "Extra", json!({ "account": { "read": true } })).await;
+    set_fields(&u, &extra, "account", json!({ "industry": "read", "fax": "edit", "phone": "none", "website": "none" }))
+        .await;
+    assert_eq!(levels_of(&u, "dana", "account", &fields).await, ["none", "read", "read", "none"]);
+
+    // Действует самое широкое право; поле, закрытое у обеих ролей, скрыто.
+    add_role(&u, "dana", &extra).await;
+    assert_eq!(levels_of(&u, "dana", "account", &fields).await, ["read", "edit", "read", "none"]);
+    let acme = u.create("root", "account", json!({ "name": "Acme", "industry": "Banking", "website": "a.example" })).await;
+    let acme_path = format!("records/account/{acme}");
+    u.ok("dana", "PATCH", &acme_path, Some(json!({ "fax": "1" }))).await;
+    let card = u.ok("dana", "GET", &acme_path, None).await;
+    assert_eq!(card["industry"], "Banking");
+    assert!(!has_key(&card, "website"));
+    assert_eq!(u.refused("dana", "PATCH", &acme_path, Some(json!({ "industry": "Retail" })), "read_only_field").await,
+               "industry");
+    assert_eq!(u.refused("dana", "PATCH", &acme_path, Some(json!({ "website": "b" })), "unknown_field").await,
+               "website");
+
+    // Только дополнительная роль — только её поля.
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["dana"]), Some(json!({ "role_id": null }))).await;
+    assert_eq!(levels_of(&u, "dana", "account", &fields).await, ["read", "edit", "none", "none"]);
+    remove_role(&u, "dana", &extra).await;
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["dana"]), Some(json!({ "role_id": main }))).await;
+    assert_eq!(levels_of(&u, "dana", "account", &fields).await, ["none", "read", "read", "none"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn additional_roles_are_managed_by_administrators(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve", "finn", "ann"]).await;
+    as_system(&db, "UPDATE crm.app_user SET is_admin = true WHERE id = $1", &u.ids["boss"]).await;
+    let sales = u.create("root", "role", json!({ "name": "Sales" })).await;
+    let standard = u.role_of("dana").await;
+    let dana_roles = format!("users/{}/roles", u.ids["dana"]);
+    let dana_sales = format!("{dana_roles}/{sales}");
+
+    // Назначение: кто, какая роль, кто и когда назначил.
+    let assignment = u.ok("root", "PUT", &dana_sales, None).await;
+    assert_eq!(assignment["user_id"], u.ids["dana"].as_str());
+    assert_eq!(assignment["user_name"], "dana");
+    assert_eq!(assignment["role_id"], sales.as_str());
+    assert_eq!(assignment["role_name"], "Sales");
+    assert_eq!(assignment["main"], false);
+    assert_eq!(assignment["created_by_id"], u.ids["root"].as_str());
+    assert_eq!(assignment["created_by_name"], "root");
+    assert!(assignment["created_date"].is_string(), "{assignment}");
+    assert_eq!(u.ok("root", "GET", &dana_roles, None).await, json!({ "roles": [assignment] }));
+
+    // Повтор — то же назначение: автор и дата прежние.
+    assert_eq!(u.ok("boss", "PUT", &dana_sales, None).await, assignment);
+    assert_eq!(u.ok("root", "GET", &dana_roles, None).await, json!({ "roles": [assignment] }));
+
+    // Не администратор не видит и не меняет перечень, в том числе свой.
+    for (method, path) in [("GET", dana_roles.clone()), ("GET", format!("users/{}/roles", u.ids["eve"])),
+                           ("PUT", dana_sales.clone()), ("DELETE", dana_sales.clone()),
+                           ("GET", format!("roles/{sales}/users")), ("GET", format!("roles/{standard}/users"))] {
+        u.refused("eve", method, &path, None, "forbidden").await;
+    }
+    assert_eq!(extra_roles(&u, "dana").await, ["Sales"]);
+
+    // Пользователя нет или он в корзине; роли нет или она в корзине.
+    let binned_role = u.create("root", "role", json!({ "name": "Binned" })).await;
+    u.ok("root", "DELETE", &format!("records/role/{binned_role}"), None).await;
+    add_role(&u, "finn", &sales).await;
+    u.ok("root", "DELETE", &format!("records/app_user/{}", u.ids["finn"]), None).await;
+    for user in [sales.clone(), u.ids["finn"].clone()] {
+        for (method, path) in [("GET", format!("users/{user}/roles")), ("PUT", format!("users/{user}/roles/{sales}")),
+                               ("DELETE", format!("users/{user}/roles/{sales}"))] {
+            u.refused("root", method, &path, None, "not_found").await;
+        }
+    }
+    for role in [u.ids["dana"].clone(), binned_role.clone()] {
+        u.refused("root", "GET", &format!("roles/{role}/users"), None, "not_found").await;
+        let field = u.refused("root", "PUT", &format!("{dana_roles}/{role}"), None, "invalid_reference").await;
+        assert_eq!(field, "role_id");
+    }
+
+    // Основную роль дополнительной не назначить; служебному пользователю — никакую.
+    assert_eq!(u.refused("root", "PUT", &format!("{dana_roles}/{standard}"), None, "invalid_value").await, "role_id");
+    let system = system_user(&db).await;
+    assert_eq!(u.refused("root", "PUT", &format!("users/{system}/roles/{sales}"), None, "invalid_value").await, "user_id");
+
+    // Снять можно только назначенную.
+    u.refused("root", "DELETE", &format!("{dana_roles}/{standard}"), None, "not_found").await;
+    assert_eq!(extra_roles(&u, "dana").await, ["Sales"]);
+
+    // Пользователи роли: основная и дополнительная, по имени, без тех, кто в корзине.
+    add_role(&u, "ann", &sales).await;
+    let eve = json!({ "role_id": sales, "name": "Eve" });
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["eve"]), Some(eve)).await;
+    assert_eq!(role_users(&u, &sales).await, ["ann:extra", "dana:extra", "Eve:main"]);
+    let users = u.ok("root", "GET", &format!("roles/{sales}/users"), None).await;
+    assert_eq!(users["users"][1], assignment);
+    assert_eq!(users["users"][2], json!({ "user_id": u.ids["eve"], "user_name": "Eve", "role_id": sales,
+        "role_name": "Sales", "main": true, "created_by_id": null, "created_by_name": null, "created_date": null }));
+    assert_eq!(role_users(&u, &standard).await, ["ann:main", "boss:main", "dana:main", "root:main"]);
+
+    // Дополнительные роли пользователя — по названию; снятая уходит.
+    let alpha = u.create("root", "role", json!({ "name": "alpha" })).await;
+    let beta = u.create("root", "role", json!({ "name": "Beta" })).await;
+    add_role(&u, "dana", &beta).await;
+    add_role(&u, "dana", &alpha).await;
+    assert_eq!(extra_roles(&u, "dana").await, ["alpha", "Beta", "Sales"]);
+    remove_role(&u, "dana", &sales).await;
+    assert_eq!(extra_roles(&u, "dana").await, ["alpha", "Beta"]);
+    assert_eq!(role_users(&u, &sales).await, ["ann:extra", "Eve:main"]);
+    u.refused("root", "DELETE", &dana_sales, None, "not_found").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_new_main_role_leaves_the_additional_roles(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let mut roles = std::collections::HashMap::new();
+    for name in ["Alpha", "Beta", "Gamma", "Delta"] {
+        let role = u.create("root", "role", json!({ "name": name })).await;
+        add_role(&u, "dana", &role).await;
+        roles.insert(name, role);
+    }
+    let dana = format!("records/app_user/{}", u.ids["dana"]);
+
+    // Правка пользователя: новая основная роль уходит из дополнительных, прежняя туда не
+    // попадает; правка без смены роли перечень не трогает.
+    u.ok("root", "PATCH", &dana, Some(json!({ "role_id": roles["Alpha"] }))).await;
+    assert_eq!(u.role_of("dana").await, roles["Alpha"]);
+    assert_eq!(extra_roles(&u, "dana").await, ["Beta", "Delta", "Gamma"]);
+    u.ok("root", "PATCH", &dana, Some(json!({ "role_id": roles["Alpha"], "email": "dana@example.com" }))).await;
+    assert_eq!(extra_roles(&u, "dana").await, ["Beta", "Delta", "Gamma"]);
+
+    // Импорт CSV и пакетный API — так же.
+    let results = import(&u, "root", "app_user", "upsert", json!([{ "id": u.ids["dana"], "role_id": "Beta" }])).await;
+    assert_eq!(results[0]["action"], "updated", "{:?}", results[0]);
+    assert_eq!(extra_roles(&u, "dana").await, ["Delta", "Gamma"]);
+    let results = batch(&u, "root", "app_user", true, json!([{ "id": u.ids["dana"], "role_id": roles["Gamma"] }])).await;
+    assert_eq!(results[0]["action"], "updated", "{:?}", results[0]);
+    assert_eq!(extra_roles(&u, "dana").await, ["Delta"]);
+
+    // Скрипт триггера, меняющий роль пользователя.
+    add_trigger(&u, "account", "Promote", "after insert",
+        &format!("db.update('app_user', '{}', {{ role_id: '{}' }});", u.ids["dana"], roles["Delta"])).await;
+    u.create("root", "account", json!({ "name": "Acme" })).await;
+    assert_eq!(u.role_of("dana").await, roles["Delta"]);
+    assert!(extra_roles(&u, "dana").await.is_empty());
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn roles_in_use_and_in_the_recycle_bin(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve"]).await;
+    as_system(&db, "UPDATE crm.app_user SET is_admin = true WHERE id = $1", &u.ids["boss"]).await;
+    let standard = u.role_of("dana").await;
+    let accounts = role_with(&u, "Accounts", json!({ "account": full() })).await;
+    let accounts_path = format!("records/role/{accounts}");
+    let eve = format!("records/app_user/{}", u.ids["eve"]);
+    let dana = format!("records/app_user/{}", u.ids["dana"]);
+    u.ok("root", "PATCH", &eve, Some(json!({ "role_id": null }))).await;
+    add_role(&u, "eve", &accounts).await;
+    u.create("root", "account", json!({ "name": "Acme" })).await;
+    assert_eq!(u.listed("eve", "account").await, ["Acme"]);
+
+    // Назначенную роль — основной или дополнительной — не удалить; каждый пользователь
+    // считается один раз.
+    u.ok("root", "PATCH", &dana, Some(json!({ "role_id": accounts }))).await;
+    let message = refusal(&u, "root", "DELETE", &accounts_path, None, "record_in_use").await;
+    assert!(message.contains("(2)"), "{message}");
+    u.ok("root", "PATCH", &dana, Some(json!({ "role_id": standard }))).await;
+    let message = refusal(&u, "root", "DELETE", &accounts_path, None, "record_in_use").await;
+    assert!(message.contains("(1)"), "{message}");
+
+    // Назначение пользователя из корзины удалению роли не мешает. Вернувшийся пользователь
+    // получает роль назад, но роль в корзине прав не даёт.
+    u.ok("root", "DELETE", &eve, None).await;
+    u.ok("root", "DELETE", &accounts_path, None).await;
+    u.ok("root", "POST", &format!("{eve}/undelete"), None).await;
+    assert_eq!(extra_roles(&u, "eve").await, ["Accounts"]);
+    u.refused("eve", "GET", "records/account", None, "forbidden").await;
+    assert_eq!(rights_of(&u, "dana", "account").await, rights(&["read", "create", "edit", "delete"]));
+    u.ok("root", "POST", &format!("{accounts_path}/undelete"), None).await;
+    assert_eq!(u.listed("eve", "account").await, ["Acme"]);
+
+    // Окончательно удалённая роль уходит из перечня.
+    u.ok("root", "DELETE", &eve, None).await;
+    u.ok("root", "DELETE", &accounts_path, None).await;
+    assert_eq!(assignment_rows(&db, &accounts).await, 1);
+    u.ok("root", "DELETE", &format!("{accounts_path}?permanent=true"), None).await;
+    assert_eq!(assignment_rows(&db, &accounts).await, 0);
+
+    // Окончательно удалённый пользователь уносит свои назначения; назначивший — остаётся
+    // назначение без автора.
+    let sales = u.create("root", "role", json!({ "name": "Sales" })).await;
+    u.ok("boss", "PUT", &format!("users/{}/roles/{sales}", u.ids["dana"]), None).await;
+    u.ok("root", "POST", &format!("{eve}/undelete"), None).await;
+    u.ok("root", "PUT", &format!("users/{}/roles/{sales}", u.ids["eve"]), None).await;
+    u.ok("root", "DELETE", &eve, None).await;
+    u.ok("root", "DELETE", &format!("{eve}?permanent=true"), None).await;
+    assert_eq!(assignment_rows(&db, &u.ids["eve"]).await, 0);
+    let boss = format!("records/app_user/{}", u.ids["boss"]);
+    u.ok("root", "DELETE", &boss, None).await;
+    u.ok("root", "DELETE", &format!("{boss}?permanent=true"), None).await;
+    let roles = u.ok("root", "GET", &format!("users/{}/roles", u.ids["dana"]), None).await;
+    assert_eq!(roles["roles"][0]["role_name"], "Sales");
+    assert_eq!(roles["roles"][0]["created_by_id"], Value::Null);
+    assert_eq!(roles["roles"][0]["created_by_name"], Value::Null);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn trigger_scripts_see_all_user_roles(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    add_trigger(&u, "account", "Roles", "before insert",
+        "record.description = JSON.stringify({ role: user.role, roles: user.roles });").await;
+    let beta = u.create("root", "role", json!({ "name": "Beta" })).await;
+    let alpha = u.create("root", "role", json!({ "name": "alpha" })).await;
+    let gone = u.create("root", "role", json!({ "name": "Gone" })).await;
+    for role in [&beta, &alpha, &gone] {
+        add_role(&u, "dana", role).await;
+    }
+    // Роль в корзине у пользователя остаётся, но в `roles` её нет.
+    let dana = format!("records/app_user/{}", u.ids["dana"]);
+    u.ok("root", "DELETE", &dana, None).await;
+    u.ok("root", "DELETE", &format!("records/role/{gone}"), None).await;
+    u.ok("root", "POST", &format!("{dana}/undelete"), None).await;
+
+    // Основная первой, остальные по алфавиту без учёта регистра.
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    assert_eq!(description_of(&u, &acme).await,
+               json!({ "role": "Standard User", "roles": ["Standard User", "alpha", "Beta"] }));
+
+    // Без ролей — пустой перечень.
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["root"]), Some(json!({ "role_id": null }))).await;
+    let globex = u.create("root", "account", json!({ "name": "Globex" })).await;
+    assert_eq!(description_of(&u, &globex).await, json!({ "role": null, "roles": [] }));
+}
+
+/// Описание счёта, записанное триггером как JSON.
+async fn description_of(u: &Users, id: &str) -> Value {
+    let record = u.ok("root", "GET", &format!("records/account/{id}"), None).await;
+    serde_json::from_str(record["description"].as_str().unwrap()).unwrap()
+}

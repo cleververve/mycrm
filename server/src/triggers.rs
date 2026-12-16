@@ -276,9 +276,14 @@ impl Run {
         if let Some(user) = &self.user {
             return Ok(user.clone());
         }
+        // `role` — основная роль, `roles` — все роли не из корзины: основная первой,
+        // остальные по алфавиту (docs/user-roles.md).
         let user: Value = sqlx::query_scalar(
             "SELECT jsonb_build_object('id', u.id, 'name', u.name, 'username', u.username,
-                                       'is_admin', u.is_admin, 'role', r.name)
+                                       'is_admin', u.is_admin, 'role', r.name,
+                                       'roles', ARRAY(SELECT ur.name FROM crm.role ur
+                                                       WHERE ur.id IN (SELECT crm.user_role_ids(u.id))
+                                                       ORDER BY ur.id IS DISTINCT FROM u.role_id, lower(ur.name), ur.name))
                FROM crm.app_user u LEFT JOIN crm.role r ON r.id = u.role_id WHERE u.id = $1",
         )
         .bind(&self.user_id)

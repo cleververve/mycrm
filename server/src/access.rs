@@ -2,7 +2,9 @@
 //!
 //! Права складываются из двух частей (миграция 0013):
 //!
-//! - роль пользователя — чтение, создание, изменение и удаление по каждому объекту;
+//! - роли пользователя — чтение, создание, изменение и удаление по каждому объекту;
+//!   у пользователя основная роль и дополнительные (миграция 0031,
+//!   `docs/user-roles.md`), их права складываются;
 //! - настройка объекта `sharing` — доступны ли записи, которыми владеет кто-то другой.
 //!
 //! Запись, которой владеет подчинённый пользователя (поле Manager, на любой
@@ -137,7 +139,7 @@ struct ObjectAccess {
 }
 
 /// Права одного пользователя на все объекты; загружаются на каждый запрос,
-/// поэтому смена роли, её прав или руководителя действует сразу.
+/// поэтому смена ролей, их прав или руководителя действует сразу.
 #[derive(Debug)]
 pub struct Access {
     objects: HashMap<String, ObjectAccess>,
@@ -188,11 +190,14 @@ impl Access {
                       JOIN pg_class pc ON pc.oid = rl.parent_rel
                      WHERE rl.child_rel = o.rel AND rl.type = 'masterdetail') m ON true
                LEFT JOIN (
-                    SELECT op.*
-                      FROM crm.app_user u
-                      JOIN crm.role r ON r.id = u.role_id AND NOT r.is_deleted
-                      JOIN crm.object_permission op ON op.role_id = r.id
-                     WHERE u.id = $1) p ON p.object_rel = o.rel",
+                    -- Права всех ролей пользователя складываются: право есть, если оно
+                    -- есть хотя бы у одной роли (docs/user-roles.md).
+                    SELECT op.object_rel, bool_or(op.can_read) AS can_read, bool_or(op.can_create) AS can_create,
+                           bool_or(op.can_edit) AS can_edit, bool_or(op.can_delete) AS can_delete,
+                           bool_or(op.view_all) AS view_all, bool_or(op.modify_all) AS modify_all
+                      FROM crm.object_permission op
+                     WHERE op.role_id IN (SELECT crm.user_role_ids($1))
+                     GROUP BY op.object_rel) p ON p.object_rel = o.rel",
         )
         .bind(&user.id)
         .fetch_all(&mut *conn)
@@ -241,17 +246,19 @@ impl Access {
     }
 
     /// Поля всех объектов, закрытые для пользователя: не открытые всегда и без права
-    /// правки у его роли. Роль в корзине и пользователь без роли не открывают ничего.
+    /// правки ни у одной его роли (действует самое широкое право ролей). Роль в
+    /// корзине и пользователь без ролей не открывают ничего.
     async fn load_closed_fields(&mut self, conn: &mut PgConnection, user: &CurrentUser) -> Result<(), ApiError> {
         let rows: Vec<ClosedFieldRow> = sqlx::query_as(
-            "SELECT c.relname::text AS object, f.column_name, fp.role_id IS NOT NULL AS readable
+            "SELECT c.relname::text AS object, f.column_name, fp.object_rel IS NOT NULL AS readable
                FROM crm.field f
                JOIN pg_class c ON c.oid = f.object_rel
-               LEFT JOIN crm.field_permission fp
+               LEFT JOIN (
+                    SELECT p.object_rel, p.column_name, bool_or(p.can_edit) AS can_edit
+                      FROM crm.field_permission p
+                     WHERE p.role_id IN (SELECT crm.user_role_ids($1))
+                     GROUP BY p.object_rel, p.column_name) fp
                  ON fp.object_rel = f.object_rel AND fp.column_name = f.column_name
-                AND fp.role_id = (SELECT r.id FROM crm.app_user u
-                                    JOIN crm.role r ON r.id = u.role_id AND NOT r.is_deleted
-                                   WHERE u.id = $1)
               WHERE NOT crm.field_is_open(f) AND fp.can_edit IS DISTINCT FROM true",
         )
         .bind(&user.id)

@@ -809,16 +809,22 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Роль, которая кому-то назначена, не удаляется: эти люди разом потеряли бы доступ.
+/// Роль, которая кому-то назначена — основной или дополнительной, — не удаляется: эти
+/// люди разом потеряли бы доступ. Строка роли уже заблокирована (`require_record`), и
+/// счёт идёт отдельным оператором после блокировки: назначение, сделанное, пока
+/// удаление её ждало, он видит.
 async fn check_role_unused(conn: &mut PgConnection, obj: &ObjectMeta, id: &str) -> Result<(), ApiError> {
     if obj.name != ROLE_OBJECT {
         return Ok(());
     }
-    let users: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM crm.app_user WHERE role_id = $1 AND NOT is_deleted")
-            .bind(id)
-            .fetch_one(conn)
-            .await?;
+    let users: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM crm.app_user u
+          WHERE NOT u.is_deleted
+            AND (u.role_id = $1 OR EXISTS (SELECT 1 FROM crm.user_role ur WHERE ur.user_id = u.id AND ur.role_id = $1))",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await?;
     if users > 0 {
         return Err(ApiError::conflict(
             "record_in_use",
