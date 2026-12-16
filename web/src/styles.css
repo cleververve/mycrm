@@ -428,6 +428,42 @@ table.plain .check {
   margin-top: 14px;
 }
 
+/* Панель «Sharing» карточки записи: владелец, перечень получателей и строка добавления. */
+.record-sharing .related-header h2:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.record-sharing .sharing-owner {
+  margin: 0 0 8px;
+}
+
+.record-sharing table.plain td:nth-child(2) {
+  width: 170px;
+}
+
+.record-sharing table.plain td.row-actions {
+  width: 1%;
+}
+
+.record-sharing table.plain tfoot td {
+  border-top: 1px solid var(--border);
+  border-bottom: 0;
+}
+
+.record-sharing table.plain tfoot tr + tr td {
+  border-top: 0;
+  padding-top: 0;
+}
+
+/* Поиск пользователя блокируется целиком, пока идёт запрос. */
+.record-sharing fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
 /* Поля объекта в карточке роли: вложенная таблица под строкой объекта. */
 .role-permissions .role-fields-row > td {
   padding: 4px 10px 12px 28px;

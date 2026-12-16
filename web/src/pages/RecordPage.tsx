@@ -1,5 +1,7 @@
 import {
   useEffect,
+  useId,
+  useRef,
   useState,
   type CSSProperties,
   type FormEvent,
@@ -25,6 +27,7 @@ import { ErrorBanner } from "../components/ErrorBanner";
 import { FieldInput } from "../components/FieldInput";
 import { FieldValue } from "../components/FieldValue";
 import { HistoryList } from "../components/HistoryList";
+import { RecordSharing } from "../components/RecordSharing";
 import { RelatedList } from "../components/RelatedLists";
 import { RolePermissions } from "../components/RolePermissions";
 import { useAsync } from "../hooks";
@@ -164,6 +167,14 @@ interface ViewProps {
   onSaved: (record: RecordData, names: NameMap) => void;
 }
 
+/** Владелец записи для панели «Sharing»: название — из уже загруженных названий ссылок карточки. */
+const ownerOf = (record: RecordData, names: NameMap) => {
+  const id = record.owner_id;
+  return typeof id === "string" && id !== ""
+    ? { id, name: names[id]?.name }
+    : null;
+};
+
 /** Id вкладки и её панели в DOM: id вкладок уникальны на всей странице. */
 const tabElementId = (id: string) => `record-tab-${id}`;
 const panelElementId = (id: string) => `record-tabpanel-${id}`;
@@ -201,6 +212,10 @@ function RecordView({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ApiError | Error | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // Панель «Sharing». Другая запись — новый `RecordView` (ключ), и панель закрыта.
+  const [sharing, setSharing] = useState(false);
+  const sharingButton = useRef<HTMLButtonElement>(null);
+  const sharingId = useId();
   // Вкладки, которые уже открывали на этой странице записи: их панели остаются
   // смонтированными (скрытыми), и списки на них не грузятся заново при каждом
   // переключении. Другая запись — новый `RecordView` (ключ) и пустой набор.
@@ -217,6 +232,8 @@ function RecordView({
   const converted = isConvertedLead(object, record);
   const canEdit = record?._access?.edit === true && !converted;
   const canDelete = record?._access?.delete === true && !ownUser;
+  // Ключа `share` нет в ответах сервера до MC-15 — это то же, что «нельзя».
+  const canShare = record?._access?.share === true;
   const editable = withoutOwnAccess(
     formFields(describe, record === null),
     ownUser,
@@ -290,6 +307,8 @@ function RecordView({
     setError(null);
     // Правка размонтирует списки: после неё (Cancel, Save) грузится только открытая вкладка.
     setVisitedTabs(new Set());
+    // В правке панели «Sharing» нет; после сохранения у записи может быть другой владелец.
+    setSharing(false);
     setEditing(true);
   };
 
@@ -598,7 +617,7 @@ function RecordView({
           </Link>
           <h1>{title}</h1>
         </div>
-        {record && !editing && (canEdit || canDelete) && (
+        {record && !editing && (canEdit || canDelete || canShare) && (
           <div className="actions">
             {confirmingDelete ? (
               <>
@@ -646,6 +665,17 @@ function RecordView({
                     Set password
                   </Link>
                 )}
+                {canShare && (
+                  <button
+                    type="button"
+                    ref={sharingButton}
+                    aria-expanded={sharing}
+                    aria-controls={sharing ? sharingId : undefined}
+                    onClick={() => setSharing((open) => !open)}
+                  >
+                    Sharing
+                  </button>
+                )}
                 {canDelete && (
                   <button
                     type="button"
@@ -687,6 +717,18 @@ function RecordView({
               <p className="notice" role="status">
                 This lead has been converted and can no longer be edited.
               </p>
+            )}
+            {sharing && canShare && (
+              <RecordSharing
+                id={sharingId}
+                object={object}
+                recordId={record.id}
+                owner={ownerOf(record, names)}
+                onClose={() => {
+                  setSharing(false);
+                  sharingButton.current?.focus();
+                }}
+              />
             )}
             {layoutView}
             {object === ROLE_OBJECT && me?.is_admin && (

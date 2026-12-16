@@ -138,6 +138,25 @@ export interface RecordAccess {
   read: boolean;
   edit: boolean;
   delete: boolean;
+  /**
+   * Вправе ли пользователь вести перечень ручного доступа к записи (docs/record-sharing.md).
+   * В ответах сервера до MC-15 ключа нет — это то же, что `false`.
+   */
+  share?: boolean;
+}
+
+/** Уровень ручного доступа к записи: видит или видит и меняет. */
+export type ShareAccess = 'read' | 'edit';
+
+/** Строка перечня ручного доступа к записи. */
+export interface RecordShare {
+  user_id: string;
+  user_name: string;
+  access: ShareAccess;
+  /** Кто открыл запись; `null`, если этого пользователя уже нет. */
+  created_by_id: string | null;
+  created_by_name: string | null;
+  created_date: string;
 }
 
 export type RecordData = Record<string, unknown> & {
@@ -919,6 +938,20 @@ export const api = {
 
   deleteRecord: (object: string, id: string) =>
     request<void>('DELETE', `/records/${enc(object)}/${enc(id)}`),
+
+  /** Кому запись открыта вручную, по имени пользователя. */
+  listShares: (object: string, id: string, signal?: AbortSignal) =>
+    request<{ shares: RecordShare[] }>('GET', `/records/${enc(object)}/${enc(id)}/shares`, undefined, signal).then(
+      (r) => r.shares,
+    ),
+
+  /** Открывает запись пользователю или меняет его уровень; возвращает его строку перечня. */
+  setShare: (object: string, id: string, userId: string, access: ShareAccess) =>
+    request<RecordShare>('PUT', `/records/${enc(object)}/${enc(id)}/shares/${enc(userId)}`, { access }),
+
+  /** Снимает с пользователя ручной доступ к записи. */
+  removeShare: (object: string, id: string, userId: string) =>
+    request<void>('DELETE', `/records/${enc(object)}/${enc(id)}/shares/${enc(userId)}`),
 
   listRecycleBin: (query: BinQuery = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
