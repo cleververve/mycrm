@@ -33,7 +33,7 @@ use sqlx::PgConnection;
 
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::meta::{self, ObjectMeta, load_object, quote_ident};
+use crate::meta::{self, load_object, quote_ident};
 use crate::{AppState, begin_as};
 
 /// Объект пользователей.
@@ -287,21 +287,6 @@ impl Access {
         }
         let names: Vec<String> = hidden.iter().map(|name| format!("'{}'", name.replace('\'', "''"))).collect();
         format!("(to_jsonb(t) - ARRAY[{}]::text[])", names.join(", "))
-    }
-
-    /// Объект глазами пользователя: без скрытых полей, а поля, которые он только
-    /// читает, — только для чтения.
-    pub fn narrow(&self, obj: &ObjectMeta) -> ObjectMeta {
-        let fields = obj
-            .fields
-            .iter()
-            .filter_map(|f| match self.field_access(&obj.name, &f.name) {
-                FieldAccess::None => None,
-                FieldAccess::Read => Some(meta::FieldMeta { read_only: true, ..f.clone() }),
-                FieldAccess::Edit => Some(f.clone()),
-            })
-            .collect();
-        ObjectMeta { name: obj.name.clone(), fields }
     }
 
     /// Ошибка для пользователя: поле, скрытое от него, она не называет (ошибка правила
@@ -659,7 +644,16 @@ async fn replace_field_permissions(
     id: &str,
     fields: &BTreeMap<String, BTreeMap<String, FieldAccess>>,
 ) -> Result<(), ApiError> {
-    sqlx::query("DELETE FROM crm.field_permission WHERE role_id = $1").bind(id).execute(&mut *conn).await?;
+    // Строки сейчас открытых полей остаются: в теле их назвать нельзя, а когда поле
+    // перестанет быть обязательным, настройка роли должна вернуться как была.
+    sqlx::query(
+        "DELETE FROM crm.field_permission p USING crm.field f
+          WHERE p.role_id = $1 AND f.object_rel = p.object_rel AND f.column_name = p.column_name
+            AND NOT crm.field_is_open(f)",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
     for (object, levels) in fields {
         let obj = load_object(&mut *conn, object).await?;
         if is_admin_object(&obj.name) {

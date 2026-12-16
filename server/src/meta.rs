@@ -16,7 +16,7 @@ use crate::error::{ApiError, ApiJson};
 use crate::{AppState, begin_as};
 
 /// Поле объекта в объёме, нужном для работы с записями.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, sqlx::FromRow)]
 pub struct FieldMeta {
     pub name: String,
     pub label: String,
@@ -31,7 +31,7 @@ pub struct FieldMeta {
 }
 
 /// Объект и его поля; имя взято из реестра, поэтому его можно подставлять в SQL.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ObjectMeta {
     pub name: String,
     pub fields: Vec<FieldMeta>,

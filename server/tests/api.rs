@@ -9138,18 +9138,23 @@ async fn a_nested_operation_error_reaches_a_user_without_the_hidden_text(db: PgP
 async fn a_bad_value_in_a_hidden_view_condition_is_not_shown(db: PgPool) {
     let u = Users::new(&db, &["root", "dana"]).await;
     gizmo(&u).await;
-    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full() })).await;
+    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full(), "account": full() })).await;
     u.create("root", "gizmo", json!({ "name": "G", "qty": 5 })).await;
-    set_fields(&u, &role, "gizmo", json!({ "qty": "none" })).await;
-    for (field, op) in [("qty", "gt")] {
-        let view = u.ok("root", "POST", "objects/gizmo/views", Some(json!({ "label": format!("Bad {field}"), "shared": true,
-            "filter": { "conditions": [{ "field": field, "op": op, "value": "abc" }] } }))).await;
+    set_fields(&u, &role, "gizmo", json!({ "qty": "none", "made": "none", "seen": "none" })).await;
+    set_fields(&u, &role, "account", json!({ "annual_revenue": "none" })).await;
+    // Значения, которые сервер принимает при сохранении представления, а база не приводит к типу.
+    for (field, op, value) in [("qty", "gt", "abc"), ("made", "eq", "2026-02-30"), ("seen", "eq", "2026-13-45"),
+                               ("account_id.annual_revenue", "gt", "abc")] {
+        let body = json!({ "label": format!("Bad {field}"), "shared": true,
+            "filter": { "conditions": [{ "field": field, "op": op, "value": value }] } });
+        let view = u.ok("root", "POST", "objects/gizmo/views", Some(body)).await;
         let (_, answer) = u.call("dana", "GET", &format!("records/gizmo?view={}", view["id"].as_str().unwrap()), None).await;
         let text = answer.to_string();
-        assert!(answer["error"].is_object(), "{answer}");
-        assert!(!text.contains("abc") && !text.contains(field), "{answer}");
-        assert_eq!(answer["error"]["field"], Value::Null);
-        assert!(answer["error"]["message"].as_str().unwrap().starts_with("this list view cannot be shown"), "{answer}");
+        assert!(answer["error"].is_object(), "{field}: {answer}");
+        assert!(!text.contains(value) && !text.contains(field) && !text.contains("annual_revenue"), "{field}: {answer}");
+        assert_eq!(answer["error"]["field"], Value::Null, "{field}: {answer}");
+        assert!(answer["error"]["message"].as_str().unwrap().starts_with("this list view cannot be shown"),
+                "{field}: {answer}");
     }
 }
 
@@ -9224,4 +9229,26 @@ async fn hidden_view_conditions_count_days_in_the_request_time_zone(db: PgPool) 
     // 22:30 UTC — уже 2 марта в Киеве.
     assert_eq!(shown(&u, "dana", "gizmo", &format!("view={id}&tz=Europe%2FKyiv")).await, "Late");
     assert_eq!(shown(&u, "dana", "gizmo", &format!("view={id}&tz=UTC")).await, "");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn saving_a_role_keeps_the_level_of_a_field_that_is_required_for_now(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let role = u.create("root", "role", json!({ "name": "Gizmos" })).await;
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(json!({ "permissions": { "gizmo": full() } }))).await;
+    set_fields(&u, &role, "gizmo", json!({ "qty": "read", "price": "edit", "made": "none" })).await;
+
+    // Поле стало обязательным: оно открыто всегда, и карточка роли его не называет.
+    for field in ["qty", "price", "made"] {
+        u.ok("root", "PATCH", &format!("objects/gizmo/fields/{field}"), Some(json!({ "required": true }))).await;
+    }
+    set_fields(&u, &role, "gizmo", json!({})).await;
+    for field in ["qty", "price", "made"] {
+        u.ok("root", "PATCH", &format!("objects/gizmo/fields/{field}"), Some(json!({ "required": false }))).await;
+    }
+    // Настроенное остаётся как было, у роли без настройки (`none`) — `edit` (контракт).
+    assert_eq!(field_level(&u, &role, "gizmo", "qty").await["access"], "read");
+    assert_eq!(field_level(&u, &role, "gizmo", "price").await["access"], "edit");
+    assert_eq!(field_level(&u, &role, "gizmo", "made").await["access"], "edit");
 }
