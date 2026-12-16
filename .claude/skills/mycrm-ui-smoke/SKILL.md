@@ -85,6 +85,14 @@ description: Живая проверка интерфейса mycrm без бр�
   «все» — `input[aria-label="Account: Read for all fields"]`; сохранение — кнопка «Save permissions» (не «Save»);
   проверка — `GET /api/roles/<id>/permissions` → `fields.<объект>[{name, access}]`. Роль и пользователь — обычные
   записи (`POST /api/records/role`, `/records/app_user` с `role_id`), пароль — `PUT /api/users/<id>/password`.
+- Панели ролей (MC-16, только администратору, в режиме просмотра): на карточке пользователя — `.user-roles`
+  (строка «Main role», поиск `input[aria-label="Role to add"]`), на карточке роли — `.role-users`
+  (`input[aria-label="User to add"]`); строки — `<панель> tbody tr`, кнопки «Add» и
+  `button[aria-label="Remove <название>"]`. Выбор в поиске: `b.click(input)`, `b.type('Edi')`, ждать ~1100 мс,
+  `b.key('Enter')`, затем кнопка. После Add фокус — на Remove новой строки, список поиска закрыт.
+- Поле-ссылка формы с выбранным значением — не `input`, а `.lookup-chip` с кнопкой `aria-label="Clear"`;
+  `#field-<имя>` появляется только после очистки: `document.querySelector('#field-<имя>-label')
+  .parentElement.querySelector('button[aria-label=Clear]').click()`, затем ввод и Enter.
 - Панель Sharing карточки (MC-15): кнопка «Sharing» в `.actions` (есть при `_access.share`), панель
   `.record-sharing`; строки получателей — `.record-sharing tbody tr`, уровень — `select[aria-label="Access for <Имя>"]`
   (`h.selectValue(…, 'edit')`), снятие — `button[aria-label="Remove <Имя>"]`; добавление —
