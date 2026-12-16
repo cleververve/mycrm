@@ -57,6 +57,8 @@ description: Живая проверка интерфейса mycrm без бр�
   → 200; в `finally` — `DELETE …/layout`. На стандартной форме в правке вкладка Related скрыта (на ней нет полей).
 - Сколько запросов делает страница (повторная загрузка списков): после `goto` обернуть `window.fetch` счётчиком
   (`window.__calls.push(String(u))`), читать `window.__calls.splice(0)`; `goto` перезагружает страницу — обёртку заново.
+  Нужен статус ответа — `p.then(r => …, () => {})`: без второго аргумента отменённый запрос даёт в консоли ложный
+  `AbortError` (необработанный отказ обёртки, не приложения).
   Клавиатура — `b.key('ArrowRight'|'Home'|'End'|'Tab', {alt})` по сфокусированному элементу (`el.focus()` через eval).
 - Свою тестовую запись убрать: одиночный `DELETE /api/records/<object>/<id>` → 204 (в корзину) проходит; массовое — нет.
 - Селекторы: поле ввода карточки `#field-<api-имя>`; полоса вкладок `.tab-strip button` (`aria-selected`);
@@ -74,6 +76,14 @@ description: Живая проверка интерфейса mycrm без бр�
   records"]`; вводить настоящими клавишами `b.type(...)` после `b.click(...)`, ответ ~250 мс задержки + запрос —
   ждать ~900 мс; список `.global-search-popup`, строки `[role=option]`, выбранная — `aria-activedescendant` поля.
   Прокрутку выбора проверять на низком окне (высота 450): иначе все строки влезают и `scrollTop` всегда 0.
+- Карточка роли (`/o/role/<id>`, MC-14): блок `.role-permissions`; раскрывашка полей объекта — кнопка с
+  `aria-label` «`<Объект> fields: N of M open`»; флажки — `input[aria-label="Account › Phone: Read"]` (и `: Edit`),
+  «все» — `input[aria-label="Account: Read for all fields"]`; сохранение — кнопка «Save permissions» (не «Save»);
+  проверка — `GET /api/roles/<id>/permissions` → `fields.<объект>[{name, access}]`. Роль и пользователь — обычные
+  записи (`POST /api/records/role`, `/records/app_user` с `role_id`), пароль — `PUT /api/users/<id>/password`.
+- Вторая сессия (администратор меняет что-то, пока у пользователя открыта страница): `curl` из сценария через
+  `execSync` со своим cookie-файлом (`-c jar` на `POST :8081/api/auth/login`, тело — из файла), страница не трогается.
+  Смена пользователя в одной вкладке — `POST /api/auth/logout`, затем `h.login`.
 - Ширина: `Emulation.setDeviceMetricsOverride` (узкий экран — < 900px).
 - Ширины грида: горизонтальная прокрутка — `.dg-virtualScroller` с `scrollWidth > clientWidth` (у
   `.dg-virtualScrollerRenderZone` `clientWidth` 0 — ложное срабатывание); обрезанный заголовок —
