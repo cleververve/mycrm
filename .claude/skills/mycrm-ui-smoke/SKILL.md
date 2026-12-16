@@ -93,7 +93,9 @@ description: Живая проверка интерфейса mycrm без бр�
 - Кнопка, после которой фокус переходит на другую кнопку (Add → Remove новой строки, Remove → Remove
   соседней), обязана пройти пробу удержанной клавишей: сфокусировать кнопку (`el.focus()`), `h.holdKey('Enter')`,
   сверить перечень через API. На MC-16 удержанный Enter на Add добавлял строку и снимал весь перечень —
-  нашло только финальное ревью; защита — `onKeyDown={ignoreKeyRepeat}` (`web/src/lib/sharing.ts`).
+  нашло только финальное ревью; защита — `onKeyDown={ignoreKeyRepeat}` (`web/src/lib/sharing.ts`). Пробу
+  делать и на запасном пути фокуса: удержанный Enter на ПОСЛЕДНЕМ Remove уводит фокус в поле поиска — оно
+  не должно ничего выбрать (`LookupInput` повтор Enter игнорирует).
 - Поле-ссылка формы с выбранным значением — не `input`, а `.lookup-chip` с кнопкой `aria-label="Clear"`;
   `#field-<имя>` появляется только после очистки: `document.querySelector('#field-<имя>-label')
   .parentElement.querySelector('button[aria-label=Clear]').click()`, затем ввод и Enter.

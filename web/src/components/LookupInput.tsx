@@ -122,6 +122,8 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
           } else if (e.key === 'Enter') {
             // Enter в поиске выбирает запись и никогда не отправляет форму.
             e.preventDefault();
+            // Удержанный Enter, пришедший с кнопки (фокус вернулся в поиск), ничего не выбирает.
+            if (e.repeat) return;
             const record = open ? shown[active] : undefined;
             if (record) choose(record);
           } else if (e.key === 'Escape' && open) {

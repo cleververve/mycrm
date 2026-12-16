@@ -174,12 +174,15 @@ describe('sharing', () => {
   });
 
   it('ignores the repeats of a held key and lets the first press through', () => {
-    const pressed = (repeat: boolean) => {
+    const pressed = (key: string, repeat: boolean) => {
       let prevented = 0;
-      ignoreKeyRepeat({ repeat, preventDefault: () => { prevented += 1; } });
+      ignoreKeyRepeat({ key, repeat, preventDefault: () => { prevented += 1; } });
       return prevented;
     };
-    expect(pressed(true)).toBe(1);
-    expect(pressed(false)).toBe(0);
+    expect(pressed('Enter', true)).toBe(1);
+    expect(pressed(' ', true)).toBe(1);
+    expect(pressed('Enter', false)).toBe(0);
+    // Удержанный Tab идёт дальше по кнопкам, а не застревает на первой.
+    expect(pressed('Tab', true)).toBe(0);
   });
 });

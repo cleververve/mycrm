@@ -131,9 +131,8 @@ export function loadedListApplies(answeredAtStart: number, answeredNow: number):
 /**
  * Автоповтор удержанной клавиши не нажимает кнопку перечня второй раз. После Add фокус
  * встаёт на Remove новой строки, после Remove — на Remove соседней: без этого удержанный
- * Enter добавил бы строку и тут же снял весь перечень.
+ * Enter добавил бы строку и тут же снял весь перечень. Остальные клавиши (Tab) повторяются.
  */
-export function ignoreKeyRepeat(event: { repeat: boolean; preventDefault: () => void }): void {
-  if (event.repeat) event.preventDefault();
+export function ignoreKeyRepeat(event: { key: string; repeat: boolean; preventDefault: () => void }): void {
+  if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
 }
-

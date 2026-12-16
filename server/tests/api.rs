@@ -10157,6 +10157,11 @@ async fn a_role_that_only_reads_the_object_gives_its_fields_no_edit(db: PgPool) 
         assert_eq!(u.refused("dana", "PATCH", &acme_path, body, "read_only_field").await, field);
     }
 
+    // View all записи открывает, но правку полей не даёт: роль по-прежнему только читает.
+    let auditor = role_with(&u, "Auditor", json!({ "account": { "read": true, "view_all": true } })).await;
+    add_role(&u, "dana", &auditor).await;
+    assert_eq!(levels_of(&u, "dana", "account", &fields).await, ["read", "read"]);
+
     // Одна такая роль: объект читается, поля — только для чтения.
     u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["dana"]), Some(json!({ "role_id": null }))).await;
     assert_eq!(levels_of(&u, "dana", "account", &fields).await, ["read", "read"]);
