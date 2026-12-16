@@ -246,7 +246,9 @@ impl Access {
     }
 
     /// Поля всех объектов, закрытые для пользователя: не открытые всегда и без права
-    /// правки ни у одной его роли (действует самое широкое право ролей). Роль в
+    /// правки ни у одной его роли (действует самое широкое право ролей). Поле открывает
+    /// только роль, которая сама читает объект: настройки полей объекта, который роль
+    /// не читает, хранятся, но не действуют (`docs/field-permissions.md`). Роль в
     /// корзине и пользователь без ролей не открывают ничего.
     async fn load_closed_fields(&mut self, conn: &mut PgConnection, user: &CurrentUser) -> Result<(), ApiError> {
         let rows: Vec<ClosedFieldRow> = sqlx::query_as(
@@ -256,6 +258,8 @@ impl Access {
                LEFT JOIN (
                     SELECT p.object_rel, p.column_name, bool_or(p.can_edit) AS can_edit
                       FROM crm.field_permission p
+                      JOIN crm.object_permission op
+                        ON op.role_id = p.role_id AND op.object_rel = p.object_rel AND op.can_read
                      WHERE p.role_id IN (SELECT crm.user_role_ids($1))
                      GROUP BY p.object_rel, p.column_name) fp
                  ON fp.object_rel = f.object_rel AND fp.column_name = f.column_name

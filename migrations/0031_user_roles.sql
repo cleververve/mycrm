@@ -5,7 +5,7 @@
 -- crm.user_role_ids.
 --
 -- Одна роль не бывает у пользователя и основной, и дополнительной: роль, ставшая
--- основной, уходит из перечня сама (триггеры _main_role на crm.app_user), каким
+-- основной, уходит из перечня сама (триггер _main_role на crm.app_user), каким
 -- бы путём её ни поставили — форма, импорт, пакетный API, скрипт.
 -- Удалённые насовсем пользователь и роль уносят свои строки каскадом.
 
@@ -32,9 +32,11 @@ CREATE INDEX user_role_created_by_idx ON crm.user_role (created_by_id)
 
 -- Роли пользователя не из корзины: основная и дополнительные. Единственное место,
 -- где задан этот набор: по нему сервер берёт права на объекты и поля и
--- `user.roles` скриптов триггеров.
+-- `user.roles` скриптов триггеров. ROWS 3: ролей у пользователя единицы, а без
+-- оценки планировщик ждёт 1000 строк и читает права ролей целиком (Seq Scan по
+-- object_permission и field_permission на каждом запросе) вместо индекса.
 CREATE FUNCTION crm.user_role_ids(p_user crm.record_id) RETURNS SETOF crm.record_id
-LANGUAGE sql STABLE AS $$
+LANGUAGE sql STABLE ROWS 3 AS $$
     SELECT r.id
       FROM crm.role r
      WHERE NOT r.is_deleted
@@ -43,10 +45,11 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- ---------------------------------------------------------------------------
--- Новая основная роль уходит из дополнительных.
--- Два триггера: в WHEN триггера на INSERT нельзя ссылаться на OLD. Без
--- `OF role_id`: такой триггер не срабатывает, если роль подменил BEFORE-триггер
--- базы, а колонки в SET оператора нет; WHEN сам отсекает правки без смены роли.
+-- Новая основная роль уходит из дополнительных. Только на UPDATE: у новой строки
+-- пользователя назначений ещё быть не может (ссылка на пользователя проверяется
+-- сразу). Без `OF role_id`: такой триггер не срабатывает, если роль подменил
+-- BEFORE-триггер базы, а колонки в SET оператора нет; WHEN сам отсекает правки
+-- без смены роли.
 -- ---------------------------------------------------------------------------
 
 CREATE FUNCTION crm.tg_main_role() RETURNS trigger
@@ -57,10 +60,6 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER _main_role_insert AFTER INSERT ON crm.app_user
-    FOR EACH ROW WHEN (NEW.role_id IS NOT NULL)
-    EXECUTE FUNCTION crm.tg_main_role();
-
-CREATE TRIGGER _main_role_update AFTER UPDATE ON crm.app_user
+CREATE TRIGGER _main_role AFTER UPDATE ON crm.app_user
     FOR EACH ROW WHEN (NEW.role_id IS NOT NULL AND OLD.role_id IS DISTINCT FROM NEW.role_id)
     EXECUTE FUNCTION crm.tg_main_role();

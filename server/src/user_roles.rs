@@ -32,9 +32,9 @@ fn user_not_found(id: &str) -> ApiError {
 }
 
 /// Пользователь не из корзины: его основная роль и служебный ли он. С `lock` строка
-/// пользователя блокируется до конца транзакции: назначение и смена основной роли
-/// (правка тоже блокирует строку) идут по очереди, и роль не окажется у него разом
-/// основной и дополнительной.
+/// пользователя блокируется до конца транзакции: назначение, снятие и смена основной
+/// роли (правка тоже блокирует строку) идут по очереди, и роль не окажется у него
+/// разом основной и дополнительной.
 async fn require_user(conn: &mut PgConnection, id: &str, lock: bool) -> Result<(Option<String>, bool), ApiError> {
     let sql = format!(
         "SELECT role_id::text, id = crm.system_user_id() FROM crm.app_user WHERE id = $1 AND NOT is_deleted{}",
@@ -131,8 +131,8 @@ pub async fn put(
         return Err(ApiError::bad_request("invalid_value", "the system user cannot be given roles")
             .with_field("user_id"));
     }
-    // Повтор назначения ничего не меняет. Назначения пользователя идут по очереди под
-    // блокировкой его строки, поэтому строка после вставки на месте.
+    // Повтор назначения ничего не меняет. Назначения и снятия ролей пользователя идут
+    // по очереди под блокировкой его строки, поэтому строка после вставки на месте.
     sqlx::query(
         "INSERT INTO crm.user_role (user_id, role_id, created_by_id) VALUES ($1, $2, $3)
          ON CONFLICT (user_id, role_id) DO NOTHING",
@@ -155,7 +155,9 @@ pub async fn put(
     Ok(Json(assignment))
 }
 
-/// `DELETE /api/users/{id}/roles/{role_id}` — снимает дополнительную роль.
+/// `DELETE /api/users/{id}/roles/{role_id}` — снимает дополнительную роль. Строка
+/// пользователя блокируется, как в [`put`]: повтор назначения не потеряет строку
+/// между вставкой и чтением.
 pub async fn delete(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -163,7 +165,7 @@ pub async fn delete(
 ) -> Result<StatusCode, ApiError> {
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
-    require_user(&mut tx, &id, false).await?;
+    require_user(&mut tx, &id, true).await?;
     let removed = sqlx::query("DELETE FROM crm.user_role WHERE user_id = $1 AND role_id = $2")
         .bind(&id)
         .bind(&role_id)

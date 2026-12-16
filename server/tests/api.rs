@@ -10069,6 +10069,67 @@ async fn field_rights_of_all_user_roles_add_up(db: PgPool) {
     assert_eq!(levels_of(&u, "dana", "account", &fields).await, ["none", "read", "read", "none"]);
 }
 
+/// Строк прав роли на поля объекта.
+async fn field_rows(db: &PgPool, role: &str, object: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM crm.field_permission WHERE role_id = $1 AND object_rel = $2::regclass")
+        .bind(role)
+        .bind(format!("crm.{object}"))
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_settings_of_a_role_that_does_not_read_the_object_do_not_add_up(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let fields = ["industry", "fax"];
+    let main = u.give_role("dana", "Main", json!({ "account": full() })).await;
+    set_fields(&u, &main, "account", json!({ "industry": "none", "fax": "read" })).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme", "industry": "Banking" })).await;
+    let acme_path = format!("records/account/{acme}");
+    let closed = || async {
+        assert_eq!(levels_of(&u, "dana", "account", &fields).await, ["none", "read"]);
+        assert!(!has_key(&u.ok("dana", "GET", &acme_path, None).await, "industry"));
+        assert_eq!(u.refused("dana", "PATCH", &acme_path, Some(json!({ "industry": "Retail" })), "unknown_field").await,
+                   "industry");
+        assert_eq!(u.refused("dana", "PATCH", &acme_path, Some(json!({ "fax": "1" })), "read_only_field").await, "fax");
+    };
+    closed().await;
+
+    // Роль без чтения объекта (строка прав без единого права), но с настройками его
+    // полей — так их оставляет SQL.
+    let support = role_with(&u, "Support", json!({ "lead": { "read": true } })).await;
+    sqlx::query("INSERT INTO crm.object_permission (role_id, object_rel) VALUES ($1, 'crm.account')")
+        .bind(&support)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
+         SELECT $1, 'crm.account', column_name, true FROM unnest(ARRAY['industry', 'fax']) column_name",
+    )
+    .bind(&support)
+    .execute(&db)
+    .await
+    .unwrap();
+    add_role(&u, "dana", &support).await;
+    closed().await;
+
+    // Роль, у которой сняли чтение объекта: настройки полей хранятся, но не действуют.
+    let former = role_with(&u, "Former", json!({ "account": { "read": true } })).await;
+    u.ok("root", "PUT", &format!("roles/{former}/permissions"), Some(json!({ "permissions": { "lead": { "read": true } } })))
+        .await;
+    assert!(field_rows(&db, &former, "account").await > 0);
+    add_role(&u, "dana", &former).await;
+    closed().await;
+
+    // Вернули чтение — настройки снова действуют.
+    u.ok("root", "PUT", &format!("roles/{former}/permissions"), Some(json!({ "permissions": { "account": { "read": true } } })))
+        .await;
+    assert_eq!(levels_of(&u, "dana", "account", &fields).await, ["edit", "edit"]);
+    u.ok("dana", "PATCH", &acme_path, Some(json!({ "industry": "Retail" }))).await;
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn additional_roles_are_managed_by_administrators(db: PgPool) {
     let u = Users::new(&db, &["root", "boss", "dana", "eve", "finn", "ann"]).await;
