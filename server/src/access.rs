@@ -412,7 +412,15 @@ impl Access {
             return "false".to_string();
         }
         // Modify all включает View all: такой пользователь видит все записи.
-        if o.permissions.modify_all { "true".to_string() } else { self.owned() }
+        // Делиться можно только записью, у которой есть владелец.
+        if o.permissions.modify_all { "t.owner_id IS NOT NULL".to_string() } else { self.owned() }
+    }
+
+    /// Условие доступа как значение в списке выбора: у записи без владельца сравнение
+    /// `t.owner_id = …` даёт NULL, а ответом должно быть `false`. В `WHERE` оборачивать
+    /// не нужно — там NULL и так «нет».
+    pub fn flag(condition: &str) -> String {
+        format!("coalesce(({condition}), false)")
     }
 
     /// Запись принадлежит пользователю или его подчинённому.
@@ -591,7 +599,7 @@ mod tests {
         for name in ["hidden", "open", "ownerless", "line", "missing"] {
             assert_eq!(access.share_condition(name), "false", "{name}");
         }
-        assert_eq!(access.share_condition("all"), "true");
+        assert_eq!(access.share_condition("all"), "t.owner_id IS NOT NULL");
         assert_eq!(access.share_condition("deal"), "t.owner_id = (SELECT crm.current_user_id())");
         let manager = Access { manages: true, ..access };
         assert!(manager.share_condition("deal").contains("crm.subordinate_ids"));

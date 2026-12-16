@@ -181,7 +181,7 @@ BEGIN
 
     -- Без владельца ручного доступа нет: перечни объекта стираются, как при смене
     -- владельца, а триггер смены владельца держит колонку — уходит раньше неё.
-    IF p_column = 'owner_id' THEN
+    IF p_column = 'owner_id' AND crm.has_owner(p_object) THEN
         EXECUTE format('DROP TRIGGER IF EXISTS _owner_change ON %s', p_object);
         DELETE FROM crm.record_share WHERE object_rel = p_object;
     END IF;

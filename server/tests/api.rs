@@ -9281,7 +9281,7 @@ async fn share_rows(db: &PgPool, id: &str) -> i64 {
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn shared_records_open_to_recipients(db: PgPool) {
-    let u = Users::new(&db, &["root", "dana", "eve", "finn"]).await;
+    let u = Users::new(&db, &["root", "dana", "eve", "finn", "gus"]).await;
     u.share("account", "private").await;
     let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
     let acme_path = format!("records/account/{acme}");
@@ -9324,7 +9324,7 @@ async fn shared_records_open_to_recipients(db: PgPool) {
     u.ok("root", "PATCH", &acme_path, Some(json!({ "parent_id": parent }))).await;
     let children = filter_param(json!([{ "field": "parent_id", "op": "eq", "value": parent }]));
     assert_eq!(u.ok("eve", "GET", &format!("records/account?{children}"), None).await["total"], 1);
-    for who in ["finn"] {
+    for who in ["finn", "gus"] {
         assert_eq!(u.ok(who, "GET", &format!("records/account?{children}"), None).await["total"], 0);
         assert!(u.listed(who, "account").await.is_empty());
         assert!(found(&u, who, "acme").await.is_empty());
@@ -9475,6 +9475,8 @@ async fn record_shares_are_managed_by_owners_managers_and_modify_all(db: PgPool)
     assert_eq!(u.refused("dana", "PUT", &to_finn, Some(json!({ "access": "read" })), "invalid_reference").await, "user_id");
     let to_owner = format!("{shares}/{}", u.ids["dana"]);
     assert_eq!(u.refused("dana", "PUT", &to_owner, Some(json!({ "access": "read" })), "invalid_value").await, "user_id");
+    let to_system = format!("{shares}/{}", system_user(&db).await);
+    assert_eq!(u.refused("dana", "PUT", &to_system, Some(json!({ "access": "read" })), "invalid_value").await, "user_id");
     u.refused("dana", "DELETE", &to_finn, None, "not_found").await;
     for path in ["records/account/001zzzzzzzzzzzzAAA/shares".to_string(), format!("records/account/{}/shares", u.ids["eve"])] {
         u.refused("dana", "GET", &path, None, "not_found").await;
@@ -9753,4 +9755,102 @@ async fn sharing_waits_for_an_owner_change(db: PgPool) {
     assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
     assert_eq!(share_rows(&db, &acme).await, 0);
     u.refused("eve", "GET", &format!("records/account/{acme}"), None, "not_found").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn records_without_an_owner_cannot_be_shared(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    // Свой объект с необязательным полем владельца: запись может остаться без владельца.
+    u.ok("root", "POST", "objects", Some(json!({ "name": "memo", "label": "Memo" }))).await;
+    let owner = json!({ "name": "owner_id", "type": "lookup", "label": "Owner", "references": "app_user" });
+    u.ok("root", "POST", "objects/memo/fields", Some(owner)).await;
+    u.share("memo", "read").await;
+    u.give_role("dana", "Memos", json!({ "memo": full() })).await;
+    let orphan = u.create("root", "memo", json!({ "name": "Orphan" })).await;
+    let owned = u.create("root", "memo", json!({ "name": "Owned", "owner_id": u.ids["dana"] })).await;
+    let orphan_path = format!("records/memo/{orphan}");
+    let owned_path = format!("records/memo/{owned}");
+    assert_eq!(u.ok("root", "GET", &orphan_path, None).await["owner_id"], Value::Null);
+
+    // Обычный пользователь: четыре булевых, а не NULL; правка и перечень — отказ, не сбой.
+    assert_eq!(
+        u.ok("dana", "GET", &orphan_path, None).await["_access"],
+        json!({ "read": true, "edit": false, "delete": false, "share": false })
+    );
+    let list = u.ok("dana", "GET", "records/memo?access=true", None).await;
+    assert!(list["records"].as_array().unwrap().iter().any(|r| r["id"] == orphan.as_str()
+        && r["_access"] == json!({ "read": true, "edit": false, "delete": false, "share": false })));
+    u.refused("dana", "PATCH", &orphan_path, Some(json!({ "name": "x" })), "forbidden").await;
+    u.refused("dana", "DELETE", &orphan_path, None, "forbidden").await;
+    u.refused("dana", "GET", &format!("{orphan_path}/shares"), None, "forbidden").await;
+    let to_eve = format!("{orphan_path}/shares/{}", u.ids["eve"]);
+    u.refused("dana", "PUT", &to_eve, Some(json!({ "access": "read" })), "forbidden").await;
+
+    // Администратор: делиться нечем, флаг и перечень согласны.
+    assert_eq!(u.ok("root", "GET", &orphan_path, None).await["_access"]["share"], false);
+    u.refused("root", "GET", &format!("{orphan_path}/shares"), None, "forbidden").await;
+    u.refused("root", "PUT", &to_eve, Some(json!({ "access": "read" })), "forbidden").await;
+
+    // Запись с владельцем — как прежде.
+    assert_eq!(u.ok("root", "GET", &owned_path, None).await["_access"]["share"], true);
+    assert_eq!(u.ok("dana", "GET", &owned_path, None).await["_access"]["share"], true);
+    assert_eq!(shares_of(&u, "root", "memo", &owned).await, Vec::<String>::new());
+    share_record(&u, "dana", "memo", &owned, "eve", "read").await;
+    assert_eq!(shares_of(&u, "root", "memo", &owned).await, ["eve:read"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn shares_go_to_inactive_users_but_not_to_the_system_user(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let shares = format!("records/account/{acme}/shares");
+    let system = format!("{shares}/{}", system_user(&db).await);
+    assert_eq!(u.refused("dana", "PUT", &system, Some(json!({ "access": "read" })), "invalid_value").await, "user_id");
+    assert_eq!(u.refused("root", "PUT", &system, Some(json!({ "access": "edit" })), "invalid_value").await, "user_id");
+    assert_eq!(share_rows(&db, &acme).await, 0);
+
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["eve"]), Some(json!({ "is_active": false }))).await;
+    let share = share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    assert_eq!(share["access"], "edit");
+    assert_eq!(shares_of(&u, "dana", "account", &acme).await, ["eve:edit"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn owner_with_a_read_only_role_shares_the_record(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "private").await;
+    u.give_role("dana", "Readers", json!({ "account": { "read": true } })).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme", "owner_id": u.ids["dana"] })).await;
+    let acme_path = format!("records/account/{acme}");
+    u.refused("dana", "PATCH", &acme_path, Some(json!({ "phone": "1" })), "forbidden").await;
+    let share = share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    assert_eq!(share["access"], "read");
+    assert_eq!(shares_of(&u, "dana", "account", &acme).await, ["eve:read"]);
+    assert_eq!(u.ok("eve", "GET", &acme_path, None).await["name"], "Acme");
+    u.ok("dana", "DELETE", &format!("{acme_path}/shares/{}", u.ids["eve"]), None).await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recipient_with_edit_converts_the_lead_for_its_owner(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    for object in ["lead", "account", "contact", "opportunity"] {
+        u.share(object, "private").await;
+    }
+    let lead = u.create("dana", "lead", json!({ "last_name": "Lee", "company": "Globex" })).await;
+    share_record(&u, "dana", "lead", &lead, "eve", "edit").await;
+    let result = u.ok("eve", "POST", &format!("leads/{lead}/convert"), Some(json!({}))).await;
+    for (object, key) in [("account", "account_id"), ("contact", "contact_id"), ("opportunity", "opportunity_id")] {
+        let id = result[key].as_str().unwrap();
+        let owner: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT owner_id::text FROM crm.{object} WHERE id = $1")))
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(owner, u.ids["dana"], "{object} goes to the lead owner");
+        u.refused("eve", "GET", &format!("records/{object}/{id}"), None, "not_found").await;
+        u.ok("dana", "GET", &format!("records/{object}/{id}"), None).await;
+    }
+    assert_eq!(shares_of(&u, "dana", "lead", &lead).await, ["eve:edit"]);
+    assert_eq!(u.ok("eve", "GET", &format!("records/lead/{lead}"), None).await["is_converted"], true);
 }

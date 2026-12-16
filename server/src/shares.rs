@@ -44,10 +44,11 @@ async fn require_sharing(
 ) -> Result<String, ApiError> {
     access.require(&obj.name, Action::Read)?;
     let share = access.share_condition(&obj.name);
+    let share_flag = if share == "false" { share.clone() } else { Access::flag(&share) };
     // Без права вести перечень владелец не нужен, а у объекта без владельца нет и колонки.
     let owner = if share == "false" { "NULL" } else { "t.owner_id::text" };
     let sql = format!(
-        "SELECT {share}, {owner} FROM {} t WHERE t.id = $1 AND NOT t.is_deleted AND {}{}",
+        "SELECT {share_flag}, {owner} FROM {} t WHERE t.id = $1 AND NOT t.is_deleted AND {}{}",
         obj.table(),
         access.condition(&obj.name, Action::Read),
         if lock { " FOR NO KEY UPDATE OF t" } else { "" }
@@ -116,6 +117,12 @@ pub async fn put(
     check_reference(&mut tx, &access, USER_OBJECT, &user_id, Action::Read, "user_id").await?;
     if user_id == owner {
         return Err(ApiError::bad_request("invalid_value", "the owner already has access to this record")
+            .with_field("user_id"));
+    }
+    let is_system: bool =
+        sqlx::query_scalar("SELECT $1 = crm.system_user_id()").persistent(false).bind(&user_id).fetch_one(&mut *tx).await?;
+    if is_system {
+        return Err(ApiError::bad_request("invalid_value", "the system user cannot be given access to a record")
             .with_field("user_id"));
     }
     let sql = format!(

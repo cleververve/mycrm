@@ -70,10 +70,10 @@ pub(crate) fn record_not_found(id: &str) -> ApiError {
 fn access_json(access: &Access, obj: &ObjectMeta) -> String {
     format!(
         "jsonb_build_object('_access', jsonb_build_object('read', {}, 'edit', {}, 'delete', {}, 'share', {}))",
-        access.condition(&obj.name, Action::Read),
-        access.condition(&obj.name, Action::Edit),
-        access.condition(&obj.name, Action::Delete),
-        access.share_condition(&obj.name),
+        Access::flag(&access.condition(&obj.name, Action::Read)),
+        Access::flag(&access.condition(&obj.name, Action::Edit)),
+        Access::flag(&access.condition(&obj.name, Action::Delete)),
+        Access::flag(&access.share_condition(&obj.name)),
     )
 }
 
@@ -124,7 +124,7 @@ pub async fn require_record(
     access.require(&obj.name, action)?;
     let sql = format!(
         "SELECT {} FROM {} t WHERE t.id = $1 AND t.is_deleted = $2 AND {} FOR NO KEY UPDATE OF t",
-        access.condition(&obj.name, action),
+        Access::flag(&access.condition(&obj.name, action)),
         obj.table(),
         access.condition(&obj.name, Action::Read)
     );
@@ -154,7 +154,7 @@ pub async fn check_reference(
 ) -> Result<(), ApiError> {
     let sql = format!(
         "SELECT {} FROM crm.{} t WHERE t.id = $1 AND NOT t.is_deleted AND {}",
-        access.condition(object, action),
+        Access::flag(&access.condition(object, action)),
         quote_ident(object),
         access.condition(object, Action::Read)
     );

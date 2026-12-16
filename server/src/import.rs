@@ -410,7 +410,7 @@ async fn find_by_key(conn: &mut PgConnection, ctx: &Context<'_>, key: &str, valu
         other => other.to_string(),
     };
     let sql = format!(
-        "SELECT t.id::text, t.is_deleted, ({}) AND ({}) FROM {} t WHERE {} LIMIT 1",
+        "SELECT t.id::text, t.is_deleted, coalesce(({}) AND ({}), false) FROM {} t WHERE {} LIMIT 1",
         access.condition(&obj.name, Action::Read),
         access.condition(&obj.name, Action::Edit),
         obj.table(),

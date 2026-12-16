@@ -600,13 +600,13 @@ async fn check_owner_change(
         return Ok(());
     }
     let own = access.own_condition(&obj.name, Action::Edit);
-    let sql = format!("SELECT {own} FROM {} t WHERE t.id = $1", obj.table());
+    let sql = format!("SELECT {} FROM {} t WHERE t.id = $1", Access::flag(&own), obj.table());
     let allowed: Option<bool> =
         sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(conn).await?;
     if allowed == Some(true) {
         return Ok(());
     }
-    Err(ApiError::forbidden("this record is shared with you, so you cannot change its owner").with_field("owner_id"))
+    Err(ApiError::forbidden("only the owner of this record, their managers or users with Modify all can change its owner").with_field("owner_id"))
 }
 
 /// Записи по Id, как их видят триггеры: без `_access` и без проверки прав.
