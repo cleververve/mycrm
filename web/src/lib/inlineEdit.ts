@@ -12,6 +12,7 @@ import {
   fromFormValue,
   toFormValue,
   validateValues,
+  withFixedControlling,
   type FormValues,
 } from './fields';
 import { isConvertedLead } from './leads';
@@ -121,12 +122,15 @@ export function displayRow(row: RecordData, edit: RowEdit | undefined): RecordDa
   return edit ? { ...row, ...edit.values } : row;
 }
 
-/** Значения формы записи с правками: от них зависят варианты зависимых пиклистов. */
+/**
+ * Значения формы записи с правками: от них зависят варианты зависимых пиклистов. Управляющее
+ * поле, которого пользователь не меняет, берётся из записи этой строки.
+ */
 export function rowFormValues(ctx: EditContext, row: RecordData, edit: RowEdit | undefined): FormValues {
   const shown = displayRow(row, edit);
   const values: FormValues = {};
   for (const field of rowFields(ctx, row)) values[field.name] = toFormValue(field, shown[field.name]);
-  return values;
+  return withFixedControlling(ctx.describe.fields, values, shown);
 }
 
 /** Допустимо ли значение зависимого пиклиста при значении управляющего поля этой записи. */

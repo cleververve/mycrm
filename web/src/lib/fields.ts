@@ -255,21 +255,41 @@ function controllingKey(value: FormValue | undefined): string | null {
  * Значения, которые можно выбрать в пиклисте: активные, а для зависимого
  * пиклиста — ещё и разрешённые текущим значением управляющего поля. Управляющего
  * поля нет среди полей объекта `fields` — оно скрыто от пользователя
- * (docs/field-permissions.md): предлагаются все активные значения.
+ * (docs/field-permissions.md): предлагаются все активные значения. Управляющее поле
+ * только для чтения без значения в `values` — так у новой записи (значение поставит
+ * умолчание или триггер) — тоже ничего не ограничивает; у существующей записи его
+ * сохранённое значение кладёт в `values` `withFixedControlling`.
  */
 export function allowedPicklistValues(
   field: FieldMeta,
   values: FormValues,
-  fields: readonly Pick<FieldMeta, 'name'>[],
+  fields: readonly Pick<FieldMeta, 'name' | 'read_only'>[],
 ): PicklistValue[] {
   const active = (field.picklist_values ?? []).filter((v) => v.active);
-  const controlling = field.controlling_field;
-  if (!controlling || !field.dependencies || !fields.some((f) => f.name === controlling)) {
-    return active;
-  }
-  const key = controllingKey(values[controlling]);
+  const controlling = fields.find((f) => f.name === field.controlling_field);
+  if (!controlling || !field.dependencies) return active;
+  if (controlling.read_only && values[controlling.name] === undefined) return active;
+  const key = controllingKey(values[controlling.name]);
   const allowed = key === null ? [] : (field.dependencies[key] ?? []);
   return active.filter((v) => allowed.includes(v.value));
+}
+
+/**
+ * Значения, от которых зависят пиклисты формы существующей записи: значения формы и
+ * сохранённые значения управляющих полей, которых пользователь не меняет (только для
+ * чтения по природе или по правам роли) — для него они неизменны. У новой записи
+ * (`record` — `null`) сохранённых значений нет.
+ */
+export function withFixedControlling(
+  fields: readonly FieldMeta[],
+  values: FormValues,
+  record: Record<string, unknown> | null,
+): FormValues {
+  if (record === null) return values;
+  const controlling = new Set(fields.flatMap((f) => (f.controlling_field && f.dependencies ? [f.controlling_field] : [])));
+  const fixed = fields.filter((f) => f.read_only && controlling.has(f.name) && !(f.name in values));
+  if (fixed.length === 0) return values;
+  return { ...values, ...Object.fromEntries(fixed.map((f) => [f.name, toFormValue(f, record[f.name])])) };
 }
 
 /**
@@ -279,7 +299,7 @@ export function allowedPicklistValues(
 export function picklistOptions(
   field: FieldMeta,
   values: FormValues,
-  fields: readonly Pick<FieldMeta, 'name'>[],
+  fields: readonly Pick<FieldMeta, 'name' | 'read_only'>[],
 ): { value: string; label: string }[] {
   const options = allowedPicklistValues(field, values, fields).map((v) => ({ value: v.value, label: v.label }));
   const current = values[field.name];

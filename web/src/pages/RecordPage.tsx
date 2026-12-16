@@ -45,6 +45,7 @@ import {
   lookupIds,
   presetFromParams,
   validateValues,
+  withFixedControlling,
   type FormValues,
 } from "../lib/fields";
 import { formRecord, type ShownSection } from "../lib/layouts";
@@ -416,6 +417,8 @@ function RecordView({
     document.getElementById(tabElementId(next))?.focus();
   };
 
+  // Варианты зависимых пиклистов: управляющее поле, которого пользователь не меняет, — из записи.
+  const choiceValues = withFixedControlling(describe.fields, values, record);
   const sectionView = (section: ShownSection) => (
     <section className="card" key={`s${section.index}`}>
       <h2>{section.label}</h2>
@@ -425,7 +428,7 @@ function RecordView({
             <FieldInput
               key={field.name}
               field={field}
-              values={values}
+              values={choiceValues}
               fields={describe.fields}
               names={names}
               error={shownErrors.byField.get(field.name)}

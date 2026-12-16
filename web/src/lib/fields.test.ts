@@ -25,6 +25,7 @@ import {
   toFormValue,
   toLocalInput,
   validateValues,
+  withFixedControlling,
 } from './fields';
 
 function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): FieldMeta {
@@ -282,6 +283,33 @@ describe('picklists', () => {
     expect(picklistOptions(city, { city: 'lviv' }, visible).map((o) => o.value)).toEqual(['kyiv', 'lviv', 'krakow']);
     const hidden: ObjectDescribe = { ...item, fields: visible };
     expect(applyChange(hidden, { city: 'lviv', tags: ['hot'] }, 'name', 'y')).toEqual({ city: 'lviv', tags: ['hot'], name: 'y' });
+  });
+
+  it('takes a controlling field the user does not change from the saved record', () => {
+    // Роль даёт управляющим полям только чтение: в описании они есть, в значениях формы — нет.
+    const fields = item.fields.map((f) => (f.name === 'country' || f.name === 'is_active' ? { ...f, read_only: true } : f));
+    const record = { id: 'X', name: 'n', country: 'pl', is_active: false };
+    const form = withFixedControlling(fields, { city: '', tags: [] }, record);
+    expect(form).toEqual({ city: '', tags: [], country: 'pl', is_active: false });
+    expect(values(allowedPicklistValues(city, form, fields))).toEqual(['krakow']);
+    expect(values(allowedPicklistValues(tags, form, fields))).toEqual(['cold']);
+    expect(picklistOptions(city, form, fields).map((o) => o.value)).toEqual(['krakow']);
+    // Пустое сохранённое значение не разрешает ничего, как пустое поле в форме.
+    const empty = withFixedControlling(fields, {}, { id: 'Y', name: 'n', country: null });
+    expect(values(allowedPicklistValues(city, empty, fields))).toEqual([]);
+  });
+
+  it('offers every value at a new record whose controlling field the user does not set', () => {
+    const fields = item.fields.map((f) => (f.name === 'country' ? { ...f, read_only: true } : f));
+    // Значение поставит умолчание или триггер: у новой записи его ещё нет.
+    expect(withFixedControlling(fields, { city: '' }, null)).toEqual({ city: '' });
+    expect(values(allowedPicklistValues(city, { city: '' }, fields))).toEqual(['kyiv', 'lviv', 'krakow']);
+  });
+
+  it('keeps the form value of a controlling field the user changes, even an empty one', () => {
+    const form = { country: '', city: '' };
+    expect(withFixedControlling(item.fields, form, { id: 'X', name: 'n', country: 'pl' })).toBe(form);
+    expect(values(allowedPicklistValues(city, form, item.fields))).toEqual([]);
   });
 
   it('clears dependent values that the new controlling value does not allow', () => {

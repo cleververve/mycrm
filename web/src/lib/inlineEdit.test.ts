@@ -24,6 +24,7 @@ import {
   pickedName,
   pinnedRows,
   rebaseEdits,
+  rowFormValues,
   rowErrorsFrom,
   sameFieldValue,
   saveBatches,
@@ -265,6 +266,27 @@ describe('dependent picklist whose controlling field is hidden', () => {
     const all = commitCell(hidden, rows, NONE, NO_ERRORS, { id: '1', field: 'state', value: 'NY', apply: true }, ['1', '2']);
     expect([...all.edits.keys()]).toEqual(['1', '2']);
     expect(all.summary).toEqual({ applied: 2, total: 2, skipped: 0 });
+  });
+});
+
+describe('dependent picklist whose controlling field the user only reads', () => {
+  // Роль даёт управляющему полю только чтение: значение — из записи каждой строки.
+  const readOnly: EditContext = {
+    ...ctx,
+    describe: { ...ctx.describe, fields: FIELDS.map((f) => (f.name === 'country' ? { ...f, read_only: true } : f)) },
+  };
+  const rows = [row('1', { country: 'DE', state: null }), row('2', { country: 'US', state: null }), row('3', { country: 'DE', state: null })];
+
+  it('narrows the values by the saved controlling value of the row', () => {
+    expect(rowFormValues(readOnly, rows[0]!, undefined)).toMatchObject({ country: 'DE', state: '' });
+    const one = commitCell(readOnly, rows, NONE, NO_ERRORS, { id: '1', field: 'state', value: 'BY', apply: false }, []);
+    expect(one.edits.get('1')?.values).toEqual({ state: 'BY' });
+  });
+
+  it('applies to the selected rows whose own controlling value allows it', () => {
+    const all = commitCell(readOnly, rows, NONE, NO_ERRORS, { id: '1', field: 'state', value: 'BY', apply: true }, ['1', '2', '3']);
+    expect([...all.edits.keys()]).toEqual(['1', '3']);
+    expect(all.summary).toEqual({ applied: 2, total: 3, skipped: 1 });
   });
 });
 
