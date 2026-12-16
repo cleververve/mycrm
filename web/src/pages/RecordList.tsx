@@ -105,6 +105,16 @@ export function RecordList() {
     [object, objects],
   );
 
+  const objectRef = useRef(object);
+  objectRef.current = object;
+  /** Перечитывает перечень представлений; ответ, пришедший после ухода на другой объект, не нужен. */
+  const reloadViews = async (current: Pick<NonNullable<typeof loaded.data>, 'describe' | 'fields'>) => {
+    const views = await api.listViews(object);
+    if (objectRef.current !== object) return false;
+    loaded.setData({ ...current, views });
+    return true;
+  };
+
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
   // При смене объекта прежнее описание ещё держится, пока грузится новое.
   if (loaded.data?.describe.name !== object) return <p className="empty">Loading…</p>;
@@ -123,9 +133,9 @@ export function RecordList() {
       view={view}
       missing={missing}
       onOpenView={openView}
-      onViewsGone={async () => loaded.setData({ describe, fields, views: await api.listViews(object) })}
+      onViewsGone={async () => void (await reloadViews({ describe, fields }))}
       onViewsChanged={async (id) => {
-        loaded.setData({ describe, fields, views: await api.listViews(object) });
+        if (!(await reloadViews({ describe, fields }))) return;
         if (id !== view.id) openView(id);
         // То же представление остаётся открытым вместе с несохранёнными изменениями,
         // даже если список открывался с него по умолчанию, а теперь открывается с другого.

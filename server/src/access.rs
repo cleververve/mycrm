@@ -689,8 +689,11 @@ async fn replace_field_permissions(
                 continue;
             }
             sqlx::query(
+                // Строка могла остаться с того времени, когда поле было обязательным, если
+                // обязательность сняли между удалением строк и этой проверкой.
                 "INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
-                 VALUES ($1, $2::regclass, $3, $4)",
+                 VALUES ($1, $2::regclass, $3, $4)
+                 ON CONFLICT (role_id, object_rel, column_name) DO UPDATE SET can_edit = EXCLUDED.can_edit",
             )
             .bind(id)
             .bind(obj.table())
