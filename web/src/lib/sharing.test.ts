@@ -16,6 +16,7 @@ import {
   sharedByName,
   withShare,
   withoutShare,
+  ignoreKeyRepeat,
 } from './sharing';
 
 const share = (user_id: string, user_name: string, access: ShareAccess = 'read'): RecordShare => ({
@@ -170,5 +171,15 @@ describe('sharing', () => {
     expect(loadedListApplies(3, 3)).toBe(true);
     expect(loadedListApplies(0, 1)).toBe(false);
     expect(loadedListApplies(2, 4)).toBe(false);
+  });
+
+  it('ignores the repeats of a held key and lets the first press through', () => {
+    const pressed = (repeat: boolean) => {
+      let prevented = 0;
+      ignoreKeyRepeat({ repeat, preventDefault: () => { prevented += 1; } });
+      return prevented;
+    };
+    expect(pressed(true)).toBe(1);
+    expect(pressed(false)).toBe(0);
   });
 });

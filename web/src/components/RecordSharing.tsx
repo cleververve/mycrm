@@ -11,6 +11,7 @@ import {
   canShareWith,
   focusAfterAction,
   focusAfterRemove,
+  ignoreKeyRepeat,
   loadedListApplies,
   shareProblem,
   sharedByName,
@@ -257,6 +258,7 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
                           aria-label={`Remove ${share.user_name}`}
                           disabled={busy}
                           onClick={() => remove(share)}
+                          onKeyDown={ignoreKeyRepeat}
                         >
                           Remove
                         </button>
@@ -308,6 +310,7 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
                     disabled={adding || !canShareWith(userId, ownerId, list)}
                     aria-describedby={problem === null ? undefined : problemId}
                     onClick={add}
+                    onKeyDown={ignoreKeyRepeat}
                   >
                     {adding ? 'Sharing…' : 'Share'}
                   </button>

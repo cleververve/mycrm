@@ -828,7 +828,7 @@ async fn check_role_unused(conn: &mut PgConnection, obj: &ObjectMeta, id: &str) 
     if users > 0 {
         return Err(ApiError::conflict(
             "record_in_use",
-            format!("this role is assigned to users ({users}); give them another role first"),
+            format!("this role is assigned to users ({users}); give them another role or remove it from them first"),
         ));
     }
     Ok(())

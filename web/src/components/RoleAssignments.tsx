@@ -4,7 +4,13 @@ import { Link } from 'react-router-dom';
 import { api, type RoleAssignment } from '../api';
 import { ROLE_OBJECT } from '../lib/access';
 import { formatDateTime } from '../lib/fields';
-import { focusAfterAction, loadedListApplies, type ActionOutcome, type FocusTarget } from '../lib/sharing';
+import {
+  focusAfterAction,
+  ignoreKeyRepeat,
+  loadedListApplies,
+  type ActionOutcome,
+  type FocusTarget,
+} from '../lib/sharing';
 import {
   MAIN_ROLE_HINT,
   MAIN_ROW_HINT,
@@ -252,6 +258,7 @@ export function RoleAssignments(props: Props) {
                             aria-label={`Remove ${name}`}
                             disabled={busy}
                             onClick={() => remove(a)}
+                            onKeyDown={ignoreKeyRepeat}
                           >
                             Remove
                           </button>
@@ -289,6 +296,7 @@ export function RoleAssignments(props: Props) {
                     disabled={adding || !canAdd(panel, chosenId, rows, mainRoleId)}
                     aria-describedby={problem === null ? undefined : problemId}
                     onClick={add}
+                    onKeyDown={ignoreKeyRepeat}
                   >
                     {adding ? 'Adding…' : 'Add'}
                   </button>
