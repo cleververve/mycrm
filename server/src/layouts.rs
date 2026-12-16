@@ -30,7 +30,8 @@
 //! `visibility` — условия в формате фильтра списка (см. [`crate::filter`]) по
 //! полям самой записи; `null` — показывать всегда. Условия вычисляет клиент —
 //! и по сохранённой записи, и по тому, что введено в форму. Это удобство формы,
-//! а не защита: значения скрытых полей API отдаёт и принимает как обычно.
+//! а не защита: значения полей, скрытых условиями, API отдаёт и принимает как
+//! обычно. Защита — права на поля (`docs/field-permissions.md`).
 //!
 //! Поле и связь стоят на странице не более одного раза. Поле, которого на
 //! форме нет, в карточке не показывается. База сама держит страницу в согласии
@@ -38,7 +39,9 @@
 //! связь — сразу за последним списком (если на странице меньше
 //! `MAX_RELATED_LISTS` списков), удалённые поля и связи пропадают, опустевшие
 //! вкладки и наборы — следом. Читающий форму видит только списки объектов, записи которых
-//! ему доступны; вкладки и наборы, опустевшие от этого, ему не показываются.
+//! ему доступны, и только доступные ему по правам на поля поля, колонки и связи; условие
+//! видимости по скрытому от него полю для него не выполнено. Вкладки и наборы,
+//! опустевшие от этого, ему не показываются (см. [`hide_unavailable`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -484,27 +487,86 @@ impl<'a> PageCheck<'a> {
     }
 }
 
-/// Убирает со страницы списки объектов, которые роль читать не разрешает, а
-/// с ними — вкладки и наборы вкладок, оставшиеся от этого пустыми. `default`,
-/// указывавший на убранную вкладку, становится `null`. История остаётся: она о
-/// самой записи, а запись читающему видна.
-fn hide_unreadable(page: &mut Value, access: &Access) {
-    let readable = |block: &Value| {
-        block["type"] != "related_list" || block["object"].as_str().is_some_and(|o| access.can(o, Action::Read))
-    };
+/// Условия видимости элемента глазами читающего; `hidden` — скрыто ли от него поле
+/// записи. Условие по скрытому полю для него не выполнено: при логике `and` элемент
+/// не показывается никогда (`false`), при `or` убирается само условие, а если других
+/// не осталось — тоже `false`. Без условий — `true`.
+fn visible(visibility: Option<&mut Value>, hidden: &impl Fn(&str) -> bool) -> bool {
+    let Some(visibility) = visibility else { return true };
+    let or = visibility["logic"] == "or";
+    let Some(conditions) = visibility.get_mut("conditions").and_then(Value::as_array_mut) else { return true };
+    let before = conditions.len();
+    conditions.retain(|condition| !condition["field"].as_str().is_some_and(hidden));
+    conditions.len() == before || (or && !conditions.is_empty())
+}
+
+/// Секция, список или история глазами читающего; `false` — блок убрать. Списка нет,
+/// если роль не читает дочерний объект или у него скрыто поле-ссылка; скрытые колонки
+/// списка убраны (не осталось ни одной — стандартный набор, `null`), сортировка по
+/// скрытому полю — стандартная. Из секции убраны скрытые поля и поля, чьё условие
+/// видимости для читающего не выполнено; секция, оставшаяся без полей, остаётся, как
+/// у клиента (`withoutUnknown` в `web/src/lib/page.ts`): пустую не покажет сам показ.
+fn keep_leaf(block: &mut Value, access: &Access, object: &str) -> bool {
+    let hidden = |field: &str| access.field_hidden(object, field);
+    if !visible(block.get_mut("visibility"), &hidden) {
+        return false;
+    }
+    match block["type"].as_str() {
+        Some("related_list") => {
+            let child = block["object"].as_str().unwrap_or_default().to_string();
+            let link = block["field"].as_str().unwrap_or_default();
+            if !access.can(&child, Action::Read) || access.field_hidden(&child, link) {
+                return false;
+            }
+            let hidden_column = |field: &str| access.field_hidden(&child, field);
+            if let Some(columns) = block.get_mut("columns").and_then(Value::as_array_mut) {
+                columns.retain(|column| !column.as_str().is_some_and(hidden_column));
+                if columns.is_empty() {
+                    block["columns"] = Value::Null;
+                }
+            }
+            let sort = block["sort"].as_str().map(|sort| sort.strip_prefix('-').unwrap_or(sort));
+            if sort.is_some_and(hidden_column) {
+                block["sort"] = json!(DEFAULT_LIST_SORT);
+            }
+            true
+        }
+        Some("section") => {
+            if let Some(fields) = block.get_mut("fields").and_then(Value::as_array_mut) {
+                fields.retain_mut(|item| {
+                    !item["field"].as_str().is_some_and(hidden) && visible(item.get_mut("visibility"), &hidden)
+                });
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Форма глазами читающего (`docs/field-permissions.md`): без того, что ему
+/// недоступно, — см. [`keep_leaf`] и [`visible`]; вкладка, чьё условие видимости для
+/// него не выполнено, тоже убрана. Вкладки и наборы вкладок, оставшиеся от этого
+/// пустыми, убраны; `default`, указывавший на убранную вкладку, становится `null`.
+/// История остаётся: она о самой записи, а запись читающему видна. Администратору
+/// доступно всё — форма ему отдаётся как есть.
+fn hide_unavailable(page: &mut Value, access: &Access, object: &str) {
+    let hidden = |field: &str| access.field_hidden(object, field);
     let Some(regions) = page.get_mut("regions").and_then(Value::as_object_mut) else { return };
     for blocks in regions.values_mut().filter_map(Value::as_array_mut) {
         blocks.retain_mut(|block| {
             if block["type"] != "tabs" {
-                return readable(block);
+                return keep_leaf(block, access, object);
             }
             let default = block["default"].clone();
             let Some(tabs) = block.get_mut("tabs").and_then(Value::as_array_mut) else { return true };
             let before = tabs.len();
             tabs.retain_mut(|tab| {
+                if !visible(tab.get_mut("visibility"), &hidden) {
+                    return false;
+                }
                 let Some(inner) = tab.get_mut("blocks").and_then(Value::as_array_mut) else { return true };
                 let before = inner.len();
-                inner.retain(readable);
+                inner.retain_mut(|block| keep_leaf(block, access, object));
                 !(inner.is_empty() && inner.len() < before)
             });
             if tabs.is_empty() && tabs.len() < before {
@@ -536,9 +598,9 @@ pub async fn get(
     .await?;
     tx.commit().await?;
     // Как и в описании объекта: о связях с объектами, которые роль читать не
-    // разрешает, пользователь не узнаёт.
+    // разрешает, и о скрытых от него полях пользователь не узнаёт.
     if let Some(page) = layout.as_mut().and_then(|l| l.get_mut("page")) {
-        hide_unreadable(page, &access);
+        hide_unavailable(page, &access, &obj.name);
     }
     Ok(Json(json!({ "layout": layout })))
 }

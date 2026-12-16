@@ -25,7 +25,7 @@ use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::rules::ClientTimeZone;
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
-use crate::{AppState, begin_as};
+use crate::{AppState, begin_as, views};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
@@ -429,6 +429,46 @@ impl<'a> Selection<'a> {
         Ok(self)
     }
 
+    /// Отбор в сохранённом представлении: к `filter` запроса добавляются условия
+    /// представления по полям, скрытым от пользователя (`hidden`, см.
+    /// [`crate::views::hidden_conditions`]), с логикой представления —
+    /// `(filter) AND|OR (hidden)`; `filter` пуст или его нет — действуют одни скрытые.
+    /// Скрытые разбираются в доверенном режиме источника, а их ошибка не называет поля:
+    /// пользователь этих условий не видит.
+    async fn filter_in_view(
+        mut self,
+        conn: &mut PgConnection,
+        filter: Option<&Filter>,
+        hidden: &Filter,
+        time_zone: &str,
+    ) -> Result<Self, ApiError> {
+        let mut request = None;
+        if let Some(filter) = filter.filter(|f| !f.is_empty()) {
+            for field in filter.fields() {
+                self.source.connect(conn, field).await?;
+            }
+            request = Some(filter.to_sql(&self.source, time_zone, &mut self.binds)?);
+        }
+        let unnamed = |mut error: ApiError| {
+            error.field = None;
+            error.errors.iter_mut().for_each(|e| e.field = None);
+            error
+        };
+        let mut trusted = self.source.trusted();
+        for field in hidden.fields() {
+            trusted.connect(conn, field).await.map_err(unnamed)?;
+        }
+        let hidden_sql = hidden.to_sql(&trusted, time_zone, &mut self.binds).map_err(unnamed)?;
+        drop(trusted);
+        let condition = match request {
+            Some(request) => format!("({request}{}{hidden_sql})", hidden.glue()),
+            None => hidden_sql,
+        };
+        self.matches.push_str(" AND ");
+        self.matches.push_str(&condition);
+        Ok(self)
+    }
+
     /// Порядок записей: имя поля, с минусом впереди — по убыванию. Одинаковые по
     /// этому полю идут по Id, чтобы страницы не пересекались.
     pub async fn sort(mut self, conn: &mut PgConnection, sort: &str) -> Result<Self, ApiError> {
@@ -512,6 +552,11 @@ pub struct ListParams {
     tz: Option<String>,
     /// `true` — у каждой записи ключ `_access`: что пользователь может с ней делать.
     access: Option<bool>,
+    /// Id сохранённого представления, в котором открыт список: его условия по полям,
+    /// скрытым от пользователя, отбирают записи вместе с `filter`
+    /// (`docs/field-permissions.md`). Общее или своё личное представление объекта,
+    /// иначе `not_found`.
+    view: Option<String>,
 }
 
 /// Размер и начало страницы списка из параметров запроса.
@@ -555,9 +600,18 @@ pub async fn list(
     access.require(&obj.name, Action::Read)?;
     let mut selection =
         Selection::new(&obj, &access).search(params.q.as_deref().map(str::trim).unwrap_or(""));
-    if let Some(filter) = params.filter.as_deref().filter(|f| !f.is_empty()) {
-        let time_zone = params.tz.as_deref().filter(|z| !z.is_empty()).unwrap_or("UTC");
-        selection = selection.filter(&mut tx, &Filter::parse(filter)?, time_zone).await?;
+    let filter = params.filter.as_deref().filter(|f| !f.is_empty()).map(Filter::parse).transpose()?;
+    let hidden = match params.view.as_deref().filter(|v| !v.is_empty()) {
+        Some(view) => Some(views::hidden_conditions(&mut tx, &user, &access, &obj, view).await?),
+        None => None,
+    };
+    let time_zone = params.tz.as_deref().filter(|z| !z.is_empty()).unwrap_or("UTC");
+    match (&filter, hidden.filter(|h| !h.is_empty())) {
+        (_, Some(hidden)) => {
+            selection = selection.filter_in_view(&mut tx, filter.as_ref(), &hidden, time_zone).await?;
+        }
+        (Some(filter), None) => selection = selection.filter(&mut tx, filter, time_zone).await?,
+        (None, None) => {}
     }
     // Число записей от порядка и колонок не зависит: считается без них.
     let total = selection.count(&mut tx).await?;

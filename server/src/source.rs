@@ -115,6 +115,21 @@ impl<'a> Source<'a> {
         Some((format!("{alias}.{}", quote_ident(&field.name)), field))
     }
 
+    /// Неизвестен ли путь пользователю только из-за прав на поля: своё скрытое поле,
+    /// путь через скрытую ссылку, скрытое поле связанной записи. Путь через ссылку
+    /// на объект, который роль не читает, сюда не относится: о нём [`Self::connect`]
+    /// скажет `forbidden`, как и без прав на поля. Подключать путь не нужно.
+    pub fn hides(&self, path: &str) -> bool {
+        let Some((link, name)) = path.split_once('.') else {
+            return self.access.field_hidden(&self.obj.name, path);
+        };
+        if self.access.field_hidden(&self.obj.name, link) {
+            return true;
+        }
+        let target = self.obj.field(link).and_then(|f| f.references.as_deref());
+        target.is_some_and(|target| self.access.can(target, Action::Read) && self.access.field_hidden(target, name))
+    }
+
     /// `ORDER BY` из имени поля с минусом или без. Ссылка сортируется по названию
     /// записи, на которую ведёт: порядок Id никому ничего не говорит.
     pub async fn order_by(&mut self, conn: &mut PgConnection, sort: &str) -> Result<String, ApiError> {
@@ -240,6 +255,13 @@ mod tests {
         }
         for path in ["secret", "hidden_link.name", "account_id.industry"] {
             assert!(!known(&source, path), "{path} after a trusted parse");
+        }
+        // Скрытое правами на поля — ровно то, что неизвестно, но видно в доверенном разборе.
+        for path in ["secret", "hidden_link", "hidden_link.name", "hidden_link.industry", "account_id.industry"] {
+            assert!(source.hides(path), "{path}");
+        }
+        for path in ["name", "fax", "account_id", "account_id.name", "missing", "account_id.missing"] {
+            assert!(!source.hides(path), "{path}");
         }
     }
 }

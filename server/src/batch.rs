@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
-use crate::access::{Access, Action, USER_OBJECT};
+use crate::access::{Access, Action, FieldAccess, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
@@ -338,9 +338,14 @@ impl Attempt<'_, '_> {
         if indices.is_empty() {
             return Ok(());
         }
+        let picklists = if event == Event::Insert && !self.options.conversion {
+            ClosedPicklists::load(conn, obj, self.options.access).await?
+        } else {
+            None
+        };
         let mut items = Vec::with_capacity(indices.len());
         for &index in indices {
-            match self.prepare(conn, obj, index, &entries[index]).await {
+            match self.prepare(conn, obj, index, &entries[index], picklists.as_ref()).await {
                 Ok(item) => items.push(item),
                 Err(error) => {
                     self.fail(index, error, Stage::Prepare)?;
@@ -360,20 +365,26 @@ impl Attempt<'_, '_> {
     }
 
     /// Этап 1: права на объект и запись, поля (и права на них — по телу, которое
-    /// прислал пользователь), ссылки, своя учётка.
+    /// прислал пользователь), ссылки, своя учётка. Новой записи затем ставятся
+    /// умолчания пиклистов, закрытых для пользователя (`picklists`).
     async fn prepare(
         &self,
         conn: &mut PgConnection,
         obj: &ObjectMeta,
         index: usize,
         entry: &Entry,
+        picklists: Option<&ClosedPicklists>,
     ) -> Result<Item, ApiError> {
         let access = self.options.access;
-        let body = entry.body.clone();
+        let mut body = entry.body.clone();
         let Some(id) = &entry.id else {
             access.require(&obj.name, Action::Create)?;
             writable_columns(obj, Some(access), &body)?;
             check_references(conn, access, obj, &body, None).await?;
+            // После проверки: умолчание не считается присланным пользователем.
+            if let Some(picklists) = picklists {
+                picklists.add_defaults(&mut body);
+            }
             return Ok(Item { index, id: None, body, current: None });
         };
         if !self.options.conversion {
@@ -630,6 +641,139 @@ async fn each_or_all(
 
 async fn numbered(conn: &mut PgConnection, sql: &str, items: Value) -> Result<Vec<(i32, Value)>, sqlx::Error> {
     sqlx::query_as(AssertSqlSafe(sql.to_string())).persistent(false).bind(items).fetch_all(conn).await
+}
+
+/// Пиклист или флажок объекта — то, что нужно правилу умолчаний пиклистов.
+struct ChoiceField {
+    multiple: bool,
+    controlling: Option<String>,
+    /// Активные значения по умолчанию в порядке пиклиста.
+    defaults: Vec<String>,
+    /// Матрица зависимостей у зависимого пиклиста.
+    dependencies: Option<Dependencies>,
+    /// Флажок: отмечен ли у новой записи.
+    default_checked: Option<bool>,
+}
+
+/// Умолчания пиклистов, закрытых для того, кто создаёт запись (`docs/field-permissions.md`:
+/// «новая запись: поле, закрытое для правки, получает значение по умолчанию»).
+/// Умолчание пиклиста ставит не база, а форма новой записи и импорт — по описанию
+/// объекта глазами пользователя, где закрытого поля нет или оно только для чтения.
+/// Поэтому закрытому полю его ставит пачка, по тому же правилу, что импорт
+/// (`import::add_picklist_defaults`): мультипиклисту — все умолчания, пиклисту —
+/// первое; зависимому — только разрешённое значением управляющего поля в записи
+/// (у флажка — его умолчанием), иначе поле остаётся пустым.
+struct ClosedPicklists {
+    /// Закрытые пиклисты: сначала независимые, затем зависимые, по имени.
+    closed: Vec<String>,
+    fields: HashMap<String, ChoiceField>,
+}
+
+/// Строка поля: имя, тип, управляющее поле, умолчания, зависимости, умолчание флажка.
+type ChoiceRow = (String, String, Option<String>, Vec<String>, Option<sqlx::types::Json<Dependencies>>, Option<bool>);
+/// Значение управляющего поля → разрешённые значения зависимого.
+type Dependencies = HashMap<String, Vec<String>>;
+
+impl ClosedPicklists {
+    /// `None` — закрытых пиклистов, которые пользователь не вправе менять, а по природе
+    /// они меняются, у объекта нет (у администратора и системного доступа — всегда).
+    async fn load(conn: &mut PgConnection, obj: &ObjectMeta, access: &Access) -> Result<Option<Self>, ApiError> {
+        let closed = |f: &FieldMeta| {
+            matches!(f.field_type.as_str(), "picklist" | "multipicklist")
+                && !f.read_only
+                && access.field_access(&obj.name, &f.name) != FieldAccess::Edit
+        };
+        if !obj.fields.iter().any(closed) {
+            return Ok(None);
+        }
+        let rows: Vec<ChoiceRow> = sqlx::query_as(
+            "SELECT f.column_name, f.type, f.controlling_field,
+                    ARRAY(SELECT v.value FROM crm.picklist_value v
+                           WHERE v.object_rel = f.object_rel AND v.column_name = f.column_name
+                             AND v.is_active AND v.is_default
+                           ORDER BY v.sort_order, v.value),
+                    CASE WHEN f.controlling_field IS NOT NULL THEN coalesce((
+                        SELECT jsonb_object_agg(d.controlling_value, d.vals)
+                          FROM (SELECT pd.controlling_value, jsonb_agg(pd.value ORDER BY pd.value) AS vals
+                                  FROM crm.picklist_dependency pd
+                                 WHERE pd.object_rel = f.object_rel AND pd.column_name = f.column_name
+                                 GROUP BY pd.controlling_value) d), '{}'::jsonb) END,
+                    CASE WHEN f.type = 'checkbox' THEN coalesce((
+                        SELECT pg_get_expr(ad.adbin, ad.adrelid) = 'true'
+                          FROM pg_attribute a
+                          JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                         WHERE a.attrelid = f.object_rel AND a.attname = f.column_name), false) END
+               FROM crm.field f
+              WHERE f.object_rel = $1::regclass AND f.type IN ('picklist', 'multipicklist', 'checkbox')",
+        )
+        .bind(obj.table())
+        .fetch_all(conn)
+        .await?;
+        let fields: HashMap<String, ChoiceField> = rows
+            .into_iter()
+            .map(|(name, field_type, controlling, defaults, dependencies, default_checked)| {
+                let field = ChoiceField {
+                    multiple: field_type == "multipicklist",
+                    controlling,
+                    defaults,
+                    dependencies: dependencies.map(|d| d.0),
+                    default_checked,
+                };
+                (name, field)
+            })
+            .collect();
+        let mut closed: Vec<String> =
+            obj.fields.iter().filter(|f| closed(f) && fields.contains_key(&f.name)).map(|f| f.name.clone()).collect();
+        // Сначала независимые: от них может зависеть умолчание зависимых.
+        closed.sort_by_key(|name| (fields[name].controlling.is_some(), name.clone()));
+        Ok(Some(ClosedPicklists { closed, fields }))
+    }
+
+    /// Ставит умолчания закрытым пиклистам, которых нет в теле новой записи.
+    fn add_defaults(&self, body: &mut Value) {
+        for name in &self.closed {
+            if body.get(name).is_some() {
+                continue;
+            }
+            let field = &self.fields[name];
+            let value = match (field.multiple, field.defaults.first()) {
+                (_, None) => continue,
+                (true, _) => Value::from(field.defaults.clone()),
+                (false, Some(first)) => Value::from(first.as_str()),
+            };
+            let mut merged = body.clone();
+            merged[name.as_str()] = value;
+            // Не прошло умолчание — его нет, как у импорта.
+            if self.dependencies_hold(&merged) {
+                *body = merged;
+            }
+        }
+    }
+
+    /// Значения зависимых пиклистов новой записи разрешены значением управляющего
+    /// поля: из записи, у флажка — его умолчанием (как `import::check_dependencies`).
+    fn dependencies_hold(&self, body: &Value) -> bool {
+        self.fields.iter().all(|(name, field)| {
+            let (Some(controlling), Some(dependencies), Some(value)) =
+                (&field.controlling, &field.dependencies, body.get(name))
+            else {
+                return true;
+            };
+            let default = self.fields.get(controlling).and_then(|f| f.default_checked).map(Value::Bool);
+            let key = match body.get(controlling).or(default.as_ref()) {
+                Some(Value::Bool(checked)) => Some(checked.to_string()),
+                Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            };
+            let allowed = key.and_then(|key| dependencies.get(&key));
+            let chosen: Vec<&str> = match value {
+                Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
+                Value::String(text) => vec![text.as_str()],
+                _ => Vec::new(),
+            };
+            chosen.iter().all(|v| allowed.is_some_and(|a| a.iter().any(|x| x == v)))
+        })
+    }
 }
 
 /// Значения по умолчанию колонок таблицы объекта.

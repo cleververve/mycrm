@@ -160,11 +160,15 @@ impl Filter {
             })?;
             parts.push(format!("({})", condition.to_sql(&column, field, time_zone, binds)?));
         }
-        let glue = match self.logic {
+        Ok(format!("({})", parts.join(self.glue())))
+    }
+
+    /// Чем соединены условия в SQL: ` AND ` или ` OR `.
+    pub fn glue(&self) -> &'static str {
+        match self.logic {
             Logic::And => " AND ",
             Logic::Or => " OR ",
-        };
-        Ok(format!("({})", parts.join(glue)))
+        }
     }
 }
 

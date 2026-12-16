@@ -4,6 +4,11 @@
 //! удаляет их администратор. Чужое личное представление для всех остальных,
 //! включая администратора, не существует. Кто не читает записи объекта, тому
 //! недоступны и его представления.
+//!
+//! Права на поля (`docs/field-permissions.md`): представление отдаётся пользователю
+//! без условий, колонок и сортировки по скрытым от него полям ([`without_hidden`]).
+//! Убранные условия продолжают отбирать записи: список с параметром `view`
+//! добавляет их к своему фильтру ([`hidden_conditions`]).
 
 use std::collections::HashSet;
 
@@ -124,6 +129,55 @@ impl ViewBody {
     }
 }
 
+/// Представление глазами пользователя: условия по скрытым от него полям убраны из
+/// `filter.conditions` (логика и прочие условия — как сохранены), скрытые колонки —
+/// из `columns` (не осталось ни одной — `null`, стандартный набор), сортировка по
+/// скрытому полю — `name`. «Скрытое» — [`Source::hides`].
+fn without_hidden(view: &mut Value, source: &Source) {
+    let hidden = |path: &Value| path.as_str().is_some_and(|path| source.hides(path));
+    if let Some(conditions) = view.pointer_mut("/filter/conditions").and_then(Value::as_array_mut) {
+        conditions.retain(|condition| !hidden(&condition["field"]));
+    }
+    if let Some(columns) = view.get_mut("columns").and_then(Value::as_array_mut) {
+        columns.retain(|column| !hidden(column));
+        if columns.is_empty() {
+            view["columns"] = Value::Null;
+        }
+    }
+    let sort = view["sort"].as_str().map(|sort| sort.strip_prefix('-').unwrap_or(sort));
+    if sort.is_some_and(|path| source.hides(path)) {
+        view["sort"] = json!("name");
+    }
+}
+
+/// Условия сохранённого представления `id` по полям, скрытым от пользователя, с
+/// логикой представления; нет таких — пустой фильтр. `id` — общее представление
+/// объекта или личное этого пользователя, иное — `not_found`. Разбирать их — в
+/// доверенном режиме [`Source`]: пользователь их не видит.
+pub async fn hidden_conditions(
+    conn: &mut PgConnection,
+    user: &CurrentUser,
+    access: &Access,
+    obj: &ObjectMeta,
+    id: &str,
+) -> Result<Filter, ApiError> {
+    let filter: Option<Value> = sqlx::query_scalar(
+        "SELECT filter FROM crm.list_view
+          WHERE id::text = $1 AND object_rel = $2::regclass AND (owner_id IS NULL OR owner_id = $3)",
+    )
+    .bind(id)
+    .bind(obj.table())
+    .bind(&user.id)
+    .fetch_optional(conn)
+    .await?;
+    let mut filter = filter.ok_or_else(|| view_not_found(id))?;
+    let source = Source::new(obj, access);
+    if let Some(conditions) = filter.get_mut("conditions").and_then(Value::as_array_mut) {
+        conditions.retain(|condition| condition["field"].as_str().is_some_and(|path| source.hides(path)));
+    }
+    Filter::from_json(filter)
+}
+
 fn view_not_found(id: &str) -> ApiError {
     ApiError::not_found(format!("list view \"{id}\" not found"))
 }
@@ -184,8 +238,9 @@ pub async fn list(
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
-    Access::load(&mut tx, &user).await?.require(&obj.name, Action::Read)?;
-    let views: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+    let access = Access::load(&mut tx, &user).await?;
+    access.require(&obj.name, Action::Read)?;
+    let mut views: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT coalesce(jsonb_agg({VIEW_JSON}
                          ORDER BY v.owner_id IS NOT NULL, lower(v.label), v.id), '[]'::jsonb)
            FROM crm.list_view v
@@ -197,6 +252,10 @@ pub async fn list(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
+    let source = Source::new(&obj, &access);
+    for view in views.as_array_mut().into_iter().flatten() {
+        without_hidden(view, &source);
+    }
     Ok(Json(json!({ "views": views })))
 }
 
@@ -217,7 +276,7 @@ pub async fn create(
     if body.default {
         clear_default(&mut tx, &obj).await?;
     }
-    let created: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+    let mut created: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "INSERT INTO crm.list_view AS v (object_rel, owner_id, is_default, label, filter, sort, columns, filter_mode)
          VALUES ($2::regclass, $3, $4, $5, $6, $7, $8, $9)
          RETURNING {VIEW_JSON}"
@@ -235,6 +294,7 @@ pub async fn create(
     .await
     .map_err(|e| save_error(e, &view.label))?;
     tx.commit().await?;
+    without_hidden(&mut created, &Source::new(&obj, &access));
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -258,7 +318,7 @@ pub async fn replace(
     if body.default {
         clear_default(&mut tx, &obj).await?;
     }
-    let updated: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+    let mut updated: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE crm.list_view AS v
             SET owner_id = $3, is_default = $4, label = $5, filter = $6, sort = $7, columns = $8, filter_mode = $9
           WHERE v.id::text = $2
@@ -277,6 +337,7 @@ pub async fn replace(
     .await
     .map_err(|e| save_error(e, &view.label))?;
     tx.commit().await?;
+    without_hidden(&mut updated, &Source::new(&obj, &access));
     Ok(Json(updated))
 }
 

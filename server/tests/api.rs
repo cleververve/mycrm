@@ -2433,7 +2433,9 @@ async fn record_layouts(db: PgPool) {
     u.ok("root", "POST", "objects/account/fields", Some(field)).await;
     let field = json!({ "name": "nickname", "type": "text", "label": "Nickname" });
     u.ok("root", "POST", "objects/contact/fields", Some(field)).await;
-    assert_eq!(form_text(&u.ok("eve", "GET", path, None).await["layout"]), "Only/3: name, tier");
+    assert_eq!(form_text(&u.ok("root", "GET", path, None).await["layout"]), "Only/3: name, tier");
+    // Новое поле скрыто от ролей, пока его не откроют (MC-14), — и на форме тоже.
+    assert_eq!(form_text(&u.ok("eve", "GET", path, None).await["layout"]), "Only/3: name");
 
     // Негодные формы.
     let section = |extra: Value| {
@@ -2502,7 +2504,7 @@ async fn record_layouts(db: PgPool) {
     u.refused("root", "PUT", "objects/nope/layout", simple.clone(), "not_found").await;
     u.refused("root", "GET", "objects/nope/layout", None, "not_found").await;
     // Отказы форму не тронули.
-    assert_eq!(form_text(&u.ok("eve", "GET", path, None).await["layout"]), "Only/3: name, tier");
+    assert_eq!(form_text(&u.ok("root", "GET", path, None).await["layout"]), "Only/3: name, tier");
 
     // Кому не видны записи объекта, тому не видна и его форма.
     u.give_role("eve", "Contacts only", json!({ "contact": full() })).await;
@@ -8470,4 +8472,387 @@ async fn lead_conversion_flag_is_always_open(db: PgPool) {
     let body = json!({ "permissions": listed["permissions"], "fields": { "lead": { "is_converted": "read" } } });
     let field = u.refused("root", "PUT", &path, Some(body), "validation_failed").await;
     assert_eq!(field, "is_converted");
+}
+
+/// Названия записей списка через запятую; `total` должен с ними сойтись.
+async fn shown(u: &Users, who: &str, object: &str, query: &str) -> String {
+    let body = u.ok(who, "GET", &format!("records/{object}?{query}"), None).await;
+    let names: Vec<&str> = body["records"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(body["total"], names.len(), "{who} {object}?{query}");
+    names.join(",")
+}
+
+/// Параметр `filter` с логикой.
+fn filter_with(logic: &str, conditions: Value) -> String {
+    format!("filter={}", percent_encode(&json!({ "logic": logic, "conditions": conditions }).to_string()))
+}
+
+/// Представление пользователя из `GET /api/objects/{object}/views`.
+async fn seen_view(u: &Users, who: &str, object: &str, id: &str) -> Value {
+    let views = u.ok(who, "GET", &format!("objects/{object}/views"), None).await;
+    views["views"].as_array().unwrap().iter().find(|v| v["id"] == id).cloned().unwrap_or_else(|| panic!("no view {id}"))
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn list_views_hide_fields_but_keep_their_conditions(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full(), "contact": full() })).await;
+    u.give_role("eve", "Others", json!({ "account": full(), "contact": full() })).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme", "industry": "Banking", "phone": "1" })).await;
+    let globex = u.create("root", "account", json!({ "name": "Globex", "industry": "Retail", "phone": "1" })).await;
+    u.create("root", "account", json!({ "name": "Initech", "industry": "Banking", "phone": "2" })).await;
+    u.create("root", "account", json!({ "name": "Umbrella", "phone": "3" })).await;
+    u.create("root", "contact", json!({ "last_name": "Smith", "account_id": acme })).await;
+    u.create("root", "contact", json!({ "last_name": "Jones", "account_id": globex })).await;
+
+    // Личное представление, пока Industry открыта.
+    let retail = json!({ "field": "industry", "op": "eq", "value": "Retail" });
+    let phone_1 = json!({ "field": "phone", "op": "eq", "value": "1" });
+    let own = u.ok("dana", "POST", "objects/account/views",
+        Some(json!({ "label": "Mine", "filter": { "conditions": [retail, phone_1] } }))).await;
+    let own_id = own["id"].as_str().unwrap().to_string();
+    set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
+
+    // Сохранить представление со скрытым полем нельзя: условие, сортировка, колонка.
+    let banking = json!({ "field": "industry", "op": "eq", "value": "Banking" });
+    for body in [json!({ "label": "X", "filter": { "conditions": [banking] } }),
+                 json!({ "label": "X", "sort": "-industry" }),
+                 json!({ "label": "X", "columns": ["name", "industry"] })] {
+        let field = u.refused("dana", "POST", "objects/account/views", Some(body.clone()), "unknown_field").await;
+        assert_eq!(field, "industry", "{body}");
+        let path = format!("objects/account/views/{own_id}");
+        assert_eq!(u.refused("dana", "PUT", &path, Some(body), "unknown_field").await, "industry");
+    }
+
+    // Общее представление: «и» по видимому и скрытому условию, скрытые колонка и сортировка.
+    let shared = |label: &str, logic: &str, conditions: Value, sort: &str, columns: Value| {
+        json!({ "label": label, "shared": true, "sort": sort, "columns": columns,
+                "filter": { "logic": logic, "conditions": conditions } })
+    };
+    let banks = u.ok("root", "POST", "objects/account/views",
+        Some(shared("Banks", "and", json!([banking, phone_1]), "-industry", json!(["name", "industry", "phone"]))))
+        .await;
+    let banks_id = banks["id"].as_str().unwrap().to_string();
+    let seen = seen_view(&u, "dana", "account", &banks_id).await;
+    assert_eq!(seen["filter"], json!({ "logic": "and", "conditions": [phone_1] }));
+    assert_eq!(seen["columns"], json!(["name", "phone"]));
+    assert_eq!(seen["sort"], "name");
+    assert_eq!(seen_view(&u, "root", "account", &banks_id).await, banks, "the administrator sees the view as saved");
+
+    // Список с view= отбирает и по скрытому условию; без него — только по присланному.
+    let by_phone = filter_param(json!([phone_1]));
+    let in_banks = format!("view={banks_id}");
+    assert_eq!(shown(&u, "dana", "account", &format!("{in_banks}&{by_phone}")).await, "Acme");
+    assert_eq!(shown(&u, "dana", "account", &by_phone).await, "Acme,Globex");
+    // Пустой фильтр — действуют одни скрытые условия.
+    assert_eq!(shown(&u, "dana", "account", &in_banks).await, "Acme,Initech");
+    assert_eq!(shown(&u, "dana", "account", &format!("{in_banks}&{}", filter_param(json!([])))).await, "Acme,Initech");
+    // Запрос добавляет своё условие поверх, сортировка и колонки — из запроса.
+    let narrower = filter_param(json!([{ "field": "phone", "op": "eq", "value": "2" }]));
+    assert_eq!(shown(&u, "dana", "account", &format!("{in_banks}&{narrower}")).await, "Initech");
+    assert_eq!(shown(&u, "dana", "account", &format!("{in_banks}&sort=-name")).await, "Initech,Acme");
+    let listed = u.ok("dana", "GET", &format!("records/account?{in_banks}"), None).await;
+    assert!(!has_key(&listed["records"][0], "industry"));
+    // Скрытое поле в самом запросе по-прежнему неизвестно.
+    let by_industry = filter_param(json!([banking]));
+    for params in ["sort=industry".to_string(), by_industry] {
+        let path = format!("records/account?{in_banks}&{params}");
+        assert_eq!(u.refused("dana", "GET", &path, None, "unknown_field").await, "industry");
+    }
+    // Администратору view= ничего не меняет.
+    assert_eq!(shown(&u, "root", "account", &format!("{in_banks}&{by_phone}")).await, "Acme,Globex");
+    assert_eq!(shown(&u, "root", "account", &in_banks).await, "Acme,Globex,Initech,Umbrella");
+
+    // «Или»: скрытое условие расширяет отбор.
+    let phone_3 = json!({ "field": "phone", "op": "eq", "value": "3" });
+    let either = u.ok("root", "POST", "objects/account/views",
+        Some(shared("Either", "or", json!([banking, phone_3]), "name", Value::Null))).await;
+    let either_id = either["id"].as_str().unwrap().to_string();
+    let seen = seen_view(&u, "dana", "account", &either_id).await;
+    assert_eq!(seen["filter"], json!({ "logic": "or", "conditions": [phone_3] }));
+    let in_either = format!("view={either_id}");
+    assert_eq!(shown(&u, "dana", "account", &format!("{in_either}&{}", filter_param(json!([phone_3])))).await,
+               "Acme,Initech,Umbrella");
+    assert_eq!(shown(&u, "dana", "account", &in_either).await, "Acme,Initech");
+    assert_eq!(shown(&u, "dana", "account", &format!("{in_either}&{}", filter_param(json!([])))).await, "Acme,Initech");
+    // Свой фильтр с логикой «или» склеивается с «или» представления.
+    let either_phone = filter_with("or", json!([phone_3, { "field": "phone", "op": "eq", "value": "1" }]));
+    assert_eq!(shown(&u, "dana", "account", &format!("{in_either}&{either_phone}")).await,
+               "Acme,Globex,Initech,Umbrella");
+
+    // Все условия и колонки скрыты.
+    let only_hidden = u.ok("root", "POST", "objects/account/views",
+        Some(shared("Retail", "and", json!([retail]), "industry", json!(["industry"])))).await;
+    let only_id = only_hidden["id"].as_str().unwrap().to_string();
+    let seen = seen_view(&u, "dana", "account", &only_id).await;
+    assert_eq!(seen["filter"], json!({ "logic": "and", "conditions": [] }));
+    assert_eq!(seen["columns"], Value::Null);
+    assert_eq!(seen["sort"], "name");
+    assert_eq!(shown(&u, "dana", "account", &format!("view={only_id}")).await, "Globex");
+    assert_eq!(shown(&u, "dana", "account", &format!("view={only_id}&{}", filter_param(json!([])))).await, "Globex");
+
+    // Чужое личное, представление другого объекта, мусор и пустота — 404 (и администратору).
+    let others = u.ok("eve", "POST", "objects/account/views", Some(json!({ "label": "Eve's" }))).await;
+    let contacts = u.ok("root", "POST", "objects/contact/views", Some(json!({ "label": "All", "shared": true }))).await;
+    let missing = "00000000-0000-0000-0000-000000000000";
+    for id in [others["id"].as_str().unwrap(), contacts["id"].as_str().unwrap(), "nope", missing] {
+        u.refused("dana", "GET", &format!("records/account?view={id}"), None, "not_found").await;
+        u.refused("root", "GET", &format!("records/account?view={id}"), None, "not_found").await;
+    }
+    assert_eq!(shown(&u, "eve", "account", &format!("view={}", others["id"].as_str().unwrap())).await,
+               "Acme,Globex,Initech,Umbrella");
+
+    // Личное представление, чьё поле скрыли позже: GET чистит, view= отбирает, PUT сохраняет увиденное.
+    let seen = seen_view(&u, "dana", "account", &own_id).await;
+    assert_eq!(seen["filter"]["conditions"], json!([phone_1]));
+    let in_own = format!("view={own_id}&{by_phone}");
+    assert_eq!(shown(&u, "dana", "account", &in_own).await, "Globex");
+    let saved = u.ok("dana", "PUT", &format!("objects/account/views/{own_id}"),
+        Some(json!({ "label": "Mine", "filter": seen["filter"] }))).await;
+    assert_eq!(saved["filter"]["conditions"], json!([phone_1]));
+    assert_eq!(shown(&u, "dana", "account", &in_own).await, "Acme,Globex", "the hidden condition is gone");
+    set_fields(&u, &role, "account", json!({ "industry": "edit" })).await;
+    assert_eq!(seen_view(&u, "dana", "account", &own_id).await["filter"]["conditions"], json!([phone_1]));
+    // Поле снова открыто: представления те же, что у администратора, и view= ничего не добавляет.
+    assert_eq!(seen_view(&u, "dana", "account", &banks_id).await["filter"], banks["filter"]);
+    assert_eq!(shown(&u, "dana", "account", &format!("{in_banks}&{by_phone}")).await, "Acme,Globex");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn list_views_hide_paths_through_hidden_fields(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full(), "contact": full() })).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme", "industry": "Banking" })).await;
+    let globex = u.create("root", "account", json!({ "name": "Globex", "industry": "Retail" })).await;
+    u.create("root", "contact", json!({ "last_name": "Smith", "account_id": acme, "title": "CEO" })).await;
+    u.create("root", "contact", json!({ "last_name": "Jones", "account_id": globex, "title": "CTO" })).await;
+    set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
+
+    // Скрытое поле связанной записи.
+    let banking = json!({ "field": "account_id.industry", "op": "eq", "value": "Banking" });
+    let ceo = json!({ "field": "title", "op": "ne", "value": "Nobody" });
+    let view = u.ok("root", "POST", "objects/contact/views", Some(json!({ "label": "Bankers", "shared": true,
+        "filter": { "conditions": [banking, ceo] }, "sort": "-account_id.industry",
+        "columns": ["name", "account_id.industry", "account_id.name"] }))).await;
+    let id = view["id"].as_str().unwrap().to_string();
+    let seen = seen_view(&u, "dana", "contact", &id).await;
+    assert_eq!(seen["filter"]["conditions"], json!([ceo]));
+    assert_eq!(seen["columns"], json!(["name", "account_id.name"]));
+    assert_eq!(seen["sort"], "name");
+    assert_eq!(shown(&u, "dana", "contact", &format!("view={id}")).await, "Smith");
+    assert_eq!(shown(&u, "dana", "contact", &format!("view={id}&include=account_id.name")).await, "Smith");
+    let field = u.refused("dana", "GET", &format!("records/contact?view={id}&include=account_id.industry"), None,
+        "unknown_field").await;
+    assert_eq!(field, "account_id.industry");
+    assert_eq!(shown(&u, "dana", "contact", "").await, "Jones,Smith");
+
+    // Скрытая ссылка: условие по ней самой и путь через неё.
+    set_fields(&u, &role, "account", json!({ "industry": "edit" })).await;
+    set_fields(&u, &role, "contact", json!({ "account_id": "none" })).await;
+    let through = u.ok("root", "POST", "objects/contact/views", Some(json!({ "label": "Acme people", "shared": true,
+        "filter": { "conditions": [{ "field": "account_id.name", "op": "eq", "value": "Acme" }] },
+        "sort": "account_id", "columns": ["name", "account_id"] }))).await;
+    let through_id = through["id"].as_str().unwrap().to_string();
+    let link = u.ok("root", "POST", "objects/contact/views", Some(json!({ "label": "Globex people", "shared": true,
+        "filter": { "conditions": [{ "field": "account_id", "op": "eq", "value": globex }] } }))).await;
+    let link_id = link["id"].as_str().unwrap().to_string();
+    for (view, expected) in [(&through_id, "Smith"), (&link_id, "Jones"), (&id, "Smith")] {
+        let seen = seen_view(&u, "dana", "contact", view).await;
+        assert_eq!(seen["filter"]["conditions"], if *view == id { json!([ceo]) } else { json!([]) }, "{view}");
+        assert_eq!(shown(&u, "dana", "contact", &format!("view={view}")).await, expected, "{view}");
+        // Пути через скрытую ссылку в самом запросе неизвестны, даже рядом с доверенным разбором.
+        for params in ["sort=account_id", "sort=account_id.name", "include=account_id.name"] {
+            u.refused("dana", "GET", &format!("records/contact?view={view}&{params}"), None, "unknown_field").await;
+        }
+    }
+    let seen = seen_view(&u, "dana", "contact", &through_id).await;
+    assert_eq!((seen["sort"].clone(), seen["columns"].clone()), (json!("name"), json!(["name"])));
+
+    // Ссылка на объект, который роль не читает, — как без прав на поля: условие видно, список отказывает.
+    let contacts_only = u.give_role("eve", "Contacts only", json!({ "contact": full() })).await;
+    let industry_view = seen_view(&u, "eve", "contact", &id).await;
+    assert_eq!(industry_view["filter"]["conditions"], json!([banking, ceo]));
+    assert_eq!(industry_view["sort"], "-account_id.industry");
+    // Такое условие не скрытое: его шлёт клиент, и отказ — от фильтра запроса.
+    assert_eq!(shown(&u, "eve", "contact", &format!("view={id}")).await, "Jones,Smith");
+    let filter = filter_param(json!([banking]));
+    u.refused("eve", "GET", &format!("records/contact?view={id}&{filter}"), None, "forbidden").await;
+    // Скрытое условие через скрытую ссылку на такой объект — та же ошибка, но без имени поля.
+    set_fields(&u, &contacts_only, "contact", json!({ "account_id": "none" })).await;
+    assert_eq!(seen_view(&u, "eve", "contact", &through_id).await["filter"]["conditions"], json!([]));
+    let (status, answer) = u.call("eve", "GET", &format!("records/contact?view={through_id}"), None).await;
+    assert_eq!((status, error_code(&answer)), (StatusCode::FORBIDDEN, "forbidden"), "{answer}");
+    assert_eq!(answer["error"]["field"], Value::Null);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn record_layouts_hide_fields(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full(), "contact": full(), "opportunity": full() }))
+        .await;
+    set_fields(&u, &role, "account", json!({ "industry": "none", "type": "none", "parent_id": "none" })).await;
+    set_fields(&u, &role, "contact", json!({ "title": "none" })).await;
+    let path = "objects/account/layout";
+
+    let banking = json!({ "field": "industry", "op": "eq", "value": "Banking" });
+    let phone_1 = json!({ "field": "phone", "op": "eq", "value": "1" });
+    let and = |conditions: Value| json!({ "logic": "and", "conditions": conditions });
+    let or = |conditions: Value| json!({ "logic": "or", "conditions": conditions });
+    let page = json!({ "page": { "template": "main_side", "regions": {
+        "main": [
+            { "type": "section", "label": "Main", "fields": [
+                { "field": "name" },
+                { "field": "industry" },
+                { "field": "phone", "visibility": and(json!([banking, phone_1])) },
+                { "field": "fax", "visibility": or(json!([banking, phone_1])) },
+                { "field": "annual_revenue", "visibility": or(json!([banking])) },
+                { "field": "website", "visibility": and(json!([phone_1])) },
+            ] },
+            { "type": "section", "label": "Bank", "fields": [{ "field": "account_number" }],
+              "visibility": and(json!([banking, phone_1])) },
+            { "type": "section", "label": "Either", "fields": [{ "field": "description" }],
+              "visibility": or(json!([banking, phone_1])) },
+            { "type": "section", "label": "Secret", "fields": [{ "field": "type" }] },
+            { "type": "tabs", "default": "secret", "tabs": [
+                { "id": "secret", "label": "Secret", "visibility": and(json!([banking])),
+                  "blocks": [{ "type": "section", "label": "In secret", "fields": [{ "field": "owner_id" }] }] },
+                { "id": "children", "label": "Children",
+                  "blocks": [{ "type": "related_list", "object": "account", "field": "parent_id" }] },
+                { "id": "info", "label": "Info", "visibility": or(json!([banking, phone_1])),
+                  "blocks": [{ "type": "section", "label": "In info", "fields": [{ "field": "number_of_employees" }],
+                               "visibility": or(json!([banking, phone_1])) }] },
+            ] },
+            { "type": "tabs", "default": null, "tabs": [
+                { "id": "gone", "label": "Gone", "visibility": or(json!([banking])),
+                  "blocks": [{ "type": "section", "label": "In gone", "fields": [{ "field": "billing_city" }] }] },
+            ] },
+        ],
+        "side": [
+            { "type": "related_list", "object": "contact", "field": "account_id",
+              "columns": ["name", "title", "email"], "sort": "-title" },
+            { "type": "related_list", "object": "opportunity", "field": "account_id",
+              "visibility": and(json!([banking])) },
+            { "type": "history", "visibility": and(json!([phone_1, banking])) },
+        ],
+    } } });
+    let saved = u.ok("root", "PUT", path, Some(page)).await;
+
+    // Администратору — как сохранено.
+    assert_eq!(u.ok("root", "GET", path, None).await, saved);
+    assert_eq!(outline(&saved["layout"]),
+        "main: S(Main) S(Bank) S(Either) S(Secret) T[secret](secret?: S(In secret); children: L(account.parent_id); \
+         info?: S(In info)) T[-](gone?: S(In gone)) / side: L(contact.account_id) L(opportunity.account_id) H");
+
+    let seen = u.ok("dana", "GET", path, None).await;
+    // Скрытое поле и условия «и» по нему убраны, «или» — без своего условия; пустая секция остаётся;
+    // вкладка, опустевшая от скрытой ссылки, и набор без вкладок убраны, default — null.
+    assert_eq!(outline(&seen["layout"]),
+        "main: S(Main) S(Either) S(Secret) T[-](info?: S(In info)) / side: L(contact.account_id)");
+    assert_eq!(form_text(&seen["layout"]),
+        "Main/2: name, fax?, website? | Either?/2: description | Secret/2:  | In info?/2: number_of_employees");
+    let main = &seen["layout"]["page"]["regions"]["main"];
+    assert_eq!(main[0]["fields"][1]["visibility"], or(json!([phone_1])));
+    assert_eq!(main[0]["fields"][2]["visibility"], and(json!([phone_1])));
+    assert_eq!(main[1]["visibility"], or(json!([phone_1])));
+    assert_eq!(main[3]["tabs"][0]["visibility"], or(json!([phone_1])));
+    assert_eq!(main[3]["tabs"][0]["blocks"][0]["visibility"], or(json!([phone_1])));
+    // Колонки и сортировка списка по скрытому полю дочернего объекта.
+    let contacts = &seen["layout"]["page"]["regions"]["side"][0];
+    assert_eq!(contacts["columns"], json!(["name", "email"]));
+    assert_eq!(contacts["sort"], "created_date");
+    assert_eq!(saved["layout"]["page"]["regions"]["side"][0]["sort"], "-title");
+
+    // Все колонки скрыты — стандартный набор; скрытое поле-ссылка дочернего объекта убирает список.
+    set_fields(&u, &role, "contact", json!({ "email": "none" })).await;
+    let only_hidden = json!({ "page": { "template": "one_column", "regions": { "main": [
+        { "type": "related_list", "object": "contact", "field": "account_id", "columns": ["title", "email"] },
+        { "type": "related_list", "object": "opportunity", "field": "account_id" },
+    ] } } });
+    u.ok("root", "PUT", path, Some(only_hidden)).await;
+    let seen = u.ok("dana", "GET", path, None).await;
+    assert_eq!(seen["layout"]["page"]["regions"]["main"][0]["columns"], Value::Null);
+    assert_eq!(seen["layout"]["page"]["regions"]["main"][0]["sort"], "created_date");
+    set_fields(&u, &role, "opportunity", json!({ "account_id": "none" })).await;
+    assert_eq!(outline(&u.ok("dana", "GET", path, None).await["layout"]), "main: L(contact.account_id)");
+    assert_eq!(outline(&u.ok("root", "GET", path, None).await["layout"]),
+        "main: L(contact.account_id) L(opportunity.account_id)");
+
+    // Стандартная форма — без изменений.
+    u.ok("root", "DELETE", path, None).await;
+    assert_eq!(u.ok("dana", "GET", path, None).await, json!({ "layout": null }));
+}
+
+/// Tags и Kind записи gizmo глазами администратора.
+async fn gizmo_choices(u: &Users, id: String) -> (Value, Value) {
+    let record = u.ok("root", "GET", &format!("records/gizmo/{id}"), None).await;
+    (record["tags"].clone(), record["kind"].clone())
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn closed_picklists_get_their_defaults_on_create(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    // Kind зависит от флажка Active (по умолчанию снят): при true — только Alpha, при false — только Beta.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)").execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "UPDATE crm.field SET controlling_field = 'active'
+          WHERE object_rel = 'crm.gizmo'::regclass AND column_name = 'kind'",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO crm.picklist_dependency
+         VALUES ('crm.gizmo', 'kind', 'true', 'a'), ('crm.gizmo', 'kind', 'false', 'b')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    u.ok("root", "PUT", "objects/gizmo/fields/kind/picklist-values",
+        Some(json!([{ "value": "a", "label": "Alpha", "default": true }, { "value": "b", "label": "Beta" }]))).await;
+    // Tags — мультипиклист с умолчанием Beta (фикстура).
+    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full() })).await;
+    let defaults_off = (json!(["b"]), Value::Null);
+    let defaults_on = (json!(["b"]), json!("a"));
+
+    for (tags, kind) in [("none", "read"), ("read", "none")] {
+        set_fields(&u, &role, "gizmo", json!({ "tags": tags, "kind": kind })).await;
+        // POST: умолчание ставится; зависимому — только разрешённое управляющим полем.
+        let created = u.ok("dana", "POST", "records/gizmo", Some(json!({ "name": "Post" }))).await;
+        assert_eq!(gizmo_choices(&u, created["id"].as_str().unwrap().to_string()).await, defaults_off, "{tags} {kind}");
+        let created = u.ok("dana", "POST", "records/gizmo", Some(json!({ "name": "Post on", "active": true }))).await;
+        assert_eq!(gizmo_choices(&u, created["id"].as_str().unwrap().to_string()).await, defaults_on, "{tags} {kind}");
+        let read = if tags == "read" { "tags" } else { "kind" };
+        assert!(has_key(&created, read) && !has_key(&created, if read == "tags" { "kind" } else { "tags" }));
+        // Присланное значение закрытого поля — по-прежнему отказ.
+        let code = if tags == "none" { "unknown_field" } else { "read_only_field" };
+        u.refused("dana", "POST", "records/gizmo", Some(json!({ "name": "X", "tags": ["a"] })), code).await;
+
+        // Пачка и импорт.
+        let records = json!([{ "name": "B" }, { "name": "B on", "active": true }]);
+        let results = batch(&u, "dana", "gizmo", false, records).await;
+        assert_eq!(gizmo_choices(&u, results[0]["id"].as_str().unwrap().to_string()).await, defaults_off);
+        assert_eq!(gizmo_choices(&u, results[1]["id"].as_str().unwrap().to_string()).await, defaults_on);
+        let rows = json!([{ "name": "I" }, { "name": "I on", "active": "yes" }]);
+        let results = import(&u, "dana", "gizmo", "insert", rows).await;
+        assert_eq!(gizmo_choices(&u, results[0]["id"].as_str().unwrap().to_string()).await, defaults_off);
+        assert_eq!(gizmo_choices(&u, results[1]["id"].as_str().unwrap().to_string()).await, defaults_on);
+
+        // Правка умолчаний не ставит.
+        let id = u.create("root", "gizmo", json!({ "name": "Bare" })).await;
+        u.ok("dana", "PATCH", &format!("records/gizmo/{id}"), Some(json!({ "code": "x" }))).await;
+        assert_eq!(gizmo_choices(&u, id).await, (Value::Null, Value::Null));
+    }
+
+    // Открытое поле — как раньше: умолчание ставит форма или импорт, а не пачка.
+    set_fields(&u, &role, "gizmo", json!({ "tags": "edit", "kind": "edit" })).await;
+    let id = u.create("dana", "gizmo", json!({ "name": "Open", "active": true })).await;
+    assert_eq!(gizmo_choices(&u, id).await, (Value::Null, Value::Null));
+    let results = import(&u, "dana", "gizmo", "insert", json!([{ "name": "Open import", "active": "yes" }])).await;
+    assert_eq!(gizmo_choices(&u, results[0]["id"].as_str().unwrap().to_string()).await, defaults_on);
+    // Администратору — как раньше.
+    let id = u.create("root", "gizmo", json!({ "name": "Admin", "active": true })).await;
+    assert_eq!(gizmo_choices(&u, id).await, (Value::Null, Value::Null));
 }
