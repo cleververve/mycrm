@@ -48,7 +48,7 @@ module.exports = (b) => {
     // Удержанная клавиша на сфокусированном элементе: нажатие, пауза до автоповтора, повторы, отпускание.
     // Ловит кнопки, на которые после действия переходит фокус (Add → Remove новой строки → …).
     async holdKey(key = 'Enter', { delayMs = 500, repeats = 30, everyMs = 33 } = {}) {
-      const codes = { Enter: [13, '\r'], ' ': [32, ' '] };
+      const codes = { Enter: [13, '\r'], ' ': [32, ' '], Tab: [9, ''] };
       const [vk, text] = codes[key] ?? [0, ''];
       const ev = { key, code: key === ' ' ? 'Space' : key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, text, unmodifiedText: text };
       await b.send('Input.dispatchKeyEvent', { type: 'keyDown', ...ev });
