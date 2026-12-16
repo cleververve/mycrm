@@ -2,9 +2,20 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { api, type RecordShare, type ShareAccess } from '../api';
-import { useAsync } from '../hooks';
 import { USER_OBJECT } from '../lib/access';
-import { NO_SHARES, SHARE_ACCESS_OPTIONS, canShareWith, shareProblem, withShare, withoutShare } from '../lib/sharing';
+import { formatDateTime } from '../lib/fields';
+import {
+  NO_SHARES,
+  SHARE_ACCESS_OPTIONS,
+  afterShareError,
+  canShareWith,
+  focusAfterRemove,
+  shareProblem,
+  sharedByName,
+  withShare,
+  withoutShare,
+  type ShareAction,
+} from '../lib/sharing';
 import { ErrorBanner } from './ErrorBanner';
 import { LookupInput } from './LookupInput';
 
@@ -21,42 +32,92 @@ interface Props {
 /** Ключ строки добавления в наборе занятых строк: Id пользователей с ним не совпадают. */
 const NEW_ROW = '';
 
+/** Перечень после ответа сервера. */
+type Update = (current: RecordShare[]) => RecordShare[];
+
+/** Куда перевести фокус после действия: на Remove пользователя или (`null`) в поиск пользователя. */
+type FocusTarget = { remove: string | null };
+
+const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
+
 /** Панель «Sharing» карточки записи: кому запись открыта вручную (docs/record-sharing.md). */
 export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
-  const loaded = useAsync((signal) => api.listShares(object, recordId, signal), [object, recordId]);
+  /** Перечень; `null` — ещё не загружен или не загрузился. */
+  const [shares, setShares] = useState<RecordShare[] | null>(null);
+  const [loadError, setLoadError] = useState<Error | null>(null);
+  /** Растёт, когда перечень надо перечитать. */
+  const [version, setVersion] = useState(0);
   /** Строки, по которым идёт запрос: Id пользователей и `NEW_ROW`. */
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
+  /** Уровни, которые ждут ответа сервера: выбор строки показывает их, а не прежние. */
+  const [expected, setExpected] = useState<ReadonlyMap<string, ShareAccess>>(() => new Map());
   const [error, setError] = useState<Error | null>(null);
   const [userId, setUserId] = useState('');
   const [userName, setUserName] = useState('');
   const [access, setAccess] = useState<ShareAccess>('read');
+  const [focusTo, setFocusTo] = useState<FocusTarget | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const idBase = useId();
+  const titleId = `${idBase}-title`;
+  const userFieldId = `${idBase}-user`;
+  const problemId = `${idBase}-problem`;
+  const removeId = (user: string) => `${idBase}-remove-${user}`;
 
   // Открытая панель забирает фокус: с кнопки Sharing клавиатура попадает сразу сюда.
   useEffect(() => headingRef.current?.focus(), []);
 
-  const shares = loaded.data ?? [];
-  const ownerId = owner?.id ?? null;
-  /**
-   * Перечень с учётом всех пришедших ответов: два ответа подряд, без перерисовки между
-   * ними, иначе применились бы к одному и тому же `loaded.data` и первый потерялся бы.
-   */
-  const latest = useRef(shares);
-  latest.current = shares;
+  useEffect(() => {
+    const controller = new AbortController();
+    api.listShares(object, recordId, controller.signal).then(
+      (list) => {
+        if (controller.signal.aborted) return;
+        setShares(list);
+        setLoadError(null);
+      },
+      (e: unknown) => {
+        if (controller.signal.aborted) return;
+        // Перечитали, а записи уже нет или она больше не видна — ошибка вместо перечня.
+        setShares(null);
+        setLoadError(toError(e));
+      },
+    );
+    return () => controller.abort();
+  }, [object, recordId, version]);
 
-  /** Запрос по одной строке: пока он идёт, строка заблокирована; ответ сразу меняет перечень. */
-  const run = async (row: string, action: () => Promise<(current: RecordShare[]) => RecordShare[]>) => {
+  // Нажатая кнопка на время запроса заблокирована или вовсе ушла вместе со строкой, и фокус
+  // потерялся бы; он переходит туда, где с панелью продолжают работать. Недоступное пропускается.
+  useEffect(() => {
+    if (focusTo === null) return;
+    setFocusTo(null);
+    const candidates = [
+      focusTo.remove === null ? null : document.getElementById(removeId(focusTo.remove)),
+      document.getElementById(userFieldId),
+      headingRef.current,
+    ];
+    candidates.find((el) => el !== null && !el.matches(':disabled'))?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusTo]);
+
+  const list = shares ?? [];
+  const ownerId = owner?.id ?? null;
+
+  /**
+   * Запрос по одной строке: пока он идёт, строка заблокирована; ответ сразу меняет перечень
+   * (обновлением от текущего, так что ответы подряд друг друга не затирают). Итог — `ok` или
+   * что сделано с ошибкой (`afterShareError`).
+   */
+  const run = async (action: ShareAction, row: string, request: () => Promise<Update>) => {
     setPending((current) => new Set(current).add(row));
     setError(null);
     try {
-      const update = await action();
-      latest.current = update(latest.current);
-      loaded.setData(latest.current);
-      return true;
+      const update = await request();
+      setShares((current) => current && update(current));
+      return 'ok';
     } catch (e) {
-      setError(e instanceof Error ? e : new Error(String(e)));
-      return false;
+      const outcome = afterShareError(action, e);
+      if (outcome === 'reload') setVersion((v) => v + 1);
+      else setError(toError(e));
+      return outcome;
     } finally {
       setPending((current) => {
         const next = new Set(current);
@@ -66,40 +127,50 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
     }
   };
 
-  const change = (share: RecordShare, level: ShareAccess) =>
-    run(share.user_id, async () => {
+  const change = async (share: RecordShare, level: ShareAccess) => {
+    setExpected((current) => new Map(current).set(share.user_id, level));
+    await run('change', share.user_id, async () => {
       const saved = await api.setShare(object, recordId, share.user_id, level);
       return (current) => withShare(current, saved);
     });
+    setExpected((current) => {
+      const next = new Map(current);
+      next.delete(share.user_id);
+      return next;
+    });
+  };
 
-  const remove = (share: RecordShare) =>
-    run(share.user_id, async () => {
+  const remove = async (share: RecordShare) => {
+    const neighbour = focusAfterRemove(list, share.user_id);
+    const outcome = await run('remove', share.user_id, async () => {
       await api.removeShare(object, recordId, share.user_id);
       return (current) => withoutShare(current, share.user_id);
     });
+    // Перечень перечитывается — строка, скорее всего, уйдёт и так.
+    if (outcome !== 'show') setFocusTo({ remove: neighbour });
+  };
 
   const add = async () => {
-    const done = await run(NEW_ROW, async () => {
+    const outcome = await run('add', NEW_ROW, async () => {
       const saved = await api.setShare(object, recordId, userId, access);
       return (current) => withShare(current, saved);
     });
-    if (done) {
+    if (outcome === 'ok') {
       setUserId('');
       setUserName('');
+      setFocusTo({ remove: null });
     }
   };
 
   const adding = pending.has(NEW_ROW);
-  const problem = shareProblem(userId, ownerId, shares);
-  const userFieldId = `${idBase}-user`;
-  const problemId = `${idBase}-problem`;
+  const problem = shareProblem(userId, ownerId, list);
 
   return (
     <>
-      <ErrorBanner error={loaded.error ?? error} />
-      <section className="card record-sharing" id={id} aria-label="Sharing">
+      <ErrorBanner error={loadError ?? error} />
+      <section className="card record-sharing" id={id} aria-labelledby={titleId}>
         <div className="related-header">
-          <h2 ref={headingRef} tabIndex={-1}>
+          <h2 id={titleId} ref={headingRef} tabIndex={-1}>
             Sharing
           </h2>
           <button type="button" className="button" aria-label="Close sharing" onClick={onClose}>
@@ -117,14 +188,15 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
             <Link to={`/o/${USER_OBJECT}/${owner.id}`}>{owner.name}</Link>
           )}
         </p>
-        {loaded.data === null ? (
-          !loaded.error && <p className="hint">Loading…</p>
+        {shares === null ? (
+          !loadError && <p className="hint">Loading…</p>
         ) : (
           <table className="plain">
             <thead>
               <tr>
                 <th>User</th>
                 <th>Access</th>
+                <th>Shared by</th>
                 <th>
                   <span className="visually-hidden">Actions</span>
                 </th>
@@ -133,7 +205,7 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
             <tbody>
               {shares.length === 0 ? (
                 <tr>
-                  <td colSpan={3} className="hint">
+                  <td colSpan={4} className="hint">
                     {NO_SHARES}
                   </td>
                 </tr>
@@ -148,7 +220,7 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
                       <td>
                         <select
                           aria-label={`Access for ${share.user_name}`}
-                          value={share.access}
+                          value={expected.get(share.user_id) ?? share.access}
                           disabled={busy}
                           onChange={(e) => change(share, e.target.value as ShareAccess)}
                         >
@@ -159,9 +231,14 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
                           ))}
                         </select>
                       </td>
+                      <td>
+                        {sharedByName(share)}{' '}
+                        <span className="hint">{formatDateTime(share.created_date)}</span>
+                      </td>
                       <td className="row-actions">
                         <button
                           type="button"
+                          id={removeId(share.user_id)}
                           aria-label={`Remove ${share.user_name}`}
                           disabled={busy}
                           onClick={() => remove(share)}
@@ -178,6 +255,7 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
               <tr className="sharing-add">
                 <td>
                   <fieldset disabled={adding}>
+                    <legend className="visually-hidden">Share with a user</legend>
                     <LookupInput
                       id={userFieldId}
                       object={USER_OBJECT}
@@ -207,10 +285,11 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
                     ))}
                   </select>
                 </td>
+                <td />
                 <td className="row-actions">
                   <button
                     type="button"
-                    disabled={adding || !canShareWith(userId, ownerId, shares)}
+                    disabled={adding || !canShareWith(userId, ownerId, list)}
                     aria-describedby={problem === null ? undefined : problemId}
                     onClick={add}
                   >
@@ -220,7 +299,7 @@ export function RecordSharing({ object, recordId, owner, onClose, id }: Props) {
               </tr>
               {problem !== null && (
                 <tr>
-                  <td colSpan={3} className="hint" id={problemId}>
+                  <td colSpan={4} className="hint" id={problemId}>
                     {problem}
                   </td>
                 </tr>

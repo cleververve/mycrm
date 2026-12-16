@@ -69,6 +69,7 @@ import {
 } from "../lib/page";
 import { listKey } from "../lib/relatedLists";
 import { formErrors, withoutFieldError } from "../lib/rules";
+import { canShareRecord, ownerOf } from "../lib/sharing";
 
 /** Параметр адреса с открытыми вкладками: `?tab=details,billing`. */
 const TAB_PARAM = "tab";
@@ -167,14 +168,6 @@ interface ViewProps {
   onSaved: (record: RecordData, names: NameMap) => void;
 }
 
-/** Владелец записи для панели «Sharing»: название — из уже загруженных названий ссылок карточки. */
-const ownerOf = (record: RecordData, names: NameMap) => {
-  const id = record.owner_id;
-  return typeof id === "string" && id !== ""
-    ? { id, name: names[id]?.name }
-    : null;
-};
-
 /** Id вкладки и её панели в DOM: id вкладок уникальны на всей странице. */
 const tabElementId = (id: string) => `record-tab-${id}`;
 const panelElementId = (id: string) => `record-tabpanel-${id}`;
@@ -232,8 +225,7 @@ function RecordView({
   const converted = isConvertedLead(object, record);
   const canEdit = record?._access?.edit === true && !converted;
   const canDelete = record?._access?.delete === true && !ownUser;
-  // Ключа `share` нет в ответах сервера до MC-15 — это то же, что «нельзя».
-  const canShare = record?._access?.share === true;
+  const canShare = canShareRecord(record?._access);
   const editable = withoutOwnAccess(
     formFields(describe, record === null),
     ownUser,
@@ -679,7 +671,12 @@ function RecordView({
                 {canDelete && (
                   <button
                     type="button"
-                    onClick={() => setConfirmingDelete(true)}
+                    onClick={() => {
+                      setConfirmingDelete(true);
+                      // Кнопка Sharing на время подтверждения уходит, и закрытой панели
+                      // некуда было бы вернуть фокус.
+                      setSharing(false);
+                    }}
                   >
                     Delete
                   </button>

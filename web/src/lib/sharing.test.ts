@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
 
-import type { RecordShare, ShareAccess } from '../api';
+import { ApiError, type RecordData, type RecordShare, type ShareAccess } from '../api';
 import {
   NO_SHARES,
   SHARE_ACCESS_OPTIONS,
+  afterShareError,
+  canShareRecord,
   canShareWith,
   compareShares,
+  focusAfterRemove,
+  ownerOf,
   shareProblem,
+  sharedByName,
   withShare,
   withoutShare,
 } from './sharing';
@@ -19,7 +24,9 @@ const share = (user_id: string, user_name: string, access: ShareAccess = 'read')
   created_by_name: 'Olga',
   created_date: '2026-12-16T10:00:00Z',
 });
-const ids = (shares: RecordShare[]) => shares.map((s) => s.user_id);
+const ids = (shares: readonly RecordShare[]) => shares.map((s) => s.user_id);
+/** Перечень, который нельзя поменять на месте: перечень панели — состояние React. */
+const frozen = (...shares: RecordShare[]) => Object.freeze(shares.map((s) => Object.freeze({ ...s })));
 
 const ANNA = share('U1', 'Anna');
 const DANA = share('U2', 'Dana');
@@ -45,10 +52,10 @@ describe('sharing', () => {
   });
 
   it('inserts a new share in name order', () => {
-    expect(ids(withShare([], DANA))).toEqual(['U2']);
-    expect(ids(withShare([DANA, MIKE], ANNA))).toEqual(['U1', 'U2', 'U3']);
-    expect(ids(withShare([ANNA, MIKE], DANA))).toEqual(['U1', 'U2', 'U3']);
-    expect(ids(withShare([ANNA, DANA], MIKE))).toEqual(['U1', 'U2', 'U3']);
+    expect(ids(withShare(frozen(), DANA))).toEqual(['U2']);
+    expect(ids(withShare(frozen(DANA, MIKE), ANNA))).toEqual(['U1', 'U2', 'U3']);
+    expect(ids(withShare(frozen(ANNA, MIKE), DANA))).toEqual(['U1', 'U2', 'U3']);
+    expect(ids(withShare(frozen(ANNA, DANA), MIKE))).toEqual(['U1', 'U2', 'U3']);
     // Тёзки — по Id.
     expect(ids(withShare([share('U1', 'Dana'), share('U3', 'Dana')], share('U2', 'Dana')))).toEqual(['U1', 'U2', 'U3']);
   });
@@ -59,19 +66,21 @@ describe('sharing', () => {
   });
 
   it('replaces the share of a user already in the list in place', () => {
-    const before = [ANNA, DANA, MIKE];
+    const before = frozen(ANNA, DANA, MIKE);
     const changed = share('U2', 'Dana', 'edit');
     const after = withShare(before, changed);
     expect(ids(after)).toEqual(['U1', 'U2', 'U3']);
     expect(after[1]).toBe(changed);
-    expect(DANA.access).toBe('read');
+    expect(before[1]?.access).toBe('read');
     // Имя пользователя успели поменять — строка всё равно остаётся на месте.
     expect(ids(withShare(before, share('U1', 'Zoe', 'edit')))).toEqual(['U1', 'U2', 'U3']);
   });
 
   it('removes the share of a user', () => {
-    expect(ids(withoutShare([ANNA, DANA, MIKE], 'U2'))).toEqual(['U1', 'U3']);
-    expect(ids(withoutShare([ANNA], 'U9'))).toEqual(['U1']);
+    const before = frozen(ANNA, DANA, MIKE);
+    expect(ids(withoutShare(before, 'U2'))).toEqual(['U1', 'U3']);
+    expect(ids(before)).toEqual(['U1', 'U2', 'U3']);
+    expect(ids(withoutShare(frozen(ANNA), 'U9'))).toEqual(['U1']);
   });
 
   it('explains why the chosen user cannot be added', () => {
@@ -89,5 +98,50 @@ describe('sharing', () => {
     expect(canShareWith('U1', 'U0', [ANNA])).toBe(false);
     expect(canShareWith('U2', 'U0', [ANNA])).toBe(true);
     expect(canShareWith('U2', null, [])).toBe(true);
+  });
+
+  it('lets manage the list only when the server says so', () => {
+    expect(canShareRecord({ read: true, edit: true, delete: true, share: true })).toBe(true);
+    expect(canShareRecord({ read: true, edit: true, delete: true, share: false })).toBe(false);
+    // Ответ сервера до MC-15: ключа нет.
+    expect(canShareRecord({ read: true, edit: true, delete: true })).toBe(false);
+    expect(canShareRecord(undefined)).toBe(false);
+  });
+
+  it('takes the owner and their name from the names the record page has loaded', () => {
+    const record = (owner_id: unknown) => ({ id: 'R1', name: 'Acme', owner_id }) as RecordData;
+    const names = { U0: { name: 'Olga', object: 'app_user' } };
+    expect(ownerOf(record('U0'), names)).toEqual({ id: 'U0', name: 'Olga' });
+    // Названия нет, если пользователь в корзине.
+    expect(ownerOf(record('U7'), names)).toEqual({ id: 'U7', name: undefined });
+    expect(ownerOf(record(''), names)).toBeNull();
+    expect(ownerOf(record(null), names)).toBeNull();
+    expect(ownerOf({ id: 'R1', name: 'Acme' }, names)).toBeNull();
+  });
+
+  it('shows who shared the record, or a dash when they are gone', () => {
+    expect(sharedByName(DANA)).toBe('Olga');
+    expect(sharedByName({ ...DANA, created_by_id: null, created_by_name: null })).toBe('—');
+  });
+
+  it('reloads the list when the access to remove is already gone, shows other errors', () => {
+    const error = (status: number) => new ApiError(status, 'x', 'Failed', null);
+    expect(afterShareError('remove', error(404))).toBe('reload');
+    expect(afterShareError('remove', error(403))).toBe('show');
+    expect(afterShareError('change', error(404))).toBe('show');
+    expect(afterShareError('add', error(404))).toBe('show');
+    // Сеть, а не ответ сервера.
+    expect(afterShareError('remove', new TypeError('Failed to fetch'))).toBe('show');
+    // Перечитывать — только по ответу сервера, а не по чему угодно с полем status.
+    expect(afterShareError('remove', Object.assign(new Error('Not found'), { status: 404 }))).toBe('show');
+  });
+
+  it('moves the focus to the next Remove after removing a share, else to the previous one', () => {
+    const list = frozen(ANNA, DANA, MIKE);
+    expect(focusAfterRemove(list, 'U1')).toBe('U2');
+    expect(focusAfterRemove(list, 'U2')).toBe('U3');
+    expect(focusAfterRemove(list, 'U3')).toBe('U2');
+    expect(focusAfterRemove(frozen(DANA), 'U2')).toBeNull();
+    expect(focusAfterRemove(list, 'U9')).toBeNull();
   });
 });

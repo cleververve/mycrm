@@ -1,4 +1,4 @@
-import type { RecordShare, ShareAccess } from '../api';
+import { ApiError, type NameMap, type RecordAccess, type RecordData, type RecordShare, type ShareAccess } from '../api';
 
 // Ручное расшаривание записи (docs/record-sharing.md): перечень пользователей, которым
 // запись открыта, на карточке записи.
@@ -12,7 +12,10 @@ export const SHARE_ACCESS_OPTIONS: { value: ShareAccess; label: string }[] = [
 /** Что показывает панель, когда запись никому не открыта. */
 export const NO_SHARES = 'This record is not shared with anyone.';
 
-/** Порядок перечня, как у сервера: по имени пользователя; одинаковые имена — по Id. */
+/**
+ * Порядок перечня: по имени пользователя, как отдаёт сервер; у тёзок — по Id, чтобы новая
+ * строка вставала всегда на одно и то же место.
+ */
 export function compareShares(a: RecordShare, b: RecordShare): number {
   return a.user_name.localeCompare(b.user_name) || (a.user_id < b.user_id ? -1 : a.user_id > b.user_id ? 1 : 0);
 }
@@ -21,7 +24,7 @@ export function compareShares(a: RecordShare, b: RecordShare): number {
  * Перечень после ответа сервера на `PUT`: строка пользователя заменяется на месте, новая
  * встаёт по имени. Остальные строки не переставляются — их порядок задал сервер.
  */
-export function withShare(shares: RecordShare[], share: RecordShare): RecordShare[] {
+export function withShare(shares: readonly RecordShare[], share: RecordShare): RecordShare[] {
   if (shares.some((s) => s.user_id === share.user_id)) {
     return shares.map((s) => (s.user_id === share.user_id ? share : s));
   }
@@ -30,7 +33,7 @@ export function withShare(shares: RecordShare[], share: RecordShare): RecordShar
 }
 
 /** Перечень после снятия доступа с пользователя. */
-export function withoutShare(shares: RecordShare[], userId: string): RecordShare[] {
+export function withoutShare(shares: readonly RecordShare[], userId: string): RecordShare[] {
   return shares.filter((s) => s.user_id !== userId);
 }
 
@@ -39,13 +42,54 @@ export function withoutShare(shares: RecordShare[], userId: string): RecordShare
  * или уже в перечне (тогда меняют его уровень в таблице). `null` — препятствий нет или
  * никто не выбран (пустой Id не совпадает ни с владельцем, ни со строкой перечня).
  */
-export function shareProblem(userId: string, ownerId: string | null, shares: RecordShare[]): string | null {
+export function shareProblem(userId: string, ownerId: string | null, shares: readonly RecordShare[]): string | null {
   if (userId === ownerId) return 'This user owns the record.';
   if (shares.some((s) => s.user_id === userId)) return 'This user already has access: change it in the table above.';
   return null;
 }
 
 /** Можно ли нажать Share: пользователь выбран, он не владелец и его ещё нет в перечне. */
-export function canShareWith(userId: string, ownerId: string | null, shares: RecordShare[]): boolean {
+export function canShareWith(userId: string, ownerId: string | null, shares: readonly RecordShare[]): boolean {
   return userId !== '' && shareProblem(userId, ownerId, shares) === null;
+}
+
+/**
+ * Вправе ли пользователь вести перечень записи. В ответах сервера до MC-15 ключа `share`
+ * нет — это то же, что «нельзя».
+ */
+export function canShareRecord(access: RecordAccess | undefined): boolean {
+  return access?.share === true;
+}
+
+/** Владелец записи для панели «Sharing»: название — из уже загруженных названий ссылок карточки. */
+export function ownerOf(record: RecordData, names: NameMap): { id: string; name: string | undefined } | null {
+  const id = record.owner_id;
+  return typeof id === 'string' && id !== '' ? { id, name: names[id]?.name } : null;
+}
+
+/** Кто открыл запись; его уже нет — прочерк. */
+export function sharedByName(share: RecordShare): string {
+  return share.created_by_name ?? '—';
+}
+
+/** Действие панели «Sharing» над строкой перечня. */
+export type ShareAction = 'add' | 'change' | 'remove';
+
+/**
+ * Что делать с ошибкой действия: `reload` — перечитать перечень, `show` — показать ошибку.
+ * `404` на снятии доступа значит, что доступа уже нет (его сняли в другом месте) или нет самой
+ * записи: перечитанный перечень покажет первое без строки, а второе — своей ошибкой.
+ */
+export function afterShareError(action: ShareAction, error: unknown): 'reload' | 'show' {
+  return action === 'remove' && error instanceof ApiError && error.status === 404 ? 'reload' : 'show';
+}
+
+/**
+ * Чей Remove получает фокус после снятия доступа с пользователя: следующей строки, иначе
+ * предыдущей; `null` — строк больше нет (фокус уходит в поиск пользователя).
+ */
+export function focusAfterRemove(shares: readonly RecordShare[], userId: string): string | null {
+  const at = shares.findIndex((s) => s.user_id === userId);
+  if (at === -1) return null;
+  return (shares[at + 1] ?? shares[at - 1])?.user_id ?? null;
 }
