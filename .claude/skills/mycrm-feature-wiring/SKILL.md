@@ -35,6 +35,26 @@ description: Куда и как встраивать новую функцию m
   глубина 10), кэш триггеров и правил объекта, системный доступ, часовой пояс. Импорт — один `Run` на пачку
   запроса; подпачка режется на повторе Id/ключа и перед ссылкой на запись, создаваемую выше в подпачке.
 
+## Права на поля (MC-14, `docs/field-permissions.md`)
+
+- Поле без строки в `crm.field_permission` для роли скрыто; всегда открытые — `crm.field_is_open` (0029).
+  Миграция, добавляющая стандартное поле, сама раздаёт на него права ролям, иначе его никто не увидит.
+- Всё о правах на поля — через `Access` (`access.rs`): `field_access`/`field_hidden`/`hidden_fields`,
+  `record_json(object)` — JSON записи псевдонима `t` без скрытых ключей (любая выдача записи пользователю —
+  через него, не голым `to_jsonb(t)`), `without_hidden_fields(object, error)` — ошибка для пользователя без
+  скрытого поля и с общим текстом (текст администратора — `ApiError::authored` — не заменяется). Системный
+  `Access` (`Run::system_access`) и администратор скрытых полей не имеют.
+- `Source::new(obj, access)`: скрытое поле (своё, путь через скрытую ссылку, поле связанной записи) для
+  `column()` неизвестно — фильтр, сортировка и `include` отказывают `unknown_field` сами. Доверенный разбор
+  (скрытые условия общего представления) — только под стражем `source.trusted()`.
+- Запись: `writable_columns(obj, Some(access), body)` в `prepare` — по телу пользователя; второй вызов в
+  `write` с `None` — по природе поля (триггер вправе ставить закрытое). Ошибки путей мимо пачки (удаление,
+  восстановление, конвертация) чистить `without_hidden_fields` самому; ошибку вложенного `db.*` скрипту —
+  `with_generic_text` (код и поле остаются).
+- Новое место, где имя или значение поля уходит не-администратору (описание, форма, представление, поиск,
+  история, текст ошибки), — тест с ролью, у которой поле `none`: образцы — `hidden_and_read_only_fields_in_records`,
+  `errors_do_not_name_hidden_fields` в `server/tests/api.rs`.
+
 ## Ответ и ошибки
 
 - Несколько ошибок разом: `ApiError::several(code, Vec<FieldError>)` → `error.errors[{message, field}]`,
@@ -76,7 +96,7 @@ description: Куда и как встраивать новую функцию m
 - Растущая таблица с FK на `crm.field`/`crm.object_type`/пользователя — индекс под каждый FK (каскад
   `drop_field` иначе сканирует её целиком под ACCESS EXCLUSIVE).
 - Новый тип блока формы (образец `history`, MC-5): сервер — `layouts.rs` (`Block`, `PageCheck`,
-  `hide_unreadable`, предел списков), SQL — `page_condition_fields`, клиент — все разборы `block.type` в
+  `hide_unavailable`, предел списков), SQL — `page_condition_fields`, клиент — все разборы `block.type` в
   `web/src/lib/page.ts` (`storedContent`, `withoutUnknown`, `shownPage`, `pageProblem`…) и `LayoutPage.tsx`.
   Сервер сам кладёт блок только на СОХРАНЁННУЮ форму; стандартную (`layout: null`) строит `standardPage`.
 - Новая таблица, которая упоминает поля (условия, место показа), — блокировать удаление поля:
@@ -105,6 +125,9 @@ description: Куда и как встраивать новую функцию m
   фикстура `gizmo(&u)` (все типы полей), `add_trigger(&u, obj, label, "before insert,update", src)`,
   `add_rule`, `rule_errors`, `import`, `row_error`.
 - Новый свой объект роли «Standard User» недоступен (403): `u.give_role("dana", "…", json!({"gizmo": full()}))`.
+  `give_role` заодно открывает роли (`open_fields`) все настраиваемые поля читаемых объектов — но только те,
+  что есть на момент вызова: поле, созданное позже, для не-администратора скрыто (MC-14) — `u.open_fields(role)`
+  ещё раз либо `set_fields`; уровни — `field_level`, роль пользователя — `role_of`.
 - Триггеры в тесте, создающие записи друг друга, упираются в глубину 10 («triggers call each other more
   than 10 levels deep») — разрывать условием.
 - «Сегодня в поясе клиента» — пояса Киритимати и Паго-Паго, приём в глобальном скилле `rust-postgres-gotchas`
