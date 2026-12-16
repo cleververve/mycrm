@@ -29,6 +29,7 @@ import { FieldValue } from "../components/FieldValue";
 import { HistoryList } from "../components/HistoryList";
 import { RecordSharing } from "../components/RecordSharing";
 import { RelatedList } from "../components/RelatedLists";
+import { RoleAssignments } from "../components/RoleAssignments";
 import { RolePermissions } from "../components/RolePermissions";
 import { useAsync } from "../hooks";
 import {
@@ -68,6 +69,7 @@ import {
   type ShownTabs,
 } from "../lib/page";
 import { listKey } from "../lib/relatedLists";
+import { mainRoleOf } from "../lib/roles";
 import { formErrors, withoutFieldError } from "../lib/rules";
 import { canShareRecord, ownerOf } from "../lib/sharing";
 
@@ -727,9 +729,22 @@ function RecordView({
                 }}
               />
             )}
+            {/* Дополнительные роли — только администратору. В правке панели нет: после
+                сохранения она монтируется заново и перечитывает перечень — новая основная
+                роль из него уходит. */}
+            {object === USER_OBJECT && me?.is_admin && (
+              <RoleAssignments
+                panel="user"
+                recordId={record.id}
+                mainRole={mainRoleOf(record, names)}
+              />
+            )}
             {layoutView}
             {object === ROLE_OBJECT && me?.is_admin && (
-              <RolePermissions roleId={record.id} />
+              <>
+                <RoleAssignments panel="role" recordId={record.id} />
+                <RolePermissions roleId={record.id} />
+              </>
             )}
           </>
         )

@@ -464,6 +464,39 @@ table.plain .check {
   border: 0;
 }
 
+/* Дополнительные роли: панель «Roles» карточки пользователя и «Users» карточки роли. */
+:is(.user-roles, .role-users) h2:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.user-roles .main-role {
+  margin: 0 0 8px;
+}
+
+:is(.user-roles, .role-users) table.plain td.row-actions {
+  width: 1%;
+  white-space: nowrap;
+}
+
+:is(.user-roles, .role-users) table.plain tfoot td {
+  border-top: 1px solid var(--border);
+  border-bottom: 0;
+}
+
+:is(.user-roles, .role-users) table.plain tfoot tr + tr td {
+  border-top: 0;
+  padding-top: 0;
+}
+
+/* Поиск блокируется целиком, пока идёт запрос. */
+:is(.user-roles, .role-users) fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
 /* Поля объекта в карточке роли: вложенная таблица под строкой объекта. */
 .role-permissions .role-fields-row > td {
   padding: 4px 10px 12px 28px;

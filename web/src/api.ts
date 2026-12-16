@@ -104,6 +104,24 @@ export interface RolePermissionsInput {
   fields?: Record<string, Record<string, 'read' | 'edit'>>;
 }
 
+/**
+ * Роль пользователя в перечне ролей пользователя или пользователей роли (docs/user-roles.md).
+ * У основной роли (`main`, только в перечне пользователей роли) автора и даты нет.
+ */
+export interface RoleAssignment {
+  user_id: string;
+  user_name: string;
+  role_id: string;
+  role_name: string;
+  /** Основная роль пользователя (поле «Role»), а не дополнительная. */
+  main: boolean;
+  /** Кто назначил роль; `null` у основной или если этого пользователя уже нет. */
+  created_by_id: string | null;
+  created_by_name: string | null;
+  /** Когда назначили; `null` у основной. */
+  created_date: string | null;
+}
+
 /** Доступ к записям, которыми владеет другой: скрыты, только чтение, чтение и правка. */
 export type Sharing = 'private' | 'read' | 'read_write';
 
@@ -847,6 +865,21 @@ export const api = {
   /** Заменяет права роли на объекты и на поля целиком. */
   replaceRolePermissions: (role: string, body: RolePermissionsInput) =>
     request<RolePermissions>('PUT', `/roles/${enc(role)}/permissions`, body),
+
+  /** Дополнительные роли пользователя, по названию роли (основной здесь нет). */
+  listUserRoles: (user: string, signal?: AbortSignal) =>
+    request<{ roles: RoleAssignment[] }>('GET', `/users/${enc(user)}/roles`, undefined, signal).then((r) => r.roles),
+
+  /** Пользователи роли не из корзины, у кого она основная и у кого дополнительная, по имени. */
+  listRoleUsers: (role: string, signal?: AbortSignal) =>
+    request<{ users: RoleAssignment[] }>('GET', `/roles/${enc(role)}/users`, undefined, signal).then((r) => r.users),
+
+  /** Назначает пользователю дополнительную роль; повтор отдаёт прежнее назначение. */
+  assignRole: (user: string, role: string) =>
+    request<RoleAssignment>('PUT', `/users/${enc(user)}/roles/${enc(role)}`),
+
+  /** Снимает с пользователя дополнительную роль. */
+  unassignRole: (user: string, role: string) => request<void>('DELETE', `/users/${enc(user)}/roles/${enc(role)}`),
 
   listViews: (object: string, signal?: AbortSignal) =>
     request<{ views: ListView[] }>('GET', `/objects/${enc(object)}/views`, undefined, signal).then((r) => r.views),
