@@ -1,5 +1,5 @@
 // Помощники смоука mycrm для сценариев cdp.cjs: const h = require(__dirname_скилла + '/scripts/smoke-lib.cjs')(b);
-// Проверено 2026-12-14 (вкладки формы записи; drag — перетаскивание в редакторе формы).
+// Проверено 2026-12-14 (вкладки формы записи; drag — перетаскивание в редакторе формы), 2026-12-16 (json, ok, relogin, role, user, actions).
 const fs = require('fs');
 const BASE = process.env.MYCRM_WEB || 'http://127.0.0.1:5173';
 
@@ -14,6 +14,39 @@ module.exports = (b) => {
     },
     api: (method, path, body) =>
       b.eval(`fetch(${js('/api' + path)},{method:${js(method)},headers:{'content-type':'application/json'}${body === undefined ? '' : `,body:${js(js(body))}`}}).then(async r=>({status:r.status,body:await r.text()}))`),
+    // Ответ с разобранным телом: {status, body} (body — JSON, текст, если не JSON, или null).
+    async json(method, path, body) {
+      const r = await this.api(method, path, body);
+      let parsed = null;
+      try { parsed = r.body ? JSON.parse(r.body) : null; } catch { parsed = r.body; }
+      return { status: r.status, body: parsed };
+    },
+    // Подготовка данных: тело ответа, а отказ (статус >= 300) — исключение с телом.
+    async ok(method, path, body) {
+      const r = await this.json(method, path, body);
+      if (r.status >= 300) throw new Error(`${method} ${path} -> ${r.status} ${JSON.stringify(r.body)}`);
+      return r.body;
+    },
+    // Другой пользователь в той же вкладке.
+    async relogin(username, password) {
+      await this.api('POST', '/auth/logout');
+      await this.login(username, password);
+    },
+    // Под администратором: роль с правами на объекты ({account: {read, create, edit, delete}}) → id роли.
+    // Новая роль не видит настраиваемых полей (MC-14): fields — {account: {phone: 'edit', fax: 'read'}}.
+    async role(name, permissions, fields) {
+      const role = await this.ok('POST', '/records/role', { name });
+      await this.ok('PUT', `/roles/${role.id}/permissions`, fields ? { permissions, fields } : { permissions });
+      return role.id;
+    },
+    // Под администратором: пользователь роли с паролем → id; extra — например {manager_id}.
+    async user(name, username, roleId, password, extra = {}) {
+      const user = await this.ok('POST', '/records/app_user', { name, username, role_id: roleId, ...extra });
+      await this.ok('PUT', `/users/${user.id}/password`, { password });
+      return user.id;
+    },
+    // Подписи кнопок и ссылок панели действий карточки записи.
+    actions: () => b.eval(`[...document.querySelectorAll('.actions button, .actions a')].map(e=>e.textContent.trim()).join(' | ')`),
     btn: (text) => b.eval(`(()=>{const e=[...document.querySelectorAll('button')].find(e=>e.textContent.trim()===${js(text)}); if(!e) throw new Error('no button '+${js(text)}); e.click();})()`),
     tab: (re) => b.eval(`(()=>{const e=[...document.querySelectorAll('.tab-strip button')].find(e=>${re}.test(e.textContent)); if(!e) throw new Error('no tab '+${js(String(re))}); e.click();})()`),
     tabs: () => b.eval(`[...document.querySelectorAll('.tab-strip button')].map(e=>e.textContent.trim()+'|'+e.getAttribute('aria-selected')).join(' ; ')`),
