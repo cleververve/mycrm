@@ -64,9 +64,21 @@ pub(crate) fn record_not_found(id: &str) -> ApiError {
     ApiError::not_found(format!("record \"{id}\" not found"))
 }
 
-/// Запись не из корзины вместе с ключом `_access`: `{"read", "edit", "delete"}` —
-/// что с ней может делать пользователь. Скрытых от него полей в ней нет. Отбор по
-/// праву чтения — дело вызывающего.
+/// Выражение SQL с ключом `_access` записи псевдонима `t`: `{"read", "edit", "delete",
+/// "share"}` — что с ней может делать пользователь (`share` — вести перечень ручного
+/// доступа, `docs/record-sharing.md`). Одно для карточки и списка.
+fn access_json(access: &Access, obj: &ObjectMeta) -> String {
+    format!(
+        "jsonb_build_object('_access', jsonb_build_object('read', {}, 'edit', {}, 'delete', {}, 'share', {}))",
+        access.condition(&obj.name, Action::Read),
+        access.condition(&obj.name, Action::Edit),
+        access.condition(&obj.name, Action::Delete),
+        access.share_condition(&obj.name),
+    )
+}
+
+/// Запись не из корзины вместе с ключом `_access` (см. [`access_json`]). Скрытых от
+/// пользователя полей в ней нет. Отбор по праву чтения — дело вызывающего.
 async fn fetch_record(
     conn: &mut PgConnection,
     access: &Access,
@@ -74,13 +86,9 @@ async fn fetch_record(
     id: &str,
 ) -> Result<Option<Value>, ApiError> {
     let sql = format!(
-        "SELECT {} || jsonb_build_object('_access', jsonb_build_object(
-                    'read', {}, 'edit', {}, 'delete', {}))
-           FROM {} t WHERE t.id = $1",
+        "SELECT {} || {} FROM {} t WHERE t.id = $1",
         access.record_json(&obj.name),
-        access.condition(&obj.name, Action::Read),
-        access.condition(&obj.name, Action::Edit),
-        access.condition(&obj.name, Action::Delete),
+        access_json(access, obj),
         obj.view()
     );
     Ok(sqlx::query_scalar(AssertSqlSafe(sql))
@@ -505,16 +513,10 @@ impl<'a> Selection<'a> {
         Ok(self)
     }
 
-    /// Добавляет к каждой записи ключ `_access`, как у карточки: `{"read", "edit", "delete"}`.
-    /// Его спрашивает список, в котором записи правятся прямо в ячейках (MC-11).
+    /// Добавляет к каждой записи ключ `_access`, как у карточки: `{"read", "edit", "delete",
+    /// "share"}`. Его спрашивает список, в котором записи правятся прямо в ячейках (MC-11).
     fn with_access(mut self, obj: &ObjectMeta) -> Self {
-        self.output = format!(
-            "{} || jsonb_build_object('_access', jsonb_build_object('read', {}, 'edit', {}, 'delete', {}))",
-            self.output,
-            self.access.condition(&obj.name, Action::Read),
-            self.access.condition(&obj.name, Action::Edit),
-            self.access.condition(&obj.name, Action::Delete),
-        );
+        self.output = format!("{} || {}", self.output, access_json(self.access, obj));
         self
     }
 

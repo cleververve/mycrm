@@ -3962,7 +3962,7 @@ async fn roles_limit_objects(db: PgPool) {
     let role = u.give_role("eve", "Reader", json!({ "account": { "read": true } })).await;
     assert_eq!(u.listed("eve", "account").await, ["Acme"]);
     let record = u.ok("eve", "GET", &acme_path, None).await;
-    assert_eq!(record["_access"], json!({ "read": true, "edit": false, "delete": false }));
+    assert_eq!(record["_access"], json!({ "read": true, "edit": false, "delete": false, "share": false }));
     let described = u.ok("eve", "GET", "objects/account", None).await;
     assert_eq!(
         described["permissions"],
@@ -4057,7 +4057,7 @@ async fn sharing_limits_records(db: PgPool) {
     assert_eq!(u.listed("eve", "account").await, ["Acme", "Globex"]);
     assert_eq!(
         u.ok("eve", "GET", &acme_path, None).await["_access"],
-        json!({ "read": true, "edit": false, "delete": false })
+        json!({ "read": true, "edit": false, "delete": false, "share": false })
     );
     u.refused("eve", "PATCH", &acme_path, phone(), "forbidden").await;
     u.refused("eve", "DELETE", &acme_path, None, "forbidden").await;
@@ -4099,7 +4099,7 @@ async fn sharing_limits_records(db: PgPool) {
 
     // Отданная другому запись перестаёт быть видна прежнему владельцу.
     let given = u.ok("dana", "PATCH", &acme_path, Some(json!({ "owner_id": u.ids["eve"] }))).await;
-    assert_eq!(given["_access"], json!({ "read": false, "edit": false, "delete": false }));
+    assert_eq!(given["_access"], json!({ "read": false, "edit": false, "delete": false, "share": false }));
     u.refused("dana", "GET", &acme_path, None, "not_found").await;
     u.ok("eve", "PATCH", &acme_path, Some(json!({ "owner_id": u.ids["dana"] }))).await;
 
@@ -4164,8 +4164,8 @@ async fn list_tells_what_may_be_done_with_each_record(db: PgPool) {
     assert_eq!(
         access(&body),
         [
-            json!({ "read": true, "edit": false, "delete": false }),
-            json!({ "read": true, "edit": true, "delete": true }),
+            json!({ "read": true, "edit": false, "delete": false, "share": false }),
+            json!({ "read": true, "edit": true, "delete": true, "share": true }),
         ]
     );
     // Вместе с полями связанных записей.
@@ -4201,7 +4201,7 @@ async fn detail_records_follow_the_master(db: PgPool) {
     assert_eq!(u.listed("eve", "opportunity_product").await.len(), 1);
     assert_eq!(
         u.ok("eve", "GET", &first_path, None).await["_access"],
-        json!({ "read": true, "edit": false, "delete": false })
+        json!({ "read": true, "edit": false, "delete": false, "share": false })
     );
     let field = u.refused("eve", "POST", "records/opportunity_product", Some(line(2)), "forbidden").await;
     assert_eq!(field, "opportunity_id");
@@ -6833,7 +6833,7 @@ async fn managers_reach_records_of_their_subordinates(db: PgPool) {
     assert_eq!(listed_sorted(&u, "eve", "account").await, ["Eve Co"]);
     for who in ["boss", "lead"] {
         let record = u.ok(who, "GET", &acme_path, None).await;
-        assert_eq!(record["_access"], json!({ "read": true, "edit": true, "delete": true }), "{who}");
+        assert_eq!(record["_access"], json!({ "read": true, "edit": true, "delete": true, "share": true }), "{who}");
     }
     u.refused("eve", "GET", &acme_path, None, "not_found").await;
     u.refused("dana", "GET", &format!("records/account/{lead_ltd}"), None, "not_found").await;
@@ -6952,14 +6952,14 @@ async fn managers_change_subordinates_records_as_their_role_allows(db: PgPool) {
     // Все видят все записи; меняют и удаляют владелец и его руководители.
     assert_eq!(
         u.ok("eve", "GET", &acme_path, None).await["_access"],
-        json!({ "read": true, "edit": false, "delete": false })
+        json!({ "read": true, "edit": false, "delete": false, "share": false })
     );
     u.refused("eve", "PATCH", &acme_path, phone(), "forbidden").await;
     u.refused("eve", "DELETE", &acme_path, None, "forbidden").await;
     u.refused("dana", "PATCH", &lead_ltd, phone(), "forbidden").await;
     assert_eq!(
         u.ok("lead", "GET", &acme_path, None).await["_access"],
-        json!({ "read": true, "edit": true, "delete": true })
+        json!({ "read": true, "edit": true, "delete": true, "share": true })
     );
     u.ok("lead", "PATCH", &acme_path, phone()).await;
     u.ok("lead", "DELETE", &acme_path, None).await;
@@ -6969,7 +6969,7 @@ async fn managers_change_subordinates_records_as_their_role_allows(db: PgPool) {
     u.give_role("lead", "Reader", json!({ "account": { "read": true } })).await;
     assert_eq!(
         u.ok("lead", "GET", &acme_path, None).await["_access"],
-        json!({ "read": true, "edit": false, "delete": false })
+        json!({ "read": true, "edit": false, "delete": false, "share": true })
     );
     u.refused("lead", "PATCH", &acme_path, phone(), "forbidden").await;
     u.refused("lead", "DELETE", &acme_path, None, "forbidden").await;
@@ -9251,4 +9251,506 @@ async fn saving_a_role_keeps_the_level_of_a_field_that_is_required_for_now(db: P
     assert_eq!(field_level(&u, &role, "gizmo", "qty").await["access"], "read");
     assert_eq!(field_level(&u, &role, "gizmo", "price").await["access"], "edit");
     assert_eq!(field_level(&u, &role, "gizmo", "made").await["access"], "edit");
+}
+
+// ---------------------------------------------------------------------------
+// Ручное расшаривание записи (MC-15, docs/record-sharing.md).
+// ---------------------------------------------------------------------------
+
+/// `PUT /api/records/{object}/{id}/shares/{user}` от имени `who`; ответ — элемент перечня.
+async fn share_record(u: &Users, who: &str, object: &str, id: &str, to: &str, level: &str) -> Value {
+    let path = format!("records/{object}/{id}/shares/{}", u.ids[to]);
+    u.ok(who, "PUT", &path, Some(json!({ "access": level }))).await
+}
+
+/// Перечень записи глазами `who`: `имя:уровень` в порядке ответа.
+async fn shares_of(u: &Users, who: &str, object: &str, id: &str) -> Vec<String> {
+    let answer = u.ok(who, "GET", &format!("records/{object}/{id}/shares"), None).await;
+    answer["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| format!("{}:{}", s["user_name"].as_str().unwrap(), s["access"].as_str().unwrap()))
+        .collect()
+}
+
+/// Строк `crm.record_share` у записи.
+async fn share_rows(db: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM crm.record_share WHERE record_id = $1").bind(id).fetch_one(db).await.unwrap()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn shared_records_open_to_recipients(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "finn"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    let lee = u.create("root", "contact", json!({ "last_name": "Lee", "account_id": acme })).await;
+    track(&u, "account", "phone", true).await;
+    u.ok("dana", "PATCH", &acme_path, Some(json!({ "phone": "1" }))).await;
+    u.refused("eve", "GET", &acme_path, None, "not_found").await;
+
+    // Открыта на чтение: элемент перечня называет получателя и того, кто открыл.
+    let share = share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    assert_eq!(share["user_id"], u.ids["eve"].as_str());
+    assert_eq!(share["user_name"], "eve");
+    assert_eq!(share["access"], "read");
+    assert_eq!(share["created_by_id"], u.ids["dana"].as_str());
+    assert_eq!(share["created_by_name"], "dana");
+    assert!(share["created_date"].is_string(), "{share}");
+    assert_eq!(u.ok("dana", "GET", &format!("{acme_path}/shares"), None).await, json!({ "shares": [share] }));
+
+    // Получатель видит запись везде, где действует доступ к записям; другие — нет.
+    assert_eq!(
+        u.ok("eve", "GET", &acme_path, None).await["_access"],
+        json!({ "read": true, "edit": false, "delete": false, "share": false })
+    );
+    assert_eq!(u.listed("eve", "account").await, ["Acme"]);
+    let body = u.ok("eve", "GET", "records/account?access=true", None).await;
+    assert_eq!(body["records"][0]["_access"], json!({ "read": true, "edit": false, "delete": false, "share": false }));
+    assert_eq!(u.ok("eve", "GET", "records/account?q=acm", None).await["total"], 1);
+    let names = u.ok("eve", "POST", "names", Some(json!({ "ids": [acme] }))).await;
+    assert_eq!(names["names"][&acme]["name"], "Acme");
+    assert_eq!(found(&u, "eve", "acme").await, ["account (1): Acme"]);
+    let history = u.ok("eve", "GET", &format!("{acme_path}/history"), None).await;
+    assert_eq!(history["rows"][0]["event"], "changed", "{history}");
+    let column = u.ok("eve", "GET", "records/contact?include=account_id.name", None).await;
+    assert_eq!(column["records"][0]["account_id.name"], "Acme", "{column}");
+    let by_master = filter_param(json!([{ "field": "account_id.name", "op": "eq", "value": "Acme" }]));
+    assert_eq!(u.ok("eve", "GET", &format!("records/contact?{by_master}"), None).await["total"], 1);
+    u.create("eve", "contact", json!({ "last_name": "Kim", "account_id": acme })).await;
+    // Связанный список: дочерние записи другой записи.
+    let parent = u.create("root", "account", json!({ "name": "Parent" })).await;
+    u.ok("root", "PATCH", &acme_path, Some(json!({ "parent_id": parent }))).await;
+    let children = filter_param(json!([{ "field": "parent_id", "op": "eq", "value": parent }]));
+    assert_eq!(u.ok("eve", "GET", &format!("records/account?{children}"), None).await["total"], 1);
+    for who in ["finn"] {
+        assert_eq!(u.ok(who, "GET", &format!("records/account?{children}"), None).await["total"], 0);
+        assert!(u.listed(who, "account").await.is_empty());
+        assert!(found(&u, who, "acme").await.is_empty());
+        let column = u.ok(who, "GET", &format!("records/contact?include=account_id.name&{by_master}"), None).await;
+        assert_eq!(column["total"], 0, "{column}");
+        u.refused(who, "POST", "records/contact", Some(json!({ "last_name": "X", "account_id": acme })), "invalid_reference")
+            .await;
+    }
+    let lee_path = format!("records/contact/{lee}");
+    assert_eq!(u.ok("eve", "GET", &lee_path, None).await["account_id"], acme.as_str());
+
+    // Чтение не даёт правки и удаления.
+    u.refused("eve", "PATCH", &acme_path, Some(json!({ "phone": "2" })), "forbidden").await;
+    u.refused("eve", "DELETE", &acme_path, None, "forbidden").await;
+
+    // Правка: меняет, но не удаляет; корзина получателю записи не показывает.
+    let share = share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    assert_eq!(share["access"], "edit");
+    assert_eq!(shares_of(&u, "dana", "account", &acme).await, ["eve:edit"]);
+    assert_eq!(
+        u.ok("eve", "GET", &acme_path, None).await["_access"],
+        json!({ "read": true, "edit": true, "delete": false, "share": false })
+    );
+    let saved = u.ok("eve", "PATCH", &acme_path, Some(json!({ "phone": "2" }))).await;
+    assert_eq!(saved["_access"], json!({ "read": true, "edit": true, "delete": false, "share": false }));
+    u.refused("eve", "DELETE", &acme_path, None, "forbidden").await;
+    u.refused("finn", "PATCH", &acme_path, Some(json!({ "phone": "3" })), "not_found").await;
+    u.ok("dana", "DELETE", &acme_path, None).await;
+    assert!(binned(&u, "eve", "?object=account").await.is_empty());
+    assert_eq!(binned(&u, "dana", "?object=account").await, ["Acme"]);
+    u.refused("eve", "POST", &format!("{acme_path}/undelete"), None, "forbidden").await;
+    u.refused("eve", "GET", &acme_path, None, "not_found").await;
+    // Вернулась из корзины — доступ на месте.
+    u.ok("dana", "POST", &format!("{acme_path}/undelete"), None).await;
+    u.ok("eve", "PATCH", &acme_path, Some(json!({ "phone": "4" }))).await;
+
+    // Снятый доступ пропадает сразу; снять ещё раз — нечего.
+    u.ok("dana", "DELETE", &format!("{acme_path}/shares/{}", u.ids["eve"]), None).await;
+    u.refused("eve", "GET", &acme_path, None, "not_found").await;
+    assert!(u.listed("eve", "account").await.is_empty());
+    u.refused("dana", "DELETE", &format!("{acme_path}/shares/{}", u.ids["eve"]), None, "not_found").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn shared_records_follow_the_sharing_setting(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "read").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+
+    // «Только чтение»: все видят, правку даёт уровень edit; уровень read ничего не добавляет.
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    u.refused("eve", "PATCH", &acme_path, Some(json!({ "phone": "1" })), "forbidden").await;
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    u.ok("eve", "PATCH", &acme_path, Some(json!({ "phone": "1" }))).await;
+    u.refused("eve", "DELETE", &acme_path, None, "forbidden").await;
+
+    // Открыта всем: делиться нечем, но перечень хранится и снова действует при `private`.
+    u.share("account", "read_write").await;
+    assert_eq!(u.ok("dana", "GET", &acme_path, None).await["_access"]["share"], false);
+    u.refused("dana", "GET", &format!("{acme_path}/shares"), None, "forbidden").await;
+    let to_eve = format!("{acme_path}/shares/{}", u.ids["eve"]);
+    u.refused("dana", "PUT", &to_eve, Some(json!({ "access": "read" })), "forbidden").await;
+    u.refused("dana", "DELETE", &to_eve, None, "forbidden").await;
+    u.refused("root", "GET", &format!("{acme_path}/shares"), None, "forbidden").await;
+    u.share("account", "private").await;
+    assert_eq!(shares_of(&u, "dana", "account", &acme).await, ["eve:edit"]);
+    u.ok("eve", "PATCH", &acme_path, Some(json!({ "phone": "2" }))).await;
+
+    // Объект без владельца, дочерний и пользователи: перечня нет.
+    let gadget = u.create("dana", "product", json!({ "name": "Gadget" })).await;
+    let book = u.create("root", "pricebook", json!({ "name": "Retail" })).await;
+    let entry = u
+        .create("root", "pricebook_entry", json!({ "pricebook_id": book, "product_id": gadget, "unit_price": 10 }))
+        .await;
+    // Объект с владельцем, закрытый, а затем ставший дочерним, — всё равно дочерний.
+    let body = json!({ "name": "part", "label": "Part", "owner": true });
+    u.ok("root", "POST", "objects", Some(body)).await;
+    u.share("part", "private").await;
+    let master = json!({ "name": "account_id", "type": "masterdetail", "label": "Account", "references": "account" });
+    u.ok("root", "POST", "objects/part/fields", Some(master)).await;
+    assert_eq!(u.ok("root", "GET", "objects/part", None).await["sharing"], "master");
+    let part = u.create("root", "part", json!({ "name": "Bolt", "account_id": acme, "owner_id": u.ids["dana"] })).await;
+    let objects = ["account", "product", "pricebook", "pricebook_entry", "part"];
+    u.give_role("dana", "Parts", Value::Object(objects.iter().map(|o| (o.to_string(), full())).collect())).await;
+    for (object, id) in [("product", &gadget), ("pricebook_entry", &entry), ("app_user", &u.ids["dana"]), ("part", &part)] {
+        for who in ["root", "dana"] {
+            assert_eq!(u.ok(who, "GET", &format!("records/{object}/{id}"), None).await["_access"]["share"], false);
+            u.refused(who, "GET", &format!("records/{object}/{id}/shares"), None, "forbidden").await;
+            let path = format!("records/{object}/{id}/shares/{}", u.ids["eve"]);
+            u.refused(who, "PUT", &path, Some(json!({ "access": "read" })), "forbidden").await;
+        }
+    }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn record_shares_are_managed_by_owners_managers_and_modify_all(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve", "mark", "finn", "gus"]).await;
+    assert_eq!(set_manager(&u, "dana", Some("boss")).await.0, StatusCode::OK);
+    u.share("account", "private").await;
+    let all = json!({ "account": { "read": true, "create": true, "edit": true, "delete": true,
+                                   "view_all": true, "modify_all": true } });
+    u.give_role("mark", "Modify all", all).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    let shares = format!("{acme_path}/shares");
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+
+    // Владелец, его руководитель, Modify all и администратор ведут перечень.
+    for (who, to, after) in [
+        ("dana", "gus", vec!["eve:edit", "gus:read"]),
+        ("boss", "gus", vec!["eve:edit", "gus:read"]),
+        ("mark", "finn", vec!["eve:edit", "finn:read", "gus:read"]),
+        ("root", "finn", vec!["eve:edit", "finn:read", "gus:read"]),
+    ] {
+        assert_eq!(u.ok(who, "GET", &acme_path, None).await["_access"]["share"], true, "{who}");
+        share_record(&u, who, "account", &acme, to, "read").await;
+        assert_eq!(shares_of(&u, who, "account", &acme).await, after, "{who}");
+    }
+    let removed = format!("{shares}/{}", u.ids["gus"]);
+    u.ok("boss", "DELETE", &removed, None).await;
+    share_record(&u, "dana", "account", &acme, "gus", "read").await;
+    // Кто открыл, при смене уровня остаётся прежним.
+    let share = share_record(&u, "mark", "account", &acme, "gus", "edit").await;
+    assert_eq!((&share["created_by_name"], &share["access"]), (&json!("dana"), &json!("edit")));
+
+    // Получатель, даже с правкой, перечня не видит и не ведёт; не видящему запись её нет.
+    assert_eq!(u.ok("eve", "GET", &acme_path, None).await["_access"]["share"], false);
+    u.refused("eve", "GET", &shares, None, "forbidden").await;
+    let to_finn = format!("{shares}/{}", u.ids["finn"]);
+    u.refused("eve", "PUT", &to_finn, Some(json!({ "access": "edit" })), "forbidden").await;
+    u.refused("eve", "DELETE", &to_finn, None, "forbidden").await;
+    u.ok("root", "DELETE", &to_finn, None).await;
+    u.refused("finn", "GET", &shares, None, "not_found").await;
+    u.refused("finn", "PUT", &to_finn, Some(json!({ "access": "read" })), "not_found").await;
+
+    // Отказы по таблице контракта.
+    let to_eve = format!("{shares}/{}", u.ids["eve"]);
+    for access in [json!("full"), json!(null), json!(true), json!("READ")] {
+        let field = u.refused("dana", "PUT", &to_eve, Some(json!({ "access": access })), "invalid_value").await;
+        assert_eq!(field, "access");
+    }
+    assert_eq!(u.refused("dana", "PUT", &to_eve, Some(json!({})), "invalid_value").await, "access");
+    let nobody = format!("{shares}/005zzzzzzzzzzzzAAA");
+    assert_eq!(u.refused("dana", "PUT", &nobody, Some(json!({ "access": "read" })), "invalid_reference").await, "user_id");
+    let finn_user = format!("records/app_user/{}", u.ids["finn"]);
+    u.ok("root", "DELETE", &finn_user, None).await;
+    assert_eq!(u.refused("dana", "PUT", &to_finn, Some(json!({ "access": "read" })), "invalid_reference").await, "user_id");
+    let to_owner = format!("{shares}/{}", u.ids["dana"]);
+    assert_eq!(u.refused("dana", "PUT", &to_owner, Some(json!({ "access": "read" })), "invalid_value").await, "user_id");
+    u.refused("dana", "DELETE", &to_finn, None, "not_found").await;
+    for path in ["records/account/001zzzzzzzzzzzzAAA/shares".to_string(), format!("records/account/{}/shares", u.ids["eve"])] {
+        u.refused("dana", "GET", &path, None, "not_found").await;
+    }
+    u.ok("dana", "DELETE", &acme_path, None).await;
+    u.refused("dana", "GET", &shares, None, "not_found").await;
+    u.refused("dana", "PUT", &to_eve, Some(json!({ "access": "read" })), "not_found").await;
+    u.refused("dana", "DELETE", &to_eve, None, "not_found").await;
+    u.ok("dana", "POST", &format!("{acme_path}/undelete"), None).await;
+    assert_eq!(shares_of(&u, "dana", "account", &acme).await, ["eve:edit", "gus:edit"]);
+    // Роль без прав на объект — отказ роли.
+    u.give_role("dana", "Nothing", json!({})).await;
+    u.refused("dana", "GET", &shares, None, "forbidden").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn new_owner_clears_the_shares(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve", "finn", "mark"]).await;
+    assert_eq!(set_manager(&u, "dana", Some("boss")).await.0, StatusCode::OK);
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    share_record(&u, "dana", "account", &acme, "finn", "read").await;
+
+    // Получатель с правкой владельца не меняет — ни формой, ни пакетом, ни импортом; тот
+    // же владелец в теле — не смена.
+    let give = |to: &str| Some(json!({ "owner_id": u.ids[to], "phone": "1" }));
+    assert_eq!(u.refused("eve", "PATCH", &acme_path, give("eve"), "forbidden").await, "owner_id");
+    let results = batch(&u, "eve", "account", false, json!([{ "id": acme, "owner_id": u.ids["eve"] }])).await;
+    assert_eq!(row_error(&results[0]), ("forbidden", "owner_id"));
+    let results = import(&u, "eve", "account", "upsert", json!([{ "id": acme, "owner_id": u.ids["eve"] }])).await;
+    assert_eq!(row_error(&results[0]), ("forbidden", "owner_id"));
+    assert_eq!(u.ok("eve", "PATCH", &acme_path, give("dana")).await["owner_id"], u.ids["dana"].as_str());
+    assert_eq!(share_rows(&db, &acme).await, 2);
+
+    // Новый владелец — перечень стирается: прежние получатели теряют доступ.
+    let given = u.ok("dana", "PATCH", &acme_path, give("mark")).await;
+    assert_eq!(given["_access"], json!({ "read": false, "edit": false, "delete": false, "share": false }));
+    assert_eq!(share_rows(&db, &acme).await, 0);
+    u.refused("eve", "GET", &acme_path, None, "not_found").await;
+    u.refused("finn", "GET", &acme_path, None, "not_found").await;
+    assert!(shares_of(&u, "mark", "account", &acme).await.is_empty());
+
+    // Руководитель владельца и Modify all владельца меняют; перечень стирается и тогда.
+    share_record(&u, "mark", "account", &acme, "eve", "edit").await;
+    u.ok("mark", "PATCH", &acme_path, give("dana")).await;
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    u.ok("boss", "PATCH", &acme_path, give("boss")).await;
+    assert_eq!(share_rows(&db, &acme).await, 0);
+    let all = json!({ "account": { "read": true, "create": true, "edit": true, "delete": true,
+                                   "view_all": true, "modify_all": true } });
+    u.give_role("finn", "Modify all", all).await;
+    share_record(&u, "boss", "account", &acme, "eve", "edit").await;
+    u.ok("finn", "PATCH", &acme_path, give("dana")).await;
+    assert_eq!(share_rows(&db, &acme).await, 0);
+
+    // Смену владельца триггером (системный доступ) ручной доступ не запрещает, а
+    // перечень стирается так же.
+    add_trigger(&u, "account", "Give away", "before update",
+        &format!("if (record.phone === 'give') record.owner_id = '{}';", u.ids["mark"])).await;
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    u.ok("eve", "PATCH", &acme_path, Some(json!({ "phone": "give" }))).await;
+    assert_eq!(u.ok("root", "GET", &acme_path, None).await["owner_id"], u.ids["mark"].as_str());
+    assert_eq!(share_rows(&db, &acme).await, 0);
+    u.refused("eve", "GET", &acme_path, None, "not_found").await;
+
+    // Объект, открытый всем: правящий меняет и владельца.
+    u.share("account", "read_write").await;
+    u.ok("eve", "PATCH", &acme_path, give("eve")).await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn managers_of_recipients_reach_shared_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "lead", "dana", "eve"]).await;
+    // boss ← lead ← eve: руководители получателя на всех уровнях.
+    for (who, manager) in [("lead", "boss"), ("eve", "lead")] {
+        assert_eq!(set_manager(&u, who, Some(manager)).await.0, StatusCode::OK);
+    }
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    for who in ["lead", "boss"] {
+        assert_eq!(u.listed(who, "account").await, ["Acme"], "{who}");
+        assert_eq!(
+            u.ok(who, "GET", &acme_path, None).await["_access"],
+            json!({ "read": true, "edit": false, "delete": false, "share": false }),
+            "{who}"
+        );
+        u.refused(who, "PATCH", &acme_path, Some(json!({ "phone": "1" })), "forbidden").await;
+        u.refused(who, "GET", &format!("{acme_path}/shares"), None, "forbidden").await;
+    }
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    for who in ["lead", "boss"] {
+        u.ok(who, "PATCH", &acme_path, Some(json!({ "phone": who }))).await;
+        u.refused(who, "DELETE", &acme_path, None, "forbidden").await;
+        assert_eq!(u.refused(who, "PATCH", &acme_path, Some(json!({ "owner_id": u.ids[who] })), "forbidden").await, "owner_id");
+    }
+    // Подчинённым получателя ничего не достаётся.
+    assert_eq!(set_manager(&u, "lead", None).await.0, StatusCode::OK);
+    assert!(u.listed("boss", "account").await.is_empty());
+    assert_eq!(u.listed("lead", "account").await, ["Acme"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn shared_master_opens_its_details(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("opportunity", "private").await;
+    let product = u.create("root", "product", json!({ "name": "Gadget" })).await;
+    let book = u.create("root", "pricebook", json!({ "name": "Retail" })).await;
+    let entry = u
+        .create("root", "pricebook_entry", json!({ "pricebook_id": book, "product_id": product, "unit_price": 10 }))
+        .await;
+    let deal = u
+        .create("dana", "opportunity", json!({ "name": "Deal", "stage": "Prospecting", "close_date": "2027-01-01" }))
+        .await;
+    let line = |quantity: i32| json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": quantity });
+    let first = u.create("dana", "opportunity_product", line(1)).await;
+    let first_path = format!("records/opportunity_product/{first}");
+    assert!(u.listed("eve", "opportunity_product").await.is_empty());
+
+    // Главная на чтение — строки на чтение.
+    share_record(&u, "dana", "opportunity", &deal, "eve", "read").await;
+    assert_eq!(u.listed("eve", "opportunity_product").await.len(), 1);
+    assert_eq!(
+        u.ok("eve", "GET", &first_path, None).await["_access"],
+        json!({ "read": true, "edit": false, "delete": false, "share": false })
+    );
+    u.refused("eve", "PATCH", &first_path, Some(json!({ "quantity": 5 })), "forbidden").await;
+    assert_eq!(u.refused("eve", "POST", "records/opportunity_product", Some(line(2)), "forbidden").await, "opportunity_id");
+    u.refused("eve", "DELETE", &first_path, None, "forbidden").await;
+
+    // Главная на правку — строки меняются, создаются и удаляются, как у владельца главной.
+    share_record(&u, "dana", "opportunity", &deal, "eve", "edit").await;
+    u.ok("eve", "PATCH", &first_path, Some(json!({ "quantity": 5 }))).await;
+    let second = u.create("eve", "opportunity_product", line(2)).await;
+    u.ok("eve", "DELETE", &format!("records/opportunity_product/{second}"), None).await;
+    assert_eq!(binned(&u, "eve", "?object=opportunity_product").await.len(), 1);
+    // Саму строку открыть нельзя: у неё нет своего доступа.
+    let path = format!("{first_path}/shares/{}", u.ids["eve"]);
+    u.refused("dana", "PUT", &path, Some(json!({ "access": "read" })), "forbidden").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn role_still_decides_for_recipients(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme", "industry": "Banking" })).await;
+    let acme_path = format!("records/account/{acme}");
+    // Открыть можно и тому, чья роль объект не читает: доступ появится вместе с правом.
+    let role = u.give_role("eve", "Leads", json!({ "lead": full() })).await;
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    u.refused("eve", "GET", &acme_path, None, "forbidden").await;
+    u.refused("eve", "GET", "records/account", None, "forbidden").await;
+    let names = u.ok("eve", "POST", "names", Some(json!({ "ids": [acme] }))).await;
+    assert_eq!(names["names"], json!({}));
+
+    // Только чтение у роли: правки нет и с уровнем edit.
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(json!({ "permissions": { "account": { "read": true } } })))
+        .await;
+    u.open_fields(&role).await;
+    assert_eq!(
+        u.ok("eve", "GET", &acme_path, None).await["_access"],
+        json!({ "read": true, "edit": false, "delete": false, "share": false })
+    );
+    u.refused("eve", "PATCH", &acme_path, Some(json!({ "phone": "1" })), "forbidden").await;
+
+    // Права на поля — по роли получателя.
+    let edit = json!({ "account": { "read": true, "edit": true } });
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(json!({ "permissions": edit }))).await;
+    u.open_fields(&role).await;
+    set_fields(&u, &role, "account", json!({ "industry": "none", "phone": "read" })).await;
+    let record = u.ok("eve", "GET", &acme_path, None).await;
+    assert!(record.get("industry").is_none(), "{record}");
+    assert_eq!(record["_access"]["edit"], true);
+    assert_eq!(u.refused("eve", "PATCH", &acme_path, Some(json!({ "phone": "1" })), "read_only_field").await, "phone");
+    assert_eq!(u.refused("eve", "PATCH", &acme_path, Some(json!({ "industry": "x" })), "unknown_field").await, "industry");
+    u.ok("eve", "PATCH", &acme_path, Some(json!({ "website": "acme.test" }))).await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_by_key_follows_shared_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    external_id(&u, "account", "account_number", true).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme", "account_number": "A-1" })).await;
+    let rows = || json!([{ "account_number": "a-1", "name": "Acme!" }]);
+
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    let results = import_by_key(&u, "eve", "account", "account_number", rows()).await;
+    assert_eq!(row_error(&results[0]), ("forbidden", "account_number"));
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    let results = import_by_key(&u, "eve", "account", "account_number", rows()).await;
+    assert_eq!(results[0], json!({ "id": acme, "action": "updated" }));
+    assert_eq!(u.listed("root", "account").await, ["Acme!"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn purged_records_and_users_leave_no_shares(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "finn", "gus"]).await;
+    u.share("account", "private").await;
+    let all = json!({ "account": { "read": true, "create": true, "edit": true, "delete": true,
+                                   "view_all": true, "modify_all": true } });
+    u.give_role("gus", "Modify all", all).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let globex = u.create("dana", "account", json!({ "name": "Globex" })).await;
+    let acme_path = format!("records/account/{acme}");
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    share_record(&u, "dana", "account", &globex, "eve", "read").await;
+    share_record(&u, "gus", "account", &globex, "finn", "read").await;
+
+    // Окончательно удалённая запись уносит свой перечень.
+    u.ok("dana", "DELETE", &acme_path, None).await;
+    assert_eq!(share_rows(&db, &acme).await, 1);
+    u.ok("dana", "DELETE", &format!("{acme_path}?permanent=true"), None).await;
+    assert_eq!(share_rows(&db, &acme).await, 0);
+
+    // Получатель в корзине остаётся в перечне, удалённый насовсем — уходит.
+    let eve_user = format!("records/app_user/{}", u.ids["eve"]);
+    u.ok("root", "DELETE", &eve_user, None).await;
+    assert_eq!(shares_of(&u, "dana", "account", &globex).await, ["eve:read", "finn:read"]);
+    u.ok("root", "DELETE", &format!("{eve_user}?permanent=true"), None).await;
+    assert_eq!(shares_of(&u, "dana", "account", &globex).await, ["finn:read"]);
+
+    // Открывший доступ, удалённый насовсем, оставляет строку без автора.
+    let gus_user = format!("records/app_user/{}", u.ids["gus"]);
+    u.ok("root", "DELETE", &gus_user, None).await;
+    u.ok("root", "DELETE", &format!("{gus_user}?permanent=true"), None).await;
+    let answer = u.ok("dana", "GET", &format!("records/account/{globex}/shares"), None).await;
+    let share = &answer["shares"][0];
+    assert_eq!((&share["user_name"], &share["created_by_id"], &share["created_by_name"]), (&json!("finn"), &Value::Null, &Value::Null));
+}
+
+/// Выдача доступа и смена владельца одной записи идут по очереди: доступ, выданный
+/// прежним владельцем во время передачи записи, её не переживает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn sharing_waits_for_an_owner_change(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "finn"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)").execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE crm.account SET owner_id = $1 WHERE id = $2")
+        .bind(&u.ids["finn"])
+        .bind(&acme)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let put = tokio::spawn({
+        let (app, cookie) = (u.app.clone(), u.cookies["dana"].clone());
+        let path = format!("/api/records/account/{acme}/shares/{}", u.ids["eve"]);
+        async move { call_with(&app, "PUT", &path, Some(json!({ "access": "edit" })), &[("cookie", &cookie)]).await }
+    });
+    // Ждём, пока выдача встанет на блокировку строки (или, без неё, пройдёт насквозь).
+    let mut polls = 0;
+    while !put.is_finished() {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        polls += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(polls < 2_000, "sharing neither waits nor finishes");
+    }
+    tx.commit().await.unwrap();
+    let (status, _, answer) = put.await.unwrap();
+    // Запись уже чужая и закрыта: прежний владелец её не видит.
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    assert_eq!(share_rows(&db, &acme).await, 0);
+    u.refused("eve", "GET", &format!("records/account/{acme}"), None, "not_found").await;
 }

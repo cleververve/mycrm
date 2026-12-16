@@ -10,6 +10,11 @@
 //! только владельцу, она открыта и его руководителям (`docs/role-hierarchy.md`).
 //! Права роли при этом решают по-прежнему.
 //!
+//! Запись можно открыть вручную отдельному пользователю — на чтение или на
+//! правку (миграция 0030, `docs/record-sharing.md`): для него и его руководителей
+//! она там, где открыта только владельцу, — как своя на этом уровне, кроме
+//! удаления. Перечень ведут те, кто вправе ([`Access::share_condition`]).
+//!
 //! Записи дочернего объекта master-detail доступны так же, как главная: строку
 //! видит тот, кто видит главную запись, а меняет тот, кто может менять главную.
 //! Администратору доступно всё. Пользователей и роли видят все, меняет их
@@ -380,10 +385,52 @@ impl Access {
     /// Условие `WHERE` над записями объекта с псевдонимом `t`: к каким из них
     /// пользователь допущен (администратор — ко всем: у него все права). Подходит
     /// и таблице, и представлению объекта. Записи с владельцем, закрытые от
-    /// чужих, доступны владельцу и его руководителям: у руководителя список
-    /// владельцев (он и `crm.subordinate_ids`) считается один раз на запрос
-    /// (InitPlan), а не на строку.
+    /// чужих, доступны владельцу и его руководителям, а для чтения и правки — ещё
+    /// и тем, кому их открыли вручную, и их руководителям (`crm.record_share`,
+    /// `docs/record-sharing.md`): правку даёт строка перечня с `can_edit`, удаление
+    /// перечень не даёт. Списки владельцев (он и `crm.subordinate_ids`) и записей
+    /// из перечня считаются один раз на запрос (InitPlan), а не на строку.
     pub fn condition(&self, object: &str, action: Action) -> String {
+        self.record_condition(object, action, true)
+    }
+
+    /// То же, что [`Access::condition`], но без ручного доступа: так пользователь
+    /// допущен к записи как владелец, его руководитель или по правам роли. Сменить
+    /// владельца записи может только тот, кто меняет её и так.
+    pub fn own_condition(&self, object: &str, action: Action) -> String {
+        self.record_condition(object, action, false)
+    }
+
+    /// Выражение SQL над строкой `t`: вправе ли пользователь вести перечень ручного
+    /// доступа к записи (то же отдаётся в `_access.share`). Ведут его владелец, его
+    /// руководители, роль с Modify all и администратор — у объекта с владельцем, не
+    /// дочернего master-detail и не открытого всем (`read_write`), и если роль
+    /// читает объект.
+    pub fn share_condition(&self, object: &str) -> String {
+        let Some(o) = self.objects.get(object) else { return "false".to_string() };
+        if !o.permissions.read || !o.has_owner || !o.masters.is_empty() || o.sharing == "read_write" {
+            return "false".to_string();
+        }
+        // Modify all включает View all: такой пользователь видит все записи.
+        if o.permissions.modify_all { "true".to_string() } else { self.owned() }
+    }
+
+    /// Запись принадлежит пользователю или его подчинённому.
+    fn owned(&self) -> String {
+        format!("t.owner_id = {}", self.me_and_subordinates())
+    }
+
+    /// Правая часть сравнения «пользователь или его подчинённый»: у руководителя —
+    /// `ANY` по списку, который считается один раз на запрос.
+    fn me_and_subordinates(&self) -> &'static str {
+        if self.manages {
+            "ANY (ARRAY(SELECT crm.current_user_id() UNION ALL SELECT crm.subordinate_ids(crm.current_user_id())))"
+        } else {
+            "(SELECT crm.current_user_id())"
+        }
+    }
+
+    fn record_condition(&self, object: &str, action: Action, shared: bool) -> String {
         let Some(o) = self.objects.get(object).filter(|_| self.can(object, action)) else {
             return "false".to_string();
         };
@@ -392,7 +439,7 @@ impl Access {
             let parts: Vec<String> = o
                 .masters
                 .iter()
-                .map(|(column, master)| (column, master, self.condition(master, master_action)))
+                .map(|(column, master)| (column, master, self.record_condition(master, master_action, shared)))
                 // Доступны все главные записи — незачем их и перебирать.
                 .filter(|(_, _, condition)| condition != "true")
                 .map(|(column, master, condition)| {
@@ -412,10 +459,17 @@ impl Access {
         };
         match (open, o.has_owner) {
             (true, _) => "true".to_string(),
-            (false, true) if self.manages => "t.owner_id = ANY (ARRAY(SELECT crm.current_user_id() \
-                 UNION ALL SELECT crm.subordinate_ids(crm.current_user_id())))"
-                .to_string(),
-            (false, true) => "t.owner_id = (SELECT crm.current_user_id())".to_string(),
+            (false, true) if !shared || action == Action::Delete => self.owned(),
+            (false, true) => {
+                let rel = format!("crm.{}", quote_ident(object)).replace('\'', "''");
+                let edit = if action == Action::Edit { " AND s.can_edit" } else { "" };
+                format!(
+                    "({} OR t.id = ANY (ARRAY(SELECT s.record_id FROM crm.record_share s \
+                     WHERE s.user_id = {} AND s.object_rel = '{rel}'::regclass{edit})))",
+                    self.owned(),
+                    self.me_and_subordinates()
+                )
+            }
             (false, false) => "false".to_string(),
         }
     }
@@ -506,6 +560,41 @@ mod tests {
         assert_eq!(error.errors[0].message, "a value set automatically was rejected");
         assert_eq!(error.errors[1].message, "b");
         assert_eq!(error.message, "a value set automatically was rejected; b");
+    }
+
+    /// Вести перечень можно только у записи с владельцем, не дочерней, не открытой
+    /// всем и только если роль читает объект; Modify all — у любой такой записи.
+    #[test]
+    fn share_condition_needs_a_closed_owned_object_the_role_reads() {
+        let object = |sharing: &str, has_owner: bool, masters: Vec<(String, String)>, permissions: Permissions| {
+            ObjectAccess {
+                label: String::new(),
+                key_prefix: String::new(),
+                sharing: sharing.to_string(),
+                has_owner,
+                masters,
+                permissions,
+                closed: BTreeMap::new(),
+            }
+        };
+        let read = Permissions { read: true, ..Default::default() };
+        let master = vec![("deal_id".to_string(), "deal".to_string())];
+        let objects = HashMap::from([
+            ("deal".to_string(), object("private", true, Vec::new(), read)),
+            ("hidden".to_string(), object("private", true, Vec::new(), Permissions { read: false, ..read })),
+            ("open".to_string(), object("read_write", true, Vec::new(), read)),
+            ("ownerless".to_string(), object("read", false, Vec::new(), read)),
+            ("line".to_string(), object("private", true, master, read)),
+            ("all".to_string(), object("read", true, Vec::new(), Permissions::ALL)),
+        ]);
+        let access = Access { objects, manages: false };
+        for name in ["hidden", "open", "ownerless", "line", "missing"] {
+            assert_eq!(access.share_condition(name), "false", "{name}");
+        }
+        assert_eq!(access.share_condition("all"), "true");
+        assert_eq!(access.share_condition("deal"), "t.owner_id = (SELECT crm.current_user_id())");
+        let manager = Access { manages: true, ..access };
+        assert!(manager.share_condition("deal").contains("crm.subordinate_ids"));
     }
 }
 

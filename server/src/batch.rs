@@ -365,7 +365,7 @@ impl Attempt<'_, '_> {
     }
 
     /// Этап 1: права на объект и запись, поля (и права на них — по телу, которое
-    /// прислал пользователь), ссылки, своя учётка. Новой записи затем ставятся
+    /// прислал пользователь), смена владельца, ссылки, своя учётка. Новой записи затем ставятся
     /// умолчания пиклистов, закрытых для пользователя (`picklists`).
     async fn prepare(
         &self,
@@ -399,6 +399,7 @@ impl Attempt<'_, '_> {
         }
         let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
         if !self.options.conversion {
+            check_owner_change(conn, access, obj, id, &body, &current).await?;
             check_references(conn, access, obj, &body, Some(&current)).await?;
         }
         Ok(Item { index, id: Some(id.clone()), body, current: Some(current) })
@@ -581,6 +582,31 @@ impl Attempt<'_, '_> {
         self.saved.extend(survivors.into_iter().map(|(item, id)| (item.index, Done { id, created })));
         Ok(())
     }
+}
+
+/// Владельца записи меняет только тот, кто меняет её и без ручного доступа: иначе
+/// получатель с уровнем `edit` забрал бы запись себе (`docs/record-sharing.md`). Тот
+/// же владелец в теле — не смена. Строка записи уже заблокирована (`require_record`).
+async fn check_owner_change(
+    conn: &mut PgConnection,
+    access: &Access,
+    obj: &ObjectMeta,
+    id: &str,
+    body: &Value,
+    current: &Value,
+) -> Result<(), ApiError> {
+    let Some(owner) = body.get("owner_id") else { return Ok(()) };
+    if current.get("owner_id") == Some(owner) {
+        return Ok(());
+    }
+    let own = access.own_condition(&obj.name, Action::Edit);
+    let sql = format!("SELECT {own} FROM {} t WHERE t.id = $1", obj.table());
+    let allowed: Option<bool> =
+        sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(conn).await?;
+    if allowed == Some(true) {
+        return Ok(());
+    }
+    Err(ApiError::forbidden("this record is shared with you, so you cannot change its owner").with_field("owner_id"))
 }
 
 /// Записи по Id, как их видят триггеры: без `_access` и без проверки прав.
