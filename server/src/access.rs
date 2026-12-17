@@ -816,6 +816,7 @@ mod tests {
     const A: &str = "001000000000001AAA";
     const B: &str = "001000000000002AAA";
     const C: &str = "001000000000003AAA";
+    const D: &str = "001000000000004AAA";
 
     /// Закрытые объекты с владельцем `deal` и `memo`, дочерний `line` (master-detail к
     /// `deal`); роль может всё, кроме View all и Modify all.
@@ -879,6 +880,15 @@ mod tests {
         let nothing = closed_objects(&[]);
         assert_eq!(nothing.condition("deal", Action::Read), OWNED);
         assert_eq!(nothing.condition("deal", Action::Edit), OWNED);
+    }
+
+    /// Уровни одного Id сливаются в самый широкий при любом порядке строк: «правка, затем
+    /// чтение» не стирает правку (у C порядок обратный).
+    #[test]
+    fn an_edit_row_is_not_overwritten_by_a_later_read_row() {
+        let access = closed_objects(&[("deal", D, true), ("deal", D, false)]);
+        assert_eq!(access.condition("deal", Action::Read), literal(&[D]));
+        assert_eq!(access.condition("deal", Action::Edit), literal(&[D]));
     }
 
     /// Перечень сверх предела — запасная форма у всех объектов, в том числе у объекта,

@@ -10573,6 +10573,52 @@ async fn an_edit_started_before_unsharing_goes_through(db: PgPool) {
     u.refused("eve", "PATCH", &acme_path, Some(json!({ "phone": "556" })), "not_found").await;
 }
 
+/// Та же гонка у пользователя с перечнем сверх предела (запасная форма: условие читает
+/// `crm.shared_records` на каждом операторе): правка, начатая до снятия доступа и
+/// дождавшаяся блокировки, всё равно выполняется — право проверил оператор до ожидания.
+/// `_access` ответа здесь не закреплён: он собран уже после снятия.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_edit_started_before_unsharing_goes_through_over_the_inline_limit(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    let limit = i64::try_from(mycrm_server::access::SHARED_IDS_INLINE).unwrap();
+    sqlx::query(
+        "INSERT INTO crm.record_share (record_id, object_rel, user_id, can_edit)
+         SELECT '001' || lpad(g::text, 15, '0'), 'crm.account'::regclass, $1, true
+           FROM generate_series(1, $2) g",
+    )
+    .bind(&u.ids["eve"])
+    .bind(limit)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    let mut tx = lock_record(&db, &u, "dana", "account", &acme).await;
+    sqlx::query("DELETE FROM crm.record_share WHERE record_id = $1 AND user_id = $2")
+        .bind(&acme)
+        .bind(&u.ids["eve"])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let patch = tokio::spawn({
+        let (app, cookie) = (u.app.clone(), u.cookies["eve"].clone());
+        let path = format!("/api/{acme_path}");
+        async move { call_with(&app, "PATCH", &path, Some(json!({ "phone": "555" })), &[("cookie", &cookie)]).await }
+    });
+    wait_for_lock(&db, &patch).await;
+    tx.commit().await.unwrap();
+    let (status, _, answer) = patch.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["phone"], "555");
+    let phone: Option<String> =
+        sqlx::query_scalar("SELECT phone FROM crm.account WHERE id = $1").bind(&acme).fetch_one(&db).await.unwrap();
+    assert_eq!(phone.as_deref(), Some("555"));
+    u.refused("eve", "GET", &acme_path, None, "not_found").await;
+}
+
 /// Перечень сверх предела, который условие доступа вписывает литералом
 /// (`SHARED_IDS_INLINE`), читает сам запрос — доступ тот же: открытое видно в списке и
 /// карточке, `edit` правит, `read` — нет, чужое закрыто.
@@ -10583,6 +10629,10 @@ async fn shared_records_over_the_inline_limit_give_the_same_access(db: PgPool) {
     let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
     let globex = u.create("dana", "account", json!({ "name": "Globex" })).await;
     let initech = u.create("dana", "account", json!({ "name": "Initech" })).await;
+    let hooli = u.create("dana", "account", json!({ "name": "Hooli" })).await;
+    // Одна запись открыта до массовой вставки, другая — после: предел не должен
+    // отрезать ни ранние, ни поздние строки.
+    share_record(&u, "dana", "account", &hooli, "eve", "edit").await;
     // Строки на записи, которых нет: внешнего ключа на запись у перечня нет.
     let limit = i64::try_from(mycrm_server::access::SHARED_IDS_INLINE).unwrap();
     sqlx::query(
@@ -10604,14 +10654,17 @@ async fn shared_records_over_the_inline_limit_give_the_same_access(db: PgPool) {
         .unwrap();
     assert!(rows > limit, "{rows}");
 
-    assert_eq!(u.listed("eve", "account").await, ["Acme", "Globex"]);
+    assert_eq!(u.listed("eve", "account").await, ["Acme", "Globex", "Hooli"]);
     assert!(u.listed("finn", "account").await.is_empty());
     let list = u.ok("eve", "GET", "records/account?access=true", None).await;
     let access: Vec<(&str, &Value)> =
         list["records"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap(), &r["_access"])).collect();
     let read = json!({ "read": true, "edit": false, "delete": false, "share": false });
     let edit = json!({ "read": true, "edit": true, "delete": false, "share": false });
-    assert_eq!(access, [("Acme", &read), ("Globex", &edit)]);
+    assert_eq!(access, [("Acme", &read), ("Globex", &edit), ("Hooli", &edit)]);
+    assert_eq!(u.ok("eve", "GET", &format!("records/account/{hooli}"), None).await["_access"], edit);
+    let early = u.ok("eve", "PATCH", &format!("records/account/{hooli}"), Some(json!({ "phone": "2" }))).await;
+    assert_eq!(early["phone"], "2");
     assert_eq!(u.ok("eve", "GET", &format!("records/account/{acme}"), None).await["_access"], read);
     assert_eq!(u.ok("eve", "GET", &format!("records/account/{globex}"), None).await["_access"], edit);
     u.refused("eve", "GET", &format!("records/account/{initech}"), None, "not_found").await;
@@ -11054,6 +11107,45 @@ fn object_overview(answer: &Value) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// Две роли с одним названием: порядок добирается Id роли — в перечне записи и в обзоре
+/// объекта; роль с меньшим Id открыта позже, чтобы порядок не совпал со вставкой.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn namesake_roles_are_ordered_by_id(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.share("account", "private").await;
+    let first = role_with(&u, "Twin", json!({})).await;
+    let second = role_with(&u, "Twin", json!({})).await;
+    assert!(first < second, "{first} {second}");
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    share_with_role(&u, "dana", "account", &acme, &second, "edit").await;
+    share_with_role(&u, "dana", "account", &acme, &first, "read").await;
+    assert_eq!(shares_of(&u, "dana", "account", &acme).await, ["role Twin:read", "role Twin:edit"]);
+    let answer = u.ok("root", "GET", "objects/account/shares", None).await;
+    assert_eq!(object_overview(&answer), ["Acme → role Twin:read", "Acme → role Twin:edit"], "{answer}");
+    assert_eq!(answer["shares"][0]["role_id"], first.as_str());
+}
+
+/// Обзор пользователя: две его роли открыты одной записи в один миг — порядок по Id роли.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn user_overview_orders_the_roles_of_one_record_by_id(db: PgPool) {
+    let u = Users::new(&db, &["root", "eve"]).await;
+    u.share("account", "private").await;
+    // Названия против Id: по Id первой идёт «Zeta».
+    let zeta = role_with(&u, "Zeta", json!({})).await;
+    let alpha = role_with(&u, "Alpha", json!({})).await;
+    assert!(zeta < alpha, "{zeta} {alpha}");
+    add_role(&u, "eve", &zeta).await;
+    add_role(&u, "eve", &alpha).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    share_with_role(&u, "root", "account", &acme, &alpha, "read").await;
+    share_with_role(&u, "root", "account", &acme, &zeta, "edit").await;
+    for role in [&zeta, &alpha] {
+        set_share_date(&db, &acme, role, "2026-02-01T00:00:00Z").await;
+    }
+    let answer = u.ok("root", "GET", &format!("users/{}/shares", u.ids["eve"]), None).await;
+    assert_eq!(user_overview(&answer), ["Acme via Zeta:edit", "Acme via Alpha:read"], "{answer}");
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

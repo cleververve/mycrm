@@ -238,6 +238,13 @@ BEGIN
     INSERT INTO crm.record_share (record_id, object_rel, user_id) VALUES (v_a2, 'crm.account', v_mid);
     ASSERT pg_temp.opened(v_sam) = 'A1:read,A3:edit,A3:read', 'not down the chain';
     ASSERT pg_temp.opened(v_boss) = 'A1:read,A2:read,A3:edit,A3:read', 'boss gets mid''s too';
+    -- Подчинённый в корзине: руководитель по-прежнему получает открытое его ролям
+    -- (crm.subordinate_ids корзину не отсеивает); вернули — всё как было.
+    PERFORM crm.delete_record(v_sam);
+    ASSERT pg_temp.opened(v_mid) = 'A1:read,A2:read,A3:edit,A3:read', 'mid: ' || pg_temp.opened(v_mid);
+    ASSERT pg_temp.opened(v_boss) = 'A1:read,A2:read,A3:edit,A3:read', 'boss: ' || pg_temp.opened(v_boss);
+    PERFORM crm.undelete_record(v_sam);
+    ASSERT pg_temp.opened(v_mid) = 'A1:read,A2:read,A3:edit,A3:read', 'mid after undelete: ' || pg_temp.opened(v_mid);
     -- Роль сняли — её строки пользователю больше ничего не дают.
     DELETE FROM crm.user_role WHERE user_id = v_xena AND role_id = v_extra;
     ASSERT pg_temp.opened(v_xena) = '', 'an unassigned role gives nothing';
