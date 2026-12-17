@@ -274,6 +274,12 @@ describe('RecordList: a sort through an object the user cannot read is replaced 
     expect(screen.queryByRole('button', { name: 'Reset' })).toBeNull();
   });
 
+  it('still counts a sort the user chose as a change of the view', async () => {
+    open('/o/contact?view=V1&sort=-name', [closed]);
+    await listShown();
+    expect(screen.getByRole('button', { name: 'Reset' })).toBeTruthy();
+  });
+
   it('replaces the sort that came with the address', async () => {
     // Порядок из ссылки коллеги: у самого представления порядок обычный.
     open('/o/contact?view=V1&sort=-secret_id.name', [savedView('V1', { sort: 'name' })]);
