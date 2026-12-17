@@ -101,7 +101,8 @@ description: Куда и как встраивать новую функцию m
 - Умолчания пиклистов при создании записи — одно правило на форму-пачку и импорт: `server/src/picklists.rs`
   (`Picklists::load`, `add_defaults`, `dependencies_hold`). Описание объекта по уже загруженным правам —
   `meta::describe_with(conn, &access, name)` (не грузить `Access` второй раз).
-- Общее представление: скрытое от роли условие — `403 view_unavailable` (`views::unavailable`, без `field`);
+- Общее представление: скрытое от роли условие — код `view_unavailable` со статусом исходной ошибки, 400 или 403
+  (`views::unavailable`, без `field`);
   путь через объект, который роль не читает, — `403 forbidden` с `field` (текст про представление — флаг
   `Source::in_view`, его ставит только `records::list` при параметре `view`). Администратору — ключ `warnings`
   у общих представлений (`views::add_warnings`: `conditions` — роль список не откроет, `display` — клиент сам
