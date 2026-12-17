@@ -213,7 +213,9 @@ description: Куда и как встраивать новую функцию m
   `createMemoryRouter` + `RouterProvider`; `../api` и `../App` (`useObjects`) подменять `vi.mock`, datagrid —
   настоящий. Образцы — `RecordList.test.tsx`, `RolePermissions.test.tsx`, `RecycleBin.test.tsx`. Проводку
   («страница действительно передаёт X») закреплять здесь, мутантом на каждую строку вызова.
-- Новый файл миграции пересобирает сервер сам (`server/build.rs`, `rerun-if-changed=../migrations`).
+- Новый файл миграции пересобирает сервер сам (`server/build.rs`, `rerun-if-changed=../migrations`). Cargo смотрит
+  только на время изменения: копию для мутантов распаковывать `git archive <sha> | tar -xm` (без `-m` файлы
+  получают время коммита, и правка миграции старше последней сборки копии не подхватится).
 - Миграцию можно править, пока её нет в базе разработки: `SELECT max(version) FROM _sqlx_migrations` в `mycrm`
   (сервер применяет новые при запуске). Прежняя сборка на базе с более новой миграцией не стартует
   («migration N was previously applied but is missing») — откат кода требует ручной чистки.
