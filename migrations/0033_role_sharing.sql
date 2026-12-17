@@ -32,7 +32,8 @@ CREATE INDEX record_share_role_idx ON crm.record_share (role_id, object_rel) INC
     WHERE role_id IS NOT NULL;
 
 -- ---------------------------------------------------------------------------
--- Кому открыта запись: единственное место, где задан ручной доступ пользователя.
+-- Кому открыта запись: где задан ручной доступ пользователя (вместе с
+-- crm.shared_records_of ниже — то же правило по готовым массивам получателей).
 -- Строки перечней, где получатель — сам пользователь или его подчинённый на любом
 -- уровне (crm.subordinate_ids), либо роль кого-то из них (crm.user_role_ids: основная
 -- и дополнительные, не из корзины). Запись, открытая и пользователю, и его роли,
@@ -54,4 +55,31 @@ LANGUAGE sql STABLE AS $$
       FROM crm.record_share s
      WHERE s.role_id = ANY (ARRAY(SELECT crm.user_role_ids(p.id)
                                     FROM (SELECT p_user UNION ALL SELECT crm.subordinate_ids(p_user)) p (id)))
+$$;
+
+-- ---------------------------------------------------------------------------
+-- То же правило по готовым массивам: p_users — пользователь и его подчинённые,
+-- p_roles — роли каждого из них (crm.user_role_ids). Перечень на запрос сервер
+-- читает этой функцией (Access::load_shared), передавая массивы константами: у
+-- crm.shared_records размер массивов из InitPlan планировщику неизвестен, и при
+-- «мало получателей — много строк» он может читать record_share целиком (замер MC-18:
+-- 500 тыс. строк, 480 тыс. из них — десяти ролям, — 24–33 мс на каждый запрос, даже
+-- без перечня), а по константам идёт индексами record_share_user_idx и
+-- record_share_role_idx (0,2 мс).
+-- crm.shared_records остаётся: её встраивает планировщик в запасной форме условия
+-- доступа, а с подзапросами в аргументах встраивания crm.shared_records_of не
+-- было бы. Правило задано двумя функциями рядом; что они дают одни и те же строки,
+-- закреплено в tests/record_share_test.sql.
+-- ---------------------------------------------------------------------------
+
+CREATE FUNCTION crm.shared_records_of(p_users text[], p_roles text[])
+RETURNS TABLE (object_rel regclass, record_id crm.record_id, can_edit boolean)
+LANGUAGE sql STABLE AS $$
+    SELECT s.object_rel, s.record_id, s.can_edit
+      FROM crm.record_share s
+     WHERE s.user_id = ANY (p_users)
+    UNION ALL
+    SELECT s.object_rel, s.record_id, s.can_edit
+      FROM crm.record_share s
+     WHERE s.role_id = ANY (p_roles)
 $$;

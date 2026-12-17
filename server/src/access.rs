@@ -317,14 +317,33 @@ impl Access {
     /// Записи, открытые пользователю вручную (`crm.shared_records`, 0033) — не больше
     /// [`SHARED_IDS_INLINE`] строк перечней: на строку больше хватает, чтобы понять,
     /// что предел превышен, и дальше перечень не читается.
+    ///
+    /// Получатели — пользователь, его подчинённые и их роли — читаются первым запросом
+    /// и уходят во второй массивами (`crm.shared_records_of`): массивы-константы
+    /// планировщик видит и идёт индексами получателей, а у `crm.shared_records` их
+    /// размер ему неизвестен, и при немногих получателях с большими перечнями он может
+    /// читать `crm.record_share` целиком. Без кэша операторов: общий план после пятого
+    /// выполнения снова не знал бы массивов.
     async fn load_shared(&mut self, conn: &mut PgConnection, user: &CurrentUser) -> Result<(), ApiError> {
-        let rows: Vec<(String, String, bool)> = sqlx::query_as(
-            "SELECT c.relname::text, s.record_id::text, s.can_edit
-               FROM crm.shared_records($1) s
-               JOIN pg_class c ON c.oid = s.object_rel
-              LIMIT $2",
+        // Роли — вызовом в списке выбора, как в `crm.shared_records`: в `FROM` функция
+        // встраивается, и планировщик перебирает все роли на каждого получателя.
+        let (users, roles): (Vec<String>, Vec<String>) = sqlx::query_as(
+            "WITH p (id) AS (SELECT $1::crm.record_id UNION SELECT crm.subordinate_ids($1))
+             SELECT ARRAY(SELECT p.id::text FROM p),
+                    ARRAY(SELECT DISTINCT crm.user_role_ids(p.id)::text FROM p)",
         )
         .bind(&user.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let rows: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT c.relname::text, s.record_id::text, s.can_edit
+               FROM crm.shared_records_of($1::text[], $2::text[]) s
+               JOIN pg_class c ON c.oid = s.object_rel
+              LIMIT $3",
+        )
+        .persistent(false)
+        .bind(&users)
+        .bind(&roles)
         .bind(i64::try_from(SHARED_IDS_INLINE + 1).unwrap_or(i64::MAX))
         .fetch_all(conn)
         .await?;
