@@ -11204,6 +11204,35 @@ async fn namesake_roles_are_ordered_by_id(db: PgPool) {
     assert_eq!(answer["shares"][0]["role_id"], first.as_str());
 }
 
+/// Одноимённые роли у двух записей, открытые в обоих порядках вставки: какой бы порядок
+/// ни дал план при равных ключах (по вставке или обратный), одна из записей его выдаст —
+/// обзор объекта добирает порядок Id получателя, и страницы по одной строке не
+/// пересекаются и ничего не теряют.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn namesake_recipients_in_both_insert_orders(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.share("account", "private").await;
+    let first = role_with(&u, "Twin", json!({})).await;
+    let second = role_with(&u, "Twin", json!({})).await;
+    assert!(first < second, "{first} {second}");
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let bolt = u.create("dana", "account", json!({ "name": "Bolt" })).await;
+    // Acme: по возрастанию Id роли; Bolt: по убыванию.
+    share_with_role(&u, "dana", "account", &acme, &first, "read").await;
+    share_with_role(&u, "dana", "account", &acme, &second, "edit").await;
+    share_with_role(&u, "dana", "account", &bolt, &second, "edit").await;
+    share_with_role(&u, "dana", "account", &bolt, &first, "read").await;
+    let answer = u.ok("root", "GET", "objects/account/shares", None).await;
+    let all = ["Acme → role Twin:read", "Acme → role Twin:edit", "Bolt → role Twin:read", "Bolt → role Twin:edit"];
+    assert_eq!(object_overview(&answer), all, "{answer}");
+    let mut paged = Vec::new();
+    for offset in 0..4 {
+        let page = u.ok("root", "GET", &format!("objects/account/shares?limit=1&offset={offset}"), None).await;
+        paged.extend(object_overview(&page));
+    }
+    assert_eq!(paged, all);
+}
+
 /// Обзор пользователя: две его роли открыты одной записи в один миг — порядок по Id роли.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn user_overview_orders_the_roles_of_one_record_by_id(db: PgPool) {
