@@ -10998,6 +10998,271 @@ async fn role_recipients_have_their_own_refusals(db: PgPool) {
 }
 
 // ---------------------------------------------------------------------------
+// Обзор ручного доступа для администратора (MC-18, docs/record-sharing.md).
+// ---------------------------------------------------------------------------
+
+/// Ставит строке перечня (запись, получатель) дату выдачи: порядок обзора при равных
+/// датах иначе не проверить.
+async fn set_share_date(db: &PgPool, record: &str, recipient: &str, date: &str) {
+    let updated = sqlx::query(
+        "UPDATE crm.record_share SET created_date = $3::timestamptz
+          WHERE record_id = $1 AND coalesce(user_id, role_id) = $2",
+    )
+    .bind(record)
+    .bind(recipient)
+    .bind(date)
+    .execute(db)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(updated, 1, "{record} {recipient}");
+}
+
+/// Обзор пользователя: `запись[ via роль]:уровень` в порядке ответа.
+fn user_overview(answer: &Value) -> Vec<String> {
+    answer["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let via = s["role_name"].as_str().map(|role| format!(" via {role}")).unwrap_or_default();
+            format!("{}{via}:{}", s["record_name"].as_str().unwrap(), s["access"].as_str().unwrap())
+        })
+        .collect()
+}
+
+/// Обзор объекта: `запись → получатель:уровень` в порядке ответа; `(bin)` — в корзине
+/// запись или получатель.
+fn object_overview(answer: &Value) -> Vec<String> {
+    answer["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let bin = |deleted: &Value| if deleted == true { " (bin)" } else { "" };
+            let recipient = match (s["user_name"].as_str(), s["role_name"].as_str()) {
+                (Some(user), None) => user.to_string(),
+                (None, Some(role)) => format!("role {role}"),
+                _ => panic!("exactly one recipient: {s}"),
+            };
+            format!(
+                "{}{} → {recipient}{}:{}",
+                s["record_name"].as_str().unwrap(),
+                bin(&s["record_deleted"]),
+                bin(&s["deleted"]),
+                s["access"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn user_overview_lists_what_is_shared_with_the_user_and_the_user_roles(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "finn"]).await;
+    // finn — подчинённый eve: открытое ему в обзор eve не входит.
+    assert_eq!(set_manager(&u, "finn", Some("eve")).await.0, StatusCode::OK);
+    u.share("account", "private").await;
+    u.share("lead", "private").await;
+    let standard = u.role_of("dana").await;
+    // Sales — основная роль eve, Extra и Gone — дополнительные. Extra заведена раньше
+    // Sales: при равных датах порядок решает Id записи, а не Id роли.
+    let extra = role_with(&u, "Extra", json!({})).await;
+    let sales = u.give_role("eve", "Sales", json!({})).await;
+    let gone = role_with(&u, "Gone", json!({})).await;
+    add_role(&u, "eve", &extra).await;
+    add_role(&u, "eve", &gone).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let globex = u.create("root", "account", json!({ "name": "Globex" })).await;
+    let initech = u.create("root", "account", json!({ "name": "Initech" })).await;
+    let zed = u.create("root", "lead", json!({ "last_name": "Zed", "company": "Zed Inc" })).await;
+
+    share_record(&u, "root", "account", &acme, "eve", "read").await;
+    share_with_role(&u, "root", "account", &acme, &sales, "edit").await;
+    share_with_role(&u, "root", "account", &globex, &extra, "read").await;
+    share_record(&u, "root", "lead", &zed, "eve", "edit").await;
+    // Не её: роль, которая уйдёт в корзину, подчинённый, другой пользователь, чужая роль.
+    share_with_role(&u, "root", "account", &initech, &gone, "read").await;
+    share_record(&u, "root", "account", &initech, "finn", "read").await;
+    share_record(&u, "root", "account", &initech, "dana", "edit").await;
+    share_with_role(&u, "root", "account", &initech, &standard, "read").await;
+    // Назначенную роль не удалить: eve уходит в корзину на время её удаления.
+    let eve_path = format!("records/app_user/{}", u.ids["eve"]);
+    u.ok("root", "DELETE", &eve_path, None).await;
+    u.ok("root", "DELETE", &format!("records/role/{gone}"), None).await;
+    u.ok("root", "POST", &format!("{eve_path}/undelete"), None).await;
+    // Запись в корзине остаётся в обзоре со своим названием.
+    u.ok("root", "DELETE", &format!("records/account/{globex}"), None).await;
+    set_share_date(&db, &zed, &u.ids["eve"], "2026-03-01T00:00:00Z").await;
+    for (record, recipient) in [(&acme, &u.ids["eve"]), (&acme, &sales), (&globex, &extra)] {
+        set_share_date(&db, record, recipient, "2026-02-01T00:00:00Z").await;
+    }
+
+    // Новые сверху; при равных датах — по Id записи, строка без роли первой.
+    let path = format!("users/{}/shares", u.ids["eve"]);
+    let answer = u.ok("root", "GET", &path, None).await;
+    assert_eq!(
+        user_overview(&answer),
+        ["Zed:edit", "Acme:read", "Acme via Sales:edit", "Globex via Extra:read"],
+        "{answer}"
+    );
+    assert_eq!(answer["total"], 4);
+    let shares = answer["shares"].as_array().unwrap();
+    assert!(shares.iter().all(|s| s["created_date"].is_string()), "{answer}");
+    assert_eq!(
+        shares[2],
+        json!({ "object": "account", "object_label": "Account", "record_id": acme, "record_name": "Acme",
+                "record_deleted": false, "role_id": sales, "role_name": "Sales", "access": "edit",
+                "created_by_id": u.ids["root"], "created_by_name": "root", "created_date": shares[2]["created_date"] })
+    );
+    // Несколько объектов на одной странице — у каждой строки свой объект и название.
+    assert_eq!(
+        (&shares[0]["object"], &shares[0]["object_label"], &shares[0]["record_id"], &shares[0]["role_id"]),
+        (&json!("lead"), &json!("Lead"), &json!(zed), &Value::Null)
+    );
+    assert_eq!(
+        (&shares[3]["record_id"], &shares[3]["record_deleted"], &shares[3]["role_id"]),
+        (&json!(globex), &json!(true), &json!(extra))
+    );
+    assert_eq!(shares[1]["record_deleted"], false);
+
+    // Страница: total — все строки, а не страница.
+    let page = u.ok("root", "GET", &format!("{path}?limit=2&offset=1"), None).await;
+    assert_eq!(user_overview(&page), ["Acme:read", "Acme via Sales:edit"], "{page}");
+    assert_eq!(page["total"], 4);
+    let past = u.ok("root", "GET", &format!("{path}?offset=4"), None).await;
+    assert_eq!((&past["shares"], &past["total"]), (&json!([]), &json!(4)));
+
+    // Набор ролей — текущий: сняли Extra — её строк нет; Gone вернули — её строки есть.
+    remove_role(&u, "eve", &extra).await;
+    u.ok("root", "POST", &format!("records/role/{gone}/undelete"), None).await;
+    let answer = u.ok("root", "GET", &path, None).await;
+    assert_eq!(user_overview(&answer), ["Initech via Gone:read", "Zed:edit", "Acme:read", "Acme via Sales:edit"]);
+    assert_eq!(answer["total"], 4);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn object_overview_lists_every_share_of_the_object(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "finn"]).await;
+    u.share("account", "private").await;
+    u.share("lead", "private").await;
+    let standard = u.role_of("dana").await;
+    let abc = role_with(&u, "Abc", json!({})).await;
+    // Заведены не по алфавиту: порядок — по названию записи, а не по Id.
+    let cyan = u.create("dana", "account", json!({ "name": "Cyan" })).await;
+    let acme = u.create("dana", "account", json!({ "name": "acme" })).await;
+    let beta = u.create("dana", "account", json!({ "name": "Beta" })).await;
+    let zed = u.create("dana", "lead", json!({ "last_name": "Zed", "company": "Zed Inc" })).await;
+    share_record(&u, "dana", "account", &acme, "finn", "read").await;
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    share_with_role(&u, "dana", "account", &acme, &abc, "edit").await;
+    share_record(&u, "dana", "account", &beta, "eve", "edit").await;
+    share_with_role(&u, "dana", "account", &cyan, &standard, "read").await;
+    // Перечень другого объекта в обзор счетов не попадает.
+    share_record(&u, "dana", "lead", &zed, "eve", "read").await;
+    // Получатель и запись в корзине остаются, с отметкой.
+    u.ok("root", "DELETE", &format!("records/app_user/{}", u.ids["finn"]), None).await;
+    u.ok("root", "DELETE", &format!("records/account/{beta}"), None).await;
+
+    // По названию записи без учёта регистра, затем по получателю (пользователи и роли
+    // вперемешку).
+    let answer = u.ok("root", "GET", "objects/account/shares", None).await;
+    let all = [
+        "acme → role Abc:edit",
+        "acme → eve:read",
+        "acme → finn (bin):read",
+        "Beta (bin) → eve:edit",
+        "Cyan → role Standard User:read",
+    ];
+    assert_eq!(object_overview(&answer), all, "{answer}");
+    assert_eq!(answer["total"], 5);
+    let first = &answer["shares"][0];
+    assert!(first["created_date"].is_string(), "{answer}");
+    assert_eq!(
+        first,
+        &json!({ "record_id": acme, "record_name": "acme", "record_deleted": false,
+                 "user_id": null, "user_name": null, "role_id": abc, "role_name": "Abc", "deleted": false,
+                 "access": "edit", "created_by_id": u.ids["dana"], "created_by_name": "dana",
+                 "created_date": first["created_date"] })
+    );
+    assert_eq!(answer["shares"][1]["user_id"], u.ids["eve"].as_str());
+    assert_eq!(answer["shares"][1]["role_id"], Value::Null);
+    assert_eq!(answer["shares"][3]["record_id"], beta.as_str());
+
+    // Страница: total — все строки объекта.
+    let page = u.ok("root", "GET", "objects/account/shares?limit=2&offset=2", None).await;
+    assert_eq!(object_overview(&page), &all[2..4], "{page}");
+    assert_eq!(page["total"], 5);
+    let lead = u.ok("root", "GET", "objects/lead/shares", None).await;
+    assert_eq!((object_overview(&lead), &lead["total"]), (vec!["Zed → eve:read".to_string()], &json!(1)));
+
+    // Отдельных отказов нет: при `read_write` перечни «спят», но лежат; у объекта без
+    // владельца их нет.
+    u.share("account", "read_write").await;
+    let asleep = u.ok("root", "GET", "objects/account/shares", None).await;
+    assert_eq!((object_overview(&asleep), &asleep["total"]), (all.map(String::from).to_vec(), &json!(5)));
+    let roles = u.ok("root", "GET", "objects/role/shares", None).await;
+    assert_eq!(roles, json!({ "shares": [], "total": 0 }));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn share_overviews_page_within_limits(db: PgPool) {
+    let u = Users::new(&db, &["root", "eve"]).await;
+    // 201 строка перечня счетов прямо в таблице, новые — с меньшим номером. Записей с
+    // такими Id нет: название — null.
+    sqlx::query(
+        "INSERT INTO crm.record_share (record_id, object_rel, user_id, created_date)
+         SELECT '001' || lpad(i::text, 15, '0'), 'crm.account'::regclass, $1, now() - i * interval '1 minute'
+           FROM generate_series(1, 201) i",
+    )
+    .bind(&u.ids["eve"])
+    .execute(&db)
+    .await
+    .unwrap();
+    for path in [format!("users/{}/shares", u.ids["eve"]), "objects/account/shares".to_string()] {
+        let page = u.ok("root", "GET", &path, None).await;
+        let shares = page["shares"].as_array().unwrap();
+        assert_eq!((shares.len(), &page["total"]), (50, &json!(201)), "{path}");
+        assert_eq!(shares[0]["record_id"], "001000000000000001", "{path}");
+        assert_eq!((&shares[0]["record_name"], &shares[0]["record_deleted"]), (&Value::Null, &json!(false)), "{path}");
+        let page = u.ok("root", "GET", &format!("{path}?limit=200"), None).await;
+        assert_eq!(page["shares"].as_array().unwrap().len(), 200, "{path}");
+        let page = u.ok("root", "GET", &format!("{path}?limit=200&offset=200"), None).await;
+        assert_eq!(page["shares"][0]["record_id"], "001000000000000201", "{path}");
+        assert_eq!(page["shares"].as_array().unwrap().len(), 1, "{path}");
+        for query in ["limit=201", "limit=0", "offset=-1"] {
+            u.refused("root", "GET", &format!("{path}?{query}"), None, "invalid_parameter").await;
+        }
+    }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn share_overviews_are_for_administrators(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    let eve = format!("users/{}/shares", u.ids["eve"]);
+    let nobody = "users/005000000000000000/shares";
+
+    // Не администратору — отказ, в том числе о себе, о том, кого нет, и о владельце перечня.
+    for path in [eve.as_str(), &format!("users/{}/shares", u.ids["dana"]), nobody, "objects/account/shares"] {
+        u.refused("dana", "GET", path, None, "forbidden").await;
+        u.refused("eve", "GET", path, None, "forbidden").await;
+    }
+    u.refused("dana", "GET", "objects/nothing/shares", None, "forbidden").await;
+
+    // Пользователя или объекта нет — not_found.
+    u.refused("root", "GET", nobody, None, "not_found").await;
+    u.refused("root", "GET", "users/nonsense/shares", None, "not_found").await;
+    u.refused("root", "GET", "objects/nothing/shares", None, "not_found").await;
+
+    // Пользователь в корзине отвечает: его строки по-прежнему открывают записи его
+    // руководителям.
+    u.ok("root", "DELETE", &format!("records/app_user/{}", u.ids["eve"]), None).await;
+    assert_eq!(user_overview(&u.ok("root", "GET", &eve, None).await), ["Acme:read"]);
+}
+
+// ---------------------------------------------------------------------------
 // Несколько ролей у пользователя (MC-16, docs/user-roles.md).
 // ---------------------------------------------------------------------------
 

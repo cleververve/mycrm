@@ -3,10 +3,14 @@
 //! правку (`edit`). Хранит его `crm.record_share` (миграции 0030, 0033), кому что
 //! открыто — `crm.shared_records`, доступ по нему даёт [`Access::condition`], вести его
 //! вправе те, кого пускает [`Access::share_condition`]. Перечень стирает база: при
-//! смене владельца, при окончательном удалении записи или получателя.
+//! смене владельца, при окончательном удалении записи или получателя. Администратору —
+//! обзор только для чтения: что открыто пользователю ([`of_user`]) и все перечни
+//! объекта ([`of_object`]).
+
+use std::collections::BTreeMap;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,21 +19,30 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use crate::access::{Access, Action, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::meta::{ObjectMeta, load_object};
-use crate::records::{check_reference, record_not_found};
+use crate::meta::{ObjectMeta, load_object, quote_ident};
+use crate::records::{check_reference, page_bounds_within, record_not_found};
 use crate::{AppState, begin_as};
 
-/// Элемент перечня в ответе: `{"user_id", "user_name", "role_id", "role_name",
-/// "deleted", "access", "created_by_id", "created_by_name", "created_date"}` над строкой
-/// `s`, получателем — пользователем `u` или ролью `r` (ровно один из них есть) — и `c`
-/// (кто открыл); всё — `LEFT JOIN`. `deleted` — получатель в корзине.
-const SHARE_JSON: &str = "jsonb_build_object(
-        'user_id', u.id, 'user_name', u.name, 'role_id', r.id, 'role_name', r.name,
-        'deleted', coalesce(u.is_deleted, r.is_deleted),
-        'access', CASE WHEN s.can_edit THEN 'edit' ELSE 'read' END,
-        'created_by_id', c.id, 'created_by_name', c.name, 'created_date', s.created_date)";
+/// Ключи получателя в элементе ответа (пары для `jsonb_build_object`): `"user_id",
+/// "user_name", "role_id", "role_name", "deleted"` над пользователем `u` или ролью `r`
+/// (ровно один из них есть, оба — `LEFT JOIN`). `deleted` — получатель в корзине.
+const RECIPIENT_KEYS: &str = "'user_id', u.id, 'user_name', u.name, 'role_id', r.id, 'role_name', r.name,
+        'deleted', coalesce(u.is_deleted, r.is_deleted)";
 
-/// Получатель и открывший к строке перечня `s` для [`SHARE_JSON`].
+/// Ключи выдачи в элементе ответа (пары для `jsonb_build_object`): `"access",
+/// "created_by_id", "created_by_name", "created_date"` над строкой перечня `s` и
+/// открывшим `c` (`LEFT JOIN`). Общие у перечня записи и обоих обзоров.
+const GRANT_KEYS: &str = "'access', CASE WHEN s.can_edit THEN 'edit' ELSE 'read' END,
+        'created_by_id', c.id, 'created_by_name', c.name, 'created_date', s.created_date";
+
+/// Элемент перечня записи: `{"user_id", "user_name", "role_id", "role_name",
+/// "deleted", "access", "created_by_id", "created_by_name", "created_date"}` над строкой
+/// `s` и [`SHARE_JOINS`].
+fn share_json() -> String {
+    format!("jsonb_build_object({RECIPIENT_KEYS}, {GRANT_KEYS})")
+}
+
+/// Получатель и открывший к строке перечня `s` для [`share_json`].
 const SHARE_JOINS: &str = "LEFT JOIN crm.app_user u ON u.id = s.user_id
           LEFT JOIN crm.role r ON r.id = s.role_id
           LEFT JOIN crm.app_user c ON c.id = s.created_by_id";
@@ -37,6 +50,10 @@ const SHARE_JOINS: &str = "LEFT JOIN crm.app_user u ON u.id = s.user_id
 /// Получатель строки перечня `s` — Id пользователя или роли. Этим же выражением
 /// задана уникальность пары (запись, получатель) — `record_share_recipient_idx`.
 const RECIPIENT: &str = "coalesce(s.user_id, s.role_id)";
+
+/// Порядок получателей: по названию без учёта регистра (пользователи и роли
+/// вперемешку), затем по Id — у перечня записи и в обзоре объекта.
+const RECIPIENT_ORDER: &str = "lower(coalesce(u.name, r.name)), coalesce(s.user_id, s.role_id)";
 
 /// Есть ли роль с таким Id (в том числе в корзине) и в корзине ли она: Id получателя
 /// в пути — Id пользователя или роли, вид определяет база.
@@ -86,9 +103,10 @@ pub async fn list(
     let obj = load_object(&mut tx, &object).await?;
     let access = Access::load(&mut tx, &user).await?;
     require_sharing(&mut tx, &access, &obj, &id, false).await?;
+    let share_json = share_json();
     let sql = format!(
         "SELECT jsonb_build_object('shares',
-                    coalesce(jsonb_agg({SHARE_JSON} ORDER BY lower(coalesce(u.name, r.name)), {RECIPIENT}),
+                    coalesce(jsonb_agg({share_json} ORDER BY {RECIPIENT_ORDER}),
                              '[]'::jsonb))
            FROM crm.record_share s {SHARE_JOINS}
           WHERE s.record_id = $1"
@@ -161,13 +179,14 @@ pub async fn put(
                 .with_field("user_id"));
         }
     }
+    let share_json = share_json();
     let sql = format!(
         "WITH s AS (
              INSERT INTO crm.record_share (record_id, object_rel, user_id, role_id, can_edit, created_by_id)
              VALUES ($1, $2::regclass, $3, $4, $5, $6)
              ON CONFLICT (record_id, (coalesce(user_id, role_id))) DO UPDATE SET can_edit = EXCLUDED.can_edit
              RETURNING *)
-         SELECT {SHARE_JSON} FROM s {SHARE_JOINS}"
+         SELECT {share_json} FROM s {SHARE_JOINS}"
     );
     let share: Value = sqlx::query_scalar(AssertSqlSafe(sql))
         .persistent(false)
@@ -208,4 +227,150 @@ pub async fn delete(
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Страница обзора: по умолчанию и не больше.
+const OVERVIEW_DEFAULT_LIMIT: i64 = 50;
+const OVERVIEW_MAX_LIMIT: i64 = 200;
+
+#[derive(Deserialize)]
+pub struct OverviewParams {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+/// Строки перечней, где получатель — пользователь `$1` или одна из его ролей не из
+/// корзины (`crm.user_role_ids`, основная и дополнительные). Открытое его подчинённым
+/// сюда не входит: обзор показывает прямые строки, а не весь круг доступа.
+const USER_SHARES: &str = "(s.user_id = $1 OR s.role_id = ANY (ARRAY(SELECT crm.user_role_ids($1))))";
+
+/// Порядок обзора пользователя: новые сверху, затем по Id записи, строка без роли
+/// первой. Соединения с таблицами объектов не требует.
+const USER_SHARES_ORDER: &str = "s.created_date DESC, s.record_id, s.role_id NULLS FIRST";
+
+/// `GET /api/users/{id}/shares?limit=&offset=` — что открыто пользователю, только
+/// администратору: `{"shares": [{"object", "object_label", "record_id", "record_name",
+/// "record_deleted", "role_id", "role_name", "access", "created_by_id",
+/// "created_by_name", "created_date"}], "total"}`; `role_*` — роль, через которую
+/// открыто (`null` — открыто ему самому). Порядок — новые сверху, затем по Id записи,
+/// строка без роли первой. Пользователь в корзине тоже отвечает: его строки по-прежнему
+/// открывают записи его руководителям.
+pub async fn of_user(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    Query(params): Query<OverviewParams>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let (limit, offset) =
+        page_bounds_within(params.limit, params.offset, OVERVIEW_DEFAULT_LIMIT, OVERVIEW_MAX_LIMIT)?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let found: Option<bool> =
+        sqlx::query_scalar("SELECT true FROM crm.app_user WHERE id = $1").bind(&id).fetch_optional(&mut *tx).await?;
+    if found.is_none() {
+        return Err(ApiError::not_found(format!("user \"{id}\" not found")));
+    }
+    // Страница берётся из одного перечня: порядок соединения с таблицами объектов не
+    // требует. Название записи дописывается ниже, по запросу на объект страницы.
+    let sql = format!(
+        "SELECT jsonb_build_object(
+                    'total', (SELECT count(*) FROM crm.record_share s WHERE {USER_SHARES}),
+                    'shares', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                                          'object', o.relname, 'object_label', ot.label,
+                                          'record_id', s.record_id, 'record_name', NULL, 'record_deleted', false,
+                                          'role_id', r.id, 'role_name', r.name, {GRANT_KEYS})
+                                          ORDER BY {USER_SHARES_ORDER}),
+                                      '[]'::jsonb)
+                                 FROM (SELECT * FROM crm.record_share s
+                                        WHERE {USER_SHARES}
+                                        ORDER BY {USER_SHARES_ORDER}
+                                        LIMIT $2 OFFSET $3) s
+                                 JOIN pg_class o ON o.oid = s.object_rel
+                                 JOIN crm.object_type ot ON ot.rel = s.object_rel
+                                 LEFT JOIN crm.role r ON r.id = s.role_id
+                                 LEFT JOIN crm.app_user c ON c.id = s.created_by_id))"
+    );
+    let mut answer: Value = sqlx::query_scalar(AssertSqlSafe(sql))
+        .persistent(false)
+        .bind(&id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_one(&mut *tx)
+        .await?;
+    // Записи страницы по объектам; объектов на странице единицы.
+    let mut by_object: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for share in answer["shares"].as_array().into_iter().flatten() {
+        let (Some(object), Some(record)) = (share["object"].as_str(), share["record_id"].as_str()) else {
+            continue;
+        };
+        by_object.entry(object.to_string()).or_default().push(record.to_string());
+    }
+    let mut names: BTreeMap<String, (Option<String>, bool)> = BTreeMap::new();
+    for (object, ids) in by_object {
+        // Таблица, а не представление: запись из корзины тоже названа.
+        let sql = format!(
+            "SELECT t.id::text, t.name::text, t.is_deleted FROM crm.{} t WHERE t.id = ANY ($1)",
+            quote_ident(&object)
+        );
+        let rows: Vec<(String, Option<String>, bool)> =
+            sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(&ids).fetch_all(&mut *tx).await?;
+        names.extend(rows.into_iter().map(|(id, name, deleted)| (id, (name, deleted))));
+    }
+    tx.commit().await?;
+    for share in answer["shares"].as_array_mut().into_iter().flatten() {
+        let Some((name, deleted)) = share["record_id"].as_str().and_then(|id| names.get(id)) else {
+            continue;
+        };
+        share["record_name"] = name.clone().into();
+        share["record_deleted"] = (*deleted).into();
+    }
+    Ok(Json(answer))
+}
+
+/// `GET /api/objects/{object}/shares?limit=&offset=` — все перечни объекта, только
+/// администратору: `{"shares": [{"record_id", "record_name", "record_deleted",
+/// "user_id", "user_name", "role_id", "role_name", "deleted", "access",
+/// "created_by_id", "created_by_name", "created_date"}], "total"}`. Порядок — по
+/// названию записи без учёта регистра, Id записи, затем по получателю, как в перечне
+/// записи. Объект без владельца, дочерний или с настройкой `read_write` отвечает тем,
+/// что лежит в таблице (у последнего — «спящие» перечни).
+pub async fn of_object(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+    Query(params): Query<OverviewParams>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let (limit, offset) =
+        page_bounds_within(params.limit, params.offset, OVERVIEW_DEFAULT_LIMIT, OVERVIEW_MAX_LIMIT)?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let order = format!("lower(t.name), s.record_id, {RECIPIENT_ORDER}");
+    // Записи из корзины перечень хранит: таблица, а не представление.
+    let sql = format!(
+        "SELECT jsonb_build_object(
+                    'total', (SELECT count(*) FROM crm.record_share s WHERE s.object_rel = $1::regclass),
+                    'shares', (SELECT coalesce(jsonb_agg(p.item ORDER BY p.n), '[]'::jsonb)
+                                 FROM (SELECT jsonb_build_object(
+                                                  'record_id', s.record_id, 'record_name', t.name,
+                                                  'record_deleted', coalesce(t.is_deleted, false),
+                                                  {RECIPIENT_KEYS}, {GRANT_KEYS}) AS item,
+                                              row_number() OVER (ORDER BY {order}) AS n
+                                         FROM crm.record_share s
+                                         LEFT JOIN {} t ON t.id = s.record_id
+                                         {SHARE_JOINS}
+                                        WHERE s.object_rel = $1::regclass
+                                        ORDER BY n
+                                        LIMIT $2 OFFSET $3) p))",
+        obj.table()
+    );
+    let answer: Value = sqlx::query_scalar(AssertSqlSafe(sql))
+        .persistent(false)
+        .bind(obj.table())
+        .bind(limit)
+        .bind(offset)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(answer))
 }
