@@ -97,8 +97,8 @@ export function viewWarnings(view: ListView, fields: FieldMeta[]): string[] {
       return `Roles that do not read ${w.label} cannot open this list view (it filters by ${labels(w.conditions)}): ${roles}`;
     }
     return (
-      `Roles that do not read ${w.label} see this list view without its ${w.label} fields: ` +
-      `such columns are hidden, and sorting by ${w.label} is replaced by Name (${labels(w.display)}): ${roles}`
+      `Roles that do not read ${w.label} see this list view without its ${w.label} fields (${labels(w.display)}); ` +
+      `such columns are hidden, and sorting by ${w.label} is replaced by Name: ${roles}`
     );
   });
 }

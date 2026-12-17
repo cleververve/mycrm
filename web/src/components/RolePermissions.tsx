@@ -51,6 +51,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
   const fieldsOf = (object: string) => rights.fields?.[object] ?? [];
 
   const loaded = saved.data;
+  const changed = draft !== null && rightsChanged(loaded, draft);
   const save = async () => {
     setSaving(true);
     setError(null);
@@ -58,6 +59,8 @@ export function RolePermissions({ roleId }: { roleId: string }) {
       // Уходит только изменённое: поле, ставшее настраиваемым после загрузки, сервер не тронет.
       saved.setData(await api.replaceRolePermissions(roleId, rolePermissionsInput(loaded, rights)));
       setDraft(null);
+      // Кнопки сохранения исчезнут: фокус — в карточку, а не на `body`.
+      heading.current?.focus();
     } catch (e) {
       const failure = e instanceof Error ? e : new Error(String(e));
       setError(failure);
@@ -241,11 +244,13 @@ export function RolePermissions({ roleId }: { roleId: string }) {
         “View all” and “Modify all” cover records of other users whatever the last column says. Managers have the owner's access to records of their subordinates. Details of
         another object follow their master record. Changes apply to everyone with this role at once.
       </p>
-      {draft && rightsChanged(loaded, draft) && (
+      {(changed || error) && (
         <div className="form-actions">
-          <button type="button" className="primary" disabled={saving} onClick={save}>
-            {saving ? 'Saving…' : 'Save permissions'}
-          </button>
+          {changed && (
+            <button type="button" className="primary" disabled={saving} onClick={save}>
+              {saving ? 'Saving…' : 'Save permissions'}
+            </button>
+          )}
           <button
             type="button"
             disabled={saving}
@@ -254,7 +259,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
               setError(null);
             }}
           >
-            Cancel
+            {changed ? 'Cancel' : 'Dismiss'}
           </button>
         </div>
       )}

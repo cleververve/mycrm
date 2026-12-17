@@ -33,7 +33,7 @@ vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: ME, reload
 
 function binned(name: string): BinRecord {
   return {
-    id: name,
+    id: `ID-${name}`,
     name,
     object: 'account',
     deleted_by: { id: 'U1', name: 'Ann' },
@@ -77,7 +77,7 @@ describe('RecycleBin: records that are no longer in the bin', () => {
 
     await screen.findByText('“last” was no longer in the recycle bin.');
     expect(screen.queryByText(/deleted permanently\./)).toBeNull();
-    expect(mocks.purgeRecord).toHaveBeenCalledWith('account', 'last');
+    expect(mocks.purgeRecord).toHaveBeenCalledWith('account', 'ID-last');
     // Страница опустела: открылась предыдущая.
     await waitFor(() => expect(queries().map((q) => q.offset)).toEqual([0, 50, 0]));
   });

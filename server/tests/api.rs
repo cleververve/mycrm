@@ -2072,7 +2072,7 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
     // Пользователь Sales: список с представлением — тот же отказ, но с объяснением.
     let explained = "this list uses fields of Account records, which your roles do not allow you to read: \
                      choose another list view, or take these fields out of the filter, the sort order and the columns; \
-                     your administrator can change the list view or your roles";
+                     your administrator can let your roles read Account records";
     let plain = "your role does not allow you to view Account records";
     let filter = filter_param(json!([{ "field": "account_id.industry", "op": "not_empty" }]));
     for (query, field) in [
@@ -2140,6 +2140,7 @@ async fn view_warnings_cover_admin_objects_link_sorting_and_label_order(db: PgPo
     assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
     assert_eq!(answer["error"]["field"], "account_id.industry", "{answer}");
     assert!(answer["error"]["message"].as_str().unwrap().starts_with("this list uses fields of Account records"), "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap().ends_with("let your roles read Account records"), "{answer}");
 
     // Сортировка `ссылка.ссылка` называет и второй объект; объекты — по подписи, а не по имени.
     let thing = json!({ "name": "aa_thing", "label": "Zed" });

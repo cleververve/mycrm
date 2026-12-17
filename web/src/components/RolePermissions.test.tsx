@@ -106,6 +106,12 @@ describe('RolePermissions: saving', () => {
     expect(screen.getByRole('checkbox', { name: 'Accounts › Industry: Read' })).toHaveProperty('checked', false);
     expect(screen.getByRole('checkbox', { name: 'Accounts › Fax: Edit' })).toHaveProperty('checked', true);
 
+    // Правки остались: Save и Cancel на месте, фокус не уведён на заголовок.
+    expect(screen.getByRole('button', { name: 'Save permissions' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
+    expect(document.activeElement).not.toBe(screen.getByRole('heading', { name: 'Object permissions' }));
+
     save();
     await waitFor(() => expect(saves()).toHaveLength(2));
     expect(saves()[1]).toEqual({ permissions: LOADED.permissions, fields: { account: { fax: 'edit' } } });
@@ -170,6 +176,33 @@ describe('RolePermissions: saving', () => {
     const button = screen.getByRole('button', { name: 'Save permissions' });
     button.focus();
     expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Save permissions' })).toBeNull());
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Object permissions' }));
+  });
+
+  it('offers Dismiss instead of Save when a refusal leaves nothing to save, and Dismiss clears the banner', async () => {
+    mocks.rolePermissions.mockResolvedValueOnce(LOADED).mockResolvedValueOnce(FRESH);
+    mocks.replaceRolePermissions.mockRejectedValueOnce(new ApiError(400, 'unknown_field', 'unknown field "rating"', 'rating'));
+    await open();
+    check('Accounts › Rating: Read');
+    save();
+    await screen.findByRole('alert');
+    const dismiss = await screen.findByRole('button', { name: 'Dismiss' });
+    expect(screen.queryByRole('button', { name: 'Save permissions' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+    fireEvent.click(dismiss);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
+  });
+
+  it('moves the focus into the card after a successful save', async () => {
+    mocks.rolePermissions.mockResolvedValue(LOADED);
+    mocks.replaceRolePermissions.mockResolvedValue(LOADED);
+    await open();
+    check('Accounts › Fax: Edit');
+    const button = screen.getByRole('button', { name: 'Save permissions' });
+    button.focus();
     fireEvent.click(button);
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Save permissions' })).toBeNull());
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Object permissions' }));
