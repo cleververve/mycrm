@@ -93,7 +93,7 @@ description: Живая проверка интерфейса mycrm без бр�
 - Кнопка, после которой фокус переходит на другую кнопку (Add → Remove новой строки, Remove → Remove
   соседней), обязана пройти пробу удержанной клавишей: сфокусировать кнопку (`el.focus()`), `h.holdKey('Enter')`,
   сверить перечень через API. На MC-16 удержанный Enter на Add добавлял строку и снимал весь перечень —
-  нашло только финальное ревью; защита — `onKeyDown={ignoreKeyRepeat}` (`web/src/lib/sharing.ts`). Пробу
+  нашло только финальное ревью; защита — `onKeyDown={ignoreKeyRepeat}` (`web/src/lib/assignments.ts`). Пробу
   делать и на запасном пути фокуса: удержанный Enter на ПОСЛЕДНЕМ Remove уводит фокус в поле поиска — оно
   не должно ничего выбрать (`LookupInput` повтор Enter игнорирует).
 - Поле-ссылка формы с выбранным значением — не `input`, а `.lookup-chip` с кнопкой `aria-label="Clear"`;
@@ -103,6 +103,12 @@ description: Живая проверка интерфейса mycrm без бр�
   `.record-sharing`; строки получателей — `.record-sharing tbody tr`, уровень — `select[aria-label="Access for <Имя>"]`
   (`h.selectValue(…, 'edit')`), снятие — `button[aria-label="Remove <Имя>"]`; добавление —
   `b.click('input[aria-label="User to share with"]')`, `b.type('Rita')`, ждать ~1100 мс, `b.key('Enter')`, `h.btn('Share')`.
+  Получатель-роль (MC-18): вид — `h.selectValue('select[aria-label="Share with"]', 'role')`, поиск —
+  `input[aria-label="Role to share with"]`, метки строк роли — «Remove <Название> (role)» / «Access for <Название>
+  (role)»; уровень строки добавления — `select[aria-label="Access for the new user"]` (или `… role`).
+  Обзор для администратора: `.user-shares` на карточке пользователя (под `.user-roles`), `.object-shares` в
+  `/setup/<object>`; кнопка «Show more», счётчик и подсказки — `p.hint`; API — `GET /api/users/<id>/shares`,
+  `GET /api/objects/<object>/shares`. Готовый сценарий — `scripts/mc18-sharing.cjs` (панель, роли, обзоры).
   Проверка — `GET /api/records/<object>/<id>/shares`. Объект закрыть: `PUT /api/objects/<object>/sharing {sharing:'private'}`;
   руководитель — `manager_id` у пользователя. Новая роль не видит настраиваемых полей (MC-14) — для проверки
   доступа к записям хватает Name и владельца.
