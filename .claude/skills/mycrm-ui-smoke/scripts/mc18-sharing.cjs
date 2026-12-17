@@ -193,5 +193,22 @@ module.exports = async (b) => {
   out('4g panel for a user', await b.eval(`!!document.querySelector('.user-shares')`));
   out('4g overview API', [(await h.json('GET', `/users/${eve}/shares`)).status, (await h.json('GET', '/objects/account/shares')).status]);
 
+  // ---------- 5. Запись, отданная этим же сохранением (она открыта роли самого владельца) ----------
+  const gift2 = (await h.ok('POST', '/records/account', { name: 'Gift API' })).id;
+  await h.ok('PUT', `/records/account/${gift2}/shares/${sales}`, { access: 'edit' });
+  const given = await h.json('PATCH', `/records/account/${gift2}`, { owner_id: eve });
+  out('5a PATCH owner away', [given.status, given.body._access]);
+  out('5a next GET', (await h.json('GET', `/records/account/${gift2}`)).status);
+  const gift = (await h.ok('POST', '/records/account', { name: 'Gift UI' })).id;
+  await h.ok('PUT', `/records/account/${gift}/shares/${sales}`, { access: 'edit' });
+  await b.goto(h.base + '/o/account/' + gift); await b.sleep(1500);
+  await h.btn('Edit'); await b.sleep(600);
+  await b.eval(`document.querySelector('#field-owner_id-label').parentElement.querySelector('button[aria-label=Clear]').click()`); await b.sleep(300);
+  await b.click('#field-owner_id'); await b.type('Eve'); await b.sleep(1100); await b.key('Enter'); await b.sleep(300);
+  await h.btn('Save'); await b.sleep(1500);
+  out('5b location after save', await b.eval(`location.pathname`));
+  out('5b notice', await b.eval(`(document.body.innerText.split('\\n').find(l=>l.includes('no longer visible'))||'-')`));
+  await h.shot(DIR + '/mc18-given-away.png');
+
   out('console errors', h.errors());
 };
