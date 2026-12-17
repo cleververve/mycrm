@@ -336,6 +336,10 @@ pub async fn of_user(
     Ok(Json(answer))
 }
 
+/// Ключи порядка обзора объекта, по старшинству: название записи без учёта регистра,
+/// Id записи, название получателя без учёта регистра, Id получателя.
+const OBJECT_SHARES_ORDER: [&str; 4] = ["record_name_key", "record_id", "recipient_name_key", "recipient_id"];
+
 /// `GET /api/objects/{object}/shares?limit=&offset=` — все перечни объекта, только
 /// администратору: `{"shares": [{"record_id", "record_name", "record_deleted",
 /// "user_id", "user_name", "role_id", "role_name", "deleted", "access",
@@ -358,7 +362,9 @@ pub async fn of_object(
     // (название без учёта регистра, затем Id) — тот же, что у [`RECIPIENT_ORDER`].
     // Внутренний запрос несёт только ключи и режет страницу; JSON строится лишь для её
     // строк — соединением обратно с перечнем (пара «запись, получатель» уникальна).
-    let page_order = "p.record_name_key, p.record_id, p.recipient_name_key, p.recipient_id";
+    // Ключи заданы один раз: по ним режется страница (`k`) и собирается её JSON (`p`).
+    let order = |alias: &str| OBJECT_SHARES_ORDER.map(|key| format!("{alias}.{key}")).join(", ");
+    let (keys_order, page_order) = (order("k"), order("p"));
     // Записи из корзины перечень хранит: таблица, а не представление.
     let sql = format!(
         "SELECT jsonb_build_object(
@@ -368,15 +374,16 @@ pub async fn of_object(
                                                   'record_deleted', coalesce(t.is_deleted, false),
                                                   {RECIPIENT_KEYS}, {GRANT_KEYS})
                                                   ORDER BY {page_order}), '[]'::jsonb)
-                                 FROM (SELECT q.record_id, coalesce(q.user_id, q.role_id) AS recipient_id,
-                                              lower(t.name) AS record_name_key,
-                                              lower(coalesce(u.name, r.name)) AS recipient_name_key
-                                         FROM crm.record_share q
-                                         LEFT JOIN {table} t ON t.id = q.record_id
-                                         LEFT JOIN crm.app_user u ON u.id = q.user_id
-                                         LEFT JOIN crm.role r ON r.id = q.role_id
-                                        WHERE q.object_rel = $1::regclass
-                                        ORDER BY record_name_key, q.record_id, recipient_name_key, recipient_id
+                                 FROM (SELECT k.*
+                                         FROM (SELECT q.record_id, coalesce(q.user_id, q.role_id) AS recipient_id,
+                                                      lower(t.name) AS record_name_key,
+                                                      lower(coalesce(u.name, r.name)) AS recipient_name_key
+                                                 FROM crm.record_share q
+                                                 LEFT JOIN {table} t ON t.id = q.record_id
+                                                 LEFT JOIN crm.app_user u ON u.id = q.user_id
+                                                 LEFT JOIN crm.role r ON r.id = q.role_id
+                                                WHERE q.object_rel = $1::regclass) k
+                                        ORDER BY {keys_order}
                                         LIMIT $2 OFFSET $3) p
                                  JOIN crm.record_share s ON s.record_id = p.record_id
                                                         AND {RECIPIENT} = p.recipient_id
