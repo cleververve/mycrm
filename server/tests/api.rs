@@ -4155,9 +4155,14 @@ async fn sharing_limits_records(db: PgPool) {
 async fn recycle_bin_does_not_reveal_records_the_user_cannot_delete(db: PgPool) {
     let u = Users::new(&db, &["root", "dana", "eve"]).await;
     let users = &u;
-    let refused_404 = move |who: &'static str, method: &'static str, path: String| async move {
+    // Ответ неотличим от ответа на тот же запрос к id, которого никогда не было (с точностью до самого id).
+    let refused_404 = move |who: &'static str, method: &'static str, path: String, id: String| async move {
+        let missing = "00000000-0000-0000-0000-000000000000";
         let (status, answer) = users.call(who, method, &path, None).await;
         assert_eq!((status, error_code(&answer)), (StatusCode::NOT_FOUND, "not_found"), "{who} {method} {path}: {answer}");
+        let (status, never) = users.call(who, method, &path.replace(&id, missing), None).await;
+        assert_eq!((status, error_code(&never)), (StatusCode::NOT_FOUND, "not_found"), "{who} {method} {path}: {never}");
+        assert_eq!(answer["error"].to_string(), never["error"].to_string().replace(missing, &id), "{who} {method} {path}");
     };
 
     // Чужие записи только читаются: живую dana видит, удалить не может — по-прежнему 403.
@@ -4170,8 +4175,8 @@ async fn recycle_bin_does_not_reveal_records_the_user_cannot_delete(db: PgPool) 
     assert_eq!(status, StatusCode::FORBIDDEN);
     u.ok("root", "DELETE", &acme_path, None).await;
     assert!(binned(&u, "dana", "?object=account").await.is_empty());
-    refused_404("dana", "POST", undelete.clone()).await;
-    refused_404("dana", "DELETE", purge.clone()).await;
+    refused_404("dana", "POST", undelete.clone(), acme.clone()).await;
+    refused_404("dana", "DELETE", purge.clone(), acme.clone()).await;
     // Запись на месте, в корзине владельца.
     assert_eq!(binned(&u, "root", "?object=account").await, ["Acme"]);
     // Тот, кто вправе удалить, восстанавливает и удаляет окончательно; живую — 409, как раньше.
@@ -4180,7 +4185,7 @@ async fn recycle_bin_does_not_reveal_records_the_user_cannot_delete(db: PgPool) 
     assert_eq!((status, error_code(&answer)), (StatusCode::CONFLICT, "not_in_recycle_bin"), "{answer}");
     u.ok("root", "DELETE", &acme_path, None).await;
     u.ok("root", "DELETE", &purge, None).await;
-    refused_404("root", "POST", undelete).await;
+    refused_404("root", "POST", undelete, acme.clone()).await;
 
     // Ручной доступ (MC-15): перечень записи в корзине хранится, получатель её видит, но не
     // удаляет — тот же ответ, что на несуществующую. Владелец свою восстанавливает.
@@ -4192,8 +4197,8 @@ async fn recycle_bin_does_not_reveal_records_the_user_cannot_delete(db: PgPool) 
         u.ok("eve", "DELETE", &globex_path, None).await;
         assert_eq!(share_rows(&db, &globex).await, 1, "{level}");
         assert!(binned(&u, "dana", "?object=account").await.is_empty());
-        refused_404("dana", "POST", format!("{globex_path}/undelete")).await;
-        refused_404("dana", "DELETE", format!("{globex_path}?permanent=true")).await;
+        refused_404("dana", "POST", format!("{globex_path}/undelete"), globex.clone()).await;
+        refused_404("dana", "DELETE", format!("{globex_path}?permanent=true"), globex.clone()).await;
         assert_eq!(binned(&u, "eve", "?object=account").await, [format!("Globex {level}")]);
         u.ok("eve", "POST", &format!("{globex_path}/undelete"), None).await;
         assert_eq!(u.ok("dana", "GET", &globex_path, None).await["_access"]["delete"], false);
@@ -5620,6 +5625,46 @@ async fn picklist_defaults_take_the_first_active_default(db: PgPool) {
     set_fields(&u, &role, "gizmo", json!({ "tags": "none", "kind": "read" })).await;
     let created = u.ok("dana", "POST", "records/gizmo", Some(json!({ "name": "Posted" }))).await;
     assert_eq!(gizmo_choices(&u, created["id"].as_str().unwrap().to_string()).await, expected);
+}
+
+/// Объект с управляющим пиклистом `zone` (умолчание x) и зависимым `area` (умолчание y, разрешено при x):
+/// по имени `area` стоит раньше `zone`, так что умолчание зависимого считается верно, только если
+/// сначала ставятся независимые (MC-17, порядок кандидатов в `Picklists::add_defaults`).
+async fn zone_area(u: &Users, db: &PgPool) {
+    u.ok("root", "POST", "objects", Some(json!({ "name": "plot", "label": "Plot" }))).await;
+    for (name, label) in [("area", "Area"), ("zone", "Zone")] {
+        u.ok("root", "POST", "objects/plot/fields", Some(json!({ "name": name, "type": "picklist", "label": label }))).await;
+        let values = json!([{ "value": "x", "label": "x", "default": name == "zone" },
+                            { "value": "y", "label": "y", "default": name == "area" }]);
+        u.ok("root", "PUT", &format!("objects/plot/fields/{name}/picklist-values"), Some(values)).await;
+    }
+    as_system(db, "UPDATE crm.field SET controlling_field = 'zone' WHERE object_rel = 'crm.plot'::regclass AND column_name = $1",
+        "area").await;
+    as_system(db, "INSERT INTO crm.picklist_dependency VALUES ('crm.plot', 'area', 'x', $1)", "y").await;
+}
+
+async fn plot_area(u: &Users, id: &str) -> Value {
+    u.ok("root", "GET", &format!("records/plot/{id}"), None).await["area"].clone()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_defaults_set_independent_picklists_before_dependent_ones(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    zone_area(&u, &db).await;
+    let results = import(&u, "root", "plot", "insert", json!([{ "name": "Imported" }])).await;
+    let id = results[0]["id"].as_str().unwrap_or_else(|| panic!("not created: {results:?}"));
+    assert_eq!(plot_area(&u, id).await, json!("y"));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn batch_defaults_set_independent_picklists_before_dependent_ones(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    zone_area(&u, &db).await;
+    let role = u.give_role("dana", "Plots", json!({ "plot": full() })).await;
+    set_fields(&u, &role, "plot", json!({ "zone": "read", "area": "read" })).await;
+    let results = batch(&u, "dana", "plot", false, json!([{ "name": "Posted" }])).await;
+    let id = results[0]["id"].as_str().unwrap_or_else(|| panic!("not created: {results:?}"));
+    assert_eq!(plot_area(&u, id).await, json!("y"));
 }
 
 /// Управляющее поле, скрытое от пользователя, умолчанию зависимого пиклиста при импорте не

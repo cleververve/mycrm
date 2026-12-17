@@ -19,6 +19,7 @@ import {
   rowsMayCreate,
   summarize,
   unmappedRequired,
+  upsertLabel,
 } from './csvImport';
 
 function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): FieldMeta {
@@ -87,12 +88,12 @@ describe('mapping', () => {
     expect(autoMapping(headers, DESCRIBE, 'upsert')).toEqual(['id', 'last_name', 'email', null, 'account_id', null, null]);
     expect(autoMapping(headers, DESCRIBE, 'insert')).toEqual([null, 'last_name', 'email', null, 'account_id', null, null]);
     const two = ['Id', 'Email'];
-    expect(mappingForMode(['id', 'email'], 'insert', two)).toEqual([null, 'email']);
-    expect(mappingForMode(['id', 'email'], 'upsert', two)).toEqual(['id', 'email']);
+    expect(mappingForMode(['id', 'email'], 'insert', two, null, DESCRIBE)).toEqual([null, 'email']);
+    expect(mappingForMode(['id', 'email'], 'upsert', two, null, DESCRIBE)).toEqual(['id', 'email']);
     // Файл выбран в режиме создания, режим сменён на обновление: Id снова сопоставлен.
-    expect(mappingForMode([null, 'email'], 'upsert', two)).toEqual(['id', 'email']);
+    expect(mappingForMode([null, 'email'], 'upsert', two, null, DESCRIBE)).toEqual(['id', 'email']);
     // Колонку Id пользователь отдал другому полю — её не трогаем.
-    expect(mappingForMode(['email', null], 'upsert', two)).toEqual(['email', null]);
+    expect(mappingForMode(['email', null], 'upsert', two, null, DESCRIBE)).toEqual(['email', null]);
   });
 
   it('offers writable fields, and Id when updating', () => {
@@ -160,6 +161,28 @@ describe('matching by an external ID', () => {
     expect(mappingForMode(['code', 'email'], 'upsert', ['Contact Code', 'Email'], null, KEYED)).toEqual(['code', 'email']);
   });
 
+  it('maps the column of a key the role only reads by its API name too, and only once', () => {
+    // Заголовок — API-имя ключа, не подпись.
+    expect(mappingForMode([null, 'email'], 'upsert', ['legacy_no', 'Email'], 'legacy_no', KEYED)).toEqual(['legacy_no', 'email']);
+    // Подходят две колонки (подпись и API-имя): сопоставляется одна, первая.
+    const both = ['Legacy No', 'legacy_no'];
+    expect(mappingForMode([null, null], 'upsert', both, 'legacy_no', KEYED)).toEqual(['legacy_no', null]);
+    // Колонка ключа уже сопоставлена (в том числе вручную): второго сопоставления того же поля нет.
+    expect(mappingForMode(['legacy_no', null], 'upsert', both, 'legacy_no', KEYED)).toEqual(['legacy_no', null]);
+    expect(mappingForMode([null, 'legacy_no'], 'upsert', both, 'legacy_no', KEYED)).toEqual([null, 'legacy_no']);
+  });
+
+  it('words the Create and update choice by what a row without a match does', () => {
+    const head = 'Create and update records: a row with ';
+    expect(upsertLabel(KEYED, null)).toBe(`${head}an Id updates that record, a row without one creates a new record`);
+    expect(upsertLabel(KEYED, 'code')).toBe(
+      `${head}a matching Contact Code updates that record, a row without one creates a new record`,
+    );
+    expect(upsertLabel(KEYED, 'legacy_no')).toBe(
+      `${head}a matching Legacy No updates that record, a row with an empty Legacy No creates a new record`,
+    );
+  });
+
   it('says that rows of a key the role only reads create no records unless the key is empty', () => {
     expect(keyHint(KEYED, null)).toBeNull();
     expect(keyHint(KEYED, 'code')).toBe('A row whose Contact Code matches a record updates it; other rows create new records.');
@@ -178,10 +201,10 @@ describe('matching by an external ID', () => {
     expect(autoMapping(headers, KEYED, 'upsert', 'code')).toEqual([null, 'code', 'email']);
     expect(autoMapping(headers, KEYED, 'upsert')).toEqual(['id', 'code', 'email']);
     // Выбран ключ: Id снимается с сопоставления; снова Id — колонка Id сопоставлена сама.
-    expect(mappingForMode(['id', 'code', 'email'], 'upsert', headers, 'code')).toEqual([null, 'code', 'email']);
-    expect(mappingForMode([null, 'code', 'email'], 'upsert', headers, null)).toEqual(['id', 'code', 'email']);
+    expect(mappingForMode(['id', 'code', 'email'], 'upsert', headers, 'code', KEYED)).toEqual([null, 'code', 'email']);
+    expect(mappingForMode([null, 'code', 'email'], 'upsert', headers, null, KEYED)).toEqual(['id', 'code', 'email']);
     // Режим создания ключа не знает: Id не сопоставляется и без него.
-    expect(mappingForMode(['id', 'code'], 'insert', headers, null)).toEqual([null, 'code']);
+    expect(mappingForMode(['id', 'code'], 'insert', headers, null, KEYED)).toEqual([null, 'code']);
   });
 
   it('blocks the import until a column is mapped to the key', () => {

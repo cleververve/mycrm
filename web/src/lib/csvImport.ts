@@ -125,7 +125,7 @@ export function autoMapping(
  * сопоставляется с Id сама — иначе файл экспорта, загруженный до смены режима,
  * создал бы дубликаты. Колонка ключа сопоставлена с ним как с обычным полем.
  *
- * С описанием объекта `describe` — ещё и ключ, который роль только читает: среди обычных
+ * По описанию объекта `describe` учитывается и ключ, который роль только читает: среди обычных
  * целей его нет, поэтому при выборе такого ключа его колонка (свободная, с его подписью или
  * API-именем) сопоставляется сама, а когда выбран другой ключ, Id или режим создания, —
  * снимается: писать в это поле роль не вправе.
@@ -134,10 +134,10 @@ export function mappingForMode(
   mapping: Target[],
   mode: ImportMode,
   headers: string[],
-  key: string | null = null,
-  describe?: ObjectDescribe,
+  key: string | null,
+  describe: ObjectDescribe,
 ): Target[] {
-  const adjusted = describe ? mappingForReadOnlyKey(mapping, describe, mode, headers, key) : mapping;
+  const adjusted = mappingForReadOnlyKey(mapping, describe, mode, headers, key);
   if (!matchesById(mode, key)) return adjusted.map((t) => (t === ID_TARGET ? null : t));
   if (adjusted.includes(ID_TARGET)) return adjusted;
   const column = headers.findIndex((h, i) => normalize(h) === ID_TARGET && adjusted[i] === null);
@@ -303,4 +303,13 @@ export function failedRows(file: ImportFile, outcomes: RowOutcome[]): string[][]
       return [...file.headers.map((_, i) => row[i] ?? ''), errorText(o.error!)];
     });
   return [[...file.headers, 'Error'], ...failed];
+}
+
+/** Текст варианта «создавать и обновлять»: что происходит со строкой с ключом и без него. */
+export function upsertLabel(describe: ObjectDescribe, key: string | null): string {
+  const head = 'Create and update records: a row with ';
+  if (key === null) return `${head}an Id updates that record, a row without one creates a new record`;
+  const label = describe.fields.find((f) => f.name === key)?.label ?? key;
+  const rest = readOnlyKey(describe, key) ? `a row with an empty ${label} creates` : 'a row without one creates';
+  return `${head}a matching ${label} updates that record, ${rest} a new record`;
 }

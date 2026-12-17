@@ -24,6 +24,7 @@ import {
   binObjectOptions,
   deletedByOptions,
   doneText,
+  goneText,
   listAfterRun,
   purgeQuestion,
   runOnAll,
@@ -200,7 +201,7 @@ export function RecycleBin() {
     setRunning(null);
     deleters.reload();
     // С последней страницы ушли все записи — показать предыдущую. Сменился вид — новый запрос уже идёт.
-    const next = listAfterRun(started, viewRef.current, outcome.done.length, rows.length);
+    const next = listAfterRun(started, viewRef.current, outcome.done.length + outcome.gone.length, rows.length);
     if (next === 'back') setPagination((p) => (p.page > 0 ? { ...p, page: p.page - 1 } : p));
     else if (next === 'reload') page.reload();
   };
@@ -244,6 +245,11 @@ export function RecycleBin() {
       {result && result.done.length > 0 && (
         <p className="notice" role="status">
           {doneText(result.action, result.done)}
+        </p>
+      )}
+      {result && result.gone.length > 0 && (
+        <p className="notice" role="status">
+          {goneText(result.gone)}
         </p>
       )}
       {result && result.failed.length > 0 && (

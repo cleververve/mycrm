@@ -13,6 +13,11 @@ export interface BinFailure {
 
 export interface BinResult {
   done: BinRecord[];
+  /**
+   * Окончательное удаление: сервер ответил `not_found` — записи уже нет в корзине пользователя. Её могли
+   * удалить другие, а могли перестать показывать ему (потерял право удалять): удалённой её не назвать.
+   */
+  gone: BinRecord[];
   failed: BinFailure[];
 }
 
@@ -43,15 +48,15 @@ export async function runOnAll(
   action: BinAction,
   run: (record: BinRecord) => Promise<unknown>,
 ): Promise<BinResult> {
-  const result: BinResult = { done: [], failed: [] };
+  const result: BinResult = { done: [], gone: [], failed: [] };
   for (const record of inOrder(records, action)) {
     try {
       await run(record);
       result.done.push(record);
     } catch (e) {
       if (action === 'purge' && e instanceof ApiError && e.code === 'not_found') {
-        // Её уже удалил кто-то другой: нужное состояние достигнуто.
-        result.done.push(record);
+        // Удалить её мы не смогли и не знаем, почему её нет: не «удалена», а «уже не в корзине».
+        result.gone.push(record);
         continue;
       }
       result.failed.push({ record, message: e instanceof Error ? e.message : String(e) });
@@ -68,6 +73,11 @@ function subject(records: BinRecord[]): string {
 export function doneText(action: BinAction, done: BinRecord[]): string {
   const verb = done.length === 1 ? 'was' : 'were';
   return `${subject(done)} ${verb} ${action === 'restore' ? 'restored' : 'deleted permanently'}.`;
+}
+
+/** Записи, которых при окончательном удалении в корзине пользователя уже не нашлось. */
+export function goneText(gone: BinRecord[]): string {
+  return `${subject(gone)} ${gone.length === 1 ? 'was' : 'were'} no longer in the recycle bin.`;
 }
 
 export function purgeQuestion(records: BinRecord[]): string {

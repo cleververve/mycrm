@@ -9,6 +9,7 @@ import {
   binObjects,
   deletedByOptions,
   doneText,
+  goneText,
   inOrder,
   listAfterRun,
   purgeQuestion,
@@ -53,12 +54,18 @@ describe('runOnAll', () => {
     expect(result.failed).toEqual([{ record: DETAIL, message: 'taken' }]);
   });
 
-  it('counts a record that is already gone as purged, but not as restored', async () => {
+  it('does not call a record that the server no longer finds deleted: it is gone, not purged', async () => {
     const gone = async () => {
       throw new ApiError(404, 'not_found', 'no record', null);
     };
-    expect(names((await runOnAll([OLD], 'purge', gone)).done)).toEqual(['old']);
-    expect((await runOnAll([OLD], 'restore', gone)).failed).toHaveLength(1);
+    const purged = await runOnAll([OLD], 'purge', gone);
+    expect(names(purged.gone)).toEqual(['old']);
+    expect(purged.done).toEqual([]);
+    expect(purged.failed).toEqual([]);
+    // Восстановление с 404 — отказ, как и прежде.
+    const restored = await runOnAll([OLD], 'restore', gone);
+    expect(restored.failed).toHaveLength(1);
+    expect(restored.gone).toEqual([]);
   });
 });
 
@@ -66,6 +73,8 @@ describe('texts', () => {
   it('names one record and counts several', () => {
     expect(doneText('restore', [OLD])).toBe('“old” was restored.');
     expect(doneText('purge', ALL)).toBe('3 records were deleted permanently.');
+    expect(goneText([OLD])).toBe('“old” was no longer in the recycle bin.');
+    expect(goneText(ALL)).toBe('3 records were no longer in the recycle bin.');
   });
 
   it('warns about detail records', () => {
