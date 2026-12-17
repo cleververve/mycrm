@@ -152,4 +152,22 @@ describe('LookupInput: the object changes under the field', () => {
     await act(async () => second.resolve(list([role(1)])));
     expect(within(screen.getByRole('listbox')).getAllByRole('option').map((o) => o.textContent)).toEqual(['Role 1']);
   });
+
+  it('ignores the answer of a cancelled request of the same object and text that arrives after the new one', async () => {
+    const first = deferred<RecordList>();
+    const second = deferred<RecordList>();
+    mocks.listRecords.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    mount('app_user');
+    const input = screen.getByRole('combobox', { name: 'Recipient' });
+    // Поле закрыли и открыли снова: первый запрос отменён, второй — того же объекта и текста.
+    fireEvent.focus(input);
+    const cancelled = mocks.listRecords.mock.calls[0]![2] as AbortSignal;
+    fireEvent.blur(input);
+    fireEvent.focus(input);
+    expect(cancelled.aborted).toBe(true);
+    // Подменённый сервер на отмену не смотрит и отвечает на оба — сначала на новый, потом на старый.
+    await act(async () => second.resolve(list([user(2)])));
+    await act(async () => first.resolve(list([user(1)])));
+    expect(within(screen.getByRole('listbox')).getAllByRole('option').map((o) => o.textContent)).toEqual(['User 2']);
+  });
 });

@@ -3,8 +3,7 @@
 // «Users» на карточке роли. После Add фокус встаёт на Remove новой строки, после Remove — на соседний
 // Remove (с последней строки — в поиск), `404` на Remove перечитывает перечень, поиск не предлагает
 // того, что добавить нельзя, удержанная клавиша кнопку второй раз не нажимает (lib/assignments.ts,
-// lib/useAssignmentList.ts). Сервер подменён на
-// уровне модуля `../api`.
+// lib/useAssignmentList.ts). Сервер подменён на уровне модуля `../api`.
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';

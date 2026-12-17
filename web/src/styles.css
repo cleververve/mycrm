@@ -481,14 +481,9 @@ table.plain .check {
   width: auto;
 }
 
-/* Дополнительные роли: панель «Roles» карточки пользователя и «Users» карточки роли. */
-:is(.user-roles, .role-users, .role-permissions) h2:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-/* Обзор ручного доступа: заголовок получает фокус, если в последней догруженной порции нет ссылок. */
-:is(.user-shares, .object-shares) h2:focus-visible {
+/* Панели с заголовком, который получает фокус: «Roles» карточки пользователя и «Users» карточки роли,
+   права роли, обзор ручного доступа (в нём — если в последней догруженной порции нет ссылок). */
+:is(.user-roles, .role-users, .role-permissions, .user-shares, .object-shares) h2:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Link } from 'react-router-dom';
 
 import { api, type ObjectShare, type Sharing, type SharesPage, type UserShare } from '../api';
@@ -51,6 +51,9 @@ export function SharedRecords(props: Props) {
   );
 }
 
+/** Перечень изменился, пока его листали: строка могла сдвинуться мимо догрузки. */
+const LIST_CHANGED_HINT = 'The list has changed since it was opened: reload the page to see all of it.';
+
 type Load<T> = (page: { offset: number; limit: number }, signal: AbortSignal) => Promise<SharesPage<T>>;
 
 interface Pages<T> {
@@ -59,6 +62,8 @@ interface Pages<T> {
   loadError: Error | null;
   moreError: Error | null;
   busy: boolean;
+  /** Число записей перечня на очередной странице отличалось от прежнего: строку могло сдвинуть мимо. */
+  changed: boolean;
   showMore: () => void;
   body: RefObject<HTMLTableSectionElement | null>;
   heading: RefObject<HTMLHeadingElement | null>;
@@ -73,14 +78,21 @@ function usePages<T>(source: string, load: Load<T>, key: (row: T) => string): Pa
   const [loaded, setLoaded] = useState<{ source: string; shown: ShownShares<T> } | null>(null);
   const [failed, setFailed] = useState<{ source: string; error: Error } | null>(null);
   const [more, setMore] = useState<{ busy: boolean; error: Error | null }>({ busy: false, error: null });
+  /** Перечень менялся, пока его листали: `total` очередной страницы не совпал с прежним. */
+  const [changed, setChanged] = useState<{ source: string } | null>(null);
   const pending = useRef<AbortController | null>(null);
   const loadRef = useRef(load);
   loadRef.current = load;
   const body = useRef<HTMLTableSectionElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const moreButton = useRef<HTMLButtonElement>(null);
-  /** С какой строки начинается догруженная порция: на её первую ссылку встаёт фокус. */
-  const focusFrom = useRef<number | null>(null);
+  /**
+   * Куда перевести фокус после запроса: число — с какой строки начинается догруженная порция (на её
+   * первую ссылку), `'more'` — запрос кончился ошибкой, фокус возвращается на «Show more».
+   */
+  const focusFrom = useRef<number | 'more' | null>(null);
+  /** Где был фокус, когда запрос начался: если он там и остался, пользователь его не уводил. */
+  const focusOrigin = useRef<Element | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -103,36 +115,50 @@ function usePages<T>(source: string, load: Load<T>, key: (row: T) => string): Pa
       setMore({ busy: false, error: null });
       setLoaded(null);
       setFailed(null);
+      setChanged(null);
     };
   }, [source]);
 
   // Пока грузится новый `source`, строки прежнего не показываются.
   const shown = loaded?.source === source ? loaded.shown : null;
 
-  useEffect(() => {
+  // Синхронно с отрисовкой, а не после неё: нет кадра «строки есть, фокус на body», и проверки
+  // сразу после появления строк видят уже перенесённый фокус.
+  useLayoutEffect(() => {
     const from = focusFrom.current;
     if (from === null) return;
     focusFrom.current = null;
+    // Пока шёл запрос, пользователь мог уйти в другое место — там фокус и остаётся. Своим он
+    // считается, если потерян (`body`), на нажатой кнопке или там же, где был в начале запроса.
+    const now = document.activeElement;
+    if (now !== null && now !== document.body && now !== moreButton.current && now !== focusOrigin.current) return;
+    if (from === 'more') {
+      moreButton.current?.focus();
+      return;
+    }
     // Нажатая кнопка на время запроса заблокирована или пропала вместе с последней страницей —
     // фокус иначе потерялся бы. В порции может не быть ссылок (записи в корзине).
     const rows = Array.from(body.current?.rows ?? []).slice(from);
     const link = rows.map((r) => r.querySelector('a')).find((a) => a !== null);
     (link ?? moreButton.current ?? heading.current)?.focus();
-  }, [shown]);
+  }, [shown, more]);
 
   const showMore = async () => {
     if (shown === null || pending.current !== null) return;
     const controller = new AbortController();
     pending.current = controller;
+    focusOrigin.current = document.activeElement;
     setMore({ busy: true, error: null });
     try {
       const page = await loadRef.current({ offset: shown.next, limit: SHARES_PAGE }, controller.signal);
       if (controller.signal.aborted) return;
       focusFrom.current = shown.rows.length;
+      if (page.total !== shown.total) setChanged({ source });
       setLoaded({ source, shown: withMoreShares(shown, page, key) });
       setMore({ busy: false, error: null });
     } catch (e) {
       if (controller.signal.aborted) return;
+      focusFrom.current = 'more';
       setMore({ busy: false, error: e instanceof Error ? e : new Error(String(e)) });
     } finally {
       if (pending.current === controller) pending.current = null;
@@ -144,6 +170,7 @@ function usePages<T>(source: string, load: Load<T>, key: (row: T) => string): Pa
     loadError: failed?.source === source ? failed.error : null,
     moreError: more.error,
     busy: more.busy,
+    changed: changed?.source === source,
     showMore: () => void showMore(),
     body,
     heading,
@@ -192,7 +219,9 @@ function Frame<T>({
               ))}
             </tr>
           </thead>
-          <tbody ref={pages.body}>{shown.rows.map(row)}</tbody>
+          <tbody ref={pages.body} onKeyDown={ignoreKeyRepeat}>
+            {shown.rows.map(row)}
+          </tbody>
         </table>
       )}
       <ErrorBanner error={pages.moreError} />
@@ -211,6 +240,7 @@ function Frame<T>({
           </button>
         </p>
       )}
+      {pages.changed && <p className="hint">{LIST_CHANGED_HINT}</p>}
       {hints.map(
         (hint) =>
           hint !== null && (

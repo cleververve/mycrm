@@ -401,3 +401,275 @@ describe('SharedRecords: Show more', () => {
     expect(signal.aborted).toBe(true);
   });
 });
+
+describe('SharedRecords: sections', () => {
+  it('are found by role, named by their headings', async () => {
+    mocks.listUserShares.mockResolvedValue(page([userShare(1)]));
+    const user = showUser();
+    const region = await screen.findByRole('region', { name: 'Shared records' });
+    expect(region.classList.contains('user-shares')).toBe(true);
+    user.unmount();
+
+    mocks.listObjectShares.mockResolvedValue(page([]));
+    showObject();
+    const manual = await screen.findByRole('region', { name: 'Manual sharing' });
+    expect(manual.classList.contains('object-shares')).toBe(true);
+  });
+});
+
+describe('SharedRecords: Show more at a shifted page boundary', () => {
+  const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => userShare(from + i));
+  const more = () => screen.getByRole('button', { name: 'Show more' });
+  const bodyRows = () =>
+    screen.getAllByRole<HTMLTableRowElement>('row').filter((r) => r.parentElement?.tagName === 'TBODY');
+
+  it('keeps the other recipient of the record that ends the previous page (object view)', async () => {
+    const first = Array.from({ length: 50 }, (_, i) => objectShare(i + 1, { kind: 'user', ...EVE }));
+    mocks.listObjectShares.mockResolvedValueOnce(page(first, 53));
+    showObject();
+    await screen.findByText('Showing 50 of 53.', { exact: false });
+    // Строку вставили раньше: страница начинается с повтора последней показанной строки.
+    mocks.listObjectShares.mockResolvedValueOnce(
+      page(
+        [
+          objectShare(50, { kind: 'user', ...EVE }),
+          objectShare(50, { kind: 'role', ...SALES }),
+          objectShare(51, { kind: 'user', ...EVE }),
+        ],
+        53,
+      ),
+    );
+    fireEvent.click(more());
+    await waitFor(() => expect(bodyRows()).toHaveLength(52));
+    expect(bodyRows().map((r) => r.cells[1]!.textContent).slice(48)).toEqual(['Eve', 'Eve', 'Sales Role', 'Eve']);
+    expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull();
+    expect(document.activeElement?.closest('tr')).toBe(bodyRows()[50]);
+  });
+
+  it('keeps the record shared both directly and through a role at the boundary (user view)', async () => {
+    mocks.listUserShares.mockResolvedValueOnce(page([...range(1, 49), userShare(50)], 53));
+    showUser();
+    await screen.findByText('Showing 50 of 53.', { exact: false });
+    mocks.listUserShares.mockResolvedValueOnce(page([userShare(50), userShare(50, {}, SALES), userShare(51)], 53));
+    fireEvent.click(more());
+    await waitFor(() => expect(bodyRows()).toHaveLength(52));
+    expect(bodyRows().map((r) => r.cells[3]!.textContent).slice(48)).toEqual(['Directly', 'Directly', 'Sales', 'Directly']);
+  });
+
+  it('counts and requests by the rows received and shows and focuses by the rows shown', async () => {
+    mocks.listUserShares.mockResolvedValueOnce(page(range(1, 50), 150));
+    showUser();
+    await screen.findByRole('link', { name: 'Acme 50' });
+    // Вторая страница: повтор Acme 50 и 49 новых — получено 50, показано 99.
+    mocks.listUserShares.mockResolvedValueOnce(page([userShare(50), ...range(51, 99)], 150));
+    fireEvent.click(more());
+    await screen.findByText('Showing 99 of 150.', { exact: false });
+    expect(screen.getAllByRole('row')).toHaveLength(100);
+    expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Acme 51' }));
+
+    mocks.listUserShares.mockResolvedValueOnce(page(range(100, 149), 150));
+    fireEvent.click(more());
+    await screen.findByRole('link', { name: 'Acme 149' });
+    expect(mocks.listUserShares).toHaveBeenLastCalledWith(USER_ID, { offset: 100, limit: 50 }, expect.any(AbortSignal));
+    expect(screen.getAllByRole('row')).toHaveLength(150);
+    // Фокус — на первой строке третьей порции, а не на второй.
+    expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Acme 100' }));
+    expect(screen.queryByText(/Showing/)).toBeNull();
+  });
+});
+
+describe('SharedRecords: Show more while the view changes', () => {
+  const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => userShare(from + i));
+  const more = () => screen.getByRole('button', { name: 'Show more' });
+
+  it('does not mix the late answer of the previous user into the next one', async () => {
+    mocks.listUserShares.mockResolvedValueOnce(page(range(1, 50), 60));
+    const view = showUser();
+    await screen.findByText('Showing 50 of 60.', { exact: false });
+    const late = deferred<SharesPage<UserShare>>();
+    mocks.listUserShares.mockReturnValueOnce(late.promise);
+    fireEvent.click(more());
+    const oldSignal = mocks.listUserShares.mock.calls[1]![2] as AbortSignal;
+    mocks.listUserShares.mockResolvedValueOnce(page(range(101, 150), 70));
+    view.rerender(
+      <MemoryRouter>
+        <SharedRecords panel="user" userId={EVE.id} />
+      </MemoryRouter>,
+    );
+    expect(oldSignal.aborted).toBe(true);
+    await screen.findByText('Showing 50 of 70.', { exact: false });
+    await act(async () => late.resolve(page([userShare(51)], 60)));
+    expect(screen.queryByRole('link', { name: 'Acme 51' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Acme 1' })).toBeNull();
+    // Кнопка нового пользователя не осталась в «Loading…» и просит свою страницу со своим Id.
+    const button = more();
+    expect(button.hasAttribute('disabled')).toBe(false);
+    expect(button.textContent).toBe('Show more');
+    mocks.listUserShares.mockResolvedValueOnce(page([userShare(151)], 70));
+    fireEvent.click(button);
+    await screen.findByRole('link', { name: 'Acme 151' });
+    expect(mocks.listUserShares).toHaveBeenLastCalledWith(EVE.id, { offset: 50, limit: 50 }, expect.any(AbortSignal));
+  });
+
+  it('does the same when the object changes', async () => {
+    const items = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => objectShare(from + i, { kind: 'user', ...EVE }));
+    mocks.listObjectShares.mockResolvedValueOnce(page(items(1, 50), 60));
+    const view = showObject('private', 'item', 'Item');
+    await screen.findByText('Showing 50 of 60.', { exact: false });
+    const late = deferred<SharesPage<ObjectShare>>();
+    mocks.listObjectShares.mockReturnValueOnce(late.promise);
+    fireEvent.click(more());
+    mocks.listObjectShares.mockResolvedValueOnce(page(items(201, 250), 70));
+    view.rerender(
+      <MemoryRouter>
+        <SharedRecords panel="object" object="invoice" objectLabel="Invoice" sharing="private" />
+      </MemoryRouter>,
+    );
+    await screen.findByText('Showing 50 of 70.', { exact: false });
+    await act(async () => late.resolve(page([objectShare(51, { kind: 'user', ...EVE })], 60)));
+    expect(screen.queryByRole('link', { name: 'Item 51' })).toBeNull();
+    expect(more().hasAttribute('disabled')).toBe(false);
+    mocks.listObjectShares.mockResolvedValueOnce(page([objectShare(251, { kind: 'user', ...EVE })], 70));
+    fireEvent.click(more());
+    await screen.findByRole('link', { name: 'Item 251' });
+    expect(mocks.listObjectShares).toHaveBeenLastCalledWith('invoice', { offset: 50, limit: 50 }, expect.any(AbortSignal));
+  });
+});
+
+describe('SharedRecords: Show more after an error', () => {
+  const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => userShare(from + i));
+  const more = () => screen.getByRole('button', { name: 'Show more' });
+
+  it('can be repeated and the error goes away', async () => {
+    mocks.listUserShares.mockResolvedValueOnce(page(range(1, 50), 51));
+    showUser();
+    await screen.findByText('Showing 50 of 51.', { exact: false });
+    mocks.listUserShares.mockRejectedValueOnce(new Error('Server is down'));
+    fireEvent.click(more());
+    await screen.findByRole('alert');
+    mocks.listUserShares.mockResolvedValueOnce(page([userShare(51)], 51));
+    fireEvent.click(more());
+    await screen.findByRole('link', { name: 'Acme 51' });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(mocks.listUserShares).toHaveBeenCalledTimes(3);
+    expect(mocks.listUserShares).toHaveBeenLastCalledWith(USER_ID, { offset: 50, limit: 50 }, expect.any(AbortSignal));
+  });
+
+  it('gives focus back to Show more when it was lost during the request, and only then', async () => {
+    mocks.listUserShares.mockResolvedValueOnce(page(range(1, 50), 60));
+    showUser();
+    await screen.findByText('Showing 50 of 60.', { exact: false });
+    const button = more();
+    button.focus();
+    const failure = deferred<SharesPage<UserShare>>();
+    mocks.listUserShares.mockReturnValueOnce(failure.promise.then(() => Promise.reject(new Error('Server is down'))));
+    fireEvent.click(button);
+    // Заблокированная кнопка фокус теряет: он уходит на `body`.
+    const gone = document.createElement('input');
+    document.body.append(gone);
+    gone.focus();
+    gone.remove();
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => failure.resolve(page([])));
+    await screen.findByRole('alert');
+    expect(document.activeElement).toBe(more());
+
+    // Пользователь ушёл в другое место, пока шёл запрос, — фокус остаётся там.
+    const outside = document.createElement('input');
+    document.body.append(outside);
+    const second = deferred<SharesPage<UserShare>>();
+    mocks.listUserShares.mockReturnValueOnce(second.promise.then(() => Promise.reject(new Error('Still down'))));
+    fireEvent.click(more());
+    outside.focus();
+    await act(async () => second.resolve(page([])));
+    await screen.findByText('Still down');
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
+  });
+});
+
+describe('SharedRecords: focus after Show more', () => {
+  const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => userShare(from + i));
+  const more = () => screen.getByRole('button', { name: 'Show more' });
+
+  it('moves from Show more or from nowhere, but not from where the user went meanwhile', async () => {
+    mocks.listUserShares.mockResolvedValueOnce(page(range(1, 50), 200));
+    showUser();
+    await screen.findByText('Showing 50 of 200.', { exact: false });
+
+    // Фокус остался на нажатой кнопке — переходит на первую строку порции.
+    more().focus();
+    mocks.listUserShares.mockResolvedValueOnce(page(range(51, 100), 200));
+    fireEvent.click(more());
+    await screen.findByRole('link', { name: 'Acme 100' });
+    expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Acme 51' }));
+
+    // Пока шёл запрос, пользователь ушёл в другое место — фокус там и остаётся.
+    const outside = document.createElement('input');
+    document.body.append(outside);
+    const answer = deferred<SharesPage<UserShare>>();
+    mocks.listUserShares.mockReturnValueOnce(answer.promise);
+    fireEvent.click(more());
+    outside.focus();
+    await act(async () => answer.resolve(page(range(101, 150), 200)));
+    await screen.findByRole('link', { name: 'Acme 150' });
+    expect(document.activeElement).toBe(outside);
+
+    // Ушёл на ссылку таблицы — то же самое.
+    const link = screen.getByRole('link', { name: 'Acme 3' });
+    const next = deferred<SharesPage<UserShare>>();
+    mocks.listUserShares.mockReturnValueOnce(next.promise);
+    fireEvent.click(more());
+    link.focus();
+    await act(async () => next.resolve(page(range(151, 200), 200)));
+    await screen.findByRole('link', { name: 'Acme 200' });
+    expect(document.activeElement).toBe(link);
+    outside.remove();
+  });
+
+  it('does not let a held Enter open the first link of the new portion', async () => {
+    mocks.listUserShares.mockResolvedValueOnce(page(range(1, 50), 60));
+    showUser();
+    await screen.findByText('Showing 50 of 60.', { exact: false });
+    mocks.listUserShares.mockResolvedValueOnce(page(range(51, 60), 60));
+    fireEvent.click(more());
+    const link = await screen.findByRole('link', { name: 'Acme 51' });
+    expect(fireEvent.keyDown(link, { key: 'Enter', repeat: true })).toBe(false);
+    expect(fireEvent.keyDown(link, { key: 'Enter', repeat: false })).toBe(true);
+  });
+});
+
+describe('SharedRecords: a list that changes while it is read', () => {
+  const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => userShare(from + i));
+  const hint = 'The list has changed since it was opened: reload the page to see all of it.';
+
+  it('says so when the total differs between pages, and not otherwise', async () => {
+    mocks.listUserShares.mockResolvedValueOnce(page(range(1, 50), 120));
+    const view = showUser();
+    await screen.findByText('Showing 50 of 120.', { exact: false });
+    expect(screen.queryByText(hint)).toBeNull();
+
+    // Тот же `total` — подсказки нет.
+    mocks.listUserShares.mockResolvedValueOnce(page(range(51, 100), 120));
+    fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
+    await screen.findByText('Showing 100 of 120.', { exact: false });
+    expect(screen.queryByText(hint)).toBeNull();
+
+    // Другой `total` — подсказка, и она остаётся и после следующей страницы с прежним числом.
+    mocks.listUserShares.mockResolvedValueOnce(page(range(101, 150), 130));
+    fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
+    await screen.findByText(hint);
+    expect(screen.getByText(hint).classList.contains('hint')).toBe(true);
+
+    // Другой пользователь — обзор открыт заново, подсказки нет.
+    mocks.listUserShares.mockResolvedValueOnce(page(range(1, 3), 3));
+    view.rerender(
+      <MemoryRouter>
+        <SharedRecords panel="user" userId={EVE.id} />
+      </MemoryRouter>,
+    );
+    await screen.findByRole('link', { name: 'Acme 3' });
+    expect(screen.queryByText(hint)).toBeNull();
+  });
+});

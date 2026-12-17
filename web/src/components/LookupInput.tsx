@@ -52,6 +52,9 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
     const asked = debounced.trim();
     api.listRecords(object, { q: asked, limit }, controller.signal).then(
       (list) => {
+        // Ответ отменённого запроса — того же объекта и текста, но пришедший позже нового, — не
+        // затирает новый, как бы ни вёл себя транспорт.
+        if (controller.signal.aborted) return;
         // Ответ на прежний объект или запрос, пришедший после смены, не показывается: см. `fresh`.
         setResults(list.records);
         setResultsFor({ object, query: asked });
