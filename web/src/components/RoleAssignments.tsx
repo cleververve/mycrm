@@ -1,34 +1,26 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { api, type RoleAssignment } from '../api';
 import { ROLE_OBJECT } from '../lib/access';
+import { focusAfterAction, focusAfterRemove, ignoreKeyRepeat, withRow, withoutRow } from '../lib/assignments';
 import { formatDateTime } from '../lib/fields';
-import {
-  focusAfterAction,
-  ignoreKeyRepeat,
-  loadedListApplies,
-  type ActionOutcome,
-  type FocusTarget,
-} from '../lib/sharing';
 import {
   MAIN_ROLE_HINT,
   MAIN_ROW_HINT,
   ROLES_PANELS,
+  ROLE_ROWS,
   addProblem,
   addedByName,
-  afterRoleError,
   assignedLabel,
   assignmentIds,
   canAdd,
-  focusAfterRemove,
+  removable,
   rowKey,
   rowName,
-  withAssignment,
-  withoutAssignment,
-  type RoleAction,
   type RolesPanel,
 } from '../lib/roles';
+import { NEW_ROW, useAssignmentList } from '../lib/useAssignmentList';
 import { ErrorBanner } from './ErrorBanner';
 import { LookupInput } from './LookupInput';
 
@@ -46,14 +38,6 @@ type Props =
       recordId: string;
     };
 
-/** Ключ строки добавления в наборе занятых строк: Id ролей и пользователей с ним не совпадают. */
-const NEW_ROW = '';
-
-/** Перечень после ответа сервера. */
-type Update = (current: RoleAssignment[]) => RoleAssignment[];
-
-const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
-
 const listOf = (panel: RolesPanel, recordId: string, signal: AbortSignal) =>
   panel === 'user' ? api.listUserRoles(recordId, signal) : api.listRoleUsers(recordId, signal);
 
@@ -65,121 +49,38 @@ export function RoleAssignments(props: Props) {
   const { panel, recordId } = props;
   const mainRole = props.panel === 'user' ? props.mainRole : null;
   const texts = ROLES_PANELS[panel];
-  /** Перечень; `null` — ещё не загружен или не загрузился. */
-  const [list, setList] = useState<RoleAssignment[] | null>(null);
-  const [loadError, setLoadError] = useState<Error | null>(null);
-  /** Растёт, когда перечень надо перечитать. */
-  const [version, setVersion] = useState(0);
-  /** Строки, по которым идёт запрос: их ключи и `NEW_ROW`. */
-  const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
-  const [error, setError] = useState<Error | null>(null);
+  const { list, loadError, error, pending, run, focus, headingRef, addButton, ids } = useAssignmentList(
+    `${panel}/${recordId}`,
+    (signal) => listOf(panel, recordId, signal),
+  );
   const [chosenId, setChosenId] = useState('');
   const [chosenName, setChosenName] = useState('');
-  const [focusTo, setFocusTo] = useState<FocusTarget | null>(null);
-  const headingRef = useRef<HTMLHeadingElement>(null);
-  const addButton = useRef<HTMLButtonElement>(null);
-  /** Сколько действий ответило успехом: по нему видно, что чтение перечня устарело. */
-  const answered = useRef(0);
-  const idBase = useId();
-  const titleId = `${idBase}-title`;
-  const searchId = `${idBase}-search`;
-  const problemId = `${idBase}-problem`;
-  const removeId = (key: string) => `${idBase}-remove-${key}`;
 
-  useEffect(() => {
-    const controller = new AbortController();
-    const since = answered.current;
-    // Пока шло чтение, ответило действие: снимок мог устареть и затёр бы его итог — читаем заново.
-    const stale = () => {
-      if (loadedListApplies(since, answered.current)) return false;
-      setVersion((v) => v + 1);
-      return true;
-    };
-    listOf(panel, recordId, controller.signal).then(
-      (loaded) => {
-        if (controller.signal.aborted || stale()) return;
-        setList(loaded);
-        setLoadError(null);
-      },
-      (e: unknown) => {
-        if (controller.signal.aborted || stale()) return;
-        // Перечитали, а пользователя или роли уже нет — ошибка вместо перечня.
-        setList(null);
-        setLoadError(toError(e));
-      },
-    );
-    return () => controller.abort();
-  }, [panel, recordId, version]);
-
-  // Нажатая кнопка на время запроса заблокирована или вовсе ушла вместе со строкой, и фокус
-  // потерялся бы; он переходит туда, где с панелью продолжают работать. Недоступное пропускается.
-  useEffect(() => {
-    if (focusTo === null) return;
-    setFocusTo(null);
-    const candidates = [
-      focusTo === 'add'
-        ? addButton.current
-        : focusTo.remove === null
-          ? null
-          : document.getElementById(removeId(focusTo.remove)),
-      document.getElementById(searchId),
-      headingRef.current,
-    ];
-    candidates.find((el) => el !== null && !el.matches(':disabled'))?.focus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusTo]);
-
+  const shape = ROLE_ROWS[panel];
   const rows = list ?? [];
   const mainRoleId = mainRole?.id ?? null;
 
-  /**
-   * Запрос по одной строке: пока он идёт, строка заблокирована; ответ сразу меняет перечень
-   * (обновлением от текущего, так что ответы подряд друг друга не затирают). Итог — `ok` или
-   * что сделано с ошибкой (`afterRoleError`).
-   */
-  const run = async (action: RoleAction, row: string, request: () => Promise<Update>): Promise<ActionOutcome> => {
-    setPending((current) => new Set(current).add(row));
-    setError(null);
-    try {
-      const update = await request();
-      answered.current += 1;
-      setList((current) => current && update(current));
-      return 'ok';
-    } catch (e) {
-      const outcome = afterRoleError(action, e);
-      if (outcome === 'reload') setVersion((v) => v + 1);
-      else setError(toError(e));
-      return outcome;
-    } finally {
-      setPending((current) => {
-        const next = new Set(current);
-        next.delete(row);
-        return next;
-      });
-    }
-  };
-
   const remove = async (a: RoleAssignment) => {
     const key = rowKey(panel, a);
-    const neighbour = focusAfterRemove(panel, rows, key);
+    const neighbour = focusAfterRemove(shape, rows, key, removable);
     const outcome = await run('remove', key, async () => {
       await api.unassignRole(a.user_id, a.role_id);
-      return (current) => withoutAssignment(panel, current, key);
+      return (current) => withoutRow(shape, current, key);
     });
-    setFocusTo(focusAfterAction('remove', outcome, key, neighbour));
+    focus(focusAfterAction('remove', outcome, key, neighbour));
   };
 
   const add = async () => {
     const { userId, roleId } = assignmentIds(panel, recordId, chosenId);
     const outcome = await run('add', NEW_ROW, async () => {
       const saved = await api.assignRole(userId, roleId);
-      return (current) => withAssignment(panel, current, saved);
+      return (current) => withRow(shape, current, saved);
     });
     if (outcome === 'ok') {
       setChosenId('');
       setChosenName('');
     }
-    setFocusTo(focusAfterAction('add', outcome, chosenId, null));
+    focus(focusAfterAction('add', outcome, chosenId, null));
   };
 
   const adding = pending.has(NEW_ROW);
@@ -189,8 +90,8 @@ export function RoleAssignments(props: Props) {
   return (
     <>
       <ErrorBanner error={loadError ?? error} />
-      <section className={`card ${texts.className}`} aria-labelledby={titleId}>
-        <h2 id={titleId} ref={headingRef} tabIndex={-1}>
+      <section className={`card ${texts.className}`} aria-labelledby={ids.title}>
+        <h2 id={ids.title} ref={headingRef} tabIndex={-1}>
           {texts.title}
         </h2>
         {props.panel === 'user' && (
@@ -254,7 +155,7 @@ export function RoleAssignments(props: Props) {
                         ) : (
                           <button
                             type="button"
-                            id={removeId(key)}
+                            id={ids.remove(key)}
                             aria-label={`Remove ${name}`}
                             disabled={busy}
                             onClick={() => remove(a)}
@@ -275,13 +176,13 @@ export function RoleAssignments(props: Props) {
                   <fieldset disabled={adding}>
                     <legend className="visually-hidden">{panel === 'user' ? 'Add a role' : 'Add a user'}</legend>
                     <LookupInput
-                      id={searchId}
+                      id={ids.search}
                       object={texts.rowObject}
                       value={chosenId}
                       displayName={chosenName}
                       invalid={problem !== null}
                       label={texts.searchLabel}
-                      describedBy={problem === null ? undefined : problemId}
+                      describedBy={problem === null ? undefined : ids.problem}
                       onChange={(id, name) => {
                         setChosenId(id);
                         setChosenName(name);
@@ -294,7 +195,7 @@ export function RoleAssignments(props: Props) {
                     type="button"
                     ref={addButton}
                     disabled={adding || !canAdd(panel, chosenId, rows, mainRoleId)}
-                    aria-describedby={problem === null ? undefined : problemId}
+                    aria-describedby={problem === null ? undefined : ids.problem}
                     onClick={add}
                     onKeyDown={ignoreKeyRepeat}
                   >
@@ -304,7 +205,7 @@ export function RoleAssignments(props: Props) {
               </tr>
               {problem !== null && (
                 <tr>
-                  <td colSpan={columns} className="hint" id={problemId}>
+                  <td colSpan={columns} className="hint" id={ids.problem}>
                     {problem}
                   </td>
                 </tr>

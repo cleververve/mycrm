@@ -1,6 +1,6 @@
 import type { NameMap, RecordData, RoleAssignment } from '../api';
 import { ROLE_OBJECT, USER_OBJECT } from './access';
-import { afterShareError } from './sharing';
+import type { RowShape } from './assignments';
 
 // Дополнительные роли пользователя (docs/user-roles.md): панель «Roles» на карточке
 // пользователя и панель «Users» на карточке роли. Обе показывают назначения; в первой
@@ -48,46 +48,20 @@ export const MAIN_ROLE_HINT = 'Change it by editing the user.';
 /** Подсказка вместо Remove у основной роли на карточке роли. */
 export const MAIN_ROW_HINT = 'Change it on the user’s card.';
 
+/** Строка перечня: роль у пользователя, пользователь у роли — по её Id и названию. */
+export const ROLE_ROWS: Record<RolesPanel, RowShape<RoleAssignment>> = {
+  user: { key: (a) => a.role_id, name: (a) => a.role_name },
+  role: { key: (a) => a.user_id, name: (a) => a.user_name },
+};
+
 /** Ключ строки перечня: Id роли у пользователя, Id пользователя у роли. */
 export function rowKey(panel: RolesPanel, a: RoleAssignment): string {
-  return panel === 'user' ? a.role_id : a.user_id;
+  return ROLE_ROWS[panel].key(a);
 }
 
 /** Название строки перечня: роли у пользователя, пользователя у роли. */
 export function rowName(panel: RolesPanel, a: RoleAssignment): string {
-  return panel === 'user' ? a.role_name : a.user_name;
-}
-
-/**
- * Порядок перечня: по названию строки, как отдаёт сервер; при равных названиях — по ключу,
- * чтобы новая строка вставала всегда на одно и то же место.
- */
-export function compareAssignments(panel: RolesPanel, a: RoleAssignment, b: RoleAssignment): number {
-  const ka = rowKey(panel, a);
-  const kb = rowKey(panel, b);
-  return rowName(panel, a).localeCompare(rowName(panel, b)) || (ka < kb ? -1 : ka > kb ? 1 : 0);
-}
-
-/**
- * Перечень после ответа сервера на назначение: строка с тем же ключом заменяется на месте,
- * новая встаёт по названию. Остальные строки не переставляются — их порядок задал сервер.
- */
-export function withAssignment(
-  panel: RolesPanel,
-  list: readonly RoleAssignment[],
-  a: RoleAssignment,
-): RoleAssignment[] {
-  const key = rowKey(panel, a);
-  if (list.some((r) => rowKey(panel, r) === key)) {
-    return list.map((r) => (rowKey(panel, r) === key ? a : r));
-  }
-  const at = list.findIndex((r) => compareAssignments(panel, a, r) < 0);
-  return at === -1 ? [...list, a] : [...list.slice(0, at), a, ...list.slice(at)];
-}
-
-/** Перечень после снятия роли: без строки с этим ключом. */
-export function withoutAssignment(panel: RolesPanel, list: readonly RoleAssignment[], key: string): RoleAssignment[] {
-  return list.filter((r) => rowKey(panel, r) !== key);
+  return ROLE_ROWS[panel].name(a);
 }
 
 /** Пользователь и роль назначения: Id карточки и Id, выбранный в строке добавления или строке. */
@@ -139,26 +113,7 @@ export function mainRoleOf(record: RecordData, names: NameMap): { id: string; na
   return typeof id === 'string' && id !== '' ? { id, name: names[id]?.name } : null;
 }
 
-/** Действие панели над строкой перечня. */
-export type RoleAction = 'add' | 'remove';
-
-/**
- * Что делать с ошибкой действия: `reload` — перечитать перечень, `show` — показать ошибку.
- * Как в панели «Sharing»: `404` на Remove значит, что назначения уже нет (сняли в другом месте)
- * или нет самой записи карточки — перечитанный перечень покажет первое без строки, второе — ошибкой.
- */
-export function afterRoleError(action: RoleAction, error: unknown): 'reload' | 'show' {
-  return afterShareError(action, error);
-}
-
-/**
- * Чей Remove получает фокус после снятия роли: следующей строки с Remove, иначе предыдущей
- * (у основной роли Remove нет); `null` — таких строк не осталось (фокус уходит в поиск).
- */
-export function focusAfterRemove(panel: RolesPanel, list: readonly RoleAssignment[], key: string): string | null {
-  const at = list.findIndex((r) => rowKey(panel, r) === key);
-  if (at === -1) return null;
-  const removable = (r: RoleAssignment) => !r.main;
-  const next = list.slice(at + 1).find(removable) ?? list.slice(0, at).reverse().find(removable);
-  return next === undefined ? null : rowKey(panel, next);
+/** Снять можно только дополнительную роль: основная меняется правкой пользователя. */
+export function removable(a: RoleAssignment): boolean {
+  return !a.main;
 }

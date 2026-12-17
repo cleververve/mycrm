@@ -1,23 +1,22 @@
 import { describe, expect, it } from 'vitest';
 
-import { ApiError, type RecordData, type RoleAssignment } from '../api';
+import type { RecordData, RoleAssignment } from '../api';
+import { compareRows, focusAfterRemove as focusAfterRowRemove, withRow, withoutRow } from './assignments';
 import {
   MAIN_ROLE_HINT,
   MAIN_ROW_HINT,
   ROLES_PANELS,
+  ROLE_ROWS,
   addProblem,
   addedByName,
-  afterRoleError,
   assignedLabel,
   assignmentIds,
   canAdd,
-  compareAssignments,
-  focusAfterRemove,
   mainRoleOf,
+  removable,
   rowKey,
   rowName,
-  withAssignment,
-  withoutAssignment,
+  type RolesPanel,
 } from './roles';
 
 /** Дополнительная роль `roleId` у пользователя `userId`. */
@@ -53,6 +52,16 @@ const ANNA = assignment('U1', 'Anna', 'R3', 'Sales Rep');
 const DANA = SALES;
 const MIKE = assignment('U3', 'Mike', 'R3', 'Sales Rep');
 const userIds = (list: readonly RoleAssignment[]) => list.map((a) => a.user_id);
+
+// Операции над перечнем (lib/assignments.ts) на строках панелей ролей: ключ и порядок — по панели.
+const compareAssignments = (panel: RolesPanel, a: RoleAssignment, b: RoleAssignment) =>
+  compareRows(ROLE_ROWS[panel], a, b);
+const withAssignment = (panel: RolesPanel, list: readonly RoleAssignment[], a: RoleAssignment) =>
+  withRow(ROLE_ROWS[panel], list, a);
+const withoutAssignment = (panel: RolesPanel, list: readonly RoleAssignment[], key: string) =>
+  withoutRow(ROLE_ROWS[panel], list, key);
+const focusAfterRemove = (panel: RolesPanel, list: readonly RoleAssignment[], key: string) =>
+  focusAfterRowRemove(ROLE_ROWS[panel], list, key, removable);
 
 describe('roles', () => {
   it('names the two panels', () => {
@@ -184,15 +193,6 @@ describe('roles', () => {
     expect(mainRoleOf(user(''), names)).toBeNull();
     expect(mainRoleOf(user(null), names)).toBeNull();
     expect(mainRoleOf({ id: 'U2', name: 'Dana' }, names)).toBeNull();
-  });
-
-  it('reloads the list when the assignment to remove is already gone, shows other errors', () => {
-    const error = (status: number) => new ApiError(status, 'x', 'Failed', null);
-    expect(afterRoleError('remove', error(404))).toBe('reload');
-    expect(afterRoleError('remove', error(403))).toBe('show');
-    expect(afterRoleError('add', error(404))).toBe('show');
-    expect(afterRoleError('add', error(400))).toBe('show');
-    expect(afterRoleError('remove', new TypeError('Failed to fetch'))).toBe('show');
   });
 
   it('moves the focus to the next Remove after removing a row, else to the previous one', () => {
