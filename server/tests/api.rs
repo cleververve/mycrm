@@ -5572,6 +5572,92 @@ async fn import_checks_dependent_picklists(db: PgPool) {
     assert_eq!(kinds, vec![json!("a"), Value::Null]);
 }
 
+/// Умолчание пиклиста при импорте теряется только из-за зависимостей, касающихся его самого
+/// (общее правило с пачкой, MC-17): зависимый пиклист строки, чьё значение разрешит лишь
+/// умолчание управляющего, не лишает умолчания независимый пиклист, стоящий по имени раньше.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_defaults_ignore_unrelated_dependencies(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "plan", "label": "Plan" }))).await;
+    for (name, label) in [("aspect", "Aspect"), ("color", "Color"), ("detail", "Detail")] {
+        u.ok("root", "POST", "objects/plan/fields", Some(json!({ "name": name, "type": "picklist", "label": label }))).await;
+    }
+    let values = |default: Option<&str>| {
+        Some(Value::Array(["x", "y"].iter().map(|v| json!({ "value": v, "label": v, "default": Some(*v) == default }))
+            .collect()))
+    };
+    u.ok("root", "PUT", "objects/plan/fields/aspect/picklist-values", values(Some("x"))).await;
+    u.ok("root", "PUT", "objects/plan/fields/color/picklist-values", values(Some("x"))).await;
+    u.ok("root", "PUT", "objects/plan/fields/detail/picklist-values", values(None)).await;
+    // Detail зависит от Color: при x — только y.
+    as_system(&db, "UPDATE crm.field SET controlling_field = 'color' WHERE object_rel = 'crm.plan'::regclass AND column_name = $1",
+        "detail").await;
+    as_system(&db, "INSERT INTO crm.picklist_dependency VALUES ('crm.plan', 'detail', 'x', $1)", "y").await;
+
+    let results = import(&u, "root", "plan", "insert", json!([{ "name": "P", "detail": "y" }])).await;
+    let id = results[0]["id"].as_str().unwrap_or_else(|| panic!("not created: {results:?}"));
+    let plan = u.ok("root", "GET", &format!("records/plan/{id}"), None).await;
+    assert_eq!((&plan["aspect"], &plan["color"], &plan["detail"]), (&json!("x"), &json!("x"), &json!("y")), "{plan}");
+}
+
+/// Пиклисту ставится первое из активных умолчаний, мультипиклисту — все: импорт и пачка
+/// (закрытым для пользователя пиклистам) — по одному правилу (MC-17).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn picklist_defaults_take_the_first_active_default(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    let values = json!([{ "value": "old", "label": "Old", "active": false, "default": true },
+                        { "value": "a", "label": "Alpha", "default": true }, { "value": "b", "label": "Beta", "default": true }]);
+    u.ok("root", "PUT", "objects/gizmo/fields/kind/picklist-values", Some(values.clone())).await;
+    u.ok("root", "PUT", "objects/gizmo/fields/tags/picklist-values", Some(values)).await;
+    let expected = (json!(["a", "b"]), json!("a"));
+
+    let results = import(&u, "root", "gizmo", "insert", json!([{ "name": "Imported" }])).await;
+    let id = results[0]["id"].as_str().unwrap_or_else(|| panic!("not created: {results:?}")).to_string();
+    assert_eq!(gizmo_choices(&u, id).await, expected);
+
+    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full() })).await;
+    set_fields(&u, &role, "gizmo", json!({ "tags": "none", "kind": "read" })).await;
+    let created = u.ok("dana", "POST", "records/gizmo", Some(json!({ "name": "Posted" }))).await;
+    assert_eq!(gizmo_choices(&u, created["id"].as_str().unwrap().to_string()).await, expected);
+}
+
+/// Управляющее поле, скрытое от пользователя, умолчанию зависимого пиклиста при импорте не
+/// мешает: для пользователя пиклист независим, как в описании объекта (MC-17, `known`).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_defaults_do_not_check_a_hidden_controlling_field(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    depend_kind_on_active(&db).await;
+    u.ok("root", "PUT", "objects/gizmo/fields/kind/picklist-values",
+        Some(json!([{ "value": "a", "label": "Alpha", "default": true }, { "value": "b", "label": "Beta" }]))).await;
+    let role = u.give_role("dana", "Gizmos", json!({ "gizmo": full() })).await;
+    // Видимый флажок снят по умолчанию — Alpha при нём не разрешена.
+    for (hidden, expected) in [(false, Value::Null), (true, json!("a"))] {
+        if hidden {
+            set_fields(&u, &role, "gizmo", json!({ "active": "none" })).await;
+        }
+        let results = import(&u, "dana", "gizmo", "insert", json!([{ "name": "G" }])).await;
+        let id = results[0]["id"].as_str().unwrap_or_else(|| panic!("not created: {results:?}")).to_string();
+        assert_eq!(gizmo_choices(&u, id).await.1, expected, "hidden: {hidden}");
+    }
+}
+
+/// Правка импортом только зависимого пиклиста проверяется по значению управляющего поля,
+/// которое уже хранится в записи (общий разбор `picklists::Picklists::controlling_key`).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_checks_a_dependent_value_against_the_stored_controlling_value(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    depend_kind_on_active(&db).await;
+    let on = u.create("root", "gizmo", json!({ "name": "On", "active": true })).await;
+    let results = import(&u, "root", "gizmo", "upsert", json!([{ "id": on, "kind": "Alpha" }, { "id": on, "kind": "Beta" }]))
+        .await;
+    assert_eq!(results[0]["action"], "updated", "{results:?}");
+    assert_eq!(row_error(&results[1]), ("invalid_value", "kind"));
+    assert_eq!(gizmo_choices(&u, on).await.1, json!("a"));
+}
+
 async fn created_kinds(u: &Users, results: &[Value]) -> Vec<Value> {
     let mut kinds = Vec::new();
     for result in results {

@@ -16,6 +16,7 @@ pub mod import;
 pub mod layouts;
 pub mod leads;
 pub mod meta;
+pub mod picklists;
 pub mod records;
 pub mod recycle_bin;
 pub mod rules;

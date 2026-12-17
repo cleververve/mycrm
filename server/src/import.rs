@@ -25,6 +25,7 @@ use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
 use crate::meta::{ObjectMeta, describe_with, load_object, quote_ident};
+use crate::picklists::{self, Picklists};
 use crate::records::{check_own_user, raw_record, require_record};
 use crate::triggers::Run;
 use crate::values::{date_parts, is_record_id};
@@ -57,7 +58,6 @@ struct PicklistValue {
     value: String,
     label: String,
     active: bool,
-    default: bool,
 }
 
 /// Поле из описания объекта: то, что нужно, чтобы привести к нему текст ячейки.
@@ -73,15 +73,17 @@ struct ImportField {
     references: Option<String>,
     controlling_field: Option<String>,
     picklist_values: Option<Vec<PicklistValue>>,
-    dependencies: Option<HashMap<String, Vec<String>>>,
-    default_checked: Option<bool>,
+    dependencies: Option<picklists::Dependencies>,
 }
 
 struct Context<'a> {
     user: &'a CurrentUser,
     access: &'a Access,
     obj: &'a ObjectMeta,
+    /// Поля объекта глазами пользователя (из его описания объекта).
     fields: HashMap<String, ImportField>,
+    /// Правило умолчаний и зависимостей пиклистов — общее с пачкой.
+    picklists: Picklists,
     mode: Mode,
     time_zone: String,
     /// Поле-ключ, по которому ищется запись строки (`upsert` с `key`).
@@ -122,6 +124,7 @@ pub async fn import(
     let fields: Vec<ImportField> = serde_json::from_value(described["fields"].clone())
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()))?;
     let obj = load_object(&mut tx, &object).await?;
+    let picklists = Picklists::load(&mut tx, &obj).await?;
     // Неизвестный базе пояс — ошибка тех строк, где есть время без пояса, а не всей пачки.
     let time_zone = body.time_zone.filter(|z| !z.is_empty()).unwrap_or_else(|| "UTC".to_string());
 
@@ -147,6 +150,7 @@ pub async fn import(
         access: &access,
         obj: &obj,
         fields,
+        picklists,
         mode,
         time_zone,
         key: body.key,
@@ -388,7 +392,11 @@ async fn update_row(
 
 fn create_row(ctx: &Context<'_>, values: Map<String, Value>) -> Result<Prepared, ApiError> {
     let mut body = Value::Object(values);
-    add_picklist_defaults(ctx, &mut body);
+    // Умолчания пиклистов, которых нет в строке, ставит не база, а форма новой записи —
+    // импорт ставит их по общему с пачкой правилу (`crate::picklists`): кандидаты — пиклисты,
+    // которые пользователь видит и вправе менять; управляющее поле, скрытое от него, неизвестно.
+    let candidates = ctx.fields.values().filter(|f| !f.read_only).map(|f| f.name.as_str());
+    ctx.picklists.add_defaults(&mut body, candidates, |name| ctx.fields.contains_key(name));
     check_dependencies(ctx, &body, None)?;
     Ok(Prepared::Save(Entry { id: None, body }))
 }
@@ -632,16 +640,6 @@ fn picklist_value(field: &ImportField, text: &str) -> Result<String, ApiError> {
         .ok_or_else(|| invalid(format!("\"{text}\" is not a value of this picklist")))
 }
 
-/// Ключ значения управляющего поля в матрице зависимостей, как у клиента:
-/// флажок — `true`/`false`, пиклист — его значение.
-fn controlling_key(value: Option<&Value>) -> Option<String> {
-    match value? {
-        Value::Bool(b) => Some(b.to_string()),
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    }
-}
-
 /// Значения зависимых пиклистов должны быть разрешены значением управляющего
 /// поля в итоговой записи: из строки, иначе из записи до правки, а у новой —
 /// значение по умолчанию (у флажка; у пиклиста его ставит форма, а не база).
@@ -666,17 +664,8 @@ fn check_dependencies(ctx: &Context<'_>, body: &Value, current: Option<&Value>) 
             (None, Some(current)) if body.get(controlling).is_some() => &current[name.as_str()],
             _ => continue,
         };
-        let default = ctx.fields.get(controlling).and_then(|f| f.default_checked).map(Value::Bool);
-        let controlling_value = body
-            .get(controlling)
-            .or_else(|| current.and_then(|c| c.get(controlling)))
-            .or(if current.is_none() { default.as_ref() } else { None });
-        let allowed = controlling_key(controlling_value).and_then(|key| dependencies.get(&key));
-        let chosen: Vec<&str> = match value {
-            Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
-            Value::String(s) => vec![s.as_str()],
-            _ => Vec::new(),
-        };
+        let allowed = ctx.picklists.controlling_key(controlling, body, current).and_then(|key| dependencies.get(&key));
+        let chosen = picklists::chosen(value);
         if let Some(bad) = chosen.iter().find(|v| !allowed.is_some_and(|a| a.iter().any(|x| x == *v))) {
             let label = ctx.fields[name].picklist_values.iter().flatten().find(|v| v.value == *bad).map_or(*bad, |v| &v.label);
             return Err(invalid(format!(
@@ -686,34 +675,6 @@ fn check_dependencies(ctx: &Context<'_>, body: &Value, current: Option<&Value>) 
         }
     }
     Ok(())
-}
-
-/// Значения по умолчанию пиклистов, которых нет в строке: их ставит форма
-/// новой записи, а не база. Зависимому — только разрешённые управляющим полем.
-fn add_picklist_defaults(ctx: &Context<'_>, body: &mut Value) {
-    let mut names: Vec<&String> = ctx.fields.keys().collect();
-    // Сначала независимые: от них может зависеть умолчание зависимых.
-    names.sort_by_key(|name| (ctx.fields[*name].controlling_field.is_some(), *name));
-    for name in names {
-        let field = &ctx.fields[name];
-        let list = field.field_type == "multipicklist";
-        if field.read_only || !(list || field.field_type == "picklist") || body.get(name).is_some() {
-            continue;
-        }
-        let defaults: Vec<&str> =
-            field.picklist_values.iter().flatten().filter(|v| v.active && v.default).map(|v| v.value.as_str()).collect();
-        let value = match (list, defaults.first()) {
-            (_, None) => continue,
-            (true, _) => Value::from(defaults),
-            (false, Some(first)) => Value::from(*first),
-        };
-        let mut merged = body.clone();
-        merged[name.as_str()] = value;
-        // Не прошла строка — она и так получит ошибку; не прошло умолчание — его нет.
-        if check_dependencies(ctx, &merged, None).is_ok() {
-            *body = merged;
-        }
-    }
 }
 
 /// Ключи объекта `target`, видимые пользователю: (колонка, тип) — один раз на пачку.
