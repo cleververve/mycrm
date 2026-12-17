@@ -207,4 +207,29 @@ describe('RolePermissions: saving', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Save permissions' })).toBeNull());
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Object permissions' }));
   });
+
+  it('shows what the server answered after a save and names only the new change in the next one', async () => {
+    // Ответ отличается и от загруженного, и от правки: администратор открыл fax на Edit, а industry за это время
+    // оставили только на чтение.
+    const answer: RoleRights = {
+      permissions: LOADED.permissions,
+      fields: { account: [roleField('industry', 'read'), roleField('fax', 'edit'), roleField('rating', 'none')] },
+    };
+    mocks.rolePermissions.mockResolvedValue(LOADED);
+    mocks.replaceRolePermissions.mockResolvedValueOnce(answer).mockResolvedValueOnce(answer);
+    await open();
+    check('Accounts › Fax: Edit');
+    save();
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Save permissions' })).toBeNull());
+    expect(saves()[0]).toEqual({ permissions: LOADED.permissions, fields: { account: { fax: 'edit' } } });
+    // Показано то, что ответил сервер, а не прежняя загрузка и не прежняя правка.
+    expect(screen.getByRole('checkbox', { name: 'Accounts › Industry: Edit' })).toHaveProperty('checked', false);
+    expect(screen.getByRole('checkbox', { name: 'Accounts › Fax: Edit' })).toHaveProperty('checked', true);
+
+    check('Accounts › Rating: Read');
+    save();
+    await waitFor(() => expect(saves()).toHaveLength(2));
+    expect(saves()[1]).toEqual({ permissions: LOADED.permissions, fields: { account: { rating: 'read' } } });
+  });
 });

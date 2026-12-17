@@ -89,7 +89,7 @@ function importFields(describe: ObjectDescribe, mode: ImportMode, key: string | 
 export function importTargets(
   describe: ObjectDescribe,
   mode: ImportMode,
-  key: string | null = null,
+  key: string | null,
 ): { value: string; label: string }[] {
   const fields = importFields(describe, mode, key).map((f) => ({ value: f.name, label: f.label }));
   return matchesById(mode, key) ? [{ value: ID_TARGET, label: 'Id (record to update)' }, ...fields] : fields;
@@ -185,8 +185,8 @@ export function keyProblem(mapping: Target[], describe: ObjectDescribe, key: str
 
 /**
  * Подсказка под выбором ключа: что будет со строками. Ключ, который роль только читает,
- * строка без совпадения не задаст — такая строка не создаёт запись, а попадает в отчёт
- * ошибкой; строка с пустым ключом создаёт запись без него. `null` — ключ не выбран.
+ * строка без совпадения не задаст — такая строка (записи нет, её не видно, её нельзя править)
+ * не создаёт запись, а попадает в отчёт ошибкой; строка с пустым ключом создаёт запись без него. `null` — ключ не выбран.
  */
 export function keyHint(describe: ObjectDescribe, key: string | null): string | null {
   if (key === null) return null;
@@ -194,7 +194,7 @@ export function keyHint(describe: ObjectDescribe, key: string | null): string | 
   if (!readOnlyKey(describe, key)) return `A row whose ${label} matches a record updates it; other rows create new records.`;
   return (
     `A row whose ${label} matches a record updates it. Your role cannot set ${label}, so a row whose ${label} ` +
-    `matches no record creates nothing and is reported as an error; a row with an empty ${label} creates a new record.`
+    `matches no record you can edit creates nothing and is reported as an error; a row with an empty ${label} creates a new record.`
   );
 }
 

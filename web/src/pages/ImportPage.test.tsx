@@ -2,19 +2,19 @@
 // Проводка текстов мастера импорта (MC-17): вариант «Create and update» и подсказка под «Match by»
 // различают ключ, который роль только читает (`upsertLabel`, `keyHint` в lib/csvImport.ts). Файл для
 // этого не нужен: оба текста есть и до загрузки. Сервер подменён на уровне модуля `../api`.
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { FieldMeta, FieldType, ObjectDescribe } from '../api';
 import { ImportPage } from './ImportPage';
 
-const mocks = vi.hoisted(() => ({ describe: vi.fn() }));
+const mocks = vi.hoisted(() => ({ describe: vi.fn(), importRecords: vi.fn() }));
 
-// Только то, что мастер зовёт до загрузки файла; вызов другого метода упадёт — сети в тесте нет.
+// Только то, что мастер зовёт; вызов другого метода упадёт — сети в тесте нет.
 vi.mock('../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api')>()),
-  api: { describe: mocks.describe },
+  api: { describe: mocks.describe, importRecords: mocks.importRecords },
 }));
 
 function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): FieldMeta {
@@ -80,7 +80,89 @@ describe('ImportPage: a key the role can only read', () => {
       'Create and update records: a row with a matching Ext Id updates that record, ' +
         'a row with an empty Ext Id creates a new record',
     );
-    expect(screen.getByText(/Your role cannot set Ext Id, so a row whose Ext Id matches no record creates nothing/)).toBeTruthy();
+    expect(screen.getByText(/Your role cannot set Ext Id, so a row whose Ext Id matches no record you can edit creates nothing/)).toBeTruthy();
     expect(screen.getByText(/a row with an empty Ext Id creates a new record\.$/)).toBeTruthy();
+  });
+});
+
+/** Страница мастера открыта. */
+async function openWizard() {
+  mocks.describe.mockResolvedValue(CONTACT);
+  const router = createMemoryRouter([{ path: '/o/:object/import', element: <ImportPage /> }], {
+    initialEntries: ['/o/contact/import'],
+  });
+  render(<RouterProvider router={router} />);
+  await screen.findByLabelText(/^Create and update records:/);
+}
+
+/** Выбор файла, как его делает пользователь; страница читает его через `arrayBuffer()`. */
+async function chooseCsv(text: string) {
+  const file = new File([text], 'a.csv', { type: 'text/csv' });
+  // jsdom не всегда умеет `Blob.arrayBuffer()`: подставляем то, что отдал бы браузер.
+  if (typeof file.arrayBuffer !== 'function') {
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => new TextEncoder().encode(text).buffer });
+  }
+  fireEvent.change(screen.getByLabelText('CSV file'), { target: { files: [file] } });
+  await screen.findByRole('heading', { name: 'Columns' });
+}
+
+const column = (header: string) => screen.getByLabelText(`Field for column ${header}`) as HTMLSelectElement;
+const offered = (header: string) => within(column(header)).queryByRole('option', { name: 'Ext Id' });
+const matchBy = (value: string) => fireEvent.change(screen.getByLabelText('Match by'), { target: { value } });
+const mode = (name: RegExp) => fireEvent.click(screen.getByLabelText(name));
+const CSV = 'Name,Ext Id\nAnn,K-1\n';
+const UPSERT = /^Create and update records:/;
+const INSERT = /^Create new records/;
+
+describe('ImportPage: a key the role can only read, with a file', () => {
+  it('maps the key column only while the key is the search, and sends the key with the import', async () => {
+    await openWizard();
+    await chooseCsv(CSV);
+    // Создание: поля-ключа среди целей нет, колонка не сопоставлена.
+    expect(column('Name').value).toBe('name');
+    expect(column('Ext Id').value).toBe('');
+    expect(offered('Ext Id')).toBeNull();
+
+    // Поиск по ключу: ключ среди целей, колонка сопоставилась сама.
+    mode(UPSERT);
+    matchBy('external_id');
+    expect(column('Ext Id').value).toBe('external_id');
+    expect(offered('Ext Id')).not.toBeNull();
+    expect(screen.queryByText(/^Map a column to Ext Id/)).toBeNull();
+
+    // Обратно на Id: ключа нет ни среди целей, ни в сопоставлении.
+    matchBy('');
+    expect(column('Ext Id').value).toBe('');
+    expect(offered('Ext Id')).toBeNull();
+
+    // Ключ запомнен: режим создания снимает колонку, возврат в «Create and update» возвращает её.
+    matchBy('external_id');
+    mode(INSERT);
+    expect(column('Ext Id').value).toBe('');
+    mode(UPSERT);
+    expect(column('Ext Id').value).toBe('external_id');
+
+    // Колонка ключа снята вручную: сказано, что нужно сопоставить, запуска нет.
+    fireEvent.change(column('Ext Id'), { target: { value: '' } });
+    expect(screen.getByText('Map a column to Ext Id to match records by it')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Import' })).toHaveProperty('disabled', true);
+    fireEvent.change(column('Ext Id'), { target: { value: 'external_id' } });
+    expect(screen.queryByText(/^Map a column to Ext Id/)).toBeNull();
+
+    mocks.importRecords.mockResolvedValue({ results: [{ id: 'C1', action: 'updated' }] });
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    await waitFor(() => expect(mocks.importRecords).toHaveBeenCalledTimes(1));
+    expect(mocks.importRecords).toHaveBeenCalledWith(
+      'contact',
+      expect.objectContaining({ mode: 'upsert', key: 'external_id', rows: [{ name: 'Ann', external_id: 'K-1' }] }),
+    );
+  });
+
+  it('maps the key column of a file chosen after the key', async () => {
+    await openWizard();
+    mode(UPSERT);
+    matchBy('external_id');
+    await chooseCsv(CSV);
+    expect(column('Ext Id').value).toBe('external_id');
   });
 });

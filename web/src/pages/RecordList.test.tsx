@@ -101,6 +101,8 @@ const CONTACT: ObjectDescribe = {
     field('name', 'text', { required: true }),
     field('phone', 'text'),
     field('account_id', 'lookup', { label: 'Account', references: 'account' }),
+    // Объекта Secret среди читаемых пользователем нет: сортировка по этой ссылке ему закрыта.
+    field('secret_id', 'lookup', { label: 'Secret', references: 'secret' }),
   ],
   child_relationships: [],
 };
@@ -255,5 +257,29 @@ describe('RecordList: the administrator is warned about roles that cannot open a
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(screen.queryByText(TEXT)).toBeNull());
     expect(mocks.replaceView).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('RecordList: a sort through an object the user cannot read is replaced by Name', () => {
+  // Сортировка по ссылке на объект, которого пользователь не читает, и колонка с его полем.
+  const closed = savedView('V1', { sort: 'secret_id', columns: ['name', 'secret_id.name'] });
+
+  it('replaces the sort of the view in the page request and in the export', async () => {
+    open('/o/contact?view=V1', [closed]);
+    await listShown();
+    await exportCsv();
+    expect(pageQueries()).toEqual([expect.objectContaining({ view: 'V1', sort: 'name', include: [] })]);
+    expect(exportQueries()).toEqual([expect.objectContaining({ view: 'V1', sort: 'name', include: [] })]);
+    // Замена порядка — не правка пользователя: представление не считается изменённым.
+    expect(screen.queryByRole('button', { name: 'Reset' })).toBeNull();
+  });
+
+  it('replaces the sort that came with the address', async () => {
+    // Порядок из ссылки коллеги: у самого представления порядок обычный.
+    open('/o/contact?view=V1&sort=-secret_id.name', [savedView('V1', { sort: 'name' })]);
+    await listShown();
+    await exportCsv();
+    expect(pageQueries()).toEqual([expect.objectContaining({ sort: 'name' })]);
+    expect(exportQueries()).toEqual([expect.objectContaining({ sort: 'name' })]);
   });
 });

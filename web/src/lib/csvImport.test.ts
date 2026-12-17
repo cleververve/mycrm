@@ -97,8 +97,8 @@ describe('mapping', () => {
   });
 
   it('offers writable fields, and Id when updating', () => {
-    expect(importTargets(DESCRIBE, 'insert').map((t) => t.value)).toEqual(['last_name', 'email', 'account_id', 'owner_id', 'active']);
-    expect(importTargets(DESCRIBE, 'upsert')[0]).toEqual({ value: 'id', label: 'Id (record to update)' });
+    expect(importTargets(DESCRIBE, 'insert', null).map((t) => t.value)).toEqual(['last_name', 'email', 'account_id', 'owner_id', 'active']);
+    expect(importTargets(DESCRIBE, 'upsert', null)[0]).toEqual({ value: 'id', label: 'Id (record to update)' });
   });
 
   it('refuses two columns for one field and a mapping without fields', () => {
@@ -188,7 +188,7 @@ describe('matching by an external ID', () => {
     expect(keyHint(KEYED, 'code')).toBe('A row whose Contact Code matches a record updates it; other rows create new records.');
     expect(keyHint(KEYED, 'legacy_no')).toBe(
       'A row whose Legacy No matches a record updates it. Your role cannot set Legacy No, so a row whose Legacy No ' +
-        'matches no record creates nothing and is reported as an error; a row with an empty Legacy No creates a new record.',
+        'matches no record you can edit creates nothing and is reported as an error; a row with an empty Legacy No creates a new record.',
     );
     // Строка с пустым ключом создаёт запись: предупреждение про обязательные поля остаётся.
     expect(rowsMayCreate('upsert', 'legacy_no', ['legacy_no', 'email'])).toBe(true);
