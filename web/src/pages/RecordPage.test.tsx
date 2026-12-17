@@ -1,0 +1,138 @@
+// @vitest-environment jsdom
+// Проводка вариантов зависимого пиклиста на карточке записи: управляющее поле, которого пользователь
+// не меняет, ограничивает варианты своим значением из записи (`withFixedControlling` в lib/fields.ts).
+// Сервер подменён на уровне модуля `../api`.
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { FieldMeta, FieldType, ObjectDescribe, ObjectInfo, RecordData } from '../api';
+import { RecordPage } from './RecordPage';
+
+const mocks = vi.hoisted(() => ({
+  describe: vi.fn(),
+  getLayout: vi.fn(),
+  getRecord: vi.fn(),
+  names: vi.fn(),
+}));
+
+// Только то, что карточка зовёт; вызов другого метода упадёт — сети в тесте нет.
+vi.mock('../api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../api')>()),
+  api: { describe: mocks.describe, getLayout: mocks.getLayout, getRecord: mocks.getRecord, names: mocks.names },
+}));
+
+const OBJECTS: ObjectInfo[] = [];
+const ME = { id: 'U1', name: 'Ann', username: 'ann', is_admin: false };
+vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: ME, reload: () => {} }) }));
+
+function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): FieldMeta {
+  return {
+    name,
+    label: name,
+    type,
+    required: false,
+    read_only: false,
+    system: false,
+    custom: false,
+    length: null,
+    precision: null,
+    scale: null,
+    references: null,
+    controlling_field: null,
+    picklist_values: null,
+    dependencies: null,
+    rollup: null,
+    default_checked: null,
+    track_history: false,
+    searchable: false,
+    external_id: false,
+    ...extra,
+  };
+}
+
+const value = (v: string) => ({ value: v, label: v.toUpperCase(), active: true, default: false });
+
+/** Объект с зависимым пиклистом City: его варианты задаёт Country. */
+function item(countryReadOnly: boolean): ObjectDescribe {
+  return {
+    name: 'item',
+    label: 'Items',
+    key_prefix: 'a00',
+    name_format: null,
+    custom: true,
+    sharing: 'read_write',
+    permissions: { read: true, create: true, edit: true, delete: true, view_all: false, modify_all: false },
+    fields: [
+      field('id', 'id', { system: true, read_only: true }),
+      field('name', 'text', { label: 'Name', required: true }),
+      field('country', 'picklist', {
+        label: 'Country',
+        // Только для чтения — по правам роли на поле (docs/field-permissions.md).
+        read_only: countryReadOnly,
+        picklist_values: [value('ua'), value('pl')],
+      }),
+      field('city', 'picklist', {
+        label: 'City',
+        controlling_field: 'country',
+        picklist_values: [value('kyiv'), value('lviv'), value('krakow')],
+        dependencies: { ua: ['kyiv', 'lviv'], pl: ['krakow'] },
+      }),
+    ],
+    child_relationships: [],
+  };
+}
+
+const RECORD: RecordData = {
+  id: 'R1',
+  name: 'Warehouse',
+  country: 'pl',
+  city: null,
+  _access: { read: true, edit: true, delete: false },
+};
+
+async function editRecord(describe: ObjectDescribe, record: RecordData) {
+  mocks.describe.mockResolvedValue(describe);
+  mocks.getLayout.mockResolvedValue(null);
+  mocks.getRecord.mockResolvedValue(record);
+  const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], {
+    initialEntries: [`/o/item/${record.id}`],
+  });
+  render(<RouterProvider router={router} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+}
+
+/** Варианты выпадающего списка поля формы, без пустого «— None —». */
+function choices(label: string): string[] {
+  return within(screen.getByLabelText(label))
+    .getAllByRole<HTMLOptionElement>('option')
+    .map((o) => o.value)
+    .filter((v) => v !== '');
+}
+
+beforeEach(() => {
+  mocks.names.mockResolvedValue({});
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+describe('RecordPage: choices of a dependent picklist', () => {
+  it('follow the saved value of a controlling field the user cannot change', async () => {
+    await editRecord(item(true), RECORD);
+    await screen.findByLabelText('City');
+    // Country на форме правки нет: пользователь его не меняет.
+    expect(screen.queryByLabelText('Country')).toBeNull();
+    expect(choices('City')).toEqual(['krakow']);
+  });
+
+  it('follow the form value of a controlling field the user changes', async () => {
+    await editRecord(item(false), { ...RECORD, country: 'ua' });
+    await screen.findByLabelText('City');
+    expect(choices('City')).toEqual(['kyiv', 'lviv']);
+    fireEvent.change(screen.getByLabelText('Country'), { target: { value: 'pl' } });
+    expect(choices('City')).toEqual(['krakow']);
+  });
+});
