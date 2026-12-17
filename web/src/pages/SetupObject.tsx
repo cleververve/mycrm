@@ -19,6 +19,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { FieldEditor } from '../components/FieldEditor';
 import { ObjectSettings } from '../components/ObjectSettings';
 import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
+import { SharedRecords } from '../components/SharedRecords';
 import { useAsync } from '../hooks';
 import { SHARING_OPTIONS, isAdminObject } from '../lib/access';
 import { formatDateTime, rollupSourceFields, suggestFieldName } from '../lib/fields';
@@ -26,6 +27,7 @@ import { placedNames, unplacedFields } from '../lib/layouts';
 import { pageHistory, pageLayout, pageLists, pageSections, pageTabs, templateLabel } from '../lib/page';
 import { NEW_RULE, ruleLocation } from '../lib/rules';
 import { FIELD_TYPES, fieldTags, fieldTypeLabel } from '../lib/setup';
+import { hasObjectShares } from '../lib/sharing';
 import { NEW_TRIGGER, triggerMoment } from '../lib/triggers';
 
 const ROLLUP_FUNCTIONS: { value: RollupFunction; label: string }[] = [
@@ -106,6 +108,16 @@ export function SetupObject() {
       <RuleList key={`rules-${data.name}`} describe={data} />
 
       {!isAdminObject(data.name) && <SharingForm describe={data} onSaved={describe.setData} />}
+      {!isAdminObject(data.name) && hasObjectShares(data) && (
+        // Другой объект — другие страницы обзора.
+        <SharedRecords
+          key={`shares-${data.name}`}
+          panel="object"
+          object={data.name}
+          objectLabel={data.label}
+          sharing={data.sharing}
+        />
+      )}
 
       <NewFieldForm
         describe={data}

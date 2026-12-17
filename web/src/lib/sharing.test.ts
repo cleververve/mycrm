@@ -1,22 +1,36 @@
 import { describe, expect, it } from 'vitest';
 
-import type { RecordData, RecordShare, ShareAccess } from '../api';
+import type { FieldMeta, ObjectShare, RecordData, RecordShare, ShareAccess, UserShare } from '../api';
 import { compareRows, withRow } from './assignments';
 import {
   NO_SHARES,
+  NO_USER_SHARES,
   RECIPIENT_KINDS,
   RECIPIENT_OBJECT,
   SHARE_ACCESS_OPTIONS,
   SHARE_ROWS,
+  SHARES_PAGE,
+  SUBORDINATES_HINT,
+  accessLabel,
   canShareRecord,
   canShareWith,
   defaultShareAccess,
   excludedRecipients,
+  firstShares,
+  hasMoreShares,
+  hasObjectShares,
+  noObjectShares,
+  objectShareKey,
   ownerOf,
   readAllHint,
+  readWriteHint,
   recipientOf,
   shareProblem,
   sharedByName,
+  sharedRecordPath,
+  throughRole,
+  userShareKey,
+  withMoreShares,
 } from './sharing';
 
 /** Строка пользователя, как её отдаёт сервер. */
@@ -160,5 +174,104 @@ describe('sharing', () => {
   it('shows who shared the record, or a dash when they are gone', () => {
     expect(sharedByName(DANA)).toBe('Olga');
     expect(sharedByName({ ...DANA, created_by_id: null, created_by_name: null })).toBe('—');
+  });
+});
+
+/** Строка обзора пользователя, как её отдаёт сервер: открыта ему самому, если роль не названа. */
+const userRow = (record_id: string, role?: { id: string; name: string }): UserShare => ({
+  object: 'account',
+  object_label: 'Account',
+  record_id,
+  record_name: `Name of ${record_id}`,
+  record_deleted: false,
+  role_id: role?.id ?? null,
+  role_name: role?.name ?? null,
+  access: 'read',
+  created_by_id: 'U0',
+  created_by_name: 'Olga',
+  created_date: '2026-12-16T10:00:00Z',
+});
+/** Строка обзора объекта: запись и строка её перечня. */
+const objectRow = (record_id: string, share: RecordShare): ObjectShare => ({
+  ...share,
+  record_id,
+  record_name: `Name of ${record_id}`,
+  record_deleted: false,
+});
+
+describe('sharing overview for an administrator', () => {
+  it('labels the access level as the Sharing panel does', () => {
+    expect(accessLabel('read')).toBe('Read');
+    expect(accessLabel('edit')).toBe('Read and edit');
+    expect(SHARES_PAGE).toBe(50);
+  });
+
+  it('appends the next page, skipping rows already shown, and counts rows received', () => {
+    const first = firstShares({ shares: [userRow('A1'), userRow('A2')], total: 5 });
+    expect(first).toEqual({ rows: [userRow('A1'), userRow('A2')], total: 5, next: 2 });
+    expect(hasMoreShares(first)).toBe(true);
+    // Пока листали, перечни поменялись: A2 сдвинулась на следующую страницу.
+    const more = withMoreShares(first, { shares: [userRow('A2'), userRow('A3'), userRow('A4')], total: 6 }, userShareKey);
+    expect(more.rows.map(userShareKey)).toEqual(['A1/', 'A2/', 'A3/', 'A4/']);
+    expect(more.total).toBe(6);
+    // Следующая догрузка — после всех полученных строк, а не показанных.
+    expect(more.next).toBe(5);
+    expect(hasMoreShares(more)).toBe(true);
+    expect(hasMoreShares(withMoreShares(more, { shares: [userRow('A5')], total: 6 }, userShareKey))).toBe(false);
+    expect(hasMoreShares(firstShares({ shares: [], total: 0 }))).toBe(false);
+  });
+
+  it('keys a user row by the record and the role it comes through', () => {
+    expect(userShareKey(userRow('A1'))).toBe('A1/');
+    expect(userShareKey(userRow('A1', { id: 'R1', name: 'Sales' }))).toBe('A1/R1');
+  });
+
+  it('keys an object row by the record and the recipient', () => {
+    expect(objectShareKey(objectRow('A1', ANNA))).toBe('A1/U1');
+    expect(objectShareKey(objectRow('A1', SALES))).toBe('A1/R1');
+  });
+
+  it('links a record unless it is in the recycle bin or gone', () => {
+    expect(sharedRecordPath('account', userRow('A1'))).toBe('/o/account/A1');
+    expect(sharedRecordPath('account', { ...userRow('A1'), record_deleted: true })).toBeNull();
+    expect(sharedRecordPath('account', { ...userRow('A1'), record_name: null })).toBeNull();
+    expect(sharedRecordPath('item', objectRow('A2', ANNA))).toBe('/o/item/A2');
+  });
+
+  it('tells whether a record is open to the user directly or through a role', () => {
+    expect(throughRole(userRow('A1'))).toBeNull();
+    expect(throughRole(userRow('A1', { id: 'R1', name: 'Sales' }))).toEqual({ id: 'R1', name: 'Sales' });
+  });
+
+  it('explains an empty overview and what it does not show', () => {
+    expect(NO_USER_SHARES).toBe('No records are shared with this user.');
+    expect(SUBORDINATES_HINT).toBe(
+      'Records shared with people who report to this user are open to this user too and are not listed here.',
+    );
+    expect(noObjectShares('Account')).toBe('No Account records are shared manually.');
+  });
+
+  it('says manual sharing gives nothing where every user edits every record', () => {
+    expect(readWriteHint('read_write', 'Account')).toBe(
+      'Manual sharing has no effect while every user can edit all Account records.',
+    );
+    expect(readWriteHint('private', 'Account')).toBeNull();
+    expect(readWriteHint('read', 'Account')).toBeNull();
+    expect(readWriteHint('master', 'Account')).toBeNull();
+  });
+
+  it('shows the overview of an object with an owner field that is not a detail', () => {
+    const owner = { name: 'owner_id', references: 'app_user' } as FieldMeta;
+    const other = { name: 'owner_id', references: 'account' } as FieldMeta;
+    expect(hasObjectShares({ sharing: 'private', fields: [owner] })).toBe(true);
+    expect(hasObjectShares({ sharing: 'read_write', fields: [owner] })).toBe(true);
+    expect(hasObjectShares({ sharing: 'master', fields: [owner] })).toBe(false);
+    expect(hasObjectShares({ sharing: 'read', fields: [] })).toBe(false);
+    expect(hasObjectShares({ sharing: 'read', fields: [other] })).toBe(false);
+  });
+
+  it('shows who shared a record in the user overview too', () => {
+    expect(sharedByName(userRow('A1'))).toBe('Olga');
+    expect(sharedByName({ ...userRow('A1'), created_by_id: null, created_by_name: null })).toBe('—');
   });
 });

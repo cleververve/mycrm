@@ -2,6 +2,7 @@
 // Проводка вариантов зависимого пиклиста на карточке записи: управляющее поле, которого пользователь
 // не меняет, ограничивает варианты своим значением из записи (`withFixedControlling` в lib/fields.ts).
 // И панели «Sharing»: карточка передаёт ей настройку доступа объекта и его подпись (MC-18).
+// И обзора «Shared records»: только администратору, на карточке пользователя в просмотре (MC-18).
 // Сервер подменён на уровне модуля `../api`.
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
@@ -16,6 +17,8 @@ const mocks = vi.hoisted(() => ({
   getRecord: vi.fn(),
   names: vi.fn(),
   listShares: vi.fn(),
+  listUserRoles: vi.fn(),
+  listUserShares: vi.fn(),
 }));
 
 // Только то, что карточка зовёт; вызов другого метода упадёт — сети в тесте нет.
@@ -27,6 +30,8 @@ vi.mock('../api', async (importOriginal) => ({
     getRecord: mocks.getRecord,
     names: mocks.names,
     listShares: mocks.listShares,
+    listUserRoles: mocks.listUserRoles,
+    listUserShares: mocks.listUserShares,
   },
 }));
 
@@ -125,6 +130,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  ME.is_admin = false;
 });
 
 describe('RecordPage: choices of a dependent picklist', () => {
@@ -172,5 +178,59 @@ describe('RecordPage: the Sharing panel', () => {
     await openSharing('private');
     expect(screen.queryByText(/Everyone can already read/)).toBeNull();
     expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Access for the new user' }).value).toBe('read');
+  });
+});
+
+describe('RecordPage: the Shared records overview', () => {
+  const USER_ID = '005000000000009AAA';
+
+  /** Карточка записи `id` объекта `object` (у пользователя — `app_user`), открытая на просмотр. */
+  async function open(object: string, id: string) {
+    mocks.describe.mockResolvedValue({ ...item(false), name: object, label: object === 'app_user' ? 'User' : 'Item' });
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue({ ...RECORD, id, name: 'Eve' });
+    mocks.listUserRoles.mockResolvedValue([]);
+    mocks.listUserShares.mockResolvedValue({ shares: [], total: 0 });
+    const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], {
+      initialEntries: [`/o/${object}/${id}`],
+    });
+    render(<RouterProvider router={router} />);
+    await screen.findByRole('button', { name: 'Edit' });
+  }
+
+  it('is shown to an administrator on a user record', async () => {
+    ME.is_admin = true;
+    await open('app_user', USER_ID);
+    const section = (await screen.findByRole('heading', { name: 'Shared records' })).closest('section')!;
+    expect(section.classList.contains('user-shares')).toBe(true);
+    expect(await within(section).findByText('No records are shared with this user.')).toBeTruthy();
+    expect(mocks.listUserShares).toHaveBeenCalledWith(USER_ID, { offset: 0, limit: 50 }, expect.any(AbortSignal));
+    // Сразу после панели «Roles».
+    const roles = screen.getByRole('heading', { name: 'Roles' }).closest('section')!;
+    expect(roles.nextElementSibling).toBe(section);
+  });
+
+  it('is not shown to a user who is not an administrator', async () => {
+    await open('app_user', USER_ID);
+    expect(screen.getByRole('heading', { name: 'Eve' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Shared records' })).toBeNull();
+    expect(mocks.listUserShares).not.toHaveBeenCalled();
+  });
+
+  it('is not shown on a record of another object', async () => {
+    ME.is_admin = true;
+    await open('item', RECORD.id);
+    expect(screen.getByRole('heading', { name: 'Eve' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Shared records' })).toBeNull();
+    expect(mocks.listUserShares).not.toHaveBeenCalled();
+  });
+
+  it('is not shown while the user record is edited', async () => {
+    ME.is_admin = true;
+    await open('app_user', USER_ID);
+    await screen.findByRole('heading', { name: 'Shared records' });
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(await screen.findByRole('button', { name: 'Save' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Shared records' })).toBeNull();
   });
 });

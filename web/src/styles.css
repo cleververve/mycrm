@@ -478,6 +478,12 @@ table.plain .check {
   outline-offset: 2px;
 }
 
+/* Обзор ручного доступа: заголовок получает фокус, если в последней догруженной порции нет ссылок. */
+:is(.user-shares, .object-shares) h2:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .user-roles .main-role {
   margin: 0 0 8px;
 }

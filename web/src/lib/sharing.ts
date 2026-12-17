@@ -1,4 +1,15 @@
-import type { NameMap, RecordAccess, RecordData, RecordShare, ShareAccess, Sharing } from '../api';
+import type {
+  NameMap,
+  ObjectDescribe,
+  ObjectShare,
+  RecordAccess,
+  RecordData,
+  RecordShare,
+  ShareAccess,
+  Sharing,
+  SharesPage,
+  UserShare,
+} from '../api';
 import { ROLE_OBJECT, USER_OBJECT } from './access';
 import type { RowShape } from './assignments';
 
@@ -123,6 +134,98 @@ export function ownerOf(record: RecordData, names: NameMap): { id: string; name:
 }
 
 /** Кто открыл запись; его уже нет — прочерк. */
-export function sharedByName(share: RecordShare): string {
+export function sharedByName(share: Pick<RecordShare, 'created_by_id' | 'created_by_name'>): string {
   return share.created_by_name ?? '—';
+}
+
+// Обзор ручного доступа для администратора (MC-18): только чтение — что открыто пользователю
+// (карточка пользователя) и все перечни записей объекта (настройка объекта).
+
+/** Подпись уровня доступа — та же, что в выборе панели «Sharing». */
+export function accessLabel(access: ShareAccess): string {
+  return SHARE_ACCESS_OPTIONS.find((o) => o.value === access)?.label ?? access;
+}
+
+/** Сколько строк обзора приходит за раз: первая страница и каждая догрузка «Show more». */
+export const SHARES_PAGE = 50;
+
+/** Показанные строки обзора. */
+export interface ShownShares<T> {
+  rows: T[];
+  total: number;
+  /** `offset` следующей догрузки: сколько строк уже получено. */
+  next: number;
+}
+
+export const firstShares = <T>(page: SharesPage<T>): ShownShares<T> => ({
+  rows: page.shares,
+  total: page.total,
+  next: page.shares.length,
+});
+
+/**
+ * Строки после «Show more»: новые встают в конец. Пока обзор листают, перечни могут
+ * поменяться и строки сдвинуться — строка, которая уже показана (тот же ключ `key`), второй
+ * раз не встаёт. `next` считает полученные строки, а не показанные: иначе догрузка из одних
+ * повторов запрашивала бы ту же страницу снова.
+ */
+export function withMoreShares<T>(
+  shown: ShownShares<T>,
+  page: SharesPage<T>,
+  key: (row: T) => string,
+): ShownShares<T> {
+  const seen = new Set(shown.rows.map(key));
+  return {
+    rows: [...shown.rows, ...page.shares.filter((r) => !seen.has(key(r)))],
+    total: page.total,
+    next: shown.next + page.shares.length,
+  };
+}
+
+export const hasMoreShares = <T>(shown: ShownShares<T>): boolean => shown.next < shown.total;
+
+/** Строка «что открыто пользователю»: запись и через что (сам — без роли — или роль). */
+export const userShareKey = (s: UserShare): string => `${s.record_id}/${s.role_id ?? ''}`;
+
+/** Строка перечней объекта: запись и получатель. */
+export const objectShareKey = (s: ObjectShare): string => `${s.record_id}/${recipientOf(s).id}`;
+
+/** Ссылка на карточку записи обзора; запись в корзине или её нет — ссылки нет. */
+export function sharedRecordPath(object: string, s: UserShare | ObjectShare): string | null {
+  return s.record_deleted || s.record_name === null ? null : `/o/${object}/${s.record_id}`;
+}
+
+/** Через что пользователю открыта запись: `null` — открыта ему самому, иначе роль. */
+export function throughRole(s: UserShare): { id: string; name: string } | null {
+  return s.role_id === null ? null : { id: s.role_id, name: s.role_name ?? s.role_id };
+}
+
+/** Что показывает обзор пользователя, когда ему ничего не открыто. */
+export const NO_USER_SHARES = 'No records are shared with this user.';
+
+/** Под обзором пользователя: доступ подчинённых в нём не показан. */
+export const SUBORDINATES_HINT =
+  'Records shared with people who report to this user are open to this user too and are not listed here.';
+
+/** Что показывает обзор объекта, когда ни одна запись не открыта вручную (`objectLabel` — подпись объекта). */
+export function noObjectShares(objectLabel: string): string {
+  return `No ${objectLabel} records are shared manually.`;
+}
+
+/** Подсказка обзора объекта, когда все и так меняют все записи: ручной доступ ничего не даёт. */
+export function readWriteHint(sharing: Sharing | 'master', objectLabel: string): string | null {
+  return sharing === 'read_write'
+    ? `Manual sharing has no effect while every user can edit all ${objectLabel} records.`
+    : null;
+}
+
+/**
+ * Есть ли у объекта перечни записей, которые показывает обзор: у объекта с полем владельца, не
+ * дочернего (docs/record-sharing.md, «Кто делится»).
+ */
+export function hasObjectShares(describe: Pick<ObjectDescribe, 'sharing' | 'fields'>): boolean {
+  return (
+    describe.sharing !== 'master' &&
+    describe.fields.some((f) => f.name === 'owner_id' && f.references === 'app_user')
+  );
 }

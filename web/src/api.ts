@@ -185,6 +185,39 @@ export interface RecordShare {
   created_date: string;
 }
 
+/** Запись, открытая вручную, в обзоре для администратора. */
+interface SharedRecord {
+  record_id: string;
+  /** `null` — только если строки записи нет. */
+  record_name: string | null;
+  /** Запись лежит в корзине (перечень она хранит). */
+  record_deleted: boolean;
+}
+
+/**
+ * Что открыто пользователю (обзор администратора, `GET /api/users/{id}/shares`): строки, где
+ * получатель — он сам (`role_id: null`) или одна из его ролей не из корзины.
+ */
+export interface UserShare extends SharedRecord {
+  object: string;
+  object_label: string;
+  role_id: string | null;
+  role_name: string | null;
+  access: ShareAccess;
+  created_by_id: string | null;
+  created_by_name: string | null;
+  created_date: string;
+}
+
+/** Строка перечня записи объекта (обзор администратора, `GET /api/objects/{object}/shares`). */
+export interface ObjectShare extends RecordShare, SharedRecord {}
+
+/** Страница обзора ручного доступа: строки и сколько их всего. */
+export interface SharesPage<T> {
+  shares: T[];
+  total: number;
+}
+
 export type RecordData = Record<string, unknown> & {
   id: string;
   name: string;
@@ -832,6 +865,10 @@ export interface CurrentUser {
 
 const enc = encodeURIComponent;
 
+/** Параметры страницы `offset` и `limit` в строке запроса. */
+const pageParams = (query: { offset: number; limit: number }) =>
+  new URLSearchParams({ offset: String(query.offset), limit: String(query.limit) });
+
 /** Сколько названий сервер отдаёт за один запрос. */
 const MAX_NAMES = 500;
 
@@ -1018,6 +1055,17 @@ export const api = {
   /** Снимает с получателя (пользователя или роли) ручной доступ к записи. */
   removeShare: (object: string, id: string, recipientId: string) =>
     request<void>('DELETE', `/records/${enc(object)}/${enc(id)}/shares/${enc(recipientId)}`),
+
+  /**
+   * Что открыто пользователю вручную — ему самому и его ролям (только администратору), новые
+   * сверху; `limit` — 1..200.
+   */
+  listUserShares: (user: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
+    request<SharesPage<UserShare>>('GET', `/users/${enc(user)}/shares?${pageParams(query)}`, undefined, signal),
+
+  /** Перечни ручного доступа всех записей объекта (только администратору), по названию записи. */
+  listObjectShares: (object: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
+    request<SharesPage<ObjectShare>>('GET', `/objects/${enc(object)}/shares?${pageParams(query)}`, undefined, signal),
 
   listRecycleBin: (query: BinQuery = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();

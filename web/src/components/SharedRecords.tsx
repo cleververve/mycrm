@@ -1,0 +1,312 @@
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Link } from 'react-router-dom';
+
+import { api, type ObjectShare, type Sharing, type SharesPage, type UserShare } from '../api';
+import { ROLE_OBJECT } from '../lib/access';
+import { ignoreKeyRepeat } from '../lib/assignments';
+import {
+  NO_USER_SHARES,
+  SHARES_PAGE,
+  SUBORDINATES_HINT,
+  accessLabel,
+  firstShares,
+  hasMoreShares,
+  noObjectShares,
+  objectShareKey,
+  readWriteHint,
+  sharedRecordPath,
+  throughRole,
+  userShareKey,
+  withMoreShares,
+  type ShownShares,
+} from '../lib/sharing';
+import { ErrorBanner } from './ErrorBanner';
+import { SharedBy, ShareRecipient } from './ShareRecipient';
+
+type Props =
+  | {
+      /** Карточка пользователя: что открыто ему самому и его ролям. */
+      panel: 'user';
+      userId: string;
+    }
+  | {
+      /** Настройка объекта: перечни всех его записей. */
+      panel: 'object';
+      object: string;
+      /** Подпись объекта — в пустом обзоре и в подсказке про `read_write`. */
+      objectLabel: string;
+      sharing: Sharing | 'master';
+    };
+
+/**
+ * Обзор ручного доступа для администратора (docs/record-sharing.md, MC-18) — только чтение:
+ * «Shared records» карточки пользователя или «Manual sharing» настройки объекта. Снимают доступ
+ * на карточке записи — туда ведёт ссылка строки.
+ */
+export function SharedRecords(props: Props) {
+  return props.panel === 'user' ? (
+    <UserShares userId={props.userId} />
+  ) : (
+    <ObjectShares object={props.object} objectLabel={props.objectLabel} sharing={props.sharing} />
+  );
+}
+
+type Load<T> = (page: { offset: number; limit: number }, signal: AbortSignal) => Promise<SharesPage<T>>;
+
+interface Pages<T> {
+  /** Показанные строки; `null` — первая страница ещё не пришла (или не пришла с ошибкой). */
+  shown: ShownShares<T> | null;
+  loadError: Error | null;
+  moreError: Error | null;
+  busy: boolean;
+  showMore: () => void;
+  body: RefObject<HTMLTableSectionElement | null>;
+  heading: RefObject<HTMLHeadingElement | null>;
+  moreButton: RefObject<HTMLButtonElement | null>;
+}
+
+/**
+ * Страницы обзора: первая — при монтировании и при смене `source` (запись или объект), следующие —
+ * «Show more». Запросы прежнего `source` и размонтированной панели отменяются.
+ */
+function usePages<T>(source: string, load: Load<T>, key: (row: T) => string): Pages<T> {
+  const [loaded, setLoaded] = useState<{ source: string; shown: ShownShares<T> } | null>(null);
+  const [failed, setFailed] = useState<{ source: string; error: Error } | null>(null);
+  const [more, setMore] = useState<{ busy: boolean; error: Error | null }>({ busy: false, error: null });
+  const pending = useRef<AbortController | null>(null);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const body = useRef<HTMLTableSectionElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  /** С какой строки начинается догруженная порция: на её первую ссылку встаёт фокус. */
+  const focusFrom = useRef<number | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadRef.current({ offset: 0, limit: SHARES_PAGE }, controller.signal).then(
+      (page) => {
+        if (!controller.signal.aborted) setLoaded({ source, shown: firstShares(page) });
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted) {
+          setFailed({ source, error: error instanceof Error ? error : new Error(String(error)) });
+        }
+      },
+    );
+    return () => {
+      controller.abort();
+      // Догрузка прежней записи (объекта) в новый обзор не попадает.
+      pending.current?.abort();
+      pending.current = null;
+      focusFrom.current = null;
+      setMore({ busy: false, error: null });
+      setLoaded(null);
+      setFailed(null);
+    };
+  }, [source]);
+
+  // Пока грузится новый `source`, строки прежнего не показываются.
+  const shown = loaded?.source === source ? loaded.shown : null;
+
+  useEffect(() => {
+    const from = focusFrom.current;
+    if (from === null) return;
+    focusFrom.current = null;
+    // Нажатая кнопка на время запроса заблокирована или пропала вместе с последней страницей —
+    // фокус иначе потерялся бы. В порции может не быть ссылок (записи в корзине).
+    const rows = Array.from(body.current?.rows ?? []).slice(from);
+    const link = rows.map((r) => r.querySelector('a')).find((a) => a !== null);
+    (link ?? moreButton.current ?? heading.current)?.focus();
+  }, [shown]);
+
+  const showMore = async () => {
+    if (shown === null || pending.current !== null) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setMore({ busy: true, error: null });
+    try {
+      const page = await loadRef.current({ offset: shown.next, limit: SHARES_PAGE }, controller.signal);
+      if (controller.signal.aborted) return;
+      focusFrom.current = shown.rows.length;
+      setLoaded({ source, shown: withMoreShares(shown, page, key) });
+      setMore({ busy: false, error: null });
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      setMore({ busy: false, error: e instanceof Error ? e : new Error(String(e)) });
+    } finally {
+      if (pending.current === controller) pending.current = null;
+    }
+  };
+
+  return {
+    shown,
+    loadError: failed?.source === source ? failed.error : null,
+    moreError: more.error,
+    busy: more.busy,
+    showMore: () => void showMore(),
+    body,
+    heading,
+    moreButton,
+  };
+}
+
+/** Рамка обзора: заголовок, ошибка, «Loading…», пустой обзор или таблица, «Show more», подсказки. */
+function Frame<T>({
+  className,
+  title,
+  pages,
+  empty,
+  columns,
+  row,
+  hints,
+}: {
+  className: string;
+  title: string;
+  pages: Pages<T>;
+  empty: string;
+  columns: string[];
+  row: (share: T) => ReactNode;
+  hints: (string | null)[];
+}) {
+  const titleId = useId();
+  const { shown } = pages;
+  return (
+    <section className={`card ${className}`} aria-labelledby={titleId}>
+      <div className="related-header">
+        <h2 id={titleId} ref={pages.heading} tabIndex={-1}>
+          {title}
+        </h2>
+      </div>
+      <ErrorBanner error={pages.loadError} />
+      {shown === null ? (
+        !pages.loadError && <p className="hint">Loading…</p>
+      ) : shown.rows.length === 0 ? (
+        <p className="hint">{empty}</p>
+      ) : (
+        <table className="plain">
+          <thead>
+            <tr>
+              {columns.map((c) => (
+                <th key={c}>{c}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody ref={pages.body}>{shown.rows.map(row)}</tbody>
+        </table>
+      )}
+      <ErrorBanner error={pages.moreError} />
+      {shown !== null && hasMoreShares(shown) && (
+        <p className="hint">
+          Showing {shown.rows.length} of {shown.total}.{' '}
+          <button
+            type="button"
+            className="link"
+            ref={pages.moreButton}
+            disabled={pages.busy}
+            onClick={pages.showMore}
+            onKeyDown={ignoreKeyRepeat}
+          >
+            {pages.busy ? 'Loading…' : 'Show more'}
+          </button>
+        </p>
+      )}
+      {hints.map(
+        (hint) =>
+          hint !== null && (
+            <p className="hint" key={hint}>
+              {hint}
+            </p>
+          ),
+      )}
+    </section>
+  );
+}
+
+/** Запись строки: ссылка на карточку; в корзине — название и пометка; строки записи нет — Id. */
+function RecordName({ object, share }: { object: string; share: UserShare | ObjectShare }) {
+  const path = sharedRecordPath(object, share);
+  if (path !== null) return <Link to={path}>{share.record_name}</Link>;
+  if (share.record_name === null) return <span className="hint">{share.record_id}</span>;
+  return (
+    <>
+      {share.record_name} <span className="hint">in recycle bin</span>
+    </>
+  );
+}
+
+/** «Shared records» карточки пользователя: что открыто ему самому и его ролям. */
+function UserShares({ userId }: { userId: string }) {
+  const pages = usePages<UserShare>(
+    `user/${userId}`,
+    (page, signal) => api.listUserShares(userId, page, signal),
+    userShareKey,
+  );
+  return (
+    <Frame
+      className="user-shares"
+      title="Shared records"
+      pages={pages}
+      empty={NO_USER_SHARES}
+      columns={['Record', 'Object', 'Access', 'Through', 'Shared by']}
+      row={(share) => {
+        const role = throughRole(share);
+        return (
+          <tr key={userShareKey(share)}>
+            <td>
+              <RecordName object={share.object} share={share} />
+            </td>
+            <td>{share.object_label}</td>
+            <td>{accessLabel(share.access)}</td>
+            <td>{role === null ? 'Directly' : <Link to={`/o/${ROLE_OBJECT}/${role.id}`}>{role.name}</Link>}</td>
+            <td>
+              <SharedBy share={share} />
+            </td>
+          </tr>
+        );
+      }}
+      hints={[SUBORDINATES_HINT]}
+    />
+  );
+}
+
+/** «Manual sharing» настройки объекта: перечни всех его записей. */
+function ObjectShares({
+  object,
+  objectLabel,
+  sharing,
+}: {
+  object: string;
+  objectLabel: string;
+  sharing: Sharing | 'master';
+}) {
+  const pages = usePages<ObjectShare>(
+    `object/${object}`,
+    (page, signal) => api.listObjectShares(object, page, signal),
+    objectShareKey,
+  );
+  return (
+    <Frame
+      className="object-shares"
+      title="Manual sharing"
+      pages={pages}
+      empty={noObjectShares(objectLabel)}
+      columns={['Record', 'Shared with', 'Access', 'Shared by']}
+      row={(share) => (
+        <tr key={objectShareKey(share)}>
+          <td>
+            <RecordName object={object} share={share} />
+          </td>
+          <td>
+            <ShareRecipient share={share} />
+          </td>
+          <td>{accessLabel(share.access)}</td>
+          <td>
+            <SharedBy share={share} />
+          </td>
+        </tr>
+      )}
+      hints={[readWriteHint(sharing, objectLabel)]}
+    />
+  );
+}

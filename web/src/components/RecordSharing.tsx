@@ -5,7 +5,6 @@ import { useObjects } from '../App';
 import { api, type RecordShare, type ShareAccess, type Sharing } from '../api';
 import { USER_OBJECT } from '../lib/access';
 import { focusAfterAction, focusAfterRemove, ignoreKeyRepeat, withRow, withoutRow } from '../lib/assignments';
-import { formatDateTime } from '../lib/fields';
 import {
   NO_SHARES,
   RECIPIENT_KINDS,
@@ -18,12 +17,12 @@ import {
   readAllHint,
   recipientOf,
   shareProblem,
-  sharedByName,
   type RecipientKind,
 } from '../lib/sharing';
 import { NEW_ROW, useAssignmentList } from '../lib/useAssignmentList';
 import { ErrorBanner } from './ErrorBanner';
 import { LookupInput } from './LookupInput';
+import { SharedBy, ShareRecipient } from './ShareRecipient';
 
 interface Props {
   object: string;
@@ -156,24 +155,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                     return (
                       <tr key={recipient.id}>
                         <td>
-                          {share.deleted ? (
-                            // Ссылка на получателя из корзины вела бы на «не найдено».
-                            recipient.name
-                          ) : (
-                            <Link to={`/o/${RECIPIENT_OBJECT[recipient.kind]}/${recipient.id}`}>{recipient.name}</Link>
-                          )}
-                          {recipient.kind === 'role' && (
-                            <>
-                              {' '}
-                              <span className="hint">Role</span>
-                            </>
-                          )}
-                          {share.deleted && (
-                            <>
-                              {' '}
-                              <span className="hint">in recycle bin</span>
-                            </>
-                          )}
+                          <ShareRecipient share={share} />
                         </td>
                         <td>
                           <select
@@ -191,8 +173,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                           </select>
                         </td>
                         <td>
-                          {sharedByName(share)}{' '}
-                          <span className="hint">{formatDateTime(share.created_date)}</span>
+                          <SharedBy share={share} />
                         </td>
                         <td className="row-actions">
                           <button

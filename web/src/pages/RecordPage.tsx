@@ -31,6 +31,7 @@ import { RecordSharing } from "../components/RecordSharing";
 import { RelatedList } from "../components/RelatedLists";
 import { RoleAssignments } from "../components/RoleAssignments";
 import { RolePermissions } from "../components/RolePermissions";
+import { SharedRecords } from "../components/SharedRecords";
 import { useAsync } from "../hooks";
 import {
   ROLE_OBJECT,
@@ -735,11 +736,15 @@ function RecordView({
                 сохранения она монтируется заново и перечитывает перечень — новая основная
                 роль из него уходит. */}
             {object === USER_OBJECT && me?.is_admin && (
-              <RoleAssignments
-                panel="user"
-                recordId={record.id}
-                mainRole={mainRoleOf(record, names)}
-              />
+              <>
+                <RoleAssignments
+                  panel="user"
+                  recordId={record.id}
+                  mainRole={mainRoleOf(record, names)}
+                />
+                {/* Что открыто пользователю вручную — только чтение (MC-18). */}
+                <SharedRecords panel="user" userId={record.id} />
+              </>
             )}
             {layoutView}
             {object === ROLE_OBJECT && me?.is_admin && (
