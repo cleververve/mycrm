@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use sqlx::Acquire;
 use sqlx::{AssertSqlSafe, PgConnection};
 
-use crate::access::{Access, Action, FieldAccess, ROLE_OBJECT, USER_OBJECT};
+use crate::access::{Access, Action, FieldAccess, ROLE_OBJECT, Shared, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
@@ -64,26 +64,13 @@ pub(crate) fn record_not_found(id: &str) -> ApiError {
     ApiError::not_found(format!("record \"{id}\" not found"))
 }
 
-/// По какому перечню ручного доступа считается `_access`.
-#[derive(Clone, Copy)]
-enum AccessAt {
-    /// На начало запроса, как и сам доступ к записям ([`Access::condition`]): карточка
-    /// и список.
-    Start,
-    /// На момент ответа ([`Access::condition_now`]): ответ сохранения, после которого
-    /// записи у пользователя может уже не быть.
-    Now,
-}
-
 /// Выражение SQL с ключом `_access` записи псевдонима `t`: `{"read", "edit", "delete",
 /// "share"}` — что с ней может делать пользователь (`share` — вести перечень ручного
 /// доступа, `docs/record-sharing.md`). Одно для карточки, списка и ответа сохранения;
-/// различаются они только перечнем (`at`).
-fn access_json(access: &Access, obj: &ObjectMeta, at: AccessAt) -> String {
-    let condition = |action| match at {
-        AccessAt::Start => access.condition(&obj.name, action),
-        AccessAt::Now => access.condition_now(&obj.name, action),
-    };
+/// различаются они только перечнем ручного доступа `shared`: на начало запроса
+/// ([`Access::shared`]) или перечитанным перед ответом ([`Access::shared_now`]).
+fn access_json(access: &Access, obj: &ObjectMeta, shared: &Shared) -> String {
+    let condition = |action| access.condition_with(shared, &obj.name, action);
     format!(
         "jsonb_build_object('_access', jsonb_build_object('read', {}, 'edit', {}, 'delete', {}, 'share', {}))",
         Access::flag(&condition(Action::Read)),
@@ -100,12 +87,12 @@ async fn fetch_record(
     access: &Access,
     obj: &ObjectMeta,
     id: &str,
-    at: AccessAt,
+    shared: &Shared,
 ) -> Result<Option<Value>, ApiError> {
     let sql = format!(
         "SELECT {} || {} FROM {} t WHERE t.id = $1",
         access.record_json(&obj.name),
-        access_json(access, obj, at),
+        access_json(access, obj, shared),
         obj.view()
     );
     Ok(sqlx::query_scalar(AssertSqlSafe(sql))
@@ -116,16 +103,18 @@ async fn fetch_record(
 }
 
 /// Запись после операции (создание, правка, восстановление). Её может уже не быть,
-/// если её удалил after-триггер. `_access` — на момент ответа: операция могла лишить
-/// пользователя доступа (передача записи, смена владельца триггером, снятие доступа,
-/// пока правка ждала блокировки), и тогда в нём `read: false`.
+/// если её удалил after-триггер. `_access` — по перечню ручного доступа, перечитанному
+/// перед ответом: операция могла лишить пользователя доступа (передача записи, смена
+/// владельца триггером, снятие доступа, пока правка ждала блокировки), и тогда в нём
+/// `read: false`, как ответит и следующий запрос. Права ролей — на начало запроса.
 async fn saved_record(
     conn: &mut PgConnection,
     access: &Access,
     obj: &ObjectMeta,
     id: &str,
 ) -> Result<Value, ApiError> {
-    fetch_record(conn, access, obj, id, AccessAt::Now).await?.ok_or_else(|| {
+    let shared = access.shared_now(&mut *conn).await?;
+    fetch_record(conn, access, obj, id, &shared).await?.ok_or_else(|| {
         ApiError::bad_request("trigger_failed", "a trigger deleted this record while it was being saved")
     })
 }
@@ -541,7 +530,7 @@ impl<'a> Selection<'a> {
     /// Добавляет к каждой записи ключ `_access`, как у карточки: `{"read", "edit", "delete",
     /// "share"}`. Его спрашивает список, в котором записи правятся прямо в ячейках (MC-11).
     fn with_access(mut self, obj: &ObjectMeta) -> Self {
-        self.output = format!("{} || {}", self.output, access_json(self.access, obj, AccessAt::Start));
+        self.output = format!("{} || {}", self.output, access_json(self.access, obj, self.access.shared()));
         self
     }
 
@@ -696,7 +685,7 @@ pub async fn get_one(
     let obj = load_object(&mut tx, &object).await?;
     let access = Access::load(&mut tx, &user).await?;
     access.require(&obj.name, Action::Read)?;
-    let record = fetch_record(&mut tx, &access, &obj, &id, AccessAt::Start)
+    let record = fetch_record(&mut tx, &access, &obj, &id, access.shared())
         .await?
         .filter(|r| r["_access"]["read"] == true)
         .ok_or_else(|| record_not_found(&id))?;

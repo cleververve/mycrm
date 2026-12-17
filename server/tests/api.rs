@@ -10696,6 +10696,55 @@ async fn a_save_that_loses_the_record_answers_without_access(db: PgPool) {
     u.refused("eve", "GET", &cyan_path, None, "not_found").await;
 }
 
+/// Дочерняя запись master-detail, открытая через главную: `_access` ответа сохранения
+/// (создание, правка) тот же, что у карточки следующим запросом. Доступ к главной
+/// сняли, пока правка дочерней ждала её строку: правка выполняется, ответ — без доступа,
+/// карточка — `404`.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_saved_detail_answers_the_access_of_its_card(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("opportunity", "private").await;
+    let product = u.create("root", "product", json!({ "name": "Gadget" })).await;
+    let book = u.create("root", "pricebook", json!({ "name": "Retail" })).await;
+    let entry = u
+        .create("root", "pricebook_entry", json!({ "pricebook_id": book, "product_id": product, "unit_price": 10 }))
+        .await;
+    let deal = u
+        .create("dana", "opportunity", json!({ "name": "Deal", "stage": "Prospecting", "close_date": "2027-01-01" }))
+        .await;
+    share_record(&u, "dana", "opportunity", &deal, "eve", "edit").await;
+
+    let line = json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": 1 });
+    let created = u.ok("eve", "POST", "records/opportunity_product", Some(line)).await;
+    let line_path = format!("records/opportunity_product/{}", created["id"].as_str().unwrap());
+    let card = access_of(&u, "eve", &line_path).await;
+    assert_eq!(card, json!({ "read": true, "edit": true, "delete": true, "share": false }));
+    assert_eq!(created["_access"], card, "{created}");
+    let changed = u.ok("eve", "PATCH", &line_path, Some(json!({ "quantity": 2 }))).await;
+    assert_eq!(changed["_access"], card, "{changed}");
+
+    let line_id = created["id"].as_str().unwrap().to_string();
+    let mut tx = lock_record(&db, &u, "dana", "opportunity_product", &line_id).await;
+    sqlx::query("DELETE FROM crm.record_share WHERE record_id = $1 AND user_id = $2")
+        .bind(&deal)
+        .bind(&u.ids["eve"])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let patch = tokio::spawn({
+        let (app, cookie) = (u.app.clone(), u.cookies["eve"].clone());
+        let path = format!("/api/{line_path}");
+        async move { call_with(&app, "PATCH", &path, Some(json!({ "quantity": 3 })), &[("cookie", &cookie)]).await }
+    });
+    wait_for_lock(&db, &patch).await;
+    tx.commit().await.unwrap();
+    let (status, _, answer) = patch.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["quantity"], 3.0);
+    assert_eq!(answer["_access"], json!({ "read": false, "edit": false, "delete": false, "share": false }));
+    u.refused("eve", "GET", &line_path, None, "not_found").await;
+}
+
 /// Перечень сверх предела, который условие доступа вписывает литералом
 /// (`SHARED_IDS_INLINE`), читает сам запрос — доступ тот же: открытое видно в списке и
 /// карточке, `edit` правит, `read` — нет, чужое закрыто.
