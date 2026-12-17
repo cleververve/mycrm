@@ -342,8 +342,18 @@ function RecordView({
         ? await api.updateRecord(object, record.id, payload)
         : await api.createRecord(object, payload);
       if (saved._access?.read === false) {
-        // Запись отдана другому владельцу, а чужие записи этого объекта скрыты.
-        const notice = `${saved.name} was saved. It now belongs to another user and is no longer visible to you.`;
+        // Сохранённая запись пользователю больше не доступна (`_access` ответа — по
+        // ручному доступу на момент ответа). Либо у неё другой владелец (отдал сам
+        // пользователь или триггер), а чужие записи объекта скрыты, — об этом и
+        // сказать; либо владелец тот же, а ручной доступ к ней сняли, пока правка
+        // ждала своей очереди, — тогда о смене владельца ни слова. Владелец новой
+        // записи до сохранения — сам пользователь, как поставила бы база.
+        const ownerBefore = record ? record.owner_id : me?.id;
+        const changedOwner =
+          saved.owner_id !== undefined && saved.owner_id !== ownerBefore;
+        const notice = changedOwner
+          ? `${saved.name} was saved. It now belongs to another user and is no longer visible to you.`
+          : `${saved.name} was saved. It is no longer available to you.`;
         navigate(`/o/${object}`, { state: { notice } });
         return;
       }

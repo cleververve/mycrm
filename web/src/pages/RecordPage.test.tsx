@@ -3,9 +3,10 @@
 // не меняет, ограничивает варианты своим значением из записи (`withFixedControlling` в lib/fields.ts).
 // И панели «Sharing»: карточка передаёт ей настройку доступа объекта и его подпись (MC-18).
 // И обзора «Shared records»: только администратору, на карточке пользователя в просмотре (MC-18).
+// И уведомления о сохранённой записи, которая пользователю больше не доступна (MC-18).
 // Сервер подменён на уровне модуля `../api`.
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { createMemoryRouter, RouterProvider, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FieldMeta, FieldType, ObjectDescribe, ObjectInfo, RecordData, Sharing } from '../api';
@@ -19,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   listShares: vi.fn(),
   listUserRoles: vi.fn(),
   listUserShares: vi.fn(),
+  createRecord: vi.fn(),
+  updateRecord: vi.fn(),
 }));
 
 // Только то, что карточка зовёт; вызов другого метода упадёт — сети в тесте нет.
@@ -32,6 +35,8 @@ vi.mock('../api', async (importOriginal) => ({
     listShares: mocks.listShares,
     listUserRoles: mocks.listUserRoles,
     listUserShares: mocks.listUserShares,
+    createRecord: mocks.createRecord,
+    updateRecord: mocks.updateRecord,
   },
 }));
 
@@ -232,5 +237,63 @@ describe('RecordPage: the Shared records overview', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
     expect(await screen.findByRole('button', { name: 'Save' })).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'Shared records' })).toBeNull();
+  });
+});
+
+describe('RecordPage: a saved record the user can no longer see', () => {
+  const GONE = { read: false, edit: false, delete: false, share: false };
+  const OTHER_OWNER = 'It now belongs to another user and is no longer visible to you.';
+  const NO_LONGER = 'It is no longer available to you.';
+
+  /** Список, куда карточка уводит после сохранения: показывает переданное уведомление. */
+  function ListProbe() {
+    const state = useLocation().state as { notice?: string } | null;
+    return <p data-testid="notice">{state?.notice ?? ''}</p>;
+  }
+
+  /** Сохраняет запись `record` (`null` — новую) под именем `name`; сервер отвечает `saved`. */
+  async function saveAs(record: RecordData | null, name: string, saved: RecordData): Promise<string> {
+    mocks.describe.mockResolvedValue(item(false));
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue(record);
+    mocks.createRecord.mockResolvedValue(saved);
+    mocks.updateRecord.mockResolvedValue(saved);
+    const router = createMemoryRouter(
+      [
+        { path: '/o/:object/new', element: <RecordPage /> },
+        { path: '/o/:object/:id', element: <RecordPage /> },
+        { path: '/o/:object', element: <ListProbe /> },
+      ],
+      { initialEntries: [record ? `/o/item/${record.id}` : '/o/item/new'] },
+    );
+    render(<RouterProvider router={router} />);
+    if (record) fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    fireEvent.change(await screen.findByLabelText(/^Name/), { target: { value: name } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    return (await screen.findByTestId('notice')).textContent ?? '';
+  }
+
+  it('says nothing about a new owner when the owner stayed the same', async () => {
+    // Ручной доступ сняли, пока правка ждала: владелец прежний.
+    const record = { ...RECORD, owner_id: 'U2' };
+    const notice = await saveAs(record, 'Depot', { ...record, name: 'Depot', _access: GONE });
+    expect(notice).toBe(`Depot was saved. ${NO_LONGER}`);
+    expect(mocks.updateRecord).toHaveBeenCalledWith('item', 'R1', { name: 'Depot' });
+  });
+
+  it('tells about another owner when the saved record has one', async () => {
+    const record = { ...RECORD, owner_id: 'U1' };
+    const notice = await saveAs(record, 'Depot', { ...record, name: 'Depot', owner_id: 'U2', _access: GONE });
+    expect(notice).toBe(`Depot was saved. ${OTHER_OWNER}`);
+  });
+
+  it('tells about another owner of a new record that is not the user', async () => {
+    const notice = await saveAs(null, 'Depot', { id: 'R2', name: 'Depot', owner_id: 'U2', _access: GONE });
+    expect(notice).toBe(`Depot was saved. ${OTHER_OWNER}`);
+  });
+
+  it('says nothing about a new owner of a new record the user still owns', async () => {
+    const notice = await saveAs(null, 'Depot', { id: 'R2', name: 'Depot', owner_id: ME.id, _access: GONE });
+    expect(notice).toBe(`Depot was saved. ${NO_LONGER}`);
   });
 });
