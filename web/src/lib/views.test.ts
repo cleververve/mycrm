@@ -73,7 +73,7 @@ describe('viewIsGone', () => {
   });
 
   it('is no other error and no success', () => {
-    expect(viewIsGone(new ApiError(400, 'invalid_filter', 'the list view is not available', null), 'a')).toBe(false);
+    expect(viewIsGone(new ApiError(400, 'view_unavailable', 'this list view cannot be shown', null), 'a')).toBe(false);
     expect(viewIsGone(new ApiError(403, 'forbidden', 'no access', null), 'a')).toBe(false);
     expect(viewIsGone(new Error('Failed to fetch'), 'a')).toBe(false);
     expect(viewIsGone(null, 'a')).toBe(false);

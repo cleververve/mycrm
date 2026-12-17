@@ -183,10 +183,12 @@ pub async fn hidden_conditions(
     Filter::from_json(filter).map_err(unavailable)
 }
 
-/// Ошибка разбора скрытых условий представления: код прежний, но без поля и без текста,
-/// который назвал бы поле или значение, — пользователь этих условий не видит.
+/// Ошибка разбора скрытых условий представления: свой код `view_unavailable`, HTTP-статус
+/// исходной ошибки, без поля и без текста, который назвал бы поле или значение, —
+/// пользователь этих условий не видит.
 pub fn unavailable(error: ApiError) -> ApiError {
     ApiError {
+        code: "view_unavailable".into(),
         message: "this list view cannot be shown: one of its conditions is not available to you".to_string(),
         field: None,
         errors: Vec::new(),

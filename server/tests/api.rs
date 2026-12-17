@@ -8697,10 +8697,12 @@ async fn a_hidden_view_condition_error_does_not_name_the_field(db: PgPool) {
     assert_eq!(shown(&u, "dana", "account", &format!("view={id}")).await, "Acme");
     // Условие по полю, которого в объекте больше нет: ошибка разбора скрытых условий.
     as_system(&db, "UPDATE crm.list_view SET filter = jsonb_set(filter, '{conditions,0,op}', '\"nonsense\"') WHERE id::text = $1", id).await;
-    let (_, answer) = u.call("dana", "GET", &format!("records/account?view={id}"), None).await;
+    let (status, answer) = u.call("dana", "GET", &format!("records/account?view={id}"), None).await;
     let text = answer.to_string();
     assert!(answer["error"].is_object(), "{answer}");
     assert!(!text.contains("industry") && !text.contains("nonsense") && !text.contains("Banking"), "{answer}");
+    // Свой код (MC-17), статус — исходной ошибки разбора (`invalid_filter`, 400).
+    assert_eq!((status, error_code(&answer)), (StatusCode::BAD_REQUEST, "view_unavailable"), "{answer}");
     assert_eq!(answer["error"]["field"], Value::Null);
     assert_eq!(answer["error"]["message"],
         "this list view cannot be shown: one of its conditions is not available to you");
@@ -8957,11 +8959,12 @@ async fn list_views_hide_paths_through_hidden_fields(db: PgPool) {
     assert_eq!(shown(&u, "eve", "contact", &format!("view={id}")).await, "Jones,Smith");
     let filter = filter_param(json!([banking]));
     u.refused("eve", "GET", &format!("records/contact?view={id}&{filter}"), None, "forbidden").await;
-    // Скрытое условие через скрытую ссылку на такой объект — та же ошибка, но без имени поля.
+    // Скрытое условие через скрытую ссылку на такой объект — тот же статус, но свой код (MC-17)
+    // и без имени поля.
     set_fields(&u, &contacts_only, "contact", json!({ "account_id": "none" })).await;
     assert_eq!(seen_view(&u, "eve", "contact", &through_id).await["filter"]["conditions"], json!([]));
     let (status, answer) = u.call("eve", "GET", &format!("records/contact?view={through_id}"), None).await;
-    assert_eq!((status, error_code(&answer)), (StatusCode::FORBIDDEN, "forbidden"), "{answer}");
+    assert_eq!((status, error_code(&answer)), (StatusCode::FORBIDDEN, "view_unavailable"), "{answer}");
     assert_eq!(answer["error"]["field"], Value::Null);
 }
 
@@ -9200,9 +9203,11 @@ async fn a_bad_value_in_a_hidden_view_condition_is_not_shown(db: PgPool) {
         let body = json!({ "label": format!("Bad {field}"), "shared": true,
             "filter": { "conditions": [{ "field": field, "op": op, "value": value }] } });
         let view = u.ok("root", "POST", "objects/gizmo/views", Some(body)).await;
-        let (_, answer) = u.call("dana", "GET", &format!("records/gizmo?view={}", view["id"].as_str().unwrap()), None).await;
+        let (status, answer) =
+            u.call("dana", "GET", &format!("records/gizmo?view={}", view["id"].as_str().unwrap()), None).await;
         let text = answer.to_string();
         assert!(answer["error"].is_object(), "{field}: {answer}");
+        assert_eq!((status, error_code(&answer)), (StatusCode::BAD_REQUEST, "view_unavailable"), "{field}: {answer}");
         assert!(!text.contains(value) && !text.contains(field) && !text.contains("annual_revenue"), "{field}: {answer}");
         assert_eq!(answer["error"]["field"], Value::Null, "{field}: {answer}");
         assert!(answer["error"]["message"].as_str().unwrap().starts_with("this list view cannot be shown"),
