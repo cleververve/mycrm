@@ -11,6 +11,10 @@
 //! сортировке и колонкам. Доверенный режим ([`Source::trusted`]) на время одного
 //! разбора видит и скрытые поля; записи за ссылками — по-прежнему по правам
 //! пользователя.
+//!
+//! Путь через ссылку на объект, который роль не читает, — отказ `forbidden` с полем-путём
+//! ([`Source::join`]); в списке, открытом в сохранённом представлении ([`Source::in_view`]), его
+//! текст объясняет, что делать. Какие объекты нужно читать ради пути — [`Source::reads`].
 
 use std::ops::{Deref, DerefMut};
 
@@ -31,6 +35,8 @@ pub struct Source<'a> {
     related: Vec<Related>,
     /// Видны и скрытые поля: идёт доверенный разбор.
     trusted: bool,
+    /// Список открыт в сохранённом представлении: отказ из-за объекта за ссылкой это называет.
+    view: bool,
 }
 
 struct Related {
@@ -46,7 +52,14 @@ struct Related {
 impl<'a> Source<'a> {
     /// Записи `obj` глазами владельца `access`. Системный доступ видит всё.
     pub fn new(obj: &'a ObjectMeta, access: &'a Access) -> Self {
-        Source { obj, access, related: Vec::new(), trusted: false }
+        Source { obj, access, related: Vec::new(), trusted: false, view: false }
+    }
+
+    /// Список открыт в сохранённом представлении (параметр `view`): путь через ссылку на объект,
+    /// который роль не читает, — тот же отказ `forbidden` с тем же полем, но с текстом, который
+    /// советует выбрать другое представление или обратиться к администратору.
+    pub fn in_view(&mut self) {
+        self.view = true;
     }
 
     /// Доверенный разбор: пока жив ответ, источнику видны и скрытые от пользователя
@@ -74,11 +87,38 @@ impl<'a> Source<'a> {
         }
         let Some((column, field)) = self.column(link) else { return Ok(()) };
         let Some(target) = field.references.clone() else { return Ok(()) };
+        if self.view && !self.access.can(&target, Action::Read) {
+            return Err(ApiError::forbidden(format!(
+                "this list view uses fields of {} records, which your roles do not allow you to read: \
+                 choose another list view or ask your administrator",
+                self.access.label(&target)
+            )));
+        }
         self.access.require(&target, Action::Read)?;
         let obj = load_object(conn, &target).await?;
         let readable = self.access.condition(&target, Action::Read);
         self.related.push(Related { link: link.to_string(), column, obj, readable });
         Ok(())
+    }
+
+    /// Объекты за ссылками, которые подключает путь `path` и которые поэтому нужно читать
+    /// (иначе [`Self::join`] откажет `forbidden`): объект за первой ссылкой пути через точку —
+    /// у условия, колонки и сортировки; у сортировки (`sort`, путь без минуса) ещё и объект за
+    /// самим полем, если оно ссылка: [`Self::order_by`] сортирует по названию записи за ней.
+    /// Условие и колонка по самой ссылке ничего не подключают. Путь подключается; отказ
+    /// подключения не называет объект, на котором он случился, — о нём скажет сам запрос.
+    pub async fn reads(&mut self, conn: &mut PgConnection, path: &str, sort: bool) -> Vec<String> {
+        let link = path.split_once('.').map(|(link, _)| link);
+        if sort {
+            let _ = self.order_by(conn, path).await;
+        } else {
+            let _ = self.connect(conn, path).await;
+        }
+        self.related
+            .iter()
+            .filter(|r| Some(r.link.as_str()) == link || (sort && r.link == path))
+            .map(|r| r.obj.name.clone())
+            .collect()
     }
 
     /// `FROM` запроса. Связанная запись не больше чем одна, строк не прибавляется.

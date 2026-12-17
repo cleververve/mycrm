@@ -1959,6 +1959,139 @@ async fn related_filters_follow_access(db: PgPool) {
     assert_eq!(filtered(&u, "eve", "contact", by_owner).await, "A,B");
 }
 
+/// Подсказка администратору у общего представления (MC-17, docs/field-permissions.md): роли,
+/// которые читают объект списка, но не читают объект за ссылкой в условии, колонке или
+/// сортировке представления; пользователю такой роли список с `view` объясняет отказ.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "ann", "bob", "cid"]).await;
+    let sales = u.give_role("ann", "Sales", json!({ "contact": { "read": true } })).await;
+    let both = u.give_role("bob", "Both", json!({ "contact": { "read": true }, "account": { "read": true } })).await;
+    u.give_role("cid", "Leads only", json!({ "lead": { "read": true } })).await;
+    // Как Sales, но в корзине.
+    let binned = u.create("root", "role", json!({ "name": "Binned" })).await;
+    let rights = json!({ "permissions": { "contact": { "read": true } } });
+    u.ok("root", "PUT", &format!("roles/{binned}/permissions"), Some(rights)).await;
+    u.ok("root", "DELETE", &format!("records/role/{binned}"), None).await;
+
+    let account = |paths: &[&str], roles: Value| {
+        json!([{ "object": "account", "label": "Account", "paths": paths, "roles": roles }])
+    };
+    let only_sales = json!([{ "id": sales, "name": "Sales" }]);
+    let conditions =
+        |fields: &[&str]| json!({ "conditions": fields.iter().map(|f| json!({ "field": f, "op": "not_empty" })).collect::<Vec<_>>() });
+    let shared = |label: &str, filter: Value, sort: &str, columns: Value| {
+        json!({ "label": label, "shared": true, "filter": filter, "sort": sort, "columns": columns })
+    };
+    let views_of = |who: &'static str| {
+        let u = &u;
+        async move { u.ok(who, "GET", "objects/contact/views", None).await["views"].as_array().unwrap().clone() }
+    };
+    let find = |views: &[Value], label: &str| views.iter().find(|v| v["label"] == label).unwrap().clone();
+
+    // Условие через ссылку: в ответе на сохранение и в перечне — ровно Sales.
+    let industry = shared("Industry", conditions(&["account_id.industry"]), "name", Value::Null);
+    let saved = u.ok("root", "POST", "objects/contact/views", Some(industry)).await;
+    assert_eq!(saved["warnings"], account(&["account_id.industry"], only_sales.clone()), "{saved}");
+    let id = saved["id"].as_str().unwrap().to_string();
+    assert_eq!(find(&views_of("root").await, "Industry")["warnings"], saved["warnings"]);
+    // Не администратору ключа нет, у личного представления — тоже.
+    let seen = find(&views_of("dana").await, "Industry");
+    assert!(seen.get("warnings").is_none(), "{seen}");
+    let mine = json!({ "label": "Mine", "filter": conditions(&["account_id.industry"]) });
+    let mine = u.ok("root", "POST", "objects/contact/views", Some(mine)).await;
+    assert!(mine.get("warnings").is_none(), "{mine}");
+    assert!(find(&views_of("root").await, "Mine").get("warnings").is_none());
+
+    // Какие пути требуют читать объект за ссылкой — как их подключает список.
+    let name_column = || json!(["name"]);
+    for (label, filter, sort, columns, paths) in [
+        ("Column", conditions(&[]), "name", json!(["name", "account_id.industry"]), vec!["account_id.industry"]),
+        ("By link", conditions(&[]), "account_id", Value::Null, vec!["account_id"]),
+        ("By link name", conditions(&[]), "-account_id.name", name_column(), vec!["account_id.name"]),
+        ("Link itself", conditions(&["account_id"]), "name", json!(["name", "account_id"]), vec![]),
+        (
+            "Order",
+            conditions(&["account_id.name", "account_id.name"]),
+            "account_id.industry",
+            json!(["name", "account_id.phone", "account_id.name", "account_id.industry"]),
+            vec!["account_id.name", "account_id.industry", "account_id.phone"],
+        ),
+    ] {
+        let saved = u.ok("root", "POST", "objects/contact/views", Some(shared(label, filter, sort, columns))).await;
+        let expected = if paths.is_empty() { json!([]) } else { account(&paths, only_sales.clone()) };
+        assert_eq!(saved["warnings"], expected, "{label}: {saved}");
+        assert_eq!(find(&views_of("root").await, label)["warnings"], expected, "{label}");
+    }
+    // Пользователей читают все.
+    let owner = shared("Owner", conditions(&["owner_id.username"]), "owner_id", json!(["name", "owner_id.name"]));
+    assert_eq!(u.ok("root", "POST", "objects/contact/views", Some(owner)).await["warnings"], json!([]));
+
+    // Несколько объектов — по подписи; роли — по имени без учёта регистра.
+    let deal = json!({ "name": "deal_id", "type": "lookup", "label": "Deal", "references": "opportunity" });
+    u.ok("root", "POST", "objects/contact/fields", Some(deal)).await;
+    let alpha = u.create("root", "role", json!({ "name": "alpha" })).await;
+    let rights = json!({ "permissions": { "contact": { "read": true } } });
+    u.ok("root", "PUT", &format!("roles/{alpha}/permissions"), Some(rights)).await;
+    let two = shared("Two", conditions(&["deal_id.name", "account_id.industry"]), "name", Value::Null);
+    let saved = u.ok("root", "POST", "objects/contact/views", Some(two)).await;
+    let role = |id: &str, name: &str| json!({ "id": id, "name": name });
+    let (alpha_role, both_role, sales_role) = (role(&alpha, "alpha"), role(&both, "Both"), role(&sales, "Sales"));
+    assert_eq!(
+        saved["warnings"],
+        json!([
+            { "object": "account", "label": "Account", "paths": ["account_id.industry"],
+              "roles": [alpha_role, sales_role] },
+            { "object": "opportunity", "label": "Opportunity", "paths": ["deal_id.name"],
+              "roles": [alpha_role, both_role, sales_role] },
+        ]),
+        "{saved}"
+    );
+
+    // PUT отвечает пересчитанными предупреждениями.
+    let path = format!("objects/contact/views/{id}");
+    let link_only = shared("Industry", conditions(&["account_id"]), "name", Value::Null);
+    assert_eq!(u.ok("root", "PUT", &path, Some(link_only)).await["warnings"], json!([]));
+    let industry = shared("Industry", conditions(&["account_id.industry"]), "name", Value::Null);
+    let replaced = u.ok("root", "PUT", &path, Some(industry)).await;
+    assert_eq!(replaced["warnings"], account(&["account_id.industry"], json!([alpha_role, sales_role])), "{replaced}");
+
+    // Пользователь Sales: список с представлением — тот же отказ, но с объяснением.
+    let explained = "this list view uses fields of Account records, which your roles do not allow you to read: \
+                     choose another list view or ask your administrator";
+    let plain = "your role does not allow you to view Account records";
+    let filter = filter_param(json!([{ "field": "account_id.industry", "op": "not_empty" }]));
+    for (query, field) in [
+        (filter.clone(), "account_id.industry"),
+        ("sort=account_id".to_string(), "account_id"),
+        ("sort=-account_id.name".to_string(), "account_id.name"),
+        ("include=account_id.industry".to_string(), "account_id.industry"),
+    ] {
+        for (view, message) in [(format!("&view={id}"), explained), (String::new(), plain)] {
+            let uri = format!("records/contact?{query}{view}");
+            let (status, answer) = u.call("ann", "GET", &uri, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {answer}");
+            let error = &answer["error"];
+            assert_eq!((error["code"].as_str(), error["field"].as_str()), (Some("forbidden"), Some(field)), "{uri}");
+            assert_eq!(error["message"], message, "{uri}");
+        }
+    }
+    // Без права на сам объект — прежний отказ, без поля.
+    let (status, answer) = u.call("cid", "GET", &format!("records/contact?{filter}&view={id}"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"]["message"], "your role does not allow you to view Contact records", "{answer}");
+    assert_eq!(answer["error"]["field"], Value::Null);
+
+    // Роли дали читать Account — предупреждение исчезло, список открывается.
+    let rights = json!({ "permissions": { "contact": { "read": true }, "account": { "read": true } } });
+    u.ok("root", "PUT", &format!("roles/{sales}/permissions"), Some(rights)).await;
+    let rights = json!({ "permissions": { "contact": { "read": true }, "account": { "read": true } } });
+    u.ok("root", "PUT", &format!("roles/{alpha}/permissions"), Some(rights)).await;
+    assert_eq!(find(&views_of("root").await, "Industry")["warnings"], json!([]));
+    u.open_fields(&sales).await;
+    u.ok("ann", "GET", &format!("records/contact?{filter}&view={id}"), None).await;
+}
+
 /// Названия записей списка по порядку.
 async fn listed(u: &Users, who: &str, object: &str, query: &str) -> String {
     let body = u.ok(who, "GET", &format!("records/{object}?{query}"), None).await;

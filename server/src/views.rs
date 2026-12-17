@@ -9,8 +9,13 @@
 //! без условий, колонок и сортировки по скрытым от него полям ([`without_hidden`]).
 //! Убранные условия продолжают отбирать записи: список с параметром `view`
 //! добавляет их к своему фильтру ([`hidden_conditions`]).
+//!
+//! Администратор у каждого общего представления получает ключ `warnings` ([`add_warnings`]):
+//! какие роли читают объект списка, но не читают объект за ссылкой, через которую идут
+//! условие, колонка или сортировка представления, — у пользователей этих ролей список с
+//! таким представлением отвечает `forbidden`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -19,11 +24,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
-use crate::access::{Access, Action};
+use crate::access::{Access, Action, is_admin_object};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
-use crate::meta::{ObjectMeta, load_object};
+use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::source::Source;
 use crate::{AppState, begin_as};
 
@@ -150,6 +155,98 @@ fn without_hidden(view: &mut Value, source: &Source) {
     }
 }
 
+/// Пути представления в порядке «условия, сортировка (без минуса), колонки» вместе с
+/// признаком сортировки; повторы остаются — их уберёт [`add_warnings`].
+fn view_paths(view: &Value) -> Vec<(String, bool)> {
+    let text = |value: &Value| value.as_str().map(str::to_string);
+    let conditions = view.pointer("/filter/conditions").and_then(Value::as_array).into_iter().flatten();
+    let mut paths: Vec<(String, bool)> = conditions.filter_map(|c| text(&c["field"])).map(|p| (p, false)).collect();
+    if let Some(sort) = view["sort"].as_str() {
+        paths.push((sort.strip_prefix('-').unwrap_or(sort).to_string(), true));
+    }
+    let columns = view["columns"].as_array().into_iter().flatten();
+    paths.extend(columns.filter_map(text).map(|p| (p, false)));
+    paths
+}
+
+/// Подсказка администратору (MC-17): ключ `warnings` у каждого общего представления из
+/// `views` (у личного ключа нет). Элемент — объект за ссылкой, который нужно читать ради путей
+/// представления ([`Source::reads`]), и роли не из корзины, которые читают объект списка, но
+/// не читают этот: `{"object", "label", "paths": […], "roles": [{"id", "name"}]}`. Пути — без
+/// повторов, в порядке «условия, сортировка, колонки»; роли — по имени без учёта регистра;
+/// элементы — по подписи объекта, затем по имени. Элемента без ролей нет; пользователи и роли
+/// (`is_admin_object`) читаются всеми. Права на поля и несколько ролей у пользователя не
+/// учитываются: подсказка — по ролям, а не по людям. `access` — администратора: источник
+/// подключает любой путь. Роли читаются одним запросом на все представления.
+async fn add_warnings(
+    conn: &mut PgConnection,
+    access: &Access,
+    obj: &ObjectMeta,
+    views: &mut [Value],
+) -> Result<(), ApiError> {
+    let mut source = Source::new(obj, access);
+    // По каждому общему представлению: объект → пути, которым он нужен.
+    let mut needs: Vec<(usize, BTreeMap<String, Vec<String>>)> = Vec::new();
+    let mut targets: BTreeMap<String, String> = BTreeMap::new();
+    for (index, view) in views.iter().enumerate() {
+        if view["shared"] != true {
+            continue;
+        }
+        let mut objects: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (path, sort) in view_paths(view) {
+            for target in source.reads(conn, &path, sort).await {
+                if is_admin_object(&target) {
+                    continue;
+                }
+                let paths = objects.entry(target.clone()).or_default();
+                if !paths.contains(&path) {
+                    paths.push(path.clone());
+                }
+                targets.entry(target).or_insert_with_key(|name| format!("crm.{}", quote_ident(name)));
+            }
+        }
+        needs.push((index, objects));
+    }
+    let (names, tables): (Vec<String>, Vec<String>) = targets.into_iter().unzip();
+    let rows: Vec<(String, String, String)> = if names.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "SELECT t.name, r.id::text, r.name
+               FROM unnest($2::text[], $3::text[]) AS t(name, rel)
+               JOIN crm.role r ON NOT r.is_deleted
+              WHERE EXISTS (SELECT 1 FROM crm.object_permission p
+                             WHERE p.role_id = r.id AND p.object_rel = $1::regclass AND p.can_read)
+                AND NOT EXISTS (SELECT 1 FROM crm.object_permission p
+                                 WHERE p.role_id = r.id AND p.object_rel = t.rel::regclass AND p.can_read)
+              ORDER BY t.name, lower(r.name), r.id",
+        )
+        .bind(obj.table())
+        .bind(&names)
+        .bind(&tables)
+        .fetch_all(conn)
+        .await?
+    };
+    let mut roles: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    for (object, id, name) in &rows {
+        roles.entry(object.as_str()).or_default().push(json!({ "id": id, "name": name }));
+    }
+    for (index, objects) in needs {
+        let mut warnings: Vec<(&str, &str, Value)> = objects
+            .into_iter()
+            .filter_map(|(object, paths)| {
+                let (object, roles) = roles.get_key_value(object.as_str())?;
+                let label = access.label(object);
+                let warning = json!({ "object": object, "label": label, "paths": paths, "roles": roles });
+                Some((label, *object, warning))
+            })
+            .collect();
+        warnings.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        views[index]["warnings"] = Value::Array(warnings.into_iter().map(|(_, _, w)| w).collect());
+    }
+    Ok(())
+}
+
 /// Условия сохранённого представления `id` по полям, скрытым от пользователя, с
 /// логикой представления; нет таких — пустой фильтр. `id` — общее представление
 /// объекта или личное этого пользователя, иное — `not_found`. Разбирать их — в
@@ -269,6 +366,11 @@ pub async fn list(
     .bind(&user.id)
     .fetch_one(&mut *tx)
     .await?;
+    if user.is_admin
+        && let Some(views) = views.as_array_mut()
+    {
+        add_warnings(&mut tx, &access, &obj, views).await?;
+    }
     tx.commit().await?;
     let source = Source::new(&obj, &access);
     for view in views.as_array_mut().into_iter().flatten() {
@@ -311,6 +413,9 @@ pub async fn create(
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| save_error(e, &view.label))?;
+    if user.is_admin {
+        add_warnings(&mut tx, &access, &obj, std::slice::from_mut(&mut created)).await?;
+    }
     tx.commit().await?;
     without_hidden(&mut created, &Source::new(&obj, &access));
     Ok((StatusCode::CREATED, Json(created)))
@@ -354,6 +459,9 @@ pub async fn replace(
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| save_error(e, &view.label))?;
+    if user.is_admin {
+        add_warnings(&mut tx, &access, &obj, std::slice::from_mut(&mut updated)).await?;
+    }
     tx.commit().await?;
     without_hidden(&mut updated, &Source::new(&obj, &access));
     Ok(Json(updated))

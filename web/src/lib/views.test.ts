@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { ApiError, listParams, type FieldMeta, type FieldType, type ListView } from '../api';
 import type { ListFields } from './relatedFields';
-import { ALL_VIEW, chooseView, columnsFromParam, columnsParam, columnsToSave, isModified, listQuery, viewColumns, viewInput, viewIsGone, viewParam } from './views';
+import { ALL_VIEW, chooseView, columnsFromParam, columnsParam, columnsToSave, isModified, listQuery, viewColumns, viewInput, viewIsGone, viewParam, viewWarnings } from './views';
 
 function field(name: string, type: FieldType): FieldMeta {
   return {
@@ -190,5 +190,47 @@ describe('viewInput', () => {
       filter_mode: 'panel',
     });
     expect(viewInput(state, ACCOUNT, { label: 'x', shared: true, default: true }).default).toBe(true);
+  });
+});
+
+describe('viewWarnings', () => {
+  const fields = [
+    { ...field('account_id', 'lookup'), label: 'Account' },
+    { ...field('account_id.industry', 'picklist'), label: 'Account › Industry' },
+    { ...field('account_id.name', 'text'), label: 'Account › Account Name' },
+    { ...field('deal_id.name', 'text'), label: 'Deal › Name' },
+  ];
+  const sales = { id: 'R1', name: 'Sales' };
+  const support = { id: 'R2', name: 'Support' };
+  const account = { object: 'account', label: 'Account', paths: ['account_id.industry'], roles: [sales] };
+
+  it('names the fields of the linked object and the roles that do not read it', () => {
+    expect(viewWarnings(view('a', { shared: true, warnings: [account] }), fields)).toEqual([
+      'Roles that do not read Account cannot open this list view (it uses Account › Industry): Sales.',
+    ]);
+  });
+
+  it('lists several paths and roles, one line per object', () => {
+    const several = { ...account, paths: ['account_id.industry', 'account_id', 'account_id.name'], roles: [sales, support] };
+    const deal = { object: 'opportunity', label: 'Opportunity', paths: ['deal_id.name'], roles: [support] };
+    expect(viewWarnings(view('a', { shared: true, warnings: [several, deal] }), fields)).toEqual([
+      'Roles that do not read Account cannot open this list view ' +
+        '(it uses Account › Industry, Account, Account › Account Name): Sales, Support.',
+      'Roles that do not read Opportunity cannot open this list view (it uses Deal › Name): Support.',
+    ]);
+  });
+
+  it('shows a path the list does not know as it is', () => {
+    const unknown = { ...account, paths: ['account_id.gone'] };
+    expect(viewWarnings(view('a', { shared: true, warnings: [unknown] }), fields)).toEqual([
+      'Roles that do not read Account cannot open this list view (it uses account_id.gone): Sales.',
+    ]);
+  });
+
+  it('is empty without warnings, with none, and for a personal view', () => {
+    expect(viewWarnings(view('a', { shared: true }), fields)).toEqual([]);
+    expect(viewWarnings(view('a', { shared: true, warnings: [] }), fields)).toEqual([]);
+    expect(viewWarnings(view('a', { shared: false, warnings: [account] }), fields)).toEqual([]);
+    expect(viewWarnings(ALL_VIEW, fields)).toEqual([]);
   });
 });

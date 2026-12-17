@@ -591,7 +591,8 @@ pub struct ListParams {
     /// Id сохранённого представления, в котором открыт список: его условия по полям,
     /// скрытым от пользователя, отбирают записи вместе с `filter`
     /// (`docs/field-permissions.md`). Общее или своё личное представление объекта,
-    /// иначе `not_found`.
+    /// иначе `not_found`. С ним отказ `forbidden` из-за объекта за ссылкой, который роль
+    /// не читает, советует выбрать другое представление или обратиться к администратору.
     view: Option<String>,
 }
 
@@ -638,7 +639,11 @@ pub async fn list(
         Selection::new(&obj, &access).search(params.q.as_deref().map(str::trim).unwrap_or(""));
     let filter = params.filter.as_deref().filter(|f| !f.is_empty()).map(Filter::parse).transpose()?;
     let hidden = match params.view.as_deref().filter(|v| !v.is_empty()) {
-        Some(view) => Some(views::hidden_conditions(&mut tx, &user, &access, &obj, view).await?),
+        Some(view) => {
+            // Отказ из-за объекта за ссылкой (фильтр, сортировка, колонки) объясняет, что делать.
+            selection.source.in_view();
+            Some(views::hidden_conditions(&mut tx, &user, &access, &obj, view).await?)
+        }
         None => None,
     };
     let time_zone = params.tz.as_deref().filter(|z| !z.is_empty()).unwrap_or("UTC");

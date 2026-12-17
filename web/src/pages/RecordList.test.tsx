@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 // Проводка запроса списка: страница списка называет выбранное сохранённое представление (`view`)
 // и в запросе страницы, и в выгрузке CSV (`listQuery` в lib/views.ts). Сервер подменён на уровне
-// модуля `../api`, таблица — настоящая.
+// модуля `../api`, таблица — настоящая. И предупреждение администратору у общего представления
+// (`warnings`, `viewWarnings` в lib/views.ts).
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,12 +26,19 @@ const mocks = vi.hoisted(() => ({
   listRecords: vi.fn(),
   names: vi.fn(),
   downloadCsv: vi.fn(),
+  replaceView: vi.fn(),
 }));
 
 // Только то, что страница списка зовёт; вызов другого метода упадёт — сети в тесте нет.
 vi.mock('../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api')>()),
-  api: { describe: mocks.describe, listViews: mocks.listViews, listRecords: mocks.listRecords, names: mocks.names },
+  api: {
+    describe: mocks.describe,
+    listViews: mocks.listViews,
+    listRecords: mocks.listRecords,
+    names: mocks.names,
+    replaceView: mocks.replaceView,
+  },
 }));
 
 // Скачивание файла в jsdom не нужно: тесту важен запрос, а не файл.
@@ -131,6 +139,7 @@ afterEach(() => {
   cleanup();
   restoreDomStubs();
   vi.clearAllMocks();
+  ME.is_admin = false;
 });
 
 describe('RecordList: the saved view is named in list requests', () => {
@@ -171,5 +180,53 @@ describe('RecordList: the saved view is named in list requests', () => {
     await exportCsv();
     expect(queries()).toHaveLength(2);
     for (const query of queries()) expect(query).not.toHaveProperty('view');
+  });
+});
+
+describe('RecordList: the administrator is warned about roles that cannot open a shared view', () => {
+  const warning = { object: 'account', label: 'Account', paths: ['account_id.industry', 'phone'], roles: [
+    { id: 'R1', name: 'Sales' },
+    { id: 'R2', name: 'Support' },
+  ] };
+  const TEXT =
+    'Roles that do not read Account cannot open this list view (it uses account_id.industry, phone): Sales, Support.';
+  const warned = savedView('V1', { shared: true, editable: true, warnings: [warning] });
+
+  beforeEach(() => {
+    ME.is_admin = true;
+  });
+
+  it('shows the warning of the chosen shared view', async () => {
+    open('/o/contact?view=V1', [warned]);
+    await listShown();
+    expect(screen.getByText(TEXT)).toBeTruthy();
+  });
+
+  it('shows nothing for a view without warnings or with none', async () => {
+    open('/o/contact?view=V1', [savedView('V1', { shared: true }), savedView('V2', { shared: true, warnings: [] })]);
+    await listShown();
+    expect(screen.queryByText(/Roles that do not read/)).toBeNull();
+    cleanup();
+    open('/o/contact?view=V2', [savedView('V1', { shared: true }), savedView('V2', { shared: true, warnings: [] })]);
+    await listShown();
+    expect(screen.queryByText(/Roles that do not read/)).toBeNull();
+  });
+
+  it('shows nothing when another view is chosen', async () => {
+    open('/o/contact?view=V2', [warned, savedView('V2', { shared: true })]);
+    await listShown();
+    expect(screen.queryByText(/Roles that do not read/)).toBeNull();
+  });
+
+  it('takes fresh warnings after the view is saved', async () => {
+    open('/o/contact?view=V1', [warned]);
+    await listShown();
+    const fresh = { ...warned, warnings: [] };
+    mocks.replaceView.mockResolvedValue(fresh);
+    mocks.listViews.mockResolvedValue([fresh]);
+    fireEvent.click(screen.getByRole('button', { name: 'Edit view…' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByText(TEXT)).toBeNull());
+    expect(mocks.replaceView).toHaveBeenCalledTimes(1);
   });
 });

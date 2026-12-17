@@ -3,7 +3,15 @@
 // Адрес списка — `/o/:object?view=…` плюс параметры `filter`, `sort` и
 // `columns`, но только те, что отличаются от сохранённых в представлении.
 
-import { ApiError, type FilterMode, type ListFilter, type ListQuery, type ListView, type ListViewInput } from '../api';
+import {
+  ApiError,
+  type FieldMeta,
+  type FilterMode,
+  type ListFilter,
+  type ListQuery,
+  type ListView,
+  type ListViewInput,
+} from '../api';
 import { ALL_VIEW_ID, NO_FILTER, filterKey } from './filters';
 import type { ListFields } from './relatedFields';
 
@@ -70,6 +78,22 @@ export function listQuery(
   const { view, ...rest } = selection;
   const id = viewParam(view);
   return { ...page, ...rest, ...(id === undefined ? {} : { view: id }) };
+}
+
+/**
+ * Предупреждение администратору у общего представления: по строке на объект за ссылкой, который
+ * его роли не читают (`warnings`, их присылает сервер только администратору). Пути подписаны, как
+ * колонки списка (`fields` — поля, известные списку); неизвестный путь — как есть. Личное
+ * представление и представление без предупреждений — пустой список.
+ */
+export function viewWarnings(view: ListView, fields: FieldMeta[]): string[] {
+  if (!view.shared) return [];
+  const label = (path: string) => fields.find((f) => f.name === path)?.label ?? path;
+  return (view.warnings ?? []).map(
+    (w) =>
+      `Roles that do not read ${w.label} cannot open this list view (it uses ${w.paths.map(label).join(', ')}): ` +
+      `${w.roles.map((r) => r.name).join(', ')}.`,
+  );
 }
 
 /**

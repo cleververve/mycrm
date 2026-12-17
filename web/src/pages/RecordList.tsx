@@ -85,7 +85,7 @@ import {
   usableSort,
   type ListFields,
 } from '../lib/relatedFields';
-import { chooseView, columnsFromParam, columnsParam, listQuery, viewIsGone, viewParam } from '../lib/views';
+import { chooseView, columnsFromParam, columnsParam, listQuery, viewIsGone, viewParam, viewWarnings } from '../lib/views';
 
 const PAGE_SIZES = [25, 50, 100];
 const LOCALE_TEXT = { filterValueTrue: 'Yes', filterValueFalse: 'No' };
@@ -930,6 +930,12 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         onReset={() => guard(url.reset)}
         onChanged={onViewsChanged}
       />
+      {/* Только администратору: сервер присылает `warnings` ему одному. Сохранение перечитывает перечень. */}
+      {viewWarnings(view, available).map((text, index) => (
+        <p key={index} className="hint warning">
+          {text}
+        </p>
+      ))}
       {shown.or && (
         <p className="hint" id={orHintId}>
           Conditions joined with OR are shown as chips. The filter row returns when one condition is left.
