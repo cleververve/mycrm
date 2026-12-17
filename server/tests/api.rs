@@ -10465,6 +10465,163 @@ async fn sharing_waits_for_an_owner_change(db: PgPool) {
     u.refused("eve", "GET", &format!("records/account/{acme}"), None, "not_found").await;
 }
 
+/// Ждёт, пока запрос `task` встанет на блокировку строки; падает, если он закончился
+/// раньше: тест гонки тогда ничего не проверил бы.
+async fn wait_for_lock<T>(db: &PgPool, task: &tokio::task::JoinHandle<T>) {
+    let mut polls = 0;
+    loop {
+        assert!(!task.is_finished(), "the request finished without waiting for the row lock");
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                             WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        polls += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(polls < 2_000, "the request neither waits nor finishes");
+    }
+}
+
+/// Транзакция «от имени» `who`, держащая блокировку строки записи `id`, как её держат
+/// запросы к перечню и правка записи (`FOR NO KEY UPDATE`).
+async fn lock_record<'a>(db: &'a PgPool, u: &Users, who: &str, object: &str, id: &str) -> sqlx::Transaction<'a, sqlx::Postgres> {
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&u.ids[who]).execute(&mut *tx).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM crm.{object} WHERE id = $1 FOR NO KEY UPDATE")))
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
+/// Обратная гонка (MC-15): выдача доступа держит строку записи и ещё не зафиксирована —
+/// смена владельца ждёт её и после фиксации стирает и только что выданный доступ.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_owner_change_waits_for_sharing(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "finn"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+
+    let mut tx = lock_record(&db, &u, "dana", "account", &acme).await;
+    sqlx::query(
+        "INSERT INTO crm.record_share (record_id, object_rel, user_id, can_edit, created_by_id)
+         VALUES ($1, 'crm.account'::regclass, $2, true, $3)",
+    )
+    .bind(&acme)
+    .bind(&u.ids["eve"])
+    .bind(&u.ids["dana"])
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let patch = tokio::spawn({
+        let (app, cookie) = (u.app.clone(), u.cookies["dana"].clone());
+        let path = format!("/api/records/account/{acme}");
+        let body = json!({ "owner_id": u.ids["finn"] });
+        async move { call_with(&app, "PATCH", &path, Some(body), &[("cookie", &cookie)]).await }
+    });
+    wait_for_lock(&db, &patch).await;
+    tx.commit().await.unwrap();
+    let (status, _, answer) = patch.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["owner_id"], u.ids["finn"].as_str());
+    // Доступ, выданный до передачи записи, её не пережил.
+    assert_eq!(share_rows(&db, &acme).await, 0);
+    u.refused("eve", "GET", &format!("records/account/{acme}"), None, "not_found").await;
+    u.refused("dana", "GET", &format!("records/account/{acme}"), None, "not_found").await;
+}
+
+/// Правило (решение пользователя 2026-12-17): права фиксируются на начало запроса.
+/// Правка получателя, начатая до снятия доступа и дождавшаяся строки записи,
+/// выполняется; следующий его запрос — уже без доступа.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_edit_started_before_unsharing_goes_through(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+
+    let mut tx = lock_record(&db, &u, "dana", "account", &acme).await;
+    sqlx::query("DELETE FROM crm.record_share WHERE record_id = $1 AND user_id = $2")
+        .bind(&acme)
+        .bind(&u.ids["eve"])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let patch = tokio::spawn({
+        let (app, cookie) = (u.app.clone(), u.cookies["eve"].clone());
+        let path = format!("/api/{acme_path}");
+        async move { call_with(&app, "PATCH", &path, Some(json!({ "phone": "555" })), &[("cookie", &cookie)]).await }
+    });
+    wait_for_lock(&db, &patch).await;
+    tx.commit().await.unwrap();
+    let (status, _, answer) = patch.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["phone"], "555");
+    // Ответ — по правам на начало запроса.
+    assert_eq!(answer["_access"], json!({ "read": true, "edit": true, "delete": false, "share": false }));
+    let phone: Option<String> =
+        sqlx::query_scalar("SELECT phone FROM crm.account WHERE id = $1").bind(&acme).fetch_one(&db).await.unwrap();
+    assert_eq!(phone.as_deref(), Some("555"));
+    u.refused("eve", "GET", &acme_path, None, "not_found").await;
+    u.refused("eve", "PATCH", &acme_path, Some(json!({ "phone": "556" })), "not_found").await;
+}
+
+/// Перечень сверх предела, который условие доступа вписывает литералом
+/// (`SHARED_IDS_INLINE`), читает сам запрос — доступ тот же: открытое видно в списке и
+/// карточке, `edit` правит, `read` — нет, чужое закрыто.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn shared_records_over_the_inline_limit_give_the_same_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "finn"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let globex = u.create("dana", "account", json!({ "name": "Globex" })).await;
+    let initech = u.create("dana", "account", json!({ "name": "Initech" })).await;
+    // Строки на записи, которых нет: внешнего ключа на запись у перечня нет.
+    let limit = i64::try_from(mycrm_server::access::SHARED_IDS_INLINE).unwrap();
+    sqlx::query(
+        "INSERT INTO crm.record_share (record_id, object_rel, user_id, can_edit)
+         SELECT '001' || lpad(g::text, 15, '0'), 'crm.account'::regclass, $1, g % 2 = 0
+           FROM generate_series(1, $2) g",
+    )
+    .bind(&u.ids["eve"])
+    .bind(limit)
+    .execute(&db)
+    .await
+    .unwrap();
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    share_record(&u, "dana", "account", &globex, "eve", "edit").await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.shared_records($1)")
+        .bind(&u.ids["eve"])
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(rows > limit, "{rows}");
+
+    assert_eq!(u.listed("eve", "account").await, ["Acme", "Globex"]);
+    assert!(u.listed("finn", "account").await.is_empty());
+    let list = u.ok("eve", "GET", "records/account?access=true", None).await;
+    let access: Vec<(&str, &Value)> =
+        list["records"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap(), &r["_access"])).collect();
+    let read = json!({ "read": true, "edit": false, "delete": false, "share": false });
+    let edit = json!({ "read": true, "edit": true, "delete": false, "share": false });
+    assert_eq!(access, [("Acme", &read), ("Globex", &edit)]);
+    assert_eq!(u.ok("eve", "GET", &format!("records/account/{acme}"), None).await["_access"], read);
+    assert_eq!(u.ok("eve", "GET", &format!("records/account/{globex}"), None).await["_access"], edit);
+    u.refused("eve", "GET", &format!("records/account/{initech}"), None, "not_found").await;
+
+    let changed = u.ok("eve", "PATCH", &format!("records/account/{globex}"), Some(json!({ "phone": "1" }))).await;
+    assert_eq!(changed["phone"], "1");
+    u.refused("eve", "PATCH", &format!("records/account/{acme}"), Some(json!({ "phone": "1" })), "forbidden").await;
+    u.refused("eve", "DELETE", &format!("records/account/{globex}"), None, "forbidden").await;
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn records_without_an_owner_cannot_be_shared(db: PgPool) {
     let u = Users::new(&db, &["root", "dana", "eve"]).await;
