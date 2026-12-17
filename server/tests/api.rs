@@ -10564,8 +10564,8 @@ async fn an_edit_started_before_unsharing_goes_through(db: PgPool) {
     let (status, _, answer) = patch.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["phone"], "555");
-    // Ответ — по правам на начало запроса.
-    assert_eq!(answer["_access"], json!({ "read": true, "edit": true, "delete": false, "share": false }));
+    // `_access` ответа — по состоянию на момент ответа: доступ уже снят, клиент уходит с карточки.
+    assert_eq!(answer["_access"], json!({ "read": false, "edit": false, "delete": false, "share": false }));
     let phone: Option<String> =
         sqlx::query_scalar("SELECT phone FROM crm.account WHERE id = $1").bind(&acme).fetch_one(&db).await.unwrap();
     assert_eq!(phone.as_deref(), Some("555"));
@@ -10576,7 +10576,7 @@ async fn an_edit_started_before_unsharing_goes_through(db: PgPool) {
 /// Та же гонка у пользователя с перечнем сверх предела (запасная форма: условие читает
 /// `crm.shared_records` на каждом операторе): правка, начатая до снятия доступа и
 /// дождавшаяся блокировки, всё равно выполняется — право проверил оператор до ожидания.
-/// `_access` ответа здесь не закреплён: он собран уже после снятия.
+/// `_access` ответа — как в пределе: по состоянию на момент ответа.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn an_edit_started_before_unsharing_goes_through_over_the_inline_limit(db: PgPool) {
     let u = Users::new(&db, &["root", "dana", "eve"]).await;
@@ -10613,10 +10613,87 @@ async fn an_edit_started_before_unsharing_goes_through_over_the_inline_limit(db:
     let (status, _, answer) = patch.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["phone"], "555");
+    assert_eq!(answer["_access"], json!({ "read": false, "edit": false, "delete": false, "share": false }));
     let phone: Option<String> =
         sqlx::query_scalar("SELECT phone FROM crm.account WHERE id = $1").bind(&acme).fetch_one(&db).await.unwrap();
     assert_eq!(phone.as_deref(), Some("555"));
     u.refused("eve", "GET", &acme_path, None, "not_found").await;
+}
+
+/// Уровень снизили с правки до чтения, пока правка получателя ждала строку записи:
+/// правка выполняется (права на начало запроса), а `_access` ответа — уже по новому
+/// уровню: запись видна, но не правится; следующая правка — отказ.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_edit_started_before_a_downgrade_answers_read_only(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+
+    let mut tx = lock_record(&db, &u, "dana", "account", &acme).await;
+    sqlx::query("UPDATE crm.record_share SET can_edit = false WHERE record_id = $1 AND user_id = $2")
+        .bind(&acme)
+        .bind(&u.ids["eve"])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let patch = tokio::spawn({
+        let (app, cookie) = (u.app.clone(), u.cookies["eve"].clone());
+        let path = format!("/api/{acme_path}");
+        async move { call_with(&app, "PATCH", &path, Some(json!({ "phone": "555" })), &[("cookie", &cookie)]).await }
+    });
+    wait_for_lock(&db, &patch).await;
+    tx.commit().await.unwrap();
+    let (status, _, answer) = patch.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["phone"], "555");
+    assert_eq!(answer["_access"], access(true, false));
+    assert_eq!(access_of(&u, "eve", &acme_path).await, access(true, false));
+    u.refused("eve", "PATCH", &acme_path, Some(json!({ "phone": "556" })), "forbidden").await;
+}
+
+/// Запись уходит из круга пользователя этим же запросом — ответ сохранения говорит
+/// об этом сразу (`_access` на момент ответа), а не только следующий `GET` (`404`):
+/// (а) владелец отдаёт запись, открытую его подчинённому (перечень на начало запроса
+/// открывал её и самому владельцу); (б) владелец отдаёт запись, открытую его же роли;
+/// (в) получатель с правкой правит запись, а триггер меняет ей владельца. Смена
+/// владельца стирает перечень.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_save_that_loses_the_record_answers_without_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "mark"]).await;
+    assert_eq!(set_manager(&u, "eve", Some("dana")).await.0, StatusCode::OK);
+    u.share("account", "private").await;
+    let none = json!({ "read": false, "edit": false, "delete": false, "share": false });
+
+    // (а)
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    let given = u.ok("dana", "PATCH", &acme_path, Some(json!({ "owner_id": u.ids["mark"] }))).await;
+    assert_eq!(given["owner_id"], u.ids["mark"].as_str());
+    assert_eq!(given["_access"], none, "(а) {given}");
+    u.refused("dana", "GET", &acme_path, None, "not_found").await;
+
+    // (б)
+    let standard = u.role_of("dana").await;
+    let bolt = u.create("dana", "account", json!({ "name": "Bolt" })).await;
+    let bolt_path = format!("records/account/{bolt}");
+    share_with_role(&u, "dana", "account", &bolt, &standard, "read").await;
+    let given = u.ok("dana", "PATCH", &bolt_path, Some(json!({ "owner_id": u.ids["root"] }))).await;
+    assert_eq!(given["_access"], none, "(б) {given}");
+    u.refused("dana", "GET", &bolt_path, None, "not_found").await;
+
+    // (в)
+    add_trigger(&u, "account", "Give away", "before update",
+        &format!("if (record.phone === 'give') record.owner_id = '{}';", u.ids["root"])).await;
+    let cyan = u.create("mark", "account", json!({ "name": "Cyan" })).await;
+    let cyan_path = format!("records/account/{cyan}");
+    share_record(&u, "mark", "account", &cyan, "eve", "edit").await;
+    let saved = u.ok("eve", "PATCH", &cyan_path, Some(json!({ "phone": "give" }))).await;
+    assert_eq!(saved["owner_id"], u.ids["root"].as_str());
+    assert_eq!(saved["_access"], none, "(в) {saved}");
+    u.refused("eve", "GET", &cyan_path, None, "not_found").await;
 }
 
 /// Перечень сверх предела, который условие доступа вписывает литералом
