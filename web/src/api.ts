@@ -167,10 +167,17 @@ export interface RecordAccess {
 /** Уровень ручного доступа к записи: видит или видит и меняет. */
 export type ShareAccess = 'read' | 'edit';
 
-/** Строка перечня ручного доступа к записи. */
+/**
+ * Строка перечня ручного доступа к записи. Получатель — пользователь или роль: не `null` ровно
+ * одна пара, `user_*` или `role_*`.
+ */
 export interface RecordShare {
-  user_id: string;
-  user_name: string;
+  user_id: string | null;
+  user_name: string | null;
+  role_id: string | null;
+  role_name: string | null;
+  /** Получатель (пользователь или роль) лежит в корзине. */
+  deleted: boolean;
   access: ShareAccess;
   /** Кто открыл запись; `null`, если этого пользователя уже нет. */
   created_by_id: string | null;
@@ -819,6 +826,8 @@ export interface CurrentUser {
   username: string;
   /** Администратор меняет схему и управляет пользователями. */
   is_admin: boolean;
+  /** Id служебного пользователя (System). Сервер до MC-18 ключа не отдаёт. */
+  system_user_id?: string;
 }
 
 const enc = encodeURIComponent;
@@ -993,19 +1002,22 @@ export const api = {
   deleteRecord: (object: string, id: string) =>
     request<void>('DELETE', `/records/${enc(object)}/${enc(id)}`),
 
-  /** Кому запись открыта вручную, по имени пользователя. */
+  /** Кому запись открыта вручную (пользователям и ролям), по названию получателя. */
   listShares: (object: string, id: string, signal?: AbortSignal) =>
     request<{ shares: RecordShare[] }>('GET', `/records/${enc(object)}/${enc(id)}/shares`, undefined, signal).then(
       (r) => r.shares,
     ),
 
-  /** Открывает запись пользователю или меняет его уровень; возвращает его строку перечня. */
-  setShare: (object: string, id: string, userId: string, access: ShareAccess) =>
-    request<RecordShare>('PUT', `/records/${enc(object)}/${enc(id)}/shares/${enc(userId)}`, { access }),
+  /**
+   * Открывает запись получателю (`recipientId` — Id пользователя или роли) или меняет его уровень;
+   * возвращает его строку перечня.
+   */
+  setShare: (object: string, id: string, recipientId: string, access: ShareAccess) =>
+    request<RecordShare>('PUT', `/records/${enc(object)}/${enc(id)}/shares/${enc(recipientId)}`, { access }),
 
-  /** Снимает с пользователя ручной доступ к записи. */
-  removeShare: (object: string, id: string, userId: string) =>
-    request<void>('DELETE', `/records/${enc(object)}/${enc(id)}/shares/${enc(userId)}`),
+  /** Снимает с получателя (пользователя или роли) ручной доступ к записи. */
+  removeShare: (object: string, id: string, recipientId: string) =>
+    request<void>('DELETE', `/records/${enc(object)}/${enc(id)}/shares/${enc(recipientId)}`),
 
   listRecycleBin: (query: BinQuery = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();

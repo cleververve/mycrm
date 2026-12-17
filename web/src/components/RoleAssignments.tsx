@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 
+import { useObjects } from '../App';
 import { api, type RoleAssignment } from '../api';
 import { ROLE_OBJECT } from '../lib/access';
 import { focusAfterAction, focusAfterRemove, ignoreKeyRepeat, withRow, withoutRow } from '../lib/assignments';
@@ -15,6 +16,7 @@ import {
   assignedLabel,
   assignmentIds,
   canAdd,
+  excludedFromSearch,
   removable,
   rowKey,
   rowName,
@@ -49,6 +51,7 @@ export function RoleAssignments(props: Props) {
   const { panel, recordId } = props;
   const mainRole = props.panel === 'user' ? props.mainRole : null;
   const texts = ROLES_PANELS[panel];
+  const { me } = useObjects();
   const { list, loadError, error, pending, run, focus, headingRef, addButton, ids } = useAssignmentList(
     `${panel}/${recordId}`,
     (signal) => listOf(panel, recordId, signal),
@@ -183,6 +186,7 @@ export function RoleAssignments(props: Props) {
                       invalid={problem !== null}
                       label={texts.searchLabel}
                       describedBy={problem === null ? undefined : ids.problem}
+                      exclude={excludedFromSearch(panel, rows, mainRoleId, me?.system_user_id)}
                       onChange={(id, name) => {
                         setChosenId(id);
                         setChosenName(name);

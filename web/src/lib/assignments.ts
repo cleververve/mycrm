@@ -69,25 +69,28 @@ export function afterActionError(action: ListAction, error: unknown): 'reload' |
 /** Итог действия панели: `ok` — успех, иначе что сделано с ошибкой (`afterActionError`). */
 export type ActionOutcome = 'ok' | 'reload' | 'show';
 
-/** Куда перевести фокус: на Remove строки (`null` — в поиск строки добавления) или на кнопку добавления. */
-export type FocusTarget = { remove: string | null } | 'add';
+/**
+ * Куда перевести фокус: на Remove строки (`null` — в поиск строки добавления), на кнопку добавления
+ * или на выбор уровня строки (`access`, только если фокус за время запроса никуда не перевели).
+ */
+export type FocusTarget = { remove: string | null } | 'add' | { access: string };
 
 /**
- * Куда перевести фокус после действия над строкой `key`: нажатая кнопка на время запроса
- * заблокирована или ушла вместе со строкой, и фокус иначе потерялся бы. Добавили — на Remove новой
+ * Куда перевести фокус после действия над строкой `key`: нажатая кнопка или выбор на время запроса
+ * заблокированы или ушли вместе со строкой, и фокус иначе потерялся бы. Добавили — на Remove новой
  * строки; не добавилось — обратно на кнопку добавления. Сняли (или перечитываем перечень) — на
- * Remove соседа `neighbour` (`focusAfterRemove`); не снялось — обратно на тот же Remove. После
- * смены уровня фокус не переводится (`null`).
+ * Remove соседа `neighbour` (`focusAfterRemove`); не снялось — обратно на тот же Remove. Сменили
+ * уровень (с успехом или нет) — обратно на выбор уровня строки.
  */
 export function focusAfterAction(
   action: ListAction,
   outcome: ActionOutcome,
   key: string,
   neighbour: string | null,
-): FocusTarget | null {
+): FocusTarget {
   if (action === 'add') return outcome === 'ok' ? { remove: key } : 'add';
   if (action === 'remove') return { remove: outcome === 'show' ? key : neighbour };
-  return null;
+  return { access: key };
 }
 
 /**

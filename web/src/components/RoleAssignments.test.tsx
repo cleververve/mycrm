@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 // Проводка панелей дополнительных ролей (docs/user-roles.md): «Roles» на карточке пользователя и
 // «Users» на карточке роли. После Add фокус встаёт на Remove новой строки, после Remove — на соседний
-// Remove (с последней строки — в поиск), `404` на Remove перечитывает перечень, удержанная клавиша
-// кнопку второй раз не нажимает (lib/assignments.ts, lib/useAssignmentList.ts). Сервер подменён на
+// Remove (с последней строки — в поиск), `404` на Remove перечитывает перечень, поиск не предлагает
+// того, что добавить нельзя, удержанная клавиша кнопку второй раз не нажимает (lib/assignments.ts, lib/useAssignmentList.ts). Сервер подменён на
 // уровне модуля `../api`.
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -39,6 +39,7 @@ vi.mock('../App', () => ({ useObjects: () => ({ objects: [], me: ME, reload: () 
 const ANNA = { id: '005000000000002AAA', name: 'Anna' };
 const DANA = { id: '005000000000003AAA', name: 'Dana' };
 const MIKE = { id: '005000000000004AAA', name: 'Mike' };
+const ADMIN = { id: '00E000000000001AAA', name: 'Admin' };
 const ANALYST = { id: '00E000000000002AAA', name: 'Analyst' };
 const MANAGER = { id: '00E000000000003AAA', name: 'Manager' };
 const SALES = { id: '00E000000000004AAA', name: 'Sales Rep' };
@@ -185,6 +186,38 @@ describe('RoleAssignments: an assignment removed elsewhere', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('Only an administrator can do this');
     expect(mocks.listUserRoles).toHaveBeenCalledTimes(1);
     expect(button('Remove Analyst')).toBeTruthy();
+  });
+});
+
+describe('RoleAssignments: the search offers only what can be added', () => {
+  /** Подсказки поиска, когда ответ на открытие пришёл. */
+  async function suggestions(searchLabel: string): Promise<string[]> {
+    fireEvent.focus(screen.getByRole('combobox', { name: searchLabel }));
+    await waitFor(() => expect(mocks.listRecords).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByText('Searching…')).toBeNull());
+    return within(screen.getByRole('listbox'))
+      .queryAllByRole('option')
+      .map((o) => o.textContent ?? '');
+  }
+
+  it('leaves out the main role and the roles of the user on the user card', async () => {
+    mocks.listUserRoles.mockResolvedValue([assignment(DANA, ANALYST)]);
+    mocks.listRecords.mockResolvedValue(found(ADMIN, ANALYST, MANAGER));
+    renderUserPanel(ADMIN);
+    await screen.findByRole('button', { name: 'Remove Analyst' });
+
+    expect(await suggestions('Role to add')).toEqual(['Manager']);
+    expect(mocks.listRecords).toHaveBeenLastCalledWith('role', { q: '', limit: 10 }, expect.anything());
+  });
+
+  it('leaves out the system user and the users of the role on the role card', async () => {
+    mocks.listRoleUsers.mockResolvedValue([main(assignment(ANNA, SALES)), assignment(DANA, SALES)]);
+    mocks.listRecords.mockResolvedValue(found(ANNA, DANA, MIKE, { id: SYSTEM, name: 'System' }));
+    renderRolePanel();
+    await screen.findByRole('button', { name: 'Remove Dana' });
+
+    expect(await suggestions('User to add')).toEqual(['Mike']);
+    expect(mocks.listRecords).toHaveBeenLastCalledWith('app_user', { q: '', limit: 11 }, expect.anything());
   });
 });
 

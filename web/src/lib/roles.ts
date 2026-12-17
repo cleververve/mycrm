@@ -97,6 +97,22 @@ export function canAdd(
   return id !== '' && addProblem(panel, id, list, mainRoleId) === null;
 }
 
+/**
+ * Кого поиск строки добавления не предлагает: добавить их нельзя. На карточке пользователя — его
+ * основная роль и роли из перечня; на карточке роли — служебный пользователь (`systemUserId`,
+ * если сервер его назвал: ему роли не назначаются) и пользователи из перечня (и с основной ролью).
+ */
+export function excludedFromSearch(
+  panel: RolesPanel,
+  list: readonly RoleAssignment[],
+  mainRoleId: string | null,
+  systemUserId: string | undefined,
+): string[] {
+  const extra = panel === 'user' ? mainRoleId : systemUserId;
+  const listed = list.map((a) => rowKey(panel, a));
+  return extra === null || extra === undefined || extra === '' ? listed : [extra, ...listed];
+}
+
 /** Колонка Assigned на карточке роли. */
 export function assignedLabel(a: RoleAssignment): string {
   return a.main ? 'Main role' : 'Additional';

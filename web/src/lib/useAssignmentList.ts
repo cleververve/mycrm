@@ -46,6 +46,8 @@ export function useAssignmentList<T>(source: string, load: (signal: AbortSignal)
     search: `${idBase}-search`,
     problem: `${idBase}-problem`,
     remove: (key: string) => `${idBase}-remove-${key}`,
+    /** Выбор уровня строки (панель «Sharing»). */
+    access: (key: string) => `${idBase}-access-${key}`,
   };
 
   useEffect(() => {
@@ -73,20 +75,24 @@ export function useAssignmentList<T>(source: string, load: (signal: AbortSignal)
     return () => controller.abort();
   }, [source, version]);
 
-  // Нажатая кнопка на время запроса заблокирована или вовсе ушла вместе со строкой, и фокус
-  // потерялся бы; он переходит туда, где с панелью продолжают работать. Недоступное пропускается.
+  // Нажатая кнопка (выбор уровня) на время запроса заблокирована или вовсе ушла вместе со строкой,
+  // и фокус потерялся бы; он переходит туда, где с панелью продолжают работать. Недоступное
+  // пропускается.
   useEffect(() => {
     if (focusTo === null) return;
     setFocusTo(null);
-    const candidates = [
-      focusTo === 'add'
-        ? addButton.current
-        : focusTo.remove === null
-          ? null
-          : document.getElementById(ids.remove(focusTo.remove)),
-      document.getElementById(ids.search),
-      headingRef.current,
-    ];
+    let first: HTMLElement | null;
+    if (focusTo === 'add') {
+      first = addButton.current;
+    } else if ('access' in focusTo) {
+      // Пока уровень сохранялся, фокус перевели в другое место — там его и оставляем.
+      const now = document.activeElement;
+      if (now !== null && now !== document.body) return;
+      first = document.getElementById(ids.access(focusTo.access));
+    } else {
+      first = focusTo.remove === null ? null : document.getElementById(ids.remove(focusTo.remove));
+    }
+    const candidates = [first, document.getElementById(ids.search), headingRef.current];
     candidates.find((el) => el !== null && !el.matches(':disabled'))?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusTo]);
@@ -124,7 +130,7 @@ export function useAssignmentList<T>(source: string, load: (signal: AbortSignal)
     error,
     pending,
     run,
-    /** Перевести фокус после действия (`focusAfterAction`); `null` — не переводить. */
+    /** Перевести фокус после действия (`focusAfterAction`). */
     focus: setFocusTo,
     headingRef,
     addButton,

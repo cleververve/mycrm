@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { api, ApiError, type RecordData } from '../api';
 import { useDebounced } from '../hooks';
+import { fetchLimit, suggestions } from '../lib/lookup';
 
 interface Props {
   id: string;
@@ -17,12 +18,12 @@ interface Props {
   label?: string;
   /** Id элемента с сообщением об ошибке. */
   describedBy?: string;
+  /** Id записей, которых не предлагать: выбрать их нельзя (уже в перечне, владелец и т. п.). */
+  exclude?: readonly string[];
 }
 
-const RESULT_LIMIT = 8;
-
 /** Выбор записи для lookup-поля: поиск по названию с выпадающим списком. */
-export function LookupInput({ id, object, value, displayName, invalid, onChange, label, describedBy }: Props) {
+export function LookupInput({ id, object, value, displayName, invalid, onChange, label, describedBy, exclude }: Props) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
   const [results, setResults] = useState<RecordData[]>([]);
@@ -32,12 +33,13 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   const [failed, setFailed] = useState<string | null>(null);
   const debounced = useDebounced(query, 200);
   const inputRef = useRef<HTMLInputElement>(null);
+  const limit = fetchLimit(exclude);
 
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
     const asked = debounced.trim();
-    api.listRecords(object, { q: asked, limit: RESULT_LIMIT }, controller.signal).then(
+    api.listRecords(object, { q: asked, limit }, controller.signal).then(
       (list) => {
         setResults(list.records);
         setResultsFor(asked);
@@ -51,7 +53,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
       },
     );
     return () => controller.abort();
-  }, [open, object, debounced]);
+  }, [open, object, debounced, limit]);
 
   if (value !== '') {
     return (
@@ -81,7 +83,8 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   // Пока ответ на набранный текст не пришёл, прежний список не показываем:
   // иначе Enter выбрал бы запись из результатов старого запроса.
   const fresh = resultsFor === query.trim();
-  const shown = fresh ? results : [];
+  // Исключённые отбрасываются при показе: то, что исключили после ответа, пропадает сразу.
+  const shown = fresh ? suggestions(results, exclude) : [];
 
   const choose = (record: RecordData) => {
     onChange(record.id, record.name);

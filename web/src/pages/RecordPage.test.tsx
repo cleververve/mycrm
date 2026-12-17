@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 // Проводка вариантов зависимого пиклиста на карточке записи: управляющее поле, которого пользователь
 // не меняет, ограничивает варианты своим значением из записи (`withFixedControlling` в lib/fields.ts).
+// И панели «Sharing»: карточка передаёт ей настройку доступа объекта и его подпись (MC-18).
 // Сервер подменён на уровне модуля `../api`.
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { FieldMeta, FieldType, ObjectDescribe, ObjectInfo, RecordData } from '../api';
+import type { FieldMeta, FieldType, ObjectDescribe, ObjectInfo, RecordData, Sharing } from '../api';
 import { RecordPage } from './RecordPage';
 
 const mocks = vi.hoisted(() => ({
@@ -14,12 +15,19 @@ const mocks = vi.hoisted(() => ({
   getLayout: vi.fn(),
   getRecord: vi.fn(),
   names: vi.fn(),
+  listShares: vi.fn(),
 }));
 
 // Только то, что карточка зовёт; вызов другого метода упадёт — сети в тесте нет.
 vi.mock('../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api')>()),
-  api: { describe: mocks.describe, getLayout: mocks.getLayout, getRecord: mocks.getRecord, names: mocks.names },
+  api: {
+    describe: mocks.describe,
+    getLayout: mocks.getLayout,
+    getRecord: mocks.getRecord,
+    names: mocks.names,
+    listShares: mocks.listShares,
+  },
 }));
 
 const OBJECTS: ObjectInfo[] = [];
@@ -134,5 +142,35 @@ describe('RecordPage: choices of a dependent picklist', () => {
     expect(choices('City')).toEqual(['kyiv', 'lviv']);
     fireEvent.change(screen.getByLabelText('Country'), { target: { value: 'pl' } });
     expect(choices('City')).toEqual(['krakow']);
+  });
+});
+
+describe('RecordPage: the Sharing panel', () => {
+  /** Карточку открыл тот, кто вправе вести перечень; панель открыта кнопкой Sharing. */
+  async function openSharing(sharing: Sharing) {
+    mocks.describe.mockResolvedValue({ ...item(false), label: 'Item', sharing });
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue({ ...RECORD, _access: { read: true, edit: true, delete: false, share: true } });
+    mocks.listShares.mockResolvedValue([]);
+    const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], {
+      initialEntries: [`/o/item/${RECORD.id}`],
+    });
+    render(<RouterProvider router={router} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sharing' }));
+    await screen.findByText('This record is not shared with anyone.');
+  }
+
+  it('gets the sharing of the object and its label', async () => {
+    await openSharing('read');
+    expect(
+      screen.getByText('Everyone can already read Item records: “Read” access adds nothing while that is so.'),
+    ).toBeTruthy();
+    expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Access for the new user' }).value).toBe('edit');
+  });
+
+  it('says nothing about reading on a private object', async () => {
+    await openSharing('private');
+    expect(screen.queryByText(/Everyone can already read/)).toBeNull();
+    expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Access for the new user' }).value).toBe('read');
   });
 });

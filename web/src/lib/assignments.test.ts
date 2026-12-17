@@ -14,11 +14,15 @@ import {
 import { SHARE_ROWS } from './sharing';
 
 // Операции над перечнем проверяются на строках панели «Sharing»: у неё ключ — Id пользователя,
-// порядок — по имени, Remove есть у каждой строки. Перечень ролей — в roles.test.ts.
+// порядок — по имени, Remove есть у каждой строки. Строки ролей в этом перечне — в sharing.test.ts,
+// перечни ролей пользователя и пользователей роли — в roles.test.ts.
 
 const share = (user_id: string, user_name: string, access: ShareAccess = 'read'): RecordShare => ({
   user_id,
   user_name,
+  role_id: null,
+  role_name: null,
+  deleted: false,
   access,
   created_by_id: 'U0',
   created_by_name: 'Olga',
@@ -115,9 +119,9 @@ describe('assignments', () => {
     expect(focusAfterAction('remove', 'show', 'U2', 'U3')).toEqual({ remove: 'U2' });
   });
 
-  it('leaves the focus alone after changing the access level', () => {
-    expect(focusAfterAction('change', 'ok', 'U2', null)).toBeNull();
-    expect(focusAfterAction('change', 'show', 'U2', null)).toBeNull();
+  it('moves the focus back to the access level of the row after changing it', () => {
+    expect(focusAfterAction('change', 'ok', 'U2', null)).toEqual({ access: 'U2' });
+    expect(focusAfterAction('change', 'show', 'U2', null)).toEqual({ access: 'U2' });
   });
 
   it('applies a loaded list only when no action has answered while it was loading', () => {

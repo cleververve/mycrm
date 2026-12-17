@@ -456,12 +456,20 @@ table.plain .check {
   padding-top: 0;
 }
 
-/* Поиск пользователя блокируется целиком, пока идёт запрос. */
+/* Вид получателя и поиск — в одну строку; блокируются целиком, пока идёт запрос. */
 .record-sharing fieldset {
+  display: flex;
+  gap: 6px;
+  align-items: center;
   min-width: 0;
   margin: 0;
   padding: 0;
   border: 0;
+}
+
+.record-sharing fieldset :is(.lookup, .lookup-chip) {
+  flex: 1;
+  min-width: 0;
 }
 
 /* Дополнительные роли: панель «Roles» карточки пользователя и «Users» карточки роли. */

@@ -723,6 +723,8 @@ function RecordView({
                 object={object}
                 recordId={record.id}
                 owner={ownerOf(record, names)}
+                sharing={describe.sharing}
+                objectLabel={describe.label}
                 onClose={() => {
                   setSharing(false);
                   sharingButton.current?.focus();

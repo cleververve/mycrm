@@ -12,6 +12,7 @@ import {
   assignedLabel,
   assignmentIds,
   canAdd,
+  excludedFromSearch,
   mainRoleOf,
   removable,
   rowKey,
@@ -171,6 +172,17 @@ describe('roles', () => {
     expect(canAdd('role', 'U1', [main(ANNA)])).toBe(false);
     expect(canAdd('role', 'U2', [main(ANNA)])).toBe(true);
     expect(canAdd('role', '', [])).toBe(false);
+  });
+
+  it('keeps out of the search what cannot be added', () => {
+    // Карточка пользователя: основная роль и роли из перечня; служебный пользователь тут ни при чём.
+    expect(excludedFromSearch('user', [ANALYST, MANAGER], 'R5', 'SYS')).toEqual(['R5', 'R1', 'R2']);
+    expect(excludedFromSearch('user', [ANALYST], null, 'SYS')).toEqual(['R1']);
+    // Карточка роли: служебный пользователь и все пользователи перечня, с основной ролью тоже.
+    expect(excludedFromSearch('role', [main(ANNA), DANA], null, 'SYS')).toEqual(['SYS', 'U1', 'U2']);
+    // Сервер прежней сборки служебного пользователя не называет.
+    expect(excludedFromSearch('role', [main(ANNA)], null, undefined)).toEqual(['U1']);
+    expect(excludedFromSearch('role', [], null, undefined)).toEqual([]);
   });
 
   it('labels main and additional assignments', () => {
