@@ -584,6 +584,91 @@ mod tests {
         assert_eq!(error.message, "a value set automatically was rejected; b");
     }
 
+    fn field_error(message: &str, field: &str, authored: bool) -> crate::error::FieldError {
+        crate::error::FieldError { message: message.into(), field: Some(field.into()), authored }
+    }
+
+    fn several(errors: Vec<crate::error::FieldError>) -> ApiError {
+        ApiError::several("validation_failed", errors)
+    }
+
+    fn fields_of(error: &ApiError) -> Vec<Option<&str>> {
+        error.errors.iter().map(|e| e.field.as_deref()).collect()
+    }
+
+    const GENERIC: &str = "a value set automatically was rejected";
+
+    /// Несколько ошибок: у ошибки по скрытому полю без авторского текста текст общий и поля нет,
+    /// сводные `message` и `field` пересобраны по ошибкам после очистки (MC-17).
+    #[test]
+    fn redact_rebuilds_the_summary_of_several_errors() {
+        let access = Access::for_tests(&["account"], &[("account", "industry", FieldAccess::None)]);
+        // Скрытая — вторая: поле сводной ошибки — первой, видимой.
+        let error = several(vec![
+            field_error("Phone is bad", "phone", false),
+            field_error("Industry \"Mining\"", "industry", false),
+        ]);
+        let error = access.without_hidden_fields("account", error);
+        assert_eq!(fields_of(&error), [Some("phone"), None]);
+        assert_eq!(error.errors[1].message, GENERIC);
+        assert_eq!(error.message, format!("Phone is bad; {GENERIC}"));
+        assert_eq!(error.field.as_deref(), Some("phone"));
+        assert!(!error.message.contains("Mining"), "{}", error.message);
+
+        // Скрытая — первая: у сводной ошибки поля нет, а не поле следующей.
+        let error = several(vec![
+            field_error("Industry \"Mining\"", "industry", false),
+            field_error("Phone is bad", "phone", false),
+        ]);
+        let error = access.without_hidden_fields("account", error);
+        assert_eq!(fields_of(&error), [None, Some("phone")]);
+        assert_eq!(error.message, format!("{GENERIC}; Phone is bad"));
+        assert_eq!(error.field, None);
+        assert_eq!((error.code.as_ref(), error.status), ("validation_failed", axum::http::StatusCode::BAD_REQUEST));
+    }
+
+    /// Текст администратора не заменяется, но скрытое поле из ошибки убирается.
+    #[test]
+    fn redact_keeps_authored_text_but_drops_the_hidden_field() {
+        let access = Access::for_tests(&["account"], &[("account", "industry", FieldAccess::None)]);
+        let error = several(vec![field_error("No mining", "industry", true), field_error("No mines", "phone", true)]);
+        let error = access.without_hidden_fields("account", error);
+        assert_eq!(fields_of(&error), [None, Some("phone")]);
+        assert_eq!(error.message, "No mining; No mines");
+        assert_eq!(error.field, None);
+    }
+
+    /// `with_generic_text`: текст общий, поле остаётся (его видит скрипт триггера).
+    #[test]
+    fn redact_with_generic_text_keeps_the_field() {
+        let access = Access::for_tests(&["account"], &[("account", "industry", FieldAccess::None)]);
+        let error = several(vec![
+            field_error("Industry \"Mining\"", "industry", false),
+            field_error("Phone is bad", "phone", false),
+        ]);
+        let error = access.with_generic_text("account", error);
+        assert_eq!(fields_of(&error), [Some("industry"), Some("phone")]);
+        assert_eq!(error.message, format!("{GENERIC}; Phone is bad"));
+        assert_eq!(error.field.as_deref(), Some("industry"));
+    }
+
+    /// Ни одной ошибки по скрытому полю — ошибка не меняется, в том числе сводные `message` и `field`.
+    #[test]
+    fn redact_leaves_an_error_without_hidden_fields_as_it_is() {
+        let access = Access::for_tests(
+            &["account"],
+            &[("account", "industry", FieldAccess::None), ("account", "fax", FieldAccess::Read)],
+        );
+        let mut error =
+            several(vec![field_error("Fax is bad", "fax", false), field_error("Phone is bad", "phone", false)]);
+        error.message = "Two problems".into();
+        error.field = Some("phone".into());
+        let error = access.without_hidden_fields("account", error);
+        assert_eq!(fields_of(&error), [Some("fax"), Some("phone")]);
+        assert_eq!(error.errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>(), ["Fax is bad", "Phone is bad"]);
+        assert_eq!((error.message.as_str(), error.field.as_deref()), ("Two problems", Some("phone")));
+    }
+
     /// Вести перечень можно только у записи с владельцем, не дочерней, не открытой
     /// всем и только если роль читает объект; Modify all — у любой такой записи.
     #[test]
