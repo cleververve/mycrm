@@ -1,0 +1,137 @@
+// @vitest-environment jsdom
+// Проводка сохранения карточки роли (MC-17): уходят только изменённые права на поля
+// (`rolePermissionsInput` в lib/access.ts), а отказ из-за поля, которое после загрузки удалили или
+// сделали всегда открытым, перечитывает права роли и переносит на них правки (`rebaseRights`).
+// Сервер подменён на уровне модуля `../api`.
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { ApiError, type ObjectInfo, type Permissions, type RoleField, type RolePermissions as RoleRights } from '../api';
+import { RolePermissions } from './RolePermissions';
+
+const mocks = vi.hoisted(() => ({
+  rolePermissions: vi.fn(),
+  replaceRolePermissions: vi.fn(),
+}));
+
+// Только то, что карточка зовёт; вызов другого метода упадёт — сети в тесте нет.
+vi.mock('../api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../api')>()),
+  api: { rolePermissions: mocks.rolePermissions, replaceRolePermissions: mocks.replaceRolePermissions },
+}));
+
+const FULL: Permissions = { read: true, create: true, edit: true, delete: true, view_all: false, modify_all: false };
+const OBJECTS: ObjectInfo[] = [
+  { name: 'account', label: 'Accounts', key_prefix: '001', name_format: null, custom: false, sharing: 'read_write', permissions: FULL },
+];
+vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: null, reload: () => {} }) }));
+
+const roleField = (name: string, access: RoleField['access'], read_only = false): RoleField => ({
+  name,
+  label: name.charAt(0).toUpperCase() + name.slice(1),
+  access,
+  read_only,
+});
+
+/** Права роли, как их отдал сервер при открытии карточки. */
+const LOADED: RoleRights = {
+  permissions: { account: FULL },
+  fields: { account: [roleField('industry', 'edit'), roleField('fax', 'read'), roleField('rating', 'none')] },
+};
+
+/** Перечитанные права: rating удалили, появилось tier (с уровнем edit), industry закрыл другой администратор. */
+const FRESH: RoleRights = {
+  permissions: { account: FULL },
+  fields: { account: [roleField('industry', 'none'), roleField('fax', 'read'), roleField('tier', 'edit')] },
+};
+
+/** Тела сохранений, которые ушли на сервер. */
+const saves = () => mocks.replaceRolePermissions.mock.calls.map((call) => call[1]);
+
+const check = (label: string) => fireEvent.click(screen.getByRole('checkbox', { name: label }));
+
+/** Карточка открыта, поля Accounts раскрыты. */
+async function open() {
+  render(<RolePermissions roleId="R1" />);
+  fireEvent.click(await screen.findByRole('button', { name: /^Accounts fields:/ }));
+}
+
+const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save permissions' }));
+
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
+
+describe('RolePermissions: saving', () => {
+  it('sends only the fields whose level was changed', async () => {
+    mocks.rolePermissions.mockResolvedValue(LOADED);
+    mocks.replaceRolePermissions.mockResolvedValue(LOADED);
+    await open();
+    check('Accounts › Fax: Edit');
+    save();
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    expect(saves()[0]).toEqual({ permissions: LOADED.permissions, fields: { account: { fax: 'edit' } } });
+    expect(mocks.replaceRolePermissions).toHaveBeenCalledWith('R1', expect.anything());
+  });
+
+  it('sends no field permissions when only permissions on objects were changed', async () => {
+    mocks.rolePermissions.mockResolvedValue(LOADED);
+    mocks.replaceRolePermissions.mockResolvedValue(LOADED);
+    await open();
+    check('Accounts: Delete');
+    save();
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    expect(saves()[0]).toEqual({ permissions: { account: { ...FULL, delete: false } } });
+  });
+
+  it.each([
+    ['a deleted field', new ApiError(400, 'unknown_field', 'unknown field "rating"', 'rating')],
+    ['a field that became always open', new ApiError(400, 'validation_failed', 'account: field "rating" is always open', 'rating')],
+  ])('reloads the fields after a refusal over %s and keeps the changes', async (_, refusal) => {
+    mocks.rolePermissions.mockResolvedValueOnce(LOADED).mockResolvedValueOnce(FRESH);
+    mocks.replaceRolePermissions.mockRejectedValueOnce(refusal).mockResolvedValueOnce(FRESH);
+    await open();
+    check('Accounts › Rating: Read');
+    check('Accounts › Fax: Edit');
+    save();
+
+    const banner = await screen.findByRole('alert');
+    await waitFor(() => expect(banner.textContent).toContain('save again'));
+    expect(banner.textContent).toContain(refusal.message);
+    expect(mocks.rolePermissions).toHaveBeenCalledTimes(2);
+    // Свежий список: rating нет, tier — со своим уровнем, industry — как в свежем; правка fax осталась.
+    expect(screen.queryByRole('checkbox', { name: 'Accounts › Rating: Read' })).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'Accounts › Tier: Edit' })).toHaveProperty('checked', true);
+    expect(screen.getByRole('checkbox', { name: 'Accounts › Industry: Read' })).toHaveProperty('checked', false);
+    expect(screen.getByRole('checkbox', { name: 'Accounts › Fax: Edit' })).toHaveProperty('checked', true);
+
+    save();
+    await waitFor(() => expect(saves()).toHaveLength(2));
+    expect(saves()[1]).toEqual({ permissions: LOADED.permissions, fields: { account: { fax: 'edit' } } });
+  });
+
+  it('closes the changes when none of them is left after the reload', async () => {
+    mocks.rolePermissions.mockResolvedValueOnce(LOADED).mockResolvedValueOnce(FRESH);
+    mocks.replaceRolePermissions.mockRejectedValueOnce(new ApiError(400, 'unknown_field', 'unknown field "rating"', 'rating'));
+    await open();
+    check('Accounts › Rating: Read');
+    save();
+    const banner = await screen.findByRole('alert');
+    await waitFor(() => expect(banner.textContent).toContain('none of your changes is left'));
+    expect(screen.queryByRole('button', { name: 'Save permissions' })).toBeNull();
+  });
+
+  it('keeps the changes and does not reload after another refusal', async () => {
+    mocks.rolePermissions.mockResolvedValue(LOADED);
+    mocks.replaceRolePermissions.mockRejectedValueOnce(new ApiError(400, 'validation_failed', 'account: "delete" needs "edit"', null));
+    await open();
+    check('Accounts › Fax: Edit');
+    save();
+    const banner = await screen.findByRole('alert');
+    expect(banner.textContent).toBe('account: "delete" needs "edit"');
+    expect(mocks.rolePermissions).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('checkbox', { name: 'Accounts › Fax: Edit' })).toHaveProperty('checked', true);
+    expect(screen.getByRole('button', { name: 'Save permissions' })).toHaveProperty('disabled', false);
+  });
+});

@@ -109,31 +109,72 @@ export function openFields(fields: RoleField[]): { open: number; total: number }
   return { open: fields.filter((f) => f.access !== 'none').length, total: fields.length };
 }
 
+/** Права роли так, как их показывает карточка: на объекты и, если сервер их прислал, на поля. */
+type Rights = { permissions: Record<string, Permissions>; fields?: Record<string, RoleField[]> };
+
+/** Уровень поля в правах роли; `undefined` — такого настраиваемого поля там нет. */
+const levelOf = (fields: Rights['fields'], object: string, name: string): FieldAccess | undefined =>
+  fields?.[object]?.find((f) => f.name === name)?.access;
+
 /**
- * Права на поля для сохранения: по каждому объекту — открытые поля с их уровнем; закрытое
- * (`none`) поле не называется, сервер закроет его сам. Объекты, которые роль не читает, тоже
- * уходят: их настройки хранятся, хотя и не действуют.
+ * Права на поля для сохранения (MC-17): только поля, чей уровень в правке отличается от
+ * загруженного, с новым уровнем (`none` закрывает поле). Объект без изменённых полей не
+ * называется. Сервер меняет только названные поля: давно открытая карточка не трогает поле,
+ * ставшее настраиваемым после её загрузки, и чужую правку другого поля.
  */
-export function fieldsInput(fields: Record<string, RoleField[]>): NonNullable<RolePermissionsInput['fields']> {
+export function changedFields(loaded: Rights['fields'], fields: Record<string, RoleField[]>): NonNullable<RolePermissionsInput['fields']> {
   return Object.fromEntries(
-    Object.entries(fields).map(([object, list]) => [
-      object,
-      Object.fromEntries(list.flatMap((f) => (f.access === 'none' ? [] : [[f.name, f.access]]))),
-    ]),
+    Object.entries(fields).flatMap(([object, list]) => {
+      const changed = list.filter((f) => levelOf(loaded, object, f.name) !== f.access);
+      return changed.length === 0 ? [] : [[object, Object.fromEntries(changed.map((f) => [f.name, f.access]))]];
+    }),
   );
 }
 
 /**
- * Тело сохранения прав роли. Права на поля уходят, только если сервер их прислал: пустой
- * `fields` закрыл бы роли все поля, а без ключа права на поля не меняются.
+ * Тело сохранения прав роли: права на объекты целиком, на поля — только изменённые
+ * относительно загруженного (`loaded`). Нет изменённых полей — ключа `fields` нет: права на поля
+ * не меняются.
  */
-export function rolePermissionsInput(rights: {
-  permissions: Record<string, Permissions>;
-  fields?: Record<string, RoleField[]>;
-}): RolePermissionsInput {
-  return rights.fields === undefined
-    ? { permissions: rights.permissions }
-    : { permissions: rights.permissions, fields: fieldsInput(rights.fields) };
+export function rolePermissionsInput(loaded: Rights, rights: Rights): RolePermissionsInput {
+  const fields = rights.fields === undefined ? {} : changedFields(loaded.fields, rights.fields);
+  return Object.keys(fields).length === 0 ? { permissions: rights.permissions } : { permissions: rights.permissions, fields };
+}
+
+/** Есть ли в правке что сохранять: права на объекты или уровень поля отличаются от загруженного. */
+export function rightsChanged(loaded: Rights, rights: Rights): boolean {
+  const objects = new Set([...Object.keys(loaded.permissions), ...Object.keys(rights.permissions)]);
+  const permissionChanged = [...objects].some((object) =>
+    PERMISSIONS.some(({ key }) => loaded.permissions[object]?.[key] !== rights.permissions[object]?.[key]),
+  );
+  return permissionChanged || Object.keys(rolePermissionsInput(loaded, rights).fields ?? {}).length > 0;
+}
+
+/**
+ * Правка администратора поверх свежего списка прав (`fresh`), когда сохранение отказало из-за
+ * поля, которое за это время удалили или сделали всегда открытым (MC-17). Права на объекты —
+ * из правки (у объектов, которые есть в свежем списке; новый объект — как в свежем). Уровень
+ * поля — из правки, если администратор его менял относительно загруженного (`loaded`) и поле в
+ * свежем списке есть; `edit` у поля, ставшего только для чтения, — `read`. Остальное — свежее:
+ * пропавшее поле уходит, появившееся получает свой уровень.
+ */
+export function rebaseRights<T extends Rights>(fresh: T, loaded: Rights, draft: Rights): T {
+  const permissions = Object.fromEntries(
+    Object.entries(fresh.permissions).map(([object, p]) => [object, draft.permissions[object] ?? p]),
+  );
+  if (fresh.fields === undefined) return { ...fresh, permissions };
+  const fields = Object.fromEntries(
+    Object.entries(fresh.fields).map(([object, list]) => [
+      object,
+      list.map((f) => {
+        const was = levelOf(loaded.fields, object, f.name);
+        const now = levelOf(draft.fields, object, f.name);
+        if (was === undefined || now === undefined || was === now) return f;
+        return { ...f, access: now === 'edit' && f.read_only ? 'read' : now };
+      }),
+    ]),
+  );
+  return { ...fresh, permissions, fields };
 }
 
 export const SHARING_OPTIONS: { value: Sharing; label: string; hint: string }[] = [

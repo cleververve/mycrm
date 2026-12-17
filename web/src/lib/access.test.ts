@@ -5,13 +5,15 @@ import {
   PERMISSIONS,
   SHARING_OPTIONS,
   columnState,
+  changedFields,
   fieldChecked,
-  fieldsInput,
   isOwnUser,
   menuObjects,
   newRecordPreset,
   sharingLabel,
   openFields,
+  rebaseRights,
+  rightsChanged,
   rolePermissionsInput,
   toggleFieldAccess,
   togglePermission,
@@ -175,22 +177,93 @@ describe('field permissions of a role', () => {
     expect(openFields([])).toEqual({ open: 0, total: 0 });
   });
 
-  it('saves open fields with their level and leaves closed ones out', () => {
-    expect(fieldsInput({ account: FIELDS, contact: [roleField('fax', 'none')], lead: [] })).toEqual({
-      account: { industry: 'edit', fax: 'read', total: 'read' },
-      contact: {},
-      lead: {},
+  it('saves only the fields whose level was changed, with the new level', () => {
+    const changed = withFieldAccess(withFieldAccess(FIELDS, 'industry', 'read', false), 'rating', 'read', true);
+    expect(
+      changedFields(
+        { account: FIELDS, contact: [roleField('fax', 'none')], lead: [] },
+        { account: changed, contact: [roleField('fax', 'none')], lead: [] },
+      ),
+    ).toEqual({ account: { industry: 'none', rating: 'read' } });
+    // Вернули как было — изменений нет.
+    expect(changedFields({ account: FIELDS }, { account: withFieldAccess(changed, 'industry', 'edit', true) })).toEqual({
+      account: { rating: 'read' },
     });
+    expect(changedFields({ account: FIELDS }, { account: FIELDS })).toEqual({});
   });
 
-  it('sends field permissions only when the server has sent them', () => {
+  it('sends field permissions only when a field level was changed', () => {
     const permissions = { account: NONE };
-    expect(rolePermissionsInput({ permissions, fields: { account: FIELDS } })).toEqual({
+    const loaded = { permissions, fields: { account: FIELDS } };
+    const fields = { account: withFieldAccess(FIELDS, 'fax', 'edit', true) };
+    expect(rolePermissionsInput(loaded, { permissions, fields })).toEqual({
       permissions,
-      fields: { account: { industry: 'edit', fax: 'read', total: 'read' } },
+      fields: { account: { fax: 'edit' } },
     });
-    expect(rolePermissionsInput({ permissions, fields: {} })).toEqual({ permissions, fields: {} });
-    // Без прав на поля в ответе их не трогают: пустой `fields` закрыл бы роли все поля.
-    expect('fields' in rolePermissionsInput({ permissions })).toBe(false);
+    // Без изменений в полях ключа нет: права на поля не меняются.
+    expect('fields' in rolePermissionsInput(loaded, { permissions, fields: { account: FIELDS } })).toBe(false);
+    expect('fields' in rolePermissionsInput({ permissions }, { permissions })).toBe(false);
+  });
+
+  it('tells whether anything is left to save', () => {
+    const loaded = { permissions: { account: NONE }, fields: { account: FIELDS } };
+    expect(rightsChanged(loaded, loaded)).toBe(false);
+    expect(rightsChanged(loaded, { ...loaded, permissions: { account: { ...NONE, read: true } } })).toBe(true);
+    expect(rightsChanged(loaded, { ...loaded, fields: { account: withFieldAccess(FIELDS, 'fax', 'read', false) } })).toBe(
+      true,
+    );
+  });
+
+  describe('carries the changes over to a reloaded list of fields', () => {
+    const READ = { ...NONE, read: true };
+    const loaded = { permissions: { account: READ, lead: READ }, fields: { account: FIELDS } };
+
+    it('drops a deleted field and keeps the other changes', () => {
+      // Администратор открыл rating и закрыл fax; rating тем временем удалили.
+      const draft = { ...loaded, fields: { account: withFieldAccess(withFieldAccess(FIELDS, 'rating', 'read', true), 'fax', 'read', false) } };
+      const fresh = { ...loaded, fields: { account: FIELDS.filter((f) => f.name !== 'rating') } };
+      const rebased = rebaseRights(fresh, loaded, draft);
+      expect(levels(rebased.fields.account)).toEqual(['industry:edit', 'fax:none', 'total:read', 'number:none']);
+      expect(rolePermissionsInput(fresh, rebased)).toEqual({ permissions: loaded.permissions, fields: { account: { fax: 'none' } } });
+    });
+
+    it('drops a field that became always open', () => {
+      // industry стало обязательным: в свежем списке его нет, правка его уходит, остальное — нет.
+      const draft = { ...loaded, fields: { account: withFieldAccess(withFieldAccess(FIELDS, 'industry', 'edit', false), 'fax', 'edit', true) } };
+      const fresh = { ...loaded, fields: { account: FIELDS.filter((f) => f.name !== 'industry') } };
+      const rebased = rebaseRights(fresh, loaded, draft);
+      expect(levels(rebased.fields.account)).toEqual(['fax:edit', 'rating:none', 'total:read', 'number:none']);
+      expect(rightsChanged(fresh, rebased)).toBe(true);
+    });
+
+    it('takes the fresh level of a field that appeared and of a field the administrator did not change', () => {
+      const draft = { ...loaded, fields: { account: withFieldAccess(FIELDS, 'rating', 'edit', true) } };
+      // Пока карточка была открыта: появилось tier (edit), кто-то закрыл industry, rating стало только для чтения.
+      const fresh = {
+        ...loaded,
+        fields: {
+          account: [
+            roleField('industry', 'none'),
+            roleField('fax', 'read'),
+            roleField('rating', 'none', true),
+            roleField('tier', 'edit'),
+            roleField('total', 'read', true),
+          ],
+        },
+      };
+      const rebased = rebaseRights(fresh, loaded, draft);
+      expect(levels(rebased.fields.account)).toEqual(['industry:none', 'fax:read', 'rating:read', 'tier:edit', 'total:read']);
+      expect(rolePermissionsInput(fresh, rebased).fields).toEqual({ account: { rating: 'read' } });
+    });
+
+    it('keeps the changed permissions on objects and leaves nothing to save without changes', () => {
+      const draft = { ...loaded, permissions: { account: { ...READ, edit: true }, lead: READ, gone: READ } };
+      const fresh = { ...loaded, permissions: { ...loaded.permissions, fresh: NONE }, fields: { account: FIELDS.slice(1) } };
+      const rebased = rebaseRights(fresh, loaded, draft);
+      expect(rebased.permissions).toEqual({ account: { ...READ, edit: true }, lead: READ, fresh: NONE });
+      expect(rebased.fields).toEqual(fresh.fields);
+      // Правок не было — после перечитывания сохранять нечего.
+      expect(rightsChanged(fresh, rebaseRights(fresh, loaded, loaded))).toBe(false);
+    });
   });
 });

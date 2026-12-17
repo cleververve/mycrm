@@ -8349,7 +8349,7 @@ async fn field_permissions_are_set_in_the_role(db: PgPool) {
     let lines = current["fields"]["opportunity_product"].as_array().unwrap();
     assert!(!lines.iter().any(|f| f["name"] == "opportunity_id"), "{lines:?}");
 
-    // fields заменяет права на поля целиком: не названное — none; edit сводного — read.
+    // fields меняет только названные поля (MC-17): не названное остаётся как было; edit сводного — read.
     let body = json!({ "permissions": current["permissions"],
                        "fields": { "account": { "industry": "read", "fax": "edit", "contacts": "edit" } } });
     let answer = u.ok("root", "PUT", &path, Some(body)).await;
@@ -8357,8 +8357,8 @@ async fn field_permissions_are_set_in_the_role(db: PgPool) {
     let level = |name: &str| {
         answer["fields"]["account"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap()["access"].clone()
     };
-    assert_eq!([level("industry"), level("fax"), level("contacts"), level("phone")], ["read", "edit", "read", "none"]);
-    assert!(answer["fields"]["contact"].as_array().unwrap().iter().all(|f| f["access"] == "none"));
+    assert_eq!([level("industry"), level("fax"), level("contacts"), level("phone")], ["read", "edit", "read", "edit"]);
+    assert_eq!(answer["fields"]["contact"], current["fields"]["contact"]);
 
     // Без fields права на поля не меняются.
     let body = json!({ "permissions": current["permissions"] });
@@ -8384,6 +8384,160 @@ async fn field_permissions_are_set_in_the_role(db: PgPool) {
     u.refused("dana", "GET", &path, None, "forbidden").await;
     u.refused("dana", "PUT", &path, put(json!({})), "forbidden").await;
     u.refused("root", "GET", "roles/00e000000000000AAA/permissions", None, "not_found").await;
+}
+
+/// Уровни всех настраиваемых полей по ответу `GET`/`PUT /api/roles/{id}/permissions`:
+/// `объект.поле` → уровень.
+fn field_levels(rights: &Value) -> std::collections::BTreeMap<String, String> {
+    let mut levels = std::collections::BTreeMap::new();
+    for (object, list) in rights["fields"].as_object().unwrap() {
+        for f in list.as_array().unwrap() {
+            levels.insert(format!("{object}.{}", f["name"].as_str().unwrap()), f["access"].as_str().unwrap().to_string());
+        }
+    }
+    levels
+}
+
+/// Строк `crm.field_permission` у роли на поле.
+async fn field_permission_rows(db: &PgPool, role: &str, object: &str, field: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM crm.field_permission
+          WHERE role_id = $1 AND object_rel = ('crm.' || $2)::regclass AND column_name = $3",
+    )
+    .bind(role)
+    .bind(object)
+    .bind(field)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn saving_a_role_changes_only_the_named_fields(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let role = u.create("root", "role", json!({ "name": "Mixed" })).await;
+    let path = format!("roles/{role}/permissions");
+    let permissions = json!({ "account": full(), "contact": full() });
+    let put = |fields: Value| Some(json!({ "permissions": permissions, "fields": fields }));
+    let before = u.ok("root", "PUT", &path,
+        put(json!({ "account": { "industry": "edit", "fax": "read", "phone": "edit" }, "contact": { "salutation": "read" } })))
+        .await;
+    let mut expected = field_levels(&before);
+    assert_eq!((&expected["account.industry"], &expected["account.fax"], &expected["contact.salutation"]),
+               (&"edit".to_string(), &"read".to_string(), &"read".to_string()));
+
+    // Названо одно поле — остальные уровни роли прежние, в том числе на другом объекте.
+    let answer = u.ok("root", "PUT", &path, put(json!({ "account": { "fax": "edit" } }))).await;
+    expected.insert("account.fax".into(), "edit".into());
+    assert_eq!(field_levels(&answer), expected);
+    assert_eq!(answer, u.ok("root", "GET", &path, None).await);
+
+    // none удаляет строку права.
+    assert_eq!(field_permission_rows(&db, &role, "account", "phone").await, 1);
+    let answer = u.ok("root", "PUT", &path, put(json!({ "account": { "phone": "none" } }))).await;
+    expected.insert("account.phone".into(), "none".into());
+    assert_eq!(field_levels(&answer), expected);
+    assert_eq!(field_permission_rows(&db, &role, "account", "phone").await, 0);
+
+    // Пустой fields, объект без полей и тело без fields ничего не меняют.
+    for body in [put(json!({})), put(json!({ "account": {} })), Some(json!({ "permissions": permissions }))] {
+        assert_eq!(field_levels(&u.ok("root", "PUT", &path, body).await), expected);
+    }
+}
+
+/// Карточка роли, открытая давно, не закрывает поле, ставшее настраиваемым после её
+/// загрузки (MC-17): ни сохранением полного старого набора, ни сохранением изменённого.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_stale_role_card_keeps_fields_that_became_configurable_after_it_was_loaded(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let role = u.create("root", "role", json!({ "name": "Stale" })).await;
+    let path = format!("roles/{role}/permissions");
+    u.ok("root", "PUT", &path, Some(json!({ "permissions": { "account": full() } }))).await;
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "tier", "type": "text", "label": "Tier",
+        "required": true }))).await;
+    // Карточка «загружена»: tier обязательно и в ней его нет.
+    let card = u.ok("root", "GET", &path, None).await;
+    assert!(!field_levels(&card).contains_key("account.tier"));
+
+    // Поле перестало быть обязательным и получило права; новое поле открыли роли.
+    u.ok("root", "PATCH", "objects/account/fields/tier", Some(json!({ "required": false }))).await;
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "rating", "type": "text", "label": "Rating" })))
+        .await;
+    u.ok("root", "PUT", &path, Some(json!({ "permissions": card["permissions"], "fields": { "account": { "rating": "read" } } })))
+        .await;
+    assert_eq!(field_level(&u, &role, "account", "tier").await["access"], "edit");
+
+    // Старая карточка сохраняет полный старый набор: ни tier, ни rating в нём нет.
+    let old: serde_json::Map<String, Value> = card["fields"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(object, list)| {
+            let levels: serde_json::Map<String, Value> = list.as_array().unwrap().iter()
+                .map(|f| (f["name"].as_str().unwrap().to_string(), f["access"].clone()))
+                .collect();
+            (object.clone(), Value::Object(levels))
+        })
+        .collect();
+    let answer = u.ok("root", "PUT", &path, Some(json!({ "permissions": card["permissions"], "fields": old }))).await;
+    let levels = field_levels(&answer);
+    assert_eq!((levels["account.tier"].as_str(), levels["account.rating"].as_str()), ("edit", "read"));
+    // И только изменённое — тоже.
+    let changed = json!({ "permissions": card["permissions"], "fields": { "account": { "industry": "read" } } });
+    let levels = field_levels(&u.ok("root", "PUT", &path, Some(changed)).await);
+    assert_eq!((levels["account.tier"].as_str(), levels["account.rating"].as_str(), levels["account.industry"].as_str()),
+               ("edit", "read", "read"));
+}
+
+/// Два администратора правят разные поля роли по очереди, каждый — со своего старого снимка:
+/// сохраняются обе правки.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn two_administrators_change_different_fields_of_a_role(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Shared", json!({ "account": full(), "contact": full() })).await;
+    let path = format!("roles/{role}/permissions");
+    let first = u.ok("root", "GET", &path, None).await;
+    let second = u.ok("root", "GET", &path, None).await;
+    let mut expected = field_levels(&first);
+
+    u.ok("root", "PUT", &path, Some(json!({ "permissions": first["permissions"],
+        "fields": { "account": { "industry": "read" } } }))).await;
+    let answer = u.ok("root", "PUT", &path, Some(json!({ "permissions": second["permissions"],
+        "fields": { "account": { "fax": "none" }, "contact": { "salutation": "read" } } }))).await;
+    expected.insert("account.industry".into(), "read".into());
+    expected.insert("account.fax".into(), "none".into());
+    expected.insert("contact.salutation".into(), "read".into());
+    assert_eq!(field_levels(&answer), expected);
+}
+
+/// Карточка называет поле, которое за это время удалили или сделали обязательным: отказ с
+/// этим полем, и ничего не меняется — ни другие поля запроса, ни права на объекты.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn saving_a_role_with_a_field_gone_or_always_open_changes_nothing(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    for name in ["rating", "tier"] {
+        u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": name, "type": "text", "label": name })))
+            .await;
+    }
+    let role = u.give_role("dana", "Gone", json!({ "account": full(), "contact": full() })).await;
+    let path = format!("roles/{role}/permissions");
+    let card = u.ok("root", "GET", &path, None).await;
+    let mut permissions = card["permissions"].clone();
+    permissions["contact"] = json!({ "read": false, "create": false, "edit": false, "delete": false });
+
+    u.ok("root", "DELETE", "objects/account/fields/rating", None).await;
+    let before = u.ok("root", "GET", &path, None).await;
+    let body = json!({ "permissions": permissions, "fields": { "account": { "fax": "read", "rating": "read" } } });
+    assert_eq!(u.refused("root", "PUT", &path, Some(body), "unknown_field").await, "rating");
+    assert_eq!(u.ok("root", "GET", &path, None).await, before);
+
+    u.ok("root", "PATCH", "objects/account/fields/tier", Some(json!({ "required": true }))).await;
+    let before = u.ok("root", "GET", &path, None).await;
+    let body = json!({ "permissions": permissions, "fields": { "account": { "fax": "read", "tier": "read" } } });
+    assert_eq!(u.refused("root", "PUT", &path, Some(body), "validation_failed").await, "tier");
+    assert_eq!(u.ok("root", "GET", &path, None).await, before);
+    assert_eq!(before["permissions"]["contact"]["read"], true);
+    assert_eq!(field_levels(&before)["account.fax"], "edit");
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

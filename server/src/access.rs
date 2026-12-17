@@ -774,14 +774,14 @@ pub async fn get_permissions(
 #[serde(deny_unknown_fields)]
 pub struct PermissionsBody {
     permissions: BTreeMap<String, Permissions>,
-    /// Права на поля: `{объект: {поле: "none" | "read" | "edit"}}`. Нет — права на
-    /// поля не меняются.
+    /// Права на названные поля: `{объект: {поле: "none" | "read" | "edit"}}`; права на
+    /// остальные поля не меняются. Нет — права на поля не меняются.
     fields: Option<BTreeMap<String, BTreeMap<String, FieldAccess>>>,
 }
 
-/// `PUT /api/roles/{id}/permissions` — заменяет права роли целиком; на объекты,
-/// которых нет в запросе, прав не остаётся. С `fields` так же заменяются права на
-/// поля: не названное поле скрыто.
+/// `PUT /api/roles/{id}/permissions` — заменяет права роли на объекты целиком: на
+/// объекты, которых нет в запросе, прав не остаётся. `fields` меняет права только на
+/// названные поля (MC-17): не названное поле остаётся как было.
 pub async fn replace_permissions(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -826,30 +826,23 @@ pub async fn replace_permissions(
         .await?;
     }
     if let Some(fields) = &body.fields {
-        replace_field_permissions(&mut tx, &id, fields).await?;
+        set_field_permissions(&mut tx, &id, fields).await?;
     }
     let permissions = role_permissions(&mut tx, &id).await?;
     tx.commit().await?;
     Ok(Json(permissions))
 }
 
-/// Заменяет права роли на поля. Поля пользователей и ролей и всегда открытые поля не
-/// настраиваются.
-async fn replace_field_permissions(
+/// Меняет права роли на названные поля: `none` удаляет строку права, `read` и `edit`
+/// ставят её. Не названные поля и объекты остаются как были (MC-17): карточка роли,
+/// открытая давно, шлёт только то, что в ней изменили, и не закрывает поле, ставшее
+/// настраиваемым после её загрузки. Поля пользователей и ролей и всегда открытые поля
+/// не настраиваются; их строки (настройка поля, пока оно обязательно) не трогаются.
+async fn set_field_permissions(
     conn: &mut PgConnection,
     id: &str,
     fields: &BTreeMap<String, BTreeMap<String, FieldAccess>>,
 ) -> Result<(), ApiError> {
-    // Строки сейчас открытых полей остаются: в теле их назвать нельзя, а когда поле
-    // перестанет быть обязательным, настройка роли должна вернуться как была.
-    sqlx::query(
-        "DELETE FROM crm.field_permission p USING crm.field f
-          WHERE p.role_id = $1 AND f.object_rel = p.object_rel AND f.column_name = p.column_name
-            AND NOT crm.field_is_open(f)",
-    )
-    .bind(id)
-    .execute(&mut *conn)
-    .await?;
     for (object, levels) in fields {
         let obj = load_object(&mut *conn, object).await?;
         if is_admin_object(&obj.name) {
@@ -882,11 +875,18 @@ async fn replace_field_permissions(
                 Some(false) => {}
             }
             if *level == FieldAccess::None {
+                sqlx::query(
+                    "DELETE FROM crm.field_permission
+                      WHERE role_id = $1 AND object_rel = $2::regclass AND column_name = $3",
+                )
+                .bind(id)
+                .bind(obj.table())
+                .bind(field)
+                .execute(&mut *conn)
+                .await?;
                 continue;
             }
             sqlx::query(
-                // Строка могла остаться с того времени, когда поле было обязательным, если
-                // обязательность сняли между удалением строк и этой проверкой.
                 "INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
                  VALUES ($1, $2::regclass, $3, $4)
                  ON CONFLICT (role_id, object_rel, column_name) DO UPDATE SET can_edit = EXCLUDED.can_edit",

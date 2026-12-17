@@ -1,6 +1,6 @@
 import { Fragment, useId, useState } from 'react';
 
-import { api, type ObjectInfo, type RoleField, type RolePermissions as RoleRights } from '../api';
+import { api, ApiError, type ObjectInfo, type RoleField, type RolePermissions as RoleRights } from '../api';
 import { useObjects } from '../App';
 import { useAsync } from '../hooks';
 import {
@@ -8,6 +8,8 @@ import {
   columnState,
   fieldChecked,
   openFields,
+  rebaseRights,
+  rightsChanged,
   rolePermissionsInput,
   sharingLabel,
   togglePermission,
@@ -21,6 +23,13 @@ const FIELD_COLUMNS: { key: FieldColumn; label: string }[] = [
   { key: 'read', label: 'Read' },
   { key: 'edit', label: 'Edit' },
 ];
+
+/**
+ * Сохранение отказало из-за поля, которое после загрузки карточки удалили (`unknown_field`) или
+ * сделали всегда открытым (`validation_failed` с полем): список полей карточки устарел.
+ */
+const fieldsOutdated = (error: Error) =>
+  error instanceof ApiError && (error.code === 'unknown_field' || error.code === 'validation_failed') && error.field !== null;
 
 /** Права роли на объекты и их поля: таблица флажков в карточке роли. */
 export function RolePermissions({ roleId }: { roleId: string }) {
@@ -40,14 +49,34 @@ export function RolePermissions({ roleId }: { roleId: string }) {
   const { permissions } = rights;
   const fieldsOf = (object: string) => rights.fields?.[object] ?? [];
 
+  const loaded = saved.data;
   const save = async () => {
     setSaving(true);
     setError(null);
     try {
-      saved.setData(await api.replaceRolePermissions(roleId, rolePermissionsInput(rights)));
+      // Уходит только изменённое: поле, ставшее настраиваемым после загрузки, сервер не тронет.
+      saved.setData(await api.replaceRolePermissions(roleId, rolePermissionsInput(loaded, rights)));
       setDraft(null);
     } catch (e) {
-      setError(e instanceof Error ? e : new Error(String(e)));
+      const failure = e instanceof Error ? e : new Error(String(e));
+      setError(failure);
+      if (!fieldsOutdated(failure)) return;
+      // Список полей устарел: перечитать его и перенести на него правки администратора.
+      try {
+        const fresh = await api.rolePermissions(roleId);
+        const rebased = rebaseRights(fresh, loaded, rights);
+        const left = rightsChanged(fresh, rebased);
+        saved.setData(fresh);
+        setDraft(left ? rebased : null);
+        setError(
+          new Error(
+            `${failure.message}\nThe fields have changed since this card was opened. The list is reloaded ` +
+              (left ? 'with your changes kept: save again.' : 'and none of your changes is left to save.'),
+          ),
+        );
+      } catch {
+        // Перечитать не вышло: остаётся отказ сохранения и правка как была.
+      }
     } finally {
       setSaving(false);
     }

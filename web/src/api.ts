@@ -96,12 +96,13 @@ export interface RolePermissions {
 }
 
 /**
- * Тело сохранения прав роли. `fields` заменяет права на поля целиком: поле, которого там нет,
- * получает `none`; без `fields` права на поля не меняются.
+ * Тело сохранения прав роли. `permissions` заменяет права на объекты целиком; `fields` меняет
+ * права только на названные поля (`none` закрывает поле), остальные остаются как были; без
+ * `fields` права на поля не меняются.
  */
 export interface RolePermissionsInput {
   permissions: Record<string, Permissions>;
-  fields?: Record<string, Record<string, 'read' | 'edit'>>;
+  fields?: Record<string, Record<string, FieldAccess>>;
 }
 
 /**
@@ -862,7 +863,7 @@ export const api = {
   rolePermissions: (role: string, signal?: AbortSignal) =>
     request<RolePermissions>('GET', `/roles/${enc(role)}/permissions`, undefined, signal),
 
-  /** Заменяет права роли на объекты и на поля целиком. */
+  /** Заменяет права роли на объекты целиком и меняет права на названные поля. */
   replaceRolePermissions: (role: string, body: RolePermissionsInput) =>
     request<RolePermissions>('PUT', `/roles/${enc(role)}/permissions`, body),
 
