@@ -2070,8 +2070,9 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
     assert_eq!(replaced["warnings"], account(&["account_id.industry"], &[], json!([alpha_role, sales_role])), "{replaced}");
 
     // Пользователь Sales: список с представлением — тот же отказ, но с объяснением.
-    let explained = "this list view uses fields of Account records, which your roles do not allow you to read: \
-                     choose another list view or ask your administrator";
+    let explained = "this list uses fields of Account records, which your roles do not allow you to read: \
+                     choose another list view, or take these fields out of the filter, the sort order and the columns; \
+                     your administrator can change the list view or your roles";
     let plain = "your role does not allow you to view Account records";
     let filter = filter_param(json!([{ "field": "account_id.industry", "op": "not_empty" }]));
     for (query, field) in [
@@ -2103,6 +2104,64 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
     assert_eq!(find(&views_of("root").await, "Industry")["warnings"], json!([]));
     u.open_fields(&sales).await;
     u.ok("ann", "GET", &format!("records/contact?{filter}&view={id}"), None).await;
+}
+
+/// Подсказка у списков пользователей и ролей, сортировка по ссылке через ссылку и порядок элементов
+/// (MC-17): пользователи и роли читаются всеми, поэтому «читает объект списка» к ним не применяется.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn view_warnings_cover_admin_objects_link_sorting_and_label_order(db: PgPool) {
+    let u = Users::new(&db, &["root", "ann", "bob", "cid"]).await;
+    let sales = u.give_role("ann", "Sales", json!({ "contact": { "read": true } })).await;
+    let both = u.give_role("bob", "Both", json!({ "contact": { "read": true }, "account": { "read": true } })).await;
+    let nothing = u.give_role("cid", "Nothing", json!({})).await;
+    let binned = u.create("root", "role", json!({ "name": "Binned" })).await;
+    u.ok("root", "DELETE", &format!("records/role/{binned}"), None).await;
+    let role = |id: &str, name: &str| json!({ "id": id, "name": name });
+    let shared = |label: &str, field: &str, sort: &str| {
+        json!({ "label": label, "shared": true, "sort": sort,
+                "filter": { "conditions": [{ "field": field, "op": "not_empty" }] } })
+    };
+
+    // Пользователи: своя ссылка на Account; роль, которая не читает ничего, названа тоже, роль из корзины — нет.
+    let link = json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" });
+    u.ok("root", "POST", "objects/app_user/fields", Some(link)).await;
+    let by_account = shared("By account", "account_id.industry", "name");
+    let saved = u.ok("root", "POST", "objects/app_user/views", Some(by_account)).await;
+    let expected = json!([{ "object": "account", "label": "Account", "conditions": ["account_id.industry"],
+                            "display": [], "roles": [role(&nothing, "Nothing"), role(&sales, "Sales")] }]);
+    assert_eq!(saved["warnings"], expected, "{saved}");
+    let views = u.ok("root", "GET", "objects/app_user/views", None).await;
+    let listed_view = views["views"].as_array().unwrap().iter().find(|v| v["label"] == "By account").unwrap();
+    assert_eq!(listed_view["warnings"], expected);
+    // Пользователь такой роли получает отказ с объяснением.
+    let filter = filter_param(json!([{ "field": "account_id.industry", "op": "not_empty" }]));
+    let uri = format!("records/app_user?{filter}&view={}", saved["id"].as_str().unwrap());
+    let (status, answer) = u.call("ann", "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(answer["error"]["field"], "account_id.industry", "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap().starts_with("this list uses fields of Account records"), "{answer}");
+
+    // Сортировка `ссылка.ссылка` называет и второй объект; объекты — по подписи, а не по имени.
+    let thing = json!({ "name": "aa_thing", "label": "Zed" });
+    u.ok("root", "POST", "objects", Some(thing)).await;
+    let tie = json!({ "name": "thing_id", "type": "lookup", "label": "Thing", "references": "aa_thing" });
+    u.ok("root", "POST", "objects/account/fields", Some(tie)).await;
+    let by_thing = shared("By thing", "name", "account_id.thing_id");
+    let saved = u.ok("root", "POST", "objects/contact/views", Some(by_thing)).await;
+    let display = json!(["account_id.thing_id"]);
+    // Роль «Standard User» есть в базе с миграций: читает Contact и Account, но не новый объект.
+    let standard = saved["warnings"][1]["roles"][2].clone();
+    assert_eq!(standard["name"], "Standard User", "{saved}");
+    assert_eq!(
+        saved["warnings"],
+        json!([
+            { "object": "account", "label": "Account", "conditions": [], "display": display,
+              "roles": [role(&sales, "Sales")] },
+            { "object": "aa_thing", "label": "Zed", "conditions": [], "display": display,
+              "roles": [role(&both, "Both"), role(&sales, "Sales"), standard] },
+        ]),
+        "{saved}"
+    );
 }
 
 /// Названия записей списка по порядку.
@@ -4303,12 +4362,14 @@ async fn recycle_bin_does_not_reveal_records_the_user_cannot_delete(db: PgPool) 
     let users = &u;
     // Ответ неотличим от ответа на тот же запрос к id, которого никогда не было (с точностью до самого id).
     let refused_404 = move |who: &'static str, method: &'static str, path: String, id: String| async move {
-        let missing = "00000000-0000-0000-0000-000000000000";
+        // Id того же формата, что у настоящих записей (18 символов), записи с таким id нет.
+        let missing = format!("{}{}", &id[..3], "0".repeat(15));
+        assert!(missing.len() == 18 && missing != id && missing.bytes().all(|b| b.is_ascii_alphanumeric()));
         let (status, answer) = users.call(who, method, &path, None).await;
         assert_eq!((status, error_code(&answer)), (StatusCode::NOT_FOUND, "not_found"), "{who} {method} {path}: {answer}");
-        let (status, never) = users.call(who, method, &path.replace(&id, missing), None).await;
+        let (status, never) = users.call(who, method, &path.replace(&id, &missing), None).await;
         assert_eq!((status, error_code(&never)), (StatusCode::NOT_FOUND, "not_found"), "{who} {method} {path}: {never}");
-        assert_eq!(answer["error"].to_string(), never["error"].to_string().replace(missing, &id), "{who} {method} {path}");
+        assert_eq!(answer["error"].to_string(), never["error"].to_string().replace(&missing, &id), "{who} {method} {path}");
     };
 
     // Чужие записи только читаются: живую dana видит, удалить не может — по-прежнему 403.

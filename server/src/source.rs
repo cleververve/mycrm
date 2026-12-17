@@ -89,8 +89,9 @@ impl<'a> Source<'a> {
         let Some(target) = field.references.clone() else { return Ok(()) };
         if self.view && !self.access.can(&target, Action::Read) {
             return Err(ApiError::forbidden(format!(
-                "this list view uses fields of {} records, which your roles do not allow you to read: \
-                 choose another list view or ask your administrator",
+                "this list uses fields of {} records, which your roles do not allow you to read: \
+                 choose another list view, or take these fields out of the filter, the sort order and the columns; \
+                 your administrator can change the list view or your roles",
                 self.access.label(&target)
             )));
         }

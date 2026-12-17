@@ -196,9 +196,10 @@ struct Needed {
 /// "name"}]}` ([`Needed`]). Пути — без повторов; в `display` — сортировка, затем колонки, кроме
 /// путей из `conditions`; роли — по имени без учёта регистра; элементы — по подписи объекта,
 /// затем по имени. Элемента без ролей нет; пользователи и роли
-/// (`is_admin_object`) читаются всеми. Права на поля и несколько ролей у пользователя не
+/// (`is_admin_object`) читаются всеми: как объект за ссылкой они предупреждений не дают, а у их
+/// собственных представлений читающие объект списка — все роли не из корзины. Права на поля и несколько ролей у пользователя не
 /// учитываются: подсказка — по ролям, а не по людям. `access` — администратора: источник
-/// подключает любой путь. Роли читаются одним запросом на все представления.
+/// подключает любой путь. Роли читаются одним запросом на все представления (так устроен код; тестом это не закреплено).
 async fn add_warnings(
     conn: &mut PgConnection,
     access: &Access,
@@ -241,8 +242,8 @@ async fn add_warnings(
             "SELECT t.name, r.id::text, r.name
                FROM unnest($2::text[], $3::text[]) AS t(name, rel)
                JOIN crm.role r ON NOT r.is_deleted
-              WHERE EXISTS (SELECT 1 FROM crm.object_permission p
-                             WHERE p.role_id = r.id AND p.object_rel = $1::regclass AND p.can_read)
+              WHERE ($4 OR EXISTS (SELECT 1 FROM crm.object_permission p
+                                    WHERE p.role_id = r.id AND p.object_rel = $1::regclass AND p.can_read))
                 AND NOT EXISTS (SELECT 1 FROM crm.object_permission p
                                  WHERE p.role_id = r.id AND p.object_rel = t.rel::regclass AND p.can_read)
               ORDER BY t.name, lower(r.name), r.id",
@@ -250,6 +251,7 @@ async fn add_warnings(
         .bind(obj.table())
         .bind(&names)
         .bind(&tables)
+        .bind(is_admin_object(&obj.name))
         .fetch_all(conn)
         .await?
     };
