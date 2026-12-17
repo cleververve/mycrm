@@ -12,8 +12,9 @@
 //!
 //! Администратор у каждого общего представления получает ключ `warnings` ([`add_warnings`]):
 //! какие роли читают объект списка, но не читают объект за ссылкой, через которую идут
-//! условие, колонка или сортировка представления, — у пользователей этих ролей список с
-//! таким представлением отвечает `forbidden`.
+//! условие, колонка или сортировка представления. С таким условием список у пользователей
+//! этих ролей отвечает `forbidden`; колонки и сортировку по такому объекту интерфейс у них
+//! отбрасывает сам (запрос к API с ними — тоже `forbidden`).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -155,26 +156,46 @@ fn without_hidden(view: &mut Value, source: &Source) {
     }
 }
 
-/// Пути представления в порядке «условия, сортировка (без минуса), колонки» вместе с
-/// признаком сортировки; повторы остаются — их уберёт [`add_warnings`].
-fn view_paths(view: &Value) -> Vec<(String, bool)> {
+/// Где путь используется в представлении.
+#[derive(Clone, Copy, PartialEq)]
+enum PathUse {
+    Condition,
+    Sort,
+    Column,
+}
+
+/// Пути представления в порядке «условия, сортировка (без минуса), колонки» с тем, где
+/// каждый используется; повторы остаются — их уберёт [`add_warnings`].
+fn view_paths(view: &Value) -> Vec<(String, PathUse)> {
     let text = |value: &Value| value.as_str().map(str::to_string);
     let conditions = view.pointer("/filter/conditions").and_then(Value::as_array).into_iter().flatten();
-    let mut paths: Vec<(String, bool)> = conditions.filter_map(|c| text(&c["field"])).map(|p| (p, false)).collect();
+    let mut paths: Vec<(String, PathUse)> =
+        conditions.filter_map(|c| text(&c["field"])).map(|p| (p, PathUse::Condition)).collect();
     if let Some(sort) = view["sort"].as_str() {
-        paths.push((sort.strip_prefix('-').unwrap_or(sort).to_string(), true));
+        paths.push((sort.strip_prefix('-').unwrap_or(sort).to_string(), PathUse::Sort));
     }
     let columns = view["columns"].as_array().into_iter().flatten();
-    paths.extend(columns.filter_map(text).map(|p| (p, false)));
+    paths.extend(columns.filter_map(text).map(|p| (p, PathUse::Column)));
     paths
+}
+
+/// Пути представления, которым нужен один объект за ссылкой.
+#[derive(Default)]
+struct Needed {
+    /// Из условий: без чтения объекта представление не открывается.
+    conditions: Vec<String>,
+    /// Из сортировки и колонок, кроме названных в `conditions`: интерфейс без чтения объекта
+    /// такие колонки убирает, а сортировку заменяет на `name`; запрос к API с ними — `forbidden`.
+    display: Vec<String>,
 }
 
 /// Подсказка администратору (MC-17): ключ `warnings` у каждого общего представления из
 /// `views` (у личного ключа нет). Элемент — объект за ссылкой, который нужно читать ради путей
 /// представления ([`Source::reads`]), и роли не из корзины, которые читают объект списка, но
-/// не читают этот: `{"object", "label", "paths": […], "roles": [{"id", "name"}]}`. Пути — без
-/// повторов, в порядке «условия, сортировка, колонки»; роли — по имени без учёта регистра;
-/// элементы — по подписи объекта, затем по имени. Элемента без ролей нет; пользователи и роли
+/// не читают этот: `{"object", "label", "conditions": […], "display": […], "roles": [{"id",
+/// "name"}]}` ([`Needed`]). Пути — без повторов; в `display` — сортировка, затем колонки, кроме
+/// путей из `conditions`; роли — по имени без учёта регистра; элементы — по подписи объекта,
+/// затем по имени. Элемента без ролей нет; пользователи и роли
 /// (`is_admin_object`) читаются всеми. Права на поля и несколько ролей у пользователя не
 /// учитываются: подсказка — по ролям, а не по людям. `access` — администратора: источник
 /// подключает любой путь. Роли читаются одним запросом на все представления.
@@ -186,24 +207,29 @@ async fn add_warnings(
 ) -> Result<(), ApiError> {
     let mut source = Source::new(obj, access);
     // По каждому общему представлению: объект → пути, которым он нужен.
-    let mut needs: Vec<(usize, BTreeMap<String, Vec<String>>)> = Vec::new();
+    let mut needs: Vec<(usize, BTreeMap<String, Needed>)> = Vec::new();
     let mut targets: BTreeMap<String, String> = BTreeMap::new();
     for (index, view) in views.iter().enumerate() {
         if view["shared"] != true {
             continue;
         }
-        let mut objects: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (path, sort) in view_paths(view) {
-            for target in source.reads(conn, &path, sort).await {
+        let mut objects: BTreeMap<String, Needed> = BTreeMap::new();
+        for (path, used) in view_paths(view) {
+            for target in source.reads(conn, &path, used == PathUse::Sort).await {
                 if is_admin_object(&target) {
                     continue;
                 }
-                let paths = objects.entry(target.clone()).or_default();
+                let needed = objects.entry(target.clone()).or_default();
+                let paths = if used == PathUse::Condition { &mut needed.conditions } else { &mut needed.display };
                 if !paths.contains(&path) {
                     paths.push(path.clone());
                 }
                 targets.entry(target).or_insert_with_key(|name| format!("crm.{}", quote_ident(name)));
             }
+        }
+        for needed in objects.values_mut() {
+            let Needed { conditions, display } = needed;
+            display.retain(|path| !conditions.contains(path));
         }
         needs.push((index, objects));
     }
@@ -234,10 +260,12 @@ async fn add_warnings(
     for (index, objects) in needs {
         let mut warnings: Vec<(&str, &str, Value)> = objects
             .into_iter()
-            .filter_map(|(object, paths)| {
+            .filter_map(|(object, Needed { conditions, display })| {
                 let (object, roles) = roles.get_key_value(object.as_str())?;
                 let label = access.label(object);
-                let warning = json!({ "object": object, "label": label, "paths": paths, "roles": roles });
+                let warning = json!({
+                    "object": object, "label": label, "conditions": conditions, "display": display, "roles": roles,
+                });
                 Some((label, *object, warning))
             })
             .collect();

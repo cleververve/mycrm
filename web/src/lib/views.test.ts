@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ApiError, listParams, type FieldMeta, type FieldType, type ListView } from '../api';
+import { ApiError, listParams, type FieldMeta, type FieldType, type ListView, type ViewWarning } from '../api';
 import type { ListFields } from './relatedFields';
 import { ALL_VIEW, chooseView, columnsFromParam, columnsParam, columnsToSave, isModified, listQuery, viewColumns, viewInput, viewIsGone, viewParam, viewWarnings } from './views';
 
@@ -202,34 +202,55 @@ describe('viewWarnings', () => {
   ];
   const sales = { id: 'R1', name: 'Sales' };
   const support = { id: 'R2', name: 'Support' };
-  const account = { object: 'account', label: 'Account', paths: ['account_id.industry'], roles: [sales] };
+  const account: ViewWarning = {
+    object: 'account',
+    label: 'Account',
+    conditions: ['account_id.industry'],
+    display: [],
+    roles: [sales],
+  };
+  const shown = (...warnings: ViewWarning[]) => viewWarnings(view('a', { shared: true, warnings }), fields);
 
-  it('names the fields of the linked object and the roles that do not read it', () => {
-    expect(viewWarnings(view('a', { shared: true, warnings: [account] }), fields)).toEqual([
-      'Roles that do not read Account cannot open this list view (it uses Account › Industry): Sales.',
+  it('tells that roles cannot open a view that filters by the linked object', () => {
+    expect(shown(account)).toEqual([
+      'Roles that do not read Account cannot open this list view (it filters by Account › Industry): Sales.',
     ]);
   });
 
-  it('lists several paths and roles, one line per object', () => {
-    const several = { ...account, paths: ['account_id.industry', 'account_id', 'account_id.name'], roles: [sales, support] };
-    const deal = { object: 'opportunity', label: 'Opportunity', paths: ['deal_id.name'], roles: [support] };
-    expect(viewWarnings(view('a', { shared: true, warnings: [several, deal] }), fields)).toEqual([
+  it('tells that roles see a view without the columns and the sort order of the linked object', () => {
+    const display = { ...account, conditions: [], display: ['account_id', 'account_id.industry'], roles: [sales, support] };
+    expect(shown(display)).toEqual([
+      'Roles that do not read Account see this list view without Account, Account › Industry ' +
+        '(such columns are hidden, and such a sort order is replaced by Name): Sales, Support.',
+    ]);
+  });
+
+  it('names only the conditions when the object is used both ways', () => {
+    const mixed = { ...account, conditions: ['account_id.industry', 'account_id.name'], display: ['account_id'] };
+    expect(shown(mixed)).toEqual([
       'Roles that do not read Account cannot open this list view ' +
-        '(it uses Account › Industry, Account, Account › Account Name): Sales, Support.',
-      'Roles that do not read Opportunity cannot open this list view (it uses Deal › Name): Support.',
+        '(it filters by Account › Industry, Account › Account Name): Sales.',
+    ]);
+  });
+
+  it('writes one line per object', () => {
+    const deal = { object: 'opportunity', label: 'Opportunity', conditions: [], display: ['deal_id.name'], roles: [support] };
+    expect(shown({ ...account, roles: [sales, support] }, deal)).toEqual([
+      'Roles that do not read Account cannot open this list view (it filters by Account › Industry): Sales, Support.',
+      'Roles that do not read Opportunity see this list view without Deal › Name ' +
+        '(such columns are hidden, and such a sort order is replaced by Name): Support.',
     ]);
   });
 
   it('shows a path the list does not know as it is', () => {
-    const unknown = { ...account, paths: ['account_id.gone'] };
-    expect(viewWarnings(view('a', { shared: true, warnings: [unknown] }), fields)).toEqual([
-      'Roles that do not read Account cannot open this list view (it uses account_id.gone): Sales.',
+    expect(shown({ ...account, conditions: ['account_id.gone'] })).toEqual([
+      'Roles that do not read Account cannot open this list view (it filters by account_id.gone): Sales.',
     ]);
   });
 
   it('is empty without warnings, with none, and for a personal view', () => {
     expect(viewWarnings(view('a', { shared: true }), fields)).toEqual([]);
-    expect(viewWarnings(view('a', { shared: true, warnings: [] }), fields)).toEqual([]);
+    expect(shown()).toEqual([]);
     expect(viewWarnings(view('a', { shared: false, warnings: [account] }), fields)).toEqual([]);
     expect(viewWarnings(ALL_VIEW, fields)).toEqual([]);
   });

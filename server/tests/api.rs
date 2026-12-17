@@ -1974,8 +1974,9 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
     u.ok("root", "PUT", &format!("roles/{binned}/permissions"), Some(rights)).await;
     u.ok("root", "DELETE", &format!("records/role/{binned}"), None).await;
 
-    let account = |paths: &[&str], roles: Value| {
-        json!([{ "object": "account", "label": "Account", "paths": paths, "roles": roles }])
+    // Пути из условий — `conditions`; из сортировки и колонок, кроме названных в условиях, — `display`.
+    let account = |filtered: &[&str], display: &[&str], roles: Value| {
+        json!([{ "object": "account", "label": "Account", "conditions": filtered, "display": display, "roles": roles }])
     };
     let only_sales = json!([{ "id": sales, "name": "Sales" }]);
     let conditions =
@@ -1992,7 +1993,7 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
     // Условие через ссылку: в ответе на сохранение и в перечне — ровно Sales.
     let industry = shared("Industry", conditions(&["account_id.industry"]), "name", Value::Null);
     let saved = u.ok("root", "POST", "objects/contact/views", Some(industry)).await;
-    assert_eq!(saved["warnings"], account(&["account_id.industry"], only_sales.clone()), "{saved}");
+    assert_eq!(saved["warnings"], account(&["account_id.industry"], &[], only_sales.clone()), "{saved}");
     let id = saved["id"].as_str().unwrap().to_string();
     assert_eq!(find(&views_of("root").await, "Industry")["warnings"], saved["warnings"]);
     // Не администратору ключа нет, у личного представления — тоже.
@@ -2005,21 +2006,33 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
 
     // Какие пути требуют читать объект за ссылкой — как их подключает список.
     let name_column = || json!(["name"]);
-    for (label, filter, sort, columns, paths) in [
-        ("Column", conditions(&[]), "name", json!(["name", "account_id.industry"]), vec!["account_id.industry"]),
-        ("By link", conditions(&[]), "account_id", Value::Null, vec!["account_id"]),
-        ("By link name", conditions(&[]), "-account_id.name", name_column(), vec!["account_id.name"]),
-        ("Link itself", conditions(&["account_id"]), "name", json!(["name", "account_id"]), vec![]),
+    let none: Vec<&str> = Vec::new();
+    for (label, filter, sort, columns, (filtered, display)) in [
+        ("Column", conditions(&[]), "name", json!(["name", "account_id.industry"]), (vec![], vec!["account_id.industry"])),
+        ("By link", conditions(&[]), "account_id", Value::Null, (vec![], vec!["account_id"])),
+        ("By link name", conditions(&[]), "-account_id.name", name_column(), (vec![], vec!["account_id.name"])),
+        ("Link itself", conditions(&["account_id"]), "name", json!(["name", "account_id"]), (vec![], vec![])),
+        (
+            "Both places",
+            conditions(&["account_id.industry"]),
+            "-account_id.industry",
+            json!(["name", "account_id.industry"]),
+            (vec!["account_id.industry"], vec![]),
+        ),
         (
             "Order",
             conditions(&["account_id.name", "account_id.name"]),
             "account_id.industry",
             json!(["name", "account_id.phone", "account_id.name", "account_id.industry"]),
-            vec!["account_id.name", "account_id.industry", "account_id.phone"],
+            (vec!["account_id.name"], vec!["account_id.industry", "account_id.phone"]),
         ),
     ] {
         let saved = u.ok("root", "POST", "objects/contact/views", Some(shared(label, filter, sort, columns))).await;
-        let expected = if paths.is_empty() { json!([]) } else { account(&paths, only_sales.clone()) };
+        let expected = if filtered == none && display == none {
+            json!([])
+        } else {
+            account(&filtered, &display, only_sales.clone())
+        };
         assert_eq!(saved["warnings"], expected, "{label}: {saved}");
         assert_eq!(find(&views_of("root").await, label)["warnings"], expected, "{label}");
     }
@@ -2040,9 +2053,9 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
     assert_eq!(
         saved["warnings"],
         json!([
-            { "object": "account", "label": "Account", "paths": ["account_id.industry"],
+            { "object": "account", "label": "Account", "conditions": ["account_id.industry"], "display": [],
               "roles": [alpha_role, sales_role] },
-            { "object": "opportunity", "label": "Opportunity", "paths": ["deal_id.name"],
+            { "object": "opportunity", "label": "Opportunity", "conditions": ["deal_id.name"], "display": [],
               "roles": [alpha_role, both_role, sales_role] },
         ]),
         "{saved}"
@@ -2054,7 +2067,7 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
     assert_eq!(u.ok("root", "PUT", &path, Some(link_only)).await["warnings"], json!([]));
     let industry = shared("Industry", conditions(&["account_id.industry"]), "name", Value::Null);
     let replaced = u.ok("root", "PUT", &path, Some(industry)).await;
-    assert_eq!(replaced["warnings"], account(&["account_id.industry"], json!([alpha_role, sales_role])), "{replaced}");
+    assert_eq!(replaced["warnings"], account(&["account_id.industry"], &[], json!([alpha_role, sales_role])), "{replaced}");
 
     // Пользователь Sales: список с представлением — тот же отказ, но с объяснением.
     let explained = "this list view uses fields of Account records, which your roles do not allow you to read: \

@@ -450,8 +450,8 @@ export interface ListView extends ListViewInput {
   editable: boolean;
   /**
    * Только у общего представления и только администратору: роли, которые читают объект списка, но
-   * не читают объект за ссылкой в условии, колонке или сортировке представления, — их пользователи
-   * список с этим представлением не откроют (docs/field-permissions.md). Нет таких — пустой массив.
+   * не читают объект за ссылкой в условии, колонке или сортировке представления
+   * (docs/field-permissions.md). Нет таких — пустой массив.
    */
   warnings?: ViewWarning[];
 }
@@ -460,8 +460,13 @@ export interface ListView extends ListViewInput {
 export interface ViewWarning {
   object: string;
   label: string;
-  /** Пути представления, которым он нужен: условия, сортировка, колонки. */
-  paths: string[];
+  /** Пути из условий: пользователи этих ролей представление не откроют (403). */
+  conditions: string[];
+  /**
+   * Пути из сортировки и колонок, кроме названных в `conditions`: у этих ролей интерфейс такие
+   * колонки убирает, а сортировку заменяет на Name.
+   */
+  display: string[];
   roles: { id: string; name: string }[];
 }
 

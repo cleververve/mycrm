@@ -82,18 +82,25 @@ export function listQuery(
 
 /**
  * Предупреждение администратору у общего представления: по строке на объект за ссылкой, который
- * его роли не читают (`warnings`, их присылает сервер только администратору). Пути подписаны, как
+ * его роли не читают (`warnings`, их присылает сервер только администратору). Есть пути из условий —
+ * представление у этих ролей не открывается (о колонках и сортировке тогда не говорится); только из
+ * колонок и сортировки — открывается без них (`usableSort`, `viewColumns`). Пути подписаны, как
  * колонки списка (`fields` — поля, известные списку); неизвестный путь — как есть. Личное
  * представление и представление без предупреждений — пустой список.
  */
 export function viewWarnings(view: ListView, fields: FieldMeta[]): string[] {
   if (!view.shared) return [];
-  const label = (path: string) => fields.find((f) => f.name === path)?.label ?? path;
-  return (view.warnings ?? []).map(
-    (w) =>
-      `Roles that do not read ${w.label} cannot open this list view (it uses ${w.paths.map(label).join(', ')}): ` +
-      `${w.roles.map((r) => r.name).join(', ')}.`,
-  );
+  const labels = (paths: string[]) => paths.map((path) => fields.find((f) => f.name === path)?.label ?? path).join(', ');
+  return (view.warnings ?? []).map((w) => {
+    const roles = `${w.roles.map((r) => r.name).join(', ')}.`;
+    if (w.conditions.length > 0) {
+      return `Roles that do not read ${w.label} cannot open this list view (it filters by ${labels(w.conditions)}): ${roles}`;
+    }
+    return (
+      `Roles that do not read ${w.label} see this list view without ${labels(w.display)} ` +
+      `(such columns are hidden, and such a sort order is replaced by Name): ${roles}`
+    );
+  });
 }
 
 /**

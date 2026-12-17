@@ -184,12 +184,13 @@ describe('RecordList: the saved view is named in list requests', () => {
 });
 
 describe('RecordList: the administrator is warned about roles that cannot open a shared view', () => {
-  const warning = { object: 'account', label: 'Account', paths: ['account_id.industry', 'phone'], roles: [
-    { id: 'R1', name: 'Sales' },
-    { id: 'R2', name: 'Support' },
-  ] };
+  const warning = { object: 'account', label: 'Account', conditions: ['account_id.industry'], display: ['account_id.name'],
+    roles: [
+      { id: 'R1', name: 'Sales' },
+      { id: 'R2', name: 'Support' },
+    ] };
   const TEXT =
-    'Roles that do not read Account cannot open this list view (it uses account_id.industry, phone): Sales, Support.';
+    'Roles that do not read Account cannot open this list view (it filters by account_id.industry): Sales, Support.';
   const warned = savedView('V1', { shared: true, editable: true, warnings: [warning] });
 
   beforeEach(() => {
