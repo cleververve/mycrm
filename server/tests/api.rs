@@ -8564,20 +8564,79 @@ async fn new_fields_are_hidden_until_the_role_opens_them(db: PgPool) {
     assert_eq!(u.ok("dana", "GET", &acme_path, None).await["rating"], "Hot");
     u.ok("dana", "PATCH", &acme_path, Some(json!({ "rating": "Cold" }))).await;
 
-    // Обязательное поле открыто всегда; сняли обязательность — роли без настройки получают edit,
-    // а настроенные остаются как были.
+    // Обязательное поле открыто всегда; сняли обязательность у поля, которое уже было
+    // настраиваемым, — оно возвращается к ролям как было (MC-17): настроенное остаётся, роль без
+    // настройки поля не получает. Поле, созданное обязательным, — field_required_once_opens_to_every_role.
     u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "tier", "type": "text", "label": "Tier" }))).await;
     u.ok("root", "PATCH", "objects/account/fields/tier", Some(json!({ "required": false }))).await;
     assert_eq!(field_level(&u, &standard, "account", "tier").await["access"], "none", "only taking off the flag opens");
+    set_fields(&u, &standard, "account", json!({ "tier": "read" })).await;
     u.ok("root", "PATCH", &acme_path, Some(json!({ "tier": "Gold" }))).await;
     u.ok("root", "PATCH", "objects/account/fields/tier", Some(json!({ "required": true }))).await;
     assert_eq!(u.ok("dana", "GET", &acme_path, None).await["tier"], "Gold");
+    u.ok("dana", "PATCH", &acme_path, Some(json!({ "tier": "Silver" }))).await;
     set_fields(&u, &fresh, "account", json!({ "industry": "read" })).await;
     u.ok("root", "PATCH", "objects/account/fields/tier", Some(json!({ "required": false }))).await;
-    assert_eq!(field_level(&u, &standard, "account", "tier").await["access"], "edit");
-    assert_eq!(field_level(&u, &fresh, "account", "tier").await["access"], "edit");
+    assert_eq!(field_level(&u, &standard, "account", "tier").await["access"], "read");
+    assert_eq!(field_level(&u, &fresh, "account", "tier").await["access"], "none");
     assert_eq!(field_level(&u, &fresh, "account", "industry").await["access"], "read");
-    u.ok("dana", "PATCH", &acme_path, Some(json!({ "tier": "Silver" }))).await;
+    assert_eq!(u.refused("dana", "PATCH", &acme_path, Some(json!({ "tier": "Bronze" })), "read_only_field").await, "tier");
+}
+
+/// Снятие обязательности (MC-17): поле, которое роль не видела до того, как оно стало
+/// обязательным, после снятия снова скрыто — и от роли, созданной за время обязательности.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn taking_off_required_hides_the_field_again_from_a_role_it_was_hidden_from(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "rating", "type": "text", "label": "Rating" })))
+        .await;
+    let acme = u.create("root", "account", json!({ "name": "Acme", "rating": "Hot" })).await;
+    let acme_path = format!("records/account/{acme}");
+    assert!(!has_key(&u.ok("dana", "GET", &acme_path, None).await, "rating"));
+
+    // Обязательное поле открыто всем: dana видит его и меняет.
+    u.ok("root", "PATCH", "objects/account/fields/rating", Some(json!({ "required": true }))).await;
+    assert_eq!(u.ok("dana", "GET", &acme_path, None).await["rating"], "Hot");
+    u.ok("dana", "PATCH", &acme_path, Some(json!({ "rating": "Warm" }))).await;
+    let later = u.create("root", "role", json!({ "name": "Later" })).await;
+
+    u.ok("root", "PATCH", "objects/account/fields/rating", Some(json!({ "required": false }))).await;
+    assert!(!has_key(&u.ok("dana", "GET", &acme_path, None).await, "rating"));
+    assert!(!field_names(&u.ok("dana", "GET", "objects/account", None).await).contains(&"rating".to_string()));
+    assert_eq!(field_level(&u, &role, "account", "rating").await["access"], "none");
+    assert_eq!(field_level(&u, &later, "account", "rating").await["access"], "none");
+    assert_eq!(u.ok("root", "GET", &acme_path, None).await["rating"], "Warm");
+}
+
+/// Поле, созданное обязательным, при первом снятии обязательности получают все роли с правом
+/// его менять (как до MC-17); дальше оно помнит, что было настраиваемым.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_required_once_opens_to_every_role(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "visit", "label": "Visit" }))).await;
+    u.ok("root", "POST", "objects/visit/fields", Some(json!({ "name": "code", "type": "text", "label": "Code",
+        "required": true }))).await;
+    let role = u.give_role("dana", "Visits", json!({ "visit": full() })).await;
+    let other = u.create("root", "role", json!({ "name": "Other" })).await;
+
+    u.ok("root", "PATCH", "objects/visit/fields/code", Some(json!({ "required": false }))).await;
+    for r in [&role, &other] {
+        assert_eq!(field_level(&u, r, "visit", "code").await["access"], "edit");
+    }
+    let visit = u.create("dana", "visit", json!({ "name": "V1", "code": "A" })).await;
+
+    // Второй раз — как у поля, которое было настраиваемым: роль, созданная за время
+    // обязательности, поля не получает, остальные — как были.
+    set_fields(&u, &other, "visit", json!({ "code": "read" })).await;
+    u.ok("root", "PATCH", &format!("records/visit/{visit}"), Some(json!({ "code": "B" }))).await;
+    u.ok("root", "PATCH", "objects/visit/fields/code", Some(json!({ "required": true }))).await;
+    let later = u.create("root", "role", json!({ "name": "Later" })).await;
+    u.ok("root", "PATCH", "objects/visit/fields/code", Some(json!({ "required": false }))).await;
+    assert_eq!(field_level(&u, &role, "visit", "code").await["access"], "edit");
+    assert_eq!(field_level(&u, &other, "visit", "code").await["access"], "read");
+    assert_eq!(field_level(&u, &later, "visit", "code").await["access"], "none");
+    u.ok("dana", "PATCH", &format!("records/visit/{visit}"), Some(json!({ "code": "C" }))).await;
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -9632,10 +9691,11 @@ async fn saving_a_role_keeps_the_level_of_a_field_that_is_required_for_now(db: P
     for field in ["qty", "price", "made"] {
         u.ok("root", "PATCH", &format!("objects/gizmo/fields/{field}"), Some(json!({ "required": false }))).await;
     }
-    // Настроенное остаётся как было, у роли без настройки (`none`) — `edit` (контракт).
+    // Настроенное остаётся как было; поле, которое было настраиваемым, роль без настройки
+    // (`none`) не получает (MC-17).
     assert_eq!(field_level(&u, &role, "gizmo", "qty").await["access"], "read");
     assert_eq!(field_level(&u, &role, "gizmo", "price").await["access"], "edit");
-    assert_eq!(field_level(&u, &role, "gizmo", "made").await["access"], "edit");
+    assert_eq!(field_level(&u, &role, "gizmo", "made").await["access"], "none");
 }
 
 // ---------------------------------------------------------------------------

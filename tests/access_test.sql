@@ -26,6 +26,9 @@ DECLARE
     v_role  text;
     v_gear  text;
     v_bin   text;
+    v_closed text;
+    v_later  text;
+    v_latest text;
     v_stamp timestamptz;
 BEGIN
     PERFORM set_config('crm.user_id', crm.system_user_id(), true);
@@ -106,22 +109,63 @@ BEGIN
         'INSERT INTO crm.field_permission (role_id, object_rel, column_name) VALUES (%L, ''crm.gear'', ''nope'')', v_role),
         'field_permission_field_fkey');
 
-    -- Снятие обязательности: роли без настройки поля, в том числе в корзине, получают edit;
-    -- настроенное остаётся.
+    -- Снятие обязательности (0032): поле, которое уже было настраиваемым, возвращается ровно с
+    -- сохранёнными строками — роль без строки, в том числе созданная за время обязательности, без поля.
     INSERT INTO crm.role (name) VALUES ('Binned') RETURNING id INTO v_bin;
     PERFORM crm.delete_record(v_bin);
+    INSERT INTO crm.role (name) VALUES ('Closed') RETURNING id INTO v_closed;
+    ASSERT (SELECT was_configurable FROM crm.field WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code'),
+        'a field created configurable is marked';
+    ASSERT NOT (SELECT was_configurable FROM crm.field WHERE object_rel = 'crm.gear'::regclass AND column_name = 'owner_id'),
+        'the owner field, created not required and made required next, is not marked';
+    ASSERT NOT (SELECT was_configurable FROM crm.field WHERE object_rel = 'crm.gear'::regclass AND column_name = 'name'),
+        'a system field is not marked';
     INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
-    VALUES (v_role, 'crm.gear', 'code', false);
+    VALUES (v_role, 'crm.gear', 'code', true);
     UPDATE crm.field SET is_required = true WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code';
     ASSERT (SELECT count(*) FROM crm.field_permission WHERE object_rel = 'crm.gear'::regclass) = 1,
         'making a field required gives nothing';
+    ASSERT (SELECT was_configurable FROM crm.field WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code'),
+        'a required field remembers it was configurable';
+    UPDATE crm.field SET was_configurable = false WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code';
+    ASSERT (SELECT was_configurable FROM crm.field WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code'),
+        'the mark is never taken back';
+    INSERT INTO crm.role (name) VALUES ('Later') RETURNING id INTO v_later;
     UPDATE crm.field SET is_required = false WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code';
-    ASSERT (SELECT count(*) FROM crm.field_permission WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code')
+    ASSERT (SELECT array_agg(role_id::text || ':' || can_edit ORDER BY role_id)
+              FROM crm.field_permission WHERE object_rel = 'crm.gear'::regclass AND column_name = 'code')
+           = ARRAY[v_role || ':true'], 'the stored rows come back as they were, and nothing else';
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.field_permission
+                        WHERE role_id IN (v_closed, v_later, v_bin) AND column_name = 'code'),
+        'a role the field was closed to and a role created meanwhile stay without it';
+
+    -- Поле, созданное обязательным: первое снятие обязательности выдаёт edit ролям без настройки,
+    -- в том числе в корзине; дальше поле помнит, что было настраиваемым.
+    PERFORM crm.create_object('tool', 'Tool');
+    PERFORM crm.add_field('crm.tool', 'serial', 'text', 'Serial', p_required => true, p_custom => true);
+    ASSERT NOT (SELECT was_configurable FROM crm.field WHERE object_rel = 'crm.tool'::regclass AND column_name = 'serial'),
+        'a field created required is not marked';
+    INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
+    VALUES (v_closed, 'crm.tool', 'serial', false);
+    UPDATE crm.field SET is_required = false WHERE object_rel = 'crm.tool'::regclass AND column_name = 'serial';
+    ASSERT (SELECT count(*) FROM crm.field_permission WHERE object_rel = 'crm.tool'::regclass AND column_name = 'serial')
            = (SELECT count(*) FROM crm.role), 'every role has the field';
-    ASSERT NOT (SELECT can_edit FROM crm.field_permission WHERE role_id = v_role AND column_name = 'code'),
+    ASSERT NOT (SELECT can_edit FROM crm.field_permission WHERE role_id = v_closed AND column_name = 'serial'),
         'a set level stays';
-    ASSERT (SELECT can_edit FROM crm.field_permission WHERE role_id = v_bin AND column_name = 'code'),
+    ASSERT (SELECT can_edit FROM crm.field_permission WHERE role_id = v_bin AND column_name = 'serial'),
         'a role in the recycle bin gets edit';
+    ASSERT (SELECT was_configurable FROM crm.field WHERE object_rel = 'crm.tool'::regclass AND column_name = 'serial'),
+        'the field is marked once it is configurable';
+    DELETE FROM crm.field_permission WHERE role_id = v_later AND column_name = 'serial';
+    UPDATE crm.field SET is_required = true WHERE object_rel = 'crm.tool'::regclass AND column_name = 'serial';
+    INSERT INTO crm.role (name) VALUES ('Latest') RETURNING id INTO v_latest;
+    UPDATE crm.field SET is_required = false WHERE object_rel = 'crm.tool'::regclass AND column_name = 'serial';
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.field_permission
+                        WHERE role_id IN (v_later, v_latest) AND column_name = 'serial'),
+        'the second time a role closed meanwhile and a role created meanwhile get nothing';
+    ASSERT (SELECT count(*) FROM crm.field_permission WHERE object_rel = 'crm.tool'::regclass AND column_name = 'serial')
+           = (SELECT count(*) FROM crm.role) - 2, 'the other roles keep their rows';
+
     UPDATE crm.field SET is_required = false WHERE object_rel = 'crm.gear'::regclass AND column_name = 'owner_id';
     ASSERT NOT EXISTS (SELECT 1 FROM crm.field_permission
                         WHERE object_rel = 'crm.gear'::regclass AND column_name = 'owner_id'),
