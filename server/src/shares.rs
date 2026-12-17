@@ -240,9 +240,12 @@ pub struct OverviewParams {
 }
 
 /// Строки перечней, где получатель — пользователь `$1` или одна из его ролей не из
-/// корзины (`crm.user_role_ids`, основная и дополнительные). Открытое его подчинённым
-/// сюда не входит: обзор показывает прямые строки, а не весь круг доступа.
-const USER_SHARES: &str = "(s.user_id = $1 OR s.role_id = ANY (ARRAY(SELECT crm.user_role_ids($1))))";
+/// корзины (`$4` — их Id, `crm.user_role_ids`, основная и дополнительные; читаются
+/// отдельным запросом: массив из подзапроса планировщик не знает и читает всю таблицу
+/// двумя Seq Scan, а с параметром берёт `record_share_user_idx` и `record_share_role_idx`).
+/// Открытое его подчинённым сюда не входит: обзор показывает прямые строки, а не весь
+/// круг доступа.
+const USER_SHARES: &str = "(s.user_id = $1 OR s.role_id = ANY ($4::text[]))";
 
 /// Порядок обзора пользователя: новые сверху, затем по Id записи, строка без роли
 /// первой. Соединения с таблицами объектов не требует.
@@ -270,6 +273,11 @@ pub async fn of_user(
     if found.is_none() {
         return Err(ApiError::not_found(format!("user \"{id}\" not found")));
     }
+    let roles: Vec<String> =
+        sqlx::query_scalar("SELECT coalesce(array_agg(r), '{}') FROM crm.user_role_ids($1) r")
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
     // Страница берётся из одного перечня: порядок соединения с таблицами объектов не
     // требует. Название записи дописывается ниже, по запросу на объект страницы.
     let sql = format!(
@@ -295,6 +303,7 @@ pub async fn of_user(
         .bind(&id)
         .bind(limit)
         .bind(offset)
+        .bind(&roles)
         .fetch_one(&mut *tx)
         .await?;
     // Записи страницы по объектам; объектов на странице единицы.
@@ -345,24 +354,35 @@ pub async fn of_object(
         page_bounds_within(params.limit, params.offset, OVERVIEW_DEFAULT_LIMIT, OVERVIEW_MAX_LIMIT)?;
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
-    let order = format!("lower(t.name), s.record_id, {RECIPIENT_ORDER}");
+    // Порядок страницы: название записи без учёта регистра, Id записи, получатель
+    // (название без учёта регистра, затем Id) — тот же, что у [`RECIPIENT_ORDER`].
+    // Внутренний запрос несёт только ключи и режет страницу; JSON строится лишь для её
+    // строк — соединением обратно с перечнем (пара «запись, получатель» уникальна).
+    let page_order = "p.record_name_key, p.record_id, p.recipient_name_key, p.recipient_id";
     // Записи из корзины перечень хранит: таблица, а не представление.
     let sql = format!(
         "SELECT jsonb_build_object(
                     'total', (SELECT count(*) FROM crm.record_share s WHERE s.object_rel = $1::regclass),
-                    'shares', (SELECT coalesce(jsonb_agg(p.item ORDER BY p.n), '[]'::jsonb)
-                                 FROM (SELECT jsonb_build_object(
+                    'shares', (SELECT coalesce(jsonb_agg(jsonb_build_object(
                                                   'record_id', s.record_id, 'record_name', t.name,
                                                   'record_deleted', coalesce(t.is_deleted, false),
-                                                  {RECIPIENT_KEYS}, {GRANT_KEYS}) AS item,
-                                              row_number() OVER (ORDER BY {order}) AS n
-                                         FROM crm.record_share s
-                                         LEFT JOIN {} t ON t.id = s.record_id
-                                         {SHARE_JOINS}
-                                        WHERE s.object_rel = $1::regclass
-                                        ORDER BY n
-                                        LIMIT $2 OFFSET $3) p))",
-        obj.table()
+                                                  {RECIPIENT_KEYS}, {GRANT_KEYS})
+                                                  ORDER BY {page_order}), '[]'::jsonb)
+                                 FROM (SELECT q.record_id, coalesce(q.user_id, q.role_id) AS recipient_id,
+                                              lower(t.name) AS record_name_key,
+                                              lower(coalesce(u.name, r.name)) AS recipient_name_key
+                                         FROM crm.record_share q
+                                         LEFT JOIN {table} t ON t.id = q.record_id
+                                         LEFT JOIN crm.app_user u ON u.id = q.user_id
+                                         LEFT JOIN crm.role r ON r.id = q.role_id
+                                        WHERE q.object_rel = $1::regclass
+                                        ORDER BY record_name_key, q.record_id, recipient_name_key, recipient_id
+                                        LIMIT $2 OFFSET $3) p
+                                 JOIN crm.record_share s ON s.record_id = p.record_id
+                                                        AND {RECIPIENT} = p.recipient_id
+                                 LEFT JOIN {table} t ON t.id = s.record_id
+                                 {SHARE_JOINS}))",
+        table = obj.table()
     );
     let answer: Value = sqlx::query_scalar(AssertSqlSafe(sql))
         .persistent(false)
