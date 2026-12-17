@@ -4148,6 +4148,58 @@ async fn sharing_limits_records(db: PgPool) {
     u.refused("dana", "GET", "records/project", None, "forbidden").await;
 }
 
+/// Корзина показывает только то, что пользователь вправе удалить, поэтому восстановление
+/// и окончательное удаление записи в корзине, которую он лишь видит, отвечают как на
+/// несуществующую (`404`), а не `403`: иначе ответ раскрыл бы, что запись там (MC-17).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn recycle_bin_does_not_reveal_records_the_user_cannot_delete(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let users = &u;
+    let refused_404 = move |who: &'static str, method: &'static str, path: String| async move {
+        let (status, answer) = users.call(who, method, &path, None).await;
+        assert_eq!((status, error_code(&answer)), (StatusCode::NOT_FOUND, "not_found"), "{who} {method} {path}: {answer}");
+    };
+
+    // Чужие записи только читаются: живую dana видит, удалить не может — по-прежнему 403.
+    u.share("account", "read").await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let acme_path = format!("records/account/{acme}");
+    let (undelete, purge) = (format!("{acme_path}/undelete"), format!("{acme_path}?permanent=true"));
+    assert_eq!(u.ok("dana", "GET", &acme_path, None).await["_access"]["delete"], false);
+    let (status, _) = u.call("dana", "DELETE", &acme_path, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    u.ok("root", "DELETE", &acme_path, None).await;
+    assert!(binned(&u, "dana", "?object=account").await.is_empty());
+    refused_404("dana", "POST", undelete.clone()).await;
+    refused_404("dana", "DELETE", purge.clone()).await;
+    // Запись на месте, в корзине владельца.
+    assert_eq!(binned(&u, "root", "?object=account").await, ["Acme"]);
+    // Тот, кто вправе удалить, восстанавливает и удаляет окончательно; живую — 409, как раньше.
+    u.ok("root", "POST", &undelete, None).await;
+    let (status, answer) = u.call("root", "DELETE", &purge, None).await;
+    assert_eq!((status, error_code(&answer)), (StatusCode::CONFLICT, "not_in_recycle_bin"), "{answer}");
+    u.ok("root", "DELETE", &acme_path, None).await;
+    u.ok("root", "DELETE", &purge, None).await;
+    refused_404("root", "POST", undelete).await;
+
+    // Ручной доступ (MC-15): перечень записи в корзине хранится, получатель её видит, но не
+    // удаляет — тот же ответ, что на несуществующую. Владелец свою восстанавливает.
+    u.share("account", "private").await;
+    for level in ["read", "edit"] {
+        let globex = u.create("eve", "account", json!({ "name": format!("Globex {level}") })).await;
+        let globex_path = format!("records/account/{globex}");
+        share_record(&u, "eve", "account", &globex, "dana", level).await;
+        u.ok("eve", "DELETE", &globex_path, None).await;
+        assert_eq!(share_rows(&db, &globex).await, 1, "{level}");
+        assert!(binned(&u, "dana", "?object=account").await.is_empty());
+        refused_404("dana", "POST", format!("{globex_path}/undelete")).await;
+        refused_404("dana", "DELETE", format!("{globex_path}?permanent=true")).await;
+        assert_eq!(binned(&u, "eve", "?object=account").await, [format!("Globex {level}")]);
+        u.ok("eve", "POST", &format!("{globex_path}/undelete"), None).await;
+        assert_eq!(u.ok("dana", "GET", &globex_path, None).await["_access"]["delete"], false);
+    }
+}
+
 /// Список по просьбе говорит про каждую запись, что с ней можно делать: так правка
 /// в ячейках списка (MC-11) знает, какие строки править нельзя.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -9355,7 +9407,9 @@ async fn shared_records_open_to_recipients(db: PgPool) {
     u.ok("dana", "DELETE", &acme_path, None).await;
     assert!(binned(&u, "eve", "?object=account").await.is_empty());
     assert_eq!(binned(&u, "dana", "?object=account").await, ["Acme"]);
-    u.refused("eve", "POST", &format!("{acme_path}/undelete"), None, "forbidden").await;
+    // Запись в корзине, которую получатель не вправе удалить, для него — как несуществующая (MC-17).
+    u.refused("eve", "POST", &format!("{acme_path}/undelete"), None, "not_found").await;
+    u.refused("eve", "DELETE", &format!("{acme_path}?permanent=true"), None, "not_found").await;
     u.refused("eve", "GET", &acme_path, None, "not_found").await;
     // Вернулась из корзины — доступ на месте.
     u.ok("dana", "POST", &format!("{acme_path}/undelete"), None).await;

@@ -112,7 +112,8 @@ async fn saved_record(
 
 /// Проверяет, что пользователь вправе изменить или удалить запись, и блокирует её
 /// до конца транзакции. Записи, которой он не видит, для него нет; `deleted` —
-/// где она должна лежать: в корзине или нет.
+/// где она должна лежать: в корзине или нет. Видимая, но недоступная запись вне
+/// корзины — `403`, в корзине — `404`, как несуществующая.
 pub async fn require_record(
     conn: &mut PgConnection,
     access: &Access,
@@ -136,6 +137,10 @@ pub async fn require_record(
         .await?;
     match allowed {
         Some(true) => Ok(()),
+        // Корзина показывает только то, что пользователь вправе удалить (`recycle_bin.rs`):
+        // запись в корзине, которую он лишь видит, для него — как несуществующая, иначе ответ
+        // раскрыл бы, что она там лежит.
+        Some(false) if deleted => Err(record_not_found(id)),
         Some(false) => Err(ApiError::forbidden("you can view this record but not change it")),
         None => Err(record_not_found(id)),
     }
