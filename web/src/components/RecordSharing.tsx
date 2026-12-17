@@ -151,6 +151,8 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                 ) : (
                   shares.map((share) => {
                     const recipient = recipientOf(share);
+                    // Роль и пользователь с одним названием различаются по подписи.
+                    const label = recipient.kind === 'role' ? `${recipient.name} (role)` : recipient.name;
                     const busy = pending.has(recipient.id);
                     return (
                       <tr key={recipient.id}>
@@ -160,7 +162,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                         <td>
                           <select
                             id={ids.access(recipient.id)}
-                            aria-label={`Access for ${recipient.name}`}
+                            aria-label={`Access for ${label}`}
                             value={expected.get(recipient.id) ?? share.access}
                             disabled={busy}
                             onChange={(e) => change(share, e.target.value as ShareAccess)}
@@ -179,7 +181,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                           <button
                             type="button"
                             id={ids.remove(recipient.id)}
-                            aria-label={`Remove ${recipient.name}`}
+                            aria-label={`Remove ${label}`}
                             disabled={busy}
                             onClick={() => remove(share)}
                             onKeyDown={ignoreKeyRepeat}

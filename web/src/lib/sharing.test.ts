@@ -275,3 +275,10 @@ describe('sharing overview for an administrator', () => {
     expect(sharedByName({ ...userRow('A1'), created_by_id: null, created_by_name: null })).toBe('—');
   });
 });
+
+describe('recipientOf: a response without the role keys', () => {
+  it('treats a row with no role_id key as a user row', () => {
+    const { role_id: _id, role_name: _name, ...bare } = ANNA;
+    expect(recipientOf(bare as RecordShare)).toEqual({ kind: 'user', id: 'U1', name: 'Anna' });
+  });
+});

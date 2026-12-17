@@ -37,7 +37,7 @@ export interface Recipient {
 
 /** Получатель строки: роль, если она указана, иначе пользователь (сервер заполняет одну пару). */
 export function recipientOf(share: RecordShare): Recipient {
-  if (share.role_id !== null) return { kind: 'role', id: share.role_id, name: share.role_name ?? share.role_id };
+  if (share.role_id != null) return { kind: 'role', id: share.role_id, name: share.role_name ?? share.role_id };
   const id = share.user_id ?? '';
   return { kind: 'user', id, name: share.user_name ?? id };
 }

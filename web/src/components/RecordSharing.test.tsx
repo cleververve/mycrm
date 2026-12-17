@@ -141,16 +141,16 @@ describe('RecordSharing: users and roles in the list', () => {
     const cell = (name: string) => screen.getByRole('button', { name: `Remove ${name}` }).closest('tr')!.cells[0]!;
     expect(within(cell('Eve')).getByRole('link', { name: 'Eve' }).getAttribute('href')).toBe(`/o/app_user/${EVE.id}`);
     expect(cell('Eve').textContent).toBe('Eve');
-    expect(within(cell('Sales')).getByRole('link', { name: 'Sales' }).getAttribute('href')).toBe(`/o/role/${SALES.id}`);
-    expect(cell('Sales').textContent).toBe('Sales Role');
+    expect(within(cell('Sales (role)')).getByRole('link', { name: 'Sales' }).getAttribute('href')).toBe(`/o/role/${SALES.id}`);
+    expect(cell('Sales (role)').textContent).toBe('Sales Role');
     // В корзине — название без ссылки и пометка.
     expect(within(cell('Zed')).queryByRole('link')).toBeNull();
     expect(cell('Zed').textContent).toBe('Zed in recycle bin');
-    expect(within(cell('Buyers')).queryByRole('link')).toBeNull();
-    expect(cell('Buyers').textContent).toBe('Buyers Role in recycle bin');
+    expect(within(cell('Buyers (role)')).queryByRole('link')).toBeNull();
+    expect(cell('Buyers (role)').textContent).toBe('Buyers Role in recycle bin');
     // Уровень и Remove названы по получателю.
-    expect(select('Access for Buyers').value).toBe('edit');
-    expect(select('Access for Sales').value).toBe('read');
+    expect(select('Access for Buyers (role)').value).toBe('edit');
+    expect(select('Access for Sales (role)').value).toBe('read');
   });
 
   it('shares the record with a role and moves the focus to the Remove of its row', async () => {
@@ -166,7 +166,7 @@ describe('RecordSharing: users and roles in the list', () => {
     fireEvent.mouseDown(screen.getByRole('option', { name: 'Sales' }));
     fireEvent.click(button('Share'));
 
-    const removeNew = await screen.findByRole('button', { name: 'Remove Sales' });
+    const removeNew = await screen.findByRole('button', { name: 'Remove Sales (role)' });
     expect(mocks.setShare).toHaveBeenCalledWith('account', RECORD_ID, SALES.id, 'read');
     await waitFor(() => expect(document.activeElement).toBe(removeNew));
     expect(removeNew.closest('tr')!.cells[0]!.textContent).toBe('Sales Role');
@@ -282,11 +282,11 @@ describe('RecordSharing: access removed elsewhere', () => {
     mocks.listShares.mockResolvedValueOnce([userShare(EVE), roleShare(SALES)]).mockResolvedValueOnce([userShare(EVE)]);
     mocks.removeShare.mockRejectedValue(new ApiError(404, 'not_found', 'not found', null));
     show();
-    fireEvent.click(await screen.findByRole('button', { name: 'Remove Sales' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove Sales (role)' }));
 
     await waitFor(() => expect(mocks.listShares).toHaveBeenCalledTimes(2));
     expect(mocks.removeShare).toHaveBeenCalledWith('account', RECORD_ID, SALES.id);
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Remove Sales' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Remove Sales (role)' })).toBeNull());
     expect(screen.queryByRole('alert')).toBeNull();
     expect(button('Remove Eve')).toBeTruthy();
   });
@@ -299,7 +299,7 @@ describe('RecordSharing: a held key', () => {
   it('does not press Share and Remove again', async () => {
     mocks.listShares.mockResolvedValue([roleShare(SALES)]);
     show();
-    const remove = await screen.findByRole('button', { name: 'Remove Sales' });
+    const remove = await screen.findByRole('button', { name: 'Remove Sales (role)' });
     for (const el of [remove, button('Share')]) {
       expect(press(el, 'Enter', true)).toBe(false);
       expect(press(el, ' ', true)).toBe(false);
@@ -307,5 +307,160 @@ describe('RecordSharing: a held key', () => {
       expect(press(el, 'Enter', false)).toBe(true);
       expect(press(el, 'Tab', true)).toBe(true);
     }
+  });
+});
+
+describe('RecordSharing: a refused Remove', () => {
+  it('shows an alert for a refusal other than 404 and keeps the row', async () => {
+    mocks.listShares.mockResolvedValue([userShare(EVE)]);
+    mocks.removeShare.mockRejectedValue(new ApiError(403, 'forbidden', 'You cannot change this record', null));
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove Eve' }));
+
+    expect((await screen.findByRole('alert')).textContent).toContain('You cannot change this record');
+    expect(mocks.listShares).toHaveBeenCalledTimes(1);
+    expect(button('Remove Eve')).toBeTruthy();
+  });
+
+  it('blocks Remove while its request is running', async () => {
+    mocks.listShares.mockResolvedValue([userShare(EVE), userShare(MIKE)]);
+    const request = deferred<void>();
+    mocks.removeShare.mockReturnValue(request.promise);
+    show();
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove Eve' }));
+
+    await waitFor(() => expect(button('Remove Eve').matches(':disabled')).toBe(true));
+    // Другая строка свободна.
+    expect(button('Remove Mike').matches(':disabled')).toBe(false);
+    request.resolve();
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Remove Eve' })).toBeNull());
+  });
+});
+
+describe('RecordSharing: wiring of the rows', () => {
+  it('names the rows of a role and of a user with the same title apart', async () => {
+    mocks.listShares.mockResolvedValue([roleShare(SALES), userShare({ id: '005000000000009AAA', name: 'Sales' })]);
+    show();
+    await screen.findByRole('button', { name: 'Remove Sales (role)' });
+    expect(button('Remove Sales')).toBeTruthy();
+    expect(select('Access for Sales (role)')).toBeTruthy();
+    expect(select('Access for Sales')).toBeTruthy();
+  });
+
+  it('sends the Id of the role when the level of a role row is changed', async () => {
+    mocks.listShares.mockResolvedValue([roleShare(SALES)]);
+    mocks.setShare.mockResolvedValue(roleShare(SALES, 'edit'));
+    show();
+    fireEvent.change(await screen.findByRole('combobox', { name: 'Access for Sales (role)' }), {
+      target: { value: 'edit' },
+    });
+
+    await waitFor(() => expect(mocks.setShare).toHaveBeenCalledWith('account', RECORD_ID, SALES.id, 'edit'));
+    await waitFor(() => expect(select('Access for Sales (role)').value).toBe('edit'));
+  });
+
+  it('keeps the level of the add row at edit after an add on a read object', async () => {
+    mocks.listShares.mockResolvedValue([]);
+    mocks.listRecords.mockResolvedValue(found(MIKE));
+    mocks.setShare.mockResolvedValue(userShare(MIKE, 'edit'));
+    show('read');
+    await screen.findByText('This record is not shared with anyone.');
+    await openSearch('User to share with');
+    fireEvent.mouseDown(screen.getByRole('option', { name: 'Mike' }));
+    fireEvent.click(button('Share'));
+
+    await screen.findByRole('button', { name: 'Remove Mike' });
+    expect(mocks.setShare).toHaveBeenCalledWith('account', RECORD_ID, MIKE.id, 'edit');
+    expect(select('Access for the new user').value).toBe('edit');
+  });
+
+  it('links the field to the reason it cannot be shared', async () => {
+    // Mike выбран, а потом оказался в перечне (его открыли в другом месте): перечитанный перечень
+    // отдаёт причину.
+    mocks.listShares.mockResolvedValueOnce([userShare(EVE)]).mockResolvedValueOnce([userShare(MIKE)]);
+    mocks.listRecords.mockResolvedValue(found(MIKE));
+    mocks.removeShare.mockRejectedValue(new ApiError(404, 'not_found', 'not found', null));
+    show();
+    await screen.findByRole('button', { name: 'Remove Eve' });
+    expect(document.querySelector('[aria-describedby]')).toBeNull();
+    await openSearch('User to share with');
+    fireEvent.mouseDown(screen.getByRole('option', { name: 'Mike' }));
+    fireEvent.click(button('Remove Eve'));
+
+    const reason = await screen.findByText('This user already has access: change it in the table above.');
+    const field = screen.getByRole('group', { name: 'User to share with' });
+    expect(reason.id).not.toBe('');
+    expect(field.getAttribute('aria-describedby')).toBe(reason.id);
+    expect(button('Share').getAttribute('aria-describedby')).toBe(reason.id);
+  });
+
+  it('drops the previous error when a new attempt starts', async () => {
+    mocks.listShares.mockResolvedValue([userShare(EVE)]);
+    const retry = deferred<RecordShare>();
+    mocks.setShare.mockRejectedValueOnce(new ApiError(403, 'forbidden', 'First refusal', null)).mockReturnValueOnce(retry.promise);
+    show();
+    const level = await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Access for Eve' });
+    fireEvent.change(level, { target: { value: 'edit' } });
+    expect((await screen.findByRole('alert')).textContent).toContain('First refusal');
+
+    fireEvent.change(level, { target: { value: 'edit' } });
+    await waitFor(() => expect(mocks.setShare).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('alert')).toBeNull();
+    retry.resolve(userShare(EVE, 'edit'));
+    await waitFor(() => expect(level.matches(':disabled')).toBe(false));
+  });
+});
+
+describe('RecordSharing: the search follows the list and the kind', () => {
+  it('stops offering a user after the user was added', async () => {
+    mocks.listShares.mockResolvedValue([]);
+    mocks.listRecords.mockResolvedValue(found(MIKE, EVE));
+    mocks.setShare.mockResolvedValue(userShare(MIKE));
+    show();
+    await screen.findByText('This record is not shared with anyone.');
+    await openSearch('User to share with');
+    fireEvent.mouseDown(screen.getByRole('option', { name: 'Mike' }));
+    fireEvent.click(button('Share'));
+    await screen.findByRole('button', { name: 'Remove Mike' });
+
+    expect(await openSearch('User to share with')).toEqual(['Eve']);
+  });
+
+  it('stops offering a role after the role was added', async () => {
+    mocks.listShares.mockResolvedValue([]);
+    mocks.listRecords.mockResolvedValue(found(BUYERS, SALES));
+    mocks.setShare.mockResolvedValue(roleShare(SALES));
+    show();
+    await screen.findByText('This record is not shared with anyone.');
+    fireEvent.change(select('Share with'), { target: { value: 'role' } });
+    await openSearch('Role to share with');
+    fireEvent.mouseDown(screen.getByRole('option', { name: 'Sales' }));
+    fireEvent.click(button('Share'));
+    await screen.findByRole('button', { name: 'Remove Sales (role)' });
+
+    expect(await openSearch('Role to share with')).toEqual(['Buyers']);
+  });
+
+  it('does not offer the users found before the kind was changed to role', async () => {
+    mocks.listShares.mockResolvedValue([]);
+    mocks.listRecords.mockResolvedValue(found(MIKE));
+    show();
+    await screen.findByText('This record is not shared with anyone.');
+    expect(await openSearch('User to share with')).toEqual(['Mike']);
+    fireEvent.blur(screen.getByRole('combobox', { name: 'User to share with' }));
+
+    const pending = deferred<RecordList>();
+    mocks.listRecords.mockReturnValue(pending.promise);
+    fireEvent.change(select('Share with'), { target: { value: 'role' } });
+    const search = screen.getByRole('combobox', { name: 'Role to share with' });
+    fireEvent.focus(search);
+    expect(screen.queryByRole('option', { name: 'Mike' })).toBeNull();
+    expect(screen.getByText('Searching…')).toBeTruthy();
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(screen.queryByRole('group', { name: 'Role to share with' })).toBeNull();
+    expect(button('Share').matches(':disabled')).toBe(true);
+
+    pending.resolve(found(SALES));
+    expect(await screen.findByRole('option', { name: 'Sales' })).toBeTruthy();
   });
 });

@@ -27,13 +27,24 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
   const [results, setResults] = useState<RecordData[]>([]);
-  /** Запрос, на который отвечают `results`. */
-  const [resultsFor, setResultsFor] = useState<string | null>(null);
+  /** Объект и запрос, на которые отвечают `results`: ответ другого объекта не свежий. */
+  const [resultsFor, setResultsFor] = useState<{ object: string; query: string } | null>(null);
+  /** Объект, для которого набран `query`: сменился — набранное относится к другому поиску. */
+  const [queryObject, setQueryObject] = useState(object);
   const [active, setActive] = useState(0);
   const [failed, setFailed] = useState<string | null>(null);
   const debounced = useDebounced(query, 200);
   const inputRef = useRef<HTMLInputElement>(null);
   const limit = fetchLimit(exclude);
+
+  // Объект сменился (родитель переключил вид получателя): набранный текст относился к прежнему
+  // объекту — сбрасывается. Подсказки прежнего объекта отсекает `resultsFor`, пара (объект, запрос).
+  if (queryObject !== object) {
+    setQueryObject(object);
+    setQuery('');
+    setActive(0);
+    setFailed(null);
+  }
 
   useEffect(() => {
     if (!open) return;
@@ -41,8 +52,9 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
     const asked = debounced.trim();
     api.listRecords(object, { q: asked, limit }, controller.signal).then(
       (list) => {
+        // Ответ на прежний объект или запрос, пришедший после смены, не показывается: см. `fresh`.
         setResults(list.records);
-        setResultsFor(asked);
+        setResultsFor({ object, query: asked });
         setActive(0);
         setFailed(null);
       },
@@ -80,9 +92,9 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
     );
   }
 
-  // Пока ответ на набранный текст не пришёл, прежний список не показываем:
+  // Пока ответ на набранный текст и объект не пришёл, прежний список не показываем:
   // иначе Enter выбрал бы запись из результатов старого запроса.
-  const fresh = resultsFor === query.trim();
+  const fresh = resultsFor !== null && resultsFor.object === object && resultsFor.query === query.trim();
   // Исключённые отбрасываются при показе: то, что исключили после ответа, пропадает сразу.
   const shown = fresh ? suggestions(results, exclude) : [];
 

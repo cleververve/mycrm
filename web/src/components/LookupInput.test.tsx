@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Поиск записи в поле-ссылке: без `exclude` запрос прежний, с `exclude` — с запасом строк, а
 // исключённых среди подсказок нет (lib/lookup.ts). Сервер подменён на уровне модуля `../api`.
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RecordData, RecordList } from '../api';
@@ -69,5 +69,87 @@ describe('LookupInput: excluded records', () => {
 
     expect(await suggestions()).toEqual(['User 2', 'User 3', 'User 5', 'User 6', 'User 7', 'User 8', 'User 9', 'User 10']);
     expect(mocks.listRecords).toHaveBeenCalledWith('app_user', { q: '', limit: 11 }, expect.anything());
+  });
+});
+
+describe('LookupInput: a held Enter', () => {
+  it('selects nothing on an auto-repeated Enter and selects on a plain one', async () => {
+    mocks.listRecords.mockResolvedValue(list([1, 2].map(user)));
+    const onChange = vi.fn();
+    render(
+      <LookupInput id="search" object="app_user" value="" displayName={undefined} invalid={false} label="User" onChange={onChange} />,
+    );
+    await suggestions();
+    const input = screen.getByRole('combobox', { name: 'User' });
+
+    // Автоповтор: действие клавиши отменено, запись не выбрана.
+    expect(fireEvent.keyDown(input, { key: 'Enter', repeat: true })).toBe(false);
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenCalledWith(user(1).id, 'User 1');
+  });
+});
+
+describe('LookupInput: the object changes under the field', () => {
+  const role = (n: number): RecordData => ({ id: `00E0000000000${n}AAA`, name: `Role ${n}`, created_date: '2026-12-01T10:00:00Z' });
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  function mount(object: string, onChange = vi.fn()) {
+    const props = { id: 'search', value: '', displayName: undefined, invalid: false, label: 'Recipient', onChange };
+    const view = render(<LookupInput {...props} object={object} />);
+    return { onChange, change: (next: string) => view.rerender(<LookupInput {...props} object={next} />) };
+  }
+
+  it('does not show or select the suggestions of the previous object', async () => {
+    mocks.listRecords.mockResolvedValueOnce(list([user(1)]));
+    const { onChange, change } = mount('app_user');
+    const input = screen.getByRole('combobox', { name: 'Recipient' });
+    fireEvent.focus(input);
+    await screen.findByRole('option', { name: 'User 1' });
+
+    const pending = deferred<RecordList>();
+    mocks.listRecords.mockReturnValue(pending.promise);
+    change('role');
+
+    expect(screen.queryByRole('option', { name: 'User 1' })).toBeNull();
+    expect(screen.getByText('Searching…')).toBeTruthy();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).not.toHaveBeenCalled();
+
+    await act(async () => pending.resolve(list([role(1)])));
+    expect(await screen.findByRole('option', { name: 'Role 1' })).toBeTruthy();
+    expect(mocks.listRecords).toHaveBeenLastCalledWith('role', { q: '', limit: 8 }, expect.anything());
+  });
+
+  it('drops the typed text with the object', async () => {
+    mocks.listRecords.mockResolvedValue(list([]));
+    const { change } = mount('app_user');
+    const input = screen.getByRole<HTMLInputElement>('combobox', { name: 'Recipient' });
+    fireEvent.change(input, { target: { value: 'ann' } });
+    expect(input.value).toBe('ann');
+    change('role');
+    expect(input.value).toBe('');
+  });
+
+  it('ignores an answer about the previous object that arrives after the change', async () => {
+    const first = deferred<RecordList>();
+    const second = deferred<RecordList>();
+    mocks.listRecords.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const { change } = mount('app_user');
+    fireEvent.focus(screen.getByRole('combobox', { name: 'Recipient' }));
+    change('role');
+
+    await act(async () => first.resolve(list([user(1)])));
+    expect(screen.queryByRole('option', { name: 'User 1' })).toBeNull();
+    expect(screen.getByText('Searching…')).toBeTruthy();
+    await act(async () => second.resolve(list([role(1)])));
+    expect(within(screen.getByRole('listbox')).getAllByRole('option').map((o) => o.textContent)).toEqual(['Role 1']);
   });
 });

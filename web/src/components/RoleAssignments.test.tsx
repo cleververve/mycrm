@@ -2,7 +2,8 @@
 // Проводка панелей дополнительных ролей (docs/user-roles.md): «Roles» на карточке пользователя и
 // «Users» на карточке роли. После Add фокус встаёт на Remove новой строки, после Remove — на соседний
 // Remove (с последней строки — в поиск), `404` на Remove перечитывает перечень, поиск не предлагает
-// того, что добавить нельзя, удержанная клавиша кнопку второй раз не нажимает (lib/assignments.ts, lib/useAssignmentList.ts). Сервер подменён на
+// того, что добавить нельзя, удержанная клавиша кнопку второй раз не нажимает (lib/assignments.ts,
+// lib/useAssignmentList.ts). Сервер подменён на
 // уровне модуля `../api`.
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
@@ -240,5 +241,37 @@ describe('RoleAssignments: a held key', () => {
       expect(press(el, 'Enter', false)).toBe(true);
       expect(press(el, 'Tab', true)).toBe(true);
     }
+  });
+});
+
+describe('RoleAssignments: the search follows the list', () => {
+  it('stops offering a role after it was added on the user card', async () => {
+    mocks.listUserRoles.mockResolvedValue([]);
+    mocks.listRecords.mockResolvedValue(found(ANALYST, MANAGER));
+    mocks.assignRole.mockResolvedValue(assignment(DANA, MANAGER));
+    renderUserPanel();
+    await screen.findByText('No additional roles.');
+    await choose('Role to add', 'Manager');
+    fireEvent.click(button('Add'));
+    await screen.findByRole('button', { name: 'Remove Manager' });
+
+    fireEvent.focus(screen.getByRole('combobox', { name: 'Role to add' }));
+    await waitFor(() => expect(screen.queryByText('Searching…')).toBeNull());
+    expect(within(screen.getByRole('listbox')).getAllByRole('option').map((o) => o.textContent)).toEqual(['Analyst']);
+  });
+
+  it('stops offering a user after the user was added on the role card', async () => {
+    mocks.listRoleUsers.mockResolvedValue([main(assignment(ANNA, SALES))]);
+    mocks.listRecords.mockResolvedValue(found(MIKE, DANA));
+    mocks.assignRole.mockResolvedValue(assignment(MIKE, SALES));
+    renderRolePanel();
+    await screen.findByText('Anna');
+    await choose('User to add', 'Mike');
+    fireEvent.click(button('Add'));
+    await screen.findByRole('button', { name: 'Remove Mike' });
+
+    fireEvent.focus(screen.getByRole('combobox', { name: 'User to add' }));
+    await waitFor(() => expect(screen.queryByText('Searching…')).toBeNull());
+    expect(within(screen.getByRole('listbox')).getAllByRole('option').map((o) => o.textContent)).toEqual(['Dana']);
   });
 });
