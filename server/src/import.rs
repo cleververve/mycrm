@@ -88,6 +88,8 @@ struct Context<'a> {
     time_zone: String,
     /// Поле-ключ, по которому ищется запись строки (`upsert` с `key`).
     key: Option<String>,
+    /// Ключ роль только читает: строка, чей ключ не нашёл записи, её не создаёт.
+    read_only_key: bool,
     /// Найденные по ключу или названию записи: (объект, текст в нижнем регистре) → Id.
     names: HashMap<(String, String), String>,
     /// Ключи объектов, на которые ссылаются поля: объект → (колонка, тип).
@@ -139,7 +141,15 @@ pub async fn import(
         )
         .with_field("key"));
     }
-    check_columns(&body.rows, &fields, mode)?;
+    // Ключ, который роль только читает, — способ найти запись, а не правка: его колонка запросу
+    // не отказывает, но строка, не нашедшая записи, её не создаёт (`prepare_row`). Поле только для
+    // чтения по природе ключом не бывает (`field_external_id_check`, 0027).
+    let read_only_key = body
+        .key
+        .as_deref()
+        .filter(|key| fields.get(*key).is_some_and(|f| f.read_only) && obj.field(key).is_some_and(|f| !f.read_only));
+    check_columns(&body.rows, &fields, mode, read_only_key)?;
+    let read_only_key = read_only_key.is_some();
 
     // Смены руководителей идут под одной блокировкой; импорт берёт её заранее, до блокировок строк.
     if object == "app_user" && body.rows.iter().any(|r| r.contains_key("manager_id")) {
@@ -154,6 +164,7 @@ pub async fn import(
         mode,
         time_zone,
         key: body.key,
+        read_only_key,
         names: HashMap::new(),
         keys: HashMap::new(),
     };
@@ -299,8 +310,14 @@ enum Prepared {
 }
 
 /// Колонки, куда писать нельзя, и значения не текстом — ошибка сопоставления
-/// или клиента, а не данных: отказ всему запросу.
-fn check_columns(rows: &[Map<String, Value>], fields: &HashMap<String, ImportField>, mode: Mode) -> Result<(), ApiError> {
+/// или клиента, а не данных: отказ всему запросу. Колонка `read_only_key` — ключ, который
+/// роль только читает, — не отказ: по ней запись ищется, а не пишется.
+fn check_columns(
+    rows: &[Map<String, Value>],
+    fields: &HashMap<String, ImportField>,
+    mode: Mode,
+    read_only_key: Option<&str>,
+) -> Result<(), ApiError> {
     for (key, value) in rows.iter().flatten() {
         cell(value, key)?;
         if key == "id" && mode == Mode::Upsert {
@@ -309,7 +326,7 @@ fn check_columns(rows: &[Map<String, Value>], fields: &HashMap<String, ImportFie
         let field = fields.get(key).ok_or_else(|| {
             ApiError::bad_request("unknown_field", format!("unknown field \"{key}\"")).with_field(key)
         })?;
-        if field.read_only {
+        if field.read_only && read_only_key != Some(key.as_str()) {
             return Err(ApiError::bad_request("read_only_field", format!("field \"{key}\" is read-only")).with_field(key));
         }
     }
@@ -349,6 +366,14 @@ async fn prepare_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<S
         // Пустой ключ, как и пустой Id, — новая запись.
         let Some(value) = values.get(&key).cloned() else { return create_row(ctx, values) };
         let Some(id) = find_by_key(conn, ctx, &key, &value).await? else {
+            if ctx.read_only_key {
+                let label = ctx.obj.field(&key).map_or(key.as_str(), |f| f.label.as_str());
+                return Err(ApiError::bad_request(
+                    "read_only_field",
+                    format!("no record has this {label}, and you cannot set the {label} of a new record"),
+                )
+                .with_field(&key));
+            }
             return create_row(ctx, values);
         };
         // Ключ не пишется: регистр и пробелы из файла не меняют хранимое значение.

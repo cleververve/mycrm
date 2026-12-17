@@ -9,6 +9,7 @@ import {
   externalIdFields,
   failedRows,
   importTargets,
+  keyHint,
   keyProblem,
   makeBatches,
   mappingForMode,
@@ -130,9 +131,44 @@ describe('matching by an external ID', () => {
     ],
   } as ObjectDescribe;
 
-  it('offers the writable keys of the object', () => {
-    expect(externalIdFields(KEYED).map((f) => f.name)).toEqual(['code']);
+  // Ключ ищет запись, а не правит её: роль, которая его только читает, тоже ищет по нему (MC-17).
+  // Поле только для чтения по природе ключом не бывает, поэтому `read_only` у ключа — от роли.
+  it('offers every key the user sees, also one the role only reads', () => {
+    expect(externalIdFields(KEYED).map((f) => f.name)).toEqual(['code', 'legacy_no']);
     expect(externalIdFields(DESCRIBE)).toEqual([]);
+  });
+
+  it('maps the column of a key the role only reads only while matching by it', () => {
+    const values = (targets: { value: string }[]) => targets.map((t) => t.value);
+    expect(values(importTargets(KEYED, 'upsert', 'legacy_no'))).toContain('legacy_no');
+    expect(values(importTargets(KEYED, 'upsert', 'code'))).not.toContain('legacy_no');
+    expect(values(importTargets(KEYED, 'upsert', null))).not.toContain('legacy_no');
+    expect(values(importTargets(KEYED, 'insert', 'legacy_no'))).not.toContain('legacy_no');
+    const headers = ['Legacy No', 'Email'];
+    expect(autoMapping(headers, KEYED, 'upsert', 'legacy_no')).toEqual(['legacy_no', 'email']);
+    expect(autoMapping(headers, KEYED, 'upsert', 'code')).toEqual([null, 'email']);
+    // Выбран такой ключ — его свободная колонка сопоставлена сама; выбран другой, Id или
+    // режим создания — снята: писать в поле роль не вправе.
+    expect(mappingForMode([null, 'email'], 'upsert', headers, 'legacy_no', KEYED)).toEqual(['legacy_no', 'email']);
+    expect(mappingForMode(['legacy_no', 'email'], 'upsert', headers, 'code', KEYED)).toEqual([null, 'email']);
+    expect(mappingForMode(['legacy_no', 'email'], 'upsert', headers, null, KEYED)).toEqual([null, 'email']);
+    expect(mappingForMode(['legacy_no', 'email'], 'insert', headers, null, KEYED)).toEqual([null, 'email']);
+    // Колонку пользователь отдал другому полю — её не трогаем, а ключ просит колонку.
+    expect(mappingForMode(['email', null], 'upsert', headers, 'legacy_no', KEYED)).toEqual(['email', null]);
+    expect(keyProblem(['email', null], KEYED, 'legacy_no')).toBe('Map a column to Legacy No to match records by it');
+    // Ключ, который роль правит, — как раньше: колонка остаётся при любом выборе.
+    expect(mappingForMode(['code', 'email'], 'upsert', ['Contact Code', 'Email'], null, KEYED)).toEqual(['code', 'email']);
+  });
+
+  it('says that rows of a key the role only reads create no records unless the key is empty', () => {
+    expect(keyHint(KEYED, null)).toBeNull();
+    expect(keyHint(KEYED, 'code')).toBe('A row whose Contact Code matches a record updates it; other rows create new records.');
+    expect(keyHint(KEYED, 'legacy_no')).toBe(
+      'A row whose Legacy No matches a record updates it. Your role cannot set Legacy No, so a row whose Legacy No ' +
+        'matches no record creates nothing and is reported as an error; a row with an empty Legacy No creates a new record.',
+    );
+    // Строка с пустым ключом создаёт запись: предупреждение про обязательные поля остаётся.
+    expect(rowsMayCreate('upsert', 'legacy_no', ['legacy_no', 'email'])).toBe(true);
   });
 
   it('takes Id out of the targets and the mapping, and maps the key column as a field', () => {

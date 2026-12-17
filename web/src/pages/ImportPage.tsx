@@ -22,6 +22,7 @@ import {
   externalIdFields,
   failedRows,
   importTargets,
+  keyHint,
   keyProblem,
   makeBatches,
   mappingForMode,
@@ -155,12 +156,12 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
   const chooseMode = (next: ImportMode) => {
     setMode(next);
     const nextKey = next === 'upsert' && matchBy !== '' ? matchBy : null;
-    setMapping((current) => mappingForMode(current, next, file?.headers ?? [], nextKey));
+    setMapping((current) => mappingForMode(current, next, file?.headers ?? [], nextKey, describe));
   };
 
   const chooseKey = (next: string) => {
     setMatchBy(next);
-    setMapping((current) => mappingForMode(current, mode, file?.headers ?? [], next === '' ? null : next));
+    setMapping((current) => mappingForMode(current, mode, file?.headers ?? [], next === '' ? null : next, describe));
   };
 
   const start = async () => {
@@ -323,12 +324,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                   {keyMissing ? (
                     <p className="field-error">{keyMissing}</p>
                   ) : (
-                    key !== null && (
-                      <p className="hint">
-                        A row whose {describe.fields.find((f) => f.name === key)?.label} matches a record updates it;
-                        other rows create new records.
-                      </p>
-                    )
+                    key !== null && <p className="hint">{keyHint(describe, key)}</p>
                   )}
                 </div>
               )}

@@ -8542,6 +8542,49 @@ async fn import_sees_fields_as_the_user_does(db: PgPool) {
     assert_eq!(results[0]["action"], "created");
 }
 
+/// Ключ, который роль только читает, — способ найти запись, а не правка (MC-17): строка, чей
+/// ключ нашёл запись, правит её; не нашёл — ошибка строки, запись не создаётся; пустой ключ —
+/// создаёт запись без ключа. Прочие колонки только для чтения — по-прежнему отказ запросу.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_finds_records_by_a_key_the_role_only_reads(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    external_id(&u, "account", "account_number", true).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme", "account_number": "K-1" })).await;
+    set_fields(&u, &role, "account", json!({ "account_number": "read", "phone": "read" })).await;
+
+    let results = import_by_key(&u, "dana", "account", "account_number", json!([
+        { "account_number": " k-1 ", "fax": "1" },
+        { "account_number": "K-2", "name": "Globex" },
+        { "account_number": "", "name": "Keyless" },
+        { "name": "No key column" },
+    ])).await;
+    assert_eq!((&results[0]["action"], &results[0]["id"]), (&json!("updated"), &json!(acme)), "{results:?}");
+    assert_eq!(row_error(&results[1]), ("read_only_field", "account_number"));
+    assert_eq!(results[1]["error"]["message"],
+        "no record has this Account Number, and you cannot set the Account Number of a new record");
+    assert_eq!((&results[2]["action"], &results[3]["action"]), (&json!("created"), &json!("created")), "{results:?}");
+    let saved = u.ok("root", "GET", &format!("records/account/{acme}"), None).await;
+    assert_eq!((&saved["account_number"], &saved["fax"]), (&json!("K-1"), &json!("1")));
+    let keyless = u.ok("root", "GET", &format!("records/account/{}", results[2]["id"].as_str().unwrap()), None).await;
+    assert_eq!(keyless["account_number"], Value::Null);
+    let mut names = u.listed("root", "account").await;
+    names.sort();
+    assert_eq!(names, ["Acme", "Keyless", "No key column"]);
+
+    // Прочие колонки только для чтения и та же колонка не ключом — отказ всему запросу, как раньше.
+    let refuse = |body: Value, field: &'static str| {
+        let u = &u;
+        async move {
+            assert_eq!(u.refused("dana", "POST", "records/account/import", Some(body), "read_only_field").await, field);
+        }
+    };
+    refuse(json!({ "mode": "upsert", "key": "account_number", "rows": [{ "account_number": "K-1", "phone": "1" }] }),
+        "phone").await;
+    refuse(json!({ "mode": "insert", "rows": [{ "name": "X", "account_number": "K-9" }] }), "account_number").await;
+    refuse(json!({ "mode": "upsert", "rows": [{ "id": acme, "account_number": "K-9" }] }), "account_number").await;
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn errors_do_not_name_hidden_fields(db: PgPool) {
     let u = Users::new(&db, &["root", "dana"]).await;

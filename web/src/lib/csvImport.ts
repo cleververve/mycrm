@@ -3,7 +3,7 @@
 // Без React и без сети.
 
 import type { FieldMeta, ImportMode, ImportResult, ObjectDescribe } from '../api';
-import { editableFields } from './fields';
+import { detailFields, editableFields } from './fields';
 
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_ROWS = 10_000;
@@ -57,10 +57,17 @@ export function readImportFile(records: string[][]): ImportFile {
 
 /**
  * Свои ключи объекта (External ID), по которым «создать или обновить» может искать
- * запись строки вместо Id: поля, доступные для записи.
+ * запись строки вместо Id: все видимые пользователю, в том числе те, что его роль только
+ * читает, — ключ ищет запись, а не правит её (MC-17). Поле только для чтения по природе
+ * ключом не бывает, поэтому `read_only` у ключа — от роли.
  */
 export function externalIdFields(describe: ObjectDescribe): FieldMeta[] {
-  return editableFields(describe).filter((f) => f.external_id);
+  return detailFields(describe).filter((f) => f.external_id);
+}
+
+/** Ключ `key` роль только читает: строка, чей ключ не нашёл записи, её не создаст. */
+function readOnlyKey(describe: ObjectDescribe, key: string | null): FieldMeta | undefined {
+  return key === null ? undefined : externalIdFields(describe).find((f) => f.name === key && f.read_only);
 }
 
 /**
@@ -69,17 +76,28 @@ export function externalIdFields(describe: ObjectDescribe): FieldMeta[] {
  */
 const matchesById = (mode: ImportMode, key: string | null) => mode === 'upsert' && key === null;
 
-/** Что можно выбрать для колонки: поля, доступные для записи, и Id во втором режиме без ключа. */
+/**
+ * Поля, куда идут колонки: доступные для записи и выбранный ключ, даже если роль его
+ * только читает, — по его колонке запись ищется, а не пишется.
+ */
+function importFields(describe: ObjectDescribe, mode: ImportMode, key: string | null): FieldMeta[] {
+  const byKey = mode === 'upsert' ? readOnlyKey(describe, key)?.name : undefined;
+  return detailFields(describe).filter((f) => !f.read_only || f.name === byKey);
+}
+
+/** Что можно выбрать для колонки: поля, доступные для записи, ключ поиска и Id во втором режиме без ключа. */
 export function importTargets(
   describe: ObjectDescribe,
   mode: ImportMode,
   key: string | null = null,
 ): { value: string; label: string }[] {
-  const fields = editableFields(describe).map((f) => ({ value: f.name, label: f.label }));
+  const fields = importFields(describe, mode, key).map((f) => ({ value: f.name, label: f.label }));
   return matchesById(mode, key) ? [{ value: ID_TARGET, label: 'Id (record to update)' }, ...fields] : fields;
 }
 
 const normalize = (text: string) => text.trim().toLowerCase();
+/** Заголовок колонки (уже `normalize`) называет поле: его подпись или API-имя. */
+const headerMatches = (field: FieldMeta, name: string) => normalize(field.label) === name || field.name === name;
 
 /** Колонка сопоставляется полю, чья подпись или API-имя совпадает с её заголовком; каждое поле — одной колонке. */
 export function autoMapping(
@@ -89,12 +107,12 @@ export function autoMapping(
   key: string | null = null,
 ): Target[] {
   const taken = new Set<string>();
-  const fields = editableFields(describe);
+  const fields = importFields(describe, mode, key);
   return headers.map((header) => {
     const name = normalize(header);
     let target: string | null = null;
     if (name === ID_TARGET) target = matchesById(mode, key) ? ID_TARGET : null;
-    else target = fields.find((f) => normalize(f.label) === name || f.name === name)?.name ?? null;
+    else target = fields.find((f) => headerMatches(f, name))?.name ?? null;
     if (target === null || taken.has(target)) return null;
     taken.add(target);
     return target;
@@ -106,17 +124,39 @@ export function autoMapping(
  * сопоставляется; при поиске по Id колонка с заголовком Id, если она свободна,
  * сопоставляется с Id сама — иначе файл экспорта, загруженный до смены режима,
  * создал бы дубликаты. Колонка ключа сопоставлена с ним как с обычным полем.
+ *
+ * С описанием объекта `describe` — ещё и ключ, который роль только читает: среди обычных
+ * целей его нет, поэтому при выборе такого ключа его колонка (свободная, с его подписью или
+ * API-именем) сопоставляется сама, а когда выбран другой ключ, Id или режим создания, —
+ * снимается: писать в это поле роль не вправе.
  */
 export function mappingForMode(
   mapping: Target[],
   mode: ImportMode,
   headers: string[],
   key: string | null = null,
+  describe?: ObjectDescribe,
 ): Target[] {
-  if (!matchesById(mode, key)) return mapping.map((t) => (t === ID_TARGET ? null : t));
-  if (mapping.includes(ID_TARGET)) return mapping;
-  const column = headers.findIndex((h, i) => normalize(h) === ID_TARGET && mapping[i] === null);
-  return column < 0 ? mapping : mapping.map((t, i) => (i === column ? ID_TARGET : t));
+  const adjusted = describe ? mappingForReadOnlyKey(mapping, describe, mode, headers, key) : mapping;
+  if (!matchesById(mode, key)) return adjusted.map((t) => (t === ID_TARGET ? null : t));
+  if (adjusted.includes(ID_TARGET)) return adjusted;
+  const column = headers.findIndex((h, i) => normalize(h) === ID_TARGET && adjusted[i] === null);
+  return column < 0 ? adjusted : adjusted.map((t, i) => (i === column ? ID_TARGET : t));
+}
+
+function mappingForReadOnlyKey(
+  mapping: Target[],
+  describe: ObjectDescribe,
+  mode: ImportMode,
+  headers: string[],
+  key: string | null,
+): Target[] {
+  const allowed = new Set(importFields(describe, mode, key).map((f) => f.name));
+  const kept = mapping.map((t) => (t === null || t === ID_TARGET || allowed.has(t) ? t : null));
+  const field = mode === 'upsert' ? readOnlyKey(describe, key) : undefined;
+  if (!field || kept.includes(field.name)) return kept;
+  const column = headers.findIndex((h, i) => kept[i] === null && headerMatches(field, normalize(h)));
+  return column < 0 ? kept : kept.map((t, i) => (i === column ? field.name : t));
 }
 
 /** Почему загрузку нельзя начать; `null` — можно. */
@@ -144,8 +184,24 @@ export function keyProblem(mapping: Target[], describe: ObjectDescribe, key: str
 }
 
 /**
+ * Подсказка под выбором ключа: что будет со строками. Ключ, который роль только читает,
+ * строка без совпадения не задаст — такая строка не создаёт запись, а попадает в отчёт
+ * ошибкой; строка с пустым ключом создаёт запись без него. `null` — ключ не выбран.
+ */
+export function keyHint(describe: ObjectDescribe, key: string | null): string | null {
+  if (key === null) return null;
+  const label = describe.fields.find((f) => f.name === key)?.label ?? key;
+  if (!readOnlyKey(describe, key)) return `A row whose ${label} matches a record updates it; other rows create new records.`;
+  return (
+    `A row whose ${label} matches a record updates it. Your role cannot set ${label}, so a row whose ${label} ` +
+    `matches no record creates nothing and is reported as an error; a row with an empty ${label} creates a new record.`
+  );
+}
+
+/**
  * Могут ли строки создавать записи: в режиме создания, при поиске по ключу (строка
- * без совпадения создаёт запись) и при поиске по Id без колонки Id.
+ * без совпадения или с пустым ключом создаёт запись; если ключ роль только читает —
+ * только строка с пустым ключом) и при поиске по Id без колонки Id.
  */
 export function rowsMayCreate(mode: ImportMode, key: string | null, mapping: Target[]): boolean {
   return mode === 'insert' || key !== null || !mapping.includes(ID_TARGET);
