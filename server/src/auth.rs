@@ -288,7 +288,8 @@ fn too_many_attempts() -> ApiError {
 
 async fn user_json(db: &PgPool, user_id: &str) -> Result<Value, ApiError> {
     let user: Option<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('id', id, 'name', name, 'username', username, 'is_admin', is_admin)
+        "SELECT jsonb_build_object('id', id, 'name', name, 'username', username, 'is_admin', is_admin,
+                                  'system_user_id', crm.system_user_id())
            FROM crm.app_user WHERE id = $1",
     )
     .bind(user_id)
@@ -403,7 +404,8 @@ pub async fn set_user_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/me` — кто вошёл: `{"id", "name", "username", "is_admin"}`.
+/// `GET /api/me` — кто вошёл: `{"id", "name", "username", "is_admin", "system_user_id"}`;
+/// `system_user_id` — Id служебного пользователя (`crm.system_user_id()`).
 pub async fn me(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
     user_json(&state.db, &user.id).await.map(Json)
 }

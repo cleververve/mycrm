@@ -1,4 +1,5 @@
--- Ручной доступ к записям (MC-15): перечень записи и когда он стирается; доступ
+-- Ручной доступ к записям (MC-15, MC-18): перечень записи и когда он стирается,
+-- получатель — пользователь или роль, кому что открыто (crm.shared_records); доступ
 -- по перечню — в server/tests/api.rs.
 -- Запуск: psql -v ON_ERROR_STOP=1 -f tests/record_share_test.sql
 -- Всё выполняется в одной транзакции и откатывается.
@@ -123,6 +124,147 @@ BEGIN
     INSERT INTO crm.record_share (record_id, object_rel, user_id) VALUES (v_gear, 'crm.gear', v_bob);
     PERFORM crm.drop_object('crm.gear');
     ASSERT pg_temp.shares(v_gear) = 0, 'gone with the object';
+    RAISE NOTICE 'ok';
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Доступ на роль (MC-18): получатель — пользователь или роль, ровно один; одна строка
+-- на пару (запись, получатель); кому что открыто — crm.shared_records.
+-- ---------------------------------------------------------------------------
+
+-- Ожидает, что p_sql упадёт с ошибкой, текст которой содержит p_like.
+CREATE FUNCTION pg_temp.expect_error(p_sql text, p_like text) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+    BEGIN
+        EXECUTE p_sql;
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLERRM NOT LIKE '%' || p_like || '%' THEN
+            RAISE EXCEPTION 'expected error like "%", got "%"', p_like, SQLERRM;
+        END IF;
+        RETURN;
+    END;
+    RAISE EXCEPTION 'expected error like "%", but statement succeeded: %', p_like, p_sql;
+END;
+$$;
+
+-- Счета, открытые пользователю по crm.shared_records: «название:уровень» через
+-- запятую, по названию, с повторами (запись, открытая и ему, и его роли, — дважды).
+CREATE FUNCTION pg_temp.opened(p_user text) RETURNS text
+LANGUAGE sql AS $$
+    SELECT coalesce(string_agg(a.name || ':' || CASE WHEN s.can_edit THEN 'edit' ELSE 'read' END, ','
+                               ORDER BY a.name, s.can_edit DESC), '')
+      FROM crm.shared_records(p_user) s JOIN crm.account a ON a.id = s.record_id
+     WHERE s.object_rel = 'crm.account'::regclass
+$$;
+
+DO $$
+DECLARE
+    v_sales  text;
+    v_extra  text;
+    v_binned text;
+    v_alice  text;
+    v_boss   text;
+    v_mid    text;
+    v_sam    text;
+    v_xena   text;
+    v_olly   text;
+    v_a1     text;
+    v_a2     text;
+    v_a3     text;
+    v_a4     text;
+    v_lee    text;
+    v_tool   text;
+BEGIN
+    PERFORM set_config('crm.user_id', crm.system_user_id(), true);
+    INSERT INTO crm.role (name) VALUES ('Sales') RETURNING id INTO v_sales;
+    INSERT INTO crm.role (name) VALUES ('Extra') RETURNING id INTO v_extra;
+    INSERT INTO crm.role (name) VALUES ('Binned') RETURNING id INTO v_binned;
+    INSERT INTO crm.app_user (name, username) VALUES ('Alice', 'alice2') RETURNING id INTO v_alice;
+    -- boss ← mid ← sam; у sam роль Sales основная, у xena Extra дополнительная.
+    INSERT INTO crm.app_user (name, username) VALUES ('Boss', 'boss2') RETURNING id INTO v_boss;
+    INSERT INTO crm.app_user (name, username, manager_id) VALUES ('Mid', 'mid2', v_boss) RETURNING id INTO v_mid;
+    INSERT INTO crm.app_user (name, username, manager_id, role_id) VALUES ('Sam', 'sam2', v_mid, v_sales)
+        RETURNING id INTO v_sam;
+    INSERT INTO crm.app_user (name, username) VALUES ('Xena', 'xena2') RETURNING id INTO v_xena;
+    INSERT INTO crm.user_role (user_id, role_id) VALUES (v_xena, v_extra);
+    INSERT INTO crm.app_user (name, username) VALUES ('Olly', 'olly2') RETURNING id INTO v_olly;
+    INSERT INTO crm.user_role (user_id, role_id) VALUES (v_olly, v_binned);
+    PERFORM crm.delete_record(v_binned);
+
+    INSERT INTO crm.account (name, owner_id) VALUES ('A1', v_alice) RETURNING id INTO v_a1;
+    INSERT INTO crm.account (name, owner_id) VALUES ('A2', v_alice) RETURNING id INTO v_a2;
+    INSERT INTO crm.account (name, owner_id) VALUES ('A3', v_alice) RETURNING id INTO v_a3;
+    INSERT INTO crm.account (name, owner_id) VALUES ('A4', v_alice) RETURNING id INTO v_a4;
+    INSERT INTO crm.contact (last_name, owner_id) VALUES ('Lee', v_alice) RETURNING id INTO v_lee;
+    INSERT INTO crm.record_share (record_id, object_rel, role_id, can_edit)
+    VALUES (v_a1, 'crm.account', v_sales, false),
+           (v_a2, 'crm.account', v_extra, true),
+           (v_a3, 'crm.account', v_sales, true),
+           (v_a4, 'crm.account', v_binned, false),
+           (v_lee, 'crm.contact', v_sales, false);
+    INSERT INTO crm.record_share (record_id, object_rel, user_id) VALUES (v_a3, 'crm.account', v_sam);
+
+    -- Получатель — ровно один из двух; одна строка на пару (запись, получатель).
+    PERFORM pg_temp.expect_error(format(
+        'INSERT INTO crm.record_share (record_id, object_rel, user_id, role_id) VALUES (%L, ''crm.account'', %L, %L)',
+        v_a4, v_sam, v_sales), 'record_share_recipient_check');
+    PERFORM pg_temp.expect_error(format(
+        'INSERT INTO crm.record_share (record_id, object_rel) VALUES (%L, ''crm.account'')', v_a4),
+        'record_share_recipient_check');
+    PERFORM pg_temp.expect_error(format(
+        'INSERT INTO crm.record_share (record_id, object_rel, role_id, can_edit) VALUES (%L, ''crm.account'', %L, true)',
+        v_a1, v_sales), 'record_share_recipient_idx');
+    PERFORM pg_temp.expect_error(format(
+        'INSERT INTO crm.record_share (record_id, object_rel, user_id) VALUES (%L, ''crm.account'', %L)',
+        v_a3, v_sam), 'record_share_recipient_idx');
+
+    -- Кому что открыто: пользователю — его строки и строки его ролей (основной и
+    -- дополнительных), руководителям на всех уровнях — то же; роль в корзине — ничего.
+    ASSERT pg_temp.opened(v_sam) = 'A1:read,A3:edit,A3:read', 'sam: ' || pg_temp.opened(v_sam);
+    ASSERT pg_temp.opened(v_mid) = pg_temp.opened(v_sam), 'mid: ' || pg_temp.opened(v_mid);
+    ASSERT pg_temp.opened(v_boss) = pg_temp.opened(v_sam), 'boss: ' || pg_temp.opened(v_boss);
+    ASSERT pg_temp.opened(v_xena) = 'A2:edit', 'xena: ' || pg_temp.opened(v_xena);
+    ASSERT pg_temp.opened(v_olly) = '', 'a binned role gives nothing: ' || pg_temp.opened(v_olly);
+    ASSERT pg_temp.opened(v_alice) = '', 'alice: ' || pg_temp.opened(v_alice);
+    ASSERT (SELECT array_agg(s.object_rel::text) FROM crm.shared_records(v_xena) s) = '{crm.account}',
+        'only what was shared';
+    ASSERT (SELECT s.object_rel FROM crm.shared_records(v_sam) s WHERE s.record_id = v_lee) = 'crm.contact'::regclass,
+        'each row names its object';
+    PERFORM crm.undelete_record(v_binned);
+    ASSERT pg_temp.opened(v_olly) = 'A4:read', 'a restored role gives access again';
+    -- Подчинённым не достаётся открытое руководителю.
+    INSERT INTO crm.record_share (record_id, object_rel, user_id) VALUES (v_a2, 'crm.account', v_mid);
+    ASSERT pg_temp.opened(v_sam) = 'A1:read,A3:edit,A3:read', 'not down the chain';
+    ASSERT pg_temp.opened(v_boss) = 'A1:read,A2:read,A3:edit,A3:read', 'boss gets mid''s too';
+    -- Роль сняли — её строки пользователю больше ничего не дают.
+    DELETE FROM crm.user_role WHERE user_id = v_xena AND role_id = v_extra;
+    ASSERT pg_temp.opened(v_xena) = '', 'an unassigned role gives nothing';
+    UPDATE crm.app_user SET role_id = v_extra WHERE id = v_xena;
+    ASSERT pg_temp.opened(v_xena) = 'A2:edit', 'a main role counts as well';
+
+    -- Смена владельца, окончательное удаление записи и удаление поля владельца
+    -- стирают и строки ролей.
+    UPDATE crm.account SET owner_id = v_boss WHERE id = v_a1;
+    ASSERT pg_temp.shares(v_a1) = 0, 'a new owner clears role shares';
+    PERFORM crm.delete_record(v_a2);
+    PERFORM crm.purge_record(v_a2);
+    ASSERT pg_temp.shares(v_a2) = 0, 'a purged record leaves no role shares';
+    PERFORM crm.create_object('tool2', 'Tool2');
+    PERFORM crm.add_field('crm.tool2', 'owner_id', 'lookup', 'Keeper', p_parent => 'crm.app_user', p_custom => true);
+    EXECUTE 'INSERT INTO crm.tool2 (name, owner_id) VALUES (''Saw'', $1) RETURNING id' INTO v_tool USING v_alice;
+    INSERT INTO crm.record_share (record_id, object_rel, role_id) VALUES (v_tool, 'crm.tool2', v_sales);
+    PERFORM crm.drop_field('crm.tool2', 'owner_id');
+    ASSERT pg_temp.shares(v_tool) = 0, 'role shares go with the owner field';
+
+    -- Роль в корзине остаётся в перечне; удалённая насовсем уносит свои строки.
+    PERFORM crm.delete_record(v_sales);
+    ASSERT pg_temp.shares(v_a3) = 2, 'a role in the recycle bin stays';
+    PERFORM crm.purge_record(v_sales);
+    ASSERT pg_temp.shares(v_a3) = 1, 'a purged role is gone';
+    ASSERT pg_temp.shares(v_lee) = 0, 'from every object';
+    ASSERT (SELECT user_id FROM crm.record_share WHERE record_id = v_a3) = v_sam, 'the user row stays';
     RAISE NOTICE 'ok';
 END;
 $$;

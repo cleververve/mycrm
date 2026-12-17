@@ -400,10 +400,11 @@ impl Access {
     /// пользователь допущен (администратор — ко всем: у него все права). Подходит
     /// и таблице, и представлению объекта. Записи с владельцем, закрытые от
     /// чужих, доступны владельцу и его руководителям, а для чтения и правки — ещё
-    /// и тем, кому их открыли вручную, и их руководителям (`crm.record_share`,
-    /// `docs/record-sharing.md`): правку даёт строка перечня с `can_edit`, удаление
-    /// перечень не даёт. Списки владельцев (он и `crm.subordinate_ids`) и записей
-    /// из перечня считаются один раз на запрос (InitPlan), а не на строку.
+    /// и тем, кому их открыли вручную (пользователю или его роли), и их руководителям
+    /// (`crm.shared_records`, `docs/record-sharing.md`): правку даёт строка перечня с
+    /// `can_edit`, удаление перечень не даёт. Списки владельцев (он и
+    /// `crm.subordinate_ids`) и записей из перечня считаются один раз на запрос
+    /// (InitPlan), а не на строку.
     pub fn condition(&self, object: &str, action: Action) -> String {
         self.record_condition(object, action, true)
     }
@@ -485,11 +486,12 @@ impl Access {
             (false, true) => {
                 let rel = format!("crm.{}", quote_ident(object)).replace('\'', "''");
                 let edit = if action == Action::Edit { " AND s.can_edit" } else { "" };
+                // Кому что открыто — `crm.shared_records` (0033): перечни пользователя, его
+                // подчинённых и их ролей.
                 format!(
-                    "({} OR t.id = ANY (ARRAY(SELECT s.record_id FROM crm.record_share s \
-                     WHERE s.user_id = {} AND s.object_rel = '{rel}'::regclass{edit})))",
-                    self.owned(),
-                    self.me_and_subordinates()
+                    "({} OR t.id = ANY (ARRAY(SELECT s.record_id FROM crm.shared_records(crm.current_user_id()) s \
+                     WHERE s.object_rel = '{rel}'::regclass{edit})))",
+                    self.owned()
                 )
             }
             (false, false) => "false".to_string(),
