@@ -9028,7 +9028,7 @@ async fn import_finds_records_by_a_key_the_role_only_reads(db: PgPool) {
     assert_eq!((&results[0]["action"], &results[0]["id"]), (&json!("updated"), &json!(acme)), "{results:?}");
     assert_eq!(row_error(&results[1]), ("read_only_field", "account_number"));
     assert_eq!(results[1]["error"]["message"],
-        "no record has this Account Number, and you cannot set the Account Number of a new record");
+        "no record that you can edit has this Account Number, and you cannot set the Account Number of a new record");
     assert_eq!((&results[2]["action"], &results[3]["action"]), (&json!("created"), &json!("created")), "{results:?}");
     let saved = u.ok("root", "GET", &format!("records/account/{acme}"), None).await;
     assert_eq!((&saved["account_number"], &saved["fax"]), (&json!("K-1"), &json!("1")));
@@ -9049,6 +9049,44 @@ async fn import_finds_records_by_a_key_the_role_only_reads(db: PgPool) {
         "phone").await;
     refuse(json!({ "mode": "insert", "rows": [{ "name": "X", "account_number": "K-9" }] }), "account_number").await;
     refuse(json!({ "mode": "upsert", "rows": [{ "id": acme, "account_number": "K-9" }] }), "account_number").await;
+}
+
+/// Ключ, который роль только читает, не раскрывает существования записей (MC-17): чужая невидимая запись,
+/// запись, которую видно, но не правят, запись в корзине и записи нет — одна и та же ошибка строки.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_by_a_read_only_key_does_not_reveal_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    external_id(&u, "account", "account_number", true).await;
+    let hidden = u.create("root", "account", json!({ "name": "Hidden", "account_number": "H-1" })).await;
+    let binned = u.create("root", "account", json!({ "name": "Binned", "account_number": "B-1" })).await;
+    u.ok("root", "DELETE", &format!("records/account/{binned}"), None).await;
+    let own = u.create("dana", "account", json!({ "name": "Own", "account_number": "D-1" })).await;
+    set_fields(&u, &role, "account", json!({ "account_number": "read" })).await;
+
+    let rows = json!([
+        { "account_number": "H-1", "fax": "1" },
+        { "account_number": "B-1", "fax": "1" },
+        { "account_number": "N-1", "fax": "1" },
+    ]);
+    let expected = "no record that you can edit has this Account Number, and you cannot set the Account Number of a new record";
+    // Невидимая запись (private), затем видимая без права правки (read): три строки неотличимы целиком.
+    for sharing in ["private", "read"] {
+        u.share("account", sharing).await;
+        let results = import_by_key(&u, "dana", "account", "account_number", rows.clone()).await;
+        assert_eq!(row_error(&results[0]), ("read_only_field", "account_number"), "{sharing}: {results:?}");
+        assert_eq!(results[0]["error"]["message"], expected, "{sharing}");
+        assert_eq!(results[0]["error"], results[1]["error"], "{sharing}: {results:?}");
+        assert_eq!(results[1]["error"], results[2]["error"], "{sharing}: {results:?}");
+        // Ничего не создано и не изменено.
+        let mut names = u.listed("root", "account").await;
+        names.sort();
+        assert_eq!(names, ["Hidden", "Own"], "{sharing}");
+        assert_eq!(u.ok("root", "GET", &format!("records/account/{hidden}"), None).await["fax"], Value::Null);
+    }
+    // Своя запись по ключу по-прежнему правится.
+    let results = import_by_key(&u, "dana", "account", "account_number", json!([{ "account_number": "d-1", "fax": "2" }])).await;
+    assert_eq!((&results[0]["action"], &results[0]["id"]), (&json!("updated"), &json!(own)), "{results:?}");
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

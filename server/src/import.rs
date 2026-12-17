@@ -367,12 +367,7 @@ async fn prepare_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<S
         let Some(value) = values.get(&key).cloned() else { return create_row(ctx, values) };
         let Some(id) = find_by_key(conn, ctx, &key, &value).await? else {
             if ctx.read_only_key {
-                let label = ctx.obj.field(&key).map_or(key.as_str(), |f| f.label.as_str());
-                return Err(ApiError::bad_request(
-                    "read_only_field",
-                    format!("no record has this {label}, and you cannot set the {label} of a new record"),
-                )
-                .with_field(&key));
+                return Err(unsettable_key(ctx, &key));
             }
             return create_row(ctx, values);
         };
@@ -432,6 +427,20 @@ fn key_matches(column: &str, field_type: &str, n: usize) -> String {
     crate::records::key_equals(field_type, &format!("t.{}", quote_ident(column)), &format!("${n}::{cast}"))
 }
 
+/// Ошибка строки при поиске по ключу, который роль только читает: записи, которую она вправе
+/// править, нет, а создать запись с ключом она не может. Одна и та же для записи, которой нет,
+/// которую роли не видно, которую она не вправе править и которая в корзине: иначе ответ
+/// раскрыл бы, есть ли запись с таким ключом (создать её роль не может, довод про уникальный
+/// индекс к ней не относится).
+fn unsettable_key(ctx: &Context<'_>, key: &str) -> ApiError {
+    let label = ctx.obj.field(key).map_or(key, |f| f.label.as_str());
+    ApiError::bad_request(
+        "read_only_field",
+        format!("no record that you can edit has this {label}, and you cannot set the {label} of a new record"),
+    )
+    .with_field(key)
+}
+
 /// Запись строки по значению ключа `key`, уже приведённому к типу поля. Ищется без
 /// условия доступа и с корзиной: ключ уникален по всей таблице, поэтому запись,
 /// которую нельзя менять или которая в корзине, — ошибка строки, а не новая запись.
@@ -453,6 +462,7 @@ async fn find_by_key(conn: &mut PgConnection, ctx: &Context<'_>, key: &str, valu
         sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(&text).fetch_optional(&mut *conn).await?;
     match found {
         None => Ok(None),
+        Some((_, true, _) | (_, false, false)) if ctx.read_only_key => Err(unsettable_key(ctx, key)),
         Some((_, true, _)) => Err(ApiError::conflict(
             "deleted_record",
             format!("the record with this {} is in the Recycle Bin; restore it or change the key", field.label),
