@@ -657,10 +657,14 @@ describe('SharedRecords: a list that changes while it is read', () => {
     expect(screen.queryByText(hint)).toBeNull();
 
     // Другой `total` — подсказка, и она остаётся и после следующей страницы с прежним числом.
-    mocks.listUserShares.mockResolvedValueOnce(page(range(101, 150), 130));
+    mocks.listUserShares.mockResolvedValueOnce(page(range(101, 150), 230));
     fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
     await screen.findByText(hint);
     expect(screen.getByText(hint).classList.contains('hint')).toBe(true);
+    mocks.listUserShares.mockResolvedValueOnce(page(range(151, 200), 230));
+    fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
+    await screen.findByText('Showing 200 of 230.', { exact: false });
+    expect(screen.getByText(hint)).toBeTruthy();
 
     // Другой пользователь — обзор открыт заново, подсказки нет.
     mocks.listUserShares.mockResolvedValueOnce(page(range(1, 3), 3));
