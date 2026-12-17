@@ -63,7 +63,7 @@ description: Куда и как встраивать новую функцию m
 - Роль добавляет только то, что даёт сама (решение пользователя 2026-12-16): `read` поля — от роли, которая
   читает объект, `edit` — от роли, которая его правит или создаёт (`bool_or(p.can_edit AND (op.can_edit OR
   op.can_create))` при JOIN по `op.can_read`). У ролей лежат «спящие» настройки (0029 выдала `edit` на все поля
-  каждой роли, `field_not_required` — тоже; у объекта без Read карточка роли их не показывает): чистое сложение
+  каждой роли, `field_not_required` — полю, созданному обязательным (0032); у объекта без Read карточка роли их не показывает): чистое сложение
   открывало поля, скрытые основной ролью (ревью MC-16, дважды). Любое новое право «по сумме ролей» проверять
   вопросом «что хранится у роли, но в ней самой не действует».
 - Новое правило «X требует Y» в `object_permission_implied_check` сложение сохраняет, только если посылка
@@ -89,6 +89,23 @@ description: Куда и как встраивать новую функцию m
   `write` с `None` — по природе поля (триггер вправе ставить закрытое). Ошибки путей мимо пачки (удаление,
   восстановление, конвертация) чистить `without_hidden_fields` самому; ошибку вложенного `db.*` скрипту —
   `with_generic_text` (код и поле остаются).
+- Карточка роли (MC-17): `PUT /api/roles/{id}/permissions` меняет права только на НАЗВАННЫЕ в `fields` поля
+  (`none` — удаляет строку, `read`/`edit` — upsert; `set_field_permissions`, `access.rs`), права на ОБЪЕКТЫ
+  по-прежнему заменяет целиком. Клиент шлёт только изменённое (`rolePermissionsInput(loaded, rights)`,
+  `web/src/lib/access.ts`); отказ `unknown_field`/`validation_failed` с `field` — список устарел, карточка
+  перечитывает его и переносит правки (`rebaseRights`: права объекта и уровень поля — из правки, только если
+  администратор их менял).
+- Снятие обязательности (0032): `crm.field.was_configurable` — поле хоть раз было настраиваемым (ставит триггер
+  `field_was_configurable`, назад не снимается); такое поле возвращается с теми строками прав, что были, а
+  `edit` всем ролям `tg_field_not_required` выдаёт только полю, созданному обязательным.
+- Умолчания пиклистов при создании записи — одно правило на форму-пачку и импорт: `server/src/picklists.rs`
+  (`Picklists::load`, `add_defaults`, `dependencies_hold`). Описание объекта по уже загруженным правам —
+  `meta::describe_with(conn, &access, name)` (не грузить `Access` второй раз).
+- Общее представление: скрытое от роли условие — `403 view_unavailable` (`views::unavailable`, без `field`);
+  путь через объект, который роль не читает, — `403 forbidden` с `field` (текст про представление — флаг
+  `Source::in_view`, его ставит только `records::list` при параметре `view`). Администратору — ключ `warnings`
+  у общих представлений (`views::add_warnings`: `conditions` — роль список не откроет, `display` — клиент сам
+  уберёт колонку и заменит сортировку; пути считает `Source::reads` тем же кодом, что запрос списка).
 - Новое место, где имя или значение поля уходит не-администратору (описание, форма, представление, поиск,
   история, текст ошибки), — тест с ролью, у которой поле `none`: образцы — `hidden_and_read_only_fields_in_records`,
   `errors_do_not_name_hidden_fields` в `server/tests/api.rs`.
@@ -115,6 +132,7 @@ description: Куда и как встраивать новую функцию m
 
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
   `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `field_blockers` — 0022, `tg_before_delete` — 0030, `drop_field` — 0030,
+  `tg_field_not_required` — 0032,
   `page_condition_fields` — 0023, `register_object` — 0024 (ставит на новую таблицу и индекс поиска),
   `tg_relationship_join_layout` и `set_field_history` — 0026 (пределы страницы: 50 списков, 20 вкладок —
   `crm.page_lists_full`, те же числа, что `MAX_RELATED_LISTS`/`MAX_TABS` в `layouts.rs`).
@@ -190,6 +208,12 @@ description: Куда и как встраивать новую функцию m
   здешний признак — 404 на новый маршрут).
 - Правку «обернуть/проверить во всех местах вида X» закреплять мутантом на КАЖДОЕ место: на MC-15 из шести
   обёрток `Access::flag` тестами были закрыты четыре, две нашёл только финальный ревьюер.
+- Компонентные тесты клиента (MC-17): vitest + jsdom + `@testing-library/react`, помощник
+  `web/src/test/dom.ts` (`installDomStubs`/`restoreDomStubs`); страницу с `useBlocker` рендерить через
+  `createMemoryRouter` + `RouterProvider`; `../api` и `../App` (`useObjects`) подменять `vi.mock`, datagrid —
+  настоящий. Образцы — `RecordList.test.tsx`, `RolePermissions.test.tsx`, `RecycleBin.test.tsx`. Проводку
+  («страница действительно передаёт X») закреплять здесь, мутантом на каждую строку вызова.
+- Новый файл миграции пересобирает сервер сам (`server/build.rs`, `rerun-if-changed=../migrations`).
 - Миграцию можно править, пока её нет в базе разработки: `SELECT max(version) FROM _sqlx_migrations` в `mycrm`
   (сервер применяет новые при запуске). Прежняя сборка на базе с более новой миграцией не стартует
   («migration N was previously applied but is missing») — откат кода требует ручной чистки.

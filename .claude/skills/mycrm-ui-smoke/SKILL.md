@@ -106,6 +106,23 @@ description: Живая проверка интерфейса mycrm без бр�
   Проверка — `GET /api/records/<object>/<id>/shares`. Объект закрыть: `PUT /api/objects/<object>/sharing {sharing:'private'}`;
   руководитель — `manager_id` у пользователя. Новая роль не видит настраиваемых полей (MC-14) — для проверки
   доступа к записям хватает Name и владельца.
+- «Другой администратор, пока карточка открыта» (MC-17) — без второй сессии: `h.ok(...)` из той же страницы
+  меняет данные на сервере, а открытая карточка остаётся со старым снимком. Тело запроса страницы — обёртка
+  `window.fetch`, собирающая `o.body` у `PUT …/permissions` (ставить после каждого `goto`).
+- Представления списка (MC-17): `POST /api/objects/<o>/views` `{label, shared, filter:{conditions:[…]}, sort,
+  columns}`; страница — `/o/<o>?view=<id>`, выбор — `select[aria-label="List view"]`; подсказка администратору —
+  `p.hint.warning` под панелью; строки грида — `[role=row][data-id]`. Чтобы у роли сработал отказ «не читает
+  связанный объект», а не «условие скрыто», ей надо открыть само поле-ссылку (`fields: {contact: {account_id:
+  'read'}}`): у новой роли настраиваемые поля скрыты, и получится `view_unavailable`.
+- Корзина (`/recycle-bin`): флажок строки — `[role=row][data-id="<id>"] input[type=checkbox]`, кнопка «Delete
+  permanently», подтверждение — `[role=alertdialog] button.danger`, итог — `p.notice`. Окончательное удаление
+  через API — `DELETE /api/records/<o>/<id>?permanent=true`. Роль без права Delete на объект получает 403 на
+  любой id; 404 «как у несуществующей» — у роли с правом Delete, но без доступа к самой записи.
+- Мастер импорта (`/o/<o>/import`): файл — `DOM.getDocument` → `DOM.querySelector` (`input[type=file]`) →
+  `DOM.setFileInputFiles {nodeId, files:[путь]}`; режимы — `fieldset.choices input[type=radio]` (второй —
+  «Create and update»), ключ — `.match-by select` (значение — API-имя поля, пусто — Id), подсказка —
+  `.match-by .hint`; сопоставление — `select[aria-label="Field for column <заголовок>"]`; запуск — кнопка
+  «Import»; ключ-поле — `PATCH /api/objects/<o>/fields/<f>` `{external_id: true}`.
 - Вторая сессия (администратор меняет что-то, пока у пользователя открыта страница): `curl` из сценария через
   `execSync` со своим cookie-файлом (`-c jar` на `POST :8081/api/auth/login`, тело — из файла), страница не трогается.
   Смена пользователя в одной вкладке — `POST /api/auth/logout`, затем `h.login`.
