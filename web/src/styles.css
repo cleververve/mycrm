@@ -459,6 +459,7 @@ table.plain .check {
 /* Вид получателя и поиск — в одну строку; блокируются целиком, пока идёт запрос. */
 .record-sharing fieldset {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   align-items: center;
   min-width: 0;
@@ -467,9 +468,17 @@ table.plain .check {
   border: 0;
 }
 
+/* В узкой колонке поиск переносится под выбор вида, а не сжимается. */
 .record-sharing fieldset :is(.lookup, .lookup-chip) {
-  flex: 1;
+  flex: 1 1 140px;
   min-width: 0;
+}
+
+/* У select в таблице ширина 100% (правило выше по файлу весомее простого селектора): выбор вида
+   занял бы всю строку и сжал поиск в точку. */
+.record-sharing table.plain fieldset select {
+  flex: none;
+  width: auto;
 }
 
 /* Дополнительные роли: панель «Roles» карточки пользователя и «Users» карточки роли. */
