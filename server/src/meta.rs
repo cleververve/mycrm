@@ -115,6 +115,13 @@ pub async fn describe(
     user: &CurrentUser,
     name: &str,
 ) -> Result<Value, ApiError> {
+    let access = Access::load(conn, user).await?;
+    describe_with(conn, &access, name).await
+}
+
+/// [`describe`] глазами уже загруженного `access` — для того, кому он нужен и дальше
+/// (импорт): права не читаются второй раз. Объекта нет — `404`, нет права Read — `403`.
+pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str) -> Result<Value, ApiError> {
     let described: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT jsonb_build_object(
             'name', c.relname,
@@ -184,9 +191,8 @@ pub async fn describe(
     .await?;
     let mut described =
         described.ok_or_else(|| ApiError::not_found(format!("object \"{name}\" not found")))?;
-    let access = Access::load(conn, user).await?;
     access.require(name, Action::Read)?;
-    add_access(&mut described, &access);
+    add_access(&mut described, access);
     if let Some(children) = described["child_relationships"].as_array_mut() {
         children.retain(|r| {
             r["object"].as_str().is_some_and(|o| {

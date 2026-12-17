@@ -24,7 +24,7 @@ use crate::access::{Access, Action, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
-use crate::meta::{ObjectMeta, describe, load_object, quote_ident};
+use crate::meta::{ObjectMeta, describe_with, load_object, quote_ident};
 use crate::records::{check_own_user, raw_record, require_record};
 use crate::triggers::Run;
 use crate::values::{date_parts, is_record_id};
@@ -117,11 +117,11 @@ pub async fn import(
     }
 
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let described = describe(&mut tx, &user, &object).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let described = describe_with(&mut tx, &access, &object).await?;
     let fields: Vec<ImportField> = serde_json::from_value(described["fields"].clone())
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()))?;
     let obj = load_object(&mut tx, &object).await?;
-    let access = Access::load(&mut tx, &user).await?;
     // Неизвестный базе пояс — ошибка тех строк, где есть время без пояса, а не всей пачки.
     let time_zone = body.time_zone.filter(|z| !z.is_empty()).unwrap_or_else(|| "UTC".to_string());
 
