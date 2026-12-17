@@ -134,4 +134,44 @@ describe('RolePermissions: saving', () => {
     expect(screen.getByRole('checkbox', { name: 'Accounts › Fax: Edit' })).toHaveProperty('checked', true);
     expect(screen.getByRole('button', { name: 'Save permissions' })).toHaveProperty('disabled', false);
   });
+
+  it('keeps the refusal, the changes and the Save button when the reload fails', async () => {
+    const refusal = new ApiError(400, 'unknown_field', 'unknown field "rating"', 'rating');
+    mocks.rolePermissions.mockResolvedValueOnce(LOADED).mockRejectedValueOnce(new Error('network down'));
+    mocks.replaceRolePermissions.mockRejectedValueOnce(refusal);
+    await open();
+    check('Accounts › Fax: Edit');
+    save();
+    const banner = await screen.findByRole('alert');
+    await waitFor(() => expect(mocks.rolePermissions).toHaveBeenCalledTimes(2));
+    expect(banner.textContent).toBe(refusal.message);
+    expect(screen.getByRole('checkbox', { name: 'Accounts › Fax: Edit' })).toHaveProperty('checked', true);
+    expect(screen.getByRole('button', { name: 'Save permissions' })).toHaveProperty('disabled', false);
+  });
+
+  it('shows Save and Cancel only while something differs from the saved rights', async () => {
+    mocks.rolePermissions.mockResolvedValue(LOADED);
+    await open();
+    expect(screen.queryByRole('button', { name: 'Save permissions' })).toBeNull();
+    check('Accounts › Fax: Edit');
+    expect(screen.getByRole('button', { name: 'Save permissions' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    // Вернули как было: отправлять нечего.
+    check('Accounts › Fax: Edit');
+    expect(screen.queryByRole('button', { name: 'Save permissions' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+  });
+
+  it('moves the focus into the card when the Save button goes away after the reload', async () => {
+    mocks.rolePermissions.mockResolvedValueOnce(LOADED).mockResolvedValueOnce(FRESH);
+    mocks.replaceRolePermissions.mockRejectedValueOnce(new ApiError(400, 'unknown_field', 'unknown field "rating"', 'rating'));
+    await open();
+    check('Accounts › Rating: Read');
+    const button = screen.getByRole('button', { name: 'Save permissions' });
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Save permissions' })).toBeNull());
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Object permissions' }));
+  });
 });

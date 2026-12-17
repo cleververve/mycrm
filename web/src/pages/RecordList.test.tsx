@@ -48,7 +48,18 @@ vi.mock('../lib/csv', async (importOriginal) => ({
 }));
 
 // Один и тот же массив на каждый рендер: от него зависит загрузка описания.
-const OBJECTS: ObjectInfo[] = [];
+// Account читается: за ссылкой `account_id` списка контактов у него есть поля (их подписи — «Account › …»).
+const OBJECTS: ObjectInfo[] = [
+  {
+    name: 'account',
+    label: 'Accounts',
+    key_prefix: '001',
+    name_format: null,
+    custom: false,
+    sharing: 'read_write',
+    permissions: { read: true, create: true, edit: true, delete: true, view_all: false, modify_all: false },
+  },
+];
 const ME = { id: 'U1', name: 'Ann', username: 'ann', is_admin: false };
 vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: ME, reload: () => {} }) }));
 
@@ -89,8 +100,21 @@ const CONTACT: ObjectDescribe = {
     field('id', 'id', { system: true, read_only: true }),
     field('name', 'text', { required: true }),
     field('phone', 'text'),
+    field('account_id', 'lookup', { label: 'Account', references: 'account' }),
   ],
   child_relationships: [],
+};
+
+const ACCOUNT: ObjectDescribe = {
+  ...CONTACT,
+  name: 'account',
+  label: 'Accounts',
+  key_prefix: '001',
+  fields: [
+    field('id', 'id', { system: true, read_only: true }),
+    field('name', 'text', { required: true }),
+    field('industry', 'text', { label: 'Industry' }),
+  ],
 };
 
 function savedView(id: string, extra: Partial<ListView> = {}): ListView {
@@ -112,7 +136,7 @@ const pageQueries = () => queries().filter((q) => q.limit === 50);
 const exportQueries = () => queries().filter((q) => q.limit === 500);
 
 function open(path: string, views: ListView[]) {
-  mocks.describe.mockResolvedValue(CONTACT);
+  mocks.describe.mockImplementation(async (name: string) => (name === 'account' ? ACCOUNT : CONTACT));
   mocks.listViews.mockResolvedValue(views);
   const router = createMemoryRouter([{ path: '/o/:object', element: <RecordList /> }], { initialEntries: [path] });
   render(<RouterProvider router={router} />);
@@ -190,7 +214,7 @@ describe('RecordList: the administrator is warned about roles that cannot open a
       { id: 'R2', name: 'Support' },
     ] };
   const TEXT =
-    'Roles that do not read Account cannot open this list view (it filters by account_id.industry): Sales, Support.';
+    'Roles that do not read Account cannot open this list view (it filters by Account › Industry): Sales, Support.';
   const warned = savedView('V1', { shared: true, editable: true, warnings: [warning] });
 
   beforeEach(() => {
@@ -222,6 +246,8 @@ describe('RecordList: the administrator is warned about roles that cannot open a
   it('takes fresh warnings after the view is saved', async () => {
     open('/o/contact?view=V1', [warned]);
     await listShown();
+    // Предупреждение показано до сохранения: иначе тест проходит и без вывода предупреждения.
+    expect(screen.getByText(TEXT)).toBeTruthy();
     const fresh = { ...warned, warnings: [] };
     mocks.replaceView.mockResolvedValue(fresh);
     mocks.listViews.mockResolvedValue([fresh]);

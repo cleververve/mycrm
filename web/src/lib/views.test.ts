@@ -220,8 +220,8 @@ describe('viewWarnings', () => {
   it('tells that roles see a view without the columns and the sort order of the linked object', () => {
     const display = { ...account, conditions: [], display: ['account_id', 'account_id.industry'], roles: [sales, support] };
     expect(shown(display)).toEqual([
-      'Roles that do not read Account see this list view without Account, Account › Industry ' +
-        '(such columns are hidden, and such a sort order is replaced by Name): Sales, Support.',
+      'Roles that do not read Account see this list view without its Account fields: ' +
+        'such columns are hidden, and sorting by Account is replaced by Name (Account, Account › Industry): Sales, Support.',
     ]);
   });
 
@@ -237,8 +237,8 @@ describe('viewWarnings', () => {
     const deal = { object: 'opportunity', label: 'Opportunity', conditions: [], display: ['deal_id.name'], roles: [support] };
     expect(shown({ ...account, roles: [sales, support] }, deal)).toEqual([
       'Roles that do not read Account cannot open this list view (it filters by Account › Industry): Sales, Support.',
-      'Roles that do not read Opportunity see this list view without Deal › Name ' +
-        '(such columns are hidden, and such a sort order is replaced by Name): Support.',
+      'Roles that do not read Opportunity see this list view without its Opportunity fields: ' +
+        'such columns are hidden, and sorting by Opportunity is replaced by Name (Deal › Name): Support.',
     ]);
   });
 

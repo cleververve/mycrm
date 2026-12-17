@@ -1,4 +1,4 @@
-import { Fragment, useId, useState } from 'react';
+import { Fragment, useId, useRef, useState } from 'react';
 
 import { api, ApiError, type ObjectInfo, type RoleField, type RolePermissions as RoleRights } from '../api';
 import { useObjects } from '../App';
@@ -42,6 +42,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const idBase = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
 
   if (saved.error) return <ErrorBanner error={saved.error} />;
   if (!saved.data) return null;
@@ -68,6 +69,8 @@ export function RolePermissions({ roleId }: { roleId: string }) {
         const left = rightsChanged(fresh, rebased);
         saved.setData(fresh);
         setDraft(left ? rebased : null);
+        // Правок не осталось, кнопка сохранения исчезнет: фокус — в карточку, а не на `body`.
+        if (!left) heading.current?.focus();
         setError(
           new Error(
             `${failure.message}\nThe fields have changed since this card was opened. The list is reloaded ` +
@@ -150,7 +153,9 @@ export function RolePermissions({ roleId }: { roleId: string }) {
 
   return (
     <section className="card role-permissions">
-      <h2>Object permissions</h2>
+      <h2 ref={heading} tabIndex={-1}>
+        Object permissions
+      </h2>
       <ErrorBanner error={error} />
       <table className="plain">
         <thead>
@@ -236,7 +241,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
         “View all” and “Modify all” cover records of other users whatever the last column says. Managers have the owner's access to records of their subordinates. Details of
         another object follow their master record. Changes apply to everyone with this role at once.
       </p>
-      {draft && (
+      {draft && rightsChanged(loaded, draft) && (
         <div className="form-actions">
           <button type="button" className="primary" disabled={saving} onClick={save}>
             {saving ? 'Saving…' : 'Save permissions'}

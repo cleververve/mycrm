@@ -141,26 +141,34 @@ export function rolePermissionsInput(loaded: Rights, rights: Rights): RolePermis
   return Object.keys(fields).length === 0 ? { permissions: rights.permissions } : { permissions: rights.permissions, fields };
 }
 
+/** Отличаются ли права на объект (`a` и `b` — права одного объекта, возможно, не заданные). */
+const permissionsDiffer = (a: Rights['permissions'][string] | undefined, b: Rights['permissions'][string] | undefined) =>
+  PERMISSIONS.some(({ key }) => a?.[key] !== b?.[key]);
+
 /** Есть ли в правке что сохранять: права на объекты или уровень поля отличаются от загруженного. */
 export function rightsChanged(loaded: Rights, rights: Rights): boolean {
   const objects = new Set([...Object.keys(loaded.permissions), ...Object.keys(rights.permissions)]);
   const permissionChanged = [...objects].some((object) =>
-    PERMISSIONS.some(({ key }) => loaded.permissions[object]?.[key] !== rights.permissions[object]?.[key]),
+    permissionsDiffer(loaded.permissions[object], rights.permissions[object]),
   );
   return permissionChanged || Object.keys(rolePermissionsInput(loaded, rights).fields ?? {}).length > 0;
 }
 
 /**
  * Правка администратора поверх свежего списка прав (`fresh`), когда сохранение отказало из-за
- * поля, которое за это время удалили или сделали всегда открытым (MC-17). Права на объекты —
- * из правки (у объектов, которые есть в свежем списке; новый объект — как в свежем). Уровень
- * поля — из правки, если администратор его менял относительно загруженного (`loaded`) и поле в
- * свежем списке есть; `edit` у поля, ставшего только для чтения, — `read`. Остальное — свежее:
- * пропавшее поле уходит, появившееся получает свой уровень.
+ * поля, которое за это время удалили или сделали всегда открытым (MC-17). Права объекта — из
+ * правки, если администратор их менял относительно загруженного (`loaded`; у объектов, которые
+ * есть в свежем списке), иначе свежие: чужая правка прав объекта за это время не откатывается.
+ * Уровень поля — из правки, если администратор его менял и поле в свежем списке есть; `edit` у
+ * поля, ставшего только для чтения, — `read`. Остальное — свежее: пропавшее поле уходит,
+ * появившееся получает свой уровень.
  */
 export function rebaseRights<T extends Rights>(fresh: T, loaded: Rights, draft: Rights): T {
   const permissions = Object.fromEntries(
-    Object.entries(fresh.permissions).map(([object, p]) => [object, draft.permissions[object] ?? p]),
+    Object.entries(fresh.permissions).map(([object, p]) => [
+      object,
+      permissionsDiffer(loaded.permissions[object], draft.permissions[object]) ? (draft.permissions[object] ?? p) : p,
+    ]),
   );
   if (fresh.fields === undefined) return { ...fresh, permissions };
   const fields = Object.fromEntries(

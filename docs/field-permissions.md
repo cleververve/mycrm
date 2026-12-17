@@ -126,8 +126,8 @@ MC-14 (2026-12-16): поле без настройки в роли закрыт�
     представление с непустым `warnings`, — по строке на объект, пути подписаны, как колонки списка. Есть
     `conditions`: «Roles that do not read Account cannot open this list view (it filters by Account ›
     Industry): Sales, Support.» (`display` тогда не упоминается). Только `display`: «Roles that do not
-    read Account see this list view without Account › Industry (such columns are hidden, and such a sort
-    order is replaced by Name): Sales.» После сохранения представления список представлений
+    read Account see this list view without its Account fields: such columns are hidden, and sorting by
+    Account is replaced by Name (Account › Industry): Sales.» После сохранения представления список представлений
     перечитывается, и предупреждение обновляется.
   - Пользователю такой роли запрос списка с `view` отвечает тем же `403 forbidden` с тем же `field`, но
     текстом «this list uses fields of Account records, which your roles do not allow you to read:

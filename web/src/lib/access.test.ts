@@ -212,6 +212,9 @@ describe('field permissions of a role', () => {
     expect(rightsChanged(loaded, { ...loaded, fields: { account: withFieldAccess(FIELDS, 'fax', 'read', false) } })).toBe(
       true,
     );
+    // Отличается только другим правом, не первым в перечне.
+    expect(rightsChanged(loaded, { ...loaded, permissions: { account: { ...NONE, delete: true } } })).toBe(true);
+    expect(rightsChanged(loaded, { ...loaded, permissions: { account: { ...NONE, modify_all: true } } })).toBe(true);
   });
 
   describe('carries the changes over to a reloaded list of fields', () => {
@@ -264,6 +267,29 @@ describe('field permissions of a role', () => {
       expect(rebased.fields).toEqual(fresh.fields);
       // Правок не было — после перечитывания сохранять нечего.
       expect(rightsChanged(fresh, rebaseRights(fresh, loaded, loaded))).toBe(false);
+    });
+
+    it('takes the fresh permissions of an object the administrator did not change', () => {
+      // Администратор менял только rating; за это время rating удалили и у роли поменяли Delete у lead.
+      const draft = { ...loaded, fields: { account: withFieldAccess(FIELDS, 'rating', 'read', true) } };
+      const fresh = {
+        permissions: { account: READ, lead: { ...READ, delete: true } },
+        fields: { account: FIELDS.filter((f) => f.name !== 'rating') },
+      };
+      const rebased = rebaseRights(fresh, loaded, draft);
+      expect(rebased.permissions).toEqual(fresh.permissions);
+      expect(rightsChanged(fresh, rebased)).toBe(false);
+    });
+
+    it('carries a permission the administrator changed over the fresh ones', () => {
+      const draft = { ...loaded, permissions: { ...loaded.permissions, account: { ...READ, edit: true } } };
+      const fresh = {
+        permissions: { account: READ, lead: { ...READ, delete: true } },
+        fields: { account: FIELDS.filter((f) => f.name !== 'rating') },
+      };
+      const rebased = rebaseRights(fresh, loaded, draft);
+      expect(rebased.permissions).toEqual({ account: { ...READ, edit: true }, lead: { ...READ, delete: true } });
+      expect(rightsChanged(fresh, rebased)).toBe(true);
     });
   });
 });
