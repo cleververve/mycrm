@@ -66,9 +66,9 @@ enum RoleCommand {
     History {
         #[command(flatten)]
         narrow: Narrow,
-        /// How many events to show
-        #[arg(long, default_value_t = 200)]
-        limit: usize,
+        /// How many events to show; a warning on stderr tells that there are more
+        #[arg(long, default_value = "200", value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
         /// CSV instead of JSON
         #[arg(long)]
         csv: bool,
@@ -156,14 +156,18 @@ fn role(command: RoleCommand) -> Result<ExitCode, Failure> {
         RoleCommand::Unassign(targets) => ("unassign", targets),
         RoleCommand::List { narrow, csv } => {
             let client = Client::saved()?;
-            let rows = roles::pages(&client, "/api/role-assignments", "assignments", "after", narrow.query(), None)?;
+            let (rows, _) = roles::pages(&client, "/api/role-assignments", "assignments", "after", narrow.query(), None)?;
             print(&if csv { roles::to_csv(roles::LIST_COLUMNS, &rows)? } else { pretty(&Value::Array(rows)) })?;
             return Ok(ExitCode::SUCCESS);
         }
         RoleCommand::History { narrow, limit, csv } => {
             let client = Client::saved()?;
-            let rows = roles::pages(&client, "/api/role-assignments/history", "events", "before", narrow.query(), Some(limit))?;
+            let (rows, more) = roles::pages(&client, "/api/role-assignments/history", "events", "before", narrow.query(), Some(limit as usize))?;
             print(&if csv { roles::to_csv(roles::HISTORY_COLUMNS, &rows)? } else { pretty(&Value::Array(rows)) })?;
+            // Усечённая история не должна сойти за полную.
+            if more {
+                eprintln!("{}", pretty(&json!({ "warning": format!("only the newest {limit} events are shown, there are more: raise --limit") })));
+            }
             return Ok(ExitCode::SUCCESS);
         }
     };

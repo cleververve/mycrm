@@ -141,7 +141,8 @@ pub fn change(action: &str, pairs: &[Pair], send: impl Fn(&Value) -> Result<Valu
 }
 
 /// Перечень целиком, страница за страницей: `cursor` — параметр, которым сервер берёт
-/// `next` прежней страницы. С `most` — не больше стольких строк.
+/// `next` прежней страницы. С `most` — не больше стольких строк; второе значение ответа —
+/// остались ли на сервере ещё.
 pub fn pages(
     client: &Client,
     path: &str,
@@ -149,7 +150,7 @@ pub fn pages(
     cursor: &'static str,
     query: Vec<(&'static str, String)>,
     most: Option<usize>,
-) -> Result<Vec<Value>, Failure> {
+) -> Result<(Vec<Value>, bool), Failure> {
     collect(key, cursor, query, most, |query| client.get(path, query))
 }
 
@@ -159,13 +160,13 @@ fn collect(
     query: Vec<(&'static str, String)>,
     most: Option<usize>,
     get: impl Fn(&[(&str, String)]) -> Result<Value, Failure>,
-) -> Result<Vec<Value>, Failure> {
+) -> Result<(Vec<Value>, bool), Failure> {
     let mut rows = Vec::new();
     let mut next: Option<String> = None;
     loop {
         let limit = most.map_or(PAGE, |most| PAGE.min(most - rows.len()));
         if limit == 0 {
-            return Ok(rows);
+            return Ok((rows, next.is_some()));
         }
         let mut query = query.clone();
         query.push(("limit", limit.to_string()));
@@ -176,7 +177,7 @@ fn collect(
         };
         rows.extend(page);
         next = match &answer["next"] {
-            Value::Null => return Ok(rows),
+            Value::Null => return Ok((rows, false)),
             Value::String(text) => Some(text.clone()),
             other => Some(other.to_string()),
         };
@@ -310,7 +311,7 @@ mod tests {
     fn lists_are_read_to_the_end_or_to_the_limit() {
         let read = |most: Option<usize>| {
             let asked = RefCell::new(Vec::new());
-            let rows = collect("events", "before", vec![("user", "dana".into())], most, |query| {
+            let (rows, more) = collect("events", "before", vec![("user", "dana".into())], most, |query| {
                 let get = |key: &str| query.iter().find(|q| q.0 == key).map(|q| q.1.clone());
                 assert_eq!(get("user").as_deref(), Some("dana"));
                 asked.borrow_mut().push((get("limit").unwrap(), get("before")));
@@ -319,11 +320,11 @@ mod tests {
                 Ok(json!({ "events": vec![1; size], "next": if last { Value::Null } else { json!(77) } }))
             })
             .unwrap();
-            (rows.len(), asked.into_inner())
+            (rows.len(), more, asked.into_inner())
         };
         let (thousand, next) = ("1000".to_string(), Some("77".to_string()));
-        assert_eq!(read(None), (1005, vec![(thousand.clone(), None), (thousand.clone(), next.clone())]));
-        assert_eq!(read(Some(1002)), (1002, vec![(thousand.clone(), None), ("2".into(), next)]));
-        assert_eq!(read(Some(10)), (10, vec![("10".into(), None)]));
+        assert_eq!(read(None), (1005, false, vec![(thousand.clone(), None), (thousand.clone(), next.clone())]));
+        assert_eq!(read(Some(1002)), (1002, false, vec![(thousand.clone(), None), ("2".into(), next)]));
+        assert_eq!(read(Some(10)), (10, true, vec![("10".into(), None)]));
     }
 }

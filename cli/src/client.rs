@@ -48,15 +48,15 @@ pub struct Client {
     token: String,
 }
 
-fn agent() -> Agent {
+fn agent(url: &str, timeout: Duration) -> Agent {
     // Перенаправления не выполняются: токен и пароль уходят только на указанный адрес.
-    Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(120)))
-        .build()
-        .into()
+    let config = Agent::config_builder().http_status_as_error(false).max_redirects(0).timeout_global(Some(timeout));
+    // Открытый http — только на свою машину: прокси из окружения увидел бы пароль. Внутри
+    // https прокси видит лишь зашифрованный поток.
+    if url.starts_with("https:") { config.build().into() } else { config.proxy(None).build().into() }
 }
+
+const TIMEOUT: Duration = Duration::from_secs(120);
 
 fn session_file() -> Result<PathBuf, Failure> {
     let base = match env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -97,7 +97,8 @@ fn base_url(url: &str) -> Result<String, Failure> {
     if !matches!(uri.path(), "" | "/") || uri.query().is_some() || uri.authority().is_some_and(|a| a.as_str().contains('@')) {
         return Err(Failure::local(format!("{url}: give only the address of the server, without a path or a user")));
     }
-    Ok(url.trim_end_matches('/').to_string())
+    // Схема — строчными: по ней решается, можно ли идти через прокси.
+    Ok(format!("{}://{}", uri.scheme_str().unwrap_or_default(), uri.authority().map_or("", |a| a.as_str())))
 }
 
 /// Токен из `Set-Cookie`.
@@ -118,7 +119,8 @@ pub fn encode(text: &str) -> String {
 
 impl Client {
     pub fn login(url: &str, username: &str, password: &str) -> Result<(Client, Value), Failure> {
-        let mut client = Client { agent: agent(), url: base_url(url)?, token: String::new() };
+        let url = base_url(url)?;
+        let mut client = Client { agent: agent(&url, TIMEOUT), url, token: String::new() };
         let body = json!({ "username": username, "password": password });
         let (user, cookies) = client.exchange("POST", "/api/auth/login", Some(&body))?;
         client.token = cookies
@@ -126,12 +128,21 @@ impl Client {
             .find_map(|c| token_of(c))
             .ok_or_else(|| Failure::local("the server opened no session"))?
             .to_string();
+        let former = Client::saved_with(Duration::from_secs(5)).ok();
         save_private(&session_file()?, &json!({ "url": client.url, "token": client.token }).to_string())?;
+        // Прежняя сессия больше никому не нужна. Её сервера может уже не быть — вход не ждёт его.
+        if let Some(former) = former {
+            former.send("POST", "/api/auth/logout", None).ok();
+        }
         Ok((client, user))
     }
 
     /// Клиент сохранённого входа.
     pub fn saved() -> Result<Client, Failure> {
+        Client::saved_with(TIMEOUT)
+    }
+
+    fn saved_with(timeout: Duration) -> Result<Client, Failure> {
         let not_signed_in = || Failure::local("not signed in: run `mycrm login <username>`");
         let text = match fs::read_to_string(session_file()?) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(not_signed_in()),
@@ -139,7 +150,7 @@ impl Client {
         };
         let saved: Value = serde_json::from_str(&text).map_err(|_| not_signed_in())?;
         match (saved["url"].as_str(), saved["token"].as_str()) {
-            (Some(url), Some(token)) => Ok(Client { agent: agent(), url: url.to_string(), token: token.to_string() }),
+            (Some(url), Some(token)) => Ok(Client { agent: agent(url, timeout), url: url.to_string(), token: token.to_string() }),
             _ => Err(not_signed_in()),
         }
     }
@@ -211,7 +222,7 @@ mod tests {
     #[test]
     fn the_password_goes_only_over_https_or_to_this_machine() {
         assert_eq!(base_url("http://127.0.0.1:8080/").unwrap(), "http://127.0.0.1:8080");
-        assert_eq!(base_url("https://crm.example.com").unwrap(), "https://crm.example.com");
+        assert_eq!(base_url("HTTPS://crm.example.com").unwrap(), "https://crm.example.com");
         for bad in
             ["http://crm.example.com", "crm.example.com", "ftp://localhost", "https://crm.example.com/app", "http://127.0.0.1@evil.example", "https://a:b@crm.example.com"]
         {

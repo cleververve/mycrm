@@ -275,6 +275,9 @@ pub async fn delete(
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
     require_user(&mut tx, &id, true).await?;
+    // Роль — до строки назначения: на неё сошлётся событие истории (миграция 0037), а её
+    // окончательное удаление держит роль и ждёт назначений.
+    sqlx::query("SELECT 1 FROM crm.role WHERE id = $1 FOR KEY SHARE").bind(&role_id).execute(&mut *tx).await?;
     let removed = sqlx::query("DELETE FROM crm.user_role WHERE user_id = $1 AND role_id = $2")
         .bind(&id)
         .bind(&role_id)

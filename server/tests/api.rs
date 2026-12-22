@@ -13038,6 +13038,10 @@ async fn role_assignments_are_exported_in_pages(db: PgPool) {
     assert_eq!(u.refused("root", "GET", "role-assignments?role=Nothing", None, "invalid_reference").await, "role");
     assert_eq!(u.refused("root", "GET", "role-assignments?after=junk", None, "invalid_parameter").await, "after");
     u.refused("root", "GET", "role-assignments?limit=1001", None, "invalid_parameter").await;
+    // Роль из корзины помечена, назначение остаётся.
+    as_system(&db, "UPDATE crm.role SET is_deleted = true WHERE id = $1", &support).await;
+    let (rows, _) = page(&format!("user=lee&role={support}")).await;
+    assert_eq!((rows.len(), &rows[0]["role_deleted"]), (1, &json!(true)));
     // Пользователя из корзины в перечне нет.
     u.ok("root", "DELETE", &format!("records/app_user/{}", u.ids["lee"]), None).await;
     let (rows, _) = page(&format!("role={support}")).await;

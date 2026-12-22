@@ -126,3 +126,33 @@ async fn migration_0032_marks_the_fields_that_were_configurable(db: PgPool) {
     let roles: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.role").fetch_one(&db).await.unwrap();
     assert_eq!(rights, [("was_closed".to_string(), roles, roles), ("was_set".to_string(), 1, 0)]);
 }
+
+/// История назначений в 0037 начинается с дополнительных ролей, которые уже назначены
+/// (MC-22, docs/user-roles.md): с их автором и датой.
+#[sqlx::test(migrations = false)]
+async fn migration_0037_starts_the_history_with_the_present_assignments(db: PgPool) {
+    migrate(&db, 1..=36).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(
+        "SELECT set_config('crm.user_id', crm.system_user_id(), true);
+         INSERT INTO crm.role (name) VALUES ('Main'), ('Extra');
+         INSERT INTO crm.app_user (name, username, role_id) SELECT 'Dana', 'dana', id FROM crm.role WHERE name = 'Main';
+         INSERT INTO crm.user_role (user_id, role_id, created_by_id, created_date)
+         SELECT u.id, r.id, u.id, '2026-01-02T03:04:05Z' FROM crm.app_user u, crm.role r
+          WHERE u.username = 'dana' AND r.name = 'Extra';",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    migrate(&db, 37..=37).await;
+    let events: Vec<(String, String, bool, String, bool)> = sqlx::query_as(
+        "SELECT r.name, h.event, h.is_main, c.username, h.created_date = '2026-01-02T03:04:05Z'
+           FROM crm.role_assignment_history h
+           JOIN crm.role r ON r.id = h.role_id JOIN crm.app_user c ON c.id = h.created_by_id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(events, [("Extra".into(), "assigned".into(), false, "dana".into(), true)]);
+}

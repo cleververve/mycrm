@@ -39,8 +39,18 @@ mycrm role history  --user dana
   `mycrm api GET '/api/records/role?q=<название>'` и уточнить у пользователя, которая нужна.
 - Код выхода 1 — не обязательно «ничего не сделано»: остальные строки прошли, смотреть итог. Повтор той же
   команды безопасен.
-- Откат массового назначения: перед `assign --file` сохранить `role list --csv`; строки, которые были
-  `unchanged`, снимать нельзя — роль была у людей и раньше. Что именно добавлено — `role history --role … --csv`.
+- Откат массового назначения — снять ровно добавленное, а не весь исходный файл: у `unchanged` роль была и
+  раньше. Снимок до и сразу после, разница — добавленные строки:
+
+  ```
+  mycrm role list --csv > before.csv
+  mycrm role assign --file people.csv
+  mycrm role list --csv > after.csv
+  (head -1 after.csv; grep -vxFf before.csv after.csv) > added.csv   # откат: role unassign --file added.csv
+  ```
+
+  Число строк `added.csv` без заголовка сверить с `assigned` из итога; больше — в это время роли меняли и другие.
+- `role history` показывает 200 последних событий; есть ещё — предупреждение в stderr, поднять `--limit`.
 
 ## Остальное — `mycrm api`
 

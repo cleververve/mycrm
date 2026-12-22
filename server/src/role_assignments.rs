@@ -135,18 +135,15 @@ pub async fn change(
     .await?;
     let locked: HashMap<String, (Option<String>, bool)> =
         locked.into_iter().map(|(id, main, system)| (id, (main, system))).collect();
-    // Снять можно и роль из корзины, назначить — нет.
-    let assignable: HashSet<String> = if assign {
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id::text FROM crm.role WHERE id = ANY ($1) AND NOT is_deleted ORDER BY id FOR SHARE",
-        )
-        .bind(&role_ids)
-        .fetch_all(&mut *tx)
-        .await?;
-        ids.into_iter().collect()
+    // Снять можно и роль из корзины, назначить — нет. Снятие тоже берёт роль заранее: событие
+    // истории сошлётся на неё, а окончательное удаление роли держит её и ждёт строк назначений.
+    let lock_roles = if assign {
+        "SELECT id::text FROM crm.role WHERE id = ANY ($1) AND NOT is_deleted ORDER BY id FOR SHARE"
     } else {
-        HashSet::new()
+        "SELECT id::text FROM crm.role WHERE id = ANY ($1) ORDER BY id FOR KEY SHARE"
     };
+    let live_roles: Vec<String> = sqlx::query_scalar(lock_roles).bind(&role_ids).fetch_all(&mut *tx).await?;
+    let live_roles: HashSet<String> = live_roles.into_iter().collect();
     let current: Vec<(String, String)> = sqlx::query_as(
         "SELECT user_id::text, role_id::text FROM crm.user_role WHERE user_id = ANY ($1) AND role_id = ANY ($2)",
     )
@@ -161,7 +158,7 @@ pub async fn change(
         let user_id = users[user_ref].clone()?;
         let role_id = roles[role_ref].clone()?;
         let (main, is_system) = locked.get(&user_id).ok_or_else(|| unknown("user", user_ref))?;
-        if assign && !assignable.contains(&role_id) {
+        if !live_roles.contains(&role_id) {
             return Err(unknown("role", role_ref));
         }
         if assign && *is_system {
@@ -268,6 +265,8 @@ pub async fn list(
     };
     let mut tx = begin_as(&state.db, &user.id).await?;
     let (user_id, role_id) = narrowing(&mut tx, params.user.as_deref(), params.role.as_deref()).await?;
+    // Не подготовленный: после пяти страниц на соединении база взяла бы общий план, а он на
+    // десятках тысяч пользователей перебирает всех на каждое назначение (20 с вместо 0,1 с).
     let mut rows: Vec<Value> = sqlx::query_scalar(
         "WITH page AS (
              SELECT * FROM (
@@ -289,6 +288,7 @@ pub async fn list(
            LEFT JOIN crm.app_user c ON c.id = p.created_by_id
           ORDER BY p.user_id, p.role_id",
     )
+    .persistent(false)
     .bind(&user_id)
     .bind(&role_id)
     .bind(after.map(|a| a.0))
@@ -349,6 +349,7 @@ pub async fn history(
            LEFT JOIN crm.app_user c ON c.id = h.created_by_id
           ORDER BY h.id DESC",
     )
+    .persistent(false)
     .bind(&user_id)
     .bind(&role_id)
     .bind(params.before)

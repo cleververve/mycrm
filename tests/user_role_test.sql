@@ -31,6 +31,7 @@ DECLARE
     v_c     text;
     v_d     text;
     v_hint  text;
+    v_event bigint;
 BEGIN
     PERFORM set_config('crm.user_id', crm.system_user_id(), true);
     INSERT INTO crm.role (name) VALUES ('A') RETURNING id INTO v_a;
@@ -78,6 +79,9 @@ BEGIN
     DROP TRIGGER swap_role ON crm.app_user;
     ASSERT (SELECT role_id FROM crm.app_user WHERE id = v_alice) = v_d, 'the trigger changed the role';
     ASSERT pg_temp.extra(v_alice) = 'A', 'a role set by a BEFORE trigger left the list';
+    ASSERT EXISTS (SELECT 1 FROM crm.role_assignment_history
+                    WHERE user_id = v_alice AND role_id = v_d AND event = 'assigned' AND is_main),
+        'and is in the history (0037)';
 
     -- Пользователь в корзине и вернувшийся сохраняет назначения.
     PERFORM crm.delete_record(v_bob);
@@ -87,8 +91,17 @@ BEGIN
 
     -- Окончательно удалённые пользователь и роль уносят свои строки; назначивший —
     -- оставляет строки без автора.
+    -- Событие, которое вёл Carl, — снятие роли у Alice.
+    PERFORM set_config('crm.user_id', v_carl, true);
+    DELETE FROM crm.user_role WHERE user_id = v_alice AND role_id = v_a;
+    PERFORM set_config('crm.user_id', crm.system_user_id(), true);
+    INSERT INTO crm.user_role (user_id, role_id) VALUES (v_alice, v_a);
+    SELECT id INTO v_event FROM crm.role_assignment_history WHERE created_by_id = v_carl;
+    ASSERT v_event IS NOT NULL, 'the author is recorded';
     PERFORM crm.delete_record(v_carl);
     PERFORM crm.purge_record(v_carl);
+    ASSERT (SELECT created_by_id IS NULL AND event = 'unassigned' FROM crm.role_assignment_history WHERE id = v_event),
+        'the event stays without its author';
     ASSERT (SELECT count(*) FROM crm.user_role WHERE created_by_id IS NOT NULL) = 0, 'the purged author is gone';
     ASSERT pg_temp.extra(v_bob) = 'B', 'the rows stay';
     PERFORM crm.delete_record(v_bob);
@@ -97,7 +110,7 @@ BEGIN
     PERFORM crm.delete_record(v_a);
     PERFORM crm.purge_record(v_a);
     ASSERT pg_temp.extra(v_alice) = '', 'a purged role leaves no assignments';
-    -- И свою историю назначений (0037); без автора остаётся история, которую вёл ушедший.
+    -- И свою историю назначений (0037).
     ASSERT NOT EXISTS (SELECT 1 FROM crm.role_assignment_history WHERE user_id IN (v_bob, v_carl) OR role_id = v_a),
         'a purged user and role leave no history';
     ASSERT EXISTS (SELECT 1 FROM crm.role_assignment_history WHERE user_id = v_alice), 'the history of others stays';
