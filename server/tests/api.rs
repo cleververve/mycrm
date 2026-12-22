@@ -12884,3 +12884,252 @@ async fn view_warnings_take_the_same_number_of_queries(db: PgPool) {
     queries().await;
     assert_eq!(SKIPPED.get(), 4);
 }
+
+/// Массовое назначение (`POST /api/role-assignments`) от root: исход каждой строки —
+/// `result` либо код ошибки с полем, `invalid_reference:user`.
+async fn bulk_roles(u: &Users, action: &str, pairs: &[(&str, &str)]) -> Vec<String> {
+    let assignments: Vec<Value> = pairs.iter().map(|(user, role)| json!({ "user": user, "role": role })).collect();
+    let body = json!({ "action": action, "assignments": assignments });
+    let answer = u.ok("root", "POST", "role-assignments", Some(body)).await;
+    answer["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| match r["result"].as_str() {
+            Some(result) => result.to_string(),
+            None => format!("{}:{}", r["error"]["code"].as_str().unwrap(), r["error"]["field"].as_str().unwrap()),
+        })
+        .collect()
+}
+
+/// События истории назначений, новые сверху: `+Роль`, `-Роль`, у основной — `+Роль*`;
+/// перед ними пользователь, после — автор: `dana +Sales* by root`.
+async fn role_events(u: &Users, query: &str) -> Vec<String> {
+    let answer = u.ok("root", "GET", &format!("role-assignments/history{query}"), None).await;
+    answer["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let text = |key: &str| e[key].as_str().unwrap_or("?").to_string();
+            let sign = match e["event"].as_str().unwrap() {
+                "assigned" => '+',
+                "unassigned" => '-',
+                other => panic!("{other}"),
+            };
+            let main = if e["main"] == true { "*" } else { "" };
+            format!("{} {sign}{}{main} by {}", text("username"), text("role_name"), text("created_by_name"))
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn roles_are_assigned_and_taken_away_in_bulk(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "lee", "kim"]).await;
+    let sales = u.create("root", "role", json!({ "name": "Sales" })).await;
+    let support = u.create("root", "role", json!({ "name": "Support" })).await;
+    let main = u.create("root", "role", json!({ "name": "Main" })).await;
+    let binned = u.create("root", "role", json!({ "name": "Binned" })).await;
+    for _ in 0..2 {
+        u.create("root", "role", json!({ "name": "Twin" })).await;
+    }
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["kim"]), Some(json!({ "role_id": main }))).await;
+    assert_eq!(bulk_roles(&u, "assign", &[("lee", &binned)]).await, ["assigned"]);
+    as_system(&db, "UPDATE crm.role SET is_deleted = true WHERE id = $1", &binned).await;
+    let system = system_user(&db).await;
+
+    // Логин и Id, название и Id; негодные строки остальным не мешают, повтор строки — не ошибка.
+    let dana = u.ids["dana"].clone();
+    let rows = [
+        (" DANA ", "sales"), (dana.as_str(), sales.as_str()), ("lee", support.as_str()), ("nobody", "Sales"), ("dana", "Nothing"),
+        ("dana", "Twin"), ("dana", binned.as_str()), ("dana", "Binned"), ("kim", "Main"), (system.as_str(), "Sales"), ("", "Sales"),
+    ];
+    assert_eq!(
+        bulk_roles(&u, "assign", &rows).await,
+        [
+            "assigned", "unchanged", "assigned", "invalid_reference:user", "invalid_reference:role",
+            "ambiguous_reference:role", "invalid_reference:role", "invalid_reference:role", "unchanged",
+            "invalid_value:user", "invalid_reference:user",
+        ]
+    );
+    assert_eq!(extra_roles(&u, "dana").await, ["Sales"]);
+    assert_eq!(extra_roles(&u, "lee").await, ["Binned", "Support"]);
+    assert_eq!(extra_roles(&u, "kim").await, Vec::<String>::new());
+    let answer = u.ok("root", "GET", &format!("users/{dana}/roles"), None).await;
+    assert_eq!(answer["roles"][0]["created_by_id"], json!(u.ids["root"]));
+
+    // Снять: роль из корзины — по Id; которой нет — без изменений; основную — нельзя.
+    let rows = [("lee", binned.as_str()), ("lee", "Sales"), ("dana", "Sales"), ("dana", "Sales"), ("kim", "Main"), ("kim", "Twin")];
+    assert_eq!(
+        bulk_roles(&u, "unassign", &rows).await,
+        ["unassigned", "unchanged", "unassigned", "unchanged", "invalid_value:role", "ambiguous_reference:role"]
+    );
+    assert_eq!(extra_roles(&u, "dana").await, Vec::<String>::new());
+    assert_eq!(extra_roles(&u, "lee").await, ["Support"], "roles not named in the request stay");
+
+    // Пользователь из корзины не находится ни по логину, ни по Id.
+    u.ok("root", "DELETE", &format!("records/app_user/{dana}"), None).await;
+    assert_eq!(bulk_roles(&u, "assign", &[("dana", "Sales"), (&dana, "Sales")]).await, ["invalid_reference:user"; 2]);
+
+    // Запрос целиком.
+    let one = json!({ "user": "lee", "role": "Sales" });
+    let body = |count: usize| Some(json!({ "action": "assign", "assignments": vec![one.clone(); count] }));
+    u.refused("root", "POST", "role-assignments", body(0), "invalid_body").await;
+    u.refused("root", "POST", "role-assignments", body(201), "invalid_body").await;
+    u.ok("root", "POST", "role-assignments", body(200)).await;
+    u.refused("root", "POST", "role-assignments", Some(json!({ "action": "drop", "assignments": [one] })), "invalid_body").await;
+    u.refused("kim", "POST", "role-assignments", body(1), "forbidden").await;
+    u.refused("kim", "GET", "role-assignments", None, "forbidden").await;
+    u.refused("kim", "GET", "role-assignments/history", None, "forbidden").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn role_assignments_are_exported_in_pages(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "lee"]).await;
+    let sales = u.create("root", "role", json!({ "name": "Sales" })).await;
+    let support = u.create("root", "role", json!({ "name": "Support" })).await;
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["dana"]), Some(json!({ "role_id": sales }))).await;
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["lee"]), Some(json!({ "role_id": null }))).await;
+    bulk_roles(&u, "assign", &[("dana", "Support"), ("lee", "Support"), ("lee", "Sales")]).await;
+    let text = |a: &Value| {
+        format!("{}:{}{}", a["username"].as_str().unwrap(), a["role_name"].as_str().unwrap(), if a["main"] == true { "*" } else { "" })
+    };
+    // Страницы по одной строке складываются в тот же перечень, что один запрос.
+    let page = async |query: &str| {
+        let answer = u.ok("root", "GET", &format!("role-assignments?{query}"), None).await;
+        let rows: Vec<Value> = answer["assignments"].as_array().unwrap().clone();
+        (rows, answer["next"].clone())
+    };
+    let sorted = |rows: &[Value]| {
+        let mut rows: Vec<String> = rows.iter().map(text).collect();
+        rows.sort();
+        rows
+    };
+    for (query, expected) in [
+        ("role=sales", vec!["dana:Sales*", "lee:Sales"]),
+        ("role=support", vec!["dana:Support", "lee:Support"]),
+        ("user=DANA", vec!["dana:Sales*", "dana:Support"]),
+        ("user=lee&role=Support", vec!["lee:Support"]),
+    ] {
+        let (rows, next) = page(query).await;
+        assert_eq!((sorted(&rows), next), (expected.iter().map(|s| s.to_string()).collect(), Value::Null), "{query}");
+    }
+    let (all, _) = page("").await;
+    let (mut paged, mut after) = (Vec::new(), String::new());
+    loop {
+        let (rows, next) = page(&format!("limit=1{after}")).await;
+        assert_eq!(rows.len(), 1);
+        paged.extend(rows);
+        match next.as_str() {
+            Some(next) => after = format!("&after={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(paged, all);
+    assert!(sorted(&all).contains(&"root:Standard User*".to_string()), "{:?}", sorted(&all));
+
+    let (rows, _) = page("user=lee&role=Sales").await;
+    assert_eq!(
+        (&rows[0]["created_by_name"], &rows[0]["role_id"], &rows[0]["user_id"], &rows[0]["role_deleted"]),
+        (&json!("root"), &json!(sales), &json!(u.ids["lee"]), &json!(false))
+    );
+    // Опечатка в отборе — отказ, а не пустой перечень.
+    assert_eq!(u.refused("root", "GET", "role-assignments?user=nobody", None, "invalid_reference").await, "user");
+    assert_eq!(u.refused("root", "GET", "role-assignments?role=Nothing", None, "invalid_reference").await, "role");
+    assert_eq!(u.refused("root", "GET", "role-assignments?after=junk", None, "invalid_parameter").await, "after");
+    u.refused("root", "GET", "role-assignments?limit=1001", None, "invalid_parameter").await;
+    // Пользователя из корзины в перечне нет.
+    u.ok("root", "DELETE", &format!("records/app_user/{}", u.ids["lee"]), None).await;
+    let (rows, _) = page(&format!("role={support}")).await;
+    assert_eq!(sorted(&rows), ["dana:Support"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn role_history_tells_who_gave_and_took_every_role(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "lee"]).await;
+    let sales = u.create("root", "role", json!({ "name": "Sales" })).await;
+    let support = u.create("root", "role", json!({ "name": "Support" })).await;
+    let set_main = async |role: Value| {
+        u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["dana"]), Some(json!({ "role_id": role }))).await;
+    };
+    add_role(&u, "dana", &sales).await;
+    add_role(&u, "dana", &sales).await;
+    remove_role(&u, "dana", &sales).await;
+    bulk_roles(&u, "assign", &[("dana", "Support"), ("lee", "Support"), ("lee", "Support")]).await;
+    // Дополнительная роль стала основной: ушла из одного перечня, пришла в другой.
+    set_main(json!(support)).await;
+    set_main(json!(support)).await;
+    set_main(Value::Null).await;
+    // Правка других полей событий не даёт.
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["dana"]), Some(json!({ "email": "d@example.com" }))).await;
+
+    let mut dana = role_events(&u, "?user=dana").await;
+    // Порядок событий одного сохранения не обещан.
+    dana[1..4].sort();
+    assert_eq!(
+        dana,
+        [
+            "dana -Support* by root",
+            "dana +Support* by root", "dana -Standard User* by root", "dana -Support by root",
+            "dana +Support by root", "dana -Sales by root", "dana +Sales by root",
+            "dana +Standard User* by System",
+        ]
+    );
+    assert_eq!(role_events(&u, "?role=Support&user=lee").await, ["lee +Support by root"]);
+    assert_eq!(role_events(&u, "?role=Sales").await, ["dana -Sales by root", "dana +Sales by root"]);
+
+    // Страницы и отказы.
+    let first = u.ok("root", "GET", "role-assignments/history?role=Sales&limit=1", None).await;
+    let next = first["next"].as_i64().unwrap();
+    let second = u.ok("root", "GET", &format!("role-assignments/history?role=Sales&limit=1&before={next}"), None).await;
+    assert_eq!((&second["events"][0]["event"], &second["next"]), (&json!("assigned"), &Value::Null));
+    assert_eq!(u.refused("root", "GET", "role-assignments/history?user=nobody", None, "invalid_reference").await, "user");
+    // История переживает корзину: спросить о таких — по Id.
+    u.ok("root", "DELETE", &format!("records/role/{sales}"), None).await;
+    assert_eq!(role_events(&u, &format!("?role={sales}")).await.len(), 2);
+}
+
+/// Массовый запрос ждёт строку пользователя и роль, а два встречных не ловят взаимоблокировку.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn bulk_role_changes_take_turns(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root", "dana", "lee"]).await);
+    let sales = u.create("root", "role", json!({ "name": "Sales" })).await;
+    let dana = u.ids["dana"].clone();
+    let send = |users: [&'static str; 2]| {
+        let u = u.clone();
+        tokio::spawn(async move { bulk_roles(&u, "assign", &[(users[0], "Sales"), (users[1], "Sales")]).await })
+    };
+    // Пока запрос ждёт, роль становится основной.
+    let mut tx = lock_record(&db, &u, "root", "app_user", &dana).await;
+    sqlx::query("UPDATE crm.app_user SET role_id = $1 WHERE id = $2").bind(&sales).bind(&dana).execute(&mut *tx).await.unwrap();
+    let task = send(["lee", "dana"]);
+    wait_for_lock(&db, &task).await;
+    tx.commit().await.unwrap();
+    assert_eq!(task.await.unwrap(), ["assigned", "unchanged"]);
+    assert_eq!(assignment_rows(&db, &dana).await, 0);
+    u.ok("root", "PATCH", &format!("records/app_user/{dana}"), Some(json!({ "role_id": null }))).await;
+    remove_role(&u, "lee", &sales).await;
+
+    // Пока запрос ждёт, роль уходит в корзину.
+    let mut tx = lock_record(&db, &u, "root", "role", &sales).await;
+    sqlx::query("SELECT crm.delete_record($1)").bind(&sales).execute(&mut *tx).await.unwrap();
+    let task = send(["dana", "lee"]);
+    wait_for_lock(&db, &task).await;
+    tx.commit().await.unwrap();
+    assert_eq!(task.await.unwrap(), ["invalid_reference:role"; 2]);
+    assert_eq!(assignment_rows(&db, &sales).await, 0);
+
+    // Встречный порядок людей: запрос, ждущий первого по Id, второго ещё не держит.
+    let (first, second) = if u.ids["dana"] < u.ids["lee"] { ("dana", "lee") } else { ("lee", "dana") };
+    let first_id = u.ids[first].clone();
+    let mut tx = lock_record(&db, &u, "root", "app_user", &first_id).await;
+    let task = send([second, first]);
+    wait_for_lock(&db, &task).await;
+    sqlx::query("SELECT 1 FROM crm.app_user WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
+        .bind(&u.ids[second])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    task.await.unwrap();
+}

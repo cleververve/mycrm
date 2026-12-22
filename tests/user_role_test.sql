@@ -97,6 +97,10 @@ BEGIN
     PERFORM crm.delete_record(v_a);
     PERFORM crm.purge_record(v_a);
     ASSERT pg_temp.extra(v_alice) = '', 'a purged role leaves no assignments';
+    -- И свою историю назначений (0037); без автора остаётся история, которую вёл ушедший.
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.role_assignment_history WHERE user_id IN (v_bob, v_carl) OR role_id = v_a),
+        'a purged user and role leave no history';
+    ASSERT EXISTS (SELECT 1 FROM crm.role_assignment_history WHERE user_id = v_alice), 'the history of others stays';
 
     -- Роль из корзины основной не ставится ни новой строке, ни правкой; та, что
     -- уже стоит, правке остальных полей не мешает.
