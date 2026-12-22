@@ -125,8 +125,8 @@ description: Куда и как встраивать новую функцию m
   (`fields`: `none` — удаляет строку, `read`/`edit` — upsert) и только НАЗВАННЫЕ права на объекты
   (`permissions: {account: {delete: false}}`); снять право — назвать его с `false`. В тестах точный набор прав
   роли ставит `set_rights(&u, &role, …)`; голый `PUT` прежних прав не снимает. Клиент шлёт только изменённое (`rolePermissionsInput(loaded, rights)`,
-  `web/src/lib/access.ts`); отказ `unknown_field`/`validation_failed`/`not_found` с `field` — карточка устарела, карточка
-  перечитывает его и переносит правки (`rebaseRights`: отдельное право на объект и уровень поля — из правки, только если
+  `web/src/lib/access.ts`); отказ `unknown_field`/`validation_failed`/`not_found` с `field` — карточка устарела: она
+  перечитывает права и переносит правки (`rebaseRights`: отдельное право на объект и уровень поля — из правки, только если
   администратор их менял).
 - Снятие обязательности (0032): `crm.field.was_configurable` — поле хоть раз было настраиваемым (ставит триггер
   `field_was_configurable`, назад не снимается); такое поле возвращается с теми строками прав, что были, а
@@ -177,7 +177,8 @@ description: Куда и как встраивать новую функцию m
 ## Миграции и поля
 
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
-  `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `field_blockers` — 0022, `tg_before_delete` — 0030, `drop_field` — 0030,
+  `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `field_blockers` — 0022, `tg_before_delete` — 0030, `drop_field` — 0030, `drop_object` — 0035 (сначала блокирует строку объекта: порядок тот же, что у
+  сохранения прав, — объект, затем поля),
   `tg_field_not_required` — 0032,
   `page_condition_fields` — 0023, `register_object` — 0024 (ставит на новую таблицу и индекс поиска),
   `tg_relationship_join_layout` и `set_field_history` — 0026 (пределы страницы: 50 списков, 20 вкладок —

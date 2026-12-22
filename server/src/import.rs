@@ -503,10 +503,13 @@ async fn find_by_key(conn: &mut PgConnection, ctx: &Context<'_>, key: &str, valu
     };
     let readable = access.condition(&obj.name, Action::Read);
     let sql = format!(
-        "SELECT t.id::text, t.is_deleted, coalesce(({readable}) AND CASE WHEN t.is_deleted THEN {} ELSE {} END, false)
+        "SELECT t.id::text, t.is_deleted, coalesce(({readable}) AND CASE
+                    WHEN t.is_deleted THEN {} AND NOT EXISTS (SELECT 1 FROM crm.cascade_delete x WHERE x.record_id = t.id)
+                    ELSE {} END, false)
            FROM {} t WHERE {} LIMIT 1",
-        // Корзина показывает то, что пользователь вправе удалить (`recycle_bin.rs`).
-        if access.can(&obj.name, Action::Delete) { access.condition(&obj.name, Action::Delete) } else { "false".into() },
+        // Как в самой корзине (`recycle_bin.rs`): записи, которые пользователь вправе удалить,
+        // кроме ушедших вслед за главной — их по отдельности ни видно, ни вернуть.
+        access.condition(&obj.name, Action::Delete),
         access.condition(&obj.name, Action::Edit),
         obj.table(),
         key_matches(key, &field.field_type, 1)

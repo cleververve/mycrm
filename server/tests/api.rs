@@ -12417,6 +12417,10 @@ async fn saving_a_role_changes_only_the_named_object_rights(db: PgPool) {
     let (_, answer) = u.call("root", "PUT", &path, put(json!({ "account": { "read": false } }))).await;
     assert_eq!(answer, refused("account: \"view_all\" needs \"read\""));
     assert_eq!(u.ok("root", "GET", &path, None).await, before);
+    // Объекты идут по имени: Account к отказу на Contact уже записан — и откатывается.
+    let half = put(json!({ "account": { "view_all": false }, "contact": { "edit": false } }));
+    assert_eq!(u.refused("root", "PUT", &path, half, "validation_failed").await, "contact");
+    assert_eq!(u.ok("root", "GET", &path, None).await, before);
     u.refused("root", "PUT", &path, put(json!({ "account": { "nope": true } })), "invalid_body").await;
 
     // Сняты все права — строки нет.
@@ -12471,13 +12475,122 @@ async fn saving_a_role_waits_for_a_field_or_an_object_being_deleted(db: PgPool) 
         tx.commit().await.unwrap();
         let (_, _, answer) = task.await.unwrap();
         assert_eq!((&answer["error"]["code"], &answer["error"]["field"]), (&json!(code), &json!(name)), "{answer}");
-    }
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.field_permission WHERE role_id = $1")
+        // Вместе с отказом не сохранилось и остальное: ни право на `qty`, ни на объект.
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM crm.field_permission WHERE role_id = $1)
+                  + (SELECT count(*) FROM crm.object_permission WHERE role_id = $1)",
+        )
         .bind(&role)
         .fetch_one(&db)
         .await
         .unwrap();
-    assert_eq!(rows, 0);
+        assert_eq!(rows, 0);
+    }
+}
+
+/// Удаление объекта и сохранение прав на его поля не блокируют друг друга намертво (0035):
+/// удаление, остановленное на строке поля, уже держит строку объекта, и сохранение ждёт на ней.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn saving_field_rights_does_not_deadlock_with_deleting_the_object(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let role = u.create("root", "role", json!({ "name": "Racing" })).await;
+    let send = |method: &'static str, uri: String, body: Option<Value>| {
+        let (app, cookie) = (u.app.clone(), u.cookies["root"].clone());
+        tokio::spawn(async move { call_with(&app, method, &uri, body, &[("cookie", &cookie)]).await })
+    };
+    let waiting = |count: i64| {
+        let db = &db;
+        async move {
+            for _ in 0..2_000 {
+                let now: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(db)
+                .await
+                .unwrap();
+                if now >= count {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("{count} requests do not wait for a lock");
+        }
+    };
+    // Поле `code` создано последним: `qty` удаление к остановке уже удалило.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.field WHERE object_rel = 'crm.gizmo'::regclass AND column_name = 'code' FOR KEY SHARE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let deleted = send("DELETE", "/api/objects/gizmo".into(), None);
+    waiting(1).await;
+    let body = json!({ "permissions": { "gizmo": { "read": true } }, "fields": { "gizmo": { "qty": "read" } } });
+    let saved = send("PUT", format!("/api/roles/{role}/permissions"), Some(body));
+    waiting(2).await;
+    tx.commit().await.unwrap();
+    assert_eq!(deleted.await.unwrap().0, StatusCode::NO_CONTENT);
+    let (status, _, answer) = saved.await.unwrap();
+    assert_eq!((status, &answer["error"]["field"]), (StatusCode::NOT_FOUND, &json!("gizmo")), "{answer}");
+}
+
+/// Правки одной роли идут по очереди (MC-20): вторая накладывается на итог первой, а не на
+/// права, прочитанные до него.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn saving_a_role_waits_for_another_save_of_it(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let role = role_with(&u, "Shared", json!({ "account": full() })).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.role WHERE id = $1 FOR NO KEY UPDATE").bind(&role).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE crm.object_permission SET can_create = false WHERE role_id = $1")
+        .bind(&role)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let task = {
+        let (app, cookie) = (u.app.clone(), u.cookies["root"].clone());
+        let uri = format!("/api/roles/{role}/permissions");
+        let body = json!({ "permissions": { "account": { "delete": false } } });
+        tokio::spawn(async move { call_with(&app, "PUT", &uri, Some(body), &[("cookie", &cookie)]).await })
+    };
+    wait_for_lock(&db, &task).await;
+    tx.commit().await.unwrap();
+    let (_, _, answer) = task.await.unwrap();
+    let account = &answer["permissions"]["account"];
+    assert_eq!((&account["create"], &account["delete"], &account["edit"]), (&json!(false), &json!(false), &json!(true)), "{answer}");
+}
+
+/// Импорт по ключу записи, ушедшей в корзину вслед за главной (MC-20): в самой корзине её нет
+/// и по отдельности не вернуть, поэтому ответ о корзине не говорит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_by_key_does_not_name_the_bin_for_a_record_deleted_with_its_master(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "part", "label": "Part" }))).await;
+    for field in [
+        json!({ "name": "account_id", "type": "masterdetail", "label": "Account", "references": "account" }),
+        json!({ "name": "code", "type": "text", "label": "Code", "length": 9 }),
+    ] {
+        u.ok("root", "POST", "objects/part/fields", Some(field)).await;
+    }
+    u.ok("root", "PATCH", "objects/part/fields/code", Some(json!({ "external_id": true }))).await;
+    u.give_role("dana", "Parts", json!({ "part": full(), "account": { "read": true, "edit": true } })).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    for code in ["P-1", "P-2"] {
+        u.create("root", "part", json!({ "name": code, "code": code, "account_id": acme })).await;
+    }
+    let rows = json!([{ "code": "P-1", "name": "x" }, { "code": "P-2", "name": "x" }]);
+    // Удалена сама — в корзине видна.
+    let alone: String = sqlx::query_scalar("SELECT id::text FROM crm.part WHERE code = 'P-1'").fetch_one(&db).await.unwrap();
+    u.ok("root", "DELETE", &format!("records/part/{alone}"), None).await;
+    u.ok("root", "DELETE", &format!("records/account/{acme}"), None).await;
+    u.ok("root", "POST", &format!("records/account/{acme}/undelete"), None).await;
+    let results = import_by_key(&u, "dana", "part", "code", rows.clone()).await;
+    assert_eq!(row_error(&results[0]), ("deleted_record", "code"));
+    assert_eq!(results[1]["action"], "updated", "{results:?}");
+    // Ушла с главной — нет.
+    u.ok("root", "DELETE", &format!("records/account/{acme}"), None).await;
+    let results = import_by_key(&u, "dana", "part", "code", rows).await;
+    assert_eq!(row_error(&results[1]), ("forbidden", "code"));
 }
 
 /// Импорт по ключу, который роль правит (MC-20): о корзине узнаёт только тот, кому запись в
@@ -12560,6 +12673,7 @@ async fn view_warnings_take_the_same_number_of_queries(db: PgPool) {
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
     thread_local!(static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    thread_local!(static SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
     /// Считает запросы, о которых пишет в журнал sqlx, — каждому потоку свои: тест целиком идёт
     /// в одном (`sqlx::test`). Подписчик общий на процесс: действующий в одном потоке терял
@@ -12569,6 +12683,9 @@ async fn view_warnings_take_the_same_number_of_queries(db: PgPool) {
         fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
             if event.metadata().target() == "sqlx::query" {
                 QUERIES.set(QUERIES.get() + 1);
+            }
+            if event.metadata().target() == "mycrm_server::source" {
+                SKIPPED.set(SKIPPED.get() + 1);
             }
         }
     }
@@ -12603,4 +12720,17 @@ async fn view_warnings_take_the_same_number_of_queries(db: PgPool) {
     assert_eq!((one.0, six.0), (1, 6));
     assert!(one.1 > 3, "queries are counted: {}", one.1);
     assert_eq!(one.1, six.1);
+
+    // Путь, который больше не подключить, предупреждений не даёт, но остаётся в журнале:
+    // условие, колонки (за пропавшей ссылкой и без неё) и сортировка — по записи на каждый.
+    assert_eq!(SKIPPED.get(), 0);
+    sqlx::query(
+        r#"UPDATE crm.list_view SET sort = '-gone_id.name', columns = '{name,gone,account_id.gone}',
+                  filter = '{"conditions": [{"field": "gone_id.name", "op": "not_empty"}]}' WHERE label = 'One'"#,
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    queries().await;
+    assert_eq!(SKIPPED.get(), 4);
 }

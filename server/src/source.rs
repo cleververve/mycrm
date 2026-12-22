@@ -117,6 +117,9 @@ impl<'a> Source<'a> {
                 return Err(e);
             }
             tracing::warn!(object = %self.obj.name, path, error = %e.message, "a list view path cannot be read");
+        } else if !sort && self.column(path).is_none() {
+            // `connect` о неизвестном пути молчит: о нём говорит тот, кто берёт колонку.
+            tracing::warn!(object = %self.obj.name, path, error = "unknown field", "a list view path cannot be read");
         }
         Ok(self
             .related
