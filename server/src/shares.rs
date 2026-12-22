@@ -52,8 +52,10 @@ const SHARE_JOINS: &str = "LEFT JOIN crm.app_user u ON u.id = s.user_id
 const RECIPIENT: &str = "coalesce(s.user_id, s.role_id)";
 
 /// Порядок получателей: по названию без учёта регистра (пользователи и роли
-/// вперемешку), затем по Id — у перечня записи и в обзоре объекта.
-const RECIPIENT_ORDER: &str = "lower(coalesce(u.name, r.name)), coalesce(s.user_id, s.role_id)";
+/// вперемешку), затем по Id — у перечня записи и в обзоре объекта. Сравнение побайтное
+/// (`COLLATE "C"`): тем же порядком клиент ставит новую строку (`compareRows`), а
+/// правила сортировки базы ему неизвестны.
+const RECIPIENT_ORDER: &str = "lower(coalesce(u.name, r.name)) COLLATE \"C\", coalesce(s.user_id, s.role_id)";
 
 /// Есть ли роль с таким Id (в том числе в корзине) и в корзине ли она: Id получателя
 /// в пути — Id пользователя или роли, вид определяет база.
@@ -377,7 +379,7 @@ pub async fn of_object(
                                  FROM (SELECT k.*
                                          FROM (SELECT q.record_id, coalesce(q.user_id, q.role_id) AS recipient_id,
                                                       lower(t.name) AS record_name_key,
-                                                      lower(coalesce(u.name, r.name)) AS recipient_name_key
+                                                      lower(coalesce(u.name, r.name)) COLLATE \"C\" AS recipient_name_key
                                                  FROM crm.record_share q
                                                  LEFT JOIN {table} t ON t.id = q.record_id
                                                  LEFT JOIN crm.app_user u ON u.id = q.user_id

@@ -102,6 +102,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/auth/password", post(auth::change_password))
         .route("/api/users/{id}/password", put(auth::set_user_password))
         .route("/api/users/{id}/roles", get(user_roles::list_roles))
+        .route("/api/users/{id}/access", get(user_roles::object_rights))
+        .route("/api/users/{id}/access/{object}", get(user_roles::field_rights))
         .route("/api/users/{id}/shares", get(shares::of_user))
         .route("/api/users/{id}/roles/{role_id}", put(user_roles::put).delete(user_roles::delete))
         .route("/api/roles/{id}/users", get(user_roles::list_users))

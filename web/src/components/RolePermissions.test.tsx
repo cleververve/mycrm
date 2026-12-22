@@ -233,3 +233,17 @@ describe('RolePermissions: saving', () => {
     expect(saves()[1]).toEqual({ permissions: LOADED.permissions, fields: { account: { rating: 'read' } } });
   });
 });
+
+describe('RolePermissions: Edit of a field the role cannot use', () => {
+  it('follows the object permissions chosen on the card', async () => {
+    mocks.rolePermissions.mockResolvedValue(LOADED);
+    await open();
+    expect(screen.queryByText(/^Edit (applies|has no effect)/)).toBeNull();
+    check('Accounts: Create');
+    expect(screen.getByText(/^Edit applies to existing records only/)).toBeTruthy();
+    check('Accounts: Edit');
+    expect(screen.getByText(/^Edit has no effect/)).toBeTruthy();
+    // Подсказка, а не запрет: настройку можно подготовить заранее.
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Accounts › Fax: Edit' }).disabled).toBe(false);
+  });
+});

@@ -215,7 +215,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
     return (
       <div className="page narrow">
         <ImportHeader describe={describe} back={back} />
-        <p className="empty">Your role does not allow you to create or change {describe.label} records.</p>
+        <p className="empty">Your roles do not allow you to create or change {describe.label} records.</p>
       </div>
     );
   }
@@ -292,7 +292,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                   disabled={running || !create}
                   onChange={() => chooseMode('insert')}
                 />
-                Create new records{!create && ' — your role does not allow it'}
+                Create new records{!create && ' — your roles do not allow it'}
               </label>
               <label className="choice">
                 <input

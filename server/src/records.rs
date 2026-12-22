@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use sqlx::Acquire;
 use sqlx::{AssertSqlSafe, PgConnection};
 
-use crate::access::{Access, Action, FieldAccess, ROLE_OBJECT, Shared, USER_OBJECT};
+use crate::access::{Access, Action, ROLE_OBJECT, Saving, Shared, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
@@ -36,7 +36,7 @@ const MAX_LIMIT: i64 = 500;
 /// читает, — только для чтения. Без него — по природе поля (то, что поставили триггеры).
 pub(crate) fn writable_columns(
     obj: &ObjectMeta,
-    access: Option<&Access>,
+    rights: Option<(&Access, Saving)>,
     body: &Value,
 ) -> Result<Vec<String>, ApiError> {
     let map = body
@@ -44,16 +44,20 @@ pub(crate) fn writable_columns(
         .ok_or_else(|| ApiError::bad_request("invalid_body", "request body must be a JSON object"))?;
     let mut columns = Vec::with_capacity(map.len());
     for key in map.keys() {
-        let level = access.map_or(FieldAccess::Edit, |a| a.field_access(&obj.name, key));
-        let field = obj.field(key).filter(|_| level != FieldAccess::None).ok_or_else(|| {
+        let hidden = rights.is_some_and(|(access, _)| access.field_hidden(&obj.name, key));
+        let field = obj.field(key).filter(|_| !hidden).ok_or_else(|| {
             ApiError::bad_request("unknown_field", format!("unknown field \"{key}\"")).with_field(key)
         })?;
-        if field.read_only || level == FieldAccess::Read {
-            return Err(ApiError::bad_request(
-                "read_only_field",
-                format!("field \"{key}\" is read-only"),
-            )
-            .with_field(key));
+        let writable = |saving| rights.is_none_or(|(access, _)| access.field_writable(&obj.name, key, saving));
+        if field.read_only || rights.is_some_and(|(_, saving)| !writable(saving)) {
+            // Роли могут давать поле только в новых записях или только в существующих.
+            let place = match rights {
+                Some((_, Saving::New)) if !field.read_only && writable(Saving::Existing) => " in new records",
+                Some((_, Saving::Existing)) if !field.read_only && writable(Saving::New) => " in existing records",
+                _ => "",
+            };
+            return Err(ApiError::bad_request("read_only_field", format!("field \"{key}\" is read-only{place}"))
+                .with_field(key));
         }
         columns.push(quote_ident(&field.name));
     }

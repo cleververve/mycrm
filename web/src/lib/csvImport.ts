@@ -65,9 +65,13 @@ export function externalIdFields(describe: ObjectDescribe): FieldMeta[] {
   return detailFields(describe).filter((f) => f.external_id);
 }
 
-/** Ключ `key` роль только читает: строка, чей ключ не нашёл записи, её не создаст. */
+/**
+ * Ключ `key` в новой записи роли задать не дают: строка, чей ключ не нашёл записи, её не создаст.
+ * Кто записей не создаёт вовсе, тому откажет само это право — как и на сервере (`import.rs`).
+ */
 function readOnlyKey(describe: ObjectDescribe, key: string | null): FieldMeta | undefined {
-  return key === null ? undefined : externalIdFields(describe).find((f) => f.name === key && f.read_only);
+  const closed = (f: FieldMeta) => f.read_only || (f.read_only_on === 'create' && describe.permissions.create);
+  return key === null ? undefined : externalIdFields(describe).find((f) => f.name === key && closed(f));
 }
 
 /**
@@ -78,11 +82,13 @@ const matchesById = (mode: ImportMode, key: string | null) => mode === 'upsert' 
 
 /**
  * Поля, куда идут колонки: доступные для записи и выбранный ключ, даже если роль его
- * только читает, — по его колонке запись ищется, а не пишется.
+ * только читает, — по его колонке запись ищется, а не пишется. Поле, доступное лишь в
+ * существующих записях, в режиме создания не предлагается; во втором режиме решает строка.
  */
 function importFields(describe: ObjectDescribe, mode: ImportMode, key: string | null): FieldMeta[] {
   const byKey = mode === 'upsert' ? readOnlyKey(describe, key)?.name : undefined;
-  return detailFields(describe).filter((f) => !f.read_only || f.name === byKey);
+  const closed = (f: FieldMeta) => f.read_only || (mode === 'insert' && f.read_only_on === 'create');
+  return detailFields(describe).filter((f) => !closed(f) || f.name === byKey);
 }
 
 /** Что можно выбрать для колонки: поля, доступные для записи, ключ поиска и Id во втором режиме без ключа. */
@@ -91,7 +97,17 @@ export function importTargets(
   mode: ImportMode,
   key: string | null,
 ): { value: string; label: string }[] {
-  const fields = importFields(describe, mode, key).map((f) => ({ value: f.name, label: f.label }));
+  // Когда строки и создают, и правят, видно, в каких из них поле подействует; ключ только ищет.
+  const place = (f: FieldMeta) =>
+    f.read_only_on === undefined ||
+    f.name === key ||
+    mode === 'insert' ||
+    !(describe.permissions.create && describe.permissions.edit)
+      ? ''
+      : f.read_only_on === 'create'
+        ? ' (existing records only)'
+        : ' (new records only)';
+  const fields = importFields(describe, mode, key).map((f) => ({ value: f.name, label: `${f.label}${place(f)}` }));
   return matchesById(mode, key) ? [{ value: ID_TARGET, label: 'Id (record to update)' }, ...fields] : fields;
 }
 
@@ -193,7 +209,7 @@ export function keyHint(describe: ObjectDescribe, key: string | null): string | 
   const label = describe.fields.find((f) => f.name === key)?.label ?? key;
   if (!readOnlyKey(describe, key)) return `A row whose ${label} matches a record updates it; other rows create new records.`;
   return (
-    `A row whose ${label} matches a record updates it. Your role cannot set ${label}, so a row whose ${label} ` +
+    `A row whose ${label} matches a record updates it. Your roles cannot set ${label}, so a row whose ${label} ` +
     `matches no record you can edit creates nothing and is reported as an error; a row with an empty ${label} creates a new record.`
   );
 }

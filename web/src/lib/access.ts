@@ -84,6 +84,17 @@ export function withFieldAccess(fields: RoleField[], name: string, column: Field
   return fields.map((f) => (f.name === name ? { ...f, access: toggleFieldAccess(f, column, on) } : f));
 }
 
+/**
+ * Что значит Edit у полей объекта, записи которого роль создаёт или правит не всегда: правку поля
+ * роль даёт только там, где сохраняет запись сама (docs/user-roles.md). `null` — везде.
+ */
+export function fieldEditHint(row: Pick<Permissions, 'create' | 'edit'>, label: string): string | null {
+  if (row.create && row.edit) return null;
+  if (row.create) return `Edit applies to new records only: this role does not edit existing ${label} records.`;
+  if (row.edit) return `Edit applies to existing records only: this role does not create ${label} records.`;
+  return `Edit has no effect: this role neither creates nor edits ${label} records. The setting is kept.`;
+}
+
 /** Поля, к которым относится флажок «все» колонки: Edit — только те, что можно менять. */
 const columnFields = (fields: RoleField[], column: FieldColumn) =>
   column === 'edit' ? fields.filter((f) => !f.read_only) : fields;

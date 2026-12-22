@@ -33,6 +33,8 @@ type Props =
       recordId: string;
       /** Основная роль пользователя: Id и название, если оно известно карточке. */
       mainRole: { id: string; name: string | undefined } | null;
+      /** Роль добавили или сняли: права пользователя изменились. */
+      onChange?: () => void;
     }
   | {
       /** Карточка роли: панель «Users». */
@@ -40,8 +42,8 @@ type Props =
       recordId: string;
     };
 
-const listOf = (panel: RolesPanel, recordId: string, signal: AbortSignal) =>
-  panel === 'user' ? api.listUserRoles(recordId, signal) : api.listRoleUsers(recordId, signal);
+const listOf = (panel: RolesPanel, recordId: string, signal: AbortSignal, page: { offset: number; limit: number }) =>
+  panel === 'user' ? api.listUserRoles(recordId, signal) : api.listRoleUsers(recordId, page, signal);
 
 /**
  * Дополнительные роли (docs/user-roles.md): панель «Roles» карточки пользователя или «Users»
@@ -50,16 +52,15 @@ const listOf = (panel: RolesPanel, recordId: string, signal: AbortSignal) =>
 export function RoleAssignments(props: Props) {
   const { panel, recordId } = props;
   const mainRole = props.panel === 'user' ? props.mainRole : null;
+  const onChange = props.panel === 'user' ? props.onChange : undefined;
   const texts = ROLES_PANELS[panel];
   const { me } = useObjects();
-  const { list, loadError, error, pending, run, focus, headingRef, addButton, ids } = useAssignmentList(
-    `${panel}/${recordId}`,
-    (signal) => listOf(panel, recordId, signal),
-  );
+  const shape = ROLE_ROWS[panel];
+  const { list, total, hasMore, more, showMore, moreButton, loadError, error, pending, run, focus, headingRef, addButton, ids } =
+    useAssignmentList(`${panel}/${recordId}`, (signal, page) => listOf(panel, recordId, signal, page), shape);
   const [chosenId, setChosenId] = useState('');
   const [chosenName, setChosenName] = useState('');
 
-  const shape = ROLE_ROWS[panel];
   const rows = list ?? [];
   const mainRoleId = mainRole?.id ?? null;
 
@@ -70,6 +71,8 @@ export function RoleAssignments(props: Props) {
       await api.unassignRole(a.user_id, a.role_id);
       return (current) => withoutRow(shape, current, key);
     });
+    // Перечитывание — тоже повод: роль уже сняли в другом месте.
+    if (outcome !== 'show') onChange?.();
     focus(focusAfterAction('remove', outcome, key, neighbour));
   };
 
@@ -82,6 +85,7 @@ export function RoleAssignments(props: Props) {
     if (outcome === 'ok') {
       setChosenId('');
       setChosenName('');
+      onChange?.();
     }
     focus(focusAfterAction('add', outcome, chosenId, null));
   };
@@ -104,7 +108,7 @@ export function RoleAssignments(props: Props) {
               'None'
             ) : mainRole.name === undefined ? (
               // Названия нет, если роль лежит в корзине.
-              <span className="hint">{mainRole.id}</span>
+              <span className="hint">{mainRole.id} in recycle bin</span>
             ) : (
               <Link to={`/o/${ROLE_OBJECT}/${mainRole.id}`}>{mainRole.name}</Link>
             )}{' '}
@@ -140,7 +144,16 @@ export function RoleAssignments(props: Props) {
                   return (
                     <tr key={key}>
                       <td>
-                        <Link to={`/o/${texts.rowObject}/${key}`}>{name}</Link>
+                        {panel === 'user' && a.role_deleted ? (
+                          // Ссылка вела бы на «не найдено».
+                          <>
+                            {name} <span className="hint">in recycle bin</span>
+                          </>
+                        ) : (
+                          <Link id={ids.row(key)} to={`/o/${texts.rowObject}/${key}`}>
+                            {name}
+                          </Link>
+                        )}
                       </td>
                       {panel === 'role' && <td>{assignedLabel(a)}</td>}
                       <td>
@@ -216,6 +229,22 @@ export function RoleAssignments(props: Props) {
               )}
             </tfoot>
           </table>
+        )}
+        <ErrorBanner error={more.error} />
+        {hasMore && (
+          <p className="hint">
+            Showing {rows.length} of {total}.{' '}
+            <button
+              type="button"
+              className="link"
+              ref={moreButton}
+              disabled={more.busy}
+              onClick={showMore}
+              onKeyDown={ignoreKeyRepeat}
+            >
+              {more.busy ? 'Loading…' : 'Show more'}
+            </button>
+          </p>
         )}
       </section>
     </>

@@ -10,7 +10,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use sqlx::postgres::PgDatabaseError;
 
-use crate::access::{Access, Action, FieldAccess, add_owner_field};
+use crate::access::{Access, Action, Saving, add_owner_field};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::{AppState, begin_as};
@@ -108,7 +108,9 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 /// свой ключ записи (`docs/import-by-key.md`). `permissions` — права того, кто спрашивает;
 /// связи с объектами, которые ему не видны, в описание не попадают. Описание —
 /// глазами спрашивающего (`docs/field-permissions.md`): скрытых от него полей нет,
-/// поля, которые он только читает, — `read_only`, а связи, чьё поле-ссылка у
+/// поля, которые он только читает, — `read_only`, поля, которые он вправе задать лишь в
+/// существующих или лишь в новых записях, — с ключом `read_only_on` (`"create"` или
+/// `"edit"`: где поле только для чтения; у остальных полей ключа нет), а связи, чьё поле-ссылка у
 /// дочернего объекта от него скрыто, не попадают в `child_relationships`.
 pub async fn describe(
     conn: &mut PgConnection,
@@ -220,8 +222,14 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
             if rollup_hidden {
                 field["rollup"] = Value::Null;
             }
-            if access.field_access(name, field["name"].as_str().unwrap_or_default()) == FieldAccess::Read {
-                field["read_only"] = true.into();
+            // Роли могут давать поле только в новых записях или только в существующих.
+            let writable = |saving| access.field_writable(name, field["name"].as_str().unwrap_or_default(), saving);
+            match (writable(Saving::New), writable(Saving::Existing)) {
+                (true, true) => {}
+                (false, false) => field["read_only"] = true.into(),
+                _ if field["read_only"] == true => {}
+                (true, false) => field["read_only_on"] = "edit".into(),
+                (false, true) => field["read_only_on"] = "create".into(),
             }
         }
     }

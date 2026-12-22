@@ -289,3 +289,24 @@ describe('RecordList: a sort through an object the user cannot read is replaced 
     expect(exportQueries()).toEqual([expect.objectContaining({ sort: 'name' })]);
   });
 });
+
+describe('RecordList: cells of fields the roles open in new or in existing records only', () => {
+  it('edits only what can be changed in an existing record', async () => {
+    mocks.describe.mockImplementation(async (name: string) =>
+      name === 'account'
+        ? ACCOUNT
+        : {
+            ...CONTACT,
+            fields: CONTACT.fields.map((f) =>
+              f.name === 'phone' ? { ...f, read_only_on: 'edit' } : f.name === 'account_id' ? { ...f, read_only_on: 'create' } : f,
+            ),
+          },
+    );
+    mocks.listViews.mockResolvedValue([]);
+    const router = createMemoryRouter([{ path: '/o/:object', element: <RecordList /> }], { initialEntries: ['/o/contact'] });
+    render(<RouterProvider router={router} />);
+    await listShown();
+    expect(screen.getByRole('button', { name: 'Edit Account' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Edit phone' })).toBeNull();
+  });
+});

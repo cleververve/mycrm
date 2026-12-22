@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 
-use crate::access::{Access, Action, USER_OBJECT};
+use crate::access::{Access, Action, Saving, USER_OBJECT, is_admin_object};
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
@@ -67,6 +67,8 @@ struct ImportField {
     #[serde(rename = "type")]
     field_type: String,
     read_only: bool,
+    /// Поле только для чтения лишь в новых (`create`) или лишь в существующих (`edit`) записях.
+    read_only_on: Option<String>,
     length: Option<i64>,
     precision: Option<i64>,
     scale: Option<i64>,
@@ -74,6 +76,17 @@ struct ImportField {
     controlling_field: Option<String>,
     picklist_values: Option<Vec<PicklistValue>>,
     dependencies: Option<picklists::Dependencies>,
+}
+
+impl ImportField {
+    /// Вправе ли пользователь задать поле в новой (`Saving::New`) или существующей записи.
+    fn writable(&self, saving: Saving) -> bool {
+        let closed_on = match saving {
+            Saving::New => "create",
+            Saving::Existing => "edit",
+        };
+        !self.read_only && self.read_only_on.as_deref() != Some(closed_on)
+    }
 }
 
 struct Context<'a> {
@@ -88,7 +101,7 @@ struct Context<'a> {
     time_zone: String,
     /// Поле-ключ, по которому ищется запись строки (`upsert` с `key`).
     key: Option<String>,
-    /// Ключ роль только читает: строка, чей ключ не нашёл записи, её не создаёт.
+    /// Ключ в новой записи роли задать не дают: строка, чей ключ не нашёл записи, её не создаёт.
     read_only_key: bool,
     /// Найденные по ключу или названию записи: (объект, текст в нижнем регистре) → Id.
     names: HashMap<(String, String), String>,
@@ -141,14 +154,22 @@ pub async fn import(
         )
         .with_field("key"));
     }
-    // Ключ, который роль только читает, — способ найти запись, а не правка: его колонка запросу
-    // не отказывает, но строка, не нашедшая записи, её не создаёт (`prepare_row`). Поле только для
-    // чтения по природе ключом не бывает (`field_external_id_check`, 0027).
-    let read_only_key = body
-        .key
-        .as_deref()
-        .filter(|key| fields.get(*key).is_some_and(|f| f.read_only) && obj.field(key).is_some_and(|f| !f.read_only));
-    check_columns(&body.rows, &fields, mode, read_only_key)?;
+    // Ни одна строка не может быть сохранена по правам ролей на объект: отказ — каждой строке,
+    // а не колонкам, которые из-за тех же прав стали только для чтения.
+    let denied = denied_rows(&access, &obj.name, mode);
+    // Ключ, который роли не дают задать новой записи, — способ найти запись, а не правка: его
+    // колонка запросу не отказывает, но строка, не нашедшая записи, её не создаёт (`prepare_row`).
+    // У пользователя без права Create, который ключ правит, такую строку останавливает само это
+    // право. Поле только для чтения по природе ключом не бывает (`field_external_id_check`, 0027).
+    let read_only_key = body.key.as_deref().filter(|key| {
+        let writable = |saving| fields.get(*key).is_some_and(|f| f.writable(saving));
+        !writable(Saving::New) && (access.can(&obj.name, Action::Create) || !writable(Saving::Existing))
+    });
+    check_columns(&body.rows, &obj, &fields, mode, read_only_key, denied.is_some())?;
+    if let Some(error) = denied {
+        let results = vec![row_error(&error); body.rows.len()];
+        return Ok(Json(json!({ "results": results })));
+    }
     let read_only_key = read_only_key.is_some();
 
     // Смены руководителей идут под одной блокировкой; импорт берёт её заранее, до блокировок строк.
@@ -231,6 +252,25 @@ pub async fn import(
     Ok(Json(json!({ "results": results })))
 }
 
+/// Отказ всем строкам импорта, если роли не дают нужных прав на объект: создавать — в
+/// режиме `insert`, ни создавать, ни править — в `upsert`. `None` — часть строк сохранить
+/// можно, и права проверяются у каждой.
+fn denied_rows(access: &Access, object: &str, mode: Mode) -> Option<ApiError> {
+    let error = access.require(object, Action::Create).err()?;
+    if mode == Mode::Insert {
+        return Some(error);
+    }
+    if access.can(object, Action::Edit) {
+        return None;
+    }
+    // У пользователей и ролей текст один — нужны права администратора.
+    if is_admin_object(object) {
+        return Some(error);
+    }
+    let label = access.label(object);
+    Some(ApiError::forbidden(format!("your roles do not allow you to create or edit {label} records")))
+}
+
 /// Как ссылку или название сравнивают при поиске записи: без регистра и пробелов по краям.
 fn reference_forms(text: &str) -> Vec<String> {
     let text = unescape_formula(text.trim());
@@ -310,13 +350,18 @@ enum Prepared {
 }
 
 /// Колонки, куда писать нельзя, и значения не текстом — ошибка сопоставления
-/// или клиента, а не данных: отказ всему запросу. Колонка `read_only_key` — ключ, который
-/// роль только читает, — не отказ: по ней запись ищется, а не пишется.
+/// или клиента, а не данных: отказ всему запросу. Поле, доступное лишь в новых или лишь в
+/// существующих записях, при `upsert` не отказ: решает строка. Колонка `read_only_key` —
+/// ключ, который роли не дают задать новой записи, — не отказ: по ней запись ищется.
+/// `denied` — строкам и так откажут по правам на объект: здесь отказывает только поле,
+/// которое не меняет никто.
 fn check_columns(
     rows: &[Map<String, Value>],
+    obj: &ObjectMeta,
     fields: &HashMap<String, ImportField>,
     mode: Mode,
     read_only_key: Option<&str>,
+    denied: bool,
 ) -> Result<(), ApiError> {
     for (key, value) in rows.iter().flatten() {
         cell(value, key)?;
@@ -326,7 +371,12 @@ fn check_columns(
         let field = fields.get(key).ok_or_else(|| {
             ApiError::bad_request("unknown_field", format!("unknown field \"{key}\"")).with_field(key)
         })?;
-        if field.read_only && read_only_key != Some(key.as_str()) {
+        let writable = if denied {
+            obj.field(key).is_some_and(|f| !f.read_only)
+        } else {
+            field.writable(Saving::New) || (mode == Mode::Upsert && field.writable(Saving::Existing))
+        };
+        if !writable && read_only_key != Some(key.as_str()) {
             return Err(ApiError::bad_request("read_only_field", format!("field \"{key}\" is read-only")).with_field(key));
         }
     }
@@ -415,7 +465,7 @@ fn create_row(ctx: &Context<'_>, values: Map<String, Value>) -> Result<Prepared,
     // Умолчания пиклистов, которых нет в строке, ставит не база, а форма новой записи —
     // импорт ставит их по общему с пачкой правилу (`crate::picklists`): кандидаты — пиклисты,
     // которые пользователь видит и вправе менять; управляющее поле, скрытое от него, неизвестно.
-    let candidates = ctx.fields.values().filter(|f| !f.read_only).map(|f| f.name.as_str());
+    let candidates = ctx.fields.values().filter(|f| f.writable(Saving::New)).map(|f| f.name.as_str());
     ctx.picklists.add_defaults(&mut body, candidates, |name| ctx.fields.contains_key(name));
     check_dependencies(ctx, &body, None)?;
     Ok(Prepared::Save(Entry { id: None, body }))
@@ -427,7 +477,7 @@ fn key_matches(column: &str, field_type: &str, n: usize) -> String {
     crate::records::key_equals(field_type, &format!("t.{}", quote_ident(column)), &format!("${n}::{cast}"))
 }
 
-/// Ошибка строки при поиске по ключу, который роль только читает: записи, которую она вправе
+/// Ошибка строки при поиске по ключу, который роли не дают задать новой записи: записи, которую она вправе
 /// править, нет, а создать запись с ключом она не может. Одна и та же для записи, которой нет,
 /// которую роли не видно, которую она не вправе править и которая в корзине: иначе ответ
 /// раскрыл бы, есть ли запись с таким ключом (создать её роль не может, довод про уникальный

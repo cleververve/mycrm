@@ -111,7 +111,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
           <h2 id={ids.title} ref={headingRef} tabIndex={-1}>
             Sharing
           </h2>
-          <button type="button" className="button" aria-label="Close sharing" onClick={onClose}>
+          <button type="button" className="button" aria-label="Close sharing" onClick={onClose} onKeyDown={ignoreKeyRepeat}>
             Close
           </button>
         </div>

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { FieldMeta, FieldType, ObjectDescribe, RecordData } from '../api';
 import {
+  describeFor,
   allowedPicklistValues,
   applyChange,
   buildPayload,
@@ -480,5 +481,23 @@ describe('checkbox defaults', () => {
     // Значение существующей записи умолчанием не подменяется.
     const record = { id: '01t000000000001AAA', name: 'Old', is_active: false } as RecordData;
     expect(initialFormValues(product, record).is_active).toBe(false);
+  });
+});
+
+describe('describeFor', () => {
+  it('makes a field read-only in the kind of save the roles do not open it for', () => {
+    const limited: ObjectDescribe = {
+      ...item,
+      fields: [
+        field('code', 'text', { read_only_on: 'edit' }),
+        field('note', 'text', { read_only_on: 'create' }),
+        field('phone', 'text', {}),
+      ],
+    };
+    const writable = (saving: 'create' | 'edit') => editableFields(describeFor(limited, saving)).map((f) => f.name);
+    expect(writable('create')).toEqual(['code', 'phone']);
+    expect(writable('edit')).toEqual(['note', 'phone']);
+    // Менять нечего — то же описание: по нему кэшируются поля ячеек списка.
+    expect(describeFor(item, 'edit')).toBe(item);
   });
 });

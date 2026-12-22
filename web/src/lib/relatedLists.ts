@@ -6,7 +6,7 @@
 // стандартной странице — все связи объекта со стандартными колонками.
 
 import type { ChildRelationship, FieldMeta, ObjectDescribe, ObjectInfo, RelatedListItem } from '../api';
-import { USER_OBJECT } from './access';
+import { ROLE_OBJECT, USER_OBJECT } from './access';
 import { availableListFields, isReference, relatedListFields } from './fields';
 import { canSort } from './relatedFields';
 
@@ -37,10 +37,14 @@ export function standardList(relationship: Relationship): RelatedListItem {
 
 /**
  * Стандартный набор: все связи объекта. У пользователя списков нет: на него
- * ссылается владелец почти каждой записи.
+ * ссылается владелец почти каждой записи. `usersPanel` — под страницей роли стоит панель
+ * «Users» (её видит администратор): список пользователей по основной роли повторял бы её.
  */
-export function standardLists(describe: ObjectDescribe): RelatedListItem[] {
-  return describe.name === USER_OBJECT ? [] : describe.child_relationships.map(standardList);
+export function standardLists(describe: ObjectDescribe, usersPanel = false): RelatedListItem[] {
+  if (describe.name === USER_OBJECT) return [];
+  const repeated = (r: ObjectDescribe['child_relationships'][number]) =>
+    usersPanel && describe.name === ROLE_OBJECT && r.object === USER_OBJECT && r.field === 'role_id';
+  return describe.child_relationships.filter((r) => !repeated(r)).map(standardList);
 }
 
 /**

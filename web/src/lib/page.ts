@@ -118,9 +118,12 @@ export const asListBlock = (item: RelatedListItem): RelatedListBlock => ({
  * списками. Списков нет (у пользователя или у объекта без связей) — нет и Related.
  * Если у объекта отслеживается хоть одно поле, после списков стоит History: на
  * вкладке Related, а без неё — в конце `main`, как его ставит на сохранённую
- * форму сервер (`crm.set_field_history`).
+ * форму сервер (`crm.set_field_history`). `usersPanel` — см. `standardLists`.
  */
-export function standardPage(describe: ObjectDescribe): RecordPageLayout {
+export function standardPage(
+  describe: ObjectDescribe,
+  usersPanel = false,
+): RecordPageLayout {
   const tabs: PageTab[] = [
     {
       id: "details",
@@ -129,7 +132,7 @@ export function standardPage(describe: ObjectDescribe): RecordPageLayout {
       blocks: defaultLayout(describe).sections.map(asSectionBlock),
     },
   ];
-  const lists = standardLists(describe);
+  const lists = standardLists(describe, usersPanel);
   const history = tracksHistory(describe.fields) ? [newHistoryBlock()] : [];
   if (lists.length > 0)
     tabs.push({

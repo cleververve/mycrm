@@ -537,6 +537,16 @@ table.plain .check {
   margin: 6px 0 0;
 }
 
+/* Обзор итоговых прав на карточке пользователя: поля объекта — вложенной таблицей под его строкой. */
+.user-rights .rights-fields-row > td {
+  padding: 4px 10px 12px 28px;
+  background: var(--bg);
+}
+
+.user-rights .rights-fields-row .hint {
+  margin: 6px 0 0;
+}
+
 :is(.field, table.plain) :is(input[type='text'], input[type='password'], input[type='date'], input[type='datetime-local'], input:not([type]), select, textarea),
 .search {
   width: 100%;

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { CurrentUser, FieldAccess, FieldMeta, ObjectInfo, Permissions, RoleField } from '../api';
 import {
+  fieldEditHint,
   PERMISSIONS,
   SHARING_OPTIONS,
   columnState,
@@ -291,5 +292,14 @@ describe('field permissions of a role', () => {
       expect(rebased.permissions).toEqual({ account: { ...READ, edit: true }, lead: { ...READ, delete: true } });
       expect(rightsChanged(fresh, rebased)).toBe(true);
     });
+  });
+});
+
+describe('fieldEditHint', () => {
+  it('says where Edit of a field does not work', () => {
+    expect(fieldEditHint({ create: true, edit: true }, 'Account')).toBeNull();
+    expect(fieldEditHint({ create: true, edit: false }, 'Account')).toMatch(/new records only.*existing Account/);
+    expect(fieldEditHint({ create: false, edit: true }, 'Account')).toMatch(/existing records only.*not create Account/);
+    expect(fieldEditHint({ create: false, edit: false }, 'Account')).toMatch(/no effect.*neither creates nor edits Account/);
   });
 });

@@ -49,7 +49,10 @@ export function RelatedList({ item, describe, record }: Props) {
   // Ссылку, которую заполняет система, пользователь при создании не выбирает.
   // Дочернюю запись master-detail добавляет тот, кто может менять главную.
   const canAdd =
-    child.permissions.create && fieldMeta?.read_only === false && (relationship?.type === 'lookup' || parentEditable);
+    child.permissions.create &&
+    fieldMeta?.read_only === false &&
+    fieldMeta.read_only_on !== 'create' &&
+    (relationship?.type === 'lookup' || parentEditable);
 
   return (
     <section className="card related-list" data-related={`${object}.${field}`}>

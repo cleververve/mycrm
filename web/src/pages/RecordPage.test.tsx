@@ -5,7 +5,7 @@
 // И обзора «Shared records»: только администратору, на карточке пользователя в просмотре (MC-18).
 // И уведомления о сохранённой записи, которая пользователю больше не доступна (MC-18).
 // Сервер подменён на уровне модуля `../api`.
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -20,6 +20,12 @@ const mocks = vi.hoisted(() => ({
   listShares: vi.fn(),
   listUserRoles: vi.fn(),
   listUserShares: vi.fn(),
+  assignRole: vi.fn(),
+  unassignRole: vi.fn(),
+  userRights: vi.fn(),
+  listRoleUsers: vi.fn(),
+  rolePermissions: vi.fn(),
+  listRecords: vi.fn(),
   createRecord: vi.fn(),
   updateRecord: vi.fn(),
 }));
@@ -35,6 +41,12 @@ vi.mock('../api', async (importOriginal) => ({
     listShares: mocks.listShares,
     listUserRoles: mocks.listUserRoles,
     listUserShares: mocks.listUserShares,
+    assignRole: mocks.assignRole,
+    unassignRole: mocks.unassignRole,
+    userRights: mocks.userRights,
+    listRoleUsers: mocks.listRoleUsers,
+    rolePermissions: mocks.rolePermissions,
+    listRecords: mocks.listRecords,
     createRecord: mocks.createRecord,
     updateRecord: mocks.updateRecord,
   },
@@ -130,6 +142,7 @@ function choices(label: string): string[] {
 
 beforeEach(() => {
   mocks.names.mockResolvedValue({});
+  mocks.userRights.mockResolvedValue({ is_admin: false, roles: [], objects: {} });
 });
 
 afterEach(() => {
@@ -210,9 +223,11 @@ describe('RecordPage: the Shared records overview', () => {
     expect(section.classList.contains('user-shares')).toBe(true);
     expect(await within(section).findByText('No records are shared with this user.')).toBeTruthy();
     expect(mocks.listUserShares).toHaveBeenCalledWith(USER_ID, { offset: 0, limit: 50 }, expect.any(AbortSignal));
-    // Сразу после панели «Roles».
+    // Сразу после панели «Roles» и обзора прав, которые эти роли дают.
     const roles = screen.getByRole('heading', { name: 'Roles' }).closest('section')!;
-    expect(roles.nextElementSibling).toBe(section);
+    const rights = screen.getByRole('heading', { name: 'Effective permissions' }).closest('section')!;
+    expect(roles.nextElementSibling).toBe(rights);
+    expect(rights.nextElementSibling).toBe(section);
   });
 
   it('is not shown to a user who is not an administrator', async () => {
@@ -220,6 +235,7 @@ describe('RecordPage: the Shared records overview', () => {
     expect(screen.getByRole('heading', { name: 'Eve' })).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'Shared records' })).toBeNull();
     expect(mocks.listUserShares).not.toHaveBeenCalled();
+    expect(mocks.userRights).not.toHaveBeenCalled();
   });
 
   it('is not shown on a record of another object', async () => {
@@ -295,5 +311,117 @@ describe('RecordPage: a saved record the user can no longer see', () => {
   it('says nothing about a new owner of a new record the user still owns', async () => {
     const notice = await saveAs(null, 'Depot', { id: 'R2', name: 'Depot', owner_id: ME.id, _access: GONE });
     expect(notice).toBe(`Depot was saved. ${NO_LONGER}`);
+  });
+});
+
+describe('RecordPage: fields the roles open in new or in existing records only', () => {
+  function limited(): ObjectDescribe {
+    const described = item(false);
+    return {
+      ...described,
+      fields: [
+        ...described.fields,
+        field('code', 'text', { label: 'Code', read_only_on: 'edit' }),
+        field('note', 'text', { label: 'Note', read_only_on: 'create' }),
+      ],
+    };
+  }
+
+  it('offers in an edit form only what can be changed in an existing record', async () => {
+    await editRecord(limited(), { ...RECORD, code: 'c1', note: 'n1' });
+    expect(await screen.findByLabelText('Note')).toBeTruthy();
+    expect(screen.queryByLabelText('Code')).toBeNull();
+  });
+
+  it('offers in a new form only what can be set in a new record', async () => {
+    mocks.describe.mockResolvedValue(limited());
+    mocks.getLayout.mockResolvedValue(null);
+    const router = createMemoryRouter([{ path: '/o/:object/new', element: <RecordPage /> }], { initialEntries: ['/o/item/new'] });
+    render(<RouterProvider router={router} />);
+    expect(await screen.findByLabelText('Code')).toBeTruthy();
+    expect(screen.queryByLabelText('Note')).toBeNull();
+  });
+});
+
+describe('RecordPage: roles', () => {
+  const named = (name: string, label: string, extra: Partial<ObjectDescribe> = {}): ObjectDescribe => ({
+    ...item(false),
+    name,
+    label,
+    fields: [field('id', 'id', { system: true, read_only: true }), field('name', 'text', { label: 'Name' })],
+    ...extra,
+  });
+  function openCard(object: ObjectDescribe, record: RecordData) {
+    mocks.describe.mockImplementation(async (name: string) => (name === object.name ? object : named(name, 'User')));
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue(record);
+    const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], {
+      initialEntries: [`/o/${object.name}/${record.id}?tab=related`],
+    });
+    render(<RouterProvider router={router} />);
+  }
+
+  it('reads the effective permissions again after a role was removed on the card', async () => {
+    ME.is_admin = true;
+    mocks.listUserShares.mockResolvedValue({ shares: [], total: 0 });
+    mocks.listRecords.mockResolvedValue({ records: [], total: 0, limit: 8, offset: 0 });
+    mocks.listUserRoles.mockResolvedValue([
+      { user_id: 'U2', user_name: 'Bob', role_id: 'R7', role_name: 'Sales', role_deleted: false, main: false, created_by_id: null, created_by_name: null, created_date: null },
+    ]);
+    mocks.unassignRole.mockResolvedValue(undefined);
+    openCard(named('app_user', 'User'), { ...RECORD, id: 'U2' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove Sales' }));
+    await waitFor(() => expect(mocks.userRights).toHaveBeenCalledTimes(2));
+    expect(mocks.userRights).toHaveBeenLastCalledWith('U2', expect.anything());
+  });
+
+  const ROLE = named('role', 'Role', { child_relationships: [{ object: 'app_user', field: 'role_id', type: 'lookup' }] });
+
+  it('shows the users of a role once to an administrator, and as a related list to others', async () => {
+    mocks.listRoleUsers.mockResolvedValue({ rows: [], total: 0 });
+    mocks.rolePermissions.mockResolvedValue({ permissions: {}, fields: {} });
+    mocks.listRecords.mockResolvedValue({ records: [], total: 0, limit: 10, offset: 0 });
+    ME.is_admin = true;
+    openCard(ROLE, { ...RECORD, id: 'R7' });
+    expect(await screen.findByRole('heading', { name: 'Users' })).toBeTruthy();
+    expect(screen.queryByRole('tab', { name: 'Related' })).toBeNull();
+    cleanup();
+
+    ME.is_admin = false;
+    openCard(ROLE, { ...RECORD, id: 'R7' });
+    expect(await screen.findByRole('tab', { name: 'Related' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Users' })).toBeNull();
+  });
+
+  it.each([
+    [undefined, true],
+    ['edit', true],
+    ['create', false],
+  ] as const)('offers New in a related list only when the link can be set in a new record (%s)', async (read_only_on, offered) => {
+    const parent = named('team', 'Team', { child_relationships: [{ object: 'item', field: 'team_id', type: 'lookup' }] });
+    const child = { ...item(false), fields: [...item(false).fields, field('team_id', 'lookup', { references: 'team', read_only_on })] };
+    mocks.listRecords.mockResolvedValue({ records: [], total: 0, limit: 10, offset: 0 });
+    openCard(parent, { ...RECORD, id: 'T1' });
+    mocks.describe.mockImplementation(async (name: string) => (name === 'team' ? parent : child));
+    await screen.findByText('No records.');
+    expect(screen.queryByRole('link', { name: 'New' }) !== null).toBe(offered);
+  });
+});
+
+describe('RecordPage: a held Enter on Close of the Sharing panel', () => {
+  it('does not open the panel again', async () => {
+    mocks.listShares.mockResolvedValue([]);
+    mocks.describe.mockResolvedValue({ ...item(false), sharing: 'private' });
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue({ ...RECORD, owner_id: 'U1', _access: { read: true, edit: true, delete: false, share: true } });
+    const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: ['/o/item/R1'] });
+    render(<RouterProvider router={router} />);
+    const open = await screen.findByRole('button', { name: 'Sharing' });
+    fireEvent.click(open);
+    fireEvent.click(await screen.findByRole('button', { name: 'Close sharing' }));
+    expect(document.activeElement).toBe(open);
+    // `fireEvent` возвращает `false`, если обработчик отменил действие клавиши: повтор кнопку не нажмёт.
+    expect(fireEvent.keyDown(open, { key: 'Enter', repeat: true })).toBe(false);
+    expect(fireEvent.keyDown(open, { key: 'Enter', repeat: false })).toBe(true);
   });
 });

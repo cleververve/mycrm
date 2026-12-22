@@ -10,14 +10,27 @@ export interface RowShape<T> {
   name: (row: T) => string;
 }
 
+/** Сравнение по кодам символов, как `COLLATE "C"` на сервере (`<` строк сравнивает половины суррогатных пар). */
+function compareCodePoints(a: string, b: string): number {
+  const codes = (text: string) => Array.from(text, (c) => c.codePointAt(0) ?? 0);
+  const other = codes(b);
+  for (const [i, code] of codes(a).entries()) {
+    const diff = code - (other[i] ?? -1);
+    if (diff !== 0) return diff;
+  }
+  return a.length - b.length;
+}
+
 /**
- * Порядок перечня: по названию, как отдаёт сервер; при равных названиях — по ключу, чтобы новая
- * строка вставала всегда на одно и то же место.
+ * Порядок перечня — тот же, что у сервера (`lower(name) COLLATE "C", id`): по названию без учёта
+ * регистра, по кодам символов, при равных названиях — по ключу. Новая строка встаёт туда, где её
+ * покажет и перезагрузка.
  */
 export function compareRows<T>(shape: RowShape<T>, a: T, b: T): number {
-  const ka = shape.key(a);
-  const kb = shape.key(b);
-  return shape.name(a).localeCompare(shape.name(b)) || (ka < kb ? -1 : ka > kb ? 1 : 0);
+  return (
+    compareCodePoints(shape.name(a).toLowerCase(), shape.name(b).toLowerCase()) ||
+    compareCodePoints(shape.key(a), shape.key(b))
+  );
 }
 
 /**
@@ -71,9 +84,11 @@ export type ActionOutcome = 'ok' | 'reload' | 'show';
 
 /**
  * Куда перевести фокус: на Remove строки (`null` — в поиск строки добавления), на кнопку добавления
- * или на выбор уровня строки (`access`, только если фокус за время запроса никуда не перевели).
+ * или на выбор уровня строки. После «Show more» — на ссылку первой догруженной строки (`row`) или,
+ * если догрузка не удалась, обратно на кнопку (`more`). `access`, `row` и `more` — только если фокус за
+ * время запроса никуда не перевели.
  */
-export type FocusTarget = { remove: string | null } | 'add' | { access: string };
+export type FocusTarget = { remove: string | null } | 'add' | 'more' | { access: string } | { row: string };
 
 /**
  * Куда перевести фокус после действия над строкой `key`: нажатая кнопка или выбор на время запроса
@@ -110,4 +125,68 @@ export function loadedListApplies(answeredAtStart: number, answeredNow: number):
  */
 export function ignoreKeyRepeat(event: { key: string; repeat: boolean; preventDefault: () => void }): void {
   if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+}
+
+// --- Страницы перечня -----------------------------------------------------------------------
+
+/** Сколько строк перечня грузится за раз и предел сервера на страницу. */
+export const LIST_PAGE = 50;
+export const LIST_PAGE_MAX = 200;
+
+/** Страница перечня, как её отдаёт сервер. */
+export interface ListPage<T> {
+  rows: T[];
+  total: number;
+}
+
+/**
+ * Показанная часть перечня. Первые `known` строк — начало перечня сервера; за ними могут стоять
+ * добавленные здесь, чьё место — на ещё не загруженных страницах.
+ */
+export interface ShownList<T> {
+  rows: T[];
+  total: number;
+  known: number;
+  /** `offset` следующей страницы. */
+  next: number;
+}
+
+export const firstPage = <T>(page: ListPage<T>): ShownList<T> => ({
+  rows: page.rows,
+  total: page.total,
+  known: page.rows.length,
+  next: page.rows.length,
+});
+
+export const hasMoreRows = <T>(shown: ShownList<T>): boolean => shown.next < shown.total;
+
+/**
+ * Перечень после добавления, правки или снятия строки: вместе со строками сдвигается и место
+ * следующей страницы — иначе после снятия догрузка пропустила бы строку.
+ */
+export function withUpdatedRows<T>(shown: ShownList<T>, rows: T[]): ShownList<T> {
+  const total = shown.total + rows.length - shown.rows.length;
+  if (!hasMoreRows(shown)) return { rows, total, known: rows.length, next: total };
+  if (rows.length === shown.rows.length) return { ...shown, rows };
+  // Последняя строка начала перечня: она на месте — по ней видно, встала ли новая выше.
+  const last = shown.rows[shown.known - 1];
+  const at = last === undefined ? -1 : rows.indexOf(last);
+  const known = at >= 0 ? at + 1 : Math.max(shown.known - 1, 0);
+  return { rows, total, known, next: Math.max(shown.next + known - shown.known, 0) };
+}
+
+/**
+ * Перечень после «Show more»: страница встаёт за началом перечня, добавленные здесь строки — после
+ * неё, если их место ещё дальше. Строка, пришедшая второй раз (перечень сдвинулся), остаётся одна —
+ * на месте, которое дал сервер.
+ */
+export function withNextPage<T>(shape: Pick<RowShape<T>, 'key'>, shown: ShownList<T>, page: ListPage<T>): ShownList<T> {
+  const arrived = new Set(page.rows.map(shape.key));
+  const start = shown.rows.slice(0, shown.known).filter((r) => !arrived.has(shape.key(r)));
+  const next = shown.next + page.rows.length;
+  const known = [...start, ...page.rows];
+  // Пустая страница раньше `total` — перечень убавился: дальше листать нечего.
+  const complete = page.rows.length === 0 || next >= page.total;
+  const later = complete ? [] : shown.rows.slice(shown.known).filter((r) => !arrived.has(shape.key(r)));
+  return { rows: [...known, ...later], total: page.total, known: known.length, next: complete ? page.total : next };
 }

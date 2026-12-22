@@ -80,7 +80,7 @@ describe('ImportPage: a key the role can only read', () => {
       'Create and update records: a row with a matching Ext Id updates that record, ' +
         'a row with an empty Ext Id creates a new record',
     );
-    expect(screen.getByText(/Your role cannot set Ext Id, so a row whose Ext Id matches no record you can edit creates nothing/)).toBeTruthy();
+    expect(screen.getByText(/Your roles cannot set Ext Id, so a row whose Ext Id matches no record you can edit creates nothing/)).toBeTruthy();
     expect(screen.getByText(/a row with an empty Ext Id creates a new record\.$/)).toBeTruthy();
   });
 });

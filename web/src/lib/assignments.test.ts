@@ -4,11 +4,15 @@ import { ApiError, type RecordShare, type ShareAccess } from '../api';
 import {
   afterActionError,
   compareRows,
+  firstPage,
   focusAfterAction,
   focusAfterRemove,
+  hasMoreRows,
   ignoreKeyRepeat,
   loadedListApplies,
+  withNextPage,
   withRow,
+  withUpdatedRows,
   withoutRow,
 } from './assignments';
 import { SHARE_ROWS } from './sharing';
@@ -151,5 +155,79 @@ describe('assignments', () => {
     expect(afterActionError('add', error(404))).toBe('show');
     expect(afterActionError('add', error(400))).toBe('show');
     expect(afterActionError('remove', new TypeError('Failed to fetch'))).toBe('show');
+  });
+});
+
+describe('order of a list', () => {
+  const NAMES = { key: (n: string) => n, name: (n: string) => n };
+  const sorted = (...names: string[]) => [...names].sort((a, b) => compareRows(NAMES, a, b));
+
+  // Порядок `lower(name) COLLATE "C"` на сервере, а не `localeCompare`.
+  it('is that of the server: lower case, then by code points', () => {
+    expect(sorted('émile', 'Zed', '_x', 'b a', 'ba', 'B-c')).toEqual(['_x', 'b a', 'B-c', 'ba', 'Zed', 'émile']);
+    expect(sorted('Яна', 'ёж', 'анна')).toEqual(['анна', 'Яна', 'ёж']);
+    // Суррогатная пара (U+1F600) стоит после U+FF21, хотя её первая половина меньше.
+    expect(sorted('\u{1F600}', '\uFF21')).toEqual(['\uFF21', '\u{1F600}']);
+    expect(sorted('ab', 'a')).toEqual(['a', 'ab']);
+  });
+});
+
+describe('pages of a list', () => {
+  interface Row {
+    id: string;
+  }
+  const ROW = { key: (r: Row) => r.id };
+  const rows = (ids: string): Row[] => [...ids].map((id) => ({ id }));
+  const ids = (list: { rows: Row[] }) => list.rows.map((r) => r.id).join('');
+  const first = (shown: string, total: number) => firstPage({ rows: rows(shown), total });
+
+  it('appends the next page until everything is loaded', () => {
+    const one = first('ab', 5);
+    expect(hasMoreRows(one)).toBe(true);
+    const two = withNextPage(ROW, one, { rows: rows('cd'), total: 5 });
+    expect([ids(two), two.next, hasMoreRows(two)]).toEqual(['abcd', 4, true]);
+    const three = withNextPage(ROW, two, { rows: rows('e'), total: 5 });
+    expect([ids(three), hasMoreRows(three)]).toEqual(['abcde', false]);
+    expect(hasMoreRows(first('ab', 2))).toBe(false);
+  });
+
+  it('moves the place of the next page with the rows above it', () => {
+    const one = first('bd', 6);
+    const removed = withUpdatedRows(one, one.rows.filter((r) => r.id !== 'b'));
+    expect([removed.next, removed.total]).toEqual([1, 5]);
+    // Снята последняя строка начала перечня.
+    const last = withUpdatedRows(one, one.rows.filter((r) => r.id !== 'd'));
+    expect([last.next, last.total]).toEqual([1, 5]);
+    const inserted = withUpdatedRows(one, [one.rows[0]!, { id: 'c' }, one.rows[1]!]);
+    expect([inserted.next, inserted.total]).toEqual([3, 7]);
+    const replaced = withUpdatedRows(one, [{ id: 'b' }, one.rows[1]!]);
+    expect([replaced.next, replaced.total]).toEqual([2, 6]);
+    const none = withUpdatedRows(withUpdatedRows(one, [one.rows[1]!]), []);
+    expect([none.next, none.total, hasMoreRows(none)]).toEqual([0, 4, true]);
+  });
+
+  it('keeps a row added past the loaded part, until the server gives it its place', () => {
+    const one = first('ab', 5);
+    const added = withUpdatedRows(one, [...one.rows, { id: 'y' }]);
+    expect([added.next, added.total]).toEqual([2, 6]);
+    const two = withNextPage(ROW, added, { rows: rows('cd'), total: 6 });
+    expect([ids(two), two.next]).toEqual(['abcdy', 4]);
+    const three = withNextPage(ROW, two, { rows: rows('xy'), total: 6 });
+    expect([ids(three), hasMoreRows(three)]).toEqual(['abcdxy', false]);
+    // Снятая добавленная строка места следующей страницы не сдвигает.
+    expect(withUpdatedRows(added, one.rows).next).toBe(2);
+  });
+
+  it('shows once a row that came twice, and drops an added row the full list no longer has', () => {
+    const one = first('ab', 4);
+    const two = withNextPage(ROW, one, { rows: rows('bc'), total: 5 });
+    expect([ids(two), two.next]).toEqual(['abc', 4]);
+    const added = withUpdatedRows(one, [...one.rows, { id: 'y' }]);
+    expect(ids(withNextPage(ROW, added, { rows: rows('cd'), total: 4 }))).toBe('abcd');
+  });
+
+  it('has nothing more after an empty page', () => {
+    const two = withNextPage(ROW, first('ab', 4), { rows: [], total: 2 });
+    expect([ids(two), hasMoreRows(two)]).toEqual(['ab', false]);
   });
 });

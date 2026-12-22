@@ -32,6 +32,7 @@ import { RelatedList } from "../components/RelatedLists";
 import { RoleAssignments } from "../components/RoleAssignments";
 import { RolePermissions } from "../components/RolePermissions";
 import { SharedRecords } from "../components/SharedRecords";
+import { UserRights } from "../components/UserRights";
 import { useAsync } from "../hooks";
 import {
   ROLE_OBJECT,
@@ -41,9 +42,11 @@ import {
   newRecordPreset,
   withoutOwnAccess,
 } from "../lib/access";
+import { ignoreKeyRepeat } from "../lib/assignments";
 import {
   applyChange,
   buildPayload,
+  describeFor,
   detailObjects,
   formFields,
   initialFormValues,
@@ -91,6 +94,7 @@ interface Loaded {
 export function RecordPage() {
   const { object = "", id } = useParams();
   const [searchParams] = useSearchParams();
+  const isAdmin = useObjects().me?.is_admin === true;
   // Значения новой записи берутся из адреса; открытая вкладка к ним не относится,
   // и её переключение не должно перезагружать форму с уже введённым.
   const presetParams = new URLSearchParams(searchParams);
@@ -98,12 +102,15 @@ export function RecordPage() {
   const query = id ? "" : presetParams.toString();
   const loaded = useAsync<Loaded>(
     async (signal) => {
-      const [describe, saved] = await Promise.all([
+      const [described, saved] = await Promise.all([
         api.describe(object, signal),
         api.getLayout(object, signal),
       ]);
+      // Роли могут давать поле только в новых записях или только в существующих.
+      const describe = describeFor(described, id ? "edit" : "create");
       const page = withoutUnknown(
-        saved?.page ?? standardPage(describe),
+        // Администратору пользователей роли показывает панель «Users» под страницей.
+        saved?.page ?? standardPage(describe, isAdmin),
         describe,
       );
       const record = id ? await api.getRecord(object, id, signal) : null;
@@ -116,7 +123,7 @@ export function RecordPage() {
       const names = await api.names(ids, signal);
       return { describe, page, record, names, preset };
     },
-    [object, id, query],
+    [object, id, query, isAdmin],
   );
 
   if (loaded.error) {
@@ -136,7 +143,7 @@ export function RecordPage() {
       <p className="empty">
         {isAdminObject(object)
           ? `Only an administrator can add a ${name}.`
-          : `Your role does not allow you to create ${describe.label} records.`}
+          : `Your roles do not allow you to create ${describe.label} records.`}
       </p>
     );
   }
@@ -212,6 +219,8 @@ function RecordView({
   const [sharing, setSharing] = useState(false);
   const sharingButton = useRef<HTMLButtonElement>(null);
   const sharingId = useId();
+  /** Сколько раз на этой карточке меняли дополнительные роли: обзор прав перечитывается. */
+  const [rolesVersion, setRolesVersion] = useState(0);
   // Вкладки, которые уже открывали на этой странице записи: их панели остаются
   // смонтированными (скрытыми), и списки на них не грузятся заново при каждом
   // переключении. Другая запись — новый `RecordView` (ключ) и пустой набор.
@@ -677,6 +686,8 @@ function RecordView({
                     aria-expanded={sharing}
                     aria-controls={sharing ? sharingId : undefined}
                     onClick={() => setSharing((open) => !open)}
+                    // Close возвращает фокус сюда: удержанный Enter открыл бы панель снова.
+                    onKeyDown={ignoreKeyRepeat}
                   >
                     Sharing
                   </button>
@@ -751,7 +762,10 @@ function RecordView({
                   panel="user"
                   recordId={record.id}
                   mainRole={mainRoleOf(record, names)}
+                  onChange={() => setRolesVersion((v) => v + 1)}
                 />
+                {/* Что дают все роли вместе и какая роль дала право (MC-19). */}
+                <UserRights userId={record.id} version={rolesVersion} />
                 {/* Что открыто пользователю вручную — только чтение (MC-18). */}
                 <SharedRecords panel="user" userId={record.id} />
               </>

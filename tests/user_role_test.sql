@@ -30,6 +30,7 @@ DECLARE
     v_b     text;
     v_c     text;
     v_d     text;
+    v_hint  text;
 BEGIN
     PERFORM set_config('crm.user_id', crm.system_user_id(), true);
     INSERT INTO crm.role (name) VALUES ('A') RETURNING id INTO v_a;
@@ -96,6 +97,25 @@ BEGIN
     PERFORM crm.delete_record(v_a);
     PERFORM crm.purge_record(v_a);
     ASSERT pg_temp.extra(v_alice) = '', 'a purged role leaves no assignments';
+
+    -- Роль из корзины основной не ставится ни новой строке, ни правкой; та, что
+    -- уже стоит, правке остальных полей не мешает.
+    UPDATE crm.app_user SET role_id = v_c WHERE id = v_alice;
+    UPDATE crm.role SET is_deleted = true WHERE id = v_c;
+    UPDATE crm.app_user SET email = 'b@example.com', role_id = v_c WHERE id = v_alice;
+    UPDATE crm.app_user SET role_id = v_d WHERE id = v_alice;
+    BEGIN
+        UPDATE crm.app_user SET role_id = v_c WHERE id = v_alice;
+        ASSERT false, 'a binned role became the main one';
+    EXCEPTION WHEN raise_exception THEN
+        GET STACKED DIAGNOSTICS v_hint = PG_EXCEPTION_HINT;
+        ASSERT v_hint = 'invalid_reference', v_hint;
+    END;
+    BEGIN
+        INSERT INTO crm.app_user (name, username, role_id) VALUES ('Zoe', 'zoe', v_c);
+        ASSERT false, 'a new user got a binned role';
+    EXCEPTION WHEN raise_exception THEN NULL;
+    END;
     RAISE NOTICE 'ok';
 END;
 $$;

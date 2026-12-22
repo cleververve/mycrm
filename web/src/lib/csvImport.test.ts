@@ -187,7 +187,7 @@ describe('matching by an external ID', () => {
     expect(keyHint(KEYED, null)).toBeNull();
     expect(keyHint(KEYED, 'code')).toBe('A row whose Contact Code matches a record updates it; other rows create new records.');
     expect(keyHint(KEYED, 'legacy_no')).toBe(
-      'A row whose Legacy No matches a record updates it. Your role cannot set Legacy No, so a row whose Legacy No ' +
+      'A row whose Legacy No matches a record updates it. Your roles cannot set Legacy No, so a row whose Legacy No ' +
         'matches no record you can edit creates nothing and is reported as an error; a row with an empty Legacy No creates a new record.',
     );
     // Строка с пустым ключом создаёт запись: предупреждение про обязательные поля остаётся.
@@ -273,5 +273,39 @@ describe('report', () => {
       ['Ann', 'a@x', 'Last Name: bad'],
       ['', 'b@x', 'The row has 3 values, but the header has 2 columns'],
     ]);
+  });
+});
+
+describe('fields the roles open in new or in existing records only', () => {
+  const limited = (create: boolean, edit: boolean) =>
+    ({
+      ...DESCRIBE,
+      permissions: { read: true, create, edit, delete: false, view_all: false, modify_all: false },
+      fields: [
+        ...DESCRIBE.fields,
+        field('fax', 'text', { label: 'Fax', read_only_on: 'edit' }),
+        field('code', 'text', { label: 'Code', read_only_on: 'create', external_id: true }),
+      ],
+    }) as ObjectDescribe;
+  const labels = (describe: ObjectDescribe, mode: 'insert' | 'upsert', key: string | null) =>
+    importTargets(describe, mode, key)
+      .filter((t) => ['fax', 'code'].includes(t.value))
+      .map((t) => t.label);
+
+  it('offers them where they can be saved and says in which rows they work', () => {
+    expect(labels(limited(true, true), 'insert', null)).toEqual(['Fax']);
+    expect(labels(limited(true, true), 'upsert', null)).toEqual(['Fax (new records only)', 'Code (existing records only)']);
+    expect(labels(limited(true, true), 'upsert', 'code')).toEqual(['Fax (new records only)', 'Code']);
+    // Создавать и так нельзя: пояснение у каждого поля ничего не добавило бы.
+    expect(labels(limited(false, true), 'upsert', null)).toEqual(['Fax', 'Code']);
+  });
+
+  it('drops a column of an existing-only field when the mode changes to creating', () => {
+    expect(mappingForMode(['code', 'fax'], 'insert', ['Code', 'Fax'], null, limited(true, true))).toEqual([null, 'fax']);
+  });
+
+  it('warns that a key which cannot be set in a new record creates nothing', () => {
+    expect(keyHint(limited(true, true), 'code')).toMatch(/Your roles cannot set Code/);
+    expect(keyHint(limited(false, true), 'code')).not.toMatch(/cannot set/);
   });
 });

@@ -1,15 +1,30 @@
 import { useEffect, useId, useRef, useState } from 'react';
 
 import {
+  LIST_PAGE,
+  LIST_PAGE_MAX,
   afterActionError,
+  firstPage,
+  hasMoreRows,
   loadedListApplies,
+  withNextPage,
+  withUpdatedRows,
   type ActionOutcome,
   type FocusTarget,
   type ListAction,
+  type ListPage,
+  type RowShape,
+  type ShownList,
 } from './assignments';
 
 /** Перечень после ответа сервера. */
 export type Update<T> = (current: T[]) => T[];
+
+/** Чтение перечня: целиком (строки) или страницей. */
+type Load<T> = (signal: AbortSignal, page: { offset: number; limit: number }) => Promise<T[] | ListPage<T>>;
+
+const asPage = <T>(loaded: T[] | ListPage<T>): ListPage<T> =>
+  Array.isArray(loaded) ? { rows: loaded, total: loaded.length } : loaded;
 
 const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
@@ -20,11 +35,18 @@ export const NEW_ROW = '';
  * Общее у панелей-перечней карточки (lib/assignments.ts): загрузка перечня с защитой от
  * устаревшего ответа, занятые строки, запуск действия над строкой и перевод фокуса после него.
  * `source` — что читается (объект и запись карточки): другое значение — перечень читается заново;
- * `load` читает его и зовётся из эффекта с тем `source`, с каким был передан.
+ * `load` читает его и зовётся из эффекта с тем `source`, с каким был передан. Перечень, который
+ * сервер отдаёт страницами, догружает `showMore`; `shape` узнаёт в нём пришедшую повторно строку.
  */
-export function useAssignmentList<T>(source: string, load: (signal: AbortSignal) => Promise<T[]>) {
-  /** Перечень; `null` — ещё не загружен или не загрузился. */
-  const [list, setList] = useState<T[] | null>(null);
+export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick<RowShape<T>, 'key'>) {
+  /** Показанная часть перечня; `null` — ещё не загружен или не загрузился. */
+  const [shown, setShown] = useState<ShownList<T> | null>(null);
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
+  /** Догрузка «Show more»: идёт ли она и её ошибка. */
+  const [more, setMore] = useState<{ busy: boolean; error: Error | null }>({ busy: false, error: null });
+  const moreRequest = useRef<AbortController | null>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
   const [loadError, setLoadError] = useState<Error | null>(null);
   /** Растёт, когда перечень надо перечитать. */
   const [version, setVersion] = useState(0);
@@ -46,6 +68,8 @@ export function useAssignmentList<T>(source: string, load: (signal: AbortSignal)
     search: `${idBase}-search`,
     problem: `${idBase}-problem`,
     remove: (key: string) => `${idBase}-remove-${key}`,
+    /** Ссылка строки. */
+    row: (key: string) => `${idBase}-row-${key}`,
     /** Выбор уровня строки (панель «Sharing»). */
     access: (key: string) => `${idBase}-access-${key}`,
   };
@@ -59,20 +83,28 @@ export function useAssignmentList<T>(source: string, load: (signal: AbortSignal)
       setVersion((v) => v + 1);
       return true;
     };
-    loadRef.current(controller.signal).then(
+    // Перечитывается столько, сколько было показано (в пределах страницы сервера).
+    const limit = Math.min(Math.max(shownRef.current?.next ?? 0, LIST_PAGE), LIST_PAGE_MAX);
+    loadRef.current(controller.signal, { offset: 0, limit }).then(
       (loaded) => {
         if (controller.signal.aborted || stale()) return;
-        setList(loaded);
+        setShown(firstPage(asPage(loaded)));
         setLoadError(null);
       },
       (e: unknown) => {
         if (controller.signal.aborted || stale()) return;
         // Перечитали, а записи карточки уже нет или она больше не видна — ошибка вместо перечня.
-        setList(null);
+        setShown(null);
         setLoadError(toError(e));
       },
     );
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      // Догрузка прежнего перечня к новому не относится.
+      moreRequest.current?.abort();
+      moreRequest.current = null;
+      setMore({ busy: false, error: null });
+    };
   }, [source, version]);
 
   // Нажатая кнопка (выбор уровня) на время запроса заблокирована или вовсе ушла вместе со строкой,
@@ -82,13 +114,20 @@ export function useAssignmentList<T>(source: string, load: (signal: AbortSignal)
     if (focusTo === null) return;
     setFocusTo(null);
     let first: HTMLElement | null;
+    // Пока шёл запрос, фокус перевели в другое место — там его и оставляем.
+    const now = document.activeElement;
+    const moved = now !== null && now !== document.body && now !== moreButton.current;
     if (focusTo === 'add') {
       first = addButton.current;
+    } else if (focusTo === 'more') {
+      if (moved) return;
+      first = moreButton.current;
     } else if ('access' in focusTo) {
-      // Пока уровень сохранялся, фокус перевели в другое место — там его и оставляем.
-      const now = document.activeElement;
-      if (now !== null && now !== document.body) return;
+      if (moved) return;
       first = document.getElementById(ids.access(focusTo.access));
+    } else if ('row' in focusTo) {
+      if (moved) return;
+      first = document.getElementById(ids.row(focusTo.row));
     } else {
       first = focusTo.remove === null ? null : document.getElementById(ids.remove(focusTo.remove));
     }
@@ -108,7 +147,7 @@ export function useAssignmentList<T>(source: string, load: (signal: AbortSignal)
     try {
       const update = await request();
       answered.current += 1;
-      setList((current) => current && update(current));
+      setShown((current) => current && withUpdatedRows(current, update(current.rows)));
       return 'ok';
     } catch (e) {
       const outcome = afterActionError(action, e);
@@ -124,8 +163,42 @@ export function useAssignmentList<T>(source: string, load: (signal: AbortSignal)
     }
   };
 
+  /** Следующая страница перечня; ответ, обогнанный действием, не применяется и запрашивается снова. */
+  const showMore = async () => {
+    if (moreRequest.current !== null || shownRef.current === null) return;
+    const controller = new AbortController();
+    moreRequest.current = controller;
+    setMore({ busy: true, error: null });
+    try {
+      for (;;) {
+        const since = answered.current;
+        const page = asPage(await loadRef.current(controller.signal, { offset: shownRef.current.next, limit: LIST_PAGE }));
+        if (controller.signal.aborted || shownRef.current === null) return;
+        if (!loadedListApplies(since, answered.current)) continue;
+        const key = shape?.key ?? String;
+        setShown((current) => current && withNextPage({ key }, current, page));
+        setMore({ busy: false, error: null });
+        const [first] = page.rows;
+        setFocusTo(first === undefined ? 'more' : { row: key(first) });
+        return;
+      }
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      setMore({ busy: false, error: toError(e) });
+      setFocusTo('more');
+    } finally {
+      if (moreRequest.current === controller) moreRequest.current = null;
+    }
+  };
+
   return {
-    list,
+    list: shown?.rows ?? null,
+    /** Сколько строк в перечне сервера и есть ли незагруженные. */
+    total: shown?.total ?? 0,
+    hasMore: shown !== null && hasMoreRows(shown),
+    more,
+    showMore: () => void showMore(),
+    moreButton,
     loadError,
     error,
     pending,

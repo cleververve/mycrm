@@ -39,7 +39,14 @@ export interface FieldMeta {
   label: string;
   type: FieldType;
   required: boolean;
+  /** Поле не меняют ни в новых, ни в существующих записях: по природе или по правам ролей. */
   read_only: boolean;
+  /**
+   * Роли дают поле не везде: `create` — только для чтения в новых записях, `edit` — в
+   * существующих. Ключа нет — ограничения нет (или поле `read_only`). Формы читают `read_only`
+   * описания, приведённого к виду сохранения, — `describeFor` в `lib/fields.ts`.
+   */
+  read_only_on?: 'create' | 'edit';
   system: boolean;
   /** Создано в менеджере объектов: можно удалить и менять не только подпись. */
   custom: boolean;
@@ -114,6 +121,8 @@ export interface RoleAssignment {
   user_name: string;
   role_id: string;
   role_name: string;
+  /** Роль лежит в корзине: прав она не даёт, но назначение остаётся. */
+  role_deleted: boolean;
   /** Основная роль пользователя (поле «Role»), а не дополнительная. */
   main: boolean;
   /** Кто назначил роль; `null` у основной или если этого пользователя уже нет. */
@@ -121,6 +130,26 @@ export interface RoleAssignment {
   created_by_name: string | null;
   /** Когда назначили; `null` у основной. */
   created_date: string | null;
+}
+
+/** Что дают пользователю все его роли вместе и какая роль дала каждое право (Id ролей). */
+export interface UserRights {
+  /** Администратору открыто всё, что бы ни давали роли. */
+  is_admin: boolean;
+  /** Действующие роли: основная первой, остальные по названию; ролей из корзины нет. */
+  roles: { id: string; name: string; main: boolean }[];
+  /** Объекты, на которые роли что-то дают. */
+  objects: Record<string, Record<keyof Permissions, string[]>>;
+}
+
+/** Настраиваемое поле объекта: роли, которые дают его видеть, задать в новой записи и править в существующей. */
+export interface UserFieldRights {
+  name: string;
+  label: string;
+  read_only: boolean;
+  read: string[];
+  create: string[];
+  edit: string[];
 }
 
 /** Доступ к записям, которыми владеет другой: скрыты, только чтение, чтение и правка. */
@@ -938,8 +967,18 @@ export const api = {
     request<{ roles: RoleAssignment[] }>('GET', `/users/${enc(user)}/roles`, undefined, signal).then((r) => r.roles),
 
   /** Пользователи роли не из корзины, у кого она основная и у кого дополнительная, по имени. */
-  listRoleUsers: (role: string, signal?: AbortSignal) =>
-    request<{ users: RoleAssignment[] }>('GET', `/roles/${enc(role)}/users`, undefined, signal).then((r) => r.users),
+  listRoleUsers: (role: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
+    request<{ users: RoleAssignment[]; total: number }>('GET', `/roles/${enc(role)}/users?${pageParams(query)}`, undefined, signal).then(
+      (r) => ({ rows: r.users, total: r.total }),
+    ),
+
+  /** Что дают пользователю его роли (только администратору). */
+  userRights: (user: string, signal?: AbortSignal) =>
+    request<UserRights>('GET', `/users/${enc(user)}/access`, undefined, signal),
+
+  /** Какая роль открывает пользователю поля объекта, в порядке описания объекта. */
+  userFieldRights: (user: string, object: string, signal?: AbortSignal) =>
+    request<{ fields: UserFieldRights[] }>('GET', `/users/${enc(user)}/access/${enc(object)}`, undefined, signal).then((r) => r.fields),
 
   /** Назначает пользователю дополнительную роль; повтор отдаёт прежнее назначение. */
   assignRole: (user: string, role: string) =>

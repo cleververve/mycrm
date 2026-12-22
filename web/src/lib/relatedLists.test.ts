@@ -114,6 +114,19 @@ describe('which lists a form has', () => {
     const user = object('app_user', 'User', [], [{ object: 'account', field: 'owner_id', type: 'lookup' }]);
     expect(standardLists(user)).toEqual([]);
   });
+
+  it('leaves out the users of a role where the Users panel shows them', () => {
+    const users = { object: 'app_user', field: 'role_id', type: 'lookup' } as const;
+    const others = [
+      { object: 'app_user', field: 'backup_role_id', type: 'lookup' },
+      { object: 'project', field: 'role_id', type: 'lookup' },
+    ] as const;
+    const role = object('role', 'Role', [], [users, ...others]);
+    expect(standardLists(role, true)).toEqual(others.map(standardList));
+    expect(standardLists(role)).toEqual([users, ...others].map(standardList));
+    const team = object('team', 'Team', [], [users]);
+    expect(standardLists(team, true)).toEqual([standardList(users)]);
+  });
 });
 
 describe('title of a list', () => {

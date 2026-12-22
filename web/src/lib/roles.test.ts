@@ -26,6 +26,7 @@ const assignment = (userId: string, userName: string, roleId: string, roleName: 
   user_name: userName,
   role_id: roleId,
   role_name: roleName,
+  role_deleted: false,
   main: false,
   created_by_id: 'U0',
   created_by_name: 'Olga',
@@ -101,7 +102,7 @@ describe('roles', () => {
     // Сравнивается своё название: у Anna роль та же, у ролей Dana — один и тот же пользователь.
     expect(compareAssignments('user', ANNA, DANA)).toBe(0);
     expect(compareAssignments('role', ANALYST, MANAGER)).toBe(0);
-    // Как текст для людей, а не по кодам символов: «analyst» раньше «Buyer».
+    // Как сервер — без учёта регистра: «analyst» раньше «Buyer».
     expect(
       compareAssignments('user', assignment('U2', 'Dana', 'R9', 'analyst'), assignment('U2', 'Dana', 'R1', 'Buyer')),
     ).toBeLessThan(0);

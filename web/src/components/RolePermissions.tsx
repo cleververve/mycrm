@@ -7,6 +7,7 @@ import {
   PERMISSIONS,
   columnState,
   fieldChecked,
+  fieldEditHint,
   openFields,
   rebaseRights,
   rightsChanged,
@@ -97,7 +98,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
       return next;
     });
 
-  const fieldTable = (object: ObjectInfo, fields: RoleField[]) => (
+  const fieldTable = (object: ObjectInfo, fields: RoleField[], editHint: string | null) => (
     <>
       <table className="plain role-fields">
         <thead>
@@ -150,6 +151,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
           ))}
         </tbody>
       </table>
+      {editHint !== null && <p className="hint">{editHint}</p>}
       <p className="hint">Name, required, master-detail, owner and system fields are always available.</p>
     </>
   );
@@ -231,7 +233,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
                 {open && (
                   <tr className="role-fields-row">
                     <td id={fieldsId} colSpan={PERMISSIONS.length + 2}>
-                      {fieldTable(object, fields)}
+                      {fieldTable(object, fields, fieldEditHint(row, object.label))}
                     </td>
                   </tr>
                 )}

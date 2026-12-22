@@ -38,7 +38,7 @@ import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
 import { downloadCsv } from '../lib/csv';
 import { EXPORT_LIMIT, exportFileName, exportList } from '../lib/csvExport';
-import { lookupIds } from '../lib/fields';
+import { describeFor, lookupIds } from '../lib/fields';
 import { rowProblem } from '../lib/filterRow';
 import {
   NO_FILTER,
@@ -352,8 +352,9 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   }
 
   // --- Правка в ячейках (docs/inline-edit.md) ---
-  const ctx = useMemo(() => ({ describe, me }), [describe, me]);
-  const editableNames = useMemo(() => new Set(cellFields(describe).map((f) => f.name)), [describe]);
+  // Ячейки правят существующие записи: поле, которое роли дают только в новых, — только для чтения.
+  const ctx = useMemo(() => ({ describe: describeFor(describe, 'edit'), me }), [describe, me]);
+  const editableNames = useMemo(() => new Set(cellFields(ctx.describe).map((f) => f.name)), [ctx.describe]);
   const canEdit = describe.permissions.edit && editableNames.size > 0;
   const [edits, setEdits] = useState<Edits>(() => new Map());
   const [errors, setErrors] = useState<SaveErrors>(() => new Map());

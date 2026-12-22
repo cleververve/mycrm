@@ -50,6 +50,7 @@ const assignment = (user: { id: string; name: string }, role: { id: string; name
   user_name: user.name,
   role_id: role.id,
   role_name: role.name,
+  role_deleted: false,
   main: false,
   created_by_id: ME.id,
   created_by_name: ME.name,
@@ -63,6 +64,9 @@ const main = (a: RoleAssignment): RoleAssignment => ({
   created_by_name: null,
   created_date: null,
 });
+
+/** Страница пользователей роли; `total` — сколько их всего. */
+const page = (rows: RoleAssignment[], total = rows.length) => ({ rows, total });
 
 /** Ответ поиска: записи пользователей или ролей, как их отдаёт `GET /api/records/{object}`. */
 const found = (...records: { id: string; name: string }[]): RecordList => ({
@@ -122,7 +126,7 @@ describe('RoleAssignments: focus after an action', () => {
   });
 
   it('moves the focus to the Remove of the added user on the role card', async () => {
-    mocks.listRoleUsers.mockResolvedValue([main(assignment(ANNA, SALES))]);
+    mocks.listRoleUsers.mockResolvedValue(page([main(assignment(ANNA, SALES))]));
     mocks.listRecords.mockResolvedValue(found(MIKE));
     mocks.assignRole.mockResolvedValue(assignment(MIKE, SALES));
     renderRolePanel();
@@ -151,7 +155,7 @@ describe('RoleAssignments: focus after an action', () => {
   });
 
   it('skips the main role when moving the focus after Remove on the role card', async () => {
-    mocks.listRoleUsers.mockResolvedValue([assignment(ANNA, SALES), main(assignment(DANA, SALES)), assignment(MIKE, SALES)]);
+    mocks.listRoleUsers.mockResolvedValue(page([assignment(ANNA, SALES), main(assignment(DANA, SALES)), assignment(MIKE, SALES)]));
     mocks.unassignRole.mockResolvedValue(undefined);
     renderRolePanel();
     fireEvent.click(await screen.findByRole('button', { name: 'Remove Anna' }));
@@ -165,7 +169,7 @@ describe('RoleAssignments: focus after an action', () => {
 describe('RoleAssignments: an assignment removed elsewhere', () => {
   it.each([
     ['user', () => renderUserPanel(), mocks.listUserRoles, [assignment(DANA, ANALYST)], 'Remove Analyst'],
-    ['role', () => renderRolePanel(), mocks.listRoleUsers, [assignment(MIKE, SALES)], 'Remove Mike'],
+    ['role', () => renderRolePanel(), mocks.listRoleUsers, page([assignment(MIKE, SALES)]), 'Remove Mike'],
   ] as const)('reloads the list on 404 without an error (%s card)', async (_, show, list, rows, removeName) => {
     list.mockResolvedValueOnce(rows).mockResolvedValueOnce([]);
     mocks.unassignRole.mockRejectedValue(new ApiError(404, 'not_found', 'not found', null));
@@ -211,7 +215,7 @@ describe('RoleAssignments: the search offers only what can be added', () => {
   });
 
   it('leaves out the system user and the users of the role on the role card', async () => {
-    mocks.listRoleUsers.mockResolvedValue([main(assignment(ANNA, SALES)), assignment(DANA, SALES)]);
+    mocks.listRoleUsers.mockResolvedValue(page([main(assignment(ANNA, SALES)), assignment(DANA, SALES)]));
     mocks.listRecords.mockResolvedValue(found(ANNA, DANA, MIKE, { id: SYSTEM, name: 'System' }));
     renderRolePanel();
     await screen.findByRole('button', { name: 'Remove Dana' });
@@ -221,13 +225,114 @@ describe('RoleAssignments: the search offers only what can be added', () => {
   });
 });
 
+describe('RoleAssignments: roles in the recycle bin', () => {
+  it('marks an assigned role without a link, and still lets it be removed', async () => {
+    mocks.listUserRoles.mockResolvedValue([{ ...assignment(DANA, ANALYST), role_deleted: true }, assignment(DANA, MANAGER)]);
+    renderUserPanel();
+    const row = (await screen.findByText('Analyst')).closest('tr')!;
+    expect(row.textContent).toContain('in recycle bin');
+    expect(screen.queryByRole('link', { name: 'Analyst' })).toBeNull();
+    expect(button('Remove Analyst')).toBeTruthy();
+    const other = screen.getByRole('link', { name: 'Manager' });
+    expect(other.closest('tr')!.textContent).not.toContain('in recycle bin');
+  });
+
+  it('marks the main role whose name the card could not load', async () => {
+    mocks.listUserRoles.mockResolvedValue([]);
+    render(
+      <MemoryRouter>
+        <RoleAssignments panel="user" recordId={DANA.id} mainRole={{ id: ADMIN.id, name: undefined }} />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText(`${ADMIN.id} in recycle bin`)).toBeTruthy();
+  });
+});
+
+describe('RoleAssignments: telling the card about a change', () => {
+  const ONCHANGE = vi.fn();
+  const show = () =>
+    render(
+      <MemoryRouter>
+        <RoleAssignments panel="user" recordId={DANA.id} mainRole={null} onChange={ONCHANGE} />
+      </MemoryRouter>,
+    );
+
+  it('reports an added, a removed and an already gone role, but not a refusal', async () => {
+    mocks.listUserRoles.mockResolvedValue([assignment(DANA, ANALYST), assignment(DANA, SALES)]);
+    mocks.listRecords.mockResolvedValue(found(MANAGER));
+    mocks.assignRole.mockResolvedValue(assignment(DANA, MANAGER));
+    show();
+    await screen.findByRole('button', { name: 'Remove Analyst' });
+    await choose('Role to add', 'Manager');
+    fireEvent.click(button('Add'));
+    await screen.findByRole('button', { name: 'Remove Manager' });
+    expect(ONCHANGE).toHaveBeenCalledTimes(1);
+
+    mocks.unassignRole.mockResolvedValueOnce(undefined);
+    fireEvent.click(button('Remove Manager'));
+    await waitFor(() => expect(ONCHANGE).toHaveBeenCalledTimes(2));
+
+    mocks.unassignRole.mockRejectedValueOnce(new ApiError(403, 'forbidden', 'No', null));
+    fireEvent.click(button('Remove Analyst'));
+    await screen.findByRole('alert');
+    expect(ONCHANGE).toHaveBeenCalledTimes(2);
+
+    mocks.unassignRole.mockRejectedValueOnce(new ApiError(404, 'not_found', 'gone', null));
+    fireEvent.click(button('Remove Analyst'));
+    await waitFor(() => expect(ONCHANGE).toHaveBeenCalledTimes(3));
+  });
+});
+
+describe('RoleAssignments: pages of the users of a role', () => {
+  const ZED = { id: '005000000000009AAA', name: 'Zed' };
+
+  it('loads the next page, moves the focus to its first row and hides the button on the last page', async () => {
+    mocks.listRoleUsers.mockResolvedValueOnce(page([main(assignment(ANNA, SALES))], 3));
+    renderRolePanel();
+    expect(await screen.findByText(/Showing 1 of 3/)).toBeTruthy();
+    expect(mocks.listRoleUsers).toHaveBeenLastCalledWith(SALES.id, { offset: 0, limit: 50 }, expect.anything());
+    mocks.listRoleUsers.mockResolvedValueOnce(page([main(assignment(DANA, SALES)), assignment(ZED, SALES)], 3));
+    button('Show more').focus();
+    fireEvent.click(button('Show more'));
+
+    const dana = await screen.findByRole('link', { name: 'Dana' });
+    expect(mocks.listRoleUsers).toHaveBeenLastCalledWith(SALES.id, { offset: 1, limit: 50 }, expect.anything());
+    await waitFor(() => expect(document.activeElement).toBe(dana));
+    expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull();
+    expect(screen.getAllByRole('link').map((a) => a.textContent)).toEqual(['Anna', 'Dana', 'Zed']);
+  });
+
+  it('keeps the rows and offers to try again when the next page fails', async () => {
+    mocks.listRoleUsers.mockResolvedValueOnce(page([assignment(ANNA, SALES)], 2));
+    renderRolePanel();
+    await screen.findByText(/Showing 1 of 2/);
+    mocks.listRoleUsers.mockRejectedValueOnce(new Error('Network down'));
+    fireEvent.click(button('Show more'));
+    expect((await screen.findByRole('alert')).textContent).toContain('Network down');
+    expect(button('Remove Anna')).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(button('Show more')));
+  });
+
+  it('does not skip a row after another one was removed', async () => {
+    mocks.listRoleUsers.mockResolvedValueOnce(page([assignment(ANNA, SALES), assignment(DANA, SALES)], 3));
+    mocks.unassignRole.mockResolvedValue(undefined);
+    renderRolePanel();
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove Anna' }));
+    expect(await screen.findByText(/Showing 1 of 2/)).toBeTruthy();
+    mocks.listRoleUsers.mockResolvedValueOnce(page([assignment(ZED, SALES)], 2));
+    fireEvent.click(button('Show more'));
+    await screen.findByRole('link', { name: 'Zed' });
+    expect(mocks.listRoleUsers).toHaveBeenLastCalledWith(SALES.id, { offset: 1, limit: 50 }, expect.anything());
+  });
+});
+
 describe('RoleAssignments: a held key', () => {
   /** `fireEvent` возвращает `false`, если обработчик отменил действие клавиши по умолчанию. */
   const press = (el: HTMLElement, key: string, repeat: boolean) => fireEvent.keyDown(el, { key, repeat });
 
   it.each([
     ['user', () => renderUserPanel(), mocks.listUserRoles, [assignment(DANA, ANALYST)], 'Remove Analyst'],
-    ['role', () => renderRolePanel(), mocks.listRoleUsers, [assignment(MIKE, SALES)], 'Remove Mike'],
+    ['role', () => renderRolePanel(), mocks.listRoleUsers, page([assignment(MIKE, SALES)]), 'Remove Mike'],
   ] as const)('does not press Add and Remove again (%s card)', async (_, show, list, rows, removeName) => {
     list.mockResolvedValue(rows);
     show();
@@ -260,7 +365,7 @@ describe('RoleAssignments: the search follows the list', () => {
   });
 
   it('stops offering a user after the user was added on the role card', async () => {
-    mocks.listRoleUsers.mockResolvedValue([main(assignment(ANNA, SALES))]);
+    mocks.listRoleUsers.mockResolvedValue(page([main(assignment(ANNA, SALES))]));
     mocks.listRecords.mockResolvedValue(found(MIKE, DANA));
     mocks.assignRole.mockResolvedValue(assignment(MIKE, SALES));
     renderRolePanel();

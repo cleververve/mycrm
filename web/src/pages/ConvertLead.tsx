@@ -110,7 +110,7 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
           disabled={!can[kind]}
           onChange={() => setMode('new')}
         />
-        {can[kind] ? `Create new: ${newLabel}` : `Create new — your role does not allow it`}
+        {can[kind] ? `Create new: ${newLabel}` : `Create new — your roles do not allow it`}
       </label>
       <label className="choice">
         <input
@@ -180,7 +180,7 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
               disabled={!can.opportunity}
               onChange={(e) => patch({ createOpportunity: e.target.checked })}
             />
-            {can.opportunity ? 'Create an opportunity' : 'Create an opportunity — your role does not allow it'}
+            {can.opportunity ? 'Create an opportunity' : 'Create an opportunity — your roles do not allow it'}
           </label>
           {form.createOpportunity && (
             <input

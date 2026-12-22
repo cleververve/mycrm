@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
-use crate::access::{Access, Action, FieldAccess, USER_OBJECT};
+use crate::access::{Access, Action, Saving, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
@@ -380,7 +380,7 @@ impl Attempt<'_, '_> {
         let mut body = entry.body.clone();
         let Some(id) = &entry.id else {
             access.require(&obj.name, Action::Create)?;
-            writable_columns(obj, Some(access), &body)?;
+            writable_columns(obj, Some((access, Saving::New)), &body)?;
             check_references(conn, access, obj, &body, None).await?;
             // После проверки: умолчание не считается присланным пользователем.
             if let Some(picklists) = picklists {
@@ -394,7 +394,7 @@ impl Attempt<'_, '_> {
                 check_own_user(user, obj, id, Some(&body))?;
             }
             require_record(conn, access, obj, id, Action::Edit, false).await?;
-            if writable_columns(obj, Some(access), &body)?.is_empty() {
+            if writable_columns(obj, Some((access, Saving::Existing)), &body)?.is_empty() {
                 return Err(ApiError::bad_request("invalid_body", "no fields to update"));
             }
         }
@@ -692,7 +692,7 @@ impl ClosedPicklists {
             .filter(|f| {
                 matches!(f.field_type.as_str(), "picklist" | "multipicklist")
                     && !f.read_only
-                    && access.field_access(&obj.name, &f.name) != FieldAccess::Edit
+                    && !access.field_writable(&obj.name, &f.name, Saving::New)
             })
             .map(|f| f.name.clone())
             .collect();

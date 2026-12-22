@@ -21,6 +21,16 @@ export function systemInfoFields(describe: ObjectDescribe): FieldMeta[] {
   return SYSTEM_INFO_FIELDS.flatMap((name) => describe.fields.filter((f) => f.name === name));
 }
 
+/**
+ * Описание объекта для форм новой (`create`) или существующей (`edit`) записи: поле, которое
+ * роли дают не в этом сохранении (`read_only_on`), — только для чтения. Менять нечего — то же
+ * описание.
+ */
+export function describeFor(describe: ObjectDescribe, saving: 'create' | 'edit'): ObjectDescribe {
+  if (!describe.fields.some((f) => f.read_only_on === saving)) return describe;
+  return { ...describe, fields: describe.fields.map((f) => (f.read_only_on === saving ? { ...f, read_only: true } : f)) };
+}
+
 /** Поля, которые пользователь заполняет в форме. */
 export function editableFields(describe: ObjectDescribe): FieldMeta[] {
   return detailFields(describe).filter((f) => !f.read_only);
