@@ -13848,3 +13848,133 @@ async fn overviews_show_what_groups_open(db: PgPool) {
                "Bolt → group Foreign:read", "Bolt → group Outer (bin):edit"];
     assert_eq!(object_overview(&answer), all, "{answer}");
 }
+
+// ---------------------------------------------------------------------------
+// Мастер поля (MC-25, docs/field-wizard.md)
+// ---------------------------------------------------------------------------
+
+/// Права ролей на поле: «название:уровень» по порядку ответа; у роли, которая записей не меняет, — `*`.
+fn role_levels(answer: &Value) -> Vec<String> {
+    let line = |r: &Value| {
+        let writes = if r["edit"] == true { "" } else { "*" };
+        format!("{}{writes}:{}", r["name"].as_str().unwrap(), r["access"].as_str().unwrap())
+    };
+    answer["roles"].as_array().unwrap().iter().map(line).collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_field_is_created_with_everything_the_wizard_asks(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let writer = u.give_role("dana", "Writer", json!({ "account": full() })).await;
+    let reader = role_with(&u, "reader", json!({ "account": { "read": true } })).await;
+    role_with(&u, "Blind", json!({ "contact": { "read": true } })).await;
+    let page = json!({ "template": "one_column", "regions": { "main": [
+        { "type": "section", "label": "Main", "columns": 2, "visibility": null, "fields": [{ "field": "name", "visibility": null }] },
+    ] } });
+    u.ok("root", "PUT", "objects/account/layout", Some(json!({ "page": page }))).await;
+    let placed = async |field: &str| {
+        let layout = u.ok("root", "GET", "objects/account/layout", None).await;
+        layout["layout"]["page"].to_string().contains(&format!("\"{field}\""))
+    };
+
+    // Роли, которым есть что открывать: читающие объект, не из корзины.
+    let gone = role_with(&u, "Gone", json!({ "account": { "read": true } })).await;
+    u.ok("root", "DELETE", &format!("records/role/{gone}"), None).await;
+    let roles = u.ok("root", "GET", "objects/account/roles", None).await;
+    let listed = role_levels(&roles);
+    assert!(listed.contains(&"reader*:none".to_string()) && listed.contains(&"Writer:none".to_string()), "{listed:?}");
+    assert!(!listed.iter().any(|r| r.starts_with("Blind") || r.starts_with("Gone")), "{listed:?}");
+
+    let body = json!({
+        "name": "tier", "type": "picklist", "label": "Tier", "track_history": true,
+        "values": [{ "value": "Gold", "default": true }, { "value": "Silver" }],
+        "access": { &writer: "edit", &reader: "read" },
+    });
+    let described = u.ok("root", "POST", "objects/account/fields", Some(body)).await;
+    let tier = described["fields"].as_array().unwrap().iter().find(|f| f["name"] == "tier").unwrap();
+    assert_eq!(tier["track_history"], true);
+    let values: Vec<_> = tier["picklist_values"].as_array().unwrap().iter().map(|v| (&v["value"], &v["default"])).collect();
+    assert_eq!(values, [(&json!("Gold"), &json!(true)), (&json!("Silver"), &json!(false))]);
+    assert!(placed("tier").await);
+    let access = u.ok("root", "GET", "objects/account/fields/tier/access", None).await;
+    assert_eq!(access["open"], false);
+    let levels = role_levels(&access);
+    assert!(levels.contains(&"Writer:edit".to_string()) && levels.contains(&"reader*:read".to_string()), "{levels:?}");
+    // Поле сразу работает у пользователя роли; не названная роль его не видит.
+    let acme = u.create("dana", "account", json!({ "name": "Acme", "tier": "Silver" })).await;
+    assert_eq!(u.ok("dana", "GET", &format!("records/account/{acme}"), None).await["tier"], "Silver");
+
+    // Текст с поиском и ключом, мимо формы и без прав.
+    let body = json!({ "name": "code", "type": "text", "label": "Code", "searchable": true, "external_id": true, "on_form": false });
+    let described = u.ok("root", "POST", "objects/account/fields", Some(body)).await;
+    let code = described["fields"].as_array().unwrap().iter().find(|f| f["name"] == "code").unwrap();
+    assert_eq!((&code["searchable"], &code["external_id"]), (&json!(true), &json!(true)));
+    assert!(!placed("code").await && placed("tier").await);
+    let levels = role_levels(&u.ok("root", "GET", "objects/account/fields/code/access", None).await);
+    assert!(levels.iter().all(|l| l.ends_with(":none")), "{levels:?}");
+}
+
+/// Отказ на любом шаге не оставляет ни поля, ни его прав.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_refused_field_leaves_nothing(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Writer", json!({ "account": full() })).await;
+    let before = field_names(&u.ok("root", "GET", "objects/account", None).await);
+    for (extra, code, field) in [
+        (json!({ "type": "date", "external_id": true }), "not_external_id", "external_id"),
+        (json!({ "type": "date", "searchable": true }), "not_searchable", "searchable"),
+        (json!({ "type": "date", "values": [{ "value": "a" }] }), "not_a_picklist", "extra"),
+        (json!({ "type": "picklist", "values": [{ "value": "a" }, { "value": "a" }] }), "duplicate_value", ""),
+        (json!({ "type": "date", "access": { "00e00000000000xAAA": "read" } }), "invalid_reference", "access"),
+        // Обязательное поле открыто всегда: прав у него нет.
+        (json!({ "type": "date", "required": true, "access": { &role: "read" } }), "validation_failed", "extra"),
+    ] {
+        let mut body = json!({ "name": "extra", "label": "Extra" });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let (status, answer) = u.call("root", "POST", "objects/account/fields", Some(body)).await;
+        assert_eq!((status, &answer["error"]["code"]), (StatusCode::BAD_REQUEST, &json!(code)), "{extra}: {answer}");
+        assert_eq!(answer["error"]["field"].as_str().unwrap_or(""), field, "{extra}: {answer}");
+        assert_eq!(field_names(&u.ok("root", "GET", "objects/account", None).await), before, "{extra}");
+    }
+    u.create("root", "account", json!({ "name": "Acme" })).await;
+    let body = json!({ "name": "extra", "label": "Extra", "type": "date", "required": true });
+    let (_, answer) = u.call("root", "POST", "objects/account/fields", Some(body)).await;
+    assert_eq!(answer["error"]["code"], "required_field", "{answer}");
+    assert_eq!(answer["error"]["message"], "a required field cannot be added while account has records");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_access_of_roles_is_changed_from_the_field(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let writer = u.give_role("dana", "Writer", json!({ "account": full() })).await;
+    let other = role_with(&u, "Other", json!({ "account": full() })).await;
+    let path = "objects/account/fields/industry/access";
+    let of = async |role: &str| {
+        let answer = u.ok("root", "GET", path, None).await;
+        let row = answer["roles"].as_array().unwrap().iter().find(|r| r["id"] == role).cloned().unwrap();
+        row["access"].as_str().unwrap().to_string()
+    };
+    assert_eq!((of(&writer).await, of(&other).await), ("edit".into(), "edit".into()));
+
+    // Меняются только названные роли; то же видно на карточке роли.
+    let answer = u.ok("root", "PUT", path, Some(json!({ "roles": { &writer: "none" } }))).await;
+    assert!(role_levels(&answer).contains(&"Writer:none".to_string()), "{answer}");
+    assert_eq!((of(&writer).await, of(&other).await), ("none".into(), "edit".into()));
+    assert_eq!(field_level(&u, &writer, "account", "industry").await["access"], "none");
+    let described = u.ok("dana", "GET", "objects/account", None).await;
+    assert!(!field_names(&described).contains(&"industry".to_string()));
+
+    // Всегда открытое поле и неизвестное.
+    assert_eq!(u.ok("root", "GET", "objects/account/fields/name/access", None).await["open"], true);
+    let to = |level: &str| Some(json!({ "roles": { &writer: level } }));
+    assert_eq!(u.refused("root", "PUT", "objects/account/fields/name/access", to("read"), "validation_failed").await, "name");
+    assert_eq!(u.refused("root", "PUT", "objects/account/fields/nope/access", to("read"), "unknown_field").await, "nope");
+    u.refused("root", "GET", "objects/account/fields/nope/access", None, "not_found").await;
+
+    for (method, path, body) in
+        [("GET", path, None), ("PUT", path, to("edit")), ("GET", "objects/account/roles", None)]
+    {
+        u.refused("dana", method, path, body, "forbidden").await;
+    }
+    assert_eq!(of(&writer).await, "none");
+}

@@ -694,6 +694,30 @@ export interface NewField {
   scale?: number;
   references?: string;
   rollup?: { object: string; function: RollupFunction; field?: string; relationship?: string };
+  /** Значения нового пиклиста. */
+  values?: PicklistValueInput[];
+  track_history?: boolean;
+  searchable?: boolean;
+  external_id?: boolean;
+  /** Права ролей на поле, по Id роли; не названная роль его не видит. */
+  access?: Record<string, FieldAccess>;
+  /** Ставить ли поле на настроенную форму записи; нет ключа — ставить. */
+  on_form?: boolean;
+}
+
+/** Роль, которая читает объект, и её право на поле (`none` у ещё не созданного). */
+export interface FieldRole {
+  id: string;
+  name: string;
+  /** Роль создаёт или меняет записи объекта: иначе право на правку поля ничего не даёт. */
+  edit: boolean;
+  access: FieldAccess;
+}
+
+/** Права ролей на поле; `open` — поле открыто всегда, права ролей на него не действуют. */
+export interface FieldAccessInfo {
+  open: boolean;
+  roles: FieldRole[];
 }
 
 /** Что изменить у объекта; чего нет, то остаётся прежним. Имя объекта не меняется. */
@@ -961,6 +985,17 @@ export const api = {
 
   createField: (object: string, body: NewField) =>
     request<ObjectDescribe>('POST', `/objects/${enc(object)}/fields`, body),
+
+  /** Роли, которые читают объект: кому открыть новое поле. */
+  listObjectRoles: (object: string, signal?: AbortSignal) =>
+    request<{ roles: FieldRole[] }>('GET', `/objects/${enc(object)}/roles`, undefined, signal).then((r) => r.roles),
+
+  fieldAccess: (object: string, field: string, signal?: AbortSignal) =>
+    request<FieldAccessInfo>('GET', `/objects/${enc(object)}/fields/${enc(field)}/access`, undefined, signal),
+
+  /** Меняет права названных ролей на поле; остальные роли остаются как были. */
+  changeFieldAccess: (object: string, field: string, roles: Record<string, FieldAccess>) =>
+    request<FieldAccessInfo>('PUT', `/objects/${enc(object)}/fields/${enc(field)}/access`, { roles }),
 
   updateField: (object: string, field: string, changes: FieldChanges) =>
     request<ObjectDescribe>('PATCH', `/objects/${enc(object)}/fields/${enc(field)}`, changes),

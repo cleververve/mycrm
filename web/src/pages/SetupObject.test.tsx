@@ -4,9 +4,10 @@
 // модуля `../api`.
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FieldMeta, FieldType, ObjectDescribe, Sharing } from '../api';
+import { installDomStubs, restoreDomStubs } from '../test/dom';
 import { SetupObject } from './SetupObject';
 
 const mocks = vi.hoisted(() => ({
@@ -90,8 +91,10 @@ async function open(describe: ObjectDescribe) {
   await screen.findByRole('heading', { name: 'Records of other users' });
 }
 
+beforeEach(installDomStubs);
 afterEach(() => {
   cleanup();
+  restoreDomStubs();
   vi.resetAllMocks();
 });
 
@@ -122,5 +125,16 @@ describe('SetupObject: the Manual sharing overview', () => {
     expect(screen.getByText(/Invoice records have no owner/)).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'Manual sharing' })).toBeNull();
     expect(mocks.listObjectShares).not.toHaveBeenCalled();
+  });
+});
+
+describe('SetupObject: the fields', () => {
+  it('lists them with links to their pages and to the wizard, and edits nothing in place', async () => {
+    await open(invoice('private'));
+    const section = within(screen.getByRole('heading', { name: 'Fields' }).closest('section')!);
+    expect(section.getByRole('link', { name: 'New field' }).getAttribute('href')).toBe('/setup/invoice/new-field');
+    expect((await section.findByRole('link', { name: 'Owner' })).getAttribute('href')).toBe('/setup/invoice/fields/owner_id');
+    expect(section.queryByRole('button', { name: /Edit field|Values/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Add field' })).toBeNull();
   });
 });

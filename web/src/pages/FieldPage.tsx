@@ -1,0 +1,224 @@
+import { useState, type FormEvent } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+
+import {
+  api,
+  type FieldAccess,
+  type FieldAccessInfo,
+  type FieldMeta,
+  type ObjectDescribe,
+} from '../api';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { FieldProperties, isPropertyError } from '../components/FieldProperties';
+import { FieldRemoval } from '../components/FieldRemoval';
+import { PicklistEditor } from '../components/PicklistEditor';
+import { RoleAccess } from '../components/RoleAccess';
+import { useAsync, useUnloadWarning } from '../hooks';
+import { accessChanges, alwaysOpenReason } from '../lib/fieldWizard';
+import { fieldAbilities, fieldChanges, fieldForm, hasChanges, type FieldForm } from '../lib/schema';
+import { fieldTypeLabel } from '../lib/setup';
+
+const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
+
+/** Страница поля: свойства, значения пиклиста, права ролей, удаление (docs/field-wizard.md). */
+export function FieldPage() {
+  const { object = '', field: name = '' } = useParams();
+  const navigate = useNavigate();
+  const describe = useAsync((signal) => api.describe(object, signal), [object]);
+  const [removing, setRemoving] = useState<string | null>(null);
+
+  if (describe.error) return <ErrorBanner error={describe.error} />;
+  if (!describe.data || describe.data.name !== object) return <p className="empty">Loading…</p>;
+  const data = describe.data;
+  const field = data.fields.find((f) => f.name === name);
+  if (!field) return <p className="empty">Field not found.</p>;
+
+  return (
+    <div className="page">
+      <header className="page-header">
+        <div className="titles">
+          <Link className="crumb" to={`/setup/${object}`}>
+            {data.label}: fields
+          </Link>
+          <h1>{field.label}</h1>
+        </div>
+        {fieldAbilities(field).remove && removing !== name && (
+          <button type="button" onClick={() => setRemoving(name)}>
+            Delete field…
+          </button>
+        )}
+      </header>
+      {removing === name && (
+        <FieldRemoval
+          key={name}
+          describe={data}
+          field={field}
+          onDeleted={() => navigate(`/setup/${object}`)}
+          onCancel={() => setRemoving(null)}
+        />
+      )}
+
+      {/* Другое поле — другое состояние форм. */}
+      <PropertiesForm key={`properties-${name}`} describe={data} field={field} onSaved={describe.setData} />
+      {field.picklist_values && (
+        <PicklistEditor key={`values-${name}`} object={object} field={field} onSaved={describe.setData} />
+      )}
+      {/* Обязательность открывает поле всем: права перечитываются. */}
+      <AccessForm key={`access-${name}-${field.required}`} describe={data} field={field} />
+    </div>
+  );
+}
+
+interface PropertiesProps {
+  describe: ObjectDescribe;
+  field: FieldMeta;
+  onSaved: (describe: ObjectDescribe) => void;
+}
+
+function PropertiesForm({ describe, field, onSaved }: PropertiesProps) {
+  const [form, setForm] = useState<FieldForm>(() => fieldForm(field));
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const { changes, problem } = fieldChanges(field, form);
+  const { note } = fieldAbilities(field);
+  const changed = problem !== null || hasChanges(changes);
+  useUnloadWarning(changed);
+
+  const patch = (change: Partial<FieldForm>) => {
+    setForm((current) => ({ ...current, ...change }));
+    setSaved(false);
+    setError(null);
+  };
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (saving || !changed) return;
+    if (problem) {
+      setError(new Error(problem));
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const next = await api.updateField(describe.name, field.name, changes);
+      const stored = next.fields.find((f) => f.name === field.name);
+      if (stored) setForm(fieldForm(stored));
+      onSaved(next);
+      setSaved(true);
+    } catch (e) {
+      setError(asError(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="card">
+      <h2>Properties</h2>
+      <ErrorBanner error={isPropertyError(error) ? null : error} />
+      <form onSubmit={save}>
+        <fieldset className="fields plain-fieldset" disabled={saving}>
+          <div className="field">
+            <label htmlFor="field-label">Label</label>
+            <input id="field-label" value={form.label} required onChange={(e) => patch({ label: e.target.value })} />
+          </div>
+          <div className="field">
+            <div className="label">API name and type</div>
+            <div>
+              <code>{field.name}</code>, {fieldTypeLabel(field)}
+            </div>
+            <div className="hint">Cannot be changed.</div>
+          </div>
+          <FieldProperties
+            field={field}
+            fields={describe.fields}
+            form={form}
+            isNew={false}
+            error={error}
+            onChange={patch}
+          />
+          {note && <p className="hint wide">{note}</p>}
+        </fieldset>
+        <div className="form-actions">
+          <button type="submit" className="primary" disabled={saving || !changed}>
+            {saving ? 'Saving…' : 'Save properties'}
+          </button>
+          {saved && (
+            <span className="hint" role="status">
+              Saved.
+            </span>
+          )}
+        </div>
+      </form>
+    </section>
+  );
+}
+
+function AccessForm({ describe, field }: { describe: ObjectDescribe; field: FieldMeta }) {
+  const access = useAsync((signal) => api.fieldAccess(describe.name, field.name, signal), [describe.name, field.name]);
+  const [edited, setEdited] = useState<Record<string, FieldAccess>>({});
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const info: FieldAccessInfo | null = access.data;
+  const changes = info ? accessChanges(info.roles, edited) : {};
+  const changed = Object.keys(changes).length > 0;
+  useUnloadWarning(changed);
+
+  const save = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      access.setData(await api.changeFieldAccess(describe.name, field.name, changes));
+      setEdited({});
+      setSaved(true);
+    } catch (e) {
+      setError(asError(e));
+      // Роль могли удалить, а поле — открыть всем: показываем, что есть сейчас; правки остаются.
+      access.reload();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="card">
+      <h2>Role access</h2>
+      <ErrorBanner error={error ?? access.error} />
+      {!info && !access.error && <p className="hint">Loading…</p>}
+      {info?.open && (
+        <p className="hint">
+          {alwaysOpenReason(describe.name, field.required) ?? 'This field is open to every role that works with the object.'}
+        </p>
+      )}
+      {info && !info.open && (
+        <>
+          <RoleAccess
+            objectLabel={describe.label}
+            roles={info.roles}
+            level={(role) => edited[role.id] ?? role.access}
+            readOnly={field.read_only}
+            disabled={saving}
+            onChange={(levels) => {
+              setEdited((current) => ({ ...current, ...levels }));
+              setSaved(false);
+            }}
+          />
+          {info.roles.length > 0 && (
+            <div className="form-actions">
+              <button type="button" className="primary" disabled={saving || !changed} onClick={save}>
+                {saving ? 'Saving…' : 'Save access'}
+              </button>
+              {saved && (
+                <span className="hint" role="status">
+                  Saved.
+                </span>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}

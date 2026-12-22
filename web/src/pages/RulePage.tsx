@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import {
@@ -13,7 +13,7 @@ import {
 import { useObjects } from '../App';
 import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { useAsync } from '../hooks';
+import { useAsync, useUnloadWarning } from '../hooks';
 import { filterRecordIds } from '../lib/filters';
 import { relatedObjects } from '../lib/relatedFields';
 import { NEW_RULE, errorFields, isRuleChanged, newRule, ruleFields, ruleOperators } from '../lib/rules';
@@ -81,12 +81,7 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
   const fieldError = error instanceof ApiError ? error.field : null;
 
   // Закрытие вкладки не должно молча терять несохранённое правило.
-  useEffect(() => {
-    if (!changed) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [changed]);
+  useUnloadWarning(changed);
 
   const patch = (change: Partial<ValidationRuleInput>) => setDraft((current) => ({ ...current, ...change }));
 

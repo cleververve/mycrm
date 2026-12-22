@@ -1,18 +1,16 @@
-import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useState } from 'react';
 
 import {
   DataGrid,
-  GRID_DETAIL_PANEL_TOGGLE_FIELD,
   GridFilterInputValue,
   type GridColDef,
   type GridFilterItem,
   type GridFilterModel,
   type GridFilterOperator,
-  type GridRowId,
   type GridValidRowModel,
 } from '@cleververve/datagrid';
 
-import { distinctValues, nextPanel, searchWords, textMatcher } from '../lib/setup';
+import { distinctValues, searchWords, textMatcher } from '../lib/setup';
 import { EnumFilterInput } from './EnumFilterInput';
 
 /**
@@ -24,13 +22,6 @@ export type SetupColumn<R extends GridValidRowModel> = GridColDef<R> & {
   filter?: 'text' | { values: (row: R) => string[] };
 };
 
-/** Панель под строкой: какая строка раскрыта и что в ней показать. */
-export interface SetupDetailPanel<R> {
-  rowId: string | null;
-  content: (row: R) => ReactNode;
-  onChange: (rowId: string | null) => void;
-}
-
 interface SetupGridProps<R extends GridValidRowModel> {
   /** Подпись таблицы и поля поиска над ней, например «Fields». */
   label: string;
@@ -38,14 +29,8 @@ interface SetupGridProps<R extends GridValidRowModel> {
   columns: SetupColumn<R>[];
   getRowId: (row: R) => string;
   noRowsLabel: string;
-  detailPanel?: SetupDetailPanel<R>;
 }
 
-const NO_PANELS = new Set<GridRowId>();
-// Колонку с переключателем панели не показываем и вернуть не даём: панель раскрывает кнопка в строке.
-const INITIAL_STATE = { columns: { columnVisibilityModel: { [GRID_DETAIL_PANEL_TOGGLE_FIELD]: false } } };
-const TOGGLE_COLUMN = { field: GRID_DETAIL_PANEL_TOGGLE_FIELD, hideable: false };
-const panelHeight = () => 'auto' as const;
 const NO_ITEMS: GridFilterItem[] = [];
 
 function textOperator(title: string): GridFilterOperator {
@@ -89,8 +74,7 @@ function gridColumn<R extends GridValidRowModel>(column: SetupColumn<R>, rows: r
 /**
  * Таблица настройки: все строки загружены сразу, поэтому сортирует и ищет сама таблица в браузере.
  * Высота — по строкам, без страниц; поиск — по словам в текстовых и числовых колонках (не в датах),
- * строка фильтров под заголовками — всегда (по И с поиском). Смена поиска или фильтра сворачивает
- * панель: строка с ней может выпасть, и черновик в панели пропал бы.
+ * строка фильтров под заголовками — всегда (по И с поиском).
  */
 export function SetupGrid<R extends GridValidRowModel>({
   label,
@@ -98,7 +82,6 @@ export function SetupGrid<R extends GridValidRowModel>({
   columns,
   getRowId,
   noRowsLabel,
-  detailPanel,
 }: SetupGridProps<R>) {
   const [search, setSearch] = useState('');
   const [items, setItems] = useState(NO_ITEMS);
@@ -111,28 +94,7 @@ export function SetupGrid<R extends GridValidRowModel>({
     [noRowsLabel, label],
   );
 
-  const panelRowId = detailPanel?.rowId ?? null;
-  const expanded = useMemo(() => (panelRowId === null ? NO_PANELS : new Set<GridRowId>([panelRowId])), [panelRowId]);
-  const content = detailPanel?.content;
-  const hasPanel = detailPanel !== undefined;
-  const gridColumns = useMemo(() => {
-    const own = columns.map((column) => gridColumn(column, rows));
-    return hasPanel ? [TOGGLE_COLUMN, ...own] : own;
-  }, [hasPanel, columns, rows]);
-  // Ссылка на функцию — ключ кеша панелей в гриде: новая ссылка заново строит раскрытые панели.
-  const getDetailPanelContent = useCallback(
-    ({ row }: { row: R }) => (content ? content(row) : null),
-    [content],
-  );
-  const onPanelsChange = detailPanel?.onChange;
-  const onDetailPanelExpandedRowIdsChange = useCallback(
-    (ids: Set<GridRowId>) => {
-      // Раскрыта не больше одной панели: из присланных берём ту, что раскрыли только что.
-      const next = nextPanel(ids, panelRowId);
-      if (next !== panelRowId) onPanelsChange?.(next);
-    },
-    [onPanelsChange, panelRowId],
-  );
+  const gridColumns = useMemo(() => columns.map((column) => gridColumn(column, rows)), [columns, rows]);
 
   return (
     <div className="setup-grid">
@@ -142,10 +104,7 @@ export function SetupGrid<R extends GridValidRowModel>({
         placeholder="Search…"
         aria-label={`Search ${label.toLowerCase()}`}
         value={search}
-        onChange={(e) => {
-          setSearch(e.target.value);
-          if (panelRowId !== null) onPanelsChange?.(null);
-        }}
+        onChange={(e) => setSearch(e.target.value)}
       />
       <DataGrid<R>
         aria-label={label}
@@ -161,17 +120,7 @@ export function SetupGrid<R extends GridValidRowModel>({
         disableRowSelectionOnClick
         headerFilters
         filterModel={filterModel}
-        onFilterModelChange={(next) => {
-          setItems(next.items);
-          if (panelRowId !== null) onPanelsChange?.(null);
-        }}
-        {...(detailPanel && {
-          initialState: INITIAL_STATE,
-          getDetailPanelContent,
-          getDetailPanelHeight: panelHeight,
-          detailPanelExpandedRowIds: expanded,
-          onDetailPanelExpandedRowIdsChange,
-        })}
+        onFilterModelChange={(next) => setItems(next.items)}
       />
     </div>
   );

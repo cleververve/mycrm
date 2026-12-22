@@ -1,6 +1,6 @@
 //! Метаданные: объекты, поля, значения пиклистов (менеджер объектов).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -10,7 +10,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use sqlx::postgres::PgDatabaseError;
 
-use crate::access::{Access, Action, Saving, add_owner_field};
+use crate::access::{Access, Action, FieldAccess, Saving, add_owner_field, lock_roles, set_field_access};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::{AppState, begin_as};
@@ -337,6 +337,19 @@ pub struct NewField {
     references: Option<String>,
     /// Для `"type": "rollup"`: что и по каким дочерним записям считать.
     rollup: Option<NewRollup>,
+    /// Значения нового пиклиста по порядку показа.
+    values: Option<Vec<PicklistValue>>,
+    #[serde(default)]
+    track_history: bool,
+    #[serde(default)]
+    searchable: bool,
+    #[serde(default)]
+    external_id: bool,
+    /// Права ролей на поле, по Id роли. Не названная роль поля не видит.
+    #[serde(default)]
+    access: BTreeMap<String, FieldAccess>,
+    /// Ставить ли поле на настроенную форму записи; нет ключа — ставить.
+    on_form: Option<bool>,
 }
 
 /// Сводное поле: итог по записям дочернего объекта `object`.
@@ -352,6 +365,8 @@ pub struct NewRollup {
     relationship: Option<String>,
 }
 
+/// `POST /api/objects/{object}/fields` — поле со всем, что задаёт мастер (`docs/field-wizard.md`):
+/// свойства, значения пиклиста, права ролей, место на форме. Всё или ничего.
 pub async fn create_field(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -364,6 +379,8 @@ pub async fn create_field(
         return Err(ApiError::bad_request("validation_failed", "\"tab\" is reserved").with_field("name"));
     }
     let mut tx = begin_as(&state.db, &user.id).await?;
+    // Роли — раньше поля: в этом же порядке их блокирует сохранение прав роли.
+    lock_roles(&mut tx, body.access.keys()).await?;
     let obj = load_object(&mut tx, &object).await?;
     if body.field_type == "rollup" || body.rollup.is_some() {
         // Сводное поле — не тип хранения: его тип определяется тем, что считается.
@@ -389,32 +406,57 @@ pub async fn create_field(
         .bind(&rollup.relationship)
         .execute(&mut *tx)
         .await?;
-        let described = describe(&mut tx, &user, &obj.name).await?;
-        tx.commit().await?;
-        return Ok((StatusCode::CREATED, Json(described)));
+    } else {
+        let parent = match &body.references {
+            Some(name) => Some(regclass_text(&load_object(&mut tx, name).await?.name)),
+            None => None,
+        };
+        sqlx::query(
+            "SELECT crm.add_field(
+                p_object => $1::regclass, p_column => $2, p_type => $3, p_label => $4,
+                p_required => $5, p_length => $6, p_precision => $7, p_scale => $8,
+                p_parent => $9::regclass, p_custom => true)",
+        )
+        .bind(regclass_text(&obj.name))
+        .bind(&body.name)
+        .bind(&body.field_type)
+        .bind(&body.label)
+        .bind(body.required)
+        .bind(body.length)
+        .bind(body.precision)
+        .bind(body.scale)
+        .bind(parent)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            let mut e = ApiError::from(e);
+            // Общий текст («field … is required») — про значение в записи, а отказано полю.
+            if e.code == "required_field" {
+                e.message = format!("a required field cannot be added while {} has records", obj.name);
+            }
+            e
+        })?;
     }
 
-    let parent = match &body.references {
-        Some(name) => Some(regclass_text(&load_object(&mut tx, name).await?.name)),
-        None => None,
-    };
-    sqlx::query(
-        "SELECT crm.add_field(
-            p_object => $1::regclass, p_column => $2, p_type => $3, p_label => $4,
-            p_required => $5, p_length => $6, p_precision => $7, p_scale => $8,
-            p_parent => $9::regclass, p_custom => true)",
-    )
-    .bind(regclass_text(&obj.name))
-    .bind(&body.name)
-    .bind(&body.field_type)
-    .bind(&body.label)
-    .bind(body.required)
-    .bind(body.length)
-    .bind(body.precision)
-    .bind(body.scale)
-    .bind(parent)
-    .execute(&mut *tx)
-    .await?;
+    // Поле уже в описании объекта: дальше — те же пути, что у правки готового поля.
+    let obj = load_object(&mut tx, &obj.name).await?;
+    if let Some(values) = &body.values {
+        save_picklist_values(&mut tx, &obj, &body.name, values).await?;
+    }
+    let on = |flag: bool| flag.then_some(true);
+    set_field_flags(&mut tx, &obj, &body.name, on(body.track_history), on(body.searchable), on(body.external_id)).await?;
+    set_field_access(&mut tx, &obj.name, &body.name, &body.access).await?;
+    if body.on_form == Some(false) {
+        // На форму поле поставил триггер базы (`field_join_layout`).
+        sqlx::query(
+            "UPDATE crm.record_layout SET page = crm.page_map(page, 'crm.block_without_field', $2)
+              WHERE object_rel = $1::regclass",
+        )
+        .bind(obj.table())
+        .bind(&body.name)
+        .execute(&mut *tx)
+        .await?;
+    }
     let described = describe(&mut tx, &user, &obj.name).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(described)))
@@ -556,23 +598,36 @@ pub async fn update_field(
     .bind(body.scale)
     .execute(&mut *tx)
     .await?;
-    if let Some(on) = body.track_history {
-        set_field_history(&mut tx, &obj, name, on).await?;
+    set_field_flags(&mut tx, &obj, name, body.track_history, body.searchable, body.external_id).await?;
+    let described = describe(&mut tx, &user, &obj.name).await?;
+    tx.commit().await?;
+    Ok(Json(described))
+}
+
+/// Флажки поля: история, глобальный поиск, свой ключ записи. `None` — не менять.
+async fn set_field_flags(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    name: &str,
+    track_history: Option<bool>,
+    searchable: Option<bool>,
+    external_id: Option<bool>,
+) -> Result<(), ApiError> {
+    if let Some(on) = track_history {
+        set_field_history(&mut *conn, obj, name, on).await?;
     }
-    if let Some(on) = body.searchable {
-        set_field_searchable(&mut tx, &obj, name, on).await?;
+    if let Some(on) = searchable {
+        set_field_searchable(&mut *conn, obj, name, on).await?;
     }
-    if let Some(on) = body.external_id {
+    if let Some(on) = external_id {
         sqlx::query("SELECT crm.set_field_external_id($1::regclass, $2, $3)")
             .bind(obj.table())
             .bind(name)
             .bind(on)
-            .execute(&mut *tx)
+            .execute(conn)
             .await?;
     }
-    let described = describe(&mut tx, &user, &obj.name).await?;
-    tx.commit().await?;
-    Ok(Json(described))
+    Ok(())
 }
 
 /// Отмечает поле для истории или снимает отметку. Отказы базы получают свои коды:
@@ -686,8 +741,22 @@ pub async fn replace_picklist_values(
     ApiJson(values): ApiJson<Vec<PicklistValue>>,
 ) -> Result<Json<Value>, ApiError> {
     user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    save_picklist_values(&mut tx, &obj, &field, &values).await?;
+    let described = describe(&mut tx, &user, &obj.name).await?;
+    tx.commit().await?;
+    Ok(Json(described))
+}
+
+async fn save_picklist_values(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    field: &str,
+    values: &[PicklistValue],
+) -> Result<(), ApiError> {
     let mut seen = HashSet::new();
-    for v in &values {
+    for v in values {
         if v.value.trim().is_empty() {
             return Err(ApiError::bad_request("invalid_value", "picklist value cannot be empty"));
         }
@@ -699,11 +768,7 @@ pub async fn replace_picklist_values(
         }
     }
 
-    let mut tx = begin_as(&state.db, &user.id).await?;
-    let obj = load_object(&mut tx, &object).await?;
-    let meta = obj
-        .field(&field)
-        .ok_or_else(|| ApiError::not_found(format!("field \"{field}\" not found")))?;
+    let meta = field_of(obj, field)?;
     if !matches!(meta.field_type.as_str(), "picklist" | "multipicklist") {
         return Err(ApiError::bad_request(
             "not_a_picklist",
@@ -713,16 +778,16 @@ pub async fn replace_picklist_values(
     }
 
     let rel = regclass_text(&obj.name);
-    let payload = serde_json::to_value(&values).expect("picklist values serialize to JSON");
+    let payload = serde_json::to_value(values).expect("picklist values serialize to JSON");
     sqlx::query(
         "DELETE FROM crm.picklist_value
           WHERE object_rel = $1::regclass AND column_name = $2
             AND value NOT IN (SELECT e->>'value' FROM jsonb_array_elements($3) AS e)",
     )
     .bind(&rel)
-    .bind(&field)
+    .bind(field)
     .bind(&payload)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     sqlx::query(
         "INSERT INTO crm.picklist_value AS pv
@@ -738,12 +803,9 @@ pub async fn replace_picklist_values(
                 is_active = excluded.is_active, is_default = excluded.is_default",
     )
     .bind(&rel)
-    .bind(&field)
+    .bind(field)
     .bind(&payload)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-
-    let described = describe(&mut tx, &user, &obj.name).await?;
-    tx.commit().await?;
-    Ok(Json(described))
+    Ok(())
 }

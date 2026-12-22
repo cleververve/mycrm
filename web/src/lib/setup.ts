@@ -40,7 +40,6 @@ export function fieldTypeLabel(field: FieldMeta): string {
   }
 }
 
-/** Колонка History таблицы полей: ✓ у поля, изменения которого пишутся в историю записи. */
 /**
  * Метки поля в таблице полей: чьё оно, стоит ли на форме записи, пишется ли его история
  * (MC-5), ищет ли по нему глобальный поиск (MC-7) и свой ли это ключ записи (MC-12).
@@ -65,15 +64,6 @@ export function objectNameKind(object: Pick<ObjectInfo, 'name_format'>): string 
 /** Слова поиска над таблицей: строка подходит, если в ней есть каждое. */
 export function searchWords(search: string): string[] {
   return search.split(/\s+/).filter((word) => word !== '');
-}
-
-/**
- * Какая панель под строкой раскрыта после того, как грид прислал новый набор раскрытых:
- * не больше одной — только что раскрытая, а если ничего не раскрывали, прежняя, пока она в наборе.
- */
-export function nextPanel(ids: Iterable<unknown>, current: string | null): string | null {
-  const all = [...ids].map(String);
-  return all.find((id) => id !== current) ?? (current !== null && all.includes(current) ? current : null);
 }
 
 /** Проверка ячейки текстовой колонки строки фильтров: подстрока без учёта регистра; `null` — фильтра нет. */

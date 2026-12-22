@@ -162,7 +162,7 @@
 
 ## Менеджер объектов
 
-- В панели поля (`FieldEditor`) есть флажок **External ID** с подсказкой: «Unique, case-insensitive. Import
+- В мастере и на странице поля (`FieldProperties`) есть флажок **External ID** с подсказкой: «Unique, case-insensitive. Import
   can find records by it, and lookups can refer to records by it.»
   - Флажок виден только у полей, которые могут быть ключом.
   - Отказ сервера показывается у флажка, как у Searchable.

@@ -8,8 +8,10 @@ import './styles.css';
 import { AdminOnly, App, Home } from './App';
 import { ChangePassword } from './pages/ChangePassword';
 import { ConvertLead } from './pages/ConvertLead';
+import { FieldPage } from './pages/FieldPage';
 import { ImportPage } from './pages/ImportPage';
 import { LayoutPage } from './pages/LayoutPage';
+import { NewFieldPage } from './pages/NewFieldPage';
 import { RecordList } from './pages/RecordList';
 import { RecordPage } from './pages/RecordPage';
 import { RecycleBin } from './pages/RecycleBin';
@@ -58,6 +60,8 @@ const router = createBrowserRouter(
           }
         />
         <Route path="setup/:object/rules/:id" element={<RulePage />} />
+        <Route path="setup/:object/new-field" element={<NewFieldPage />} />
+        <Route path="setup/:object/fields/:field" element={<FieldPage />} />
         <Route path="o/app_user/:id/password" element={<SetUserPassword />} />
       </Route>
       <Route path="search" element={<SearchPage />} />

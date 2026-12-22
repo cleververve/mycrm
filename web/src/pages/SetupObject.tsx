@@ -1,14 +1,10 @@
-import { useCallback, useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 
 import {
   api,
   type FieldMeta,
-  type FieldType,
-  type NewField,
   type ObjectDescribe,
-  type PicklistValueInput,
-  type RollupFunction,
   type SavedLayout,
   type Sharing,
   type Trigger,
@@ -16,50 +12,30 @@ import {
 } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { FieldEditor } from '../components/FieldEditor';
 import { ObjectSettings } from '../components/ObjectSettings';
 import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
 import { SharedRecords } from '../components/SharedRecords';
 import { useAsync } from '../hooks';
 import { SHARING_OPTIONS, isAdminObject } from '../lib/access';
-import { formatDateTime, rollupSourceFields, suggestFieldName } from '../lib/fields';
+import { formatDateTime } from '../lib/fields';
 import { placedNames, unplacedFields } from '../lib/layouts';
 import { pageHistory, pageLayout, pageLists, pageSections, pageTabs, templateLabel } from '../lib/page';
 import { NEW_RULE, ruleLocation } from '../lib/rules';
-import { FIELD_TYPES, fieldTags, fieldTypeLabel } from '../lib/setup';
-import { isOwnerField } from '../lib/schema';
+import { fieldTags, fieldTypeLabel } from '../lib/setup';
+import { fieldPath, isOwnerField } from '../lib/schema';
 import { hasObjectShares } from '../lib/sharing';
 import { NEW_TRIGGER, triggerMoment } from '../lib/triggers';
 
-const ROLLUP_FUNCTIONS: { value: RollupFunction; label: string }[] = [
-  { value: 'count', label: 'Count' },
-  { value: 'sum', label: 'Sum' },
-  { value: 'min', label: 'Min' },
-  { value: 'max', label: 'Max' },
-];
-
-/** Настройка объекта: он сам, его поля (правка, удаление, добавление), форма записи, значения пиклистов. */
+/** Настройка объекта: он сам, список полей, форма записи, триггеры, правила и доступ. Поле — своя страница. */
 export function SetupObject() {
   const { object = '' } = useParams();
   const describe = useAsync((signal) => api.describe(object, signal), [object]);
   // Настроенная форма записи: по ней видно, какие поля в карточке не показаны.
   const layout = useAsync((signal) => api.getLayout(object, signal), [object]);
-  const [picklistField, setPicklistField] = useState<string | null>(null);
-  const { setData } = describe;
-  const { reload: reloadLayout } = layout;
-  const onFieldDeleted = useCallback(
-    (next: ObjectDescribe) => {
-      setData(next);
-      // База сама убрала поле с настроенной формы.
-      reloadLayout();
-    },
-    [setData, reloadLayout],
-  );
 
   if (describe.error) return <ErrorBanner error={describe.error} />;
   if (!describe.data) return <p className="empty">Loading…</p>;
   const data = describe.data;
-  const editedPicklist = data.fields.find((f) => f.name === picklistField) ?? null;
   const offForm = layout.data ? unplacedFields(data, pageLayout(layout.data.page)).length : 0;
 
   return (
@@ -79,29 +55,18 @@ export function SetupObject() {
       {/* Другой объект — другое состояние формы. */}
       <ObjectSettings key={data.name} describe={data} onSaved={describe.setData} />
 
-      <section className="card">
-        <h2>Fields</h2>
-        {/* Другой объект — другие поиск и раскрытая панель. */}
-        <FieldList
-          key={data.name}
-          describe={data}
-          layout={layout.data}
-          onSaved={describe.setData}
-          onDeleted={onFieldDeleted}
-          onPicklist={setPicklistField}
-        />
+      <section className="card field-list">
+        <div className="related-header">
+          <h2>Fields</h2>
+          <div className="form-actions">
+            <Link className="button primary" to={`/setup/${data.name}/new-field`}>
+              New field
+            </Link>
+          </div>
+        </div>
+        {/* Другой объект — другой поиск. */}
+        <FieldList key={data.name} describe={data} layout={layout.data} />
       </section>
-
-      {editedPicklist && (
-        <PicklistEditor
-          // Другое поле — другое состояние редактора.
-          key={editedPicklist.name}
-          object={data.name}
-          field={editedPicklist}
-          onSaved={describe.setData}
-          onClose={() => setPicklistField(null)}
-        />
-      )}
 
       {!layout.loading && !layout.error && <LayoutSummary object={data.name} layout={layout.data} offForm={offForm} />}
 
@@ -119,15 +84,6 @@ export function SetupObject() {
           sharing={data.sharing}
         />
       )}
-
-      <NewFieldForm
-        describe={data}
-        onCreated={(next) => {
-          describe.setData(next);
-          // Новое поле база сама поставила на настроенную форму.
-          layout.reload();
-        }}
-      />
     </div>
   );
 }
@@ -139,14 +95,10 @@ interface FieldListProps {
   describe: ObjectDescribe;
   /** Настроенная форма записи: по ней видно, каких полей в карточке нет. */
   layout: SavedLayout | null;
-  onSaved: (describe: ObjectDescribe) => void;
-  onDeleted: (describe: ObjectDescribe) => void;
-  onPicklist: (field: string) => void;
 }
 
-/** Поля объекта; форма правки поля раскрывается панелью прямо под его строкой. */
-function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldListProps) {
-  const [edited, setEdited] = useState<string | null>(null);
+/** Поля объекта; подпись ведёт на страницу поля. */
+function FieldList({ describe, layout }: FieldListProps) {
   const offForm = useMemo(
     () => new Set(layout ? unplacedFields(describe, pageLayout(layout.page)).map((f) => f.name) : []),
     [describe, layout],
@@ -154,9 +106,16 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
 
   const columns = useMemo<SetupColumn<FieldMeta>[]>(
     () => [
-      // Сумма min-ширин — 900 px: в карточке настройки при окне 1200 px гриду остаётся ~900 px.
+      // При окне 1200 px гриду в карточке настройки остаётся ~900 px: сумма min-ширин — не больше.
       // История (MC-5), поиск (MC-7) и свой ключ (MC-12) — метки в Tags, а не свои колонки.
-      { field: 'label', headerName: 'Label', width: 150, rowHeader: true, hideable: false },
+      {
+        field: 'label',
+        headerName: 'Label',
+        width: 200,
+        rowHeader: true,
+        hideable: false,
+        renderCell: ({ row }) => <Link to={fieldPath(describe.name, row.name)}>{row.label}</Link>,
+      },
       { field: 'name', headerName: 'API name', width: 180, renderCell: codeCell },
       {
         field: 'type',
@@ -187,55 +146,8 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
           )),
         filter: { values: (field) => fieldTags(field, !offForm.has(field.name)) },
       },
-      {
-        field: 'actions',
-        headerName: 'Actions',
-        renderHeader: () => null,
-        width: 140,
-        sortable: false,
-        hideable: false,
-        disableColumnMenu: true,
-        filterable: false,
-        getApplyQuickFilterFn: () => null,
-        renderCell: ({ row }) => (
-          <span className="field-actions">
-            <button
-              type="button"
-              className="link"
-              aria-label={`Edit field ${row.label}`}
-              aria-expanded={edited === row.name}
-              onClick={() => setEdited(edited === row.name ? null : row.name)}
-            >
-              Edit
-            </button>
-            {row.picklist_values && (
-              <button type="button" className="link" onClick={() => onPicklist(row.name)}>
-                Values ({row.picklist_values.length})
-              </button>
-            )}
-          </span>
-        ),
-      },
     ],
-    [offForm, onPicklist, edited],
-  );
-
-  const content = useCallback(
-    (field: FieldMeta) => (
-      <div className="field-panel">
-        <FieldEditor
-          describe={describe}
-          field={field}
-          onSaved={onSaved}
-          onDeleted={(next) => {
-            setEdited(null);
-            onDeleted(next);
-          }}
-          onClose={() => setEdited(null)}
-        />
-      </div>
-    ),
-    [describe, onSaved, onDeleted],
+    [offForm, describe.name],
   );
 
   return (
@@ -245,7 +157,6 @@ function FieldList({ describe, layout, onSaved, onDeleted, onPicklist }: FieldLi
       columns={columns}
       getRowId={fieldId}
       noRowsLabel="No fields."
-      detailPanel={{ rowId: edited, content, onChange: setEdited }}
     />
   );
 }
@@ -500,408 +411,6 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
         {' '}
         Managers have the owner's access to records of their subordinates.
       </p>
-    </section>
-  );
-}
-
-interface NewFieldProps {
-  describe: ObjectDescribe;
-  onCreated: (describe: ObjectDescribe) => void;
-}
-
-function NewFieldForm({ describe, onCreated }: NewFieldProps) {
-  const object = describe.name;
-  const { objects } = useObjects();
-  const [label, setLabel] = useState('');
-  const [name, setName] = useState('');
-  const [nameEdited, setNameEdited] = useState(false);
-  const [type, setType] = useState<FieldType | 'rollup'>('text');
-  const [required, setRequired] = useState(false);
-  const [length, setLength] = useState('');
-  const [precision, setPrecision] = useState('18');
-  const [scale, setScale] = useState('2');
-  const [references, setReferences] = useState('');
-  // Сводное поле: по какой связи, что и какой функцией считать.
-  const [rollupSource, setRollupSource] = useState('');
-  const [rollupFunction, setRollupFunction] = useState<RollupFunction>('count');
-  const [rollupField, setRollupField] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
-
-  const suggested = suggestFieldName(label);
-  const isRelationship = type === 'lookup' || type === 'masterdetail';
-  // По соглашению схемы колонки-ссылки заканчиваются на _id.
-  const apiName = nameEdited ? name : isRelationship && suggested ? `${suggested}_id` : suggested;
-
-  const source = describe.child_relationships.find((r) => `${r.object}.${r.field}` === rollupSource) ?? null;
-  const sourceObject = type === 'rollup' ? (source?.object ?? null) : null;
-  const child = useAsync(
-    (signal) => (sourceObject ? api.describe(sourceObject, signal) : Promise.resolve(null)),
-    [sourceObject],
-  );
-  const summarizable = child.data && child.data.name === sourceObject ? rollupSourceFields(child.data, rollupFunction) : [];
-  const objectLabel = (name: string) => objects.find((o) => o.name === name)?.label ?? name;
-
-  const create = async (event: FormEvent) => {
-    event.preventDefault();
-    setSaving(true);
-    setError(null);
-    const body: NewField = { name: apiName, type, label: label.trim() };
-    if (type === 'rollup' && source) {
-      body.rollup = { object: source.object, relationship: source.field, function: rollupFunction };
-      if (rollupFunction !== 'count') body.rollup.field = rollupField;
-    }
-    if (required && type !== 'checkbox' && type !== 'masterdetail' && type !== 'rollup') body.required = true;
-    if ((type === 'text' || type === 'textarea') && length.trim() !== '') body.length = Number(length);
-    if (type === 'decimal') {
-      body.precision = Number(precision);
-      body.scale = Number(scale);
-    }
-    if (isRelationship) body.references = references;
-    try {
-      onCreated(await api.createField(object, body));
-      setLabel('');
-      setName('');
-      setNameEdited(false);
-      setRequired(false);
-      setLength('');
-      setRollupField('');
-    } catch (e) {
-      setError(e instanceof Error ? e : new Error(String(e)));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <section className="card">
-      <h2>New field</h2>
-      <ErrorBanner error={error} />
-      <form onSubmit={create} className="fields">
-        <div className="field">
-          <label htmlFor="field-label">Label</label>
-          <input id="field-label" value={label} required onChange={(e) => setLabel(e.target.value)} />
-        </div>
-        <div className="field">
-          <label htmlFor="field-name">API name</label>
-          <input
-            id="field-name"
-            value={apiName}
-            required
-            pattern="[a-z][a-z0-9_]*"
-            onChange={(e) => {
-              setName(e.target.value);
-              setNameEdited(true);
-            }}
-          />
-        </div>
-        <div className="field">
-          <label htmlFor="field-type">Type</label>
-          <select id="field-type" value={type} onChange={(e) => setType(e.target.value as FieldType | 'rollup')}>
-            {FIELD_TYPES.map((t) => (
-              <option key={t.value} value={t.value}>
-                {t.label}
-              </option>
-            ))}
-            <option value="rollup">Roll-up summary</option>
-          </select>
-        </div>
-        {type === 'rollup' && (
-          <>
-            <div className="field">
-              <label htmlFor="rollup-source">Summarized object</label>
-              <select
-                id="rollup-source"
-                value={rollupSource}
-                required
-                onChange={(e) => {
-                  setRollupSource(e.target.value);
-                  setRollupField('');
-                }}
-              >
-                <option value="">— Select —</option>
-                {describe.child_relationships.map((r) => (
-                  <option key={`${r.object}.${r.field}`} value={`${r.object}.${r.field}`}>
-                    {objectLabel(r.object)} ({r.field})
-                  </option>
-                ))}
-              </select>
-              {describe.child_relationships.length === 0 && (
-                <div className="hint">
-                  No object refers to {describe.label} yet. Add a lookup or master-detail field pointing here to the
-                  object whose records you want to summarize.
-                </div>
-              )}
-            </div>
-            <div className="field">
-              <label htmlFor="rollup-function">Function</label>
-              <select
-                id="rollup-function"
-                value={rollupFunction}
-                onChange={(e) => {
-                  setRollupFunction(e.target.value as RollupFunction);
-                  setRollupField('');
-                }}
-              >
-                {ROLLUP_FUNCTIONS.map((f) => (
-                  <option key={f.value} value={f.value}>
-                    {f.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-            {rollupFunction !== 'count' && (
-              <div className="field">
-                <label htmlFor="rollup-field">Field to summarize</label>
-                <select id="rollup-field" value={rollupField} required onChange={(e) => setRollupField(e.target.value)}>
-                  <option value="">— Select —</option>
-                  {summarizable.map((f) => (
-                    <option key={f.name} value={f.name}>
-                      {f.label}
-                    </option>
-                  ))}
-                </select>
-                <div className="hint">
-                  {rollupFunction === 'sum' ? 'Integer and decimal fields.' : 'Integer, decimal, date and date-time fields.'}
-                </div>
-              </div>
-            )}
-            <div className="field">
-              <div className="hint">
-                Calculated from the related records that are not in the recycle bin and kept up to date automatically.
-                The field is read-only.
-              </div>
-            </div>
-          </>
-        )}
-        {(type === 'text' || type === 'textarea') && (
-          <div className="field">
-            <label htmlFor="field-length">Max length</label>
-            <input
-              id="field-length"
-              inputMode="numeric"
-              placeholder={type === 'text' ? '255' : 'Unlimited'}
-              value={length}
-              onChange={(e) => setLength(e.target.value)}
-            />
-          </div>
-        )}
-        {type === 'decimal' && (
-          <>
-            <div className="field">
-              <label htmlFor="field-precision">Total digits</label>
-              <input id="field-precision" inputMode="numeric" value={precision} onChange={(e) => setPrecision(e.target.value)} />
-            </div>
-            <div className="field">
-              <label htmlFor="field-scale">Decimal places</label>
-              <input id="field-scale" inputMode="numeric" value={scale} onChange={(e) => setScale(e.target.value)} />
-            </div>
-          </>
-        )}
-        {isRelationship && (
-          <div className="field">
-            <label htmlFor="field-references">{type === 'masterdetail' ? 'Master object' : 'Related object'}</label>
-            <select id="field-references" value={references} required onChange={(e) => setReferences(e.target.value)}>
-              <option value="">— Select —</option>
-              {/* Объект не бывает главным для самого себя. */}
-              {objects
-                .filter((o) => type !== 'masterdetail' || o.name !== object)
-                .map((o) => (
-                <option key={o.name} value={o.name}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-        {type === 'masterdetail' && (
-          <div className="field">
-            <div className="hint">
-              Always required and cannot be changed after a record is created. Deleting the master record deletes its
-              detail records too. Can only be added while the object has no records, the recycle bin included.
-            </div>
-          </div>
-        )}
-        {type !== 'checkbox' && type !== 'masterdetail' && type !== 'rollup' && (
-          <div className="field">
-            <label htmlFor="field-required">
-              <input id="field-required" type="checkbox" checked={required} onChange={(e) => setRequired(e.target.checked)} />{' '}
-              Required
-            </label>
-            <div className="hint">A required field cannot be added while the object has records.</div>
-          </div>
-        )}
-        <div className="form-actions wide">
-          <button type="submit" className="primary" disabled={saving || label.trim() === ''}>
-            Add field
-          </button>
-        </div>
-      </form>
-    </section>
-  );
-}
-
-interface EditorProps {
-  object: string;
-  field: FieldMeta;
-  onSaved: (describe: ObjectDescribe) => void;
-  onClose: () => void;
-}
-
-interface ValueRow {
-  key: number;
-  value: string;
-  label: string;
-  active: boolean;
-  default: boolean;
-}
-
-function PicklistEditor({ object, field, onSaved, onClose }: EditorProps) {
-  const [rows, setRows] = useState<ValueRow[]>(() =>
-    (field.picklist_values ?? []).map((v, index) => ({ key: index, ...v })),
-  );
-  const [nextKey, setNextKey] = useState(rows.length);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
-  const multi = field.type === 'multipicklist';
-
-  const patch = (key: number, change: Partial<ValueRow>) =>
-    setRows((current) => current.map((r) => (r.key === key ? { ...r, ...change } : r)));
-
-  const move = (index: number, delta: number) =>
-    setRows((current) => {
-      const target = index + delta;
-      const moved = current[index];
-      const other = current[target];
-      if (!moved || !other) return current;
-      const next = [...current];
-      next[index] = other;
-      next[target] = moved;
-      return next;
-    });
-
-  const save = async (event: FormEvent) => {
-    event.preventDefault();
-    setSaving(true);
-    setError(null);
-    const values: PicklistValueInput[] = rows
-      .filter((r) => r.value.trim() !== '')
-      .map((r) => ({ value: r.value.trim(), label: r.label.trim() || r.value.trim(), active: r.active, default: r.default }));
-    try {
-      onSaved(await api.replacePicklistValues(object, field.name, values));
-      onClose();
-    } catch (e) {
-      setError(e instanceof Error ? e : new Error(String(e)));
-      setSaving(false);
-    }
-  };
-
-  return (
-    <section className="card">
-      <h2>Values of “{field.label}”</h2>
-      <p className="hint">
-        The list only drives what the form offers: records keep whatever value they already have, and removing a value
-        here does not change them.
-      </p>
-      <ErrorBanner error={error} />
-      <form onSubmit={save}>
-        <table className="plain">
-          <thead>
-            <tr>
-              <th>Value</th>
-              <th>Label</th>
-              <th>Active</th>
-              <th>Default</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row, index) => (
-              <tr key={row.key}>
-                <td>
-                  <input
-                    aria-label="Value"
-                    value={row.value}
-                    onChange={(e) => patch(row.key, { value: e.target.value })}
-                  />
-                </td>
-                <td>
-                  <input
-                    aria-label="Label"
-                    value={row.label}
-                    placeholder={row.value}
-                    onChange={(e) => patch(row.key, { label: e.target.value })}
-                  />
-                </td>
-                <td>
-                  <input
-                    type="checkbox"
-                    aria-label="Active"
-                    checked={row.active}
-                    onChange={(e) => patch(row.key, { active: e.target.checked })}
-                  />
-                </td>
-                <td>
-                  <input
-                    type="checkbox"
-                    aria-label="Default"
-                    checked={row.default}
-                    onChange={(e) =>
-                      // У обычного пиклиста значение по умолчанию одно.
-                      setRows((current) =>
-                        current.map((r) =>
-                          r.key === row.key
-                            ? { ...r, default: e.target.checked }
-                            : multi || !e.target.checked
-                              ? r
-                              : { ...r, default: false },
-                        ),
-                      )
-                    }
-                  />
-                </td>
-                <td className="row-actions">
-                  <button type="button" aria-label="Move up" disabled={index === 0} onClick={() => move(index, -1)}>
-                    ↑
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Move down"
-                    disabled={index === rows.length - 1}
-                    onClick={() => move(index, 1)}
-                  >
-                    ↓
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Remove"
-                    onClick={() => setRows((current) => current.filter((r) => r.key !== row.key))}
-                  >
-                    ×
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <div className="form-actions">
-          <button
-            type="button"
-            onClick={() => {
-              setRows((current) => [...current, { key: nextKey, value: '', label: '', active: true, default: false }]);
-              setNextKey((k) => k + 1);
-            }}
-          >
-            Add value
-          </button>
-          <button type="submit" className="primary" disabled={saving}>
-            Save values
-          </button>
-          <button type="button" disabled={saving} onClick={onClose}>
-            Cancel
-          </button>
-        </div>
-      </form>
     </section>
   );
 }

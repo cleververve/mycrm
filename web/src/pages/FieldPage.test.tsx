@@ -1,0 +1,156 @@
+// @vitest-environment jsdom
+// Страница поля (MC-25): каждая карточка сохраняет своё и показывает ответ сервера.
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { ApiError, type FieldMeta } from '../api';
+import { testField, testInvoice } from '../test/describe';
+import { FieldPage } from './FieldPage';
+
+const mocks = vi.hoisted(() => ({
+  describe: vi.fn(),
+  fieldAccess: vi.fn(),
+  changeFieldAccess: vi.fn(),
+  updateField: vi.fn(),
+  replacePicklistValues: vi.fn(),
+  fieldUsage: vi.fn(),
+  deleteField: vi.fn(),
+}));
+vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
+
+const roles = (writer: string, other = 'read') => ({
+  open: false,
+  roles: [
+    { id: 'W', name: 'Writer', edit: true, access: writer },
+    { id: 'O', name: 'Other', edit: true, access: other },
+  ],
+});
+
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
+
+async function open(field: FieldMeta, access: unknown = roles('edit')) {
+  mocks.describe.mockResolvedValue(testInvoice([field]));
+  mocks.fieldAccess.mockResolvedValue(access);
+  const router = createMemoryRouter(
+    [
+      { path: '/setup/:object/fields/:field', element: <FieldPage /> },
+      { path: '/setup/:object', element: <p>object page</p> },
+    ],
+    { initialEntries: [`/setup/invoice/fields/${field.name}`] },
+  );
+  render(<RouterProvider router={router} />);
+  await screen.findByRole('heading', { name: field.label, level: 1 });
+}
+const card = (name: string) => within(screen.getByRole('heading', { name }).closest('section')!);
+const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
+
+describe('FieldPage', () => {
+  it('saves the changed properties and shows what the server stored', async () => {
+    const code = testField('code', 'text', { label: 'Code', length: 40 });
+    await open(code);
+    expect(button('Save properties').disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'Number' } });
+    fireEvent.change(screen.getByLabelText('Max length'), { target: { value: '50' } });
+    mocks.updateField.mockResolvedValue(testInvoice([{ ...code, label: 'Number!', length: 50 }]));
+    fireEvent.click(button('Save properties'));
+    await screen.findByRole('heading', { name: 'Number!', level: 1 });
+    expect(mocks.updateField).toHaveBeenCalledExactlyOnceWith('invoice', 'code', { label: 'Number', length: 50 });
+    expect(screen.getByLabelText<HTMLInputElement>('Label').value).toBe('Number!');
+    expect(card('Properties').getByRole('status').textContent).toBe('Saved.');
+    expect(button('Save properties').disabled).toBe(true);
+  });
+
+  it('shows a refusal about a checkbox next to it and once', async () => {
+    await open(testField('code', 'text', { length: 40 }));
+    fireEvent.click(screen.getByLabelText('External ID'));
+    mocks.updateField.mockRejectedValue(new ApiError(409, 'duplicate_value', 'two records have “A”', 'external_id'));
+    fireEvent.click(button('Save properties'));
+    const message = await screen.findByText('two records have “A”');
+    expect(message.closest('[data-external-id]')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('External ID'));
+    expect(screen.queryByText('two records have “A”')).toBeNull();
+  });
+
+  it('changes only the named roles', async () => {
+    await open(testField('due', 'date'));
+    const level = (name: string) => screen.getByRole<HTMLInputElement>('radio', { name });
+    fireEvent.click(await screen.findByRole('radio', { name: 'Writer: Hidden' }));
+    mocks.changeFieldAccess.mockResolvedValue(roles('none', 'edit'));
+    fireEvent.click(button('Save access'));
+    await waitFor(() => expect(card('Role access').getByRole('status')).toBeTruthy());
+    expect(mocks.changeFieldAccess).toHaveBeenCalledExactlyOnceWith('invoice', 'due', { W: 'none' });
+    expect([level('Writer: Hidden').checked, level('Other: Read and edit').checked]).toEqual([true, true]);
+    expect(button('Save access').disabled).toBe(true);
+  });
+
+  it('keeps the edits and reads the roles again after a refusal', async () => {
+    await open(testField('due', 'date'));
+    fireEvent.click(await screen.findByRole('radio', { name: 'Writer: Hidden' }));
+    mocks.changeFieldAccess.mockRejectedValue(new ApiError(400, 'invalid_reference', 'role is gone', 'access'));
+    fireEvent.click(button('Save access'));
+    await screen.findByText('role is gone');
+    await waitFor(() => expect(mocks.fieldAccess).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole<HTMLInputElement>('radio', { name: 'Writer: Hidden' }).checked).toBe(true);
+  });
+
+  it('reads the access again when the field becomes required', async () => {
+    const due = testField('due', 'date');
+    await open(due);
+    await screen.findByRole('radio', { name: 'Writer: Hidden' });
+    mocks.updateField.mockResolvedValue(testInvoice([{ ...due, required: true }]));
+    mocks.fieldAccess.mockResolvedValue({ open: true, roles: [] });
+    fireEvent.click(screen.getByLabelText('Required'));
+    fireEvent.click(button('Save properties'));
+    expect(await screen.findByText(/A required field is open to every role/)).toBeTruthy();
+    expect(screen.queryByRole('radio')).toBeNull();
+  });
+
+  it('edits the picklist values on the same page', async () => {
+    const tier = testField('tier', 'picklist', {
+      picklist_values: [{ value: 'Gold', label: 'Gold', active: true, default: false }],
+    });
+    await open(tier);
+    const values = card('Values');
+    fireEvent.click(values.getByRole('checkbox', { name: 'Default' }));
+    mocks.replacePicklistValues.mockResolvedValue(testInvoice([tier]));
+    fireEvent.click(values.getByRole('button', { name: 'Save values' }));
+    expect((await values.findByRole('status')).textContent).toBe('Saved.');
+    expect(mocks.replacePicklistValues).toHaveBeenCalledWith('invoice', 'tier', [
+      { value: 'Gold', label: 'Gold', active: true, default: true },
+    ]);
+    // Новая правка — «Saved.» уже неправда.
+    fireEvent.click(values.getByRole('button', { name: 'Add value' }));
+    expect(values.queryByRole('status')).toBeNull();
+  });
+
+  it('deletes its own field and returns to the object', async () => {
+    mocks.fieldUsage.mockResolvedValue({
+      records: 0, blockers: [], triggers: [], layout: null, views: [], personal_views: 0, related_lists: [],
+    });
+    mocks.deleteField.mockResolvedValue(testInvoice([]));
+    await open(testField('due', 'date'));
+    fireEvent.click(button('Delete field…'));
+    await screen.findByText('No record has a value in this field.');
+    const panel = document.querySelector<HTMLElement>('.removal')!;
+    fireEvent.change(within(panel).getByRole('textbox'), { target: { value: 'due' } });
+    fireEvent.click(panel.querySelector<HTMLElement>('button.danger')!);
+    await screen.findByText('object page');
+    expect(mocks.deleteField).toHaveBeenCalledWith('invoice', 'due');
+  });
+
+  it('offers no deletion of a standard field and tells about an unknown one', async () => {
+    await open(testField('due', 'date', { custom: false }));
+    expect(screen.queryByRole('button', { name: 'Delete field…' })).toBeNull();
+    cleanup();
+    mocks.describe.mockResolvedValue(testInvoice([]));
+    const router = createMemoryRouter([{ path: '/setup/:object/fields/:field', element: <FieldPage /> }], {
+      initialEntries: ['/setup/invoice/fields/nope'],
+    });
+    render(<RouterProvider router={router} />);
+    expect(await screen.findByText('Field not found.')).toBeTruthy();
+  });
+});

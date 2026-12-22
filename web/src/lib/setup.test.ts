@@ -5,7 +5,6 @@ import {
   distinctValues,
   fieldTags,
   fieldTypeLabel,
-  nextPanel,
   objectNameKind,
   searchWords,
   textMatcher,
@@ -70,19 +69,6 @@ describe('searchWords', () => {
   });
 });
 
-describe('nextPanel', () => {
-  it('keeps one panel: the one just opened', () => {
-    expect(nextPanel(['a', 'b'], 'a')).toBe('b');
-    expect(nextPanel(['b'], null)).toBe('b');
-  });
-
-  it('keeps the open panel while the grid still lists it and closes it when not', () => {
-    expect(nextPanel(['a'], 'a')).toBe('a');
-    expect(nextPanel([], 'a')).toBeNull();
-    expect(nextPanel([], null)).toBeNull();
-  });
-});
-
 describe('textMatcher', () => {
   it('finds a substring regardless of the case and of the stars at the edges', () => {
     const match = textMatcher(' *ACC* ');
@@ -100,5 +86,3 @@ describe('distinctValues', () => {
     expect(distinctValues(rows, (r) => r.tags)).toEqual(['Not on the form', 'Standard', 'System']);
   });
 });
-
-

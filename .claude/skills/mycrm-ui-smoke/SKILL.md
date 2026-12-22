@@ -70,9 +70,11 @@ description: Живая проверка интерфейса mycrm без бр�
 - Редактор формы (`/setup/<object>/form`): ручка `.drag-handle` внутри `[data-drag-field]`, `.layout-block-bar`,
   `.layout-tabs > .layout-tab`, `.layout-palette-list li`; цели и их атрибуты — `docs/layout-drag.md`. Во время жеста
   есть `.drag-ghost` и `.drop-line` (над палитрой линии нет — подсветка `.palette-target`). Сохранение — кнопка Save.
-- Панель поля в настройке объекта (`/setup/<object>`): кнопка Edit внутри `[role=row][data-id=<поле>]`; флажки —
-  `#edit-<поле>-history` (`[data-track-history]`), `#edit-<поле>-searchable` (`[data-searchable]`); сохранение —
-  `button[type=submit]` («Save field», не «Save»).
+- Поле (MC-25): список — `/setup/<object>` (подпись — ссылка), мастер — `/setup/<object>/new-field`, страница —
+  `/setup/<object>/fields/<поле>`. Свойства — `#field-label`, `#field-name`, `#field-length`, `#field-required`,
+  `#field-history` (`[data-track-history]`), `#field-searchable`, `#field-external-id`; тип в мастере —
+  `input[name=field-type][value=<тип>]`, значения — `#field-values`, права — `input[aria-label="<Роль>: Read and edit"]`,
+  форма — `#field-on-form`; кнопки — «Next», «Back», «Create field», «Save properties», «Save values», «Save access».
 - Карточка History: `[data-history]`, строки `tr[data-history-event=created|changed|deleted|restored]`, кнопка «Show
   more»; на стандартной форме она на вкладке Related (`h.tab(/Related/)`). В редакторе формы — опция `History` в
   `select[aria-label^="Add a related list"]`, удаление — кнопка `aria-label="Remove related list History"`.

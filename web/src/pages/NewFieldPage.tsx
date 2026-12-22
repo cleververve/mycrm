@@ -1,0 +1,410 @@
+import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+
+import { api, ApiError, type FieldRole, type ObjectDescribe, type RollupFunction, type SavedLayout } from '../api';
+import { useObjects } from '../App';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { FieldProperties, isPropertyError } from '../components/FieldProperties';
+import { RoleAccess } from '../components/RoleAccess';
+import { useAsync, useUnloadWarning } from '../hooks';
+import {
+  NEW_FIELD_TYPES,
+  STEPS,
+  apiName,
+  detailsProblem,
+  draftAccess,
+  draftMeta,
+  draftOpenReason,
+  isCalculated,
+  isPicklist,
+  newDraft,
+  newFieldBody,
+  reachableStep,
+  stepOfError,
+  withType,
+  type FieldDraft,
+} from '../lib/fieldWizard';
+import { rollupSourceFields } from '../lib/fields';
+import { pageSections } from '../lib/page';
+
+const ROLLUP_FUNCTIONS: { value: RollupFunction; label: string }[] = [
+  { value: 'count', label: 'Count' },
+  { value: 'sum', label: 'Sum' },
+  { value: 'min', label: 'Min' },
+  { value: 'max', label: 'Max' },
+];
+
+/** Мастер нового поля: тип → свойства → права ролей → форма записи (docs/field-wizard.md). */
+export function NewFieldPage() {
+  const { object = '' } = useParams();
+  const loaded = useAsync(
+    async (signal) => {
+      const [describe, layout] = await Promise.all([api.describe(object, signal), api.getLayout(object, signal)]);
+      return { describe, layout };
+    },
+    [object],
+  );
+  const roles = useAsync((signal) => api.listObjectRoles(object, signal), [object]);
+
+  const error = loaded.error ?? roles.error;
+  if (error) return <ErrorBanner error={error} />;
+  if (!loaded.data || !roles.data || loaded.data.describe.name !== object) return <p className="empty">Loading…</p>;
+  return (
+    <Wizard
+      // Другой объект — другой черновик.
+      key={object}
+      describe={loaded.data.describe}
+      layout={loaded.data.layout}
+      roles={roles.data}
+      onRolesOutdated={roles.reload}
+    />
+  );
+}
+
+interface WizardProps {
+  describe: ObjectDescribe;
+  /** Настроенная форма записи; `null` — стандартная. */
+  layout: SavedLayout | null;
+  roles: FieldRole[];
+  onRolesOutdated: () => void;
+}
+
+function Wizard({ describe, layout, roles, onRolesOutdated }: WizardProps) {
+  const navigate = useNavigate();
+  const [draft, setDraft] = useState<FieldDraft>(newDraft);
+  const [step, setStep] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const shown = useRef(step);
+  const last = STEPS.length - 1;
+  const reachable = reachableStep(draft, describe);
+  useUnloadWarning(draft.type !== null);
+
+  // Новый шаг начинается с заголовка: иначе фокус остался бы на кнопке под ним.
+  useLayoutEffect(() => {
+    if (shown.current !== step) heading.current?.focus();
+    shown.current = step;
+  }, [step]);
+
+  const patch = (change: Partial<FieldDraft>) => {
+    setDraft((current) => ({ ...current, ...change }));
+    setError(null);
+  };
+
+  const go = (next: number) => {
+    setError(null);
+    setStep(next);
+  };
+
+  const create = async () => {
+    setSaving(true);
+    try {
+      await api.createField(describe.name, newFieldBody(draft, describe.name, roles));
+      navigate(`/setup/${describe.name}`);
+    } catch (e) {
+      setSaving(false);
+      setError(e instanceof Error ? e : new Error(String(e)));
+      // Отказ в самом поле — на шаг, где это правят; сбой связи шага не меняет.
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+        setStep(stepOfError(e.field));
+        if (e.field === 'access') onRolesOutdated();
+      }
+    }
+  };
+
+  const next = (event: FormEvent) => {
+    event.preventDefault();
+    if (saving) return;
+    if (step === 0 && draft.type === null) return setError(new Error('Choose a type.'));
+    const problem = step === 0 ? null : detailsProblem(draft, describe);
+    if (problem) {
+      setStep(1);
+      return setError(new Error(problem));
+    }
+    if (step === last) void create();
+    else go(step + 1);
+  };
+
+  const typeLabel = NEW_FIELD_TYPES.find((t) => t.value === draft.type)?.label;
+  return (
+    <div className="page">
+      <header className="page-header">
+        <div className="titles">
+          <Link className="crumb" to={`/setup/${describe.name}`}>
+            {describe.label}: fields
+          </Link>
+          <h1>New field</h1>
+        </div>
+      </header>
+      <nav aria-label="Steps">
+        <ol className="wizard-steps">
+          {STEPS.map((title, index) => (
+            <li key={title}>
+              <button
+                type="button"
+                aria-current={index === step ? 'step' : undefined}
+                disabled={saving || index > reachable}
+                onClick={() => go(index)}
+              >
+                {index + 1}. {title}
+              </button>
+            </li>
+          ))}
+        </ol>
+      </nav>
+      <form className="card" onSubmit={next} noValidate>
+        <h2 ref={heading} tabIndex={-1}>
+          {STEPS[step]}
+          {step > 0 && typeLabel ? `: ${typeLabel}` : ''}
+        </h2>
+        <ErrorBanner error={step === 1 && isPropertyError(error) ? null : error} />
+        {step === 0 && (
+          <fieldset className="field-types">
+            <legend className="visually-hidden">Type</legend>
+            {NEW_FIELD_TYPES.map((t) => (
+              <label key={t.value}>
+                <input
+                  type="radio"
+                  name="field-type"
+                  value={t.value}
+                  aria-label={t.label}
+                  aria-describedby={`type-hint-${t.value}`}
+                  checked={draft.type === t.value}
+                  onChange={() => patch(withType(draft, t.value))}
+                />
+                <span>{t.label}</span>
+                <span className="hint" id={`type-hint-${t.value}`}>
+                  {t.hint}
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {step === 1 && <Details draft={draft} describe={describe} error={error} onChange={patch} />}
+        {step === 2 && <Access draft={draft} describe={describe} roles={roles} onChange={patch} />}
+        {step === 3 && <Placement draft={draft} describe={describe} layout={layout} onChange={patch} />}
+        <div className="form-actions">
+          {step > 0 && (
+            <button type="button" disabled={saving} onClick={() => go(step - 1)}>
+              Back
+            </button>
+          )}
+          <button type="submit" className="primary" disabled={saving}>
+            {step < last ? 'Next' : saving ? 'Creating…' : 'Create field'}
+          </button>
+          <Link className="button" to={`/setup/${describe.name}`}>
+            Cancel
+          </Link>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+interface StepProps {
+  draft: FieldDraft;
+  describe: ObjectDescribe;
+  onChange: (change: Partial<FieldDraft>) => void;
+}
+
+function Details({ draft, describe, error, onChange }: StepProps & { error: Error | null }) {
+  const { objects } = useObjects();
+  const { type } = draft;
+  const link = type === 'lookup' || type === 'masterdetail';
+  return (
+    <div className="fields">
+      <div className="field">
+        <label htmlFor="field-label">Label</label>
+        <input
+          id="field-label"
+          value={draft.form.label}
+          onChange={(e) => onChange({ form: { ...draft.form, label: e.target.value } })}
+        />
+      </div>
+      <div className="field">
+        <label htmlFor="field-name">API name</label>
+        <input id="field-name" value={apiName(draft)} onChange={(e) => onChange({ name: e.target.value })} />
+        <div className="hint">Used by the API, triggers and imports. Cannot be changed later.</div>
+      </div>
+      {link && (
+        <div className="field">
+          <label htmlFor="field-references">{type === 'masterdetail' ? 'Master object' : 'Related object'}</label>
+          <select
+            id="field-references"
+            value={draft.references}
+            onChange={(e) => onChange({ references: e.target.value })}
+          >
+            <option value="">— Select —</option>
+            {/* Объект не бывает главным для самого себя. */}
+            {objects
+              .filter((o) => type !== 'masterdetail' || o.name !== describe.name)
+              .map((o) => (
+                <option key={o.name} value={o.name}>
+                  {o.label}
+                </option>
+              ))}
+          </select>
+        </div>
+      )}
+      {type === 'masterdetail' && (
+        <p className="hint wide">
+          Always required and cannot be changed after a record is created. Deleting the master record deletes its detail
+          records too. Can only be added while the object has no records, the recycle bin included.
+        </p>
+      )}
+      {type === 'rollup' && <Rollup draft={draft} describe={describe} onChange={onChange} />}
+      {isPicklist(type) && (
+        <div className="field wide">
+          <label htmlFor="field-values">Values, one per line</label>
+          <textarea
+            id="field-values"
+            rows={8}
+            value={draft.values}
+            onChange={(e) => onChange({ values: e.target.value })}
+          />
+          <label htmlFor="field-first-default">
+            <input
+              id="field-first-default"
+              type="checkbox"
+              checked={draft.firstIsDefault}
+              onChange={(e) => onChange({ firstIsDefault: e.target.checked })}
+            />{' '}
+            Use the first value as the default
+          </label>
+          <div className="hint">Labels, the order and inactive values are set on the page of the field.</div>
+        </div>
+      )}
+      <FieldProperties
+        field={draftMeta(draft)}
+        fields={describe.fields}
+        form={draft.form}
+        isNew
+        error={error}
+        onChange={(change) => onChange({ form: { ...draft.form, ...change } })}
+      />
+    </div>
+  );
+}
+
+function Rollup({ draft, describe, onChange }: StepProps) {
+  const { objects } = useObjects();
+  const { rollupFunction } = draft;
+  const source = draft.rollupSource.split('.')[0] ?? '';
+  const child = useAsync(
+    (signal) => (source ? api.describe(source, signal) : Promise.resolve(null)),
+    [source],
+  );
+  const summarizable = child.data && child.data.name === source ? rollupSourceFields(child.data, rollupFunction) : [];
+  const objectLabel = (name: string) => objects.find((o) => o.name === name)?.label ?? name;
+  return (
+    <>
+      <div className="field">
+        <label htmlFor="rollup-source">Summarized object</label>
+        <select
+          id="rollup-source"
+          value={draft.rollupSource}
+          onChange={(e) => onChange({ rollupSource: e.target.value, rollupField: '' })}
+        >
+          <option value="">— Select —</option>
+          {describe.child_relationships.map((r) => (
+            <option key={`${r.object}.${r.field}`} value={`${r.object}.${r.field}`}>
+              {objectLabel(r.object)} ({r.field})
+            </option>
+          ))}
+        </select>
+        {describe.child_relationships.length === 0 && (
+          <div className="hint">
+            No object refers to {describe.label} yet. Add a lookup or master-detail field pointing here to the object
+            whose records you want to summarize.
+          </div>
+        )}
+      </div>
+      <div className="field">
+        <label htmlFor="rollup-function">Function</label>
+        <select
+          id="rollup-function"
+          value={rollupFunction}
+          onChange={(e) => onChange({ rollupFunction: e.target.value as RollupFunction, rollupField: '' })}
+        >
+          {ROLLUP_FUNCTIONS.map((f) => (
+            <option key={f.value} value={f.value}>
+              {f.label}
+            </option>
+          ))}
+        </select>
+      </div>
+      {rollupFunction !== 'count' && (
+        <div className="field">
+          <label htmlFor="rollup-field">Field to summarize</label>
+          <select id="rollup-field" value={draft.rollupField} onChange={(e) => onChange({ rollupField: e.target.value })}>
+            <option value="">— Select —</option>
+            {summarizable.map((f) => (
+              <option key={f.name} value={f.name}>
+                {f.label}
+              </option>
+            ))}
+          </select>
+          <div className="hint">
+            {rollupFunction === 'sum' ? 'Integer and decimal fields.' : 'Integer, decimal, date and date-time fields.'}
+          </div>
+          <ErrorBanner error={child.error} />
+        </div>
+      )}
+      <p className="hint wide">
+        Calculated from the related records that are not in the recycle bin and kept up to date automatically. The field
+        is read-only.
+      </p>
+    </>
+  );
+}
+
+function Access({ draft, describe, roles, onChange }: StepProps & { roles: FieldRole[] }) {
+  const reason = draftOpenReason(draft, describe.name);
+  if (reason) return <p className="hint">{reason}</p>;
+  return (
+    <RoleAccess
+      objectLabel={describe.label}
+      roles={roles}
+      level={(role) => draftAccess(draft, role)}
+      readOnly={isCalculated(draft.type)}
+      onChange={(levels) => onChange({ access: { ...draft.access, ...levels } })}
+    />
+  );
+}
+
+function Placement({ draft, describe, layout, onChange }: StepProps & { layout: SavedLayout | null }) {
+  if (!layout) {
+    return (
+      <p className="hint">
+        {describe.label} uses the standard record form: it shows every field, so the new one appears at the end of
+        Details.
+      </p>
+    );
+  }
+  const [section] = pageSections(layout.page);
+  if (!section) {
+    return (
+      <p className="hint">
+        The record form has no section to put the field in. Add one in the form editor, then place the field there.
+      </p>
+    );
+  }
+  return (
+    <div className="field">
+      <label htmlFor="field-on-form">
+        <input
+          id="field-on-form"
+          type="checkbox"
+          checked={draft.onForm}
+          onChange={(e) => onChange({ onForm: e.target.checked })}
+        />{' '}
+        Add to the record form
+      </label>
+      <div className="hint">
+        The field goes to the end of the first section{section.label ? `, “${section.label}”` : ''}. Move it in the form
+        editor.
+      </div>
+    </div>
+  );
+}

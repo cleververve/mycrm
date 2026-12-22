@@ -634,6 +634,7 @@ textarea {
 }
 
 .field > label,
+.field > .label,
 .field > dt {
   display: block;
   margin-bottom: 4px;
@@ -1030,6 +1031,7 @@ table.plain .row-actions button {
   }
 }
 
+.field-list .form-actions,
 .trigger-list .form-actions,
 .rule-list .form-actions {
   justify-content: flex-start;
@@ -1633,17 +1635,6 @@ fieldset.events > label {
   margin-left: 6px;
 }
 
-.setup-grid .field-actions {
-  display: inline-flex;
-  gap: 12px;
-}
-
-/* Форма правки поля раскрывается панелью под самим полем. */
-.field-panel {
-  padding: 14px 16px 16px;
-  background: var(--bg);
-}
-
 .removal {
   max-width: 720px;
   margin-top: 16px;
@@ -2096,4 +2087,90 @@ fieldset.events > label {
 .page > .edit-status {
   margin: -6px 0 0;
   color: var(--text-muted);
+}
+
+/* Мастер нового поля: шаги строкой, типы — карточками. */
+.wizard-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wizard-steps button {
+  padding: 4px 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.wizard-steps button:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.wizard-steps [aria-current='step'] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.field-types {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.field-types label {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 8px;
+  align-content: start;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.field-types label:has(:checked) {
+  border-color: var(--accent);
+}
+
+.field-types label .hint {
+  grid-column: 2;
+}
+
+.role-access {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.role-access table.plain {
+  width: auto;
+  min-width: min(560px, 100%);
+}
+
+.role-access tbody tr:last-child th {
+  border-bottom: 0;
+}
+
+.role-access table.plain td input {
+  width: auto;
+}
+
+.plain-fieldset {
+  padding: 0;
+  border: 0;
+  min-width: 0;
 }

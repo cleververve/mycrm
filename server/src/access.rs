@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -1276,6 +1277,122 @@ async fn set_field_permissions(
         }
     }
     Ok(())
+}
+
+/// Блокирует роли, чьи права на поле меняют, в порядке Id. Роли нет или она в корзине —
+/// ошибка поля `access`.
+pub(crate) async fn lock_roles(conn: &mut PgConnection, ids: impl Iterator<Item = &String>) -> Result<(), ApiError> {
+    for id in ids {
+        require_role(&mut *conn, id).await.map_err(|e| match e.status {
+            StatusCode::NOT_FOUND => ApiError::bad_request("invalid_reference", e.message).with_field("access"),
+            _ => e,
+        })?;
+    }
+    Ok(())
+}
+
+/// Права названных ролей на одно поле; роли уже заблокированы ([`lock_roles`]).
+pub(crate) async fn set_field_access(
+    conn: &mut PgConnection,
+    object: &str,
+    field: &str,
+    levels: &BTreeMap<String, FieldAccess>,
+) -> Result<(), ApiError> {
+    for (role, level) in levels {
+        let fields = BTreeMap::from([(object.to_string(), BTreeMap::from([(field.to_string(), *level)]))]);
+        set_field_permissions(&mut *conn, role, &fields).await?;
+    }
+    Ok(())
+}
+
+/// Роли не из корзины, которые читают объект, по имени без учёта регистра: `{"id", "name",
+/// "edit", "access"}`. `edit` — роль создаёт или меняет записи: без этого право на правку поля
+/// не действует. `access` — право роли на поле `field`; поля ещё нет — `none`.
+async fn object_roles(conn: &mut PgConnection, obj: &ObjectMeta, field: Option<&str>) -> Result<Value, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT coalesce(jsonb_agg(jsonb_build_object(
+                    'id', r.id, 'name', r.name, 'edit', p.can_edit OR p.can_create,
+                    'access', CASE WHEN fp.role_id IS NULL THEN 'none'
+                                   WHEN fp.can_edit AND NOT f.is_read_only THEN 'edit'
+                                   ELSE 'read' END)
+                    ORDER BY lower(r.name), r.id), '[]'::jsonb)
+           FROM crm.role r
+           JOIN crm.object_permission p ON p.role_id = r.id AND p.object_rel = $1::regclass AND p.can_read
+           LEFT JOIN crm.field f ON f.object_rel = p.object_rel AND f.column_name = $2
+           LEFT JOIN crm.field_permission fp
+             ON fp.role_id = r.id AND fp.object_rel = f.object_rel AND fp.column_name = f.column_name
+          WHERE NOT r.is_deleted",
+    )
+    .bind(obj.table())
+    .bind(field)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// `GET /api/objects/{object}/roles` — `{"roles": […]}` ([`object_roles`]): кому открыть новое поле.
+pub async fn list_object_roles(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let roles = object_roles(&mut tx, &obj, None).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "roles": roles })))
+}
+
+async fn field_access_json(conn: &mut PgConnection, obj: &ObjectMeta, field: &str) -> Result<Value, ApiError> {
+    let open: Option<bool> = sqlx::query_scalar(
+        "SELECT crm.field_is_open(f) FROM crm.field f WHERE f.object_rel = $1::regclass AND f.column_name = $2",
+    )
+    .bind(obj.table())
+    .bind(field)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let open = open.ok_or_else(|| ApiError::not_found(format!("field \"{field}\" not found")))?;
+    Ok(json!({ "open": open, "roles": object_roles(conn, obj, Some(field)).await? }))
+}
+
+/// `GET /api/objects/{object}/fields/{field}/access` — `{"open", "roles": […]}`: права ролей на
+/// поле; `open` — поле открыто всегда, права ролей на него не действуют.
+pub async fn get_field_access(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, field)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let answer = field_access_json(&mut tx, &obj, &field).await?;
+    tx.commit().await?;
+    Ok(Json(answer))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldAccessBody {
+    /// Права по Id роли; не названные роли остаются как были.
+    roles: BTreeMap<String, FieldAccess>,
+}
+
+/// `PUT /api/objects/{object}/fields/{field}/access` — меняет права названных ролей на поле;
+/// ответ — как у `GET`.
+pub async fn change_field_access(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, field)): Path<(String, String)>,
+    ApiJson(body): ApiJson<FieldAccessBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    lock_roles(&mut tx, body.roles.keys()).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    set_field_access(&mut tx, &obj.name, &field, &body.roles).await?;
+    let answer = field_access_json(&mut tx, &obj, &field).await?;
+    tx.commit().await?;
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]

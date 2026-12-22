@@ -109,7 +109,7 @@ export function historyTracking(field: FieldMeta, fields: readonly FieldMeta[]):
 }
 
 /**
- * Флажок «Searchable» в панели правки поля: `null` — его нет; `locked` — отмечен и
+ * Флажок «Searchable» в мастере и на странице поля: `null` — его нет; `locked` — отмечен и
  * не меняется (Name ищется всегда); `hint` — подсказка под ним.
  */
 export function searchOption(field: FieldMeta): { locked: boolean; hint: string } | null {
@@ -118,7 +118,7 @@ export function searchOption(field: FieldMeta): { locked: boolean; hint: string 
   return { locked: false, hint: 'Global search in the header finds records by this field too.' };
 }
 
-/** Подсказка флажка «External ID» в панели правки поля. */
+/** Подсказка флажка «External ID» в мастере и на странице поля. */
 export const EXTERNAL_ID_HINT =
   'Unique, case-insensitive. Import can find records by it, and lookups can refer to records by it.';
 
@@ -217,6 +217,9 @@ export function objectChanges(object: ObjectInfo, form: ObjectForm): { changes: 
   }
   return { changes, problem: null };
 }
+
+/** Адреса страницы поля. Мастер — рядом, а не `fields/new`: поле может называться `new`. */
+export const fieldPath = (object: string, field: string) => `/setup/${object}/fields/${field}`;
 
 /** Есть ли что отправлять. */
 export function hasChanges(changes: FieldChanges | ObjectChanges): boolean {

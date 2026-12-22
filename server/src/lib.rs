@@ -63,6 +63,11 @@ pub fn app(state: AppState) -> Router {
             patch(meta::update_field).delete(meta::delete_field),
         )
         .route("/api/objects/{object}/fields/{field}/usage", get(meta::field_usage))
+        .route("/api/objects/{object}/roles", get(access::list_object_roles))
+        .route(
+            "/api/objects/{object}/fields/{field}/access",
+            get(access::get_field_access).put(access::change_field_access),
+        )
         .route(
             "/api/objects/{object}/fields/{field}/picklist-values",
             put(meta::replace_picklist_values),
