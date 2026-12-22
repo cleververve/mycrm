@@ -33,6 +33,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     picklist_values: null,
     dependencies: null,
     rollup: null,
+    formula: null,
     default_checked: null,
     track_history: false,
     searchable: false,
@@ -100,8 +101,32 @@ describe('what can be changed in a field', () => {
     });
     expect(abilities(rollup)).toBe('remove');
     expect(fieldAbilities(rollup).note).toMatch(/calculated/);
+    // У формулы — ещё текст и знаки после запятой; истории, поиска и ключа нет.
+    const formula = field('total', 'text', { read_only: true, formula: 'UPPER(name)' });
+    expect(fieldAbilities(formula)).toMatchObject({ formula: true, remove: true, history: false, search: false, externalId: false });
+    expect(abilities(formula)).toBe('remove');
+    expect(fieldAbilities(rollup).formula).toBe(false);
     expect(fieldAbilities(field('industry', 'picklist', { custom: false })).note).toMatch(/standard/i);
     expect(fieldAbilities(field('name', 'text', { system: true, custom: false })).note).toMatch(/system/i);
+  });
+});
+
+describe('changes of a formula', () => {
+  const total = field('total', 'decimal', { read_only: true, precision: 38, scale: 2, formula: 'qty * price' });
+  const change = (edits: object) => fieldChanges(total, { ...fieldForm(total), ...edits });
+
+  it('sends the text and the decimal places that changed', () => {
+    expect(change({})).toEqual({ changes: {}, problem: null });
+    expect(change({ formula: 'qty' })).toEqual({ changes: { formula: 'qty' }, problem: null });
+    expect(change({ scale: '0' })).toEqual({ changes: { scale: 0 }, problem: null });
+    expect(change({ formula: ' ' }).problem).toBe('Enter a formula.');
+    expect(change({ scale: '19' }).problem).toMatch(/0 to 18/);
+    expect(change({ scale: '' }).problem).toMatch(/0 to 18/);
+  });
+
+  it('has decimal places only when it gives a number', () => {
+    const text = field('note', 'text', { read_only: true, formula: 'name' });
+    expect(fieldChanges(text, { ...fieldForm(text), scale: '5' })).toEqual({ changes: {}, problem: null });
   });
 });
 

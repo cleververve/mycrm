@@ -21,6 +21,8 @@ export interface FieldAbilities {
   required: boolean;
   length: boolean;
   digits: boolean;
+  /** Текст формулы, а у числа — и знаки после запятой. */
+  formula: boolean;
   remove: boolean;
   /** Флажок «Track history»: есть у поля, значение которого вводят, в том числе стандартного и системного. */
   history: boolean;
@@ -60,6 +62,7 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
     required: false,
     length: false,
     digits: false,
+    formula: false,
     remove,
     history,
     search,
@@ -75,10 +78,14 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
   if (field.system) return locked(false, `A system field: only ${what} can be changed.`);
   if (!field.custom) return locked(false, `A standard field: ${what} can be changed, and it cannot be deleted.`);
   if (field.rollup) return locked(true, 'A roll-up summary field is calculated, so only its label can be changed.');
+  if (field.formula !== null) {
+    return { ...locked(true, 'Calculated when a record is read. Nobody can edit the value.'), formula: true };
+  }
   return {
     required: field.type !== 'checkbox' && field.type !== 'masterdetail' && !isOwnerField(field),
     length: field.type === 'text' || field.type === 'textarea',
     digits: field.type === 'decimal',
+    formula: false,
     remove: true,
     history,
     search,
@@ -132,6 +139,8 @@ export interface FieldForm {
   trackHistory: boolean;
   searchable: boolean;
   externalId: boolean;
+  /** Текст формулы; у остальных полей пусто. */
+  formula: string;
 }
 
 export function fieldForm(field: FieldMeta): FieldForm {
@@ -141,6 +150,7 @@ export function fieldForm(field: FieldMeta): FieldForm {
     trackHistory: field.track_history,
     searchable: field.searchable,
     externalId: field.external_id,
+    formula: field.formula ?? '',
     length: field.length === null ? '' : String(field.length),
     precision: field.precision === null ? '' : String(field.precision),
     scale: field.scale === null ? '' : String(field.scale),
@@ -180,6 +190,16 @@ export function fieldChanges(field: FieldMeta, form: FieldForm): { changes: Fiel
       return fail('A text field holds up to 255 characters; use a text area for longer text.');
     }
     if (length !== field.length) changes.length = length;
+  }
+
+  if (abilities.formula) {
+    if (form.formula.trim() === '') return fail('Enter a formula.');
+    if (form.formula !== field.formula) changes.formula = form.formula;
+    if (field.type === 'decimal') {
+      const scale = wholeNumber(form.scale);
+      if (scale === null || scale > 18) return fail('Decimal places must be from 0 to 18.');
+      if (scale !== field.scale) changes.scale = scale;
+    }
   }
 
   if (abilities.digits) {

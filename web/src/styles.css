@@ -2149,6 +2149,63 @@ fieldset.events > label {
   grid-column: 2;
 }
 
+/* Редактор формулы. `.field.formula` — чтобы пересилить общие правила полей. */
+.page .field.formula textarea {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+.formula-insert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 8px 0;
+}
+
+.formula-insert label {
+  margin: 0;
+}
+
+.page .field.formula .formula-insert select {
+  width: auto;
+  max-width: 100%;
+}
+
+.formula details {
+  margin-top: 8px;
+}
+
+.formula summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.formula h3 {
+  margin: 12px 0 4px;
+  font-size: 13px;
+}
+
+.formula dl {
+  margin: 0;
+}
+
+.formula dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 2px 14px;
+  padding: 2px 0;
+}
+
+.formula dd {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+[data-reveals] :is(p, ul) {
+  margin: 0;
+}
+
 .role-access {
   margin: 0;
   padding: 0;

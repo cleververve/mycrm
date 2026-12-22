@@ -1,5 +1,7 @@
-import { ApiError, type FieldMeta } from '../api';
+import { ApiError, type FieldMeta, type ObjectDescribe } from '../api';
+import type { FormulaCheck } from '../hooks';
 import { EXTERNAL_ID_HINT, fieldAbilities, historyTracking, searchOption, type FieldForm } from '../lib/schema';
+import { FormulaEditor } from './FormulaEditor';
 
 interface Props {
   /** Поле, каким оно сохранено; у нового — черновик (`draftMeta`). */
@@ -10,17 +12,19 @@ interface Props {
   isNew: boolean;
   error: Error | null;
   onChange: (change: Partial<FieldForm>) => void;
+  /** Проверка формулы на сервере; только у поля-формулы. */
+  formula?: { object: ObjectDescribe; checked: FormulaCheck | null };
 }
 
-/** Отказ сервера, относящийся к флажку (`track_history`, `searchable`, `external_id`): его показывают у флажка. */
+/** Отказ сервера, относящийся к флажку (`track_history`, `searchable`, `external_id`) или к формуле: его показывают рядом с ними. */
 const boxError = (error: Error | null, box: string) => (error instanceof ApiError && error.field === box ? error : null);
 
 /** Есть ли у отказа своё место среди свойств: общий баннер его тогда не повторяет. */
 export const isPropertyError = (error: Error | null): boolean =>
-  ['track_history', 'searchable', 'external_id'].some((box) => boxError(error, box) !== null);
+  ['track_history', 'searchable', 'external_id', 'formula'].some((box) => boxError(error, box) !== null);
 
 /** Свойства поля, какие у его типа есть: длина, разрядность, обязательность и флажки. */
-export function FieldProperties({ field, fields, form, isNew, error, onChange }: Props) {
+export function FieldProperties({ field, fields, form, isNew, error, onChange, formula }: Props) {
   const abilities = fieldAbilities(field);
   const tracking = abilities.history ? historyTracking(field, fields) : null;
   const trackError = boxError(error, 'track_history');
@@ -29,6 +33,30 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange }:
   const keyError = boxError(error, 'external_id');
   return (
     <>
+      {abilities.formula && formula && (
+        <>
+          {field.type === 'decimal' && (
+            <div className="field">
+              <label htmlFor="field-scale">Decimal places</label>
+              <input
+                id="field-scale"
+                inputMode="numeric"
+                value={form.scale}
+                onChange={(e) => onChange({ scale: e.target.value })}
+              />
+              <div className="hint">From 0 to 18. The result is rounded.</div>
+            </div>
+          )}
+          <FormulaEditor
+            object={formula.object}
+            field={isNew ? null : field.name}
+            value={form.formula}
+            error={boxError(error, 'formula') ?? formula.checked?.error ?? null}
+            checked={formula.checked}
+            onChange={(text) => onChange({ formula: text })}
+          />
+        </>
+      )}
       {abilities.length && (
         <div className="field">
           <label htmlFor="field-length">Max length</label>

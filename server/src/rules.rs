@@ -191,6 +191,26 @@ pub(crate) async fn known_zone<'a>(conn: &mut PgConnection, zone: &'a str) -> Re
     Ok(if known { zone } else { "UTC" })
 }
 
+tokio::task_local! {
+    /// Пояс клиента на время обработки запроса ([`with_time_zone`]).
+    static REQUEST_ZONE: String;
+}
+
+/// Помнит пояс клиента, пока обрабатывается запрос: [`crate::begin_as`] ставит его в базе для
+/// формул с `TODAY()` — их читает почти любой запрос, и передавать пояс каждому незачем.
+pub(crate) async fn with_time_zone(
+    ClientTimeZone(zone): ClientTimeZone,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    REQUEST_ZONE.scope(zone, next.run(request)).await
+}
+
+/// Пояс клиента, приславшего запрос; вне запроса — UTC.
+pub(crate) fn request_zone() -> String {
+    REQUEST_ZONE.try_with(Clone::clone).unwrap_or_else(|_| "UTC".into())
+}
+
 /// Часовой пояс клиента из заголовка `X-Time-Zone`; нет его — UTC. Пояс,
 /// которого не знает база, правила тоже считают UTC.
 pub struct ClientTimeZone(pub String);

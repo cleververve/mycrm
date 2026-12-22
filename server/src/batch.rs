@@ -38,7 +38,7 @@ use crate::records::{
 };
 use crate::rules::{self, ClientTimeZone, Saved};
 use crate::triggers::{Event, Run, Subject, Timing};
-use crate::{AppState, begin_as};
+use crate::{AppState, begin_as, formula};
 
 /// Записей в одной пачке.
 pub const MAX_RECORDS: usize = 200;
@@ -843,7 +843,7 @@ async fn column_defaults(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<De
 }
 
 /// Будущие записи для before-триггеров вставки: значения из запроса, остальное — по
-/// умолчанию. Чего до вставки ещё нет (Id, номер, даты), пусто.
+/// умолчанию. Чего до вставки ещё нет (Id, номер, даты), пусто; формулы — по этим значениям.
 async fn upcoming_records(
     conn: &mut PgConnection,
     obj: &ObjectMeta,
@@ -856,8 +856,9 @@ async fn upcoming_records(
         .map(|(name, (default, _))| format!("'{}', {default}", name.replace('\'', "''")))
         .collect();
     let sql = format!(
-        "SELECT x.n::int, to_jsonb(r) FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n)
-          CROSS JOIN LATERAL jsonb_populate_record(NULL::{}, jsonb_build_object({}) || x.item) r",
+        "SELECT x.n::int, to_jsonb(t){} FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n)
+          CROSS JOIN LATERAL jsonb_populate_record(NULL::{}, jsonb_build_object({}) || x.item) t",
+        formula::recalculated(conn, &obj.name).await?,
         obj.view(),
         given.join(", ")
     );
@@ -872,9 +873,10 @@ async fn edited_records(
     items: &[Item],
 ) -> Result<Vec<Result<Value, ApiError>>, ApiError> {
     let sql = format!(
-        "SELECT x.n::int, to_jsonb(r) FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n)
-           JOIN {} t ON t.id = x.item ->> 'id'
-          CROSS JOIN LATERAL jsonb_populate_record(t, x.item -> 'values') r",
+        "SELECT x.n::int, to_jsonb(t){} FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n)
+           JOIN {} o ON o.id = x.item ->> 'id'
+          CROSS JOIN LATERAL jsonb_populate_record(o, x.item -> 'values') t",
+        formula::recalculated(conn, &obj.name).await?,
         obj.view()
     );
     let list = items.iter().map(|item| json!({ "id": item.id, "values": item.body })).collect();

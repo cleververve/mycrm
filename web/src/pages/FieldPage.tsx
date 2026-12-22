@@ -6,6 +6,7 @@ import {
   type FieldAccess,
   type FieldAccessInfo,
   type FieldMeta,
+  type FormulaResult,
   type ObjectDescribe,
 } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -13,9 +14,10 @@ import { FieldProperties, isPropertyError } from '../components/FieldProperties'
 import { FieldRemoval } from '../components/FieldRemoval';
 import { PicklistEditor } from '../components/PicklistEditor';
 import { RoleAccess } from '../components/RoleAccess';
-import { useAsync, useUnloadWarning } from '../hooks';
+import { useAsync, useFormulaCheck, useUnloadWarning } from '../hooks';
 import { accessChanges, alwaysOpenReason } from '../lib/fieldWizard';
 import { fieldAbilities, fieldChanges, fieldForm, hasChanges, type FieldForm } from '../lib/schema';
+import { formulaInput } from '../lib/formula';
 import { fieldTypeLabel } from '../lib/setup';
 
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
@@ -86,6 +88,11 @@ function PropertiesForm({ describe, field, onSaved }: PropertiesProps) {
   const { note } = fieldAbilities(field);
   const changed = problem !== null || hasChanges(changes);
   useUnloadWarning(changed);
+  // Проверяется и сохранённая формула: права ролей могли измениться после неё.
+  const { checked } = useFormulaCheck(
+    describe.name,
+    field.formula === null ? null : formulaInput(form, field.type as FormulaResult, field.name),
+  );
 
   const patch = (change: Partial<FieldForm>) => {
     setEdits((current) => ({ ...current, ...change }));
@@ -135,6 +142,7 @@ function PropertiesForm({ describe, field, onSaved }: PropertiesProps) {
             fields={describe.fields}
             form={form}
             isNew={false}
+            formula={{ object: describe, checked }}
             error={error}
             onChange={patch}
           />

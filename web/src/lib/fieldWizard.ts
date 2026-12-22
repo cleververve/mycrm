@@ -1,12 +1,21 @@
-import type { FieldAccess, FieldMeta, FieldRole, FieldType, NewField, ObjectDescribe, RollupFunction } from '../api';
+import type {
+  FieldAccess,
+  FieldMeta,
+  FieldRole,
+  FieldType,
+  FormulaResult,
+  NewField,
+  ObjectDescribe,
+  RollupFunction,
+} from '../api';
 import { isAdminObject } from './access';
 import { suggestFieldName } from './fields';
 import { fieldChanges, type FieldForm } from './schema';
 
 // Мастер нового поля (docs/field-wizard.md): черновик, проверки шагов и тело запроса. Без React и без сети.
 
-/** Тип в мастере: сводное поле — не тип хранения, но для администратора это такой же выбор. */
-export type NewFieldType = FieldType | 'rollup';
+/** Тип в мастере: сводное поле и формула — не типы хранения, но для администратора это такой же выбор. */
+export type NewFieldType = FieldType | 'rollup' | 'formula';
 
 export const NEW_FIELD_TYPES: { value: NewFieldType; label: string; hint: string }[] = [
   { value: 'text', label: 'Text', hint: 'One line, up to 255 characters.' },
@@ -29,6 +38,20 @@ export const NEW_FIELD_TYPES: { value: NewFieldType; label: string; hint: string
     label: 'Roll-up summary',
     hint: 'Read-only: count, sum, minimum or maximum over records that refer to this one.',
   },
+  {
+    value: 'formula',
+    label: 'Formula',
+    hint: 'Read-only: calculated from other fields of the record and of the records it refers to.',
+  },
+];
+
+/** Типы значения формулы. */
+export const FORMULA_RESULTS: { value: FormulaResult; label: string }[] = [
+  { value: 'text', label: 'Text' },
+  { value: 'decimal', label: 'Number' },
+  { value: 'checkbox', label: 'Checkbox' },
+  { value: 'date', label: 'Date' },
+  { value: 'datetime', label: 'Date and time' },
 ];
 
 export const STEPS = ['Type', 'Details', 'Role access', 'Record form'] as const;
@@ -43,6 +66,7 @@ export interface FieldDraft {
   rollupSource: string;
   rollupFunction: RollupFunction;
   rollupField: string;
+  formulaResult: FormulaResult;
   /** Значения пиклиста, по одному в строке. */
   values: string;
   firstIsDefault: boolean;
@@ -63,11 +87,13 @@ export const newDraft = (): FieldDraft => ({
     trackHistory: false,
     searchable: false,
     externalId: false,
+    formula: '',
   },
   references: '',
   rollupSource: '',
   rollupFunction: 'count',
   rollupField: '',
+  formulaResult: 'text',
   values: '',
   firstIsDefault: false,
   access: {},
@@ -77,7 +103,7 @@ export const newDraft = (): FieldDraft => ({
 const isLink = (type: NewFieldType | null) => type === 'lookup' || type === 'masterdetail';
 export const isPicklist = (type: NewFieldType | null) => type === 'picklist' || type === 'multipicklist';
 /** Значение считает база: вводить нечего, и менять поле не может никакая роль. */
-export const isCalculated = (type: NewFieldType | null) => type === 'rollup';
+export const isCalculated = (type: NewFieldType | null) => type === 'rollup' || type === 'formula';
 
 /**
  * Другой тип: длина — по его умолчанию, а отметки, которых у него может не быть, снимаются. Объект за
@@ -115,7 +141,12 @@ export function draftMeta(draft: FieldDraft): FieldMeta {
     name: apiName(draft),
     label: draft.form.label,
     // Тип сводного поля определит сервер; для свойств важно только, что оно вычисляется.
-    type: draft.type === null || draft.type === 'rollup' ? 'decimal' : draft.type,
+    type:
+      draft.type === 'formula'
+        ? draft.formulaResult
+        : draft.type === null || draft.type === 'rollup'
+          ? 'decimal'
+          : draft.type,
     required: draft.type === 'masterdetail',
     read_only: calculated,
     system: false,
@@ -127,7 +158,9 @@ export function draftMeta(draft: FieldDraft): FieldMeta {
     controlling_field: null,
     picklist_values: null,
     dependencies: null,
-    rollup: calculated ? { object: '', relationship: '', function: draft.rollupFunction, field: null } : null,
+    // Пустая, а не `null`: так видно, что поле — формула, и что сохранённого текста у неё ещё нет.
+    formula: draft.type === 'formula' ? '' : null,
+    rollup: draft.type === 'rollup' ? { object: '', relationship: '', function: draft.rollupFunction, field: null } : null,
     default_checked: null,
     track_history: false,
     searchable: false,
@@ -203,6 +236,7 @@ export function newFieldBody(draft: FieldDraft, object: string, roles: readonly 
     if (changes.track_history) body.track_history = true;
     if (changes.searchable) body.searchable = true;
     if (changes.external_id) body.external_id = true;
+    if (type === 'formula') body.formula = { expression: form.formula, result: draft.formulaResult };
   }
   if (isLink(type)) body.references = draft.references;
   if (isPicklist(type)) {

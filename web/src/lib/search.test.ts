@@ -27,11 +27,12 @@ const results = (...groups: SearchGroup[]): SearchResults => ({ q: 'ac', groups 
 
 describe('which fields can be searched', () => {
   it('allows text and text area fields that are not system ones', () => {
-    expect(canSearch({ type: 'text', system: false })).toBe(true);
-    expect(canSearch({ type: 'textarea', system: false })).toBe(true);
-    expect(canSearch({ type: 'text', system: true })).toBe(false);
-    expect(canSearch({ type: 'integer', system: false })).toBe(false);
-    expect(canSearch({ type: 'picklist', system: false })).toBe(false);
+    expect(canSearch({ type: 'text', system: false, formula: null })).toBe(true);
+    expect(canSearch({ type: 'textarea', system: false, formula: null })).toBe(true);
+    expect(canSearch({ type: 'text', system: true, formula: null })).toBe(false);
+    expect(canSearch({ type: 'integer', system: false, formula: null })).toBe(false);
+    expect(canSearch({ type: 'picklist', system: false, formula: null })).toBe(false);
+    expect(canSearch({ type: 'text', system: false, formula: 'UPPER(name)' })).toBe(false);
   });
 
   it('always searches Name', () => {

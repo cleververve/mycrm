@@ -28,6 +28,7 @@ function field(name: string, extra: Partial<FieldMeta> = {}): FieldMeta {
     picklist_values: null,
     dependencies: null,
     rollup: null,
+    formula: null,
     default_checked: null,
     track_history: false,
     searchable: false,

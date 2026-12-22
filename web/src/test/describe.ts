@@ -18,6 +18,7 @@ export function testField(name: string, type: FieldType, extra: Partial<FieldMet
     picklist_values: null,
     dependencies: null,
     rollup: null,
+    formula: null,
     default_checked: null,
     track_history: false,
     searchable: false,

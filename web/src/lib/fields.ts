@@ -69,11 +69,11 @@ export function availableListFields(describe: ObjectDescribe): FieldMeta[] {
 
 // --- Сводные поля и связанные списки -----------------------------------------
 
-/** Поля дочернего объекта, по которым функция может считать итог. */
+/** Поля дочернего объекта, по которым функция может считать итог; у формулы нет хранимого значения. */
 export function rollupSourceFields(child: ObjectDescribe, fn: RollupFunction): FieldMeta[] {
   if (fn === 'count') return [];
   const types: FieldType[] = fn === 'sum' ? ['integer', 'decimal'] : ['integer', 'decimal', 'date', 'datetime'];
-  return child.fields.filter((f) => types.includes(f.type));
+  return child.fields.filter((f) => types.includes(f.type) && f.formula === null);
 }
 
 /** Что считает сводное поле, одной фразой: «sum of invoice_line.amount». */

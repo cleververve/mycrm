@@ -75,6 +75,7 @@ function field(name: string, type: FieldType = 'text', extra: Partial<FieldMeta>
     picklist_values: null,
     dependencies: null,
     rollup: null,
+    formula: null,
     default_checked: null,
     track_history: false,
     searchable: false,

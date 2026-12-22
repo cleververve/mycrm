@@ -21,6 +21,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     picklist_values: null,
     dependencies: null,
     rollup: null,
+    formula: null,
     default_checked: null,
     track_history: false,
     searchable: false,

@@ -218,6 +218,8 @@ pub struct Access {
     /// Чьи записи и перечни открыты пользователю; у администратора и системного доступа
     /// триггеров пусто — им и так доступно всё.
     scope: Scope,
+    /// Права администратора: описание объекта показывает ему и текст формул.
+    admin: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -247,6 +249,11 @@ struct ClosedFieldRow {
 }
 
 impl Access {
+    /// Смотрит ли администратор.
+    pub fn is_admin(&self) -> bool {
+        self.admin
+    }
+
     pub async fn load(conn: &mut PgConnection, user: &CurrentUser) -> Result<Self, ApiError> {
         let rows: Vec<AccessRow> = sqlx::query_as(
             "SELECT c.relname::text AS name, o.label, o.key_prefix, o.sharing,
@@ -307,7 +314,7 @@ impl Access {
                 (row.name, access)
             })
             .collect();
-        let mut access = Access { objects, scope: Scope::default() };
+        let mut access = Access { objects, scope: Scope::default(), admin: user.is_admin };
         if !user.is_admin {
             access.load_closed_fields(&mut *conn, user).await?;
             access.load_scope(conn, &user.id).await?;
@@ -699,7 +706,7 @@ impl Access {
                 },
             );
         }
-        Access { objects, scope: Scope::default() }
+        Access { objects, scope: Scope::default(), admin: false }
     }
 }
 
@@ -853,7 +860,7 @@ mod tests {
             ("line".to_string(), object("private", true, master, read)),
             ("all".to_string(), object("read", true, Vec::new(), Permissions::ALL)),
         ]);
-        let access = Access { objects, scope: scope() };
+        let access = Access { objects, scope: scope(), admin: false };
         for name in ["hidden", "open", "ownerless", "line", "missing"] {
             assert_eq!(access.share_condition(name), "false", "{name}");
         }
@@ -898,7 +905,7 @@ mod tests {
             ("line".to_string(), object(Some(("deal_id", "deal")), false)),
             ("part".to_string(), object(Some(("line_id", "line")), false)),
         ]);
-        Access { objects, scope: scope() }
+        Access { objects, scope: scope(), admin: false }
     }
 
     fn set(alias: &str, edit: &str) -> String {

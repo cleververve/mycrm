@@ -1,13 +1,15 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
-import { api, ApiError, type FieldRole, type ObjectDescribe, type RollupFunction, type SavedLayout } from '../api';
+import { api, ApiError, type FieldRole, type FormulaResult, type ObjectDescribe, type RollupFunction, type SavedLayout } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FieldProperties, isPropertyError } from '../components/FieldProperties';
 import { RoleAccess } from '../components/RoleAccess';
-import { useAsync, useUnloadWarning } from '../hooks';
+import { Reveals } from '../components/FormulaEditor';
+import { useAsync, useFormulaCheck, useUnloadWarning, type FormulaCheck } from '../hooks';
 import {
+  FORMULA_RESULTS,
   NEW_FIELD_TYPES,
   STEPS,
   apiName,
@@ -25,6 +27,7 @@ import {
   type FieldDraft,
 } from '../lib/fieldWizard';
 import { rollupSourceFields } from '../lib/fields';
+import { formulaInput } from '../lib/formula';
 import { pageSections } from '../lib/page';
 
 const ROLLUP_FUNCTIONS: { value: RollupFunction; label: string }[] = [
@@ -86,6 +89,11 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
   const last = STEPS.length - 1;
   const reachable = reachableStep(draft, describe);
   useUnloadWarning(draft.type !== null);
+  const formula = useFormulaCheck(
+    describe.name,
+    draft.type === 'formula' ? formulaInput(draft.form, draft.formulaResult, null) : null,
+  );
+  const [checking, setChecking] = useState(false);
 
   // Новый шаг начинается с заголовка: иначе фокус остался бы на кнопке под ним.
   useLayoutEffect(() => {
@@ -119,15 +127,22 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
     }
   };
 
-  const next = (event: FormEvent) => {
+  const next = async (event: FormEvent) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || checking) return;
     if (step === 0 && draft.type === null) return setError(new Error('Choose a type.'));
     const problem = step === 0 ? null : detailsProblem(draft, describe);
     if (problem) {
       setStep(1);
       return setError(new Error(problem));
     }
+    // Ошибку в формуле показать здесь, а не после остальных шагов.
+    if (step === 1 && draft.type === 'formula' && !formula.checked) {
+      setChecking(true);
+      const { error: refused } = await formula.run();
+      setChecking(false);
+      if (refused) return;
+    } else if (step === 1 && formula.checked?.error) return;
     if (step === last) void create();
     else go(step + 1);
   };
@@ -150,7 +165,7 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
               <button
                 type="button"
                 aria-current={index === step ? 'step' : undefined}
-                disabled={saving || index > reachable}
+                disabled={saving || checking || index > reachable || (index > 1 && !!formula.checked?.error)}
                 onClick={() => go(index)}
               >
                 {index + 1}. {title}
@@ -188,7 +203,8 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
             ))}
           </fieldset>
         )}
-        {step === 1 && <Details draft={draft} describe={describe} error={error} onChange={patch} />}
+        {step === 1 && <Details draft={draft} describe={describe} error={error} checked={formula.checked} onChange={patch} />}
+        {step === 2 && <Reveals reveals={formula.checked?.reveals ?? []} object={describe.name} />}
         {step === 2 && <Access draft={draft} describe={describe} roles={roles} onChange={patch} />}
         {step === 3 && <Placement draft={draft} describe={describe} layout={layout} onChange={patch} />}
         <div className="form-actions">
@@ -197,8 +213,8 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
               Back
             </button>
           )}
-          <button type="submit" className="primary" disabled={saving}>
-            {step < last ? 'Next' : saving ? 'Creating…' : 'Create field'}
+          <button type="submit" className="primary" disabled={saving || checking}>
+            {checking ? 'Checking…' : step < last ? 'Next' : saving ? 'Creating…' : 'Create field'}
           </button>
           <Link className="button" to={`/setup/${describe.name}`}>
             Cancel
@@ -215,7 +231,13 @@ interface StepProps {
   onChange: (change: Partial<FieldDraft>) => void;
 }
 
-function Details({ draft, describe, error, onChange }: StepProps & { error: Error | null }) {
+function Details({
+  draft,
+  describe,
+  error,
+  checked,
+  onChange,
+}: StepProps & { error: Error | null; checked: FormulaCheck | null }) {
   const { objects } = useObjects();
   const { type } = draft;
   const link = type === 'lookup' || type === 'masterdetail';
@@ -261,6 +283,23 @@ function Details({ draft, describe, error, onChange }: StepProps & { error: Erro
         </p>
       )}
       {type === 'rollup' && <Rollup draft={draft} describe={describe} onChange={onChange} />}
+      {type === 'formula' && (
+        <div className="field">
+          <label htmlFor="formula-result">Result type</label>
+          <select
+            id="formula-result"
+            value={draft.formulaResult}
+            onChange={(e) => onChange({ formulaResult: e.target.value as FormulaResult })}
+          >
+            {FORMULA_RESULTS.map((r) => (
+              <option key={r.value} value={r.value}>
+                {r.label}
+              </option>
+            ))}
+          </select>
+          <div className="hint">What the formula gives. Cannot be changed later.</div>
+        </div>
+      )}
       {isPicklist(type) && (
         <div className="field wide">
           <label htmlFor="field-values">Values, one per line</label>
@@ -287,6 +326,7 @@ function Details({ draft, describe, error, onChange }: StepProps & { error: Erro
         fields={describe.fields}
         form={draft.form}
         isNew
+        formula={{ object: describe, checked }}
         error={error}
         onChange={(change) => onChange({ form: { ...draft.form, ...change } })}
       />

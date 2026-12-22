@@ -20,10 +20,11 @@ export const PAGE_LIMIT = 20;
 
 /**
  * Можно ли отметить поле «Searchable»: текст или текстовая область, не системное
- * (свои и стандартные). Те же правила — в `crm.set_field_searchable`.
+ * (свои и стандартные) и не формула: искать можно только по хранимому. Те же правила — в `crm.set_field_searchable`.
  */
-export const canSearch = (field: Pick<FieldMeta, 'type' | 'system'>) =>
-  !field.system && (field.type === 'text' || field.type === 'textarea');
+export const canSearch = (field: Pick<FieldMeta, 'type' | 'system' | 'formula'>) =>
+  !field.system &&
+  field.formula === null && (field.type === 'text' || field.type === 'textarea');
 
 /** Name ищется всегда: его флажок отмечен и не меняется. */
 export const alwaysSearched = (field: Pick<FieldMeta, 'name'>) => field.name === 'name';

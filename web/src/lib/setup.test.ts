@@ -10,7 +10,7 @@ import {
   textMatcher,
 } from './setup';
 
-const field = (props: Partial<FieldMeta>) => ({ name: 'x', label: 'X', custom: true, system: false, ...props }) as FieldMeta;
+const field = (props: Partial<FieldMeta>) => ({ name: 'x', label: 'X', custom: true, system: false, formula: null, ...props }) as FieldMeta;
 
 describe('fieldTypeLabel', () => {
   it('shows the parameters of the type', () => {

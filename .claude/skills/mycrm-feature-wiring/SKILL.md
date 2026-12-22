@@ -169,6 +169,20 @@ description: Куда и как встраивать новую функцию m
   `withoutFieldError` (`web/src/lib/rules.ts`), баннер многострочный (`white-space: pre-line`).
 - Ошибка без поля для чужой формы (конвертация лида): `error.without_fields()`.
 
+## Поля-формулы (MC-26, `docs/formula-fields.md`)
+
+- Формула — поле в `crm.field` (`is_read_only`, тип результата) БЕЗ колонки в таблице: выражение лежит в `crm.formula.sql`
+  и входит в представление `crm.v_<объект>` (`refresh_object_view`, 0039). Поэтому значения записи читать только из
+  представления (`obj.view()`), а не из `obj.table()`: по таблице формула — «column does not exist». Запись, собранная
+  не из представления (`jsonb_populate_record` в `batch.rs`), получает формулы через `formula::recalculated` — псевдоним
+  записи обязан быть `t`.
+- Код, который ищет колонку поля в `pg_attribute`, у формулы её не найдёт; есть ли у поля формула — `crm.is_formula`.
+- Выражение не вправе отказать при чтении (одна запись закрыла бы весь список): новое — через `crm.fx_*`, проверка —
+  `a_formula_never_breaks_the_list`. Менять тип или разрядность колонки можно, только сняв и чужие представления
+  (`crm.formula_views`, образец — `alter_field` в 0039).
+- Пояс клиента для `TODAY()` — настройка `crm.time_zone`: ставит `begin_as` из `rules::request_zone`; транзакция мимо
+  `begin_as` считает по UTC.
+
 ## Условия в формате фильтра (server/src/filter.rs)
 
 - Числа и даты уходят в SQL текстом и приводятся (`$n::text::numeric`, `::date`) только при выполнении.
@@ -183,7 +197,8 @@ description: Куда и как встраивать новую функцию m
 ## Миграции и поля
 
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
-  `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `field_blockers` — 0022, `tg_before_delete` — 0030, `drop_field` — 0030, `drop_object` — 0035 (сначала блокирует строку объекта: порядок тот же, что у
+  `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `field_blockers`, `drop_field`, `alter_field`, `field_usage`,
+  `refresh_object_view` — 0039, `tg_before_delete` — 0030, `drop_object` — 0035 (сначала блокирует строку объекта: порядок тот же, что у
   сохранения прав, — объект, затем поля),
   `tg_field_not_required` — 0032,
   `share_recipients`, `field_is_open`, `set_sharing` — 0038, `page_condition_fields` — 0023, `register_object` — 0024 (ставит на новую таблицу и индекс поиска),
@@ -218,7 +233,7 @@ description: Куда и как встраивать новую функцию m
   Сервер сам кладёт блок только на СОХРАНЁННУЮ форму; стандартную (`layout: null`) строит `standardPage`.
 - Новая таблица, которая упоминает поля (условия, место показа), — блокировать удаление поля:
   `CREATE OR REPLACE FUNCTION crm.field_blockers` в новой миграции, тело — копия ПОСЛЕДНЕЙ версии
-  (`grep -n "FUNCTION crm.field_blockers" migrations/*.sql`, сейчас 0022) плюс своё условие через
+  (`grep -n "FUNCTION crm.field_blockers" migrations/*.sql`, сейчас 0039) плюс своё условие через
   `crm.field_paths` / `crm.path_matches` (они покрывают своё поле, путь через ссылку и поле чужого объекта).
 - Таблица с `object_rel … REFERENCES crm.object_type (rel) ON DELETE CASCADE` уходит вместе с объектом.
 

@@ -46,6 +46,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     picklist_values: null,
     dependencies: null,
     rollup: null,
+    formula: null,
     default_checked: null,
     track_history: false,
     searchable: false,
@@ -422,6 +423,8 @@ describe('roll-up summary fields', () => {
     expect(names('sum')).toEqual(['amount', 'quantity']);
     expect(names('min')).toEqual(['created_date', 'amount', 'quantity', 'due']);
     expect(names('max')).toEqual(names('min'));
+    const formula = field('margin', 'decimal', { read_only: true, formula: 'amount / 2' });
+    expect(rollupSourceFields({ ...line, fields: [formula] }, 'sum')).toEqual([]);
   });
 
   it('says what a roll-up counts', () => {

@@ -1,0 +1,135 @@
+import { useLayoutEffect, useRef, useState } from 'react';
+
+import { api, type ObjectDescribe, type RevealedField } from '../api';
+import { useAsync, type FormulaCheck } from '../hooks';
+import { FORMULA_FUNCTIONS, insertAt, insertableFields, revealText } from '../lib/formula';
+
+interface Props {
+  object: ObjectDescribe;
+  /** Поле, чью формулу правят; `null` — новое. */
+  field: string | null;
+  value: string;
+  error: Error | null;
+  checked: FormulaCheck | null;
+  onChange: (value: string) => void;
+}
+
+/** Текст формулы: вставка полей, справочник функций, итог проверки. */
+export function FormulaEditor({ object, field, value, error, checked, onChange }: Props) {
+  const area = useRef<HTMLTextAreaElement>(null);
+  /** Куда встать после вставки: значение поля ставит родитель, курсор — после него. */
+  const [cursor, setCursor] = useState<number | null>(null);
+  /** Ссылка, через которую берут поле связанной записи; пусто — поля самой записи. */
+  const [link, setLink] = useState('');
+  const links = object.fields.filter((f) => f.references !== null);
+  const target = links.find((f) => f.name === link)?.references ?? null;
+  const related = useAsync((signal) => (target ? api.describe(target, signal) : Promise.resolve(null)), [target]);
+  const fields = target === null ? object.fields : related.data?.name === target ? related.data.fields : [];
+
+  useLayoutEffect(() => {
+    if (cursor === null) return;
+    area.current?.focus();
+    area.current?.setSelectionRange(cursor, cursor);
+    setCursor(null);
+  }, [cursor]);
+
+  const insert = (text: string) => {
+    const { selectionStart, selectionEnd } = area.current ?? { selectionStart: value.length, selectionEnd: value.length };
+    const next = insertAt(value, selectionStart, selectionEnd, text);
+    onChange(next.value);
+    setCursor(next.cursor);
+  };
+
+  return (
+    <div className="field wide formula">
+      <label htmlFor="field-formula">Formula</label>
+      <textarea
+        ref={area}
+        id="field-formula"
+        rows={6}
+        spellCheck={false}
+        autoCapitalize="off"
+        maxLength={5000}
+        value={value}
+        aria-describedby="field-formula-status field-formula-hint"
+        aria-invalid={error ? true : undefined}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      <div id="field-formula-status" role="status">
+        {error ? (
+          <div className="field-error">{error.message}</div>
+        ) : checked ? (
+          <div className="hint">The formula is correct.</div>
+        ) : null}
+      </div>
+      <Reveals reveals={checked?.reveals ?? []} object={object.name} />
+      <div className="formula-insert">
+        <label htmlFor="formula-link">Fields of</label>
+        <select id="formula-link" value={link} onChange={(e) => setLink(e.target.value)}>
+          <option value="">this record</option>
+          {links.map((f) => (
+            <option key={f.name} value={f.name}>
+              {f.label}
+            </option>
+          ))}
+        </select>
+        <label htmlFor="formula-insert">Insert field</label>
+        {/* Выбор сразу вставляет, поэтому выбранным остаётся первый пункт. */}
+        <select
+          id="formula-insert"
+          value=""
+          onChange={(e) => insert(target === null ? e.target.value : `${link}.${e.target.value}`)}
+        >
+          <option value="">— Select —</option>
+          {insertableFields(fields, target === null ? field : null).map((f) => (
+            <option key={f.name} value={f.name}>
+              {f.label} ({f.name})
+            </option>
+          ))}
+        </select>
+      </div>
+      {related.error && <div className="field-error">{related.error.message}</div>}
+      <div className="hint" id="field-formula-hint">
+        For example: <code>IF(amount &gt; 1000, "Big", "Small")</code>. A field of a related record goes through the
+        lookup: <code>account_id.industry</code>. Text is joined with <code>&amp;</code>. What cannot be calculated, such
+        as division by zero, is left empty.
+      </div>
+      <details>
+        <summary>Functions</summary>
+        {FORMULA_FUNCTIONS.map(({ group, items }) => (
+          <section key={group}>
+            <h3>{group}</h3>
+            <dl>
+              {items.map((f) => (
+                <div key={f.usage}>
+                  <dt>
+                    <code>{f.usage}</code>
+                  </dt>
+                  <dd>{f.hint}</dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        ))}
+      </details>
+    </div>
+  );
+}
+
+/** Предупреждение: доступ решают права на саму формулу, а не на поля внутри неё. */
+export function Reveals({ reveals, object }: { reveals: RevealedField[]; object: string }) {
+  if (reveals.length === 0) return null;
+  return (
+    <div className="warning" data-reveals>
+      <p>
+        A role that can read this formula sees its result, even if the fields in it are hidden from the role. The formula
+        uses:
+      </p>
+      <ul>
+        {reveals.map((r) => (
+          <li key={`${r.object}.${r.field}`}>{revealText(r, object)}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}

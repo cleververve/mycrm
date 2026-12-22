@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   replacePicklistValues: vi.fn(),
   fieldUsage: vi.fn(),
   deleteField: vi.fn(),
+  checkFormula: vi.fn(),
 }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 
@@ -187,5 +188,27 @@ describe('FieldPage', () => {
     });
     render(<RouterProvider router={router} />);
     expect(await screen.findByText('Field not found.')).toBeTruthy();
+  });
+
+  it('changes a formula and warns whom it reveals fields to', async () => {
+    const total = testField('total', 'text', { label: 'Total', read_only: true, formula: 'UPPER(name)' });
+    mocks.checkFormula.mockResolvedValue([
+      { object: 'account', object_label: 'Account', field: 'industry', label: 'Industry', roles: ['Other'] },
+    ]);
+    await open(total);
+    // Проверяется и сохранённая: права могли измениться.
+    await screen.findByText('Account: Industry (hidden from Other)', {}, { timeout: 2000 });
+    expect(mocks.checkFormula).toHaveBeenLastCalledWith('invoice', { expression: 'UPPER(name)', result: 'text', field: 'total' });
+    expect(button('Save properties').disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('Formula'), { target: { value: 'LOWER(name' } });
+    expect(screen.queryByText('Account: Industry (hidden from Other)')).toBeNull();
+    mocks.updateField.mockRejectedValue(new ApiError(400, 'invalid_formula', '")" is expected', 'formula'));
+    fireEvent.click(button('Save properties'));
+    expect((await screen.findAllByText('")" is expected')).length).toBe(1);
+    fireEvent.change(screen.getByLabelText('Formula'), { target: { value: 'LOWER(name)' } });
+    mocks.updateField.mockResolvedValue(testInvoice([{ ...total, formula: 'LOWER(name)' }]));
+    fireEvent.click(button('Save properties'));
+    await screen.findByText('Saved.');
+    expect(mocks.updateField).toHaveBeenLastCalledWith('invoice', 'total', { formula: 'LOWER(name)' });
   });
 });

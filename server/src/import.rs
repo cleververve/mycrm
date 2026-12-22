@@ -193,6 +193,9 @@ pub async fn import(
     let own_keys = target_keys(&mut tx, &mut ctx, &obj.name).await?;
     let identities = row_identities(&mut tx, &ctx, rows).await?;
     // Одна пачка запроса — один ход: лимиты триггеров считаются на пачку.
+    // Формулы с TODAY() (их читают правила и триггеры) — в том же поясе, что и ячейки файла.
+    let zone = crate::rules::known_zone(&mut tx, &ctx.time_zone).await?.to_string();
+    sqlx::query("SELECT set_config('crm.time_zone', $1, true)").bind(zone).execute(&mut *tx).await?;
     let mut run = Run::new(&user).in_time_zone(&ctx.time_zone);
     let mut results = vec![Value::Null; rows.len()];
     let mut start = 0;

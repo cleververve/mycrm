@@ -20,6 +20,10 @@ export const FIELD_TYPES: { value: FieldType; label: string }[] = [
 
 export function fieldTypeLabel(field: FieldMeta): string {
   if (field.rollup) return `Roll-up summary (${rollupSummary(field.rollup)})`;
+  if (field.formula !== null) {
+    const result = FIELD_TYPES.find((t) => t.value === field.type)?.label ?? field.type;
+    return `Formula (${field.type === 'decimal' ? `${result}, ${field.scale ?? 0}` : result})`;
+  }
   switch (field.type) {
     case 'text':
       return field.length ? `Text (${field.length})` : 'Text';

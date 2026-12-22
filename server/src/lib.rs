@@ -12,6 +12,7 @@ pub mod batch;
 pub mod error;
 pub mod groups;
 pub mod filter;
+pub mod formula;
 pub mod history;
 pub mod import;
 pub mod layouts;
@@ -63,6 +64,7 @@ pub fn app(state: AppState) -> Router {
             patch(meta::update_field).delete(meta::delete_field),
         )
         .route("/api/objects/{object}/fields/{field}/usage", get(meta::field_usage))
+        .route("/api/objects/{object}/formula-check", post(meta::check_formula))
         .route("/api/objects/{object}/roles", get(access::list_object_roles))
         .route(
             "/api/objects/{object}/fields/{field}/access",
@@ -122,19 +124,24 @@ pub fn app(state: AppState) -> Router {
         .route("/api/group-members/users", get(groups::users))
         .route("/api/role-assignments", get(role_assignments::list).post(role_assignments::change))
         .route("/api/role-assignments/history", get(role_assignments::history))
+        .layer(axum::middleware::from_fn(rules::with_time_zone))
         .layer(axum::middleware::from_fn(auth::reject_cross_site))
         .with_state(state)
 }
 
 /// Открывает транзакцию от имени пользователя: триггеры схемы `crm` берут из
-/// настройки `crm.user_id` автора изменений, представления — «чьи» просмотры.
+/// настройки `crm.user_id` автора изменений, представления — «чьи» просмотры, а
+/// формулы из `crm.time_zone` — пояс, в котором считать «сегодня».
 pub async fn begin_as(
     db: &PgPool,
     user_id: &str,
 ) -> Result<Transaction<'static, Postgres>, ApiError> {
     let mut tx = db.begin().await?;
-    sqlx::query("SELECT set_config('crm.user_id', $1, true)")
+    let zone = rules::request_zone();
+    let zone = rules::known_zone(&mut tx, &zone).await?;
+    sqlx::query("SELECT set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true)")
         .bind(user_id)
+        .bind(zone)
         .execute(&mut *tx)
         .await?;
     Ok(tx)

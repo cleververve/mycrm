@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   getLayout: vi.fn(),
   listObjectRoles: vi.fn(),
   createField: vi.fn(),
+  checkFormula: vi.fn(),
 }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 const OBJECTS = [
@@ -200,5 +201,84 @@ describe('NewFieldPage', () => {
   it('stays on the last step when the connection fails', async () => {
     await refusedWith(new Error('Failed to fetch'));
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Create field' }).disabled).toBe(false);
+  });
+
+  describe('formula', () => {
+    const REVEALS = [{ object: 'invoice', object_label: 'Invoice', field: 'cost', label: 'Cost', roles: ['Reader'] }];
+    const openFormula = async () => {
+      mocks.describe.mockResolvedValue(
+        testInvoice([testField('name', 'text', { label: 'Name' }), testField('account_id', 'lookup', { label: 'Account', references: 'account' })]),
+      );
+      await open();
+      pick('Formula');
+      press('Next');
+      type('Label', 'Total');
+    };
+
+    it('sends the formula, its result type and at most read access', async () => {
+      mocks.checkFormula.mockResolvedValue(REVEALS);
+      await openFormula();
+      type('Result type', 'decimal');
+      type('Decimal places', '1');
+      press('Next');
+      expect(screen.getByText('Enter a formula.')).toBeTruthy();
+      type('Formula', 'cost * 2');
+      press('Next');
+      await screen.findByRole('heading', { name: 'Role access: Formula' });
+      expect(mocks.checkFormula).toHaveBeenCalledExactlyOnceWith('invoice', { expression: 'cost * 2', result: 'decimal', scale: 1 });
+      // Кому формула раскроет скрытое — рядом с правами на неё.
+      expect(screen.getByText('Cost (hidden from Reader)')).toBeTruthy();
+      expect(radio('Writer: Read').checked).toBe(true);
+      expect(screen.queryByRole('radio', { name: 'Writer: Read and edit' })).toBeNull();
+      press('Next');
+      press('Create field');
+      await screen.findByText('object page');
+      expect(mocks.createField).toHaveBeenCalledExactlyOnceWith('invoice', {
+        name: 'total',
+        type: 'formula',
+        label: 'Total',
+        scale: 1,
+        formula: { expression: 'cost * 2', result: 'decimal' },
+        access: { W: 'read', R: 'read' },
+      });
+    });
+
+    it('does not go on with a wrong formula', async () => {
+      mocks.checkFormula.mockRejectedValue(new ApiError(400, 'invalid_formula', 'line 1, column 7: a value is expected', 'formula'));
+      await openFormula();
+      type('Formula', 'cost *');
+      press('Next');
+      await screen.findByText('line 1, column 7: a value is expected');
+      expect(screen.getByRole('heading', { name: 'Details: Formula' })).toBeTruthy();
+      expect(screen.getByLabelText('Formula').getAttribute('aria-invalid')).toBe('true');
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: '3. Role access' }).disabled).toBe(true);
+      press('Next');
+      expect(screen.getByRole('heading', { name: 'Details: Formula' })).toBeTruthy();
+      // Исправленная проверяется заново.
+      mocks.checkFormula.mockResolvedValue([]);
+      type('Formula', 'cost');
+      expect(screen.queryByText('line 1, column 7: a value is expected')).toBeNull();
+      await screen.findByText('The formula is correct.', {}, { timeout: 2000 });
+      press('Next');
+      expect(screen.getByRole('heading', { name: 'Role access: Formula' })).toBeTruthy();
+      expect(mocks.checkFormula).toHaveBeenCalledTimes(2);
+    });
+
+    it('inserts fields at the cursor, its own and of a related record', async () => {
+      mocks.checkFormula.mockResolvedValue([]);
+      await openFormula();
+      const area = screen.getByLabelText<HTMLTextAreaElement>('Formula');
+      type('Formula', 'LEN()');
+      area.setSelectionRange(4, 4);
+      type('Insert field', 'name');
+      expect(area.value).toBe('LEN(name)');
+      expect([area.selectionStart, document.activeElement]).toEqual([8, area]);
+      mocks.describe.mockResolvedValue({ ...testInvoice([testField('industry', 'text', { label: 'Industry' })]), name: 'account' });
+      type('Fields of', 'account_id');
+      await screen.findByRole('option', { name: 'Industry (industry)' });
+      area.setSelectionRange(4, 8);
+      type('Insert field', 'industry');
+      expect(area.value).toBe('LEN(account_id.industry)');
+    });
   });
 });

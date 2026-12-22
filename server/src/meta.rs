@@ -13,7 +13,7 @@ use sqlx::postgres::PgDatabaseError;
 use crate::access::{Access, Action, FieldAccess, Saving, add_owner_field, lock_roles, set_field_access};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::{AppState, begin_as};
+use crate::{AppState, begin_as, formula};
 
 /// Поле объекта в объёме, нужном для работы с записями.
 #[derive(Debug, sqlx::FromRow)]
@@ -108,6 +108,7 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 /// свой ключ записи (`docs/import-by-key.md`). `permissions` — права того, кто спрашивает;
 /// связи с объектами, которые ему не видны, в описание не попадают. Описание —
 /// глазами спрашивающего (`docs/field-permissions.md`): скрытых от него полей нет,
+/// текст формулы (`formula`, `docs/formula-fields.md`) — только у администратора,
 /// поля, которые он только читает, — `read_only`, поля, которые он вправе задать лишь в
 /// существующих или лишь в новых записях, — с ключом `read_only_on` (`"create"` или
 /// `"edit"`: где поле только для чтения; у остальных полей ключа нет), а связи, чьё поле-ссылка у
@@ -160,6 +161,8 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
                           FROM pg_attribute a
                           JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
                          WHERE a.attrelid = f.object_rel AND a.attname = f.column_name), false) END,
+                    'formula', (SELECT x.expression FROM crm.formula x
+                                 WHERE x.object_rel = f.object_rel AND x.column_name = f.column_name),
                     'rollup', (
                         SELECT jsonb_build_object(
                                    'object', rc.relname, 'relationship', ru.relationship_column,
@@ -205,6 +208,10 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
     if let Some(fields) = described["fields"].as_array_mut() {
         fields.retain(|f| !access.field_hidden(name, f["name"].as_str().unwrap_or_default()));
         for field in fields.iter_mut() {
+            // Текст формулы называет поля, которых роль может не видеть: он — администратору.
+            if !access.is_admin() {
+                field["formula"] = Value::Null;
+            }
             // Управляющее поле скрыто: для пользователя пиклист независим, ни имени
             // управляющего поля, ни его значений в описании нет.
             if field["controlling_field"].as_str().is_some_and(|c| access.field_hidden(name, c)) {
@@ -323,6 +330,20 @@ pub async fn create_object(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct NewFormula {
+    expression: String,
+    /// `text`, `decimal`, `checkbox`, `date` или `datetime`; знаки после запятой числа —
+    /// `scale` поля, без него 2.
+    result: String,
+}
+
+/// Знаков после запятой у формулы: только у числа.
+fn formula_scale(result: &str, scale: Option<i32>) -> Option<i32> {
+    if result == "decimal" { Some(scale.unwrap_or(2)) } else { scale }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewField {
     name: String,
     #[serde(rename = "type")]
@@ -337,6 +358,8 @@ pub struct NewField {
     references: Option<String>,
     /// Для `"type": "rollup"`: что и по каким дочерним записям считать.
     rollup: Option<NewRollup>,
+    /// Для `"type": "formula"`: текст формулы и тип её значения.
+    formula: Option<NewFormula>,
     /// Значения нового пиклиста по порядку показа.
     values: Option<Vec<PicklistValue>>,
     #[serde(default)]
@@ -380,7 +403,32 @@ pub async fn create_field(
     }
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
-    if body.field_type == "rollup" || body.rollup.is_some() {
+    if body.field_type == "formula" || body.formula.is_some() {
+        // Своей колонки у формулы нет: значение считается при чтении.
+        let formula = match (&body.formula, body.field_type.as_str()) {
+            (Some(formula), "formula") => formula,
+            (None, _) => return Err(ApiError::bad_request("validation_failed", "a formula field needs \"formula\"")),
+            (_, _) => {
+                return Err(ApiError::bad_request("validation_failed", "\"formula\" applies only to type \"formula\""));
+            }
+        };
+        if body.required || body.length.is_some() || body.precision.is_some() || body.references.is_some() || body.rollup.is_some() {
+            return Err(ApiError::bad_request(
+                "validation_failed",
+                "a formula field has only a label, a formula, its result type and decimal places",
+            ));
+        }
+        formula::lock(&mut tx).await?;
+        sqlx::query("SELECT crm.add_formula($1::regclass, $2, $3, $4, $5)")
+            .bind(regclass_text(&obj.name))
+            .bind(&body.name)
+            .bind(&body.label)
+            .bind(&formula.result)
+            .bind(formula_scale(&formula.result, body.scale))
+            .execute(&mut *tx)
+            .await?;
+        formula::save(&mut tx, &obj.name, &body.name, &formula.expression).await?;
+    } else if body.field_type == "rollup" || body.rollup.is_some() {
         // Сводное поле — не тип хранения: его тип определяется тем, что считается.
         let rollup = match (&body.rollup, body.field_type.as_str()) {
             (Some(rollup), "rollup") => rollup,
@@ -558,6 +606,8 @@ pub struct FieldChanges {
     /// из HINT и полем `external_id` (общее правило `error.rs`): `not_external_id`,
     /// `too_many_keys`, `duplicate_key`.
     external_id: Option<bool>,
+    /// Новый текст формулы; только у поля-формулы.
+    formula: Option<String>,
 }
 
 fn field_of<'a>(obj: &'a ObjectMeta, field: &str) -> Result<&'a FieldMeta, ApiError> {
@@ -586,6 +636,24 @@ pub async fn update_field(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
     let name = &field_of(&obj, &field)?.name;
+    let formula: Option<String> = sqlx::query_scalar(
+        "SELECT expression FROM crm.formula WHERE object_rel = $1::regclass AND column_name = $2",
+    )
+    .bind(obj.table())
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let mut scale = body.scale;
+    if let Some(current) = formula {
+        // Знаки после запятой у формулы меняются вместе с выражением, а не с колонкой.
+        if scale.is_some() || body.formula.is_some() {
+            formula::lock(&mut tx).await?;
+            change_formula_scale(&mut tx, &obj, name, scale.take()).await?;
+            formula::save(&mut tx, &obj.name, name, body.formula.as_deref().unwrap_or(&current)).await?;
+        }
+    } else if body.formula.is_some() {
+        return Err(ApiError::bad_request("validation_failed", "this field is not a formula").with_field("formula"));
+    }
     sqlx::query(
         "SELECT crm.alter_field(
             $1::regclass, $2, p_label => $3, p_required => $4, p_length => $5,
@@ -597,13 +665,65 @@ pub async fn update_field(
     .bind(body.required)
     .bind(length)
     .bind(body.precision)
-    .bind(body.scale)
+    .bind(scale)
     .execute(&mut *tx)
     .await?;
     set_field_flags(&mut tx, &obj, name, body.track_history, body.searchable, body.external_id).await?;
     let described = describe(&mut tx, &user, &obj.name).await?;
     tx.commit().await?;
     Ok(Json(described))
+}
+
+async fn change_formula_scale(
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    name: &str,
+    scale: Option<i32>,
+) -> Result<(), ApiError> {
+    let Some(scale) = scale else { return Ok(()) };
+    if !(0..=18).contains(&scale) {
+        return Err(ApiError::bad_request("validation_failed", "decimal places must be from 0 to 18").with_field("scale"));
+    }
+    let changed = sqlx::query(
+        "UPDATE crm.field SET scale = $3 WHERE object_rel = $1::regclass AND column_name = $2 AND type = 'decimal'",
+    )
+    .bind(obj.table())
+    .bind(name)
+    .bind(scale)
+    .execute(conn)
+    .await?;
+    if changed.rows_affected() == 0 {
+        return Err(ApiError::bad_request("validation_failed", "only a number has decimal places").with_field("scale"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormulaCheck {
+    expression: String,
+    result: String,
+    scale: Option<i32>,
+    /// Поле, чью формулу правят: она не должна читать саму себя.
+    field: Option<String>,
+}
+
+/// `POST /api/objects/{object}/formula-check` — проверка формулы без сохранения:
+/// `400 invalid_formula` с местом ошибки либо `{"reveals": […]}` ([`formula::check`]).
+pub async fn check_formula(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+    ApiJson(body): ApiJson<FormulaCheck>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let scale = formula_scale(&body.result, body.scale);
+    let checked =
+        formula::check(&mut tx, &obj.name, body.field.as_deref(), &body.expression, &body.result, scale).await?;
+    tx.commit().await?;
+    Ok(Json(checked))
 }
 
 /// Флажки поля: история, глобальный поиск, свой ключ записи. `None` — не менять.

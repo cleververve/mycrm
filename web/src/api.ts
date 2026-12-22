@@ -61,6 +61,8 @@ export interface FieldMeta {
   dependencies: Record<string, string[]> | null;
   /** Заполнено у сводного поля (roll-up summary); его `type` — тип результата. */
   rollup: RollupInfo | null;
+  /** Текст формулы (`docs/formula-fields.md`); приходит только администратору, `type` — тип значения. */
+  formula: string | null;
   /** У флажка: отмечен ли он у новой записи по умолчанию. */
   default_checked: boolean | null;
   /** Изменения поля пишутся в историю записи (`docs/field-history.md`). */
@@ -683,10 +685,32 @@ export interface NewObject {
   owner?: boolean;
 }
 
+/** Тип значения формулы. */
+export type FormulaResult = 'text' | 'decimal' | 'checkbox' | 'date' | 'datetime';
+
+export interface FormulaInput {
+  expression: string;
+  result: FormulaResult;
+  /** Знаки после запятой; только у числа. */
+  scale?: number;
+  /** Поле, чью формулу правят; у нового его нет. */
+  field?: string;
+}
+
+/** Поле, которое формула покажет ролям, от которых оно скрыто. */
+export interface RevealedField {
+  object: string;
+  object_label: string;
+  field: string;
+  label: string;
+  /** Названия ролей. */
+  roles: string[];
+}
+
 export interface NewField {
   name: string;
-  /** `rollup` — сводное поле: тип хранения определит сервер по тому, что считается. */
-  type: FieldType | 'rollup';
+  /** `rollup` — сводное поле: тип хранения определит сервер по тому, что считается; `formula` — тип даёт `result`. */
+  type: FieldType | 'rollup' | 'formula';
   label: string;
   required?: boolean;
   length?: number;
@@ -694,6 +718,7 @@ export interface NewField {
   scale?: number;
   references?: string;
   rollup?: { object: string; function: RollupFunction; field?: string; relationship?: string };
+  formula?: { expression: string; result: FormulaResult };
   /** Значения нового пиклиста. */
   values?: PicklistValueInput[];
   track_history?: boolean;
@@ -741,6 +766,8 @@ export interface FieldChanges {
   searchable?: boolean;
   /** Ключ ли поле (External ID); только у полей text и integer, кроме системных и вычисляемых. */
   external_id?: boolean;
+  /** Новый текст формулы; только у поля-формулы. */
+  formula?: string;
 }
 
 /** Где в записи нашлось слово запроса, которого нет в Name. */
@@ -985,6 +1012,12 @@ export const api = {
 
   createField: (object: string, body: NewField) =>
     request<ObjectDescribe>('POST', `/objects/${enc(object)}/fields`, body),
+
+  /** Проверяет формулу, ничего не сохраняя: отказ `invalid_formula` либо поля, которые она раскроет. */
+  checkFormula: (object: string, input: FormulaInput, signal?: AbortSignal) =>
+    request<{ reveals: RevealedField[] }>('POST', `/objects/${enc(object)}/formula-check`, input, signal).then(
+      (r) => r.reveals,
+    ),
 
   /** Роли, которые читают объект: кому открыть новое поле. */
   listObjectRoles: (object: string, signal?: AbortSignal) =>

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { api, type FormulaInput, type RevealedField } from './api';
+
 export interface AsyncState<T> {
   /** Последние успешно загруженные данные; остаются на экране, пока грузятся новые. */
   data: T | null;
@@ -60,4 +62,42 @@ export function useUnloadWarning(active: boolean): void {
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [active]);
+}
+
+/** Итог проверки формулы: отказ либо поля, которые она покажет ролям, от которых они скрыты. */
+export interface FormulaCheck {
+  error: Error | null;
+  reveals: RevealedField[];
+}
+
+/**
+ * Проверяет формулу на сервере, когда её перестали менять. `checked` — итог для нынешнего текста, `null` —
+ * его ещё нет; `run` проверяет сразу. `input: null` — проверять нечего.
+ */
+export function useFormulaCheck(object: string, input: FormulaInput | null) {
+  const [done, setDone] = useState<(FormulaCheck & { key: string }) | null>(null);
+  const key = JSON.stringify([object, input]);
+  const latest = useRef({ key, object, input });
+  latest.current = { key, object, input };
+
+  const run = useCallback(async (): Promise<FormulaCheck> => {
+    const asked = latest.current;
+    if (!asked.input) return { error: null, reveals: [] };
+    const result: FormulaCheck = await api.checkFormula(asked.object, asked.input).then(
+      (reveals) => ({ error: null, reveals }),
+      (e: unknown) => ({ error: e instanceof Error ? e : new Error(String(e)), reveals: [] }),
+    );
+    // Пока ждали ответа, текст могли изменить: итог уже не о нём.
+    if (latest.current.key === asked.key) setDone({ ...result, key: asked.key });
+    return result;
+  }, []);
+
+  const checked = done?.key === key ? done : null;
+  const waiting = input !== null && checked === null;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => void run(), 600);
+    return () => clearTimeout(timer);
+  }, [key, waiting, run]);
+  return { checked, run };
 }
