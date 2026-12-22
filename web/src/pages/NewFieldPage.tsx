@@ -139,9 +139,11 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
     // Ошибку в формуле показать здесь, а не после остальных шагов.
     if (step === 1 && draft.type === 'formula' && !formula.checked) {
       setChecking(true);
-      const { error: refused } = await formula.run();
+      const { error: refused, current } = await formula.run();
       setChecking(false);
-      if (refused) return;
+      if (refused && !(refused instanceof ApiError && refused.code === 'invalid_formula')) setError(refused);
+      // Отказ в самой формуле — под ней; изменённую за это время проверит следующее нажатие.
+      if (refused || !current) return;
     } else if (step === 1 && formula.checked?.error) return;
     if (step === last) void create();
     else go(step + 1);
@@ -209,7 +211,7 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
         {step === 3 && <Placement draft={draft} describe={describe} layout={layout} onChange={patch} />}
         <div className="form-actions">
           {step > 0 && (
-            <button type="button" disabled={saving} onClick={() => go(step - 1)}>
+            <button type="button" disabled={saving || checking} onClick={() => go(step - 1)}>
               Back
             </button>
           )}

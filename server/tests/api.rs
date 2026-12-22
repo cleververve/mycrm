@@ -14041,7 +14041,12 @@ async fn formula_refused(u: &Users, object: &str, result: &str, expression: &str
 async fn formulas_calculate(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
     gizmo(&u).await;
-    let acme = u.create("root", "account", json!({ "name": "Acme", "industry": "Banking", "annual_revenue": 500 })).await;
+    let badges = json!({ "name": "badges", "type": "multipicklist", "label": "Badges",
+                         "values": [{ "value": "gold", "label": "Gold" }, { "value": "old", "label": "Old" }] });
+    u.ok("root", "POST", "objects/account/fields", Some(badges)).await;
+    let acme = u
+        .create("root", "account", json!({ "name": "Acme", "industry": "Banking", "annual_revenue": 500, "badges": ["gold"] }))
+        .await;
     let full = u
         .create("root", "gizmo", json!({ "name": "Full", "qty": 7, "price": 2.5, "active": true, "made": "2024-02-29",
             "seen": "2024-02-29T22:30:00Z", "kind": "a", "tags": ["a", "b"], "account_id": acme, "code": "Ab-12" }))
@@ -14054,6 +14059,13 @@ async fn formulas_calculate(db: PgPool) {
         ("decimal", "qty / 0", null.clone(), null.clone()),
         ("decimal", "10 / 4 - -1", json!(3.5), json!(3.5)),
         ("decimal", "MOD(qty, 4) + ROUND(2.345, 2) + FLOOR(1.9) + CEILING(1.1) + ABS(-1)", json!(9.35), null.clone()),
+        ("text", "FLOOR(-2.5) & CEILING(-2.5) & MFLOOR(-2.5) & MCEILING(-2.5) & CEILING(2)", json!("-2-3-3-22"), json!("-2-3-3-22")),
+        ("decimal", "ROUND(5.5, qty - 7)", json!(6), null.clone()),
+        ("decimal", "FIND(\"b\", \"abcb\") * 10 + FIND(\"b\", \"abcb\", 3)", json!(24), json!(24)),
+        ("text", "CASE(made, NULL, \"none\", DATE(2024, 2, 29), \"leap\", \"some\")", json!("leap"), json!("none")),
+        ("text", "CASE(qty, NULL, \"none\", 7.0, \"seven\", \"some\")", json!("seven"), json!("none")),
+        ("text", "CASE(active, TRUE, \"yes\", \"no\")", json!("yes"), json!("no")),
+        ("checkbox", "INCLUDES(account_id.badges, \"gold\") && NOT(ISBLANK(account_id.badges))", json!(true), json!(false)),
         ("decimal", "SQRT(9) + BLANKVALUE(SQRT(-1), 0)", json!(3), json!(3)),
         ("decimal", "MAX(qty, price, 3) - MIN(qty, price)", json!(4.5), null.clone()),
         ("decimal", "ROUND(12345, -2)", json!(12300), json!(12300)),
@@ -14129,6 +14141,11 @@ async fn a_formula_never_breaks_the_list(db: PgPool) {
     let body = json!({ "name": "A", "huge": huge, "long": "x".repeat(200_000), "made": "infinity", "seen": "-infinity" });
     u.create("root", "gizmo", body).await;
     u.create("root", "gizmo", json!({ "name": "B", "made": "9999-12-31", "seen": "0001-01-01T00:00:00Z", "price": 0 })).await;
+    // Дата, которую база хранит, а `timestamp` не вмещает.
+    let far = u.create("root", "account", json!({ "name": "Far" })).await;
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "founded", "type": "date", "label": "Founded" }))).await;
+    u.ok("root", "PATCH", &format!("records/account/{far}"), Some(json!({ "founded": "300000-01-01" }))).await;
+    u.create("root", "gizmo", json!({ "name": "C", "made": "300000-01-01", "seen": "294276-12-31T23:59:59Z", "account_id": far })).await;
     let formulas = [
         ("decimal", vec!["huge"; 100].join("*")),
         ("decimal", "1 / price / price".into()),
@@ -14144,12 +14161,26 @@ async fn a_formula_never_breaks_the_list(db: PgPool) {
         ("text", format!("{}long{}", "SUBSTITUTE(".repeat(8), format!(", \"x\", \"{}\")", "x".repeat(50)).repeat(8))),
         ("decimal", "MOD(huge, 0.001) + ROUND(huge, huge)".into()),
         ("text", "TEXT(seen) & TEXT(made) & TEXT(huge * huge)".into()),
+        ("text", "\"Since \" & account_id.founded & DATEVALUE(seen)".into()),
+        ("date", "DATEVALUE(seen + 0.999999)".into()),
+        ("text", vec!["long"; 145].join(" & ")),
+        ("decimal", "FIND(\"y\", long, huge) + LEN(long)".into()),
+        ("text", "CASE(huge, made - TODAY(), \"a\", huge, \"b\", \"c\")".into()),
     ];
     for (n, (result, expression)) in formulas.iter().enumerate() {
         add_formula(&u, "gizmo", &format!("f{n}"), result, expression).await;
         let answer = u.ok("root", "GET", &format!("records/gizmo?sort=f{n}"), None).await;
-        assert_eq!(answer["total"], 2, "{expression}");
+        assert_eq!(answer["total"], 3, "{expression}");
+        // Пояс к востоку уводит последний день за 9999 год.
+        let headers = [("cookie", u.cookies["root"].as_str()), ("x-time-zone", "Pacific/Kiritimati")];
+        let uri = format!("/api/records/gizmo?sort=-f{n}");
+        let (status, _, _) = call_with(&u.app, "GET", &uri, None, &headers).await;
+        assert_eq!(status, StatusCode::OK, "{expression}");
     }
+    // Склейка обрезается на каждом шаге, а не только в конце.
+    add_formula(&u, "gizmo", "size", "decimal", "LEN(long & long) + LEN(long + long)").await;
+    let list = u.ok("root", "GET", "records/gizmo?sort=name", None).await;
+    assert_eq!(list["records"][0]["size"].as_f64(), Some(200_000.0));
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -14289,12 +14320,32 @@ async fn access_to_a_formula_is_its_own(db: PgPool) {
     let secret = u.create("root", "account", json!({ "name": "Secret Co", "industry": "Banking" })).await;
     let id = u.create("root", "gizmo", json!({ "name": "G", "qty": 2, "account_id": secret })).await;
     set_fields(&u, &role, "gizmo", json!({ "qty": "none" })).await;
+    set_fields(&u, &blind, "gizmo", json!({ "account_id": "none" })).await;
     let check = json!({ "expression": "account_id.industry & qty & name", "result": "text" });
     let checked = u.ok("root", "POST", "objects/gizmo/formula-check", Some(check.clone())).await;
-    // name открыт всем; industry закрыт роли без чтения Account, qty — роли без права на поле.
+    // name открыт всем; industry закрыт роли без чтения Account, ссылка и qty — ролям без права на поле.
     let reveals: Vec<_> = checked["reveals"].as_array().unwrap().iter()
         .map(|r| format!("{}.{} {}", r["object"].as_str().unwrap(), r["field"].as_str().unwrap(), r["roles"])).collect();
-    assert_eq!(reveals, ["account.industry [\"Blind\"]", "gizmo.qty [\"Seller\"]"]);
+    assert_eq!(reveals, ["account.industry [\"Blind\"]", "gizmo.account_id [\"Blind\"]", "gizmo.qty [\"Seller\"]"]);
+    for (scale, field, code) in [(19, Value::Null, "validation_failed"), (2, json!("nope"), "not_found")] {
+        let body = json!({ "expression": "1", "result": "decimal", "scale": scale, "field": field });
+        u.refused("root", "POST", "objects/gizmo/formula-check", Some(body), code).await;
+    }
+    // Правка видна и через формулу поверх этой: роли, которая Account не читает.
+    add_formula(&u, "account", "deep", "text", "name").await;
+    add_formula(&u, "gizmo", "via", "text", "account_id.deep").await;
+    u.ok("root", "PUT", "objects/gizmo/fields/via/access", Some(json!({ "roles": { &blind: "read" } }))).await;
+    let body = json!({ "expression": "name & industry", "result": "text", "field": "deep" });
+    let checked = u.ok("root", "POST", "objects/account/formula-check", Some(body)).await;
+    let blinded = |field: &str| {
+        let found = checked["reveals"].as_array().unwrap().iter().find(|r| r["field"] == field);
+        found.is_some_and(|r| r["roles"].as_array().unwrap().contains(&json!("Blind")))
+    };
+    assert!(blinded("name") && blinded("industry"), "{checked}");
+    // Пользователей читают все роли, строк прав на них нет.
+    let body = json!({ "expression": "manager_id.name & username", "result": "text" });
+    let checked = u.ok("root", "POST", "objects/app_user/formula-check", Some(body)).await;
+    assert_eq!(checked["reveals"], json!([]));
     u.refused("dana", "POST", "objects/gizmo/formula-check", Some(check), "forbidden").await;
 
     add_formula(&u, "gizmo", "mix", "text", "account_id.industry & qty").await;
@@ -14310,6 +14361,26 @@ async fn access_to_a_formula_is_its_own(db: PgPool) {
     let described = u.ok("dana", "GET", "objects/gizmo", None).await;
     let mix = described["fields"].as_array().unwrap().iter().find(|f| f["name"] == "mix").unwrap();
     assert_eq!((&mix["formula"], &mix["read_only"]), (&Value::Null, &json!(true)));
+}
+
+/// Две правки одной формулы: вторая, меняя только знаки после запятой, не возвращает старый текст.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn formula_edits_wait_for_each_other(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    gizmo(&u).await;
+    add_formula(&u, "gizmo", "total", "decimal", "qty * 2").await;
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('crm.formula'))").execute(&mut *held).await.unwrap();
+    let patch = {
+        let u = u.clone();
+        tokio::spawn(async move { u.ok("root", "PATCH", "objects/gizmo/fields/total", Some(json!({ "scale": 4 }))).await })
+    };
+    wait_for_lock(&db, &patch).await;
+    sqlx::query("UPDATE crm.formula SET expression = 'qty * 100' WHERE column_name = 'total'").execute(&mut *held).await.unwrap();
+    held.commit().await.unwrap();
+    let described = patch.await.unwrap();
+    let total = described["fields"].as_array().unwrap().iter().find(|f| f["name"] == "total").unwrap();
+    assert_eq!((&total["formula"], &total["scale"]), (&json!("qty * 100"), &json!(4)));
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

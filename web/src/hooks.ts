@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { api, type FormulaInput, type RevealedField } from './api';
+import { api, ApiError, type FormulaInput, type RevealedField } from './api';
 
 export interface AsyncState<T> {
   /** Последние успешно загруженные данные; остаются на экране, пока грузятся новые. */
@@ -72,7 +72,7 @@ export interface FormulaCheck {
 
 /**
  * Проверяет формулу на сервере, когда её перестали менять. `checked` — итог для нынешнего текста, `null` —
- * его ещё нет; `run` проверяет сразу. `input: null` — проверять нечего.
+ * его ещё нет; `run` проверяет сразу, `current` её ответа — текст с тех пор не менялся. `input: null` — проверять нечего.
  */
 export function useFormulaCheck(object: string, input: FormulaInput | null) {
   const [done, setDone] = useState<(FormulaCheck & { key: string }) | null>(null);
@@ -80,16 +80,19 @@ export function useFormulaCheck(object: string, input: FormulaInput | null) {
   const latest = useRef({ key, object, input });
   latest.current = { key, object, input };
 
-  const run = useCallback(async (): Promise<FormulaCheck> => {
+  const run = useCallback(async (): Promise<FormulaCheck & { current: boolean }> => {
     const asked = latest.current;
-    if (!asked.input) return { error: null, reveals: [] };
+    if (!asked.input) return { error: null, reveals: [], current: true };
     const result: FormulaCheck = await api.checkFormula(asked.object, asked.input).then(
       (reveals) => ({ error: null, reveals }),
       (e: unknown) => ({ error: e instanceof Error ? e : new Error(String(e)), reveals: [] }),
     );
     // Пока ждали ответа, текст могли изменить: итог уже не о нём.
-    if (latest.current.key === asked.key) setDone({ ...result, key: asked.key });
-    return result;
+    const current = latest.current.key === asked.key;
+    // Сбой связи — не о формуле: его не запоминаем, чтобы проверить её ещё раз.
+    const about = result.error === null || (result.error instanceof ApiError && result.error.code === 'invalid_formula');
+    if (current && about) setDone({ ...result, key: asked.key });
+    return { ...result, current };
   }, []);
 
   const checked = done?.key === key ? done : null;

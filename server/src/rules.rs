@@ -160,11 +160,9 @@ pub async fn snapshots(
     Ok(Some(rows.into_iter().collect()))
 }
 
-/// Пояса, о которых база уже ответила, знает ли она их: заголовок шлёт каждый
-/// запрос, а `pg_timezone_names` читается небыстро.
-static ZONES: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> = std::sync::Mutex::new(None);
-/// Больше поясов не запоминается: имена приходят от клиента.
-const MAX_ZONES: usize = 1000;
+/// Пояса, которые знает база: заголовок шлёт каждый запрос, а `pg_timezone_names`
+/// читается небыстро. Перечень один на всё время работы — имена от клиента его не растят.
+static ZONES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
 
 /// Пояс, если база его знает, иначе UTC: незнакомый пояс клиента не должен
 /// ломать сохранение записей.
@@ -172,23 +170,14 @@ pub(crate) async fn known_zone<'a>(conn: &mut PgConnection, zone: &'a str) -> Re
     if zone == "UTC" {
         return Ok(zone);
     }
-    let cached = ZONES.lock().expect("zones lock").as_ref().and_then(|z| z.get(zone).copied());
-    let known = match cached {
-        Some(known) => known,
+    let zones = match ZONES.get() {
+        Some(zones) => zones,
         None => {
-            let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
-                .bind(zone)
-                .fetch_one(&mut *conn)
-                .await?;
-            let mut zones = ZONES.lock().expect("zones lock");
-            let zones = zones.get_or_insert_with(Default::default);
-            if zones.len() < MAX_ZONES {
-                zones.insert(zone.to_string(), known);
-            }
-            known
+            let names: Vec<String> = sqlx::query_scalar("SELECT name FROM pg_timezone_names").fetch_all(conn).await?;
+            ZONES.get_or_init(|| names.into_iter().collect())
         }
     };
-    Ok(if known { zone } else { "UTC" })
+    Ok(if zones.contains(zone) { zone } else { "UTC" })
 }
 
 tokio::task_local! {

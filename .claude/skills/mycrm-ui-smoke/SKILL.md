@@ -188,6 +188,6 @@ description: Живая проверка интерфейса mycrm без бр�
 
 Мастер — тип `input[name=field-type][value=formula]`; текст — `#field-formula`, итог проверки (через ~600 мс после
 правки) — `#field-formula-status`, предупреждение о скрытых полях — `[data-reveals]`, вставка поля —
-`h.selectValue('#formula-insert', 'industry')`. `b.type` теряет `(`, `"` и `&` (их коды — клавиши стрелок и PageDown):
+`h.selectValue('#formula-insert', 'industry')` и `h.btn('Insert field')`. `b.type` теряет `(`, `"` и `&` (их коды — клавиши стрелок и PageDown):
 формулы вводить через `b.send('Input.insertText', { text })`. Выражение для ожидания приводить к логическому
 (`!!(…)`): узел DOM через CDP не передать.

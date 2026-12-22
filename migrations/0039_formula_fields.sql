@@ -69,7 +69,18 @@ LANGUAGE sql STABLE PARALLEL SAFE AS $$
 $$;
 
 CREATE FUNCTION crm.local_date(p_at timestamptz) RETURNS date
-LANGUAGE sql STABLE PARALLEL SAFE AS $$ SELECT (p_at AT TIME ZONE crm.local_zone())::date $$;
+LANGUAGE plpgsql STABLE STRICT PARALLEL SAFE AS $$
+DECLARE
+    v_date date;
+BEGIN
+    -- День на краю летоисчисления со сдвигом пояса вышел бы за годы 1–9999.
+    IF p_at NOT BETWEEN '0001-01-01 00:00Z' AND '9999-12-31 23:59:59.999999Z' THEN
+        RETURN NULL;
+    END IF;
+    v_date := (p_at AT TIME ZONE crm.local_zone())::date;
+    RETURN CASE WHEN v_date BETWEEN '0001-01-01' AND '9999-12-31' THEN v_date END;
+END;
+$$;
 
 -- Итог формулы-числа: 38 цифр, как у самого длинного поля, — больше, бесконечность и NaN пусты.
 CREATE FUNCTION crm.fx_round(p_value numeric, p_scale integer) RETURNS numeric
@@ -79,11 +90,34 @@ BEGIN
 END;
 $$;
 
--- Число как счётчик символов или знаков: целая часть в пределах миллиона.
-CREATE FUNCTION crm.fx_int(p_value numeric) RETURNS integer
+-- Число как счётчик символов или знаков: целая часть в пределах от p_min до p_max.
+CREATE FUNCTION crm.fx_int(p_value numeric, p_min integer, p_max integer) RETURNS integer
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 BEGIN
-    RETURN CASE WHEN p_value = 'NaN' THEN 0 ELSE trunc(least(greatest(p_value, -1000000), 1000000))::integer END;
+    RETURN CASE WHEN p_value = 'NaN' THEN p_min ELSE trunc(least(greatest(p_value, p_min), p_max))::integer END;
+END;
+$$;
+
+-- От нуля до целого: -2.5 — это -3.
+CREATE FUNCTION crm.fx_ceiling(p_value numeric) RETURNS numeric
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
+BEGIN
+    RETURN sign(p_value) * ceil(abs(p_value));
+END;
+$$;
+
+-- Место части в тексте с единицы, поиск — с места p_start; нет — 0.
+CREATE FUNCTION crm.fx_find(p_part text, p_text text, p_start numeric) RETURNS numeric
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
+DECLARE
+    v_start integer := crm.fx_int(p_start, 1, 100000000);
+    v_found integer;
+BEGIN
+    IF p_part = '' THEN
+        RETURN 0;
+    END IF;
+    v_found := strpos(CASE WHEN v_start = 1 THEN p_text ELSE substr(p_text, v_start) END, p_part);
+    RETURN CASE WHEN v_found = 0 THEN 0 ELSE v_found + v_start - 1 END;
 END;
 $$;
 
@@ -179,17 +213,22 @@ BEGIN
 END;
 $$;
 
--- Замена текста; слишком длинный итог (вложенные замены растут как степень) — пусто.
+-- Замена текста; итог длиннее миллиона символов (вложенные замены растут как степень) — пусто.
 CREATE FUNCTION crm.fx_substitute(p_text text, p_old text, p_new text) RETURNS text
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+DECLARE
+    v_text text;
+    v_kept integer;
 BEGIN
     IF coalesce(p_text, '') = '' OR coalesce(p_old, '') = '' THEN
         RETURN p_text;
     END IF;
-    IF length(p_text)::numeric * greatest(length(coalesce(p_new, '')), 1) > 1000000 THEN
+    v_text := left(p_text, 100000);
+    v_kept := length(replace(v_text, p_old, ''));
+    IF v_kept + (length(v_text) - v_kept)::numeric / length(p_old) * length(coalesce(p_new, '')) > 1000000 THEN
         RETURN NULL;
     END IF;
-    RETURN replace(p_text, p_old, coalesce(p_new, ''));
+    RETURN left(replace(v_text, p_old, coalesce(p_new, '')), 100000);
 END;
 $$;
 
@@ -242,6 +281,11 @@ BEGIN
     LOOP
         RAISE EXCEPTION 'field "%" is gone', r.col USING HINT = 'invalid_formula', COLUMN = 'formula';
     END LOOP;
+    -- Само поле тоже: пока ждали очереди на правку формул, его могли удалить.
+    PERFORM 1 FROM crm.field WHERE object_rel = p_object AND column_name = p_column FOR KEY SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'field "%" is gone', p_column USING HINT = 'invalid_formula', COLUMN = 'formula';
+    END IF;
     INSERT INTO crm.formula (object_rel, column_name, expression, sql)
     VALUES (p_object, p_column, p_expression, p_sql)
     ON CONFLICT (object_rel, column_name) DO UPDATE SET expression = EXCLUDED.expression, sql = EXCLUDED.sql;
@@ -249,6 +293,23 @@ BEGIN
     INSERT INTO crm.formula_reference (object_rel, column_name, used_rel, used_column)
     SELECT p_object, p_column, u.rel, u.col FROM unnest(p_used_rels, p_used_columns) AS u (rel, col);
 END;
+$$;
+
+-- Читает ли роль записи объекта. Пользователей, роли и группы читают все, без строк прав.
+CREATE FUNCTION crm.role_reads(p_role text, p_object regclass) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT p_object IN ('crm.app_user'::regclass, 'crm.role'::regclass, 'crm.user_group'::regclass)
+        OR EXISTS (SELECT 1 FROM crm.object_permission
+                    WHERE role_id = p_role AND object_rel = p_object AND can_read)
+$$;
+
+-- Видит ли роль поле: читает объект, и поле открыто всегда или ей.
+CREATE FUNCTION crm.role_reads_field(p_role text, f crm.field) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT crm.role_reads(p_role, f.object_rel)
+       AND (crm.field_is_open(f)
+            OR EXISTS (SELECT 1 FROM crm.field_permission
+                        WHERE role_id = p_role AND object_rel = f.object_rel AND column_name = f.column_name))
 $$;
 
 -- ---------------------------------------------------------------------------

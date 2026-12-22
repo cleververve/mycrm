@@ -31,7 +31,10 @@ const MAX_DEPTH: usize = 150;
 const MAX_NESTING: usize = 10;
 /// Ссылок в пути: `account_id.owner_id.name` — две.
 const MAX_LINKS: usize = 5;
-/// Длина готового SQL: вложенные формулы подставляются целиком и множатся.
+/// Символов в тексте, который даёт формула или склейка: лишнее отрезается. Иначе склейка
+/// длинных полей не поместилась бы в память. То же число — в `crm.fx_substitute`.
+const MAX_TEXT: usize = 100_000;
+/// Длина готового SQL вместе с SQL всех подставленных формул: они подставляются целиком и множатся.
 const MAX_SQL: usize = 60_000;
 
 // ---------------------------------------------------------------------------
@@ -524,7 +527,7 @@ impl Compiler<'_> {
         let value = cast(value, kind);
         let sql = match kind {
             Type::Number => format!("crm.fx_round({}, {scale})", value.sql),
-            Type::Text => format!("nullif({}, '')", value.sql),
+            Type::Text => format!("nullif(left({}, {MAX_TEXT}), '')", value.sql),
             _ => value.sql,
         };
         self.size += sql.len();
@@ -610,7 +613,8 @@ impl Compiler<'_> {
     }
 }
 
-/// Значение колонки. Бесконечные дата и время — пусты: арифметика по ним — ошибка.
+/// Значение колонки. Даты вне годов 1–9999, бесконечные в том числе, пусты: арифметика и
+/// перевод в текст по ним — ошибка.
 fn stored(column: &str, field_type: &str) -> Option<Sql> {
     let (kind, sql) = match field_type {
         // Id хранятся с правилами сравнения "C", остальной текст — с обычными: вместе их не сравнить.
@@ -619,8 +623,11 @@ fn stored(column: &str, field_type: &str) -> Option<Sql> {
         }
         "integer" | "decimal" => (Type::Number, format!("{column}::numeric")),
         "checkbox" => (Type::Bool, format!("coalesce({column}, false)")),
-        "date" => (Type::Date, format!("(CASE WHEN isfinite({column}) THEN {column} END)")),
-        "datetime" => (Type::DateTime, format!("(CASE WHEN isfinite({column}) THEN {column} END)")),
+        "date" => (Type::Date, format!("(CASE WHEN {column} BETWEEN '0001-01-01' AND '9999-12-31' THEN {column} END)")),
+        "datetime" => (
+            Type::DateTime,
+            format!("(CASE WHEN {column} BETWEEN '0001-01-01 00:00Z' AND '9999-12-31 23:59:59.999999Z' THEN {column} END)"),
+        ),
         "multipicklist" => (Type::List, column.to_string()),
         _ => return None,
     };
@@ -710,10 +717,10 @@ fn binary(sign: &str, a: Sql, b: Sql, at: usize, left: usize, right: usize) -> P
         },
         "&" => {
             let (a, b) = (as_text(a, left, &whose)?, as_text(b, right, &whose)?);
-            done(Text, format!("({} || {})", blank_as_empty(&a), blank_as_empty(&b)))
+            done(Text, joined(&a, &b))
         }
         "+" => match (a.kind, b.kind) {
-            (Text, Text) => done(Text, format!("({} || {})", blank_as_empty(&a.sql), blank_as_empty(&b.sql))),
+            (Text, Text) => done(Text, joined(&a.sql, &b.sql)),
             (day @ (Date | DateTime), Number) => done(day, format!("crm.fx_add_days({}, {})", a.sql, b.sql)),
             (Number, day @ (Date | DateTime)) => done(day, format!("crm.fx_add_days({}, {})", b.sql, a.sql)),
             (Number | Null, Number | Null) => arithmetic(sign, a, b),
@@ -733,6 +740,10 @@ fn binary(sign: &str, a: Sql, b: Sql, at: usize, left: usize, right: usize) -> P
     }
 }
 
+fn joined(a: &str, b: &str) -> String {
+    format!("left({} || {}, {MAX_TEXT})", blank_as_empty(a), blank_as_empty(b))
+}
+
 fn arithmetic(sign: &str, a: Sql, b: Sql) -> Parsed<Sql> {
     let (a, b) = (cast(a, Type::Number).sql, cast(b, Type::Number).sql);
     let sql = if sign == "/" { format!("({a} / nullif({b}, 0))") } else { format!("({a} {sign} {b})") };
@@ -746,10 +757,10 @@ const FUNCTIONS: &[(&str, usize, usize)] = &[
     ("ISPICKVAL", 2, 2), ("INCLUDES", 2, 2),
     ("TODAY", 0, 0), ("NOW", 0, 0), ("DATE", 3, 3), ("DATEVALUE", 1, 1), ("ADDMONTHS", 2, 2),
     ("YEAR", 1, 1), ("MONTH", 1, 1), ("DAY", 1, 1), ("WEEKDAY", 1, 1),
-    ("ABS", 1, 1), ("ROUND", 2, 2), ("FLOOR", 1, 1), ("CEILING", 1, 1), ("MOD", 2, 2), ("SQRT", 1, 1),
+    ("ABS", 1, 1), ("ROUND", 2, 2), ("FLOOR", 1, 1), ("CEILING", 1, 1), ("MFLOOR", 1, 1), ("MCEILING", 1, 1), ("MOD", 2, 2), ("SQRT", 1, 1),
     ("MIN", 1, 99), ("MAX", 1, 99), ("VALUE", 1, 1),
     ("TEXT", 1, 1), ("LEN", 1, 1), ("LEFT", 2, 2), ("RIGHT", 2, 2), ("MID", 3, 3), ("LOWER", 1, 1),
-    ("UPPER", 1, 1), ("TRIM", 1, 1), ("CONTAINS", 2, 2), ("BEGINS", 2, 2), ("FIND", 2, 2),
+    ("UPPER", 1, 1), ("TRIM", 1, 1), ("CONTAINS", 2, 2), ("BEGINS", 2, 2), ("FIND", 2, 3),
     ("SUBSTITUTE", 3, 3), ("LPAD", 2, 3), ("RPAD", 2, 3),
 ];
 
@@ -794,9 +805,12 @@ fn call(name: &str, args: Vec<(Sql, usize)>, at: usize) -> Parsed<Sql> {
                 if n == 0 || (n % 2 == 1 && n + 1 < count) { tests.push(value) } else { results.push(value) }
             }
             let (test_kind, kind) = (common(&tests, name)?, common(&results, name)?);
+            // Сравниваются текстом: пустое равно пустому, как у `=`, а NULL в SQL не равен ничему.
             let test = |value: Sql| match test_kind {
                 Text | Null => blank_as_empty(&value.sql),
-                _ => cast(value, test_kind).sql,
+                Bool => cast(value, Bool).sql,
+                Number => blank_as_empty(&format!("trim_scale({})::text", cast(value, Number).sql)),
+                _ => blank_as_empty(&format!("{}::text", cast(value, test_kind).sql)),
             };
             let mut tests = tests.into_iter().map(|(v, _)| test(v));
             let mut results = results.into_iter().map(|(v, _)| cast(v, kind).sql);
@@ -840,7 +854,7 @@ fn call(name: &str, args: Vec<(Sql, usize)>, at: usize) -> Parsed<Sql> {
         }
         "INCLUDES" => {
             let (list, value) = (arg!(List), arg!(Text));
-            done(Bool, format!("coalesce({value} = ANY ({list}), false)"))
+            done(Bool, format!("coalesce({value} = ANY (({list})::text[]), false)"))
         }
         "TODAY" => done(Date, "crm.local_date(now())".into()),
         "NOW" => done(DateTime, "now()".into()),
@@ -857,10 +871,14 @@ fn call(name: &str, args: Vec<(Sql, usize)>, at: usize) -> Parsed<Sql> {
         "YEAR" | "MONTH" | "DAY" => done(Number, format!("extract({name} FROM {})", arg!(Date))),
         // Воскресенье — 1, как в Salesforce.
         "WEEKDAY" => done(Number, format!("(extract(DOW FROM {}) + 1)", arg!(Date))),
-        "ABS" | "FLOOR" => done(Number, format!("{}({})", name.to_lowercase(), arg!(Number))),
-        "CEILING" => done(Number, format!("ceil({})", arg!(Number))),
+        "ABS" => done(Number, format!("abs({})", arg!(Number))),
+        // Как в Salesforce: FLOOR — к нулю, CEILING — от нуля; MFLOOR и MCEILING — вниз и вверх.
+        "FLOOR" => done(Number, format!("trunc({})", arg!(Number))),
+        "CEILING" => done(Number, format!("crm.fx_ceiling({})", arg!(Number))),
+        "MFLOOR" => done(Number, format!("floor({})", arg!(Number))),
+        "MCEILING" => done(Number, format!("ceil({})", arg!(Number))),
         "ROUND" => {
-            done(Number, format!("round({}, least(greatest(crm.fx_int({}), -38), 38))", arg!(Number), arg!(Number)))
+            done(Number, format!("round({}, crm.fx_int({}, -38, 38))", arg!(Number), arg!(Number)))
         }
         "MOD" => done(Number, format!("mod({}, nullif({}, 0))", arg!(Number), arg!(Number))),
         "SQRT" => done(Number, format!("crm.fx_sqrt({})", arg!(Number))),
@@ -881,12 +899,12 @@ fn call(name: &str, args: Vec<(Sql, usize)>, at: usize) -> Parsed<Sql> {
         "LEN" => done(Number, format!("length({})::numeric", blank_as_empty(&arg!(Text)))),
         "LEFT" | "RIGHT" => {
             let (text, count) = (arg!(Text), arg!(Number));
-            done(Text, format!("{}({text}, greatest(crm.fx_int({count}), 0))", name.to_lowercase()))
+            done(Text, format!("{}({text}, crm.fx_int({count}, 0, {MAX_TEXT}))", name.to_lowercase()))
         }
         "MID" => done(
             Text,
             format!(
-                "substr({}, greatest(crm.fx_int({}), 1), greatest(crm.fx_int({}), 0))",
+                "substr({}, crm.fx_int({}, 1, 10000000), crm.fx_int({}, 0, {MAX_TEXT}))",
                 arg!(Text), arg!(Number), arg!(Number)
             ),
         ),
@@ -896,10 +914,11 @@ fn call(name: &str, args: Vec<(Sql, usize)>, at: usize) -> Parsed<Sql> {
             let (text, part) = (blank_as_empty(&arg!(Text)), blank_as_empty(&arg!(Text)));
             done(Bool, if name == "BEGINS" { format!("starts_with({text}, {part})") } else { format!("(strpos({text}, {part}) > 0)") })
         }
-        // FIND(что, где): место с единицы, нет — 0.
+        // FIND(что, где[, с какого места]): место с единицы, нет — 0.
         "FIND" => {
             let (part, text) = (arg!(Text), arg!(Text));
-            done(Number, format!("coalesce(strpos({text}, nullif({part}, '')), 0)::numeric"))
+            let start = if count == 3 { arg!(Number) } else { "1".into() };
+            done(Number, format!("coalesce(crm.fx_find({part}, {text}, {start}), 0)"))
         }
         "SUBSTITUTE" => done(Text, format!("crm.fx_substitute({}, {}, {})", arg!(Text), arg!(Text), arg!(Text))),
         "LPAD" | "RPAD" => {
@@ -908,7 +927,7 @@ fn call(name: &str, args: Vec<(Sql, usize)>, at: usize) -> Parsed<Sql> {
             done(
                 Text,
                 format!(
-                    "{}({text}, least(greatest(crm.fx_int({length}), 0), 1000), {})",
+                    "{}({text}, crm.fx_int({length}, 0, 1000), {})",
                     name.to_lowercase(),
                     blank_as_empty(&pad)
                 ),
@@ -927,8 +946,6 @@ pub struct Compiled {
     sql: String,
     /// Поля, названные в тексте, вместе со ссылками по пути: (объект, поле).
     used: BTreeSet<(String, String)>,
-    /// Поля, чьи значения она показывает: концы путей.
-    shows: BTreeSet<(String, String)>,
 }
 
 /// Разбирает формулу поля `name` объекта `object` и переводит её в SQL.
@@ -945,16 +962,14 @@ pub async fn compile(
     let compiled = compiler
         .whole(object, "t", &node, field_type, scale.unwrap_or(0), 0)
         .map_err(|p| p.into_error(expression))?;
-    let (mut used, mut shows) = (BTreeSet::new(), BTreeSet::new());
+    let mut used = BTreeSet::new();
     let mut paths = BTreeMap::new();
     node.fields(&mut paths);
     for (path, at) in paths {
         let steps = steps(&schema, object, path, at).map_err(|p| p.into_error(expression))?;
-        let (last_object, last, _) = steps.last().expect("a path has a field");
-        shows.insert((last_object.clone(), last.clone()));
         used.extend(steps.into_iter().map(|(object, name, _)| (object, name)));
     }
-    Ok(Compiled { sql: compiled.sql, used, shows })
+    Ok(Compiled { sql: compiled.sql, used })
 }
 
 /// Правки формул идут по очереди: иначе две, проверенные порознь, замкнули бы круг.
@@ -1122,8 +1137,15 @@ pub async fn check(
         refuse_cycle(conn, &(object.to_string(), name.to_string()), expression).await?;
     }
     let compiled = compile(conn, object, expression, field_type, scale).await?;
-    let (objects, columns): (Vec<String>, Vec<String>) = compiled.shows.into_iter().unzip();
-    // Роль читает записи объекта формулы, но само поле ей не открыто: закрыто оно или его объект.
+    let (objects, columns): (Vec<String>, Vec<String>) = compiled.used.into_iter().unzip();
+    // Правка видна и через формулы, которые эту читают, — ролям, которым открыты они.
+    let readers = match name {
+        Some(name) => readers(conn, object, name).await?,
+        None => Vec::new(),
+    };
+    let (reader_objects, reader_columns): (Vec<String>, Vec<String>) = readers.into_iter().unzip();
+    // Кто увидит итог: роль, которая читает объект формулы (ей формулу можно открыть), или
+    // роль, которой открыта формула поверх неё. Скрыто от роли — закрыто поле или его объект.
     let reveals: Value = sqlx::query_scalar(
         "SELECT coalesce(jsonb_agg(jsonb_build_object(
                     'object', s.object, 'object_label', o.label, 'field', f.column_name, 'label', f.label, 'roles', h.roles)
@@ -1134,22 +1156,19 @@ pub async fn check(
            JOIN LATERAL (
                 SELECT jsonb_agg(r.name ORDER BY lower(r.name), r.id) AS roles
                   FROM crm.role r
-                  JOIN crm.object_permission p
-                    ON p.role_id = r.id AND p.object_rel = ('crm.' || quote_ident($1))::regclass AND p.can_read
                  WHERE NOT r.is_deleted
-                   -- Пользователей, роли и группы читают все.
-                   AND s.object <> ALL ($4)
-                   AND (NOT EXISTS (SELECT 1 FROM crm.object_permission rp
-                                     WHERE rp.role_id = r.id AND rp.object_rel = f.object_rel AND rp.can_read)
-                        OR (NOT crm.field_is_open(f)
-                            AND NOT EXISTS (SELECT 1 FROM crm.field_permission fp
-                                             WHERE fp.role_id = r.id AND fp.object_rel = f.object_rel
-                                               AND fp.column_name = f.column_name)))) h ON h.roles IS NOT NULL",
+                   AND (crm.role_reads(r.id, ('crm.' || quote_ident($1))::regclass)
+                        OR EXISTS (SELECT 1 FROM unnest($4::text[], $5::text[]) AS w (object, field)
+                                     JOIN crm.field wf ON wf.object_rel = ('crm.' || quote_ident(w.object))::regclass
+                                                      AND wf.column_name = w.field
+                                    WHERE crm.role_reads_field(r.id, wf)))
+                   AND NOT crm.role_reads_field(r.id, f)) h ON h.roles IS NOT NULL",
     )
     .bind(object)
     .bind(objects)
     .bind(columns)
-    .bind([crate::access::USER_OBJECT, crate::access::ROLE_OBJECT, crate::access::GROUP_OBJECT])
+    .bind(reader_objects)
+    .bind(reader_columns)
     .fetch_one(conn)
     .await?;
     Ok(json!({ "reveals": reveals }))
@@ -1267,8 +1286,8 @@ mod tests {
 
     #[test]
     fn text_never_leaves_its_quotes() {
-        assert_eq!(sql(r#""it's \"x\" \\ ); DROP""#, "text").unwrap(), r#"nullif('it''s "x" \ ); DROP'::text, '')"#);
-        assert_eq!(sql(r"'a\d'", "text").unwrap(), r"nullif('a\d'::text, '')");
+        assert_eq!(sql(r#""it's \"x\" \\ ); DROP""#, "text").unwrap(), r#"nullif(left('it''s "x" \ ); DROP'::text, 100000), '')"#);
+        assert_eq!(sql(r"'a\d'", "text").unwrap(), r"nullif(left('a\d'::text, 100000), '')");
     }
 
     #[test]

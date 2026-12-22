@@ -21,6 +21,7 @@ export function FormulaEditor({ object, field, value, error, checked, onChange }
   const [cursor, setCursor] = useState<number | null>(null);
   /** Ссылка, через которую берут поле связанной записи; пусто — поля самой записи. */
   const [link, setLink] = useState('');
+  const [chosen, setChosen] = useState('');
   const links = object.fields.filter((f) => f.references !== null);
   const target = links.find((f) => f.name === link)?.references ?? null;
   const related = useAsync((signal) => (target ? api.describe(target, signal) : Promise.resolve(null)), [target]);
@@ -65,7 +66,14 @@ export function FormulaEditor({ object, field, value, error, checked, onChange }
       <Reveals reveals={checked?.reveals ?? []} object={object.name} />
       <div className="formula-insert">
         <label htmlFor="formula-link">Fields of</label>
-        <select id="formula-link" value={link} onChange={(e) => setLink(e.target.value)}>
+        <select
+          id="formula-link"
+          value={link}
+          onChange={(e) => {
+            setLink(e.target.value);
+            setChosen('');
+          }}
+        >
           <option value="">this record</option>
           {links.map((f) => (
             <option key={f.name} value={f.name}>
@@ -73,13 +81,8 @@ export function FormulaEditor({ object, field, value, error, checked, onChange }
             </option>
           ))}
         </select>
-        <label htmlFor="formula-insert">Insert field</label>
-        {/* Выбор сразу вставляет, поэтому выбранным остаётся первый пункт. */}
-        <select
-          id="formula-insert"
-          value=""
-          onChange={(e) => insert(target === null ? e.target.value : `${link}.${e.target.value}`)}
-        >
+        <label htmlFor="formula-insert">Field</label>
+        <select id="formula-insert" value={chosen} onChange={(e) => setChosen(e.target.value)}>
           <option value="">— Select —</option>
           {insertableFields(fields, target === null ? field : null).map((f) => (
             <option key={f.name} value={f.name}>
@@ -87,6 +90,14 @@ export function FormulaEditor({ object, field, value, error, checked, onChange }
             </option>
           ))}
         </select>
+        {/* Кнопкой, а не самим выбором: с клавиатуры список меняет значение на каждой стрелке. */}
+        <button
+          type="button"
+          disabled={chosen === ''}
+          onClick={() => insert(target === null ? chosen : `${link}.${chosen}`)}
+        >
+          Insert field
+        </button>
       </div>
       {related.error && <div className="field-error">{related.error.message}</div>}
       <div className="hint" id="field-formula-hint">

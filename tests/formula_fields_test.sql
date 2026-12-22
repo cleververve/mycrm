@@ -10,10 +10,11 @@ BEGIN
     ASSERT crm.fx_round(2.345, 2) = 2.35 AND crm.fx_round(1e38, 0) IS NULL AND crm.fx_round('NaN', 2) IS NULL
            AND crm.fx_round('-Infinity', 2) IS NULL, 'round';
     FOREACH n IN ARRAY ARRAY['NaN', 'Infinity', '-Infinity', 1e100, -1e100, 0.5]::numeric[] LOOP
-        PERFORM crm.fx_int(n), crm.fx_sqrt(n), crm.fx_date(n, n, n), crm.fx_add_days(date '2024-01-01', n),
+        PERFORM crm.fx_int(n, 0, 1000), crm.fx_ceiling(n), crm.fx_find('a', 'ba', n), crm.fx_sqrt(n), crm.fx_date(n, n, n), crm.fx_add_days(date '2024-01-01', n),
                 crm.fx_add_days(now(), n), crm.fx_add_months(date '2024-01-01', n);
     END LOOP;
-    ASSERT crm.fx_int(2.9) = 2 AND crm.fx_int(-2.9) = -2 AND crm.fx_int(1e100) = 1000000, 'int';
+    ASSERT crm.fx_int(2.9, 0, 9) = 2 AND crm.fx_int(-2.9, -9, 9) = -2 AND crm.fx_int(1e100, 0, 9) = 9
+           AND crm.fx_int(-1e100, 0, 9) = 0, 'int';
     ASSERT crm.fx_number(' -1.50 ') = -1.5 AND crm.fx_number('1e5') IS NULL AND crm.fx_number('') IS NULL
            AND crm.fx_number('.') IS NULL AND crm.fx_number(repeat('9', 101)) IS NULL, 'number';
     -- Дата собирается и разбирается одинаково, несуществующей не бывает.
@@ -34,11 +35,13 @@ BEGIN
     ASSERT crm.fx_add_months('9999-12-01', 1) IS NULL AND crm.fx_add_months('0001-01-31', -1) IS NULL, 'month edges';
     ASSERT crm.fx_add_days(timestamptz '2024-01-01 00:00Z', 0.5) = '2024-01-01 12:00Z', 'hours';
     ASSERT crm.fx_substitute('aXbX', 'X', NULL) = 'ab' AND crm.fx_substitute('a', '', 'b') = 'a'
-           AND crm.fx_substitute(repeat('a', 2000), 'a', repeat('b', 1000)) IS NULL, 'substitute';
+           AND crm.fx_substitute(repeat('a', 2000), 'a', repeat('b', 1000)) IS NULL
+           AND length(crm.fx_substitute(repeat('a', 50000), 'aa', 'bbbbb')) = 100000, 'substitute';
     PERFORM set_config('crm.time_zone', '', true);
     ASSERT crm.local_zone() = 'UTC', 'zone';
     PERFORM set_config('crm.time_zone', 'Asia/Tokyo', true);
-    ASSERT crm.local_date('2024-01-01 20:00Z') = '2024-01-02', 'local date';
+    ASSERT crm.local_date('2024-01-01 20:00Z') = '2024-01-02' AND crm.local_date('9999-12-31 20:00Z') IS NULL
+           AND crm.local_date('infinity') IS NULL, 'local date';
 END;
 $$;
 

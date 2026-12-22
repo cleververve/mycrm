@@ -264,20 +264,52 @@ describe('NewFieldPage', () => {
       expect(mocks.checkFormula).toHaveBeenCalledTimes(2);
     });
 
+    it('checks again after a connection failure', async () => {
+      mocks.checkFormula.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      mocks.checkFormula.mockResolvedValue([]);
+      await openFormula();
+      type('Formula', 'cost');
+      press('Next');
+      await screen.findByText('Failed to fetch');
+      expect(screen.getByLabelText('Formula').getAttribute('aria-invalid')).toBeNull();
+      press('Next');
+      await screen.findByRole('heading', { name: 'Role access: Formula' });
+    });
+
+    it('stays with a formula changed while the check was on its way', async () => {
+      let answer: (reveals: never[]) => void = () => {};
+      mocks.checkFormula.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+      await openFormula();
+      type('Formula', 'cost');
+      press('Next');
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Back' }).disabled).toBe(true);
+      type('Formula', 'cost *');
+      mocks.checkFormula.mockRejectedValue(new ApiError(400, 'invalid_formula', 'a value is expected', 'formula'));
+      answer([]);
+      await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Back' }).disabled).toBe(false));
+      expect(screen.getByRole('heading', { name: 'Details: Formula' })).toBeTruthy();
+      expect(screen.queryByText('The formula is correct.')).toBeNull();
+      await screen.findByText('a value is expected', {}, { timeout: 2000 });
+    });
+
     it('inserts fields at the cursor, its own and of a related record', async () => {
       mocks.checkFormula.mockResolvedValue([]);
       await openFormula();
       const area = screen.getByLabelText<HTMLTextAreaElement>('Formula');
       type('Formula', 'LEN()');
       area.setSelectionRange(4, 4);
-      type('Insert field', 'name');
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Insert field' }).disabled).toBe(true);
+      type('Field', 'name');
+      expect(area.value).toBe('LEN()');
+      press('Insert field');
       expect(area.value).toBe('LEN(name)');
       expect([area.selectionStart, document.activeElement]).toEqual([8, area]);
       mocks.describe.mockResolvedValue({ ...testInvoice([testField('industry', 'text', { label: 'Industry' })]), name: 'account' });
       type('Fields of', 'account_id');
       await screen.findByRole('option', { name: 'Industry (industry)' });
       area.setSelectionRange(4, 8);
-      type('Insert field', 'industry');
+      type('Field', 'industry');
+      press('Insert field');
       expect(area.value).toBe('LEN(account_id.industry)');
     });
   });

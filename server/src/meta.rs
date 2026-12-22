@@ -636,18 +636,25 @@ pub async fn update_field(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
     let name = &field_of(&obj, &field)?.name;
-    let formula: Option<String> = sqlx::query_scalar(
-        "SELECT expression FROM crm.formula WHERE object_rel = $1::regclass AND column_name = $2",
-    )
-    .bind(obj.table())
-    .bind(name)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let is_formula: bool = sqlx::query_scalar("SELECT crm.is_formula($1::regclass, $2)")
+        .bind(obj.table())
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
     let mut scale = body.scale;
-    if let Some(current) = formula {
+    if is_formula {
         // Знаки после запятой у формулы меняются вместе с выражением, а не с колонкой.
         if scale.is_some() || body.formula.is_some() {
             formula::lock(&mut tx).await?;
+            // Только теперь: пока ждали очереди, текст могла сменить другая правка.
+            let current: Option<String> = sqlx::query_scalar(
+                "SELECT expression FROM crm.formula WHERE object_rel = $1::regclass AND column_name = $2",
+            )
+            .bind(obj.table())
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let current = current.ok_or_else(|| ApiError::not_found(format!("field \"{name}\" not found")))?;
             change_formula_scale(&mut tx, &obj, name, scale.take()).await?;
             formula::save(&mut tx, &obj.name, name, body.formula.as_deref().unwrap_or(&current)).await?;
         }
@@ -674,6 +681,13 @@ pub async fn update_field(
     Ok(Json(described))
 }
 
+fn check_formula_scale(scale: Option<i32>) -> Result<(), ApiError> {
+    if scale.is_some_and(|s| !(0..=18).contains(&s)) {
+        return Err(ApiError::bad_request("validation_failed", "decimal places must be from 0 to 18").with_field("scale"));
+    }
+    Ok(())
+}
+
 async fn change_formula_scale(
     conn: &mut PgConnection,
     obj: &ObjectMeta,
@@ -681,9 +695,7 @@ async fn change_formula_scale(
     scale: Option<i32>,
 ) -> Result<(), ApiError> {
     let Some(scale) = scale else { return Ok(()) };
-    if !(0..=18).contains(&scale) {
-        return Err(ApiError::bad_request("validation_failed", "decimal places must be from 0 to 18").with_field("scale"));
-    }
+    check_formula_scale(Some(scale))?;
     let changed = sqlx::query(
         "UPDATE crm.field SET scale = $3 WHERE object_rel = $1::regclass AND column_name = $2 AND type = 'decimal'",
     )
@@ -720,6 +732,10 @@ pub async fn check_formula(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
     let scale = formula_scale(&body.result, body.scale);
+    check_formula_scale(scale)?;
+    if let Some(field) = &body.field {
+        field_of(&obj, field)?;
+    }
     let checked =
         formula::check(&mut tx, &obj.name, body.field.as_deref(), &body.expression, &body.result, scale).await?;
     tx.commit().await?;
