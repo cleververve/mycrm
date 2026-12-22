@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, type FieldMeta } from '../api';
 import { testField, testInvoice } from '../test/describe';
+import { closingWarns } from '../test/dom';
 import { FieldPage } from './FieldPage';
 
 const mocks = vi.hoisted(() => ({
@@ -122,9 +123,43 @@ describe('FieldPage', () => {
     expect(mocks.replacePicklistValues).toHaveBeenCalledWith('invoice', 'tier', [
       { value: 'Gold', label: 'Gold', active: true, default: true },
     ]);
+    expect(closingWarns()).toBe(false);
     // Новая правка — «Saved.» уже неправда.
     fireEvent.click(values.getByRole('button', { name: 'Add value' }));
+    expect(closingWarns()).toBe(true);
     expect(values.queryByRole('status')).toBeNull();
+  });
+
+  it('does not undo a change of another administrator', async () => {
+    const tier = testField('tier', 'picklist', { label: 'Tier', custom: false, picklist_values: [] });
+    await open(tier);
+    fireEvent.click(screen.getByLabelText('Track history'));
+    // Ответ на сохранение значений приносит чужую подпись.
+    mocks.replacePicklistValues.mockResolvedValue(testInvoice([{ ...tier, label: 'Level' }]));
+    fireEvent.click(button('Save values'));
+    await screen.findByRole('heading', { name: 'Level', level: 1 });
+    expect(screen.getByLabelText<HTMLInputElement>('Label').value).toBe('Level');
+    mocks.updateField.mockResolvedValue(testInvoice([{ ...tier, label: 'Level', track_history: true }]));
+    fireEvent.click(button('Save properties'));
+    await waitFor(() => expect(mocks.updateField).toHaveBeenCalledWith('invoice', 'tier', { track_history: true }));
+  });
+
+  it('warns about closing the tab while there is something to save', async () => {
+    await open(testField('due', 'date', { label: 'Due' }));
+    expect(closingWarns()).toBe(false);
+    fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'Pay by' } });
+    expect(closingWarns()).toBe(true);
+    fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'Due' } });
+    expect(closingWarns()).toBe(false);
+    fireEvent.click(await screen.findByRole('radio', { name: 'Writer: Hidden' }));
+    expect(closingWarns()).toBe(true);
+  });
+
+  it('offers no editing of a calculated field', async () => {
+    const rollup = { object: 'line', relationship: 'invoice_id', function: 'count', field: null } as const;
+    await open(testField('lines', 'integer', { read_only: true, rollup }), roles('read'));
+    expect(await screen.findByRole('radio', { name: 'Writer: Read' })).toBeTruthy();
+    expect(screen.queryByRole('radio', { name: 'Writer: Read and edit' })).toBeNull();
   });
 
   it('deletes its own field and returns to the object', async () => {

@@ -45,17 +45,21 @@ export function NewFieldPage() {
     [object],
   );
   const roles = useAsync((signal) => api.listObjectRoles(object, signal), [object]);
+  // Роли перечитывают посреди мастера: сбой не должен уносить черновик, поэтому прежние остаются.
+  const [known, setKnown] = useState<FieldRole[] | null>(null);
+  if (roles.data && roles.data !== known) setKnown(roles.data);
 
-  const error = loaded.error ?? roles.error;
-  if (error) return <ErrorBanner error={error} />;
-  if (!loaded.data || !roles.data || loaded.data.describe.name !== object) return <p className="empty">Loading…</p>;
+  if (loaded.error) return <ErrorBanner error={loaded.error} />;
+  if (!known && roles.error) return <ErrorBanner error={roles.error} />;
+  if (!loaded.data || !known || loaded.data.describe.name !== object) return <p className="empty">Loading…</p>;
   return (
     <Wizard
       // Другой объект — другой черновик.
       key={object}
       describe={loaded.data.describe}
       layout={loaded.data.layout}
-      roles={roles.data}
+      roles={known}
+      rolesError={roles.error}
       onRolesOutdated={roles.reload}
     />
   );
@@ -66,10 +70,12 @@ interface WizardProps {
   /** Настроенная форма записи; `null` — стандартная. */
   layout: SavedLayout | null;
   roles: FieldRole[];
+  /** Перечитать роли не удалось. */
+  rolesError: Error | null;
   onRolesOutdated: () => void;
 }
 
-function Wizard({ describe, layout, roles, onRolesOutdated }: WizardProps) {
+function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: WizardProps) {
   const navigate = useNavigate();
   const [draft, setDraft] = useState<FieldDraft>(newDraft);
   const [step, setStep] = useState(0);
@@ -159,6 +165,7 @@ function Wizard({ describe, layout, roles, onRolesOutdated }: WizardProps) {
           {step > 0 && typeLabel ? `: ${typeLabel}` : ''}
         </h2>
         <ErrorBanner error={step === 1 && isPropertyError(error) ? null : error} />
+        {step === 2 && <ErrorBanner error={rolesError} />}
         {step === 0 && (
           <fieldset className="field-types">
             <legend className="visually-hidden">Type</legend>

@@ -19,3 +19,10 @@ export function restoreDomStubs(): void {
     delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
   }
 }
+
+/** Переспросит ли браузер, если сейчас закрыть вкладку (обработчик `beforeunload`). */
+export function closingWarns(): boolean {
+  const event = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}

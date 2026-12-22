@@ -379,8 +379,6 @@ pub async fn create_field(
         return Err(ApiError::bad_request("validation_failed", "\"tab\" is reserved").with_field("name"));
     }
     let mut tx = begin_as(&state.db, &user.id).await?;
-    // Роли — раньше поля: в этом же порядке их блокирует сохранение прав роли.
-    lock_roles(&mut tx, body.access.keys()).await?;
     let obj = load_object(&mut tx, &object).await?;
     if body.field_type == "rollup" || body.rollup.is_some() {
         // Сводное поле — не тип хранения: его тип определяется тем, что считается.
@@ -445,6 +443,10 @@ pub async fn create_field(
     }
     let on = |flag: bool| flag.then_some(true);
     set_field_flags(&mut tx, &obj, &body.name, on(body.track_history), on(body.searchable), on(body.external_id)).await?;
+    // Роли — после таблицы объекта (её держит `add_field`): выдача доступа к записи и сохранение
+    // пользователя тоже берут роль второй. Раньше — взаимоблокировка с ними, а пока поле ждёт
+    // долгую запись в таблицу, стояло бы и назначение ролей.
+    lock_roles(&mut tx, body.access.keys()).await?;
     set_field_access(&mut tx, &obj.name, &body.name, &body.access).await?;
     if body.on_form == Some(false) {
         // На форму поле поставил триггер базы (`field_join_layout`).

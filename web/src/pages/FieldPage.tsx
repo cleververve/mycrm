@@ -76,17 +76,19 @@ interface PropertiesProps {
 }
 
 function PropertiesForm({ describe, field, onSaved }: PropertiesProps) {
-  const [form, setForm] = useState<FieldForm>(() => fieldForm(field));
+  /** Только правки: свойство, которого не касались, всегда как у поля — и после чужого изменения. */
+  const [edits, setEdits] = useState<Partial<FieldForm>>({});
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<Error | null>(null);
+  const form: FieldForm = { ...fieldForm(field), ...edits };
   const { changes, problem } = fieldChanges(field, form);
   const { note } = fieldAbilities(field);
   const changed = problem !== null || hasChanges(changes);
   useUnloadWarning(changed);
 
   const patch = (change: Partial<FieldForm>) => {
-    setForm((current) => ({ ...current, ...change }));
+    setEdits((current) => ({ ...current, ...change }));
     setSaved(false);
     setError(null);
   };
@@ -101,10 +103,8 @@ function PropertiesForm({ describe, field, onSaved }: PropertiesProps) {
     setSaving(true);
     setError(null);
     try {
-      const next = await api.updateField(describe.name, field.name, changes);
-      const stored = next.fields.find((f) => f.name === field.name);
-      if (stored) setForm(fieldForm(stored));
-      onSaved(next);
+      onSaved(await api.updateField(describe.name, field.name, changes));
+      setEdits({});
       setSaved(true);
     } catch (e) {
       setError(asError(e));

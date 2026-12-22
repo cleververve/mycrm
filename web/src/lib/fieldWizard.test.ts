@@ -40,6 +40,7 @@ describe('withType', () => {
     expect(date.form).toMatchObject({ label: 'Code 2', length: '', externalId: false, required: false, searchable: false });
     expect(date.access).toEqual({ W: 'read' });
     expect(withType(text, 'text')).toBe(text);
+    expect(withType(draft('lookup', 'Parent', { references: 'invoice' }), 'masterdetail').references).toBe('');
   });
 });
 

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState, type FormEvent } from 'react';
+import { useId, useMemo, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import {
@@ -15,7 +15,7 @@ import { useObjects } from '../App';
 import { CodeEditor } from '../components/CodeEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
-import { useAsync } from '../hooks';
+import { useAsync, useUnloadWarning } from '../hooks';
 import {
   NEW_TRIGGER,
   TRIGGER_EVENTS,
@@ -89,12 +89,7 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
   );
 
   // Закрытие вкладки не должно молча терять написанный код.
-  useEffect(() => {
-    if (!changed) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [changed]);
+  useUnloadWarning(changed);
 
   const patch = (change: Partial<TriggerInput>) => setDraft((current) => ({ ...current, ...change }));
 

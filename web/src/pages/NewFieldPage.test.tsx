@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, type SavedLayout } from '../api';
 import { testField, testInvoice } from '../test/describe';
+import { closingWarns } from '../test/dom';
 import { NewFieldPage } from './NewFieldPage';
 
 const mocks = vi.hoisted(() => ({
@@ -161,6 +162,39 @@ describe('NewFieldPage', () => {
     await refusedWith(new ApiError(400, 'invalid_reference', 'role "R" not found', 'access'));
     expect(screen.getByRole('heading', { name: 'Role access: Text' })).toBeTruthy();
     await waitFor(() => expect(mocks.listObjectRoles).toHaveBeenCalledTimes(2));
+  });
+
+  it('keeps the draft when the roles cannot be read again', async () => {
+    mocks.listObjectRoles.mockResolvedValueOnce(ROLES).mockRejectedValue(new Error('Failed to fetch'));
+    await refusedWith(new ApiError(400, 'invalid_reference', 'role "R" not found', 'access'));
+    expect(await screen.findByText('Failed to fetch')).toBeTruthy();
+    expect(radio('Writer: Read and edit').checked).toBe(true);
+    press('Back');
+    expect(screen.getByLabelText<HTMLInputElement>('Label').value).toBe('Code');
+  });
+
+  it('stays on the last step when the server fails', async () => {
+    await refusedWith(new ApiError(500, 'internal', 'internal error', null));
+    expect(screen.getByRole('button', { name: 'Create field' })).toBeTruthy();
+  });
+
+  it('warns about closing the tab once a type is chosen', async () => {
+    await open();
+    expect(closingWarns()).toBe(false);
+    pick('Text');
+    expect(closingWarns()).toBe(true);
+  });
+
+  it('tells when the form has no section for the field', async () => {
+    mocks.getLayout.mockResolvedValue({ page: { template: 'one_column', regions: { main: [] } } });
+    await open();
+    pick('Date');
+    press('Next');
+    type('Label', 'Due');
+    press('Next');
+    press('Next');
+    expect(screen.getByText(/has no section to put the field in/)).toBeTruthy();
+    expect(screen.queryByLabelText('Add to the record form')).toBeNull();
   });
 
   it('stays on the last step when the connection fails', async () => {

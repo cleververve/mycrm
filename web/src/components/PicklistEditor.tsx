@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 
 import { api, type FieldMeta, type ObjectDescribe, type PicklistValueInput } from '../api';
+import { useUnloadWarning } from '../hooks';
 import { ErrorBanner } from './ErrorBanner';
 
 interface PicklistEditorProps {
@@ -24,10 +25,12 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
   );
   const [nextKey, setNextKey] = useState(rows.length);
   const [saving, setSaving] = useState(false);
-  /** Строки, какими их сохранили: пока их не меняли, видно «Saved.». */
-  const [saved, setSaved] = useState<ValueRow[] | null>(null);
+  /** Строки, какие есть на сервере: загруженные либо последние сохранённые. */
+  const [stored, setStored] = useState(rows);
+  const [saved, setSaved] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const multi = field.type === 'multipicklist';
+  useUnloadWarning(rows !== stored);
 
   const patch = (key: number, change: Partial<ValueRow>) =>
     setRows((current) => current.map((r) => (r.key === key ? { ...r, ...change } : r)));
@@ -53,7 +56,8 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
       .map((r) => ({ value: r.value.trim(), label: r.label.trim() || r.value.trim(), active: r.active, default: r.default }));
     try {
       onSaved(await api.replacePicklistValues(object, field.name, values));
-      setSaved(rows);
+      setStored(rows);
+      setSaved(true);
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
     } finally {
@@ -162,7 +166,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
           <button type="submit" className="primary" disabled={saving}>
             Save values
           </button>
-          {saved === rows && (
+          {saved && rows === stored && (
             <span className="hint" role="status">
               Saved.
             </span>

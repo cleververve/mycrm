@@ -57,7 +57,6 @@ export function RoleAccess({ objectLabel, roles, level, readOnly, disabled, onCh
                     aria-label={`${role.name}: ${l.label}`}
                     checked={level(role) === l.value}
                     disabled={!allowed(role, l.value)}
-                    title={allowed(role, l.value) ? undefined : `This role cannot change ${objectLabel} records.`}
                     onChange={() => onChange({ [role.id]: l.value })}
                   />
                 </td>
@@ -67,6 +66,7 @@ export function RoleAccess({ objectLabel, roles, level, readOnly, disabled, onCh
         </tbody>
       </table>
       <p className="hint">
+        {!readOnly && roles.some((r) => !r.edit) && `Roles that cannot change ${objectLabel} records can only read the field. `}
         Roles that cannot read {objectLabel} records are not listed. Administrators see and change every field.
       </p>
     </fieldset>

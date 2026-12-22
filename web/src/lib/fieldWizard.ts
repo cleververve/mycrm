@@ -79,13 +79,17 @@ export const isPicklist = (type: NewFieldType | null) => type === 'picklist' || 
 /** Значение считает база: вводить нечего, и менять поле не может никакая роль. */
 export const isCalculated = (type: NewFieldType | null) => type === 'rollup';
 
-/** Другой тип: длина — по его умолчанию, а отметки, которых у него может не быть, снимаются. */
+/**
+ * Другой тип: длина — по его умолчанию, а отметки, которых у него может не быть, снимаются. Объект за
+ * ссылкой выбирают заново: lookup бывает и на свой объект, master-detail — нет.
+ */
 export function withType(draft: FieldDraft, type: NewFieldType): FieldDraft {
   if (type === draft.type) return draft;
   const { form } = draft;
   return {
     ...draft,
     type,
+    references: '',
     form: {
       ...form,
       length: type === 'text' ? '255' : '',

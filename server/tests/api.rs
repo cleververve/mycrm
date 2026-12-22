@@ -13978,3 +13978,44 @@ async fn field_access_of_roles_is_changed_from_the_field(db: PgPool) {
     }
     assert_eq!(of(&writer).await, "none");
 }
+
+/// Поле, которое ждёт таблицу объекта (в неё пишут), ролей не держит: иначе выдача доступа к записи
+/// этой роли — взаимоблокировка, а назначение роли ждало бы конца чужого импорта.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_field_waiting_for_the_table_does_not_hold_the_roles(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let role = role_with(&u, "Reader", json!({ "account": { "read": true } })).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let mut tx = lock_record(&db, &u, "root", "account", &acme).await;
+    let body = json!({ "name": "due", "type": "date", "label": "Due", "access": { &role: "read" } });
+    let u = std::sync::Arc::new(u);
+    let task = {
+        let u = u.clone();
+        tokio::spawn(async move { u.call("root", "POST", "objects/account/fields", Some(body)).await })
+    };
+    wait_for_lock(&db, &task).await;
+    // Так роль блокирует выдача доступа, уже держащая запись.
+    sqlx::query("SELECT 1 FROM crm.role WHERE id = $1 FOR SHARE NOWAIT").bind(&role).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (status, answer) = task.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let access = u.ok("root", "GET", "objects/account/fields/due/access", None).await;
+    assert!(role_levels(&access).contains(&"Reader*:read".to_string()), "{access}");
+}
+
+/// Роль только с правом создавать, вычисляемое поле и роль из корзины.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn field_access_of_unusual_roles_and_fields(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let creator = role_with(&u, "Creator", json!({ "account": { "read": true, "create": true } })).await;
+    let gone = role_with(&u, "Gone", json!({ "account": { "read": true } })).await;
+    u.ok("root", "DELETE", &format!("records/role/{gone}"), None).await;
+    let rollup = json!({ "name": "contacts", "type": "rollup", "label": "Contacts", "access": { &creator: "edit" },
+                         "rollup": { "object": "contact", "relationship": "account_id", "function": "count" } });
+    u.ok("root", "POST", "objects/account/fields", Some(rollup)).await;
+    let access = u.ok("root", "GET", "objects/account/fields/contacts/access", None).await;
+    assert!(role_levels(&access).contains(&"Creator:read".to_string()), "{access}");
+    let body = Some(json!({ "roles": { &gone: "read" } }));
+    let field = u.refused("root", "PUT", "objects/account/fields/industry/access", body, "invalid_reference").await;
+    assert_eq!(field, "access");
+}
