@@ -13,7 +13,7 @@ interface Props {
   error: Error | null;
   onChange: (change: Partial<FieldForm>) => void;
   /** Проверка формулы на сервере; только у поля-формулы. */
-  formula?: { object: ObjectDescribe; checked: FormulaCheck | null };
+  formula?: { object: ObjectDescribe; checked: FormulaCheck | null; failed: Error | null };
 }
 
 /** Отказ сервера, относящийся к флажку (`track_history`, `searchable`, `external_id`) или к формуле: его показывают рядом с ними. */
@@ -53,6 +53,7 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
             value={form.formula}
             error={boxError(error, 'formula') ?? formula.checked?.error ?? null}
             checked={formula.checked}
+            failed={formula.failed}
             onChange={(text) => onChange({ formula: text })}
           />
         </>

@@ -211,4 +211,13 @@ describe('FieldPage', () => {
     await screen.findByText('Saved.');
     expect(mocks.updateField).toHaveBeenLastCalledWith('invoice', 'total', { formula: 'LOWER(name)' });
   });
+
+  it('says that a formula could not be checked and tries again', async () => {
+    mocks.checkFormula.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    mocks.checkFormula.mockResolvedValue([]);
+    await open(testField('total', 'text', { read_only: true, formula: 'name' }));
+    await screen.findByText(/^Could not check the formula: Failed to fetch/, {}, { timeout: 2000 });
+    await screen.findByText('The formula is correct.', {}, { timeout: 7000 });
+    expect(mocks.checkFormula).toHaveBeenCalledTimes(2);
+  }, 10_000);
 });

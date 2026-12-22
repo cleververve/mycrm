@@ -270,7 +270,9 @@ describe('NewFieldPage', () => {
       await openFormula();
       type('Formula', 'cost');
       press('Next');
-      await screen.findByText('Failed to fetch');
+      await screen.findByText(/^Could not check the formula: Failed to fetch/);
+      // Предупреждение о скрытых полях — из проверки: без неё к правам не пройти и по шагам.
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: '3. Role access' }).disabled).toBe(true);
       expect(screen.getByLabelText('Formula').getAttribute('aria-invalid')).toBeNull();
       press('Next');
       await screen.findByRole('heading', { name: 'Role access: Formula' });

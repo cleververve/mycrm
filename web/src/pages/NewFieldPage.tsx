@@ -94,6 +94,8 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
     draft.type === 'formula' ? formulaInput(draft.form, draft.formulaResult, null) : null,
   );
   const [checking, setChecking] = useState(false);
+  /** Дальше шага с формулой — только с проверенной: на шаге прав стоит предупреждение из проверки. */
+  const unchecked = draft.type === 'formula' && (!formula.checked || formula.checked.error !== null);
 
   // Новый шаг начинается с заголовка: иначе фокус остался бы на кнопке под ним.
   useLayoutEffect(() => {
@@ -141,8 +143,7 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
       setChecking(true);
       const { error: refused, current } = await formula.run();
       setChecking(false);
-      if (refused && !(refused instanceof ApiError && refused.code === 'invalid_formula')) setError(refused);
-      // Отказ в самой формуле — под ней; изменённую за это время проверит следующее нажатие.
+      // Отказ виден под формулой; изменённую за это время проверит следующее нажатие.
       if (refused || !current) return;
     } else if (step === 1 && formula.checked?.error) return;
     if (step === last) void create();
@@ -167,7 +168,7 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
               <button
                 type="button"
                 aria-current={index === step ? 'step' : undefined}
-                disabled={saving || checking || index > reachable || (index > 1 && !!formula.checked?.error)}
+                disabled={saving || checking || index > reachable || (index > 1 && unchecked)}
                 onClick={() => go(index)}
               >
                 {index + 1}. {title}
@@ -205,7 +206,7 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
             ))}
           </fieldset>
         )}
-        {step === 1 && <Details draft={draft} describe={describe} error={error} checked={formula.checked} onChange={patch} />}
+        {step === 1 && <Details draft={draft} describe={describe} error={error} checked={formula.checked} failed={formula.failed} onChange={patch} />}
         {step === 2 && <Reveals reveals={formula.checked?.reveals ?? []} object={describe.name} />}
         {step === 2 && <Access draft={draft} describe={describe} roles={roles} onChange={patch} />}
         {step === 3 && <Placement draft={draft} describe={describe} layout={layout} onChange={patch} />}
@@ -238,8 +239,9 @@ function Details({
   describe,
   error,
   checked,
+  failed,
   onChange,
-}: StepProps & { error: Error | null; checked: FormulaCheck | null }) {
+}: StepProps & { error: Error | null; checked: FormulaCheck | null; failed: Error | null }) {
   const { objects } = useObjects();
   const { type } = draft;
   const link = type === 'lookup' || type === 'masterdetail';
@@ -328,7 +330,7 @@ function Details({
         fields={describe.fields}
         form={draft.form}
         isNew
-        formula={{ object: describe, checked }}
+        formula={{ object: describe, checked, failed }}
         error={error}
         onChange={(change) => onChange({ form: { ...draft.form, ...change } })}
       />

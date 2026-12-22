@@ -872,8 +872,9 @@ fn call(name: &str, args: Vec<(Sql, usize)>, at: usize) -> Parsed<Sql> {
         // Воскресенье — 1, как в Salesforce.
         "WEEKDAY" => done(Number, format!("(extract(DOW FROM {}) + 1)", arg!(Date))),
         "ABS" => done(Number, format!("abs({})", arg!(Number))),
+        // `trunc` с одним аргументом — функция на SQL: вложенную планировщик раскрывает долго.
         // Как в Salesforce: FLOOR — к нулю, CEILING — от нуля; MFLOOR и MCEILING — вниз и вверх.
-        "FLOOR" => done(Number, format!("trunc({})", arg!(Number))),
+        "FLOOR" => done(Number, format!("trunc({}, 0)", arg!(Number))),
         "CEILING" => done(Number, format!("crm.fx_ceiling({})", arg!(Number))),
         "MFLOOR" => done(Number, format!("floor({})", arg!(Number))),
         "MCEILING" => done(Number, format!("ceil({})", arg!(Number))),

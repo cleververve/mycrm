@@ -11,11 +11,13 @@ interface Props {
   value: string;
   error: Error | null;
   checked: FormulaCheck | null;
+  /** Проверить не удалось: сбой связи, а не ошибка в формуле. */
+  failed: Error | null;
   onChange: (value: string) => void;
 }
 
 /** Текст формулы: вставка полей, справочник функций, итог проверки. */
-export function FormulaEditor({ object, field, value, error, checked, onChange }: Props) {
+export function FormulaEditor({ object, field, value, error, checked, failed, onChange }: Props) {
   const area = useRef<HTMLTextAreaElement>(null);
   /** Куда встать после вставки: значение поля ставит родитель, курсор — после него. */
   const [cursor, setCursor] = useState<number | null>(null);
@@ -61,6 +63,8 @@ export function FormulaEditor({ object, field, value, error, checked, onChange }
           <div className="field-error">{error.message}</div>
         ) : checked ? (
           <div className="hint">The formula is correct.</div>
+        ) : failed ? (
+          <div className="warning">Could not check the formula: {failed.message}. Trying again…</div>
         ) : null}
       </div>
       <Reveals reveals={checked?.reveals ?? []} object={object.name} />

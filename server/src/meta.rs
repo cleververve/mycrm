@@ -570,6 +570,8 @@ pub async fn delete_object(
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
+    // Правка формул идёт по реестру: поле или объект не должны исчезнуть посреди неё.
+    formula::lock(&mut tx).await?;
     sqlx::query("SELECT crm.drop_object($1::regclass)").bind(obj.table()).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
@@ -849,6 +851,8 @@ pub async fn delete_field(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
     let name = &field_of(&obj, &field)?.name;
+    // Правка формул идёт по реестру: поле или объект не должны исчезнуть посреди неё.
+    formula::lock(&mut tx).await?;
     sqlx::query("SELECT crm.drop_field($1::regclass, $2)")
         .bind(obj.table())
         .bind(name)

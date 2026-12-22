@@ -14381,6 +14381,19 @@ async fn formula_edits_wait_for_each_other(db: PgPool) {
     let described = patch.await.unwrap();
     let total = described["fields"].as_array().unwrap().iter().find(|f| f["name"] == "total").unwrap();
     assert_eq!((&total["formula"], &total["scale"]), (&json!("qty * 100"), &json!(4)));
+
+    // Удаление поля и объекта ждёт правку формул: она перебирает поля по реестру.
+    for path in ["objects/gizmo/fields/total", "objects/gizmo"] {
+        let mut held = db.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('crm.formula'))").execute(&mut *held).await.unwrap();
+        let delete = {
+            let u = u.clone();
+            tokio::spawn(async move { u.ok("root", "DELETE", path, None).await })
+        };
+        wait_for_lock(&db, &delete).await;
+        held.commit().await.unwrap();
+        delete.await.unwrap();
+    }
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

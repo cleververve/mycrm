@@ -72,10 +72,12 @@ export interface FormulaCheck {
 
 /**
  * Проверяет формулу на сервере, когда её перестали менять. `checked` — итог для нынешнего текста, `null` —
- * его ещё нет; `run` проверяет сразу, `current` её ответа — текст с тех пор не менялся. `input: null` — проверять нечего.
+ * его ещё нет; `failed` — проверить не удалось, повтор через 5 с; `run` проверяет сразу, `current` её ответа — текст с тех пор не менялся. `input: null` — проверять нечего.
  */
 export function useFormulaCheck(object: string, input: FormulaInput | null) {
   const [done, setDone] = useState<(FormulaCheck & { key: string }) | null>(null);
+  /** Сбой связи: он не о формуле, поэтому проверка повторяется сама. */
+  const [failure, setFailure] = useState<{ key: string; error: Error } | null>(null);
   const key = JSON.stringify([object, input]);
   const latest = useRef({ key, object, input });
   latest.current = { key, object, input };
@@ -89,18 +91,19 @@ export function useFormulaCheck(object: string, input: FormulaInput | null) {
     );
     // Пока ждали ответа, текст могли изменить: итог уже не о нём.
     const current = latest.current.key === asked.key;
-    // Сбой связи — не о формуле: его не запоминаем, чтобы проверить её ещё раз.
     const about = result.error === null || (result.error instanceof ApiError && result.error.code === 'invalid_formula');
     if (current && about) setDone({ ...result, key: asked.key });
+    if (current) setFailure(about || !result.error ? null : { key: asked.key, error: result.error });
     return { ...result, current };
   }, []);
 
   const checked = done?.key === key ? done : null;
   const waiting = input !== null && checked === null;
+  const failed = waiting && failure?.key === key ? failure : null;
   useEffect(() => {
     if (!waiting) return;
-    const timer = setTimeout(() => void run(), 600);
+    const timer = setTimeout(() => void run(), failed ? 5000 : 600);
     return () => clearTimeout(timer);
-  }, [key, waiting, run]);
-  return { checked, run };
+  }, [key, waiting, run, failed]);
+  return { checked, failed: failed?.error ?? null, run };
 }

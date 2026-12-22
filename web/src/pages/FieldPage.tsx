@@ -89,7 +89,7 @@ function PropertiesForm({ describe, field, onSaved }: PropertiesProps) {
   const changed = problem !== null || hasChanges(changes);
   useUnloadWarning(changed);
   // Проверяется и сохранённая формула: права ролей могли измениться после неё.
-  const { checked } = useFormulaCheck(
+  const { checked, failed } = useFormulaCheck(
     describe.name,
     field.formula === null ? null : formulaInput(form, field.type as FormulaResult, field.name),
   );
@@ -142,7 +142,7 @@ function PropertiesForm({ describe, field, onSaved }: PropertiesProps) {
             fields={describe.fields}
             form={form}
             isNew={false}
-            formula={{ object: describe, checked }}
+            formula={{ object: describe, checked, failed }}
             error={error}
             onChange={patch}
           />
