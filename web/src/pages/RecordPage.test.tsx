@@ -254,6 +254,12 @@ describe('RecordPage: the Shared records overview', () => {
     expect(mocks.userRights).not.toHaveBeenCalled();
   });
 
+  it('is not shown on a role record to a user who is not an administrator', async () => {
+    await open('role', 'R5');
+    expect(screen.queryByRole('heading', { name: 'Shared records' })).toBeNull();
+    expect(mocks.listRoleShares).not.toHaveBeenCalled();
+  });
+
   it('is not shown on a record of another object', async () => {
     ME.is_admin = true;
     await open('item', RECORD.id);

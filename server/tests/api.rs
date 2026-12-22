@@ -11437,6 +11437,13 @@ async fn role_overview_lists_what_is_shared_with_the_role(db: PgPool) {
     add_role(&u, "eve", &sales).await;
     share_with_role(&u, "root", "account", &acme, &other, "edit").await;
     share_record(&u, "root", "account", &acme, "eve", "edit").await;
+    let hers = u.create("dana", "account", json!({ "name": "Hers" })).await;
+    share_record(&u, "root", "account", &hers, "root", "edit").await;
+    // Сортировка по Id — в обе стороны.
+    for (sort, first) in [("id", &acme), ("-id", &hers)] {
+        let list = u.ok("root", "GET", &format!("records/account?sort={sort}"), None).await;
+        assert_eq!(&list["records"][0]["id"], first, "{sort}");
+    }
     set_share_date(&db, &zed, &sales, "2026-03-01T00:00:00Z").await;
     for record in [&acme, &globex] {
         set_share_date(&db, record, &sales, "2026-02-01T00:00:00Z").await;
@@ -11459,14 +11466,20 @@ async fn role_overview_lists_what_is_shared_with_the_role(db: PgPool) {
 }
 
 /// Роль уходит в корзину или удаляется насовсем, пока ей открывают запись (MC-21): запрос
-/// дожидается и отвечает отказом о получателе, строки в перечне нет.
+/// дожидается и отвечает отказом о получателе, строки в перечне нет. Так же, если роль уже
+/// была в перечне и ей меняли уровень.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn sharing_with_a_role_waits_for_its_deletion(db: PgPool) {
     let u = Users::new(&db, &["root", "dana"]).await;
     u.share("account", "private").await;
     let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
-    for (purge, field) in [(false, "role_id"), (true, "user_id")] {
-        let role = role_with(&u, if purge { "Purged" } else { "Binned" }, json!({})).await;
+    for (name, purge, listed, field) in
+        [("Binned", false, false, "role_id"), ("Purged", true, false, "user_id"), ("Listed", true, true, "user_id")]
+    {
+        let role = role_with(&u, name, json!({})).await;
+        if listed {
+            share_with_role(&u, "dana", "account", &acme, &role, "edit").await;
+        }
         let mut tx = db.begin().await.unwrap();
         sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&u.ids["root"]).execute(&mut *tx).await.unwrap();
         sqlx::query("SELECT crm.delete_record($1)").bind(&role).execute(&mut *tx).await.unwrap();
@@ -11492,26 +11505,60 @@ async fn sharing_with_a_role_waits_for_its_deletion(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn an_edit_waiting_for_an_owner_change_is_refused(db: PgPool) {
     let u = Users::new(&db, &["root", "dana", "eve"]).await;
-    u.share("account", "private").await;
     let other = u.create("eve", "account", json!({ "name": "Other" })).await;
-    share_record(&u, "eve", "account", &other, "dana", "edit").await;
+    // Объект, где чужие записи видны, отказывает по признаку правки, а не по видимости.
+    for (sharing, refusal) in [("private", StatusCode::NOT_FOUND), ("read", StatusCode::FORBIDDEN)] {
+        u.share("account", sharing).await;
+        share_record(&u, "eve", "account", &other, "dana", "edit").await;
+        let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+        let mut tx = lock_record(&db, &u, "dana", "account", &acme).await;
+        sqlx::query("UPDATE crm.account SET owner_id = $1 WHERE id = $2")
+            .bind(&u.ids["eve"])
+            .bind(&acme)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let task = {
+            let (app, cookie) = (u.app.clone(), u.cookies["dana"].clone());
+            let uri = format!("/api/records/account/{acme}");
+            tokio::spawn(async move { call_with(&app, "PATCH", &uri, Some(json!({ "phone": "1" })), &[("cookie", &cookie)]).await })
+        };
+        wait_for_lock(&db, &task).await;
+        tx.commit().await.unwrap();
+        let (status, _, answer) = task.await.unwrap();
+        assert_eq!(status, refusal, "{sharing}: {answer}");
+    }
+}
+
+/// Связанный список (отбор по ссылке) проверяет доступ построчно, остальные — набором: видно
+/// одно и то же, в том числе когда условие соединено через `or`.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_related_list_shows_the_same_shared_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("contact", "private").await;
     let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
-    let mut tx = lock_record(&db, &u, "dana", "account", &acme).await;
-    sqlx::query("UPDATE crm.account SET owner_id = $1 WHERE id = $2")
-        .bind(&u.ids["eve"])
-        .bind(&acme)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    let task = {
-        let (app, cookie) = (u.app.clone(), u.cookies["dana"].clone());
-        let uri = format!("/api/records/account/{acme}");
-        tokio::spawn(async move { call_with(&app, "PATCH", &uri, Some(json!({ "phone": "1" })), &[("cookie", &cookie)]).await })
-    };
-    wait_for_lock(&db, &task).await;
-    tx.commit().await.unwrap();
-    let (status, _, answer) = task.await.unwrap();
-    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+    let mut ids = Vec::new();
+    for (name, who, account) in
+        [("Own", "eve", Some(&acme)), ("Shared", "dana", Some(&acme)), ("Closed", "dana", Some(&acme)), ("Loose", "dana", None)]
+    {
+        ids.push(u.create(who, "contact", json!({ "last_name": name, "account_id": account })).await);
+    }
+    share_record(&u, "dana", "contact", &ids[1], "eve", "read").await;
+    share_record(&u, "dana", "contact", &ids[3], "eve", "read").await;
+    let by_account = json!({ "field": "account_id", "op": "eq", "value": acme });
+    let by_name = json!({ "field": "last_name", "op": "eq", "value": "Loose" });
+    for (filter, expected) in [
+        (json!({ "conditions": [by_account] }), vec!["Own", "Shared"]),
+        (json!({ "conditions": [by_account, by_name] }), vec![]),
+        (json!({ "logic": "or", "conditions": [by_account, by_name] }), vec!["Loose", "Own", "Shared"]),
+        (json!({ "conditions": [] }), vec!["Loose", "Own", "Shared"]),
+    ] {
+        let path = format!("records/contact?filter={}", percent_encode(&filter.to_string()));
+        let list = u.ok("eve", "GET", &path, None).await;
+        let names: Vec<&str> =
+            list["records"].as_array().unwrap().iter().map(|r| r["last_name"].as_str().unwrap()).collect();
+        assert_eq!((names, &list["total"]), (expected.clone(), &json!(expected.len())), "{filter}");
+    }
 }
 
 /// `_access` ответа — про самого пользователя: у другого получателя открыта другая запись, и

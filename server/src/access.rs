@@ -518,7 +518,7 @@ impl Access {
     }
 
     /// То же правило, что [`Access::condition`], для уже найденной строки `t`: по Id, в
-    /// признаке списка выбора, под блокировкой.
+    /// признаке списка выбора, под блокировкой, — и для списка с отбором по ссылке.
     pub fn row_condition(&self, object: &str, action: Action) -> String {
         self.record_condition(object, action, Form::Row, true, 0)
     }

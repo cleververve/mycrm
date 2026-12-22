@@ -163,6 +163,13 @@ impl Filter {
         Ok(format!("({})", parts.join(self.glue())))
     }
 
+    /// Отбирает ли фильтр записи с одной ссылкой (связанный список: `account_id eq …`) среди
+    /// обязательных условий: `is_reference` — поле объекта, хранящее Id другой записи.
+    pub fn by_reference(&self, is_reference: impl Fn(&str) -> bool) -> bool {
+        matches!(self.logic, Logic::And)
+            && self.conditions.iter().any(|c| c.op == "eq" && is_reference(&c.field))
+    }
+
     /// Чем соединены условия в SQL: ` AND ` или ` OR `.
     pub fn glue(&self) -> &'static str {
         match self.logic {
@@ -448,5 +455,20 @@ impl Condition {
 
     fn unknown_operator(&self, kind: &str) -> ApiError {
         self.invalid(format!("operator \"{}\" does not apply to a {kind} field", self.op))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Отбор по ссылке — только обязательное условие «равно» на поле-ссылку.
+    #[test]
+    fn a_reference_is_recognized_only_as_a_required_equality() {
+        let by = |json: &str| Filter::parse(json).unwrap().by_reference(|f| f == "account_id");
+        assert!(by(r#"{"conditions": [{"field": "name", "op": "ne"}, {"field": "account_id", "op": "eq", "value": "1"}]}"#));
+        assert!(!by(r#"{"logic": "or", "conditions": [{"field": "account_id", "op": "eq", "value": "1"}]}"#));
+        assert!(!by(r#"{"conditions": [{"field": "account_id", "op": "ne", "value": "1"}]}"#));
+        assert!(!by(r#"{"conditions": [{"field": "name", "op": "eq", "value": "1"}]}"#));
     }
 }

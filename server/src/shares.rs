@@ -147,6 +147,13 @@ pub async fn put(
                 .with_field("access"));
         }
     };
+    // Роль — под разделяемой блокировкой: уходящую в корзину или удаляемую насовсем запрос
+    // дожидается и видит уже такой, а не упирается во внешний ключ. Раньше чтения перечня:
+    // окончательное удаление роли стирает и её строку в нём.
+    let role: Option<bool> = sqlx::query_scalar("SELECT is_deleted FROM crm.role WHERE id = $1 FOR SHARE")
+        .bind(&recipient_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     // Получатель, уже стоящий в перечне (в том числе в корзине), только меняет уровень.
     // Перечень записи держится под её блокировкой (`require_sharing`), поэтому строка
     // не появится и не исчезнет между проверкой и записью.
@@ -158,12 +165,6 @@ pub async fn put(
     .bind(&recipient_id)
     .fetch_one(&mut *tx)
     .await?;
-    // Роль — под разделяемой блокировкой: уходящую в корзину или удаляемую насовсем запрос
-    // дожидается и видит уже такой, а не упирается во внешний ключ.
-    let role: Option<bool> = sqlx::query_scalar("SELECT is_deleted FROM crm.role WHERE id = $1 FOR SHARE")
-        .bind(&recipient_id)
-        .fetch_optional(&mut *tx)
-        .await?;
     if let (false, Some(true)) = (listed, role) {
         // Роль из корзины доступа не даёт — новой в перечне ей не место. Владельца и
         // служебного пользователя у роли нет: проверять нечего.

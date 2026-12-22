@@ -262,6 +262,19 @@ describe('SharedRecords: what is shared with a role', () => {
     expect(mocks.listRoleShares).toHaveBeenLastCalledWith(SALES.id, { offset: 2, limit: 50 }, expect.any(AbortSignal));
   });
 
+  it('reads the next role when the card changes', async () => {
+    mocks.listRoleShares.mockResolvedValue(page([]));
+    const view = showRole();
+    await screen.findByText('No records are shared with this role.');
+    view.rerender(
+      <MemoryRouter>
+        <SharedRecords panel="role" roleId={TEMPS.id} />
+      </MemoryRouter>,
+    );
+    expect(mocks.listRoleShares).toHaveBeenLastCalledWith(TEMPS.id, { offset: 0, limit: 50 }, expect.any(AbortSignal));
+    await screen.findByText('No records are shared with this role.');
+  });
+
   it('says when nothing is shared with the role', async () => {
     mocks.listRoleShares.mockResolvedValue(page([]));
     showRole();

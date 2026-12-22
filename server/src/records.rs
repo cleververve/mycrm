@@ -440,7 +440,11 @@ async fn purge_record(conn: &mut PgConnection, id: &str) -> Result<(), ApiError>
 pub struct Selection<'a> {
     access: &'a Access,
     source: Source<'a>,
-    matches: String,
+    obj: &'a ObjectMeta,
+    /// Поиск и фильтры: ` AND …` к условию доступа; пусто — отбора нет.
+    narrowing: String,
+    /// Фильтр отбирает записи с одной ссылкой: см. [`Selection::matches`].
+    by_reference: bool,
     binds: Vec<String>,
     order: String,
     /// Что попадает в ответ: выражение с JSON записи, без скрытых от пользователя полей.
@@ -452,18 +456,38 @@ impl<'a> Selection<'a> {
         Selection {
             access,
             source: Source::new(obj, access),
-            matches: access.condition(&obj.name, Action::Read),
+            obj,
+            narrowing: String::new(),
+            by_reference: false,
             binds: Vec::new(),
             order: String::new(),
             output: access.record_json(&obj.name),
         }
     }
 
+    /// Условие `WHERE`: доступ, поиск и фильтры. У списка с отбором по ссылке доступ
+    /// проверяется построчно: сколько у записи дочерних, планировщик при устаревшей
+    /// статистике не знает (только что загрузили тысячи с одной ссылкой), ждёт одну и
+    /// перебирал бы весь набор открытых на каждую (замер MC-21: 2,1 с против 11 мс).
+    fn matches(&self) -> String {
+        let access = if self.by_reference {
+            self.access.row_condition(&self.obj.name, Action::Read)
+        } else {
+            self.access.condition(&self.obj.name, Action::Read)
+        };
+        format!("{access}{}", self.narrowing)
+    }
+
+    /// Отбирает ли обязательное условие фильтра записи с одной ссылкой.
+    fn references(&self, filter: &Filter) -> bool {
+        filter.by_reference(|name| self.obj.field(name).is_some_and(|f| f.references.is_some()))
+    }
+
     /// Поиск по вхождению в Name без учёта регистра.
     fn search(mut self, text: &str) -> Self {
         if !text.is_empty() {
             self.binds.push(text.to_string());
-            self.matches.push_str(&format!(" AND position(lower(${}) in lower(t.name)) > 0", self.binds.len()));
+            self.narrowing.push_str(&format!(" AND position(lower(${}) in lower(t.name)) > 0", self.binds.len()));
         }
         self
     }
@@ -477,9 +501,10 @@ impl<'a> Selection<'a> {
         for field in filter.fields() {
             self.source.connect(conn, field).await?;
         }
+        self.by_reference |= self.references(filter);
         let condition = filter.to_sql(&self.source, time_zone, &mut self.binds)?;
-        self.matches.push_str(" AND ");
-        self.matches.push_str(&condition);
+        self.narrowing.push_str(" AND ");
+        self.narrowing.push_str(&condition);
         Ok(self)
     }
 
@@ -501,6 +526,8 @@ impl<'a> Selection<'a> {
             for field in filter.fields() {
                 self.source.connect(conn, field).await?;
             }
+            // Скрытые условия через `OR` отбор по ссылке расширяют.
+            self.by_reference |= self.references(filter) && hidden.glue() == " AND ";
             request = Some(filter.to_sql(&self.source, time_zone, &mut self.binds)?);
         }
         let mut trusted = self.source.trusted();
@@ -515,8 +542,8 @@ impl<'a> Selection<'a> {
             Some(request) => format!("({request}{}{hidden_sql})", hidden.glue()),
             None => hidden_sql,
         };
-        self.matches.push_str(" AND ");
-        self.matches.push_str(&condition);
+        self.narrowing.push_str(" AND ");
+        self.narrowing.push_str(&condition);
         Ok(self)
     }
 
@@ -549,7 +576,7 @@ impl<'a> Selection<'a> {
         // Сначала Id страницы, потом сами записи: иначе база собрала бы JSON всех
         // отобранных и лишь затем взяла из них страницу.
         let (output, source, matches, order) =
-            (&self.output, self.source.from_sql(), &self.matches, &self.order);
+            (&self.output, self.source.from_sql(), self.matches(), &self.order);
         let sql = format!(
             "SELECT {output} FROM {source}
               WHERE t.id = ANY(ARRAY(
@@ -565,7 +592,7 @@ impl<'a> Selection<'a> {
     }
 
     pub async fn count(&self, conn: &mut PgConnection) -> Result<i64, ApiError> {
-        let sql = format!("SELECT count(*) FROM {} WHERE {}", self.source.from_sql(), self.matches);
+        let sql = format!("SELECT count(*) FROM {} WHERE {}", self.source.from_sql(), self.matches());
         let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false);
         for value in &self.binds {
             query = query.bind(value);

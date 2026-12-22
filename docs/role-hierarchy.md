@@ -49,11 +49,9 @@
 - Отказ триггера — `RAISE … USING HINT = 'manager_cycle', COLUMN = 'manager_id'`. Сервер
   (`server/src/error.rs`) у любой ошибки `RAISE` (P0001) читает HINT из одного слова (`^[a-z_]+$`) как
   код ошибки, а COLUMN — как поле; HINT-фраза — подсказка человеку, код тогда прежний `rejected`.
-- Условие доступа `Access::condition` для записи с владельцем: у пользователя без подчинённых —
-  прежнее `t.owner_id = (SELECT crm.current_user_id())`; у руководителя —
-  `t.owner_id = ANY (ARRAY(SELECT crm.current_user_id() UNION ALL SELECT crm.subordinate_ids(…)))`:
-  список владельцев считается один раз на запрос (InitPlan), дальше — индекс по `owner_id`. Есть ли
-  подчинённые, `Access::load` узнаёт одним запросом на запрос.
+- Условие доступа `Access::condition` для записи с владельцем — `t.owner_id = ANY ('{…}'::text[])`:
+  список владельцев (пользователь и его подчинённые, `crm.share_recipients`) `Access::load` читает один
+  раз на запрос и подставляет литералом (MC-21, `docs/record-sharing.md`), дальше — индекс по `owner_id`.
 
 ## Чего нет
 
