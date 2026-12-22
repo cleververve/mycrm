@@ -4,7 +4,14 @@ import { Link } from 'react-router-dom';
 import { useObjects } from '../App';
 import { api, type RoleAssignment } from '../api';
 import { ROLE_OBJECT } from '../lib/access';
-import { focusAfterAction, focusAfterRemove, ignoreKeyRepeat, withRow, withoutRow } from '../lib/assignments';
+import {
+  LIST_CHANGED_HINT,
+  focusAfterAction,
+  focusAfterRemove,
+  ignoreKeyRepeat,
+  withRow,
+  withoutRow,
+} from '../lib/assignments';
 import { formatDateTime } from '../lib/fields';
 import {
   MAIN_ROLE_HINT,
@@ -56,7 +63,7 @@ export function RoleAssignments(props: Props) {
   const texts = ROLES_PANELS[panel];
   const { me } = useObjects();
   const shape = ROLE_ROWS[panel];
-  const { list, total, hasMore, more, showMore, moreButton, loadError, error, pending, run, focus, headingRef, addButton, ids } =
+  const { list, total, hasMore, changed, more, showMore, moreButton, loadError, error, pending, run, focus, headingRef, addButton, ids } =
     useAssignmentList(`${panel}/${recordId}`, (signal, page) => listOf(panel, recordId, signal, page), shape);
   const [chosenId, setChosenId] = useState('');
   const [chosenName, setChosenName] = useState('');
@@ -129,7 +136,8 @@ export function RoleAssignments(props: Props) {
                 </th>
               </tr>
             </thead>
-            <tbody>
+            {/* После «Show more» фокус встаёт на ссылку новой строки: удержанный Enter открыл бы её. */}
+            <tbody onKeyDown={ignoreKeyRepeat}>
               {list.length === 0 ? (
                 <tr>
                   <td colSpan={columns} className="hint">
@@ -175,7 +183,6 @@ export function RoleAssignments(props: Props) {
                             aria-label={`Remove ${name}`}
                             disabled={busy}
                             onClick={() => remove(a)}
-                            onKeyDown={ignoreKeyRepeat}
                           >
                             Remove
                           </button>
@@ -231,6 +238,7 @@ export function RoleAssignments(props: Props) {
           </table>
         )}
         <ErrorBanner error={more.error} />
+        {changed && <p className="hint">{LIST_CHANGED_HINT}</p>}
         {hasMore && (
           <p className="hint">
             Showing {rows.length} of {total}.{' '}

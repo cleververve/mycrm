@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 
 import { api, type ObjectShare, type Sharing, type SharesPage, type UserShare } from '../api';
 import { ROLE_OBJECT } from '../lib/access';
-import { ignoreKeyRepeat } from '../lib/assignments';
+import { LIST_CHANGED_HINT, ignoreKeyRepeat } from '../lib/assignments';
 import {
   NO_USER_SHARES,
   SHARES_PAGE,
@@ -50,9 +50,6 @@ export function SharedRecords(props: Props) {
     <ObjectShares object={props.object} objectLabel={props.objectLabel} sharing={props.sharing} />
   );
 }
-
-/** Перечень изменился, пока его листали: строка могла сдвинуться мимо догрузки. */
-const LIST_CHANGED_HINT = 'The list has changed since it was opened: reload the page to see all of it.';
 
 type Load<T> = (page: { offset: number; limit: number }, signal: AbortSignal) => Promise<SharesPage<T>>;
 

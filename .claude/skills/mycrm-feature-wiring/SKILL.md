@@ -109,7 +109,7 @@ description: Куда и как встраивать новую функцию m
 
 - Поле без строки в `crm.field_permission` для роли скрыто; всегда открытые — `crm.field_is_open` (0029).
   Миграция, добавляющая стандартное поле, сама раздаёт на него права ролям, иначе его никто не увидит.
-- Всё о правах на поля — через `Access` (`access.rs`): `field_access`/`field_hidden`/`hidden_fields`,
+- Всё о правах на поля — через `Access` (`access.rs`): `field_writable`/`field_hidden`/`hidden_fields`,
   `record_json(object)` — JSON записи псевдонима `t` без скрытых ключей (любая выдача записи пользователю —
   через него, не голым `to_jsonb(t)`), `without_hidden_fields(object, error)` — ошибка для пользователя без
   скрытого поля и с общим текстом (текст администратора — `ApiError::authored` — не заменяется). Системный

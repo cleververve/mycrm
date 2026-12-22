@@ -175,6 +175,19 @@ export function withUpdatedRows<T>(shown: ShownList<T>, rows: T[]): ShownList<T>
   return { rows, total, known, next: Math.max(shown.next + known - shown.known, 0) };
 }
 
+/** Перечень изменился, пока его листали: строка могла сдвинуться мимо догрузки. */
+export const LIST_CHANGED_HINT = 'The list has changed since it was opened: reload the page to see all of it.';
+
+/**
+ * Менялся ли перечень мимо этой панели с прошлой страницы — по числу строк. Добавленная здесь строка
+ * с незагруженной страницы могла в перечне уже быть (повтор ничего не добавляет): такие расхождением
+ * не считаются.
+ */
+export function listChanged<T>(shown: ShownList<T>, page: ListPage<T>): boolean {
+  const added = shown.rows.length - shown.known;
+  return page.total > shown.total || page.total < shown.total - added;
+}
+
 /**
  * Перечень после «Show more»: страница встаёт за началом перечня, добавленные здесь строки — после
  * неё, если их место ещё дальше. Строка, пришедшая второй раз (перечень сдвинулся), остаётся одна —

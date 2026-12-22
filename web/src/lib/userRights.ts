@@ -14,8 +14,9 @@ export const ADMIN_RIGHTS = 'This user is an administrator: all objects, records
 export const NO_ROLES = 'This user has no active roles and sees only users and roles.';
 export const NO_RIGHTS = 'The roles of this user give no access to objects.';
 export const RIGHTS_HINT =
-  'Each cell names the roles that give the right. Objects that are not listed are closed. Which records are open also depends on ' +
-  'their owner, the manager hierarchy, the sharing setting of the object and manual sharing.';
+  'Each cell names the roles that give the right. Objects that are not listed are closed, except users and roles, which everyone ' +
+  'can read. Which records are open also depends on their owner, the manager hierarchy, the sharing setting of the object, ' +
+  'manual sharing and, for child records, on access to the master record.';
 export const OPEN_FIELDS_HINT =
   'Name, required, master-detail, owner and system fields are not listed: they are always available.';
 
@@ -24,10 +25,13 @@ export function objectsWithRights(objects: readonly ObjectInfo[], rights: UserRi
   return objects.filter((o) => Object.hasOwn(rights.objects, o.name));
 }
 
-/** Названия ролей из `ids` через запятую, в порядке ролей пользователя (основная первой). */
+/**
+ * Названия ролей из `ids` через запятую, в порядке ролей пользователя (основная первой). Роль, которой
+ * среди них нет (назначена, пока обзор открыт: поля грузятся позже), — своим Id: иначе право читалось
+ * бы как отсутствующее.
+ */
 export function givenBy(rights: Pick<UserRights, 'roles'>, ids: readonly string[]): string {
-  return rights.roles
-    .filter((r) => ids.includes(r.id))
-    .map((r) => r.name)
-    .join(', ');
+  const known = rights.roles.filter((r) => ids.includes(r.id));
+  const unknown = ids.filter((id) => !rights.roles.some((r) => r.id === id));
+  return [...known.map((r) => r.name), ...unknown].join(', ');
 }

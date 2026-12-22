@@ -6,6 +6,7 @@ import {
   afterActionError,
   firstPage,
   hasMoreRows,
+  listChanged,
   loadedListApplies,
   withNextPage,
   withUpdatedRows,
@@ -41,8 +42,14 @@ export const NEW_ROW = '';
 export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick<RowShape<T>, 'key'>) {
   /** Показанная часть перечня; `null` — ещё не загружен или не загрузился. */
   const [shown, setShown] = useState<ShownList<T> | null>(null);
+  /** То же без ожидания рендера: догрузка берёт отсюда место следующей страницы сразу после действия. */
   const shownRef = useRef(shown);
-  shownRef.current = shown;
+  const show = (next: ShownList<T> | null) => {
+    shownRef.current = next;
+    setShown(next);
+  };
+  /** Между страницами перечень изменили в другом месте. */
+  const [changed, setChanged] = useState(false);
   /** Догрузка «Show more»: идёт ли она и её ошибка. */
   const [more, setMore] = useState<{ busy: boolean; error: Error | null }>({ busy: false, error: null });
   const moreRequest = useRef<AbortController | null>(null);
@@ -59,6 +66,8 @@ export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick
   const addButton = useRef<HTMLButtonElement>(null);
   /** Сколько действий ответило успехом: по нему видно, что чтение перечня устарело. */
   const answered = useRef(0);
+  /** Запросы действий без ответа: сервер мог их уже учесть, и место следующей страницы неизвестно. */
+  const running = useRef(new Set<Promise<unknown>>());
   const loadRef = useRef(load);
   loadRef.current = load;
   const idBase = useId();
@@ -88,13 +97,14 @@ export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick
     loadRef.current(controller.signal, { offset: 0, limit }).then(
       (loaded) => {
         if (controller.signal.aborted || stale()) return;
-        setShown(firstPage(asPage(loaded)));
+        show(firstPage(asPage(loaded)));
+        setChanged(false);
         setLoadError(null);
       },
       (e: unknown) => {
         if (controller.signal.aborted || stale()) return;
         // Перечитали, а записи карточки уже нет или она больше не видна — ошибка вместо перечня.
-        setShown(null);
+        show(null);
         setLoadError(toError(e));
       },
     );
@@ -144,10 +154,16 @@ export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick
   const run = async (action: ListAction, row: string, request: () => Promise<Update<T>>): Promise<ActionOutcome> => {
     setPending((current) => new Set(current).add(row));
     setError(null);
-    try {
+    // Запрос вместе с применением ответа: догрузка, дождавшись его, видит уже новый перечень.
+    const applied = (async () => {
       const update = await request();
       answered.current += 1;
-      setShown((current) => current && withUpdatedRows(current, update(current.rows)));
+      const current = shownRef.current;
+      if (current !== null) show(withUpdatedRows(current, update(current.rows)));
+    })();
+    running.current.add(applied);
+    try {
+      await applied;
       return 'ok';
     } catch (e) {
       const outcome = afterActionError(action, e);
@@ -155,6 +171,7 @@ export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick
       else setError(toError(e));
       return outcome;
     } finally {
+      running.current.delete(applied);
       setPending((current) => {
         const next = new Set(current);
         next.delete(row);
@@ -163,7 +180,10 @@ export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick
     }
   };
 
-  /** Следующая страница перечня; ответ, обогнанный действием, не применяется и запрашивается снова. */
+  /**
+   * Следующая страница перечня. Ответ, во время которого шло или ответило действие, не применяется:
+   * страница запрашивается снова, когда действия ответят.
+   */
   const showMore = async () => {
     if (moreRequest.current !== null || shownRef.current === null) return;
     const controller = new AbortController();
@@ -171,12 +191,16 @@ export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick
     setMore({ busy: true, error: null });
     try {
       for (;;) {
+        while (running.current.size > 0) await Promise.allSettled(running.current);
+        if (controller.signal.aborted || shownRef.current === null) return;
         const since = answered.current;
         const page = asPage(await loadRef.current(controller.signal, { offset: shownRef.current.next, limit: LIST_PAGE }));
-        if (controller.signal.aborted || shownRef.current === null) return;
-        if (!loadedListApplies(since, answered.current)) continue;
+        const current = shownRef.current;
+        if (controller.signal.aborted || current === null) return;
+        if (running.current.size > 0 || !loadedListApplies(since, answered.current)) continue;
         const key = shape?.key ?? String;
-        setShown((current) => current && withNextPage({ key }, current, page));
+        if (listChanged(current, page)) setChanged(true);
+        show(withNextPage({ key }, current, page));
         setMore({ busy: false, error: null });
         const [first] = page.rows;
         setFocusTo(first === undefined ? 'more' : { row: key(first) });
@@ -196,6 +220,8 @@ export function useAssignmentList<T>(source: string, load: Load<T>, shape?: Pick
     /** Сколько строк в перечне сервера и есть ли незагруженные. */
     total: shown?.total ?? 0,
     hasMore: shown !== null && hasMoreRows(shown),
+    /** Перечень изменили в другом месте, пока его листали: часть строк могла не показаться. */
+    changed,
     more,
     showMore: () => void showMore(),
     moreButton,

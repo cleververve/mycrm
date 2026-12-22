@@ -302,6 +302,43 @@ describe('RoleAssignments: pages of the users of a role', () => {
     expect(screen.getAllByRole('link').map((a) => a.textContent)).toEqual(['Anna', 'Dana', 'Zed']);
   });
 
+  it('does not let a held Enter press Show more again or open the row the focus moved to', async () => {
+    mocks.listRoleUsers.mockResolvedValueOnce(page([assignment(ANNA, SALES)], 3));
+    renderRolePanel();
+    const more = await screen.findByRole('button', { name: 'Show more' });
+    expect(fireEvent.keyDown(more, { key: 'Enter', repeat: true })).toBe(false);
+    mocks.listRoleUsers.mockResolvedValueOnce(page([assignment(DANA, SALES)], 3));
+    fireEvent.click(more);
+    const dana = await screen.findByRole('link', { name: 'Dana' });
+    expect(fireEvent.keyDown(dana, { key: 'Enter', repeat: true })).toBe(false);
+    expect(fireEvent.keyDown(dana, { key: 'Enter', repeat: false })).toBe(true);
+  });
+
+  it('leaves the focus where the user moved it while the page was loading', async () => {
+    mocks.listRoleUsers.mockResolvedValueOnce(page([assignment(ANNA, SALES)], 2));
+    renderRolePanel();
+    const more = await screen.findByRole('button', { name: 'Show more' });
+    let answer!: (value: ReturnType<typeof page>) => void;
+    mocks.listRoleUsers.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    fireEvent.click(more);
+    const remove = button('Remove Anna');
+    remove.focus();
+    answer(page([assignment(DANA, SALES)], 2));
+    await screen.findByRole('link', { name: 'Dana' });
+    expect(document.activeElement).toBe(remove);
+  });
+
+  it('says that the list was changed elsewhere between the pages', async () => {
+    const hint = /The list has changed since it was opened/;
+    mocks.listRoleUsers.mockResolvedValueOnce(page([assignment(ANNA, SALES)], 3));
+    renderRolePanel();
+    const more = await screen.findByRole('button', { name: 'Show more' });
+    expect(screen.queryByText(hint)).toBeNull();
+    mocks.listRoleUsers.mockResolvedValueOnce(page([assignment(ZED, SALES)], 2));
+    fireEvent.click(more);
+    expect(await screen.findByText(hint)).toBeTruthy();
+  });
+
   it('keeps the rows and offers to try again when the next page fails', async () => {
     mocks.listRoleUsers.mockResolvedValueOnce(page([assignment(ANNA, SALES)], 2));
     renderRolePanel();

@@ -18,6 +18,8 @@ describe('userRights', () => {
     expect(givenBy(RIGHTS, ['R1', 'R2', 'R9'])).toBe('Main, Alpha, Beta');
     expect(givenBy(RIGHTS, ['R1'])).toBe('Beta');
     expect(givenBy(RIGHTS, [])).toBe('');
+    // Роль назначили, пока обзор открыт.
+    expect(givenBy(RIGHTS, ['R5', 'R1'])).toBe('Beta, R5');
   });
 
   it('lists only the objects the roles open', () => {

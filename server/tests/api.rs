@@ -9777,6 +9777,21 @@ async fn closed_picklists_get_their_defaults_on_create(db: PgPool) {
     assert_eq!(gizmo_choices(&u, id).await, (Value::Null, Value::Null));
     let results = import(&u, "dana", "gizmo", "insert", json!([{ "name": "Open import", "active": "yes" }])).await;
     assert_eq!(gizmo_choices(&u, results[0]["id"].as_str().unwrap().to_string()).await, defaults_on);
+    // Права раздельные (MC-19): для новой записи поле закрыто, если его не правит роль с Create, — хотя в
+    // существующих его правит другая; и открыто, если правит, — хотя в существующих закрыто.
+    let creator = json!({ "permissions": { "gizmo": { "read": true, "create": true } } });
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(creator)).await;
+    let editor = role_with(&u, "Editor", json!({ "gizmo": { "read": true, "edit": true } })).await;
+    add_role(&u, "dana", &editor).await;
+    for (on_create, on_edit, by_batch) in [("read", "edit", defaults_on.clone()), ("edit", "read", (Value::Null, Value::Null))] {
+        set_fields(&u, &role, "gizmo", json!({ "tags": on_create, "kind": on_create, "active": "edit" })).await;
+        set_fields(&u, &editor, "gizmo", json!({ "tags": on_edit, "kind": on_edit })).await;
+        let created = u.ok("dana", "POST", "records/gizmo", Some(json!({ "name": "Split", "active": true }))).await;
+        assert_eq!(gizmo_choices(&u, created["id"].as_str().unwrap().to_string()).await, by_batch, "{on_create}/{on_edit}");
+        let results = import(&u, "dana", "gizmo", "insert", json!([{ "name": "Split import", "active": "yes" }])).await;
+        assert_eq!(results[0]["action"], "created", "{on_create}/{on_edit}: {results:?}");
+        assert_eq!(gizmo_choices(&u, results[0]["id"].as_str().unwrap().to_string()).await, defaults_on, "{on_create}/{on_edit}");
+    }
     // Администратору — как раньше.
     let id = u.create("root", "gizmo", json!({ "name": "Admin", "active": true })).await;
     assert_eq!(gizmo_choices(&u, id).await, (Value::Null, Value::Null));
@@ -11878,6 +11893,13 @@ async fn import_follows_field_rights_of_new_and_existing_records(db: PgPool) {
     assert_eq!(answer["results"][0]["id"], acme.as_str(), "{answer}");
     assert_eq!(row_error(&answer["results"][1]), ("read_only_field", "account_number"));
     assert!(answer["results"][1]["error"]["message"].as_str().unwrap().starts_with("no record that you can edit"));
+
+    // Создавать не вправе вовсе: ненайденную строку останавливает право Create, а не ключ.
+    let read = json!({ "permissions": { "account": { "read": true } } });
+    u.ok("root", "PUT", &format!("roles/{creator}/permissions"), Some(read)).await;
+    let body = json!({ "mode": "upsert", "key": "account_number", "rows": [{ "account_number": "zz", "name": "Z" }] });
+    let answer = u.ok("dana", "POST", "records/account/import", Some(body)).await;
+    assert_eq!(answer["results"][0]["error"]["code"], "forbidden", "{answer}");
 }
 
 /// Роль не даёт сохранять записи объекта: отказ — каждой строке, а не колонкам.

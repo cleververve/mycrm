@@ -418,7 +418,9 @@ describe('RecordPage: a held Enter on Close of the Sharing panel', () => {
     render(<RouterProvider router={router} />);
     const open = await screen.findByRole('button', { name: 'Sharing' });
     fireEvent.click(open);
-    fireEvent.click(await screen.findByRole('button', { name: 'Close sharing' }));
+    const close = await screen.findByRole('button', { name: 'Close sharing' });
+    expect(fireEvent.keyDown(close, { key: 'Enter', repeat: true })).toBe(false);
+    fireEvent.click(close);
     expect(document.activeElement).toBe(open);
     // `fireEvent` возвращает `false`, если обработчик отменил действие клавиши: повтор кнопку не нажмёт.
     expect(fireEvent.keyDown(open, { key: 'Enter', repeat: true })).toBe(false);
