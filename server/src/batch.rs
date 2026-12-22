@@ -6,6 +6,7 @@
 //! пакетный API `POST /api/records/{object}/batch` и конвертация лида.
 //!
 //! Пачка — до 200 записей одного объекта; запись с Id меняется, без него создаётся.
+//! Записи, которые пачка правит, блокируются разом и по порядку Id ([`Attempt::lock`]).
 //! Сначала все создания, затем все правки; каждая группа проходит этапы:
 //! 1. проверки до триггеров, по записи: права, поля, ссылки;
 //! 2. before-триггеры, построчные и пакетные, в порядке `order`;
@@ -117,7 +118,8 @@ fn batch_failed() -> ApiError {
 }
 
 /// Сохраняет пачку. Ответ — по элементу на запись в порядке `entries`: сохранённая
-/// запись или её ошибка. `Err` — ошибка всей пачки: повтор Id или ошибка сервера;
+/// запись или её ошибка. `Err` — ошибка всей пачки: повтор Id, столкновение с другим
+/// запросом (`conflict`) или ошибка сервера;
 /// тогда пачка не оставляет следов.
 pub async fn save(
     conn: &mut PgConnection,
@@ -213,9 +215,9 @@ pub async fn save(
 
 /// Почему попытка остановилась раньше конца.
 enum Halt {
-    /// Ошибка сервера: пачка не сохраняется.
+    /// Ошибка сервера или столкновение с другим запросом: пачка не сохраняется.
     Fatal(ApiError),
-    /// Превышен лимит триггеров: попытка падает целиком, без повтора.
+    /// Превышен лимит триггеров или время запроса к базе: попытка падает целиком, без повтора.
     Limit(ApiError),
     /// «Всё или ничего»: первая ошибка.
     First,
@@ -248,6 +250,9 @@ fn out_of_time(item: &Result<Item, ApiError>) -> Result<(), Halt> {
         _ => Ok(()),
     }
 }
+
+/// Пауза перед повторной блокировкой записей пачки после взаимоблокировки.
+const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Одна попытка сохранить пачку.
 struct Attempt<'o, 'a> {
@@ -336,7 +341,10 @@ impl Attempt<'_, '_> {
         let (creates, updates): (Vec<usize>, Vec<usize>) = live.iter().partition(|&&i| entries[i].id.is_none());
         // Пока идут before-триггеры, все записи пачки сохраняются: менять их через db.* нельзя.
         let saving: Vec<String> = updates.iter().filter_map(|&i| entries[i].id.clone()).collect();
-        self.lock(conn, obj, &saving).await?;
+        // Одну запись блокирует проверка доступа к ней.
+        if live.len() > 1 {
+            self.lock(conn, obj, &saving).await?;
+        }
         self.group(conn, run, obj, entries, &creates, Event::Insert, &saving).await?;
         self.group(conn, run, obj, entries, &updates, Event::Update, &saving).await
     }
@@ -345,10 +353,13 @@ impl Attempt<'_, '_> {
     /// записями идут по очереди, а не во взаимоблокировку. Берутся только видимые: чужую запись
     /// пользователь не держит. С запросом, который блокирует иначе (импорт, триггеры), круг
     /// возможен; жертва отпускает взятое и пробует ещё раз, второй круг подряд — `conflict` всей пачке.
+    /// Повтор — после паузы: без неё пачка тут же забрала бы свободные строки, и круг замкнулся бы
+    /// снова раньше, чем соперник возьмёт остальные.
     async fn lock(&self, conn: &mut PgConnection, obj: &ObjectMeta, ids: &[String]) -> Result<(), Halt> {
-        // Одну запись блокирует проверка доступа к ней; Id другого вида не найти.
+        // Id другого вида не найти.
         let ids: Vec<&String> = ids.iter().filter(|id| crate::values::is_record_id(id)).collect();
-        if ids.len() < 2 || self.options.conversion {
+        // Без права на правку записи отклонит проверка: держать и ждать чужие строки незачем.
+        if ids.is_empty() || self.options.conversion || !self.options.access.can(&obj.name, Action::Edit) {
             return Ok(());
         }
         let sql = format!(
@@ -370,6 +381,7 @@ impl Attempt<'_, '_> {
                 return Err(error.into());
             }
             retried = true;
+            tokio::time::sleep(LOCK_PAUSE).await;
         }
     }
 

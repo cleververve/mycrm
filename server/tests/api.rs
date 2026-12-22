@@ -13284,3 +13284,22 @@ async fn database_errors_while_a_batch_is_checked(db: PgPool) {
     tx.rollback().await.unwrap();
     hurried.close().await;
 }
+
+/// Пользователь, который записи только читает, пачкой их не держит и чужих блокировок не ждёт.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_batch_of_a_reader_waits_for_nobody(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.share("account", "read").await;
+    u.give_role("dana", "Reader", json!({ "account": rights(&["read"]) })).await;
+    let mut records = Vec::new();
+    for name in ["A", "B"] {
+        records.push(json!({ "id": u.create("root", "account", json!({ "name": name })).await, "phone": "1" }));
+    }
+    assert_eq!(u.listed("dana", "account").await.len(), 2, "the reader sees the records");
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.account FOR NO KEY UPDATE").execute(&mut *tx).await.unwrap();
+    let request = u.ok("dana", "POST", "records/account/batch", Some(json!({ "records": records })));
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(20), request).await.expect("the batch waits");
+    assert_eq!(outcomes(&answer), ["forbidden"; 2]);
+    tx.rollback().await.unwrap();
+}
