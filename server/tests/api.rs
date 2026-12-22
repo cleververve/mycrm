@@ -13209,6 +13209,7 @@ async fn a_batch_survives_a_deadlock(db: PgPool) {
         sqlx::query(take_dana).bind(&ids[0]).execute(&mut *tx).await.unwrap();
         sqlx::query("ROLLBACK TO SAVEPOINT free").execute(&mut *tx).await.unwrap();
         // Пачка снова взяла dana и ждёт lee.
+        let mut polls = 0;
         while sqlx::query("SELECT 1 FROM crm.app_user WHERE id = $1 FOR SHARE SKIP LOCKED")
             .bind(&ids[0])
             .fetch_optional(&db)
@@ -13216,6 +13217,8 @@ async fn a_batch_survives_a_deadlock(db: PgPool) {
             .unwrap()
             .is_some()
         {
+            polls += 1;
+            assert!(polls < 1_000 && !task.is_finished(), "the batch did not take the first record again");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         wait_for_lock(&db, &task).await;
