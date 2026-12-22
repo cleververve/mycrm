@@ -222,14 +222,30 @@ enum Halt {
 }
 
 impl From<ApiError> for Halt {
+    /// Истекло время запроса к базе — тоже лимит: продолжать значило бы ждать его на каждой записи.
     fn from(error: ApiError) -> Self {
-        Halt::Fatal(error)
+        if error.code == "trigger_limit" { Halt::Limit(error) } else { Halt::Fatal(error) }
     }
 }
 
 impl From<sqlx::Error> for Halt {
     fn from(error: sqlx::Error) -> Self {
-        Halt::Fatal(error.into())
+        ApiError::from(error).into()
+    }
+}
+
+/// Оборвана ли транзакция ошибкой базы: в оборванной не выполнится ничего до отката. Отказ по
+/// правам или данным, который дал сам сервер, её не трогает.
+async fn is_aborted(conn: &mut PgConnection) -> bool {
+    sqlx::query("SELECT 1").execute(conn).await.is_err()
+}
+
+/// Запись не проверена, потому что истекло время запроса: пачка останавливается, а не ждёт
+/// тот же срок на каждой следующей.
+fn out_of_time(item: &Result<Item, ApiError>) -> Result<(), Halt> {
+    match item {
+        Err(error) if error.code == "trigger_limit" => Err(Halt::Limit(error.clone())),
+        _ => Ok(()),
     }
 }
 
@@ -320,8 +336,41 @@ impl Attempt<'_, '_> {
         let (creates, updates): (Vec<usize>, Vec<usize>) = live.iter().partition(|&&i| entries[i].id.is_none());
         // Пока идут before-триггеры, все записи пачки сохраняются: менять их через db.* нельзя.
         let saving: Vec<String> = updates.iter().filter_map(|&i| entries[i].id.clone()).collect();
+        self.lock(conn, obj, &saving).await?;
         self.group(conn, run, obj, entries, &creates, Event::Insert, &saving).await?;
         self.group(conn, run, obj, entries, &updates, Event::Update, &saving).await
+    }
+
+    /// Блокирует записи, которые пачка правит, разом и в порядке Id: встречные пачки с общими
+    /// записями идут по очереди, а не во взаимоблокировку. Берутся только видимые: чужую запись
+    /// пользователь не держит. С запросом, который блокирует иначе (импорт, триггеры), круг
+    /// возможен; жертва отпускает взятое и пробует ещё раз, второй круг подряд — `conflict` всей пачке.
+    async fn lock(&self, conn: &mut PgConnection, obj: &ObjectMeta, ids: &[String]) -> Result<(), Halt> {
+        // Одну запись блокирует проверка доступа к ней; Id другого вида не найти.
+        let ids: Vec<&String> = ids.iter().filter(|id| crate::values::is_record_id(id)).collect();
+        if ids.len() < 2 || self.options.conversion {
+            return Ok(());
+        }
+        let sql = format!(
+            "SELECT 1 FROM {} t WHERE t.id = ANY ($1) AND NOT t.is_deleted AND {} ORDER BY t.id FOR NO KEY UPDATE OF t",
+            obj.table(),
+            self.options.access.row_condition(&obj.name, Action::Read)
+        );
+        let mut retried = false;
+        loop {
+            let mut savepoint = conn.begin().await?;
+            let locked =
+                sqlx::query(AssertSqlSafe(sql.clone())).persistent(false).bind(&ids).execute(&mut *savepoint).await;
+            let error = match locked {
+                Ok(_) => return Ok(savepoint.commit().await?),
+                Err(error) => ApiError::from(error),
+            };
+            savepoint.rollback().await?;
+            if retried || error.code != "conflict" {
+                return Err(error.into());
+            }
+            retried = true;
+        }
     }
 
     /// Этапы 1–5 для созданий или для правок.
@@ -367,11 +416,11 @@ impl Attempt<'_, '_> {
 
     /// Этап 1 для всех записей группы, каждая — со своим номером в пачке.
     ///
-    /// Ошибка, которую дала сама база (взаимоблокировка: строки блокируются по одной, и
-    /// встречный запрос мог взять их в другом порядке), обрывает транзакцию, и остальные
-    /// записи в ней уже не проверить. Тогда этап откатывается, отпуская взятые строки, и
-    /// проходит заново, каждая запись — в своей точке сохранения: повтор обычно удаётся, а
-    /// если нет, ошибка достаётся только ей. «Всё или ничего» остановится на первой ошибке.
+    /// Ошибка, которую дала сама база (негодное значение вроде символа NUL, столкновение с
+    /// другим запросом), обрывает транзакцию, и остальные записи в ней уже не проверить. Тогда
+    /// этап откатывается и проходит заново, каждая запись — в своей точке сохранения: ошибка
+    /// достаётся только ей. Записи правок уже заблокированы ([`Self::lock`]), и ждать их заново
+    /// не приходится. «Всё или ничего» остановится на первой ошибке.
     async fn prepare_all(
         &self,
         conn: &mut PgConnection,
@@ -379,7 +428,7 @@ impl Attempt<'_, '_> {
         entries: &[Entry],
         indices: &[usize],
         picklists: Option<&ClosedPicklists>,
-    ) -> Result<Vec<(usize, Result<Item, ApiError>)>, ApiError> {
+    ) -> Result<Vec<(usize, Result<Item, ApiError>)>, Halt> {
         let mut prepared = Vec::with_capacity(indices.len());
         if self.all_or_none {
             for &index in indices {
@@ -396,9 +445,9 @@ impl Attempt<'_, '_> {
         let mut aborted = false;
         for &index in indices {
             let item = self.prepare(&mut savepoint, obj, index, &entries[index], picklists).await;
-            // Отказ по правам или данным транзакцию не трогает; оборванная не выполнит ничего.
-            aborted = item.is_err() && sqlx::query("SELECT 1").execute(&mut *savepoint).await.is_err();
+            aborted = item.is_err() && is_aborted(&mut savepoint).await;
             if aborted {
+                out_of_time(&item)?;
                 break;
             }
             prepared.push((index, item));
@@ -416,6 +465,7 @@ impl Attempt<'_, '_> {
                 savepoint.commit().await?;
             } else {
                 savepoint.rollback().await?;
+                out_of_time(&item)?;
             }
             prepared.push((index, item));
         }
@@ -502,6 +552,8 @@ impl Attempt<'_, '_> {
         for (item, changes) in survivors {
             match add_changes(conn, run, obj, &item.body, changes).await {
                 Ok(body) => items.push(Item { body, ..item }),
+                // Проверка ссылок, поставленных триггерами, идёт без точки сохранения.
+                Err(error) if is_aborted(conn).await => return Err(error.into()),
                 Err(error) => self.fail(item.index, error, Stage::Early)?,
             }
         }
@@ -904,7 +956,7 @@ async fn write_rows(
                 savepoint.rollback().await?;
                 let error = write_error(conn, obj, error, item).await?;
                 // Сервер или время, а не данные: остальные записи не пишутся, пачка падает.
-                if error.status.is_server_error() {
+                if error.status.is_server_error() || error.code == "trigger_limit" {
                     return Err(error);
                 }
                 results.push(Err(error));

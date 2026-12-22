@@ -13164,25 +13164,21 @@ async fn unassigning_waits_for_the_role_before_touching_the_assignment(db: PgPoo
     }
 }
 
-/// Взаимоблокировка, жертвой которой стала пачка (MC-24), её не роняет: `tx` держит lee и
-/// просит dana, а пачка — наоборот. Ждать дольше `tx` заставляет его срок проверки, так что
-/// разрывает круг база за счёт пачки.
+/// Взаимоблокировка, жертвой которой стала пачка (MC-24): `tx` держит lee и просит dana, а
+/// пачка — наоборот. Ждать дольше `tx` заставляет его срок проверки, так что разрывает круг
+/// база за счёт пачки.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_batch_survives_a_deadlock(db: PgPool) {
     let u = std::sync::Arc::new(Users::new(&db, &["root", "dana", "lee", "kim"]).await);
     let ids = ["dana", "lee", "kim"].map(|who| u.ids[who].clone());
     let send = |path: &'static str, body: Value| {
         let u = u.clone();
-        tokio::spawn(async move { u.ok("root", "POST", &format!("records/app_user/{path}"), Some(body)).await })
+        tokio::spawn(async move { u.call("root", "POST", &format!("records/app_user/{path}"), Some(body)).await.1 })
     };
     let rows = |email: &str| ids.iter().map(|id| json!({ "id": id, "email": email })).collect::<Vec<_>>();
     let emails = async || {
         let sql = "SELECT string_agg(split_part(email, '@', 1), ' ' ORDER BY array_position($1, id::text)) FROM crm.app_user WHERE id = ANY ($1)";
         sqlx::query_scalar::<_, String>(sql).bind(&ids[..]).fetch_one(&db).await.unwrap()
-    };
-    let codes = |answer: &Value| -> Vec<String> {
-        let results = answer["results"].as_array().unwrap();
-        results.iter().map(|r| r["action"].as_str().or(r["error"]["code"].as_str()).unwrap().to_string()).collect()
     };
     let patient = "SET LOCAL deadlock_timeout = '20s'";
     let take_dana = "SELECT 1 FROM crm.app_user WHERE id = $1 FOR NO KEY UPDATE";
@@ -13199,31 +13195,89 @@ async fn a_batch_survives_a_deadlock(db: PgPool) {
         wait_for_lock(&db, &task).await;
         sqlx::query(take_dana).bind(&ids[0]).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
-        assert_eq!(codes(&task.await.unwrap()), expected, "{path}");
+        assert_eq!(outcomes(&task.await.unwrap()), expected, "{path}");
     }
     assert_eq!(emails().await, "two one two");
 
-    // Второй круг подряд: отказ получает только запись, на которой он замкнулся.
-    let mut tx = lock_record(&db, &u, "root", "app_user", &ids[1]).await;
-    sqlx::query(patient).execute(&mut *tx).await.unwrap();
-    let task = send("batch", json!({ "records": rows("three@example.com") }));
-    wait_for_lock(&db, &task).await;
-    sqlx::query("SAVEPOINT free").execute(&mut *tx).await.unwrap();
-    sqlx::query(take_dana).bind(&ids[0]).execute(&mut *tx).await.unwrap();
-    sqlx::query("ROLLBACK TO SAVEPOINT free").execute(&mut *tx).await.unwrap();
-    // Пачка снова взяла dana и ждёт lee.
-    while sqlx::query("SELECT 1 FROM crm.app_user WHERE id = $1 FOR SHARE SKIP LOCKED")
-        .bind(&ids[0])
-        .fetch_optional(&db)
-        .await
-        .unwrap()
-        .is_some()
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // Второй круг подряд — отказ всего запроса, в обоих режимах.
+    for all_or_none in [false, true] {
+        let mut tx = lock_record(&db, &u, "root", "app_user", &ids[1]).await;
+        sqlx::query(patient).execute(&mut *tx).await.unwrap();
+        let task = send("batch", json!({ "all_or_none": all_or_none, "records": rows("three@example.com") }));
+        wait_for_lock(&db, &task).await;
+        sqlx::query("SAVEPOINT free").execute(&mut *tx).await.unwrap();
+        sqlx::query(take_dana).bind(&ids[0]).execute(&mut *tx).await.unwrap();
+        sqlx::query("ROLLBACK TO SAVEPOINT free").execute(&mut *tx).await.unwrap();
+        // Пачка снова взяла dana и ждёт lee.
+        while sqlx::query("SELECT 1 FROM crm.app_user WHERE id = $1 FOR SHARE SKIP LOCKED")
+            .bind(&ids[0])
+            .fetch_optional(&db)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        wait_for_lock(&db, &task).await;
+        sqlx::query(take_dana).bind(&ids[0]).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(error_code(&task.await.unwrap()), "conflict", "{all_or_none}");
     }
-    wait_for_lock(&db, &task).await;
-    sqlx::query(take_dana).bind(&ids[0]).execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
-    assert_eq!(codes(&task.await.unwrap()), ["updated", "conflict", "updated"]);
-    assert_eq!(emails().await, "three one three");
+    assert_eq!(emails().await, "two one two");
+}
+
+/// Исходы записей пачки или импорта: действие либо код ошибки.
+fn outcomes(answer: &Value) -> Vec<String> {
+    let results = answer["results"].as_array().unwrap_or_else(|| panic!("{answer}"));
+    results.iter().map(|r| r["action"].as_str().or(r["error"]["code"].as_str()).unwrap().to_string()).collect()
+}
+
+/// Встречные пачки с одними записями в обратном порядке сохраняются обе и целиком (MC-24).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn opposite_batches_take_turns(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let new: Vec<Value> = (0..60).map(|n| json!({ "name": format!("A{n}") })).collect();
+    let made = u.ok("root", "POST", "records/account/batch", Some(json!({ "records": new }))).await;
+    let ids: Vec<Value> = made["results"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect();
+    for round in 0..3 {
+        let send = |ids: Vec<Value>| {
+            let records: Vec<Value> = ids.iter().map(|id| json!({ "id": id, "phone": format!("{round}") })).collect();
+            let u = u.clone();
+            tokio::spawn(async move { u.ok("root", "POST", "records/account/batch", Some(json!({ "records": records }))).await })
+        };
+        let (there, back) = (send(ids.clone()), send(ids.iter().rev().cloned().collect()));
+        for task in [there, back] {
+            assert_eq!(outcomes(&task.await.unwrap()), ["updated"; 60], "round {round}");
+        }
+    }
+}
+
+/// Ошибка, которую дала база на одной записи, остальным не мешает; истёкшее время запроса
+/// останавливает пачку на первой занятой записи (MC-24).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn database_errors_while_a_batch_is_checked(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let mut ids = Vec::new();
+    for name in ["A", "B", "C"] {
+        ids.push(u.create("root", "account", json!({ "name": name })).await);
+    }
+    let records = json!([
+        { "id": ids[0], "phone": "1" }, { "id": ids[1], "parent_id": "\u{0}" }, { "id": "\u{0}", "phone": "1" }, { "id": ids[2], "phone": "1" },
+    ]);
+    let answer = u.ok("root", "POST", "records/account/batch", Some(json!({ "records": records }))).await;
+    assert_eq!(outcomes(&answer), ["updated", "invalid_value", "invalid_value", "updated"]);
+
+    let hurried = sqlx::postgres::PgPoolOptions::new()
+        .connect_with((*db.connect_options()).clone().options([("statement_timeout", "500ms")]))
+        .await
+        .unwrap();
+    let app = anonymous_app(&hurried);
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.account FOR NO KEY UPDATE").execute(&mut *tx).await.unwrap();
+    let records: Vec<Value> = ids.iter().map(|id| json!({ "id": id, "phone": "2" })).collect();
+    let (_, _, answer) =
+        call_with(&app, "POST", "/api/records/account/batch", Some(json!({ "records": records })), &[("cookie", &u.cookies["root"])]).await;
+    assert_eq!(outcomes(&answer), ["trigger_limit"; 3]);
+    tx.rollback().await.unwrap();
+    hurried.close().await;
 }
