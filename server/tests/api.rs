@@ -11418,6 +11418,18 @@ async fn user_overview_lists_what_is_shared_with_the_user_and_the_user_roles(db:
     assert_eq!(answer["total"], 4);
 }
 
+/// Сортировка по Id — в обе стороны (порядок без `NULLS LAST`, чтобы читался с индекса).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn records_are_sorted_by_id_both_ways(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let first = u.create("root", "account", json!({ "name": "B" })).await;
+    let second = u.create("root", "account", json!({ "name": "A" })).await;
+    for (sort, expected) in [("id", [&first, &second]), ("-id", [&second, &first])] {
+        let list = u.ok("root", "GET", &format!("records/account?sort={sort}"), None).await;
+        assert_eq!([&list["records"][0]["id"], &list["records"][1]["id"]], expected, "{sort}");
+    }
+}
+
 /// Обзор роли (MC-21): только её строки, тот же порядок и страницы, что у пользователя; роль
 /// в корзине отвечает тем, что с ней пропадёт, а не-администратору и чужому Id — отказ.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -11439,11 +11451,6 @@ async fn role_overview_lists_what_is_shared_with_the_role(db: PgPool) {
     share_record(&u, "root", "account", &acme, "eve", "edit").await;
     let hers = u.create("dana", "account", json!({ "name": "Hers" })).await;
     share_record(&u, "root", "account", &hers, "root", "edit").await;
-    // Сортировка по Id — в обе стороны.
-    for (sort, first) in [("id", &acme), ("-id", &hers)] {
-        let list = u.ok("root", "GET", &format!("records/account?sort={sort}"), None).await;
-        assert_eq!(&list["records"][0]["id"], first, "{sort}");
-    }
     set_share_date(&db, &zed, &sales, "2026-03-01T00:00:00Z").await;
     for record in [&acme, &globex] {
         set_share_date(&db, record, &sales, "2026-02-01T00:00:00Z").await;

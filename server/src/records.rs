@@ -530,6 +530,7 @@ impl<'a> Selection<'a> {
             self.by_reference |= self.references(filter) && hidden.glue() == " AND ";
             request = Some(filter.to_sql(&self.source, time_zone, &mut self.binds)?);
         }
+        self.by_reference |= self.references(hidden);
         let mut trusted = self.source.trusted();
         for field in hidden.fields() {
             trusted.connect(conn, field).await.map_err(views::unavailable)?;
