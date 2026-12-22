@@ -13137,3 +13137,29 @@ async fn bulk_role_changes_take_turns(db: PgPool) {
     tx.commit().await.unwrap();
     task.await.unwrap();
 }
+
+/// Снятие роли сначала берёт роль и лишь потом строку назначения: окончательное удаление
+/// роли держит её и ждёт назначений, обратный порядок дал бы взаимоблокировку.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn unassigning_waits_for_the_role_before_touching_the_assignment(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root", "dana"]).await);
+    let sales = u.create("root", "role", json!({ "name": "Sales" })).await;
+    let single = format!("users/{}/roles/{sales}", u.ids["dana"]);
+    let bulk = json!({ "action": "unassign", "assignments": [{ "user": "dana", "role": sales }] });
+    for (method, path, body) in [("DELETE", single, None), ("POST", "role-assignments".to_string(), Some(bulk))] {
+        add_role(&u, "dana", &sales).await;
+        let mut tx = lock_record(&db, &u, "root", "role", &sales).await;
+        sqlx::query("SELECT 1 FROM crm.role WHERE id = $1 FOR UPDATE").bind(&sales).execute(&mut *tx).await.unwrap();
+        let (sender, body) = (u.clone(), body.clone());
+        let task = tokio::spawn(async move { sender.call("root", method, &path, body).await });
+        wait_for_lock(&db, &task).await;
+        sqlx::query("SELECT 1 FROM crm.user_role WHERE role_id = $1 FOR UPDATE NOWAIT")
+            .bind(&sales)
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("{method}: the assignment is already held: {e}"));
+        tx.commit().await.unwrap();
+        assert!(task.await.unwrap().0.is_success(), "{method}");
+        assert_eq!(assignment_rows(&db, &sales).await, 0, "{method}");
+    }
+}

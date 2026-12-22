@@ -43,13 +43,15 @@ mycrm role history  --user dana
   раньше. Снимок до и сразу после, разница — добавленные строки:
 
   ```
-  mycrm role list --csv > before.csv
-  mycrm role assign --file people.csv
-  mycrm role list --csv > after.csv
-  (head -1 after.csv; grep -vxFf before.csv after.csv) > added.csv   # откат: role unassign --file added.csv
+  mycrm role list --csv > before.csv && mycrm role assign --file people.csv
+  mycrm role list --csv > after.csv &&
+    (head -1 after.csv; LC_ALL=C comm -13 <(LC_ALL=C sort before.csv) <(LC_ALL=C sort after.csv)) > added.csv
+  echo $(($(wc -l < added.csv) - 1))   # обязано равняться assigned из итога
+  mycrm role unassign --file added.csv # сам откат, только если равно
   ```
 
-  Число строк `added.csv` без заголовка сверить с `assigned` из итога; больше — в это время роли меняли и другие.
+  Не равно — **не снимать**: снимок неполный, между снимками переименовали роль или человека либо роли меняли
+  другие; по такому файлу роль потеряют те, у кого она была раньше. Разобраться по `role history`.
 - `role history` показывает 200 последних событий; есть ещё — предупреждение в stderr, поднять `--limit`.
 
 ## Остальное — `mycrm api`
