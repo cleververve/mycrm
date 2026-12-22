@@ -57,7 +57,7 @@ const RECIPIENT: &str = "coalesce(s.user_id, s.role_id, s.group_id)";
 /// вперемешку), затем по Id — у перечня записи и в обзоре объекта. Сравнение побайтное
 /// (`COLLATE "C"`): тем же порядком клиент ставит новую строку (`compareRows`), а
 /// правила сортировки базы ему неизвестны.
-const RECIPIENT_ORDER: &str = 
+const RECIPIENT_ORDER: &str =
     "lower(coalesce(u.name, r.name, g.name)) COLLATE \"C\", coalesce(s.user_id, s.role_id, s.group_id)";
 
 /// Роль или группа с таким Id (в том числе в корзине): вид — `role` либо `group` — и в
@@ -266,12 +266,12 @@ pub struct OverviewParams {
 /// двумя Seq Scan, а с параметром берёт `record_share_user_idx` и `record_share_role_idx`).
 /// Открытое его подчинённым сюда не входит: обзор показывает прямые строки, а не весь
 /// круг доступа.
-const RECIPIENT_SHARES: &str = 
+const RECIPIENT_SHARES: &str =
     "(s.user_id = $1 OR s.role_id = ANY ($4::text[]) OR s.group_id = ANY ($5::text[]))";
 
 /// Порядок обзора пользователя, роли и группы: новые сверху, затем по Id записи, открытое ему
 /// самому первым, затем по Id роли или группы. Соединения с таблицами объектов не требует.
-const RECIPIENT_SHARES_ORDER: &str = 
+const RECIPIENT_SHARES_ORDER: &str =
     "s.created_date DESC, s.record_id, coalesce(s.role_id, s.group_id) NULLS FIRST";
 
 /// `GET /api/users/{id}/shares?limit=&offset=` — что открыто пользователю, только

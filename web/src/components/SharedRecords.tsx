@@ -328,7 +328,7 @@ function SetShares({ kind, id }: { kind: 'role' | 'group'; id: string }) {
           </td>
         </tr>
       )}
-      hints={[pages.shown?.rows.length ? SET_SHARES[kind].hint : null]}
+      hints={[pages.shown?.rows.length ? SET_SHARES[kind].hint : null, SET_SHARES[kind].outer]}
     />
   );
 }

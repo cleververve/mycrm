@@ -263,7 +263,7 @@ fn denied_rows(access: &Access, object: &str, mode: Mode) -> Option<ApiError> {
     if access.can(object, Action::Edit) {
         return None;
     }
-    // У пользователей и ролей текст один — нужны права администратора.
+    // У пользователей, ролей и групп текст один — нужны права администратора.
     if is_admin_object(object) {
         return Some(error);
     }

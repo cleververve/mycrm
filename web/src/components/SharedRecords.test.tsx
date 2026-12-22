@@ -286,6 +286,8 @@ describe('SharedRecords: what is shared with a role', () => {
     showRole();
     expect(await screen.findByText('No records are shared with this role.')).toBeTruthy();
     expect(screen.queryByText(/Deleting the role/)).toBeNull();
+    // Чего в обзоре нет, сказано и при пустом перечне.
+    expect(screen.getByText(/shared with groups that contain this role/)).toBeTruthy();
   });
 });
 
@@ -300,6 +302,7 @@ describe('SharedRecords: what is shared with a group', () => {
     await screen.findByRole('link', { name: 'Acme 1' });
     expect(mocks.listGroupShares).toHaveBeenCalledWith(TEAM.id, { offset: 0, limit: 50 }, expect.any(AbortSignal));
     expect(screen.getByText(/Deleting the group permanently removes this access\./)).toBeTruthy();
+    expect(screen.getByText(/shared with groups that contain this group/)).toBeTruthy();
   });
 
   it('names the group a record is open through on the user card', async () => {

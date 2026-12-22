@@ -84,24 +84,38 @@ LANGUAGE sql AS $$
 $$;
 
 -- Группа не входит в саму себя, в том числе через другие. Группы из корзины считаются: их
--- могут вернуть.
+-- могут вернуть. Перечни состава их не показывают, поэтому отказ называет такие звенья сам.
 CREATE FUNCTION crm.tg_group_cycle() RETURNS trigger
 LANGUAGE plpgsql AS $$
+DECLARE
+    v_outer text[];   -- группы, куда входит NEW.group_id, и она сама
+    v_binned text;
 BEGIN
     PERFORM crm.lock_group_nesting();
-    IF EXISTS (WITH RECURSIVE up (id) AS (
-                   SELECT NEW.group_id
-                   UNION
-                   SELECT m.group_id FROM crm.user_group_member m JOIN up ON m.member_group_id = up.id)
-               SELECT 1 FROM up WHERE up.id = NEW.member_group_id) THEN
-        RAISE EXCEPTION 'a group cannot contain itself, directly or through other groups'
+    WITH RECURSIVE up (id) AS (
+        SELECT NEW.group_id
+        UNION
+        SELECT m.group_id FROM crm.user_group_member m JOIN up ON m.member_group_id = up.id)
+    SELECT array_agg(up.id::text) INTO v_outer FROM up;
+    IF NEW.member_group_id = ANY (v_outer) THEN
+        WITH RECURSIVE down (id) AS (
+            SELECT NEW.member_group_id
+            UNION
+            SELECT m.member_group_id FROM crm.user_group_member m JOIN down ON m.group_id = down.id
+             WHERE m.member_group_id IS NOT NULL)
+        SELECT string_agg(format('"%s"', g.name), ', ' ORDER BY g.name, g.id) INTO v_binned
+          FROM crm.user_group g
+         WHERE g.is_deleted AND g.id = ANY (v_outer) AND g.id IN (SELECT down.id FROM down);
+        RAISE EXCEPTION 'a group cannot contain itself, directly or through other groups%',
+                coalesce(format(' (in the recycle bin: %s)', v_binned), '')
             USING HINT = 'group_cycle', COLUMN = 'member_group';
     END IF;
     RETURN NEW;
 END;
 $$;
 
-CREATE TRIGGER group_cycle BEFORE INSERT OR UPDATE ON crm.user_group_member
+-- Только вложения: удаление автора строки (SET NULL) блокировку вложений брать не должно.
+CREATE TRIGGER group_cycle BEFORE INSERT OR UPDATE OF group_id, member_group_id ON crm.user_group_member
     FOR EACH ROW WHEN (NEW.member_group_id IS NOT NULL) EXECUTE FUNCTION crm.tg_group_cycle();
 
 -- ---------------------------------------------------------------------------

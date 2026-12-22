@@ -94,9 +94,10 @@ BEGIN
                    ('crm.lead'::regclass, 'is_converted'), ('crm.lead'::regclass, 'converted_date'),
                    ('crm.opportunity'::regclass, 'stage'), ('crm.opportunity_product'::regclass, 'opportunity_id'),
                    ('crm.account'::regclass, 'industry'), ('crm.app_user'::regclass, 'manager_id'),
-                   ('crm.role'::regclass, 'description')))
+                   ('crm.role'::regclass, 'description'), ('crm.user_group'::regclass, 'description')))
            = ARRAY['crm.app_user.manager_id', 'crm.gear.name', 'crm.gear.owner_id', 'crm.lead.is_converted',
-                   'crm.opportunity.stage', 'crm.opportunity_product.opportunity_id', 'crm.role.description'],
+                   'crm.opportunity.stage', 'crm.opportunity_product.opportunity_id', 'crm.role.description',
+                   'crm.user_group.description'],
         'system, required, master-detail, owner, lead conversion flag, users, roles and groups are always open';
 
     -- Миграция открыла роли, какие были, все настраиваемые поля; новое поле и новая роль — без прав.

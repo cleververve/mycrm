@@ -222,17 +222,22 @@ export const NO_USER_SHARES = 'No records are shared with this user.';
 export const SUBORDINATES_HINT =
   'Records shared with people who report to this user are open to this user too and are not listed here.';
 
-/** Обзор роли и группы: что он показывает, когда ей ничего не открыто, и подсказка под строками. */
-export const SET_SHARES: Record<'role' | 'group', { empty: string; hint: string }> = {
+/**
+ * Обзор роли и группы: что он показывает, когда ей ничего не открыто, подсказка под строками и
+ * (всегда) чего он не показывает: открытого группам, куда она входит.
+ */
+export const SET_SHARES: Record<'role' | 'group', { empty: string; hint: string; outer: string }> = {
   role: {
     empty: 'No records are shared with this role.',
     hint: 'Open to every user with this role and to their managers. Deleting the role permanently removes this access.',
+    outer: 'Records shared with groups that contain this role are open to its users too and are not listed here.',
   },
   group: {
     empty: 'No records are shared with this group.',
     hint:
       'Open to everyone in this group, by role and through other groups as well, and to their managers. ' +
       'Deleting the group permanently removes this access.',
+    outer: 'Records shared with groups that contain this group are open to its members too and are not listed here.',
   },
 };
 

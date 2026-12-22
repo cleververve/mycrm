@@ -13620,7 +13620,11 @@ async fn groups_do_not_contain_themselves(db: PgPool) {
     }
     u.ok("root", "DELETE", &format!("records/user_group/{b}"), None).await;
     remove_member(&u, &a, &c).await;
-    u.refused("root", "PUT", &format!("groups/{c}/members/{a}"), None, "group_cycle").await;
+    // Звено из корзины состав не показывает — его называет сам отказ.
+    let (_, answer) = u.call("root", "PUT", &format!("groups/{c}/members/{a}"), None).await;
+    assert_eq!(answer["error"]["code"], "group_cycle", "{answer}");
+    let expected = "a group cannot contain itself, directly or through other groups (in the recycle bin: \"B\")";
+    assert_eq!(answer["error"]["message"], expected);
     // Отказ одной строки массового запроса остальных не отменяет.
     let rows = [("C", "user", "root"), ("C", "member_group", a.as_str()), ("A", "member_group", "C"), ("C", "role", "Standard User")];
     assert_eq!(bulk_members(&u, "add", &rows).await, ["added", "group_cycle:member_group", "added", "added"]);

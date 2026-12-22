@@ -81,7 +81,9 @@ mycrm api PATCH /api/records/app_user/005… --body '{"role_id": "00e…"}'
   `member_group`: в строке заполнена ровно одна из трёх. Остальное — как у `role assign --file`.
 - `mycrm group list [--group …] [--user …] [--role …] [--member-group …] [--csv]` — прямой состав групп. CSV читает
   обратно `group add --file`; не пройдут строки групп и ролей-тёзок
-  (`ambiguous_reference`) и участников из корзины.
+  (`ambiguous_reference`) и участников из корзины:
+  в файле поставить вместо названия или логина Id из `group_id`, `user_id`, `role_id`, `member_group_id`. Участника
+  из корзины можно только убрать (`group remove`), добавить — нет.
 - `mycrm group users --group <группа> [--csv]` — кто в группе на деле: сами, по роли, через вложенные группы.
 
 Итог — как у ролей: `added` или `removed`, `unchanged`, `failed`, `errors`, `not_confirmed`, `stopped_by`.
