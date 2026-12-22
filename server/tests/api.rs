@@ -12454,7 +12454,8 @@ async fn saving_a_role_waits_for_a_field_or_an_object_being_deleted(db: PgPool) 
     let path = format!("roles/{role}/permissions");
     for (drop, body, code, name) in [
         ("SELECT crm.drop_field('crm.gizmo', 'code')::text",
-         json!({ "fields": { "gizmo": { "code": "read", "qty": "read" } } }), "unknown_field", "code"),
+         json!({ "permissions": { "gizmo": { "read": true } }, "fields": { "gizmo": { "code": "read", "qty": "read" } } }),
+         "unknown_field", "code"),
         // Удаление объекта на полпути: из реестра он убран, `DROP TABLE` впереди. Целиком
         // `crm.drop_object` здесь не годится: снося ссылку на `crm.app_user`, он блокирует и её,
         // и запрос ждал бы ещё на проверке сеанса.
@@ -12475,7 +12476,7 @@ async fn saving_a_role_waits_for_a_field_or_an_object_being_deleted(db: PgPool) 
         tx.commit().await.unwrap();
         let (_, _, answer) = task.await.unwrap();
         assert_eq!((&answer["error"]["code"], &answer["error"]["field"]), (&json!(code), &json!(name)), "{answer}");
-        // Вместе с отказом не сохранилось и остальное: ни право на `qty`, ни на объект.
+        // Вместе с отказом не сохранилось и остальное: право на объект к отказу по полю уже записано.
         let rows: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM crm.field_permission WHERE role_id = $1)
                   + (SELECT count(*) FROM crm.object_permission WHERE role_id = $1)",
