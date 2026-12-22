@@ -12451,7 +12451,12 @@ async fn saving_a_role_waits_for_a_field_or_an_object_being_deleted(db: PgPool) 
     for (drop, body, code, name) in [
         ("SELECT crm.drop_field('crm.gizmo', 'code')::text",
          json!({ "fields": { "gizmo": { "code": "read", "qty": "read" } } }), "unknown_field", "code"),
-        ("SELECT crm.drop_object('crm.gizmo')::text",
+        // Удаление объекта на полпути: из реестра он убран, `DROP TABLE` впереди. Целиком
+        // `crm.drop_object` здесь не годится: снося ссылку на `crm.app_user`, он блокирует и её,
+        // и запрос ждал бы ещё на проверке сеанса.
+        ("WITH r AS (DELETE FROM crm.relationship WHERE child_rel = 'crm.gizmo'::regclass),
+               f AS (DELETE FROM crm.field WHERE object_rel = 'crm.gizmo'::regclass)
+          DELETE FROM crm.object_type WHERE rel = 'crm.gizmo'::regclass",
          json!({ "permissions": { "gizmo": { "read": true } } }), "not_found", "gizmo"),
     ] {
         let mut tx = db.begin().await.unwrap();

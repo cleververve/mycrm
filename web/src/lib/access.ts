@@ -186,7 +186,7 @@ export function rebaseRights<T extends Rights>(fresh: T, loaded: Rights, draft: 
   const permissions = Object.fromEntries(
     Object.entries(fresh.permissions).map(([object, p]) => {
       const changed = changedRights(loaded.permissions[object], draft.permissions[object]);
-      const keys = PERMISSIONS.map(({ key }) => key).filter((key) => changed[key] !== undefined && changed[key] !== p[key]);
+      const keys = PERMISSIONS.map(({ key }) => key).filter((key) => changed[key] !== undefined);
       return [object, keys.reduce((row, key) => togglePermission(row, key, changed[key] === true), p)];
     }),
   );
