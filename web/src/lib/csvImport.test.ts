@@ -304,6 +304,19 @@ describe('fields the roles open in new or in existing records only', () => {
     expect(mappingForMode(['code', 'fax'], 'insert', ['Code', 'Fax'], null, limited(true, true))).toEqual([null, 'fax']);
   });
 
+  it('maps the column of an existing-only field when the mode changes to updating, but not when the key does', () => {
+    const headers = ['Code', 'Fax', 'code'];
+    const after = (mapping: (string | null)[], previous?: 'insert' | 'upsert') =>
+      mappingForMode(mapping, 'upsert', headers, null, limited(true, true), previous);
+    expect(after([null, 'fax', null], 'insert')).toEqual(['code', 'fax', null]);
+    // Колонку отдали другому полю — берётся следующая подходящая; поле уже сопоставлено — второй раз нет.
+    expect(after(['email', 'fax', null], 'insert')).toEqual(['email', 'fax', 'code']);
+    expect(after([null, 'code', null], 'insert')).toEqual([null, 'code', null]);
+    // Режим прежний: «Don’t import» выбрал пользователь. И поле, доступное везде, само не возвращается.
+    expect(after([null, 'fax', null], 'upsert')).toEqual([null, 'fax', null]);
+    expect(after([null, null, null], 'insert')).toEqual(['code', null, null]);
+  });
+
   it('warns that a key which cannot be set in a new record creates nothing', () => {
     expect(keyHint(limited(true, true), 'code')).toMatch(/Your roles cannot set Code/);
     expect(keyHint(limited(false, true), 'code')).not.toMatch(/cannot set/);

@@ -145,6 +145,11 @@ export function autoMapping(
  * целей его нет, поэтому при выборе такого ключа его колонка (свободная, с его подписью или
  * API-именем) сопоставляется сама, а когда выбран другой ключ, Id или режим создания, —
  * снимается: писать в это поле роль не вправе.
+ *
+ * Переход из режима создания (`previous`) открывает поля, которые роли дают только в существующих
+ * записях (MC-19): их свободные колонки сопоставляются сами, как при выборе файла в этом режиме, —
+ * иначе такая колонка молча не загрузилась бы. Смена одного ключа их не трогает: «Don’t import» у
+ * такой колонки выбрал пользователь.
  */
 export function mappingForMode(
   mapping: Target[],
@@ -152,8 +157,17 @@ export function mappingForMode(
   headers: string[],
   key: string | null,
   describe: ObjectDescribe,
+  previous: ImportMode = mode,
 ): Target[] {
   const adjusted = mappingForReadOnlyKey(mapping, describe, mode, headers, key);
+  if (mode === 'upsert' && previous === 'insert') {
+    const opened = importFields(describe, mode, key).filter((f) => f.read_only_on === 'create');
+    for (const field of opened) {
+      if (adjusted.includes(field.name)) continue;
+      const column = headers.findIndex((h, i) => adjusted[i] === null && headerMatches(field, normalize(h)));
+      if (column >= 0) adjusted[column] = field.name;
+    }
+  }
   if (!matchesById(mode, key)) return adjusted.map((t) => (t === ID_TARGET ? null : t));
   if (adjusted.includes(ID_TARGET)) return adjusted;
   const column = headers.findIndex((h, i) => normalize(h) === ID_TARGET && adjusted[i] === null);

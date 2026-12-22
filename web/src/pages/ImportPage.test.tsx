@@ -166,3 +166,21 @@ describe('ImportPage: a key the role can only read, with a file', () => {
     expect(column('Ext Id').value).toBe('external_id');
   });
 });
+
+describe('ImportPage: a field the roles open in existing records only', () => {
+  it('maps its column when the mode changes to updating, and keeps the choice not to import it', async () => {
+    mocks.describe.mockResolvedValue({ ...CONTACT, fields: [...CONTACT.fields, field('industry', 'text', { label: 'Industry', read_only_on: 'create' })] });
+    const router = createMemoryRouter([{ path: '/o/:object/import', element: <ImportPage /> }], { initialEntries: ['/o/contact/import'] });
+    render(<RouterProvider router={router} />);
+    await screen.findByLabelText(UPSERT);
+    await chooseCsv('Name,Ext Id,Industry\nAnn,K-1,Banking\n');
+    expect(column('Industry').value).toBe('');
+    mode(UPSERT);
+    expect(column('Industry').value).toBe('industry');
+    fireEvent.change(column('Industry'), { target: { value: '' } });
+    matchBy('external_id');
+    expect(column('Industry').value).toBe('');
+    mode(INSERT);
+    expect(within(column('Industry')).queryByRole('option', { name: /^Industry/ })).toBeNull();
+  });
+});

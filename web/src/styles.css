@@ -210,7 +210,10 @@ code {
   background: var(--surface);
 }
 
+/* `relative`: иначе `.visually-hidden` (absolute) внизу длинной страницы растягивает сам документ, и у окна
+   появляется вторая полоса прокрутки. */
 .content-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow-y: auto;

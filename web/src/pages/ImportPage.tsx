@@ -156,7 +156,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
   const chooseMode = (next: ImportMode) => {
     setMode(next);
     const nextKey = next === 'upsert' && matchBy !== '' ? matchBy : null;
-    setMapping((current) => mappingForMode(current, next, file?.headers ?? [], nextKey, describe));
+    setMapping((current) => mappingForMode(current, next, file?.headers ?? [], nextKey, describe, mode));
   };
 
   const chooseKey = (next: string) => {
