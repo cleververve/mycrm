@@ -103,12 +103,11 @@ export interface RolePermissions {
 }
 
 /**
- * Тело сохранения прав роли. `permissions` заменяет права на объекты целиком; `fields` меняет
- * права только на названные поля (`none` закрывает поле), остальные остаются как были; без
- * `fields` права на поля не меняются.
+ * Тело сохранения прав роли: меняются только названные права на объекты и на поля (`none`
+ * закрывает поле), остальные остаются как были.
  */
 export interface RolePermissionsInput {
-  permissions: Record<string, Permissions>;
+  permissions?: Record<string, Partial<Permissions>>;
   fields?: Record<string, Record<string, FieldAccess>>;
 }
 
@@ -537,6 +536,8 @@ export interface ViewWarning {
    */
   display: string[];
   roles: { id: string; name: string }[];
+  /** Скольких активных пользователей это затронет с учётом всех их ролей. */
+  users: number;
 }
 
 /** Поле на форме записи. */
@@ -958,8 +959,8 @@ export const api = {
   rolePermissions: (role: string, signal?: AbortSignal) =>
     request<RolePermissions>('GET', `/roles/${enc(role)}/permissions`, undefined, signal),
 
-  /** Заменяет права роли на объекты целиком и меняет права на названные поля. */
-  replaceRolePermissions: (role: string, body: RolePermissionsInput) =>
+  /** Меняет названные права роли на объекты и на поля; ответ — все права роли. */
+  changeRolePermissions: (role: string, body: RolePermissionsInput) =>
     request<RolePermissions>('PUT', `/roles/${enc(role)}/permissions`, body),
 
   /** Дополнительные роли пользователя, по названию роли (основной здесь нет). */

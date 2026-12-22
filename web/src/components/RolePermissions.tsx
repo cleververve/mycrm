@@ -25,12 +25,14 @@ const FIELD_COLUMNS: { key: FieldColumn; label: string }[] = [
   { key: 'edit', label: 'Edit' },
 ];
 
+const OUTDATED = new Set(['unknown_field', 'validation_failed', 'not_found']);
+
 /**
- * Сохранение отказало из-за поля, которое после загрузки карточки удалили (`unknown_field`) или
- * сделали всегда открытым (`validation_failed` с полем): список полей карточки устарел.
+ * Сохранение отказало из-за того, что изменилось после загрузки карточки: поле удалили или сделали
+ * всегда открытым, объект удалили, у роли отняли право, без которого новое не бывает. Сервер
+ * называет поле или объект (`field`); у отказа о самой роли его нет.
  */
-const fieldsOutdated = (error: Error) =>
-  error instanceof ApiError && (error.code === 'unknown_field' || error.code === 'validation_failed') && error.field !== null;
+const cardOutdated = (error: Error) => error instanceof ApiError && OUTDATED.has(error.code) && error.field !== null;
 
 /** Права роли на объекты и их поля: таблица флажков в карточке роли. */
 export function RolePermissions({ roleId }: { roleId: string }) {
@@ -57,16 +59,16 @@ export function RolePermissions({ roleId }: { roleId: string }) {
     setSaving(true);
     setError(null);
     try {
-      // Уходит только изменённое: поле, ставшее настраиваемым после загрузки, сервер не тронет.
-      saved.setData(await api.replaceRolePermissions(roleId, rolePermissionsInput(loaded, rights)));
+      // Уходит только изменённое: чужие правки, сделанные после загрузки, сервер не тронет.
+      saved.setData(await api.changeRolePermissions(roleId, rolePermissionsInput(loaded, rights)));
       setDraft(null);
       // Кнопки сохранения исчезнут: фокус — в карточку, а не на `body`.
       heading.current?.focus();
     } catch (e) {
       const failure = e instanceof Error ? e : new Error(String(e));
       setError(failure);
-      if (!fieldsOutdated(failure)) return;
-      // Список полей устарел: перечитать его и перенести на него правки администратора.
+      if (!cardOutdated(failure)) return;
+      // Права карточки устарели: перечитать их и перенести на них правки администратора.
       try {
         const fresh = await api.rolePermissions(roleId);
         const rebased = rebaseRights(fresh, loaded, rights);
@@ -77,7 +79,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
         if (!left) heading.current?.focus();
         setError(
           new Error(
-            `${failure.message}\nThe fields have changed since this card was opened. The list is reloaded ` +
+            `${failure.message}\nThe permissions have changed since this card was opened. They are reloaded ` +
               (left ? 'with your changes kept: save again.' : 'and none of your changes is left to save.'),
           ),
         );

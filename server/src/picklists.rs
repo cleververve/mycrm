@@ -5,8 +5,8 @@
 //! Умолчание пиклиста ставит не база, а форма новой записи. Импорт ставит его сам
 //! пиклистам, которых нет в строке, а пачка — пиклистам, закрытым для пользователя
 //! (их нет в описании объекта, по которому работает форма). Правило одно:
-//! - сначала независимые пиклисты, затем зависимые, по имени: от умолчания
-//!   управляющего может зависеть умолчание зависимого;
+//! - управляющий пиклист — раньше зависимых от него, на любую глубину цепочки; на одном
+//!   уровне — по имени: от умолчания управляющего может зависеть умолчание зависимого;
 //! - мультипиклисту — все активные умолчания, пиклисту — первое;
 //! - умолчание ставится, только если держатся зависимости, касающиеся кандидата: он
 //!   сам, если зависимый, и поля, зависимые от него; чужая зависимость умолчания не
@@ -99,11 +99,9 @@ impl Picklists {
         candidates: impl IntoIterator<Item = &'a str>,
         known: impl Fn(&str) -> bool,
     ) {
-        let controlled = |name: &str| self.fields[name].controlling.as_deref().is_some_and(&known);
         let mut names: Vec<&str> =
             candidates.into_iter().filter(|name| self.fields.get(*name).is_some_and(|f| f.picklist)).collect();
-        // Сначала независимые: от них может зависеть умолчание зависимых.
-        names.sort_by_key(|name| (controlled(name), *name));
+        names.sort_by_key(|name| (self.depth(name, &known), *name));
         names.dedup();
         for name in names {
             if body.get(name).is_some() {
@@ -122,6 +120,17 @@ impl Picklists {
                 *body = merged;
             }
         }
+    }
+
+    /// Сколько управляющих полей стоит над полем `name`; неизвестное (`known`) цепочку
+    /// обрывает. Цикла в цепочке база не запрещает — он обрывается на числе полей.
+    fn depth(&self, name: &str, known: impl Fn(&str) -> bool) -> usize {
+        std::iter::successors(Some(name), |name| {
+            self.fields.get(*name)?.controlling.as_deref().filter(|controlling| known(controlling))
+        })
+        .skip(1)
+        .take(self.fields.len())
+        .count()
     }
 
     /// Значения зависимых пиклистов новой записи разрешены значением управляющего поля

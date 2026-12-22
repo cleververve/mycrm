@@ -102,7 +102,9 @@
   `a record with this <Label> exists, but you cannot edit it`. Существование записи раскрывается, потому
   что уникальный индекс всё равно не дал бы создать дубль.
 - **Запись есть, но в корзине** → ошибка строки `deleted_record` с полем ключа:
-  `the record with this <Label> is in the Recycle Bin; restore it or change the key`.
+  `the record with this <Label> is in the Recycle Bin; restore it or change the key` — если пользователю
+  эта запись в корзине видна (он вправе её удалить, а значит, и вернуть). Остальным — тот же `forbidden`,
+  что и на недоступную запись (MC-20): что её удалили, ответ не раскрывает.
 - **Ключ, который роль только читает (MC-17), три случая не различает**: записи нет, она не видна
   или недоступна для правки, она в корзине — одна и та же ошибка строки `read_only_field` с полем ключа и
   текстом `no record that you can edit has this <Label>, and you cannot set the <Label> of a new record`

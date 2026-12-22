@@ -68,7 +68,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/objects/{object}/sharing", put(access::set_sharing))
         .route("/api/objects/{object}/owner", post(access::add_owner))
         .route("/api/objects/{object}/shares", get(shares::of_object))
-        .route("/api/roles/{id}/permissions", get(access::get_permissions).put(access::replace_permissions))
+        .route("/api/roles/{id}/permissions", get(access::get_permissions).put(access::change_permissions))
         .route("/api/objects/{object}/triggers", get(triggers::list).post(triggers::create))
         .route("/api/objects/{object}/triggers/test", post(triggers::test))
         .route("/api/objects/{object}/triggers/{id}", put(triggers::replace).delete(triggers::delete))

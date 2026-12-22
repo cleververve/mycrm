@@ -80,6 +80,12 @@ export function listQuery(
   return { ...page, ...rest, ...(id === undefined ? {} : { view: id }) };
 }
 
+/** Скольких людей затронет предупреждение: роль может быть у того, кому объект открывает другая роль. */
+const affected = (users: number) =>
+  users === 0
+    ? 'No active users are affected: their other roles read it, or nobody has these roles.'
+    : `${users} active ${users === 1 ? 'user is' : 'users are'} affected, all their roles considered.`;
+
 /**
  * Предупреждение администратору у общего представления: по строке на объект за ссылкой, который
  * его роли не читают (`warnings`, их присылает сервер только администратору). Есть пути из условий —
@@ -92,7 +98,7 @@ export function viewWarnings(view: ListView, fields: FieldMeta[]): string[] {
   if (!view.shared) return [];
   const labels = (paths: string[]) => paths.map((path) => fields.find((f) => f.name === path)?.label ?? path).join(', ');
   return (view.warnings ?? []).map((w) => {
-    const roles = `${w.roles.map((r) => r.name).join(', ')}.`;
+    const roles = `${w.roles.map((r) => r.name).join(', ')}. ${affected(w.users)}`;
     if (w.conditions.length > 0) {
       return `Roles that do not read ${w.label} cannot open this list view (it filters by ${labels(w.conditions)}): ${roles}`;
     }

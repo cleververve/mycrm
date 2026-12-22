@@ -193,13 +193,15 @@ struct Needed {
 /// `views` (у личного ключа нет). Элемент — объект за ссылкой, который нужно читать ради путей
 /// представления ([`Source::reads`]), и роли не из корзины, которые читают объект списка, но
 /// не читают этот: `{"object", "label", "conditions": […], "display": […], "roles": [{"id",
-/// "name"}]}` ([`Needed`]). Пути — без повторов; в `display` — сортировка, затем колонки, кроме
+/// "name"}], "users": N}` ([`Needed`]). Пути — без повторов; в `display` — сортировка, затем колонки, кроме
 /// путей из `conditions`; роли — по имени без учёта регистра; элементы — по подписи объекта,
 /// затем по имени. Элемента без ролей нет; пользователи и роли
 /// (`is_admin_object`) читаются всеми: как объект за ссылкой они предупреждений не дают, а у их
-/// собственных представлений читающие объект списка — все роли не из корзины. Права на поля и несколько ролей у пользователя не
-/// учитываются: подсказка — по ролям, а не по людям. `access` — администратора: источник
-/// подключает любой путь. Роли читаются одним запросом на все представления (так устроен код; тестом это не закреплено).
+/// собственных представлений читающие объект списка — все роли не из корзины. `users` — сколько
+/// людей это затронет на деле (MC-20): пользователи не администраторы, активные и не из корзины,
+/// которым объект списка читать даёт хотя бы одна роль, а этот — ни одна. Права на поля не
+/// учитываются. `access` — администратора: источник подключает любой путь. Роли и люди читаются
+/// двумя запросами на все представления (тест `view_warnings_take_the_same_number_of_queries`).
 async fn add_warnings(
     conn: &mut PgConnection,
     access: &Access,
@@ -216,7 +218,7 @@ async fn add_warnings(
         }
         let mut objects: BTreeMap<String, Needed> = BTreeMap::new();
         for (path, used) in view_paths(view) {
-            for target in source.reads(conn, &path, used == PathUse::Sort).await {
+            for target in source.reads(conn, &path, used == PathUse::Sort).await? {
                 if is_admin_object(&target) {
                     continue;
                 }
@@ -252,8 +254,37 @@ async fn add_warnings(
         .bind(&names)
         .bind(&tables)
         .bind(is_admin_object(&obj.name))
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    let users: BTreeMap<String, i64> = if rows.is_empty() {
+        BTreeMap::new()
+    } else {
+        sqlx::query_as(
+            "WITH reader AS MATERIALIZED (
+                 SELECT u.id, ARRAY(SELECT crm.user_role_ids(u.id))::text[] AS roles
+                   FROM crm.app_user u
+                  WHERE u.is_active AND NOT u.is_admin AND NOT u.is_deleted AND u.id <> crm.system_user_id()),
+             opened AS MATERIALIZED (
+                 SELECT p.object_rel, r.id
+                   FROM reader r JOIN crm.object_permission p ON p.role_id = ANY(r.roles) AND p.can_read
+                  WHERE p.object_rel = $1::regclass OR p.object_rel = ANY($3::text[]::regclass[])
+                  GROUP BY p.object_rel, r.id)
+             SELECT t.name, count(*)
+               FROM unnest($2::text[], $3::text[]) AS t(name, rel)
+              CROSS JOIN reader r
+              WHERE ($4 OR EXISTS (SELECT 1 FROM opened o WHERE o.id = r.id AND o.object_rel = $1::regclass))
+                AND NOT EXISTS (SELECT 1 FROM opened o WHERE o.id = r.id AND o.object_rel = t.rel::regclass)
+              GROUP BY t.name",
+        )
+        .bind(obj.table())
+        .bind(&names)
+        .bind(&tables)
+        .bind(is_admin_object(&obj.name))
         .fetch_all(conn)
         .await?
+        .into_iter()
+        .collect()
     };
     let mut roles: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     for (object, id, name) in &rows {
@@ -267,6 +298,7 @@ async fn add_warnings(
                 let label = access.label(object);
                 let warning = json!({
                     "object": object, "label": label, "conditions": conditions, "display": display, "roles": roles,
+                    "users": users.get(*object).copied().unwrap_or(0),
                 });
                 Some((label, *object, warning))
             })

@@ -42,7 +42,7 @@ use sqlx::PgConnection;
 
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::meta::{self, load_object, quote_ident};
+use crate::meta::{self, ObjectMeta, load_object, quote_ident};
 use crate::{AppState, begin_as};
 
 /// Объект пользователей.
@@ -1173,19 +1173,48 @@ pub async fn get_permissions(
     Ok(Json(permissions))
 }
 
+/// Права на объект в теле сохранения роли: меняются только названные, `None` — право
+/// остаётся как было (MC-20).
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct PermissionsPatch {
+    read: Option<bool>,
+    create: Option<bool>,
+    edit: Option<bool>,
+    delete: Option<bool>,
+    view_all: Option<bool>,
+    modify_all: Option<bool>,
+}
+
+impl PermissionsPatch {
+    fn over(self, p: Permissions) -> Permissions {
+        Permissions {
+            read: self.read.unwrap_or(p.read),
+            create: self.create.unwrap_or(p.create),
+            edit: self.edit.unwrap_or(p.edit),
+            delete: self.delete.unwrap_or(p.delete),
+            view_all: self.view_all.unwrap_or(p.view_all),
+            modify_all: self.modify_all.unwrap_or(p.modify_all),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionsBody {
-    permissions: BTreeMap<String, Permissions>,
+    /// Названные права на названные объекты: `{объект: {"edit": true, …}}`; остальные не меняются.
+    #[serde(default)]
+    permissions: BTreeMap<String, PermissionsPatch>,
     /// Права на названные поля: `{объект: {поле: "none" | "read" | "edit"}}`; права на
     /// остальные поля не меняются. Нет — права на поля не меняются.
     fields: Option<BTreeMap<String, BTreeMap<String, FieldAccess>>>,
 }
 
-/// `PUT /api/roles/{id}/permissions` — заменяет права роли на объекты целиком: на
-/// объекты, которых нет в запросе, прав не остаётся. `fields` меняет права только на
-/// названные поля (MC-17): не названное поле остаётся как было.
-pub async fn replace_permissions(
+/// `PUT /api/roles/{id}/permissions` — меняет только названные права на объекты (MC-20) и
+/// на поля (MC-17); не названное остаётся как было. Правила между правами
+/// ([`Permissions::missing`]) проверяются на итоге. Правки одной роли идут по очереди: её
+/// строку блокирует [`require_role`].
+pub async fn change_permissions(
     State(state): State<AppState>,
     user: CurrentUser,
     Path(id): Path<String>,
@@ -1194,39 +1223,8 @@ pub async fn replace_permissions(
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
     require_role(&mut tx, &id).await?;
-    sqlx::query("DELETE FROM crm.object_permission WHERE role_id = $1").bind(&id).execute(&mut *tx).await?;
-    for (object, p) in &body.permissions {
-        if is_admin_object(object) {
-            return Err(ApiError::bad_request(
-                "validation_failed",
-                format!("permissions on \"{object}\" cannot be changed"),
-            ));
-        }
-        if let Some((given, needed)) = p.missing() {
-            return Err(ApiError::bad_request(
-                "validation_failed",
-                format!("{object}: \"{given}\" needs \"{needed}\""),
-            ));
-        }
-        let obj = load_object(&mut tx, object).await?;
-        if !p.read {
-            continue;
-        }
-        sqlx::query(
-            "INSERT INTO crm.object_permission
-                    (role_id, object_rel, can_read, can_create, can_edit, can_delete, view_all, modify_all)
-             VALUES ($1, $2::regclass, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(&id)
-        .bind(obj.table())
-        .bind(p.read)
-        .bind(p.create)
-        .bind(p.edit)
-        .bind(p.delete)
-        .bind(p.view_all)
-        .bind(p.modify_all)
-        .execute(&mut *tx)
-        .await?;
+    for (object, patch) in &body.permissions {
+        set_object_permissions(&mut tx, &id, object, *patch).await?;
     }
     if let Some(fields) = &body.fields {
         set_field_permissions(&mut tx, &id, fields).await?;
@@ -1234,6 +1232,78 @@ pub async fn replace_permissions(
     let permissions = role_permissions(&mut tx, &id).await?;
     tx.commit().await?;
     Ok(Json(permissions))
+}
+
+/// Объект, права на который меняют, — до конца транзакции не удаляемый. Удаление, которое
+/// уже идёт, дожидается, и объекта тогда нет: `404` с его именем в `field`, а не ошибка
+/// внешнего ключа при вставке.
+async fn lock_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMeta, ApiError> {
+    let gone = || ApiError::not_found(format!("object \"{name}\" not found")).with_field(name);
+    sqlx::query_scalar::<_, bool>(
+        "SELECT true FROM crm.object_type WHERE rel = to_regclass('crm.' || quote_ident($1)) FOR KEY SHARE",
+    )
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(gone)?;
+    load_object(conn, name).await
+}
+
+/// Меняет названные права роли на объект `object`. Объект в ошибке назван в `field`: по нему
+/// карточка роли узнаёт, что её права устарели.
+async fn set_object_permissions(
+    conn: &mut PgConnection,
+    id: &str,
+    object: &str,
+    patch: PermissionsPatch,
+) -> Result<(), ApiError> {
+    let refused = |message: String| ApiError::bad_request("validation_failed", message).with_field(object);
+    if is_admin_object(object) {
+        return Err(refused(format!("permissions on \"{object}\" cannot be changed")));
+    }
+    let obj = lock_object(&mut *conn, object).await?;
+    let current: Option<(bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT can_read, can_create, can_edit, can_delete, view_all, modify_all
+           FROM crm.object_permission WHERE role_id = $1 AND object_rel = $2::regclass",
+    )
+    .bind(id)
+    .bind(obj.table())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let current = current.map_or_else(Permissions::default, |(read, create, edit, delete, view_all, modify_all)| {
+        Permissions { read, create, edit, delete, view_all, modify_all }
+    });
+    let p = patch.over(current);
+    if let Some((given, needed)) = p.missing() {
+        return Err(refused(format!("{object}: \"{given}\" needs \"{needed}\"")));
+    }
+    if !p.read {
+        sqlx::query("DELETE FROM crm.object_permission WHERE role_id = $1 AND object_rel = $2::regclass")
+            .bind(id)
+            .bind(obj.table())
+            .execute(conn)
+            .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO crm.object_permission
+                (role_id, object_rel, can_read, can_create, can_edit, can_delete, view_all, modify_all)
+         VALUES ($1, $2::regclass, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (role_id, object_rel) DO UPDATE
+            SET can_read = EXCLUDED.can_read, can_create = EXCLUDED.can_create, can_edit = EXCLUDED.can_edit,
+                can_delete = EXCLUDED.can_delete, view_all = EXCLUDED.view_all, modify_all = EXCLUDED.modify_all",
+    )
+    .bind(id)
+    .bind(obj.table())
+    .bind(p.read)
+    .bind(p.create)
+    .bind(p.edit)
+    .bind(p.delete)
+    .bind(p.view_all)
+    .bind(p.modify_all)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Меняет права роли на названные поля: `none` удаляет строку права, `read` и `edit`
@@ -1247,17 +1317,22 @@ async fn set_field_permissions(
     fields: &BTreeMap<String, BTreeMap<String, FieldAccess>>,
 ) -> Result<(), ApiError> {
     for (object, levels) in fields {
-        let obj = load_object(&mut *conn, object).await?;
-        if is_admin_object(&obj.name) {
+        if is_admin_object(object) {
             return Err(ApiError::bad_request(
                 "validation_failed",
                 format!("fields of \"{object}\" are always open"),
             ));
         }
+        let obj = lock_object(&mut *conn, object).await?;
+        // Названные поля блокируются: поле, которое сейчас удаляют, — неизвестное, а не ошибка
+        // внешнего ключа при вставке права.
         let open: HashMap<String, bool> = sqlx::query_as(
-            "SELECT f.column_name, crm.field_is_open(f) FROM crm.field f WHERE f.object_rel = $1::regclass",
+            "SELECT f.column_name, crm.field_is_open(f) FROM crm.field f
+              WHERE f.object_rel = $1::regclass AND f.column_name = ANY($2)
+              ORDER BY f.column_name FOR KEY SHARE OF f",
         )
         .bind(obj.table())
+        .bind(levels.keys().collect::<Vec<_>>())
         .fetch_all(&mut *conn)
         .await?
         .into_iter()

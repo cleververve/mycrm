@@ -208,12 +208,13 @@ describe('viewWarnings', () => {
     conditions: ['account_id.industry'],
     display: [],
     roles: [sales],
+    users: 2,
   };
   const shown = (...warnings: ViewWarning[]) => viewWarnings(view('a', { shared: true, warnings }), fields);
 
   it('tells that roles cannot open a view that filters by the linked object', () => {
     expect(shown(account)).toEqual([
-      'Roles that do not read Account cannot open this list view (it filters by Account › Industry): Sales.',
+      'Roles that do not read Account cannot open this list view (it filters by Account › Industry): Sales. 2 active users are affected, all their roles considered.',
     ]);
   });
 
@@ -221,7 +222,7 @@ describe('viewWarnings', () => {
     const display = { ...account, conditions: [], display: ['account_id', 'account_id.industry'], roles: [sales, support] };
     expect(shown(display)).toEqual([
       'Roles that do not read Account see this list view without its Account fields (Account, Account › Industry); ' +
-        'such columns are hidden, and sorting by Account is replaced by Name: Sales, Support.',
+        'such columns are hidden, and sorting by Account is replaced by Name: Sales, Support. 2 active users are affected, all their roles considered.',
     ]);
   });
 
@@ -229,23 +230,27 @@ describe('viewWarnings', () => {
     const mixed = { ...account, conditions: ['account_id.industry', 'account_id.name'], display: ['account_id'] };
     expect(shown(mixed)).toEqual([
       'Roles that do not read Account cannot open this list view ' +
-        '(it filters by Account › Industry, Account › Account Name): Sales.',
+        '(it filters by Account › Industry, Account › Account Name): Sales. 2 active users are affected, all their roles considered.',
     ]);
   });
 
   it('writes one line per object', () => {
-    const deal = { object: 'opportunity', label: 'Opportunity', conditions: [], display: ['deal_id.name'], roles: [support] };
+    const deal = { object: 'opportunity', label: 'Opportunity', conditions: [], display: ['deal_id.name'], roles: [support], users: 1 };
     expect(shown({ ...account, roles: [sales, support] }, deal)).toEqual([
-      'Roles that do not read Account cannot open this list view (it filters by Account › Industry): Sales, Support.',
+      'Roles that do not read Account cannot open this list view (it filters by Account › Industry): Sales, Support. 2 active users are affected, all their roles considered.',
       'Roles that do not read Opportunity see this list view without its Opportunity fields (Deal › Name); ' +
-        'such columns are hidden, and sorting by Opportunity is replaced by Name: Support.',
+        'such columns are hidden, and sorting by Opportunity is replaced by Name: Support. 1 active user is affected, all their roles considered.',
     ]);
   });
 
   it('shows a path the list does not know as it is', () => {
     expect(shown({ ...account, conditions: ['account_id.gone'] })).toEqual([
-      'Roles that do not read Account cannot open this list view (it filters by account_id.gone): Sales.',
+      'Roles that do not read Account cannot open this list view (it filters by account_id.gone): Sales. 2 active users are affected, all their roles considered.',
     ]);
+  });
+
+  it('tells when nobody is affected', () => {
+    expect(shown({ ...account, users: 0 })[0]).toMatch(/: Sales\. No active users are affected: their other roles read it, or nobody/);
   });
 
   it('is empty without warnings, with none, and for a personal view', () => {

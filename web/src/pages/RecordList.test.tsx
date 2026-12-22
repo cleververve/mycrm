@@ -214,9 +214,11 @@ describe('RecordList: the administrator is warned about roles that cannot open a
     roles: [
       { id: 'R1', name: 'Sales' },
       { id: 'R2', name: 'Support' },
-    ] };
+    ],
+    users: 1 };
   const TEXT =
-    'Roles that do not read Account cannot open this list view (it filters by Account › Industry): Sales, Support.';
+    'Roles that do not read Account cannot open this list view (it filters by Account › Industry): Sales, Support. ' +
+    '1 active user is affected, all their roles considered.';
   const warned = savedView('V1', { shared: true, editable: true, warnings: [warning] });
 
   beforeEach(() => {

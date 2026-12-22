@@ -142,44 +142,53 @@ export function changedFields(loaded: Rights['fields'], fields: Record<string, R
   );
 }
 
+/** Права на объект, которые в правке `draft` отличаются от `loaded`, с новым значением. */
+function changedRights(loaded: Permissions | undefined, draft: Permissions | undefined): Partial<Permissions> {
+  if (draft === undefined) return {};
+  return Object.fromEntries(
+    PERMISSIONS.filter(({ key }) => (loaded?.[key] ?? false) !== draft[key]).map(({ key }) => [key, draft[key]]),
+  );
+}
+
 /**
- * Тело сохранения прав роли: права на объекты целиком, на поля — только изменённые
- * относительно загруженного (`loaded`). Нет изменённых полей — ключа `fields` нет: права на поля
- * не меняются.
+ * Тело сохранения прав роли: только то, что изменили относительно загруженного (`loaded`), — и на
+ * объекты (MC-20), и на поля (MC-17). Сервер остальное не трогает: давно открытая карточка не
+ * отменяет чужую правку. Раздела без изменений в теле нет.
  */
 export function rolePermissionsInput(loaded: Rights, rights: Rights): RolePermissionsInput {
+  const permissions = Object.fromEntries(
+    Object.entries(rights.permissions)
+      .map(([object, p]) => [object, changedRights(loaded.permissions[object], p)] as const)
+      .filter(([, changed]) => Object.keys(changed).length > 0),
+  );
   const fields = rights.fields === undefined ? {} : changedFields(loaded.fields, rights.fields);
-  return Object.keys(fields).length === 0 ? { permissions: rights.permissions } : { permissions: rights.permissions, fields };
+  return {
+    ...(Object.keys(permissions).length === 0 ? {} : { permissions }),
+    ...(Object.keys(fields).length === 0 ? {} : { fields }),
+  };
 }
 
-/** Отличаются ли права на объект (`a` и `b` — права одного объекта, возможно, не заданные). */
-const permissionsDiffer = (a: Rights['permissions'][string] | undefined, b: Rights['permissions'][string] | undefined) =>
-  PERMISSIONS.some(({ key }) => a?.[key] !== b?.[key]);
-
-/** Есть ли в правке что сохранять: права на объекты или уровень поля отличаются от загруженного. */
+/** Есть ли в правке что сохранять: право на объект или уровень поля отличаются от загруженного. */
 export function rightsChanged(loaded: Rights, rights: Rights): boolean {
-  const objects = new Set([...Object.keys(loaded.permissions), ...Object.keys(rights.permissions)]);
-  const permissionChanged = [...objects].some((object) =>
-    permissionsDiffer(loaded.permissions[object], rights.permissions[object]),
-  );
-  return permissionChanged || Object.keys(rolePermissionsInput(loaded, rights).fields ?? {}).length > 0;
+  return Object.keys(rolePermissionsInput(loaded, rights)).length > 0;
 }
 
 /**
- * Правка администратора поверх свежего списка прав (`fresh`), когда сохранение отказало из-за
- * поля, которое за это время удалили или сделали всегда открытым (MC-17). Права объекта — из
- * правки, если администратор их менял относительно загруженного (`loaded`; у объектов, которые
- * есть в свежем списке), иначе свежие: чужая правка прав объекта за это время не откатывается.
- * Уровень поля — из правки, если администратор его менял и поле в свежем списке есть; `edit` у
- * поля, ставшего только для чтения, — `read`. Остальное — свежее: пропавшее поле уходит,
- * появившееся получает свой уровень.
+ * Правка администратора поверх свежих прав (`fresh`), когда сохранение отказало, потому что карточка
+ * устарела: поле или объект удалили, поле стало всегда открытым, право, нужное новому, отняли.
+ * На объект переносятся только те права, которые администратор изменил относительно загруженного
+ * (`loaded`), — вместе с нужными им, как от щелчка по флажку (`togglePermission`); остальные —
+ * свежие. Уровень поля — из правки, если администратор его менял и поле в свежем списке есть;
+ * `edit` у поля, ставшего только для чтения, — `read`. Остальное — свежее: пропавшие объект и поле
+ * уходят, появившееся получает свой уровень.
  */
 export function rebaseRights<T extends Rights>(fresh: T, loaded: Rights, draft: Rights): T {
   const permissions = Object.fromEntries(
-    Object.entries(fresh.permissions).map(([object, p]) => [
-      object,
-      permissionsDiffer(loaded.permissions[object], draft.permissions[object]) ? (draft.permissions[object] ?? p) : p,
-    ]),
+    Object.entries(fresh.permissions).map(([object, p]) => {
+      const changed = changedRights(loaded.permissions[object], draft.permissions[object]);
+      const keys = PERMISSIONS.map(({ key }) => key).filter((key) => changed[key] !== undefined && changed[key] !== p[key]);
+      return [object, keys.reduce((row, key) => togglePermission(row, key, changed[key] === true), p)];
+    }),
   );
   if (fresh.fields === undefined) return { ...fresh, permissions };
   const fields = Object.fromEntries(

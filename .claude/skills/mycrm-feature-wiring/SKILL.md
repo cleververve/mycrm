@@ -121,9 +121,10 @@ description: Куда и как встраивать новую функцию m
   `write` с `None` — по природе поля (триггер вправе ставить закрытое). Ошибки путей мимо пачки (удаление,
   восстановление, конвертация) чистить `without_hidden_fields` самому; ошибку вложенного `db.*` скрипту —
   `with_generic_text` (код и поле остаются).
-- Карточка роли (MC-17): `PUT /api/roles/{id}/permissions` меняет права только на НАЗВАННЫЕ в `fields` поля
-  (`none` — удаляет строку, `read`/`edit` — upsert; `set_field_permissions`, `access.rs`), права на ОБЪЕКТЫ
-  по-прежнему заменяет целиком. Клиент шлёт только изменённое (`rolePermissionsInput(loaded, rights)`,
+- Карточка роли (MC-17, MC-20): `PUT /api/roles/{id}/permissions` меняет права только на НАЗВАННЫЕ поля
+  (`fields`: `none` — удаляет строку, `read`/`edit` — upsert) и только НАЗВАННЫЕ права на объекты
+  (`permissions: {account: {delete: false}}`); снять право — назвать его с `false`. В тестах точный набор прав
+  роли ставит `set_rights(&u, &role, …)`; голый `PUT` прежних прав не снимает. Клиент шлёт только изменённое (`rolePermissionsInput(loaded, rights)`,
   `web/src/lib/access.ts`); отказ `unknown_field`/`validation_failed` с `field` — список устарел, карточка
   перечитывает его и переносит правки (`rebaseRights`: права объекта и уровень поля — из правки, только если
   администратор их менял).
@@ -257,11 +258,14 @@ description: Куда и как встраивать новую функцию m
   than 10 levels deep») — разрывать условием.
 - «Сегодня в поясе клиента» — пояса Киритимати и Паго-Паго, приём в глобальном скилле `rust-postgres-gotchas`
   (пример — `validation_rules_count_days_in_the_client_time_zone`).
+- Число запросов — подписчик `tracing` на `sqlx::query` (образец `view_warnings_take_the_same_number_of_queries`):
+  только `set_global_default` со счётчиком в `thread_local!`; `set_default` на поток терял события рядом с другими
+  тестами.
 - Мутацией проверять, что тест ловит дефект (подменить строку, прогнать один тест, вернуть из копии).
-- `tests/*.sql` в `cargo test` НЕ входят, а часть поведения миграций ловят только они (MC-15: триггер на
-  `crm.field`, `drop_field`) — после любой правки миграции гнать все на черновой базе:
-  `CREATE DATABASE <черновая>` в контейнере, каждую `migrations/00*.sql` — `psql -q -1 -v ON_ERROR_STOP=1 -f -`,
-  каждый тест — `psql -q -v ON_ERROR_STOP=1 -f -`, затем `DROP DATABASE`. Два одновременных `cargo test` против
+- `tests/*.sql` входят в `cargo test` с MC-20: `server/tests/schema.rs` гоняет каждый на своей базе (новый файл
+  обязательно вписать в `sql_tests!` — за этим следит тест). Заполнение данных миграцией проверяется там же:
+  `#[sqlx::test(migrations = false)]`, `migrate(&db, 1..=N)`, данные, `migrate(&db, N+1..=N+1)`. Вне остаётся только
+  `tests/rollup_concurrency_test.sh`. Два одновременных `cargo test` против
   одного Postgres дают ложные падения (имя тестовой базы sqlx зависит только от имени теста). Второму
   прогону (ревьюер с мутациями рядом с исполнителем) — свой Postgres: `docker run -d --name <имя> -e
   POSTGRES_USER=mycrm -e POSTGRES_PASSWORD=mycrm -e POSTGRES_DB=mycrm -p 127.0.0.1:5433:5432

@@ -1982,7 +1982,7 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
 
     // Пути из условий — `conditions`; из сортировки и колонок, кроме названных в условиях, — `display`.
     let account = |filtered: &[&str], display: &[&str], roles: Value| {
-        json!([{ "object": "account", "label": "Account", "conditions": filtered, "display": display, "roles": roles }])
+        json!([{ "object": "account", "label": "Account", "conditions": filtered, "display": display, "roles": roles, "users": 1 }])
     };
     let only_sales = json!([{ "id": sales, "name": "Sales" }]);
     let conditions =
@@ -2060,9 +2060,9 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
         saved["warnings"],
         json!([
             { "object": "account", "label": "Account", "conditions": ["account_id.industry"], "display": [],
-              "roles": [alpha_role, sales_role] },
+              "roles": [alpha_role, sales_role], "users": 1 },
             { "object": "opportunity", "label": "Opportunity", "conditions": ["deal_id.name"], "display": [],
-              "roles": [alpha_role, both_role, sales_role] },
+              "roles": [alpha_role, both_role, sales_role], "users": 2 },
         ]),
         "{saved}"
     );
@@ -2102,6 +2102,28 @@ async fn shared_views_warn_of_roles_that_do_not_read_linked_objects(db: PgPool) 
     assert_eq!(answer["error"]["message"], "your roles do not allow you to view Contact records", "{answer}");
     assert_eq!(answer["error"]["field"], Value::Null);
 
+    // Счёт — по людям со всеми их ролями (MC-20): вторая роль читает Account — человек не затронут,
+    // роль остаётся названной. Неактивный, удалённый и администратор не в счёт.
+    let affected = || async { find(&views_of("root").await, "Industry")["warnings"][0]["users"].clone() };
+    add_role(&u, "ann", &both).await;
+    let warned = find(&views_of("root").await, "Industry")["warnings"].clone();
+    assert_eq!((&warned[0]["users"], &warned[0]["roles"]), (&json!(0), &json!([alpha_role, sales_role])), "{warned}");
+    u.ok("ann", "GET", &format!("records/contact?{filter}&view={id}"), None).await;
+    remove_role(&u, "ann", &both).await;
+    add_role(&u, "dana", &alpha).await;
+    add_role(&u, "cid", &alpha).await;
+    // У dana есть «Standard User», который Account читает; cid — «Leads only» и alpha.
+    assert_eq!(affected().await, 2);
+    let cid = format!("records/app_user/{}", u.ids["cid"]);
+    u.ok("root", "PATCH", &cid, Some(json!({ "is_active": false }))).await;
+    assert_eq!(affected().await, 1);
+    u.ok("root", "PATCH", &cid, Some(json!({ "is_active": true, "is_admin": true }))).await;
+    assert_eq!(affected().await, 1);
+    u.ok("root", "PATCH", &cid, Some(json!({ "is_admin": false }))).await;
+    assert_eq!(affected().await, 2);
+    u.ok("root", "DELETE", &cid, None).await;
+    assert_eq!(affected().await, 1);
+
     // Роли дали читать Account — предупреждение исчезло, список открывается.
     let rights = json!({ "permissions": { "contact": { "read": true }, "account": { "read": true } } });
     u.ok("root", "PUT", &format!("roles/{sales}/permissions"), Some(rights)).await;
@@ -2134,7 +2156,8 @@ async fn view_warnings_cover_admin_objects_link_sorting_and_label_order(db: PgPo
     let by_account = shared("By account", "account_id.industry", "name");
     let saved = u.ok("root", "POST", "objects/app_user/views", Some(by_account)).await;
     let expected = json!([{ "object": "account", "label": "Account", "conditions": ["account_id.industry"],
-                            "display": [], "roles": [role(&nothing, "Nothing"), role(&sales, "Sales")] }]);
+                            "display": [], "roles": [role(&nothing, "Nothing"), role(&sales, "Sales")],
+                            "users": 2 }]);
     assert_eq!(saved["warnings"], expected, "{saved}");
     let views = u.ok("root", "GET", "objects/app_user/views", None).await;
     let listed_view = views["views"].as_array().unwrap().iter().find(|v| v["label"] == "By account").unwrap();
@@ -2163,9 +2186,9 @@ async fn view_warnings_cover_admin_objects_link_sorting_and_label_order(db: PgPo
         saved["warnings"],
         json!([
             { "object": "account", "label": "Account", "conditions": [], "display": display,
-              "roles": [role(&sales, "Sales")] },
+              "roles": [role(&sales, "Sales")], "users": 1 },
             { "object": "aa_thing", "label": "Zed", "conditions": [], "display": display,
-              "roles": [role(&both, "Both"), role(&sales, "Sales"), standard] },
+              "roles": [role(&both, "Both"), role(&sales, "Sales"), standard], "users": 2 },
         ]),
         "{saved}"
     );
@@ -4136,6 +4159,19 @@ impl Users {
     }
 }
 
+/// Права роли на объекты ровно такие, как `permissions`: остальные права сняты поимённо
+/// (`PUT` меняет только названное, MC-20). Ответ `PUT`.
+async fn set_rights(u: &Users, role: &str, permissions: Value) -> Value {
+    let path = format!("roles/{role}/permissions");
+    let mut all = u.ok("root", "GET", &path, None).await["permissions"].clone();
+    for (object, rights) in all.as_object_mut().unwrap() {
+        for (key, given) in rights.as_object_mut().unwrap() {
+            *given = json!(permissions[object][key] == true);
+        }
+    }
+    u.ok("root", "PUT", &path, Some(json!({ "permissions": all }))).await
+}
+
 fn full() -> Value {
     json!({ "read": true, "create": true, "edit": true, "delete": true })
 }
@@ -4194,7 +4230,7 @@ async fn roles_limit_objects(db: PgPool) {
 
     // Права действуют сразу и по отдельности.
     let role_path = format!("roles/{role}/permissions");
-    let set = |p: Value| u.ok("root", "PUT", &role_path, Some(json!({ "permissions": { "account": p } })));
+    let set = |p: Value| set_rights(&u, &role, json!({ "account": p }));
     set(json!({ "read": true, "create": true })).await;
     u.create("eve", "account", json!({ "name": "Eve Ltd" })).await;
     u.refused("eve", "PATCH", &acme_path, body(), "forbidden").await;
@@ -4207,8 +4243,12 @@ async fn roles_limit_objects(db: PgPool) {
     u.ok("eve", "POST", &format!("{acme_path}/undelete"), None).await;
     u.ok("eve", "DELETE", &format!("records/account/{binned}?permanent=true"), None).await;
 
-    // Замена прав — целиком: прежних не остаётся.
+    // Меняются только названные права (MC-20): права на Account прежние.
+    let before = u.ok("root", "GET", &role_path, None).await;
     let answer = u.ok("root", "PUT", &role_path, Some(json!({ "permissions": { "lead": { "read": true } } }))).await;
+    assert_eq!(answer["permissions"]["account"], before["permissions"]["account"]);
+    assert_eq!(answer["permissions"]["account"]["delete"], true);
+    let answer = set_rights(&u, &role, json!({ "lead": { "read": true } })).await;
     assert_eq!(answer["permissions"]["account"]["read"], false);
     assert_eq!(answer["permissions"]["lead"]["read"], true);
     assert!(answer["permissions"].get("app_user").is_none() && answer["permissions"].get("role").is_none());
@@ -4225,9 +4265,11 @@ async fn roles_limit_objects(db: PgPool) {
         json!({ "app_user": { "read": true } }),
         json!({ "role": full() }),
     ] {
-        u.refused("root", "PUT", &role_path, Some(json!({ "permissions": p })), "validation_failed").await;
+        let object = p.as_object().unwrap().keys().next().unwrap().clone();
+        assert_eq!(u.refused("root", "PUT", &role_path, Some(json!({ "permissions": p })), "validation_failed").await, object);
     }
-    u.refused("root", "PUT", &role_path, Some(json!({ "permissions": { "nope": full() } })), "not_found").await;
+    let unknown = Some(json!({ "permissions": { "nope": full() } }));
+    assert_eq!(u.refused("root", "PUT", &role_path, unknown, "not_found").await, "nope");
     u.refused("root", "GET", &format!("roles/{acme}/permissions"), None, "not_found").await;
     assert_eq!(u.ok("root", "GET", &role_path, None).await, answer);
 
@@ -9779,8 +9821,7 @@ async fn closed_picklists_get_their_defaults_on_create(db: PgPool) {
     assert_eq!(gizmo_choices(&u, results[0]["id"].as_str().unwrap().to_string()).await, defaults_on);
     // Права раздельные (MC-19): для новой записи поле закрыто, если его не правит роль с Create, — хотя в
     // существующих его правит другая; и открыто, если правит, — хотя в существующих закрыто.
-    let creator = json!({ "permissions": { "gizmo": { "read": true, "create": true } } });
-    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(creator)).await;
+    set_rights(&u, &role, json!({ "gizmo": { "read": true, "create": true } })).await;
     let editor = role_with(&u, "Editor", json!({ "gizmo": { "read": true, "edit": true } })).await;
     add_role(&u, "dana", &editor).await;
     for (on_create, on_edit, by_batch) in [("read", "edit", defaults_on.clone()), ("edit", "read", (Value::Null, Value::Null))] {
@@ -10359,8 +10400,7 @@ async fn role_still_decides_for_recipients(db: PgPool) {
     assert_eq!(names["names"], json!({}));
 
     // Только чтение у роли: правки нет и с уровнем edit.
-    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(json!({ "permissions": { "account": { "read": true } } })))
-        .await;
+    set_rights(&u, &role, json!({ "account": { "read": true } })).await;
     u.open_fields(&role).await;
     assert_eq!(
         u.ok("eve", "GET", &acme_path, None).await["_access"],
@@ -11752,8 +11792,7 @@ async fn field_settings_of_a_role_that_does_not_read_the_object_do_not_add_up(db
 
     // Роль, у которой сняли чтение объекта: настройки полей хранятся, но не действуют.
     let former = role_with(&u, "Former", json!({ "account": { "read": true } })).await;
-    u.ok("root", "PUT", &format!("roles/{former}/permissions"), Some(json!({ "permissions": { "lead": { "read": true } } })))
-        .await;
+    set_rights(&u, &former, json!({ "lead": { "read": true } })).await;
     assert!(field_rows(&db, &former, "account").await > 0);
     add_role(&u, "dana", &former).await;
     closed().await;
@@ -11895,8 +11934,7 @@ async fn import_follows_field_rights_of_new_and_existing_records(db: PgPool) {
     assert!(answer["results"][1]["error"]["message"].as_str().unwrap().starts_with("no record that you can edit"));
 
     // Создавать не вправе вовсе: ненайденную строку останавливает право Create, а не ключ.
-    let read = json!({ "permissions": { "account": { "read": true } } });
-    u.ok("root", "PUT", &format!("roles/{creator}/permissions"), Some(read)).await;
+    set_rights(&u, &creator, json!({ "account": { "read": true } })).await;
     let body = json!({ "mode": "upsert", "key": "account_number", "rows": [{ "account_number": "zz", "name": "Z" }] });
     let answer = u.ok("dana", "POST", "records/account/import", Some(body)).await;
     assert_eq!(answer["results"][0]["error"]["code"], "forbidden", "{answer}");
@@ -11921,7 +11959,7 @@ async fn import_without_object_rights_refuses_every_row(db: PgPool) {
     let path = format!("roles/{role}/permissions");
     u.ok("root", "PUT", &path, Some(json!({ "permissions": { "account": { "read": true, "edit": true } } }))).await;
     assert_eq!(import(&u, "dana", "account", "insert", rows).await, vec![no_create]);
-    u.ok("root", "PUT", &path, Some(json!({ "permissions": { "account": { "read": true } } }))).await;
+    set_rights(&u, &role, json!({ "account": { "read": true } })).await;
 
     // Колонки, негодные для всех, скрытые и неизвестные, — по-прежнему отказ запросу.
     set_fields(&u, &role, "account", json!({ "fax": "none" })).await;
@@ -11946,7 +11984,7 @@ async fn rights_overview_agrees_with_what_the_user_gets(db: PgPool) {
     set_fields(&u, &editor, "account", json!({ "fax": "edit", "phone": "none", "website": "none", "industry": "read" })).await;
     set_fields(&u, &reader, "account", json!({ "fax": "edit", "phone": "edit", "website": "none", "industry": "none" })).await;
     // «Спящая» настройка: роль объект не читает, поле не открывает.
-    u.ok("root", "PUT", &format!("roles/{gone}/permissions"), Some(json!({ "permissions": { "lead": full() } }))).await;
+    set_rights(&u, &gone, json!({ "lead": full() })).await;
     for role in [&editor, &reader, &gone] {
         add_role(&u, "dana", role).await;
     }
@@ -12345,4 +12383,219 @@ async fn trigger_scripts_see_all_user_roles(db: PgPool) {
 async fn description_of(u: &Users, id: &str) -> Value {
     let record = u.ok("root", "GET", &format!("records/account/{id}"), None).await;
     serde_json::from_str(record["description"].as_str().unwrap()).unwrap()
+}
+
+/// Два администратора со старыми снимками меняют разные права на один объект (MC-20): обе
+/// правки сохраняются, а отнятое право не возвращается.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn saving_a_role_changes_only_the_named_object_rights(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let role = role_with(&u, "Shared", json!({ "account": full(), "contact": full() })).await;
+    let path = format!("roles/{role}/permissions");
+    let put = |permissions: Value| Some(json!({ "permissions": permissions }));
+    let mut expected = u.ok("root", "GET", &path, None).await;
+
+    u.ok("root", "PUT", &path, put(json!({ "account": { "create": false }, "lead": { "read": true } }))).await;
+    let answer = u.ok("root", "PUT", &path, put(json!({ "account": { "view_all": true } }))).await;
+    expected["permissions"]["account"]["create"] = json!(false);
+    expected["permissions"]["account"]["view_all"] = json!(true);
+    expected["permissions"]["lead"]["read"] = json!(true);
+    assert_eq!(answer, expected);
+
+    // Пустые тела ничего не меняют; права на поля можно прислать и без прав на объекты.
+    for body in [json!({}), json!({ "permissions": {} }), json!({ "permissions": { "account": {} } }), json!({ "fields": {} })] {
+        assert_eq!(u.ok("root", "PUT", &path, Some(body)).await, expected);
+    }
+
+    // Правило проверяется на итоге: Delete без Edit, отнятого тем временем, — отказ с объектом.
+    u.ok("root", "PUT", &path, put(json!({ "account": { "edit": false, "delete": false } }))).await;
+    let before = u.ok("root", "GET", &path, None).await;
+    let (_, answer) = u.call("root", "PUT", &path, put(json!({ "contact": { "create": false }, "account": { "delete": true } }))).await;
+    let refused = |message: &str| json!({ "error": { "code": "validation_failed", "message": message, "field": "account" } });
+    assert_eq!(answer, refused("account: \"delete\" needs \"edit\""));
+    // Read не снять, пока от него зависит другое право.
+    let (_, answer) = u.call("root", "PUT", &path, put(json!({ "account": { "read": false } }))).await;
+    assert_eq!(answer, refused("account: \"view_all\" needs \"read\""));
+    assert_eq!(u.ok("root", "GET", &path, None).await, before);
+    u.refused("root", "PUT", &path, put(json!({ "account": { "nope": true } })), "invalid_body").await;
+
+    // Сняты все права — строки нет.
+    u.ok("root", "PUT", &path, put(json!({ "account": { "read": false, "view_all": false } }))).await;
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM crm.object_permission WHERE role_id = $1 AND object_rel = 'crm.account'::regclass",
+    )
+    .bind(&role)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0);
+
+    // Удалённый объект не мешает сохранить остальное, а названный — отказ с его именем.
+    u.ok("root", "POST", "objects", Some(json!({ "name": "gone", "label": "Gone" }))).await;
+    u.ok("root", "PUT", &path, put(json!({ "gone": { "read": true } }))).await;
+    u.ok("root", "DELETE", "objects/gone", None).await;
+    u.ok("root", "PUT", &path, put(json!({ "contact": { "create": false } }))).await;
+    assert_eq!(u.refused("root", "PUT", &path, put(json!({ "gone": { "read": false } })), "not_found").await, "gone");
+    let fields = Some(json!({ "fields": { "gone": {} } }));
+    assert_eq!(u.refused("root", "PUT", &path, fields, "not_found").await, "gone");
+}
+
+/// Поле или объект удаляют, пока сохраняют права роли на них (MC-20): сохранение ждёт и
+/// отвечает понятным отказом с именем, а не ошибкой внешнего ключа.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn saving_a_role_waits_for_a_field_or_an_object_being_deleted(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let role = u.create("root", "role", json!({ "name": "Racing" })).await;
+    let path = format!("roles/{role}/permissions");
+    for (drop, body, code, name) in [
+        ("SELECT crm.drop_field('crm.gizmo', 'code')::text",
+         json!({ "fields": { "gizmo": { "code": "read", "qty": "read" } } }), "unknown_field", "code"),
+        ("SELECT crm.drop_object('crm.gizmo')::text",
+         json!({ "permissions": { "gizmo": { "read": true } } }), "not_found", "gizmo"),
+    ] {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&u.ids["root"]).execute(&mut *tx).await.unwrap();
+        sqlx::query(drop).execute(&mut *tx).await.unwrap();
+        let task = {
+            let (app, uri) = (u.app.clone(), format!("/api/{path}"));
+            let cookie = u.cookies["root"].clone();
+            tokio::spawn(async move { call_with(&app, "PUT", &uri, Some(body), &[("cookie", &cookie)]).await })
+        };
+        wait_for_lock(&db, &task).await;
+        tx.commit().await.unwrap();
+        let (_, _, answer) = task.await.unwrap();
+        assert_eq!((&answer["error"]["code"], &answer["error"]["field"]), (&json!(code), &json!(name)), "{answer}");
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.field_permission WHERE role_id = $1")
+        .bind(&role)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// Импорт по ключу, который роль правит (MC-20): о корзине узнаёт только тот, кому запись в
+/// ней видна; остальным удалённая и недоступная запись — один и тот же ответ.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_by_key_names_the_recycle_bin_only_to_those_who_see_it(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.ok("root", "PATCH", "objects/account/fields/account_number", Some(json!({ "external_id": true }))).await;
+    u.ok("root", "PUT", "objects/account/sharing", Some(json!({ "sharing": "private" }))).await;
+    let role = u.give_role("dana", "Owners", json!({ "account": full() })).await;
+    for (who, live, binned) in [("root", "R-1", "R-2"), ("dana", "D-1", "D-2")] {
+        u.create(who, "account", json!({ "name": live, "account_number": live })).await;
+        let id = u.create(who, "account", json!({ "name": binned, "account_number": binned })).await;
+        u.ok(who, "DELETE", &format!("records/account/{id}"), None).await;
+    }
+    let rows = json!([{ "account_number": "R-1", "fax": "1" }, { "account_number": "R-2", "fax": "1" },
+                      { "account_number": "D-1", "fax": "1" }, { "account_number": "D-2", "fax": "1" }]);
+    let forbidden = json!({ "error": { "code": "forbidden", "field": "account_number",
+                                       "message": "a record with this Account Number exists, but you cannot edit it" } });
+    let results = import_by_key(&u, "dana", "account", "account_number", rows.clone()).await;
+    assert_eq!((&results[0], &results[1]), (&forbidden, &forbidden));
+    assert_eq!(results[2]["action"], "updated", "{results:?}");
+    assert_eq!(row_error(&results[3]), ("deleted_record", "account_number"));
+
+    // Видна, но удалить (и вернуть) её роль не вправе: в корзине записи для пользователя нет.
+    u.ok("root", "PUT", "objects/account/sharing", Some(json!({ "sharing": "read" }))).await;
+    let results = import_by_key(&u, "dana", "account", "account_number", rows.clone()).await;
+    assert_eq!((&results[0], &results[1]), (&forbidden, &forbidden));
+    set_rights(&u, &role, json!({ "account": { "read": true, "create": true, "edit": true } })).await;
+    let results = import_by_key(&u, "dana", "account", "account_number", rows.clone()).await;
+    assert_eq!(results[3], forbidden);
+    // Администратору видно всё.
+    let results = import_by_key(&u, "root", "account", "account_number", rows).await;
+    assert_eq!((row_error(&results[1]).0, row_error(&results[3]).0), ("deleted_record", "deleted_record"));
+}
+
+/// Умолчания цепочки зависимых пиклистов ставятся от управляющего к зависимым (MC-20): имена
+/// полей подобраны так, что порядок по имени — обратный.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn defaults_follow_a_chain_of_dependent_picklists(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "chain", "label": "Chain" }))).await;
+    for (name, value) in [("c_top", "t"), ("b_mid", "m"), ("a_low", "l")] {
+        let field = json!({ "name": name, "type": "picklist", "label": name });
+        u.ok("root", "POST", "objects/chain/fields", Some(field)).await;
+        u.ok("root", "PUT", &format!("objects/chain/fields/{name}/picklist-values"),
+             Some(json!([{ "value": value, "label": value, "default": true }]))).await;
+    }
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(
+        "SELECT set_config('crm.user_id', crm.system_user_id(), true);
+         UPDATE crm.field SET controlling_field = CASE column_name WHEN 'b_mid' THEN 'c_top' ELSE 'b_mid' END
+          WHERE object_rel = 'crm.chain'::regclass AND column_name IN ('a_low', 'b_mid');
+         INSERT INTO crm.picklist_dependency VALUES ('crm.chain', 'b_mid', 't', 'm'), ('crm.chain', 'a_low', 'm', 'l');",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let role = u.give_role("dana", "Chains", json!({ "chain": full() })).await;
+    let chosen = |id: Value| {
+        let u = &u;
+        async move {
+            let r = u.ok("root", "GET", &format!("records/chain/{}", id.as_str().unwrap()), None).await;
+            [r["c_top"].clone(), r["b_mid"].clone(), r["a_low"].clone()]
+        }
+    };
+    let results = import(&u, "dana", "chain", "insert", json!([{ "name": "Imported" }])).await;
+    assert_eq!(chosen(results[0]["id"].clone()).await, ["t", "m", "l"]);
+    // Поля закрыты — умолчания ставит пачка.
+    set_fields(&u, &role, "chain", json!({ "c_top": "none", "b_mid": "none", "a_low": "read" })).await;
+    let created = u.ok("dana", "POST", "records/chain", Some(json!({ "name": "Closed" }))).await;
+    assert_eq!(chosen(created["id"].clone()).await, ["t", "m", "l"]);
+}
+
+/// Подсказки считаются на все представления разом (MC-20): число запросов не зависит от того,
+/// сколько в перечне общих представлений.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn view_warnings_take_the_same_number_of_queries(db: PgPool) {
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    thread_local!(static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+    /// Считает запросы, о которых пишет в журнал sqlx, — каждому потоку свои: тест целиком идёт
+    /// в одном (`sqlx::test`). Подписчик общий на процесс: действующий в одном потоке терял
+    /// события, когда рядом шли другие тесты.
+    struct Queries;
+    impl<S: tracing::Subscriber> Layer<S> for Queries {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if event.metadata().target() == "sqlx::query" {
+                QUERIES.set(QUERIES.get() + 1);
+            }
+        }
+    }
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Queries)).unwrap();
+
+    let u = Users::new(&db, &["root", "ann"]).await;
+    u.give_role("ann", "Sales", json!({ "contact": { "read": true } })).await;
+    let add = |label: String| {
+        let u = &u;
+        async move {
+            let view = json!({ "label": label, "shared": true, "sort": "name",
+                               "filter": { "conditions": [{ "field": "account_id.industry", "op": "not_empty" }] } });
+            u.ok("root", "POST", "objects/contact/views", Some(view)).await;
+        }
+    };
+    let queries = || {
+        let u = &u;
+        async move {
+            QUERIES.set(0);
+            let views = u.ok("root", "GET", "objects/contact/views", None).await["views"].clone();
+            let warned = views.as_array().unwrap().iter().filter(|v| v["warnings"][0]["users"] == 1).count();
+            (warned, QUERIES.get())
+        }
+    };
+    add("One".into()).await;
+    queries().await; // прогрев: кэш подготовленных операторов соединений
+    let one = queries().await;
+    for n in 2..=6 {
+        add(format!("View {n}")).await;
+    }
+    let six = queries().await;
+    assert_eq!((one.0, six.0), (1, 6));
+    assert!(one.1 > 3, "queries are counted: {}", one.1);
+    assert_eq!(one.1, six.1);
 }

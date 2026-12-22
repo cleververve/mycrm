@@ -197,13 +197,31 @@ describe('field permissions of a role', () => {
     const permissions = { account: NONE };
     const loaded = { permissions, fields: { account: FIELDS } };
     const fields = { account: withFieldAccess(FIELDS, 'fax', 'edit', true) };
-    expect(rolePermissionsInput(loaded, { permissions, fields })).toEqual({
-      permissions,
-      fields: { account: { fax: 'edit' } },
-    });
+    expect(rolePermissionsInput(loaded, { permissions, fields })).toEqual({ fields: { account: { fax: 'edit' } } });
     // Без изменений в полях ключа нет: права на поля не меняются.
     expect('fields' in rolePermissionsInput(loaded, { permissions, fields: { account: FIELDS } })).toBe(false);
     expect('fields' in rolePermissionsInput({ permissions }, { permissions })).toBe(false);
+  });
+
+  it('names only the changed permissions on objects', () => {
+    const FULL = { ...NONE, read: true, create: true, edit: true, delete: true };
+    const loaded = { permissions: { account: FULL, lead: NONE, contact: FULL } };
+    const draft = {
+      permissions: {
+        account: togglePermission(FULL, 'edit', false),
+        lead: togglePermission(NONE, 'edit', true),
+        // Сняли и вернули — изменений нет.
+        contact: togglePermission(togglePermission(FULL, 'create', false), 'create', true),
+      },
+    };
+    expect(rolePermissionsInput(loaded, draft)).toEqual({
+      permissions: { account: { edit: false, delete: false }, lead: { read: true, edit: true } },
+    });
+    // Объект, которого при загрузке не было: снятые права — не изменение.
+    expect(rolePermissionsInput({ permissions: {} }, { permissions: { account: { ...NONE, read: true } } })).toEqual({
+      permissions: { account: { read: true } },
+    });
+    expect(rolePermissionsInput(loaded, loaded)).toEqual({});
   });
 
   it('tells whether anything is left to save', () => {
@@ -228,7 +246,7 @@ describe('field permissions of a role', () => {
       const fresh = { ...loaded, fields: { account: FIELDS.filter((f) => f.name !== 'rating') } };
       const rebased = rebaseRights(fresh, loaded, draft);
       expect(levels(rebased.fields.account)).toEqual(['industry:edit', 'fax:none', 'total:read', 'number:none']);
-      expect(rolePermissionsInput(fresh, rebased)).toEqual({ permissions: loaded.permissions, fields: { account: { fax: 'none' } } });
+      expect(rolePermissionsInput(fresh, rebased)).toEqual({ fields: { account: { fax: 'none' } } });
     });
 
     it('drops a field that became always open', () => {
@@ -291,6 +309,30 @@ describe('field permissions of a role', () => {
       const rebased = rebaseRights(fresh, loaded, draft);
       expect(rebased.permissions).toEqual({ account: { ...READ, edit: true }, lead: { ...READ, delete: true } });
       expect(rightsChanged(fresh, rebased)).toBe(true);
+    });
+
+    it('keeps the changes others made to other permissions of the same object', () => {
+      const FULL = { ...READ, create: true, edit: true, delete: true };
+      const was = { permissions: { account: FULL } };
+      // Администратор включил View all; тем временем сняли Create и Delete.
+      const draft = { permissions: { account: togglePermission(FULL, 'view_all', true) } };
+      const fresh = { permissions: { account: { ...FULL, create: false, delete: false } } };
+      const rebased = rebaseRights(fresh, was, draft);
+      expect(rebased.permissions.account).toEqual({ ...READ, edit: true, view_all: true });
+      expect(rolePermissionsInput(fresh, rebased)).toEqual({ permissions: { account: { view_all: true } } });
+    });
+
+    it('brings back what a changed permission needs, and drops what depends on a cleared one', () => {
+      const EDIT = { ...READ, edit: true };
+      // Включили Delete, а Edit тем временем отняли: Delete без Edit не бывает.
+      const on = rebaseRights({ permissions: { account: READ } }, { permissions: { account: EDIT } }, { permissions: { account: { ...EDIT, delete: true } } });
+      expect(on.permissions.account).toEqual({ ...EDIT, delete: true });
+      // Сняли Edit, а Delete тем временем дали.
+      const off = rebaseRights({ permissions: { account: { ...EDIT, delete: true } } }, { permissions: { account: EDIT } }, { permissions: { account: READ } });
+      expect(off.permissions.account).toEqual(READ);
+      // То же право тем временем уже сняли: переносить нечего, и зависящее от него не трогается.
+      const same = { permissions: { account: READ } };
+      expect(rightsChanged(same, rebaseRights(same, { permissions: { account: EDIT } }, same))).toBe(false);
     });
   });
 });

@@ -501,9 +501,12 @@ async fn find_by_key(conn: &mut PgConnection, ctx: &Context<'_>, key: &str, valu
         Value::String(text) => text.clone(),
         other => other.to_string(),
     };
+    let readable = access.condition(&obj.name, Action::Read);
     let sql = format!(
-        "SELECT t.id::text, t.is_deleted, coalesce(({}) AND ({}), false) FROM {} t WHERE {} LIMIT 1",
-        access.condition(&obj.name, Action::Read),
+        "SELECT t.id::text, t.is_deleted, coalesce(({readable}) AND CASE WHEN t.is_deleted THEN {} ELSE {} END, false)
+           FROM {} t WHERE {} LIMIT 1",
+        // Корзина показывает то, что пользователь вправе удалить (`recycle_bin.rs`).
+        if access.can(&obj.name, Action::Delete) { access.condition(&obj.name, Action::Delete) } else { "false".into() },
         access.condition(&obj.name, Action::Edit),
         obj.table(),
         key_matches(key, &field.field_type, 1)
@@ -513,12 +516,14 @@ async fn find_by_key(conn: &mut PgConnection, ctx: &Context<'_>, key: &str, valu
     match found {
         None => Ok(None),
         Some((_, true, _) | (_, false, false)) if ctx.read_only_key => Err(unsettable_key(ctx, key)),
-        Some((_, true, _)) => Err(ApiError::conflict(
+        // О корзине — только тому, кому запись в ней видна (MC-20): остальным удалённая и
+        // недоступная запись неразличимы.
+        Some((_, true, true)) => Err(ApiError::conflict(
             "deleted_record",
             format!("the record with this {} is in the Recycle Bin; restore it or change the key", field.label),
         )
         .with_field(key)),
-        Some((_, false, false)) => Err(ApiError::forbidden(format!(
+        Some((_, _, false)) => Err(ApiError::forbidden(format!(
             "a record with this {} exists, but you cannot edit it",
             field.label
         ))

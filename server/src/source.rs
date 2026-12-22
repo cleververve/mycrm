@@ -106,20 +106,24 @@ impl<'a> Source<'a> {
     /// (иначе [`Self::join`] откажет `forbidden`): объект за первой ссылкой пути через точку —
     /// у условия, колонки и сортировки; у сортировки (`sort`, путь без минуса) ещё и объект за
     /// самим полем, если оно ссылка: [`Self::order_by`] сортирует по названию записи за ней.
-    /// Условие и колонка по самой ссылке ничего не подключают. Путь подключается; отказ
-    /// подключения не называет объект, на котором он случился, — о нём скажет сам запрос.
-    pub async fn reads(&mut self, conn: &mut PgConnection, path: &str, sort: bool) -> Vec<String> {
+    /// Условие и колонка по самой ссылке ничего не подключают. Путь подключается. Путь, который
+    /// больше не подключить (поля нет), объектов не называет — о нём скажет сам запрос списка, а
+    /// здесь остаётся запись в журнале; ошибка базы — ошибка.
+    pub async fn reads(&mut self, conn: &mut PgConnection, path: &str, sort: bool) -> Result<Vec<String>, ApiError> {
         let link = path.split_once('.').map(|(link, _)| link);
-        if sort {
-            let _ = self.order_by(conn, path).await;
-        } else {
-            let _ = self.connect(conn, path).await;
+        let connected = if sort { self.order_by(conn, path).await.map(|_| ()) } else { self.connect(conn, path).await };
+        if let Err(e) = connected {
+            if e.status.is_server_error() {
+                return Err(e);
+            }
+            tracing::warn!(object = %self.obj.name, path, error = %e.message, "a list view path cannot be read");
         }
-        self.related
+        Ok(self
+            .related
             .iter()
             .filter(|r| Some(r.link.as_str()) == link || (sort && r.link == path))
             .map(|r| r.obj.name.clone())
-            .collect()
+            .collect())
     }
 
     /// `FROM` запроса. Связанная запись не больше чем одна, строк не прибавляется.
