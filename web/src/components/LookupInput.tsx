@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { api, ApiError, type RecordData } from '../api';
 import { useDebounced } from '../hooks';
-import { fetchLimit, suggestions } from '../lib/lookup';
+import { emptyText, fetchLimit, suggestions } from '../lib/lookup';
 
 interface Props {
   id: string;
@@ -155,7 +155,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
         <ul className="lookup-list" id={`${id}-list`} role="listbox">
           {failed && <li className="lookup-empty">{failed}</li>}
           {!failed && !fresh && <li className="lookup-empty">Searching…</li>}
-          {!failed && fresh && shown.length === 0 && <li className="lookup-empty">No matches</li>}
+          {!failed && fresh && shown.length === 0 && <li className="lookup-empty">{emptyText(results, limit)}</li>}
           {!failed &&
             shown.map((record, index) => (
               <li

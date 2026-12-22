@@ -1103,6 +1103,10 @@ export const api = {
   listUserShares: (user: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
     request<SharesPage<UserShare>>('GET', `/users/${enc(user)}/shares?${pageParams(query)}`, undefined, signal),
 
+  /** Записи, открытые роли (только администратору), новые сверху; `role_*` строк — она сама. */
+  listRoleShares: (role: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
+    request<SharesPage<UserShare>>('GET', `/roles/${enc(role)}/shares?${pageParams(query)}`, undefined, signal),
+
   /** Перечни ручного доступа всех записей объекта (только администратору), по названию записи. */
   listObjectShares: (object: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
     request<SharesPage<ObjectShare>>('GET', `/objects/${enc(object)}/shares?${pageParams(query)}`, undefined, signal),

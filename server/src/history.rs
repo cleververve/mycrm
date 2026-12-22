@@ -62,7 +62,7 @@ pub async fn list(
            FROM {} t
           WHERE t.id = $1 AND {}",
         obj.view(),
-        access.condition(&obj.name, Action::Read)
+        access.row_condition(&obj.name, Action::Read)
     );
     let history: Option<String> = sqlx::query_scalar(AssertSqlSafe(sql))
         .persistent(false)

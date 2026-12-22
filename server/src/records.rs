@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use sqlx::Acquire;
 use sqlx::{AssertSqlSafe, PgConnection};
 
-use crate::access::{Access, Action, ROLE_OBJECT, Saving, Shared, USER_OBJECT};
+use crate::access::{Access, Action, ROLE_OBJECT, Saving, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
@@ -70,11 +70,9 @@ pub(crate) fn record_not_found(id: &str) -> ApiError {
 
 /// Выражение SQL с ключом `_access` записи псевдонима `t`: `{"read", "edit", "delete",
 /// "share"}` — что с ней может делать пользователь (`share` — вести перечень ручного
-/// доступа, `docs/record-sharing.md`). Одно для карточки, списка и ответа сохранения;
-/// различаются они только перечнем ручного доступа `shared`: на начало запроса
-/// ([`Access::shared`]) или перечитанным перед ответом ([`Access::shared_now`]).
-fn access_json(access: &Access, obj: &ObjectMeta, shared: &Shared) -> String {
-    let condition = |action| access.condition_with(shared, &obj.name, action);
+/// доступа, `docs/record-sharing.md`). Одно для карточки, списка и ответа сохранения.
+fn access_json(access: &Access, obj: &ObjectMeta) -> String {
+    let condition = |action| access.row_condition(&obj.name, action);
     format!(
         "jsonb_build_object('_access', jsonb_build_object('read', {}, 'edit', {}, 'delete', {}, 'share', {}))",
         Access::flag(&condition(Action::Read)),
@@ -91,12 +89,11 @@ async fn fetch_record(
     access: &Access,
     obj: &ObjectMeta,
     id: &str,
-    shared: &Shared,
 ) -> Result<Option<Value>, ApiError> {
     let sql = format!(
         "SELECT {} || {} FROM {} t WHERE t.id = $1",
         access.record_json(&obj.name),
-        access_json(access, obj, shared),
+        access_json(access, obj),
         obj.view()
     );
     Ok(sqlx::query_scalar(AssertSqlSafe(sql))
@@ -107,8 +104,8 @@ async fn fetch_record(
 }
 
 /// Запись после операции (создание, правка, восстановление). Её может уже не быть,
-/// если её удалил after-триггер. `_access` — по перечню ручного доступа, перечитанному
-/// перед ответом: операция могла лишить пользователя доступа (передача записи, смена
+/// если её удалил after-триггер. `_access` — по владельцу и перечню ручного доступа на
+/// момент ответа: операция могла лишить пользователя доступа (передача записи, смена
 /// владельца триггером, снятие доступа, пока правка ждала блокировки), и тогда в нём
 /// `read: false`, как ответит и следующий запрос. Права ролей — на начало запроса.
 async fn saved_record(
@@ -117,8 +114,7 @@ async fn saved_record(
     obj: &ObjectMeta,
     id: &str,
 ) -> Result<Value, ApiError> {
-    let shared = access.shared_now(&mut *conn).await?;
-    fetch_record(conn, access, obj, id, &shared).await?.ok_or_else(|| {
+    fetch_record(conn, access, obj, id).await?.ok_or_else(|| {
         ApiError::bad_request("trigger_failed", "a trigger deleted this record while it was being saved")
     })
 }
@@ -138,9 +134,9 @@ pub async fn require_record(
     access.require(&obj.name, action)?;
     let sql = format!(
         "SELECT {} FROM {} t WHERE t.id = $1 AND t.is_deleted = $2 AND {} FOR NO KEY UPDATE OF t",
-        Access::flag(&access.condition(&obj.name, action)),
+        Access::flag(&access.row_condition(&obj.name, action)),
         obj.table(),
-        access.condition(&obj.name, Action::Read)
+        access.row_condition(&obj.name, Action::Read)
     );
     let allowed: Option<bool> = sqlx::query_scalar(AssertSqlSafe(sql))
         .persistent(false)
@@ -172,9 +168,9 @@ pub async fn check_reference(
 ) -> Result<(), ApiError> {
     let sql = format!(
         "SELECT {} FROM crm.{} t WHERE t.id = $1 AND NOT t.is_deleted AND {}",
-        Access::flag(&access.condition(object, action)),
+        Access::flag(&access.row_condition(object, action)),
         quote_ident(object),
-        access.condition(object, Action::Read)
+        access.row_condition(object, Action::Read)
     );
     let allowed: Option<bool> = sqlx::query_scalar(AssertSqlSafe(sql))
         .persistent(false)
@@ -534,7 +530,7 @@ impl<'a> Selection<'a> {
     /// Добавляет к каждой записи ключ `_access`, как у карточки: `{"read", "edit", "delete",
     /// "share"}`. Его спрашивает список, в котором записи правятся прямо в ячейках (MC-11).
     fn with_access(mut self, obj: &ObjectMeta) -> Self {
-        self.output = format!("{} || {}", self.output, access_json(self.access, obj, self.access.shared()));
+        self.output = format!("{} || {}", self.output, access_json(self.access, obj));
         self
     }
 
@@ -689,7 +685,7 @@ pub async fn get_one(
     let obj = load_object(&mut tx, &object).await?;
     let access = Access::load(&mut tx, &user).await?;
     access.require(&obj.name, Action::Read)?;
-    let record = fetch_record(&mut tx, &access, &obj, &id, access.shared())
+    let record = fetch_record(&mut tx, &access, &obj, &id)
         .await?
         .filter(|r| r["_access"]["read"] == true)
         .ok_or_else(|| record_not_found(&id))?;
@@ -783,7 +779,7 @@ pub async fn names(
         let found: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT t.id::text, t.name FROM crm.{} t WHERE t.id = ANY($1) AND NOT t.is_deleted AND {}",
             quote_ident(object),
-            access.condition(object, Action::Read)
+            access.row_condition(object, Action::Read)
         )))
         .persistent(false)
         .bind(&body.ids)

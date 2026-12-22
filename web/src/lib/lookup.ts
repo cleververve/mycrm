@@ -16,6 +16,14 @@ export function fetchLimit(exclude: readonly string[] | undefined): number {
   return Math.min(RESULT_LIMIT + new Set(exclude).size, MAX_FETCHED);
 }
 
+/**
+ * Что сказать, когда подсказок нет. Все строки ответа исключены, а строк ровно столько, сколько
+ * просили, — подходящие могут быть дальше: искать уже, а не «ничего нет».
+ */
+export function emptyText(records: readonly RecordData[], limit: number): string {
+  return records.length >= limit ? 'Keep typing to narrow the search' : 'No matches';
+}
+
 /** Подсказки из ответа сервера: без исключённых, не больше `RESULT_LIMIT`. */
 export function suggestions(records: readonly RecordData[], exclude: readonly string[] | undefined): RecordData[] {
   const excluded = new Set(exclude);

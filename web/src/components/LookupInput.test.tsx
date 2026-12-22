@@ -72,6 +72,25 @@ describe('LookupInput: excluded records', () => {
   });
 });
 
+describe('LookupInput: nothing left to suggest', () => {
+  const excluded = Array.from({ length: 60 }, (_, i) => user(i + 1));
+
+  it('asks to narrow the search when a full answer is all excluded', async () => {
+    mocks.listRecords.mockResolvedValue(list(excluded.slice(0, 50)));
+    show(excluded.map((u) => u.id));
+    fireEvent.focus(screen.getByRole('combobox'));
+    expect(await screen.findByText('Keep typing to narrow the search')).toBeTruthy();
+    expect(screen.queryByText('No matches')).toBeNull();
+  });
+
+  it('says there are no matches when the answer is not full', async () => {
+    mocks.listRecords.mockResolvedValue(list(excluded.slice(0, 49)));
+    show(excluded.map((u) => u.id));
+    fireEvent.focus(screen.getByRole('combobox'));
+    expect(await screen.findByText('No matches')).toBeTruthy();
+  });
+});
+
 describe('LookupInput: a held Enter', () => {
   it('selects nothing on an auto-repeated Enter and selects on a plain one', async () => {
     mocks.listRecords.mockResolvedValue(list([1, 2].map(user)));

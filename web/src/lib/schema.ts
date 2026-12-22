@@ -33,7 +33,7 @@ export interface FieldAbilities {
 }
 
 /** Поле владельца записи: без него нет закрытого доступа, и пустым оно не бывает. */
-function isOwner(field: FieldMeta): boolean {
+export function isOwnerField(field: FieldMeta): boolean {
   return field.name === 'owner_id' && field.references === 'app_user';
 }
 
@@ -76,7 +76,7 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
   if (!field.custom) return locked(false, `A standard field: ${what} can be changed, and it cannot be deleted.`);
   if (field.rollup) return locked(true, 'A roll-up summary field is calculated, so only its label can be changed.');
   return {
-    required: field.type !== 'checkbox' && field.type !== 'masterdetail' && !isOwner(field),
+    required: field.type !== 'checkbox' && field.type !== 'masterdetail' && !isOwnerField(field),
     length: field.type === 'text' || field.type === 'textarea',
     digits: field.type === 'decimal',
     remove: true,
@@ -86,7 +86,7 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
     note:
       field.type === 'masterdetail'
         ? 'A master-detail field is always required.'
-        : isOwner(field)
+        : isOwnerField(field)
           ? 'A record always has an owner, so the field stays required.'
           : null,
   };

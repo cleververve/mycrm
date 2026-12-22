@@ -11,13 +11,14 @@ import { SharedRecords } from './SharedRecords';
 
 const mocks = vi.hoisted(() => ({
   listUserShares: vi.fn(),
+  listRoleShares: vi.fn(),
   listObjectShares: vi.fn(),
 }));
 
 // Только то, что обзор зовёт; вызов другого метода упадёт — сети в тесте нет.
 vi.mock('../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api')>()),
-  api: { listUserShares: mocks.listUserShares, listObjectShares: mocks.listObjectShares },
+  api: { listUserShares: mocks.listUserShares, listRoleShares: mocks.listRoleShares, listObjectShares: mocks.listObjectShares },
 }));
 
 // Id не совпадают с названиями.
@@ -227,6 +228,45 @@ describe('SharedRecords: what is shared with a user', () => {
     const second = mocks.listUserShares.mock.calls[1]![2] as AbortSignal;
     view.unmount();
     expect(second.aborted).toBe(true);
+  });
+});
+
+describe('SharedRecords: what is shared with a role', () => {
+  const showRole = () =>
+    render(
+      <MemoryRouter>
+        <SharedRecords panel="role" roleId={SALES.id} />
+      </MemoryRouter>,
+    );
+
+  it('lists the records and tells who gets them and that they go with the role', async () => {
+    mocks.listRoleShares.mockResolvedValue(
+      page([userShare(1, { access: 'edit' }, SALES), userShare(2, { record_deleted: true }, SALES)], 60),
+    );
+    showRole();
+    const section = (await screen.findByRole('heading', { name: 'Shared records' })).closest('section')!;
+    await screen.findByRole('link', { name: 'Acme 1' });
+    expect(mocks.listRoleShares).toHaveBeenCalledWith(SALES.id, { offset: 0, limit: 50 }, expect.any(AbortSignal));
+    expect(within(section).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
+      'Record',
+      'Object',
+      'Access',
+      'Shared by',
+    ]);
+    expect(cells(rowOf('Acme 1')).slice(0, 3)).toEqual(['Acme 1', 'Account', 'Read and edit']);
+    expect(cells(rowOf('Acme 2'))[0]).toBe('Acme 2 in recycle bin');
+    expect(within(section).getByText(/Deleting the role permanently removes this access\./)).toBeTruthy();
+    mocks.listRoleShares.mockResolvedValue(page([userShare(3, {}, SALES)], 60));
+    fireEvent.click(within(section).getByRole('button', { name: 'Show more' }));
+    await screen.findByRole('link', { name: 'Acme 3' });
+    expect(mocks.listRoleShares).toHaveBeenLastCalledWith(SALES.id, { offset: 2, limit: 50 }, expect.any(AbortSignal));
+  });
+
+  it('says when nothing is shared with the role', async () => {
+    mocks.listRoleShares.mockResolvedValue(page([]));
+    showRole();
+    expect(await screen.findByText('No records are shared with this role.')).toBeTruthy();
+    expect(screen.queryByText(/Deleting the role/)).toBeNull();
   });
 });
 

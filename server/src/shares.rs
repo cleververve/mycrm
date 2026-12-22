@@ -1,11 +1,11 @@
 //! Ручной доступ к записи (MC-15, MC-18, `docs/record-sharing.md`): перечень
 //! пользователей и ролей, которым запись открыта на чтение (`read`) или на чтение и
 //! правку (`edit`). Хранит его `crm.record_share` (миграции 0030, 0033), кому что
-//! открыто — `crm.shared_records`, доступ по нему даёт [`Access::condition`], вести его
+//! открыто — `crm.share_recipients` (0036), доступ по нему даёт [`Access::condition`], вести его
 //! вправе те, кого пускает [`Access::share_condition`]. Перечень стирает база: при
 //! смене владельца, при окончательном удалении записи или получателя. Администратору —
-//! обзор только для чтения: что открыто пользователю ([`of_user`]) и все перечни
-//! объекта ([`of_object`]).
+//! обзор только для чтения: что открыто пользователю ([`of_user`]), что открыто роли
+//! ([`of_role`]) и все перечни объекта ([`of_object`]).
 
 use std::collections::BTreeMap;
 
@@ -82,7 +82,7 @@ async fn require_sharing(
     let sql = format!(
         "SELECT {share_flag}, {owner} FROM {} t WHERE t.id = $1 AND NOT t.is_deleted AND {}{}",
         obj.table(),
-        access.condition(&obj.name, Action::Read),
+        access.row_condition(&obj.name, Action::Read),
         if lock { " FOR NO KEY UPDATE OF t" } else { "" }
     );
     let found: Option<(bool, Option<String>)> =
@@ -158,7 +158,12 @@ pub async fn put(
     .bind(&recipient_id)
     .fetch_one(&mut *tx)
     .await?;
-    let role = find_role(&mut tx, &recipient_id).await?;
+    // Роль — под разделяемой блокировкой: уходящую в корзину или удаляемую насовсем запрос
+    // дожидается и видит уже такой, а не упирается во внешний ключ.
+    let role: Option<bool> = sqlx::query_scalar("SELECT is_deleted FROM crm.role WHERE id = $1 FOR SHARE")
+        .bind(&recipient_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     if let (false, Some(true)) = (listed, role) {
         // Роль из корзины доступа не даёт — новой в перечне ей не место. Владельца и
         // служебного пользователя у роли нет: проверять нечего.
@@ -241,17 +246,17 @@ pub struct OverviewParams {
     offset: Option<i64>,
 }
 
-/// Строки перечней, где получатель — пользователь `$1` или одна из его ролей не из
-/// корзины (`$4` — их Id, `crm.user_role_ids`, основная и дополнительные; читаются
-/// отдельным запросом: массив из подзапроса планировщик не знает и читает всю таблицу
+/// Строки перечней, где получатель — пользователь `$1` (у обзора роли — `NULL`) или одна из
+/// ролей `$4`: у пользователя — его роли не из корзины (`crm.user_role_ids`, основная и
+/// дополнительные; читаются отдельным запросом: массив из подзапроса планировщик не знает и читает всю таблицу
 /// двумя Seq Scan, а с параметром берёт `record_share_user_idx` и `record_share_role_idx`).
 /// Открытое его подчинённым сюда не входит: обзор показывает прямые строки, а не весь
 /// круг доступа.
-const USER_SHARES: &str = "(s.user_id = $1 OR s.role_id = ANY ($4::text[]))";
+const RECIPIENT_SHARES: &str = "(s.user_id = $1 OR s.role_id = ANY ($4::text[]))";
 
-/// Порядок обзора пользователя: новые сверху, затем по Id записи, строка без роли
+/// Порядок обзора пользователя и роли: новые сверху, затем по Id записи, строка без роли
 /// первой. Соединения с таблицами объектов не требует.
-const USER_SHARES_ORDER: &str = "s.created_date DESC, s.record_id, s.role_id NULLS FIRST";
+const RECIPIENT_SHARES_ORDER: &str = "s.created_date DESC, s.record_id, s.role_id NULLS FIRST";
 
 /// `GET /api/users/{id}/shares?limit=&offset=` — что открыто пользователю, только
 /// администратору: `{"shares": [{"object", "object_label", "record_id", "record_name",
@@ -280,20 +285,54 @@ pub async fn of_user(
             .bind(&id)
             .fetch_one(&mut *tx)
             .await?;
+    let answer = recipient_shares(&mut tx, Some(&id), &roles, limit, offset).await?;
+    tx.commit().await?;
+    Ok(Json(answer))
+}
+
+/// `GET /api/roles/{id}/shares?limit=&offset=` — что открыто роли, только администратору:
+/// тот же ответ и порядок, что у [`of_user`], `role_*` — она сама. Роль в корзине тоже
+/// отвечает: доступа она не даёт, но её строки на месте, и окончательное удаление их сотрёт.
+pub async fn of_role(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    Query(params): Query<OverviewParams>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let (limit, offset) =
+        page_bounds_within(params.limit, params.offset, OVERVIEW_DEFAULT_LIMIT, OVERVIEW_MAX_LIMIT)?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    if find_role(&mut tx, &id).await?.is_none() {
+        return Err(ApiError::not_found(format!("role \"{id}\" not found")));
+    }
+    let answer = recipient_shares(&mut tx, None, std::slice::from_ref(&id), limit, offset).await?;
+    tx.commit().await?;
+    Ok(Json(answer))
+}
+
+/// Страница обзора получателей: пользователя `user_id` и ролей `roles`.
+async fn recipient_shares(
+    conn: &mut PgConnection,
+    user_id: Option<&str>,
+    roles: &[String],
+    limit: i64,
+    offset: i64,
+) -> Result<Value, ApiError> {
     // Страница берётся из одного перечня: порядок соединения с таблицами объектов не
     // требует. Название записи дописывается ниже, по запросу на объект страницы.
     let sql = format!(
         "SELECT jsonb_build_object(
-                    'total', (SELECT count(*) FROM crm.record_share s WHERE {USER_SHARES}),
+                    'total', (SELECT count(*) FROM crm.record_share s WHERE {RECIPIENT_SHARES}),
                     'shares', (SELECT coalesce(jsonb_agg(jsonb_build_object(
                                           'object', o.relname, 'object_label', ot.label,
                                           'record_id', s.record_id, 'record_name', NULL, 'record_deleted', false,
                                           'role_id', r.id, 'role_name', r.name, {GRANT_KEYS})
-                                          ORDER BY {USER_SHARES_ORDER}),
+                                          ORDER BY {RECIPIENT_SHARES_ORDER}),
                                       '[]'::jsonb)
                                  FROM (SELECT * FROM crm.record_share s
-                                        WHERE {USER_SHARES}
-                                        ORDER BY {USER_SHARES_ORDER}
+                                        WHERE {RECIPIENT_SHARES}
+                                        ORDER BY {RECIPIENT_SHARES_ORDER}
                                         LIMIT $2 OFFSET $3) s
                                  JOIN pg_class o ON o.oid = s.object_rel
                                  JOIN crm.object_type ot ON ot.rel = s.object_rel
@@ -302,11 +341,11 @@ pub async fn of_user(
     );
     let mut answer: Value = sqlx::query_scalar(AssertSqlSafe(sql))
         .persistent(false)
-        .bind(&id)
+        .bind(user_id)
         .bind(limit)
         .bind(offset)
-        .bind(&roles)
-        .fetch_one(&mut *tx)
+        .bind(roles)
+        .fetch_one(&mut *conn)
         .await?;
     // Записи страницы по объектам; объектов на странице единицы.
     let mut by_object: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -324,10 +363,9 @@ pub async fn of_user(
             quote_ident(&object)
         );
         let rows: Vec<(String, Option<String>, bool)> =
-            sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(&ids).fetch_all(&mut *tx).await?;
+            sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(&ids).fetch_all(&mut *conn).await?;
         names.extend(rows.into_iter().map(|(id, name, deleted)| (id, (name, deleted))));
     }
-    tx.commit().await?;
     for share in answer["shares"].as_array_mut().into_iter().flatten() {
         let Some((name, deleted)) = share["record_id"].as_str().and_then(|id| names.get(id)) else {
             continue;
@@ -335,7 +373,7 @@ pub async fn of_user(
         share["record_name"] = name.clone().into();
         share["record_deleted"] = (*deleted).into();
     }
-    Ok(Json(answer))
+    Ok(answer)
 }
 
 /// Ключи порядка обзора объекта, по старшинству: название записи без учёта регистра,

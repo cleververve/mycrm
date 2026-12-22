@@ -5,7 +5,9 @@ import { api, type ObjectShare, type Sharing, type SharesPage, type UserShare } 
 import { ROLE_OBJECT } from '../lib/access';
 import { LIST_CHANGED_HINT, ignoreKeyRepeat } from '../lib/assignments';
 import {
+  NO_ROLE_SHARES,
   NO_USER_SHARES,
+  ROLE_SHARES_HINT,
   SHARES_PAGE,
   SUBORDINATES_HINT,
   accessLabel,
@@ -30,6 +32,11 @@ type Props =
       userId: string;
     }
   | {
+      /** Карточка роли: что открыто ей. */
+      panel: 'role';
+      roleId: string;
+    }
+  | {
       /** Настройка объекта: перечни всех его записей. */
       panel: 'object';
       object: string;
@@ -40,15 +47,13 @@ type Props =
 
 /**
  * Обзор ручного доступа для администратора (docs/record-sharing.md, MC-18) — только чтение:
- * «Shared records» карточки пользователя или «Manual sharing» настройки объекта. Снимают доступ
+ * «Shared records» карточки пользователя и роли или «Manual sharing» настройки объекта. Снимают доступ
  * на карточке записи — туда ведёт ссылка строки.
  */
 export function SharedRecords(props: Props) {
-  return props.panel === 'user' ? (
-    <UserShares userId={props.userId} />
-  ) : (
-    <ObjectShares object={props.object} objectLabel={props.objectLabel} sharing={props.sharing} />
-  );
+  if (props.panel === 'user') return <UserShares userId={props.userId} />;
+  if (props.panel === 'role') return <RoleShares roleId={props.roleId} />;
+  return <ObjectShares object={props.object} objectLabel={props.objectLabel} sharing={props.sharing} />;
 }
 
 type Load<T> = (page: { offset: number; limit: number }, signal: AbortSignal) => Promise<SharesPage<T>>;
@@ -293,6 +298,37 @@ function UserShares({ userId }: { userId: string }) {
         );
       }}
       hints={[SUBORDINATES_HINT]}
+    />
+  );
+}
+
+/** «Shared records» карточки роли: что открыто ей. */
+function RoleShares({ roleId }: { roleId: string }) {
+  const pages = usePages<UserShare>(
+    `role/${roleId}`,
+    (page, signal) => api.listRoleShares(roleId, page, signal),
+    userShareKey,
+  );
+  return (
+    <Frame
+      className="role-shares"
+      title="Shared records"
+      pages={pages}
+      empty={NO_ROLE_SHARES}
+      columns={['Record', 'Object', 'Access', 'Shared by']}
+      row={(share) => (
+        <tr key={userShareKey(share)}>
+          <td>
+            <RecordName object={share.object} share={share} />
+          </td>
+          <td>{share.object_label}</td>
+          <td>{accessLabel(share.access)}</td>
+          <td>
+            <SharedBy share={share} />
+          </td>
+        </tr>
+      )}
+      hints={[pages.shown?.rows.length ? ROLE_SHARES_HINT : null]}
     />
   );
 }

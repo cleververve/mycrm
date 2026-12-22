@@ -27,6 +27,7 @@ import { placedNames, unplacedFields } from '../lib/layouts';
 import { pageHistory, pageLayout, pageLists, pageSections, pageTabs, templateLabel } from '../lib/page';
 import { NEW_RULE, ruleLocation } from '../lib/rules';
 import { FIELD_TYPES, fieldTags, fieldTypeLabel } from '../lib/setup';
+import { isOwnerField } from '../lib/schema';
 import { hasObjectShares } from '../lib/sharing';
 import { NEW_TRIGGER, triggerMoment } from '../lib/triggers';
 
@@ -440,7 +441,7 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
   const { reload } = useObjects();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
-  const hasOwner = describe.fields.some((f) => f.name === 'owner_id' && f.references === 'app_user');
+  const hasOwner = describe.fields.some(isOwnerField);
 
   const apply = async (request: Promise<ObjectDescribe>) => {
     setSaving(true);

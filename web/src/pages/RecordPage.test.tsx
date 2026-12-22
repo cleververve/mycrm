@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   listShares: vi.fn(),
   listUserRoles: vi.fn(),
   listUserShares: vi.fn(),
+  listRoleShares: vi.fn(),
   assignRole: vi.fn(),
   unassignRole: vi.fn(),
   userRights: vi.fn(),
@@ -41,6 +42,7 @@ vi.mock('../api', async (importOriginal) => ({
     listShares: mocks.listShares,
     listUserRoles: mocks.listUserRoles,
     listUserShares: mocks.listUserShares,
+    listRoleShares: mocks.listRoleShares,
     assignRole: mocks.assignRole,
     unassignRole: mocks.unassignRole,
     userRights: mocks.userRights,
@@ -54,7 +56,9 @@ vi.mock('../api', async (importOriginal) => ({
 
 const OBJECTS: ObjectInfo[] = [];
 const ME = { id: 'U1', name: 'Ann', username: 'ann', is_admin: false };
-vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: ME, reload: () => {} }) }));
+/** Пользователь сеанса; `null` — ещё не загружен. */
+const SESSION: { me: typeof ME | null } = { me: ME };
+vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: SESSION.me, reload: () => {} }) }));
 
 function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): FieldMeta {
   return {
@@ -230,6 +234,18 @@ describe('RecordPage: the Shared records overview', () => {
     expect(rights.nextElementSibling).toBe(section);
   });
 
+  it('is shown to an administrator on a role record, after its permissions', async () => {
+    ME.is_admin = true;
+    mocks.listRoleUsers.mockResolvedValue({ users: [], total: 0 });
+    mocks.rolePermissions.mockResolvedValue({ permissions: {}, fields: {} });
+    mocks.listRoleShares.mockResolvedValue({ shares: [], total: 0 });
+    await open('role', 'R5');
+    expect(await screen.findByText('No records are shared with this role.')).toBeTruthy();
+    expect(mocks.listRoleShares).toHaveBeenCalledWith('R5', { offset: 0, limit: 50 }, expect.any(AbortSignal));
+    const section = screen.getByRole('heading', { name: 'Shared records' }).closest('section')!;
+    expect(section.previousElementSibling?.classList.contains('role-permissions')).toBe(true);
+  });
+
   it('is not shown to a user who is not an administrator', async () => {
     await open('app_user', USER_ID);
     expect(screen.getByRole('heading', { name: 'Eve' })).toBeTruthy();
@@ -310,6 +326,22 @@ describe('RecordPage: a saved record the user can no longer see', () => {
 
   it('says nothing about a new owner of a new record the user still owns', async () => {
     const notice = await saveAs(null, 'Depot', { id: 'R2', name: 'Depot', owner_id: ME.id, _access: GONE });
+    expect(notice).toBe(`Depot was saved. ${NO_LONGER}`);
+  });
+
+  it('says nothing about the owner of a new record while the user is not known yet', async () => {
+    SESSION.me = null;
+    try {
+      const notice = await saveAs(null, 'Depot', { id: 'R2', name: 'Depot', owner_id: ME.id, _access: GONE });
+      expect(notice).toBe(`Depot was saved. ${NO_LONGER}`);
+    } finally {
+      SESSION.me = ME;
+    }
+  });
+
+  it('says nothing about an owner when the object has none', async () => {
+    // Дочерняя запись, главная которой пользователю больше не видна: ключа `owner_id` в ответе нет.
+    const notice = await saveAs(null, 'Depot', { id: 'R2', name: 'Depot', _access: GONE });
     expect(notice).toBe(`Depot was saved. ${NO_LONGER}`);
   });
 });

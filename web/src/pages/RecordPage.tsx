@@ -286,7 +286,9 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
         // ждала своей очереди, — тогда о смене владельца ни слова. Владелец новой
         // записи до сохранения — сам пользователь, как поставила бы база.
         const ownerBefore = record ? record.owner_id : me?.id;
-        const changedOwner = saved.owner_id !== undefined && saved.owner_id !== ownerBefore;
+        // Кто пользователь, ещё не известно (`me` грузится) — о владельце тоже ни слова.
+        const changedOwner =
+          ownerBefore !== undefined && saved.owner_id !== undefined && saved.owner_id !== ownerBefore;
         const notice = changedOwner
           ? `${saved.name} was saved. It now belongs to another user and is no longer visible to you.`
           : `${saved.name} was saved. It is no longer available to you.`;
@@ -634,6 +636,8 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               <>
                 <RoleAssignments panel="role" recordId={record.id} />
                 <RolePermissions roleId={record.id} />
+                {/* Что открыто роли вручную — только чтение (MC-21). */}
+                <SharedRecords panel="role" roleId={record.id} />
               </>
             )}
           </>

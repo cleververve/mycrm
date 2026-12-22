@@ -208,6 +208,8 @@ impl<'a> Source<'a> {
             "text" | "textarea" | "picklist" | "autonumber" => {
                 format!("lower({column}) {direction} NULLS LAST, {column} {direction}")
             }
+            // Id есть у каждой записи: без NULLS LAST порядок читается с индекса.
+            _ if column == "t.\"id\"" => format!("{column} {direction}"),
             _ => format!("{column} {direction} NULLS LAST"),
         })
     }

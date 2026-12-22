@@ -1,6 +1,5 @@
 -- Ручной доступ к записям (MC-15, MC-18): перечень записи и когда он стирается,
--- получатель — пользователь или роль, кому что открыто (crm.shared_records и
--- crm.shared_records_of); доступ по перечню — в server/tests/api.rs.
+-- получатель — пользователь или роль, чьи перечни открыты пользователю (crm.share_recipients); доступ по перечню — в server/tests/api.rs.
 -- Запуск: psql -v ON_ERROR_STOP=1 -f tests/record_share_test.sql
 -- Всё выполняется в одной транзакции и откатывается.
 
@@ -130,7 +129,7 @@ $$;
 
 -- ---------------------------------------------------------------------------
 -- Доступ на роль (MC-18): получатель — пользователь или роль, ровно один; одна строка
--- на пару (запись, получатель); кому что открыто — crm.shared_records.
+-- на пару (запись, получатель); чьи перечни кому открыты — crm.share_recipients.
 -- ---------------------------------------------------------------------------
 
 -- Ожидает, что p_sql упадёт с ошибкой, текст которой содержит p_like.
@@ -149,35 +148,23 @@ BEGIN
 END;
 $$;
 
--- Счета, открытые пользователю по crm.shared_records: «название:уровень» через
--- запятую, по названию, с повторами (запись, открытая и ему, и его роли, — дважды).
+-- Строки перечней, открытые пользователю: его круг (crm.share_recipients) получает их, как в
+-- условии доступа сервера. Запись, открытая и ему, и его роли, — дважды.
+CREATE FUNCTION pg_temp.shared_records(p_user text)
+RETURNS TABLE (object_rel regclass, record_id text, can_edit boolean)
+LANGUAGE sql AS $$
+    SELECT s.object_rel, s.record_id, s.can_edit
+      FROM crm.share_recipients(p_user) r
+      JOIN crm.record_share s ON s.user_id = ANY (r.users) OR s.role_id = ANY (r.roles)
+$$;
+
+-- Счета из них: «название:уровень» через запятую, по названию.
 CREATE FUNCTION pg_temp.opened(p_user text) RETURNS text
 LANGUAGE sql AS $$
     SELECT coalesce(string_agg(a.name || ':' || CASE WHEN s.can_edit THEN 'edit' ELSE 'read' END, ','
                                ORDER BY a.name, s.can_edit DESC), '')
-      FROM crm.shared_records(p_user) s JOIN crm.account a ON a.id = s.record_id
+      FROM pg_temp.shared_records(p_user) s JOIN crm.account a ON a.id = s.record_id
      WHERE s.object_rel = 'crm.account'::regclass
-$$;
-
--- crm.shared_records(p_user) и crm.shared_records_of по массивам «он и подчинённые» и
--- «их роли» (так их собирает сервер, Access::load_shared) дают одни и те же строки:
--- правило задано двумя функциями, и расходиться они не должны.
-CREATE FUNCTION pg_temp.same_as_of(p_user text) RETURNS boolean
-LANGUAGE plpgsql AS $$
-DECLARE
-    v_users text[];
-    v_roles text[];
-BEGIN
-    WITH p (id) AS (SELECT p_user::crm.record_id UNION SELECT crm.subordinate_ids(p_user))
-    SELECT ARRAY(SELECT p.id::text FROM p), ARRAY(SELECT DISTINCT crm.user_role_ids(p.id)::text FROM p)
-      INTO v_users, v_roles;
-    RETURN NOT EXISTS (SELECT * FROM crm.shared_records(p_user)
-                       EXCEPT SELECT * FROM crm.shared_records_of(v_users, v_roles))
-       AND NOT EXISTS (SELECT * FROM crm.shared_records_of(v_users, v_roles)
-                       EXCEPT SELECT * FROM crm.shared_records(p_user))
-       AND (SELECT count(*) FROM crm.shared_records(p_user))
-         = (SELECT count(*) FROM crm.shared_records_of(v_users, v_roles));
-END;
 $$;
 
 DO $$
@@ -249,20 +236,15 @@ BEGIN
     ASSERT pg_temp.opened(v_xena) = 'A2:edit', 'xena: ' || pg_temp.opened(v_xena);
     ASSERT pg_temp.opened(v_olly) = '', 'a binned role gives nothing: ' || pg_temp.opened(v_olly);
     ASSERT pg_temp.opened(v_alice) = '', 'alice: ' || pg_temp.opened(v_alice);
-    ASSERT (SELECT array_agg(s.object_rel::text) FROM crm.shared_records(v_xena) s) = '{crm.account}',
+    ASSERT (SELECT array_agg(s.object_rel::text) FROM pg_temp.shared_records(v_xena) s) = '{crm.account}',
         'only what was shared';
-    ASSERT (SELECT s.object_rel FROM crm.shared_records(v_sam) s WHERE s.record_id = v_lee) = 'crm.contact'::regclass,
+    ASSERT (SELECT s.object_rel FROM pg_temp.shared_records(v_sam) s WHERE s.record_id = v_lee) = 'crm.contact'::regclass,
         'each row names its object';
-    -- Вторая функция по массивам получателей — те же строки: с подчинёнными (boss, mid),
-    -- с ролью основной (sam) и дополнительной (xena), с ролью в корзине (olly), без перечня.
-    ASSERT pg_temp.same_as_of(v_sam) AND pg_temp.same_as_of(v_mid) AND pg_temp.same_as_of(v_boss),
-        'shared_records_of: sam, mid, boss';
-    ASSERT pg_temp.same_as_of(v_xena) AND pg_temp.same_as_of(v_olly) AND pg_temp.same_as_of(v_alice),
-        'shared_records_of: xena, olly, alice';
-    ASSERT (SELECT count(*) FROM crm.shared_records(v_boss)) = 4, 'boss gets something to compare';
+    -- Каждый в круге один раз, как бы глубоко ни стоял.
+    ASSERT (SELECT cardinality(users) FROM crm.share_recipients(v_boss)) = 3, 'boss, mid, sam';
+    ASSERT (SELECT users FROM crm.share_recipients(v_alice)) = ARRAY[v_alice], 'alice alone';
     PERFORM crm.undelete_record(v_binned);
     ASSERT pg_temp.opened(v_olly) = 'A4:read', 'a restored role gives access again';
-    ASSERT pg_temp.same_as_of(v_olly), 'shared_records_of: a restored role';
     -- Подчинённым не достаётся открытое руководителю.
     INSERT INTO crm.record_share (record_id, object_rel, user_id) VALUES (v_a2, 'crm.account', v_mid);
     ASSERT pg_temp.opened(v_sam) = 'A1:read,A3:edit,A3:read', 'not down the chain';
@@ -272,7 +254,6 @@ BEGIN
     PERFORM crm.delete_record(v_sam);
     ASSERT pg_temp.opened(v_mid) = 'A1:read,A2:read,A3:edit,A3:read', 'mid: ' || pg_temp.opened(v_mid);
     ASSERT pg_temp.opened(v_boss) = 'A1:read,A2:read,A3:edit,A3:read', 'boss: ' || pg_temp.opened(v_boss);
-    ASSERT pg_temp.same_as_of(v_mid) AND pg_temp.same_as_of(v_boss), 'shared_records_of: a binned subordinate';
     PERFORM crm.undelete_record(v_sam);
     ASSERT pg_temp.opened(v_mid) = 'A1:read,A2:read,A3:edit,A3:read', 'mid after undelete: ' || pg_temp.opened(v_mid);
     -- Роль сняли — её строки пользователю больше ничего не дают.

@@ -156,75 +156,62 @@ struct ObjectAccess {
     /// Поля, закрытые для пользователя хотя бы в чём-то. Остальные он видит и задаёт
     /// при любом сохранении. У администратора пусто.
     closed: BTreeMap<String, ClosedField>,
+    /// Есть ли в перечнях ручного доступа хоть одна запись объекта, открытая пользователю,
+    /// на начало запроса. Нет — условие доступа обходится без ветки перечня.
+    shared: bool,
 }
 
-/// Сколько строк перечней, открывающих записи пользователю (по всем объектам вместе),
-/// условие доступа подставляет списком Id прямо в текст запроса. Больше — запасная
-/// форма: условие читает перечень само (`docs/record-sharing.md`, «Как считается
-/// условие»). Предел ограничивает и цену загрузки перечня на каждый запрос.
-pub const SHARED_IDS_INLINE: usize = 5000;
-
-/// Записи, открытые пользователю вручную (`crm.shared_records`: ему, его подчинённым
-/// и их ролям). Читаются один раз на запрос в [`Access::load`]: как и права ролей,
-/// фиксируются на его начало. Ответ сохранения перечитывает их
-/// ([`Access::shared_now`]), чтобы `_access` показал ручной доступ на момент ответа.
+/// Чьи записи и чьи перечни ручного доступа открыты пользователю (`crm.share_recipients`,
+/// 0036) — литералами массивов Id для текста условия: константу планировщик видит, а размер
+/// массива из подзапроса ему неизвестен.
 #[derive(Debug, Default)]
-pub struct Shared {
-    /// Строк перечней больше [`SHARED_IDS_INLINE`]: Id не загружены, у всех объектов
-    /// условие читает перечень само.
-    too_many: bool,
-    /// По объекту: Id записи → открыта ли она на правку (самый широкий уровень из
-    /// строк: запись может быть открыта и пользователю, и его ролям).
-    records: HashMap<String, BTreeMap<String, bool>>,
+struct Scope {
+    /// Сам пользователь и его подчинённые всех уровней.
+    users: String,
+    /// Роли каждого из них.
+    roles: String,
 }
 
-impl Shared {
-    /// Перечень из строк (объект, Id записи, правка); строк больше `limit` — `too_many`.
-    fn from_rows(rows: Vec<(String, String, bool)>, limit: usize) -> Self {
-        if rows.len() > limit {
-            return Shared { too_many: true, records: HashMap::new() };
-        }
-        let mut records: HashMap<String, BTreeMap<String, bool>> = HashMap::new();
-        for (object, id, can_edit) in rows {
-            *records.entry(object).or_default().entry(id).or_default() |= can_edit;
-        }
-        Shared { too_many: false, records }
+impl Scope {
+    fn new(users: &[String], roles: &[String]) -> Self {
+        Scope { users: id_array(users), roles: id_array(roles) }
     }
 }
 
-/// Как условие доступа берёт записи, открытые вручную, у одного объекта.
-#[derive(Debug, PartialEq, Eq)]
-enum SharedIds {
-    /// Ни одной (для правки — ни одной с правкой): ветки перечня в условии нет.
-    None,
-    /// Литерал массива Id для `t.id = ANY (…)`.
-    Literal(String),
-    /// Запасная форма: перечень читает сам запрос.
-    Query,
+/// Литерал массива Id. Id записи (`crm.record_id`) — всегда ASCII-буквы и цифры; иное в
+/// текст запроса не попадает: такой Id ничего не открывает.
+fn id_array(ids: &[String]) -> String {
+    let safe: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .collect();
+    format!("'{{{}}}'::text[]", safe.join(","))
 }
 
-/// Id, который можно вписать в литерал: только ASCII-буквы и цифры, не пусто.
-/// Id записи (`crm.record_id`) всегда таков; иной в текст запроса не попадает.
-fn literal_safe(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+/// Форма условия доступа: что оно даёт, одно и то же, различается только план.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// Отбор многих записей: `t.id IN (свои UNION ALL открытые)` — идёт индексами владельца
+    /// и получателей и не перебирает таблицу.
+    Set,
+    /// Проверка уже найденной записи: владелец строки или `EXISTS` в её перечне. Она же
+    /// обязательна в операторе с блокировкой: после ожидания база перепроверяет саму
+    /// заблокированную строку, а подзапрос формы `Set` отдал бы прежнего владельца.
+    Row,
 }
 
 /// Права одного пользователя на все объекты; загружаются на каждый запрос,
 /// поэтому смена ролей, их прав, руководителя или ручного доступа действует со
-/// следующего запроса. Внутри запроса зафиксированы права ролей, признак «есть
-/// подчинённые» и перечень ручного доступа (в пределах `SHARED_IDS_INLINE`); список
-/// подчинённых и перечень сверх предела условие читает в каждом операторе. Ответ
-/// сохранения перечитывает перечень ([`Access::shared_now`]) для своего `_access`.
+/// следующего запроса. Внутри запроса зафиксированы права ролей, круг «пользователь, его
+/// подчинённые и их роли» и то, есть ли у объекта открытые ему записи; сами перечни
+/// ручного доступа читает каждый оператор.
 #[derive(Debug)]
 pub struct Access {
     objects: HashMap<String, ObjectAccess>,
-    /// Пользователь — чей-то руководитель: ему доступны и записи подчинённых.
-    manages: bool,
-    /// Записи, открытые пользователю вручную, на начало запроса; у администратора пусто.
-    shared: Shared,
-    /// Чей перечень загружен (пользователь запроса); у администратора и системного
-    /// доступа триггеров `None` — перечня у них нет, и перечитывать нечего.
-    shared_user: Option<String>,
+    /// Чьи записи и перечни открыты пользователю; у администратора и системного доступа
+    /// триггеров пусто — им и так доступно всё.
+    scope: Scope,
 }
 
 #[derive(sqlx::FromRow)]
@@ -309,39 +296,46 @@ impl Access {
                     masters: row.master_columns.into_iter().zip(row.master_objects).collect(),
                     permissions,
                     closed: BTreeMap::new(),
+                    shared: false,
                 };
                 (row.name, access)
             })
             .collect();
-        let mut access = Access { objects, manages: false, shared: Shared::default(), shared_user: None };
+        let mut access = Access { objects, scope: Scope::default() };
         if !user.is_admin {
             access.load_closed_fields(&mut *conn, user).await?;
-            access.shared = load_shared(&mut *conn, &user.id).await?;
-            access.shared_user = Some(user.id.clone());
+            access.load_scope(conn, &user.id).await?;
         }
-        // Администратору подчинённые ничего не добавят. Пользователь в корзине —
-        // тоже подчинённый: звено цепочки остаётся, пока его не удалят насовсем.
-        access.manages = !user.is_admin
-            && sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.app_user WHERE manager_id = $1)")
-                .bind(&user.id)
-                .fetch_one(conn)
-                .await?;
         Ok(access)
     }
 
-    /// Записи, открытые пользователю вручную, на момент вызова: перечень читается заново
-    /// тем же путём, что в [`Access::load`] (тот же пользователь, тот же предел). Для
-    /// ответа сохранения: его `_access` строится обычным условием
-    /// ([`Access::condition_with`]) по этому перечню — так, как его построит следующий
-    /// запрос, — и запись, которую пользователь потерял этим же запросом (отдал, у неё
-    /// сменил владельца триггер, доступ сняли, пока правка ждала блокировки), отвечает
-    /// `read: false`. Права ролей и признак «есть подчинённые» остаются на начало
-    /// запроса. У администратора и системного доступа перечня нет — пусто без запросов.
-    pub async fn shared_now(&self, conn: &mut PgConnection) -> Result<Shared, ApiError> {
-        match &self.shared_user {
-            Some(user_id) => load_shared(conn, user_id).await,
-            None => Ok(Shared::default()),
+    /// Круг пользователя (`crm.share_recipients`) и объекты, записи которых ему открыты.
+    /// Второй запрос — без кэша операторов: общий план после пятого выполнения не знал бы
+    /// массивов и мог бы читать `crm.record_share` целиком. По той же причине не `EXISTS` на
+    /// каждый объект: планировщик ждёт строку сразу и берёт Seq Scan, а у объекта, где
+    /// открытого нет, это вся таблица (замер MC-21: 170–350 мс на каждый запрос).
+    async fn load_scope(&mut self, conn: &mut PgConnection, user_id: &str) -> Result<(), ApiError> {
+        let (users, roles): (Vec<String>, Vec<String>) =
+            sqlx::query_as("SELECT users, roles FROM crm.share_recipients($1)").bind(user_id).fetch_one(&mut *conn).await?;
+        let shared: Vec<String> = sqlx::query_scalar(
+            "SELECT c.relname::text
+               FROM (SELECT s.object_rel FROM crm.record_share s WHERE s.user_id = ANY ($1::text[]) GROUP BY 1
+                     UNION
+                     SELECT s.object_rel FROM crm.record_share s WHERE s.role_id = ANY ($2::text[]) GROUP BY 1) s
+               JOIN pg_class c ON c.oid = s.object_rel",
+        )
+        .persistent(false)
+        .bind(&users)
+        .bind(&roles)
+        .fetch_all(conn)
+        .await?;
+        for object in shared {
+            if let Some(o) = self.objects.get_mut(&object) {
+                o.shared = true;
+            }
         }
+        self.scope = Scope::new(&users, &roles);
+        Ok(())
     }
 
     /// Поля всех объектов, закрытые для пользователя: не открытые всегда и такие, которые
@@ -512,35 +506,28 @@ impl Access {
     /// и таблице, и представлению объекта. Записи с владельцем, закрытые от
     /// чужих, доступны владельцу и его руководителям, а для чтения и правки — ещё
     /// и тем, кому их открыли вручную (пользователю или его роли), и их руководителям
-    /// (`crm.shared_records`, `docs/record-sharing.md`): правку даёт строка перечня с
-    /// `can_edit`, удаление перечень не даёт. Список владельцев (он и
-    /// `crm.subordinate_ids`) считается один раз на выполнение (InitPlan), записи из
-    /// перечня вписаны в текст литералом (загружены в [`Access::load`]), а сверх
-    /// [`SHARED_IDS_INLINE`] — подзапросом. Текст условия у каждого пользователя свой:
-    /// оператор с ним — только `.persistent(false)`.
+    /// (`docs/record-sharing.md`): правку даёт строка перечня с `can_edit`, удаление
+    /// перечень не даёт.
+    ///
+    /// Это форма для отбора МНОГИХ записей (списки, поиск, корзина). Проверка найденной
+    /// записи, признак в списке выбора и любой оператор с блокировкой строки —
+    /// [`Access::row_condition`]. Текст условия у каждого пользователя свой: оператор с
+    /// ним — только `.persistent(false)`.
     pub fn condition(&self, object: &str, action: Action) -> String {
-        self.record_condition(object, action, Some(&self.shared))
+        self.record_condition(object, action, Form::Set, true, 0)
     }
 
-    /// То же, что [`Access::condition`], но по перечню ручного доступа `shared`, а не
-    /// по загруженному в начале запроса: перечитанному [`Access::shared_now`] для
-    /// `_access` ответа сохранения. Форма условия та же (литерал, без перечня, запасная
-    /// сверх предела) — ровно та, которой пойдёт следующий запрос пользователя.
-    pub fn condition_with(&self, shared: &Shared, object: &str, action: Action) -> String {
-        self.record_condition(object, action, Some(shared))
+    /// То же правило, что [`Access::condition`], для уже найденной строки `t`: по Id, в
+    /// признаке списка выбора, под блокировкой.
+    pub fn row_condition(&self, object: &str, action: Action) -> String {
+        self.record_condition(object, action, Form::Row, true, 0)
     }
 
-    /// Перечень ручного доступа на начало запроса — тот, по которому строится
-    /// [`Access::condition`].
-    pub fn shared(&self) -> &Shared {
-        &self.shared
-    }
-
-    /// То же, что [`Access::condition`], но без ручного доступа: так пользователь
+    /// То же, что [`Access::row_condition`], но без ручного доступа: так пользователь
     /// допущен к записи как владелец, его руководитель или по правам роли. Сменить
     /// владельца записи может только тот, кто меняет её и так.
     pub fn own_condition(&self, object: &str, action: Action) -> String {
-        self.record_condition(object, action, None)
+        self.record_condition(object, action, Form::Row, false, 0)
     }
 
     /// Выражение SQL над строкой `t`: вправе ли пользователь вести перечень ручного
@@ -555,7 +542,7 @@ impl Access {
         }
         // Modify all включает View all: такой пользователь видит все записи.
         // Делиться можно только записью, у которой есть владелец.
-        if o.permissions.modify_all { "t.owner_id IS NOT NULL".to_string() } else { self.owned() }
+        if o.permissions.modify_all { "t.owner_id IS NOT NULL".to_string() } else { self.owned("t") }
     }
 
     /// Условие доступа как значение в списке выбора: у записи без владельца сравнение
@@ -565,40 +552,38 @@ impl Access {
         format!("coalesce(({condition}), false)")
     }
 
-    /// Запись принадлежит пользователю или его подчинённому.
-    fn owned(&self) -> String {
-        format!("t.owner_id = {}", self.me_and_subordinates())
+    /// Запись `alias` принадлежит пользователю или его подчинённому.
+    fn owned(&self, alias: &str) -> String {
+        format!("{alias}.owner_id = ANY ({})", self.scope.users)
     }
 
-    /// Правая часть сравнения «пользователь или его подчинённый»: у руководителя —
-    /// `ANY` по списку, который считается один раз на запрос.
-    fn me_and_subordinates(&self) -> &'static str {
-        if self.manages {
-            "ANY (ARRAY(SELECT crm.current_user_id() UNION ALL SELECT crm.subordinate_ids(crm.current_user_id())))"
-        } else {
-            "(SELECT crm.current_user_id())"
-        }
-    }
-
-    /// Условие доступа; `shared` — перечень ручного доступа, `None` — без него.
-    fn record_condition(&self, object: &str, action: Action, shared: Option<&Shared>) -> String {
+    /// Условие доступа к записи объекта; `sharing` — учитывать ли ручной доступ. `depth` —
+    /// сколько главных записей пройдено: псевдоним записи — `t`, у главных — `m1`, `m2`, …
+    fn record_condition(&self, object: &str, action: Action, form: Form, sharing: bool, depth: usize) -> String {
         let Some(o) = self.objects.get(object).filter(|_| self.can(object, action)) else {
             return "false".to_string();
         };
+        let alias = if depth == 0 { "t".to_string() } else { format!("m{depth}") };
+        let table = format!("crm.{}", quote_ident(object));
         if !o.masters.is_empty() {
             let master_action = if action == Action::Read { Action::Read } else { Action::Edit };
+            let m = format!("m{}", depth + 1);
             let parts: Vec<String> = o
                 .masters
                 .iter()
-                .map(|(column, master)| (column, master, self.record_condition(master, master_action, shared)))
+                .map(|(column, master)| {
+                    (column, master, self.record_condition(master, master_action, form, sharing, depth + 1))
+                })
                 // Доступны все главные записи — незачем их и перебирать.
                 .filter(|(_, _, condition)| condition != "true")
                 .map(|(column, master, condition)| {
-                    format!(
-                        "t.{} IN (SELECT t.id FROM crm.{} t WHERE {condition})",
-                        quote_ident(column),
-                        quote_ident(master)
-                    )
+                    let (column, master) = (quote_ident(column), quote_ident(master));
+                    match form {
+                        Form::Set => format!("{alias}.{column} IN (SELECT {m}.id FROM crm.{master} {m} WHERE {condition})"),
+                        Form::Row => {
+                            format!("EXISTS (SELECT 1 FROM crm.{master} {m} WHERE {m}.id = {alias}.{column} AND {condition})")
+                        }
+                    }
                 })
                 .collect();
             return if parts.is_empty() { "true".to_string() } else { format!("({})", parts.join(" AND ")) };
@@ -608,28 +593,38 @@ impl Access {
         } else {
             o.permissions.modify_all || o.sharing == "read_write"
         };
-        match (open, o.has_owner, shared) {
-            (true, _, _) => "true".to_string(),
-            (false, true, None) => self.owned(),
-            (false, true, Some(_)) if action == Action::Delete => self.owned(),
-            (false, true, Some(shared)) => match shared_ids(shared, object, action == Action::Edit) {
-                SharedIds::None => self.owned(),
-                // Литерал — константа для планировщика: проверка хешируется, а у
-                // `t.id` остаётся индекс первичного ключа.
-                SharedIds::Literal(ids) => format!("({} OR t.id = ANY ('{ids}'::text[]))", self.owned()),
-                SharedIds::Query => {
-                    // Кому что открыто — `crm.shared_records` (0033): перечни пользователя,
-                    // его подчинённых и их ролей.
-                    let rel = format!("crm.{}", quote_ident(object)).replace('\'', "''");
-                    let edit = if action == Action::Edit { " AND s.can_edit" } else { "" };
+        if open {
+            return "true".to_string();
+        }
+        if !o.has_owner {
+            return "false".to_string();
+        }
+        if !sharing || !o.shared || action == Action::Delete {
+            return self.owned(&alias);
+        }
+        let Scope { users, roles } = &self.scope;
+        let edit = if action == Action::Edit { " AND s.can_edit" } else { "" };
+        match form {
+            Form::Set => {
+                let rel = table.replace('\'', "''");
+                let shared = |recipient: &str| {
                     format!(
-                        "({} OR t.id IN (SELECT s.record_id FROM crm.shared_records(crm.current_user_id()) s \
-                         WHERE s.object_rel = '{rel}'::regclass{edit}))",
-                        self.owned()
+                        "SELECT s.record_id FROM crm.record_share s \
+                         WHERE s.object_rel = '{rel}'::regclass AND s.{recipient}{edit}"
                     )
-                }
-            },
-            (false, false, _) => "false".to_string(),
+                };
+                format!(
+                    "{alias}.id IN (SELECT o.id FROM {table} o WHERE {} UNION ALL {} UNION ALL {})",
+                    self.owned("o"),
+                    shared(&format!("user_id = ANY ({users})")),
+                    shared(&format!("role_id = ANY ({roles})"))
+                )
+            }
+            Form::Row => format!(
+                "({} OR EXISTS (SELECT 1 FROM crm.record_share s WHERE s.record_id = {alias}.id \
+                 AND (s.user_id = ANY ({users}) OR s.role_id = ANY ({roles})){edit}))",
+                self.owned(&alias)
+            ),
         }
     }
 
@@ -660,58 +655,6 @@ impl Access {
     }
 }
 
-/// Записи объекта из перечня `shared`: для чтения — все, для правки — открытые на
-/// правку. Перечень сверх предела или Id, который нельзя вписать в литерал, — запасная
-/// форма для всего объекта.
-fn shared_ids(shared: &Shared, object: &str, edit: bool) -> SharedIds {
-    if shared.too_many {
-        return SharedIds::Query;
-    }
-    let Some(records) = shared.records.get(object) else { return SharedIds::None };
-    if !records.keys().all(|id| literal_safe(id)) {
-        return SharedIds::Query;
-    }
-    let ids: Vec<String> =
-        records.iter().filter(|(_, can_edit)| !edit || **can_edit).map(|(id, _)| format!("\"{id}\"")).collect();
-    if ids.is_empty() { SharedIds::None } else { SharedIds::Literal(format!("{{{}}}", ids.join(","))) }
-}
-
-/// Записи, открытые пользователю вручную (`crm.shared_records`, 0033) — не больше
-/// [`SHARED_IDS_INLINE`] строк перечней: на строку больше хватает, чтобы понять,
-/// что предел превышен, и дальше перечень не читается.
-///
-/// Получатели — пользователь, его подчинённые и их роли — читаются первым запросом
-/// и уходят во второй массивами (`crm.shared_records_of`): массивы-константы
-/// планировщик видит и идёт индексами получателей, а у `crm.shared_records` их
-/// размер ему неизвестен, и при немногих получателях с большими перечнями он может
-/// читать `crm.record_share` целиком. Без кэша операторов: общий план после пятого
-/// выполнения снова не знал бы массивов.
-async fn load_shared(conn: &mut PgConnection, user_id: &str) -> Result<Shared, ApiError> {
-    // Роли — вызовом в списке выбора, как в `crm.shared_records`: в `FROM` функция
-    // встраивается, и планировщик перебирает все роли на каждого получателя.
-    let (users, roles): (Vec<String>, Vec<String>) = sqlx::query_as(
-        "WITH p (id) AS (SELECT $1::crm.record_id UNION SELECT crm.subordinate_ids($1))
-         SELECT ARRAY(SELECT p.id::text FROM p),
-                ARRAY(SELECT DISTINCT crm.user_role_ids(p.id)::text FROM p)",
-    )
-    .bind(user_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    let rows: Vec<(String, String, bool)> = sqlx::query_as(
-        "SELECT c.relname::text, s.record_id::text, s.can_edit
-           FROM crm.shared_records_of($1::text[], $2::text[]) s
-           JOIN pg_class c ON c.oid = s.object_rel
-          LIMIT $3",
-    )
-    .persistent(false)
-    .bind(&users)
-    .bind(&roles)
-    .bind(i64::try_from(SHARED_IDS_INLINE + 1).unwrap_or(i64::MAX))
-    .fetch_all(conn)
-    .await?;
-    Ok(Shared::from_rows(rows, SHARED_IDS_INLINE))
-}
-
 #[cfg(test)]
 impl Access {
     /// Права для проверок модулей без базы: полные права на объекты `objects` и
@@ -728,6 +671,7 @@ impl Access {
                     masters: Vec::new(),
                     permissions: Permissions::ALL,
                     closed: BTreeMap::new(),
+                    shared: false,
                 };
                 (name.to_string(), access)
             })
@@ -742,15 +686,7 @@ impl Access {
                 },
             );
         }
-        Access { objects, manages: false, shared: Shared::default(), shared_user: None }
-    }
-
-    /// Те же права с перечнем ручного доступа — строками (объект, Id записи, правка),
-    /// как их отдаёт `crm.shared_records`; предел — настоящий.
-    pub(crate) fn with_shared(mut self, rows: &[(&str, &str, bool)]) -> Self {
-        let rows = rows.iter().map(|(object, id, edit)| (object.to_string(), id.to_string(), *edit)).collect();
-        self.shared = Shared::from_rows(rows, SHARED_IDS_INLINE);
-        self
+        Access { objects, scope: Scope::default() }
     }
 }
 
@@ -891,6 +827,7 @@ mod tests {
                 masters,
                 permissions,
                 closed: BTreeMap::new(),
+                shared: true,
             }
         };
         let read = Permissions { read: true, ..Default::default() };
@@ -903,175 +840,118 @@ mod tests {
             ("line".to_string(), object("private", true, master, read)),
             ("all".to_string(), object("read", true, Vec::new(), Permissions::ALL)),
         ]);
-        let access = Access { objects, manages: false, shared: Shared::default(), shared_user: None };
+        let access = Access { objects, scope: scope() };
         for name in ["hidden", "open", "ownerless", "line", "missing"] {
             assert_eq!(access.share_condition(name), "false", "{name}");
         }
         assert_eq!(access.share_condition("all"), "t.owner_id IS NOT NULL");
-        assert_eq!(access.share_condition("deal"), "t.owner_id = (SELECT crm.current_user_id())");
-        let manager = Access { manages: true, ..access };
-        assert!(manager.share_condition("deal").contains("crm.subordinate_ids"));
+        assert_eq!(access.share_condition("deal"), owned("t"));
     }
 
-    const OWNED: &str = "t.owner_id = (SELECT crm.current_user_id())";
-    const A: &str = "001000000000001AAA";
-    const B: &str = "001000000000002AAA";
-    const C: &str = "001000000000003AAA";
-    const D: &str = "001000000000004AAA";
+    const USERS: &str = "'{005000000000001AAA,005000000000002AAA}'::text[]";
+    const ROLES: &str = "'{00e000000000001AAA}'::text[]";
 
-    /// Закрытые объекты с владельцем `deal` и `memo`, дочерний `line` (master-detail к
-    /// `deal`); роль может всё, кроме View all и Modify all.
-    fn closed_objects(rows: &[(&str, &str, bool)]) -> Access {
+    fn scope() -> Scope {
+        Scope::new(&["005000000000001AAA".into(), "005000000000002AAA".into()], &["00e000000000001AAA".into()])
+    }
+
+    fn owned(alias: &str) -> String {
+        format!("{alias}.owner_id = ANY ({USERS})")
+    }
+
+    /// Закрытые объекты с владельцем `deal` (пользователю открыты его записи) и `memo` (не
+    /// открыты), дочерний `line` к `deal` и `part` к `line`; роль может всё, кроме View all
+    /// и Modify all.
+    fn closed_objects() -> Access {
         let rights = Permissions { view_all: false, modify_all: false, ..Permissions::ALL };
-        let object = |masters: Vec<(String, String)>| ObjectAccess {
+        let object = |master: Option<(&str, &str)>, shared: bool| ObjectAccess {
             label: String::new(),
             key_prefix: String::new(),
             sharing: "private".to_string(),
             has_owner: true,
-            masters,
+            masters: master.into_iter().map(|(column, object)| (column.to_string(), object.to_string())).collect(),
             permissions: rights,
             closed: BTreeMap::new(),
+            shared,
         };
         let objects = HashMap::from([
-            ("deal".to_string(), object(Vec::new())),
-            ("memo".to_string(), object(Vec::new())),
-            ("line".to_string(), object(vec![("deal_id".to_string(), "deal".to_string())])),
+            ("deal".to_string(), object(None, true)),
+            ("memo".to_string(), object(None, false)),
+            ("line".to_string(), object(Some(("deal_id", "deal")), false)),
+            ("part".to_string(), object(Some(("line_id", "line")), false)),
         ]);
-        Access { objects, manages: false, shared: Shared::default(), shared_user: None }.with_shared(rows)
+        Access { objects, scope: scope() }
     }
 
-    fn literal(ids: &[&str]) -> String {
-        let quoted: Vec<String> = ids.iter().map(|id| format!("\"{id}\"")).collect();
-        format!("({OWNED} OR t.id = ANY ('{{{}}}'::text[]))", quoted.join(","))
-    }
-
-    fn fallback(object: &str, edit: &str) -> String {
+    fn set(alias: &str, edit: &str) -> String {
+        let shared = |recipient: String| {
+            format!("SELECT s.record_id FROM crm.record_share s WHERE s.object_rel = 'crm.\"deal\"'::regclass AND s.{recipient}{edit}")
+        };
         format!(
-            "({OWNED} OR t.id IN (SELECT s.record_id FROM crm.shared_records(crm.current_user_id()) s \
-             WHERE s.object_rel = 'crm.\"{object}\"'::regclass{edit}))"
+            "{alias}.id IN (SELECT o.id FROM crm.\"deal\" o WHERE {} UNION ALL {} UNION ALL {})",
+            owned("o"),
+            shared(format!("user_id = ANY ({USERS})")),
+            shared(format!("role_id = ANY ({ROLES})"))
         )
     }
 
-    /// Перечень — литералом: для чтения все Id объекта, для правки — открытые на правку
-    /// хотя бы одной строкой (запись открыта и пользователю, и его роли); удаление и
-    /// «без ручного доступа» перечня не содержат; объект без Id — одно сравнение с владельцем.
-    #[test]
-    fn shared_records_go_into_the_condition_as_a_literal() {
-        let access = closed_objects(&[
-            ("deal", B, true),
-            ("deal", A, false),
-            ("deal", C, false),
-            ("deal", C, true),
-            ("deal", A, false),
-        ]);
-        assert_eq!(access.condition("deal", Action::Read), literal(&[A, B, C]));
-        assert_eq!(access.condition("deal", Action::Edit), literal(&[B, C]));
-        assert_eq!(access.condition("deal", Action::Delete), OWNED);
-        assert_eq!(access.own_condition("deal", Action::Read), OWNED);
-        assert_eq!(access.own_condition("deal", Action::Edit), OWNED);
-        assert_eq!(access.condition("memo", Action::Read), OWNED);
-        assert_eq!(access.condition("memo", Action::Edit), OWNED);
-
-        // Открытое только на чтение не даёт ветки перечня в условии правки.
-        let read_only = closed_objects(&[("deal", A, false)]);
-        assert_eq!(read_only.condition("deal", Action::Read), literal(&[A]));
-        assert_eq!(read_only.condition("deal", Action::Edit), OWNED);
-
-        // Без перечня — как до ручного доступа.
-        let nothing = closed_objects(&[]);
-        assert_eq!(nothing.condition("deal", Action::Read), OWNED);
-        assert_eq!(nothing.condition("deal", Action::Edit), OWNED);
+    fn row(alias: &str, edit: &str) -> String {
+        format!(
+            "({} OR EXISTS (SELECT 1 FROM crm.record_share s WHERE s.record_id = {alias}.id \
+             AND (s.user_id = ANY ({USERS}) OR s.role_id = ANY ({ROLES})){edit}))",
+            owned(alias)
+        )
     }
 
-    /// Уровни одного Id сливаются в самый широкий при любом порядке строк: «правка, затем
-    /// чтение» не стирает правку (у C порядок обратный).
+    /// Чтение — любая строка перечня, правка — `can_edit`; удаление, «без ручного доступа» и
+    /// объект, где пользователю ничего не открыто, — только владелец.
     #[test]
-    fn an_edit_row_is_not_overwritten_by_a_later_read_row() {
-        let access = closed_objects(&[("deal", D, true), ("deal", D, false)]);
-        assert_eq!(access.condition("deal", Action::Read), literal(&[D]));
-        assert_eq!(access.condition("deal", Action::Edit), literal(&[D]));
-    }
-
-    /// Перечень сверх предела — запасная форма у всех объектов, в том числе у объекта,
-    /// которому ничего не открыто; ровно предел — ещё литерал.
-    #[test]
-    fn shared_records_over_the_limit_are_read_by_the_query() {
-        let ids: Vec<String> = (0..=SHARED_IDS_INLINE).map(|n| format!("001{n:015}")).collect();
-        let rows: Vec<(&str, &str, bool)> = ids.iter().map(|id| ("deal", id.as_str(), true)).collect();
-
-        let at_limit = closed_objects(&rows[..SHARED_IDS_INLINE]);
-        let condition = at_limit.condition("deal", Action::Edit);
-        assert!(condition.starts_with(&format!("({OWNED} OR t.id = ANY ('{{\"{}\",", ids[0])), "{}", &condition[..120]);
-        assert!(condition.contains(&ids[SHARED_IDS_INLINE - 1]) && !condition.contains(&ids[SHARED_IDS_INLINE]));
-
-        let over = closed_objects(&rows);
-        assert_eq!(over.condition("deal", Action::Read), fallback("deal", ""));
-        assert_eq!(over.condition("deal", Action::Edit), fallback("deal", " AND s.can_edit"));
-        assert_eq!(over.condition("memo", Action::Read), fallback("memo", ""));
-        assert_eq!(over.condition("deal", Action::Delete), OWNED);
-        assert_eq!(over.own_condition("deal", Action::Edit), OWNED);
-    }
-
-    /// Id не из одних ASCII-букв и цифр в текст запроса не попадает: его объект идёт
-    /// запасной формой целиком, у других объектов литерал остаётся.
-    #[test]
-    fn a_strange_shared_id_sends_its_object_to_the_query() {
-        for strange in ["001'); DROP TABLE x; --", "", "00100000000000ÄAAA", "001 00000000001AA", "001\"0000000001AAA"] {
-            let access = closed_objects(&[("deal", A, true), ("deal", strange, true), ("memo", B, false)]);
-            assert_eq!(access.condition("deal", Action::Read), fallback("deal", ""), "{strange:?}");
-            assert_eq!(access.condition("deal", Action::Edit), fallback("deal", " AND s.can_edit"), "{strange:?}");
-            assert_eq!(access.condition("memo", Action::Read), literal(&[B]), "{strange:?}");
+    fn shared_records_are_read_by_the_condition() {
+        let access = closed_objects();
+        assert_eq!(access.condition("deal", Action::Read), set("t", ""));
+        assert_eq!(access.condition("deal", Action::Edit), set("t", " AND s.can_edit"));
+        assert_eq!(access.row_condition("deal", Action::Read), row("t", ""));
+        assert_eq!(access.row_condition("deal", Action::Edit), row("t", " AND s.can_edit"));
+        for condition in [
+            access.condition("deal", Action::Delete),
+            access.row_condition("deal", Action::Delete),
+            access.own_condition("deal", Action::Read),
+            access.own_condition("deal", Action::Edit),
+            access.condition("memo", Action::Read),
+            access.row_condition("memo", Action::Edit),
+        ] {
+            assert_eq!(condition, owned("t"));
         }
     }
 
-    fn shared_of(rows: &[(&str, &str, bool)]) -> Shared {
-        let rows = rows.iter().map(|(object, id, edit)| (object.to_string(), id.to_string(), *edit)).collect();
-        Shared::from_rows(rows, SHARED_IDS_INLINE)
-    }
-
-    /// `condition_with` строит условие по переданному перечню, а не по загруженному в
-    /// начале запроса, и теми же формами: литерал, без перечня, запасная сверх предела;
-    /// удаление — без перечня, дочерний объект — через главную запись.
-    #[test]
-    fn condition_with_uses_the_given_shared_records() {
-        // На начало запроса открыта A; в перечитанном перечне — только B.
-        let access = closed_objects(&[("deal", A, true)]);
-        let fresh = shared_of(&[("deal", B, false)]);
-        assert_eq!(access.condition_with(&fresh, "deal", Action::Read), literal(&[B]));
-        assert_eq!(access.condition_with(&fresh, "deal", Action::Edit), OWNED);
-        assert_eq!(access.condition_with(&fresh, "deal", Action::Delete), OWNED);
-        let via_master = |condition: String| format!("(t.\"deal_id\" IN (SELECT t.id FROM crm.\"deal\" t WHERE {condition}))");
-        assert_eq!(access.condition_with(&fresh, "line", Action::Read), via_master(literal(&[B])));
-        assert_eq!(access.condition_with(&fresh, "line", Action::Edit), via_master(OWNED.to_string()));
-        // Перечня у пользователя больше нет — условие то же, что без ручного доступа.
-        let nothing = Shared::default();
-        assert_eq!(access.condition_with(&nothing, "deal", Action::Read), OWNED);
-        assert_eq!(access.condition_with(&nothing, "line", Action::Edit), via_master(OWNED.to_string()));
-        // Сверх предела — запасная форма; загруженный в начале перечень на неё не влияет.
-        let ids: Vec<String> = (0..=SHARED_IDS_INLINE).map(|n| format!("001{n:015}")).collect();
-        let over: Vec<(&str, &str, bool)> = ids.iter().map(|id| ("deal", id.as_str(), true)).collect();
-        let over = shared_of(&over);
-        assert_eq!(access.condition_with(&over, "deal", Action::Read), fallback("deal", ""));
-        assert_eq!(access.condition_with(&over, "deal", Action::Edit), fallback("deal", " AND s.can_edit"));
-        assert_eq!(access.condition_with(&over, "deal", Action::Delete), OWNED);
-        // Перечень на начало запроса по-прежнему у `condition`.
-        assert_eq!(access.condition("deal", Action::Read), literal(&[A]));
-        assert_eq!(access.condition_with(access.shared(), "deal", Action::Edit), literal(&[A]));
-    }
-
-    /// Дочерний объект master-detail: `condition` — по условию главной записи с её
-    /// перечнем (для правки — открытые на правку), `own_condition` — по условию главной
-    /// без перечня: ручной доступ к главной не даёт сменить владельца дочерней.
+    /// Дочерний объект — по условию главной записи той же формы, на любую глубину: у каждой
+    /// главной свой псевдоним. Удаление дочерней — правка главной, с перечнем.
     #[test]
     fn a_detail_follows_the_shared_records_of_its_master() {
-        let access = closed_objects(&[("deal", A, false), ("deal", B, true)]);
-        let via_master = |condition: String| format!("(t.\"deal_id\" IN (SELECT t.id FROM crm.\"deal\" t WHERE {condition}))");
-        assert_eq!(access.condition("line", Action::Read), via_master(literal(&[A, B])));
-        assert_eq!(access.condition("line", Action::Edit), via_master(literal(&[B])));
-        // Удаление дочерней — правка главной, с перечнем.
-        assert_eq!(access.condition("line", Action::Delete), via_master(literal(&[B])));
-        assert_eq!(access.own_condition("line", Action::Read), via_master(OWNED.to_string()));
-        assert_eq!(access.own_condition("line", Action::Edit), via_master(OWNED.to_string()));
+        let access = closed_objects();
+        let many = |edit: &str| format!("(t.\"deal_id\" IN (SELECT m1.id FROM crm.\"deal\" m1 WHERE {}))", set("m1", edit));
+        assert_eq!(access.condition("line", Action::Read), many(""));
+        assert_eq!(access.condition("line", Action::Delete), many(" AND s.can_edit"));
+        let one = |alias: &str, m: &str, condition: String| {
+            format!("(EXISTS (SELECT 1 FROM crm.\"deal\" {m} WHERE {m}.id = {alias}.\"deal_id\" AND {condition}))")
+        };
+        assert_eq!(access.row_condition("line", Action::Edit), one("t", "m1", row("m1", " AND s.can_edit")));
+        assert_eq!(access.own_condition("line", Action::Edit), one("t", "m1", owned("m1")));
+        assert_eq!(
+            access.row_condition("part", Action::Read),
+            format!(
+                "(EXISTS (SELECT 1 FROM crm.\"line\" m1 WHERE m1.id = t.\"line_id\" AND {}))",
+                one("m1", "m2", row("m2", ""))
+            )
+        );
+    }
+
+    /// Id не из одних ASCII-букв и цифр в текст запроса не попадает и ничего не открывает.
+    #[test]
+    fn a_strange_id_does_not_get_into_the_query() {
+        let ids = ["005A", "x'); DROP TABLE x; --", "", "00Ä", "0 1", "0\"1", "0,1", "005B"].map(String::from);
+        assert_eq!(id_array(&ids), "'{005A,005B}'::text[]");
+        assert_eq!(id_array(&[]), "'{}'::text[]");
     }
 }
 

@@ -501,7 +501,7 @@ async fn find_by_key(conn: &mut PgConnection, ctx: &Context<'_>, key: &str, valu
         Value::String(text) => text.clone(),
         other => other.to_string(),
     };
-    let readable = access.condition(&obj.name, Action::Read);
+    let readable = access.row_condition(&obj.name, Action::Read);
     let sql = format!(
         "SELECT t.id::text, t.is_deleted, coalesce(({readable}) AND CASE
                     WHEN t.is_deleted THEN {} AND NOT EXISTS (SELECT 1 FROM crm.cascade_delete x WHERE x.record_id = t.id)
@@ -509,8 +509,8 @@ async fn find_by_key(conn: &mut PgConnection, ctx: &Context<'_>, key: &str, valu
            FROM {} t WHERE {} LIMIT 1",
         // Как в самой корзине (`recycle_bin.rs`): записи, которые пользователь вправе удалить,
         // кроме ушедших вслед за главной — их по отдельности ни видно, ни вернуть.
-        access.condition(&obj.name, Action::Delete),
-        access.condition(&obj.name, Action::Edit),
+        access.row_condition(&obj.name, Action::Delete),
+        access.row_condition(&obj.name, Action::Edit),
         obj.table(),
         key_matches(key, &field.field_type, 1)
     );
@@ -803,7 +803,7 @@ async fn resolve_reference(
         let sql = format!(
             "SELECT EXISTS (SELECT 1 FROM crm.{} t WHERE t.id = $1 AND NOT t.is_deleted AND {})",
             quote_ident(target),
-            ctx.access.condition(target, Action::Read)
+            ctx.access.row_condition(target, Action::Read)
         );
         let exists: bool = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(text).fetch_one(&mut *conn).await?;
         if exists {

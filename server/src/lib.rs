@@ -105,6 +105,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/users/{id}/access", get(user_roles::object_rights))
         .route("/api/users/{id}/access/{object}", get(user_roles::field_rights))
         .route("/api/users/{id}/shares", get(shares::of_user))
+        .route("/api/roles/{id}/shares", get(shares::of_role))
         .route("/api/users/{id}/roles/{role_id}", put(user_roles::put).delete(user_roles::delete))
         .route("/api/roles/{id}/users", get(user_roles::list_users))
         .layer(axum::middleware::from_fn(auth::reject_cross_site))

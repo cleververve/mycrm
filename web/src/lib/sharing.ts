@@ -12,6 +12,7 @@ import type {
 } from '../api';
 import { ROLE_OBJECT, USER_OBJECT } from './access';
 import type { RowShape } from './assignments';
+import { isOwnerField } from './schema';
 
 // Ручное расшаривание записи (docs/record-sharing.md): перечень пользователей и ролей, которым
 // запись открыта, на карточке записи.
@@ -139,7 +140,7 @@ export function sharedByName(share: Pick<RecordShare, 'created_by_id' | 'created
 }
 
 // Обзор ручного доступа для администратора (MC-18): только чтение — что открыто пользователю
-// (карточка пользователя) и все перечни записей объекта (настройка объекта).
+// (карточка пользователя), что открыто роли (карточка роли) и все перечни записей объекта (настройка объекта).
 
 /** Подпись уровня доступа — та же, что в выборе панели «Sharing». */
 export function accessLabel(access: ShareAccess): string {
@@ -207,6 +208,13 @@ export const NO_USER_SHARES = 'No records are shared with this user.';
 export const SUBORDINATES_HINT =
   'Records shared with people who report to this user are open to this user too and are not listed here.';
 
+/** Что показывает обзор роли, когда ей ничего не открыто. */
+export const NO_ROLE_SHARES = 'No records are shared with this role.';
+
+/** Под обзором роли: кому это даёт доступ и что станет с ним вместе с ролью. */
+export const ROLE_SHARES_HINT =
+  'Open to every user with this role and to their managers. Deleting the role permanently removes this access.';
+
 /** Что показывает обзор объекта, когда ни одна запись не открыта вручную (`objectLabel` — подпись объекта). */
 export function noObjectShares(objectLabel: string): string {
   return `No ${objectLabel} records are shared manually.`;
@@ -226,6 +234,6 @@ export function readWriteHint(sharing: Sharing | 'master', objectLabel: string):
 export function hasObjectShares(describe: Pick<ObjectDescribe, 'sharing' | 'fields'>): boolean {
   return (
     describe.sharing !== 'master' &&
-    describe.fields.some((f) => f.name === 'owner_id' && f.references === 'app_user')
+    describe.fields.some(isOwnerField)
   );
 }
