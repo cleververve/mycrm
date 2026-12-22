@@ -29,17 +29,12 @@ import type {
   SectionBlock,
   TabContentBlock,
   TabsBlock,
-} from "../api";
-import { filterKey, filterRecordIds } from "./filters";
-import {
-  HISTORY_TITLE,
-  newHistoryBlock,
-  storedHistory,
-  tracksHistory,
-} from "./history";
-import { defaultLayout, shownSection, type ShownSection } from "./layouts";
-import { listKey, standardLists, storedList } from "./relatedLists";
-import { matchesFilter, type VisibilityContext } from "./visibility";
+} from '../api';
+import { filterKey, filterRecordIds } from './filters';
+import { HISTORY_TITLE, newHistoryBlock, storedHistory, tracksHistory } from './history';
+import { defaultLayout, shownSection, type ShownSection } from './layouts';
+import { listKey, standardLists, storedList } from './relatedLists';
+import { matchesFilter, type VisibilityContext } from './visibility';
 
 // --- Шаблоны и области ------------------------------------------------------------
 
@@ -51,42 +46,38 @@ export interface TemplateInfo {
 
 /** Шаблоны раскладки в порядке выбора. */
 export const TEMPLATES: TemplateInfo[] = [
-  { value: "one_column", label: "One column", regions: ["main"] },
-  { value: "main_side", label: "Main and side", regions: ["main", "side"] },
+  { value: 'one_column', label: 'One column', regions: ['main'] },
+  { value: 'main_side', label: 'Main and side', regions: ['main', 'side'] },
   {
-    value: "header_main_side",
-    label: "Header, main and side",
-    regions: ["header", "main", "side"],
+    value: 'header_main_side',
+    label: 'Header, main and side',
+    regions: ['header', 'main', 'side'],
   },
   {
-    value: "header_two_columns",
-    label: "Header and two equal columns",
-    regions: ["header", "main", "side"],
+    value: 'header_two_columns',
+    label: 'Header and two equal columns',
+    regions: ['header', 'main', 'side'],
   },
 ];
 
 export const REGION_LABELS: Record<PageRegion, string> = {
-  header: "Header",
-  main: "Main",
-  side: "Side",
+  header: 'Header',
+  main: 'Main',
+  side: 'Side',
 };
 
 /** Порядок областей при обходе и на узком экране. */
-const REGION_ORDER: PageRegion[] = ["header", "main", "side"];
+const REGION_ORDER: PageRegion[] = ['header', 'main', 'side'];
 
 /** Области шаблона в порядке обхода. */
 export function templateRegions(template: PageTemplate): PageRegion[] {
-  return TEMPLATES.find((t) => t.value === template)?.regions ?? ["main"];
+  return TEMPLATES.find((t) => t.value === template)?.regions ?? ['main'];
 }
 
-export const templateLabel = (template: PageTemplate) =>
-  TEMPLATES.find((t) => t.value === template)?.label ?? template;
+export const templateLabel = (template: PageTemplate) => TEMPLATES.find((t) => t.value === template)?.label ?? template;
 
 /** Блоки области; отсутствующая область пуста. */
-export const regionBlocks = (
-  page: RecordPageLayout,
-  region: PageRegion,
-): PageBlock[] => page.regions[region] ?? [];
+export const regionBlocks = (page: RecordPageLayout, region: PageRegion): PageBlock[] => page.regions[region] ?? [];
 
 // --- Пределы, как у сервера -----------------------------------------------------------
 
@@ -103,12 +94,12 @@ const TAB_ID_LENGTH = 40;
 // --- Стандартная страница ---------------------------------------------------------------
 
 export const asSectionBlock = (section: LayoutSection): SectionBlock => ({
-  type: "section",
+  type: 'section',
   ...section,
 });
 
 export const asListBlock = (item: RelatedListItem): RelatedListBlock => ({
-  type: "related_list",
+  type: 'related_list',
   ...item,
 });
 
@@ -120,14 +111,11 @@ export const asListBlock = (item: RelatedListItem): RelatedListBlock => ({
  * вкладке Related, а без неё — в конце `main`, как его ставит на сохранённую
  * форму сервер (`crm.set_field_history`). `usersPanel` — см. `standardLists`.
  */
-export function standardPage(
-  describe: ObjectDescribe,
-  usersPanel = false,
-): RecordPageLayout {
+export function standardPage(describe: ObjectDescribe, usersPanel = false): RecordPageLayout {
   const tabs: PageTab[] = [
     {
-      id: "details",
-      label: "Details",
+      id: 'details',
+      label: 'Details',
       visibility: null,
       blocks: defaultLayout(describe).sections.map(asSectionBlock),
     },
@@ -136,14 +124,14 @@ export function standardPage(
   const history = tracksHistory(describe.fields) ? [newHistoryBlock()] : [];
   if (lists.length > 0)
     tabs.push({
-      id: "related",
-      label: "Related",
+      id: 'related',
+      label: 'Related',
       visibility: null,
       blocks: [...lists.map(asListBlock), ...history],
     });
-  const main: PageBlock[] = [{ type: "tabs", default: "details", tabs }];
+  const main: PageBlock[] = [{ type: 'tabs', default: 'details', tabs }];
   return {
-    template: "one_column",
+    template: 'one_column',
     regions: { main: lists.length > 0 ? main : [...main, ...history] },
   };
 }
@@ -177,7 +165,7 @@ export interface PlacedBlock {
 export function pageContent(page: RecordPageLayout): PlacedBlock[] {
   return REGION_ORDER.flatMap((region) =>
     regionBlocks(page, region).flatMap((block, index): PlacedBlock[] =>
-      block.type === "tabs"
+      block.type === 'tabs'
         ? block.tabs.flatMap((tab, t) =>
             tab.blocks.map((inner, i) => ({
               block: inner,
@@ -193,22 +181,16 @@ export function pageContent(page: RecordPageLayout): PlacedBlock[] {
 
 /** Секции страницы в порядке обхода: номер в этом списке — номер секции на странице. */
 export function pageSections(page: RecordPageLayout): SectionBlock[] {
-  return pageContent(page).flatMap(({ block }) =>
-    block.type === "section" ? [block] : [],
-  );
+  return pageContent(page).flatMap(({ block }) => (block.type === 'section' ? [block] : []));
 }
 
 export function pageLists(page: RecordPageLayout): RelatedListBlock[] {
-  return pageContent(page).flatMap(({ block }) =>
-    block.type === "related_list" ? [block] : [],
-  );
+  return pageContent(page).flatMap(({ block }) => (block.type === 'related_list' ? [block] : []));
 }
 
 /** Блоки History страницы; сохранить можно не больше одного. */
 export function pageHistory(page: RecordPageLayout): HistoryBlock[] {
-  return pageContent(page).flatMap(({ block }) =>
-    block.type === "history" ? [block] : [],
-  );
+  return pageContent(page).flatMap(({ block }) => (block.type === 'history' ? [block] : []));
 }
 
 /**
@@ -218,60 +200,49 @@ export function pageHistory(page: RecordPageLayout): HistoryBlock[] {
 export const canAddHistory = (page: RecordPageLayout) => pageHistory(page).length === 0;
 
 export function pageTabSets(page: RecordPageLayout): TabsBlock[] {
-  return REGION_ORDER.flatMap((region) =>
-    regionBlocks(page, region).filter((b): b is TabsBlock => b.type === "tabs"),
-  );
+  return REGION_ORDER.flatMap((region) => regionBlocks(page, region).filter((b): b is TabsBlock => b.type === 'tabs'));
 }
 
-export const pageTabs = (page: RecordPageLayout): PageTab[] =>
-  pageTabSets(page).flatMap((set) => set.tabs);
+export const pageTabs = (page: RecordPageLayout): PageTab[] => pageTabSets(page).flatMap((set) => set.tabs);
 
 /** Секции страницы в том виде, в каком их правит `lib/layouts.ts`. */
-export const pageLayout = (
-  page: RecordPageLayout,
-): { sections: SectionBlock[] } => ({ sections: pageSections(page) });
+export const pageLayout = (page: RecordPageLayout): { sections: SectionBlock[] } => ({ sections: pageSections(page) });
 
 /** Страница, в которой каждая секция, каждый список и история заменены по `change`; `null` — убрать. */
 function mapContent(
   page: RecordPageLayout,
   change: (block: TabContentBlock) => TabContentBlock | null,
 ): RecordPageLayout {
-  const each = (blocks: TabContentBlock[]) =>
-    blocks.flatMap((b) => change(b) ?? []);
-  const regions: RecordPageLayout["regions"] = {};
+  const each = (blocks: TabContentBlock[]) => blocks.flatMap((b) => change(b) ?? []);
+  const regions: RecordPageLayout['regions'] = {};
   for (const region of Object.keys(page.regions) as PageRegion[]) {
-    regions[region] = regionBlocks(page, region).flatMap(
-      (block): PageBlock[] => {
-        if (block.type !== "tabs") {
-          const next = change(block);
-          return next ? [next] : [];
-        }
-        return [
-          {
-            ...block,
-            tabs: block.tabs.map((tab) => ({
-              ...tab,
-              blocks: each(tab.blocks),
-            })),
-          },
-        ];
-      },
-    );
+    regions[region] = regionBlocks(page, region).flatMap((block): PageBlock[] => {
+      if (block.type !== 'tabs') {
+        const next = change(block);
+        return next ? [next] : [];
+      }
+      return [
+        {
+          ...block,
+          tabs: block.tabs.map((tab) => ({
+            ...tab,
+            blocks: each(tab.blocks),
+          })),
+        },
+      ];
+    });
   }
   return { ...page, regions };
 }
 
 /** Ставит секции на места секций страницы в порядке обхода: результат правки `lib/layouts.ts`. */
-export function withSections(
-  page: RecordPageLayout,
-  sections: LayoutSection[],
-): RecordPageLayout {
+export function withSections(page: RecordPageLayout, sections: LayoutSection[]): RecordPageLayout {
   let at = 0;
   return mapContent(page, (block) => {
-    if (block.type !== "section") return block;
+    if (block.type !== 'section') return block;
     const next = sections[at];
     at += 1;
-    return next ? { ...next, type: "section" } : block;
+    return next ? { ...next, type: 'section' } : block;
   });
 }
 
@@ -287,25 +258,21 @@ export function editSections(
 
 /** Убирает пустые вкладки и пустые наборы; `default` на убранную вкладку — `null`. */
 function withoutEmptyTabs(page: RecordPageLayout): RecordPageLayout {
-  const regions: RecordPageLayout["regions"] = {};
+  const regions: RecordPageLayout['regions'] = {};
   for (const region of Object.keys(page.regions) as PageRegion[]) {
-    regions[region] = regionBlocks(page, region).flatMap(
-      (block): PageBlock[] => {
-        if (block.type !== "tabs") return [block];
-        const tabs = block.tabs.filter((tab) => tab.blocks.length > 0);
-        if (tabs.length === 0) return [];
-        if (tabs.length === block.tabs.length) return [block];
-        return [
-          {
-            ...block,
-            tabs,
-            default: tabs.some((t) => t.id === block.default)
-              ? block.default
-              : null,
-          },
-        ];
-      },
-    );
+    regions[region] = regionBlocks(page, region).flatMap((block): PageBlock[] => {
+      if (block.type !== 'tabs') return [block];
+      const tabs = block.tabs.filter((tab) => tab.blocks.length > 0);
+      if (tabs.length === 0) return [];
+      if (tabs.length === block.tabs.length) return [block];
+      return [
+        {
+          ...block,
+          tabs,
+          default: tabs.some((t) => t.id === block.default) ? block.default : null,
+        },
+      ];
+    });
   }
   return { ...page, regions };
 }
@@ -315,16 +282,12 @@ function withoutEmptyTabs(page: RecordPageLayout): RecordPageLayout {
  * нет или которые не видны; вкладки и наборы, оставшиеся от этого пустыми, уходят.
  * History остаётся и тогда, когда полей с историей больше нет: прежняя история видна.
  */
-export function withoutUnknown(
-  page: RecordPageLayout,
-  describe: ObjectDescribe,
-): RecordPageLayout {
+export function withoutUnknown(page: RecordPageLayout, describe: ObjectDescribe): RecordPageLayout {
   const fields = new Set(describe.fields.map((f) => f.name));
   const relationships = new Set(describe.child_relationships.map(listKey));
   const known = mapContent(page, (block) => {
-    if (block.type === "related_list")
-      return relationships.has(listKey(block)) ? block : null;
-    if (block.type === "history") return block;
+    if (block.type === 'related_list') return relationships.has(listKey(block)) ? block : null;
+    if (block.type === 'history') return block;
     return {
       ...block,
       fields: block.fields.filter((f) => fields.has(f.field)),
@@ -336,9 +299,9 @@ export function withoutUnknown(
 // --- Показ ------------------------------------------------------------------------------
 
 export type ShownContent =
-  | { type: "section"; section: ShownSection }
-  | { type: "related_list"; list: RelatedListBlock }
-  | { type: "history"; history: HistoryBlock };
+  | { type: 'section'; section: ShownSection }
+  | { type: 'related_list'; list: RelatedListBlock }
+  | { type: 'history'; history: HistoryBlock };
 
 export interface ShownTab {
   id: string;
@@ -348,7 +311,7 @@ export interface ShownTab {
 
 /** Набор вкладок, готовый к показу: только видимые вкладки. */
 export interface ShownTabs {
-  type: "tabs";
+  type: 'tabs';
   /** Номер набора на странице в порядке обхода: не меняется, когда соседние прячутся. */
   index: number;
   default: string | null;
@@ -383,39 +346,27 @@ export function shownPage(
   context: VisibilityContext,
   options: ShowOptions = {},
 ): ShownRegion[] {
-  const visible = (filter: ListFilter | null) =>
-    matchesFilter(filter, record, describe.fields, context);
+  const visible = (filter: ListFilter | null) => matchesFilter(filter, record, describe.fields, context);
   const withLists = options.lists ?? true;
   let sectionIndex = 0;
   let setIndex = 0;
   const content = (block: TabContentBlock): ShownContent[] => {
-    if (block.type === "related_list") {
-      return withLists && visible(block.visibility)
-        ? [{ type: "related_list", list: block }]
-        : [];
+    if (block.type === 'related_list') {
+      return withLists && visible(block.visibility) ? [{ type: 'related_list', list: block }] : [];
     }
-    if (block.type === "history") {
-      return withLists && visible(block.visibility)
-        ? [{ type: "history", history: block }]
-        : [];
+    if (block.type === 'history') {
+      return withLists && visible(block.visibility) ? [{ type: 'history', history: block }] : [];
     }
-    const section = shownSection(
-      block,
-      sectionIndex,
-      describe,
-      record,
-      context,
-      options.fields,
-    );
+    const section = shownSection(block, sectionIndex, describe, record, context, options.fields);
     sectionIndex += 1;
-    return section ? [{ type: "section", section }] : [];
+    return section ? [{ type: 'section', section }] : [];
   };
   const regions = templateRegions(page.template);
   // Номера считаются по всей странице, как при обходе, а показываются только области шаблона.
   return REGION_ORDER.map((region): ShownRegion => ({
     region,
     blocks: regionBlocks(page, region).flatMap((block): ShownBlock[] => {
-      if (block.type !== "tabs") return content(block);
+      if (block.type !== 'tabs') return content(block);
       const index = setIndex;
       setIndex += 1;
       // Секции невидимых вкладок тоже получают номер: номера не зависят от записи.
@@ -423,13 +374,9 @@ export function shownPage(
         const blocks = tab.blocks.flatMap(content);
         // Без списков (правка, создание) вкладка, где показать нечего, не нужна: править в ней нечего.
         if (!withLists && blocks.length === 0) return [];
-        return visible(tab.visibility)
-          ? [{ id: tab.id, label: tab.label, blocks }]
-          : [];
+        return visible(tab.visibility) ? [{ id: tab.id, label: tab.label, blocks }] : [];
       });
-      return tabs.length > 0
-        ? [{ type: "tabs", index, default: block.default, tabs }]
-        : [];
+      return tabs.length > 0 ? [{ type: 'tabs', index, default: block.default, tabs }] : [];
     }),
   })).filter((r) => regions.includes(r.region) && r.blocks.length > 0);
 }
@@ -438,10 +385,10 @@ export function shownPage(
 
 /** Id вкладок из параметра адреса `?tab=a,b`. */
 export function parseTabParam(value: string | null): string[] {
-  return (value ?? "")
-    .split(",")
+  return (value ?? '')
+    .split(',')
     .map((id) => id.trim())
-    .filter((id) => id !== "");
+    .filter((id) => id !== '');
 }
 
 /**
@@ -455,9 +402,7 @@ export function activeTab(
 ): string | null {
   const shown = set.tabs.filter(visible);
   const chosen =
-    shown.find((tab) => requested.includes(tab.id)) ??
-    shown.find((tab) => tab.id === set.default) ??
-    shown[0];
+    shown.find((tab) => requested.includes(tab.id)) ?? shown.find((tab) => tab.id === set.default) ?? shown[0];
   return chosen?.id ?? null;
 }
 
@@ -465,13 +410,9 @@ export function activeTab(
  * Параметр `tab` после выбора вкладки `id` набора `set`: id других вкладок
  * этого набора из него уходят, вкладки других наборов остаются.
  */
-export function withTab(
-  requested: readonly string[],
-  set: { tabs: { id: string }[] },
-  id: string,
-): string {
+export function withTab(requested: readonly string[], set: { tabs: { id: string }[] }, id: string): string {
   const own = new Set(set.tabs.map((tab) => tab.id));
-  return [...requested.filter((other) => !own.has(other)), id].join(",");
+  return [...requested.filter((other) => !own.has(other)), id].join(',');
 }
 
 /**
@@ -494,22 +435,18 @@ export function selectedTabParam(
  * набора по порядку, `current` — вкладка, на которой фокус. `null` — клавиша не
  * про вкладки (или вкладок нет).
  */
-export function tabForKey(
-  ids: readonly string[],
-  current: string,
-  key: string,
-): string | null {
+export function tabForKey(ids: readonly string[], current: string, key: string): string | null {
   const count = ids.length;
   if (count === 0) return null;
   const at = ids.indexOf(current);
   switch (key) {
-    case "ArrowRight":
+    case 'ArrowRight':
       return ids[at < 0 ? 0 : (at + 1) % count] ?? null;
-    case "ArrowLeft":
+    case 'ArrowLeft':
       return ids[at < 0 ? count - 1 : (at - 1 + count) % count] ?? null;
-    case "Home":
+    case 'Home':
       return ids[0] ?? null;
-    case "End":
+    case 'End':
       return ids[count - 1] ?? null;
     default:
       return null;
@@ -521,10 +458,7 @@ export function tabForKey(
  * и открытые сейчас (`opened`). Списки на них загружены и показываются из памяти.
  * Нового нет — возвращается тот же `kept`: по ссылке видно, что менять нечего.
  */
-export function withOpenedTabs(
-  kept: ReadonlySet<string>,
-  opened: Iterable<string | null>,
-): ReadonlySet<string> {
+export function withOpenedTabs(kept: ReadonlySet<string>, opened: Iterable<string | null>): ReadonlySet<string> {
   let next: Set<string> | null = null;
   for (const id of opened) {
     if (id === null || kept.has(id) || next?.has(id)) continue;
@@ -542,17 +476,14 @@ export function withOpenedTabs(
 export function tabErrors(
   page: RecordPageLayout,
   errors: readonly string[],
-  fieldsOf: (section: SectionBlock, index: number) => readonly string[] = (s) =>
-    s.fields.map((f) => f.field),
+  fieldsOf: (section: SectionBlock, index: number) => readonly string[] = (s) => s.fields.map((f) => f.field),
 ): Map<string, number> {
   const wrong = new Set(errors);
   const counts = new Map<string, number>();
   let index = 0;
   for (const { block, tab } of pageContent(page)) {
-    if (block.type !== "section") continue;
-    const count = fieldsOf(block, index).filter((name) =>
-      wrong.has(name),
-    ).length;
+    if (block.type !== 'section') continue;
+    const count = fieldsOf(block, index).filter((name) => wrong.has(name)).length;
     index += 1;
     if (tab && count > 0) counts.set(tab.id, (counts.get(tab.id) ?? 0) + count);
   }
@@ -569,16 +500,14 @@ export function tabId(label: string, taken: Iterable<string>): string {
   const used = new Set(taken);
   const base =
     label
-      .normalize("NFKD")
-      .replace(/[̀-ͯ]/g, "")
+      .normalize('NFKD')
+      .replace(/[̀-ͯ]/g, '')
       .toLowerCase()
-      .replace(/[^a-z0-9_]+/g, "-")
-      .replace(/^[-_]+|[-_]+$/g, "") || "tab";
+      .replace(/[^a-z0-9_]+/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '') || 'tab';
   for (let n = 1; ; n += 1) {
-    const suffix = n === 1 ? "" : `-${n}`;
-    const id =
-      base.slice(0, TAB_ID_LENGTH - suffix.length).replace(/[-_]+$/, "") +
-      suffix;
+    const suffix = n === 1 ? '' : `-${n}`;
+    const id = base.slice(0, TAB_ID_LENGTH - suffix.length).replace(/[-_]+$/, '') + suffix;
     if (!used.has(id)) return id;
   }
 }
@@ -586,47 +515,31 @@ export function tabId(label: string, taken: Iterable<string>): string {
 // --- Правка страницы ----------------------------------------------------------------
 
 /** Контейнер одной строкой — для значений списка «Переместить в…». */
-export const containerKey = (c: Container) =>
-  c.set === undefined ? c.region : `${c.region}/${c.set}/${c.tab ?? 0}`;
+export const containerKey = (c: Container) => (c.set === undefined ? c.region : `${c.region}/${c.set}/${c.tab ?? 0}`);
 
 export function parseContainerKey(key: string): Container | null {
-  const [region, set, tab] = key.split("/");
-  if (region !== "header" && region !== "main" && region !== "side")
-    return null;
+  const [region, set, tab] = key.split('/');
+  if (region !== 'header' && region !== 'main' && region !== 'side') return null;
   if (set === undefined) return { region };
   return { region, set: Number(set), tab: Number(tab) };
 }
 
-export const sameContainer = (a: Container, b: Container) =>
-  containerKey(a) === containerKey(b);
+export const sameContainer = (a: Container, b: Container) => containerKey(a) === containerKey(b);
 
 /** Набор вкладок, в котором стоит контейнер-вкладка. */
-function tabSet(
-  page: RecordPageLayout,
-  region: PageRegion,
-  set: number,
-): TabsBlock | undefined {
+function tabSet(page: RecordPageLayout, region: PageRegion, set: number): TabsBlock | undefined {
   const block = regionBlocks(page, region)[set];
-  return block?.type === "tabs" ? block : undefined;
+  return block?.type === 'tabs' ? block : undefined;
 }
 
 /** Блоки контейнера; `undefined` — такого контейнера нет. */
-export function containerBlocks(
-  page: RecordPageLayout,
-  c: Container,
-): PageBlock[] | undefined {
+export function containerBlocks(page: RecordPageLayout, c: Container): PageBlock[] | undefined {
   if (c.set === undefined)
-    return templateRegions(page.template).includes(c.region)
-      ? regionBlocks(page, c.region)
-      : undefined;
+    return templateRegions(page.template).includes(c.region) ? regionBlocks(page, c.region) : undefined;
   return tabSet(page, c.region, c.set)?.tabs[c.tab ?? 0]?.blocks;
 }
 
-function replaceRegion(
-  page: RecordPageLayout,
-  region: PageRegion,
-  blocks: PageBlock[],
-): RecordPageLayout {
+function replaceRegion(page: RecordPageLayout, region: PageRegion, blocks: PageBlock[]): RecordPageLayout {
   return { ...page, regions: { ...page.regions, [region]: blocks } };
 }
 
@@ -646,30 +559,19 @@ function mapTabSet(
 }
 
 /** Заменяет блоки контейнера. Набор вкладок во вкладку не встаёт: тогда страница прежняя. */
-function setContainerBlocks(
-  page: RecordPageLayout,
-  c: Container,
-  blocks: PageBlock[],
-): RecordPageLayout {
+function setContainerBlocks(page: RecordPageLayout, c: Container, blocks: PageBlock[]): RecordPageLayout {
   if (containerBlocks(page, c) === undefined) return page;
   if (c.set === undefined) return replaceRegion(page, c.region, blocks);
-  const content = blocks.filter((b): b is TabContentBlock => b.type !== "tabs");
+  const content = blocks.filter((b): b is TabContentBlock => b.type !== 'tabs');
   if (content.length !== blocks.length) return page;
   return mapTabSet(page, c.region, c.set, (set) => ({
     ...set,
-    tabs: set.tabs.map((tab, i) =>
-      i === (c.tab ?? 0) ? { ...tab, blocks: content } : tab,
-    ),
+    tabs: set.tabs.map((tab, i) => (i === (c.tab ?? 0) ? { ...tab, blocks: content } : tab)),
   }));
 }
 
 /** Ставит блок в контейнер: на место `at` либо в конец. */
-export function insertBlock(
-  page: RecordPageLayout,
-  c: Container,
-  block: PageBlock,
-  at?: number,
-): RecordPageLayout {
+export function insertBlock(page: RecordPageLayout, c: Container, block: PageBlock, at?: number): RecordPageLayout {
   const blocks = containerBlocks(page, c);
   if (!blocks) return page;
   const next = [...blocks];
@@ -678,12 +580,7 @@ export function insertBlock(
 }
 
 /** Сдвигает блок на `delta` мест внутри контейнера; за край не уходит. */
-export function moveBlock(
-  page: RecordPageLayout,
-  c: Container,
-  index: number,
-  delta: number,
-): RecordPageLayout {
+export function moveBlock(page: RecordPageLayout, c: Container, index: number, delta: number): RecordPageLayout {
   const blocks = containerBlocks(page, c);
   const moved = blocks?.[index];
   const other = blocks?.[index + delta];
@@ -695,11 +592,7 @@ export function moveBlock(
 }
 
 /** Убирает блок: поля его секций и его списки уходят со страницы. */
-export function removeBlock(
-  page: RecordPageLayout,
-  c: Container,
-  index: number,
-): RecordPageLayout {
+export function removeBlock(page: RecordPageLayout, c: Container, index: number): RecordPageLayout {
   const blocks = containerBlocks(page, c);
   if (!blocks?.[index]) return page;
   return setContainerBlocks(
@@ -731,28 +624,21 @@ export function patchBlock(
  * в область. Сначала блок встаёт на новое место, потом уходит со старого:
  * вставка в конец области или во вкладку не сдвигает места, по которым найден старый.
  */
-export function moveBlockTo(
-  page: RecordPageLayout,
-  from: Container,
-  index: number,
-  to: Container,
-): RecordPageLayout {
+export function moveBlockTo(page: RecordPageLayout, from: Container, index: number, to: Container): RecordPageLayout {
   const block = containerBlocks(page, from)?.[index];
   if (!block || sameContainer(from, to)) return page;
-  if (block.type === "tabs" && to.set !== undefined) return page;
+  if (block.type === 'tabs' && to.set !== undefined) return page;
   const inserted = insertBlock(page, to, block);
   if (inserted === page) return page;
   return removeBlock(inserted, from, index);
 }
 
 /** Куда можно перенести блоки: области шаблона и вкладки всех наборов, с подписями. */
-export function pageContainers(
-  page: RecordPageLayout,
-): { container: Container; label: string }[] {
+export function pageContainers(page: RecordPageLayout): { container: Container; label: string }[] {
   return templateRegions(page.template).flatMap((region) => [
     { container: { region }, label: REGION_LABELS[region] },
     ...regionBlocks(page, region).flatMap((block, set) =>
-      block.type === "tabs"
+      block.type === 'tabs'
         ? block.tabs.map((tab, t) => ({
             container: { region, set, tab: t },
             label: `${REGION_LABELS[region]} › ${tab.label.trim() || `Tab ${t + 1}`}`,
@@ -765,9 +651,8 @@ export function pageContainers(
 /** Подпись новой вкладки, которой в наборе ещё нет. */
 function newTabLabel(set: TabsBlock): string {
   const taken = new Set(set.tabs.map((t) => t.label.trim().toLowerCase()));
-  let label = "New Tab";
-  for (let n = 2; taken.has(label.toLowerCase()); n += 1)
-    label = `New Tab ${n}`;
+  let label = 'New Tab';
+  for (let n = 2; taken.has(label.toLowerCase()); n += 1) label = `New Tab ${n}`;
   return label;
 }
 
@@ -796,15 +681,11 @@ function newTab(page: RecordPageLayout, label: string): PageTab {
 
 /** Новый набор с одной пустой вкладкой: блоки в неё добавляет администратор. */
 export function newTabSet(page: RecordPageLayout): TabsBlock {
-  return { type: "tabs", default: null, tabs: [newTab(page, "New Tab")] };
+  return { type: 'tabs', default: null, tabs: [newTab(page, 'New Tab')] };
 }
 
 /** Добавляет в набор пустую вкладку в конец. */
-export function addTab(
-  page: RecordPageLayout,
-  region: PageRegion,
-  set: number,
-): RecordPageLayout {
+export function addTab(page: RecordPageLayout, region: PageRegion, set: number): RecordPageLayout {
   const block = tabSet(page, region, set);
   if (!block || block.tabs.length >= MAX_TABS) return page;
   const tab = newTab(page, newTabLabel(block));
@@ -834,8 +715,7 @@ export function renameTab(
   const others = pageTabs(page)
     .filter((t) => t !== tab)
     .map((t) => t.id);
-  const id =
-    fixed.has(tab.id) && !isAdded(tab) ? tab.id : tabId(label, others);
+  const id = fixed.has(tab.id) && !isAdded(tab) ? tab.id : tabId(label, others);
   return mapTabSet(page, region, set, (s) => ({
     ...s,
     default: s.default === tab.id ? id : s.default,
@@ -883,9 +763,7 @@ export function moveTab(
   if (!moved || !other) return page;
   return mapTabSet(page, region, set, (s) => ({
     ...s,
-    tabs: s.tabs.map((t, i) =>
-      i === index ? other : i === index + delta ? moved : t,
-    ),
+    tabs: s.tabs.map((t, i) => (i === index ? other : i === index + delta ? moved : t)),
   }));
 }
 
@@ -895,12 +773,7 @@ export function moveTab(
  * страницы не меняется. Соседней нет — блоки встают в область на место набора,
  * а сам набор уходит. `default` на убранную вкладку становится `null`.
  */
-export function removeTab(
-  page: RecordPageLayout,
-  region: PageRegion,
-  set: number,
-  index: number,
-): RecordPageLayout {
+export function removeTab(page: RecordPageLayout, region: PageRegion, set: number, index: number): RecordPageLayout {
   const block = tabSet(page, region, set);
   const tab = block?.tabs[index];
   if (!block || !tab) return page;
@@ -916,10 +789,7 @@ export function removeTab(
     return [
       {
         ...t,
-        blocks:
-          neighbour < index
-            ? [...t.blocks, ...tab.blocks]
-            : [...tab.blocks, ...t.blocks],
+        blocks: neighbour < index ? [...t.blocks, ...tab.blocks] : [...tab.blocks, ...t.blocks],
       },
     ];
   });
@@ -939,10 +809,8 @@ export function changeTemplate(
   template: PageTemplate,
 ): { page: RecordPageLayout; moved: number } {
   const regions = templateRegions(template);
-  const gone = REGION_ORDER.filter((r) => !regions.includes(r)).flatMap((r) =>
-    regionBlocks(page, r),
-  );
-  const next: RecordPageLayout["regions"] = {};
+  const gone = REGION_ORDER.filter((r) => !regions.includes(r)).flatMap((r) => regionBlocks(page, r));
+  const next: RecordPageLayout['regions'] = {};
   for (const region of regions) next[region] = regionBlocks(page, region);
   next.main = [...(next.main ?? []), ...gone];
   return { page: { template, regions: next }, moved: gone.length };
@@ -964,29 +832,24 @@ export function pageProblem(page: RecordPageLayout): string | null {
     }
   }
   const top = REGION_ORDER.flatMap((region) => regionBlocks(page, region));
-  if (top.length === 0)
-    return "The form needs at least one block: a section, a related list or a tab set";
+  if (top.length === 0) return 'The form needs at least one block: a section, a related list or a tab set';
 
   const sets = pageTabSets(page);
-  if (sets.length > MAX_TAB_SETS)
-    return `A form has at most ${MAX_TAB_SETS} tab sets`;
+  if (sets.length > MAX_TAB_SETS) return `A form has at most ${MAX_TAB_SETS} tab sets`;
   const ids = new Set<string>();
   let tabNumber = 0;
   for (const [s, set] of sets.entries()) {
     if (set.tabs.length === 0) return `Tab set ${s + 1} needs at least one tab`;
-    if (set.tabs.length > MAX_TABS)
-      return `Tab set ${s + 1} has more than ${MAX_TABS} tabs`;
+    if (set.tabs.length > MAX_TABS) return `Tab set ${s + 1} has more than ${MAX_TABS} tabs`;
     for (const tab of set.tabs) {
       tabNumber += 1;
       const label = tab.label.trim();
-      if (label === "") return `Tab ${tabNumber} needs a name`;
-      if (labelLength(label) > MAX_LABEL)
-        return `Tab “${label}”: the name must have at most ${MAX_LABEL} characters`;
-      if (!TAB_ID.test(tab.id))
-        return `Tab “${label}”: the id “${tab.id}” is not valid`;
+      if (label === '') return `Tab ${tabNumber} needs a name`;
+      if (labelLength(label) > MAX_LABEL) return `Tab “${label}”: the name must have at most ${MAX_LABEL} characters`;
+      if (!TAB_ID.test(tab.id)) return `Tab “${label}”: the id “${tab.id}” is not valid`;
       if (ids.has(tab.id)) return `Two tabs have the id “${tab.id}”`;
       ids.add(tab.id);
-      if ((tab.blocks as PageBlock[]).some((b) => b.type === "tabs"))
+      if ((tab.blocks as PageBlock[]).some((b) => b.type === 'tabs'))
         return `Tab “${label}”: tabs cannot be put inside a tab`;
       if (tab.blocks.length === 0)
         return `Tab “${label}” is empty: add a section or a related list to it, or remove it`;
@@ -997,20 +860,17 @@ export function pageProblem(page: RecordPageLayout): string | null {
   }
 
   const sections = pageSections(page);
-  if (sections.length > MAX_SECTIONS)
-    return `A form has at most ${MAX_SECTIONS} sections`;
+  if (sections.length > MAX_SECTIONS) return `A form has at most ${MAX_SECTIONS} sections`;
   const fields = new Set<string>();
   for (const [index, section] of sections.entries()) {
     const label = section.label.trim();
-    if (label === "") return `Section ${index + 1} needs a name`;
-    if (labelLength(label) > MAX_LABEL)
-      return `Section “${label}”: the name must have at most ${MAX_LABEL} characters`;
+    if (label === '') return `Section ${index + 1} needs a name`;
+    if (labelLength(label) > MAX_LABEL) return `Section “${label}”: the name must have at most ${MAX_LABEL} characters`;
     if (!(section.columns >= 1 && section.columns <= MAX_COLUMNS)) {
       return `Section “${label}”: the number of columns must be from 1 to ${MAX_COLUMNS}`;
     }
     for (const item of section.fields) {
-      if (fields.has(item.field))
-        return `Field “${item.field}” is on the form twice`;
+      if (fields.has(item.field)) return `Field “${item.field}” is on the form twice`;
       fields.add(item.field);
     }
   }
@@ -1018,35 +878,25 @@ export function pageProblem(page: RecordPageLayout): string | null {
   const lists = pageLists(page);
   const history = pageHistory(page);
   // History — тоже связанный список: считается в предел.
-  if (lists.length + history.length > MAX_LISTS)
-    return `A form has at most ${MAX_LISTS} related lists`;
+  if (lists.length + history.length > MAX_LISTS) return `A form has at most ${MAX_LISTS} related lists`;
   const placed = new Set<string>();
   for (const item of lists) {
     const key = listKey(item);
     if (placed.has(key)) return `Related list “${key}” is on the form twice`;
     placed.add(key);
-    if (labelLength(item.label ?? "") > MAX_LABEL) {
+    if (labelLength(item.label ?? '') > MAX_LABEL) {
       return `Related list “${key}”: the title must have at most ${MAX_LABEL} characters`;
     }
-    if (!(
-      Number.isInteger(item.rows) &&
-      item.rows >= 1 &&
-      item.rows <= MAX_ROWS
-    )) {
+    if (!(Number.isInteger(item.rows) && item.rows >= 1 && item.rows <= MAX_ROWS)) {
       return `Related list “${key}”: the number of rows must be from 1 to ${MAX_ROWS}`;
     }
   }
-  if (history.length > 1)
-    return `The ${HISTORY_TITLE} list is on the form twice`;
+  if (history.length > 1) return `The ${HISTORY_TITLE} list is on the form twice`;
   for (const item of history) {
-    if (labelLength(item.label ?? "") > MAX_LABEL) {
+    if (labelLength(item.label ?? '') > MAX_LABEL) {
       return `The ${HISTORY_TITLE} list: the title must have at most ${MAX_LABEL} characters`;
     }
-    if (!(
-      Number.isInteger(item.rows) &&
-      item.rows >= 1 &&
-      item.rows <= MAX_ROWS
-    )) {
+    if (!(Number.isInteger(item.rows) && item.rows >= 1 && item.rows <= MAX_ROWS)) {
       return `The ${HISTORY_TITLE} list: the number of rows must be from 1 to ${MAX_ROWS}`;
     }
   }
@@ -1055,14 +905,13 @@ export function pageProblem(page: RecordPageLayout): string | null {
 
 // --- Сохранение и сравнение ---------------------------------------------------------
 
-const storedVisibility = (filter: ListFilter | null) =>
-  filter && filter.conditions.length > 0 ? filter : null;
+const storedVisibility = (filter: ListFilter | null) => (filter && filter.conditions.length > 0 ? filter : null);
 
 function storedContent(block: TabContentBlock): TabContentBlock {
-  if (block.type === "related_list") return asListBlock(storedList(block));
-  if (block.type === "history") return storedHistory(block);
+  if (block.type === 'related_list') return asListBlock(storedList(block));
+  if (block.type === 'history') return storedHistory(block);
   return {
-    type: "section",
+    type: 'section',
     label: block.label.trim(),
     columns: block.columns,
     visibility: storedVisibility(block.visibility),
@@ -1079,12 +928,12 @@ function storedContent(block: TabContentBlock): TabContentBlock {
  * `regions` ровно области шаблона.
  */
 export function savedPage(page: RecordPageLayout): RecordPageLayout {
-  const regions: RecordPageLayout["regions"] = {};
+  const regions: RecordPageLayout['regions'] = {};
   for (const region of templateRegions(page.template)) {
     regions[region] = regionBlocks(page, region).map((block): PageBlock => {
-      if (block.type !== "tabs") return storedContent(block);
+      if (block.type !== 'tabs') return storedContent(block);
       return {
-        type: "tabs",
+        type: 'tabs',
         default: block.default,
         tabs: block.tabs.map((tab) => ({
           id: tab.id,
@@ -1102,9 +951,7 @@ export function savedPage(page: RecordPageLayout): RecordPageLayout {
 function pageKey(page: RecordPageLayout): string {
   const saved = savedPage(page);
   return JSON.stringify(saved, (key, value: unknown) =>
-    key === "visibility" && value !== null
-      ? filterKey(value as ListFilter)
-      : value,
+    key === 'visibility' && value !== null ? filterKey(value as ListFilter) : value,
   );
 }
 
@@ -1114,23 +961,12 @@ export function samePage(a: RecordPageLayout, b: RecordPageLayout): boolean {
 }
 
 /** Id записей из всех условий страницы: их названия нужны, чтобы показать условия словами. */
-export function pageRecordIds(
-  page: RecordPageLayout,
-  fields: FieldMeta[],
-): string[] {
+export function pageRecordIds(page: RecordPageLayout, fields: FieldMeta[]): string[] {
   const filters: (ListFilter | null)[] = [
     ...pageTabs(page).map((t) => t.visibility),
     ...pageContent(page).flatMap(({ block }) =>
-      block.type === "section"
-        ? [block.visibility, ...block.fields.map((f) => f.visibility)]
-        : [block.visibility],
+      block.type === 'section' ? [block.visibility, ...block.fields.map((f) => f.visibility)] : [block.visibility],
     ),
   ];
-  return [
-    ...new Set(
-      filters.flatMap((filter) =>
-        filter ? filterRecordIds(filter, fields) : [],
-      ),
-    ),
-  ];
+  return [...new Set(filters.flatMap((filter) => (filter ? filterRecordIds(filter, fields) : [])))];
 }

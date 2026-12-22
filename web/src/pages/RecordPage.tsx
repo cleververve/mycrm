@@ -1,48 +1,21 @@
-import {
-  useEffect,
-  useId,
-  useRef,
-  useState,
-  type CSSProperties,
-  type FormEvent,
-  type KeyboardEvent,
-} from "react";
-import {
-  Link,
-  useNavigate,
-  useParams,
-  useSearchParams,
-} from "react-router-dom";
+import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
-import {
-  api,
-  ApiError,
-  type NameMap,
-  type ObjectDescribe,
-  type RecordData,
-  type RecordPageLayout,
-} from "../api";
-import { useObjects } from "../App";
-import { ErrorBanner } from "../components/ErrorBanner";
-import { FieldInput } from "../components/FieldInput";
-import { FieldValue } from "../components/FieldValue";
-import { HistoryList } from "../components/HistoryList";
-import { RecordSharing } from "../components/RecordSharing";
-import { RelatedList } from "../components/RelatedLists";
-import { RoleAssignments } from "../components/RoleAssignments";
-import { RolePermissions } from "../components/RolePermissions";
-import { SharedRecords } from "../components/SharedRecords";
-import { UserRights } from "../components/UserRights";
-import { useAsync } from "../hooks";
-import {
-  ROLE_OBJECT,
-  USER_OBJECT,
-  isAdminObject,
-  isOwnUser,
-  newRecordPreset,
-  withoutOwnAccess,
-} from "../lib/access";
-import { ignoreKeyRepeat } from "../lib/assignments";
+import { api, ApiError, type NameMap, type ObjectDescribe, type RecordData, type RecordPageLayout } from '../api';
+import { useObjects } from '../App';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { FieldInput } from '../components/FieldInput';
+import { FieldValue } from '../components/FieldValue';
+import { HistoryList } from '../components/HistoryList';
+import { RecordSharing } from '../components/RecordSharing';
+import { RelatedList } from '../components/RelatedLists';
+import { RoleAssignments } from '../components/RoleAssignments';
+import { RolePermissions } from '../components/RolePermissions';
+import { SharedRecords } from '../components/SharedRecords';
+import { UserRights } from '../components/UserRights';
+import { useAsync } from '../hooks';
+import { ROLE_OBJECT, USER_OBJECT, isAdminObject, isOwnUser, newRecordPreset, withoutOwnAccess } from '../lib/access';
+import { ignoreKeyRepeat } from '../lib/assignments';
 import {
   applyChange,
   buildPayload,
@@ -55,9 +28,9 @@ import {
   validateValues,
   withFixedControlling,
   type FormValues,
-} from "../lib/fields";
-import { formRecord, type ShownSection } from "../lib/layouts";
-import { LEAD_OBJECT, isConvertedLead } from "../lib/leads";
+} from '../lib/fields';
+import { formRecord, type ShownSection } from '../lib/layouts';
+import { LEAD_OBJECT, isConvertedLead } from '../lib/leads';
 import {
   activeTab,
   parseTabParam,
@@ -71,14 +44,14 @@ import {
   type ShownBlock,
   type ShownContent,
   type ShownTabs,
-} from "../lib/page";
-import { listKey } from "../lib/relatedLists";
-import { mainRoleOf } from "../lib/roles";
-import { formErrors, withoutFieldError } from "../lib/rules";
-import { canShareRecord, ownerOf } from "../lib/sharing";
+} from '../lib/page';
+import { listKey } from '../lib/relatedLists';
+import { mainRoleOf } from '../lib/roles';
+import { formErrors, withoutFieldError } from '../lib/rules';
+import { canShareRecord, ownerOf } from '../lib/sharing';
 
 /** Параметр адреса с открытыми вкладками: `?tab=details,billing`. */
-const TAB_PARAM = "tab";
+const TAB_PARAM = 'tab';
 
 interface Loaded {
   describe: ObjectDescribe;
@@ -92,34 +65,27 @@ interface Loaded {
 
 /** Карточка записи: просмотр, правка и создание (маршрут `/o/:object/new`). */
 export function RecordPage() {
-  const { object = "", id } = useParams();
+  const { object = '', id } = useParams();
   const [searchParams] = useSearchParams();
   const isAdmin = useObjects().me?.is_admin === true;
   // Значения новой записи берутся из адреса; открытая вкладка к ним не относится,
   // и её переключение не должно перезагружать форму с уже введённым.
   const presetParams = new URLSearchParams(searchParams);
   presetParams.delete(TAB_PARAM);
-  const query = id ? "" : presetParams.toString();
+  const query = id ? '' : presetParams.toString();
   const loaded = useAsync<Loaded>(
     async (signal) => {
-      const [described, saved] = await Promise.all([
-        api.describe(object, signal),
-        api.getLayout(object, signal),
-      ]);
+      const [described, saved] = await Promise.all([api.describe(object, signal), api.getLayout(object, signal)]);
       // Роли могут давать поле только в новых записях или только в существующих.
-      const describe = describeFor(described, id ? "edit" : "create");
+      const describe = describeFor(described, id ? 'edit' : 'create');
       const page = withoutUnknown(
         // Администратору пользователей роли показывает панель «Users» под страницей.
         saved?.page ?? standardPage(describe, isAdmin),
         describe,
       );
       const record = id ? await api.getRecord(object, id, signal) : null;
-      const preset = record
-        ? {}
-        : presetFromParams(describe, new URLSearchParams(query));
-      const ids = record
-        ? lookupIds(describe.fields, [record])
-        : Object.values(preset);
+      const preset = record ? {} : presetFromParams(describe, new URLSearchParams(query));
+      const ids = record ? lookupIds(describe.fields, [record]) : Object.values(preset);
       const names = await api.names(ids, signal);
       return { describe, page, record, names, preset };
     },
@@ -150,7 +116,7 @@ export function RecordPage() {
   return (
     <RecordView
       // Новая запись или другая запись — новое состояние формы.
-      key={record?.id ?? "new"}
+      key={record?.id ?? 'new'}
       describe={describe}
       page={page}
       record={record}
@@ -183,17 +149,9 @@ const tabElementId = (id: string) => `record-tab-${id}`;
 const panelElementId = (id: string) => `record-tabpanel-${id}`;
 
 /** Сетка полей секции: не больше стольких колонок, сколько задано в форме. */
-const columnsStyle = (columns: number) =>
-  ({ "--columns": columns }) as CSSProperties;
+const columnsStyle = (columns: number) => ({ '--columns': columns }) as CSSProperties;
 
-function RecordView({
-  describe,
-  page,
-  record,
-  names: loadedNames,
-  preset,
-  onSaved,
-}: ViewProps) {
+function RecordView({ describe, page, record, names: loadedNames, preset, onSaved }: ViewProps) {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { me, objects } = useObjects();
@@ -208,9 +166,7 @@ function RecordView({
   );
   const [values, setValues] = useState<FormValues>(initial);
   const [names, setNames] = useState<NameMap>(() =>
-    me
-      ? { [me.id]: { name: me.name, object: "app_user" }, ...loadedNames }
-      : loadedNames,
+    me ? { [me.id]: { name: me.name, object: 'app_user' }, ...loadedNames } : loadedNames,
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ApiError | Error | null>(null);
@@ -224,24 +180,16 @@ function RecordView({
   // Вкладки, которые уже открывали на этой странице записи: их панели остаются
   // смонтированными (скрытыми), и списки на них не грузятся заново при каждом
   // переключении. Другая запись — новый `RecordView` (ключ) и пустой набор.
-  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<string>>(() => new Set());
 
-  useEffect(
-    () => setNames((current) => ({ ...current, ...loadedNames })),
-    [loadedNames],
-  );
+  useEffect(() => setNames((current) => ({ ...current, ...loadedNames })), [loadedNames]);
 
   const ownUser = isOwnUser(me, object, record?.id);
   const converted = isConvertedLead(object, record);
   const canEdit = record?._access?.edit === true && !converted;
   const canDelete = record?._access?.delete === true && !ownUser;
   const canShare = canShareRecord(record?._access);
-  const editable = withoutOwnAccess(
-    formFields(describe, record === null),
-    ownUser,
-  );
+  const editable = withoutOwnAccess(formFields(describe, record === null), ownUser);
   // Условия видимости считаются по тому, что сейчас в форме: поля появляются и
   // прячутся по мере ввода. Спрятанное поле своё значение сохраняет.
   const context = { userId: me?.id ?? null };
@@ -266,43 +214,27 @@ function RecordView({
     ? visitedTabs
     : withOpenedTabs(
         visitedTabs,
-        regions
-          .flatMap((r) => r.blocks)
-          .flatMap((b) => (b.type === "tabs" ? [opened(b)] : [])),
+        regions.flatMap((r) => r.blocks).flatMap((b) => (b.type === 'tabs' ? [opened(b)] : [])),
       );
   if (keptTabs !== visitedTabs) setVisitedTabs(keptTabs);
   const onScreen = (blocks: ShownBlock[]): ShownContent[] =>
-    blocks.flatMap((b) =>
-      b.type === "tabs"
-        ? (b.tabs.find((t) => t.id === opened(b))?.blocks ?? [])
-        : [b],
-    );
+    blocks.flatMap((b) => (b.type === 'tabs' ? (b.tabs.find((t) => t.id === opened(b))?.blocks ?? []) : [b]));
   const sectionsOf = (blocks: ShownBlock[]): ShownSection[] =>
     blocks.flatMap((b) =>
-      b.type === "tabs"
-        ? sectionsOf(b.tabs.flatMap((t) => t.blocks))
-        : b.type === "section"
-          ? [b.section]
-          : [],
+      b.type === 'tabs' ? sectionsOf(b.tabs.flatMap((t) => t.blocks)) : b.type === 'section' ? [b.section] : [],
     );
   /** Поля, которые сейчас на экране: в областях и на открытых вкладках. */
   const shownNames = new Set(
     regions
       .flatMap((r) => onScreen(r.blocks))
-      .flatMap((b) =>
-        b.type === "section" ? b.section.fields.map((f) => f.name) : [],
-      ),
+      .flatMap((b) => (b.type === 'section' ? b.section.fields.map((f) => f.name) : [])),
   );
   /** Показанные поля каждой секции страницы, на всех вкладках, по номеру секции. */
   const sectionFields = new Map(
-    regions
-      .flatMap((r) => sectionsOf(r.blocks))
-      .map((s) => [s.index, s.fields.map((f) => f.name)] as const),
+    regions.flatMap((r) => sectionsOf(r.blocks)).map((s) => [s.index, s.fields.map((f) => f.name)] as const),
   );
   // Дочерние записи master-detail уходят в корзину вместе с этой: об этом стоит сказать заранее.
-  const details = detailObjects(describe).map(
-    (name) => objects.find((o) => o.name === name)?.label ?? name,
-  );
+  const details = detailObjects(describe).map((name) => objects.find((o) => o.name === name)?.label ?? name);
 
   const startEdit = () => {
     const fresh = initialFormValues(describe, record);
@@ -330,13 +262,9 @@ function RecordView({
     const invalid = validateValues(describe, values);
     if (invalid) {
       // Ошибка поля, которого сейчас не видно, покажется над формой: без названия поля её не понять.
-      const label =
-        describe.fields.find((f) => f.name === invalid.field)?.label ??
-        invalid.field;
-      const message = shownNames.has(invalid.field)
-        ? invalid.message
-        : `${label}: ${invalid.message}`;
-      setError(new ApiError(400, "invalid_value", message, invalid.field));
+      const label = describe.fields.find((f) => f.name === invalid.field)?.label ?? invalid.field;
+      const message = shownNames.has(invalid.field) ? invalid.message : `${label}: ${invalid.message}`;
+      setError(new ApiError(400, 'invalid_value', message, invalid.field));
       return;
     }
     setSaving(true);
@@ -358,8 +286,7 @@ function RecordView({
         // ждала своей очереди, — тогда о смене владельца ни слова. Владелец новой
         // записи до сохранения — сам пользователь, как поставила бы база.
         const ownerBefore = record ? record.owner_id : me?.id;
-        const changedOwner =
-          saved.owner_id !== undefined && saved.owner_id !== ownerBefore;
+        const changedOwner = saved.owner_id !== undefined && saved.owner_id !== ownerBefore;
         const notice = changedOwner
           ? `${saved.name} was saved. It now belongs to another user and is no longer visible to you.`
           : `${saved.name} was saved. It is no longer available to you.`;
@@ -416,29 +343,16 @@ function RecordView({
     setSearchParams(
       (current) => {
         const next = new URLSearchParams(current);
-        next.set(
-          TAB_PARAM,
-          selectedTabParam(
-            page,
-            set.index,
-            parseTabParam(current.get(TAB_PARAM)),
-            id,
-          ),
-        );
+        next.set(TAB_PARAM, selectedTabParam(page, set.index, parseTabParam(current.get(TAB_PARAM)), id));
         return next;
       },
       { replace: true },
     );
 
   /** Клавиатура полосы вкладок: стрелки и Home/End открывают вкладку и переводят на неё фокус. */
-  const tabKeyDown = (
-    event: KeyboardEvent<HTMLButtonElement>,
-    set: ShownTabs,
-    id: string,
-  ) => {
+  const tabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, set: ShownTabs, id: string) => {
     // Alt+← — «назад» браузера, с модификаторами клавиши не наши.
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
-      return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const next = tabForKey(
       set.tabs.map((t) => t.id),
       id,
@@ -466,17 +380,15 @@ function RecordView({
               names={names}
               error={shownErrors.byField.get(field.name)}
               onChange={(value, lookupName) => {
-                setValues((current) =>
-                  applyChange(describe, current, field.name, value),
-                );
+                setValues((current) => applyChange(describe, current, field.name, value));
                 // Поле исправляют — его ошибка больше не актуальна.
                 setError((current) => withoutFieldError(current, field.name));
-                if (lookupName && typeof value === "string" && value !== "") {
+                if (lookupName && typeof value === 'string' && value !== '') {
                   setNames((current) => ({
                     ...current,
                     [value]: {
                       name: lookupName,
-                      object: field.references ?? "",
+                      object: field.references ?? '',
                     },
                   }));
                 }
@@ -488,17 +400,10 @@ function RecordView({
         record && (
           <dl className="fields columns" style={columnsStyle(section.columns)}>
             {section.fields.map((field) => (
-              <div
-                className={`field${field.type === "textarea" ? " wide" : ""}`}
-                key={field.name}
-              >
+              <div className={`field${field.type === 'textarea' ? ' wide' : ''}`} key={field.name}>
                 <dt>{field.label}</dt>
                 <dd>
-                  <FieldValue
-                    field={field}
-                    value={record[field.name]}
-                    names={names}
-                  />
+                  <FieldValue field={field} value={record[field.name]} names={names} />
                 </dd>
               </div>
             ))}
@@ -509,31 +414,19 @@ function RecordView({
   );
 
   const contentView = (block: ShownContent) => {
-    if (block.type === "section") return sectionView(block.section);
+    if (block.type === 'section') return sectionView(block.section);
     if (!record) return null;
-    return block.type === "history" ? (
-      <HistoryList
-        key="history"
-        block={block.history}
-        describe={describe}
-        record={record}
-      />
+    return block.type === 'history' ? (
+      <HistoryList key="history" block={block.history} describe={describe} record={record} />
     ) : (
-      <RelatedList
-        key={listKey(block.list)}
-        item={block.list}
-        describe={describe}
-        record={record}
-      />
+      <RelatedList key={listKey(block.list)} item={block.list} describe={describe} record={record} />
     );
   };
 
   const tabsView = (set: ShownTabs) => {
     const current = opened(set);
     // Панели открытой вкладки и тех, что открывали раньше; остальные не рисуются и не грузятся.
-    const panels = set.tabs.filter(
-      (t) => t.id === current || keptTabs.has(t.id),
-    );
+    const panels = set.tabs.filter((t) => t.id === current || keptTabs.has(t.id));
     return (
       <div className="record-tabs" key={`t${set.index}`}>
         <div className="tab-strip" role="tablist">
@@ -547,12 +440,10 @@ function RecordView({
                 key={t.id}
                 id={tabElementId(t.id)}
                 aria-selected={selected}
-                aria-controls={
-                  panels.includes(t) ? panelElementId(t.id) : undefined
-                }
+                aria-controls={panels.includes(t) ? panelElementId(t.id) : undefined}
                 // Фокус в полосе — только у открытой вкладки, по остальным ходят стрелками.
                 tabIndex={selected ? 0 : -1}
-                className={selected ? "selected" : undefined}
+                className={selected ? 'selected' : undefined}
                 onClick={() => selectTab(set, t.id)}
                 onKeyDown={(event) => tabKeyDown(event, set, t.id)}
               >
@@ -560,16 +451,10 @@ function RecordView({
                 {errors > 0 && (
                   <span
                     className="tab-error"
-                    title={
-                      errors === 1
-                        ? "A field here has an error"
-                        : `${errors} fields here have errors`
-                    }
+                    title={errors === 1 ? 'A field here has an error' : `${errors} fields here have errors`}
                   >
                     <span aria-hidden="true">!</span> {errors}
-                    <span className="visually-hidden">
-                      {errors === 1 ? " error" : " errors"}
-                    </span>
+                    <span className="visually-hidden">{errors === 1 ? ' error' : ' errors'}</span>
                   </span>
                 )}
               </button>
@@ -588,11 +473,7 @@ function RecordView({
             tabIndex={0}
           >
             {tab.blocks.length === 0 ? (
-              <p className="hint">
-                {editing
-                  ? "Nothing to fill in on this tab."
-                  : "Nothing to show on this tab."}
-              </p>
+              <p className="hint">{editing ? 'Nothing to fill in on this tab.' : 'Nothing to show on this tab.'}</p>
             ) : (
               tab.blocks.map(contentView)
             )}
@@ -604,19 +485,14 @@ function RecordView({
 
   // Основная и боковая области встают рядом, только когда обе есть; на узком экране — друг под другом.
   const shownRegions = new Set(regions.map((r) => r.region));
-  const split = shownRegions.has("main") && shownRegions.has("side");
+  const split = shownRegions.has('main') && shownRegions.has('side');
   const layoutView = (
     <div
-      className={`record-layout${split ? (page.template === "header_two_columns" ? " split-even" : " split-wide") : ""}`}
+      className={`record-layout${split ? (page.template === 'header_two_columns' ? ' split-even' : ' split-wide') : ''}`}
     >
       {regions.map((r) => (
-        <div
-          className={`record-region record-region-${r.region}`}
-          key={r.region}
-        >
-          {r.blocks.map((block) =>
-            block.type === "tabs" ? tabsView(block) : contentView(block),
-          )}
+        <div className={`record-region record-region-${r.region}`} key={r.region}>
+          {r.blocks.map((block) => (block.type === 'tabs' ? tabsView(block) : contentView(block)))}
         </div>
       ))}
     </div>
@@ -637,22 +513,13 @@ function RecordView({
               <>
                 <span className="hint">
                   {details.length > 0
-                    ? `Move to the recycle bin together with its detail records (${details.join(", ")})?`
-                    : "Move to the recycle bin?"}
+                    ? `Move to the recycle bin together with its detail records (${details.join(', ')})?`
+                    : 'Move to the recycle bin?'}
                 </span>
-                <button
-                  type="button"
-                  className="danger"
-                  disabled={saving}
-                  onClick={remove}
-                >
+                <button type="button" className="danger" disabled={saving} onClick={remove}>
                   Delete
                 </button>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => setConfirmingDelete(false)}
-                >
+                <button type="button" disabled={saving} onClick={() => setConfirmingDelete(false)}>
                   Cancel
                 </button>
               </>
@@ -664,18 +531,12 @@ function RecordView({
                   </button>
                 )}
                 {object === LEAD_OBJECT && canEdit && (
-                  <Link
-                    className="button"
-                    to={`/o/${object}/${record.id}/convert`}
-                  >
+                  <Link className="button" to={`/o/${object}/${record.id}/convert`}>
                     Convert
                   </Link>
                 )}
                 {object === USER_OBJECT && canEdit && (
-                  <Link
-                    className="button"
-                    to={`/o/${object}/${record.id}/password`}
-                  >
+                  <Link className="button" to={`/o/${object}/${record.id}/password`}>
                     Set password
                   </Link>
                 )}
@@ -716,15 +577,13 @@ function RecordView({
       {editing ? (
         <form className="record-form" onSubmit={save} noValidate>
           {sectionFields.size === 0 ? (
-            <p className="empty">
-              The form of this object has no fields to fill in.
-            </p>
+            <p className="empty">The form of this object has no fields to fill in.</p>
           ) : (
             layoutView
           )}
           <div className="form-actions">
             <button type="submit" className="primary" disabled={saving}>
-              {saving ? "Saving…" : "Save"}
+              {saving ? 'Saving…' : 'Save'}
             </button>
             <button type="button" disabled={saving} onClick={cancel}>
               Cancel
