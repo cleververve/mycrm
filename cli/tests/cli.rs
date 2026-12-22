@@ -177,3 +177,24 @@ fn a_cut_history_says_so() {
     let whole = home.run(&args, &[], "");
     assert_eq!((whole.status.success(), err(&whole).as_str()), (true, ""));
 }
+
+#[test]
+fn group_members_go_as_the_arguments_name_them() {
+    let changed = r#"{"results":[{"result":"added"},{"result":"unchanged"},{"result":"added"}]}"#;
+    let page = |next: &str| format!(r#"{{"users":[{{"username":"dana","user_name":"Dana","user_id":"005"}}],"next":{next}}}"#);
+    let server = Server::start(vec![answer("200 OK", changed), answer("200 OK", &page("\"005\"")), answer("200 OK", &page("null"))]);
+    let home = Home::signed_in("groups", &server);
+    let output = home.run(&["group", "add", "--group", "Team", "--member-group", "Inner", "--user", "dana", "--role", "Sales"], &[], "");
+    assert!(output.status.success(), "{}", err(&output));
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(text.contains(r#""added": 2"#) && text.contains(r#""unchanged": 1"#), "{text}");
+    let sent = r#"{"action":"add","members":[{"group":"Team","user":"dana"},{"group":"Team","role":"Sales"},{"group":"Team","member_group":"Inner"}]}"#;
+    let seen = server.seen();
+    assert!(seen[0].starts_with("POST /api/group-members ") && seen[0].ends_with(sent), "{seen:?}");
+    // Перечень людей — до последней страницы.
+    let output = home.run(&["group", "users", "--group", "Team", "--csv"], &[], "");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "user,user_name,user_id\ndana,Dana,005\ndana,Dana,005\n");
+    let seen = server.seen();
+    assert!(seen[1].starts_with("GET /api/group-members/users?group=Team&limit=1000 "), "{seen:?}");
+    assert!(seen[2].contains("after=005"), "{seen:?}");
+}

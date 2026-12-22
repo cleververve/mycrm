@@ -95,7 +95,7 @@ export interface RoleField {
   read_only: boolean;
 }
 
-/** Права роли: на объекты и на их настраиваемые поля (пользователей и ролей нет ни там, ни там). */
+/** Права роли: на объекты и на их настраиваемые поля (пользователей, ролей и групп нет ни там, ни там). */
 export interface RolePermissions {
   permissions: Record<string, Permissions>;
   /** Поля в порядке описания объекта. */
@@ -129,6 +129,27 @@ export interface RoleAssignment {
   created_by_name: string | null;
   /** Когда назначили; `null` у основной. */
   created_date: string | null;
+}
+
+/**
+ * Участник группы (docs/user-groups.md): пользователь, роль или другая группа — не `null` ровно
+ * одна пара, `user_*`, `role_*` или `member_group_*`.
+ */
+export interface GroupMember {
+  group_id: string;
+  group_name: string;
+  user_id: string | null;
+  user_name: string | null;
+  role_id: string | null;
+  role_name: string | null;
+  member_group_id: string | null;
+  member_group_name: string | null;
+  /** Участник лежит в корзине: доступа он не получает, но в составе остаётся. */
+  deleted: boolean;
+  /** Кто добавил; `null`, если этого пользователя уже нет. */
+  created_by_id: string | null;
+  created_by_name: string | null;
+  created_date: string;
 }
 
 /** Что дают пользователю все его роли вместе и какая роль дала каждое право (Id ролей). */
@@ -196,15 +217,17 @@ export interface RecordAccess {
 export type ShareAccess = 'read' | 'edit';
 
 /**
- * Строка перечня ручного доступа к записи. Получатель — пользователь или роль: не `null` ровно
- * одна пара, `user_*` или `role_*`.
+ * Строка перечня ручного доступа к записи. Получатель — пользователь, роль или группа: не `null`
+ * ровно одна пара, `user_*`, `role_*` или `group_*`.
  */
 export interface RecordShare {
   user_id: string | null;
   user_name: string | null;
   role_id: string | null;
   role_name: string | null;
-  /** Получатель (пользователь или роль) лежит в корзине. */
+  group_id: string | null;
+  group_name: string | null;
+  /** Получатель лежит в корзине. */
   deleted: boolean;
   access: ShareAccess;
   /** Кто открыл запись; `null`, если этого пользователя уже нет. */
@@ -224,13 +247,15 @@ interface SharedRecord {
 
 /**
  * Что открыто пользователю (обзор администратора, `GET /api/users/{id}/shares`): строки, где
- * получатель — он сам (`role_id: null`) или одна из его ролей не из корзины.
+ * получатель — он сам (`role_id` и `group_id` — `null`), одна из его ролей или групп не из корзины.
  */
 export interface UserShare extends SharedRecord {
   object: string;
   object_label: string;
   role_id: string | null;
   role_name: string | null;
+  group_id: string | null;
+  group_name: string | null;
   access: ShareAccess;
   created_by_id: string | null;
   created_by_name: string | null;
@@ -1079,25 +1104,39 @@ export const api = {
   deleteRecord: (object: string, id: string) =>
     request<void>('DELETE', `/records/${enc(object)}/${enc(id)}`),
 
-  /** Кому запись открыта вручную (пользователям и ролям), по названию получателя. */
+  /** Прямые участники группы (только администратору), по названию. */
+  listGroupMembers: (group: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
+    request<{ members: GroupMember[]; total: number }>('GET', `/groups/${enc(group)}/members?${pageParams(query)}`, undefined, signal).then(
+      (r) => ({ rows: r.members, total: r.total }),
+    ),
+
+  /** Добавляет в группу пользователя, роль или другую группу (`memberId`); повтор отдаёт прежнюю строку. */
+  addGroupMember: (group: string, memberId: string) =>
+    request<GroupMember>('PUT', `/groups/${enc(group)}/members/${enc(memberId)}`),
+
+  /** Убирает участника из группы. */
+  removeGroupMember: (group: string, memberId: string) =>
+    request<void>('DELETE', `/groups/${enc(group)}/members/${enc(memberId)}`),
+
+  /** Кому запись открыта вручную (пользователям, ролям и группам), по названию получателя. */
   listShares: (object: string, id: string, signal?: AbortSignal) =>
     request<{ shares: RecordShare[] }>('GET', `/records/${enc(object)}/${enc(id)}/shares`, undefined, signal).then(
       (r) => r.shares,
     ),
 
   /**
-   * Открывает запись получателю (`recipientId` — Id пользователя или роли) или меняет его уровень;
+   * Открывает запись получателю (`recipientId` — Id пользователя, роли или группы) или меняет его уровень;
    * возвращает его строку перечня.
    */
   setShare: (object: string, id: string, recipientId: string, access: ShareAccess) =>
     request<RecordShare>('PUT', `/records/${enc(object)}/${enc(id)}/shares/${enc(recipientId)}`, { access }),
 
-  /** Снимает с получателя (пользователя или роли) ручной доступ к записи. */
+  /** Снимает с получателя (пользователя, роли или группы) ручной доступ к записи. */
   removeShare: (object: string, id: string, recipientId: string) =>
     request<void>('DELETE', `/records/${enc(object)}/${enc(id)}/shares/${enc(recipientId)}`),
 
   /**
-   * Что открыто пользователю вручную — ему самому и его ролям (только администратору), новые
+   * Что открыто пользователю вручную — ему самому, его ролям и группам (только администратору), новые
    * сверху; `limit` — 1..200.
    */
   listUserShares: (user: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
@@ -1106,6 +1145,10 @@ export const api = {
   /** Записи, открытые роли (только администратору), новые сверху; `role_*` строк — она сама. */
   listRoleShares: (role: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
     request<SharesPage<UserShare>>('GET', `/roles/${enc(role)}/shares?${pageParams(query)}`, undefined, signal),
+
+  /** Записи, открытые группе (только администратору), новые сверху; `group_*` строк — она сама. */
+  listGroupShares: (group: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>
+    request<SharesPage<UserShare>>('GET', `/groups/${enc(group)}/shares?${pageParams(query)}`, undefined, signal),
 
   /** Перечни ручного доступа всех записей объекта (только администратору), по названию записи. */
   listObjectShares: (object: string, query: { offset: number; limit: number }, signal?: AbortSignal) =>

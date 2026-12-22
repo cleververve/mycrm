@@ -10,11 +10,11 @@ import type {
   SharesPage,
   UserShare,
 } from '../api';
-import { ROLE_OBJECT, USER_OBJECT } from './access';
+import { GROUP_OBJECT, ROLE_OBJECT, USER_OBJECT } from './access';
 import type { RowShape } from './assignments';
 import { isOwnerField } from './schema';
 
-// Ручное расшаривание записи (docs/record-sharing.md): перечень пользователей и ролей, которым
+// Ручное расшаривание записи (docs/record-sharing.md): перечень пользователей, ролей и групп, которым
 // запись открыта, на карточке записи.
 
 /** Уровни доступа в выборе панели «Sharing». */
@@ -26,8 +26,8 @@ export const SHARE_ACCESS_OPTIONS: { value: ShareAccess; label: string }[] = [
 /** Что показывает панель, когда запись никому не открыта. */
 export const NO_SHARES = 'This record is not shared with anyone.';
 
-/** Кому открыта запись: пользователю или роли (всем, у кого она есть, и их руководителям). */
-export type RecipientKind = 'user' | 'role';
+/** Кому открыта запись: пользователю, роли (всем, у кого она есть) или группе — и их руководителям. */
+export type RecipientKind = 'user' | 'role' | 'group';
 
 /** Получатель строки перечня. */
 export interface Recipient {
@@ -36,15 +36,16 @@ export interface Recipient {
   name: string;
 }
 
-/** Получатель строки: роль, если она указана, иначе пользователь (сервер заполняет одну пару). */
+/** Получатель строки: роль или группа, если она указана, иначе пользователь (сервер заполняет одну пару). */
 export function recipientOf(share: RecordShare): Recipient {
   if (share.role_id != null) return { kind: 'role', id: share.role_id, name: share.role_name ?? share.role_id };
+  if (share.group_id != null) return { kind: 'group', id: share.group_id, name: share.group_name ?? share.group_id };
   const id = share.user_id ?? '';
   return { kind: 'user', id, name: share.user_name ?? id };
 }
 
 /**
- * Строка перечня узнаётся по получателю: ключ — его Id (Id пользователей и ролей не совпадают),
+ * Строка перечня узнаётся по получателю: ключ — его Id (Id записей разных объектов не совпадают),
  * порядок — по названию.
  */
 export const SHARE_ROWS: RowShape<RecordShare> = {
@@ -56,10 +57,22 @@ export const SHARE_ROWS: RowShape<RecordShare> = {
 export const RECIPIENT_KINDS: { value: RecipientKind; label: string }[] = [
   { value: 'user', label: 'User' },
   { value: 'role', label: 'Role' },
+  { value: 'group', label: 'Group' },
 ];
 
+/** Подпись вида у названия роли или группы; у пользователя её нет. */
+export const kindLabel = (kind: RecipientKind): string | null =>
+  kind === 'user' ? null : (RECIPIENT_KINDS.find((k) => k.value === kind)?.label ?? null);
+
+/** Название для скринридера: одноимённые пользователь, роль и группа различаются по виду. */
+export const recipientLabel = ({ kind, name }: Recipient): string => (kind === 'user' ? name : `${name} (${kind})`);
+
 /** Объект, среди записей которого ищут получателя, и куда ведёт ссылка строки. */
-export const RECIPIENT_OBJECT: Record<RecipientKind, string> = { user: USER_OBJECT, role: ROLE_OBJECT };
+export const RECIPIENT_OBJECT: Record<RecipientKind, string> = {
+  user: USER_OBJECT,
+  role: ROLE_OBJECT,
+  group: GROUP_OBJECT,
+};
 
 /**
  * Почему выбранному в строке добавления получателю нельзя открыть запись: пользователь —
@@ -91,8 +104,8 @@ export function canShareWith(
 
 /**
  * Кого поиск строки добавления не предлагает: открыть запись им нельзя. Пользователи — владелец,
- * служебный пользователь (`systemUserId`, если сервер его назвал) и те, кто уже в перечне; роли —
- * те, что уже в перечне.
+ * служебный пользователь (`systemUserId`, если сервер его назвал) и те, кто уже в перечне; роли и
+ * группы — те, что уже в перечне.
  */
 export function excludedRecipients(
   kind: RecipientKind,
@@ -101,7 +114,7 @@ export function excludedRecipients(
   systemUserId: string | undefined,
 ): string[] {
   const listed = shares.map(recipientOf).filter((r) => r.kind === kind).map((r) => r.id);
-  if (kind === 'role') return listed;
+  if (kind !== 'user') return listed;
   return [ownerId, systemUserId, ...listed].filter((id): id is string => typeof id === 'string' && id !== '');
 }
 
@@ -140,7 +153,7 @@ export function sharedByName(share: Pick<RecordShare, 'created_by_id' | 'created
 }
 
 // Обзор ручного доступа для администратора (MC-18): только чтение — что открыто пользователю
-// (карточка пользователя), что открыто роли (карточка роли) и все перечни записей объекта (настройка объекта).
+// (карточка пользователя), роли и группе (их карточки) и все перечни записей объекта (настройка объекта).
 
 /** Подпись уровня доступа — та же, что в выборе панели «Sharing». */
 export function accessLabel(access: ShareAccess): string {
@@ -185,8 +198,8 @@ export function withMoreShares<T>(
 
 export const hasMoreShares = <T>(shown: ShownShares<T>): boolean => shown.next < shown.total;
 
-/** Строка «что открыто пользователю»: запись и через что (сам — без роли — или роль). */
-export const userShareKey = (s: UserShare): string => `${s.record_id}/${s.role_id ?? ''}`;
+/** Строка «что открыто пользователю»: запись и через что (сам — пусто, — роль или группа). */
+export const userShareKey = (s: UserShare): string => `${s.record_id}/${s.role_id ?? s.group_id ?? ''}`;
 
 /** Строка перечней объекта: запись и получатель. */
 export const objectShareKey = (s: ObjectShare): string => `${s.record_id}/${recipientOf(s).id}`;
@@ -196,9 +209,10 @@ export function sharedRecordPath(object: string, s: UserShare | ObjectShare): st
   return s.record_deleted || s.record_name === null ? null : `/o/${object}/${s.record_id}`;
 }
 
-/** Через что пользователю открыта запись: `null` — открыта ему самому, иначе роль. */
-export function throughRole(s: UserShare): { id: string; name: string } | null {
-  return s.role_id === null ? null : { id: s.role_id, name: s.role_name ?? s.role_id };
+/** Через что пользователю открыта запись: `null` — открыта ему самому, иначе роль или группа. */
+export function throughOf(s: UserShare): Recipient | null {
+  if (s.role_id !== null) return { kind: 'role', id: s.role_id, name: s.role_name ?? s.role_id };
+  return s.group_id === null ? null : { kind: 'group', id: s.group_id, name: s.group_name ?? s.group_id };
 }
 
 /** Что показывает обзор пользователя, когда ему ничего не открыто. */
@@ -208,12 +222,19 @@ export const NO_USER_SHARES = 'No records are shared with this user.';
 export const SUBORDINATES_HINT =
   'Records shared with people who report to this user are open to this user too and are not listed here.';
 
-/** Что показывает обзор роли, когда ей ничего не открыто. */
-export const NO_ROLE_SHARES = 'No records are shared with this role.';
-
-/** Под обзором роли: кому это даёт доступ и что станет с ним вместе с ролью. */
-export const ROLE_SHARES_HINT =
-  'Open to every user with this role and to their managers. Deleting the role permanently removes this access.';
+/** Обзор роли и группы: что он показывает, когда ей ничего не открыто, и подсказка под строками. */
+export const SET_SHARES: Record<'role' | 'group', { empty: string; hint: string }> = {
+  role: {
+    empty: 'No records are shared with this role.',
+    hint: 'Open to every user with this role and to their managers. Deleting the role permanently removes this access.',
+  },
+  group: {
+    empty: 'No records are shared with this group.',
+    hint:
+      'Open to everyone in this group, by role and through other groups as well, and to their managers. ' +
+      'Deleting the group permanently removes this access.',
+  },
+};
 
 /** Что показывает обзор объекта, когда ни одна запись не открыта вручную (`objectLabel` — подпись объекта). */
 export function noObjectShares(objectLabel: string): string {

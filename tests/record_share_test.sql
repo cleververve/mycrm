@@ -1,4 +1,4 @@
--- Ручной доступ к записям (MC-15, MC-18): перечень записи и когда он стирается,
+-- Ручной доступ к записям (MC-15, MC-18, MC-23): перечень записи и когда он стирается,
 -- получатель — пользователь или роль, чьи перечни открыты пользователю (crm.share_recipients); доступ по перечню — в server/tests/api.rs.
 -- Запуск: psql -v ON_ERROR_STOP=1 -f tests/record_share_test.sql
 -- Всё выполняется в одной транзакции и откатывается.
@@ -155,7 +155,7 @@ RETURNS TABLE (object_rel regclass, record_id text, can_edit boolean)
 LANGUAGE sql AS $$
     SELECT s.object_rel, s.record_id, s.can_edit
       FROM crm.share_recipients(p_user) r
-      JOIN crm.record_share s ON s.user_id = ANY (r.users) OR s.role_id = ANY (r.roles)
+      JOIN crm.record_share s ON s.user_id = ANY (r.users) OR s.role_id = ANY (r.roles) OR s.group_id = ANY (r.groups)
 $$;
 
 -- Счета из них: «название:уровень» через запятую, по названию.
@@ -283,6 +283,84 @@ BEGIN
     ASSERT pg_temp.shares(v_a3) = 1, 'a purged role is gone';
     ASSERT pg_temp.shares(v_lee) = 0, 'from every object';
     ASSERT (SELECT user_id FROM crm.record_share WHERE record_id = v_a3) = v_sam, 'the user row stays';
+    RAISE NOTICE 'ok';
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Доступ на группу (MC-23): состав, вложенность, корзина, круги, удаление.
+-- ---------------------------------------------------------------------------
+
+DO $$
+DECLARE
+    v_alice text;
+    v_boss  text;
+    v_sam   text;
+    v_role  text;
+    v_a     text;
+    v_b     text;
+    v_c     text;
+    v_acct  text;
+BEGIN
+    PERFORM set_config('crm.user_id', crm.system_user_id(), true);
+    INSERT INTO crm.app_user (name, username) VALUES ('Alice', 'alice3') RETURNING id INTO v_alice;
+    INSERT INTO crm.app_user (name, username) VALUES ('Boss', 'boss3') RETURNING id INTO v_boss;
+    INSERT INTO crm.role (name) VALUES ('Group role') RETURNING id INTO v_role;
+    INSERT INTO crm.app_user (name, username, manager_id, role_id) VALUES ('Sam', 'sam3', v_boss, v_role)
+        RETURNING id INTO v_sam;
+    INSERT INTO crm.user_group (name) VALUES ('A') RETURNING id INTO v_a;
+    INSERT INTO crm.user_group (name) VALUES ('B') RETURNING id INTO v_b;
+    INSERT INTO crm.user_group (name) VALUES ('C') RETURNING id INTO v_c;
+    -- A ⊃ B ⊃ C ⊃ роль Sam.
+    INSERT INTO crm.user_group_member (group_id, member_group_id) VALUES (v_a, v_b), (v_b, v_c);
+    INSERT INTO crm.user_group_member (group_id, role_id) VALUES (v_c, v_role);
+
+    -- Ровно один участник; одна строка на пару; круг не замыкается ни вставкой, ни правкой.
+    PERFORM pg_temp.expect_error(format('INSERT INTO crm.user_group_member (group_id) VALUES (%L)', v_a), 'user_group_member_check');
+    PERFORM pg_temp.expect_error(format('INSERT INTO crm.user_group_member (group_id, user_id, role_id) VALUES (%L, %L, %L)',
+        v_a, v_sam, v_role), 'user_group_member_check');
+    PERFORM pg_temp.expect_error(format('INSERT INTO crm.user_group_member (group_id, role_id) VALUES (%L, %L)', v_c, v_role),
+        'user_group_member_idx');
+    PERFORM pg_temp.expect_error(format('INSERT INTO crm.user_group_member (group_id, member_group_id) VALUES (%L, %L)', v_c, v_a),
+        'cannot contain itself');
+    PERFORM pg_temp.expect_error(format('UPDATE crm.user_group_member SET group_id = %L WHERE group_id = %L', v_c, v_a),
+        'cannot contain itself');
+
+    INSERT INTO crm.account (name, owner_id) VALUES ('G1', v_alice) RETURNING id INTO v_acct;
+    INSERT INTO crm.record_share (record_id, object_rel, group_id) VALUES (v_acct, 'crm.account', v_a);
+    PERFORM pg_temp.expect_error(format(
+        'INSERT INTO crm.record_share (record_id, object_rel, group_id, role_id) VALUES (%L, ''crm.account'', %L, %L)',
+        v_acct, v_b, v_role), 'record_share_recipient_check');
+    PERFORM pg_temp.expect_error(format(
+        'INSERT INTO crm.record_share (record_id, object_rel, group_id) VALUES (%L, ''crm.account'', %L)', v_acct, v_a),
+        'record_share_recipient_idx');
+
+    -- Каждому — все группы вверх по цепочке, руководителю — группы подчинённых, остальным — ничего.
+    ASSERT (SELECT array_agg(g ORDER BY g) FROM (SELECT unnest(groups) g FROM crm.share_recipients(v_sam)) x)
+           = ARRAY[v_a, v_b, v_c], 'sam is in all three';
+    ASSERT pg_temp.opened(v_sam) = 'G1:read' AND pg_temp.opened(v_boss) = 'G1:read', 'sam and the manager';
+    ASSERT (SELECT groups FROM crm.share_recipients(v_alice)) = '{}', 'alice is in none';
+    ASSERT (SELECT array_agg(u) FROM crm.group_user_ids(v_a) u) = ARRAY[v_sam]::crm.record_id[], 'the only user of A';
+    -- Звено в корзине рвёт цепочку, вернули — доступ на месте.
+    PERFORM crm.delete_record(v_b);
+    ASSERT pg_temp.opened(v_sam) = '', 'a binned link gives nothing';
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.group_user_ids(v_a)), 'nobody in A meanwhile';
+    PERFORM crm.undelete_record(v_b);
+    ASSERT pg_temp.opened(v_sam) = 'G1:read', 'restored';
+
+    -- Смена владельца стирает и строки групп; удалённая насовсем группа — свои перечни и состав.
+    UPDATE crm.account SET owner_id = v_boss WHERE id = v_acct;
+    ASSERT pg_temp.shares(v_acct) = 0, 'a new owner clears group shares';
+    INSERT INTO crm.record_share (record_id, object_rel, group_id) VALUES (v_acct, 'crm.account', v_b);
+    PERFORM crm.delete_record(v_b);
+    PERFORM crm.purge_record(v_b);
+    ASSERT pg_temp.shares(v_acct) = 0, 'a purged group leaves no shares';
+    ASSERT (SELECT count(*) FROM crm.user_group_member) = 1, 'only the role in C is left';
+    PERFORM crm.delete_record(v_sam);
+    PERFORM crm.purge_record(v_sam);
+    PERFORM crm.delete_record(v_role);
+    PERFORM crm.purge_record(v_role);
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.user_group_member), 'a purged role leaves its groups';
     RAISE NOTICE 'ok';
 END;
 $$;

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Проводка панели «Sharing» (docs/record-sharing.md, MC-18): получатель — пользователь или роль,
+// Проводка панели «Sharing» (docs/record-sharing.md, MC-18): получатель — пользователь, роль или группа,
 // поиск не предлагает тех, кому открыть нельзя, у объекта `read` строка добавления предлагает
 // «Read and edit», после смены уровня фокус возвращается на выбор уровня, `404` на Remove
 // перечитывает перечень, удержанная клавиша кнопку второй раз не нажимает. Сервер подменён на
@@ -43,15 +43,19 @@ const BUYERS = { id: '00E000000000001AAA', name: 'Buyers' };
 const SALES = { id: '00E000000000002AAA', name: 'Sales' };
 const TEMPS = { id: '00E000000000003AAA', name: 'Temps' };
 
+const TEAM = { id: '00g000000000001AAA', name: 'Team' };
+
 const RECORD_ID = '001000000000001AAA';
 
-/** Строка перечня, как её отдаёт сервер: ровно одна пара `user_*` / `role_*` не `null`. */
+/** Строка перечня, как её отдаёт сервер: ровно одна пара `user_*` / `role_*` / `group_*` не `null`. */
 function userShare(user: { id: string; name: string }, access: ShareAccess = 'read', deleted = false): RecordShare {
   return {
     user_id: user.id,
     user_name: user.name,
     role_id: null,
     role_name: null,
+    group_id: null,
+    group_name: null,
     deleted,
     access,
     created_by_id: OLGA.id,
@@ -61,6 +65,10 @@ function userShare(user: { id: string; name: string }, access: ShareAccess = 're
 }
 function roleShare(role: { id: string; name: string }, access: ShareAccess = 'read', deleted = false): RecordShare {
   return { ...userShare(OLGA, access, deleted), user_id: null, user_name: null, role_id: role.id, role_name: role.name };
+}
+
+function groupShare(group: { id: string; name: string }, access: ShareAccess = 'read', deleted = false): RecordShare {
+  return { ...userShare(OLGA, access, deleted), user_id: null, user_name: null, group_id: group.id, group_name: group.name };
 }
 
 /** Ответ поиска: записи пользователей или ролей, как их отдаёт `GET /api/records/{object}`. */
@@ -170,6 +178,24 @@ describe('RecordSharing: users and roles in the list', () => {
     expect(mocks.setShare).toHaveBeenCalledWith('account', RECORD_ID, SALES.id, 'read');
     await waitFor(() => expect(document.activeElement).toBe(removeNew));
     expect(removeNew.closest('tr')!.cells[0]!.textContent).toBe('Sales Role');
+  });
+
+  it('shares the record with a group', async () => {
+    mocks.listShares.mockResolvedValue([]);
+    mocks.listRecords.mockResolvedValue(found(TEAM));
+    mocks.setShare.mockResolvedValue(groupShare(TEAM));
+    show();
+    await screen.findByText('This record is not shared with anyone.');
+    fireEvent.change(select('Share with'), { target: { value: 'group' } });
+    expect(await openSearch('Group to share with')).toEqual(['Team']);
+    expect(mocks.listRecords).toHaveBeenLastCalledWith('user_group', expect.anything(), expect.anything());
+    fireEvent.mouseDown(screen.getByRole('option', { name: 'Team' }));
+    fireEvent.click(button('Share'));
+
+    const cell = (await screen.findByRole('button', { name: 'Remove Team (group)' })).closest('tr')!.cells[0]!;
+    expect(mocks.setShare).toHaveBeenCalledWith('account', RECORD_ID, TEAM.id, 'read');
+    expect(cell.textContent).toBe('Team Group');
+    expect(within(cell).getByRole('link').getAttribute('href')).toBe(`/o/user_group/${TEAM.id}`);
   });
 
   it('forgets the chosen recipient when the kind changes', async () => {

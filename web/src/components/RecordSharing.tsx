@@ -15,6 +15,7 @@ import {
   defaultShareAccess,
   excludedRecipients,
   readAllHint,
+  recipientLabel,
   recipientOf,
   shareProblem,
   type RecipientKind,
@@ -151,8 +152,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                 ) : (
                   shares.map((share) => {
                     const recipient = recipientOf(share);
-                    // Роль и пользователь с одним названием различаются по подписи.
-                    const label = recipient.kind === 'role' ? `${recipient.name} (role)` : recipient.name;
+                    const label = recipientLabel(recipient);
                     const busy = pending.has(recipient.id);
                     return (
                       <tr key={recipient.id}>
@@ -221,7 +221,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                         value={chosenId}
                         displayName={chosenName}
                         invalid={problem !== null}
-                        label={kind === 'user' ? 'User to share with' : 'Role to share with'}
+                        label={`${RECIPIENT_KINDS.find((k) => k.value === kind)?.label} to share with`}
                         describedBy={problem === null ? undefined : ids.problem}
                         exclude={excludedRecipients(kind, list, ownerId, me?.system_user_id)}
                         onChange={(id, name) => {

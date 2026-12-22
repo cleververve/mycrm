@@ -11,11 +11,11 @@ export const FIELD_RIGHTS: { key: 'read' | 'create' | 'edit'; label: string }[] 
 ];
 
 export const ADMIN_RIGHTS = 'This user is an administrator: all objects, records and fields are open whatever the roles give.';
-export const NO_ROLES = 'This user has no active roles and sees only users and roles.';
+export const NO_ROLES = 'This user has no active roles and sees only users, roles and groups.';
 export const NO_RIGHTS = 'The roles of this user give no access to objects.';
 export const RIGHTS_HINT =
-  'Each cell names the roles that give the right. Objects that are not listed are closed, except users and roles, which everyone ' +
-  'can read. Which records are open also depends on their owner, the manager hierarchy, the sharing setting of the object, ' +
+  'Each cell names the roles that give the right. Objects that are not listed are closed, except users, roles and groups, ' +
+  'which everyone can read. Which records are open also depends on their owner, the manager hierarchy, the sharing setting of the object, ' +
   'manual sharing and, for child records, on access to the master record.';
 export const OPEN_FIELDS_HINT =
   'Name, required, master-detail, owner and system fields are not listed: they are always available.';

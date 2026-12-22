@@ -764,6 +764,7 @@ async fn standard_objects_are_described(db: PgPool) {
         [
             "account",
             "contact",
+            "user_group",
             "lead",
             "opportunity",
             "opportunity_product",
@@ -3641,7 +3642,7 @@ async fn object_manager(db: PgPool) {
     let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
     assert_eq!(described["fields"].as_array().unwrap().len(), 16);
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 12);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 13);
 }
 
 /// Представление списка одной строкой: «поля условий | сортировка | колонки».
@@ -3979,7 +3980,7 @@ async fn malformed_bodies_get_json_errors(db: PgPool) {
         assert_eq!(error_code(&response), "invalid_body");
     }
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 10);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 11);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -4189,7 +4190,7 @@ async fn roles_limit_objects(db: PgPool) {
     u.ok("root", "PATCH", &eve, Some(json!({ "role_id": null }))).await;
     let objects = u.ok("eve", "GET", "objects", None).await;
     let names: Vec<&str> = objects["objects"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["role", "app_user"]);
+    assert_eq!(names, ["user_group", "role", "app_user"]);
     let body = || Some(json!({ "name": "x" }));
     let attempts = [
         ("GET", "objects/account".to_string(), None),
@@ -10020,19 +10021,25 @@ async fn share_record(u: &Users, who: &str, object: &str, id: &str, to: &str, le
 }
 
 /// Перечень записи глазами `who`: `имя:уровень` у пользователя, `role имя:уровень` у
-/// роли (MC-18), в порядке ответа.
+/// роли (MC-18), `group имя:уровень` у группы (MC-23), в порядке ответа.
 async fn shares_of(u: &Users, who: &str, object: &str, id: &str) -> Vec<String> {
     let answer = u.ok(who, "GET", &format!("records/{object}/{id}/shares"), None).await;
     answer["shares"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|s| match (s["user_name"].as_str(), s["role_name"].as_str()) {
-            (Some(user), None) => format!("{user}:{}", s["access"].as_str().unwrap()),
-            (None, Some(role)) => format!("role {role}:{}", s["access"].as_str().unwrap()),
-            _ => panic!("exactly one recipient: {s}"),
-        })
+        .map(|s| format!("{}:{}", recipient(s), s["access"].as_str().unwrap()))
         .collect()
+}
+
+/// Получатель строки перечня — ровно один: `имя`, `role имя` или `group имя`.
+fn recipient(share: &Value) -> String {
+    match (share["user_name"].as_str(), share["role_name"].as_str(), share["group_name"].as_str()) {
+        (Some(user), None, None) => user.to_string(),
+        (None, Some(role), None) => format!("role {role}"),
+        (None, None, Some(group)) => format!("group {group}"),
+        _ => panic!("exactly one recipient: {share}"),
+    }
 }
 
 /// Строк `crm.record_share` у записи.
@@ -10056,7 +10063,7 @@ async fn shared_records_open_to_recipients(db: PgPool) {
     assert!(share["created_date"].is_string(), "{share}");
     assert_eq!(
         share,
-        json!({ "user_id": u.ids["eve"], "user_name": "eve", "role_id": null, "role_name": null, "deleted": false,
+        json!({ "user_id": u.ids["eve"], "user_name": "eve", "role_id": null, "role_name": null, "group_id": null, "group_name": null, "deleted": false,
                 "access": "read", "created_by_id": u.ids["dana"], "created_by_name": "dana",
                 "created_date": share["created_date"] })
     );
@@ -11013,7 +11020,7 @@ async fn role_shares_open_records_to_role_users_and_their_managers(db: PgPool) {
     assert!(share["created_date"].is_string(), "{share}");
     assert_eq!(
         share,
-        json!({ "user_id": null, "user_name": null, "role_id": sales, "role_name": "Sales", "deleted": false,
+        json!({ "user_id": null, "user_name": null, "role_id": sales, "role_name": "Sales", "group_id": null, "group_name": null, "deleted": false,
                 "access": "read", "created_by_id": u.ids["dana"], "created_by_name": "dana",
                 "created_date": share["created_date"] })
     );
@@ -11216,7 +11223,7 @@ async fn role_recipients_have_their_own_refusals(db: PgPool) {
 async fn set_share_date(db: &PgPool, record: &str, recipient: &str, date: &str) {
     let updated = sqlx::query(
         "UPDATE crm.record_share SET created_date = $3::timestamptz
-          WHERE record_id = $1 AND coalesce(user_id, role_id) = $2",
+          WHERE record_id = $1 AND coalesce(user_id, role_id, group_id) = $2",
     )
     .bind(record)
     .bind(recipient)
@@ -11228,14 +11235,15 @@ async fn set_share_date(db: &PgPool, record: &str, recipient: &str, date: &str) 
     assert_eq!(updated, 1, "{record} {recipient}");
 }
 
-/// Обзор пользователя: `запись[ via роль]:уровень` в порядке ответа.
+/// Обзор пользователя, роли или группы: `запись[ via роль или группа]:уровень` в порядке ответа.
 fn user_overview(answer: &Value) -> Vec<String> {
     answer["shares"]
         .as_array()
         .unwrap()
         .iter()
         .map(|s| {
-            let via = s["role_name"].as_str().map(|role| format!(" via {role}")).unwrap_or_default();
+            let via = s["role_name"].as_str().or(s["group_name"].as_str());
+            let via = via.map(|name| format!(" via {name}")).unwrap_or_default();
             format!("{}{via}:{}", s["record_name"].as_str().unwrap(), s["access"].as_str().unwrap())
         })
         .collect()
@@ -11250,11 +11258,7 @@ fn object_overview(answer: &Value) -> Vec<String> {
         .iter()
         .map(|s| {
             let bin = |deleted: &Value| if deleted == true { " (bin)" } else { "" };
-            let recipient = match (s["user_name"].as_str(), s["role_name"].as_str()) {
-                (Some(user), None) => user.to_string(),
-                (None, Some(role)) => format!("role {role}"),
-                _ => panic!("exactly one recipient: {s}"),
-            };
+            let recipient = recipient(s);
             format!(
                 "{}{} → {recipient}{}:{}",
                 s["record_name"].as_str().unwrap(),
@@ -11389,7 +11393,8 @@ async fn user_overview_lists_what_is_shared_with_the_user_and_the_user_roles(db:
     assert_eq!(
         shares[2],
         json!({ "object": "account", "object_label": "Account", "record_id": acme, "record_name": "Acme",
-                "record_deleted": false, "role_id": sales, "role_name": "Sales", "access": "edit",
+                "record_deleted": false, "role_id": sales, "role_name": "Sales", "group_id": null, "group_name": null,
+                "access": "edit",
                 "created_by_id": u.ids["root"], "created_by_name": "root", "created_date": shares[2]["created_date"] })
     );
     // Несколько объектов на одной странице — у каждой строки свой объект и название.
@@ -11631,7 +11636,8 @@ async fn object_overview_lists_every_share_of_the_object(db: PgPool) {
     assert_eq!(
         first,
         &json!({ "record_id": acme, "record_name": "acme", "record_deleted": false,
-                 "user_id": null, "user_name": null, "role_id": abc, "role_name": "Abc", "deleted": false,
+                 "user_id": null, "user_name": null, "role_id": abc, "role_name": "Abc",
+                 "group_id": null, "group_name": null, "deleted": false,
                  "access": "edit", "created_by_id": u.ids["dana"], "created_by_name": "dana",
                  "created_date": first["created_date"] })
     );
@@ -11854,7 +11860,7 @@ async fn object_rights_of_all_user_roles_add_up(db: PgPool) {
     u.refused("dana", "GET", "records/account", None, "forbidden").await;
     let objects = u.ok("dana", "GET", "objects", None).await;
     let names: Vec<&str> = objects["objects"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["role", "app_user"]);
+    assert_eq!(names, ["user_group", "role", "app_user"]);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -12305,7 +12311,7 @@ async fn a_user_without_roles_gets_nothing_from_the_roles_of_others(db: PgPool) 
     u.refused("eve", "GET", "records/account", None, "forbidden").await;
     let objects = u.ok("eve", "GET", "objects", None).await;
     let names: Vec<&str> = objects["objects"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["role", "app_user"]);
+    assert_eq!(names, ["user_group", "role", "app_user"]);
     u.ok("dana", "GET", "records/account", None).await;
 }
 
@@ -13302,4 +13308,539 @@ async fn a_batch_of_a_reader_waits_for_nobody(db: PgPool) {
     let answer = tokio::time::timeout(std::time::Duration::from_secs(20), request).await.expect("the batch waits");
     assert_eq!(outcomes(&answer), ["forbidden"; 2]);
     tx.rollback().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Группы пользователей (MC-23, docs/user-groups.md).
+// ---------------------------------------------------------------------------
+
+/// Группа с участниками: Id пользователей, ролей и групп.
+async fn group_with(u: &Users, name: &str, members: &[&str]) -> String {
+    let group = u.create("root", "user_group", json!({ "name": name })).await;
+    for member in members {
+        add_member(u, &group, member).await;
+    }
+    group
+}
+
+async fn add_member(u: &Users, group: &str, member: &str) -> Value {
+    u.ok("root", "PUT", &format!("groups/{group}/members/{member}"), None).await
+}
+
+async fn remove_member(u: &Users, group: &str, member: &str) {
+    u.ok("root", "DELETE", &format!("groups/{group}/members/{member}"), None).await;
+}
+
+/// Участники в порядке ответа: `имя`, `role имя`, `group имя`; ` (bin)` — в корзине.
+fn members(answer: &Value) -> Vec<String> {
+    answer["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let name = match (m["user_name"].as_str(), m["role_name"].as_str(), m["member_group_name"].as_str()) {
+                (Some(user), None, None) => user.to_string(),
+                (None, Some(role), None) => format!("role {role}"),
+                (None, None, Some(group)) => format!("group {group}"),
+                _ => panic!("exactly one member: {m}"),
+            };
+            if m["deleted"] == true { format!("{name} (bin)") } else { name }
+        })
+        .collect()
+}
+
+async fn members_of(u: &Users, group: &str) -> Vec<String> {
+    members(&u.ok("root", "GET", &format!("groups/{group}/members"), None).await)
+}
+
+/// Логины тех, кто в группе на деле, по алфавиту.
+async fn group_users(u: &Users, group: &str) -> Vec<String> {
+    let answer = u.ok("root", "GET", &format!("group-members/users?group={group}"), None).await;
+    let mut names: Vec<String> =
+        answer["users"].as_array().unwrap().iter().map(|r| r["username"].as_str().unwrap().to_string()).collect();
+    names.sort();
+    names
+}
+
+/// Массовое изменение состава от root; строка — группа, вид участника и участник. Исход —
+/// `result` либо код ошибки с полем.
+async fn bulk_members(u: &Users, action: &str, rows: &[(&str, &str, &str)]) -> Vec<String> {
+    let rows: Vec<Value> = rows.iter().map(|(group, kind, member)| json!({ "group": group, *kind: member })).collect();
+    let answer = u.ok("root", "POST", "group-members", Some(json!({ "action": action, "members": rows }))).await;
+    answer["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| match r["result"].as_str() {
+            Some(result) => result.to_string(),
+            None => format!("{}:{}", r["error"]["code"].as_str().unwrap(), r["error"]["field"].as_str().unwrap_or("-")),
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn group_shares_open_records_to_members_and_their_managers(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "ann", "main", "extra", "deep", "other"]).await;
+    assert_eq!(set_manager(&u, "deep", Some("boss")).await.0, StatusCode::OK);
+    u.share("account", "private").await;
+    // ann — сама; main и extra — по роли, основной и дополнительной; deep — через вложенную
+    // группу вложенной группы; boss — руководитель deep.
+    let sales = u.give_role("main", "Sales", json!({ "account": full() })).await;
+    add_role(&u, "extra", &sales).await;
+    let inner = group_with(&u, "Inner", &[&u.ids["deep"]]).await;
+    let middle = group_with(&u, "Middle", &[&inner]).await;
+    let team = group_with(&u, "Team", &[&u.ids["ann"], &sales, &middle]).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let path = format!("records/account/{acme}");
+    let reached = ["ann", "main", "extra", "deep", "boss"];
+
+    // Группы видят все: владелец выбирает получателя сам.
+    assert_eq!(u.listed("dana", "user_group").await.len(), 3);
+    let share = share_with_role(&u, "dana", "account", &acme, &team, "read").await;
+    assert_eq!(
+        share,
+        json!({ "user_id": null, "user_name": null, "role_id": null, "role_name": null, "group_id": team,
+                "group_name": "Team", "deleted": false, "access": "read", "created_by_id": u.ids["dana"],
+                "created_by_name": "dana", "created_date": share["created_date"] })
+    );
+    for who in reached {
+        assert_eq!(u.listed(who, "account").await, ["Acme"], "{who}");
+        assert_eq!(access_of(&u, who, &path).await, access(true, false), "{who}");
+        u.refused(who, "PATCH", &path, Some(json!({ "phone": "1" })), "forbidden").await;
+    }
+    u.refused("other", "GET", &path, None, "not_found").await;
+
+    // Правка даёт правку, но не удаление и не смену владельца.
+    share_with_role(&u, "dana", "account", &acme, &team, "edit").await;
+    assert_eq!(shares_of(&u, "dana", "account", &acme).await, ["group Team:edit"]);
+    for who in reached {
+        assert_eq!(access_of(&u, who, &path).await, access(true, true), "{who}");
+        u.ok(who, "PATCH", &path, Some(json!({ "phone": who }))).await;
+        u.refused(who, "DELETE", &path, None, "forbidden").await;
+        assert_eq!(u.refused(who, "PATCH", &path, Some(json!({ "owner_id": u.ids[who] })), "forbidden").await, "owner_id");
+    }
+
+    // Доступ складывается с остальными строками: действует самый широкий.
+    share_with_role(&u, "dana", "account", &acme, &team, "read").await;
+    share_record(&u, "dana", "account", &acme, "ann", "edit").await;
+    assert_eq!(access_of(&u, "ann", &path).await, access(true, true));
+    assert_eq!(access_of(&u, "deep", &path).await, access(true, false));
+
+    // Ушёл из группы, лишился роли, внутреннюю группу вынули — доступа нет со следующего запроса.
+    remove_member(&u, &middle, &inner).await;
+    remove_role(&u, "extra", &sales).await;
+    for who in ["deep", "boss", "extra"] {
+        u.refused(who, "GET", &path, None, "not_found").await;
+    }
+    u.ok("main", "GET", &path, None).await;
+    remove_member(&u, &team, &sales).await;
+    u.refused("main", "GET", &path, None, "not_found").await;
+    // Сняли доступ группы — осталось открытое самому пользователю.
+    u.ok("dana", "DELETE", &format!("{path}/shares/{team}"), None).await;
+    u.refused("dana", "DELETE", &format!("{path}/shares/{team}"), None, "not_found").await;
+    assert_eq!(u.listed("ann", "account").await, ["Acme"]);
+}
+
+/// Дочерние записи следуют за главной, открытой группе.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_master_shared_with_a_group_opens_its_details(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "ann", "other"]).await;
+    u.share("opportunity", "private").await;
+    let team = group_with(&u, "Team", &[&u.ids["ann"]]).await;
+    let deal = u.create("dana", "opportunity", json!({ "name": "Deal", "stage": "Prospecting", "close_date": "2026-12-31" })).await;
+    let product = u.create("root", "product", json!({ "name": "Bolt" })).await;
+    let book = u.create("root", "pricebook", json!({ "name": "Retail" })).await;
+    let entry = json!({ "pricebook_id": book, "product_id": product, "unit_price": 10 });
+    let entry = u.create("root", "pricebook_entry", entry).await;
+    let line = json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": 1 });
+    let line = u.create("dana", "opportunity_product", line).await;
+    let path = format!("records/opportunity_product/{line}");
+    share_with_role(&u, "dana", "opportunity", &deal, &team, "read").await;
+    u.ok("ann", "GET", &path, None).await;
+    assert_eq!(u.listed("ann", "opportunity_product").await.len(), 1);
+    u.refused("ann", "PATCH", &path, Some(json!({ "quantity": 2 })), "forbidden").await;
+    share_with_role(&u, "dana", "opportunity", &deal, &team, "edit").await;
+    u.ok("ann", "PATCH", &path, Some(json!({ "quantity": 2 }))).await;
+    u.refused("other", "GET", &path, None, "not_found").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_group_in_the_recycle_bin_gives_nothing(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "ann", "deep", "rob"]).await;
+    u.share("account", "private").await;
+    let sales = role_with(&u, "Sales", json!({})).await;
+    let inner = group_with(&u, "Inner", &[&u.ids["deep"]]).await;
+    let team = group_with(&u, "Team", &[&u.ids["ann"], &inner, &sales]).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let path = format!("records/account/{acme}");
+    share_with_role(&u, "dana", "account", &acme, &team, "read").await;
+    let seen = async |who: &str| !u.listed(who, "account").await.is_empty();
+    let bin = async |id: &str, back: bool| {
+        let object = if id == sales { "role" } else { "user_group" };
+        if back {
+            u.ok("root", "POST", &format!("records/{object}/{id}/undelete"), None).await;
+        } else {
+            u.ok("root", "DELETE", &format!("records/{object}/{id}"), None).await;
+        }
+    };
+
+    // Вложенная группа в корзине рвёт цепочку; остальные участники при своём.
+    bin(&inner, false).await;
+    assert_eq!((seen("ann").await, seen("deep").await), (true, false));
+    assert_eq!(members_of(&u, &team).await, ["ann", "group Inner (bin)", "role Sales"]);
+    assert_eq!(group_users(&u, &team).await, ["ann"]);
+    bin(&inner, true).await;
+    assert_eq!(group_users(&u, &team).await, ["ann", "deep"]);
+
+    // Роль из корзины участников не даёт.
+    bin(&sales, false).await;
+    sqlx::query("INSERT INTO crm.user_role (user_id, role_id) VALUES ($1, $2)")
+        .bind(&u.ids["rob"])
+        .bind(&sales)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!seen("rob").await);
+    assert_eq!(group_users(&u, &team).await, ["ann", "deep"]);
+    bin(&sales, true).await;
+    assert!(seen("rob").await);
+    assert_eq!(group_users(&u, &team).await, ["ann", "deep", "rob"]);
+
+    // Сама группа: в перечне остаётся, уровень меняется, новой её не открыть; состав недоступен.
+    let of_sales = format!("group-members?role={sales}");
+    assert_eq!(members(&u.ok("root", "GET", &of_sales, None).await), ["role Sales"]);
+    bin(&team, false).await;
+    assert!(members(&u.ok("root", "GET", &of_sales, None).await).is_empty());
+    assert_eq!((seen("ann").await, seen("deep").await), (false, false));
+    let share = share_with_role(&u, "dana", "account", &acme, &team, "edit").await;
+    assert_eq!((&share["group_name"], &share["deleted"]), (&json!("Team"), &json!(true)));
+    let globex = u.create("dana", "account", json!({ "name": "Globex" })).await;
+    let to_team = format!("records/account/{globex}/shares/{team}");
+    assert_eq!(u.refused("dana", "PUT", &to_team, Some(json!({ "access": "read" })), "invalid_reference").await, "group_id");
+    u.refused("root", "GET", &format!("groups/{team}/members"), None, "not_found").await;
+    u.refused("root", "PUT", &format!("groups/{team}/members/{}", u.ids["dana"]), None, "not_found").await;
+    assert_eq!(bulk_members(&u, "add", &[(&team, "user", "dana")]).await, ["invalid_reference:group"]);
+    bin(&team, true).await;
+    u.ok("deep", "PATCH", &path, Some(json!({ "phone": "1" }))).await;
+
+    // Участник в корзине остаётся в составе, но в числе людей группы его нет; новым его не добавить.
+    u.ok("root", "DELETE", &format!("records/app_user/{}", u.ids["ann"]), None).await;
+    assert!(members_of(&u, &team).await.contains(&"ann (bin)".to_string()));
+    assert_eq!(group_users(&u, &team).await, ["deep", "rob"]);
+    assert_eq!(bulk_members(&u, "add", &[(&inner, "user", &u.ids["ann"])]).await, ["invalid_reference:user"]);
+
+    // Удалённая насовсем группа уносит строки перечней и состава.
+    bin(&team, false).await;
+    u.ok("root", "DELETE", &format!("records/user_group/{team}?permanent=true"), None).await;
+    assert_eq!(share_rows(&db, &acme).await, 0);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.user_group_member").fetch_one(&db).await.unwrap();
+    assert_eq!(left, 1, "only deep in Inner");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn group_members_are_managed_by_administrators(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "Bob", "alice"]).await;
+    let group = group_with(&u, "Team", &[]).await;
+    let role = role_with(&u, "Beta", json!({})).await;
+    let inner = group_with(&u, "Aces", &[]).await;
+    let path = format!("groups/{group}/members");
+
+    let member = add_member(&u, &group, &u.ids["Bob"]).await;
+    assert_eq!(
+        member,
+        json!({ "group_id": group, "group_name": "Team", "user_id": u.ids["Bob"], "user_name": "Bob", "username": "Bob",
+                "role_id": null, "role_name": null, "member_group_id": null, "member_group_name": null, "deleted": false,
+                "created_by_id": u.ids["root"], "created_by_name": "root", "created_date": member["created_date"] })
+    );
+    // Повтор ничего не меняет, в том числе автора и дату.
+    assert_eq!(add_member(&u, &group, &u.ids["Bob"]).await, member);
+    for id in [&u.ids["alice"], &role, &inner] {
+        add_member(&u, &group, id).await;
+    }
+    // Все виды вперемешку, без учёта регистра; страницы ничего не теряют.
+    let all = ["group Aces", "alice", "role Beta", "Bob"];
+    let answer = u.ok("root", "GET", &path, None).await;
+    assert_eq!((members(&answer), &answer["total"]), (all.map(String::from).to_vec(), &json!(4)));
+    let mut paged = Vec::new();
+    for offset in 0..5 {
+        paged.extend(members(&u.ok("root", "GET", &format!("{path}?limit=1&offset={offset}"), None).await));
+    }
+    assert_eq!(paged, all);
+    u.refused("root", "GET", &format!("{path}?limit=201"), None, "invalid_parameter").await;
+
+    // Состав — только администратору, хотя сами группы видят все; менять их — тоже ему.
+    let bob = format!("{path}/{}", u.ids["Bob"]);
+    let nobody = format!("{path}/005000000000000000");
+    for (method, path, body) in [
+        ("GET", path.as_str(), None),
+        ("PUT", &bob, None),
+        ("DELETE", &bob, None),
+        ("GET", "group-members", None),
+        ("GET", "group-members/users?group=Team", None),
+        ("POST", "group-members", Some(json!({ "action": "add", "members": [{ "group": "Team", "user": "dana" }] }))),
+        ("GET", &format!("groups/{group}/shares"), None),
+        ("POST", "records/user_group", Some(json!({ "name": "Mine" }))),
+        ("PATCH", &format!("records/user_group/{group}"), Some(json!({ "name": "Mine" }))),
+        ("DELETE", &format!("records/user_group/{group}"), None),
+    ] {
+        u.refused("dana", method, path, body, "forbidden").await;
+    }
+    assert_eq!(u.ok("dana", "GET", &format!("records/user_group/{group}"), None).await["name"], "Team");
+    // Права ролей на группы не настраиваются.
+    let rights = u.ok("root", "GET", &format!("roles/{role}/permissions"), None).await;
+    assert!(rights["permissions"].get("user_group").is_none() && rights["permissions"].get("account").is_some());
+
+    // Кого добавить нельзя.
+    let system = u.ok("root", "GET", "me", None).await["system_user_id"].as_str().unwrap().to_string();
+    assert_eq!(u.refused("root", "PUT", &format!("{path}/{system}"), None, "invalid_value").await, "user");
+    assert_eq!(u.refused("root", "PUT", &nobody, None, "invalid_reference").await, "member");
+    u.refused("root", "PUT", &format!("groups/nonsense/members/{}", u.ids["dana"]), None, "not_found").await;
+    // Снять того, кого в группе нет, — нечего.
+    u.ok("root", "DELETE", &bob, None).await;
+    u.refused("root", "DELETE", &bob, None, "not_found").await;
+    u.refused("root", "DELETE", &nobody, None, "not_found").await;
+    assert_eq!(members_of(&u, &group).await, ["group Aces", "alice", "role Beta"]);
+}
+
+/// Группа не входит в саму себя: напрямую, через одну и через две другие, в том числе когда
+/// звено лежит в корзине.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn groups_do_not_contain_themselves(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let c = group_with(&u, "C", &[]).await;
+    let b = group_with(&u, "B", &[&c]).await;
+    let a = group_with(&u, "A", &[&b]).await;
+    // Две дороги к одной группе — не круг, и человек в ней один.
+    add_member(&u, &a, &c).await;
+    add_member(&u, &c, &u.ids["dana"]).await;
+    assert_eq!(group_users(&u, &a).await, ["dana"]);
+    for (group, member) in [(&a, &a), (&b, &a), (&c, &a), (&c, &b)] {
+        let path = format!("groups/{group}/members/{member}");
+        assert_eq!(u.refused("root", "PUT", &path, None, "group_cycle").await, "member_group");
+    }
+    u.ok("root", "DELETE", &format!("records/user_group/{b}"), None).await;
+    remove_member(&u, &a, &c).await;
+    u.refused("root", "PUT", &format!("groups/{c}/members/{a}"), None, "group_cycle").await;
+    // Отказ одной строки массового запроса остальных не отменяет.
+    let rows = [("C", "user", "root"), ("C", "member_group", a.as_str()), ("A", "member_group", "C"), ("C", "role", "Standard User")];
+    assert_eq!(bulk_members(&u, "add", &rows).await, ["added", "group_cycle:member_group", "added", "added"]);
+    assert_eq!(members_of(&u, &c).await, ["dana", "root", "role Standard User"]);
+}
+
+/// Встречные вложения идут по очереди: второе видит первое и получает отказ, а не круг.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn opposite_nestings_take_turns(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let a = group_with(&u, "A", &[]).await;
+    let b = group_with(&u, "B", &[]).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("INSERT INTO crm.user_group_member (group_id, member_group_id) VALUES ($1, $2)")
+        .bind(&a)
+        .bind(&b)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let task = {
+        let (u, path) = (u.clone(), format!("groups/{b}/members/{a}"));
+        tokio::spawn(async move { u.call("root", "PUT", &path, None).await })
+    };
+    wait_for_lock(&db, &task).await;
+    // Ждущий запрос строк групп ещё не держит: иначе он и вложение стояли бы друг за другом.
+    sqlx::query("SELECT 1 FROM crm.user_group FOR UPDATE NOWAIT").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (_, answer) = task.await.unwrap();
+    assert_eq!(answer["error"]["code"], "group_cycle", "{answer}");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn group_members_change_in_bulk(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "lee"]).await;
+    let team = group_with(&u, "Team", &[]).await;
+    let sales = role_with(&u, "Sales", json!({})).await;
+    let inner = group_with(&u, "Inner", &[]).await;
+    for name in ["Twin", "twin"] {
+        group_with(&u, name, &[]).await;
+    }
+
+    // Логин, название без учёта регистра, Id; повтор внутри запроса и ошибки строк.
+    let rows = [
+        ("Team", "user", "dana"),
+        (" team ", "user", u.ids["dana"].as_str()),
+        ("Team", "role", "sales"),
+        ("Team", "member_group", "Inner"),
+        ("Nope", "user", "dana"),
+        ("Team", "user", "nobody"),
+        ("Team", "role", "Nope"),
+        ("Team", "member_group", "Twin"),
+        ("Twin", "user", "dana"),
+        ("Team", "user", "lee"),
+    ];
+    let outcomes = bulk_members(&u, "add", &rows).await;
+    assert_eq!(
+        outcomes,
+        [
+            "added",
+            "unchanged",
+            "added",
+            "added",
+            "invalid_reference:group",
+            "invalid_reference:user",
+            "invalid_reference:role",
+            "ambiguous_reference:member_group",
+            "ambiguous_reference:group",
+            "added"
+        ]
+    );
+    assert_eq!(members_of(&u, &team).await, ["dana", "group Inner", "lee", "role Sales"]);
+    let body = json!({ "action": "add", "members": [
+        { "group": "Team" }, { "group": "Team", "user": "dana", "role": "Sales" }, { "group": "Inner", "user": "lee" }] });
+    let answer = u.ok("root", "POST", "group-members", Some(body)).await;
+    let codes: Vec<&Value> = answer["results"].as_array().unwrap().iter().map(|r| &r["error"]["code"]).collect();
+    assert_eq!(codes, [&json!("invalid_value"), &json!("invalid_value"), &Value::Null]);
+    assert_eq!(answer["results"][2], json!({ "group_id": inner, "member_id": u.ids["lee"], "result": "added" }));
+
+    // Выгрузка: страницами и с отбором; порядок — по Id группы и участника.
+    let export = async |query: &str| {
+        let mut rows = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = u.ok("root", "GET", &format!("group-members?limit=2{query}{after}"), None).await;
+            rows.extend(page["members"].as_array().unwrap().iter().map(|m| {
+                let member = [&m["user_name"], &m["role_name"], &m["member_group_name"]].into_iter().find_map(Value::as_str);
+                format!("{}/{}", m["group_name"].as_str().unwrap(), member.unwrap())
+            }));
+            match page["next"].as_str() {
+                Some(next) => after = format!("&after={next}"),
+                None => return rows,
+            }
+        }
+    };
+    let mut ids = vec![(&u.ids["dana"], "Team/dana"), (&u.ids["lee"], "Team/lee"), (&sales, "Team/Sales"), (&inner, "Team/Inner")];
+    ids.sort();
+    let mut all: Vec<&str> = ids.into_iter().map(|(_, row)| row).collect();
+    all.push("Inner/lee");
+    assert!(team < inner);
+    assert_eq!(export("").await, all);
+    assert_eq!(export("&user=lee").await, ["Team/lee", "Inner/lee"]);
+    assert_eq!(export("&role=Sales").await, ["Team/Sales"]);
+    assert_eq!(export("&member_group=Inner").await, ["Team/Inner"]);
+    assert_eq!(export("&group=Inner").await, ["Inner/lee"]);
+    assert_eq!(u.refused("root", "GET", "group-members?group=Nope", None, "invalid_reference").await, "group");
+    u.refused("root", "GET", "group-members?after=x", None, "invalid_parameter").await;
+
+    // Кто в группе на деле: lee — и сам, и через Inner, — один раз; страницами.
+    add_role(&u, "root", &sales).await;
+    let first = u.ok("root", "GET", "group-members/users?group=team&limit=2", None).await;
+    let next = first["next"].as_str().unwrap();
+    let second = u.ok("root", "GET", &format!("group-members/users?group=team&limit=2&after={next}"), None).await;
+    let mut seen: Vec<&str> = [&first, &second]
+        .iter()
+        .flat_map(|p| p["users"].as_array().unwrap())
+        .map(|r| r["username"].as_str().unwrap())
+        .collect();
+    seen.sort();
+    assert_eq!((seen, &second["next"]), (vec!["dana", "lee", "root"], &Value::Null));
+
+    // Снятие: кого в группе нет — `unchanged`, опечатка — ошибка; из корзины снять можно.
+    u.ok("root", "DELETE", &format!("records/user_group/{inner}"), None).await;
+    let rows = [("Team", "member_group", inner.as_str()), ("Team", "user", "dana"), ("Team", "user", "dana"), ("Team", "user", "x")];
+    assert_eq!(bulk_members(&u, "remove", &rows).await, ["removed", "removed", "unchanged", "invalid_reference:user"]);
+    assert_eq!(members_of(&u, &team).await, ["lee", "role Sales"]);
+
+    for size in [0, 201] {
+        let rows = vec![json!({ "group": "Team", "user": "dana" }); size];
+        u.refused("root", "POST", "group-members", Some(json!({ "action": "add", "members": rows })), "invalid_body").await;
+    }
+}
+
+/// Группу или участника удаляют, пока запрос меняет состав: он дожидается и отвечает отказом
+/// строки, а не ошибкой сервера.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn changing_members_waits_for_a_deletion(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root", "dana"]).await);
+    for (object, purge, expected) in [
+        ("user_group", false, "invalid_reference:group"),
+        ("user_group", true, "invalid_reference:group"),
+        ("role", false, "invalid_reference:role"),
+        ("role", true, "invalid_reference:role"),
+    ] {
+        let team = group_with(&u, "Team", &[]).await;
+        let role = role_with(&u, "Sales", json!({})).await;
+        let gone = if object == "role" { &role } else { &team };
+        let mut tx = lock_record(&db, &u, "root", object, gone).await;
+        sqlx::query("SELECT crm.delete_record($1)").bind(gone).execute(&mut *tx).await.unwrap();
+        if purge {
+            sqlx::query("SELECT crm.purge_record($1)").bind(gone).execute(&mut *tx).await.unwrap();
+        }
+        let task = {
+            let (u, team, role) = (u.clone(), team.clone(), role.clone());
+            tokio::spawn(async move { bulk_members(&u, "add", &[(&team, "role", &role)]).await })
+        };
+        wait_for_lock(&db, &task).await;
+        tx.commit().await.unwrap();
+        assert_eq!(task.await.unwrap(), [expected], "{object} {purge}");
+    }
+}
+
+/// Открыть запись группе, которую в это время удаляют, нельзя — как и роли.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn sharing_with_a_group_waits_for_its_deletion(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root", "dana"]).await);
+    u.share("account", "private").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let team = group_with(&u, "Team", &[]).await;
+    let mut tx = lock_record(&db, &u, "root", "user_group", &team).await;
+    sqlx::query("SELECT crm.delete_record($1)").bind(&team).execute(&mut *tx).await.unwrap();
+    let task = {
+        let (u, path) = (u.clone(), format!("records/account/{acme}/shares/{team}"));
+        tokio::spawn(async move { u.call("dana", "PUT", &path, Some(json!({ "access": "read" }))).await })
+    };
+    wait_for_lock(&db, &task).await;
+    tx.commit().await.unwrap();
+    let (_, answer) = task.await.unwrap();
+    assert_eq!((&answer["error"]["code"], &answer["error"]["field"]), (&json!("invalid_reference"), &json!("group_id")));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn overviews_show_what_groups_open(db: PgPool) {
+    let u = Users::new(&db, &["root", "ann", "eve"]).await;
+    u.share("account", "private").await;
+    let inner = group_with(&u, "Inner", &[&u.ids["ann"]]).await;
+    let outer = group_with(&u, "Outer", &[&inner]).await;
+    let sales = role_with(&u, "Sales", json!({})).await;
+    add_role(&u, "ann", &sales).await;
+    let foreign = group_with(&u, "Foreign", &[&u.ids["eve"]]).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let bolt = u.create("root", "account", json!({ "name": "Bolt" })).await;
+    for (record, recipient, level) in
+        [(&acme, &outer, "read"), (&acme, &inner, "edit"), (&acme, &sales, "read"), (&bolt, &outer, "edit"), (&bolt, &foreign, "read")]
+    {
+        share_with_role(&u, "root", "account", record, recipient, level).await;
+        set_share_date(&db, record, recipient, "2026-02-01T00:00:00Z").await;
+    }
+    share_record(&u, "root", "account", &acme, "ann", "read").await;
+    set_share_date(&db, &acme, &u.ids["ann"], "2026-02-01T00:00:00Z").await;
+
+    // Пользователю — и через внешнюю группу; чужая группа не входит. Порядок равных дат — запись,
+    // сначала открытое ему самому, затем по Id роли или группы.
+    let answer = u.ok("root", "GET", &format!("users/{}/shares", u.ids["ann"]), None).await;
+    let own = ["Acme:read", "Acme via Sales:read", "Acme via Inner:edit", "Acme via Outer:read", "Bolt via Outer:edit"];
+    assert_eq!((user_overview(&answer), &answer["total"]), (own.map(String::from).to_vec(), &json!(5)), "{answer}");
+    assert_eq!((&answer["shares"][2]["group_id"], &answer["shares"][2]["role_id"]), (&json!(inner), &Value::Null));
+
+    // Группе — только её строки, открытое внешней не входит; в корзине отвечает.
+    let path = |id: &str| format!("groups/{id}/shares");
+    assert_eq!(user_overview(&u.ok("root", "GET", &path(&inner), None).await), ["Acme via Inner:edit"]);
+    u.ok("root", "DELETE", &format!("records/user_group/{outer}"), None).await;
+    let answer = u.ok("root", "GET", &path(&outer), None).await;
+    assert_eq!(user_overview(&answer), ["Acme via Outer:read", "Bolt via Outer:edit"]);
+    // Роль — не группа, и наоборот.
+    u.refused("root", "GET", &path(&sales), None, "not_found").await;
+    u.refused("root", "GET", &format!("roles/{inner}/shares"), None, "not_found").await;
+
+    // Перечни объекта: группы вперемешку с остальными, по названию получателя.
+    let answer = u.ok("root", "GET", "objects/account/shares", None).await;
+    let all = ["Acme → ann:read", "Acme → group Inner:edit", "Acme → group Outer (bin):read", "Acme → role Sales:read",
+               "Bolt → group Foreign:read", "Bolt → group Outer (bin):edit"];
+    assert_eq!(object_overview(&answer), all, "{answer}");
 }

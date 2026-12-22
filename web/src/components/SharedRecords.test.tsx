@@ -12,13 +12,14 @@ import { SharedRecords } from './SharedRecords';
 const mocks = vi.hoisted(() => ({
   listUserShares: vi.fn(),
   listRoleShares: vi.fn(),
+  listGroupShares: vi.fn(),
   listObjectShares: vi.fn(),
 }));
 
 // Только то, что обзор зовёт; вызов другого метода упадёт — сети в тесте нет.
 vi.mock('../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api')>()),
-  api: { listUserShares: mocks.listUserShares, listRoleShares: mocks.listRoleShares, listObjectShares: mocks.listObjectShares },
+  api: { listUserShares: mocks.listUserShares, listRoleShares: mocks.listRoleShares, listGroupShares: mocks.listGroupShares, listObjectShares: mocks.listObjectShares },
 }));
 
 // Id не совпадают с названиями.
@@ -27,6 +28,7 @@ const OLGA = { id: '005000000000001AAA', name: 'Olga' };
 const EVE = { id: '005000000000003AAA', name: 'Eve' };
 const ZED = { id: '005000000000005AAA', name: 'Zed' };
 const SALES = { id: '00E000000000002AAA', name: 'Sales' };
+const TEAM = { id: '00g000000000001AAA', name: 'Team' };
 const TEMPS = { id: '00E000000000003AAA', name: 'Temps' };
 
 /** Id записи с номером `n`: у каждой записи свой. */
@@ -46,6 +48,8 @@ function userShare(
     record_deleted: false,
     role_id: role?.id ?? null,
     role_name: role?.name ?? null,
+    group_id: null,
+    group_name: null,
     access: 'read',
     created_by_id: OLGA.id,
     created_by_name: OLGA.name,
@@ -54,10 +58,10 @@ function userShare(
   };
 }
 
-/** Строка перечня записи `n` в обзоре объекта: ровно одна пара `user_*` / `role_*` не `null`. */
+/** Строка перечня записи `n` в обзоре объекта: ровно одна пара `user_*` / `role_*` / `group_*` не `null`. */
 function objectShare(
   n: number,
-  recipient: { kind: 'user' | 'role'; id: string; name: string },
+  recipient: { kind: 'user' | 'role' | 'group'; id: string; name: string },
   access: ShareAccess = 'read',
   deleted = false,
 ): ObjectShare {
@@ -66,6 +70,8 @@ function objectShare(
     user_name: recipient.kind === 'user' ? recipient.name : null,
     role_id: recipient.kind === 'role' ? recipient.id : null,
     role_name: recipient.kind === 'role' ? recipient.name : null,
+    group_id: recipient.kind === 'group' ? recipient.id : null,
+    group_name: recipient.kind === 'group' ? recipient.name : null,
     deleted,
     access,
     created_by_id: OLGA.id,
@@ -150,7 +156,7 @@ describe('SharedRecords: what is shared with a user', () => {
     expect(within(viaRole).getByRole('link', { name: 'Acme 2' }).getAttribute('href')).toBe(
       `/o/opportunity/${recordId(2)}`,
     );
-    expect(cells(viaRole).slice(1, 4)).toEqual(['Opportunity', 'Read', 'Sales']);
+    expect(cells(viaRole).slice(1, 4)).toEqual(['Opportunity', 'Read', 'Sales Role']);
     expect(within(viaRole.cells[3]!).getByRole('link', { name: 'Sales' }).getAttribute('href')).toBe(`/o/role/${SALES.id}`);
 
     // Того, кто открыл, уже нет — прочерк.
@@ -235,7 +241,7 @@ describe('SharedRecords: what is shared with a role', () => {
   const showRole = () =>
     render(
       <MemoryRouter>
-        <SharedRecords panel="role" roleId={SALES.id} />
+        <SharedRecords panel="role" id={SALES.id} />
       </MemoryRouter>,
     );
 
@@ -268,7 +274,7 @@ describe('SharedRecords: what is shared with a role', () => {
     await screen.findByText('No records are shared with this role.');
     view.rerender(
       <MemoryRouter>
-        <SharedRecords panel="role" roleId={TEMPS.id} />
+        <SharedRecords panel="role" id={TEMPS.id} />
       </MemoryRouter>,
     );
     expect(mocks.listRoleShares).toHaveBeenLastCalledWith(TEMPS.id, { offset: 0, limit: 50 }, expect.any(AbortSignal));
@@ -283,14 +289,37 @@ describe('SharedRecords: what is shared with a role', () => {
   });
 });
 
+describe('SharedRecords: what is shared with a group', () => {
+  it('reads the overview of the group and tells who gets the records', async () => {
+    mocks.listGroupShares.mockResolvedValue(page([{ ...userShare(1), group_id: TEAM.id, group_name: TEAM.name }]));
+    render(
+      <MemoryRouter>
+        <SharedRecords panel="group" id={TEAM.id} />
+      </MemoryRouter>,
+    );
+    await screen.findByRole('link', { name: 'Acme 1' });
+    expect(mocks.listGroupShares).toHaveBeenCalledWith(TEAM.id, { offset: 0, limit: 50 }, expect.any(AbortSignal));
+    expect(screen.getByText(/Deleting the group permanently removes this access\./)).toBeTruthy();
+  });
+
+  it('names the group a record is open through on the user card', async () => {
+    mocks.listUserShares.mockResolvedValue(page([{ ...userShare(1), group_id: TEAM.id, group_name: TEAM.name }]));
+    showUser();
+    await screen.findByRole('link', { name: 'Acme 1' });
+    expect(cells(rowOf('Acme 1'))[3]).toBe('Team Group');
+    expect(screen.getByRole('link', { name: 'Team' }).getAttribute('href')).toBe(`/o/user_group/${TEAM.id}`);
+  });
+});
+
 describe('SharedRecords: manual sharing of an object', () => {
-  it('lists users and roles, marks roles and recipients in the recycle bin', async () => {
+  it('lists users, roles and groups, marks their kind and recipients in the recycle bin', async () => {
     mocks.listObjectShares.mockResolvedValue(
       page([
         objectShare(1, { kind: 'user', ...EVE }, 'edit'),
         objectShare(1, { kind: 'role', ...SALES }),
         objectShare(2, { kind: 'user', ...ZED }, 'read', true),
         objectShare(3, { kind: 'role', ...TEMPS }, 'edit', true),
+        objectShare(3, { kind: 'group', ...TEAM }),
       ]),
     );
     showObject();
@@ -309,6 +338,7 @@ describe('SharedRecords: manual sharing of an object', () => {
       ['Sales Role', 'Read'],
       ['Zed in recycle bin', 'Read'],
       ['Temps Role in recycle bin', 'Read and edit'],
+      ['Team Group', 'Read'],
     ]);
     // Запись — ссылка на карточку объекта обзора.
     expect(within(rows[0]!.cells[0]!).getByRole('link', { name: 'Item 1' }).getAttribute('href')).toBe(
@@ -506,7 +536,7 @@ describe('SharedRecords: Show more at a shifted page boundary', () => {
     mocks.listUserShares.mockResolvedValueOnce(page([userShare(50), userShare(50, {}, SALES), userShare(51)], 53));
     fireEvent.click(more());
     await waitFor(() => expect(bodyRows()).toHaveLength(52));
-    expect(bodyRows().map((r) => r.cells[3]!.textContent).slice(48)).toEqual(['Directly', 'Directly', 'Sales', 'Directly']);
+    expect(bodyRows().map((r) => r.cells[3]!.textContent).slice(48)).toEqual(['Directly', 'Directly', 'Sales Role', 'Directly']);
   });
 
   it('counts and requests by the rows received and shows and focuses by the rows shown', async () => {

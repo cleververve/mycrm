@@ -2,12 +2,10 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, ty
 import { Link } from 'react-router-dom';
 
 import { api, type ObjectShare, type Sharing, type SharesPage, type UserShare } from '../api';
-import { ROLE_OBJECT } from '../lib/access';
 import { LIST_CHANGED_HINT, ignoreKeyRepeat } from '../lib/assignments';
 import {
-  NO_ROLE_SHARES,
   NO_USER_SHARES,
-  ROLE_SHARES_HINT,
+  SET_SHARES,
   SHARES_PAGE,
   SUBORDINATES_HINT,
   accessLabel,
@@ -17,24 +15,24 @@ import {
   objectShareKey,
   readWriteHint,
   sharedRecordPath,
-  throughRole,
+  throughOf,
   userShareKey,
   withMoreShares,
   type ShownShares,
 } from '../lib/sharing';
 import { ErrorBanner } from './ErrorBanner';
-import { SharedBy, ShareRecipient } from './ShareRecipient';
+import { RecipientName, SharedBy, ShareRecipient } from './ShareRecipient';
 
 type Props =
   | {
-      /** Карточка пользователя: что открыто ему самому и его ролям. */
+      /** Карточка пользователя: что открыто ему самому, его ролям и группам. */
       panel: 'user';
       userId: string;
     }
   | {
-      /** Карточка роли: что открыто ей. */
-      panel: 'role';
-      roleId: string;
+      /** Карточка роли или группы: что открыто ей. */
+      panel: 'role' | 'group';
+      id: string;
     }
   | {
       /** Настройка объекта: перечни всех его записей. */
@@ -47,13 +45,15 @@ type Props =
 
 /**
  * Обзор ручного доступа для администратора (docs/record-sharing.md, MC-18) — только чтение:
- * «Shared records» карточки пользователя и роли или «Manual sharing» настройки объекта. Снимают доступ
+ * «Shared records» карточки пользователя, роли и группы или «Manual sharing» настройки объекта. Снимают доступ
  * на карточке записи — туда ведёт ссылка строки.
  */
 export function SharedRecords(props: Props) {
   if (props.panel === 'user') return <UserShares userId={props.userId} />;
-  if (props.panel === 'role') return <RoleShares roleId={props.roleId} />;
-  return <ObjectShares object={props.object} objectLabel={props.objectLabel} sharing={props.sharing} />;
+  if (props.panel === 'object') {
+    return <ObjectShares object={props.object} objectLabel={props.objectLabel} sharing={props.sharing} />;
+  }
+  return <SetShares kind={props.panel} id={props.id} />;
 }
 
 type Load<T> = (page: { offset: number; limit: number }, signal: AbortSignal) => Promise<SharesPage<T>>;
@@ -267,7 +267,7 @@ function RecordName({ object, share }: { object: string; share: UserShare | Obje
   );
 }
 
-/** «Shared records» карточки пользователя: что открыто ему самому и его ролям. */
+/** «Shared records» карточки пользователя: что открыто ему самому, его ролям и группам. */
 function UserShares({ userId }: { userId: string }) {
   const pages = usePages<UserShare>(
     `user/${userId}`,
@@ -282,7 +282,7 @@ function UserShares({ userId }: { userId: string }) {
       empty={NO_USER_SHARES}
       columns={['Record', 'Object', 'Access', 'Through', 'Shared by']}
       row={(share) => {
-        const role = throughRole(share);
+        const through = throughOf(share);
         return (
           <tr key={userShareKey(share)}>
             <td>
@@ -290,7 +290,7 @@ function UserShares({ userId }: { userId: string }) {
             </td>
             <td>{share.object_label}</td>
             <td>{accessLabel(share.access)}</td>
-            <td>{role === null ? 'Directly' : <Link to={`/o/${ROLE_OBJECT}/${role.id}`}>{role.name}</Link>}</td>
+            <td>{through === null ? 'Directly' : <RecipientName recipient={through} deleted={false} />}</td>
             <td>
               <SharedBy share={share} />
             </td>
@@ -302,19 +302,19 @@ function UserShares({ userId }: { userId: string }) {
   );
 }
 
-/** «Shared records» карточки роли: что открыто ей. */
-function RoleShares({ roleId }: { roleId: string }) {
+/** «Shared records» карточки роли или группы: что открыто ей. */
+function SetShares({ kind, id }: { kind: 'role' | 'group'; id: string }) {
   const pages = usePages<UserShare>(
-    `role/${roleId}`,
-    (page, signal) => api.listRoleShares(roleId, page, signal),
+    `${kind}/${id}`,
+    (page, signal) => (kind === 'role' ? api.listRoleShares : api.listGroupShares)(id, page, signal),
     userShareKey,
   );
   return (
     <Frame
-      className="role-shares"
+      className={`${kind}-shares`}
       title="Shared records"
       pages={pages}
-      empty={NO_ROLE_SHARES}
+      empty={SET_SHARES[kind].empty}
       columns={['Record', 'Object', 'Access', 'Shared by']}
       row={(share) => (
         <tr key={userShareKey(share)}>
@@ -328,7 +328,7 @@ function RoleShares({ roleId }: { roleId: string }) {
           </td>
         </tr>
       )}
-      hints={[pages.shown?.rows.length ? ROLE_SHARES_HINT : null]}
+      hints={[pages.shown?.rows.length ? SET_SHARES[kind].hint : null]}
     />
   );
 }

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection};
 
-use crate::access::{ROLE_OBJECT, USER_OBJECT, user_field_rights};
+use crate::access::{GROUP_OBJECT, ROLE_OBJECT, USER_OBJECT, user_field_rights};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::meta::load_object;
@@ -143,7 +143,7 @@ pub async fn list_users(
 /// администратору: `{"is_admin", "roles": [{"id", "name", "main"}], "objects": {объект:
 /// {"read", "create", "edit", "delete", "view_all", "modify_all": [Id роли, …]}}}`.
 /// `roles` — действующие роли (не из корзины): основная первой, остальные по названию;
-/// в `objects` — объекты, на которые хоть одна роль что-то даёт. Пользователей и ролей
+/// в `objects` — объекты, на которые хоть одна роль что-то даёт. Пользователей, ролей и групп
 /// среди них нет: права ролей на них не действуют. Администратору (`is_admin`)
 /// доступно всё, что бы ни давали роли.
 pub async fn object_rights(
@@ -182,7 +182,7 @@ pub async fn object_rights(
                                          GROUP BY c.relname) g))",
     )
     .bind(&id)
-    .bind([USER_OBJECT, ROLE_OBJECT])
+    .bind([USER_OBJECT, ROLE_OBJECT, GROUP_OBJECT])
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

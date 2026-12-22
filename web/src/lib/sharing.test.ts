@@ -24,11 +24,12 @@ import {
   ownerOf,
   readAllHint,
   readWriteHint,
+  recipientLabel,
   recipientOf,
   shareProblem,
   sharedByName,
   sharedRecordPath,
-  throughRole,
+  throughOf,
   userShareKey,
   withMoreShares,
 } from './sharing';
@@ -39,6 +40,8 @@ const share = (user_id: string, user_name: string, access: ShareAccess = 'read')
   user_name,
   role_id: null,
   role_name: null,
+  group_id: null,
+  group_name: null,
   deleted: false,
   access,
   created_by_id: 'U0',
@@ -54,10 +57,20 @@ const roleShare = (role_id: string, role_name: string, access: ShareAccess = 're
   role_name,
 });
 
+/** Строка группы, как её отдаёт сервер. */
+const groupShare = (group_id: string, group_name: string, access: ShareAccess = 'read'): RecordShare => ({
+  ...share('U0', 'Olga', access),
+  user_id: null,
+  user_name: null,
+  group_id,
+  group_name,
+});
+
 const ANNA = share('U1', 'Anna');
 const DANA = share('U2', 'Dana');
 const SALES = roleShare('R1', 'Sales');
 const BUYERS = roleShare('R2', 'Buyers');
+const TEAM = groupShare('G1', 'Team');
 
 describe('sharing', () => {
   it('labels the two access levels', () => {
@@ -68,17 +81,20 @@ describe('sharing', () => {
     expect(NO_SHARES).toBe('This record is not shared with anyone.');
   });
 
-  it('labels the two kinds of recipient and searches each among its own records', () => {
+  it('labels the kinds of recipient and searches each among its own records', () => {
     expect(RECIPIENT_KINDS).toEqual([
       { value: 'user', label: 'User' },
       { value: 'role', label: 'Role' },
+      { value: 'group', label: 'Group' },
     ]);
-    expect(RECIPIENT_OBJECT).toEqual({ user: 'app_user', role: 'role' });
+    expect(RECIPIENT_OBJECT).toEqual({ user: 'app_user', role: 'role', group: 'user_group' });
   });
 
-  it('tells the recipient of a row: a user or a role', () => {
+  it('tells the recipient of a row: a user, a role or a group', () => {
     expect(recipientOf(ANNA)).toEqual({ kind: 'user', id: 'U1', name: 'Anna' });
     expect(recipientOf(SALES)).toEqual({ kind: 'role', id: 'R1', name: 'Sales' });
+    expect(recipientOf(TEAM)).toEqual({ kind: 'group', id: 'G1', name: 'Team' });
+    expect([ANNA, SALES, TEAM].map((s) => recipientLabel(recipientOf(s)))).toEqual(['Anna', 'Sales (role)', 'Team (group)']);
     // Получатель в корзине называется, как и прежде.
     expect(recipientOf({ ...SALES, deleted: true })).toEqual({ kind: 'role', id: 'R1', name: 'Sales' });
   });
@@ -112,6 +128,7 @@ describe('sharing', () => {
       'This role already has access: change it in the table above.',
     );
     expect(shareProblem('role', 'R2', 'U0', [ANNA, SALES])).toBeNull();
+    expect(shareProblem('group', 'G1', 'U0', [TEAM])).toBe('This group already has access: change it in the table above.');
   });
 
   it('allows sharing only with a chosen user who is neither the owner nor already listed', () => {
@@ -137,6 +154,7 @@ describe('sharing', () => {
     // Роли: только те, что в перечне.
     expect(excludedRecipients('role', list, 'U0', 'SYS')).toEqual(['R1']);
     expect(excludedRecipients('role', [], 'U0', 'SYS')).toEqual([]);
+    expect(excludedRecipients('group', [...list, TEAM], 'U0', 'SYS')).toEqual(['G1']);
   });
 
   it('suggests Read and edit and explains why where everyone already reads every record', () => {
@@ -186,6 +204,8 @@ const userRow = (record_id: string, role?: { id: string; name: string }): UserSh
   record_deleted: false,
   role_id: role?.id ?? null,
   role_name: role?.name ?? null,
+  group_id: null,
+  group_name: null,
   access: 'read',
   created_by_id: 'U0',
   created_by_name: 'Olga',
@@ -224,6 +244,7 @@ describe('sharing overview for an administrator', () => {
   it('keys a user row by the record and the role it comes through', () => {
     expect(userShareKey(userRow('A1'))).toBe('A1/');
     expect(userShareKey(userRow('A1', { id: 'R1', name: 'Sales' }))).toBe('A1/R1');
+    expect(userShareKey({ ...userRow('A1'), group_id: 'G1', group_name: 'Team' })).toBe('A1/G1');
   });
 
   it('keys an object row by the record and the recipient', () => {
@@ -238,9 +259,11 @@ describe('sharing overview for an administrator', () => {
     expect(sharedRecordPath('item', objectRow('A2', ANNA))).toBe('/o/item/A2');
   });
 
-  it('tells whether a record is open to the user directly or through a role', () => {
-    expect(throughRole(userRow('A1'))).toBeNull();
-    expect(throughRole(userRow('A1', { id: 'R1', name: 'Sales' }))).toEqual({ id: 'R1', name: 'Sales' });
+  it('tells whether a record is open to the user directly, through a role or a group', () => {
+    expect(throughOf(userRow('A1'))).toBeNull();
+    expect(throughOf(userRow('A1', { id: 'R1', name: 'Sales' }))).toEqual({ kind: 'role', id: 'R1', name: 'Sales' });
+    const team = { ...userRow('A1'), group_id: 'G1', group_name: 'Team' };
+    expect(throughOf(team)).toEqual({ kind: 'group', id: 'G1', name: 'Team' });
   });
 
   it('explains an empty overview and what it does not show', () => {

@@ -10,8 +10,9 @@ use axum::Json;
 use axum::extract::{Query, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{AssertSqlSafe, PgConnection};
 
+use crate::access::ROLE_OBJECT;
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::records::page_bounds_within;
@@ -47,14 +48,16 @@ pub struct BulkRequest {
 }
 
 /// Id по тому, как его назвали: найденный либо ошибка строки.
-type Found = HashMap<String, Result<String, ApiError>>;
+pub(crate) type Found = HashMap<String, Result<String, ApiError>>;
 
-fn unknown(kind: &'static str, text: &str) -> ApiError {
-    ApiError::bad_request("invalid_reference", format!("{kind} \"{text}\" not found")).with_field(kind)
+/// `kind` — `user`, `role`, `group` или `member_group`; оно же поле ошибки.
+pub(crate) fn unknown(kind: &'static str, text: &str) -> ApiError {
+    let what = kind.trim_start_matches("member_");
+    ApiError::bad_request("invalid_reference", format!("{what} \"{text}\" not found")).with_field(kind)
 }
 
 /// Пользователи по Id (и из корзины: что с такими делать, решает вызвавший) или логину.
-async fn find_users(conn: &mut PgConnection, refs: &[&str]) -> Result<Found, ApiError> {
+pub(crate) async fn find_users(conn: &mut PgConnection, refs: &[&str]) -> Result<Found, ApiError> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT r.ref, coalesce((SELECT u.id::text FROM crm.app_user u WHERE u.id = r.ref),
                                 (SELECT u.id::text FROM crm.app_user u
@@ -67,15 +70,21 @@ async fn find_users(conn: &mut PgConnection, refs: &[&str]) -> Result<Found, Api
     Ok(rows.into_iter().map(|(text, id)| { let id = id.ok_or_else(|| unknown("user", &text)); (text, id) }).collect())
 }
 
-/// Роли по Id (и из корзины) или названию без учёта регистра. Названия ролей могут
-/// повторяться: такое название — ошибка, а не первая попавшаяся роль.
-async fn find_roles(conn: &mut PgConnection, refs: &[&str]) -> Result<Found, ApiError> {
-    let rows: Vec<(String, Option<String>, Vec<String>)> = sqlx::query_as(
-        "SELECT r.ref, (SELECT x.id::text FROM crm.role x WHERE x.id = r.ref),
-                ARRAY(SELECT x.id::text FROM crm.role x
+/// Роли или группы (`object`) по Id (и из корзины) или названию без учёта регистра. Названия
+/// могут повторяться: такое название — ошибка, а не первая попавшаяся запись. `kind` — как
+/// их называет запрос ([`unknown`]).
+pub(crate) async fn find_named(
+    conn: &mut PgConnection,
+    object: &'static str,
+    kind: &'static str,
+    refs: &[&str],
+) -> Result<Found, ApiError> {
+    let rows: Vec<(String, Option<String>, Vec<String>)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT r.ref, (SELECT x.id::text FROM crm.{object} x WHERE x.id = r.ref),
+                ARRAY(SELECT x.id::text FROM crm.{object} x
                        WHERE lower(btrim(x.name)) = lower(r.ref) AND NOT x.is_deleted LIMIT 2)
            FROM unnest($1::text[]) AS r (ref)",
-    )
+    )))
     .bind(refs)
     .fetch_all(conn)
     .await?;
@@ -85,19 +94,19 @@ async fn find_roles(conn: &mut PgConnection, refs: &[&str]) -> Result<Found, Api
             let found = match (id, named.len()) {
                 (Some(id), _) => Ok(id),
                 (None, 1) => Ok(named.remove(0)),
-                (None, 0) => Err(unknown("role", &text)),
+                (None, 0) => Err(unknown(kind, &text)),
                 (None, _) => Err(ApiError::bad_request(
                     "ambiguous_reference",
-                    format!("several roles are named \"{text}\"; use the Id"),
+                    format!("several {}s are named \"{text}\"; use the Id", kind.trim_start_matches("member_")),
                 )
-                .with_field("role")),
+                .with_field(kind)),
             };
             (text, found)
         })
         .collect())
 }
 
-fn distinct<'a>(items: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+pub(crate) fn distinct<'a>(items: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     items.collect::<HashSet<_>>().into_iter().collect()
 }
 
@@ -119,7 +128,7 @@ pub async fn change(
 
     let mut tx = begin_as(&state.db, &user.id).await?;
     let users = find_users(&mut tx, &distinct(pairs.iter().map(|p| p.0))).await?;
-    let roles = find_roles(&mut tx, &distinct(pairs.iter().map(|p| p.1))).await?;
+    let roles = find_named(&mut tx, ROLE_OBJECT, "role", &distinct(pairs.iter().map(|p| p.1))).await?;
     let user_ids: Vec<&String> = users.values().flatten().collect();
     let role_ids: Vec<&String> = roles.values().flatten().collect();
 
@@ -237,13 +246,13 @@ async fn narrowing(
         None => None,
     };
     let role = match role.map(str::trim) {
-        Some(text) => Some(find_roles(conn, &[text]).await?.remove(text).expect("asked for it")?),
+        Some(text) => Some(find_named(conn, ROLE_OBJECT, "role", &[text]).await?.remove(text).expect("asked for it")?),
         None => None,
     };
     Ok((user, role))
 }
 
-fn bad_cursor(parameter: &'static str) -> ApiError {
+pub(crate) fn bad_cursor(parameter: &'static str) -> ApiError {
     ApiError::bad_request("invalid_parameter", format!("\"{parameter}\" must be the \"next\" of the previous page"))
         .with_field(parameter)
 }
@@ -306,7 +315,7 @@ pub async fn list(
 
 /// Строка сверх страницы отбрасывается и значит, что дальше ещё есть; ответ — последняя
 /// строка страницы, с которой продолжать.
-fn next_page(rows: &mut Vec<Value>, limit: i64) -> Option<&Value> {
+pub(crate) fn next_page(rows: &mut Vec<Value>, limit: i64) -> Option<&Value> {
     if rows.len() as i64 <= limit {
         return None;
     }

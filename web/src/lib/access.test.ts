@@ -54,17 +54,18 @@ describe('access', () => {
     expect(given(all)).toHaveLength(6);
   });
 
-  it('shows roles in the menu only to administrators', () => {
-    const objects = [{ name: 'account' }, { name: 'role' }, { name: 'app_user' }] as ObjectInfo[];
+  it('shows roles and groups in the menu only to administrators', () => {
+    const objects = [{ name: 'account' }, { name: 'role' }, { name: 'user_group' }, { name: 'app_user' }] as ObjectInfo[];
     expect(menuObjects(objects, user(false)).map((o) => o.name)).toEqual(['account', 'app_user']);
-    expect(menuObjects(objects, user(true))).toHaveLength(3);
+    expect(menuObjects(objects, user(true))).toHaveLength(4);
   });
 
   it('names the access to records of other users', () => {
     expect(sharingLabel({ name: 'account', sharing: 'private' })).toBe('Private');
     expect(sharingLabel({ name: 'opportunity_product', sharing: 'master' })).toBe('Same as the master record');
-    // У пользователей и ролей настройка не действует, что бы в ней ни было.
+    // У пользователей, ролей и групп настройка не действует, что бы в ней ни было.
     expect(sharingLabel({ name: 'app_user', sharing: 'read_write' })).toBe('Read only');
+    expect(sharingLabel({ name: 'user_group', sharing: 'read_write' })).toBe('Read only');
   });
 
   it('tells that managers have the owner\'s access', () => {

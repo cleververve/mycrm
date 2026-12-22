@@ -70,6 +70,22 @@ mycrm api PATCH /api/records/app_user/005… --body '{"role_id": "00e…"}'
 - Текст, похожий на формулу (`=`, `+`, `-`, `@` в начале), в CSV уходит с апострофом впереди, чтение его
   снимает — как у выгрузки списков (`docs/csv-import-export.md`).
 
+## Группы
+
+Правила состава — `docs/user-groups.md`. Группа — Id или название. Саму группу создаёт
+`mycrm api POST /api/records/user_group --body '{"name": "Deal desk"}'`.
+
+- `mycrm group add --group <группа> [--user …] [--role …] [--member-group …]` — добавить участников, каждый ключ
+  можно повторять; `mycrm group remove …` — убрать, аргументы те же.
+- `mycrm group add --file <файл.csv>` — колонки `group` (или один `--group` на весь файл) и `user`, `role`,
+  `member_group`: в строке заполнена ровно одна из трёх. Остальное — как у `role assign --file`.
+- `mycrm group list [--group …] [--user …] [--role …] [--member-group …] [--csv]` — прямой состав групп. CSV читает
+  обратно `group add --file`; не пройдут строки групп и ролей-тёзок
+  (`ambiguous_reference`) и участников из корзины.
+- `mycrm group users --group <группа> [--csv]` — кто в группе на деле: сами, по роли, через вложенные группы.
+
+Итог — как у ролей: `added` или `removed`, `unchanged`, `failed`, `errors`, `not_confirmed`, `stopped_by`.
+
 ## Чего нет
 
 - Отдельных токенов API с урезанными правами: у CLI права вошедшего пользователя. Агенту, которому хватит

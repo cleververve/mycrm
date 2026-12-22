@@ -16,14 +16,17 @@ export const USER_OBJECT = 'app_user';
 /** Объект ролей: права роли на объекты настраиваются в её карточке. */
 export const ROLE_OBJECT = 'role';
 
-/** Пользователи и роли: видят их все, меняет администратор, права роли на них не действуют. */
+/** Объект групп пользователей: состав группы ведут в её карточке. */
+export const GROUP_OBJECT = 'user_group';
+
+/** Пользователи, роли и группы: видят их все, меняет администратор, права роли на них не действуют. */
 export function isAdminObject(object: string): boolean {
-  return object === USER_OBJECT || object === ROLE_OBJECT;
+  return object === USER_OBJECT || object === ROLE_OBJECT || object === GROUP_OBJECT;
 }
 
-/** Объекты в меню: роли нужны там только тому, кто их настраивает. */
+/** Объекты в меню: роли и группы нужны там только тому, кто их настраивает. */
 export function menuObjects(objects: ObjectInfo[], me: CurrentUser | null): ObjectInfo[] {
-  return objects.filter((o) => o.name !== ROLE_OBJECT || me?.is_admin === true);
+  return objects.filter((o) => (o.name !== ROLE_OBJECT && o.name !== GROUP_OBJECT) || me?.is_admin === true);
 }
 
 export const PERMISSIONS: { key: keyof Permissions; label: string }[] = [

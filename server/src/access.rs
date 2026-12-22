@@ -50,9 +50,12 @@ pub const USER_OBJECT: &str = "app_user";
 /// Объект ролей.
 pub const ROLE_OBJECT: &str = "role";
 
+/// Объект групп пользователей (MC-23, `docs/user-groups.md`).
+pub const GROUP_OBJECT: &str = "user_group";
+
 /// Объекты, которыми управляет администратор: видят их все, права роли на них не действуют.
 pub fn is_admin_object(object: &str) -> bool {
-    matches!(object, USER_OBJECT | ROLE_OBJECT)
+    matches!(object, USER_OBJECT | ROLE_OBJECT | GROUP_OBJECT)
 }
 
 /// Права роли на один объект.
@@ -170,11 +173,13 @@ struct Scope {
     users: String,
     /// Роли каждого из них.
     roles: String,
+    /// Группы, в которые входят они и их роли, и внешние группы этих групп.
+    groups: String,
 }
 
 impl Scope {
-    fn new(users: &[String], roles: &[String]) -> Self {
-        Scope { users: id_array(users), roles: id_array(roles) }
+    fn new(users: &[String], roles: &[String], groups: &[String]) -> Self {
+        Scope { users: id_array(users), roles: id_array(roles), groups: id_array(groups) }
     }
 }
 
@@ -204,7 +209,7 @@ enum Form {
 /// Права одного пользователя на все объекты; загружаются на каждый запрос,
 /// поэтому смена ролей, их прав, руководителя или ручного доступа действует со
 /// следующего запроса. Внутри запроса зафиксированы права ролей, круг «пользователь, его
-/// подчинённые и их роли» и то, есть ли у объекта открытые ему записи; сами перечни
+/// подчинённые, их роли и группы» и то, есть ли у объекта открытые ему записи; сами перечни
 /// ручного доступа читает каждый оператор.
 #[derive(Debug)]
 pub struct Access {
@@ -315,18 +320,24 @@ impl Access {
     /// каждый объект: планировщик ждёт строку сразу и берёт Seq Scan, а у объекта, где
     /// открытого нет, это вся таблица (замер MC-21: 170–350 мс на каждый запрос).
     async fn load_scope(&mut self, conn: &mut PgConnection, user_id: &str) -> Result<(), ApiError> {
-        let (users, roles): (Vec<String>, Vec<String>) =
-            sqlx::query_as("SELECT users, roles FROM crm.share_recipients($1)").bind(user_id).fetch_one(&mut *conn).await?;
+        let (users, roles, groups): (Vec<String>, Vec<String>, Vec<String>) =
+            sqlx::query_as("SELECT users, roles, groups FROM crm.share_recipients($1)")
+                .bind(user_id)
+                .fetch_one(&mut *conn)
+                .await?;
         let shared: Vec<String> = sqlx::query_scalar(
             "SELECT c.relname::text
                FROM (SELECT s.object_rel FROM crm.record_share s WHERE s.user_id = ANY ($1::text[]) GROUP BY 1
                      UNION
-                     SELECT s.object_rel FROM crm.record_share s WHERE s.role_id = ANY ($2::text[]) GROUP BY 1) s
+                     SELECT s.object_rel FROM crm.record_share s WHERE s.role_id = ANY ($2::text[]) GROUP BY 1
+                     UNION
+                     SELECT s.object_rel FROM crm.record_share s WHERE s.group_id = ANY ($3::text[]) GROUP BY 1) s
                JOIN pg_class c ON c.oid = s.object_rel",
         )
         .persistent(false)
         .bind(&users)
         .bind(&roles)
+        .bind(&groups)
         .fetch_all(conn)
         .await?;
         for object in shared {
@@ -334,7 +345,7 @@ impl Access {
                 o.shared = true;
             }
         }
-        self.scope = Scope::new(&users, &roles);
+        self.scope = Scope::new(&users, &roles, &groups);
         Ok(())
     }
 
@@ -505,7 +516,7 @@ impl Access {
     /// пользователь допущен (администратор — ко всем: у него все права). Подходит
     /// и таблице, и представлению объекта. Записи с владельцем, закрытые от
     /// чужих, доступны владельцу и его руководителям, а для чтения и правки — ещё
-    /// и тем, кому их открыли вручную (пользователю или его роли), и их руководителям
+    /// и тем, кому их открыли вручную (пользователю, его роли или группе), и их руководителям
     /// (`docs/record-sharing.md`): правку даёт строка перечня с `can_edit`, удаление
     /// перечень не даёт.
     ///
@@ -602,7 +613,7 @@ impl Access {
         if !sharing || !o.shared || action == Action::Delete {
             return self.owned(&alias);
         }
-        let Scope { users, roles } = &self.scope;
+        let Scope { users, roles, groups } = &self.scope;
         let edit = if action == Action::Edit { " AND s.can_edit" } else { "" };
         match form {
             Form::Set => {
@@ -614,15 +625,16 @@ impl Access {
                     )
                 };
                 format!(
-                    "{alias}.id IN (SELECT o.id FROM {table} o WHERE {} UNION ALL {} UNION ALL {})",
+                    "{alias}.id IN (SELECT o.id FROM {table} o WHERE {} UNION ALL {} UNION ALL {} UNION ALL {})",
                     self.owned("o"),
                     shared(&format!("user_id = ANY ({users})")),
-                    shared(&format!("role_id = ANY ({roles})"))
+                    shared(&format!("role_id = ANY ({roles})")),
+                    shared(&format!("group_id = ANY ({groups})"))
                 )
             }
             Form::Row => format!(
                 "({} OR EXISTS (SELECT 1 FROM crm.record_share s WHERE s.record_id = {alias}.id \
-                 AND (s.user_id = ANY ({users}) OR s.role_id = ANY ({roles})){edit}))",
+                 AND (s.user_id = ANY ({users}) OR s.role_id = ANY ({roles}) OR s.group_id = ANY ({groups})){edit}))",
                 self.owned(&alias)
             ),
         }
@@ -850,9 +862,14 @@ mod tests {
 
     const USERS: &str = "'{005000000000001AAA,005000000000002AAA}'::text[]";
     const ROLES: &str = "'{00e000000000001AAA}'::text[]";
+    const GROUPS: &str = "'{00g000000000001AAA}'::text[]";
 
     fn scope() -> Scope {
-        Scope::new(&["005000000000001AAA".into(), "005000000000002AAA".into()], &["00e000000000001AAA".into()])
+        Scope::new(
+            &["005000000000001AAA".into(), "005000000000002AAA".into()],
+            &["00e000000000001AAA".into()],
+            &["00g000000000001AAA".into()],
+        )
     }
 
     fn owned(alias: &str) -> String {
@@ -888,17 +905,18 @@ mod tests {
             format!("SELECT s.record_id FROM crm.record_share s WHERE s.object_rel = 'crm.\"deal\"'::regclass AND s.{recipient}{edit}")
         };
         format!(
-            "{alias}.id IN (SELECT o.id FROM crm.\"deal\" o WHERE {} UNION ALL {} UNION ALL {})",
+            "{alias}.id IN (SELECT o.id FROM crm.\"deal\" o WHERE {} UNION ALL {} UNION ALL {} UNION ALL {})",
             owned("o"),
             shared(format!("user_id = ANY ({USERS})")),
-            shared(format!("role_id = ANY ({ROLES})"))
+            shared(format!("role_id = ANY ({ROLES})")),
+            shared(format!("group_id = ANY ({GROUPS})"))
         )
     }
 
     fn row(alias: &str, edit: &str) -> String {
         format!(
             "({} OR EXISTS (SELECT 1 FROM crm.record_share s WHERE s.record_id = {alias}.id \
-             AND (s.user_id = ANY ({USERS}) OR s.role_id = ANY ({ROLES})){edit}))",
+             AND (s.user_id = ANY ({USERS}) OR s.role_id = ANY ({ROLES}) OR s.group_id = ANY ({GROUPS})){edit}))",
             owned(alias)
         )
     }
@@ -1000,7 +1018,7 @@ async fn role_permissions(conn: &mut PgConnection, id: &str) -> Result<Value, Ap
           WHERE c.relname <> ALL($2)",
     )
     .bind(id)
-    .bind([USER_OBJECT, ROLE_OBJECT])
+    .bind([USER_OBJECT, ROLE_OBJECT, GROUP_OBJECT])
     .fetch_one(conn)
     .await?;
     Ok(json!({ "permissions": permissions, "fields": fields }))
@@ -1189,7 +1207,7 @@ async fn set_object_permissions(
 /// Меняет права роли на названные поля: `none` удаляет строку права, `read` и `edit`
 /// ставят её. Не названные поля и объекты остаются как были (MC-17): карточка роли,
 /// открытая давно, шлёт только то, что в ней изменили, и не закрывает поле, ставшее
-/// настраиваемым после её загрузки. Поля пользователей и ролей и всегда открытые поля
+/// настраиваемым после её загрузки. Поля пользователей, ролей и групп и всегда открытые поля
 /// не настраиваются; их строки (настройка поля, пока оно обязательно) не трогаются.
 async fn set_field_permissions(
     conn: &mut PgConnection,
@@ -1305,7 +1323,7 @@ pub async fn add_owner(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
     if is_admin_object(&obj.name) {
-        return Err(ApiError::bad_request("validation_failed", "users and roles have no owner"));
+        return Err(ApiError::bad_request("validation_failed", "users, roles and groups have no owner"));
     }
     add_owner_field(&mut tx, &obj.table()).await?;
     let described = meta::describe(&mut tx, &user, &obj.name).await?;

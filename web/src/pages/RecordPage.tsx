@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api, ApiError, type NameMap, type ObjectDescribe, type RecordData, type RecordPageLayout } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { GroupMembers } from '../components/GroupMembers';
 import { FieldInput } from '../components/FieldInput';
 import { FieldValue } from '../components/FieldValue';
 import { HistoryList } from '../components/HistoryList';
@@ -14,7 +15,7 @@ import { RolePermissions } from '../components/RolePermissions';
 import { SharedRecords } from '../components/SharedRecords';
 import { UserRights } from '../components/UserRights';
 import { useAsync } from '../hooks';
-import { ROLE_OBJECT, USER_OBJECT, isAdminObject, isOwnUser, newRecordPreset, withoutOwnAccess } from '../lib/access';
+import { GROUP_OBJECT, ROLE_OBJECT, USER_OBJECT, isAdminObject, isOwnUser, newRecordPreset, withoutOwnAccess } from '../lib/access';
 import { ignoreKeyRepeat } from '../lib/assignments';
 import {
   applyChange,
@@ -637,7 +638,14 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 <RoleAssignments panel="role" recordId={record.id} />
                 <RolePermissions roleId={record.id} />
                 {/* Что открыто роли вручную — только чтение (MC-21). */}
-                <SharedRecords panel="role" roleId={record.id} />
+                <SharedRecords panel="role" id={record.id} />
+              </>
+            )}
+            {object === GROUP_OBJECT && me?.is_admin && (
+              <>
+                <GroupMembers groupId={record.id} />
+                {/* Что открыто группе вручную — только чтение (MC-23). */}
+                <SharedRecords panel="group" id={record.id} />
               </>
             )}
           </>

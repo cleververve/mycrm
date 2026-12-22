@@ -38,7 +38,7 @@ BEGIN
     ASSERT (SELECT count(*) FROM crm.object_permission p JOIN crm.role r ON r.id = p.role_id
              WHERE r.name = 'Standard User' AND can_read AND can_create AND can_edit AND can_delete
                AND NOT view_all AND NOT modify_all)
-           = (SELECT count(*) - 2 FROM crm.object_type), 'the standard role covers everything but users and roles';
+           = (SELECT count(*) - 3 FROM crm.object_type), 'the standard role covers everything but users, roles and groups';
 
     -- Права, без которых другие не имеют смысла.
     INSERT INTO crm.role (name) VALUES ('Test') RETURNING id INTO v_role;
@@ -62,6 +62,7 @@ BEGIN
     PERFORM pg_temp.expect_error('SELECT crm.set_sharing(''crm.opportunity_product'', ''read'')', 'follows their master');
     PERFORM pg_temp.expect_error('SELECT crm.set_sharing(''crm.app_user'', ''read'')', 'cannot be changed');
     PERFORM pg_temp.expect_error('SELECT crm.set_sharing(''crm.role'', ''read'')', 'cannot be changed');
+    PERFORM pg_temp.expect_error('SELECT crm.set_sharing(''crm.user_group'', ''read'')', 'cannot be changed');
 
     -- Владелец у объекта, в котором записи уже есть, в том числе в корзине.
     PERFORM crm.create_object('gear', 'Gear');
@@ -96,7 +97,7 @@ BEGIN
                    ('crm.role'::regclass, 'description')))
            = ARRAY['crm.app_user.manager_id', 'crm.gear.name', 'crm.gear.owner_id', 'crm.lead.is_converted',
                    'crm.opportunity.stage', 'crm.opportunity_product.opportunity_id', 'crm.role.description'],
-        'system, required, master-detail, owner, lead conversion flag, users and roles are always open';
+        'system, required, master-detail, owner, lead conversion flag, users, roles and groups are always open';
 
     -- Миграция открыла роли, какие были, все настраиваемые поля; новое поле и новая роль — без прав.
     ASSERT (SELECT fp.can_edit FROM crm.field_permission fp JOIN crm.role r ON r.id = fp.role_id

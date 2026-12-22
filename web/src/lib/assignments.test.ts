@@ -26,6 +26,8 @@ const share = (user_id: string, user_name: string, access: ShareAccess = 'read')
   user_name,
   role_id: null,
   role_name: null,
+  group_id: null,
+  group_name: null,
   deleted: false,
   access,
   created_by_id: 'U0',

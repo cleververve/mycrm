@@ -10,6 +10,7 @@ pub mod access;
 pub mod auth;
 pub mod batch;
 pub mod error;
+pub mod groups;
 pub mod filter;
 pub mod history;
 pub mod import;
@@ -109,6 +110,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/roles/{id}/shares", get(shares::of_role))
         .route("/api/users/{id}/roles/{role_id}", put(user_roles::put).delete(user_roles::delete))
         .route("/api/roles/{id}/users", get(user_roles::list_users))
+        .route("/api/groups/{id}/members", get(groups::list))
+        .route("/api/groups/{id}/members/{member_id}", put(groups::put).delete(groups::delete))
+        .route("/api/groups/{id}/shares", get(shares::of_group))
+        .route("/api/group-members", get(groups::export).post(groups::change))
+        .route("/api/group-members/users", get(groups::users))
         .route("/api/role-assignments", get(role_assignments::list).post(role_assignments::change))
         .route("/api/role-assignments/history", get(role_assignments::history))
         .layer(axum::middleware::from_fn(auth::reject_cross_site))

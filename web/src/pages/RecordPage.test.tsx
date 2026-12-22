@@ -21,6 +21,8 @@ const mocks = vi.hoisted(() => ({
   listUserRoles: vi.fn(),
   listUserShares: vi.fn(),
   listRoleShares: vi.fn(),
+  listGroupShares: vi.fn(),
+  listGroupMembers: vi.fn(),
   assignRole: vi.fn(),
   unassignRole: vi.fn(),
   userRights: vi.fn(),
@@ -43,6 +45,8 @@ vi.mock('../api', async (importOriginal) => ({
     listUserRoles: mocks.listUserRoles,
     listUserShares: mocks.listUserShares,
     listRoleShares: mocks.listRoleShares,
+    listGroupShares: mocks.listGroupShares,
+    listGroupMembers: mocks.listGroupMembers,
     assignRole: mocks.assignRole,
     unassignRole: mocks.unassignRole,
     userRights: mocks.userRights,
@@ -236,7 +240,7 @@ describe('RecordPage: the Shared records overview', () => {
 
   it('is shown to an administrator on a role record, after its permissions', async () => {
     ME.is_admin = true;
-    mocks.listRoleUsers.mockResolvedValue({ users: [], total: 0 });
+    mocks.listRoleUsers.mockResolvedValue({ rows: [], total: 0 });
     mocks.rolePermissions.mockResolvedValue({ permissions: {}, fields: {} });
     mocks.listRoleShares.mockResolvedValue({ shares: [], total: 0 });
     await open('role', 'R5');
@@ -244,6 +248,26 @@ describe('RecordPage: the Shared records overview', () => {
     expect(mocks.listRoleShares).toHaveBeenCalledWith('R5', { offset: 0, limit: 50 }, expect.any(AbortSignal));
     const section = screen.getByRole('heading', { name: 'Shared records' }).closest('section')!;
     expect(section.previousElementSibling?.classList.contains('role-permissions')).toBe(true);
+  });
+
+  it('is shown to an administrator on a group record, after its members', async () => {
+    ME.is_admin = true;
+    mocks.listGroupMembers.mockResolvedValue({ rows: [], total: 0 });
+    mocks.listGroupShares.mockResolvedValue({ shares: [], total: 0 });
+    await open('user_group', 'G5');
+    expect(await screen.findByText('No records are shared with this group.')).toBeTruthy();
+    expect(await screen.findByText('This group has no members.')).toBeTruthy();
+    expect(mocks.listGroupMembers).toHaveBeenCalledWith('G5', { offset: 0, limit: 50 }, expect.any(AbortSignal));
+    expect(mocks.listGroupShares).toHaveBeenCalledWith('G5', { offset: 0, limit: 50 }, expect.any(AbortSignal));
+    const section = screen.getByRole('heading', { name: 'Shared records' }).closest('section')!;
+    expect(section.previousElementSibling?.classList.contains('group-members')).toBe(true);
+  });
+
+  it('is not shown on a group record to a user who is not an administrator', async () => {
+    await open('user_group', 'G5');
+    expect(screen.queryByRole('heading', { name: 'Members' })).toBeNull();
+    expect(mocks.listGroupMembers).not.toHaveBeenCalled();
+    expect(mocks.listGroupShares).not.toHaveBeenCalled();
   });
 
   it('is not shown to a user who is not an administrator', async () => {
