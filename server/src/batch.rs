@@ -345,8 +345,8 @@ impl Attempt<'_, '_> {
             None
         };
         let mut items = Vec::with_capacity(indices.len());
-        for &index in indices {
-            match self.prepare(conn, obj, index, &entries[index], picklists.as_ref()).await {
+        for (index, prepared) in self.prepare_all(conn, obj, entries, indices, picklists.as_ref()).await? {
+            match prepared {
                 Ok(item) => items.push(item),
                 Err(error) => {
                     self.fail(index, error, Stage::Prepare)?;
@@ -363,6 +363,63 @@ impl Attempt<'_, '_> {
         let defaults = if event == Event::Insert { column_defaults(conn, obj).await? } else { Defaults::new() };
         let written = self.write(conn, run, obj, event, &defaults, items).await?;
         self.after(conn, run, obj, event, written).await
+    }
+
+    /// Этап 1 для всех записей группы, каждая — со своим номером в пачке.
+    ///
+    /// Ошибка, которую дала сама база (взаимоблокировка: строки блокируются по одной, и
+    /// встречный запрос мог взять их в другом порядке), обрывает транзакцию, и остальные
+    /// записи в ней уже не проверить. Тогда этап откатывается, отпуская взятые строки, и
+    /// проходит заново, каждая запись — в своей точке сохранения: повтор обычно удаётся, а
+    /// если нет, ошибка достаётся только ей. «Всё или ничего» остановится на первой ошибке.
+    async fn prepare_all(
+        &self,
+        conn: &mut PgConnection,
+        obj: &ObjectMeta,
+        entries: &[Entry],
+        indices: &[usize],
+        picklists: Option<&ClosedPicklists>,
+    ) -> Result<Vec<(usize, Result<Item, ApiError>)>, ApiError> {
+        let mut prepared = Vec::with_capacity(indices.len());
+        if self.all_or_none {
+            for &index in indices {
+                let item = self.prepare(conn, obj, index, &entries[index], picklists).await;
+                let failed = item.is_err();
+                prepared.push((index, item));
+                if failed {
+                    break;
+                }
+            }
+            return Ok(prepared);
+        }
+        let mut savepoint = conn.begin().await?;
+        let mut aborted = false;
+        for &index in indices {
+            let item = self.prepare(&mut savepoint, obj, index, &entries[index], picklists).await;
+            // Отказ по правам или данным транзакцию не трогает; оборванная не выполнит ничего.
+            aborted = item.is_err() && sqlx::query("SELECT 1").execute(&mut *savepoint).await.is_err();
+            if aborted {
+                break;
+            }
+            prepared.push((index, item));
+        }
+        if !aborted {
+            savepoint.commit().await?;
+            return Ok(prepared);
+        }
+        savepoint.rollback().await?;
+        prepared.clear();
+        for &index in indices {
+            let mut savepoint = conn.begin().await?;
+            let item = self.prepare(&mut savepoint, obj, index, &entries[index], picklists).await;
+            if item.is_ok() {
+                savepoint.commit().await?;
+            } else {
+                savepoint.rollback().await?;
+            }
+            prepared.push((index, item));
+        }
+        Ok(prepared)
     }
 
     /// Этап 1: права на объект и запись, поля (и права на них — по телу, которое
