@@ -194,6 +194,10 @@ description: Куда и как встраивать новую функцию m
   все три вместе. Убираешь условие из `conditions` — убери его номер и из `expression` (SQL —
   `crm.filter_without`, 0040; клиент — `keepInLogic`; скрытое от роли — `Tree::without_unknown`).
   Сравнивать такие условия — `conditionsKey` (порядок важен), а не `filterKey`.
+- Необязательный ключ сохраняемого JSON: явный `null` — не то же, что отсутствие ключа. `Option` в serde их не
+  различает, а SQL-функция над сохранённым видит `null`: `"expression": null` сохранился, и удаление поля зависло в
+  цикле, держа блокировку объекта (ревью MC-27). Отвергать при разборе (`deserialize_with = "present"`,
+  `filter.rs`), SQL-функции — `STRICT` и с выходом из цикла на NULL; тест — тело с явным `null`.
 - Особые условия правил — `Filter::to_rule_sql` + `Saving` (`changed`/`unchanged`, `$record` new/existing).
 - Поля связанной записи — `Source::connect` + `from_sql()`; системный доступ — `run.system_access(conn)`.
 - Часовой пояс: клиент шлёт `X-Time-Zone` с каждым запросом (`web/src/api.ts`), сервер — экстрактор
@@ -205,7 +209,8 @@ description: Куда и как встраивать новую функцию m
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
   `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `field_blockers`, `drop_field`, `alter_field`, `field_usage`,
   `refresh_object_view` — 0039, `tg_before_delete` — 0030, `drop_object` — 0035 (сначала блокирует строку объекта: порядок тот же, что у
-  сохранения прав, — объект, затем поля),
+  сохранения прав, — объект, затем поля; создание поля берёт роли (`lock_roles`) ПОСЛЕ таблицы объекта, MC-25: до неё —
+  взаимоблокировка с выдачей доступа к записи),
   `tg_field_not_required` — 0032,
   `share_recipients`, `field_is_open`, `set_sharing` — 0038, `page_condition_fields` — 0023, `register_object` — 0024 (ставит на новую таблицу и индекс поиска),
   `tg_relationship_join_layout` и `set_field_history` — 0026 (пределы страницы: 50 списков, 20 вкладок —
@@ -289,7 +294,14 @@ description: Куда и как встраивать новую функцию m
 - Число запросов — подписчик `tracing` на `sqlx::query` (образец `view_warnings_take_the_same_number_of_queries`):
   только `set_global_default` со счётчиком в `thread_local!`; `set_default` на поток терял события рядом с другими
   тестами.
-- Мутацией проверять, что тест ловит дефект (подменить строку, прогнать один тест, вернуть из копии).
+- Мутацией проверять, что тест ловит дефект (подменить строку, прогнать один тест, вернуть из копии). Цикл ожидания
+  в тесте — всегда с пределом попыток: мутант «без порядка блокировок» повесил тест навсегда (MC-24).
+- `cargo test` останавливается на первом упавшем бинарнике: после падения `api` тесты `schema` не запускались вовсе
+  (MC-26) — полный прогон с `--no-fail-fast`. Тесты лимита триггеров (`trigger_limits_are_per_batch`) меряют 10 с по
+  часам и рядом с параллельной сборкой падают ложно (MC-24) — повторить без нагрузки, прежде чем искать дефект.
+- Запись в psql на черновой базе — после `SELECT set_config('crm.user_id', crm.system_user_id(), false)`, иначе отказ
+  `tg_system_fields`; окончательное удаление — `crm.delete_record`, затем `crm.purge_record`. Полю, которое тест
+  удалит через `drop_field`, при создании — `p_custom => true`.
 - `tests/*.sql` входят в `cargo test` с MC-20: `server/tests/schema.rs` гоняет каждый на своей базе (новый файл
   обязательно вписать в `sql_tests!` — за этим следит тест). Заполнение данных миграцией проверяется там же:
   `#[sqlx::test(migrations = false)]`, `migrate(&db, 1..=N)`, данные, `migrate(&db, N+1..=N+1)`. Вне остаётся только
@@ -304,6 +316,7 @@ description: Куда и как встраивать новую функцию m
   здешний признак — 404 на новый маршрут).
 - Правку «обернуть/проверить во всех местах вида X» закреплять мутантом на КАЖДОЕ место: на MC-15 из шести
   обёрток `Access::flag` тестами были закрыты четыре, две нашёл только финальный ревьюер.
+- Тесты клиента — `npm test -- <файлы>`; голый `npx vitest` без `TZ=UTC` ложно роняет тесты дат (MC-23, MC-25).
 - Компонентные тесты клиента (MC-17): vitest + jsdom + `@testing-library/react`, помощник
   `web/src/test/dom.ts` (`installDomStubs`/`restoreDomStubs`); страницу с `useBlocker` рендерить через
   `createMemoryRouter` + `RouterProvider`; `../api` и `../App` (`useObjects`) подменять `vi.mock`, datagrid —

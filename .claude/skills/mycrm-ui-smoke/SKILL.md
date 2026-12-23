@@ -75,6 +75,11 @@ description: Живая проверка интерфейса mycrm без бр�
   `#field-history` (`[data-track-history]`), `#field-searchable`, `#field-external-id`; тип в мастере —
   `input[name=field-type][value=<тип>]`, значения — `#field-values`, права — `input[aria-label="<Роль>: Read and edit"]`,
   форма — `#field-on-form`; кнопки — «Next», «Back», «Create field», «Save properties», «Save values», «Save access».
+- Редактор условий (правило, связанный список, история, видимость; MC-27): строки `.condition-row[role=group]`, номер —
+  `.condition-number`, связка — `h.selectValue('[aria-label="How the conditions combine"]', 'custom')` (вариант есть
+  от двух строк), выражение — `.condition-logic`, ошибка — `.conditions .warning`, кнопки —
+  `[aria-label="Move condition 1 down"]`, `[aria-label="Remove condition 1"]`; видимость в редакторе формы открывает
+  `[aria-label^="Visibility of"]`.
 - Карточка History: `[data-history]`, строки `tr[data-history-event=created|changed|deleted|restored]`, кнопка «Show
   more»; на стандартной форме она на вкладке Related (`h.tab(/Related/)`). В редакторе формы — опция `History` в
   `select[aria-label^="Add a related list"]`, удаление — кнопка `aria-label="Remove related list History"`.
@@ -180,6 +185,10 @@ description: Живая проверка интерфейса mycrm без бр�
   `.content-body`; больше — кто-то вылез за неё (MC-19: `.visually-hidden` дал вторую полосу прокрутки).
 - Назначенную роль API в корзину не пускает (409 `record_in_use`). «Роль в корзине» у пользователя: удалить
   пользователя, удалить роль, вернуть пользователя (`POST /api/records/app_user/<id>/undelete`).
+- Сценарий завис на `b.goto` со страницы с несохранёнными правками — это её `beforeunload` (верное поведение): сначала
+  `h.btn('Cancel')` (MC-25). Первый прогон на только что запущенном Vite тоже может повиснуть — повторить (MC-26).
+- pid своего Vite: `setsid npx vite … & echo $!` записывает не тот процесс, и сервер остаётся жить. Запускать
+  `node node_modules/vite/bin/vite.js … & echo $!`; потерянный — найти по порту (`ss -ltnp`) и сверить cwd.
 - Регулярное выражение внутри `b.eval(\`…\`)`: обратную косую удваивать (`/\\s+/g`), иначе в страницу уйдёт `/s+/`.
 - Колонки грида виртуализованы по горизонтали: после правки ячейки справа грид уезжает вбок, и `Name` пропадает из
   DOM — перед кликом по заголовку `document.querySelector('.dg-virtualScroller').scrollLeft = 0`.
