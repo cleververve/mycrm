@@ -100,9 +100,34 @@ pub async fn failures(
     saved: &[Saved<'_>],
     moment: Moment,
 ) -> Result<Vec<Vec<FieldError>>, ApiError> {
+    fired(conn, run, obj, saved, moment, None).await
+}
+
+/// То же при сохранении, но только по правилам, которые смотрят за ссылку `link`.
+pub async fn failures_about(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    saved: &[Saved<'_>],
+    link: &str,
+) -> Result<Vec<Vec<FieldError>>, ApiError> {
+    fired(conn, run, obj, saved, Moment::Save, Some(link)).await
+}
+
+async fn fired(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    saved: &[Saved<'_>],
+    moment: Moment,
+    link: Option<&str>,
+) -> Result<Vec<Vec<FieldError>>, ApiError> {
     let mut found = vec![Vec::new(); saved.len()];
     let rules = active_rules(conn, run, obj).await?;
-    let rules: Vec<&Rule> = rules.iter().filter(|r| r.condition.applies_to(moment)).collect();
+    let asked = |rule: &&Rule| {
+        link.is_none_or(|link| rule.condition.fields().any(|path| path.split_once('.').is_some_and(|(first, _)| first == link)))
+    };
+    let rules: Vec<&Rule> = rules.iter().filter(|r| r.condition.applies_to(moment)).filter(asked).collect();
     if rules.is_empty() || saved.is_empty() {
         return Ok(found);
     }

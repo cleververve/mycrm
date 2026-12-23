@@ -431,6 +431,7 @@ impl RuleBody {
                 if keys.is_empty() {
                     return Err(invalid("choose what goes together", "keys"));
                 }
+                hold_attributes(conn, keys).await?;
                 fields = key_fields(conn, access, &line, keys, &mut used).await?;
             }
             Action::Set { field, value, suggest } => {
@@ -462,6 +463,7 @@ impl RuleBody {
                         if keys.is_empty() {
                             return Err(invalid("choose the columns of the table", "keys"));
                         }
+                        hold_attributes(conn, keys).await?;
                         fields = key_fields(conn, access, &line, keys, &mut used).await?;
                     }
                     SetValue::Sum { within, condition, field } => {
@@ -509,6 +511,13 @@ async fn hold(conn: &mut PgConnection, object: &str, ids: &[String], field: &str
     }
 }
 
+/// Значения списков этих атрибутов не поменяются, пока правило сохраняется. Пути — «attr.color», «parent_line_id.attr.color».
+async fn hold_attributes(conn: &mut PgConnection, paths: &[String]) -> Result<(), ApiError> {
+    let codes: Vec<&str> = paths.iter().filter_map(|path| path.rsplit_once("attr.").map(|(_, code)| code)).collect();
+    sqlx::query("SELECT 1 FROM crm.attribute WHERE code = ANY ($1) AND NOT is_deleted ORDER BY id FOR SHARE").bind(codes).execute(conn).await?;
+    Ok(())
+}
+
 /// Атрибут самой строки по пути `attr.<code>`.
 async fn attribute_field(
     conn: &mut PgConnection,
@@ -517,11 +526,10 @@ async fn attribute_field(
     path: &str,
     used: &mut BTreeSet<(String, String)>,
 ) -> Result<KeyField, ApiError> {
-    let Some(code) = own_attribute(path) else {
+    if own_attribute(path).is_none() {
         return Err(invalid("choose an attribute of the line: attr.<code>", "attribute"));
     };
-    // Значения списка не поменяются, пока правило сохраняется.
-    sqlx::query("SELECT 1 FROM crm.attribute WHERE code = $1 AND NOT is_deleted FOR SHARE").bind(code).execute(&mut *conn).await?;
+    hold_attributes(conn, &[path.to_string()]).await?;
     let (object, field) = walk(conn, access, line, path, used).await?;
     Ok(KeyField { path: path.to_string(), object, field })
 }
@@ -558,6 +566,12 @@ async fn check_rows(
     let mut errors = RowErrors::default();
     let keys: Vec<&[Option<String>]> = sent.iter().map(|row| row.keys.as_slice()).collect();
     let (columns, unknown) = key_columns(conn, access, fields, &keys, &held, &mut errors).await?;
+    for (key, column) in fields.iter().zip(&columns) {
+        if let Some(object @ ("product" | "product_class")) = key.field.references.as_deref() {
+            let ids: BTreeSet<&String> = column.iter().filter(|id| !id.is_empty()).collect();
+            hold(conn, object, &ids.into_iter().cloned().collect::<Vec<_>>(), "rows").await?;
+        }
+    }
     let values: Vec<String> = sent.iter().map(|row| row.value.as_ref().map(as_text).unwrap_or_default()).collect();
     let known = match target {
         Some(target) => target.known(conn, access, &values.iter().map(String::as_str).collect::<Vec<_>>()).await?,

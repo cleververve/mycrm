@@ -19269,3 +19269,149 @@ async fn rules_do_not_read_what_they_say(db: PgPool) {
     let refused = why(&u, "PATCH", "objects/quote_line/fields/bad", Some(formula("IF(problem_count > 0, \"yes\", \"no\")"))).await;
     assert!(refused.contains("configuration rule \"Loop\" uses this field"), "{refused}");
 }
+
+/// Запрет, условие которого — о самой строке, с требованием не спорит: остальные правила работают, квоту можно отправить.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_ban_on_the_line_itself_outweighs_a_need(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    add_config_rule(&u, "Dock for M24", "line", json!({ "kind": "require", "product_id": s.products["Dock"] }), of_product(&s.products["M24"])).await;
+    let two = json!({ "kind": "set", "field": "quantity", "value": { "kind": "value", "value": 2 } });
+    add_config_rule(&u, "Two boards", "line", two, of_product(&s.products["Keyboard"])).await;
+    let mut ca = of_product(&s.products["Dock"]);
+    ca["condition"]["conditions"].as_array_mut().unwrap().push(json!({ "field": "quote_id.description", "op": "eq", "value": "CA" }));
+    add_config_rule(&u, "No docks in CA", "line", json!({ "kind": "forbid", "remove": true }), ca).await;
+    let quote = u.create("root", "quote", json!({ "opportunity_id": s.deal, "description": "CA" })).await;
+    let path = format!("quotes/{quote}/calculate");
+    let made = u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("M24", 1), s.line("Keyboard", 1)] }))).await;
+    assert_eq!(tree(&u, &made).await, ["M24 1.0 x 200.0 = 200.0", "Keyboard 2.0 x 50.0 = 100.0"]);
+    assert_eq!(said(&made), [
+        "warning \"Dock\" was removed: No docks in CA",
+        "warning @line \"Dock\" is needed but cannot be added: the rule \"No docks in CA\" forbids it",
+    ]);
+    let back = u.ok("root", "POST", &path, Some(json!({ "quote": { "description": "NY" } }))).await;
+    assert_eq!((tree(&u, &back).await.len(), said(&back)), (3, vec![]));
+    u.ok("root", "POST", &path, Some(json!({ "quote": { "description": "CA" } }))).await;
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Sent" }))).await;
+}
+
+/// Строку убирает и запрет, и само правило, а удалить её не дают: правило о ней помнит. Недостающее при этом названо.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_remembers_a_line_that_stays(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let noted = |value: &str| json!({ "condition": { "conditions": [{ "field": "description", "op": "eq", "value": value }] } });
+    let keep = async |product: &str| {
+        let code = format!("if (record.product_id === '{}') fail('it stays');", s.products[product]);
+        let trigger = add_trigger(&u, "quote_line", "Keep", "before delete", &code).await;
+        format!("objects/quote_line/triggers/{trigger}")
+    };
+    add_config_rule(&u, "Dock for M24", "line", json!({ "kind": "require", "product_id": s.products["Dock"] }), of_product(&s.products["M24"])).await;
+    let ban = json!({ "kind": "forbid", "products": [s.products["Dock"]], "remove": true });
+    add_config_rule(&u, "No docks in CA", "quote", ban, noted("CA")).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let made = u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("M24", 1), s.line("Keyboard", 1)] }))).await;
+    let trigger = keep("Dock").await;
+    let stuck = json!({ "quote": { "description": "CA" }, "delete": [line_of(&made, &s.entries["M24"])["id"]] });
+    let stuck = u.ok("root", "POST", &path, Some(stuck)).await;
+    assert_eq!(tree(&u, &stuck).await.len(), 2);
+    u.ok("root", "DELETE", &trigger, None).await;
+    let free = u.ok("root", "POST", &path, Some(json!({ "quote": { "description": "NY" } }))).await;
+    assert_eq!((tree(&u, &free).await, said(&free)), (vec!["Keyboard 1.0 x 50.0 = 50.0".to_string()], vec![]));
+
+    // Компонент правила в бандле, который запрещён, но остался.
+    let mut ny = of_product(&s.products["Station"]);
+    ny["condition"]["conditions"].as_array_mut().unwrap().push(json!({ "field": "quote_id.description", "op": "ne", "value": "TX" }));
+    let inside = json!({ "kind": "require", "product_id": s.products["Dock"], "place": "bundle" });
+    add_config_rule(&u, "Dock in the bundle", "line", inside, ny).await;
+    let quote = u.create("root", "quote", json!({ "opportunity_id": s.deal, "description": "NY" })).await;
+    let path = format!("quotes/{quote}/calculate");
+    let made = u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("Station", 1), s.line("Keyboard", 1)] }))).await;
+    assert_eq!(tree(&u, &made).await.len(), 5);
+    let mut bans = Vec::new();
+    for product in ["Station", "Support"] {
+        let ban = json!({ "kind": "forbid", "products": [s.products[product]], "remove": true });
+        bans.push(add_config_rule(&u, &format!("No {product}"), "quote", ban, noted("TX")).await);
+    }
+    let trigger = keep("Station").await;
+    let stuck = u.ok("root", "POST", &path, Some(json!({ "quote": { "description": "TX" } }))).await;
+    // Support ушёл следующим кругом и назван один раз.
+    assert_eq!(said(&stuck).iter().filter(|text| text.contains("\"Support\"")).count(), 1, "{:?}", said(&stuck));
+    u.ok("root", "DELETE", &trigger, None).await;
+    for ban in bans {
+        u.ok("root", "DELETE", &format!("config-rules/{ban}"), None).await;
+    }
+    let keyboard = json!({ "lines": [{ "id": made["lines"][4]["id"], "quantity": 2 }] });
+    let free = u.ok("root", "POST", &path, Some(keyboard)).await;
+    assert!(!tree(&u, &free).await.iter().any(|line| line.contains("Dock")), "{:?}", tree(&u, &free).await);
+}
+
+/// Своя строка правила, которой не дали уйти, в счёте — но недостающего она не прячет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_line_that_stays_does_not_hide_a_need(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let need = |more: Value| {
+        let mut need = json!({ "kind": "require", "product_id": s.products["Dock"] });
+        need.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        need
+    };
+    add_config_rule(&u, "Two docks", "line", need(json!({ "quantity": 2 })), of_product(&s.products["M24"])).await;
+    let five = need(json!({ "quantity": 5, "add": false, "must": true }));
+    add_config_rule(&u, "Five docks", "line", five, of_product(&s.products["M24"])).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("M24", 1)] }))).await;
+    let keep = format!("if (record.product_id === '{}') fail('docks stay');", s.products["Dock"]);
+    add_trigger(&u, "quote_line", "Keep", "before delete", &keep).await;
+    let short = u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("Dock", 2)] }))).await;
+    assert_eq!(said(&short), [
+        "error @line \"Dock\" is required", "warning @line the rule \"Two docks\" no longer needs this line; it cannot be removed: docks stay",
+    ]);
+    assert_eq!(short["rules"]["messages"][0]["add"]["quantity"], json!("1"));
+    u.refused("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Sent" })), "validation_failed").await;
+}
+
+/// Заполнили поле, которого при добавлении строки ещё не было, — строку правил человек.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_sees_an_edit_in_a_new_field(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    add_config_rule(&u, "Dock", "line", json!({ "kind": "require", "product_id": s.products["Dock"] }), of_product(&s.products["M24"])).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let made = u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("M24", 1)] }))).await;
+    u.ok("root", "POST", "objects/quote_line/fields", Some(json!({ "name": "note", "label": "Note", "type": "text", "length": 40 }))).await;
+    let dock = json!({ "lines": [{ "id": line_of(&made, &s.entries["Dock"])["id"], "note": "agreed" }] });
+    u.ok("root", "POST", &path, Some(dock)).await;
+    let left = u.ok("root", "POST", &path, Some(json!({ "delete": [line_of(&made, &s.entries["M24"])["id"]] }))).await;
+    assert_eq!(tree(&u, &left).await, ["Dock 1.0 x 80.0 = 80.0"]);
+    assert_eq!(said(&left), ["warning @line the rule \"Dock\" no longer needs this line; it was changed by hand, so it stays"]);
+}
+
+/// Правило проверки о самой строке шапку черновика не держит, а подсказка не предлагает того, чего на этот срок не продать.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_wrong_line_does_not_freeze_a_draft(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let noted = json!({ "condition": { "conditions": [{ "field": "description", "op": "eq", "value": "CA" }] } });
+    add_config_rule(&u, "Dock in CA", "quote", json!({ "kind": "require", "product_id": s.products["Dock"] }), noted).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": [s.line("M24", 1)] }))).await;
+    add_rule(&u, "quote_line", "Describe", json!([{ "field": "description", "op": "empty" }]), "describe the line", None).await;
+    let saved = u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "description": "CA" }))).await;
+    assert_eq!(saved["rule_error"], json!("\"Dock\" is needed but cannot be added: describe the line"));
+
+    let book = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.entries["Station"]), None).await["pricebook_id"].clone();
+    let phone = u.create("root", "product", json!({ "name": "Phone line" })).await;
+    let monthly = json!({ "pricebook_id": book, "product_id": phone, "unit_price": 10, "selling_model": "Term", "billing_period": "Month" });
+    let entry = u.create("root", "pricebook_entry", monthly).await;
+    let hint = json!({ "kind": "require", "product_id": s.products["Support"], "add": false });
+    add_config_rule(&u, "Support for a line", "line", hint, of_product(&phone)).await;
+    let quote = u.create("root", "quote", json!({ "opportunity_id": s.deal })).await;
+    let line = json!({ "pricebook_entry_id": entry, "quantity": 1, "term": 18, "description": "phones" });
+    let odd = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": [line] }))).await;
+    assert!(said(&odd)[0].starts_with("info @line \"Support\" is needed but cannot be added: its price is per year"), "{:?}", said(&odd));
+    assert_eq!(odd["rules"]["messages"][0]["add"], Value::Null);
+}

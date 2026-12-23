@@ -20,7 +20,7 @@ use crate::bundles::{self, COMPONENT, PARENT};
 use crate::config_rules::{self, Action, Level, Per, Place, Row, Rule, Scope, SetValue, own_attribute};
 use crate::counts::{Count, Tallies};
 use crate::error::ApiError;
-use crate::filter::{Filter, Moment};
+use crate::filter::Filter;
 use crate::formula;
 use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::quotes::{self, LINE_OBJECT, MAX_LINES, QUOTE_OBJECT};
@@ -308,6 +308,7 @@ async fn settle_one(
         zone: crate::rules::known_zone(conn, &run.time_zone).await?.to_string(),
         broken: HashMap::new(),
         blocked: HashMap::new(),
+        forbidden: HashMap::new(),
         notices: Vec::new(),
         marks: Vec::new(),
         attributes: HashMap::new(),
@@ -358,6 +359,7 @@ async fn settle_one(
             engine.marks = at_first;
             engine.notices.clear();
             engine.blocked.clear();
+            engine.forbidden.clear();
             let lines = engine.lines(conn).await?;
             let mut plan = engine.plan(conn, &lines).await?;
             let names: Vec<String> = disputed.iter().map(|label| format!("\"{label}\"")).collect();
@@ -385,6 +387,8 @@ struct Engine<'a> {
     broken: HashMap<usize, String>,
     /// Правки, которые не удалось сохранить: второй раз их не пробуют.
     blocked: HashMap<String, String>,
+    /// Требуемое, которое тут же убрал запрет, — «продукт@место», и сам запрет: второй раз его не добавляют.
+    forbidden: HashMap<String, String>,
     /// Что правила убрали из квоты: Id строки и сообщение.
     notices: Vec<(String, Message)>,
     marks: Vec<Mark>,
@@ -924,8 +928,8 @@ impl Engine<'_> {
             } else if let Some(reason) = self.blocked.get(&lines[n].id) {
                 plan.stays(&mark, &format!("it cannot be removed: {reason}"));
                 self.marks.push(mark);
-            } else if !plan.removals.iter().any(|removal| removal.line == n) {
-                plan.removals.push(Removal { line: n, label: mark.label.clone(), notice: None, marks: vec![mark] });
+            } else {
+                plan.remove(n, mark.label.clone(), vec![mark]);
             }
         }
         for ((product, anchor), demands) in demands {
@@ -1043,24 +1047,25 @@ impl Engine<'_> {
         let short: Vec<usize> =
             demands.iter().filter(|demand| options(demand).0 && demand.amount > present).map(|demand| demand.rule).collect();
         let class = self.product(conn, &product).await?.1;
-        let banned = plan.banned.get(&product).or_else(|| plan.banned.get(class.as_ref()?)).cloned();
+        let key = format!("{product}@{anchor}");
+        let banned = plan.banned.get(&product).or_else(|| plan.banned.get(class.as_ref()?)).or_else(|| self.forbidden.get(&key)).cloned();
         let mut have = present;
         let mut adding = false;
-        if let Some(n) = own {
+        // Своя строка, которой не дали уйти: она в счёте, и Add её не заменит.
+        let stuck = own.filter(|&n| wanted.is_zero() && self.blocked.contains_key(&lines[n].id));
+        if let Some(n) = stuck {
+            let line = &lines[n];
+            have += line.own_quantity().1;
+            for mark in self.marks.iter().filter(|mark| mark.line.as_ref() == Some(&line.id)) {
+                plan.stays(mark, &format!("it cannot be removed: {}", self.blocked[&line.id]));
+            }
+        } else if let Some(n) = own {
             if wanted.is_zero() {
                 let line = &lines[n];
-                if let Some(reason) = self.blocked.get(&line.id) {
-                    for mark in self.marks.iter().filter(|mark| mark.line.as_ref() == Some(&line.id)) {
-                        plan.stays(mark, &format!("it cannot be removed: {reason}"));
-                    }
-                    return Ok(());
-                }
                 let (marks, kept) =
                     std::mem::take(&mut self.marks).into_iter().partition(|mark: &Mark| mark.line.as_ref() == Some(&line.id));
                 self.marks = kept;
-                if !plan.removals.iter().any(|removal| removal.line == n) {
-                    plan.removals.push(Removal { line: n, label: self.rules[demands[0].rule].label.clone(), notice: None, marks });
-                }
+                plan.remove(n, self.rules[demands[0].rule].label.clone(), marks);
                 return Ok(());
             }
             let (field, now) = lines[n].own_quantity();
@@ -1080,7 +1085,6 @@ impl Engine<'_> {
         let Some(loudest) = missing.max_by_key(|demand| (options(demand).1, std::cmp::Reverse(demand.rule))) else { return Ok(()) };
         let first = loudest.first.map(|n| &lines[n]);
         let blamed = if anchor.is_empty() { first.map(|line| line.id.clone()) } else { Some(anchor.clone()) };
-        let key = format!("{product}@{anchor}");
         let name = self.product(conn, &product).await?.0;
         let rule = &self.rules[loudest.rule];
         let (add, must) = options(loudest);
@@ -1102,7 +1106,7 @@ impl Engine<'_> {
             None => Some("it has no price in the price book of this quote".to_string()),
             Some(_) => offer.refusal.clone().or_else(|| self.blocked.get(&key).cloned()),
         };
-        if let (true, Some(reason)) = (adding || offer.entry.is_none(), &reason) {
+        if let (true, Some(reason)) = (adding || offer.entry.is_none() || offer.refusal.is_some(), &reason) {
             // Предложение, которое не принять, никого не держит.
             let level = if adding || must { Level::Error } else { Level::Info };
             let text = format!("\"{name}\" is needed but cannot be added: {reason}");
@@ -1139,7 +1143,7 @@ impl Engine<'_> {
             rule: rule.label.clone(),
             // Когда нужное добавит человек, свою строку правило уберёт, поэтому Add берёт и её количество.
             add: Some(json!({
-                "product_id": product, "pricebook_entry_id": offer.entry, "quantity": (loudest.amount - present).to_string(),
+                "product_id": product, "pricebook_entry_id": offer.entry, "quantity": (loudest.amount - if stuck.is_some() { have } else { present }).to_string(),
                 "parent": (!anchor.is_empty()).then_some(&anchor), COMPONENT: component,
                 "term": offer.term, "start_date": offer.start_date, "end_date": offer.end_date,
             })),
@@ -1219,17 +1223,17 @@ impl Engine<'_> {
         let going: HashSet<&str> = plan.removals.iter().map(|removal| lines[removal.line].id.as_str()).collect();
         let above: HashMap<&str, &str> =
             lines.iter().filter_map(|line| Some((line.id.as_str(), line.parent_id.as_deref()?))).collect();
-        // Со своим бандлом компонент уйдёт и так.
-        let within = |id: &str| {
-            let mut next = above.get(id);
+        // Со своим бандлом компонент уйдёт и так: верхний из тех, что убирают.
+        let bundle_of = |id: &str| {
+            let (mut next, mut top) = (above.get(id), None);
             while let Some(parent) = next {
-                if going.contains(parent) {
-                    return true;
-                }
+                top = going.get(parent).or(top);
                 next = above.get(parent);
             }
-            false
+            top.copied()
         };
+        let within = |id: &str| bundle_of(id).is_some();
+        let mut left: HashSet<String> = HashSet::new();
         let (removals, inner): (Vec<Removal>, Vec<Removal>) =
             plan.removals.into_iter().partition(|removal| !within(&lines[removal.line].id));
         if !removals.is_empty() {
@@ -1239,11 +1243,8 @@ impl Engine<'_> {
             for ((removal, id), result) in removals.into_iter().zip(ids).zip(results) {
                 match result {
                     Ok(_) => {
-                        // Убрало правило, а не человек: снимут запрет — строка вернётся.
-                        self.marks.retain(|mark| mark.line.as_ref() != Some(&id));
-                        self.notices.extend(removal.notice.map(|(text, about)| {
-                            (id, Message { line: None, level: Level::Warning, text, rule: removal.label, add: None, about: Some(about) })
-                        }));
+                        self.removed(&lines[removal.line], removal);
+                        left.insert(id);
                     }
                     Err(error) => {
                         self.marks.extend(removal.marks);
@@ -1253,11 +1254,14 @@ impl Engine<'_> {
             }
         }
         // Компонент, который правило убирало и само, назвать надо тоже: его бандл ушёл по другой причине.
-        self.notices.extend(inner.into_iter().filter_map(|removal| {
-            let (text, about) = removal.notice?;
-            let message = Message { line: None, level: Level::Warning, text, rule: removal.label, add: None, about: Some(about) };
-            Some((lines[removal.line].id.clone(), message))
-        }));
+        for removal in inner {
+            let line = &lines[removal.line];
+            if bundle_of(&line.id).is_some_and(|bundle| left.contains(bundle)) {
+                self.removed(line, removal);
+            } else {
+                self.marks.extend(removal.marks);
+            }
+        }
         let changes: Vec<(usize, Change)> = plan
             .changes
             .into_iter()
@@ -1327,13 +1331,25 @@ impl Engine<'_> {
         Ok(Ok(()))
     }
 
-    /// Не дают ли правила проверки сохранить ни одной строки квоты, даже ничего в ней не меняя. Отказ в самой правке — о ней,
-    /// а не о квоте: черновик он сохранить не мешает.
+    /// Строки больше нет. Убрал её запрет — снимут его, и строка вернётся; до конца расчёта её не добавляют.
+    fn removed(&mut self, line: &Line, removal: Removal) {
+        let (own, kept) = std::mem::take(&mut self.marks).into_iter().partition(|mark: &Mark| mark.line.as_ref() == Some(&line.id));
+        self.marks = kept;
+        let Some((text, about)) = removal.notice else { return };
+        for mark in own.into_iter().chain(removal.marks) {
+            self.forbidden.insert(format!("{}@{}", line.product_id, mark.anchor), removal.label.clone());
+        }
+        let message = Message { line: None, level: Level::Warning, text, rule: removal.label, add: None, about: Some(about) };
+        self.notices.push((line.id.clone(), message));
+    }
+
+    /// Не дают ли правила проверки о самой квоте сохранить ни одной её строки, даже ничего в ней не меняя. Прочие отказы — о
+    /// правке или о строке: черновик они сохранить не мешают.
     async fn is_frozen(&self, conn: &mut PgConnection, run: &mut Run, lines: &[Line]) -> Result<bool, ApiError> {
         let ids: Vec<String> = lines.iter().map(|line| line.id.clone()).collect();
         let Some(now) = rules::snapshots(conn, run, &self.line, &ids).await? else { return Ok(false) };
         let saved: Vec<Saved> = ids.iter().map(|id| Saved { id, old: now.get(id).map(String::as_str), approving: false }).collect();
-        let fired = rules::failures(conn, run, &self.line, &saved, Moment::Save).await?;
+        let fired = rules::failures_about(conn, run, &self.line, &saved, "quote_id").await?;
         Ok(!fired.is_empty() && fired.iter().all(|errors| !errors.is_empty()))
     }
 
@@ -1371,11 +1387,16 @@ impl Engine<'_> {
         .await?;
         let ids: Vec<&str> = rows.iter().filter_map(|(.., line, _)| line.as_deref()).collect();
         let now = self.fingerprints(conn, &ids).await?;
+        let usual: Vec<(String, String)> = sqlx::query_as(
+            "SELECT column_name, value FROM crm.picklist_value WHERE object_rel = 'crm.quote_line'::regclass AND is_default",
+        )
+        .fetch_all(conn)
+        .await?;
         self.marks = rows
             .into_iter()
             .map(|(rule, label, anchor, line, made)| {
                 let touched = line.as_ref().is_some_and(|line| {
-                    made.is_none() || now.get(line).is_some_and(|now| made.as_ref().is_some_and(|made| !alike(made, now)))
+                    made.is_none() || now.get(line).is_some_and(|now| made.as_ref().is_some_and(|made| !alike(made, now, &usual)))
                 });
                 Mark { rule, label, anchor, line, touched }
             })
@@ -1504,6 +1525,14 @@ impl Engine<'_> {
 }
 
 impl Plan {
+    /// Строка правилу больше не нужна. Если её уже убирает запрет, о своей строке правило не забудет и тогда.
+    fn remove(&mut self, line: usize, label: String, marks: Vec<Mark>) {
+        match self.removals.iter_mut().find(|removal| removal.line == line) {
+            Some(removal) => removal.marks.extend(marks),
+            None => self.removals.push(Removal { line, label, notice: None, marks }),
+        }
+    }
+
     /// Строка, которая правилу больше не нужна, осталась.
     fn stays(&mut self, mark: &Mark, why: &str) {
         self.messages.push(Message {
@@ -1555,12 +1584,20 @@ impl Rule {
     }
 }
 
-/// Та же ли это строка, что была. Поля, которых тогда ещё не было или уже нет, — не правка.
-fn alike(made: &Value, now: &Value) -> bool {
+/// Та же ли это строка, что была. Удалённое поле — не правка, и новое тоже, пока в нём пусто или умолчание списка (`usual`).
+fn alike(made: &Value, now: &Value, usual: &[(String, String)]) -> bool {
+    let empty = |field: &str, value: &Value| match value {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(text) => text.is_empty() || usual.iter().any(|(name, usual)| name == field && usual == text),
+        _ => false,
+    };
     let (Some(made), Some(now)) = (made.as_array(), now.as_array()) else { return made == now };
     made.len() == now.len()
         && made.iter().zip(now).all(|(made, now)| match (made.as_object(), now.as_object()) {
-            (Some(made), Some(now)) => made.iter().all(|(field, value)| now.get(field).is_none_or(|now| now == value)),
+            (Some(made), Some(now)) => now.iter().all(|(field, value)| match made.get(field) {
+                Some(made) => made == value,
+                None => empty(field, value),
+            }),
             _ => made == now,
         })
 }
