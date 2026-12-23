@@ -20956,6 +20956,13 @@ async fn a_subscription_outlives_its_fixed_price(db: PgPool) {
         body[key] = value.clone();
     }
     u.create("root", "pricebook_entry", body).await;
+    // Квота, которая её не меняла, и принятая ничего о ней не решает.
+    let seats = bought_as(&u, &accept_with(&u, &new_quote(&u, &s.deal, true).await, json!([year(&s.seat, 1)])).await).await;
+    for round in 1..=2 {
+        let (quote, read) = about_all(&u, &s.deal, &[seats[0].clone(), ids[0].clone()], "change").await;
+        assert!(changes(&read).contains(&"No change: 1.0 x 300.0 = 0.0".to_string()), "{round}: {:?}", changes(&read));
+        accept_with(&u, &quote, json!([])).await;
+    }
     let (_, line) = about(&u, &ids[0], "change", json!("2027-01-01")).await;
     assert_eq!((change(&line).as_str(), &line["price_error"]), ("No change: 1.0 x 300.0 = 0.0", &Value::Null));
     let (_, line) = about(&u, &ids[0], "renew", Value::Null).await;
@@ -21052,4 +21059,116 @@ async fn a_contracted_discount_is_shown_as_calculated(db: PgPool) {
         let (status, refused) = u.call("root", "DELETE", &format!("records/{object}/{id}?permanent=true"), None).await;
         assert_eq!((status, &refused["error"]["code"]), (StatusCode::CONFLICT, &json!("record_in_use")), "{refused}");
     }
+}
+
+/// Клиент, места по 1000 в год и поддержка — 20 % от них; правил цены нет.
+async fn supported(u: &Users) -> (Shop, String, String) {
+    let s = shop(u).await;
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "account_id": account }))).await;
+    let class = software(u, &s).await;
+    let entry = priced_as(u, &s, "Support", support(&class)).await;
+    (s, class, entry)
+}
+
+fn years(entry: &str, quantity: i32, term: i32) -> Value {
+    json!({ "pricebook_entry_id": entry, "quantity": quantity, "start_date": "2027-01-01", "term": term })
+}
+
+async fn buys(u: &Users, deal: &str, lines: Value) -> Vec<String> {
+    let quote = new_quote(u, deal, true).await;
+    bought_as(u, &accept_with(u, &quote, lines).await).await
+}
+
+/// Квота о подписках с этого дня: её Id и, по порядку `ids`, Id строк.
+async fn quote_from(u: &Users, deal: &str, ids: &[&String], kind: &str, start: &str) -> (String, Vec<Value>) {
+    let start = if kind == "renew" { Value::Null } else { json!(start) };
+    let body = json!({ "subscriptions": ids, "kind": kind, "opportunity_id": deal, "start_date": start });
+    let quote = u.ok("root", "POST", "subscriptions/quote", Some(body)).await["id"].as_str().unwrap().to_string();
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "is_primary": true }))).await;
+    let read = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    let line = |id: &&String| read["lines"].as_array().unwrap().iter().find(|l| l["subscription_id"] == json!(id)).unwrap()["id"].clone();
+    (quote, ids.iter().map(line).collect())
+}
+
+/// Строка квоты: что с ней и есть ли ошибка цены.
+fn told(answer: &Value, id: &Value) -> String {
+    let line = answer["lines"].as_array().unwrap().iter().find(|line| line["id"] == *id).unwrap();
+    format!("{}{}", change(line), if line["price_error"].is_null() { "" } else { " !" })
+}
+
+async fn renewed(u: &Users, deal: &str, id: &String, quantity: i32) -> String {
+    let (quote, lines) = quote_from(u, deal, &[id], "renew", "").await;
+    let done = accept_with(u, &quote, json!([{ "id": lines[0], "quantity": quantity }])).await;
+    bought_as(u, &done).await.remove(0)
+}
+
+/// В каком порядке продлили поддержку и места, для её цены всё равно.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_derived_subscription_finds_a_renewed_source(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _, entry) = supported(&u).await;
+    for support_first in [true, false] {
+        let ids = buys(&u, &s.deal, json!([years(&s.seat, 10, 1), years(&entry, 1, 1)])).await;
+        let (seats, support) = if support_first {
+            let support = renewed(&u, &s.deal, &ids[1], 1).await;
+            (renewed(&u, &s.deal, &ids[0], 20).await, support)
+        } else {
+            let seats = renewed(&u, &s.deal, &ids[0], 20).await;
+            (seats, renewed(&u, &s.deal, &ids[1], 1).await)
+        };
+        let (quote, lines) = quote_from(&u, &s.deal, &[&seats, &support], "change", "2028-01-01").await;
+        let edit = |quantity: i32| json!({ "lines": [{ "id": lines[0], "quantity": quantity }] });
+        let more = calculated(&u, &quote, edit(30)).await;
+        assert!(told(&more, &lines[1]).starts_with("New terms: 1.0 x 6000.0"), "{support_first}: {}", told(&more, &lines[1]));
+        assert!(told(&calculated(&u, &quote, edit(0)).await, &lines[1]).ends_with('!'), "{support_first}");
+        let (quote, lines) = quote_from(&u, &s.deal, &[&support], "renew", "").await;
+        let read = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+        assert_eq!(told(&read, &lines[0]), "Renewal: 1.0 x 4000.0 = 4000.0", "{support_first}");
+    }
+}
+
+/// Источник закончился и не продлён — поддерживать нечего; продлили — цена от продлённого.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_derived_subscription_loses_an_ended_source(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _, entry) = supported(&u).await;
+    let ids = buys(&u, &s.deal, json!([years(&s.seat, 10, 1), years(&entry, 1, 3)])).await;
+    let support = async |kind: &str, start: &str| {
+        let (quote, lines) = quote_from(&u, &s.deal, &[&ids[1]], kind, start).await;
+        told(&u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await, &lines[0])
+    };
+    assert_eq!(support("change", "2027-12-31").await, "No change: 1.0 x 2000.0 = 0.0");
+    assert!(support("change", "2028-01-01").await.ends_with('!'));
+    assert!(support("renew", "").await.ends_with('!'));
+    // Отменить её можно и тогда.
+    assert!(!support("cancel", "2028-01-01").await.ends_with('!'));
+    renewed(&u, &s.deal, &ids[0], 20).await;
+    assert_eq!(support("change", "2028-01-01").await, "New terms: 1.0 x 4000.0 = 4000.0");
+}
+
+/// Софт, купленный отдельно, поддержка получает при продлении одной квотой, а изменение само её не удорожает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_renewal_covers_software_bought_apart(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _, entry) = supported(&u).await;
+    let ids = buys(&u, &s.deal, json!([years(&s.seat, 10, 1), years(&entry, 1, 1)])).await;
+    let apart = buys(&u, &s.deal, json!([years(&s.seat, 10, 1)])).await;
+    let read = async |ids: &[&String], kind: &str| {
+        let (quote, lines) = quote_from(&u, &s.deal, ids, kind, "2027-01-01").await;
+        (told(&u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await, lines.last().unwrap()), quote)
+    };
+    assert_eq!(read(&[&apart[0], &ids[1]], "change").await.0, "No change: 1.0 x 2000.0 = 0.0");
+    let (all, quote) = read(&[&ids[0], &apart[0], &ids[1]], "renew").await;
+    assert_eq!(all, "Renewal: 1.0 x 4000.0 = 4000.0");
+    // Дальше она помнит оба источника, и каждый — один раз.
+    let next = bought_as(&u, &accept_with(&u, &quote, json!([])).await).await;
+    let base: Vec<(String, i32)> = sqlx::query_as("SELECT subscription_id::text, cardinality(sources) FROM crm.subscription_base WHERE subscription_id = ANY ($1)")
+        .bind(&next).fetch_all(&db).await.unwrap();
+    assert_eq!(base.len(), 1);
+    assert_eq!(base[0].1, 2);
+    assert_eq!(read(&[&base[0].0], "renew").await.0, "Renewal: 1.0 x 4000.0 = 4000.0");
+    // Прежняя подписка и её продление среди источников — один источник.
+    sqlx::query("UPDATE crm.subscription_base SET sources = sources || $2 WHERE subscription_id = $1").bind(&base[0].0).bind(&ids[..1]).execute(&db).await.unwrap();
+    assert_eq!(read(&[&base[0].0], "renew").await.0, "Renewal: 1.0 x 4000.0 = 4000.0");
 }

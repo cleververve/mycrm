@@ -31,7 +31,10 @@ BEGIN
           FROM crm.price_rule p JOIN crm.price_rule_field f ON f.rule_id = p.id GROUP BY p.id
         UNION ALL
         SELECT format('price procedure "%s"', p.label), array_agg(f.used_rel), array_agg(f.used_column)
-          FROM crm.price_procedure p JOIN crm.price_procedure_field f ON f.procedure_id = p.id GROUP BY p.id) r
+          FROM crm.price_procedure p JOIN crm.price_procedure_field f ON f.procedure_id = p.id GROUP BY p.id
+        UNION ALL
+        SELECT format('configuration rule "%s"', p.label), array_agg(f.used_rel), array_agg(f.used_column)
+          FROM crm.config_rule p JOIN crm.config_rule_field f ON f.rule_id = p.id GROUP BY p.id) r
      WHERE EXISTS (SELECT 1 FROM crm.fields_behind(r.rels, r.columns) b
                     WHERE (b.used_rel = 'crm.quote_line'::regclass AND b.used_column IN ('net_discount', 'list_amount', 'net_amount', 'problem_count'))
                        OR (b.used_rel = 'crm.quote'::regclass AND b.used_column = 'average_discount'));
@@ -265,25 +268,32 @@ COMMENT ON TABLE crm.subscription_base IS 'От чего берёт процен
 -- То же у строки квоты: {"fixed", "lines": [Id строк], "kept": [Id подписок, которых в квоте нет]}.
 ALTER TABLE crm.quote_line_pricing ADD COLUMN sources jsonb;
 
--- База подписки сейчас: {"fixed", "sources": [{"id", "latest", "total", "months", "active"}]}. Продлению нужны уже продлённые
--- источники, изменению — те, что действуют сейчас.
-CREATE FUNCTION crm.subscription_sources(p_subscription text, p_renewal boolean) RETURNS jsonb
+-- База подписки для строки, которая начинается p_from: {"fixed", "sources": [{"id", "latest", "total", "months", "active"}]}.
+-- Источник — его последняя подписка: продлению нужна продлённая, изменению — та, что действует с p_from. Закончился раньше и не
+-- продлён — его больше нет. При продлении «раньше» — раньше самой p_subscription: источник ещё могут продлить следом.
+CREATE FUNCTION crm.subscription_sources(p_subscription text, p_renewal boolean, p_from date) RETURNS jsonb
 LANGUAGE sql STABLE AS $$
     WITH RECURSIVE chain AS (
-        SELECT x.id COLLATE "C" AS source, x.id COLLATE "C" AS current, 0 AS step
-          FROM crm.subscription_base b CROSS JOIN LATERAL unnest(b.sources) AS x (id) WHERE b.subscription_id = p_subscription
+        SELECT x.id COLLATE "C" AS source, x.id COLLATE "C" AS current, s.end_date, 0 AS step
+          FROM crm.subscription_base b CROSS JOIN LATERAL unnest(b.sources) AS x (id) JOIN crm.subscription s ON s.id = x.id
+         WHERE b.subscription_id = p_subscription
         UNION ALL
-        SELECT c.source, n.id::text, c.step + 1 FROM chain c JOIN crm.subscription n ON n.renewed_from_id = c.current AND NOT n.is_deleted
-         WHERE p_renewal AND c.step < 100)
+        SELECT c.source, n.id::text, n.end_date, c.step + 1
+          FROM chain c JOIN crm.subscription n ON n.renewed_from_id = c.current AND NOT n.is_deleted
+         WHERE (p_renewal OR c.end_date < p_from) AND c.step < 100),
+    last AS (SELECT DISTINCT ON (source) source, current FROM chain ORDER BY source, step DESC),
+    -- Прежняя подписка и её продление могли попасть в источники обе: считается одна.
+    one AS (SELECT DISTINCT ON (current) source, current FROM last ORDER BY current, source)
     SELECT jsonb_build_object('fixed', b.fixed::text, 'sources', coalesce(
                (SELECT jsonb_agg(jsonb_build_object('id', l.source, 'latest', l.current, 'months', crm.period_months(s.billing_period),
-                                                    'active', s.status = 'Active',
-                                                    'total', CASE WHEN s.status = 'Active' THEN h.period_total ELSE 0 END::text) ORDER BY l.source)
-                  FROM (SELECT DISTINCT ON (source) source, current FROM chain ORDER BY source, step DESC) l
-                  JOIN crm.subscription s ON s.id = l.current AND NOT s.is_deleted
+                                                    'active', a.active, 'total', CASE WHEN a.active THEN h.period_total ELSE 0 END::text)
+                                 ORDER BY l.source)
+                  FROM one l JOIN crm.subscription s ON s.id = l.current AND NOT s.is_deleted
+                 CROSS JOIN LATERAL (SELECT s.status = 'Active'
+                                            AND NOT coalesce(s.end_date < CASE WHEN p_renewal THEN o.end_date ELSE p_from END, false) AS active) a
                  CROSS JOIN LATERAL (SELECT period_total FROM crm.subscription_change WHERE subscription_id = s.id ORDER BY version DESC LIMIT 1) h),
                '[]'))
-      FROM crm.subscription_base b WHERE b.subscription_id = p_subscription
+      FROM crm.subscription_base b JOIN crm.subscription o ON o.id = b.subscription_id WHERE b.subscription_id = p_subscription
 $$;
 
 -- Подписка, которую строка создала или меняет.
@@ -579,7 +589,9 @@ BEGIN
                   WHERE u.id IS NOT NULL ORDER BY u.id)
       FROM crm.quote_line x JOIN crm.quote_line_pricing p ON p.line_id = x.id
      CROSS JOIN LATERAL (SELECT crm.line_subscription(x)) AS o (id)
-     WHERE x.quote_id = p_quote AND NOT x.is_deleted AND x.selling_model <> 'One-time' AND p.sources IS NOT NULL AND o.id IS NOT NULL
+     WHERE x.quote_id = p_quote AND NOT x.is_deleted AND x.selling_model <> 'One-time' AND p.sources IS NOT NULL
+       -- Купленная по обычной цене остаётся при ней, пока её не изменят: базы у неё нет.
+       AND EXISTS (SELECT 1 FROM crm.subscription z WHERE z.id = o.id AND z.derived_base IS NOT NULL)
         ON CONFLICT (subscription_id) DO UPDATE SET fixed = excluded.fixed, sources = excluded.sources;
     UPDATE crm.quote SET accepted_date = now() WHERE id = p_quote;
 END;

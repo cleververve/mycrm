@@ -288,7 +288,7 @@ async fn draft_lines(
                 t.unit_price::text, t.total_price::text, NULL::jsonb AS steps, NULL::jsonb AS stored,
                 h.derived, l.derived_percent::text, e.derived_scope, e.derived_product_id::text AS derived_product,
                 e.derived_class_id::text AS derived_class, b.derived_base::text AS prior_base, b.id::text AS subscription_id,
-                CASE WHEN h.derived THEN crm.subscription_sources(b.id::text, coalesce(r.is_renewal, false)) END AS prior_sources,
+                CASE WHEN h.derived THEN crm.subscription_sources(b.id::text, coalesce(r.is_renewal, false), k.start_date) END AS prior_sources,
                 NULL::jsonb AS sources, e.product_id::text, u.product_class_id::text AS class_id,
                 coalesce((SELECT coalesce(root_line_id, id) FROM crm.quote_line WHERE id = r.parent_line_id), t.id)::text AS root_id,
                 crm.period_months(e.billing_period) AS months, l.contracted_discount::text,
@@ -404,7 +404,7 @@ async fn stored_lines(
                     'cost_period', t.cost_period, 'total_cost', t.total_cost::text) AS stored,
                 z.derived, t.derived_percent::text, e.derived_scope, e.derived_product_id::text AS derived_product,
                 e.derived_class_id::text AS derived_class, b.derived_base::text AS prior_base, b.id::text AS subscription_id,
-                CASE WHEN z.derived THEN crm.subscription_sources(b.id::text, t.is_renewal) END AS prior_sources, p.sources, t.product_id::text, u.product_class_id::text AS class_id,
+                CASE WHEN z.derived THEN crm.subscription_sources(b.id::text, t.is_renewal, t.start_date) END AS prior_sources, p.sources, t.product_id::text, u.product_class_id::text AS class_id,
                 coalesce(t.root_line_id, t.id)::text AS root_id, crm.period_months(t.billing_period) AS months, c.contracted_discount::text,
                 t.unit_cost::text, t.cost_period, crm.period_months(t.cost_period) AS cost_months,
                 (to_jsonb(t) || jsonb_build_object('contracted_price', c.contracted_price, 'contracted_discount', c.contracted_discount,
@@ -596,10 +596,10 @@ impl Line {
             fixed = number(&prior["fixed"].as_str().map(str::to_string))?.unwrap_or_default();
             found = !fixed.is_zero();
             for source in prior["sources"].as_array().into_iter().flatten() {
-                let about = sources.iter().find(|(line, _)| {
-                    line.subscription_id.as_deref().is_some_and(|id| source["id"] == id || source["latest"] == id)
-                        && (renews(self) || !renews(line))
-                });
+                let line_of = |id: &Value| {
+                    sources.iter().find(|(line, _)| line.subscription_id.as_deref().is_some_and(|own| id == own) && (renews(self) || !renews(line)))
+                };
+                let about = line_of(&source["latest"]).or_else(|| line_of(&source["id"]));
                 if let Some((line, Some(price))) = about {
                     base = base.checked_add(per_period(number(&Some(price.period_total.clone()))?.unwrap_or_default(), line.months)?).ok_or_else(too_large)?;
                     found |= number(&line.quantity)?.is_some_and(|quantity| !quantity.is_zero());
@@ -615,7 +615,7 @@ impl Line {
         for (line, price) in sources {
             let own = |wanted: &Option<String>, has: &Option<String>| wanted.is_none() || wanted == has;
             if line.derived
-                || (self.prior_sources.is_some() && line.subscription_id.is_some())
+                || (self.prior_sources.is_some() && line.subscription_id.is_some() && !(renews(self) && renews(line) && !lines.contains(&line.id)))
                 || !own(&self.derived_product, &line.product_id)
                 || !own(&self.derived_class, &line.class_id)
                 || (self.derived_scope.as_deref() == Some("Bundle") && (self.root_id.is_none() || self.root_id != line.root_id))
