@@ -2,6 +2,7 @@
 
 import { ApiError } from '../api';
 import type { CalculateRequest, NameMap, QuoteCalculation, RecordData } from '../api';
+import { attributeChanges, attributeDraft, rebaseAttributes, sameAttribute, type AttributeDraft } from './attributes';
 
 export const QUOTE_OBJECT = 'quote';
 export const QUOTE_LINE_OBJECT = 'quote_line';
@@ -27,6 +28,8 @@ export interface LineDraft {
   termKind: TermKind;
   discount: string;
   discountKind: DiscountKind;
+  /** Значения атрибутов по коду; у новой строки — только те, которых коснулся пользователь. */
+  attributes: AttributeDraft;
 }
 
 /** Виды строки, которая меняет купленную подписку; продление — уже новая. */
@@ -52,6 +55,7 @@ export function lineDraft(line: RecordData, names: NameMap): LineDraft {
     termKind: end === '' ? 'periods' : 'end',
     discount: amount === '' ? text(line.discount_percent) : amount,
     discountKind: amount === '' ? 'percent' : 'amount',
+    attributes: attributeDraft(line.attributes),
   };
 }
 
@@ -69,6 +73,7 @@ export function newLine(key: string, entryId: string, entryName: string): LineDr
     termKind: 'periods',
     discount: '',
     discountKind: 'percent',
+    attributes: {},
   };
 }
 
@@ -124,11 +129,13 @@ function values(draft: LineDraft): Values {
 /** Только то, что изменил пользователь: остального в запросе нет, и цену оно не пересчитает. */
 function changes(draft: LineDraft, loaded: LineDraft | undefined): Values {
   const now = values(draft);
+  const chosen = attributeChanges(draft.attributes, loaded?.attributes);
+  const attributes = Object.keys(chosen).length > 0 ? { attributes: chosen } : {};
   if (!loaded) {
-    return Object.fromEntries(Object.entries(now).filter(([, value]) => value !== null));
+    return { ...Object.fromEntries(Object.entries(now).filter(([, value]) => value !== null)), ...attributes };
   }
   const before = values(loaded);
-  return Object.fromEntries(Object.entries(now).filter(([name, value]) => value !== before[name]));
+  return { ...Object.fromEntries(Object.entries(now).filter(([name, value]) => value !== before[name])), ...attributes };
 }
 
 /** Правили ли строку. Нетронутую не посылают, поэтому и не проверяют. */
@@ -168,7 +175,8 @@ const sameLine = (added: LineDraft, saved: LineDraft): boolean =>
   equal(added.quantity, saved.quantity) &&
   added.start === saved.start &&
   (sameTerm(added, saved) || (added.termKind === 'periods' && number(added.term) === null && equal(saved.term, '1'))) &&
-  sameDiscount(added, saved);
+  sameDiscount(added, saved) &&
+  Object.entries(added.attributes).every(([code, value]) => sameAttribute(value, saved.attributes[code]));
 
 export interface Rebased {
   drafts: LineDraft[];
@@ -198,7 +206,8 @@ export function rebase(drafts: readonly LineDraft[], loaded: readonly LineDraft[
     const { term, end, termKind } = sameTerm(draft, old) || sameTerm(draft, line) ? line : draft;
     const discount = sameDiscount(draft, old) || sameDiscount(draft, line) ? line : draft;
     const start = draft.start === old.start ? line.start : draft.start;
-    return [{ ...line, quantity, start, term, end, termKind, discount: discount.discount, discountKind: discount.discountKind }];
+    const attributes = rebaseAttributes(draft.attributes, old.attributes, line.attributes);
+    return [{ ...line, quantity, start, term, end, termKind, discount: discount.discount, discountKind: discount.discountKind, attributes }];
   });
   const appeared = uncertain ? fresh.filter((line) => !before.has(line.key)) : [];
   const added = drafts.filter((draft) => {

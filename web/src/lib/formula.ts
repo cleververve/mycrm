@@ -76,7 +76,7 @@ const OWN_FOR_EACH_USER = ['last_viewed_date', 'last_referenced_date'];
 
 /** Поля для вставки в формулу; `own` — поле, чью формулу правят: на себя она не ссылается. */
 export function insertableFields(fields: readonly FieldMeta[], own: string | null): FieldMeta[] {
-  return fields.filter((f) => f.name !== own && !OWN_FOR_EACH_USER.includes(f.name));
+  return fields.filter((f) => f.name !== own && f.type !== 'attributes' && !OWN_FOR_EACH_USER.includes(f.name));
 }
 
 /** Вставляет `text` вместо выделения; возвращает новый текст и место курсора за вставкой. */

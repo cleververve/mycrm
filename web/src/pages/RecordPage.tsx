@@ -8,6 +8,7 @@ import { GroupMembers } from '../components/GroupMembers';
 import { FieldInput } from '../components/FieldInput';
 import { FieldValue } from '../components/FieldValue';
 import { HistoryList } from '../components/HistoryList';
+import { ProductAttributes } from '../components/ProductAttributes';
 import { RecordApproval } from '../components/RecordApproval';
 import { RecordSharing } from '../components/RecordSharing';
 import { RelatedList } from '../components/RelatedLists';
@@ -689,6 +690,13 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               </>
             )}
             {layoutView}
+            {object === 'product' && record.product_class_id && describe.fields.some((f) => f.name === 'attribute_overrides') && (
+              <ProductAttributes
+                key={String(record.product_class_id)}
+                id={record.id}
+                canEdit={canEdit && describe.fields.some((f) => f.name === 'attribute_overrides' && !f.read_only)}
+              />
+            )}
             {object === SUBSCRIPTION_OBJECT && <SubscriptionChanges id={record.id} currency={record.currency} />}
             {object === ROLE_OBJECT && me?.is_admin && (
               <>

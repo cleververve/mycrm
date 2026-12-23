@@ -39,6 +39,8 @@ export function fieldTypeLabel(field: FieldMeta): string {
       return 'Auto number';
     case 'id':
       return 'Id';
+    case 'attributes':
+      return 'Attributes';
     default:
       return FIELD_TYPES.find((t) => t.value === field.type)?.label ?? field.type;
   }

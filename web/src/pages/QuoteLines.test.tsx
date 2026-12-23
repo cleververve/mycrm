@@ -323,3 +323,39 @@ describe('quote lines', () => {
     expect(bodies()).toHaveLength(2);
   });
 });
+
+describe('attributes of the product', () => {
+  const ram = { code: 'ram', label: 'RAM', type: 'List' as const, values: ['16', '32'], default: '16', required: true, read_only: false };
+  const seats = { code: 'seats', label: 'Seats', type: 'Number' as const, values: null, default: null, required: false, read_only: false };
+  const tier = { code: 'tier', label: 'Tier', type: 'Text' as const, values: null, default: 'Gold', required: false, read_only: true };
+  const withClass = (lines: RecordData[], ids: string[] = []) => ({ ...answer(lines, ids), classes: { P1: [ram, seats, tier] } });
+  const laptop = (id: string, attributes: Record<string, unknown>, more: Partial<RecordData> = {}) => line(id, 1, { product_id: 'P1', attributes, ...more });
+  const FULL = [...FIELDS, 'attributes'];
+
+  it('sends only the changed attribute and shows the refusal at it', async () => {
+    mocks.quoteLines.mockResolvedValue(withClass([laptop('L1', { ram: '16', seats: 5, tier: 'Gold' })]));
+    mocks.calculateQuote.mockRejectedValue(new ApiError(400, 'invalid_value', 'Seats must be a number', 'attr.seats', [], 0));
+    open(true, RIGHTS, {}, FULL);
+    const field = await screen.findByLabelText('Seats, Seat');
+    expect((screen.getByLabelText('Tier, Seat') as HTMLInputElement).disabled).toBe(true);
+    fireEvent.change(field, { target: { value: 'many' } });
+    await screen.findByText('Seats must be a number');
+    expect(bodies()[0]?.lines).toEqual([{ id: 'L1', attributes: { seats: 'many' } }]);
+    expect(field.getAttribute('aria-invalid')).toBe('true');
+    expect(screen.getByLabelText('RAM, Seat').getAttribute('aria-invalid')).toBe('false');
+  });
+
+  it('keeps a draft with a missing attribute savable', async () => {
+    mocks.quoteLines.mockResolvedValue(withClass([laptop('L1', { ram: '32' })]));
+    mocks.calculateQuote.mockResolvedValue(
+      withClass([laptop('L1', { ram: null }, { configuration_error: 'Enter RAM' })]),
+    );
+    open(true, RIGHTS, {}, FULL);
+    const field = (await screen.findByLabelText('RAM, Seat')) as HTMLSelectElement;
+    expect(field.value).toBe('32');
+    fireEvent.change(field, { target: { value: '' } });
+    await screen.findByText('Enter RAM');
+    expect(bodies()[0]?.lines).toEqual([{ id: 'L1', attributes: { ram: null } }]);
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+});

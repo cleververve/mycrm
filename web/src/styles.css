@@ -2245,7 +2245,8 @@ fieldset.events > label {
 /* --- Строки квоты -------------------------------------------------------- */
 
 :is(.quote-lines, .price-rules, .price-rule, .account-subscriptions) .card,
-.subscription-changes {
+.subscription-changes,
+.product-attributes {
   overflow-x: auto;
 }
 
@@ -2299,6 +2300,37 @@ fieldset.events > label {
 .quote-lines .explanation ol {
   margin: 0;
   padding-left: 20px;
+}
+
+/* Атрибуты продолжают строку продукта. */
+.quote-lines tr:has(+ .line-attributes) td {
+  border-bottom: 0;
+}
+
+.quote-lines .line-attributes .attributes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.quote-lines .line-attributes .field {
+  width: 150px;
+  margin: 0;
+}
+
+.quote-lines .line-attributes :is(input, select) {
+  width: 100%;
+}
+
+.product-attributes .choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 12px;
+}
+
+.product-attributes .choice input {
+  width: auto;
 }
 
 .quote-lines .add-line {

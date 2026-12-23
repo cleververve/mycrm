@@ -24,21 +24,27 @@ export function relatedObjects(describe: ObjectDescribe, objects: ObjectInfo[]):
   return [...new Set(links(describe, objects).map((f) => f.references))];
 }
 
-/** Поля связанных записей, по порядку ссылок. */
+/** Атрибуты продуктов как поля: «Attributes › RAM», имя — `attr.ram`. */
+function attributeFields(describe: ObjectDescribe): FieldMeta[] {
+  return (describe.attributes ?? []).map((f) => ({ ...f, label: `Attributes › ${f.label}` }));
+}
+
+/** Атрибуты самой записи и поля связанных записей, по порядку ссылок. */
 export function relatedFields(
   describe: ObjectDescribe,
   objects: ObjectInfo[],
   describes: ObjectDescribe[],
 ): FieldMeta[] {
-  return links(describe, objects).flatMap((link) => {
+  const far = links(describe, objects).flatMap((link) => {
     const target = describes.find((d) => d.name === link.references);
     if (!target) return [];
-    return availableListFields(target).map((f) => ({
+    return [...availableListFields(target), ...attributeFields(target)].map((f) => ({
       ...f,
       name: `${link.name}.${f.name}`,
       label: `${link.label} › ${f.label}`,
     }));
   });
+  return [...attributeFields(describe), ...far];
 }
 
 /** Есть ли у поля точка в имени, то есть принадлежит ли оно связанной записи. */
@@ -77,7 +83,8 @@ export function fieldGroups(describe: ObjectDescribe, available: FieldMeta[]): F
     const link = isRelated(name) ? name.slice(0, name.indexOf('.')) : '';
     let group = groups.get(link);
     if (!group) {
-      group = { link, label: available.find((f) => f.name === link)?.label ?? link, fields: [] };
+      const label = link === 'attr' ? 'Attributes' : (available.find((f) => f.name === link)?.label ?? link);
+      group = { link, label, fields: [] };
       groups.set(link, group);
     }
     group.fields.push(name);
@@ -91,7 +98,7 @@ export function fieldGroups(describe: ObjectDescribe, available: FieldMeta[]): F
  */
 export function canSort(field: FieldMeta, objects: ObjectInfo[]): boolean {
   if (isReference(field)) return objects.some((o) => o.name === field.references);
-  return field.type !== 'multipicklist';
+  return field.type !== 'multipicklist' && field.type !== 'attributes';
 }
 
 /**

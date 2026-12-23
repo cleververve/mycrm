@@ -2,9 +2,11 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useBlocker, useParams } from 'react-router-dom';
 
 import { api, ApiError, type ObjectDescribe, type PriceStep, type QuoteCalculation, type RecordData } from '../api';
+import { AttributeInput } from '../components/AttributeInput';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
+import { attributeText } from '../lib/attributes';
 import { describeFor } from '../lib/fields';
 import {
   QUOTE_LINE_OBJECT,
@@ -330,6 +332,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               const steps: PriceStep[] | undefined = line && answer.pricing[line.id];
               const changedPrice = old !== undefined && line !== undefined && old.list_price !== line.list_price;
               const invalid = errorKey === draft.key;
+              const attributes = (line && answer.classes?.[String(line.product_id)]) ?? [];
+              const saved = (line?.attributes ?? {}) as Record<string, unknown>;
               const errorId = `error-${draft.key}`;
               const day = (name: 'start' | 'end', field: string, label: string) => (
                 <input
@@ -453,6 +457,43 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                       )}
                     </td>
                   </tr>
+                  {attributes.length > 0 && (
+                    <tr className="line-attributes">
+                      <td colSpan={columns}>
+                        <div className="attributes">
+                          {attributes.map((a) => {
+                            // Чего пользователь не касался, показано как посчитал сервер: умолчания новой строки.
+                            const value = draft.attributes[a.code] ?? attributeText(saved[a.code]);
+                            const wrongValue = invalid && error instanceof ApiError && error.field === `attr.${a.code}`;
+                            return (
+                              <div key={a.code} className="field">
+                                <label htmlFor={`${draft.key}-${a.code}`}>
+                                  {a.label}
+                                  {a.required && <span className="required"> *</span>}
+                                </label>
+                                <AttributeInput
+                                  id={`${draft.key}-${a.code}`}
+                                  label={`${a.label}, ${draft.entryName}`}
+                                  type={a.type}
+                                  values={a.values}
+                                  value={value}
+                                  disabled={a.read_only || !writable('attributes', draft) || saving}
+                                  invalid={wrongValue}
+                                  describedBy={wrongValue ? errorId : line?.configuration_error ? `missing-${draft.key}` : undefined}
+                                  onChange={(next) => change(draft.key, { attributes: { ...draft.attributes, [a.code]: next } })}
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                        {line?.configuration_error != null && (
+                          <div className="warning" id={`missing-${draft.key}`}>
+                            {String(line.configuration_error)}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  )}
                   {explained === draft.key && steps && (
                     <tr className="explanation">
                       <td colSpan={columns}>

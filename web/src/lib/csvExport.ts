@@ -37,6 +37,9 @@ export function exportCell(field: FieldMeta, value: unknown, names: NameMap): st
       return escapeFormula(
         Array.isArray(value) ? value.map((v) => picklistLabel(field, String(v))).join('; ') : String(value),
       );
+    case 'attributes':
+      // JSON: таким его принимает импорт.
+      return Object.keys(value).length > 0 ? JSON.stringify(value) : '';
     case 'picklist':
       return escapeFormula(picklistLabel(field, String(value)));
     default:

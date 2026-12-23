@@ -102,6 +102,8 @@ const OPERATORS: Record<FieldType, FilterOperator[]> = {
   lookup: REFERENCE,
   masterdetail: REFERENCE,
   id: [],
+  // Отбирают по самим атрибутам: `attr.ram`.
+  attributes: [],
 };
 
 /**

@@ -27,7 +27,8 @@ export function FormulaEditor({ object, field, value, error, checked, failed, on
   const links = object.fields.filter((f) => f.references !== null);
   const target = links.find((f) => f.name === link)?.references ?? null;
   const related = useAsync((signal) => (target ? api.describe(target, signal) : Promise.resolve(null)), [target]);
-  const fields = target === null ? object.fields : related.data?.name === target ? related.data.fields : [];
+  const source = target === null ? object : related.data?.name === target ? related.data : null;
+  const fields = [...(source?.fields ?? []), ...(source?.attributes ?? [])];
 
   useLayoutEffect(() => {
     if (cursor === null) return;

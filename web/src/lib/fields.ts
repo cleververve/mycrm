@@ -1,6 +1,7 @@
 // Чистая логика форм и отображения полей: без React и без сети.
 
 import type { FieldMeta, FieldType, ObjectDescribe, PicklistValue, RecordData, RollupFunction, RollupInfo } from '../api';
+import { attributesText } from './attributes';
 
 /** Значение поля в состоянии формы. */
 export type FormValue = string | boolean | string[];
@@ -33,7 +34,8 @@ export function describeFor(describe: ObjectDescribe, saving: 'create' | 'edit')
 
 /** Поля, которые пользователь заполняет в форме. */
 export function editableFields(describe: ObjectDescribe): FieldMeta[] {
-  return detailFields(describe).filter((f) => !f.read_only);
+  // Атрибуты правят там, где известен их состав: в строках квоты и на карточке продукта.
+  return detailFields(describe).filter((f) => !f.read_only && f.type !== 'attributes');
 }
 
 /** Поле-ссылка на запись другого объекта: lookup или master-detail. */
@@ -389,6 +391,8 @@ export function formatValue(field: FieldMeta, value: unknown, locale?: string): 
       return picklistLabel(field, String(value));
     case 'multipicklist':
       return Array.isArray(value) ? value.map((v) => picklistLabel(field, String(v))).join('; ') : String(value);
+    case 'attributes':
+      return attributesText(value);
     default:
       return String(value);
   }

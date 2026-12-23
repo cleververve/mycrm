@@ -13,7 +13,8 @@ export type FieldType =
   | 'picklist'
   | 'multipicklist'
   | 'lookup'
-  | 'masterdetail';
+  | 'masterdetail'
+  | 'attributes';
 
 export interface PicklistValue {
   value: string;
@@ -203,6 +204,8 @@ export interface ObjectDescribe extends ObjectInfo {
   /** Записи объекта согласуют (docs/approvals.md). Сервер до MC-33 ключа не отдаёт. */
   approvals?: boolean;
   fields: FieldMeta[];
+  /** Поля `attr.*` — атрибуты продуктов (docs/attributes.md); только у объектов с полем `attributes`. */
+  attributes?: FieldMeta[];
   child_relationships: ChildRelationship[];
 }
 
@@ -459,6 +462,33 @@ export interface PriceStep {
 }
 
 /** Квота, посчитанная сервером. */
+export type AttributeType = 'Text' | 'Number' | 'Checkbox' | 'Date' | 'List';
+
+/** Чем задан атрибут продукта (docs/attributes.md). */
+export interface AttributeSettings {
+  /** Значения списка; у прочих типов — `null`. */
+  values: string[] | null;
+  default: unknown;
+  required: boolean;
+  read_only: boolean;
+  hidden: boolean;
+}
+
+/** Атрибут в строке квоты; скрытых здесь нет. */
+export interface LineAttribute extends Omit<AttributeSettings, 'hidden'> {
+  code: string;
+  label: string;
+  type: AttributeType;
+}
+
+/** Атрибут на карточке продукта: действующие настройки и настройки класса. */
+export interface ProductAttribute extends AttributeSettings {
+  code: string;
+  label: string;
+  type: AttributeType;
+  class: AttributeSettings;
+}
+
 export interface QuoteCalculation {
   quote: RecordData | null;
   lines: RecordData[];
@@ -466,6 +496,8 @@ export interface QuoteCalculation {
   pricing: Record<string, PriceStep[]>;
   /** Id строк, чья цена выключена или удалена из прайс-листа. */
   withdrawn: string[];
+  /** Атрибуты по Id продукта. Нет ключа — атрибуты пользователю закрыты. */
+  classes?: Record<string, LineAttribute[]>;
   /** Id строк в порядке `lines` запроса; только в ответе расчёта. */
   line_ids?: string[];
 }
@@ -1633,6 +1665,12 @@ export const api = {
   /** Правит строки и шапку квоты и считает её; `preview` — посчитать и не сохранять. */
   calculateQuote: (id: string, body: CalculateRequest, signal?: AbortSignal) =>
     request<QuoteCalculation>('POST', `/quotes/${enc(id)}/calculate`, body, signal),
+
+  /** Атрибуты продукта вместе со скрытыми и с тем, что задал класс (`docs/attributes.md`). */
+  productAttributes: (id: string, signal?: AbortSignal) =>
+    request<{ attributes: ProductAttribute[] }>('GET', `/products/${enc(id)}/attributes`, undefined, signal).then(
+      (r) => r.attributes,
+    ),
 
   /** Новая квота той же сделки с теми же строками и прежними ценами. */
   copyQuote: (id: string) => request<{ id: string }>('POST', `/quotes/${enc(id)}/copy`),

@@ -46,6 +46,16 @@ group('fields of related records', () => {
     expect(relatedFields(contact, withoutAccounts, [account])).toEqual([]);
   });
 
+  it('offers product attributes as fields, also through a link', () => {
+    const ram = field('attr.ram', 'text', 'RAM');
+    const line = { ...object('quote_line', [field('name', 'text', 'Name')]), attributes: [ram] };
+    const deal = object('deal', [field('quote_line_id', 'lookup', 'Quote Line', 'quote_line')]);
+    const all = [...objects, { name: 'quote_line' } as ObjectInfo];
+    expect(relatedFields(line, all, []).map((f) => [f.name, f.label])).toEqual([['attr.ram', 'Attributes › RAM']]);
+    expect(relatedFields(deal, all, [line]).map((f) => f.name)).toEqual(['quote_line_id.name', 'quote_line_id.attr.ram']);
+    expect(fieldGroups(line, allListFields(line, all, []).available).map((g) => g.label)).toEqual(['quote_line', 'Attributes']);
+  });
+
   it('works in conditions like a field of the record', () => {
     const fields = relatedFields(contact, objects, [account]);
     const filter = toFilter(
