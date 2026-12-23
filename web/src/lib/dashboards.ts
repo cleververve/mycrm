@@ -1,12 +1,14 @@
 // Дашборды (MC-44, docs/dashboards.md): черновик страницы и очередь расчётов. Без React.
 
-import type { Dashboard, DashboardInput, DashboardItem, DashboardWidth, Report } from '../api';
+import { ApiError, type Dashboard, type DashboardInput, type DashboardItem, type DashboardWidth, type Report } from '../api';
 
 export const NEW_DASHBOARD = 'new';
 export const DASHBOARDS_PATH = '/dashboards';
 export const MAX_ITEMS = 20;
-/** Столько отчётов сервер считает сразу: остальные запросы только держали бы соединения браузера. */
-export const AT_ONCE = 3;
+/** Сервер считает три отчёта сразу на всех: одна страница не занимает всех мест. */
+export const AT_ONCE = 2;
+/** Сколько раз плитка встаёт в очередь сервера; каждый раз он ждёт места до 20 секунд. */
+const ATTEMPTS = 3;
 
 export const WIDTHS: { value: DashboardWidth; label: string }[] = [
   { value: 1, label: 'One third' },
@@ -31,17 +33,30 @@ export const newTile = (item: DashboardItem): Tile => ({ ...item, id: ++lastTile
 export const tileOf = (report: Report): Tile =>
   newTile({ report_id: report.id, report, width: report.definition?.chart === 'number' ? 1 : 2, goal: null });
 
-export const draftOf = (saved: Dashboard | null): DashboardDraft => ({
-  label: saved?.label ?? '',
-  shared: saved?.shared ?? false,
-  tiles: (saved?.items ?? []).map(newTile),
-});
+/** Черновик сохранённого. Плитки прежних отчётов остаются собой: заново их не считают. */
+export function draftOf(saved: Dashboard | null, before: Tile[] = []): DashboardDraft {
+  const free = [...before];
+  return {
+    label: saved?.label ?? '',
+    shared: saved?.shared ?? false,
+    tiles: (saved?.items ?? []).map((item) => {
+      const same = free.findIndex((tile) => tile.report_id === item.report_id);
+      const [tile] = same < 0 ? [] : free.splice(same, 1);
+      return tile ? { ...item, id: tile.id } : newTile(item);
+    }),
+  };
+}
 
-/** Цель, как её ждёт сервер; `undefined` — набрано не число больше нуля. */
+/**
+ * Цель, как её ждёт сервер; `undefined` — набрано не то. `50,000` — тоже: это и пятьдесят, и пятьдесят тысяч.
+ * Больше 28 цифр сервер не хранит.
+ */
 export function parseGoal(text: string): string | null | undefined {
-  const plain = text.replace(/[\s\u00a0\u202f]/g, '').replace(',', '.');
-  if (plain === '') return null;
-  return /^\d+(\.\d+)?$/.test(plain) && Number(plain) > 0 ? plain : undefined;
+  const typed = text.replace(/[\s\u00a0\u202f]/g, '');
+  if (typed === '') return null;
+  if (/^[1-9]\d{0,2},\d{3}$/.test(typed)) return undefined;
+  const plain = typed.replace(',', '.');
+  return /^\d+(\.\d+)?$/.test(plain) && Number(plain) > 0 && plain.replace('.', '').length <= 28 ? plain : undefined;
 }
 
 /** Показывает ли плитка цель. */
@@ -63,6 +78,17 @@ export function movedTile(tiles: Tile[], index: number, delta: number): Tile[] {
   const [tile] = next.splice(index, 1);
   if (tile) next.splice(index + delta, 0, tile);
   return next;
+}
+
+/** Повторяет расчёт, которому на сервере не нашлось места. */
+export async function patiently<T>(task: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await task();
+    } catch (e) {
+      if (attempt === ATTEMPTS || signal.aborted || !(e instanceof ApiError) || e.code !== 'reports_busy') throw e;
+    }
+  }
 }
 
 /** Очередь: не больше `size` задач сразу. Отменённая до своей очереди не начинается. */

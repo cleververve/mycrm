@@ -3,8 +3,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Dashboard, DashboardInput, Report, ReportChart, ReportResult } from '../api';
-import { parseGoal, queue } from '../lib/dashboards';
+import { ApiError, type Dashboard, type DashboardInput, type Report, type ReportChart, type ReportResult } from '../api';
+import { parseGoal, patiently, queue } from '../lib/dashboards';
 import { testField, testInvoice } from '../test/describe';
 import { closingWarns, installDomStubs, restoreDomStubs } from '../test/dom';
 import { DashboardPage } from './DashboardPage';
@@ -106,8 +106,16 @@ describe('DashboardPage', () => {
     expect(tile('Stages').getByRole('link', { name: 'Stages' }).getAttribute('href')).toBe('/reports/R1');
     expect(mocks.describe).toHaveBeenCalledOnce();
     expect(mocks.runReport).toHaveBeenCalledTimes(2);
+    // Отчёт тем временем изменили: пересчёт берёт новое определение.
+    const changed = { ...STAGES, label: 'Counts', definition: { ...STAGES.definition!, measure: { function: 'count' as const } } };
+    mocks.dashboard.mockResolvedValue(saved({ items: [{ report_id: 'R1', report: changed, width: 2, goal: null }] }));
+    mocks.runReport.mockClear();
     click('Refresh');
-    await waitFor(() => expect(mocks.runReport).toHaveBeenCalledTimes(4));
+    await screen.findByText('Number of records by Stage');
+    expect(mocks.runReport).toHaveBeenCalledOnce();
+    expect(mocks.runReport.mock.calls[0]![0].measure).toEqual({ function: 'count' });
+    expect(mocks.describe).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('25% of the goal 200')).toBeNull();
   });
 
   it('keeps the place of a report the viewer cannot see, and one failure to its own tile', async () => {
@@ -136,7 +144,7 @@ describe('DashboardPage', () => {
     mocks.replaceDashboard.mockImplementation(async (_: string, body: DashboardInput) =>
       saved({ label: body.label, items: body.items.map((i) => ({ ...i, report: [STAGES, PLAN, MINE].find((r) => r.id === i.report_id)! })) }),
     );
-    open('/dashboards/D1');
+    const router = open('/dashboards/D1');
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
     expect(closingWarns()).toBe(false);
     await screen.findByRole('option', { name: 'Mine (personal)' });
@@ -145,8 +153,18 @@ describe('DashboardPage', () => {
     change('Width of Stages', '3');
     change('Goal of Plan', '1 000,5');
     expect(closingWarns()).toBe(true);
+    await waitFor(() => expect(mocks.runReport).toHaveBeenCalledTimes(3));
+    click('Delete…');
+    void router.navigate('/dashboards');
+    await screen.findByRole('alertdialog');
     click('Save');
-    await screen.findByRole('button', { name: 'Edit' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    // Вопросы, на которые не ответили, сохранение закрывает; прежние плитки заново не считаются.
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Keep' })).toBeNull();
+    expect(router.state.location.pathname).toBe('/dashboards/D1');
+    click('Cancel');
+    expect(mocks.runReport).toHaveBeenCalledTimes(3);
     expect(mocks.replaceDashboard).toHaveBeenCalledWith('D1', {
       label: 'Sales',
       shared: false,
@@ -184,6 +202,27 @@ describe('DashboardPage', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/dashboards/D2'));
     expect(mocks.createDashboard).toHaveBeenCalledWith({ label: 'Fresh', shared: false, items: [{ report_id: 'R1', width: 2, goal: null }] });
     await screen.findByRole('button', { name: 'Edit' });
+  });
+
+  it('leaves a new one on Cancel without a question, and is not brought back by a late answer', async () => {
+    let answer = (_: Dashboard) => {};
+    mocks.createDashboard.mockReturnValue(new Promise<Dashboard>((resolve) => (answer = resolve)));
+    mocks.dashboards.mockResolvedValue([]);
+    const router = open('/dashboards/new');
+    change('Name', 'Fresh');
+    click('Save');
+    void router.navigate('/dashboards');
+    fireEvent.click(await screen.findByRole('button', { name: 'Discard them' }));
+    await screen.findByText(/No dashboards yet/);
+    answer(saved({ id: 'D2' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(router.state.location.pathname).toBe('/dashboards');
+    cleanup();
+    const other = open('/dashboards/new');
+    change('Name', 'Fresh');
+    click('Cancel');
+    await screen.findByText(/No dashboards yet/);
+    expect(other.state.location.pathname).toBe('/dashboards');
   });
 
   it('offers only shared reports for a shared dashboard', async () => {
@@ -240,6 +279,23 @@ describe('the queue of calculations', () => {
     expect(ended.map((r) => r.status)).toEqual(['rejected', 'fulfilled', 'fulfilled', 'rejected', 'fulfilled']);
     expect([most, started]).toEqual([2, [0, 1, 2, 4]]);
     await expect(run(task(5), live.signal)).resolves.toBe(5);
+  });
+
+  it('waits for a place on the server, but not for ever', async () => {
+    const busy = new ApiError(400, 'reports_busy', 'busy', null);
+    const signal = new AbortController().signal;
+    const later = vi.fn().mockRejectedValueOnce(busy).mockResolvedValue(1);
+    await expect(patiently(later, signal)).resolves.toBe(1);
+    const never = vi.fn().mockRejectedValue(busy);
+    await expect(patiently(never, signal)).rejects.toBe(busy);
+    const slow = vi.fn().mockRejectedValue(new ApiError(400, 'report_too_slow', 'slow', null));
+    await expect(patiently(slow, signal)).rejects.toThrow('slow');
+    expect([later, never, slow].map((f) => f.mock.calls.length)).toEqual([2, 3, 1]);
+  });
+
+  it('does not guess what a comma means, or take more digits than are kept', () => {
+    expect(['50,000', '12,000,000', '1'.repeat(29)].map(parseGoal)).toEqual([undefined, undefined, undefined]);
+    expect(['50,5', '0,125', '1'.repeat(28)].map(parseGoal)).toEqual(['50.5', '0.125', '1'.repeat(28)]);
   });
 
   it('reads a goal as it is typed', () => {

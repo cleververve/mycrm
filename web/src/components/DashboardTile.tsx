@@ -4,7 +4,7 @@ import { Link, useNavigate } from 'react-router-dom';
 
 import { api, type FieldMeta, type Report, type ReportDefinition, type ReportResult } from '../api';
 import { useAsync } from '../hooks';
-import { parseGoal, type Tile } from '../lib/dashboards';
+import { parseGoal, patiently, type Tile } from '../lib/dashboards';
 import { REPORTS_PATH, describeReport, formatTotal, normalized, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
 import { ErrorBanner } from './ErrorBanner';
 import { ReportChart } from './ReportChart';
@@ -52,11 +52,12 @@ function ReportTile({ report, definition, goal, style, source, version }: Report
     async (signal) => {
       const [fields, result] = await Promise.all([
         source.fields(definition.object),
-        source.run(() => api.runReport(normalized(definition), signal), signal),
+        source.run(() => patiently(() => api.runReport(normalized(definition), signal), signal), signal),
       ]);
       return { fields, result };
     },
-    [definition, version],
+    // По содержанию: после сохранения то же определение приходит новым объектом.
+    [JSON.stringify(definition), version],
   );
   return (
     <section className="card" style={style} aria-label={report.label} aria-busy={loading}>

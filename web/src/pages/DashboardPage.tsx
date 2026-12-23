@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useBlocker, useNavigate, useParams } from 'react-router-dom';
 
 import { api, type Dashboard, type FieldMeta, type Report } from '../api';
@@ -55,11 +55,25 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
   const leaving = useRef(false);
   useUnloadWarning(changed);
   const blocker = useBlocker(() => changed && !leaving.current);
+  // Сохранили, не ответив на вопрос об уходе: терять больше нечего.
+  useEffect(() => {
+    if (!changed && blocker.state === 'blocked') blocker.reset();
+  }, [changed, blocker]);
 
+  /** Ответ, пришедший после ухода, страницу не меняет и никуда не ведёт. */
+  const shown = useRef(false);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
+
+  const [calculations] = useState(() => queue(AT_ONCE));
   const source = useMemo<TileSource>(() => {
     const fields = new Map<string, Promise<FieldMeta[]>>();
     return {
-      run: queue(AT_ONCE),
+      run: calculations,
       fields: (object) => {
         const known = fields.get(object) ?? loadReportFields(object, objects);
         fields.set(object, known);
@@ -68,7 +82,9 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
         return known;
       },
     };
-  }, [objects]);
+    // Пересчёт перечитывает и поля.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [objects, calculations, version]);
 
   const run = async (action: () => Promise<void>) => {
     if (busy) return;
@@ -83,20 +99,34 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
     }
   };
 
+  /** Перечитывает и сам дашборд: отчёты на нём могли измениться. */
+  const refresh = () =>
+    run(async () => {
+      if (!saved) return;
+      const next = await api.dashboard(saved.id);
+      if (!shown.current) return;
+      onSaved(next);
+      setDraft(draftOf(next, draft.tiles));
+      setVersion((v) => v + 1);
+    });
+
   const save = () =>
     run(async () => {
       const wrong = draft.tiles.find((tile) => tile.goal !== null && parseGoal(tile.goal) === undefined);
-      if (wrong) throw new Error(`The goal of “${wrong.report?.label ?? 'a report'}” must be a number greater than 0.`);
+      if (wrong) throw new Error(`The goal of “${wrong.report?.label ?? 'a report'}” must be a number greater than 0, such as 50000 or 0.5, without commas between thousands.`);
       const body = toInput(draft);
       if (!saved) {
         const next = await api.createDashboard(body);
+        if (!shown.current) return;
         leaving.current = true;
         navigate(`${DASHBOARDS_PATH}/${next.id}`, { replace: true });
         return;
       }
       const next = await api.replaceDashboard(saved.id, body);
+      if (!shown.current) return;
       onSaved(next);
-      setDraft(draftOf(next));
+      setDraft(draftOf(next, draft.tiles));
+      setConfirmingDelete(false);
       setEditing(false);
     });
 
@@ -104,13 +134,17 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
     run(async () => {
       if (!saved) return;
       await api.deleteDashboard(saved.id);
+      if (!shown.current) return;
       leaving.current = true;
       navigate(DASHBOARDS_PATH);
     });
 
   const cancel = () => {
-    if (!saved) return navigate(DASHBOARDS_PATH);
-    setDraft(draftOf(saved));
+    if (!saved) {
+      leaving.current = true;
+      return navigate(DASHBOARDS_PATH);
+    }
+    setDraft(draftOf(saved, draft.tiles));
     setError(null);
     setConfirmingDelete(false);
     setEditing(false);
@@ -126,12 +160,12 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
           <h1>{saved ? saved.label : 'New dashboard'}</h1>
         </div>
         {!editing && (
-          <button type="button" onClick={() => setVersion((v) => v + 1)}>
+          <button type="button" disabled={busy} onClick={refresh}>
             Refresh
           </button>
         )}
         {!editing && saved?.editable && (
-          <button type="button" onClick={() => setEditing(true)}>
+          <button type="button" disabled={busy} onClick={() => setEditing(true)}>
             Edit
           </button>
         )}
@@ -162,7 +196,7 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
           </>
         )}
       </header>
-      {blocker.state === 'blocked' && (
+      {changed && blocker.state === 'blocked' && (
         <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
           <span>The dashboard has unsaved changes.</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>

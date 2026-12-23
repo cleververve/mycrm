@@ -84,12 +84,15 @@ async fn find(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> Result<V
     .bind(id)
     .fetch_all(&mut *conn)
     .await?;
+    let mut answer = seen(&dashboard, user);
     let mut items = Vec::with_capacity(rows.len());
     for (report_id, width, goal) in rows {
         let report = reports::visible(&mut *conn, user, &access, &report_id).await?;
+        // Цель закрытого показателя — тоже сведения о нём. Кто меняет дашборд, получает её: ему слать дашборд обратно.
+        let open = report.as_ref().is_some_and(|r| r["available"] == true);
+        let goal = goal.filter(|_| open || answer["editable"] == true);
         items.push(json!({ "report_id": report_id, "report": report, "width": width, "goal": goal }));
     }
-    let mut answer = seen(&dashboard, user);
     answer["items"] = Value::Array(items);
     Ok(answer)
 }
@@ -111,10 +114,11 @@ pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Pat
     Ok(Json(dashboard))
 }
 
-/// Проверяет дашборд; возвращает имя и цели плиток.
+/// Проверяет дашборд; возвращает имя и цели плиток. `id` — у того, который меняют.
 async fn checked(
     conn: &mut PgConnection,
     user: &CurrentUser,
+    id: Option<&str>,
     body: &DashboardBody,
 ) -> Result<(String, Vec<Option<Decimal>>), ApiError> {
     if body.shared {
@@ -127,6 +131,18 @@ async fn checked(
     if body.items.len() > MAX_ITEMS {
         return Err(invalid(format!("a dashboard has at most {MAX_ITEMS} reports"), "items"));
     }
+    // До проверки и до плиток: удаление отчёта держит его и ждёт плитки, а сохранение, взявшее сначала плитки, ждало бы
+    // отчёт — взаимная блокировка.
+    let named: Vec<&str> = body.items.iter().map(|i| i.report_id.as_str()).collect();
+    sqlx::query("SELECT 1 FROM crm.report WHERE id::text = ANY($1) ORDER BY id FOR KEY SHARE")
+        .bind(&named)
+        .execute(&mut *conn)
+        .await?;
+    // Отчёт, который уже стоит на дашборде и стал недоступен, остаётся: иначе не изменить и остального.
+    let standing: Vec<String> = sqlx::query_scalar("SELECT report_id::text FROM crm.dashboard_item WHERE dashboard_id::text = $1")
+        .bind(id)
+        .fetch_all(&mut *conn)
+        .await?;
     let access = Access::load(&mut *conn, user).await?;
     let mut goals = Vec::with_capacity(body.items.len());
     for (index, item) in body.items.iter().enumerate() {
@@ -140,13 +156,16 @@ async fn checked(
                 text.parse::<Decimal>()
                     .ok()
                     .filter(|goal| *goal > Decimal::ZERO)
-                    .ok_or_else(|| invalid("the goal must be a number greater than 0", &place("goal")))?,
+                    .ok_or_else(|| invalid("the goal must be a number greater than 0 with at most 28 digits", &place("goal")))?,
             ),
         };
         goals.push(goal);
-        let report = reports::visible(&mut *conn, user, &access, &item.report_id)
-            .await?
-            .ok_or_else(|| invalid(format!("report {} is not available to you", index + 1), &place("report_id")))?;
+        let Some(report) = reports::visible(&mut *conn, user, &access, &item.report_id).await? else {
+            if standing.contains(&item.report_id) {
+                continue;
+            }
+            return Err(invalid(format!("report {} is not available to you", index + 1), &place("report_id")));
+        };
         // Личный отчёт администратора другим не показать.
         if body.shared && report["shared"] != true {
             let label = report["label"].as_str().unwrap_or_default();
@@ -171,14 +190,7 @@ async fn save_items(conn: &mut PgConnection, id: &str, body: &DashboardBody, goa
     .bind(&widths)
     .bind(&goals)
     .execute(conn)
-    .await
-    .map_err(|e| {
-        // Отчёт удалили между проверкой и записью.
-        if e.as_database_error().is_some_and(|e| e.is_foreign_key_violation()) {
-            return invalid("one of the reports has just been deleted", "items");
-        }
-        e.into()
-    })?;
+    .await?;
     Ok(())
 }
 
@@ -195,7 +207,7 @@ pub async fn create(
     ApiJson(body): ApiJson<DashboardBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let (label, goals) = checked(&mut tx, &user, &body).await?;
+    let (label, goals) = checked(&mut tx, &user, None, &body).await?;
     let id: String = sqlx::query_scalar("INSERT INTO crm.dashboard (label, owner_id) VALUES ($1, $2) RETURNING id::text")
         .bind(&label)
         .bind((!body.shared).then_some(&user.id))
@@ -230,7 +242,7 @@ pub async fn replace(
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
     require_editable(&mut tx, &user, &id).await?;
-    let (label, goals) = checked(&mut tx, &user, &body).await?;
+    let (label, goals) = checked(&mut tx, &user, Some(&id), &body).await?;
     sqlx::query("UPDATE crm.dashboard SET label = $2, owner_id = $3, last_modified_date = now() WHERE id::text = $1")
         .bind(&id)
         .bind(&label)

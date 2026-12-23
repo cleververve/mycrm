@@ -530,9 +530,10 @@ async fn a_dashboard_shows_each_report_with_the_rights_of_the_viewer(db: PgPool)
     assert_eq!(hers["editable"], false);
     assert_eq!((&shown(&hers)[0].1, &shown(&hers)[1].1), (&json!(false), &json!(true)));
     assert_eq!(hers["items"][0]["report"]["definition"], Value::Null);
+    assert_eq!(shown(&hers)[0].3, Value::Null, "the goal of a hidden measure is hidden too");
     let blind = u.ok("eve", "GET", &path, None).await;
     assert!(blind["items"].as_array().unwrap().iter().all(|i| i["report"].is_null()));
-    assert!(!blind.to_string().contains("Money"));
+    assert!(!blind.to_string().contains("Money") && !blind.to_string().contains("9007199254740993"));
 
     // Общий — только из общих отчётов, только администратором; чужой отчёт — как несуществующий.
     let with = |report: &str| json!([{ "report_id": report, "width": 1 }]);
@@ -557,6 +558,11 @@ async fn a_dashboard_shows_each_report_with_the_rights_of_the_viewer(db: PgPool)
     u.ok("root", "PUT", &format!("reports/{open}"), save("Kinds of mine", false, &by_kind)).await;
     let hers = u.ok("dana", "GET", &mine, None).await;
     assert_eq!((&hers["items"][0]["report"], hers.to_string().contains("of mine")), (&Value::Null, false));
+    // Дашборд с такой плиткой меняется дальше, но поставить этот отчёт заново нельзя.
+    let kept = json!([{ "report_id": open, "width": 3, "goal": "7" }]);
+    let hers = u.ok("dana", "PUT", &mine, board("renamed", false, kept.clone())).await;
+    assert_eq!((&hers["label"], &hers["items"][0]["width"], &hers["items"][0]["goal"]), (&json!("renamed"), &json!(3), &json!("7")));
+    assert_eq!(u.refused("dana", "POST", "dashboards", board("y", false, kept)).await, ("invalid_dashboard".into(), place.clone()));
 
     // Порядок и состав заменяются целиком; удалённый отчёт уходит с дашборда.
     let swapped = json!([{ "report_id": own, "width": 3 }, { "report_id": money, "width": 1, "goal": "10" }]);
@@ -581,9 +587,30 @@ async fn a_dashboard_that_makes_no_sense_is_refused(db: PgPool) {
         ("x", json!([item(0, Value::Null)]), "invalid_dashboard", "items.0.width"),
         ("x", json!([item(1, json!("0"))]), "invalid_dashboard", "items.0.goal"),
         ("x", json!([item(1, json!("many"))]), "invalid_dashboard", "items.0.goal"),
+        ("x", json!([item(1, json!("1".repeat(40)))]), "invalid_dashboard", "items.0.goal"),
         ("x", json!(vec![fine.clone(); 21]), "invalid_dashboard", "items"),
     ] {
         let body = json!({ "label": label, "items": items });
         assert_eq!(u.refused("root", "POST", "dashboards", Some(body)).await, (code.into(), json!(field)));
     }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_dashboard_waits_for_the_deletion_of_its_report(db: PgPool) {
+    let u = Crm::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let saved = u.ok("root", "POST", "reports", Some(json!({ "label": "r", "definition": report(json!({ "field": "kind" }), count()) }))).await;
+    let body = json!({ "label": "d", "items": [{ "report_id": saved["id"], "width": 1 }] });
+    let made = u.ok("root", "POST", "dashboards", Some(body.clone())).await;
+    let path = format!("dashboards/{}", made["id"].as_str().unwrap());
+    let id = saved["id"].as_str().unwrap();
+    let mut deletion = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.report WHERE id::text = $1 FOR UPDATE").bind(id).execute(&mut *deletion).await.unwrap();
+    let delete = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sqlx::query("DELETE FROM crm.report WHERE id::text = $1").bind(id).execute(&mut *deletion).await.unwrap();
+        deletion.commit().await.unwrap();
+    };
+    let (refusal, ()) = tokio::join!(u.refused("root", "PUT", &path, Some(body)), delete);
+    assert_eq!(refusal, ("invalid_dashboard".into(), json!("items.0.report_id")));
 }
