@@ -114,7 +114,7 @@ export function filterOperators(field: FieldMeta): FilterOperator[] {
   return isReference(field) && field.references === USER_OBJECT ? USER_REFERENCE : OPERATORS[field.type];
 }
 
-const WITHOUT_VALUE = new Set<FilterOp>(['empty', 'not_empty', 'me', 'changed', 'unchanged', 'new', 'existing', 'deleted']);
+const WITHOUT_VALUE = new Set<FilterOp>(['empty', 'not_empty', 'me', 'changed', 'unchanged', 'new', 'existing', 'deleted', 'restored']);
 
 /** Какие операции доступны полю: в фильтре списка — [`filterOperators`], в правилах проверки — свои. */
 export type OperatorsOf = (field: FieldMeta) => FilterOperator[];

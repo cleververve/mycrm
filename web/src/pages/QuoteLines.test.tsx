@@ -40,11 +40,20 @@ const answer = (lines: RecordData[], line_ids: string[] = [], pricing: QuoteCalc
   lines,
   line_ids,
   pricing,
+  withdrawn: [],
 });
 
 const FIELDS = ['quantity', 'term', 'list_price', 'discount_percent', 'discount_amount', 'unit_price', 'total_price'];
 
-function open(edit = true) {
+const RIGHTS = { read: true, create: true, edit: true, delete: true };
+
+function open(edit = true, rights = RIGHTS) {
+  mocks.describe.mockResolvedValue({
+    name: 'quote_line',
+    label: 'Quote Line',
+    permissions: rights,
+    fields: FIELDS.map((name) => ({ name, read_only: false }) as FieldMeta),
+  });
   mocks.getRecord.mockResolvedValue({ id: 'Q1', name: 'Q-1', pricebook_id: 'B1', _access: { read: true, edit, delete: edit, share: false } });
   const router = createMemoryRouter(
     [
@@ -59,7 +68,6 @@ function open(edit = true) {
 const bodies = (): CalculateRequest[] => mocks.calculateQuote.mock.calls.map((call) => call[1] as CalculateRequest);
 
 beforeEach(() => {
-  mocks.describe.mockResolvedValue({ name: 'quote_line', label: 'Quote Line', fields: FIELDS.map((name) => ({ name, read_only: false }) as FieldMeta) });
   mocks.names.mockResolvedValue({ E1: { object: 'pricebook_entry', name: 'Seat' } });
   mocks.quoteLines.mockResolvedValue(answer([line('L1', 2)]));
   mocks.listRecords.mockResolvedValue({ records: [{ id: 'E2', name: 'Setup' }], total: 1 });
@@ -120,5 +128,67 @@ describe('quote lines', () => {
     open(false);
     await waitFor(() => expect((screen.getByLabelText('Quantity, Seat') as HTMLInputElement).disabled).toBe(true));
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+  });
+
+  const save = () => screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+  const edit = async (value: string) => fireEvent.change(await screen.findByLabelText('Quantity, Seat'), { target: { value } });
+
+  it('repeats a preview that collided, with the same changes', async () => {
+    mocks.calculateQuote.mockRejectedValueOnce(new ApiError(409, 'conflict', 'try again', null));
+    mocks.calculateQuote.mockResolvedValue(answer([line('L1', 3)]));
+    open();
+    await edit('3');
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+    await screen.findByText('3,000.00 EUR');
+    expect(bodies()[1]).toEqual(bodies()[0]);
+    expect(screen.queryByText('try again')).toBeNull();
+  });
+
+  it('does not add lines twice when the answer to Save was lost', async () => {
+    mocks.calculateQuote.mockResolvedValueOnce(answer([line('L1', 3)]));
+    mocks.calculateQuote.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    open();
+    await edit('3');
+    await screen.findByText('3,000.00 EUR');
+    fireEvent.click(save());
+    await screen.findByText('Failed to fetch');
+    // Сервер успел сохранить: второй Save узнаёт это и ничего не шлёт.
+    mocks.quoteLines.mockResolvedValue(answer([line('L1', 3, { last_modified_date: 'later' })]));
+    expect(save().disabled).toBe(false);
+    fireEvent.click(save());
+    await screen.findByText(/lines on the server have changed/);
+    expect(bodies()).toHaveLength(2);
+    expect(save().disabled).toBe(true);
+  });
+
+  it('saves again when the lost request had not arrived', async () => {
+    mocks.calculateQuote.mockResolvedValueOnce(answer([line('L1', 3)]));
+    mocks.calculateQuote.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    mocks.calculateQuote.mockResolvedValue(answer([line('L1', 3)]));
+    open();
+    await edit('3');
+    await screen.findByText('3,000.00 EUR');
+    fireEvent.click(save());
+    await screen.findByText('Failed to fetch');
+    fireEvent.click(save());
+    await screen.findByText('Saved');
+    expect(bodies()).toHaveLength(3);
+  });
+
+  it('follows the rights on lines, not only on the quote', async () => {
+    open(true, { read: true, create: false, edit: false, delete: false });
+    await waitFor(() => expect((screen.getByLabelText('Quantity, Seat') as HTMLInputElement).disabled).toBe(true));
+    for (const name of ['Save', 'Update prices', 'Remove Seat']) expect(screen.queryByRole('button', { name })).toBeNull();
+    expect(screen.queryByLabelText('Add a product')).toBeNull();
+  });
+
+  it('moves the focus to the next line after removing one', async () => {
+    mocks.quoteLines.mockResolvedValue(answer([line('L1', 2), line('L2', 1)]));
+    mocks.calculateQuote.mockResolvedValue(answer([line('L2', 1)]));
+    open();
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Remove Seat' }))[0]!);
+    expect(document.activeElement?.id).toBe('remove-L2');
+    fireEvent.click(document.activeElement!);
+    expect(document.activeElement?.id).toBe('add-line');
   });
 });

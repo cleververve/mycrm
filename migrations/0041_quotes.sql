@@ -199,6 +199,11 @@ BEGIN
             NEW.selling_model  := v_entry.selling_model;
             NEW.billing_period := v_entry.billing_period;
         END IF;
+    ELSIF OLD.is_deleted AND NOT NEW.is_deleted
+          AND EXISTS (SELECT 1 FROM crm.quote q JOIN crm.pricebook_entry e ON e.id = NEW.pricebook_entry_id
+                       WHERE q.id = NEW.quote_id AND q.pricebook_id <> e.pricebook_id) THEN
+        -- Пока строка лежала в корзине, квоте сменили прайс-лист, а с ним и валюту.
+        RAISE EXCEPTION 'this price is from another price book than the quote' USING COLUMN = 'pricebook_entry_id';
     END IF;
     -- Число периодов бывает только у подписки на срок.
     NEW.term := CASE WHEN NEW.selling_model = 'Term' THEN coalesce(NEW.term, 1) END;
@@ -212,6 +217,26 @@ $$;
 
 CREATE TRIGGER quote_line_links BEFORE INSERT OR UPDATE ON crm.quote_line
     FOR EACH ROW EXECUTE FUNCTION crm.tg_quote_line();
+
+-- Цены квоты — в валюте прайс-листа. Пока по нему ничего не продавали, валюту меняют свободно, и пустые
+-- квоты получают новую; потом числа в квотах и прайсе означали бы разные деньги.
+CREATE FUNCTION crm.tg_pricebook_currency() RETURNS trigger
+LANGUAGE plpgsql
+SET crm.system_update = 'on'
+AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM crm.quote q JOIN crm.quote_line l ON l.quote_id = q.id WHERE q.pricebook_id = NEW.id) THEN
+        RAISE EXCEPTION 'the currency cannot be changed: there are quotes with prices of this price book'
+            USING COLUMN = 'currency';
+    END IF;
+    UPDATE crm.quote SET currency = NEW.currency WHERE pricebook_id = NEW.id;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER quotes_currency AFTER UPDATE ON crm.pricebook
+    FOR EACH ROW WHEN (OLD.currency IS DISTINCT FROM NEW.currency)
+    EXECUTE FUNCTION crm.tg_pricebook_currency();
 
 -- ---------------------------------------------------------------------------
 -- Продукты сделки — строки её основной квоты
@@ -230,15 +255,19 @@ DECLARE
     v_quote boolean := coalesce(current_setting('crm.quote_sync', true), '') = 'on';
 BEGIN
     IF NOT v_quote AND coalesce(current_setting('crm.system_update', true), '') <> 'on'
-       -- Каскад: в корзину строка уходит после своей сделки, а обратно — только строка квоты.
-       AND EXISTS (SELECT 1 FROM crm.opportunity WHERE id = NEW.opportunity_id AND NOT is_deleted)
+       -- Каскад возвращает строку квоты вместе с её сделкой.
        AND NOT (TG_OP = 'UPDATE' AND OLD.is_deleted AND NOT NEW.is_deleted AND NEW.quote_line_id IS NOT NULL)
        AND (TG_OP = 'INSERT'
             OR ROW(NEW.opportunity_id, NEW.pricebook_entry_id, NEW.quantity, NEW.unit_price, NEW.discount, NEW.is_deleted)
                IS DISTINCT FROM
-               ROW(OLD.opportunity_id, OLD.pricebook_entry_id, OLD.quantity, OLD.unit_price, OLD.discount, OLD.is_deleted))
-       AND EXISTS (SELECT 1 FROM crm.quote WHERE opportunity_id = NEW.opportunity_id AND is_primary AND NOT is_deleted) THEN
-        RAISE EXCEPTION 'the products of this opportunity come from its primary quote: change the quote instead';
+               ROW(OLD.opportunity_id, OLD.pricebook_entry_id, OLD.quantity, OLD.unit_price, OLD.discount, OLD.is_deleted)) THEN
+        -- Сначала дождаться того, кто прямо сейчас назначает сделке основную квоту, потом проверять: иначе
+        -- продукт остался бы рядом с её строками. Сделка из корзины свои записи уносит сама.
+        PERFORM 1 FROM crm.opportunity WHERE id = NEW.opportunity_id AND NOT is_deleted FOR NO KEY UPDATE;
+        IF FOUND AND EXISTS (SELECT 1 FROM crm.quote
+                              WHERE opportunity_id = NEW.opportunity_id AND is_primary AND NOT is_deleted) THEN
+            RAISE EXCEPTION 'the products of this opportunity come from its primary quote: change the quote instead';
+        END IF;
     END IF;
     SELECT * INTO v_entry FROM crm.pricebook_entry WHERE id = NEW.pricebook_entry_id;
     IF FOUND THEN
@@ -264,6 +293,7 @@ AS $$
 DECLARE
     v_quote crm.record_id;
     v_gone  text[];
+    v_field text;
 BEGIN
     -- Удалённая сделка уносит и возвращает свои записи сама.
     PERFORM 1 FROM crm.opportunity WHERE id = p_deal AND NOT is_deleted FOR NO KEY UPDATE;
@@ -306,8 +336,29 @@ BEGIN
      WHERE l.quote_id = v_quote AND NOT l.is_deleted
        AND NOT EXISTS (SELECT 1 FROM crm.opportunity_product p WHERE p.quote_line_id = l.id)
      ORDER BY l.sort_order, l.id;
+EXCEPTION WHEN not_null_violation THEN
+    GET STACKED DIAGNOSTICS v_field = COLUMN_NAME;
+    RAISE EXCEPTION 'the primary quote fills the products of its opportunity, but Opportunity Product requires "%": make that field optional', v_field;
 END;
 $$;
+
+-- Окончательно удалённая строка забирает свою копию: без ссылки та сошла бы за введённую вручную.
+CREATE FUNCTION crm.tg_quote_line_purge() RETURNS trigger
+LANGUAGE plpgsql
+SET crm.quote_sync = 'on'
+AS $$
+BEGIN
+    IF OLD.is_deleted THEN
+        UPDATE crm.opportunity_product SET is_deleted = true WHERE quote_line_id = OLD.id AND NOT is_deleted;
+        DELETE FROM crm.opportunity_product WHERE quote_line_id = OLD.id;
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+-- Имя раньше `_recycle_bin`: тот обнулит ссылку копии.
+CREATE TRIGGER _deal_products BEFORE DELETE ON crm.quote_line
+    FOR EACH ROW EXECUTE FUNCTION crm.tg_quote_line_purge();
 
 CREATE FUNCTION crm.tg_quote_sync() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -333,6 +384,12 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_deal crm.record_id;
 BEGIN
+    IF TG_OP = 'INSERT' AND EXISTS (
+        SELECT 1 FROM crm.quote_line
+         WHERE NOT is_deleted AND quote_id IN (SELECT quote_id FROM new_rows)
+         GROUP BY quote_id HAVING count(*) > 1000) THEN
+        RAISE EXCEPTION 'a quote can have at most 1000 lines' USING HINT = 'too_many_lines';
+    END IF;
     FOR v_deal IN SELECT DISTINCT q.opportunity_id
                     FROM crm.quote q
                    WHERE q.is_primary AND NOT q.is_deleted AND q.id IN (SELECT quote_id FROM new_rows)
@@ -350,7 +407,8 @@ CREATE TRIGGER sync_deal_products_upd AFTER UPDATE ON crm.quote_line
     REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION crm.tg_quote_line_sync();
 
 -- ---------------------------------------------------------------------------
--- Права: квоты открыты тем же ролям и так же, как сделки, их поля — целиком.
+-- Права: квоты открыты тем же ролям и так же, как сделки. Цены и итоги — только тем, кому открыта
+-- сумма сделки: иначе они показали бы то, что от роли скрыто.
 -- ---------------------------------------------------------------------------
 
 INSERT INTO crm.object_permission (role_id, object_rel, can_read, can_create, can_edit, can_delete, view_all, modify_all)
@@ -366,6 +424,10 @@ SELECT r.id, f.object_rel, f.column_name, NOT f.is_read_only
    AND (f.object_rel IN ('crm.quote'::regclass, 'crm.quote_line'::regclass)
         OR (f.object_rel = 'crm.pricebook_entry'::regclass AND f.column_name = 'billing_period')
         OR (f.object_rel = 'crm.opportunity_product'::regclass AND f.column_name = 'quote_line_id'))
+   AND (f.object_rel NOT IN ('crm.quote'::regclass, 'crm.quote_line'::regclass)
+        OR f.column_name NOT IN ('total', 'list_price', 'discount_percent', 'discount_amount', 'unit_price', 'total_price')
+        OR EXISTS (SELECT 1 FROM crm.field_permission a
+                    WHERE a.role_id = r.id AND a.object_rel = 'crm.opportunity'::regclass AND a.column_name = 'amount'))
 ON CONFLICT DO NOTHING;
 
 -- ---------------------------------------------------------------------------
@@ -375,11 +437,12 @@ ON CONFLICT DO NOTHING;
 
 INSERT INTO crm.validation_rule (object_rel, label, is_active, condition, message, error_field) VALUES
     ('crm.quote_line', 'Only draft quotes can be changed', true,
-     '{"expression": "1 AND (2 OR 3 OR 4)", "conditions": [
+     '{"expression": "1 AND (2 OR 3 OR 4 OR 5)", "conditions": [
          {"field": "quote_id.status", "op": "ne", "value": "Draft"},
          {"field": "$record", "op": "new"},
          {"field": "$record", "op": "existing"},
-         {"field": "$record", "op": "deleted"}]}',
+         {"field": "$record", "op": "deleted"},
+         {"field": "$record", "op": "restored"}]}',
      'This quote is no longer a draft: its lines and prices are frozen.', NULL),
     ('crm.quote', 'A sent quote cannot return to draft', false,
      '{"logic": "and", "conditions": [

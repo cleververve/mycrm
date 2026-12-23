@@ -19,7 +19,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use crate::access::Access;
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson, FieldError};
-use crate::filter::{Filter, Saving};
+use crate::filter::{Filter, Moment, Saving};
 use crate::meta::{ObjectMeta, load_object};
 use crate::source::Source;
 use crate::triggers::Run;
@@ -54,8 +54,8 @@ pub struct Saved<'a> {
 }
 
 /// Строка с прежними значениями и признак новой записи в запросе проверки.
-fn saving(deleted: bool) -> Saving {
-    Saving { old: "o".to_string(), is_new: "(jsonb_typeof(x.item -> 'old') = 'null')".to_string(), deleted }
+fn saving(moment: Moment) -> Saving {
+    Saving { old: "o".to_string(), is_new: "(jsonb_typeof(x.item -> 'old') = 'null')".to_string(), moment }
 }
 
 /// Действующие правила объекта по имени; за ход запроса читаются один раз.
@@ -84,18 +84,18 @@ async fn active_rules(conn: &mut PgConnection, run: &mut Run, obj: &ObjectMeta) 
 /// Какие правила сработали у каждой из записей, в том же порядке, что `saved`.
 /// Все правила и все записи — одним запросом вместе со связанными записями.
 ///
-/// `deleting` — записи сейчас удалят (ещё не в корзине). Тогда проверяются только правила с условием
-/// «запись удаляется»: остальные написаны о сохранении и удалению не мешают.
+/// Удаляемую запись проверяют до переноса в корзину, возвращаемую — после возврата; действуют только
+/// правила, которые этот момент называют ([`Filter::applies_to`]).
 pub async fn failures(
     conn: &mut PgConnection,
     run: &mut Run,
     obj: &ObjectMeta,
     saved: &[Saved<'_>],
-    deleting: bool,
+    moment: Moment,
 ) -> Result<Vec<Vec<FieldError>>, ApiError> {
     let mut found = vec![Vec::new(); saved.len()];
     let rules = active_rules(conn, run, obj).await?;
-    let rules: Vec<&Rule> = rules.iter().filter(|r| !deleting || r.condition.is_about_deletion()).collect();
+    let rules: Vec<&Rule> = rules.iter().filter(|r| r.condition.applies_to(moment)).collect();
     if rules.is_empty() || saved.is_empty() {
         return Ok(found);
     }
@@ -110,7 +110,7 @@ pub async fn failures(
     let items: Vec<String> =
         saved.iter().map(|s| format!("{{\"id\": {}, \"old\": {}}}", json!(s.id), s.old.unwrap_or("null"))).collect();
     let mut binds = vec![format!("[{}]", items.join(", "))];
-    let saving = saving(deleting);
+    let saving = saving(moment);
     let mut checks = Vec::with_capacity(rules.len());
     for (index, rule) in rules.iter().enumerate() {
         let condition = rule
@@ -281,7 +281,7 @@ impl RuleBody {
         for field in condition.fields() {
             source.connect(conn, field).await?;
         }
-        condition.to_rule_sql(&source, "UTC", &mut Vec::new(), &saving(false))?;
+        condition.to_rule_sql(&source, "UTC", &mut Vec::new(), &saving(Moment::Save))?;
         condition.check_values(&source)?;
         let error_field = self.error_field.as_deref().map(str::trim).filter(|f| !f.is_empty());
         if let Some(name) = error_field {

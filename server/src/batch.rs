@@ -35,6 +35,7 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use crate::access::{Access, Action, Saving, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
+use crate::filter::Moment;
 use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
 use crate::picklists::Picklists;
 use crate::records::{
@@ -86,11 +87,15 @@ pub struct Options<'a> {
     pub conversion: bool,
     /// Записи переносятся в корзину, а не сохраняются ([`delete`]).
     pub deleting: bool,
+    /// Взять свежую цену прайс-листа и строкам квоты, которых правка по существу не меняет.
+    pub reprice: bool,
+    /// Копия квоты: Id исходной строки для каждой записи пачки. Прайсовая цена — её, а не нынешняя.
+    pub copy_of: &'a [String],
 }
 
 impl<'a> Options<'a> {
     pub fn all_or_none(access: &'a Access) -> Self {
-        Options { access, all_or_none: true, user: None, conversion: false, deleting: false }
+        Options { access, all_or_none: true, user: None, conversion: false, deleting: false, reprice: false, copy_of: &[] }
     }
 
     /// То же, но записи переносятся в корзину; записи пачки — [`deletions`].
@@ -381,6 +386,9 @@ impl Attempt<'_, '_> {
         let (creates, updates): (Vec<usize>, Vec<usize>) = live.iter().partition(|&&i| entries[i].id.is_none());
         // Пока идут before-триггеры, все записи пачки сохраняются: менять их через db.* нельзя.
         let saving: Vec<String> = updates.iter().filter_map(|&i| entries[i].id.clone()).collect();
+        // Сделка — раньше своих квот и строк: их сохранение всё равно до неё дойдёт (итоги, продукты
+        // сделки), и взятая последней она замкнула бы круг с расчётом квоты.
+        quotes::lock_deals(conn, self.options.access, &obj.name, live.iter().map(|&i| &entries[i])).await?;
         // Одну запись блокирует проверка доступа к ней.
         if live.len() > 1 {
             self.lock(conn, obj, &saving).await?;
@@ -680,7 +688,7 @@ impl Attempt<'_, '_> {
                         old: item.id.as_ref().and_then(|i| olds.as_ref()?.get(i)).map(String::as_str),
                     })
                     .collect();
-                rules::failures(&mut savepoint, run, obj, &list, false).await
+                rules::failures(&mut savepoint, run, obj, &list, Moment::Save).await
             };
             let fired = match fired {
                 Ok(fired) => fired,
@@ -732,9 +740,15 @@ impl Attempt<'_, '_> {
     /// Ставит строкам квоты цену: после триггеров, которые могли изменить количество или скидку, и до
     /// записи, чтобы правила проверки видели готовую.
     async fn price(&mut self, conn: &mut PgConnection, run: &Run, items: Vec<Item>) -> Result<Vec<Item>, Halt> {
-        let drafts: Vec<quotes::Draft> =
-            items.iter().map(|item| quotes::Draft { id: item.id.as_deref(), values: &item.body }).collect();
-        let prices = quotes::price_lines(conn, &drafts).await?;
+        let drafts: Vec<quotes::Draft> = items
+            .iter()
+            .map(|item| quotes::Draft {
+                id: item.id.as_deref(),
+                values: &item.body,
+                copy_of: self.options.copy_of.get(item.index).map(String::as_str),
+            })
+            .collect();
+        let prices = quotes::price_lines(conn, &drafts, self.options.reprice).await?;
         let mut kept = Vec::with_capacity(items.len());
         for (mut item, price) in items.into_iter().zip(prices) {
             match price {
@@ -765,7 +779,7 @@ impl Attempt<'_, '_> {
         let list: Vec<Saved> =
             items.iter().filter_map(|item| item.id.as_deref()).map(|id| Saved { id, old: None }).collect();
         let mut savepoint = conn.begin().await?;
-        let fired = match rules::failures(&mut savepoint, run, obj, &list, true).await {
+        let fired = match rules::failures(&mut savepoint, run, obj, &list, Moment::Delete).await {
             Ok(fired) => {
                 savepoint.commit().await?;
                 fired

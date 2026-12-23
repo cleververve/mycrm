@@ -14887,6 +14887,13 @@ async fn a_sent_quote_is_frozen_by_rules(db: PgPool) {
     u.refused("root", "DELETE", &path, None, "validation_failed").await;
     let reprice = Some(json!({ "reprice": true }));
     u.refused("root", "POST", &format!("quotes/{quote}/calculate"), reprice, "validation_failed").await;
+    // Строку, удалённую в черновике, отправленной квоте уже не вернуть.
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Draft" }))).await;
+    u.ok("root", "DELETE", &path, None).await;
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Sent" }))).await;
+    let undelete = format!("{path}/undelete");
+    u.refused("root", "POST", &undelete, None, "validation_failed").await;
+    assert_eq!(u.listed("root", "quote_line").await.len(), 0);
 
     let rules = u.ok("root", "GET", "objects/quote_line/rules", None).await;
     let mut rule = rules["rules"][0].clone();
@@ -14897,6 +14904,7 @@ async fn a_sent_quote_is_frozen_by_rules(db: PgPool) {
     }
     body.insert("active".into(), json!(false));
     u.ok("root", "PUT", &rule_path, Some(rule)).await;
+    u.ok("root", "POST", &undelete, None).await;
     u.ok("root", "PATCH", &path, Some(json!({ "quantity": 2 }))).await;
     u.ok("root", "DELETE", &path, None).await;
 }
@@ -14911,7 +14919,9 @@ async fn quote_prices_change_only_on_request(db: PgPool) {
     let first = format!("records/quote_line/{}", u.create("root", "quote_line", line(1)).await);
     u.create("root", "quote_line", line(2)).await;
     u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.seat), Some(json!({ "unit_price": 1100 }))).await;
-    let noted = u.ok("root", "PATCH", &first, Some(json!({ "description": "note" }))).await;
+    // Прежние значения рядом с правкой — как их присылает импорт — цену не меняют.
+    let same = json!({ "description": "note", "quantity": 1, "term": null, "discount_percent": null, "pricebook_entry_id": s.seat });
+    let noted = u.ok("root", "PATCH", &first, Some(same)).await;
     assert_eq!(noted["unit_price"], 1000.0);
     let grown = u.ok("root", "PATCH", &first, Some(json!({ "quantity": 3 }))).await;
     assert_eq!(priced(&grown), "3.0 x 1100.0 = 3300.0");
@@ -14919,7 +14929,12 @@ async fn quote_prices_change_only_on_request(db: PgPool) {
     let answer = u.ok("root", "POST", &path, Some(json!({}))).await;
     assert_eq!(answer["quote"]["total"], 5300.0);
     let answer = u.ok("root", "POST", &path, Some(json!({ "reprice": true }))).await;
-    assert_eq!(answer["quote"]["total"], 5500.0);
+    assert_eq!((&answer["quote"]["total"], &answer["withdrawn"]), (&json!(5500.0), &json!([])));
+    // Снятая с продажи цена остаётся прежней, и ответ называет её строки.
+    let off = json!({ "unit_price": 9999, "is_active": false });
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.seat), Some(off)).await;
+    let answer = u.ok("root", "POST", &path, Some(json!({ "reprice": true }))).await;
+    assert_eq!((&answer["quote"]["total"], answer["withdrawn"].as_array().unwrap().len()), (&json!(5500.0), 2));
 }
 
 /// Скидку, которую поставил триггер, цена учитывает, а правило проверки видит готовую сумму.
@@ -14960,6 +14975,8 @@ async fn a_wrong_quote_line_is_named(db: PgPool) {
     let edit = json!({ "lines": [{ "id": foreign, "quantity": 2 }] });
     u.refused("root", "POST", &path, Some(edit), "not_found").await;
     u.refused("root", "POST", &path, Some(json!({ "delete": [foreign] })), "not_found").await;
+    let huge = json!({ "lines": [{ "pricebook_entry_id": s.seat, "quantity": 9999999999i64, "term": 1200 }] });
+    u.refused("root", "POST", &path, Some(huge), "price_overflow").await;
     // Цена другого прайс-листа и прайс-лист при строках.
     let book = u.create("root", "pricebook", json!({ "name": "Other" })).await;
     let header = Some(json!({ "quote": { "pricebook_id": book } }));
@@ -14985,4 +15002,81 @@ async fn quote_calculation_hides_closed_fields(db: PgPool) {
     let answer = u.ok("dana", "POST", &format!("quotes/{quote}/calculate"), Some(body)).await;
     assert_eq!((&answer["lines"][0]["total_price"], &answer["pricing"]), (&json!(2000.0), &json!({})));
     assert!(answer["lines"][0].get("list_price").is_none(), "{answer}");
+}
+
+/// Копия — черновик с прежними ценами; свежий прайс берётся по просьбе.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_quote_copy_keeps_its_prices(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let lines = json!([{ "pricebook_entry_id": s.setup, "quantity": 2, "discount_amount": 5 },
+        { "pricebook_entry_id": s.seat, "quantity": 5, "term": 3, "discount_percent": 10, "description": "note" }]);
+    let change = json!({ "lines": lines, "quote": { "status": "Sent" } });
+    let sent = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(change)).await;
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.seat), Some(json!({ "unit_price": 1100 }))).await;
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let read = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+    let list = |q: &Value| q["lines"].as_array().unwrap().iter().map(|l| (priced(l), l["description"].clone())).collect::<Vec<_>>();
+    assert_eq!(list(&read), list(&sent));
+    assert_eq!((&read["quote"]["status"], &read["quote"]["is_primary"]), (&json!("Draft"), &json!(false)));
+    let steps = |q: &Value| q["lines"].as_array().unwrap().iter().map(|l| q["pricing"][l["id"].as_str().unwrap()].clone()).collect::<Vec<_>>();
+    assert_eq!(steps(&read), steps(&sent));
+    let fresh = u.ok("root", "POST", &format!("quotes/{copy}/calculate"), Some(json!({ "reprice": true }))).await;
+    assert_eq!(priced(&fresh["lines"][1]), "5.0 x 990.0 = 14850.0");
+    assert_eq!(deal_amount(&u, &s.deal).await, 13590.0, "основной осталась прежняя");
+}
+
+/// Продукт, который вводят, пока сделке назначают основную квоту, ждёт её и получает отказ.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_product_waits_for_the_primary_quote(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    u.create("root", "quote_line", json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 1 })).await;
+    let mut tx = lock_record(&db, &u, "root", "quote", &quote).await;
+    sqlx::query("UPDATE crm.quote SET is_primary = true WHERE id = $1").bind(&quote).execute(&mut *tx).await.unwrap();
+    let task = {
+        let (u, line) = (u.clone(), json!({ "opportunity_id": s.deal, "pricebook_entry_id": s.setup, "quantity": 1 }));
+        tokio::spawn(async move { u.call("root", "POST", "records/opportunity_product", Some(line)).await.1 })
+    };
+    wait_for_lock(&db, &task).await;
+    tx.commit().await.unwrap();
+    assert_eq!(error_code(&task.await.unwrap()), "rejected");
+    assert_eq!(deal_amount(&u, &s.deal).await, 1000.0);
+}
+
+/// Расчёт, правка строки и смена основной квоты одной сделки идут по очереди, без взаимоблокировок.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn quote_calculation_and_edits_take_turns(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let s = shop(&u).await;
+    let quotes = [new_quote(&u, &s.deal, true).await, new_quote(&u, &s.deal, false).await];
+    let mut lines = Vec::new();
+    for quote in &quotes {
+        lines.push(u.create("root", "quote_line", json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 1 })).await);
+    }
+    for round in 0..8 {
+        let mut tasks = Vec::new();
+        for n in 0..2 {
+            let calculate = json!({ "lines": [{ "id": lines[n], "quantity": round + 2 }], "preview": round % 2 == 0 });
+            for (method, path, body) in [
+                ("POST", format!("quotes/{}/calculate", quotes[n]), calculate),
+                ("PATCH", format!("records/quote_line/{}", lines[n]), json!({ "quantity": round + 3 })),
+                ("PATCH", format!("records/quote/{}", quotes[n]), json!({ "is_primary": n == round % 2 })),
+            ] {
+                let u = u.clone();
+                tasks.push(tokio::spawn(async move { u.call("root", method, &path, Some(body)).await }));
+            }
+        }
+        for task in tasks {
+            let (status, answer) = task.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "round {round}: {answer}");
+        }
+        let primary: Option<f64> =
+            sqlx::query_scalar("SELECT total::float8 FROM crm.quote WHERE is_primary AND NOT is_deleted").fetch_optional(&db).await.unwrap();
+        assert_eq!(deal_amount(&u, &s.deal).await, primary.unwrap_or(0.0), "round {round}");
+    }
+    let deadlocks: i64 = sqlx::query_scalar("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()").fetch_one(&db).await.unwrap();
+    assert_eq!(deadlocks, 0);
 }

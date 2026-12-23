@@ -1,5 +1,6 @@
 // Строки квоты в редакторе: чистая логика, без React и без сети (docs/quotes.md).
 
+import { ApiError } from '../api';
 import type { CalculateRequest, NameMap, QuoteCalculation, RecordData } from '../api';
 
 export const QUOTE_OBJECT = 'quote';
@@ -45,15 +46,22 @@ export function newLine(key: string, entryId: string, entryName: string): LineDr
 /** Число, как его поймёт сервер: дробную часть вводят и через запятую. Пусто — значения нет. */
 const number = (value: string): string | null => value.trim().replace(',', '.') || null;
 
+/** Больше двух знаков база округлила бы молча. */
+const DECIMAL = /^(\d+(\.\d{0,2})?|\.\d{1,2})$/;
+
 /** Что не так с набранным: такую строку серверу не посылают. `null` — всё в порядке. */
 export function draftError(draft: LineDraft): string | null {
   const quantity = number(draft.quantity);
   if (quantity === null) return 'Enter the quantity';
-  if (!/^\d*\.?\d+$/.test(quantity) || Number(quantity) === 0) return 'The quantity must be a number greater than zero';
+  if (!DECIMAL.test(quantity) || Number(quantity) === 0 || Number(quantity) >= 1e10) {
+    return 'The quantity must be a number greater than zero with at most two decimals';
+  }
   const term = number(draft.term);
-  if (term !== null && !/^0*[1-9]\d*$/.test(term)) return 'The number of periods must be a whole number greater than zero';
+  if (term !== null && !(/^\d+$/.test(term) && Number(term) >= 1 && Number(term) <= 1200)) {
+    return 'The number of periods must be a whole number from 1 to 1200';
+  }
   const discount = number(draft.discount);
-  if (discount !== null && !/^\d*\.?\d+$/.test(discount)) return 'The discount must be a number, zero or greater';
+  if (discount !== null && !DECIMAL.test(discount)) return 'The discount must be a number, zero or greater, with at most two decimals';
   if (discount !== null && draft.discountKind === 'percent' && Number(discount) > 100) return 'The discount cannot be more than 100%';
   return null;
 }
@@ -79,6 +87,22 @@ function changes(draft: LineDraft, loaded: LineDraft | undefined): Values {
   }
   const before = values(loaded);
   return Object.fromEntries(Object.entries(now).filter(([name, value]) => value !== before[name]));
+}
+
+/** Отказ не о данных: связь, сервер, столкновение с другим запросом. Тот же запрос можно повторить. */
+export function isTemporary(error: Error): boolean {
+  return !(error instanceof ApiError) || error.status >= 500 || [401, 408, 409, 429].includes(error.status);
+}
+
+/** Неизвестно, выполнил ли сервер запрос: ответ не дошёл. */
+export function isUncertain(error: Error): boolean {
+  return !(error instanceof ApiError) || error.status >= 500;
+}
+
+/** Изменились ли строки на сервере между двумя чтениями. */
+export function linesChanged(before: QuoteCalculation, after: QuoteCalculation): boolean {
+  const mark = (answer: QuoteCalculation) => JSON.stringify(answer.lines.map((line) => [line.id, line.last_modified_date]));
+  return mark(before) !== mark(after);
 }
 
 export interface LinesRequest {

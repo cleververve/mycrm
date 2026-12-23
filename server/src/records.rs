@@ -20,10 +20,10 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use crate::access::{Access, Action, ROLE_OBJECT, Saving, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::filter::Filter;
+use crate::filter::{Filter, Moment};
 use crate::batch::{self, Done, Entry, Options};
 use crate::meta::{ObjectMeta, load_object, quote_ident};
-use crate::rules::ClientTimeZone;
+use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
 use crate::{AppState, begin_as, views};
@@ -370,6 +370,11 @@ pub async fn undelete_record(
         access.without_hidden_fields(&obj.name, error)
     })?;
     let record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
+    let saved = [rules::Saved { id, old: None }];
+    let errors = rules::failures(conn, run, obj, &saved, Moment::Restore).await?.concat();
+    if !errors.is_empty() {
+        return Err(access.without_hidden_fields(&obj.name, ApiError::several("validation_failed", errors)));
+    }
     run.fire(conn, obj, Timing::After, Event::Undelete, record, None)
         .await
         .map_err(|e| access.without_hidden_fields(&obj.name, e))?;

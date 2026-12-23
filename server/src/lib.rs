@@ -109,6 +109,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/leads/{id}/convert", post(leads::convert))
         .route("/api/quotes/{id}/lines", get(quotes::lines))
         .route("/api/quotes/{id}/calculate", post(quotes::calculate))
+        .route("/api/quotes/{id}/copy", post(quotes::copy))
         .route("/api/names", post(records::names))
         .route("/api/search", get(search::search))
         .route("/api/me", get(auth::me))

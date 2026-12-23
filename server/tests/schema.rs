@@ -38,13 +38,14 @@ macro_rules! sql_tests {
 sql_tests!(
     access_test,
     account_contact_test,
-    fields_test,
     condition_logic_test,
+    fields_test,
     formula_fields_test,
     lead_conversion_test,
     list_views_test,
     lookup_relationships_test,
     master_detail_test,
+    quotes_test,
     record_layouts_test,
     record_share_test,
     recycle_bin_test,
@@ -157,4 +158,46 @@ async fn migration_0037_starts_the_history_with_the_present_assignments(db: PgPo
     .await
     .unwrap();
     assert_eq!(events, [("Extra".into(), "assigned".into(), false, "dana".into(), true)]);
+}
+
+/// 0041 на базе с данными: прежние прайс-листы, цены и продукты остаются как были, а цены квот видит
+/// только роль, которой открыта сумма сделки.
+#[sqlx::test(migrations = false)]
+async fn migration_0041_keeps_prices_and_does_not_open_amounts(db: PgPool) {
+    migrate(&db, 1..=40).await;
+    run(&db, "BEGIN;
+        SELECT set_config('crm.user_id', crm.system_user_id(), true);
+        INSERT INTO crm.product (name) VALUES ('Seat'), ('Gone');
+        INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price)
+        SELECT b.id, p.id, 50 FROM crm.pricebook b, crm.product p;
+        INSERT INTO crm.opportunity (name, close_date, stage) VALUES ('Deal', current_date, 'Prospecting');
+        INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity)
+        SELECT o.id, e.id, 2 FROM crm.opportunity o, crm.pricebook_entry e;
+        SELECT crm.delete_record(id) FROM crm.product WHERE name = 'Gone';
+        INSERT INTO crm.role (name) VALUES ('Open'), ('Closed');
+        INSERT INTO crm.object_permission (role_id, object_rel, can_read) SELECT id, 'crm.opportunity', true FROM crm.role WHERE name <> 'Standard User';
+        DELETE FROM crm.field_permission WHERE column_name = 'amount' AND role_id IN (SELECT id FROM crm.role WHERE name = 'Closed');
+        INSERT INTO crm.field_permission (role_id, object_rel, column_name) SELECT id, 'crm.opportunity', 'amount' FROM crm.role WHERE name = 'Open'
+            ON CONFLICT DO NOTHING;
+        CREATE TABLE before AS SELECT id::text, system_modstamp, name FROM crm.pricebook_entry UNION ALL SELECT id::text, system_modstamp, name FROM crm.pricebook;
+        COMMIT;").await;
+    migrate(&db, 41..=41).await;
+    let changed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM before b LEFT JOIN (SELECT id::text, system_modstamp, name FROM crm.pricebook_entry
+            UNION ALL SELECT id::text, system_modstamp, name FROM crm.pricebook) n USING (id)
+          WHERE ROW(n.system_modstamp, n.name) IS DISTINCT FROM ROW(b.system_modstamp, b.name)",
+    ).fetch_one(&db).await.unwrap();
+    assert_eq!(changed, 0);
+    let state: (String, String, i64) = sqlx::query_as(
+        "SELECT (SELECT string_agg(DISTINCT currency, ' ') FROM crm.pricebook),
+                (SELECT string_agg(DISTINCT selling_model || coalesce(billing_period, ''), ' ') FROM crm.pricebook_entry),
+                (SELECT amount::bigint FROM crm.opportunity)",
+    ).fetch_one(&db).await.unwrap();
+    assert_eq!(state, ("USD".to_string(), "One-time".to_string(), 200));
+    let open: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT r.name, bool_or(f.column_name = 'total_price'), bool_or(f.column_name = 'term')
+           FROM crm.role r JOIN crm.field_permission f ON f.role_id = r.id AND f.object_rel = 'crm.quote_line'::regclass
+          WHERE r.name IN ('Open', 'Closed') GROUP BY r.name ORDER BY r.name",
+    ).fetch_all(&db).await.unwrap();
+    assert_eq!(open, [("Closed".to_string(), false, true), ("Open".to_string(), true, true)]);
 }

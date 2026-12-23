@@ -330,6 +330,20 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     }
   };
 
+  const copyQuote = async () => {
+    if (!record) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const copy = await api.copyQuote(record.id);
+      navigate(`/o/${QUOTE_OBJECT}/${copy.id}`);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const title = record ? record.name : `New ${describe.label}`;
   // Ошибку конкретного поля показываем под ним, остальное — над формой.
   const shownErrors = formErrors(
@@ -543,6 +557,11 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                   <Link className="button" to={`/o/${object}/${record.id}/lines`}>
                     {canEdit ? 'Edit lines' : 'Lines'}
                   </Link>
+                )}
+                {object === QUOTE_OBJECT && describe.permissions.create && (
+                  <button type="button" disabled={saving} onClick={copyQuote}>
+                    Copy
+                  </button>
                 )}
                 {object === USER_OBJECT && canEdit && (
                   <Link className="button" to={`/o/${object}/${record.id}/password`}>

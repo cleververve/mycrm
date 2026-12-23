@@ -152,9 +152,10 @@ impl Filter {
         self.conditions.iter().map(|c| c.field.as_str())
     }
 
-    /// Есть ли условие «запись удаляется»: только такое правило проверяют при удалении.
-    pub fn is_about_deletion(&self) -> bool {
-        self.conditions.iter().any(|c| c.field == RECORD && c.op == "deleted")
+    /// Проверяют ли такое правило в этот момент. Удаление и возврат из корзины правило должно
+    /// назвать само: остальные написаны о сохранении.
+    pub fn applies_to(&self, moment: Moment) -> bool {
+        moment.operator().is_none_or(|op| self.conditions.iter().any(|c| c.field == RECORD && c.op == op))
     }
 
     /// Выражение для `WHERE` над `source`, к которому уже подключены поля условий. Значения добавляются в `binds`: параметр `$n` — это `binds[n - 1]`.
@@ -236,14 +237,34 @@ impl Filter {
 /// - `{"field": "<поле>", "op": "changed"}` — правка меняет значение своего поля
 ///   объекта; у новой записи — никогда; `unchanged` — обратное;
 /// - `{"field": "$record", "op": "new"}` — запись создаётся; `existing` — правится;
-///   `deleted` — удаляется. Прежних значений у удаления нет: ни одно поле не изменилось.
+///   `deleted` — удаляется; `restored` — возвращается из корзины. Прежних значений у двух
+///   последних нет: ни одно поле не изменилось.
 pub struct Saving {
     /// Псевдоним строки с прежними значениями: `o.stage`.
     pub old: String,
     /// Выражение: истинно, когда запись создаётся.
     pub is_new: String,
-    /// Запись удаляется, а не сохраняется.
-    pub deleted: bool,
+    pub moment: Moment,
+}
+
+/// Что происходит с записью, когда её проверяют правила.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Moment {
+    Save,
+    Delete,
+    /// Возврат из корзины.
+    Restore,
+}
+
+impl Moment {
+    /// Условие, без которого правило в этот момент не проверяют; у сохранения такого нет.
+    fn operator(self) -> Option<&'static str> {
+        match self {
+            Moment::Save => None,
+            Moment::Delete => Some("deleted"),
+            Moment::Restore => Some("restored"),
+        }
+    }
 }
 
 /// Имя записи в условиях правил: `{"field": "$record", "op": "new"}`.
@@ -326,12 +347,12 @@ impl Condition {
     fn saving_sql(&self, source: &Source, saving: &Saving) -> Result<Option<String>, ApiError> {
         if self.field == RECORD {
             let sql = match self.op.as_str() {
-                "deleted" => saving.deleted.to_string(),
-                "new" | "existing" if saving.deleted => "false".to_string(),
+                "deleted" | "restored" => (saving.moment.operator() == Some(self.op.as_str())).to_string(),
+                "new" | "existing" if saving.moment != Moment::Save => "false".to_string(),
                 "new" => saving.is_new.clone(),
                 "existing" => format!("NOT {}", saving.is_new),
                 _ => {
-                    let error = format!("unknown operator \"{}\": use \"new\", \"existing\" or \"deleted\"", self.op);
+                    let error = format!("unknown operator \"{}\": use \"new\", \"existing\", \"deleted\" or \"restored\"", self.op);
                     return Err(self.invalid(error));
                 }
             };
@@ -354,7 +375,7 @@ impl Condition {
                 .with_field(&self.field)
         })?;
         let old = format!("{}.{}", saving.old, crate::meta::quote_ident(&field.name));
-        let changed = if saving.deleted {
+        let changed = if saving.moment != Moment::Save {
             "false".to_string()
         } else {
             format!("NOT {} AND {column} IS DISTINCT FROM {old}", saving.is_new)

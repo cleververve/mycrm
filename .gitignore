@@ -4,3 +4,4 @@ web/dist/
 .env
 *.log
 cli/target/
+*.tsbuildinfo

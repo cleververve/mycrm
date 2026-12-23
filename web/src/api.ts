@@ -458,6 +458,8 @@ export interface QuoteCalculation {
   lines: RecordData[];
   /** Шаги цены по Id строки; пусто, если часть цен пользователю закрыта. */
   pricing: Record<string, PriceStep[]>;
+  /** Id строк, чья цена выключена или удалена из прайс-листа. */
+  withdrawn: string[];
   /** Id строк в порядке `lines` запроса; только в ответе расчёта. */
   line_ids?: string[];
 }
@@ -533,7 +535,8 @@ export type FilterOp =
   | 'unchanged'
   | 'new'
   | 'existing'
-  | 'deleted';
+  | 'deleted'
+  | 'restored';
 
 export interface FilterCondition {
   /** Поле объекта или, через точку, записи, на которую он ссылается: `account_id.industry`. */
@@ -1300,6 +1303,9 @@ export const api = {
   /** Правит строки и шапку квоты и считает её; `preview` — посчитать и не сохранять. */
   calculateQuote: (id: string, body: CalculateRequest, signal?: AbortSignal) =>
     request<QuoteCalculation>('POST', `/quotes/${enc(id)}/calculate`, body, signal),
+
+  /** Новая квота той же сделки с теми же строками и прежними ценами. */
+  copyQuote: (id: string) => request<{ id: string }>('POST', `/quotes/${enc(id)}/copy`),
 
   /** Названия записей по Id; удалённые, недоступные и неизвестные Id в ответ не попадают. */
   names: async (ids: string[], signal?: AbortSignal): Promise<NameMap> => {

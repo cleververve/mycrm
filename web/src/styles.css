@@ -2280,7 +2280,10 @@ fieldset.events > label {
 }
 
 .quote-lines .add-line {
+  min-width: 0;
   max-width: 420px;
+  padding: 0;
+  border: 0;
   margin-top: 16px;
 }
 

@@ -11,7 +11,10 @@ import {
   QUOTE_OBJECT,
   calculatedLines,
   draftError,
+  isTemporary,
+  isUncertain,
   lineDraft,
+  linesChanged,
   linesRequest,
   money,
   newLine,
@@ -72,11 +75,21 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const [explained, setExplained] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState('');
+  /** Номер попытки предпросмотра: «Try again» повторяет его с теми же правками. */
+  const [attempt, setAttempt] = useState(0);
   const created = useRef(0);
+  /** Ответ на прошлый Save не дошёл: сначала узнать, не сохранились ли правки. */
+  const uncertain = useRef(false);
+  /** Куда перейти фокусу после удаления строки: её кнопки больше нет. */
+  const nextFocus = useRef<string | null>(null);
 
-  const canEdit = quote._access?.edit === true;
+  // Строки доступны вместе с квотой, но у роли могут быть не все права на сам объект строк.
+  const open = quote._access?.edit === true;
+  const canEdit = open && describe.permissions.edit;
+  const canAdd = open && describe.permissions.create;
+  const canRemove = open && describe.permissions.delete;
   const fields = useMemo(() => describeFor(describe, 'edit').fields, [describe]);
-  const writable = (name: string) => canEdit && fields.some((f) => f.name === name && !f.read_only);
+  const writable = (name: string, line: LineDraft) => (line.id === null ? canAdd : canEdit) && fields.some((f) => f.name === name && !f.read_only);
   const readable = (name: string) => fields.some((f) => f.name === name);
 
   const request = useMemo(() => linesRequest(drafts, loaded.drafts, reprice), [drafts, loaded.drafts, reprice]);
@@ -100,7 +113,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       },
     );
     return () => controller.abort();
-  }, [id, settled]);
+  }, [id, settled, attempt]);
 
   useUnloadWarning(dirty);
   const blocker = useBlocker(dirty);
@@ -113,6 +126,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const before = useMemo(() => new Map(loaded.answer.lines.map((line) => [line.id, line])), [loaded.answer]);
   const refused = dirty ? (current?.error ?? null) : null;
   const error = wrong ? new Error(wrong.message ?? '') : refused;
+  const temporary = refused !== null && isTemporary(refused);
   const errorKey = wrong ? wrong.key : error instanceof ApiError && error.line !== null ? current?.keys[error.line] : undefined;
 
   const change = (key: string, patch: Partial<LineDraft>) => {
@@ -121,14 +135,30 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   };
   const remove = (key: string) => {
     setStatus('');
+    const at = drafts.findIndex((line) => line.key === key);
+    const neighbour = drafts[at + 1] ?? drafts[at - 1];
+    nextFocus.current = neighbour ? `remove-${neighbour.key}` : 'add-line';
     setDrafts((list) => list.filter((line) => line.key !== key));
   };
   const add = (entryId: string, name: string) => {
-    if (entryId === '') return;
+    if (entryId === '' || saving) return;
     created.current += 1;
     setStatus('');
     const line = newLine(`new-${created.current}`, entryId, name);
     setDrafts((list) => [...list, line]);
+  };
+  useEffect(() => {
+    if (nextFocus.current === null) return;
+    document.getElementById(nextFocus.current)?.focus();
+    nextFocus.current = null;
+  }, [drafts]);
+  const adopt = (fresh: Loaded, message: string) => {
+    uncertain.current = false;
+    onSaved(fresh);
+    setDrafts(fresh.drafts);
+    setReprice(false);
+    setPreview(null);
+    setStatus(message);
   };
   const reset = () => {
     setDrafts(loaded.drafts);
@@ -141,19 +171,25 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     setSaving(true);
     setStatus('');
     try {
+      if (uncertain.current) {
+        const fresh = await load(id);
+        if (linesChanged(loaded.answer, fresh.answer)) {
+          adopt(fresh, 'The lines on the server have changed. Check that your changes are there.');
+          setSaving(false);
+          return;
+        }
+        uncertain.current = false;
+      }
       await api.calculateQuote(id, request.body);
     } catch (e) {
-      setPreview({ request: requestText, answer: null, keys: request.keys, error: failure(e) });
+      const error = failure(e);
+      uncertain.current ||= isUncertain(error);
+      setPreview({ request: requestText, answer: current?.answer ?? null, keys: request.keys, error });
       setSaving(false);
       return;
     }
     try {
-      const fresh = await load(id);
-      onSaved(fresh);
-      setDrafts(fresh.drafts);
-      setReprice(false);
-      setPreview(null);
-      setStatus('Saved');
+      adopt(await load(id), 'Saved');
     } catch (e) {
       // Сохранено, но не перечиталось: повторный Save добавил бы строки ещё раз.
       setDrafts(loaded.drafts);
@@ -178,15 +214,17 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           </Link>
           <h1>Quote lines</h1>
         </div>
-        {canEdit && (
+        {(canEdit || canAdd || canRemove) && (
           <div className="actions">
-            <button type="button" disabled={saving || reprice || loaded.drafts.length === 0} onClick={() => setReprice(true)}>
-              Update prices
-            </button>
+            {canEdit && (
+              <button type="button" disabled={saving || reprice || loaded.drafts.length === 0} onClick={() => setReprice(true)}>
+                Update prices
+              </button>
+            )}
             <button type="button" disabled={saving || !dirty} onClick={reset}>
               Cancel
             </button>
-            <button type="button" className="primary" disabled={saving || !dirty || error !== null} onClick={save}>
+            <button type="button" className="primary" disabled={saving || !dirty || (error !== null && !temporary)} onClick={save}>
               {saving ? 'Saving…' : 'Save'}
             </button>
           </div>
@@ -205,6 +243,13 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         </div>
       )}
       {errorKey === undefined && <ErrorBanner error={error} />}
+      {temporary && (
+        <div>
+          <button type="button" className="button" disabled={saving} onClick={() => setAttempt((n) => n + 1)}>
+            Try again
+          </button>
+        </div>
+      )}
       <p className="hint" role="status">
         {status || (reprice ? 'Prices are taken from the price book again. Save to keep them.' : '')}
       </p>
@@ -245,7 +290,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                   aria-label={`${label}, ${draft.entryName}`}
                   aria-invalid={invalid && error instanceof ApiError && error.field === name}
                   aria-describedby={invalid ? errorId : undefined}
-                  disabled={!writable(name) || saving}
+                  disabled={!writable(name, draft) || saving}
                   value={draft[name]}
                   onChange={(e) => change(draft.key, { [name]: e.target.value })}
                 />
@@ -255,6 +300,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                   <tr className={stale ? 'stale' : undefined}>
                     <td>
                       {draft.entryName}
+                      {line && answer.withdrawn.includes(line.id) && <div className="hint">No longer sold at this price</div>}
                       {invalid && (
                         <div className="field-error" id={errorId} role="alert">
                           {error?.message}
@@ -285,13 +331,13 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                             inputMode="decimal"
                             aria-label={`Discount, ${draft.entryName}`}
                             aria-describedby={invalid ? errorId : undefined}
-                            disabled={!writable(`discount_${draft.discountKind}`) || saving}
+                            disabled={!writable(`discount_${draft.discountKind}`, draft) || saving}
                             value={draft.discount}
                             onChange={(e) => change(draft.key, { discount: e.target.value })}
                           />
                           <select
                             aria-label={`Discount type, ${draft.entryName}`}
-                            disabled={!writable('discount_percent') || !writable('discount_amount') || saving}
+                            disabled={!writable('discount_percent', draft) || !writable('discount_amount', draft) || saving}
                             value={draft.discountKind}
                             onChange={(e) => change(draft.key, { discountKind: e.target.value as DiscountKind })}
                           >
@@ -320,8 +366,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                     )}
                     <td className="number">{money(line?.total_price)}</td>
                     <td className="row-actions">
-                      {canEdit && (
-                        <button type="button" disabled={saving} aria-label={`Remove ${draft.entryName}`} onClick={() => remove(draft.key)}>
+                      {(canRemove || draft.id === null) && (
+                        <button type="button" id={`remove-${draft.key}`} disabled={saving} aria-label={`Remove ${draft.entryName}`} onClick={() => remove(draft.key)}>
                           Remove
                         </button>
                       )}
@@ -353,8 +399,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
             </tr>
           </tfoot>
         </table>
-        {canEdit && (
-          <div className="field add-line">
+        {canAdd && (
+          <fieldset className="field add-line" disabled={saving}>
             <label htmlFor="add-line">Add a product</label>
             <LookupInput
               id="add-line"
@@ -365,7 +411,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               filter={entryFilter(String(quote.pricebook_id))}
               onChange={add}
             />
-          </div>
+          </fieldset>
         )}
       </section>
     </div>
