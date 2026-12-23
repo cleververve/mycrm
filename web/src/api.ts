@@ -472,6 +472,9 @@ export interface PriceStep {
   label: string;
   before: string | null;
   after: string;
+  /** Прайсовая цена — `percent` процентов от чистых цен других строк на сумму `base` (docs/derived-prices.md). */
+  percent?: string;
+  base?: string;
 }
 
 /** Квота, посчитанная сервером. */
@@ -509,6 +512,8 @@ export interface OfferedEntry {
   billing_period: string | null;
   /** `null` — цена пользователю закрыта. */
   unit_price: number | string | null;
+  /** Вместо суммы — процент от других строк квоты. */
+  derived_percent?: number | string | null;
 }
 
 export interface OfferedProduct {

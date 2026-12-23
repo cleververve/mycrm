@@ -324,6 +324,50 @@ async fn migration_0051_leaves_lines_as_they_were(db: PgPool) {
         COMMIT;").await;
 }
 
+/// 0061 на базе с ценами клиента, квотой и подпиской: заполняет ступени и не трогает авторов и даты, корзины тоже.
+#[sqlx::test(migrations = false)]
+async fn migration_0061_fills_tiers_and_keeps_records(db: PgPool) {
+    migrate(&db, 1..=60).await;
+    run(&db, "BEGIN;
+        SELECT set_config('crm.user_id', crm.system_user_id(), true);
+        INSERT INTO crm.product (name) VALUES ('Seat');
+        INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price, selling_model, billing_period)
+        SELECT b.id, p.id, 100, 'Evergreen', 'Month' FROM crm.pricebook b, crm.product p;
+        INSERT INTO crm.account (name) VALUES ('Acme');
+        INSERT INTO crm.contracted_price (account_id, product_id, currency, unit_price, valid_from, valid_to)
+        SELECT a.id, p.id, 'USD', 90, d, d + 9 FROM crm.account a, crm.product p, unnest(ARRAY[date '2027-01-01', date '2028-01-01']) d;
+        INSERT INTO crm.opportunity (name, account_id, close_date, stage, pricebook_id)
+        SELECT 'Deal', a.id, current_date, 'Prospecting', b.id FROM crm.pricebook b, crm.account a;
+        INSERT INTO crm.quote (opportunity_id, is_primary) SELECT id, true FROM crm.opportunity;
+        INSERT INTO crm.quote_line (quote_id, pricebook_entry_id, quantity, list_price, contracted_price, unit_price, total_price, start_date)
+        SELECT q.id, e.id, 2, 100, 90, 90, 180, '2027-01-01' FROM crm.quote q, crm.pricebook_entry e;
+        UPDATE crm.quote SET status = 'Accepted';
+        SELECT crm.accept_quote(id) FROM crm.quote;
+        COMMIT;
+        BEGIN;
+        SELECT set_config('crm.user_id', crm.system_user_id(), true);
+        SELECT crm.delete_record(id::text) FROM crm.contracted_price WHERE valid_from = '2028-01-01';
+        CREATE TABLE before AS SELECT id::text, last_modified_date FROM crm.quote_line
+            UNION ALL SELECT id::text, last_modified_date FROM crm.quote UNION ALL SELECT id::text, last_modified_date FROM crm.subscription
+            UNION ALL SELECT id::text, last_modified_date FROM crm.contracted_price;
+        COMMIT;").await;
+    migrate(&db, 61..=61).await;
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM before b JOIN (SELECT id::text, last_modified_date FROM crm.quote_line
+            UNION ALL SELECT id::text, last_modified_date FROM crm.quote UNION ALL SELECT id::text, last_modified_date FROM crm.subscription
+            UNION ALL SELECT id::text, last_modified_date FROM crm.contracted_price) n
+          USING (id, last_modified_date)",
+    ).fetch_one(&db).await.unwrap();
+    assert_eq!(kept, 5);
+    let filled: bool = sqlx::query_scalar(
+        "SELECT bool_and(quantity_from = 0) AND count(*) = 2 AND count(*) FILTER (WHERE is_deleted) = 1
+                AND (SELECT bool_and(contracted_price = 90) FROM crm.quote_line)
+                AND NOT (SELECT is_custom FROM crm.field WHERE object_rel = 'crm.quote_line'::regclass AND column_name = 'contracted_price')
+           FROM crm.contracted_price",
+    ).fetch_one(&db).await.unwrap();
+    assert!(filled);
+}
+
 /// Формула «On Sale» заведена миграцией (0042): её SQL — тот же, что собрал бы сервер.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn the_on_sale_formula_is_what_the_server_compiles(db: PgPool) {

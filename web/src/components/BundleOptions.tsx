@@ -21,7 +21,7 @@ interface Props {
 }
 
 const priceText = (entry: OfferedEntry): string =>
-  [money(entry.unit_price), entry.billing_period ? `per ${entry.billing_period}` : entry.selling_model].filter(Boolean).join(' ');
+  [entry.derived_percent != null ? `${Number(entry.derived_percent)}% of other lines` : money(entry.unit_price), entry.billing_period ? `per ${entry.billing_period}` : entry.selling_model].filter(Boolean).join(' ');
 
 /** Купленный компонент убирают нулём: его строка остаётся и отменяет подписку. */
 const isChosen = (part: LineDraft): boolean => !(part.amendment && Number(part.componentQuantity.replace(',', '.')) === 0);

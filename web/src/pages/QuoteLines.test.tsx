@@ -118,6 +118,24 @@ describe('quote lines', () => {
     expect(bodies()).toEqual([{ lines: [], delete: [], reprice: true, preview: true }]);
   });
 
+  it('tells where a derived price comes from, what is wrong with it and what is earned', async () => {
+    const derived = { derived_percent: 20, derived_base: 4500, list_price: 900, unit_price: 900, total_price: 900 };
+    const lines = [line('L1', 1, { ...derived, margin: 450, margin_percent: 50 }), line('L2', 1, { price_error: 'Nothing to take a percent of.', total_price: 0, margin: null })];
+    mocks.quoteLines.mockResolvedValue(answer(lines));
+    open(true, RIGHTS, {}, [...FIELDS, 'margin']);
+    expect((await screen.findByText('20% of 4,500.00')).closest('td')!.textContent).toContain('900.00');
+    expect(screen.getByText('Nothing to take a percent of.')).toBeTruthy();
+    expect(screen.getByText('50%').closest('td')!.textContent).toBe('450.0050%');
+    // У строки — неизвестна; маржа самой квоты роли закрыта, и про неё ничего не сказано.
+    expect(screen.getAllByText('Cost unknown')).toHaveLength(1);
+    cleanup();
+    // Кому маржа закрыта или нет ни одной себестоимости — колонки нет.
+    mocks.quoteLines.mockResolvedValue(answer([line('L1', 1)]));
+    open(true, RIGHTS, {}, [...FIELDS, 'margin']);
+    await screen.findByLabelText('Quantity, Seat');
+    expect(screen.queryByText('Margin')).toBeNull();
+  });
+
   it('asks before leaving with changes and is read-only without the right to edit', async () => {
     mocks.calculateQuote.mockResolvedValue(answer([]));
     open();

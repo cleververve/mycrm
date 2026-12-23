@@ -517,6 +517,12 @@ export function describeChange(line: RecordData | undefined): string {
   return was.length > 0 ? `${kind}, was ${was.join(' × ')}` : kind;
 }
 
+/** «20% of 4,500.00» — прайсовая цена производной строки; у остальных пусто. */
+export function derivedHint(line: RecordData | undefined): string {
+  if (line?.derived_percent == null || line.derived_base == null) return '';
+  return `${Number(line.derived_percent)}% of ${money(line.derived_base)}`;
+}
+
 /** Купили больше, а сумма с минусом, или вернули часть, а нужна доплата: новая цена — у всего количества сразу. */
 export function surprising(line: RecordData | undefined): boolean {
   const total = Number(line?.total_price ?? 0);

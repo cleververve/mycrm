@@ -506,7 +506,7 @@ pub async fn offers(conn: &mut PgConnection, access: &Access, products: &[&str],
     let visible = |object: &str, id: &str| -> String {
         format!("EXISTS (SELECT 1 FROM crm.{object} t WHERE t.id = {id} AND {})", access.row_condition(object, Action::Read))
     };
-    let priced = !access.field_hidden("pricebook_entry", "unit_price");
+    let priced = !["unit_price", "derived_percent"].iter().any(|field| access.field_hidden("pricebook_entry", field));
     let grouped = if access.field_hidden(COMPONENTS, "group_id") { "false".to_string() } else { visible(GROUPS, "g.id") };
     let sql = format!(
         "SELECT coalesce(jsonb_object_agg(b.id, jsonb_build_object('name', b.name,
@@ -532,7 +532,8 @@ pub async fn offers(conn: &mut PgConnection, access: &Access, products: &[&str],
                                  FROM crm.product t
                                 CROSS JOIN LATERAL (
                                       SELECT jsonb_agg(jsonb_build_object('id', e.id, 'selling_model', e.selling_model,
-                                                 'billing_period', e.billing_period, 'unit_price', CASE WHEN $4 THEN e.unit_price END)
+                                                 'billing_period', e.billing_period, 'unit_price', CASE WHEN $4 THEN e.unit_price END,
+                                                 'derived_percent', CASE WHEN $4 THEN e.derived_percent END)
                                                  ORDER BY e.selling_model, crm.period_months(e.billing_period), e.id) AS list
                                         FROM crm.pricebook_entry e
                                        WHERE e.product_id = t.id AND e.pricebook_id = $2 AND crm.is_on_sale(e) AND {entry_seen}) e
