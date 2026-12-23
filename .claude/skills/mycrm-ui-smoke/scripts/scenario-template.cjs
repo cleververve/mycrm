@@ -1,5 +1,5 @@
 // Заготовка сценария смоука mycrm на стенде с временной базой (SKILL.md, «Стенд на временной базе»).
-// Запуск из web/: SMOKE_DIR=<scratchpad>/smoke MYCRM_WEB=http://127.0.0.1:5174 CDP_PROFILE=$SMOKE_DIR/cdp-profile \
+// Запуск из web/: SMOKE_DIR=<scratchpad>/smoke MYCRM_WEB=http://127.0.0.1:5174 CDP_PORT=<свой> CDP_PROFILE=$SMOKE_DIR/cdp-profile \
 //   node --experimental-websocket ~/.claude/skills/claude-in-chrome-local-smoke/scripts/cdp.cjs <сценарий.cjs>
 // В $SMOKE_DIR/pw — пароль администратора smoke (create-admin). База свежая: сценарий сам создаёт данные,
 // повторный запуск на той же базе упадёт на занятых username — базу пересоздать.

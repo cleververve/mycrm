@@ -31,7 +31,9 @@ description: Живая проверка интерфейса mycrm без бр�
 ## Сценарий
 
 Запуск из `web/` (там Node 20 без `ws`):
-`CDP_PROFILE=<scratchpad>/cdp-profile node --experimental-websocket ~/.claude/skills/claude-in-chrome-local-smoke/scripts/cdp.cjs <сценарий.cjs>`.
+`CDP_PORT=<свой> CDP_PROFILE=<scratchpad>/cdp-profile node --experimental-websocket ~/.claude/skills/claude-in-chrome-local-smoke/scripts/cdp.cjs <сценарий.cjs>`.
+Порт отладки (по умолчанию 9333) и профиль — свои у каждой сессии: иначе две сессии делят один браузер, а cookie на `127.0.0.1`
+общие для всех портов, и чужой вход выбрасывает сценарий на страницу входа посреди работы (MC-36).
 Помощники — `scripts/smoke-lib.cjs` этого скилла (`const h = require('<путь>/smoke-lib.cjs')(b)`):
 `login`, `btn('Edit')`, `tab(/Contacts/)`, `tabs()`, `setValue('#field-website', v)`, `selectValue(sel, v)`, `shot(путь)`,
 `pos(expr)`, `drag(exprРучки, async () => ({x, y}), {escape, shot})`, `layoutTree()` (черновик редактора формы строкой),
