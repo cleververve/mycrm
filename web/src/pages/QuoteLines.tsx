@@ -463,7 +463,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                         <div className="attributes">
                           {attributes.map((a) => {
                             // Чего пользователь не касался, показано как посчитал сервер: умолчания новой строки.
-                            const value = draft.attributes[a.code] ?? attributeText(saved[a.code]);
+                            const value = attributeText(draft.attributes[a.code] ?? saved[a.code]);
                             const wrongValue = invalid && error instanceof ApiError && error.field === `attr.${a.code}`;
                             return (
                               <div key={a.code} className="field">

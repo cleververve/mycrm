@@ -17518,6 +17518,123 @@ async fn attributes_come_from_triggers_and_files(db: PgPool) {
     assert_eq!(lines["lines"][1]["attributes"], json!({ "ram": "16", "tier": "Silver" }));
 }
 
+/// Закрытое от пользователя не стереть и пустым значением; пробелы — не значение; новому продукту — его умолчания.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn closed_attributes_and_defaults_hold(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, product) = laptop(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let new = |attributes: Value| Some(json!({ "lines": [{ "pricebook_entry_id": s.seat, "quantity": 1, "attributes": attributes }] }));
+    let field = |answer: &Value| answer["error"]["field"].as_str().unwrap_or("").to_string();
+    let (_, answer) = u.call("root", "POST", &path, new(json!({ "tier": null }))).await;
+    assert_eq!(field(&answer), "attr.tier");
+    let saved = u.ok("root", "POST", &path, new(json!({ "color": " " }))).await;
+    assert_eq!((&saved["lines"][0]["attributes"], &saved["lines"][0]["problem_count"]), (&json!({ "ram": "16", "tier": "Gold" }), &json!(1)));
+    let id = saved["line_ids"][0].as_str().unwrap();
+    let record = format!("records/quote_line/{id}");
+    for (attributes, name) in [(json!({ "tier": null }), "attr.tier"), (json!({ "tier": "" }), "attr.tier"), (Value::Null, "attributes")] {
+        let (_, answer) = u.call("root", "PATCH", &record, Some(json!({ "attributes": attributes }))).await;
+        assert_eq!(field(&answer), name, "{answer}");
+    }
+
+    // Копия неполной строки тоже неполна, а значение от триггера в ней проверяется.
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let copied = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+    assert_eq!((&copied["lines"][0]["configuration_error"], &copied["quote"]["configuration_problems"]), (&json!("Enter Color"), &json!(1)));
+    let trigger = add_trigger(&u, "quote_line", "Bad", "before insert", "record.attributes = { ...record.attributes, ram: '999' };").await;
+    u.refused("root", "POST", &format!("quotes/{quote}/copy"), None, "validation_failed").await;
+    u.ok("root", "DELETE", &format!("objects/quote_line/triggers/{trigger}"), None).await;
+    // Файл повторяет закрытое значение, а триггер его меняет: пользователь ничего лишнего не прислал.
+    let source = "record.attributes = record.quantity > 5 ? { ...record.attributes, tier: 'Platinum' } : null;";
+    let trigger = add_trigger(&u, "quote_line", "Tier", "before update", source).await;
+    u.ok("root", "PATCH", &record, Some(json!({ "quantity": 6, "attributes": { "tier": "Gold" } }))).await;
+    assert_eq!(u.ok("root", "GET", &record, None).await["attributes"]["tier"], "Platinum");
+    u.ok("root", "PATCH", &record, Some(json!({ "quantity": 1 }))).await;
+    assert_eq!(u.ok("root", "GET", &record, None).await["attributes"], json!({}));
+    u.ok("root", "DELETE", &format!("objects/quote_line/triggers/{trigger}"), None).await;
+
+    // Другой продукт того же класса: ram только 32, свой tier; color подходит и остаётся.
+    let overrides = json!({ "ram": { "values": ["32"], "default": "32" }, "tier": { "default": "Silver" } });
+    let class = &u.ok("root", "GET", &format!("records/product/{product}"), None).await["product_class_id"];
+    let setup = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.setup), None).await["product_id"].as_str().unwrap().to_string();
+    let row = json!({ "id": setup, "product_class_id": class, "attribute_overrides": overrides.to_string() });
+    let answer = u.ok("root", "POST", "records/product/import", Some(json!({ "mode": "upsert", "time_zone": "UTC", "rows": [row] }))).await;
+    assert_eq!(u.ok("root", "GET", &format!("records/product/{setup}"), None).await["attribute_overrides"], overrides, "{answer}");
+    let sold = u.ok("root", "POST", &path, new(json!({ "color": "Red" }))).await;
+    let record = format!("records/quote_line/{}", sold["line_ids"][0].as_str().unwrap());
+    u.ok("root", "PATCH", &record, Some(json!({ "pricebook_entry_id": s.setup }))).await;
+    assert_eq!(u.ok("root", "GET", &record, None).await["attributes"], json!({ "ram": "32", "color": "Red", "tier": "Silver" }));
+}
+
+/// Атрибут, который называют настройки, не исчезает, а настройка не называет удалённый.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_attribute_in_use_stays(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    laptop(&u).await;
+    let find = |list: Value, key: &str, value: &str| list["records"].as_array().unwrap().iter().find(|a| a[key] == value).unwrap()["id"].as_str().unwrap().to_string();
+    let seats = find(u.ok("root", "GET", "records/attribute", None).await, "code", "seats");
+    let ram = find(u.ok("root", "GET", "records/attribute", None).await, "code", "ram");
+    let link = find(u.ok("root", "GET", "records/class_attribute", None).await, "attribute_id", &seats);
+    let seats = format!("records/attribute/{seats}");
+    // Умолчание и разрешённые значения класса из атрибута не убрать.
+    let text = refusal(&u, "root", "PATCH", &format!("records/attribute/{ram}"), Some(json!({ "options": "32\n64" })), "validation_failed").await;
+    assert!(text.contains("\"16\" is used by product class \"Laptop\""), "{text}");
+    u.ok("root", "PATCH", &format!("records/attribute/{ram}"), Some(json!({ "options": "16\n32" }))).await;
+
+    u.ok("root", "DELETE", &format!("records/class_attribute/{link}"), None).await;
+    let formula = json!({ "kind": "formula", "expression": "IF(quantity > 0,\nattr.seats * 5, NULL)" });
+    let rule = json!({ "effect": "markup_amount", "value": formula });
+    let id = add_price_rule(&u, "Seats", rule).await;
+    let text = refusal(&u, "root", "DELETE", &seats, None, "validation_failed").await;
+    assert!(text.contains("price rule \"Seats\""), "{text}");
+    u.ok("root", "DELETE", &format!("price-rules/{id}"), None).await;
+    u.ok("root", "DELETE", &seats, None).await;
+    // Правило, проверенное до удаления, сохранить уже нельзя; запись класса без атрибута не вернуть.
+    let late = sqlx::query("INSERT INTO crm.list_view (object_rel, label, filter) VALUES ('crm.quote_line', 'Late', '{\"conditions\": [{\"field\": \"attr.seats\", \"op\": \"empty\"}]}')")
+        .execute(&db).await.unwrap_err().to_string();
+    assert!(late.contains("Recycle Bin"), "{late}");
+    let back = refusal(&u, "root", "POST", &format!("records/class_attribute/{link}/undelete"), None, "validation_failed").await;
+    assert!(back.contains("Recycle Bin"), "{back}");
+}
+
+/// `attr.*` в общем представлении и через ссылку; закрытое поле не называет и ошибка триггера.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn attributes_work_in_views_and_through_links(db: PgPool) {
+    let u = Users::new(&db, &["root", "sam"]).await;
+    let (s, _) = laptop(&u).await;
+    let mut line = year(&s.seat, 1);
+    line["attributes"] = json!({ "color": "Red" });
+    let id = sell(&u, &s.deal, line).await;
+    let (_, line) = about(&u, &id, "change", json!("2027-08-08")).await;
+    let path = "subscription_id.attr.color";
+    let filter = json!({ "conditions": [{ "field": path, "op": "eq", "value": "Red" }] });
+    let query: String = filter.to_string().bytes().map(|b| format!("%{b:02X}")).collect();
+    let list = u.ok("root", "GET", &format!("records/quote_line?filter={query}&sort=-{path}&include={path}"), None).await;
+    assert_eq!((list["records"].as_array().unwrap().len(), &list["records"][0][path], &list["records"][0]["id"]), (1, &json!("Red"), &line["id"]));
+    add_rule(&u, "quote_line", "No red", filter["conditions"].clone(), "No red", None).await;
+    let edit = Some(json!({ "quantity": 2 }));
+    u.refused("root", "PATCH", &format!("records/quote_line/{}", line["id"].as_str().unwrap()), edit, "validation_failed").await;
+    for path in ["attr.color", path] {
+        let view = json!({ "label": path, "shared": true, "columns": ["name", path], "sort": path,
+            "filter": { "conditions": [{ "field": path, "op": "eq", "value": "Red" }] } });
+        u.ok("root", "POST", "objects/quote_line/views", Some(view)).await;
+    }
+
+    // Роль не видит атрибутов подписки: путь через ссылку закрыт, условие представления скрыто.
+    let role = u.give_role("sam", "Seller", json!({ "opportunity": full(), "quote": full(), "quote_line": full(), "subscription": full() })).await;
+    set_fields(&u, &role, "subscription", json!({ "attributes": "none" })).await;
+    u.refused("sam", "GET", &format!("records/quote_line?include={path}"), None, "unknown_field").await;
+    let views = u.ok("sam", "GET", "objects/quote_line/views", None).await.to_string();
+    assert!(views.contains("\"attr.color\"") && !views.contains("\"field\":\"subscription_id.attr.color\""), "{views}");
+    set_fields(&u, &role, "quote_line", json!({ "attributes": "none" })).await;
+    add_trigger(&u, "quote_line", "Secret", "before insert", "record.attributes = { ram: 'SECRET' };").await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let body = Some(json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 1 }));
+    let (_, answer) = u.call("sam", "POST", "records/quote_line", body).await;
+    assert!(answer["error"].is_object() && !answer.to_string().contains("SECRET") && !answer.to_string().contains("attr."), "{answer}");
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_catalog_refuses_a_wrong_attribute(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;

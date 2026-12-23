@@ -93,9 +93,11 @@ impl<'a> Source<'a> {
         self
     }
 
-    /// Ссылка и поле за ней.
+    /// Ссылка и поле за ней; у атрибута ссылка — всё до его кода: `attr` или `quote_line_id.attr`.
     fn split<'p>(&self, path: &'p str) -> Option<(&'p str, &'p str)> {
-        if self.deep { path.rsplit_once('.') } else { path.split_once('.') }
+        let last = path.rsplit_once('.');
+        let attribute = last.is_some_and(|(link, _)| link.rsplit('.').next() == Some(attributes::ATTR));
+        if self.deep || attribute { last } else { path.split_once('.') }
     }
 
     /// Подключает то, что нужно полю `path`; о неизвестном поле скажет [`Self::column`].
@@ -106,10 +108,11 @@ impl<'a> Source<'a> {
             }
             return Ok(());
         }
-        match path.split_once('.') {
-            Some((link, _)) => self.join(conn, link).await.map_err(|e| e.with_field(path)),
-            None => Ok(()),
+        let (first, last) = (path.split_once('.'), self.split(path));
+        for link in first.into_iter().chain(last.filter(|_| first != last)).map(|(link, _)| link) {
+            self.join(conn, link).await.map_err(|e| e.with_field(path))?;
         }
+        Ok(())
     }
 
     /// Подключает объект за ссылкой `link`. Объект, который роль не разрешает
@@ -173,7 +176,7 @@ impl<'a> Source<'a> {
         Ok(self
             .related
             .iter()
-            .filter(|r| Some(r.link.as_str()) == link || (sort && r.link == path))
+            .filter(|r| r.values.is_none() && (Some(r.link.as_str()) == link || (sort && r.link == path)))
             .map(|r| r.obj.name.clone())
             .collect())
     }
@@ -237,6 +240,7 @@ impl<'a> Source<'a> {
         if self.access.field_hidden(&self.obj.name, link) {
             return true;
         }
+        let name = if name.split_once('.').is_some_and(|(step, _)| step == attributes::ATTR) { attributes::FIELD } else { name };
         let target = self.obj.field(link).and_then(|f| f.references.as_deref());
         target.is_some_and(|target| self.access.can(target, Action::Read) && self.access.field_hidden(target, name))
     }

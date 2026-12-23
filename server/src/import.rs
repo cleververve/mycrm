@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::access::{Access, Action, Saving, USER_OBJECT, is_admin_object};
+use crate::attributes;
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
@@ -566,6 +567,7 @@ async fn convert(conn: &mut PgConnection, ctx: &mut Context<'_>, key: &str, raw:
             }
         }
         "picklist" => picklist_value(field, text).map(Value::String),
+        attributes::FIELD_TYPE => attributes::parse(&Value::from(text), &field.name).map(Value::Object),
         "multipicklist" => {
             let mut chosen: Vec<String> = Vec::new();
             for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {

@@ -348,7 +348,7 @@ struct Item {
     /// Чьё согласование задевает запись; ставит [`Attempt::unlocked`].
     family: Family,
     /// Атрибуты в самом запросе, до триггеров.
-    sent_attributes: Option<Value>,
+    sent_attributes: Option<Map<String, Value>>,
 }
 
 impl Item {
@@ -570,12 +570,10 @@ impl Attempt<'_, '_> {
         let access = self.options.access;
         let mut body = entry.body.clone();
         let sent_attributes = entry.body.get(attributes::FIELD).filter(|_| attributes::has(obj));
-        let sent_attributes = sent_attributes.map(|sent| attributes::merge(None, sent)).transpose()?;
+        let sent_attributes = sent_attributes.map(|sent| attributes::parse(sent, attributes::FIELD)).transpose()?;
         let Some(id) = &entry.id else {
-            if attributes::has(obj)
-                && let Some(sent) = body.get(attributes::FIELD)
-            {
-                body[attributes::FIELD] = attributes::merge(None, sent)?;
+            if let Some(sent) = &sent_attributes {
+                body[attributes::FIELD] = Value::Object(sent.clone());
             }
             access.require(&obj.name, Action::Create)?;
             let mut sent = body.clone();
@@ -613,10 +611,8 @@ impl Attempt<'_, '_> {
             }
         }
         let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-        if attributes::has(obj)
-            && let Some(sent) = body.get(attributes::FIELD)
-        {
-            body[attributes::FIELD] = attributes::merge(current.get(attributes::FIELD), sent)?;
+        if let Some(sent) = &sent_attributes {
+            body[attributes::FIELD] = attributes::merge(current.get(attributes::FIELD), sent);
         }
         if !self.options.conversion {
             check_owner_change(conn, access, obj, id, &body, &current).await?;
@@ -894,30 +890,33 @@ impl Attempt<'_, '_> {
 
     /// Ставит строкам квоты цену: после триггеров, которые могли изменить количество или скидку, и до
     /// записи, чтобы правила проверки видели готовую.
-    async fn price(&mut self, conn: &mut PgConnection, run: &mut Run, mut items: Vec<Item>) -> Result<Vec<Item>, Halt> {
-        // Копия квоты несёт атрибуты дословно, даже если класс уже другой.
-        if self.options.copy_of.is_empty() {
-            let system = run.is_system(self.options.access);
-            let drafts: Vec<attributes::Draft> = items
-                .iter()
-                .map(|item| attributes::Draft { id: item.id.as_deref(), values: &item.body, sent: item.sent_attributes.as_ref().filter(|_| !system) })
-                .collect();
-            let settled = attributes::settle(conn, &drafts).await?;
-            let mut kept = Vec::with_capacity(items.len());
-            for (mut item, columns) in items.into_iter().zip(settled) {
-                match columns {
-                    Ok(columns) => {
-                        if let Some(body) = item.body.as_object_mut() {
-                            body.extend(columns);
-                        }
-                        kept.push(item);
+    async fn price(&mut self, conn: &mut PgConnection, run: &mut Run, items: Vec<Item>) -> Result<Vec<Item>, Halt> {
+        // Копию собрал сервер: пользователь её атрибутов не присылал.
+        let system = run.is_system(self.options.access) || !self.options.copy_of.is_empty();
+        let drafts: Vec<attributes::Draft> = items
+            .iter()
+            .map(|item| attributes::Draft {
+                id: item.id.as_deref(),
+                values: &item.body,
+                sent: item.sent_attributes.as_ref().filter(|_| !system),
+                copy_of: self.options.copy_of.get(item.index).map(String::as_str),
+            })
+            .collect();
+        let settled = attributes::settle(conn, &drafts).await?;
+        let mut kept = Vec::with_capacity(items.len());
+        for (mut item, columns) in items.into_iter().zip(settled) {
+            match columns {
+                Ok(columns) => {
+                    if let Some(body) = item.body.as_object_mut() {
+                        body.extend(columns);
                     }
-                    Err(error) => self.fail(item.index, error, Stage::Early)?,
+                    kept.push(item);
                 }
+                Err(error) => self.fail(item.index, error, Stage::Early)?,
             }
-            self.check(run)?;
-            items = kept;
         }
+        self.check(run)?;
+        let items = kept;
         let drafts: Vec<quotes::Draft> = items
             .iter()
             .map(|item| quotes::Draft {

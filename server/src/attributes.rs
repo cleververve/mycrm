@@ -91,20 +91,24 @@ pub async fn described(conn: &mut PgConnection) -> Result<Value, ApiError> {
         .collect())
 }
 
-/// Накладывает присланные атрибуты на прежние: `null` убирает значение. Текст — JSON целиком, так их несёт CSV.
-pub fn merge(old: Option<&Value>, sent: &Value) -> Result<Value, ApiError> {
-    let wrong = || ApiError::bad_request("invalid_value", "attributes must be an object: {\"code\": value}").with_field(FIELD);
-    let parsed: Value = match sent {
-        Value::String(text) if text.trim().is_empty() => json!({}),
-        Value::String(text) => serde_json::from_str(text).map_err(|_| wrong())?,
-        sent => sent.clone(),
+/// Присланный набор `{код: значение}`; текст — JSON целиком, так его несёт CSV. `field` — имя поля для отказа.
+pub fn parse(sent: &Value, field: &str) -> Result<Map<String, Value>, ApiError> {
+    let parsed: Option<Value> = match sent {
+        Value::String(text) if text.trim().is_empty() => return Ok(Map::new()),
+        Value::String(text) => serde_json::from_str(text).ok(),
+        sent => Some(sent.clone()),
     };
-    let Value::Object(sent) = parsed else {
-        return if parsed.is_null() { Ok(json!({})) } else { Err(wrong()) };
-    };
+    match parsed {
+        Some(Value::Object(values)) => Ok(values),
+        _ => Err(ApiError::bad_request("invalid_value", format!("{field} must be an object: {{\"code\": value}}")).with_field(field)),
+    }
+}
+
+/// Накладывает присланные атрибуты на прежние: `null` у атрибута убирает значение.
+pub fn merge(old: Option<&Value>, sent: &Map<String, Value>) -> Value {
     let mut merged = old.and_then(Value::as_object).cloned().unwrap_or_default();
-    merged.extend(sent);
-    Ok(Value::Object(merged))
+    merged.extend(sent.clone());
+    Value::Object(merged)
 }
 
 /// Строка квоты перед записью.
@@ -112,7 +116,9 @@ pub struct Draft<'a> {
     pub id: Option<&'a str>,
     pub values: &'a Value,
     /// Что прислал пользователь; у триггеров и копии — пусто.
-    pub sent: Option<&'a Value>,
+    pub sent: Option<&'a Map<String, Value>>,
+    /// Строка, с которой снята копия: её значения переносятся дословно.
+    pub copy_of: Option<&'a str>,
 }
 
 /// Меняет ли запрос то, от чего зависят атрибуты строки или их полнота.
@@ -128,7 +134,22 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
         .iter()
         .enumerate()
         .filter(|(_, draft)| matters(draft))
-        .map(|(n, draft)| json!({ "n": n, "id": draft.id, "values": draft.values, "sent": draft.sent }))
+        .filter_map(|(n, draft)| {
+            let mut values = draft.values.clone();
+            // После триггера здесь может быть что угодно.
+            match draft.values.get(FIELD) {
+                Some(Value::Null) => values[FIELD] = json!({}),
+                Some(set) if !set.is_object() => match parse(set, FIELD) {
+                    Ok(set) => values[FIELD] = Value::Object(set),
+                    Err(error) => {
+                        settled[n] = Err(error);
+                        return None;
+                    }
+                },
+                _ => {}
+            }
+            Some(json!({ "n": n, "id": draft.id, "values": values, "sent": draft.sent, "copy_of": draft.copy_of }))
+        })
         .collect();
     if items.is_empty() {
         return Ok(settled);
@@ -138,7 +159,7 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
     // меняла бы подписку. Не спрашивается недостающее и у отмены, и у строки, которая подписку не меняет.
     let rows: Vec<Row> = sqlx::query_as(
         "WITH x AS MATERIALIZED (
-             SELECT (i ->> 'n')::int AS n, t, i -> 'values' AS v, nullif(i -> 'sent', 'null') AS sent,
+             SELECT (i ->> 'n')::int AS n, t, c.id AS origin, c.attributes AS copied, i -> 'values' AS v, nullif(i -> 'sent', 'null') AS sent,
                     CASE WHEN i -> 'values' ? 'pricebook_entry_id' THEN i -> 'values' ->> 'pricebook_entry_id'
                          ELSE t.pricebook_entry_id END AS entry,
                     CASE WHEN i -> 'values' ? 'subscription_id' THEN i -> 'values' ->> 'subscription_id'
@@ -147,7 +168,8 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
                                   THEN (i -> 'values' ->> 'is_renewal')::boolean END, t.is_renewal, false) AS renewal,
                     coalesce(CASE WHEN pg_input_is_valid(i -> 'values' ->> 'quantity', 'numeric')
                                   THEN (i -> 'values' ->> 'quantity')::numeric END, t.quantity) AS quantity
-               FROM jsonb_array_elements($1::jsonb) i LEFT JOIN crm.quote_line t ON t.id = i ->> 'id'),
+               FROM jsonb_array_elements($1::jsonb) i LEFT JOIN crm.quote_line t ON t.id = i ->> 'id'
+                    LEFT JOIN crm.quote_line c ON c.id = i ->> 'copy_of'),
          products AS MATERIALIZED (
              SELECT p.id, (SELECT coalesce(jsonb_agg(a ORDER BY a.sort_order), '[]') FROM crm.product_attributes(p.id) a) AS list
                FROM (SELECT DISTINCT e.product_id AS id FROM x JOIN crm.pricebook_entry e ON e.id = x.entry) p)
@@ -159,12 +181,12 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
            JOIN crm.pricebook_entry e ON e.id = x.entry
            JOIN products p ON p.id = e.product_id
            LEFT JOIN crm.subscription b ON b.id = x.subscription
-          CROSS JOIN LATERAL (SELECT CASE WHEN (x.t).id IS NOT NULL THEN (x.t).attributes ELSE coalesce(b.attributes, '{}') END) AS o (old)
+          CROSS JOIN LATERAL (SELECT CASE WHEN (x.t).id IS NOT NULL THEN (x.t).attributes ELSE coalesce(x.copied, b.attributes, '{}') END) AS o (old)
           CROSS JOIN LATERAL crm.settle_attributes(
                 p.list, o.old,
-                CASE WHEN (x.t).id IS NULL THEN o.old || coalesce(x.v -> 'attributes', '{}') ELSE coalesce(x.v -> 'attributes', o.old) END,
-                x.sent, (x.t).id IS NOT NULL AND (x.t).product_id IS DISTINCT FROM e.product_id OR ((x.t).id IS NULL AND b.id IS NULL),
-                (x.t).id IS NOT NULL AND (x.t).product_id IS DISTINCT FROM e.product_id OR ((x.t).id IS NULL AND b.id IS NULL)) s",
+                CASE WHEN (x.t).id IS NULL AND x.origin IS NULL THEN o.old || coalesce(x.v -> 'attributes', '{}') ELSE coalesce(x.v -> 'attributes', o.old) END,
+                x.sent, CASE WHEN (x.t).id IS NULL THEN b.id IS NULL AND x.origin IS NULL
+                             ELSE (x.t).product_id IS DISTINCT FROM e.product_id END) s",
     )
     .bind(json!(items))
     .fetch_all(conn)
@@ -231,12 +253,13 @@ mod tests {
     #[test]
     fn sent_attributes_go_over_the_old_ones() {
         let old = json!({ "ram": "16", "color": "Red" });
-        assert_eq!(merge(Some(&old), &json!({ "ram": "32" })).unwrap(), json!({ "ram": "32", "color": "Red" }));
-        assert_eq!(merge(Some(&old), &json!({ "ram": null })).unwrap(), json!({ "ram": null, "color": "Red" }));
-        assert_eq!(merge(None, &json!("{\"seats\": 5}")).unwrap(), json!({ "seats": 5 }));
-        assert_eq!(merge(Some(&old), &Value::Null).unwrap(), json!({}));
-        for wrong in [json!("ram=32"), json!([1]), json!(5)] {
-            assert_eq!(merge(Some(&old), &wrong).unwrap_err().field.as_deref(), Some("attributes"));
+        let over = |sent: Value| merge(Some(&old), &parse(&sent, FIELD).unwrap());
+        assert_eq!(over(json!({ "ram": "32" })), json!({ "ram": "32", "color": "Red" }));
+        assert_eq!(over(json!({ "ram": null })), json!({ "ram": null, "color": "Red" }));
+        assert_eq!(over(json!("{\"seats\": 5}")), json!({ "ram": "16", "color": "Red", "seats": 5 }));
+        assert_eq!(over(json!(" ")), old);
+        for wrong in [json!("ram=32"), json!([1]), json!(5), json!(null)] {
+            assert_eq!(parse(&wrong, FIELD).unwrap_err().field.as_deref(), Some("attributes"));
         }
     }
 }

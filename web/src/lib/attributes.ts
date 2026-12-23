@@ -2,20 +2,25 @@
 
 import type { AttributeSettings, ProductAttribute } from '../api';
 
-/** Значение атрибута в редакторе — текстом; флажок — «true», «false» или пусто, если не выбран. */
-export type AttributeDraft = Record<string, string>;
+/**
+ * Значения атрибутов в редакторе: набранное — текстом, число с сервера остаётся числом; флажок — «true», «false» или пусто,
+ * если не выбран.
+ */
+export type AttributeDraft = Record<string, string | number>;
 
 export const attributeText = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
 
 export function attributeDraft(values: unknown): AttributeDraft {
   if (typeof values !== 'object' || values === null) return {};
-  return Object.fromEntries(Object.entries(values).map(([code, value]) => [code, attributeText(value)]));
+  return Object.fromEntries(Object.entries(values).map(([code, value]) => [code, typeof value === 'number' ? value : attributeText(value)]));
 }
 
-/** Одно ли это значение: 2,50 и 2.5 — одно число. */
-export function sameAttribute(a = '', b = ''): boolean {
-  const [x, y] = [a.trim().replace(',', '.'), b.trim().replace(',', '.')];
-  return x === y || (x !== '' && y !== '' && !Number.isNaN(Number(x)) && Number(x) === Number(y));
+/** Одно ли это значение. «2,50» и 2.5 — одно, если атрибут числовой; тексты «1.10» и «1.1» — разные. */
+export function sameAttribute(a: unknown, b: unknown): boolean {
+  const [x, y] = [attributeText(a).trim(), attributeText(b).trim()];
+  if (x === y) return true;
+  if (x === '' || y === '' || (typeof a !== 'number' && typeof b !== 'number')) return false;
+  return Number(x.replace(',', '.')) === Number(y.replace(',', '.'));
 }
 
 /**
@@ -26,7 +31,7 @@ export function attributeChanges(draft: AttributeDraft, loaded?: AttributeDraft)
   return Object.fromEntries(
     Object.entries(draft)
       .filter(([code, value]) => !loaded || !sameAttribute(value, loaded[code]))
-      .map(([code, value]) => [code, value.trim() || null]),
+      .map(([code, value]) => [code, attributeText(value).trim() || null]),
   );
 }
 
@@ -65,7 +70,7 @@ export function attributeOverrides(
     if (!now) continue;
     const changed: Partial<AttributeSettings> = {};
     if (now.values && own.values && now.values.length < own.values.length) changed.values = now.values;
-    if (!sameAttribute(attributeText(now.default), attributeText(own.default))) {
+    if (!sameAttribute(now.default, own.default)) {
       changed.default = attributeText(now.default).trim() === '' ? null : now.default;
     }
     for (const key of ['required', 'read_only', 'hidden'] as const) {

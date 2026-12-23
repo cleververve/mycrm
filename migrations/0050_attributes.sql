@@ -1,6 +1,24 @@
 -- 0050_attributes.sql
 -- Классы и атрибуты продуктов (MC-34, docs/attributes.md). Номера 0048 и 0049 оставлены представлению kanban.
 
+-- Свои объекты и поля с такими именами могли завести в менеджере объектов.
+DO $$
+DECLARE
+    v_taken text;
+BEGIN
+    SELECT string_agg(name, ', ') INTO v_taken FROM (
+        SELECT 'object ' || n AS name FROM unnest(ARRAY['attribute', 'product_class', 'class_attribute']) n WHERE to_regclass('crm.' || n) IS NOT NULL
+        UNION ALL
+        SELECT format('field %s of %s', f.column_name, f.object_rel) FROM crm.field f
+          JOIN (VALUES ('crm.product'::regclass, 'product_class_id'), ('crm.product', 'attribute_overrides'), ('crm.quote_line', 'attributes'),
+                       ('crm.subscription', 'attributes'), ('crm.quote_line', 'configuration_error'), ('crm.quote_line', 'problem_count'),
+                       ('crm.quote', 'configuration_problems')) x (rel, name) ON x.rel = f.object_rel AND x.name = f.column_name) t;
+    IF v_taken IS NOT NULL THEN
+        RAISE EXCEPTION 'product attributes need names that are already taken: %; delete or recreate them under other names, then update', v_taken;
+    END IF;
+END;
+$$;
+
 -- ---------------------------------------------------------------------------
 -- Объекты
 -- ---------------------------------------------------------------------------
@@ -77,7 +95,7 @@ CREATE FUNCTION crm.attribute_value(p_type text, p_options text[], p_value jsonb
 LANGUAGE sql IMMUTABLE AS $$
     SELECT CASE
         WHEN jsonb_typeof(p_value) NOT IN ('string', 'number', 'boolean') THEN NULL
-        WHEN p_type = 'Text' THEN CASE WHEN char_length(v) <= 255 THEN to_jsonb(v) END
+        WHEN p_type = 'Text' THEN CASE WHEN char_length(v) <= 255 THEN to_jsonb(nullif(v, '')) END
         WHEN p_type = 'Number' THEN
             CASE WHEN v ~ '^[+-]?(\d+([.,]\d*)?|[.,]\d+)$' AND char_length(regexp_replace(v, '\D', '', 'g')) <= 15
                  THEN to_jsonb(trim_scale(replace(v, ',', '.')::numeric)) END
@@ -86,7 +104,7 @@ LANGUAGE sql IMMUTABLE AS $$
         WHEN p_type = 'Date' THEN CASE WHEN v ~ '^\d{4}-\d\d-\d\d$' AND pg_input_is_valid(v, 'date') THEN to_jsonb(v) END
         WHEN p_type = 'List' THEN (SELECT to_jsonb(o) FROM unnest(p_options) o WHERE lower(o) = lower(v) ORDER BY o <> v LIMIT 1)
         END
-      FROM (SELECT btrim(p_value #>> '{}') AS v) x
+      FROM (SELECT btrim(p_value #>> '{}', E' \t\r\n') AS v) x
 $$;
 
 -- Что не так со значением, которого `crm.attribute_value` не приняла.
@@ -130,51 +148,64 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- Атрибуты строки квоты перед записью. p_attributes — массив строк crm.product_attributes её продукта: у тысячи строк его
--- собирают один раз на продукт. p_old — что в ней лежит, p_new — что должно лечь, p_sent — что прислал пользователь
--- (триггеру можно больше), p_fresh — строка новая или ей сменили продукт, p_fill — подставить умолчания.
-CREATE FUNCTION crm.settle_attributes(p_attributes jsonb, p_old jsonb, p_new jsonb, p_sent jsonb, p_fresh boolean, p_fill boolean)
+-- собирают один раз на продукт. p_old — что было: у самой строки, у исходной строки копии или у подписки; p_new — что должно
+-- лечь; p_sent — что прислал пользователь (триггеру можно больше); p_fresh — новая продажа или строке сменили продукт:
+-- прежнее проверяется заново и подставляются умолчания.
+CREATE FUNCTION crm.settle_attributes(p_attributes jsonb, p_old jsonb, p_new jsonb, p_sent jsonb, p_fresh boolean)
 RETURNS TABLE (attributes jsonb, missing text[], wrong text, message text)
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    v_code  text;
-    v_value jsonb;
-    v_ready jsonb;
-    v_types jsonb;
-    d       record;
+    v_code    text;
+    v_value   jsonb;
+    v_ready   jsonb;
+    v_types   jsonb;
+    v_closed  boolean;
+    -- Прежние значения, которые новому продукту не достались: на их место встанут умолчания.
+    v_left    text[] := '{}';
+    d         record;
 BEGIN
     attributes := '{}';
     missing := '{}';
     SELECT coalesce(jsonb_object_agg(x ->> 'code', x), '{}') INTO v_types FROM jsonb_array_elements(p_attributes) x;
+    -- Закрытое не меняет и пустое значение, а повторить прежнее можно: так делает файл импорта.
+    FOR v_code, v_value IN SELECT * FROM jsonb_each(p_sent) LOOP
+        SELECT * INTO d FROM jsonb_to_record(v_types -> v_code)
+            AS (label text, type text, options text[], default_value jsonb, read_only boolean, hidden boolean);
+        CONTINUE WHEN NOT coalesce(d.read_only OR d.hidden, false) OR coalesce(v_value = p_old -> v_code, false);
+        v_ready := crm.attribute_value(d.type, d.options, v_value);
+        CONTINUE WHEN v_ready = p_old -> v_code
+            OR (v_ready IS NOT DISTINCT FROM CASE WHEN p_fresh THEN d.default_value ELSE p_old -> v_code END);
+        wrong := v_code;
+        message := format('%s is read-only', d.label);
+        RETURN NEXT;
+        RETURN;
+    END LOOP;
     FOR v_code, v_value IN SELECT * FROM jsonb_each(p_new) LOOP
-        CONTINUE WHEN v_value = 'null' OR v_value = '""';
+        CONTINUE WHEN v_value = 'null' OR (jsonb_typeof(v_value) = 'string' AND v_value #>> '{}' ~ '^\s*$');
         IF NOT p_fresh AND v_value = p_old -> v_code THEN
             attributes := attributes || jsonb_build_object(v_code, v_value);
             CONTINUE;
         END IF;
         SELECT * INTO d FROM jsonb_to_record(v_types -> v_code)
             AS (label text, type text, options text[], default_value jsonb, read_only boolean, hidden boolean);
+        v_closed := coalesce(d.read_only OR d.hidden, false);
         v_ready := crm.attribute_value(d.type, d.options, v_value);
+        IF v_value = p_old -> v_code AND (v_closed OR (v_ready IS NULL AND NOT coalesce(p_sent ? v_code, false))) THEN
+            v_left := v_left || v_code;
+            CONTINUE;
+        END IF;
         IF v_ready IS NULL THEN
-            -- Осталось от прежнего продукта.
-            CONTINUE WHEN p_fresh AND v_value = p_old -> v_code AND NOT coalesce(p_sent ? v_code, false);
             wrong := v_code;
             message := CASE WHEN d.type IS NULL THEN format('this product has no attribute "%s"', v_code)
                             ELSE crm.attribute_refusal(d.type, d.label, v_value) END;
             RETURN NEXT;
             RETURN;
         END IF;
-        IF (d.read_only OR d.hidden) AND p_sent ? v_code
-           AND v_ready IS DISTINCT FROM (CASE WHEN p_fresh THEN d.default_value ELSE p_old -> v_code END) THEN
-            wrong := v_code;
-            message := format('%s is read-only', d.label);
-            RETURN NEXT;
-            RETURN;
-        END IF;
         attributes := attributes || jsonb_build_object(v_code, v_ready);
     END LOOP;
     FOR d IN SELECT * FROM jsonb_to_recordset(p_attributes) AS x (code text, label text, default_value jsonb, required boolean, hidden boolean) LOOP
-        -- Умолчание убрали нарочно: в запросе пустое значение.
-        IF p_fill AND d.default_value IS NOT NULL AND NOT p_new ? d.code THEN
+        -- Пустое значение в запросе — умолчание убрали нарочно.
+        IF p_fresh AND d.default_value IS NOT NULL AND (NOT p_new ? d.code OR d.code = ANY (v_left)) THEN
             attributes := attributes || jsonb_build_object(d.code, d.default_value);
         END IF;
         IF d.required AND NOT d.hidden AND NOT attributes ? d.code THEN
@@ -199,19 +230,56 @@ LANGUAGE sql STABLE AS $$ SELECT CASE WHEN pg_input_is_valid(p_values ->> p_code
 -- Что нельзя сохранить в самих объектах
 -- ---------------------------------------------------------------------------
 
+-- Тексты внутри JSON как есть: в записи самого JSON перевод строки в формуле — это \n, и слово за ним не найти.
+CREATE FUNCTION crm.json_words(p_value jsonb) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT concat_ws(E'\n', p_value::text, string_agg(v #>> '{}', E'\n')) FROM jsonb_path_query(p_value, '$.**') v WHERE jsonb_typeof(v) = 'string'
+$$;
+
 -- Кто называет attr.<code>.
 CREATE FUNCTION crm.attribute_users(p_code text) RETURNS text[]
 LANGUAGE sql STABLE AS $$
     SELECT coalesce(array_agg(u.name ORDER BY u.name), '{}')
-      FROM (SELECT format('price rule "%s"', label) AS name, condition::text || value::text AS body FROM crm.price_rule
-            UNION ALL SELECT format('price procedure "%s"', label), condition::text || steps::text FROM crm.price_procedure
-            UNION ALL SELECT format('validation rule "%s"', label), condition::text FROM crm.validation_rule
-            UNION ALL SELECT format('approval process "%s"', label), condition::text || levels::text FROM crm.approval_process
+      FROM (SELECT format('price rule "%s"', label) AS name, crm.json_words(jsonb_build_array(condition, value)) AS body FROM crm.price_rule
+            UNION ALL SELECT format('price procedure "%s"', label), crm.json_words(jsonb_build_array(condition, steps)) FROM crm.price_procedure
+            UNION ALL SELECT format('validation rule "%s"', label), crm.json_words(condition) FROM crm.validation_rule
+            UNION ALL SELECT format('approval process "%s"', label), crm.json_words(jsonb_build_array(condition, levels)) FROM crm.approval_process
             UNION ALL SELECT format('formula field "%s"', f.label), x.expression
                         FROM crm.formula x JOIN crm.field f ON f.object_rel = x.object_rel AND f.column_name = x.column_name
             UNION ALL SELECT CASE WHEN v.owner_id IS NULL THEN format('list view "%s"', v.label) ELSE 'a personal list view' END,
-                             to_jsonb(v)::text FROM crm.list_view v) u
+                             crm.json_words(to_jsonb(v)) FROM crm.list_view v) u
      WHERE u.body ~ ('\mattr\.' || p_code || '\M')
+$$;
+
+-- Настройку с attr.<code> и удаление самого атрибута сохраняют по очереди: иначе правило осталось бы без атрибута, и ни
+-- одна квота не посчиталась бы.
+CREATE FUNCTION crm.tg_names_attributes() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_codes text[] := ARRAY(SELECT DISTINCT m[1] FROM regexp_matches(
+        crm.json_words(to_jsonb(NEW) - ARRAY['label', 'message', 'description']), '\mattr\.([a-z][a-z0-9_]*)\M', 'g') m);
+    v_gone  text;
+BEGIN
+    IF v_codes = '{}' THEN
+        RETURN NEW;
+    END IF;
+    PERFORM 1 FROM crm.attribute WHERE code = ANY (v_codes) AND NOT is_deleted ORDER BY code FOR SHARE;
+    SELECT code INTO v_gone FROM crm.attribute WHERE code = ANY (v_codes) GROUP BY code HAVING bool_and(is_deleted) LIMIT 1;
+    IF v_gone IS NOT NULL THEN
+        RAISE EXCEPTION 'the attribute "%" is in the Recycle Bin', v_gone USING HINT = 'validation_failed';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DO $$
+DECLARE
+    v_table text;
+BEGIN
+    FOREACH v_table IN ARRAY ARRAY['price_rule', 'price_procedure', 'validation_rule', 'approval_process', 'formula', 'list_view'] LOOP
+        EXECUTE format('CREATE TRIGGER names_attributes BEFORE INSERT OR UPDATE ON crm.%I FOR EACH ROW EXECUTE FUNCTION crm.tg_names_attributes()', v_table);
+    END LOOP;
+END;
 $$;
 
 CREATE FUNCTION crm.tg_attribute() RETURNS trigger
@@ -229,6 +297,18 @@ BEGIN
     END IF;
     IF NEW.type = 'List' AND cardinality(crm.text_lines(NEW.options)) = 0 THEN
         RAISE EXCEPTION 'enter the values, one per line' USING COLUMN = 'options', HINT = 'validation_failed';
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.type = 'List' AND NEW.options IS DISTINCT FROM OLD.options THEN
+        SELECT ARRAY[u.v, p.name] INTO v_users
+          FROM crm.class_attribute c JOIN crm.product_class p ON p.id = c.product_class_id
+         CROSS JOIN LATERAL (SELECT unnest(crm.text_lines(c.allowed_values)) UNION ALL SELECT btrim(c.default_value)) u (v)
+         WHERE c.attribute_id = NEW.id AND NOT c.is_deleted AND u.v <> ''
+           AND NOT EXISTS (SELECT 1 FROM unnest(crm.text_lines(NEW.options)) o WHERE lower(o) = lower(u.v))
+         ORDER BY p.name LIMIT 1;
+        IF FOUND THEN
+            RAISE EXCEPTION 'value "%" is used by product class "%": take it out of the class first', v_users[1], v_users[2]
+                USING COLUMN = 'options', HINT = 'validation_failed';
+        END IF;
     END IF;
     IF TG_OP = 'UPDATE' AND NEW.is_deleted AND NOT OLD.is_deleted THEN
         SELECT array_agg(format('product class "%s"', p.name) ORDER BY p.name) INTO v_users
@@ -252,12 +332,17 @@ DECLARE
     v_options text[];
     v_wrong   text;
 BEGIN
-    SELECT * INTO a FROM crm.attribute WHERE id = NEW.attribute_id;
     IF TG_OP = 'UPDATE' AND NEW.attribute_id <> OLD.attribute_id THEN
         RAISE EXCEPTION 'choose another attribute in a new record' USING COLUMN = 'attribute_id', HINT = 'validation_failed';
     END IF;
-    IF NOT FOUND OR NEW.is_deleted THEN
+    IF NEW.is_deleted THEN
         RETURN NEW;
+    END IF;
+    SELECT * INTO a FROM crm.attribute WHERE id = NEW.attribute_id FOR SHARE;
+    IF NOT FOUND THEN
+        RETURN NEW;
+    ELSIF a.is_deleted THEN
+        RAISE EXCEPTION 'the attribute "%" is in the Recycle Bin: restore it first', a.name USING COLUMN = 'attribute_id', HINT = 'validation_failed';
     END IF;
     IF a.type = 'List' THEN
         v_options := crm.text_lines(a.options);

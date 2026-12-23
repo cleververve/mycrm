@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
+use crate::attributes;
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::meta::{self, ObjectMeta, load_object, quote_ident};
@@ -461,7 +462,13 @@ impl Access {
     }
 
     fn redact(&self, object: &str, mut error: ApiError, keep_field: bool) -> ApiError {
-        let hidden = |field: &Option<String>| field.as_deref().is_some_and(|f| self.field_hidden(object, f));
+        // `attr.ram` закрывает право на всё поле с атрибутами.
+        let hidden = |field: &Option<String>| {
+            field.as_deref().is_some_and(|f| {
+                let attribute = f.split_once('.').is_some_and(|(step, _)| step == attributes::ATTR);
+                self.field_hidden(object, if attribute { attributes::FIELD } else { f })
+            })
+        };
         // Текст серверной ошибки подписывает поле и может приводить его значение, поэтому
         // у убранного поля заменяется общим; текст администратора остаётся.
         let generic = |code: &str| {

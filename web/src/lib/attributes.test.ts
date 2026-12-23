@@ -6,7 +6,9 @@ import { calculatedLines, linesRequest, newLine } from './quoteLines';
 
 describe('attribute values of a line', () => {
   it('compares numbers by value and text as it is', () => {
-    expect(sameAttribute('2,50', '2.5')).toBe(true);
+    expect(sameAttribute('2,50', 2.5)).toBe(true);
+    expect(sameAttribute('1.10', '1.1')).toBe(false);
+    expect(sameAttribute('007', '7')).toBe(false);
     expect(sameAttribute('', undefined)).toBe(true);
     expect(sameAttribute('0', '')).toBe(false);
     expect(sameAttribute('Red', 'red')).toBe(false);
@@ -14,9 +16,10 @@ describe('attribute values of a line', () => {
 
   it('sends what changed; a cleared value is null', () => {
     const loaded = attributeDraft({ ram: '32', seats: 5, rush: true });
-    expect(loaded).toEqual({ ram: '32', seats: '5', rush: 'true' });
+    expect(loaded).toEqual({ ram: '32', seats: 5, rush: 'true' });
     expect(attributeChanges({ ...loaded, seats: '5.0', ram: '' }, loaded)).toEqual({ ram: null });
     expect(attributeChanges(loaded, loaded)).toEqual({});
+    expect(attributeChanges({ v: '1.10' }, { v: '1.1' })).toEqual({ v: '1.10' });
   });
 
   it('sends a cleared default of a new line', () => {
@@ -27,6 +30,7 @@ describe('attribute values of a line', () => {
 
   it('puts the changes of the user over fresh values', () => {
     expect(rebaseAttributes({ ram: '64', color: 'Red' }, { ram: '16', color: 'Red' }, { ram: '32', color: 'Blue' })).toEqual({ ram: '64', color: 'Blue' });
+    expect(rebaseAttributes({ v: '1.10' }, { v: '1.1' }, { v: '1.1' })).toEqual({ v: '1.10' });
   });
 
   it('writes values and exceptions as text', () => {
