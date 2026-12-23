@@ -374,9 +374,10 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const showDiscount = readable('discount_percent') || readable('discount_amount');
   const columns = 4 + Number(showStart) + Number(showTerm) + Number(readable('list_price')) + Number(showDiscount) + Number(readable('unit_price')) + Number(showMargin);
 
+  /** Закрытой роли маржи в ответе нет вовсе: это не «себестоимость неизвестна». */
   const marginCell = (record: RecordData | null | undefined, className = 'number') => (
     <td className={className}>
-      {record?.margin == null ? record && <span className="hint">Cost unknown</span> : money(record.margin)}
+      {record?.margin == null ? record?.margin === null && <span className="hint">Cost unknown</span> : money(record.margin)}
       {record?.margin_percent != null && <div className="hint">{`${Number(record.margin_percent)}%`}</div>}
     </td>
   );

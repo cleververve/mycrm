@@ -20854,3 +20854,202 @@ async fn a_contracted_price_has_tiers(db: PgPool) {
     let back = calculated(&u, &quote, json!({ "quote": { "account_id": acme } })).await;
     assert_eq!(prices(&back), ["10.0 x 750.0 = 7500.0", "1.0 x 750.0 = 750.0"]);
 }
+
+/// Подписки, купленные строками квоты: их Id в порядке строк.
+async fn bought_as(u: &Users, answer: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in answer["lines"].as_array().unwrap() {
+        ids.push(subscription_with(u, "quote_line_id", &line["id"]).await["id"].as_str().unwrap().to_string());
+    }
+    ids
+}
+
+/// Квота о нескольких подписках: её Id и строки.
+async fn about_all(u: &Users, deal: &str, ids: &[String], kind: &str) -> (String, Value) {
+    let mut body = json!({ "subscriptions": ids, "kind": kind, "opportunity_id": deal });
+    if kind == "change" {
+        body["start_date"] = json!("2027-01-01");
+    }
+    let quote = u.ok("root", "POST", "subscriptions/quote", Some(body)).await["id"].as_str().unwrap().to_string();
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "is_primary": true }))).await;
+    let read = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    (quote, read)
+}
+
+fn changes(answer: &Value) -> Vec<String> {
+    answer["lines"].as_array().unwrap().iter().map(change).collect()
+}
+
+/// База поддержки — то, что у клиента есть сейчас, а не то, что было при её покупке.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_derived_subscription_sees_what_its_sources_became(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "account_id": account }))).await;
+    let class = software(&u, &s).await;
+    let entry = priced_as(&u, &s, "Support", support(&class)).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let ids = bought_as(&u, &accept_with(&u, &quote, json!([year(&s.seat, 1), year(&entry, 1)])).await).await;
+    // Места докупили без поддержки — продление и изменение это видят.
+    let (quote, read) = about_all(&u, &s.deal, &ids[..1], "change").await;
+    accept_with(&u, &quote, json!([{ "id": read["lines"][0]["id"], "quantity": 10 }])).await;
+    let (_, line) = about(&u, &ids[1], "renew", Value::Null).await;
+    assert_eq!(change(&line), "Renewal: 1.0 x 2000.0 = 2000.0");
+    let (_, read) = about_all(&u, &s.deal, &ids, "renew").await;
+    assert_eq!(changes(&read), ["Renewal: 10.0 x 1000.0 = 10000.0", "Renewal: 1.0 x 2000.0 = 2000.0"]);
+    let (quote, read) = about_all(&u, &s.deal, &ids, "change").await;
+    assert_eq!(changes(&read), ["No change: 10.0 x 1000.0 = 0.0", "New terms: 1.0 x 2000.0 = 1800.0"]);
+    // Вернули места: цена — от оставшегося. Не осталось ничего — ошибка, а не ноль.
+    let back = calculated(&u, &quote, json!({ "lines": [{ "id": read["lines"][0]["id"], "quantity": 1 }] })).await;
+    assert_eq!(changes(&back), ["Decrease: 1.0 x 1000.0 = -9000.0", "No change: 1.0 x 200.0 = 0.0"]);
+    let none = calculated(&u, &quote, json!({ "lines": [{ "id": read["lines"][0]["id"], "quantity": 0 }] })).await;
+    assert!(none["lines"][1]["price_error"].is_string(), "{none}");
+    let both = json!({ "lines": [{ "id": read["lines"][1]["id"], "quantity": 0 }] });
+    assert_eq!(calculated(&u, &quote, both).await["lines"][1]["price_error"], Value::Null);
+
+    // Копия берёт процент от своих строк, а не от строк исходной.
+    let quote = new_quote(&u, &s.deal, true).await;
+    calculated(&u, &quote, json!({ "lines": [year(&s.seat, 2), year(&entry, 1)] })).await;
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    u.ok("root", "PATCH", &format!("records/quote/{copy}"), Some(json!({ "is_primary": true }))).await;
+    let ids = bought_as(&u, &accept_with(&u, &copy, json!([])).await).await;
+    let known: Vec<String> = sqlx::query_scalar("SELECT unnest(sources) FROM crm.subscription_base WHERE subscription_id = $1")
+        .bind(&ids[1]).fetch_all(&db).await.unwrap();
+    assert_eq!(known, [ids[0].clone()]);
+}
+
+/// Процедура «по новой цене только добавленное»: у поддержки единицы прежние, а цена у них другая.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_moved_base_reprices_the_same_units(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "account_id": account }))).await;
+    let class = software(&u, &s).await;
+    let entry = priced_as(&u, &s, "Support", support(&class)).await;
+    let steps = json!([{ "kind": "price", "from": ["contracted", "list"] }, { "kind": "manual_discount" }, { "kind": "amendment", "mode": "added_only" }, { "kind": "term" }]);
+    add_procedure(&u, "Added", json!({ "steps": steps })).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let ids = bought_as(&u, &accept_with(&u, &quote, json!([year(&s.seat, 10), year(&entry, 1)])).await).await;
+    for (quantity, seats, support) in [(20, "Increase: 20.0 x 1000.0 = 10000.0", "New terms: 1.0 x 4000.0 = 2000.0"), (5, "Decrease: 5.0 x 1000.0 = -15000.0", "New terms: 1.0 x 1000.0 = -3000.0")] {
+        let (quote, read) = about_all(&u, &s.deal, &ids, "change").await;
+        let done = accept_with(&u, &quote, json!([{ "id": read["lines"][0]["id"], "quantity": quantity }])).await;
+        assert_eq!(changes(&done), [seats, support]);
+    }
+}
+
+/// Подписку купили по обычной цене, потом цену сменили на процент: оставить и отменить её можно и одну.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_subscription_outlives_its_fixed_price(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let class = software(&u, &s).await;
+    let old = priced_as(&u, &s, "Support", json!({ "unit_price": 300, "selling_model": "Term", "billing_period": "Year" })).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let ids = bought_as(&u, &accept_with(&u, &quote, json!([year(&old, 1)])).await).await;
+    let (yesterday, today): (String, String) =
+        sqlx::query_as("SELECT (crm.local_date(now()) - 1)::text, crm.local_date(now())::text").fetch_one(&db).await.unwrap();
+    let price = u.ok("root", "PATCH", &format!("records/pricebook_entry/{old}"), Some(json!({ "valid_to": yesterday }))).await;
+    let mut body = support(&class);
+    for (key, value) in [("pricebook_id", &price["pricebook_id"]), ("product_id", &price["product_id"]), ("unit_price", &json!(0)), ("valid_from", &json!(today))] {
+        body[key] = value.clone();
+    }
+    u.create("root", "pricebook_entry", body).await;
+    let (_, line) = about(&u, &ids[0], "change", json!("2027-01-01")).await;
+    assert_eq!((change(&line).as_str(), &line["price_error"]), ("No change: 1.0 x 300.0 = 0.0", &Value::Null));
+    let (_, line) = about(&u, &ids[0], "renew", Value::Null).await;
+    assert!(line["price_error"].is_string(), "{line}");
+    let (quote, line) = about(&u, &ids[0], "cancel", json!("2027-01-01")).await;
+    assert_eq!((change(&line).as_str(), &line["price_error"]), ("Cancellation: 0.0 x 300.0 = -300.0", &Value::Null));
+    accept_with(&u, &quote, json!([])).await;
+}
+
+/// Затрата за период — на весь срок: у входящего в цену бандла и при процедуре без шага срока.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_cost_covers_the_whole_term(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "account_id": account }))).await;
+    let kit = priced_as(&u, &s, "Kit", json!({ "unit_price": 1000, "selling_model": "Term", "billing_period": "Year" })).await;
+    let part = priced_as(&u, &s, "Part", json!({ "unit_price": 100, "selling_model": "Term", "billing_period": "Year" })).await;
+    let (kit_product, part_product) = (product_of(&u, &kit).await, product_of(&u, &part).await);
+    u.ok("root", "PATCH", &format!("records/product/{part_product}"), Some(json!({ "unit_cost": 10, "cost_currency": "EUR", "cost_period": "Month" }))).await;
+    u.create("root", "bundle_component", json!({ "product_id": kit_product, "component_id": part_product, "quantity": 1, "is_required": true, "is_default": true, "is_included": true })).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let three = json!([{ "pricebook_entry_id": kit, "quantity": 1, "term": 3, "start_date": "2027-01-01" }]);
+    let bought = accept_with(&u, &quote, three).await;
+    let part_of = |answer: &Value| answer["lines"].as_array().unwrap().iter().find(|line| line["is_included"] == true).unwrap().clone();
+    assert_eq!(part_of(&bought)["total_cost"], json!(360.0));
+    // Второй бандл, когда осталось два года из трёх.
+    let ids = [subscription_with(&u, "quote_line_id", &bought["lines"][0]["id"]).await["id"].as_str().unwrap().to_string()];
+    let (quote, line) = about(&u, &ids[0], "change", json!("2028-01-01")).await;
+    let two = calculated(&u, &quote, json!({ "lines": [{ "id": line["id"], "quantity": 2 }] })).await;
+    assert_eq!(part_of(&two)["total_cost"], json!(240.0));
+
+    add_procedure(&u, "No term", json!({ "steps": [{ "kind": "price", "from": ["list"] }] })).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let made = calculated(&u, &quote, json!({ "lines": [{ "pricebook_entry_id": part, "quantity": 1, "term": 3 }] })).await;
+    assert_eq!(made["lines"][0]["total_cost"], json!(360.0), "{}", made["lines"][0]);
+}
+
+/// Закрытые процент и база не видны и в объяснении; в сделку мимо квоты такая цена не попадает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_derived_price_stays_in_quotes_and_hides_its_percent(db: PgPool) {
+    let u = Users::new(&db, &["root", "eve"]).await;
+    let s = shop(&u).await;
+    let class = software(&u, &s).await;
+    let entry = priced_as(&u, &s, "Support", support(&class)).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let made = calculated(&u, &quote, json!({ "lines": [{ "pricebook_entry_id": s.seat, "quantity": 5 }, { "pricebook_entry_id": entry, "quantity": 1 }] })).await;
+    let id = made["lines"][1]["id"].as_str().unwrap();
+    assert_eq!(made["pricing"][id][0]["percent"], json!("20"), "{}", made["pricing"]);
+    let read = json!({ "read": true });
+    let role = role_with(&u, "Sales", json!({ "opportunity": { "read": true, "view_all": true }, "quote": read, "quote_line": read, "product": read, "pricebook_entry": read, "pricebook": { "read": true, "view_all": true } })).await;
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["eve"]), Some(json!({ "role_id": role }))).await;
+    let path = format!("quotes/{quote}/lines");
+    assert!(u.ok("eve", "GET", &path, None).await["pricing"][id].is_array());
+    for hidden in ["derived_percent", "derived_base"] {
+        set_fields(&u, &role, "quote_line", json!({ "derived_percent": "read", "derived_base": "read" })).await;
+        set_fields(&u, &role, "quote_line", json!({ hidden: "none" })).await;
+        let seen = u.ok("eve", "GET", &path, None).await;
+        assert!(seen["pricing"].get(id).is_none(), "{hidden}: {}", seen["pricing"]);
+        assert!(seen["pricing"][made["lines"][0]["id"].as_str().unwrap()].is_array());
+    }
+
+    let product = |entry: &str| json!({ "opportunity_id": s.deal, "pricebook_entry_id": entry, "quantity": 1 });
+    let deal = u.create("root", "opportunity", json!({ "name": "Bare", "close_date": "2027-01-01", "stage": "Prospecting", "pricebook_id": made["quote"]["pricebook_id"] })).await;
+    let mut body = product(&entry);
+    body["opportunity_id"] = json!(deal);
+    let (status, refused) = u.call("root", "POST", "records/opportunity_product", Some(body.clone())).await;
+    assert_eq!((status, &refused["error"]["field"]), (StatusCode::BAD_REQUEST, &json!("pricebook_entry_id")), "{refused}");
+    body["pricebook_entry_id"] = json!(s.setup);
+    u.create("root", "opportunity_product", body).await;
+}
+
+/// Цена клиента показана такой, какой посчитана; продукт с ней насовсем не удалить.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_contracted_discount_is_shown_as_calculated(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "account_id": account }))).await;
+    let month = priced_as(&u, &s, "Monthly", json!({ "unit_price": 33.33, "selling_model": "Term", "billing_period": "Month" })).await;
+    let product = product_of(&u, &month).await;
+    u.create("root", "contracted_price", json!({ "account_id": account, "selling_model": "Term", "billing_period": "Month", "currency": "EUR", "product_id": product, "discount_percent": 5 })).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let made = calculated(&u, &quote, json!({ "lines": [{ "pricebook_entry_id": month, "quantity": 1000, "term": 12 }] })).await;
+    let line = &made["lines"][0];
+    assert_eq!([&line["contracted_price"], &line["unit_price"], &line["total_price"]], [&json!(31.6635), &json!(31.6635), &json!(379962.0)]);
+    assert_eq!(calculated(&u, &quote, json!({})).await["lines"], made["lines"]);
+
+    let old = u.create("root", "product", json!({ "name": "Old" })).await;
+    let class = u.create("root", "product_class", json!({ "name": "Old class" })).await;
+    for (object, id) in [("product", old), ("product_class", class)] {
+        u.create("root", "contracted_price", json!({ "account_id": account, format!("{object}_id"): id, "currency": "EUR", "unit_price": 5 })).await;
+        u.ok("root", "DELETE", &format!("records/{object}/{id}"), None).await;
+        let (status, refused) = u.call("root", "DELETE", &format!("records/{object}/{id}?permanent=true"), None).await;
+        assert_eq!((status, &refused["error"]["code"]), (StatusCode::CONFLICT, &json!("record_in_use")), "{refused}");
+    }
+}

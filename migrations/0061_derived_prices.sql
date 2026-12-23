@@ -21,6 +21,26 @@ BEGIN
 END;
 $$;
 
+-- Раньше правило могло читать среднюю скидку и чистые суммы; теперь это отказ (circular_rule): каждый расчёт давал бы новую цену.
+DO $$
+DECLARE
+    v_rules text;
+BEGIN
+    SELECT string_agg(r.name, ', ' ORDER BY r.name) INTO v_rules FROM (
+        SELECT format('price rule "%s"', p.label) AS name, array_agg(f.used_rel) AS rels, array_agg(f.used_column) AS columns
+          FROM crm.price_rule p JOIN crm.price_rule_field f ON f.rule_id = p.id GROUP BY p.id
+        UNION ALL
+        SELECT format('price procedure "%s"', p.label), array_agg(f.used_rel), array_agg(f.used_column)
+          FROM crm.price_procedure p JOIN crm.price_procedure_field f ON f.procedure_id = p.id GROUP BY p.id) r
+     WHERE EXISTS (SELECT 1 FROM crm.fields_behind(r.rels, r.columns) b
+                    WHERE (b.used_rel = 'crm.quote_line'::regclass AND b.used_column IN ('net_discount', 'list_amount', 'net_amount', 'problem_count'))
+                       OR (b.used_rel = 'crm.quote'::regclass AND b.used_column = 'average_discount'));
+    IF v_rules IS NOT NULL THEN
+        RAISE EXCEPTION 'these read what the calculation itself sets (discounts, net amounts, problems of a quote): %; change or delete them, then update', v_rules;
+    END IF;
+END;
+$$;
+
 -- ---------------------------------------------------------------------------
 -- Цена прайс-листа: процент от чистых цен других строк
 -- ---------------------------------------------------------------------------
@@ -86,6 +106,23 @@ CREATE TRIGGER quoted_model AFTER UPDATE ON crm.pricebook_entry
                                             NEW.derived_product_id, NEW.derived_class_id))
     EXECUTE FUNCTION crm.tg_pricebook_entry_model();
 
+-- В сделке без квоты процент брать не от чего: продукт молча стоил бы ноль.
+CREATE FUNCTION crm.tg_derived_in_quote() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM crm.pricebook_entry WHERE id = NEW.pricebook_entry_id AND derived_percent IS NOT NULL) THEN
+        RAISE EXCEPTION 'this price is a percent of other lines of a quote: add the product to a quote of this opportunity'
+            USING COLUMN = 'pricebook_entry_id', HINT = 'validation_failed';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER derived_in_quote_ins BEFORE INSERT ON crm.opportunity_product
+    FOR EACH ROW WHEN (NEW.quote_line_id IS NULL) EXECUTE FUNCTION crm.tg_derived_in_quote();
+CREATE TRIGGER derived_in_quote_upd BEFORE UPDATE ON crm.opportunity_product
+    FOR EACH ROW WHEN (NEW.quote_line_id IS NULL AND NEW.pricebook_entry_id IS DISTINCT FROM OLD.pricebook_entry_id)
+    EXECUTE FUNCTION crm.tg_derived_in_quote();
+
 -- Ссылка, очищенная вместе с записью, превратила бы «20 % от софта» в «20 % от всей квоты».
 CREATE FUNCTION crm.tg_derived_price_target() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -112,7 +149,10 @@ CREATE TRIGGER derived_price_target BEFORE UPDATE ON crm.product_class
 SELECT crm.add_field('crm.contracted_price', 'product_class_id', 'lookup',  'Product Class', p_parent => 'crm.product_class');
 SELECT crm.add_field('crm.contracted_price', 'discount_percent', 'decimal', 'Discount From List (%)', p_precision => 5, p_scale => 2);
 SELECT crm.add_field('crm.contracted_price', 'quantity_from',    'decimal', 'Quantity From', p_precision => 12, p_scale => 2);
+-- Заполнение, а не правка: авторы и даты цен прежние.
+SET LOCAL crm.system_update = 'on';
 UPDATE crm.contracted_price SET quantity_from = 0;
+SET LOCAL crm.system_update = 'off';
 ALTER TABLE crm.contracted_price
     ALTER COLUMN product_id DROP NOT NULL,
     ALTER COLUMN unit_price DROP NOT NULL,
@@ -136,7 +176,10 @@ CREATE FUNCTION crm.tg_contracted_price() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     NEW.quantity_from := coalesce(NEW.quantity_from, 0);
-    IF num_nonnulls(NEW.product_id, NEW.product_class_id) <> 1 THEN
+    IF TG_OP = 'UPDATE' AND pg_trigger_depth() > 1 AND num_nonnulls(NEW.product_id, NEW.product_class_id) = 0 THEN
+        -- Продукт или класс удаляют окончательно: база очищает ссылку на него.
+        RAISE not_null_violation USING MESSAGE = 'a contracted price cannot do without its product', COLUMN = 'product_id';
+    ELSIF num_nonnulls(NEW.product_id, NEW.product_class_id) <> 1 THEN
         RAISE EXCEPTION 'choose a product or a product class, one of them'
             USING COLUMN = CASE WHEN NEW.product_id IS NULL THEN 'product_id' ELSE 'product_class_id' END, HINT = 'validation_failed';
     ELSIF num_nonnulls(NEW.unit_price, NEW.discount_percent) <> 1 THEN
@@ -204,6 +247,69 @@ SELECT crm.add_field('crm.quote_line', 'margin',              'decimal',  'Margi
 SELECT crm.add_field('crm.quote_line', 'margin_percent',      'decimal',  'Margin (%)', p_precision => 12, p_scale => 2);
 SELECT crm.add_field('crm.quote_line', 'cost_missing',        'integer',  'Cost Unknown');
 SELECT crm.add_field('crm.subscription', 'derived_base',      'decimal',  'Net of Other Lines', p_precision => 24, p_scale => 6);
+
+-- Скидка от 33,33 — уже не копейки, а на тысяче мест это рубли: показать надо ту цену, по которой считали.
+-- Точность стандартного поля alter_field не меняет.
+UPDATE crm.field SET is_custom = true WHERE object_rel = 'crm.quote_line'::regclass AND column_name = 'contracted_price';
+SELECT crm.alter_field('crm.quote_line', 'contracted_price', p_precision => 24, p_scale => 6);
+UPDATE crm.field SET is_custom = false WHERE object_rel = 'crm.quote_line'::regclass AND column_name = 'contracted_price';
+
+-- Из чего сложена база подписки: разовое — суммой, остальное — подписками, чьё состояние меняется без неё.
+CREATE TABLE crm.subscription_base (
+    subscription_id crm.record_id PRIMARY KEY REFERENCES crm.subscription (id) ON DELETE CASCADE,
+    fixed           numeric NOT NULL,
+    sources         text[]  NOT NULL
+);
+COMMENT ON TABLE crm.subscription_base IS 'От чего берёт процент подписка с производной ценой; пишет принятие квоты.';
+
+-- То же у строки квоты: {"fixed", "lines": [Id строк], "kept": [Id подписок, которых в квоте нет]}.
+ALTER TABLE crm.quote_line_pricing ADD COLUMN sources jsonb;
+
+-- База подписки сейчас: {"fixed", "sources": [{"id", "latest", "total", "months", "active"}]}. Продлению нужны уже продлённые
+-- источники, изменению — те, что действуют сейчас.
+CREATE FUNCTION crm.subscription_sources(p_subscription text, p_renewal boolean) RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE chain AS (
+        SELECT x.id COLLATE "C" AS source, x.id COLLATE "C" AS current, 0 AS step
+          FROM crm.subscription_base b CROSS JOIN LATERAL unnest(b.sources) AS x (id) WHERE b.subscription_id = p_subscription
+        UNION ALL
+        SELECT c.source, n.id::text, c.step + 1 FROM chain c JOIN crm.subscription n ON n.renewed_from_id = c.current AND NOT n.is_deleted
+         WHERE p_renewal AND c.step < 100)
+    SELECT jsonb_build_object('fixed', b.fixed::text, 'sources', coalesce(
+               (SELECT jsonb_agg(jsonb_build_object('id', l.source, 'latest', l.current, 'months', crm.period_months(s.billing_period),
+                                                    'active', s.status = 'Active',
+                                                    'total', CASE WHEN s.status = 'Active' THEN h.period_total ELSE 0 END::text) ORDER BY l.source)
+                  FROM (SELECT DISTINCT ON (source) source, current FROM chain ORDER BY source, step DESC) l
+                  JOIN crm.subscription s ON s.id = l.current AND NOT s.is_deleted
+                 CROSS JOIN LATERAL (SELECT period_total FROM crm.subscription_change WHERE subscription_id = s.id ORDER BY version DESC LIMIT 1) h),
+               '[]'))
+      FROM crm.subscription_base b WHERE b.subscription_id = p_subscription
+$$;
+
+-- Подписка, которую строка создала или меняет.
+CREATE FUNCTION crm.line_subscription(l crm.quote_line) RETURNS text
+LANGUAGE sql STABLE AS $$
+    SELECT CASE WHEN l.subscription_id IS NOT NULL AND NOT l.is_renewal THEN l.subscription_id::text
+                ELSE (SELECT id::text FROM crm.subscription WHERE quote_line_id = l.id AND NOT is_deleted) END
+$$;
+
+-- Копия квоты: процент берётся от её собственных строк. p_lines — {"Id прежней строки": "Id новой"}.
+CREATE FUNCTION crm.carry_sources(p_lines jsonb) RETURNS void
+LANGUAGE sql AS $$
+    UPDATE crm.quote_line_pricing p
+       SET sources = jsonb_set(p.sources, '{lines}', coalesce((SELECT jsonb_agg(coalesce(p_lines ->> id, id) ORDER BY coalesce(p_lines ->> id, id))
+                                                                 FROM jsonb_array_elements_text(p.sources -> 'lines') id), '[]'))
+     WHERE p.sources IS NOT NULL AND p.line_id IN (SELECT value FROM jsonb_each_text(p_lines))
+$$;
+
+-- 0046 + источники производной цены.
+CREATE OR REPLACE FUNCTION crm.save_line_steps(p_steps jsonb) RETURNS void
+LANGUAGE sql AS $$
+    INSERT INTO crm.quote_line_pricing (line_id, steps, period_total, sources)
+    SELECT x.id, x.steps, x.period_total, nullif(x.sources, 'null')
+      FROM jsonb_to_recordset(p_steps) AS x (id text, steps jsonb, period_total numeric, sources jsonb)
+        ON CONFLICT (line_id) DO UPDATE SET steps = excluded.steps, period_total = excluded.period_total, sources = excluded.sources
+$$;
 
 -- 0047 + маржа.
 CREATE OR REPLACE FUNCTION crm.tg_quote_line_net() RETURNS trigger
@@ -326,7 +432,7 @@ BEGIN
                unit_cost = CASE WHEN x.sold THEN x.unit_cost ELSE l.unit_cost END,
                cost_period = CASE WHEN x.sold THEN x.cost_period ELSE l.cost_period END
           FROM (SELECT c.id, t.quantity, d.term, d.start_date, d.end_date, crm.is_on_sale(e) AS sold, e.unit_price, e.derived_percent,
-                       coalesce(a.unit_price, round(e.unit_price * (1 - a.discount_percent / 100), 2)) AS contracted,
+                       coalesce(a.unit_price, round(e.unit_price * (1 - a.discount_percent / 100), 6)) AS contracted,
                        a.discount_percent AS discount, k.unit_cost, k.cost_period
                   FROM crm.quote_line c
                   JOIN crm.quote_line p ON p.id = c.parent_line_id
@@ -463,6 +569,18 @@ BEGIN
         VALUES (v_id, CASE WHEN s.id IS NULL OR l.is_renewal THEN 1 ELSE s.version + 1 END, l.id, v_start, l.quantity,
                 l.unit_price, l.exact_total, l.total_price);
     END LOOP;
+    -- Строки уже стали подписками: отсюда производные знают, за чьим состоянием следить.
+    INSERT INTO crm.subscription_base (subscription_id, fixed, sources)
+    SELECT o.id, (p.sources ->> 'fixed')::numeric,
+           ARRAY(SELECT DISTINCT u.id FROM (
+                     SELECT crm.line_subscription(w) FROM crm.quote_line w
+                      WHERE w.id IN (SELECT jsonb_array_elements_text(p.sources -> 'lines'))
+                     UNION ALL SELECT jsonb_array_elements_text(p.sources -> 'kept')) AS u (id)
+                  WHERE u.id IS NOT NULL ORDER BY u.id)
+      FROM crm.quote_line x JOIN crm.quote_line_pricing p ON p.line_id = x.id
+     CROSS JOIN LATERAL (SELECT crm.line_subscription(x)) AS o (id)
+     WHERE x.quote_id = p_quote AND NOT x.is_deleted AND x.selling_model <> 'One-time' AND p.sources IS NOT NULL AND o.id IS NOT NULL
+        ON CONFLICT (subscription_id) DO UPDATE SET fixed = excluded.fixed, sources = excluded.sources;
     UPDATE crm.quote SET accepted_date = now() WHERE id = p_quote;
 END;
 $$;

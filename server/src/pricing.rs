@@ -165,7 +165,21 @@ pub async fn applicable(
     lines: &str,
     rules: &[Rule],
 ) -> Result<Vec<Vec<Applied>>, ApiError> {
-    check_ids(lines)?;
+    applicable_to(conn, run, obj, fields, lines, rules, None).await
+}
+
+/// То же, но ответ нужен только строкам с номерами `wanted`: у остальных он пуст, а в суммах и условиях о составе
+/// участвуют все.
+pub async fn applicable_to(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    fields: &LineFields<'_>,
+    lines: &str,
+    rules: &[Rule],
+    wanted: Option<&Vec<usize>>,
+) -> Result<Vec<Vec<Applied>>, ApiError> {
+    let count = check_ids(lines)?;
     let access = run.system_access(conn).await?;
     let time_zone = known_zone(conn, &run.time_zone).await?;
     let mut source = Source::new(obj, &access).over("line").deep();
@@ -220,6 +234,11 @@ pub async fn applicable(
             " JOIN total \"$total\" ON \"$total\".n = t.\"$n\"".to_string(),
         )
     };
+    // Номера строк — свои числа, а не данные запроса.
+    let only = wanted.map_or(String::new(), |wanted| {
+        let numbers: Vec<String> = wanted.iter().map(|n| (n + 1).to_string()).collect();
+        format!(" WHERE t.\"$n\" = ANY (ARRAY[{}]::bigint[])", numbers.join(", "))
+    });
     let of_product = |own: &str| {
         format!("CASE WHEN {product} IS NULL THEN {own} ELSE sum({own}) OVER (PARTITION BY {document}, {product}) END::numeric")
     };
@@ -230,7 +249,7 @@ pub async fn applicable(
                          ({amount})::numeric AS \"$amount\", ({months})::numeric AS \"$months\",
                          {} AS \"$product_quantity\", {} AS \"$product_amount\"
                     FROM given g){}{total}
-         SELECT t.\"$n\", ARRAY[{}]::text[] FROM {from}{joined} ORDER BY t.\"$n\"",
+         SELECT t.\"$n\", ARRAY[{}]::text[] FROM {from}{joined}{only} ORDER BY t.\"$n\"",
         source::unsaved_rows(conn, obj).await?,
         of_product(quantity),
         of_product(amount),
@@ -246,18 +265,19 @@ pub async fn applicable(
         let error = ApiError::from(e);
         ApiError { message: format!("price rules: {}", error.message), ..error }
     })?;
-    rows.into_iter()
-        .map(|(_, found)| {
-            let found = found.into_iter().zip(rules).enumerate();
-            found
-                .filter_map(|(rule, (value, r))| value.map(|v| r.amount(&v).map(|amount| Applied { rule, amount })))
-                .collect()
-        })
-        .collect()
+    let mut applied = vec![Vec::new(); count];
+    for (n, found) in rows {
+        let found = found.into_iter().zip(rules).enumerate();
+        applied[n as usize - 1] = found
+            .filter_map(|(rule, (value, r))| value.map(|v| r.amount(&v).map(|amount| Applied { rule, amount })))
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(applied)
 }
 
 /// Повтор Id сделал бы строку-родителя двумя: ответ разошёлся бы со строками.
-fn check_ids(lines: &str) -> Result<(), ApiError> {
+/// Ответ — сколько строк.
+fn check_ids(lines: &str) -> Result<usize, ApiError> {
     #[derive(serde::Deserialize)]
     struct Line<'a> {
         #[serde(borrow, default)]
@@ -271,7 +291,7 @@ fn check_ids(lines: &str) -> Result<(), ApiError> {
             return Err(crate::batch::duplicate_id(first, index));
         }
     }
-    Ok(())
+    Ok(lines.len())
 }
 
 impl Rule {

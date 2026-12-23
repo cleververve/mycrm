@@ -73,6 +73,8 @@ pub struct LinePrice {
     pub steps: Value,
     /// Количество × цена за период, до округления: по этой сумме подписку потом меняют.
     pub period_total: String,
+    /// Из чего сложена база производной цены (`crm.quote_line_pricing.sources`).
+    pub sources: Option<Value>,
     /// Квота, которую эта строка заставила пересчитать целиком ([`settle`]). Нет — цена взята готовой (копия
     /// квоты) или посчитана вместе с другими правками.
     pub touched: Option<String>,
@@ -137,13 +139,20 @@ struct Line {
     derived_scope: Option<String>,
     derived_product: Option<String>,
     derived_class: Option<String>,
-    /// База, от которой посчитана цена подписки.
+    subscription_id: Option<String>,
+    /// База, от которой посчитана цена подписки, и из чего она складывается сейчас (`crm.subscription_sources`).
     prior_base: Option<String>,
+    prior_sources: Option<Value>,
     /// База этого расчёта.
     #[sqlx(default)]
     derived_base: Option<String>,
+    /// База уже не та, от которой посчитана подписка.
+    #[sqlx(default)]
+    moved: bool,
     #[sqlx(default)]
     price_error: Option<String>,
+    /// Из чего сложена база этого расчёта; в запросе — записанное в прошлый раз.
+    sources: Option<Value>,
     product_id: Option<String>,
     class_id: Option<String>,
     /// Верхняя строка бандла; у строки без бандла — она сама, у новой её ещё нет.
@@ -211,7 +220,8 @@ pub async fn price_lines(
             let mut columns = ready.clone();
             let steps = columns.remove("steps").unwrap_or_default();
             let period_total = columns.remove("period_total").and_then(|n| n.as_str().map(str::to_string)).unwrap_or_default();
-            prices[line.n as usize - 1] = Ok(Some(LinePrice { columns, steps, period_total, touched: None }));
+            let sources = columns.remove("sources").filter(|sources| !sources.is_null());
+            prices[line.n as usize - 1] = Ok(Some(LinePrice { columns, steps, period_total, sources, touched: None }));
         }
     }
     lines.retain(|l| l.quote_id.as_ref().is_none_or(|quote| touched.contains(quote)));
@@ -273,11 +283,13 @@ async fn draft_lines(
                     'period_total', coalesce(p.period_total, s.quantity * s.unit_price)::text, 'change_type', s.change_type,
                     'prior_quantity', s.prior_quantity::text, 'prior_price', s.prior_price::text,
                     'prior_version', s.prior_version, 'derived_percent', s.derived_percent::text, 'derived_base', s.derived_base::text,
-                    'contracted_discount', s.contracted_discount::text, 'price_error', s.price_error, 'unit_cost', s.unit_cost::text,
+                    'contracted_discount', s.contracted_discount::text, 'price_error', s.price_error, 'sources', p.sources, 'unit_cost', s.unit_cost::text,
                     'cost_period', s.cost_period, 'total_cost', s.total_cost::text) END AS ready,
                 t.unit_price::text, t.total_price::text, NULL::jsonb AS steps, NULL::jsonb AS stored,
                 h.derived, l.derived_percent::text, e.derived_scope, e.derived_product_id::text AS derived_product,
-                e.derived_class_id::text AS derived_class, b.derived_base::text AS prior_base, e.product_id::text, u.product_class_id::text AS class_id,
+                e.derived_class_id::text AS derived_class, b.derived_base::text AS prior_base, b.id::text AS subscription_id,
+                CASE WHEN h.derived THEN crm.subscription_sources(b.id::text, coalesce(r.is_renewal, false)) END AS prior_sources,
+                NULL::jsonb AS sources, e.product_id::text, u.product_class_id::text AS class_id,
                 coalesce((SELECT coalesce(root_line_id, id) FROM crm.quote_line WHERE id = r.parent_line_id), t.id)::text AS root_id,
                 crm.period_months(e.billing_period) AS months, l.contracted_discount::text,
                 l.unit_cost::text, l.cost_period, crm.period_months(l.cost_period) AS cost_months,
@@ -341,7 +353,7 @@ async fn draft_lines(
           CROSS JOIN LATERAL (
                 -- Скидка клиента действует от прайсовой цены; у производной её ещё нет.
                 SELECT x1.*, CASE WHEN x1.contracted_discount IS NULL THEN x1.agreed
-                                  ELSE round(x1.list_price * (1 - x1.contracted_discount / 100), 2) END AS contracted_price) AS l
+                                  ELSE round(x1.list_price * (1 - x1.contracted_discount / 100), 6) END AS contracted_price) AS l
           ORDER BY 1",
         row("r"),
         row("t"),
@@ -391,7 +403,8 @@ async fn stored_lines(
                     'contracted_discount', t.contracted_discount::text, 'price_error', t.price_error, 'unit_cost', t.unit_cost::text,
                     'cost_period', t.cost_period, 'total_cost', t.total_cost::text) AS stored,
                 z.derived, t.derived_percent::text, e.derived_scope, e.derived_product_id::text AS derived_product,
-                e.derived_class_id::text AS derived_class, b.derived_base::text AS prior_base, t.product_id::text, u.product_class_id::text AS class_id,
+                e.derived_class_id::text AS derived_class, b.derived_base::text AS prior_base, b.id::text AS subscription_id,
+                CASE WHEN z.derived THEN crm.subscription_sources(b.id::text, t.is_renewal) END AS prior_sources, p.sources, t.product_id::text, u.product_class_id::text AS class_id,
                 coalesce(t.root_line_id, t.id)::text AS root_id, crm.period_months(t.billing_period) AS months, c.contracted_discount::text,
                 t.unit_cost::text, t.cost_period, crm.period_months(t.cost_period) AS cost_months,
                 (to_jsonb(t) || jsonb_build_object('contracted_price', c.contracted_price, 'contracted_discount', c.contracted_discount,
@@ -412,7 +425,7 @@ async fn stored_lines(
           CROSS JOIN LATERAL crm.subscription_refusal(b, t.start_date, t.is_renewal, t.prior_version) w
           CROSS JOIN LATERAL (
                 SELECT m.discount, CASE WHEN m.discount IS NULL THEN m.agreed
-                                        WHEN NOT z.derived THEN round(t.list_price * (1 - m.discount / 100), 2) END
+                                        WHEN NOT z.derived THEN round(t.list_price * (1 - m.discount / 100), 6) END
                   FROM (SELECT t.quote_id = ANY ($3) AND NOT t.is_included) AS w (moves)
                   LEFT JOIN LATERAL crm.contracted_price_of(q.account_id, q.currency, t.product_id, t.selling_model, t.billing_period, t.quantity) a
                          ON w.moves
@@ -442,7 +455,7 @@ async fn calculate_lines(
     rules: &price_rules::Active,
     lines: &[Line],
 ) -> Result<Vec<Result<Option<LinePrice>, ApiError>>, ApiError> {
-    let mut found = calculate_wave(conn, run, rules, lines).await?;
+    let mut found = calculate_wave(conn, run, rules, lines, false).await?;
     let quotes: HashSet<&String> = lines.iter().filter(|l| l.derived).filter_map(|l| l.quote_id.as_ref()).collect();
     if quotes.is_empty() {
         return Ok(found);
@@ -465,7 +478,7 @@ async fn calculate_lines(
         }
         second.push(line);
     }
-    let prices = calculate_wave(conn, run, rules, &second).await?;
+    let prices = calculate_wave(conn, run, rules, &second, true).await?;
     for ((i, line), price) in places.into_iter().zip(&second).zip(prices) {
         if line.derived && found[i].is_ok() {
             found[i] = price;
@@ -475,15 +488,16 @@ async fn calculate_lines(
 }
 
 /// Цены строк, прайсовая цена которых известна; у остальных — `None`. Отказ, который дала база, достаётся
-/// строкам своей квоты.
+/// строкам своей квоты. `derived` — правила нужны только производным строкам: остальные лишь складываются в пороги.
 async fn calculate_wave(
     conn: &mut PgConnection,
     run: &mut Run,
     rules: &price_rules::Active,
     lines: &[Line],
+    derived: bool,
 ) -> Result<Vec<Result<Option<LinePrice>, ApiError>>, ApiError> {
     let every: Vec<&Line> = lines.iter().collect();
-    let applied = match applied_to(conn, run, rules, &every).await? {
+    let applied = match applied_to(conn, run, rules, &every, derived).await? {
         Ok(applied) => applied.into_iter().map(Ok).collect(),
         Err(_) => {
             let mut applied: Vec<Result<Vec<Applied>, ApiError>> = lines.iter().map(|_| Ok(Vec::new())).collect();
@@ -493,7 +507,7 @@ async fn calculate_wave(
             }
             for indices in quotes.values() {
                 let group: Vec<&Line> = indices.iter().map(|&i| &lines[i]).collect();
-                match applied_to(conn, run, rules, &group).await? {
+                match applied_to(conn, run, rules, &group, derived).await? {
                     Ok(found) => indices.iter().zip(found).for_each(|(&i, found)| applied[i] = Ok(found)),
                     Err(error) => indices.iter().for_each(|&i| applied[i] = Err(error.clone())),
                 }
@@ -518,6 +532,7 @@ async fn applied_to(
     run: &mut Run,
     rules: &price_rules::Active,
     lines: &[&Line],
+    derived: bool,
 ) -> Result<Result<Vec<Vec<Applied>>, ApiError>, ApiError> {
     if rules.rules.is_empty() || lines.is_empty() {
         return Ok(Ok(vec![Vec::new(); lines.len()]));
@@ -525,8 +540,9 @@ async fn applied_to(
     let records: Vec<&str> = lines.iter().map(|l| l.record.as_str()).collect();
     let obj = load_object(conn, LINE_OBJECT).await?;
     let mut savepoint = conn.begin().await?;
-    let found =
-        pricing::applicable(&mut savepoint, run, &obj, &LINE_FIELDS, &format!("[{}]", records.join(",")), &rules.rules).await;
+    let wanted: Vec<usize> = (0..lines.len()).filter(|&i| !derived || lines[i].derived).collect();
+    let records = format!("[{}]", records.join(","));
+    let found = pricing::applicable_to(&mut savepoint, run, &obj, &LINE_FIELDS, &records, &rules.rules, derived.then_some(&wanted)).await;
     match found {
         Ok(found) => {
             savepoint.commit().await?;
@@ -541,8 +557,8 @@ async fn applied_to(
     }
 }
 
-fn cents(number: Decimal) -> Decimal {
-    number.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
+fn to_places(number: Decimal, places: u32) -> Decimal {
+    number.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero)
 }
 
 fn number(text: &Option<String>) -> Result<Option<Decimal>, ApiError> {
@@ -558,56 +574,85 @@ impl Line {
         ApiError { message: format!("line {name}: {}", error.message), ..error }.without_fields()
     }
 
-    /// Прайсовая цена производной строки: процент от чистых цен `sources`.
+    /// Прайсовая цена производной строки: процент от чистых цен `sources` — строк той же квоты.
     ///
-    /// У строки о подписке база — та, от которой подписку посчитали, плюс разница по строкам квоты: источников,
-    /// которых в квоте нет, изменение не касается.
+    /// У строки о подписке база своя: разовое, от которого её посчитали, нынешнее состояние подписок-источников и
+    /// новые строки квоты. Источник, который квота меняет, берётся таким, каким она его сделает.
     fn derive(&mut self, sources: &[(&Line, Option<&LinePrice>)]) -> Result<(), ApiError> {
         let too_large = || ApiError::bad_request("price_overflow", "the lines this price is a percent of cost too much");
-        let prior = number(&self.prior_base)?;
-        let mut base = prior.unwrap_or_default();
-        let mut found = prior.is_some();
+        let own_months = self.months;
+        let per_period = |amount: Decimal, months: Option<i32>| match (own_months, months) {
+            (Some(own), Some(other)) if own != other => {
+                amount.checked_mul(Decimal::from(own)).and_then(|n| n.checked_div(Decimal::from(other))).ok_or_else(too_large)
+            }
+            _ => Ok(amount),
+        };
+        let renews = |line: &Line| matches!(line.change_type.as_deref(), Some("Renewal" | "Changed renewal"));
+        let mut base = Decimal::ZERO;
+        let mut fixed = Decimal::ZERO;
+        let mut found = false;
+        let (mut lines, mut kept) = (Vec::new(), Vec::new());
+        if let Some(prior) = &self.prior_sources {
+            fixed = number(&prior["fixed"].as_str().map(str::to_string))?.unwrap_or_default();
+            found = !fixed.is_zero();
+            for source in prior["sources"].as_array().into_iter().flatten() {
+                let about = sources.iter().find(|(line, _)| {
+                    line.subscription_id.as_deref().is_some_and(|id| source["id"] == id || source["latest"] == id)
+                        && (renews(self) || !renews(line))
+                });
+                if let Some((line, Some(price))) = about {
+                    base = base.checked_add(per_period(number(&Some(price.period_total.clone()))?.unwrap_or_default(), line.months)?).ok_or_else(too_large)?;
+                    found |= number(&line.quantity)?.is_some_and(|quantity| !quantity.is_zero());
+                    lines.push(line.id.clone());
+                } else {
+                    let total = number(&source["total"].as_str().map(str::to_string))?.unwrap_or_default();
+                    base = base.checked_add(per_period(total, source["months"].as_i64().map(|months| months as i32))?).ok_or_else(too_large)?;
+                    found |= source["active"] == true;
+                    kept.push(source["latest"].clone());
+                }
+            }
+        }
         for (line, price) in sources {
             let own = |wanted: &Option<String>, has: &Option<String>| wanted.is_none() || wanted == has;
             if line.derived
+                || (self.prior_sources.is_some() && line.subscription_id.is_some())
                 || !own(&self.derived_product, &line.product_id)
                 || !own(&self.derived_class, &line.class_id)
                 || (self.derived_scope.as_deref() == Some("Bundle") && (self.root_id.is_none() || self.root_id != line.root_id))
             {
                 continue;
             }
-            found = true;
-            let amount = if self.months.is_none() {
-                // Разовая берёт процент от того, что строка стоит за весь срок.
-                match price {
-                    Some(price) => number(&price.columns["total_price"].as_str().map(str::to_string))?,
-                    None => number(&line.total_price)?,
-                }
-                .unwrap_or_default()
-            } else {
-                let before = number(&line.prior_total)?;
-                let now = match price {
-                    Some(price) => number(&Some(price.period_total.clone()))?.unwrap_or_default(),
-                    // Строку не пересчитали: подписка остаётся, какой была.
-                    None => match (before, number(&line.unit_price)?, number(&line.quantity)?) {
-                        (Some(before), ..) => before,
-                        (None, Some(price), Some(quantity)) => price.checked_mul(quantity).ok_or_else(too_large)?,
-                        _ => Decimal::ZERO,
-                    },
-                };
-                let sold = if prior.is_some() { before.unwrap_or_default() } else { Decimal::ZERO };
-                let difference = now.checked_sub(sold).ok_or_else(too_large)?;
-                match (self.months, line.months) {
-                    (Some(own), Some(other)) if own != other => difference
-                        .checked_mul(Decimal::from(own))
-                        .and_then(|n| n.checked_div(Decimal::from(other)))
-                        .ok_or_else(too_large)?,
-                    _ => difference,
-                }
+            found |= number(&line.quantity)?.is_some_and(|quantity| !quantity.is_zero());
+            // Цену строки, которую не пересчитали, берут записанной.
+            let amount = |column: &str, stored: Option<Decimal>| match price {
+                Some(price) if column == "period_total" => number(&Some(price.period_total.clone())),
+                Some(price) => number(&price.columns[column].as_str().map(str::to_string)),
+                None => Ok(stored),
             };
-            base = base.checked_add(amount).ok_or_else(too_large)?;
+            if self.months.is_none() {
+                // Разовая берёт процент от того, что строка стоит за весь срок.
+                base = base.checked_add(amount("total_price", number(&line.total_price)?)?.unwrap_or_default()).ok_or_else(too_large)?;
+                continue;
+            }
+            let stored = match (number(&line.prior_total)?, number(&line.unit_price)?, number(&line.quantity)?) {
+                (Some(before), ..) => Some(before),
+                (None, Some(price), Some(quantity)) => Some(price.checked_mul(quantity).ok_or_else(too_large)?),
+                _ => None,
+            };
+            let now = amount("period_total", stored)?.unwrap_or_default();
+            if line.months.is_none() {
+                fixed = fixed.checked_add(now).ok_or_else(too_large)?;
+            } else {
+                base = base.checked_add(per_period(now, line.months)?).ok_or_else(too_large)?;
+                lines.push(line.id.clone());
+            }
         }
-        let base = base.max(Decimal::ZERO).round_dp_with_strategy(PRICE_PLACES, RoundingStrategy::MidpointAwayFromZero);
+        let base = base.checked_add(fixed).ok_or_else(too_large)?;
+        let mut lines: Vec<String> = lines.into_iter().flatten().collect();
+        lines.sort_unstable();
+        self.sources = Some(json!({ "fixed": fixed.normalize().to_string(), "lines": lines, "kept": kept }));
+        // Возвраты разового в сумме источников бывают больше проданного.
+        let base = to_places(base.max(Decimal::ZERO), PRICE_PLACES);
         let percent = number(&self.derived_percent)?.unwrap_or_default();
         let list = base
             .checked_mul(percent)
@@ -615,14 +660,17 @@ impl Line {
             // Дальше цена не помещается в колонку.
             .filter(|list| *list < Decimal::from(10_000_000_000_000_000_i64))
             .ok_or_else(too_large)?;
+        self.moved = self.prior_sources.is_some() && number(&self.prior_base)? != Some(base);
         // Количество прежнее, а стоит уже другого — это новые условия.
-        if self.change_type.as_deref() == Some("No change") && prior.is_some_and(|prior| prior != base) {
+        if self.moved && self.change_type.as_deref() == Some("No change") {
             self.change_type = Some("New terms".to_string());
         }
+        // Эти строки стоят по цене подписки: процент им не нужен.
+        let priced = !matches!(self.change_type.as_deref(), Some("No change" | "Cancellation"));
         self.list_price = Some(list.to_string());
         self.derived_base = Some(base.normalize().to_string());
-        self.price_error = (!found).then(|| "This price is a percent of other lines, and this quote has none of them.".to_string());
-        let contracted = self.agreed()?.map(|price| cents(price).to_string());
+        self.price_error = (priced && !found).then(|| "This price is a percent of other lines, and this quote has none of them.".to_string());
+        let contracted = self.agreed()?.map(|price| to_places(price, PRICE_PLACES).to_string());
         // Записи дописываются новые значения: в JSON действует последнее, а числа остаются текстом базы.
         let filled = json!({ "list_price": self.list_price, "derived_base": self.derived_base, "contracted_price": contracted, "change_type": self.change_type });
         self.record.truncate(self.record.trim_end().len() - 1);
@@ -655,7 +703,7 @@ impl Line {
         };
         times
             .and_then(|times| unit.checked_mul(units)?.checked_mul(times))
-            .map(cents)
+            .map(|cost| to_places(cost, 2))
             .filter(|cost| cost.abs() < Decimal::from(10_000_000_000_000_000_i64))
             .map(Some)
             .ok_or_else(|| ApiError::bad_request("price_overflow", "the total cost is too large"))
@@ -770,7 +818,8 @@ impl Line {
         let too_large = || ApiError::bad_request("price_overflow", "the total price is too large");
         // Точная сумма за период, когда она не «количество × цена»: средняя цена уже поделена.
         let mut exact = None;
-        if let (true, false, Some((prior_quantity, prior, prior_total))) = (added_only, untouched, kept) {
+        // У производной строки с новой базой сменилась цена и прежних единиц: «только добавленное» её потеряло бы.
+        if let (true, false, false, Some((prior_quantity, prior, prior_total))) = (added_only, untouched, self.moved, kept) {
             // У подписки одна цена за единицу, поэтому прежнее и добавленное сходятся в среднюю.
             let sum = if quantity > prior_quantity {
                 (quantity - prior_quantity).checked_mul(price).and_then(|added| prior_total.checked_add(added))
@@ -807,11 +856,11 @@ impl Line {
             Some((prior_quantity, ..)) => quantity - prior_quantity,
             None => quantity,
         };
-        let cost = self.cost(units, periods, kept.is_some())?;
+        let cost = self.cost(units, number(&self.periods)?.unwrap_or(Decimal::ONE), kept.is_some())?;
         let unit_price = price.round_dp_with_strategy(PRICE_PLACES, RoundingStrategy::MidpointAwayFromZero);
         // Числа — текстом: JSON-число потеряло бы знаки после пятнадцатого.
         let columns = json!({
-            "list_price": list.to_string(), "contracted_price": self.agreed()?.map(|price| cents(price).to_string()), "unit_price": unit_price.to_string(),
+            "list_price": list.to_string(), "contracted_price": self.agreed()?.map(|price| to_places(price, PRICE_PLACES).to_string()), "unit_price": unit_price.to_string(),
             "total_price": total.to_string(), "change_type": self.change_type,
             "prior_quantity": self.prior_quantity, "prior_price": self.prior_price, "prior_version": self.prior_version,
             "derived_percent": self.derived_percent, "derived_base": self.derived_base, "contracted_discount": self.contracted_discount,
@@ -819,7 +868,7 @@ impl Line {
             "total_cost": cost.map(|cost| cost.to_string()),
         });
         let Value::Object(columns) = columns else { return Ok(None) };
-        Ok(Some(LinePrice { columns, steps: Value::Array(steps), period_total: period_total.to_string(), touched: None }))
+        Ok(Some(LinePrice { columns, steps: Value::Array(steps), period_total: period_total.to_string(), sources: self.sources.clone(), touched: None }))
     }
 
     /// Исходная цена и её название в объяснении; `None` — в этом источнике цены для строки нет.
@@ -875,6 +924,7 @@ impl Line {
         };
         let stored = self.stored.as_ref().and_then(Value::as_object);
         self.steps.as_ref() != Some(&price.steps)
+            || self.sources != price.sources
             || stored.is_some_and(|stored| stored.iter().any(|(column, value)| !same(&price.columns[column], value)))
     }
 
@@ -950,6 +1000,7 @@ pub async fn settle(
             item.insert("id".to_string(), json!(line.id));
             item.insert("steps".to_string(), price.steps.clone());
             item.insert("period_total".to_string(), json!(price.period_total));
+            item.insert("sources".to_string(), json!(price.sources));
             Value::Object(item)
         })
         .collect();
@@ -1039,7 +1090,7 @@ pub async fn save_steps(conn: &mut PgConnection, prices: &[(&str, &LinePrice)]) 
     }
     let items: Vec<Value> = prices
         .iter()
-        .map(|(id, price)| json!({ "id": id, "steps": price.steps, "period_total": price.period_total }))
+        .map(|(id, price)| json!({ "id": id, "steps": price.steps, "period_total": price.period_total, "sources": price.sources }))
         .collect();
     sqlx::query("SELECT crm.save_line_steps($1)").bind(json!(items)).execute(conn).await?;
     Ok(())
@@ -1470,7 +1521,9 @@ pub fn first_error(results: Vec<Result<batch::Done, ApiError>>) -> Result<Vec<St
 /// Шаги объяснения, если пользователю открыты поля, чьи цены они называют; прайсовую и чистую цену и скидку
 /// вызывающий проверяет сам.
 pub fn shown_steps(access: &Access, steps: &Value) -> bool {
+    let derived = ["derived_percent", "derived_base"].iter().any(|field| access.field_hidden(LINE_OBJECT, field));
     steps.as_array().into_iter().flatten().all(|step| match step["label"].as_str() {
+        _ if derived && step.get("base").is_some() => false,
         Some(CONTRACTED_PRICE) => !access.field_hidden(LINE_OBJECT, "contracted_price"),
         Some(SUBSCRIPTION_PRICE) => !access.field_hidden(LINE_OBJECT, "prior_price"),
         Some(FIRST_PRICE) => {
@@ -1705,6 +1758,8 @@ pub async fn copy(
         let made_lines = bundles::save_tree(&mut tx, &mut run, &line, &options, nodes).await.map_err(|(_, error)| error)?;
         let lines: Vec<(&str, &str)> = origins.iter().map(String::as_str).zip(made_lines.iter().map(String::as_str)).collect();
         configurator::carry(&mut tx, &id, &made, &lines).await?;
+        let lines: Map<String, Value> = lines.iter().map(|(old, new)| (old.to_string(), json!(new))).collect();
+        sqlx::query("SELECT crm.carry_sources($1)").bind(Value::Object(lines)).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(Json(json!({ "id": made })))

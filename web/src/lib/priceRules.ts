@@ -51,7 +51,19 @@ export const SCOPES: { value: PriceTable['scope']; label: string }[] = [
 const OUTCOME = new Set([
   'unit_price',
   'total_price',
+  'net_discount',
+  'list_amount',
+  'net_amount',
+  'total_cost',
+  'margin',
+  'margin_percent',
+  'cost_missing',
+  'price_error',
+  'problem_count',
   'quote_id.total',
+  'quote_id.average_discount',
+  'quote_id.margin',
+  'quote_id.margin_percent',
   'quote_id.opportunity_id.amount',
 ]);
 
