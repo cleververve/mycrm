@@ -35,7 +35,7 @@
 //! `eq` — день попадает в период, `ne` — не попадает, `lt` и `gt` — раньше его
 //! начала и позже конца, `lte` и `gte` включают и сам период.
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::condition_logic::Tree;
@@ -63,14 +63,20 @@ struct Condition {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Filter {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     logic: Option<Logic>,
     conditions: Vec<Condition>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     expression: Option<String>,
     /// Разобранное `expression`.
     #[serde(skip)]
     tree: Option<Tree>,
+}
+
+/// Ключ есть — значит, со значением: `null` — ошибка, а не отсутствие ключа. Условия
+/// хранятся такими, какими пришли, и `null` остался бы в базе.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(value: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
 }
 
 fn invalid_filter(message: impl std::fmt::Display) -> ApiError {

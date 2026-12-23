@@ -77,6 +77,17 @@ describe('ConditionsEditor', () => {
     });
   });
 
+  it('does not ask to mention an unfinished row', () => {
+    const sent = open({ conditions: ABC, expression: '1 OR 2 OR 3' });
+    fireEvent.change(screen.getAllByLabelText('Value')[1]!, { target: { value: '' } });
+    fireEvent.change(logic(), { target: { value: '1 OR 3' } });
+    expect(logic().getAttribute('aria-invalid')).toBe('false');
+    expect(sent()).toEqual({ conditions: [is('a'), is('c')], expression: '1 OR 2' });
+    // Дописана — упомянуть её уже нужно.
+    fireEvent.change(screen.getAllByLabelText('Value')[1]!, { target: { value: 'b' } });
+    expect(screen.getByText(/condition 2 is not used/)).toBeTruthy();
+  });
+
   it('names the error and never sends a broken expression as a good one', () => {
     const sent = open({ conditions: ABC, expression: '1 AND (2 OR 3)' });
     fireEvent.change(logic(), { target: { value: '1 AND 2 OR 3' } });

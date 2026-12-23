@@ -21,12 +21,12 @@ class LogicError extends Error {}
 function tokens(text: string): string[] {
   return (text.match(/[()]|[^\s()]+/g) ?? []).map((word) => {
     const token = word.toUpperCase();
-    if (/^([()]|AND|OR|NOT|[1-9][0-9]*)$/.test(token)) return token;
+    if (/^([()]|AND|OR|NOT|0|[1-9][0-9]*)$/.test(token)) return token;
     throw new LogicError(`“${word}” is not a condition number, AND, OR, NOT or a parenthesis`);
   });
 }
 
-function read(text: string, count: number): LogicTree {
+function read(text: string, count: number, optional: (number: number) => boolean): LogicTree {
   if (text.trim() === '') throw new LogicError('enter the logic, like 1 AND (2 OR 3)');
   if (text.length > MAX_LENGTH) throw new LogicError(`the logic is longer than ${MAX_LENGTH} characters`);
   const list = tokens(text);
@@ -66,16 +66,23 @@ function read(text: string, count: number): LogicTree {
   if (list[at] === ')') throw new LogicError('a closing parenthesis has no opening one');
   if (at < list.length) throw new LogicError('AND or OR is missing between conditions');
   const used = logicNumbers(tree);
-  const unknown = [...used].find((n) => n > count);
+  const unknown = [...used].find((n) => n < 1 || n > count);
   if (unknown !== undefined) throw new LogicError(`there is no condition ${unknown}`);
-  for (let n = 1; n <= count; n += 1) if (!used.has(n)) throw new LogicError(`condition ${n} is not used`);
+  for (let n = 1; n <= count; n += 1) if (!used.has(n) && !optional(n)) throw new LogicError(`condition ${n} is not used`);
   return tree;
 }
 
-/** Разбирает выражение над `count` условиями. */
-export function parseLogic(text: string, count: number): ParsedLogic {
+/**
+ * Разбирает выражение над `count` условиями; `optional` — условия, которые можно не
+ * упоминать: недописанные строки редактора.
+ */
+export function parseLogic(
+  text: string,
+  count: number,
+  optional: (number: number) => boolean = () => false,
+): ParsedLogic {
   try {
-    return { tree: read(text, count), error: null };
+    return { tree: read(text, count, optional), error: null };
   } catch (e) {
     if (e instanceof LogicError) return { tree: null, error: e.message };
     throw e;
@@ -151,7 +158,7 @@ export function keepInLogic(text: string, count: number, kept: ReadonlySet<numbe
   const order = [...kept].sort((a, b) => a - b);
   const next = (n: number) => String(order.indexOf(n) + 1);
   if (kept.size === count) return text;
-  const { tree } = parseLogic(text, count);
+  const { tree } = parseLogic(text, count, (n) => !kept.has(n));
   if (!tree) return replaceNumbers(text, next);
   const left = without(tree, (n) => !kept.has(n));
   return left ? replaceNumbers(formatLogic(left), next) : '';

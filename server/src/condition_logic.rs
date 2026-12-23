@@ -48,7 +48,7 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
             "AND" => Token::And,
             "OR" => Token::Or,
             "NOT" => Token::Not,
-            number if number.bytes().all(|b| b.is_ascii_digit()) && !number.starts_with('0') => {
+            number if number.bytes().all(|b| b.is_ascii_digit()) && (number == "0" || !number.starts_with('0')) => {
                 Token::Number(number.parse().map_err(|_| format!("there is no condition {word}"))?)
             }
             _ => return Err(format!("\"{word}\" is not a condition number, AND, OR, NOT or a parenthesis")),

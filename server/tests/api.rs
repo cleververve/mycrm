@@ -6281,6 +6281,8 @@ async fn validation_rules_combine_conditions_by_number(db: PgPool) {
         (json!({ "conditions": conditions, "expression": "1 AND 2 AND 3 AND 4" }), "no condition 4"),
         (json!({ "conditions": conditions, "expression": "1 AND 2 AND 3", "logic": "or" }), "not both"),
         (json!({ "conditions": [], "expression": "1" }), "no condition 1"),
+        (json!({ "conditions": conditions, "expression": null }), "invalid type: null"),
+        (json!({ "conditions": conditions, "logic": null }), "null"),
     ] {
         let (_, answer) = u.call("root", "PUT", &path, body(condition)).await;
         assert_eq!(error_code(&answer), "invalid_filter", "{answer}");
@@ -6291,6 +6293,8 @@ async fn validation_rules_combine_conditions_by_number(db: PgPool) {
     let filter = json!({ "conditions": conditions, "expression": "1 AND (2 OR 3)" });
     let view = json!({ "label": "V", "filter": filter });
     u.refused("root", "POST", "objects/gizmo/views", Some(view), "invalid_filter").await;
+    let null = json!({ "label": "V", "filter": { "conditions": conditions, "expression": null } });
+    u.refused("root", "POST", "objects/gizmo/views", Some(null), "invalid_filter").await;
     let param = format!("filter={}", percent_encode(&filter.to_string()));
     u.refused("root", "GET", &format!("records/gizmo?{param}"), None, "invalid_filter").await;
 }
@@ -6313,6 +6317,9 @@ async fn visibility_by_expression_hides_unknown_conditions(db: PgPool) {
         one_column(json!(sections))
     };
     u.refused("root", "PUT", path, form(&["1 AND 2 OR 3"]), "invalid_filter").await;
+    let null = json!([{ "type": "section", "label": "S", "fields": [],
+                        "visibility": { "conditions": conditions, "expression": null } }]);
+    u.refused("root", "PUT", path, one_column(null), "invalid_filter").await;
     let all = ["1 AND (2 OR 3)", "2 AND (1 OR 3)", "(1 AND 2) OR 3", "NOT 1 AND 2 AND 3", "NOT (1 AND 2) AND 3",
                "NOT (1 OR 2) OR 3"];
     let saved = u.ok("root", "PUT", path, form(&all)).await;

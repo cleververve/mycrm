@@ -140,7 +140,7 @@ export function formRecord(
 export function describeVisibility(filter: ListFilter | null, fields: FieldMeta[], names: NameMap): string {
   if (!filter || filter.conditions.length === 0) return 'Always shown';
   const texts = filter.conditions.map((c) => describeCondition(c, fields, names));
-  if (filter.expression !== undefined) {
+  if (filter.expression != null) {
     const { tree } = parseLogic(filter.expression, texts.length);
     return tree ? `Shown when ${describeLogic(tree, (n) => texts[n - 1] ?? '')}` : 'The condition logic has an error';
   }

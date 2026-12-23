@@ -35,6 +35,11 @@ BEGIN
     ASSERT crm.filter_without('{"conditions": [{"field": "a"}]}', 'a', NULL) = '{"conditions": []}', 'nothing left';
     ASSERT crm.visibility_without('{"expression": "NOT 1", "conditions": [{"field": "a"}]}', 'a') = 'null', 'always shown';
 
+    -- Негодное выражение (сервер такого не сохраняет) не зацикливает удаление поля.
+    ASSERT crm.filter_without('{"expression": null, "conditions": [{"field": "a"}, {"field": "b"}]}', 'a', NULL)
+           = '{"expression": null, "conditions": [{"field": "b"}]}', 'null expression';
+    ASSERT crm.condition_logic_without('', ARRAY[1]) IS NULL, 'empty expression';
+
     -- Удаление поля объекта: на его форме условие и номер уходят вместе.
     PERFORM crm.create_object('t_logic', 'Logic');
     PERFORM crm.add_field('crm.t_logic', 'one', 'text', 'One', p_custom => true);

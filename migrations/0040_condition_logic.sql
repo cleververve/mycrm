@@ -7,7 +7,7 @@
 
 -- Выражение без условий с номерами p_removed; NULL — не осталось ни одного.
 CREATE FUNCTION crm.condition_logic_without(p_expression text, p_removed int[]) RETURNS text
-LANGUAGE plpgsql IMMUTABLE AS $$
+LANGUAGE plpgsql IMMUTABLE STRICT AS $$
 DECLARE
     v_text   text;
     v_before text;
@@ -30,7 +30,8 @@ BEGIN
         v_text := regexp_replace(v_before, '\( (\d+) \)', '\1');
         CONTINUE WHEN v_text <> v_before;
         v_text := regexp_replace(v_before, '_ (AND|OR) | (AND|OR) _', '');
-        EXIT WHEN v_text = v_before;
+        -- NULL (в выражении нет ни одного знака) тоже кончает цикл.
+        EXIT WHEN v_text IS NOT DISTINCT FROM v_before;
     END LOOP;
     RETURN nullif(replace(replace(v_text, '( ', '('), ' )', ')'), '_');
 END
@@ -43,7 +44,7 @@ CREATE OR REPLACE FUNCTION crm.filter_without(p_filter jsonb, p_exact text, p_pr
 LANGUAGE sql IMMUTABLE AS $$
     SELECT CASE WHEN jsonb_typeof(p_filter -> 'conditions') = 'array' THEN (
                SELECT jsonb_set(
-                          CASE WHEN x.removed IS NULL OR NOT p_filter ? 'expression' THEN p_filter
+                          CASE WHEN x.removed IS NULL OR p_filter ->> 'expression' IS NULL THEN p_filter
                                ELSE (p_filter - 'expression') || jsonb_strip_nulls(jsonb_build_object(
                                         'expression', crm.condition_logic_without(p_filter ->> 'expression', x.removed)))
                           END, '{conditions}', coalesce(x.kept, '[]'::jsonb))

@@ -146,7 +146,7 @@ export function toFilter(model: FilterModel, fields: FieldMeta[]): ListFilter {
     if (!checkboxes.has(item.field) || WITHOUT_VALUE.has(condition.op)) return [condition];
     return [{ ...condition, value: String(condition.value) === 'true' }];
   });
-  if (model.expression !== undefined && conditions.length > 0) {
+  if (model.expression != null && conditions.length > 0) {
     const expression = keepInLogic(model.expression, model.items.length, ready);
     // Одно условие без NOT — обычный отбор.
     return expression.trim() === '1' && conditions.length === 1 ? { conditions } : { conditions, expression };
@@ -160,7 +160,7 @@ export function toModel(filter: ListFilter): FilterModel {
   return {
     items: filter.conditions.map((c, index) => ({ id: index + 1, field: c.field, operator: c.op, value: c.value })),
     logicOperator: filter.logic ?? 'and',
-    ...(filter.expression === undefined ? {} : { expression: filter.expression }),
+    ...(filter.expression == null ? {} : { expression: filter.expression }),
   };
 }
 

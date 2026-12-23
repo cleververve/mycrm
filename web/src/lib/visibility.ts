@@ -164,7 +164,7 @@ export function matchesFilter(
   context: VisibilityContext,
 ): boolean {
   if (!filter || filter.conditions.length === 0) return true;
-  if (filter.expression !== undefined) {
+  if (filter.expression != null) {
     const { tree } = parseLogic(filter.expression, filter.conditions.length);
     if (!tree) return false;
     return (
