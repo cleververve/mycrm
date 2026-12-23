@@ -91,7 +91,6 @@ pub async fn convert(
     if create_opportunity {
         access.require("opportunity", Action::Create)?;
     }
-    // Поле visibility есть, только если у лидов включена видимость записи.
     let current: Option<(bool, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT t.is_converted, t.owner_id::text, to_jsonb(t)->>'visibility' FROM crm.lead t WHERE t.id = $1",
     )
@@ -103,7 +102,8 @@ pub async fn convert(
     };
     // Данные закрытого лида переходят в новые записи, а те видны по своим правилам: раскрыть их
     // вправе тот же, кто вправе открыть сам лид.
-    let visibility = visibility.filter(|v| v != "Related");
+    // Без включённой видимости записи `visibility` — чьё-то своё поле с тем же именем.
+    let visibility = visibility.filter(|v| access.record_visibility("lead") && v != "Related");
     if visibility.is_some() && !access.may_change_visibility("lead", owner.as_deref()) {
         return Err(ApiError::forbidden("only the owner of this lead can convert it: the lead is not visible to everyone"));
     }

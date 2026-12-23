@@ -130,6 +130,20 @@ async fn migration_0032_marks_the_fields_that_were_configurable(db: PgPool) {
     assert_eq!(rights, [("was_closed".to_string(), roles, roles), ("was_set".to_string(), 1, 0)]);
 }
 
+/// Свой объект с именем активности: 0060 отказывает понятным текстом, а не ошибкой создания таблицы.
+#[sqlx::test(migrations = false)]
+async fn migration_0060_names_the_objects_in_its_way(db: PgPool) {
+    migrate(&db, 1..=59).await;
+    sqlx::raw_sql("CREATE TABLE crm.event () INHERITS (crm.sobject); SELECT crm.register_object('crm.event', 'a77', 'Event');")
+        .execute(&db)
+        .await
+        .unwrap();
+    let m = mycrm_server::MIGRATOR.iter().find(|m| m.version == 60).unwrap();
+    let mut tx = db.begin().await.unwrap();
+    let refused = sqlx::raw_sql(m.sql.clone()).execute(&mut *tx).await.unwrap_err().to_string();
+    assert!(refused.contains("already taken: event;"), "{refused}");
+}
+
 /// История назначений в 0037 начинается с дополнительных ролей, которые уже назначены
 /// (MC-22, docs/user-roles.md): с их автором и датой.
 #[sqlx::test(migrations = false)]

@@ -10772,9 +10772,50 @@ async fn a_closed_lead_is_converted_by_its_owner(db: PgPool) {
         // У сделок видимости записи нет: владелец раскрыл их сам.
         assert_eq!(openers(&u, &all, "opportunity", made["opportunity_id"].as_str().unwrap()).await, all);
     }
+
+    // Активности закрытого лида: видимая по связям остаётся при нём, закрытая сама — переходит.
+    // Объект без видимости записи (звонок телефонии) — как видимая по связям.
+    u.ok("root", "POST", "objects", Some(json!({ "name": "phone_call", "label": "Phone Call", "owner": true }))).await;
+    for parent in ["lead", "account"] {
+        let field = json!({ "name": format!("{parent}_id"), "label": parent, "type": "lookup", "references": parent });
+        u.ok("root", "POST", "objects/phone_call/fields", Some(field)).await;
+    }
+    let caller = role_with(&u, "Caller", json!({ "phone_call": full() })).await;
+    add_role(&u, "dana", &caller).await;
+    let kind = json!({ "label": "Phone", "object": "phone_call", "date_field": "created_date" });
+    u.ok("root", "PUT", "activity-kinds/phone", Some(kind)).await;
+    let lead = u.create("dana", "lead", json!({ "last_name": "Shy", "company": "Shy", "visibility": "Owner" })).await;
+    let shop = u.create("dana", "account", json!({ "name": "Shop" })).await;
+    let ring = u.create("dana", "task", json!({ "name": "Ring", "lead_id": lead })).await;
+    let note = u.create("dana", "task", json!({ "name": "Secret", "lead_id": lead, "visibility": "Managers" })).await;
+    let call = u.create("dana", "phone_call", json!({ "name": "Talk", "lead_id": lead })).await;
+    u.ok("dana", "POST", &format!("leads/{lead}/convert"), Some(json!({ "account_id": shop }))).await;
+    for (object, id, account) in [("task", &ring, Value::Null), ("task", &note, json!(shop)), ("phone_call", &call, Value::Null)] {
+        assert_eq!(u.ok("dana", "GET", &format!("records/{object}/{id}"), None).await["account_id"], account, "{object}");
+    }
+    assert_eq!(openers(&u, &all, "task", &ring).await, ["root", "boss", "dana"]);
+
     let open = u.create("dana", "lead", json!({ "last_name": "Ray", "company": "Rays" })).await;
     let made = u.ok("eve", "POST", &format!("leads/{open}/convert"), Some(json!({}))).await;
     assert_eq!(openers(&u, &all, "account", made["account_id"].as_str().unwrap()).await, all);
+}
+
+/// Своё поле `visibility` у лида, когда видимости записи нет, конвертации не касается.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_field_named_visibility_does_not_close_a_lead(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let field = json!({ "name": "visibility", "label": "Shop front", "type": "text" });
+    u.ok("root", "POST", "objects/lead/fields", Some(field)).await;
+    u.open_fields(&u.role_of("dana").await).await;
+    u.ok("root", "PUT", "objects/account/sharing", Some(json!({ "record_visibility": true }))).await;
+    for value in ["Street side", "Owner"] {
+        let lead = u.create("dana", "lead", json!({ "last_name": "Ray", "company": "Rays", "visibility": value })).await;
+        let ring = u.create("dana", "task", json!({ "name": "Ring", "lead_id": lead })).await;
+        let made = u.ok("eve", "POST", &format!("leads/{lead}/convert"), Some(json!({}))).await;
+        let account = made["account_id"].as_str().unwrap();
+        assert_eq!(u.ok("eve", "GET", &format!("records/account/{account}"), None).await["visibility"], "Related");
+        assert_eq!(u.ok("eve", "GET", &format!("records/task/{ring}"), None).await["account_id"], account);
+    }
 }
 
 /// Доступ, который открыл не владелец, не переживает закрытия записи.
@@ -10793,6 +10834,23 @@ async fn closing_a_record_drops_access_given_by_others(db: PgPool) {
     u.ok("dana", "PATCH", &path, set("Owner")).await;
     assert_eq!(shares_of(&u, "dana", "task", &task).await, ["eve:read"]);
     assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "dana", "eve"]);
+    // Доступ — того, кто поставил нынешний уровень; тот же уровень ещё раз ничего не меняет.
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    share_record(&u, "boss", "task", &task, "eve", "read").await;
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert_eq!(shares_of(&u, "dana", "task", &task).await, ["eve:read"]);
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    share_record(&u, "boss", "task", &task, "eve", "edit").await;
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert!(shares_of(&u, "dana", "task", &task).await.is_empty());
+    share_record(&u, "dana", "task", &task, "eve", "read").await;
+    // Открыл руководитель, но уровень поставила сама владелица — доступ остаётся.
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    u.ok("dana", "DELETE", &format!("{path}/shares/{}", u.ids["eve"]), None).await;
+    share_record(&u, "boss", "task", &task, "eve", "edit").await;
+    share_record(&u, "dana", "task", &task, "eve", "read").await;
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert_eq!(shares_of(&u, "dana", "task", &task).await, ["eve:read"]);
     // Уже закрытую запись открывает и администратор: следующая правка этого не стирает.
     share_record(&u, "root", "task", &task, "boss", "read").await;
     u.ok("dana", "PATCH", &path, Some(json!({ "name": "Ring back", "visibility": "Owner" }))).await;
@@ -10814,6 +10872,8 @@ async fn values_that_activities_rely_on_stay(db: PgPool) {
         assert_eq!(u.refused("root", "PUT", &path, values(bad), "validation_failed").await, field, "{bad:?}");
         u.ok("root", "PUT", &path, values(good)).await;
     }
+    let hidden = json!([{ "value": "Related" }, { "value": "Managers" }, { "value": "Owner", "active": false }]);
+    u.refused("root", "PUT", "objects/task/fields/visibility/picklist-values", Some(hidden), "validation_failed").await;
     let off = json!([{ "value": "Not Started" }, { "value": "Completed", "active": false }]);
     u.refused("root", "PUT", "objects/task/fields/status/picklist-values", Some(off), "validation_failed").await;
     // Задачу закрывает само значение, даже когда виды, которые его называют, убраны.

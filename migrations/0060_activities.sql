@@ -67,12 +67,17 @@ BEGIN
 END;
 $$;
 
+-- Кто сменил уровень доступа; created_by_id — кто открыл — при этом прежний.
+ALTER TABLE crm.record_share ADD COLUMN level_by_id crm.record_id REFERENCES crm.app_user (id) ON DELETE SET NULL;
+CREATE INDEX record_share_level_by_idx ON crm.record_share (level_by_id) WHERE level_by_id IS NOT NULL;
+
 -- Запись закрыли до владельца — остаётся доступ, который открыл он сам: иначе руководитель,
 -- заранее открывший запись себе, читал бы её и дальше.
 CREATE FUNCTION crm.tg_record_closed() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    DELETE FROM crm.record_share WHERE record_id = NEW.id AND created_by_id IS DISTINCT FROM NEW.owner_id;
+    DELETE FROM crm.record_share
+     WHERE record_id = NEW.id AND coalesce(level_by_id, created_by_id) IS DISTINCT FROM NEW.owner_id;
     RETURN NULL;
 END;
 $$;
@@ -232,7 +237,7 @@ DECLARE
 BEGIN
     IF p_column = 'visibility'
        AND EXISTS (SELECT 1 FROM crm.object_type WHERE rel = p_object AND record_visibility)
-       AND ARRAY(SELECT value FROM crm.picklist_value WHERE object_rel = p_object AND column_name = p_column
+       AND ARRAY(SELECT value FROM crm.picklist_value WHERE object_rel = p_object AND column_name = p_column AND is_active
                   ORDER BY value COLLATE "C") <> ARRAY['Managers', 'Owner', 'Related'] THEN
         RAISE EXCEPTION 'the values of this field decide who sees a record: they can be renamed, but not added or removed'
             USING HINT = 'validation_failed', COLUMN = p_column;
@@ -512,11 +517,19 @@ LANGUAGE plpgsql
 SET crm.system_update = 'on'
 AS $$
 DECLARE
-    k      record;
-    v_lead text;
-    v_set  text;
+    k        record;
+    v_lead   text;
+    v_set    text;
+    -- Закрытый лид: активность, видимую по связанным записям, открыли бы клиент и сделка, которых
+    -- видят другие люди. Такая остаётся только при лиде; закрытой самой по себе ссылка не вредит.
+    v_closed boolean := EXISTS (SELECT 1 FROM crm.object_type WHERE rel = 'crm.lead'::regclass AND record_visibility)
+                        AND to_jsonb(NEW) ->> 'visibility' <> 'Related';
 BEGIN
-    FOR k IN SELECT DISTINCT object_rel FROM crm.activity_kind ORDER BY object_rel LOOP
+    FOR k IN SELECT DISTINCT a.object_rel, o.record_visibility
+               FROM crm.activity_kind a JOIN crm.object_type o ON o.rel = a.object_rel
+              ORDER BY a.object_rel
+    LOOP
+        CONTINUE WHEN v_closed AND NOT k.record_visibility;
         v_lead := crm.link_column(k.object_rel, 'crm.lead');
         SELECT string_agg(format('%1$I = coalesce(t.%1$I, %2$L)', l.col, l.id), ', ')
           INTO v_set
@@ -525,8 +538,9 @@ BEGIN
                        (crm.link_column(k.object_rel, 'crm.opportunity'), NEW.converted_opportunity_id)) AS l (col, id)
          WHERE l.col IS NOT NULL AND l.id IS NOT NULL;
         IF v_lead IS NOT NULL AND v_set IS NOT NULL THEN
-            EXECUTE format('WITH a AS (SELECT id FROM %1$s WHERE %2$I = $1 ORDER BY id FOR NO KEY UPDATE)
-                            UPDATE %1$s t SET %3$s FROM a WHERE t.id = a.id', k.object_rel, v_lead, v_set)
+            EXECUTE format('WITH a AS (SELECT id FROM %1$s WHERE %2$I = $1%4$s ORDER BY id FOR NO KEY UPDATE)
+                            UPDATE %1$s t SET %3$s FROM a WHERE t.id = a.id', k.object_rel, v_lead, v_set,
+                           CASE WHEN v_closed THEN ' AND visibility <> ''Related''' ELSE '' END)
               USING NEW.id;
         END IF;
     END LOOP;
