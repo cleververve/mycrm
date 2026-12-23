@@ -1,4 +1,4 @@
-// Логика условий выражением по номерам: `1 AND (2 OR 3)`, как filter logic в Salesforce.
+// Логика условий выражением по номерам: `1 AND (2 OR 3)`, как filter logic в crmsf.
 //
 // Номер — место условия в списке, с единицы. `NOT` относится к тому, что стоит сразу за
 // ним; `AND` и `OR` рядом без скобок — ошибка; каждое условие упомянуто хотя бы раз.
@@ -170,7 +170,7 @@ export function keepInLogic(
   return left ? replaceNumbers(formatLogic(left), next) : '';
 }
 
-/** Новое условие `number` — ещё одно обязательное, как в Salesforce. */
+/** Новое условие `number` — ещё одно обязательное, как в crmsf. */
 export function addToLogic(
   text: string,
   number: number,

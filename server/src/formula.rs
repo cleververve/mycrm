@@ -1,7 +1,7 @@
 //! Поля-формулы (MC-26, `docs/formula-fields.md`): разбор языка, проверка типов и перевод
 //! в SQL.
 //!
-//! Язык — как в Salesforce: `IF(amount > 1000, "Big", account_id.industry)`. Формула
+//! Язык — как в crmsf: `IF(amount > 1000, "Big", account_id.industry)`. Формула
 //! переводится в выражение над строкой таблицы объекта (псевдоним `t`) и встаёт колонкой
 //! в представление `crm.v_<объект>`, поэтому списки, фильтр, сортировка, правила и триггеры
 //! видят её как обычное поле. Другая формула в тексте подставляется целиком: у неё нет
@@ -869,11 +869,11 @@ fn call(name: &str, args: Vec<(Sql, usize)>, at: usize) -> Parsed<Sql> {
         }
         "ADDMONTHS" => done(Date, format!("crm.fx_add_months({}, {})", arg!(Date), arg!(Number))),
         "YEAR" | "MONTH" | "DAY" => done(Number, format!("extract({name} FROM {})", arg!(Date))),
-        // Воскресенье — 1, как в Salesforce.
+        // Воскресенье — 1, как в crmsf.
         "WEEKDAY" => done(Number, format!("(extract(DOW FROM {}) + 1)", arg!(Date))),
         "ABS" => done(Number, format!("abs({})", arg!(Number))),
         // `trunc` с одним аргументом — функция на SQL: вложенную планировщик раскрывает долго.
-        // Как в Salesforce: FLOOR — к нулю, CEILING — от нуля; MFLOOR и MCEILING — вниз и вверх.
+        // Как в crmsf: FLOOR — к нулю, CEILING — от нуля; MFLOOR и MCEILING — вниз и вверх.
         "FLOOR" => done(Number, format!("trunc({}, 0)", arg!(Number))),
         "CEILING" => done(Number, format!("crm.fx_ceiling({})", arg!(Number))),
         "MFLOOR" => done(Number, format!("floor({})", arg!(Number))),
@@ -1217,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn operators_bind_as_in_salesforce() {
+    fn operators_bind_as_in_crmsf() {
         let tree = |source: &str| {
             fn show(n: &Node) -> String {
                 match &n.expr {

@@ -38,7 +38,7 @@ DECLARE
     v_n     bigint;
     r       record;
 BEGIN
-    -- Id: контрольный суффикс (эталоны — Id формата Salesforce), base62, автонумерация.
+    -- Id: контрольный суффикс (эталоны — известные Id того же формата), base62, автонумерация.
     ASSERT crm.id_checksum('001D000000IRt53') = 'IAD', 'checksum IAD';
     ASSERT crm.id_checksum('0015000000Gv7qJ') = 'AAR', 'checksum AAR';
     ASSERT crm.base62(61, 9) = '00000000z', 'base62 61';
