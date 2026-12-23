@@ -1,0 +1,122 @@
+// Строки квоты в редакторе: чистая логика, без React и без сети (docs/quotes.md).
+
+import type { CalculateRequest, NameMap, QuoteCalculation, RecordData } from '../api';
+
+export const QUOTE_OBJECT = 'quote';
+export const QUOTE_LINE_OBJECT = 'quote_line';
+
+export type DiscountKind = 'percent' | 'amount';
+
+/** Строка в редакторе. Числа — текстом, как набраны. */
+export interface LineDraft {
+  /** Постоянный ключ строки на экране: у сохранённой — её Id. */
+  key: string;
+  /** `null` — строки ещё нет в базе. */
+  id: string | null;
+  entryId: string;
+  entryName: string;
+  quantity: string;
+  term: string;
+  discount: string;
+  discountKind: DiscountKind;
+}
+
+const text = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
+
+export function lineDraft(line: RecordData, names: NameMap): LineDraft {
+  const amount = text(line.discount_amount);
+  const entryId = text(line.pricebook_entry_id);
+  return {
+    key: line.id,
+    id: line.id,
+    entryId,
+    entryName: names[entryId]?.name ?? entryId,
+    quantity: text(line.quantity),
+    term: text(line.term),
+    discount: amount === '' ? text(line.discount_percent) : amount,
+    discountKind: amount === '' ? 'percent' : 'amount',
+  };
+}
+
+export function newLine(key: string, entryId: string, entryName: string): LineDraft {
+  return { key, id: null, entryId, entryName, quantity: '1', term: '', discount: '', discountKind: 'percent' };
+}
+
+/** Число, как его поймёт сервер: дробную часть вводят и через запятую. Пусто — значения нет. */
+const number = (value: string): string | null => value.trim().replace(',', '.') || null;
+
+/** Что не так с набранным: такую строку серверу не посылают. `null` — всё в порядке. */
+export function draftError(draft: LineDraft): string | null {
+  const quantity = number(draft.quantity);
+  if (quantity === null) return 'Enter the quantity';
+  if (!/^\d*\.?\d+$/.test(quantity) || Number(quantity) === 0) return 'The quantity must be a number greater than zero';
+  const term = number(draft.term);
+  if (term !== null && !/^0*[1-9]\d*$/.test(term)) return 'The number of periods must be a whole number greater than zero';
+  const discount = number(draft.discount);
+  if (discount !== null && !/^\d*\.?\d+$/.test(discount)) return 'The discount must be a number, zero or greater';
+  if (discount !== null && draft.discountKind === 'percent' && Number(discount) > 100) return 'The discount cannot be more than 100%';
+  return null;
+}
+
+type Values = Record<string, unknown>;
+
+function values(draft: LineDraft): Values {
+  const discount = number(draft.discount);
+  return {
+    pricebook_entry_id: draft.entryId,
+    quantity: number(draft.quantity),
+    term: number(draft.term),
+    discount_percent: draft.discountKind === 'percent' ? discount : null,
+    discount_amount: draft.discountKind === 'amount' ? discount : null,
+  };
+}
+
+/** Только то, что изменил пользователь: остального в запросе нет, и цену оно не пересчитает. */
+function changes(draft: LineDraft, loaded: LineDraft | undefined): Values {
+  const now = values(draft);
+  if (!loaded) {
+    return Object.fromEntries(Object.entries(now).filter(([, value]) => value !== null));
+  }
+  const before = values(loaded);
+  return Object.fromEntries(Object.entries(now).filter(([name, value]) => value !== before[name]));
+}
+
+export interface LinesRequest {
+  body: CalculateRequest;
+  /** Ключи строк в порядке `body.lines`: по ним ответ и ошибка находят свою строку. */
+  keys: string[];
+}
+
+/** Запрос расчёта по правкам; `null` — менять нечего. */
+export function linesRequest(drafts: readonly LineDraft[], loaded: readonly LineDraft[], reprice: boolean): LinesRequest | null {
+  const lines: Values[] = [];
+  const keys: string[] = [];
+  for (const draft of drafts) {
+    const changed = changes(draft, loaded.find((l) => l.key === draft.key));
+    if (Object.keys(changed).length === 0) continue;
+    lines.push(draft.id === null ? changed : { id: draft.id, ...changed });
+    keys.push(draft.key);
+  }
+  const removed = loaded.filter((l) => !drafts.some((d) => d.key === l.key)).map((l) => l.key);
+  if (lines.length === 0 && removed.length === 0 && !reprice) return null;
+  return { body: { lines, delete: removed, reprice }, keys };
+}
+
+/** Посчитанные строки по ключам редактора: новую строку называет её место в запросе. */
+export function calculatedLines(answer: QuoteCalculation, keys: readonly string[]): Map<string, RecordData> {
+  const byId = new Map(answer.lines.map((line) => [line.id, line]));
+  const found = new Map(byId);
+  (answer.line_ids ?? []).forEach((id, index) => {
+    const key = keys[index];
+    const line = byId.get(id);
+    if (key !== undefined && line) found.set(key, line);
+  });
+  return found;
+}
+
+/** Деньги и цены: не меньше двух знаков после запятой, а у цены за единицу — сколько есть. */
+export function money(value: unknown, currency?: unknown): string {
+  if (value === null || value === undefined || value === '') return '';
+  const shown = Number(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+  return typeof currency === 'string' && currency !== '' ? `${shown} ${currency}` : shown;
+}

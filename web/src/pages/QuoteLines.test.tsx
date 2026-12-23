@@ -1,0 +1,124 @@
+// @vitest-environment jsdom
+// Проводка редактора строк квоты (MC-30): правка уходит предпросмотром, ответ находит свою строку, отказ
+// показан у неё, Save шлёт то же без preview. Сервер подменён на уровне модуля `../api`.
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ApiError, type CalculateRequest, type FieldMeta, type QuoteCalculation, type RecordData } from '../api';
+import { QuoteLines } from './QuoteLines';
+
+const mocks = vi.hoisted(() => ({
+  getRecord: vi.fn(),
+  quoteLines: vi.fn(),
+  calculateQuote: vi.fn(),
+  describe: vi.fn(),
+  names: vi.fn(),
+  listRecords: vi.fn(),
+}));
+
+vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
+
+const line = (id: string, quantity: number, more: Partial<RecordData> = {}): RecordData => ({
+  id,
+  name: id,
+  pricebook_entry_id: 'E1',
+  selling_model: 'Term',
+  billing_period: 'Year',
+  quantity,
+  term: 1,
+  list_price: 1000,
+  discount_percent: null,
+  discount_amount: null,
+  unit_price: 1000,
+  total_price: quantity * 1000,
+  ...more,
+});
+
+const answer = (lines: RecordData[], line_ids: string[] = [], pricing: QuoteCalculation['pricing'] = {}): QuoteCalculation => ({
+  quote: { id: 'Q1', name: 'Q-1', currency: 'EUR', total: lines.reduce((sum, l) => sum + Number(l.total_price), 0) },
+  lines,
+  line_ids,
+  pricing,
+});
+
+const FIELDS = ['quantity', 'term', 'list_price', 'discount_percent', 'discount_amount', 'unit_price', 'total_price'];
+
+function open(edit = true) {
+  mocks.getRecord.mockResolvedValue({ id: 'Q1', name: 'Q-1', pricebook_id: 'B1', _access: { read: true, edit, delete: edit, share: false } });
+  const router = createMemoryRouter(
+    [
+      { path: '/o/quote/:id/lines', element: <QuoteLines /> },
+      { path: '/o/quote/:id', element: <p>the quote</p> },
+    ],
+    { initialEntries: ['/o/quote/Q1/lines'] },
+  );
+  render(<RouterProvider router={router} />);
+}
+
+const bodies = (): CalculateRequest[] => mocks.calculateQuote.mock.calls.map((call) => call[1] as CalculateRequest);
+
+beforeEach(() => {
+  mocks.describe.mockResolvedValue({ name: 'quote_line', label: 'Quote Line', fields: FIELDS.map((name) => ({ name, read_only: false }) as FieldMeta) });
+  mocks.names.mockResolvedValue({ E1: { object: 'pricebook_entry', name: 'Seat' } });
+  mocks.quoteLines.mockResolvedValue(answer([line('L1', 2)]));
+  mocks.listRecords.mockResolvedValue({ records: [{ id: 'E2', name: 'Setup' }], total: 1 });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
+
+describe('quote lines', () => {
+  it('previews an edit, then saves the same request', async () => {
+    const priced = line('L1', 2, { discount_percent: 10, unit_price: 900, total_price: 1800 });
+    const steps = [{ label: 'List price', before: null, after: '1000' }, { label: 'Manual discount', before: '1000', after: '900' }];
+    mocks.calculateQuote.mockResolvedValue(answer([priced], ['L1'], { L1: steps }));
+    open();
+    fireEvent.change(await screen.findByLabelText('Discount, Seat'), { target: { value: '10,0' } });
+    await screen.findByText('1,800.00 EUR');
+    expect(bodies()).toEqual([{ lines: [{ id: 'L1', discount_percent: '10.0' }], delete: [], reprice: false, preview: true }]);
+    fireEvent.click(screen.getByRole('button', { name: /how it was calculated/ }));
+    expect(screen.getByText(/Manual discount: 1,000\.00 → 900\.00/)).toBeTruthy();
+
+    mocks.quoteLines.mockResolvedValue(answer([priced]));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('Saved');
+    expect(bodies()[1]).toEqual({ lines: [{ id: 'L1', discount_percent: '10.0' }], delete: [], reprice: false });
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('adds a product of the price book and shows a refusal at its line', async () => {
+    mocks.calculateQuote.mockRejectedValue(new ApiError(400, 'validation_failed', 'the quote is frozen', null, [], 0));
+    open();
+    fireEvent.focus(await screen.findByLabelText('Add a product'));
+    fireEvent.mouseDown(await screen.findByRole('option', { name: 'Setup' }));
+    expect(mocks.listRecords.mock.calls[0]![1].filter.conditions[0]).toEqual({ field: 'pricebook_id', op: 'eq', value: 'B1' });
+    const alert = await screen.findByText('the quote is frozen');
+    expect(alert.closest('tr')!.textContent).toContain('Setup');
+    expect(bodies()[0]!.lines).toEqual([{ pricebook_entry_id: 'E2', quantity: '1' }]);
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows what updating prices changes', async () => {
+    mocks.calculateQuote.mockResolvedValue(answer([line('L1', 2, { list_price: 1100, unit_price: 1100, total_price: 2200 })]));
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Update prices' }));
+    await screen.findByText('was 1,000.00');
+    expect(bodies()).toEqual([{ lines: [], delete: [], reprice: true, preview: true }]);
+  });
+
+  it('asks before leaving with changes and is read-only without the right to edit', async () => {
+    mocks.calculateQuote.mockResolvedValue(answer([]));
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove Seat' }));
+    fireEvent.click(screen.getByRole('link', { name: 'Quote Q-1' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Leave' }));
+    await screen.findByText('the quote');
+    cleanup();
+    open(false);
+    await waitFor(() => expect((screen.getByLabelText('Quantity, Seat') as HTMLInputElement).disabled).toBe(true));
+    expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+  });
+});

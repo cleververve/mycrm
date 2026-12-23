@@ -12,6 +12,7 @@ import { FieldPage } from './pages/FieldPage';
 import { ImportPage } from './pages/ImportPage';
 import { LayoutPage } from './pages/LayoutPage';
 import { NewFieldPage } from './pages/NewFieldPage';
+import { QuoteLines } from './pages/QuoteLines';
 import { RecordList } from './pages/RecordList';
 import { RecordPage } from './pages/RecordPage';
 import { RecycleBin } from './pages/RecycleBin';
@@ -47,6 +48,7 @@ const router = createBrowserRouter(
       <Route path="o/:object/import" element={<ImportPage />} />
       <Route path="o/:object/:id" element={<RecordPage />} />
       <Route path="o/lead/:id/convert" element={<ConvertLead />} />
+      <Route path="o/quote/:id/lines" element={<QuoteLines />} />
       <Route element={<AdminOnly />}>
         <Route path="setup" element={<Setup />} />
         <Route path="setup/:object" element={<SetupObject />} />

@@ -2241,3 +2241,51 @@ fieldset.events > label {
   border: 0;
   min-width: 0;
 }
+
+/* --- Строки квоты -------------------------------------------------------- */
+
+.quote-lines .card {
+  overflow-x: auto;
+}
+
+.quote-lines td.number,
+.quote-lines th.number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.quote-lines td input {
+  width: 6em;
+}
+
+.quote-lines .with-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.quote-lines .total {
+  font-weight: 600;
+}
+
+/* Цены ещё считаются или правка не принята: показаны прежние. */
+.quote-lines .stale .number {
+  opacity: 0.5;
+}
+
+.quote-lines .explanation ol {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.quote-lines .add-line {
+  max-width: 420px;
+  margin-top: 16px;
+}
+
+.quote-lines .leave-question {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}

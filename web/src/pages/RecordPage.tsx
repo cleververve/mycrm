@@ -32,6 +32,7 @@ import {
 } from '../lib/fields';
 import { formRecord, type ShownSection } from '../lib/layouts';
 import { LEAD_OBJECT, isConvertedLead } from '../lib/leads';
+import { QUOTE_OBJECT } from '../lib/quoteLines';
 import {
   activeTab,
   parseTabParam,
@@ -510,7 +511,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
           </Link>
           <h1>{title}</h1>
         </div>
-        {record && !editing && (canEdit || canDelete || canShare) && (
+        {record && !editing && (canEdit || canDelete || canShare || object === QUOTE_OBJECT) && (
           <div className="actions">
             {confirmingDelete ? (
               <>
@@ -536,6 +537,11 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 {object === LEAD_OBJECT && canEdit && (
                   <Link className="button" to={`/o/${object}/${record.id}/convert`}>
                     Convert
+                  </Link>
+                )}
+                {object === QUOTE_OBJECT && (
+                  <Link className="button" to={`/o/${object}/${record.id}/lines`}>
+                    {canEdit ? 'Edit lines' : 'Lines'}
                   </Link>
                 )}
                 {object === USER_OBJECT && canEdit && (

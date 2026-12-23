@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 
-import { api, ApiError, type RecordData } from '../api';
+import { api, ApiError, type ListFilter, type RecordData } from '../api';
 import { useDebounced } from '../hooks';
 import { emptyText, fetchLimit, suggestions } from '../lib/lookup';
 
@@ -20,10 +20,12 @@ interface Props {
   describedBy?: string;
   /** Id записей, которых не предлагать: выбрать их нельзя (уже в перечне, владелец и т. п.). */
   exclude?: readonly string[];
+  /** Условия, которым должны отвечать предлагаемые записи. */
+  filter?: ListFilter;
 }
 
 /** Выбор записи для lookup-поля: поиск по названию с выпадающим списком. */
-export function LookupInput({ id, object, value, displayName, invalid, onChange, label, describedBy, exclude }: Props) {
+export function LookupInput({ id, object, value, displayName, invalid, onChange, label, describedBy, exclude, filter }: Props) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
   const [results, setResults] = useState<RecordData[]>([]);
@@ -36,6 +38,8 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   const debounced = useDebounced(query, 200);
   const inputRef = useRef<HTMLInputElement>(null);
   const limit = fetchLimit(exclude);
+  // Условия сравниваются по содержанию: объект у родителя новый на каждый рендер.
+  const conditions = JSON.stringify(filter);
 
   // Объект сменился (родитель переключил вид получателя): набранный текст относился к прежнему
   // объекту — сбрасывается. Подсказки прежнего объекта отсекает `resultsFor`, пара (объект, запрос).
@@ -50,7 +54,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
     if (!open) return;
     const controller = new AbortController();
     const asked = debounced.trim();
-    api.listRecords(object, { q: asked, limit }, controller.signal).then(
+    api.listRecords(object, { q: asked, limit, ...(conditions && { filter: JSON.parse(conditions) as ListFilter }) }, controller.signal).then(
       (list) => {
         // Ответ отменённого запроса — того же объекта и текста, но пришедший позже нового, — не
         // затирает новый, как бы ни вёл себя транспорт.
@@ -68,7 +72,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
       },
     );
     return () => controller.abort();
-  }, [open, object, debounced, limit]);
+  }, [open, object, debounced, limit, conditions]);
 
   if (value !== '') {
     return (

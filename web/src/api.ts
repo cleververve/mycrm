@@ -388,6 +388,8 @@ export class ApiError extends Error {
     readonly field: string | null,
     /** Все ошибки по отдельности, когда их несколько; иначе пусто. */
     readonly errors: FieldError[] = [],
+    /** Номер строки квоты в запросе расчёта, на которой он остановился. */
+    readonly line: number | null = null,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -426,7 +428,7 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
   if (!response.ok) {
     const error = (
       payload as {
-        error?: { code?: string; message?: string; field?: string | null; errors?: FieldError[] };
+        error?: { code?: string; message?: string; field?: string | null; errors?: FieldError[]; line?: number | null };
       } | null
     )?.error;
     // 401 с этим кодом — сессии нет или она кончилась; неверный пароль приходит с другим кодом.
@@ -437,9 +439,37 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
       error?.message ?? `Request failed with status ${response.status}`,
       error?.field ?? null,
       Array.isArray(error?.errors) ? error.errors : [],
+      error?.line ?? null,
     );
   }
   return payload as T;
+}
+
+/** Шаг цены: `before` нет у первого — цены прайс-листа. Числа — текстом. */
+export interface PriceStep {
+  label: string;
+  before: string | null;
+  after: string;
+}
+
+/** Квота, посчитанная сервером. */
+export interface QuoteCalculation {
+  quote: RecordData | null;
+  lines: RecordData[];
+  /** Шаги цены по Id строки; пусто, если часть цен пользователю закрыта. */
+  pricing: Record<string, PriceStep[]>;
+  /** Id строк в порядке `lines` запроса; только в ответе расчёта. */
+  line_ids?: string[];
+}
+
+export interface CalculateRequest {
+  quote?: Record<string, unknown>;
+  /** С `id` — правка строки, без него — новая. */
+  lines?: Record<string, unknown>[];
+  delete?: string[];
+  /** Взять свежие цены прайс-листа для всех строк. */
+  reprice?: boolean;
+  preview?: boolean;
 }
 
 export interface ListQuery {
@@ -1262,6 +1292,14 @@ export const api = {
     if (query.offset !== undefined) params.set('offset', String(query.offset));
     return request<SearchResults>('GET', `/search?${params}`, undefined, signal);
   },
+
+  /** Квота, её строки и объяснение цен (`docs/quotes.md`). */
+  quoteLines: (id: string, signal?: AbortSignal) =>
+    request<QuoteCalculation>('GET', `/quotes/${enc(id)}/lines`, undefined, signal),
+
+  /** Правит строки и шапку квоты и считает её; `preview` — посчитать и не сохранять. */
+  calculateQuote: (id: string, body: CalculateRequest, signal?: AbortSignal) =>
+    request<QuoteCalculation>('POST', `/quotes/${enc(id)}/calculate`, body, signal),
 
   /** Названия записей по Id; удалённые, недоступные и неизвестные Id в ответ не попадают. */
   names: async (ids: string[], signal?: AbortSignal): Promise<NameMap> => {
