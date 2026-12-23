@@ -700,7 +700,7 @@ pub async fn settle(
     sqlx::query("SELECT crm.save_line_prices($1)").bind(json!(prices)).execute(&mut *conn).await?;
     if let Some(olds) = olds {
         let saved: Vec<Saved> =
-            ids.iter().map(|id| Saved { id, old: olds.get(id).map(String::as_str) }).collect();
+            ids.iter().map(|id| Saved { id, old: olds.get(id).map(String::as_str), approving: false }).collect();
         let fired = rules::failures(conn, run, &obj, &saved, Moment::Save).await?;
         let mut kept: Vec<(&str, &Value)> = Vec::new();
         for ((line, _, differs), errors) in changed.iter().zip(fired) {

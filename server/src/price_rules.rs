@@ -689,7 +689,7 @@ pub(crate) async fn check_condition(
 
 /// Идёт по пути `quote_id.account_id.region` глазами пользователя и запоминает поля по дороге. Ответ —
 /// последнее поле и его объект.
-async fn walk(
+pub(crate) async fn walk(
     conn: &mut PgConnection,
     access: &Access,
     obj: &ObjectMeta,

@@ -51,11 +51,18 @@ impl Rule {
 pub struct Saved<'a> {
     pub id: &'a str,
     pub old: Option<&'a str>,
+    /// Запись сохраняет само согласование: запрета «ждёт согласования» для него нет.
+    pub approving: bool,
 }
 
 /// Строка с прежними значениями и признак новой записи в запросе проверки.
 fn saving(moment: Moment) -> Saving {
-    Saving { old: "o".to_string(), is_new: "(jsonb_typeof(x.item -> 'old') = 'null')".to_string(), moment }
+    Saving {
+        old: "o".to_string(),
+        is_new: "(jsonb_typeof(x.item -> 'old') = 'null')".to_string(),
+        needs_approval: "(x.item ->> 'needs_approval')::boolean".to_string(),
+        moment,
+    }
 }
 
 /// Действующие правила объекта по имени; за ход запроса читаются один раз.
@@ -99,6 +106,12 @@ pub async fn failures(
     if rules.is_empty() || saved.is_empty() {
         return Ok(found);
     }
+    let needing = if rules.iter().any(|rule| rule.condition.asks_approval()) {
+        let ids: Vec<&str> = saved.iter().filter(|s| !s.approving).map(|s| s.id).collect();
+        crate::approvals::needing(conn, run, obj, &ids).await?
+    } else {
+        Default::default()
+    };
     let access = run.system_access(conn).await?;
     let time_zone = known_zone(conn, &run.time_zone).await?;
     let mut source = Source::new(obj, &access);
@@ -107,8 +120,13 @@ pub async fn failures(
             source.connect(conn, field).await.map_err(|e| rule.blame(e))?;
         }
     }
-    let items: Vec<String> =
-        saved.iter().map(|s| format!("{{\"id\": {}, \"old\": {}}}", json!(s.id), s.old.unwrap_or("null"))).collect();
+    let items: Vec<String> = saved
+        .iter()
+        .map(|s| {
+            let needs = needing.contains(s.id);
+            format!("{{\"id\": {}, \"needs_approval\": {needs}, \"old\": {}}}", json!(s.id), s.old.unwrap_or("null"))
+        })
+        .collect();
     let mut binds = vec![format!("[{}]", items.join(", "))];
     let saving = saving(moment);
     let mut checks = Vec::with_capacity(rules.len());

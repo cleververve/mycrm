@@ -26,7 +26,7 @@ use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
-use crate::{AppState, begin_as, quotes, views};
+use crate::{AppState, approvals, begin_as, quotes, views};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
@@ -72,7 +72,14 @@ pub(crate) fn record_not_found(id: &str) -> ApiError {
 /// "share"}` — что с ней может делать пользователь (`share` — вести перечень ручного
 /// доступа, `docs/record-sharing.md`). Одно для карточки, списка и ответа сохранения.
 fn access_json(access: &Access, obj: &ObjectMeta) -> String {
-    let condition = |action| access.row_condition(&obj.name, action);
+    // Запись на рассмотрении закрыта, пока запрос не отзовут.
+    let pending = obj.field(approvals::STATUS_FIELD).is_some_and(|f| f.read_only);
+    let condition = |action| match access.row_condition(&obj.name, action) {
+        condition if pending && action != Action::Read => {
+            format!("({condition}) AND t.approval_status IS DISTINCT FROM 'Pending'")
+        }
+        condition => condition,
+    };
     format!(
         "jsonb_build_object('_access', jsonb_build_object('read', {}, 'edit', {}, 'delete', {}, 'share', {}))",
         Access::flag(&condition(Action::Read)),
@@ -365,6 +372,12 @@ pub async fn undelete_record(
     quotes::lock_deals(conn, access, &obj.name, std::iter::once(&entry)).await?;
     require_record(conn, access, obj, id, Action::Delete, true).await?;
     check_masters_alive(conn, access, obj, id).await?;
+    // Вернувшаяся строка меняет главную запись, как и новая. Своё согласование запись хранила и в корзине.
+    let place = approvals::Place { id: Some(id), values: Vec::new() };
+    let family = approvals::families(conn, run, obj, &[place]).await?;
+    if let Some(error) = approvals::guard(conn, run, obj, &family, Some(id)).await?.into_iter().flatten().next() {
+        return Err(error);
+    }
     sqlx::query("SELECT crm.undelete_record($1)").bind(id).execute(&mut *conn).await.map_err(|e| {
         let mut error = ApiError::from(e);
         if error.code == "duplicate_value" {
@@ -383,7 +396,8 @@ pub async fn undelete_record(
         }
         record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
     }
-    let saved = [rules::Saved { id, old: None }];
+    approvals::withdraw(conn, run, family.iter().flatten(), None).await?;
+    let saved = [rules::Saved { id, old: None, approving: false }];
     let errors = rules::failures(conn, run, obj, &saved, Moment::Restore).await?.concat();
     if !errors.is_empty() {
         return Err(access.without_hidden_fields(&obj.name, ApiError::several("validation_failed", errors)));

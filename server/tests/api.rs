@@ -5849,7 +5849,7 @@ async fn import_checks_dependent_picklists(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn import_defaults_ignore_unrelated_dependencies(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
-    u.ok("root", "POST", "objects", Some(json!({ "name": "plan", "label": "Plan" }))).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "plan", "label": "Plan", "owner": true }))).await;
     for (name, label) in [("aspect", "Aspect"), ("color", "Color"), ("detail", "Detail")] {
         u.ok("root", "POST", "objects/plan/fields", Some(json!({ "name": name, "type": "picklist", "label": label }))).await;
     }
@@ -16827,5 +16827,396 @@ async fn a_large_quote_is_repriced_fast(db: PgPool) {
         let start = std::time::Instant::now();
         u.ok("root", "POST", &path, Some(body)).await;
         println!("{what}: {:?}", start.elapsed());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Согласование (MC-33, docs/approvals.md)
+// ---------------------------------------------------------------------------
+
+/// Уровень: нужен при условиях `conditions`, следит за `watch`, решает `approver`.
+fn level(label: &str, conditions: Value, watch: &[&str], approver: Value) -> Value {
+    json!({ "label": label, "condition": { "conditions": conditions }, "watch": watch, "approver": approver })
+}
+
+async fn add_process(u: &Users, object: &str, label: &str, extra: Value) -> Value {
+    let mut body = json!({ "label": label, "active": true });
+    body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    u.ok("root", "POST", &format!("objects/{object}/approval-processes"), Some(body)).await
+}
+
+async fn approval(u: &Users, who: &str, object: &str, id: &str) -> Value {
+    u.ok(who, "GET", &format!("records/{object}/{id}/approval"), None).await
+}
+
+async fn submit(u: &Users, who: &str, object: &str, id: &str) -> Value {
+    u.ok(who, "POST", &format!("records/{object}/{id}/approval"), Some(json!({}))).await["status"].clone()
+}
+
+/// Решает по запросу, который ждёт первым; ответ — новое состояние записи.
+async fn decide(u: &Users, who: &str, approve: bool) -> Value {
+    let waiting = u.ok(who, "GET", "approvals", None).await;
+    let item = &waiting["approvals"][0];
+    let path = format!("approvals/{}/decision", item["request"].as_str().unwrap_or_else(|| panic!("{who}: {waiting}")));
+    let body = json!({ "level": item["level"], "approve": approve, "comment": "because" });
+    u.ok(who, "POST", &path, Some(body)).await["status"].clone()
+}
+
+async fn waits(u: &Users, who: &str) -> i64 {
+    u.ok(who, "GET", "approvals/count", None).await["count"].as_i64().unwrap()
+}
+
+/// Уровни последнего запроса: «Manager approved, Director pending».
+fn levels(approval: &Value) -> String {
+    let levels = approval["requests"][0]["levels"].as_array().unwrap();
+    levels.iter().map(|l| format!("{} {}", l["label"].as_str().unwrap(), l["status"].as_str().unwrap())).collect::<Vec<_>>().join(", ")
+}
+
+fn user(u: &Users, who: &str) -> Value {
+    json!({ "kind": "user", "id": u.ids[who] })
+}
+
+/// Квота продавца sam со скидкой: выше 10% — его руководитель max, выше 20% — ещё и dir. Сделки закрыты от чужих.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_discounted_quote_is_approved_level_by_level(db: PgPool) {
+    let u = Users::new(&db, &["root", "sam", "max", "dir"]).await;
+    let s = shop(&u).await;
+    set_manager(&u, "sam", Some("max")).await;
+    u.share("opportunity", "private").await;
+    let deal = format!("records/opportunity/{}", s.deal);
+    u.ok("root", "PATCH", &deal, Some(json!({ "owner_id": u.ids["sam"] }))).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("records/quote/{quote}");
+    let line = json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 2, "discount_percent": 25 });
+    let line = format!("records/quote_line/{}", u.create("sam", "quote_line", line).await);
+    let over = |percent: &str| json!([{ "field": "average_discount", "op": "gt", "value": percent }]);
+    add_process(&u, "quote", "Discounts", json!({
+        "levels": [level("Manager", over("10"), &[], json!({ "kind": "manager" })), level("Director", over("20"), &[], user(&u, "dir"))],
+        "updates": { "withdraw": { "status": "Draft" }, "reject": { "status": "Rejected" } },
+    })).await;
+    let record = u.ok("sam", "GET", &path, None).await;
+    assert_eq!((&record["average_discount"], &record["max_discount"], &record["list_total"]), (&json!(25.0), &json!(25.0), &json!(2000.0)));
+
+    // Без согласования не отправить; править можно.
+    let sent = || Some(json!({ "status": "Sent" }));
+    assert_eq!(u.refused("sam", "PATCH", &path, sent(), "validation_failed").await, "status");
+    let state = approval(&u, "sam", "quote", &quote).await;
+    assert_eq!((&state["needed"], &state["can_submit"], &state["status"]), (&json!(true), &json!(true), &Value::Null));
+    u.refused("dir", "GET", &path, None, "not_found").await;
+    u.refused("dir", "POST", &format!("{path}/approval"), Some(json!({})), "not_found").await;
+    assert_eq!(submit(&u, "sam", "quote", &quote).await, "Pending");
+
+    // Закрыта сама квота и её строки, а сделка — нет.
+    let record = u.ok("sam", "GET", &path, None).await;
+    assert_eq!((&record["approval_status"], &record["_access"]["edit"]), (&json!("Pending"), &json!(false)));
+    u.refused("sam", "PATCH", &path, sent(), "approval_pending").await;
+    u.refused("sam", "DELETE", &path, None, "approval_pending").await;
+    u.refused("root", "PATCH", &line, Some(json!({ "discount_percent": 1 })), "approval_pending").await;
+    u.refused("sam", "DELETE", &line, None, "approval_pending").await;
+    let more = json!({ "quote_id": quote, "pricebook_entry_id": s.setup, "quantity": 1 });
+    u.refused("sam", "POST", "records/quote_line", Some(more), "approval_pending").await;
+    u.refused("sam", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "reprice": true })), "approval_pending").await;
+    u.refused("sam", "POST", &format!("{path}/approval"), Some(json!({})), "approval_pending").await;
+    u.ok("sam", "PATCH", &deal, Some(json!({ "name": "Deal 2" }))).await;
+    u.refused("sam", "PATCH", &path, Some(json!({ "approval_status": "Approved" })), "read_only_field").await;
+
+    // Очередь идёт по одному уровню; согласующий видит квоту со строками, но не сделку и не правит.
+    assert_eq!((waits(&u, "max").await, waits(&u, "dir").await, waits(&u, "sam").await), (1, 0, 0));
+    let request = approval(&u, "sam", "quote", &quote).await["requests"][0]["id"].as_str().unwrap().to_string();
+    let decision = format!("approvals/{request}/decision");
+    let yes = |level: i32| Some(json!({ "level": level, "approve": true }));
+    u.refused("sam", "POST", &decision, yes(1), "forbidden").await;
+    u.refused("dir", "POST", &decision, yes(1), "approval_moved").await;
+    let silent = Some(json!({ "level": 1, "approve": false, "comment": "  " }));
+    assert_eq!(u.refused("max", "POST", &decision, silent, "validation_failed").await, "comment");
+    assert_eq!(decide(&u, "max", true).await, "Pending");
+    assert_eq!((waits(&u, "max").await, waits(&u, "dir").await), (0, 1));
+    u.ok("dir", "GET", &path, None).await;
+    u.ok("dir", "GET", &line, None).await;
+    assert_eq!((u.listed("dir", "quote").await.len(), u.listed("dir", "quote_line").await.len()), (1, 1));
+    u.refused("dir", "GET", &deal, None, "not_found").await;
+    u.refused("dir", "PATCH", &line, Some(json!({ "quantity": 1 })), "forbidden").await;
+    u.refused("dir", "POST", &decision, yes(1), "approval_moved").await;
+    assert_eq!(decide(&u, "dir", true).await, "Approved");
+    u.refused("dir", "GET", &path, None, "not_found").await;
+    let state = approval(&u, "sam", "quote", &quote).await;
+    assert_eq!((levels(&state), &state["needed"]), ("Manager approved, Director approved".to_string(), &json!(false)));
+    assert_eq!(state["requests"][0]["levels"][1]["decisions"][0]["user"]["id"], u.ids["dir"]);
+    u.refused("sam", "POST", &format!("{path}/approval"), Some(json!({})), "already_approved").await;
+
+    // Чужие для процесса поля согласование не трогают, скидка снимает.
+    u.ok("sam", "PATCH", &path, Some(json!({ "valid_until": "2027-12-31" }))).await;
+    assert_eq!(u.ok("sam", "GET", &path, None).await["approval_status"], "Approved");
+    u.ok("sam", "PATCH", &line, Some(json!({ "discount_percent": 15 }))).await;
+    let record = u.ok("sam", "GET", &path, None).await;
+    assert_eq!((&record["approval_status"], &record["status"]), (&Value::Null, &json!("Draft")));
+    let state = approval(&u, "sam", "quote", &quote).await;
+    assert_eq!((&state["requests"][0]["status"], &state["needed"]), (&json!("withdrawn"), &json!(true)));
+    u.refused("sam", "PATCH", &path, sent(), "validation_failed").await;
+
+    // Отказ ставит статус из процесса; скидка в пределах — согласовывать нечего.
+    submit(&u, "sam", "quote", &quote).await;
+    assert_eq!(decide(&u, "max", false).await, "Rejected");
+    let record = u.ok("sam", "GET", &path, None).await;
+    assert_eq!((&record["approval_status"], &record["status"]), (&json!("Rejected"), &json!("Rejected")));
+    u.ok("sam", "PATCH", &path, Some(json!({ "status": "Draft" }))).await;
+    u.ok("sam", "PATCH", &line, Some(json!({ "discount_percent": 10 }))).await;
+    assert_eq!(approval(&u, "sam", "quote", &quote).await["can_submit"], false);
+    u.ok("sam", "PATCH", &path, sent()).await;
+}
+
+/// Объект plan с дочерним step: `cost` — сумма шагов.
+async fn plan(u: &Users) {
+    u.ok("root", "POST", "objects", Some(json!({ "name": "plan", "label": "Plan", "owner": true }))).await;
+    for (name, kind) in [("region", "text"), ("note", "text"), ("stage", "text")] {
+        let field = json!({ "name": name, "type": kind, "label": name });
+        u.ok("root", "POST", "objects/plan/fields", Some(field)).await;
+    }
+    let field = json!({ "name": "boss_id", "type": "lookup", "label": "Boss", "references": "app_user" });
+    u.ok("root", "POST", "objects/plan/fields", Some(field)).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "step", "label": "Step" }))).await;
+    let field = json!({ "name": "plan_id", "type": "masterdetail", "label": "Plan", "references": "plan", "required": true });
+    u.ok("root", "POST", "objects/step/fields", Some(field)).await;
+    u.ok("root", "POST", "objects/step/fields", Some(json!({ "name": "price", "type": "decimal", "label": "Price" }))).await;
+    let rollup = json!({ "object": "step", "function": "sum", "field": "price", "relationship": "plan_id" });
+    u.ok("root", "POST", "objects/plan/fields", Some(json!({ "name": "cost", "type": "rollup", "label": "Cost", "rollup": rollup }))).await;
+}
+
+/// Уровень, согласовавший те же значения, второй раз не смотрит; снимают согласование и дочерние записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn only_touched_levels_look_again(db: PgPool) {
+    let u = Users::new(&db, &["root", "ann", "bob", "cat"]).await;
+    plan(&u).await;
+    u.give_role("ann", "Planner", json!({ "plan": full(), "step": full() })).await;
+    let role = u.give_role("bob", "Checker", json!({ "plan": { "read": true }, "step": { "read": true } })).await;
+    let team = u.create("root", "user_group", json!({ "name": "Team" })).await;
+    u.ok("root", "PUT", &format!("groups/{team}/members/{}", u.ids["cat"]), None).await;
+    u.ok("root", "PUT", &format!("groups/{team}/members/{role}"), None).await;
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["cat"]), Some(json!({ "role_id": role }))).await;
+    let mut everyone = level("Team", json!([{ "field": "cost", "op": "gt", "value": "100" }]), &[], json!({ "kind": "group", "id": team }));
+    everyone["everyone"] = json!(true);
+    let process = add_process(&u, "plan", "Plans", json!({ "levels": [
+        level("Region", json!([]), &["region"], json!({ "kind": "role", "id": role })), everyone,
+    ] })).await;
+    let id = u.create("ann", "plan", json!({ "name": "P", "region": "EU" })).await;
+    let path = format!("records/plan/{id}");
+    let step = format!("records/step/{}", u.create("ann", "step", json!({ "name": "S", "plan_id": id, "price": 200 })).await);
+    submit(&u, "ann", "plan", &id).await;
+    u.refused("ann", "PATCH", &step, Some(json!({ "price": 1 })), "approval_pending").await;
+    assert_eq!((waits(&u, "bob").await, waits(&u, "cat").await), (1, 1));
+    assert_eq!(decide(&u, "bob", true).await, "Pending");
+    // У группы нужны решения всех.
+    assert_eq!(decide(&u, "bob", true).await, "Pending");
+    assert_eq!((waits(&u, "bob").await, waits(&u, "cat").await), (0, 1));
+    assert_eq!(approval(&u, "ann", "plan", &id).await["requests"][0]["levels"][1]["waiting_for"][0]["id"], u.ids["cat"]);
+    assert_eq!(decide(&u, "cat", true).await, "Approved");
+
+    // Сумма сменилась — смотрит только группа.
+    u.ok("ann", "PATCH", &step, Some(json!({ "price": 300 }))).await;
+    assert_eq!(u.ok("ann", "GET", &path, None).await["approval_status"], Value::Null);
+    submit(&u, "ann", "plan", &id).await;
+    assert_eq!(levels(&approval(&u, "ann", "plan", &id).await), "Region skipped, Team pending");
+    decide(&u, "bob", true).await;
+    decide(&u, "cat", true).await;
+    // Сумма ниже порога: группа не нужна, а регион всё тот же — согласовано сразу.
+    u.ok("ann", "DELETE", &step, None).await;
+    let state = approval(&u, "ann", "plan", &id).await;
+    assert_eq!((&state["status"], &state["needed"]), (&Value::Null, &json!(false)));
+    assert_eq!(submit(&u, "ann", "plan", &id).await, "Approved");
+    // Вернулась строка — вернулась и нужда в группе, но прежнее решение было о тех же значениях.
+    u.ok("ann", "POST", &format!("{step}/undelete"), None).await;
+    assert_eq!(u.ok("ann", "GET", &path, None).await["approval_status"], Value::Null);
+    assert_eq!(submit(&u, "ann", "plan", &id).await, "Approved");
+    // Два поля одной правкой, одно вернулось: сравнивается с последним решением.
+    u.ok("ann", "PATCH", &path, Some(json!({ "region": "US" }))).await;
+    submit(&u, "ann", "plan", &id).await;
+    assert_eq!(levels(&approval(&u, "ann", "plan", &id).await), "Region pending, Team skipped");
+    assert_eq!(decide(&u, "cat", false).await, "Rejected");
+    u.ok("ann", "PATCH", &path, Some(json!({ "note": "same" }))).await;
+    submit(&u, "ann", "plan", &id).await;
+    assert_eq!(levels(&approval(&u, "ann", "plan", &id).await), "Region pending, Team skipped");
+
+    // Процесс удалили — начатое идёт до конца; поле снова можно удалить.
+    let one = format!("objects/plan/approval-processes/{}", process["id"].as_str().unwrap());
+    let text = refusal(&u, "root", "DELETE", "objects/plan/fields/region", None, "rejected").await;
+    assert!(text.contains("approval process \"Plans\" of Plan uses it"), "{text}");
+    u.ok("root", "DELETE", &one, None).await;
+    u.ok("root", "DELETE", "objects/plan/fields/region", None).await;
+    assert_eq!(decide(&u, "cat", true).await, "Approved");
+    u.ok("ann", "PATCH", &path, Some(json!({ "note": "after" }))).await;
+    assert_eq!(u.ok("ann", "GET", &path, None).await["approval_status"], "Approved");
+    // Корзина хранит согласование, окончательное удаление уносит.
+    u.ok("ann", "DELETE", &path, None).await;
+    let requests = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM crm.approval_request").fetch_one(&db);
+    assert_ne!(requests().await.unwrap(), 0);
+    u.ok("root", "DELETE", &format!("{path}?permanent=true"), None).await;
+    assert_eq!(requests().await.unwrap(), 0);
+    for path in ["objects/plan/fields/cost", "objects/step", "objects/plan"] {
+        u.ok("root", "DELETE", path, None).await;
+    }
+}
+
+/// Себе не согласовать: решает руководитель. Отзыв, передача, правки полей, правила и триггеры.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn nobody_approves_their_own_request(db: PgPool) {
+    let u = Users::new(&db, &["root", "ann", "bob", "cat"]).await;
+    plan(&u).await;
+    for who in ["ann", "bob"] {
+        u.give_role(who, &format!("Role of {who}"), json!({ "plan": full(), "step": full() })).await;
+    }
+    u.share("plan", "private").await;
+    let by_field = level("Boss", json!([]), &["note"], json!({ "kind": "field", "field": "boss_id" }));
+    let process = add_process(&u, "plan", "Plans", json!({
+        "condition": { "conditions": [{ "field": "region", "op": "eq", "value": "EU" }] }, "levels": [by_field],
+        "updates": { "submit": { "stage": "Checking" }, "approve": { "stage": "Ready", "note": "ok" }, "withdraw": { "stage": "Open" } },
+    })).await;
+    let id = u.create("ann", "plan", json!({ "name": "P", "region": "EU", "boss_id": u.ids["ann"] })).await;
+    let (path, sending) = (format!("records/plan/{id}"), format!("records/plan/{id}/approval"));
+    let send = || Some(json!({ "comment": "please" }));
+    let text = refusal(&u, "ann", "POST", &sending, send(), "no_approver").await;
+    assert!(text.contains("\"Boss\""), "{text}");
+    // У руководителя cat объект закрыт: решает следующий вверх.
+    set_manager(&u, "ann", Some("cat")).await;
+    set_manager(&u, "cat", Some("bob")).await;
+    u.ok("ann", "POST", &sending, send()).await;
+    let stage = || async { u.ok("ann", "GET", &path, None).await["stage"].clone() };
+    assert_eq!((stage().await, waits(&u, "ann").await, waits(&u, "cat").await, waits(&u, "bob").await), (json!("Checking"), 0, 0, 1));
+    let request = approval(&u, "ann", "plan", &id).await["requests"][0]["id"].as_str().unwrap().to_string();
+
+    // Передаёт администратор и только тому, кто может решить.
+    let to = |who: &str| Some(json!({ "level": 1, "user_id": u.ids[who] }));
+    let reassign = format!("approvals/{request}/reassign");
+    u.refused("ann", "POST", &reassign, to("bob"), "forbidden").await;
+    for who in ["ann", "cat"] {
+        u.refused("root", "POST", &reassign, to(who), "no_approver").await;
+    }
+    u.ok("root", "POST", &reassign, to("root")).await;
+    assert_eq!((waits(&u, "bob").await, waits(&u, "root").await), (0, 1));
+    // Отзывает отправитель; поля — как велит процесс.
+    let recall = format!("approvals/{request}/recall");
+    u.refused("bob", "POST", &recall, Some(json!({})), "forbidden").await;
+    u.ok("ann", "POST", &recall, Some(json!({}))).await;
+    assert_eq!((stage().await, waits(&u, "root").await), (json!("Open"), 0));
+    u.refused("ann", "POST", &recall, Some(json!({})), "approval_moved").await;
+
+    // Отказ правила или триггера отменяет и отправку, и решение.
+    add_rule(&u, "plan", "No ready", json!([{ "field": "stage", "op": "eq", "value": "Ready" }]), "Not yet", None).await;
+    submit(&u, "ann", "plan", &id).await;
+    let request = approval(&u, "ann", "plan", &id).await["requests"][0]["id"].as_str().unwrap().to_string();
+    let decision = format!("approvals/{request}/decision");
+    u.refused("bob", "POST", &decision, Some(json!({ "level": 1, "approve": true })), "validation_failed").await;
+    assert_eq!((stage().await, waits(&u, "bob").await), (json!("Checking"), 1));
+    let rules = u.ok("root", "GET", "objects/plan/rules", None).await;
+    u.ok("root", "DELETE", &format!("objects/plan/rules/{}", rules["rules"][0]["id"].as_str().unwrap()), None).await;
+    // Скрипт видит новое состояние.
+    add_trigger(&u, "plan", "Spy", "before update",
+        "if (record.approval_status === 'Approved') { record.name = 'Seen'; }").await;
+    // Поле `note` из условия ставит само согласование — и остаётся согласованным.
+    assert_eq!(decide(&u, "bob", true).await, "Approved");
+    let record = u.ok("ann", "GET", &path, None).await;
+    assert_eq!((&record["approval_status"], &record["stage"], &record["note"], &record["name"]),
+        (&json!("Approved"), &json!("Ready"), &json!("ok"), &json!("Seen")));
+    u.ok("ann", "PATCH", &path, Some(json!({ "stage": "Done" }))).await;
+    assert_eq!(u.ok("ann", "GET", &path, None).await["approval_status"], "Approved");
+    // Снятие и статус из той же правки: действует процесс.
+    u.ok("ann", "PATCH", &path, Some(json!({ "note": "new", "stage": "Done" }))).await;
+    assert_eq!(stage().await, "Open");
+
+    // Условие «ждёт согласования» и записи, которым процесс не подходит.
+    add_rule(&u, "plan", "Wait", json!([{ "field": "$record", "op": "needs_approval" }, { "field": "stage", "op": "eq", "value": "Go" }]), "Wait", None).await;
+    u.refused("ann", "PATCH", &path, Some(json!({ "stage": "Go" })), "validation_failed").await;
+    u.ok("ann", "PATCH", &path, Some(json!({ "stage": "Go", "region": "US" }))).await;
+    u.refused("ann", "POST", &sending, send(), "no_approval_process").await;
+
+    // Выключенный процесс новых запросов не принимает; чужой Id уровня не принимается за свой.
+    let mut body = process.clone();
+    for key in ["id", "last_modified_date", "last_modified_by"] {
+        body.as_object_mut().unwrap().remove(key);
+    }
+    let one = format!("objects/plan/approval-processes/{}", process["id"].as_str().unwrap());
+    let kept = u.ok("root", "PUT", &one, Some(body.clone())).await;
+    assert_eq!(kept["levels"][0]["id"], process["levels"][0]["id"]);
+    body["levels"][0]["id"] = json!("other");
+    body["active"] = json!(false);
+    let changed = u.ok("root", "PUT", &one, Some(body)).await;
+    assert_ne!(changed["levels"][0]["id"], "other");
+    u.ok("ann", "PATCH", &path, Some(json!({ "region": "EU" }))).await;
+    u.refused("ann", "POST", &sending, send(), "no_approval_process").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn approval_processes_are_checked(db: PgPool) {
+    let u = Users::new(&db, &["root", "ann"]).await;
+    plan(&u).await;
+    let path = "objects/plan/approval-processes";
+    let good = level("L", json!([{ "field": "cost", "op": "gt", "value": "1" }]), &[], json!({ "kind": "manager" }));
+    let body = |levels: Value| Some(json!({ "label": "P", "levels": levels }));
+    u.refused("ann", "GET", path, None, "forbidden").await;
+    u.refused("ann", "POST", path, body(json!([good])), "forbidden").await;
+    u.refused("root", "POST", "objects/app_user/approval-processes", body(json!([good])), "validation_failed").await;
+    let always = |approver: Value| level("L", json!([]), &["region"], approver);
+    let mut everyone = good.clone();
+    everyone["everyone"] = json!(true);
+    for (levels, code, part) in [
+        (json!([]), "validation_failed", "1 to 20 levels"),
+        (json!([level("L", json!([]), &[], json!({ "kind": "manager" }))]), "validation_failed", "level 1: add a condition or a field to watch"),
+        (json!([good, always(json!({ "kind": "user", "id": "005000000000000000" }))]), "validation_failed", "level 2: choose the user"),
+        (json!([always(json!({ "kind": "role", "id": "x" }))]), "validation_failed", "choose the role"),
+        (json!([always(json!({ "kind": "group", "id": "x" }))]), "validation_failed", "choose the group"),
+        (json!([always(json!({ "kind": "field", "field": "region" }))]), "validation_failed", "does not hold a user"),
+        (json!([everyone]), "validation_failed", "everyone"),
+        (json!([level("L", json!([{ "field": "owner_id", "op": "me" }]), &[], json!({ "kind": "manager" }))]), "invalid_filter", "level 1: "),
+        (json!([level("L", json!([{ "field": "cost", "op": "gt", "value": "many" }]), &[], json!({ "kind": "manager" }))]), "invalid_filter", "not a number"),
+        (json!([level("L", json!([]), &["nope"], json!({ "kind": "manager" }))]), "unknown_field", "nope"),
+    ] {
+        let text = refusal(&u, "root", "POST", path, body(levels.clone()), code).await;
+        assert!(text.contains(part), "{levels}: {text}");
+    }
+    for updates in [
+        json!({ "later": {} }), json!({ "submit": { "cost": 1 } }), json!({ "submit": { "nope": 1 } }), json!({ "submit": { "created_date": null } }),
+        json!({ "submit": 1 }),
+    ] {
+        let body = json!({ "label": "P", "levels": [good], "updates": updates });
+        assert_eq!(u.refused("root", "POST", path, Some(body), "validation_failed").await, "updates");
+    }
+    let body_of = |label: &str| Some(json!({ "label": label, "levels": [good], "updates": { "submit": { "boss_id": u.ids["ann"] } } }));
+    // Отвергнутый процесс поля состояния не добавил, первый принятый — добавил.
+    let has_status = || async { field_names(&u.ok("root", "GET", "objects/plan", None).await).contains(&"approval_status".to_string()) };
+    assert!(!has_status().await);
+    let a = u.ok("root", "POST", path, body_of("A")).await;
+    assert!(has_status().await);
+    let b = u.ok("root", "POST", path, body_of("B")).await;
+    assert_eq!(u.refused("root", "POST", path, body_of("a"), "duplicate_value").await, "label");
+    let order = format!("{path}/order");
+    u.refused("root", "PUT", &order, Some(json!({ "ids": [a["id"]] })), "processes_changed").await;
+    let list = u.ok("root", "PUT", &order, Some(json!({ "ids": [b["id"], a["id"]] }))).await;
+    assert_eq!((&list["processes"][0]["label"], &list["processes"][1]["label"]), (&json!("B"), &json!("A")));
+    u.refused("root", "DELETE", "objects/plan/fields/approval_status", None, "rejected").await;
+}
+
+/// Правка дочерней записи и отправка главной не расходятся: кто первый, тот и прав.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_submission_and_a_change_of_a_detail_take_turns(db: PgPool) {
+    let u = Users::new(&db, &["root", "ann"]).await;
+    plan(&u).await;
+    set_manager(&u, "root", Some("ann")).await;
+    u.give_role("ann", "Planner", json!({ "plan": full(), "step": full() })).await;
+    add_process(&u, "plan", "Plans", json!({ "levels": [level("L", json!([]), &["cost"], json!({ "kind": "manager" }))] })).await;
+    for _ in 0..5 {
+        let id = u.create("root", "plan", json!({ "name": "P" })).await;
+        let sending = format!("records/plan/{id}/approval");
+        let step = json!({ "name": "S", "plan_id": id, "price": 7 });
+        let ((sent, sent_body), (added, added_body)) = tokio::join!(
+            u.call("root", "POST", &sending, Some(json!({}))),
+            u.call("root", "POST", "records/step", Some(step)),
+        );
+        assert!(sent.is_success(), "{sent_body}");
+        let watched: Value = sqlx::query_scalar("SELECT watched FROM crm.approval_request WHERE record_id = $1").bind(&id).fetch_one(&db).await.unwrap();
+        let cost = &u.ok("root", "GET", &format!("records/plan/{id}"), None).await["cost"];
+        if added.is_success() {
+            assert_eq!((&watched["cost"], cost), (&json!("7"), &json!(7.0)));
+        } else {
+            assert_eq!((error_code(&added_body), &watched["cost"]), ("approval_pending", &json!("0")));
+        }
     }
 }

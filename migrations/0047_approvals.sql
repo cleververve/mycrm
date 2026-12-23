@@ -86,9 +86,8 @@ CREATE TABLE crm.approval_level (
 
 COMMENT ON TABLE crm.approval_level IS 'Уровни запроса согласования: кто и на что смотрит.';
 
-CREATE INDEX approval_level_user_idx  ON crm.approval_level (user_id)  WHERE status = 'pending' AND user_id IS NOT NULL;
-CREATE INDEX approval_level_role_idx  ON crm.approval_level (role_id)  WHERE status = 'pending' AND role_id IS NOT NULL;
-CREATE INDEX approval_level_group_idx ON crm.approval_level (group_id) WHERE status = 'pending' AND group_id IS NOT NULL;
+-- Ждущих решения немного: перебираются все.
+CREATE INDEX approval_level_pending_idx ON crm.approval_level (request_id) WHERE status = 'pending';
 
 CREATE TABLE crm.approval_decision (
     id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -109,47 +108,104 @@ COMMENT ON TABLE crm.approval_decision IS 'Решения согласующих
 -- Кто решает.
 -- ---------------------------------------------------------------------------
 
-CREATE FUNCTION crm.can_sign_in(p_user text) RETURNS boolean
+-- Может ли пользователь решать о записях объекта: входит в CRM, и объект ему открыт.
+CREATE FUNCTION crm.can_approve(p_user text, p_object regclass) RETURNS boolean
 LANGUAGE sql STABLE AS $$
-    SELECT EXISTS (SELECT 1 FROM crm.app_user
-                    WHERE id = p_user AND is_active AND NOT is_deleted AND id <> crm.system_user_id())
+    SELECT EXISTS (SELECT 1 FROM crm.app_user u
+                    WHERE u.id = p_user AND u.is_active AND NOT u.is_deleted AND u.id <> crm.system_user_id()
+                      AND (u.is_admin OR EXISTS (SELECT 1 FROM crm.user_role_ids(u.id) r WHERE crm.role_reads(r, p_object))))
 $$;
 
 -- Все, кто вправе решать на уровне сейчас. Отправитель себе не согласует.
-CREATE FUNCTION crm.approver_ids(p_user text, p_role text, p_group text, p_submitter text) RETURNS SETOF text
+CREATE FUNCTION crm.approver_ids(p_user text, p_role text, p_group text, p_submitter text, p_object regclass) RETURNS SETOF text
 LANGUAGE sql STABLE AS $$
-    SELECT DISTINCT x.id::text
+    SELECT x.id
       FROM (SELECT p_user AS id
-            UNION ALL
-            SELECT u.id FROM crm.app_user u JOIN crm.role r ON r.id = p_role AND NOT r.is_deleted
+            UNION
+            SELECT u.id::text FROM crm.app_user u JOIN crm.role r ON r.id = p_role AND NOT r.is_deleted
              WHERE u.role_id = p_role OR u.id IN (SELECT ur.user_id FROM crm.user_role ur WHERE ur.role_id = p_role)
-            UNION ALL
-            SELECT g FROM crm.group_user_ids(p_group) g WHERE p_group IS NOT NULL) x
-     WHERE x.id IS DISTINCT FROM p_submitter AND crm.can_sign_in(x.id)
+            UNION
+            SELECT g::text FROM crm.group_user_ids(p_group) g WHERE p_group IS NOT NULL) x
+     WHERE x.id IS DISTINCT FROM p_submitter AND crm.can_approve(x.id, p_object)
 $$;
 
--- Ближайший вверх руководитель, который может войти.
-CREATE FUNCTION crm.manager_of(p_user text) RETURNS text
+-- Ближайший вверх руководитель, который может решать.
+CREATE FUNCTION crm.manager_of(p_user text, p_object regclass) RETURNS text
 LANGUAGE sql STABLE AS $$
     WITH RECURSIVE up (id, n) AS (
         SELECT manager_id, 1 FROM crm.app_user WHERE id = p_user
         UNION ALL
         SELECT u.manager_id, up.n + 1 FROM up JOIN crm.app_user u ON u.id = up.id)
-    SELECT id::text FROM up WHERE id IS NOT NULL AND crm.can_sign_in(id) ORDER BY n LIMIT 1
+    SELECT id::text FROM up WHERE id IS NOT NULL AND crm.can_approve(id, p_object) ORDER BY n LIMIT 1
 $$;
 
 -- Уровни, которые ждут пользователя: названы он сам, его роль или группа. Решивший на уровне «нужны все» сюда входит.
-CREATE FUNCTION crm.approval_levels_of(p_user text) RETURNS TABLE (request_id uuid, number integer)
-LANGUAGE sql STABLE AS $$
-    WITH me (roles) AS (SELECT ARRAY(SELECT r::text FROM crm.user_role_ids(p_user) r)),
-         mine (roles, groups) AS (SELECT me.roles, ARRAY(SELECT g::text FROM crm.groups_of(ARRAY[p_user], me.roles) g) FROM me)
-    SELECT l.request_id, l.number
-      FROM (SELECT * FROM crm.approval_level WHERE status = 'pending' AND user_id = p_user
-            UNION ALL
-            SELECT * FROM crm.approval_level WHERE status = 'pending' AND role_id = ANY (ARRAY(SELECT unnest(roles) FROM mine))
-            UNION ALL
-            SELECT * FROM crm.approval_level WHERE status = 'pending' AND group_id = ANY (ARRAY(SELECT unnest(groups) FROM mine))) l
+CREATE FUNCTION crm.approval_levels_of(p_user text) RETURNS TABLE (request_id uuid, number integer, object_rel regclass, record_id text)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_roles  text[];
+    v_groups text[];
+BEGIN
+    -- Обычный случай: никто ничего не ждёт.
+    IF NOT EXISTS (SELECT 1 FROM crm.approval_level l WHERE l.status = 'pending') THEN
+        RETURN;
+    END IF;
+    v_roles  := ARRAY(SELECT r::text FROM crm.user_role_ids(p_user) r);
+    v_groups := ARRAY(SELECT g::text FROM crm.groups_of(ARRAY[p_user], v_roles) g);
+    RETURN QUERY
+    SELECT q.id, l.number, q.object_rel, q.record_id::text
+      FROM crm.approval_level l
       JOIN crm.approval_request q ON q.id = l.request_id AND q.status = 'pending' AND q.submitted_by_id IS DISTINCT FROM p_user
+     WHERE l.status = 'pending'
+       AND (l.user_id = p_user OR l.role_id = ANY (v_roles) OR l.group_id = ANY (v_groups))
+       AND crm.can_approve(p_user, q.object_rel);
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Чьё согласование задевает правка записи: её самой и всех главных над ней.
+-- ---------------------------------------------------------------------------
+
+CREATE FUNCTION crm.is_approved_object(p_object regclass) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (SELECT 1 FROM crm.field WHERE object_rel = p_object AND column_name = 'approval_status' AND NOT is_custom)
+$$;
+
+-- Согласуют ли записи объекта или главные над ними.
+CREATE FUNCTION crm.has_approvals(p_object regclass) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE up (rel) AS (
+        SELECT p_object
+        UNION
+        SELECT r.parent_rel FROM up JOIN crm.relationship r ON r.child_rel = up.rel AND r.type = 'masterdetail')
+    SELECT EXISTS (SELECT 1 FROM up WHERE crm.is_approved_object(up.rel))
+$$;
+
+-- id — запись из p_ids, object_rel и record_id — она сама или главная над ней, если такие записи согласуют.
+CREATE FUNCTION crm.approval_scope(p_object regclass, p_ids text[]) RETURNS TABLE (id text, object_rel regclass, record_id text)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    r          record;
+    v_children text[];
+    v_masters  text[];
+BEGIN
+    IF crm.is_approved_object(p_object) THEN
+        RETURN QUERY SELECT DISTINCT x, p_object, x FROM unnest(p_ids) x;
+    END IF;
+    FOR r IN SELECT parent_rel, column_name FROM crm.relationship
+              WHERE child_rel = p_object AND type = 'masterdetail' AND crm.has_approvals(parent_rel)
+    LOOP
+        EXECUTE format('SELECT array_agg(t.id::text ORDER BY t.id), array_agg(t.%1$I::text ORDER BY t.id)
+                          FROM %2$s t WHERE t.id = ANY ($1) AND t.%1$I IS NOT NULL', r.column_name, p_object)
+           INTO v_children, v_masters USING p_ids;
+        IF v_children IS NOT NULL THEN
+            RETURN QUERY
+            SELECT c.child, s.object_rel, s.record_id
+              FROM unnest(v_children, v_masters) AS c (child, master)
+              JOIN crm.approval_scope(r.parent_rel, ARRAY(SELECT DISTINCT m FROM unnest(v_masters) m)) s ON s.id = c.master;
+        END IF;
+    END LOOP;
+END;
 $$;
 
 -- ---------------------------------------------------------------------------

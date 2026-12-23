@@ -163,6 +163,9 @@ struct ObjectAccess {
     /// Есть ли в перечнях ручного доступа хоть одна запись объекта, открытая пользователю,
     /// на начало запроса. Нет — условие доступа обходится без ветки перечня.
     shared: bool,
+    /// Записи, которые ждут решения пользователя (`crm.approval_levels_of`), — литерал массива Id: пока
+    /// ждут, он их читает (`docs/approvals.md`).
+    approving: Option<String>,
 }
 
 /// Чьи записи и чьи перечни ручного доступа открыты пользователю (`crm.share_recipients`,
@@ -310,6 +313,7 @@ impl Access {
                     permissions,
                     closed: BTreeMap::new(),
                     shared: false,
+                    approving: None,
                 };
                 (row.name, access)
             })
@@ -346,8 +350,20 @@ impl Access {
         .bind(&users)
         .bind(&roles)
         .bind(&groups)
+        .fetch_all(&mut *conn)
+        .await?;
+        let approving: Vec<(String, Vec<String>)> = sqlx::query_as(
+            "SELECT c.relname::text, array_agg(DISTINCT w.record_id)
+               FROM crm.approval_levels_of($1) w JOIN pg_class c ON c.oid = w.object_rel GROUP BY c.relname",
+        )
+        .bind(user_id)
         .fetch_all(conn)
         .await?;
+        for (object, ids) in approving {
+            if let Some(o) = self.objects.get_mut(&object) {
+                o.approving = Some(id_array(&ids));
+            }
+        }
         for object in shared {
             if let Some(o) = self.objects.get_mut(&object) {
                 o.shared = true;
@@ -579,6 +595,19 @@ impl Access {
     /// Условие доступа к записи объекта; `sharing` — учитывать ли ручной доступ. `depth` —
     /// сколько главных записей пройдено: псевдоним записи — `t`, у главных — `m1`, `m2`, …
     fn record_condition(&self, object: &str, action: Action, form: Form, sharing: bool, depth: usize) -> String {
+        let condition = self.granted_condition(object, action, form, sharing, depth);
+        let approving = self.objects.get(object).and_then(|o| o.approving.as_ref());
+        match approving.filter(|_| sharing && action == Action::Read && condition != "true" && self.can(object, action)) {
+            Some(ids) => {
+                let alias = if depth == 0 { "t".to_string() } else { format!("m{depth}") };
+                format!("({condition} OR {alias}.id = ANY ({ids}))")
+            }
+            None => condition,
+        }
+    }
+
+    /// То же без записей, которые ждут решения пользователя.
+    fn granted_condition(&self, object: &str, action: Action, form: Form, sharing: bool, depth: usize) -> String {
         let Some(o) = self.objects.get(object).filter(|_| self.can(object, action)) else {
             return "false".to_string();
         };
@@ -692,6 +721,7 @@ impl Access {
                     permissions: Permissions::ALL,
                     closed: BTreeMap::new(),
                     shared: false,
+                    approving: None,
                 };
                 (name.to_string(), access)
             })
@@ -848,6 +878,7 @@ mod tests {
                 permissions,
                 closed: BTreeMap::new(),
                 shared: true,
+                approving: None,
             }
         };
         let read = Permissions { read: true, ..Default::default() };
@@ -898,6 +929,7 @@ mod tests {
             permissions: rights,
             closed: BTreeMap::new(),
             shared,
+            approving: None,
         };
         let objects = HashMap::from([
             ("deal".to_string(), object(None, true)),

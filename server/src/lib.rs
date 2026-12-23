@@ -7,6 +7,8 @@
 //! объекты и записи — модуль [`access`]; база их не проверяет.
 
 pub mod access;
+pub mod approval_processes;
+pub mod approvals;
 pub mod auth;
 pub mod batch;
 pub mod condition_logic;
@@ -94,6 +96,15 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/api/objects/{object}/rules", get(rules::list).post(rules::create))
         .route("/api/objects/{object}/rules/{id}", put(rules::replace).delete(rules::delete))
+        .route(
+            "/api/objects/{object}/approval-processes",
+            get(approval_processes::list).post(approval_processes::create),
+        )
+        .route("/api/objects/{object}/approval-processes/order", put(approval_processes::reorder))
+        .route(
+            "/api/objects/{object}/approval-processes/{id}",
+            put(approval_processes::replace).delete(approval_processes::delete),
+        )
         .route("/api/objects/{object}/views", get(views::list).post(views::create))
         .route("/api/objects/{object}/views/{id}", put(views::replace).delete(views::delete))
         .route("/api/records/{object}", get(records::list).post(records::create))
@@ -108,6 +119,12 @@ pub fn app(state: AppState) -> Router {
         .route("/api/records/{object}/{id}/history", get(history::list))
         .route("/api/records/{object}/{id}/shares", get(shares::list))
         .route("/api/records/{object}/{id}/shares/{recipient_id}", put(shares::put).delete(shares::delete))
+        .route("/api/records/{object}/{id}/approval", get(approvals::of_record).post(approvals::submit))
+        .route("/api/approvals", get(approvals::list))
+        .route("/api/approvals/count", get(approvals::count))
+        .route("/api/approvals/{id}/decision", post(approvals::decide))
+        .route("/api/approvals/{id}/recall", post(approvals::recall))
+        .route("/api/approvals/{id}/reassign", post(approvals::reassign))
         .route("/api/recycle-bin", get(recycle_bin::list))
         .route("/api/recycle-bin/deleted-by", get(recycle_bin::deleted_by))
         .route("/api/leads/{id}/convert", post(leads::convert))

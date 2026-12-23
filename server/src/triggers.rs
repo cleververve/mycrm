@@ -148,6 +148,10 @@ pub struct Run {
     pub(crate) rules: HashMap<String, Arc<Vec<crate::rules::Rule>>>,
     /// Действующие правила цены, см. [`crate::price_rules`].
     pub(crate) price_rules: Option<crate::price_rules::Cached>,
+    /// Включённые процессы согласования объектов, см. [`crate::approvals`].
+    pub(crate) approval_processes: HashMap<String, Arc<Vec<crate::approvals::Process>>>,
+    /// Согласуют ли записи объекта или главные над ними.
+    pub(crate) approved_objects: HashMap<String, bool>,
 }
 
 impl Run {
@@ -172,6 +176,8 @@ impl Run {
             time_zone: "UTC".to_string(),
             rules: HashMap::new(),
             price_rules: None,
+            approval_processes: HashMap::new(),
+            approved_objects: HashMap::new(),
         }
     }
 
@@ -207,6 +213,11 @@ impl Run {
     }
 
     /// Превышенный лимит, если он был.
+    /// Кто сохраняет.
+    pub(crate) fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
     pub(crate) fn limit(&self) -> Option<&ApiError> {
         self.limit.as_ref()
     }

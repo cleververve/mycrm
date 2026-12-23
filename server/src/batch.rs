@@ -14,7 +14,8 @@
 //! Сначала все создания, затем все правки; каждая группа проходит этапы:
 //! 1. проверки до триггеров, по записи: права, поля, ссылки;
 //! 2. before-триггеры, построчные и пакетные, в порядке `order`;
-//! 3. запись одним оператором; если база отказала, — по одной записи;
+//! 3. запись одним оператором; если база отказала, — по одной записи; закрытая согласованием
+//!    запись отклоняется до неё, а согласование, снятое правкой, — сразу после ([`approvals`]);
 //! 4. правила проверки одним запросом: сработало правило — запись выпадает, а
 //!    остальные пишутся заново, без повторного вызова before-триггеров;
 //! 5. after-триггеры.
@@ -33,6 +34,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use crate::access::{Access, Action, Saving, USER_OBJECT};
+use crate::approvals::{self, Family, Place};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Moment;
@@ -94,11 +96,24 @@ pub struct Options<'a> {
     pub copy_of: &'a [String],
     /// Поля новых записей, которые ставит сервер, а не пользователь: права на них не проверяются.
     pub given: &'a [&'a str],
+    /// Запись сохраняет само согласование ([`crate::approvals`]) с этим состоянием: права проверил оно, а закрытая на
+    /// рассмотрении запись для него открыта. Пачка — из одной записи.
+    pub approval: Option<&'a Value>,
 }
 
 impl<'a> Options<'a> {
     pub fn all_or_none(access: &'a Access) -> Self {
-        Options { access, all_or_none: true, user: None, conversion: false, deleting: false, reprice: false, copy_of: &[], given: &[] }
+        Options {
+            access,
+            all_or_none: true,
+            user: None,
+            conversion: false,
+            deleting: false,
+            reprice: false,
+            copy_of: &[],
+            given: &[],
+            approval: None,
+        }
     }
 
     /// То же, но записи переносятся в корзину; записи пачки — [`deletions`].
@@ -330,6 +345,8 @@ struct Item {
     current: Option<Value>,
     /// Новая цена строки квоты ([`quotes::price_lines`]).
     pricing: Option<LinePrice>,
+    /// Чьё согласование задевает запись; ставит [`Attempt::unlocked`].
+    family: Family,
 }
 
 impl Item {
@@ -562,7 +579,7 @@ impl Attempt<'_, '_> {
             if let Some(picklists) = picklists {
                 picklists.add_defaults(&mut body);
             }
-            return Ok(Item { index, id: None, body, current: None, pricing: None });
+            return Ok(Item { index, id: None, body, current: None, pricing: None, family: Family::new() });
         };
         if self.options.deleting {
             access.require(&obj.name, Action::Delete)?;
@@ -572,9 +589,11 @@ impl Attempt<'_, '_> {
             require_record(conn, access, obj, id, Action::Delete, false).await?;
             check_role_unused(conn, obj, id).await?;
             let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None });
+            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new() });
         }
-        if !self.options.conversion {
+        if let Some(status) = self.options.approval {
+            body[approvals::STATUS_FIELD] = status.clone();
+        } else if !self.options.conversion {
             access.require(&obj.name, Action::Edit)?;
             if let Some(user) = self.options.user {
                 check_own_user(user, obj, id, Some(&body))?;
@@ -589,7 +608,7 @@ impl Attempt<'_, '_> {
             check_owner_change(conn, access, obj, id, &body, &current).await?;
             check_references(conn, access, obj, &body, Some(&current)).await?;
         }
-        Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None })
+        Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new() })
     }
 
     /// Этап 2: before-триггеры. То, что они поменяли в записи, добавляется к её значениям.
@@ -653,15 +672,27 @@ impl Attempt<'_, '_> {
         // Сохраняемые значения правила проверяют после записи; удаляемую запись — до неё.
         let unchecked = conversion || event == Event::Delete;
         let mut rows = Vec::with_capacity(items.len());
-        for item in items {
+        for mut item in items {
             // Поля, которые поставили триггеры, тоже должны быть доступны для записи — по
             // своей природе: триггер вправе поставить поле, закрытое пользователю.
-            match if conversion { Ok(Vec::new()) } else { writable_columns(obj, None, &item.body) } {
+            let writable = match (self.options.approval, item.body.as_object_mut()) {
+                _ if conversion => Ok(Vec::new()),
+                // Состояние ставит согласование: триггер его не подменит.
+                (Some(status), Some(body)) => {
+                    body.remove(approvals::STATUS_FIELD);
+                    let writable = writable_columns(obj, None, &item.body);
+                    item.body[approvals::STATUS_FIELD] = status.clone();
+                    writable
+                }
+                _ => writable_columns(obj, None, &item.body),
+            };
+            match writable {
                 Ok(_) => rows.push(item),
                 Err(error) => self.fail(item.index, error, Stage::Early)?,
             }
         }
         self.check(run)?;
+        rows = self.unlocked(conn, run, obj, rows).await?;
         if event == Event::Delete {
             rows = self.deletable(conn, run, obj, rows).await?;
         }
@@ -692,7 +723,14 @@ impl Attempt<'_, '_> {
             let settled = if saved.is_empty() || stop {
                 Ok(HashMap::new())
             } else {
-                self.settle(&mut savepoint, run, obj, event, &saved).await
+                match self.settle(&mut savepoint, run, obj, event, &saved).await {
+                    Ok(unsettled) => {
+                        let own = self.options.approval.and(saved.first()).map(|(_, id)| id.as_str());
+                        let families = saved.iter().flat_map(|(item, _)| &item.family);
+                        approvals::withdraw(&mut savepoint, run, families, own).await.map(|()| unsettled)
+                    }
+                    Err(error) => Err(error),
+                }
             };
             let fired = if settled.is_err() || unchecked || saved.is_empty() || stop {
                 Ok(vec![Vec::new(); saved.len()])
@@ -702,6 +740,7 @@ impl Attempt<'_, '_> {
                     .map(|(item, id)| Saved {
                         id,
                         old: item.id.as_ref().and_then(|i| olds.as_ref()?.get(i)).map(String::as_str),
+                        approving: self.options.approval.is_some(),
                     })
                     .collect();
                 rules::failures(&mut savepoint, run, obj, &list, Moment::Save).await
@@ -755,6 +794,36 @@ impl Attempt<'_, '_> {
             }
             self.check(run)?;
         }
+    }
+
+    /// Записи, которые не закрыты согласованием, — вместе с теми, чьё согласование они задевают. После триггеров:
+    /// главную запись могли назвать и они.
+    async fn unlocked(
+        &mut self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        items: Vec<Item>,
+    ) -> Result<Vec<Item>, Halt> {
+        let places: Vec<Place> = items
+            .iter()
+            .map(|item| Place { id: item.id.as_deref(), values: item.current.iter().chain([&item.body]).collect() })
+            .collect();
+        let families = approvals::families(conn, run, obj, &places).await?;
+        let own = self.options.approval.and(items.first()).and_then(|item| item.id.clone());
+        let refusals = approvals::guard(conn, run, obj, &families, own.as_deref()).await?;
+        let mut kept = Vec::with_capacity(items.len());
+        for ((mut item, family), refusal) in items.into_iter().zip(families).zip(refusals) {
+            match refusal {
+                None => {
+                    item.family = family;
+                    kept.push(item);
+                }
+                Some(error) => self.fail(item.index, error, Stage::Early)?,
+            }
+        }
+        self.check(run)?;
+        Ok(kept)
     }
 
     /// Пересчитывает квоты, цены которых задела запись: её строк или шапки. Ответ — отказы по Id квоты.
@@ -834,7 +903,7 @@ impl Attempt<'_, '_> {
         items: Vec<Item>,
     ) -> Result<Vec<Item>, Halt> {
         let list: Vec<Saved> =
-            items.iter().filter_map(|item| item.id.as_deref()).map(|id| Saved { id, old: None }).collect();
+            items.iter().filter_map(|item| item.id.as_deref()).map(|id| Saved { id, old: None, approving: false }).collect();
         let mut savepoint = conn.begin().await?;
         let fired = match rules::failures(&mut savepoint, run, obj, &list, Moment::Delete).await {
             Ok(fired) => {

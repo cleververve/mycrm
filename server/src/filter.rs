@@ -163,6 +163,11 @@ impl Filter {
         moment.operator().is_none_or(|op| self.conditions.iter().any(|c| c.field == RECORD && c.op == op))
     }
 
+    /// Спрашивает ли правило, ждёт ли запись согласования.
+    pub fn asks_approval(&self) -> bool {
+        self.conditions.iter().any(|c| c.field == RECORD && c.op == "needs_approval")
+    }
+
     /// Выражение для `WHERE` над `source`, к которому уже подключены поля условий. Значения добавляются в `binds`: параметр `$n` — это `binds[n - 1]`.
     pub fn to_sql(
         &self,
@@ -243,12 +248,16 @@ impl Filter {
 ///   объекта; у новой записи — никогда; `unchanged` — обратное;
 /// - `{"field": "$record", "op": "new"}` — запись создаётся; `existing` — правится;
 ///   `deleted` — удаляется; `restored` — возвращается из корзины. Прежних значений у двух
-///   последних нет: ни одно поле не изменилось.
+///   последних нет: ни одно поле не изменилось;
+/// - `{"field": "$record", "op": "needs_approval"}` — запись ждёт согласования
+///   ([`crate::approvals::needing`]).
 pub struct Saving {
     /// Псевдоним строки с прежними значениями: `o.stage`.
     pub old: String,
     /// Выражение: истинно, когда запись создаётся.
     pub is_new: String,
+    /// Выражение: истинно, когда запись ждёт согласования.
+    pub needs_approval: String,
     pub moment: Moment,
 }
 
@@ -356,8 +365,12 @@ impl Condition {
                 "new" | "existing" if saving.moment != Moment::Save => "false".to_string(),
                 "new" => saving.is_new.clone(),
                 "existing" => format!("NOT {}", saving.is_new),
+                "needs_approval" => saving.needs_approval.clone(),
                 _ => {
-                    let error = format!("unknown operator \"{}\": use \"new\", \"existing\", \"deleted\" or \"restored\"", self.op);
+                    let error = format!(
+                        "unknown operator \"{}\": use \"new\", \"existing\", \"deleted\", \"restored\" or \"needs_approval\"",
+                        self.op
+                    );
                     return Err(self.invalid(error));
                 }
             };
