@@ -19,7 +19,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use crate::access::{Access, Action, Saving, is_admin_object};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::meta::{ObjectMeta, load_object, quote_ident};
+use crate::meta::{ObjectMeta, load_object, quote_ident, view_name};
 use crate::records::{access_json, page_bounds_within, record_not_found};
 use crate::{AppState, begin_as};
 
@@ -437,10 +437,17 @@ pub struct TimelineParams {
 
 const ZONE: &str = "current_setting('crm.time_zone')";
 
-/// Момент по полю записи `x`: у даты — начало дня в поясе клиента.
+/// Момент по полю записи `x`: у даты — начало дня в поясе клиента. Дата вмещает годы, которых нет у
+/// `timestamp`: без границ одна такая запись, даже закрытая, отказала бы всей ленте.
 fn moment(field: &str, field_type: &str) -> String {
     let column = format!("x.{}", quote_ident(field));
-    if field_type == "date" { format!("({column}::timestamp AT TIME ZONE {ZONE})") } else { column }
+    if field_type != "date" {
+        return column;
+    }
+    format!(
+        "(CASE WHEN {column} IS NOT NULL THEN least(greatest({column}, DATE '0001-01-01'), DATE '9999-12-31') END
+          ::timestamp AT TIME ZONE {ZONE})"
+    )
 }
 
 /// Начало дня, до которого от сегодняшнего `days` дней.
@@ -460,9 +467,17 @@ fn place(kind: &Kind, params: &TimelineParams) -> (String, Vec<String>) {
         format!("coalesce({}, {date})", moment(field, kind))
     });
     let stop = end.as_deref().unwrap_or(&date);
-    // Активность на весь день не прошла, пока день не кончился.
-    let stop_type = if kind.end_field.is_some() { kind.end_type.as_deref() } else { Some(kind.date_type.as_str()) };
-    let now = if stop_type == Some("date") { day(0) } else { "now()".to_string() };
+    // Активность на весь день не прошла, пока день не кончился. Конец не указан — судит дата.
+    let bound = |field_type: &str| if field_type == "date" { day(0) } else { "now()".to_string() };
+    let now = match (&kind.end_field, &kind.end_type) {
+        (Some(field), Some(end_type)) if *end_type != kind.date_type => format!(
+            "CASE WHEN x.{} IS NULL THEN {} ELSE {} END",
+            quote_ident(field),
+            bound(&kind.date_type),
+            bound(end_type)
+        ),
+        _ => bound(&kind.date_type),
+    };
     let mut conditions = Vec::new();
     let key = match (params.section, &kind.done_field) {
         (Section::Upcoming, Some(done)) => {
@@ -522,6 +537,8 @@ impl Timeline {
             .iter()
             .filter_map(|kind| {
                 let table = format!("crm.{}", quote_ident(&kind.object));
+                // У формулы колонки в таблице нет, а вид вправе ставить дату по ней.
+                let view = view_name(&kind.object);
                 let (key, mut conditions) = place(kind, params);
                 conditions.push("NOT x.is_deleted".into());
                 conditions.extend(self.subtype(kind));
@@ -542,7 +559,7 @@ impl Timeline {
                         .map(|l| quote_ident(&l.field))
                 };
                 let mut found: Vec<String> = links(&self.object)
-                    .map(|column| format!("SELECT x.id, {key} AS key FROM {table} x WHERE x.{column} = $1 AND {conditions}"))
+                    .map(|column| format!("SELECT x.id, {key} AS key FROM {view} x WHERE x.{column} = $1 AND {conditions}"))
                     .collect();
                 for child in children {
                     let ids = format!(
@@ -552,7 +569,7 @@ impl Timeline {
                         access.row_condition(&child.object, Action::Read)
                     );
                     found.extend(links(&child.object).map(|column| {
-                        format!("SELECT x.id, {key} AS key FROM {table} x WHERE x.{column} IN ({ids}) AND {conditions}")
+                        format!("SELECT x.id, {key} AS key FROM {view} x WHERE x.{column} IN ({ids}) AND {conditions}")
                     }));
                 }
                 // Вид ссылается только на подчинённые записи, а их лента не собирает.
@@ -613,7 +630,8 @@ pub async fn list(
     let (mut tx, obj, access) = load(&state, &user, &object).await?;
     let visible: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT 1 FROM {} t WHERE t.id = $1 AND {}",
-        obj.table(),
+        // Записи в корзине в представлении нет: её лента, как и карточка, — 404.
+        obj.view(),
         access.row_condition(&obj.name, Action::Read)
     )))
     .persistent(false)

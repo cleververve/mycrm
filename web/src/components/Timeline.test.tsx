@@ -2,6 +2,7 @@
 // Проводка ленты активностей (docs/activities.md, MC-42): разделы, выполнение, форма, меню, фильтр,
 // догрузка. Чистая логика — lib/timeline.test.ts. Сервер подменён на уровне `../api`.
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import type { ComponentProps } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -60,10 +61,10 @@ const ACME = { id: 'A1', name: 'Acme' } as RecordData;
 /** Что отдаёт сервер разделам; `next` — есть ли ещё. */
 let server: Record<'upcoming' | 'past', TimelineRow[]>;
 
-const open = async (rollup: { object: string; field: string }[] | null = null) => {
+const open = async (rollup: { object: string; field: string }[] | null = null, props: Partial<ComponentProps<typeof Timeline>> = {}) => {
   render(
     <MemoryRouter>
-      <Timeline block={{ type: 'timeline', label: null, rollup, visibility: null }} describe={ACCOUNT} record={ACME} />
+      <Timeline block={{ type: 'timeline', label: null, rollup, visibility: null }} describe={ACCOUNT} record={ACME} {...props} />
     </MemoryRouter>,
   );
   await waitFor(() => expect(document.querySelector('[data-section="past"]')).not.toBeNull());
@@ -117,6 +118,20 @@ describe('Timeline', () => {
     expect(mocks.updateRecord).toHaveBeenCalledWith('task', 'T1', { status: 'Completed' });
     expect(screen.getByRole('status').textContent).toBe('“Tidy” was completed.');
     expect(document.activeElement).toBe(screen.getByRole('button', { name: /Upcoming/ }));
+  });
+
+  it('has nothing to complete in an activity that passes by itself, and lets the next one be completed', async () => {
+    server.upcoming.push({ ...row('T4', 'Tour'), kind: 'visit' }, row('T5', 'Pack'));
+    await open();
+    expect(screen.queryByRole('checkbox', { name: 'Complete Tour' })).toBeNull();
+    mocks.updateRecord.mockResolvedValue({});
+    // Строка осталась в ленте (её открыли заново): занятой она быть не должна.
+    click('Complete Tidy', 'checkbox');
+    await waitFor(() => expect(asked()).toHaveLength(4));
+    await waitFor(() => expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Complete Tidy' }).disabled).toBe(false));
+    click('Complete Pack', 'checkbox');
+    await waitFor(() => expect(mocks.updateRecord).toHaveBeenLastCalledWith('task', 'T5', { status: 'Completed' }));
+    await waitFor(() => expect(asked()).toHaveLength(6));
   });
 
   it('keeps the task when the server refuses, and says why', async () => {
@@ -181,6 +196,72 @@ describe('Timeline', () => {
     expect(screen.getByLabelText<HTMLInputElement>(/^Subject/).value).toBe('Tidy up');
   });
 
+  const editTidy = async () => {
+    click('Actions for Tidy');
+    click('Edit', 'menuitem');
+    fireEvent.change(await screen.findByLabelText(/^Subject/), { target: { value: 'Tidy up' } });
+  };
+  const subject = () => screen.getByLabelText<HTMLInputElement>(/^Subject/).value;
+
+  it('keeps an open edit when its row leaves the timeline or the timeline cannot be read', async () => {
+    await open();
+    await editTidy();
+    server = { upcoming: [], past: [] };
+    click('Timeline filters');
+    fireEvent.click(screen.getByLabelText('My activities'));
+    click('Apply');
+    await waitFor(() => expect(shown('past')).toEqual([]));
+    expect(subject()).toBe('Tidy up');
+    mocks.timeline.mockRejectedValue(new Error('No connection'));
+    click('Refresh');
+    expect((await screen.findByRole('alert')).textContent).toBe('No connection');
+    expect(subject()).toBe('Tidy up');
+    // И сохраняется именно введённое.
+    mocks.updateRecord.mockResolvedValue({ id: 'T1', name: 'Tidy up' });
+    fireEvent.submit(screen.getByRole('form'));
+    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('task', 'T1', { name: 'Tidy up' }));
+  });
+
+  it('does not drop what was typed on Escape', async () => {
+    await open();
+    click('New Task');
+    fireEvent.keyDown(await screen.findByLabelText(/^Subject/), { key: 'Escape' });
+    expect(screen.queryByRole('form')).toBeNull();
+    await editTidy();
+    fireEvent.keyDown(screen.getByLabelText(/^Subject/), { key: 'Escape' });
+    expect(subject()).toBe('Tidy up');
+  });
+
+  it('follows a row that an edit has moved, and says when it is out of reach', async () => {
+    await open();
+    await editTidy();
+    server = { upcoming: [], past: [row('T1', 'Tidy up', {}, '2026-12-24T08:00:00Z')] };
+    mocks.updateRecord.mockResolvedValue({ id: 'T1', name: 'Tidy up' });
+    fireEvent.submit(screen.getByRole('form'));
+    await waitFor(() => expect(shown('past')).toEqual(['Tidy up']));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Actions for Tidy up' }));
+    expect(screen.getByRole('status').className).toBe('visually-hidden');
+
+    click('New Task');
+    fireEvent.change(await screen.findByLabelText(/^Subject/), { target: { value: 'Secret' } });
+    mocks.createRecord.mockResolvedValue({ id: 'T8', name: 'Secret', _access: { read: false, edit: false, delete: false } });
+    fireEvent.submit(screen.getByRole('form'));
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('“Secret” was saved. It is no longer available to you.'));
+    expect(screen.getByRole('status').className).toBe('notice');
+  });
+
+  it('asks before deleting: a held Enter does not confirm, Cancel goes back to the menu', async () => {
+    await open();
+    click('Actions for Tidy');
+    click('Delete', 'menuitem');
+    const confirm = screen.getByRole('button', { name: 'Delete' });
+    expect(fireEvent.keyDown(confirm, { key: 'Enter', repeat: true })).toBe(false);
+    expect(fireEvent.keyDown(confirm, { key: 'Enter' })).toBe(true);
+    click('Cancel');
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Actions for Tidy' }));
+    expect(mocks.deleteRecord).not.toHaveBeenCalled();
+  });
+
   it('opens rows one by one and all at once', async () => {
     await open();
     click('Details of Tidy');
@@ -223,7 +304,15 @@ describe('Timeline', () => {
     mocks.timelineInfo.mockResolvedValue({ ...INFO, filter: { range: 'all', mine: true, kinds: null, sort: 'oldest' } });
     await open([]);
     expect(asked()[0]).toMatchObject({ filter: { mine: true, sort: 'oldest' }, rollup: [] });
+    cleanup();
+    // Фильтр по «Apply» — до ухода со страницы: он важнее сохранённого, и карточка о нём знает.
+    mocks.timeline.mockClear();
+    const applied = { range: 'last_7' as const, mine: true, kinds: null, sort: 'oldest' as const };
+    const onApplied = vi.fn();
+    await open([], { applied, onApplied });
+    expect(asked()[0].filter).toEqual(applied);
     click('Show All Activities');
+    expect(onApplied).toHaveBeenCalledWith({ range: 'all', mine: false, kinds: null, sort: 'oldest' });
     await waitFor(() => expect(asked()).toHaveLength(4));
     expect(asked()[3].filter).toEqual({ range: 'all', mine: false, kinds: null, sort: 'oldest' });
   });
@@ -241,5 +330,24 @@ describe('Timeline', () => {
     click('Refresh');
     await waitFor(() => expect(asked()).toHaveLength(5));
     expect(asked()[4]).toMatchObject({ section: 'past', limit: 25 });
+  });
+
+  it('reads again all that was shown, even when it takes several requests', async () => {
+    const rows = Array.from({ length: 150 }, (_, i) => row(`P${i}`, `P${i}`, {}, '2026-12-01T08:00:00Z'));
+    mocks.timeline.mockImplementation((_o: string, _id: string, q: { section: string; after?: string; limit: number }) => {
+      if (q.section === 'upcoming') return Promise.resolve({ rows: [], next: null });
+      const from = Number(q.after ?? 0);
+      const to = Math.min(rows.length, from + q.limit);
+      return Promise.resolve({ rows: rows.slice(from, to), next: to < rows.length ? String(to) : null });
+    });
+    await open(null, { rows: 60 });
+    click('Show more history');
+    await waitFor(() => expect(shown('past')).toHaveLength(120));
+    mocks.timeline.mockClear();
+    click('Refresh');
+    await waitFor(() => expect(asked()).toHaveLength(3));
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh' }).disabled).toBe(false));
+    expect(asked().filter((q) => q.section === 'past').map((q) => q.limit)).toEqual([100, 20]);
+    expect(shown('past')).toHaveLength(120);
   });
 });

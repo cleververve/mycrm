@@ -2697,6 +2697,10 @@ fieldset.events > label {
   font-size: 14px;
 }
 
+.timeline .fields.columns {
+  --columns: 2;
+}
+
 .timeline-filter {
   position: relative;
   display: flex;
@@ -2803,13 +2807,15 @@ fieldset.events > label {
 
 .timeline-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-height: 24px;
 }
 
 .timeline-name {
-  flex: 1;
+  /* Узкая карточка: дата уходит на следующую строку, а не сжимает название. */
+  flex: 1 1 180px;
   min-width: 0;
   overflow-wrap: anywhere;
 }

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 
 import type { ActivityKind, NameMap, ObjectDescribe, TimelineRow } from '../api';
 import { useObjects } from '../App';
+import { ignoreKeyRepeat } from '../lib/assignments';
 import { isOverdue, otherRecords, rowDate, rowFields, rowPhrase, type TimelineSection } from '../lib/timeline';
 import { ActivityIcon } from './ActivityIcon';
 import { FieldValue } from './FieldValue';
@@ -17,6 +18,8 @@ interface Props {
   pageRecord: string;
   expanded: boolean;
   busy: boolean;
+  /** Идёт именно выполнение: флажок уже отмечен. */
+  completing: boolean;
   onExpand: (open: boolean) => void;
   onComplete: () => void;
   onEdit: () => void;
@@ -24,10 +27,11 @@ interface Props {
 }
 
 /** Активность в ленте: кто и когда, другие её записи, по раскрытию — заполненные поля. */
-export function TimelineItem({ row, kind, describe, section, names, pageRecord, expanded, busy, onExpand, onComplete, onEdit, onDelete }: Props) {
+export function TimelineItem({ row, kind, describe, section, names, pageRecord, expanded, busy, completing, onExpand, onComplete, onEdit, onDelete }: Props) {
   const { me } = useObjects();
   const [confirming, setConfirming] = useState(false);
   const detailsId = useId();
+  const root = useRef<HTMLLIElement>(null);
   const { record } = row;
   const overdue = section === 'upcoming' && isOverdue(row, kind, describe);
   const ownerId = typeof record.owner_id === 'string' ? record.owner_id : null;
@@ -41,7 +45,7 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
   const access = record._access;
 
   return (
-    <li className="timeline-row" data-activity={record.id} data-kind={kind.key}>
+    <li className="timeline-row" ref={root} data-activity={record.id} data-kind={kind.key}>
       <button
         type="button"
         className="timeline-toggle"
@@ -56,7 +60,7 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
       <div className="timeline-body">
         <div className="timeline-head">
           {section === 'upcoming' && kind.completion !== null && access?.edit === true && (
-            <input type="checkbox" aria-label={`Complete ${record.name}`} checked={busy} disabled={busy} onChange={onComplete} />
+            <input type="checkbox" aria-label={`Complete ${record.name}`} checked={completing} disabled={busy} onChange={onComplete} />
           )}
           <Link className="timeline-name" to={`/o/${row.object}/${record.id}`}>
             {record.name}
@@ -85,10 +89,15 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
         {confirming && (
           <div className="form-actions timeline-confirm">
             <span className="hint">Move to the recycle bin?</span>
-            <button type="button" className="danger" autoFocus disabled={busy} onClick={onDelete}>
+            <button type="button" className="danger" autoFocus disabled={busy} onClick={onDelete} onKeyDown={ignoreKeyRepeat}>
               Delete
             </button>
-            <button type="button" disabled={busy} onClick={() => setConfirming(false)}>
+            <button type="button" disabled={busy} 
+              onClick={() => {
+                setConfirming(false);
+                root.current?.querySelector<HTMLElement>('[aria-haspopup="menu"]')?.focus();
+              }}
+            >
               Cancel
             </button>
           </div>

@@ -11058,6 +11058,11 @@ async fn the_timeline_has_what_is_ahead_and_what_is_done(db: PgPool) {
     let (status, _) = u.call("dana", "GET", &format!("records/{path}/timeline?section=past&after=99-99-99|x"), None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     u.refused("dana", "GET", "records/lead/00Q000000000000AAA/timeline?section=past", None, "not_found").await;
+    // Дата, которую база хранит, а `timestamp` не вмещает, ленты не ломает.
+    task("Never", json!({ "due_date": "300000-01-01" })).await;
+    task("Ancient", json!({ "due_date": "0001-01-01" })).await;
+    let ahead = timeline(&u, "dana", &path, "section=upcoming").await;
+    assert_eq!((ahead[0].as_str(), ahead[ahead.len() - 2].as_str()), ("Never", "Ancient"), "{ahead:?}");
 
     // Выключенный вид исчезает, и его записи не становятся задачами.
     let kinds = u.ok("root", "GET", "activity-kinds", None).await;
@@ -11066,6 +11071,49 @@ async fn the_timeline_has_what_is_ahead_and_what_is_done(db: PgPool) {
     call["is_active"] = json!(false);
     u.ok("root", "PUT", "activity-kinds/call", Some(call)).await;
     assert_eq!(timeline(&u, "dana", &path, "section=past").await, ["Met", "Done", "Old"]);
+    // У записи в корзине нет ни карточки, ни ленты.
+    u.ok("dana", "DELETE", &format!("records/{path}"), None).await;
+    for section in ["upcoming", "past"] {
+        u.refused("dana", "GET", &format!("records/{path}/timeline?section={section}"), None, "not_found").await;
+    }
+}
+
+/// Вид ставит дату по формуле; начало и конец бывают разных типов.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_timeline_kind_may_use_formulas_and_mixed_dates(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "visit", "label": "Visit", "owner": true }))).await;
+    for field in [
+        json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" }),
+        json!({ "name": "day", "type": "date", "label": "Day" }),
+        json!({ "name": "until", "type": "datetime", "label": "Until" }),
+        json!({ "name": "from_at", "type": "datetime", "label": "From" }),
+        json!({ "name": "last_day", "type": "date", "label": "Last day" }),
+        json!({ "name": "follow_up", "type": "formula", "label": "Follow up", "formula": { "expression": "day + 1", "result": "date" } }),
+    ] {
+        u.ok("root", "POST", "objects/visit/fields", Some(field)).await;
+    }
+    let path = format!("account/{acme}");
+    let kind = async |date: &str, end: Value| {
+        let body = json!({ "label": "Visit", "object": "visit", "date_field": date, "end_field": end });
+        u.ok("root", "PUT", "activity-kinds/visit", Some(body)).await;
+    };
+    let today = json!({ "name": "All day", "account_id": acme, "day": from_now(&db, 0).await, "from_at": in_hours(&db, -1).await });
+    let today = u.create("root", "visit", today).await;
+    // Сегодняшний день не прошёл, хотя момента конца нет; начатое час назад без последнего дня — прошло.
+    kind("day", json!("until")).await;
+    assert_eq!(timeline(&u, "root", &path, "section=upcoming").await, ["All day"]);
+    kind("from_at", json!("last_day")).await;
+    assert_eq!(timeline(&u, "root", &path, "section=past").await, ["All day"]);
+    let patch = json!({ "last_day": from_now(&db, 0).await });
+    u.ok("root", "PATCH", &format!("records/visit/{today}"), Some(patch)).await;
+    assert_eq!(timeline(&u, "root", &path, "section=upcoming").await, ["All day"]);
+    // По формуле: завтра.
+    kind("follow_up", Value::Null).await;
+    let page = u.ok("root", "GET", &format!("records/{path}/timeline?section=upcoming"), None).await;
+    let tomorrow = from_now(&db, 1).await;
+    assert!(page["rows"][0]["at"].as_str().unwrap().starts_with(&tomorrow), "{page}");
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

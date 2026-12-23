@@ -27,7 +27,7 @@ import {
   withMoreRows,
   type TimelineSection,
 } from '../lib/timeline';
-import { ActivityForm } from './ActivityForm';
+import { ActivityForm, type ActivityDraft } from './ActivityForm';
 import { ActivityIcon } from './ActivityIcon';
 import { ErrorBanner } from './ErrorBanner';
 import { TimelineFilterPanel } from './TimelineFilterPanel';
@@ -42,6 +42,9 @@ interface Props {
   /** Лента на своей странице «View All»: строк больше, ссылки на неё саму нет. */
   whole?: boolean;
   rows?: number;
+  /** Фильтр по «Apply»: действует, пока пользователь не ушёл со страницы, и после правки карточки. */
+  applied?: TimelineFilter | null;
+  onApplied?: (filter: TimelineFilter) => void;
 }
 
 /** Лента активностей записи: предстоящие и просроченные, ниже — история по месяцам. */
@@ -75,19 +78,22 @@ function TimelineView({
   record,
   whole = false,
   rows: step = TIMELINE_ROWS,
+  applied = null,
+  onApplied,
   info,
   objects,
 }: Props & { info: TimelineInfo; objects: Map<string, ObjectDescribe> }) {
   const object = describe.name;
-  const [filter, setFilter] = useState<TimelineFilter>(info.filter ?? DEFAULT_FILTER);
+  const [filter, setFilter] = useState<TimelineFilter>(applied ?? info.filter ?? DEFAULT_FILTER);
   const [saved, setSaved] = useState(info.filter !== null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [folded, setFolded] = useState(false);
   const [form, setForm] = useState<Form | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState<{ id: string; completing: boolean } | null>(null);
   const [more, setMore] = useState<TimelineSection | null>(null);
   const [error, setError] = useState<Error | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  /** Что произошло: вслух — всегда, на виду — только если по ленте этого не понять. */
+  const [notice, setNotice] = useState<{ text: string; visible: boolean } | null>(null);
   /** Сколько строк раздела уже показано: перечитанная лента не сворачивается к первой странице. */
   const counts = useRef({ upcoming: step, past: step });
   const pending = useRef<AbortController | null>(null);
@@ -96,6 +102,10 @@ function TimelineView({
   const root = useRef<HTMLElement>(null);
   /** Куда вернуть фокус после формы: кнопка вида либо меню строки. */
   const opener = useRef<string | null>(null);
+  /** Меню сохранённой строки, пока лента перечитывается. */
+  const moved = useRef<string | null>(null);
+  /** Введённое в открытую форму. */
+  const draft = useRef<ActivityDraft | null>(null);
 
   const rollup = requestedChildren(block, info);
   const kinds = new Map(info.kinds.map((k) => [k.key, k]));
@@ -110,11 +120,16 @@ function TimelineView({
   const key = JSON.stringify([filter, rollup]);
   const loaded = useAsync<Shown>(
     async (signal) => {
-      const size = (section: TimelineSection) => Math.min(MAX_TIMELINE_ROWS, counts.current[section]);
-      const [upcoming, past] = await Promise.all([
-        load('upcoming', size('upcoming'), undefined, signal),
-        load('past', size('past'), undefined, signal),
-      ]);
+      // Показанного бывает больше, чем сервер отдаёт за раз: тогда — несколькими страницами.
+      const whole = async (section: TimelineSection) => {
+        let page: TimelinePage = { rows: [], next: null };
+        do {
+          const limit = Math.min(MAX_TIMELINE_ROWS, counts.current[section] - page.rows.length);
+          page = withMoreRows(page, await load(section, limit, page.next ?? undefined, signal));
+        } while (page.next !== null && page.rows.length < counts.current[section]);
+        return page;
+      };
+      const [upcoming, past] = await Promise.all([whole('upcoming'), whole('past')]);
       return { upcoming, past, names: await namesFor([...upcoming.rows, ...past.rows], signal) };
     },
     [object, record, key],
@@ -140,6 +155,7 @@ function TimelineView({
     setError(null);
     setNotice(null);
     setFilter(next);
+    onApplied?.(next);
   };
 
   const showMore = async (section: TimelineSection) => {
@@ -169,14 +185,14 @@ function TimelineView({
   };
 
   /** Правка строки, после которой она уходит со своего места: фокус — на заголовок раздела. */
-  const act = async (row: TimelineRow, section: TimelineSection, action: () => Promise<unknown>, done: string) => {
+  const act = async (row: TimelineRow, section: TimelineSection, completing: boolean, action: () => Promise<unknown>, done: string) => {
     if (busy !== null) return;
-    setBusy(row.record.id);
+    setBusy({ id: row.record.id, completing });
     setError(null);
     setNotice(null);
     try {
       await action();
-      setNotice(done);
+      setNotice({ text: done, visible: false });
       (section === 'upcoming' ? upcomingToggle : pastHeading).current?.focus();
       refresh();
     } catch (e) {
@@ -190,6 +206,7 @@ function TimelineView({
   const openForm = (kind: ActivityKind, row: TimelineRow | null) => {
     opener.current = row ? `[data-activity="${row.record.id}"] [aria-haspopup="menu"]` : `[data-create="${kind.key}"]`;
     setNotice(null);
+    draft.current = null;
     setForm({ kind, row });
   };
   const closeForm = () => setForm(null);
@@ -199,6 +216,14 @@ function TimelineView({
     (root.current?.querySelector<HTMLElement>(opener.current) ?? upcomingToggle.current)?.focus();
     opener.current = null;
   }, [form]);
+  // Правка могла перенести строку в другой раздел или убрать из ленты, и её меню ушло вместе с фокусом.
+  useLayoutEffect(() => {
+    if (moved.current === null) return;
+    if (document.activeElement === document.body) {
+      (root.current?.querySelector<HTMLElement>(moved.current) ?? upcomingToggle.current)?.focus();
+    }
+    moved.current = null;
+  }, [loaded.data, loaded.error]);
 
   if (info.kinds.length === 0) {
     return (
@@ -212,7 +237,7 @@ function TimelineView({
   const shown = loaded.data;
   const all = shown ? [...shown.upcoming.rows, ...shown.past.rows].map((r) => r.record.id) : [];
   const allExpanded = all.length > 0 && all.every((id) => expanded.has(id));
-  // Правка стоит на месте своей строки; строки не стало (сменили фильтр) — над лентой.
+  // Правка стоит на месте своей строки; строки не стало (сменили фильтр, лента не перечиталась) — над лентой.
   const formOnTop = form !== null && (form.row === null || !all.includes(form.row.record.id));
   const creatable = info.kinds.filter((k) => k.create);
 
@@ -227,8 +252,11 @@ function TimelineView({
           record={current.row?.record ?? null}
           about={{ id: record.id, name: record.name, object }}
           names={shown?.names ?? {}}
+          draft={draft}
           onSaved={(result) => {
-            setNotice(`“${result.name}” was saved.`);
+            const gone = result._access?.read === false;
+            setNotice({ text: `“${result.name}” was saved.${gone ? ' It is no longer available to you.' : ''}`, visible: gone });
+            moved.current = opener.current;
             closeForm();
             refresh();
           }}
@@ -254,7 +282,8 @@ function TimelineView({
         names={shown.names}
         pageRecord={record.id}
         expanded={expanded.has(id)}
-        busy={busy === id}
+        busy={busy?.id === id}
+        completing={busy?.id === id && busy.completing}
         onExpand={(open) =>
           setExpanded((current) => {
             const next = new Set(current);
@@ -264,10 +293,10 @@ function TimelineView({
           })
         }
         onComplete={() =>
-          void act(row, section, () => api.updateRecord(row.object, id, kind.completion ?? {}), `“${name}” was completed.`)
+          void act(row, section, true, () => api.updateRecord(row.object, id, kind.completion ?? {}), `“${name}” was completed.`)
         }
         onEdit={() => openForm(kind, row)}
-        onDelete={() => void act(row, section, () => api.deleteRecord(row.object, id), `“${name}” was moved to the recycle bin.`)}
+        onDelete={() => void act(row, section, false, () => api.deleteRecord(row.object, id), `“${name}” was moved to the recycle bin.`)}
       />
     );
   };
@@ -330,8 +359,8 @@ function TimelineView({
           </>
         )}
       </p>
-      <p className="visually-hidden" role="status">
-        {notice}
+      <p className={notice?.visible ? 'notice' : 'visually-hidden'} role="status">
+        {notice?.text}
       </p>
       <ErrorBanner error={error ?? loaded.error} />
       <h3 className="timeline-section">

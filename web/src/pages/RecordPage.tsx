@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
-import { api, ApiError, type NameMap, type ObjectDescribe, type RecordData, type RecordPageLayout } from '../api';
+import { api, ApiError, type NameMap, type ObjectDescribe, type RecordData, type RecordPageLayout, type TimelineFilter } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { GroupMembers } from '../components/GroupMembers';
@@ -183,6 +183,8 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const [sharing, setSharing] = useState(false);
   const sharingButton = useRef<HTMLButtonElement>(null);
   const sharingId = useId();
+  /** Фильтр ленты активностей до ухода со страницы: правка карточки ленту размонтирует. */
+  const [timelineFilter, setTimelineFilter] = useState<TimelineFilter | null>(null);
   /** Сколько раз на этой карточке меняли дополнительные роли: обзор прав перечитывается. */
   const [rolesVersion, setRolesVersion] = useState(0);
   // Вкладки, которые уже открывали на этой странице записи: их панели остаются
@@ -461,7 +463,18 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const contentView = (block: ShownContent) => {
     if (block.type === 'section') return sectionView(block.section);
     if (!record) return null;
-    if (block.type === 'timeline') return <Timeline key="timeline" block={block.timeline} describe={describe} record={record} />;
+    if (block.type === 'timeline') {
+      return (
+        <Timeline
+          key="timeline"
+          block={block.timeline}
+          describe={describe}
+          record={record}
+          applied={timelineFilter}
+          onApplied={setTimelineFilter}
+        />
+      );
+    }
     return block.type === 'history' ? (
       <HistoryList key="history" block={block.history} describe={describe} record={record} />
     ) : (

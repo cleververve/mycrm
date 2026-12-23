@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
 
 import { api, ApiError, type ActivityKind, type NameMap, type ObjectDescribe, type RecordData } from '../api';
 import { useObjects } from '../App';
@@ -9,6 +9,13 @@ import { activityFields, createLabel, newActivityValues } from '../lib/timeline'
 import { ErrorBanner } from './ErrorBanner';
 import { FieldInput } from './FieldInput';
 
+/** Введённое в форму: переживает её переезд, когда у ленты пропала правимая строка. */
+export interface ActivityDraft {
+  values: FormValues;
+  names: NameMap;
+  more: boolean;
+}
+
 interface Props {
   kind: ActivityKind;
   /** Объект вида. */
@@ -18,12 +25,14 @@ interface Props {
   /** Запись, на карточке которой стоит лента: на неё сошлётся новая активность. */
   about: { id: string; name: string; object: string };
   names: NameMap;
+  /** Где лента хранит введённое, пока форма открыта. */
+  draft: RefObject<ActivityDraft | null>;
   onSaved: (saved: RecordData) => void;
   onCancel: () => void;
 }
 
 /** Краткая форма активности прямо в ленте; остальные поля — по «More fields». */
-export function ActivityForm({ kind, describe: described, record, about, names: loadedNames, onSaved, onCancel }: Props) {
+export function ActivityForm({ kind, describe: described, record, about, names: loadedNames, draft, onSaved, onCancel }: Props) {
   const { me } = useObjects();
   const describe = describeFor(described, record ? 'edit' : 'create');
   const [initial] = useState<FormValues>(() =>
@@ -33,17 +42,20 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
       record ? {} : { ...newRecordPreset(me, describe.name), ...newActivityValues(kind, describe, about.id) },
     ),
   );
-  const [values, setValues] = useState(initial);
-  const [names, setNames] = useState<NameMap>(() => ({
+  const [values, setValues] = useState(draft.current?.values ?? initial);
+  const [names, setNames] = useState<NameMap>(() => draft.current?.names ?? {
     ...(me && { [me.id]: { name: me.name, object: 'app_user' } }),
     ...loadedNames,
     [about.id]: { name: about.name, object: about.object },
-  }));
-  const [more, setMore] = useState(false);
+  });
+  const [more, setMore] = useState(draft.current?.more ?? false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const form = useRef<HTMLFormElement>(null);
 
+  useEffect(() => {
+    draft.current = { values, names, more };
+  }, [draft, values, names, more]);
   useEffect(() => form.current?.querySelector<HTMLElement>('input, select, textarea')?.focus(), []);
 
   const fields = activityFields(kind, describe, record);
@@ -92,7 +104,9 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
       noValidate
       onSubmit={(event) => void save(event)}
       onKeyDown={(event) => {
-        if (event.key === 'Escape' && !event.defaultPrevented && !saving) onCancel();
+        // Введённое по Escape не пропадает: закрывает Cancel.
+        const untouched = JSON.stringify(values) === JSON.stringify(initial);
+        if (event.key === 'Escape' && !event.defaultPrevented && !saving && untouched) onCancel();
       }}
     >
       <h3>{title}</h3>
