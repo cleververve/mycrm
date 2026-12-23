@@ -109,7 +109,7 @@ pub async fn quote(
                 t.discount_amount::text, coalesce(n.id, e.id)::text AS entry_id, e.pricebook_id::text,
                 CASE WHEN p.periods = trunc(p.periods) THEN p.periods::bigint END AS term,
                 (coalesce($2::date, t.end_date + 1) + (t.end_date - t.start_date))::text AS until,
-                t.parent_subscription_id::text AS parent_id, t.component_quantity::text, t.bundle_component_id::text,
+                crm.whole_subscription(t) AS parent_id, t.component_quantity::text, t.bundle_component_id::text,
                 greatest(t.changed_on, crm.local_date(now()))::text AS changed_on
            FROM crm.subscription t
            JOIN crm.account a ON a.id = t.account_id

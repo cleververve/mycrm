@@ -28,6 +28,7 @@ import {
   rebase,
   seenLines,
   surprising,
+  unlistedParts,
   withoutLine,
   type DiscountKind,
   type LineDraft,
@@ -110,12 +111,14 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const fields = useMemo(() => describeFor(describe, 'edit').fields, [describe]);
   const writable = (name: string, line: LineDraft) => (line.id === null ? canAdd : canEdit) && fields.some((f) => f.name === name && !f.read_only);
   const readable = (name: string) => fields.some((f) => f.name === name);
+  const settable = (name: string) => fields.some((f) => f.name === name && !f.read_only);
+  const rights = { place: canAdd && settable('parent_line_id') && settable('bundle_component_id'), quantity: settable('component_quantity') };
 
   const request = useMemo(() => linesRequest(drafts, loaded.drafts, reprice), [drafts, loaded.drafts, reprice]);
   const dirty = request !== null;
   const wrong = drafts
     .filter((draft) => isEdited(draft, loaded.drafts))
-    .map((draft) => ({ key: draft.key, message: draftError(draft, readable('start_date')) })).find((d) => d.message !== null);
+    .map((draft) => ({ key: draft.key, message: draftError(draft, readable('start_date'), readable('component_quantity')) })).find((d) => d.message !== null);
   // Негодную строку не посылаем: сервер отказал бы всей квоте словами базы.
   const requestText = wrong ? 'null' : JSON.stringify(request);
   const settled = useDebounced(requestText, 300);
@@ -123,9 +126,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const due = settled === requestText ? settled : 'null';
 
   /** Что на экране к приходу ответа: пока он шёл, могли править дальше. */
-  const latest = useRef({ drafts, requestText });
+  const latest = useRef({ drafts, requestText, rights });
   useEffect(() => {
-    latest.current = { drafts, requestText };
+    latest.current = { drafts, requestText, rights };
   });
   const nextKey = () => {
     created.current += 1;
@@ -141,7 +144,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       (answer) => {
         if (controller.signal.aborted) return;
         const now = latest.current;
-        const adopted = adoptComponents(now.drafts, answer, keys, nextKey);
+        const adopted = adoptComponents(now.drafts, answer, keys, now.rights, nextKey);
         if (!adopted) {
           setPreview({ request: due, answer, keys, error: null, shown: { answer, keys } });
           return;
@@ -167,6 +170,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const answer = dirty ? (preview?.shown?.answer ?? loaded.answer) : loaded.answer;
   const stale = dirty && current?.answer == null;
   const calculated = useMemo(() => calculatedLines(answer, preview?.shown?.keys ?? []), [answer, preview]);
+  const unlisted = useMemo(() => (dirty ? unlistedParts(answer, preview?.shown?.keys ?? [], drafts) : new Map<string, number>()), [dirty, answer, preview, drafts]);
   const before = useMemo(() => new Map(loaded.answer.lines.map((line) => [line.id, line])), [loaded.answer]);
   const refused = dirty ? (current?.error ?? null) : null;
   const error = wrong ? new Error(wrong.message ?? '') : refused;
@@ -423,6 +427,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                           </button>
                         </div>
                       )}
+                      {line && unlisted.has(line.id) && (
+                        <div className="hint">Comes with {unlisted.get(line.id)} more, shown after saving</div>
+                      )}
                       {line?.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
                       {describeChange(line) !== '' && <div className="hint">{describeChange(line)}</div>}
                       {line && answer.withdrawn.includes(line.id) && <div className="hint">No longer sold at this price</div>}
@@ -440,7 +447,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                           {/* Отказаться можно и от купленного компонента с твёрдым количеством. */}
                           {draft.amendment || component?.is_quantity_editable === true
                             ? input('componentQuantity', 'Quantity', 'component_quantity')
-                            : String(Number(draft.componentQuantity))}
+                            : (draft.componentQuantity || line?.component_quantity) != null && String(Number(draft.componentQuantity || line?.component_quantity))}
                           <div className="hint">
                             {line?.quantity_rule === 'Per order' ? 'per order' : line && `× ${String(Number(bundle?.quantity ?? 0))} = ${String(Number(line.quantity))}`}
                           </div>
@@ -544,13 +551,14 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                           offer={offer}
                           bundle={line}
                           parts={partsOf.get(draft.key) ?? []}
-                          canAdd={canAdd && !saving}
+                          canAdd={rights.place && !saving}
                           canRemove={canRemove && !saving}
                           canEdit={canEdit && !saving}
+                          canCancel={canEdit && rights.quantity && !saving}
                           onAdd={(chosen, product, entry, instead) => {
                             setStatus('');
                             const bought = partsOf.get(draft.key)?.find((p) => p.amendment && p.componentId === chosen.id && p.productId === product.id);
-                            const added = newComponent(nextKey(), draft.key, chosen, product, entry);
+                            const added = newComponent(nextKey(), draft.key, chosen, product, entry, rights);
                             setDrafts((list) => {
                               const rest = drop(list, instead);
                               if (!bought) return inTreeOrder([...rest, added]);

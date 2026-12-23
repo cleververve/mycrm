@@ -392,7 +392,7 @@ pub async fn undelete_record(
         && let Some(quote) = record["quote_id"].as_str()
     {
         // Бандл, пока компонент лежал в корзине, мог измениться.
-        let (_, mut refused) = bundles::settle(conn, &[quote.to_string()]).await?;
+        let mut refused = bundles::settle(conn, &[quote.to_string()], &[]).await?.refused;
         // Вернувшаяся строка снова в счёт порогов — и у неё, и у остальных.
         refused.extend(quotes::settle(conn, run, &[quote.to_string()], &[], false).await?);
         if let Some(error) = refused.into_values().next() {

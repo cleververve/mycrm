@@ -361,24 +361,24 @@ describe('attributes of the product', () => {
 });
 
 describe('bundles', () => {
-  const FULL = [...FIELDS, 'component_quantity', 'attributes'];
+  const FULL = [...FIELDS, 'parent_line_id', 'bundle_component_id', 'component_quantity', 'attributes'];
   const entry = (id: string, unit_price: number) => ({ id, selling_model: 'Term', billing_period: 'Year', unit_price });
   const product = (id: string, name: string, ...entries: ReturnType<typeof entry>[]) => ({ id, name, entries, is_bundle: false });
   const component = (id: string, group_id: string | null, products: ReturnType<typeof product>[], more: object = {}) => ({
     id, group_id, name: products[0]!.name, product_id: products[0]!.id, quantity: 1, quantity_rule: 'Per bundle', is_quantity_editable: false,
     min_quantity: null, max_quantity: null, is_required: false, is_default: false, is_included: false, products, ...more,
   });
-  const bundles = {
+  const offers = (screens: object = {}) => ({
     P1: {
       name: 'Station',
       groups: [{ id: 'G1', name: 'Screens', description: null, min_count: 1, max_count: 1 }],
       components: [
         component('C1', null, [product('P2', 'Keyboard', entry('E2', 50))], { is_required: true, is_included: true }),
-        component('C2', 'G1', [product('P3', 'Small', entry('E3', 200)), product('P4', 'Large', entry('E4', 300))], { product_id: null, quantity: 2, is_quantity_editable: true }),
+        component('C2', 'G1', [product('P3', 'Small', entry('E3', 200)), product('P4', 'Large', entry('E4', 300))], { product_id: null, quantity: 2, is_quantity_editable: true, ...screens }),
       ],
     },
-  };
-  const withBundles = (lines: RecordData[], ids: string[] = []): QuoteCalculation => ({ ...answer(lines, ids), bundles });
+  });
+  const withBundles = (lines: RecordData[], ids: string[] = [], bundles = offers()): QuoteCalculation => ({ ...answer(lines, ids), bundles });
   const station = (more: Partial<RecordData> = {}) => line('L1', 2, { product_id: 'P1', bundle_error: 'Screens: choose at least 1', ...more });
   const part = (id: string, productId: string, entryId: string, componentId: string, more: Partial<RecordData> = {}) =>
     line(id, 2, { product_id: productId, pricebook_entry_id: entryId, parent_line_id: 'L1', bundle_component_id: componentId, component_quantity: 1, quantity_rule: 'Per bundle', ...more });
@@ -414,8 +414,10 @@ describe('bundles', () => {
     const small = part('X3', 'P3', 'E3', 'C2', { parent_line_id: 'X1', component_quantity: 2 });
     const made = [station({ id: 'X1' }), { ...keyboard, id: 'X2', parent_line_id: 'X1' }];
     mocks.quoteLines.mockResolvedValue(withBundles([]));
-    mocks.calculateQuote.mockResolvedValueOnce(withBundles([...made, small], ['X1']));
-    mocks.calculateQuote.mockImplementation((_id, body: CalculateRequest) => Promise.resolve(withBundles(body.lines!.length === 3 ? [...made, small] : made, ['X1', 'X2', 'X3'].slice(0, body.lines!.length))));
+    const bundles = offers({ product_id: 'P3', is_default: true });
+    mocks.calculateQuote.mockResolvedValueOnce(withBundles([...made, small], ['X1'], bundles));
+    mocks.calculateQuote.mockImplementation((_id, body: CalculateRequest) =>
+      Promise.resolve(withBundles(body.lines!.length === 3 ? [...made, small] : made, ['X1', 'X2', 'X3'].slice(0, body.lines!.length), bundles)));
     open(true, RIGHTS, {}, FULL);
     fireEvent.focus(await screen.findByLabelText('Add a product'));
     fireEvent.mouseDown(await screen.findByRole('option', { name: 'Setup' }));
@@ -448,5 +450,20 @@ describe('bundles', () => {
     fireEvent.click(screen.getByRole('radio', { name: 'Small' }));
     expect((screen.getByLabelText('Quantity, Small') as HTMLInputElement).value).toBe('2');
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('saves a new bundle for a role that may not choose its components', async () => {
+    const made = [station({ id: 'X1' }), { ...keyboard, id: 'X2', parent_line_id: 'X1' }];
+    mocks.quoteLines.mockResolvedValue(withBundles([]));
+    mocks.calculateQuote.mockResolvedValue({ ...withBundles(made, ['X1']), bundles: {} });
+    open(true, RIGHTS, {}, FULL);
+    fireEvent.focus(await screen.findByLabelText('Add a product'));
+    fireEvent.mouseDown(await screen.findByRole('option', { name: 'Setup' }));
+    await screen.findByText('Comes with 1 more, shown after saving');
+    await new Promise((done) => setTimeout(done, 400));
+    expect(bodies()).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('Saved');
+    expect(bodies()[1]!.lines).toEqual([{ pricebook_entry_id: 'E2', quantity: '1' }]);
   });
 });

@@ -501,9 +501,9 @@ BEGIN
             columns := columns || jsonb_build_object('term', d.term, 'start_date', d.start_date, 'end_date', d.end_date);
             message := d.message;
         END IF;
-        IF r.is_included AND (r.discount_percent <> 0 OR r.discount_amount <> 0) THEN
-            field := CASE WHEN r.discount_percent <> 0 THEN 'discount_percent' ELSE 'discount_amount' END;
-            message := 'this component is included in the price of the bundle: there is nothing to discount';
+        -- Присланную пользователем скидку сервер уже отверг; эту поставил триггер, и действовать ей не на что.
+        IF r.is_included AND num_nonnulls(r.discount_percent, r.discount_amount) > 0 THEN
+            columns := columns || jsonb_build_object('discount_percent', NULL, 'discount_amount', NULL);
         END IF;
     END IF;
     RETURN NEXT;
@@ -520,17 +520,27 @@ LANGUAGE sql STABLE AS $$
           FROM crm.quote_line x JOIN crm.product p ON p.id = x.product_id
           LEFT JOIN crm.bundle_component c ON c.id = x.bundle_component_id
           LEFT JOIN crm.subscription s ON s.id = x.subscription_id
-         WHERE x.parent_line_id = l.id AND NOT x.is_deleted)
+         WHERE x.parent_line_id = l.id AND NOT x.is_deleted),
+    -- Купленное, которого в квоте нет: его убрали из продления.
+    gone AS (
+        SELECT s.bundle_component_id, c.group_id
+          FROM crm.subscription s LEFT JOIN crm.bundle_component c ON c.id = s.bundle_component_id
+         WHERE s.parent_subscription_id = l.subscription_id AND s.status = 'Active' AND NOT s.is_deleted
+           AND NOT EXISTS (SELECT 1 FROM crm.quote_line x WHERE x.parent_line_id = l.id AND x.subscription_id = s.id AND NOT x.is_deleted))
     SELECT nullif(concat_ws('; ',
         (SELECT string_agg('add ' || p.name, '; ' ORDER BY c.sort_order NULLS LAST, c.name)
            FROM crm.bundle_component c JOIN crm.product p ON p.id = c.component_id
           WHERE c.product_id = l.product_id AND NOT c.is_deleted AND c.is_required
             AND NOT EXISTS (SELECT 1 FROM parts WHERE bundle_component_id = c.id AND quantity > 0)
-            AND (l.subscription_id IS NULL OR EXISTS (SELECT 1 FROM parts WHERE bundle_component_id = c.id))),
+            AND (l.subscription_id IS NULL OR EXISTS (SELECT 1 FROM parts WHERE bundle_component_id = c.id)
+                 OR EXISTS (SELECT 1 FROM gone WHERE bundle_component_id = c.id))),
         (SELECT string_agg(CASE WHEN n.count > g.max_count THEN format('%s: choose at most %s', g.name, g.max_count)
                                 ELSE format('%s: choose at least %s', g.name, g.min_count) END, '; ' ORDER BY g.sort_order NULLS LAST, g.name)
            FROM crm.bundle_group g
-          CROSS JOIN LATERAL (SELECT count(*) FILTER (WHERE quantity > 0), count(*) FILTER (WHERE quantity = 0) FROM parts WHERE group_id = g.id) AS n (count, dropped)
+          CROSS JOIN LATERAL (
+                SELECT count(*) FILTER (WHERE quantity > 0),
+                       count(*) FILTER (WHERE quantity = 0) + (SELECT count(*) FROM gone WHERE group_id = g.id)
+                  FROM parts WHERE group_id = g.id) AS n (count, dropped)
           WHERE g.product_id = l.product_id AND NOT g.is_deleted
             AND (n.count > g.max_count OR (n.count < g.min_count AND (l.subscription_id IS NULL OR n.dropped > 0)))),
         (SELECT string_agg(CASE WHEN component_quantity < min_quantity THEN format('%s: quantity at least %s', name, trim_scale(min_quantity))
@@ -540,31 +550,31 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- Приводит компоненты к их бандлам: количество, даты, а с новым количеством — и свежая прайсовая цена, как у любой строки.
--- Запись — как у сводных полей. Ответ — изменилось ли то, от чего зависит цена.
-CREATE FUNCTION crm.settle_bundles(p_quote text) RETURNS boolean
+-- Запись — как у сводных полей. changed — изменилось ли то, от чего зависит цена; refused — `{верхняя строка: отказ}` о
+-- бандлах, которым даты не подобрать: тогда работа брошена на полпути, и вызывающий её откатывает.
+CREATE FUNCTION crm.settle_bundles(p_quote text, OUT changed boolean, OUT refused jsonb)
 LANGUAGE plpgsql
 SET crm.system_update = 'on'
 AS $$
 DECLARE
     v_parents text[];
     v_parts   text[];
-    v_wrong   text;
     v_count   bigint;
-    v_changed boolean := false;
 BEGIN
+    changed := false;
     IF EXISTS (SELECT 1 FROM crm.quote WHERE id = p_quote AND (accepted_date IS NOT NULL OR is_deleted)) THEN
-        RETURN false;
+        RETURN;
     END IF;
     v_parents := ARRAY(SELECT DISTINCT p.id::text FROM crm.quote_line p JOIN crm.quote_line x ON x.parent_line_id = p.id AND NOT x.is_deleted
                         WHERE p.quote_id = p_quote AND p.parent_line_id IS NULL AND NOT p.is_deleted);
     WHILE v_parents <> '{}' LOOP
         v_parts := ARRAY(SELECT id::text FROM crm.quote_line WHERE parent_line_id = ANY (v_parents) AND NOT is_deleted);
-        SELECT format('line %s: %s', l.name, d.message) INTO v_wrong
+        SELECT jsonb_object_agg(coalesce(l.root_line_id, l.id), format('line %s: %s', l.name, d.message)) INTO refused
           FROM crm.quote_line l JOIN crm.quote_line p ON p.id = l.parent_line_id
          CROSS JOIN LATERAL crm.component_dates(p, l.selling_model, l.billing_period, l.term, l.start_date, l.end_date) d
-         WHERE l.id = ANY (v_parts) AND d.message IS NOT NULL LIMIT 1;
-        IF v_wrong IS NOT NULL THEN
-            RAISE EXCEPTION '%', v_wrong USING HINT = 'validation_failed';
+         WHERE l.id = ANY (v_parts) AND d.message IS NOT NULL;
+        IF refused IS NOT NULL THEN
+            RETURN;
         END IF;
         UPDATE crm.quote_line l
            SET quantity = x.quantity, term = x.term, start_date = x.start_date, end_date = x.end_date,
@@ -582,7 +592,7 @@ BEGIN
                    AND ROW(c.quantity, c.term, c.start_date, c.end_date) IS DISTINCT FROM ROW(t.quantity, d.term, d.start_date, d.end_date)) x
          WHERE l.id = x.id;
         GET DIAGNOSTICS v_count = ROW_COUNT;
-        v_changed := v_changed OR v_count > 0;
+        changed := changed OR v_count > 0;
         v_parents := v_parts;
     END LOOP;
     UPDATE crm.quote_line l SET bundle_error = x.problem
@@ -591,8 +601,17 @@ BEGIN
                AND (t.bundle_error IS NOT NULL
                     OR EXISTS (SELECT 1 FROM crm.bundle_component c WHERE c.product_id = t.product_id AND NOT c.is_deleted))) x
      WHERE l.id = x.id AND l.bundle_error IS DISTINCT FROM x.problem;
-    RETURN v_changed;
 END;
+$$;
+
+-- Те из строк, над которыми в этом списке никого нет. Удаляют их, остальное уходит вместе с ними — и вместе вернётся.
+CREATE FUNCTION crm.top_lines(p_ids text[]) RETURNS SETOF text
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE up AS (
+        SELECT id AS line, parent_line_id AS above FROM crm.quote_line WHERE id = ANY (p_ids)
+        UNION ALL
+        SELECT up.line, l.parent_line_id FROM up JOIN crm.quote_line l ON l.id = up.above)
+    SELECT line::text FROM up GROUP BY line HAVING NOT coalesce(bool_or(above = ANY (p_ids)), false)
 $$;
 
 -- Строка уходит в корзину и возвращается вместе со своими компонентами. Когда удаляют или возвращают всю квоту, строки уже
@@ -788,6 +807,12 @@ UPDATE crm.field SET is_read_only = true WHERE object_rel = 'crm.quote_line'::re
 -- Подписка-бандл
 -- ---------------------------------------------------------------------------
 
+-- Подписка-бандл, вместе с которой меняют эту. Пока бандл в корзине, его части — сами по себе.
+CREATE FUNCTION crm.whole_subscription(s crm.subscription) RETURNS text
+LANGUAGE sql STABLE AS $$
+    SELECT id::text FROM crm.subscription WHERE id = s.parent_subscription_id AND NOT is_deleted
+$$;
+
 -- 0046 + строка о компоненте стоит под строкой о его бандле.
 CREATE OR REPLACE FUNCTION crm.check_subscription_line(l crm.quote_line, q crm.quote, s crm.subscription) RETURNS void
 LANGUAGE plpgsql STABLE AS $$
@@ -806,8 +831,8 @@ BEGIN
     ELSIF EXISTS (SELECT 1 FROM crm.quote_line
                    WHERE quote_id = l.quote_id AND subscription_id = s.id AND id <> l.id AND NOT is_deleted) THEN
         RAISE EXCEPTION 'subscription % is already in this quote', s.name USING COLUMN = 'subscription_id', HINT = 'validation_failed';
-    ELSIF s.parent_subscription_id IS DISTINCT FROM (SELECT subscription_id FROM crm.quote_line WHERE id = l.parent_line_id) THEN
-        RAISE EXCEPTION '%', CASE WHEN s.parent_subscription_id IS NULL THEN format('subscription %s is not a part of this bundle', s.name)
+    ELSIF crm.whole_subscription(s) IS DISTINCT FROM (SELECT subscription_id::text FROM crm.quote_line WHERE id = l.parent_line_id) THEN
+        RAISE EXCEPTION '%', CASE WHEN crm.whole_subscription(s) IS NULL THEN format('subscription %s is not a part of this bundle', s.name)
                                   ELSE format('subscription %s is a part of %s: change the whole bundle', s.name,
                                               (SELECT name FROM crm.subscription WHERE id = s.parent_subscription_id)) END
             USING COLUMN = 'subscription_id', HINT = 'validation_failed';
@@ -897,6 +922,14 @@ BEGIN
         ELSE
             IF s.id IS NOT NULL AND EXISTS (SELECT 1 FROM crm.subscription WHERE renewed_from_id = s.id AND NOT is_deleted) THEN
                 RAISE EXCEPTION 'line %: subscription % is already renewed', l.name, s.name USING HINT = 'subscription_changed';
+            END IF;
+            -- Строку компонента из продления могли убрать нарочно, но только ту, которая в нём была.
+            SELECT x.name INTO v_wrong FROM crm.subscription x
+             WHERE x.parent_subscription_id = s.id AND NOT x.is_deleted AND x.status = 'Active' AND x.created_date > l.created_date
+               AND NOT EXISTS (SELECT 1 FROM crm.quote_line WHERE quote_id = p_quote AND subscription_id = x.id AND NOT is_deleted) LIMIT 1;
+            IF v_wrong IS NOT NULL THEN
+                RAISE EXCEPTION 'line %: component % was bought after this quote was made: make a new quote', l.name, v_wrong
+                    USING HINT = 'subscription_changed';
             END IF;
             v_start := coalesce(l.start_date, crm.local_date(now()));
             v_end := CASE WHEN l.selling_model = 'Term'

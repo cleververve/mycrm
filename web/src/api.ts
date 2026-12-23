@@ -506,7 +506,7 @@ export interface OfferedProduct {
   is_bundle: boolean;
 }
 
-/** Позиция состава и продукты, которые в ней можно выбрать. */
+/** Позиция состава и продукты, которые в ней можно выбрать. Поле, закрытое пользователю, — `null`. */
 export interface OfferedComponent {
   id: string;
   group_id: string | null;
@@ -514,14 +514,14 @@ export interface OfferedComponent {
   name: string;
   /** `null` — любой продукт класса. */
   product_id: string | null;
-  quantity: number;
-  quantity_rule: string;
-  is_quantity_editable: boolean;
+  quantity: number | null;
+  quantity_rule: string | null;
+  is_quantity_editable: boolean | null;
   min_quantity: number | null;
   max_quantity: number | null;
-  is_required: boolean;
-  is_default: boolean;
-  is_included: boolean;
+  is_required: boolean | null;
+  is_default: boolean | null;
+  is_included: boolean | null;
   products: OfferedProduct[];
 }
 

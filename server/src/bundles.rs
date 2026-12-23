@@ -41,26 +41,43 @@ pub enum Expand<'a> {
     Nothing,
 }
 
-/// Правит ли пользователь у компонента то, что считает сервер. Прежнее значение — не правка: его присылает импорт.
+/// Правит ли пользователь у компонента то, что считает сервер. Прежнее и верное значение — не правка: их присылает импорт.
 pub async fn check_sent(conn: &mut PgConnection, current: Option<&Value>, body: &Value) -> Result<(), ApiError> {
     let refused = |field: &str, message: &str| Err(ApiError::bad_request("validation_failed", message).with_field(field));
     let given = |name: &str| body.get(name).filter(|value| !value.is_null());
-    const BY_BUNDLE: &str = "the quantity of a component follows its bundle: change the component quantity";
-    let Some(current) = current else {
-        let own = given(PARENT).is_some() && given("quantity").is_some() && given(QUANTITY).is_none();
-        return if own { refused("quantity", BY_BUNDLE) } else { Ok(()) };
+    let changed = |name: &str| given(name).is_some() && current.is_none_or(|current| !same(&body[name], &current[name]))
+        || current.is_some_and(|current| body.get(name).is_some_and(Value::is_null) && !current[name].is_null());
+    let Some(parent) = (match current {
+        Some(current) => current[PARENT].as_str(),
+        None => given(PARENT).and_then(Value::as_str),
+    }) else {
+        return Ok(());
     };
-    let Some(parent) = current[PARENT].as_str() else { return Ok(()) };
-    let changed = |name: &str| body.get(name).is_some_and(|value| !same(value, &current[name]));
-    if changed("quantity") && given(QUANTITY).is_none() {
-        return refused("quantity", BY_BUNDLE);
+    let discount = ["discount_percent", "discount_amount"]
+        .into_iter()
+        .find(|name| changed(name) && given(name).is_some_and(|value| !same(value, &json!(0))));
+    if changed("quantity") || discount.is_some() {
+        let (total, included): (Option<String>, bool) = component_facts(conn, current, body, parent).await?;
+        let right = given("quantity").zip(total).is_some_and(|(sent, total)| same(sent, &json!(total)));
+        if changed("quantity") && !right {
+            return refused("quantity", "the quantity of a component follows its bundle: change the component quantity");
+        }
+        if let Some(field) = discount.filter(|_| included) {
+            return refused(field, "this component is included in the price of the bundle: there is nothing to discount");
+        }
     }
+    let Some(current) = current else { return Ok(()) };
     if let Some(field) = ["term", "start_date", "end_date"].into_iter().find(|name| changed(name)) {
+        // Вместе с датами могли выбрать и цену другой модели.
         let own: Option<bool> = sqlx::query_scalar(
-            "SELECT selling_model = 'One-time' OR selling_model IS DISTINCT FROM $2 FROM crm.quote_line WHERE id = $1",
+            "SELECT m.model = 'One-time' OR p.selling_model IS DISTINCT FROM m.model
+               FROM crm.quote_line p
+              CROSS JOIN LATERAL (SELECT coalesce((SELECT selling_model::text FROM crm.pricebook_entry WHERE id = $3), $2)) AS m (model)
+              WHERE p.id = $1",
         )
         .bind(parent)
         .bind(current["selling_model"].as_str())
+        .bind(given("pricebook_entry_id").and_then(Value::as_str))
         .fetch_optional(conn)
         .await?;
         if own != Some(true) {
@@ -68,6 +85,31 @@ pub async fn check_sent(conn: &mut PgConnection, current: Option<&Value>, body: 
         }
     }
     Ok(())
+}
+
+/// Какое количество выйдет у компонента с присланным количеством на бандл (не прислали — неизвестно) и входит ли он в цену бандла.
+async fn component_facts(
+    conn: &mut PgConnection,
+    current: Option<&Value>,
+    body: &Value,
+    parent: &str,
+) -> Result<(Option<String>, bool), ApiError> {
+    let sent = match &body[QUANTITY] {
+        Value::String(text) => text.trim().parse::<Decimal>().ok(),
+        value => value.to_string().parse::<Decimal>().ok(),
+    };
+    let facts: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT crm.component_total(coalesce($4, c.quantity_rule), $2::text::numeric, p.quantity)::text, coalesce($5, c.is_included, false)
+           FROM crm.quote_line p LEFT JOIN crm.bundle_component c ON c.id = $3 WHERE p.id = $1",
+    )
+    .bind(parent)
+    .bind(sent.map(|quantity| quantity.to_string()))
+    .bind(body[COMPONENT].as_str())
+    .bind(current.and_then(|current| current["quantity_rule"].as_str()))
+    .bind(current.map(|current| current["is_included"] == true))
+    .fetch_optional(conn)
+    .await?;
+    Ok(facts.unwrap_or_default())
 }
 
 /// Одно ли это значение: число бывает и текстом.
@@ -192,19 +234,35 @@ pub async fn expand(
     })
 }
 
-/// Приводит компоненты этих квот к их бандлам и отмечает неполный состав. Ответ — квоты, где изменилось то, от чего зависит
-/// цена, и отказы по Id квоты.
-pub async fn settle(conn: &mut PgConnection, quotes: &[String]) -> Result<(Vec<String>, HashMap<String, ApiError>), ApiError> {
-    let mut changed = Vec::new();
-    let mut refused = HashMap::new();
+/// Что вышло с бандлами квот.
+#[derive(Default)]
+pub struct Settled {
+    /// Квоты, где изменилось то, от чего зависит цена.
+    pub changed: Vec<String>,
+    /// Квоты, бандлы которых остались как были: с ними что-то не так.
+    pub failed: Vec<String>,
+    /// Отказы: по Id сохранённой строки, чей это бандл, а если такой среди них нет — по Id квоты.
+    pub refused: HashMap<String, ApiError>,
+}
+
+/// Приводит компоненты этих квот к их бандлам и отмечает неполный состав. `lines` — только что сохранённые строки.
+pub async fn settle(conn: &mut PgConnection, quotes: &[String], lines: &[&str]) -> Result<Settled, ApiError> {
+    let mut settled = Settled::default();
     for quote in quotes {
         let mut savepoint = conn.begin().await?;
-        match sqlx::query_scalar::<_, bool>("SELECT crm.settle_bundles($1)").bind(quote).fetch_one(&mut *savepoint).await {
-            Ok(moved) => {
+        let result: Result<(bool, Option<Value>), sqlx::Error> =
+            sqlx::query_as("SELECT changed, refused FROM crm.settle_bundles($1)").bind(quote).fetch_one(&mut *savepoint).await;
+        let wrong = match result {
+            Ok((moved, None)) => {
                 savepoint.commit().await?;
                 if moved {
-                    changed.push(quote.clone());
+                    settled.changed.push(quote.clone());
                 }
+                continue;
+            }
+            Ok((_, Some(wrong))) => {
+                savepoint.rollback().await?;
+                wrong
             }
             Err(error) => {
                 savepoint.rollback().await?;
@@ -212,14 +270,42 @@ pub async fn settle(conn: &mut PgConnection, quotes: &[String]) -> Result<(Vec<S
                 if quotes::is_everyones(&error) {
                     return Err(error);
                 }
-                refused.insert(quote.clone(), error.without_fields());
+                settled.failed.push(quote.clone());
+                settled.refused.insert(quote.clone(), error.without_fields());
+                continue;
             }
+        };
+        settled.failed.push(quote.clone());
+        let blamed: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id::text, $2::jsonb ->> coalesce(root_line_id, id) FROM crm.quote_line
+              WHERE id = ANY ($1) AND quote_id = $3 AND $2::jsonb ? coalesce(root_line_id, id)",
+        )
+        .bind(lines)
+        .bind(&wrong)
+        .bind(quote)
+        .fetch_all(&mut *conn)
+        .await?;
+        let refusal = |message: &str| ApiError::bad_request("validation_failed", message);
+        if blamed.is_empty() {
+            let message = wrong.as_object().and_then(|wrong| wrong.values().next()).and_then(Value::as_str);
+            settled.refused.insert(quote.clone(), refusal(message.unwrap_or_default()));
         }
+        settled.refused.extend(blamed.into_iter().map(|(line, message)| (line, refusal(&message))));
     }
-    Ok((changed, refused))
+    Ok(settled)
 }
 
-/// Строки, которые нельзя удалить отдельно от их бандла: обязательный компонент и компонент купленного бандла.
+/// Глубина каждой строки в её бандле.
+pub async fn levels(conn: &mut PgConnection, ids: &[&str]) -> Result<HashMap<String, i32>, ApiError> {
+    let rows: Vec<(String, i32)> = sqlx::query_as("SELECT id::text, crm.line_level(l) FROM crm.quote_line l WHERE id = ANY ($1)")
+        .bind(ids)
+        .fetch_all(conn)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Строки, которые нельзя удалить отдельно от их бандла: обязательный компонент и компонент купленного бандла. Бандл из того же
+/// списка их отпускает; откажут ему самому — спросить надо снова.
 pub async fn undeletable(conn: &mut PgConnection, ids: &[&str]) -> Result<HashMap<String, ApiError>, ApiError> {
     let rows: Vec<(String, String, bool)> = sqlx::query_as(
         "WITH RECURSIVE up AS (
@@ -328,22 +414,39 @@ pub async fn offers(conn: &mut PgConnection, access: &Access, products: &[&str],
     if products.is_empty() || !access.can("product", Action::Read) || !access.can("bundle_component", Action::Read) {
         return Ok(json!({}));
     }
-    let priced = access.can("pricebook_entry", Action::Read) && !access.field_hidden("pricebook_entry", "unit_price");
+    const COMPONENTS: &str = "bundle_component";
+    const GROUPS: &str = "bundle_group";
+    // Без этих полей состава не показать.
+    if ["component_id", "component_class_id", "product_id"].iter().any(|field| access.field_hidden(COMPONENTS, field)) {
+        return Ok(json!({}));
+    }
+    // Чего пользователь не видит в самой записи, того нет и здесь.
+    let shown = |object: &str, alias: &str, fields: &[&str]| -> String {
+        let pairs = fields.iter().map(|field| match access.field_hidden(object, field) {
+            true => format!("'{field}', NULL"),
+            false => format!("'{field}', {alias}.{field}"),
+        });
+        pairs.collect::<Vec<_>>().join(", ")
+    };
+    let visible = |object: &str, id: &str| -> String {
+        format!("EXISTS (SELECT 1 FROM crm.{object} t WHERE t.id = {id} AND {})", access.row_condition(object, Action::Read))
+    };
+    let priced = !access.field_hidden("pricebook_entry", "unit_price");
+    let grouped = if access.field_hidden(COMPONENTS, "group_id") { "false".to_string() } else { visible(GROUPS, "g.id") };
     let sql = format!(
         "SELECT coalesce(jsonb_object_agg(b.id, jsonb_build_object('name', b.name,
-                    'groups', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, 'description', g.description,
-                                          'min_count', g.min_count, 'max_count', g.max_count) ORDER BY g.sort_order NULLS LAST, g.name, g.id), '[]')
-                                 FROM crm.bundle_group g WHERE g.product_id = b.id AND NOT g.is_deleted),
+                    'groups', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, {group_fields})
+                                          ORDER BY g.sort_order NULLS LAST, g.name, g.id), '[]')
+                                 FROM crm.bundle_group g WHERE g.product_id = b.id AND NOT g.is_deleted AND {grouped}),
                     'components', x.list)), '{{}}')
            FROM crm.product b
           CROSS JOIN LATERAL (
-                SELECT jsonb_agg(jsonb_build_object('id', c.id, 'group_id', g.id, 'name', coalesce(w.name, k.name), 'product_id', c.component_id,
-                           'quantity', c.quantity, 'quantity_rule', c.quantity_rule, 'is_quantity_editable', c.is_quantity_editable,
-                           'min_quantity', c.min_quantity, 'max_quantity', c.max_quantity, 'is_required', c.is_required,
-                           'is_default', c.is_default, 'is_included', c.is_included, 'products', coalesce(o.list, '[]'))
+                SELECT jsonb_agg(jsonb_build_object('id', c.id, 'group_id', g.id,
+                           'name', coalesce(CASE WHEN {product_seen} THEN w.name END, CASE WHEN {class_seen} THEN k.name END, 'Component'),
+                           'product_id', c.component_id, {component_fields}, 'products', coalesce(o.list, '[]'))
                            ORDER BY c.sort_order NULLS LAST, c.name) AS list
                   FROM crm.bundle_component c
-                  LEFT JOIN crm.bundle_group g ON g.id = c.group_id AND NOT g.is_deleted
+                  LEFT JOIN crm.bundle_group g ON g.id = c.group_id AND NOT g.is_deleted AND {grouped}
                   LEFT JOIN crm.product w ON w.id = c.component_id
                   LEFT JOIN crm.product_class k ON k.id = c.component_class_id
                  CROSS JOIN LATERAL (
@@ -357,13 +460,22 @@ pub async fn offers(conn: &mut PgConnection, access: &Access, products: &[&str],
                                                  'billing_period', e.billing_period, 'unit_price', CASE WHEN $4 THEN e.unit_price END)
                                                  ORDER BY e.selling_model, crm.period_months(e.billing_period), e.id) AS list
                                         FROM crm.pricebook_entry e
-                                       WHERE e.product_id = t.id AND e.pricebook_id = $2 AND crm.is_on_sale(e)) e
+                                       WHERE e.product_id = t.id AND e.pricebook_id = $2 AND crm.is_on_sale(e) AND {entry_seen}) e
                                 WHERE (t.id = c.component_id OR t.product_class_id = c.component_class_id) AND NOT t.is_deleted
-                                  AND e.list IS NOT NULL AND {}
+                                  AND e.list IS NOT NULL AND {product_condition}
                                 ORDER BY lower(t.name), t.id LIMIT $3) p) o
-                 WHERE c.product_id = b.id AND NOT c.is_deleted) x
-          WHERE b.id = ANY ($1) AND x.list IS NOT NULL",
-        access.row_condition("product", Action::Read)
+                 WHERE c.product_id = b.id AND NOT c.is_deleted AND {component_seen}) x
+          WHERE b.id = ANY ($1) AND x.list IS NOT NULL AND {bundle_seen}",
+        group_fields = shown(GROUPS, "g", &["description", "min_count", "max_count"]),
+        component_fields = shown(COMPONENTS, "c", &[
+            "quantity", "quantity_rule", "is_quantity_editable", "min_quantity", "max_quantity", "is_required", "is_default", "is_included",
+        ]),
+        product_seen = visible("product", "w.id"),
+        class_seen = visible("product_class", "k.id"),
+        entry_seen = visible("pricebook_entry", "e.id"),
+        component_seen = visible(COMPONENTS, "c.id"),
+        bundle_seen = visible("product", "b.id"),
+        product_condition = access.row_condition("product", Action::Read),
     );
     Ok(sqlx::query_scalar(AssertSqlSafe(sql))
         .persistent(false)

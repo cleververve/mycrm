@@ -121,12 +121,14 @@ const DECIMAL = /^(\d+(\.\d{0,2})?|\.\d{1,2})$/;
 
 /**
  * Что не так с набранным: такую строку серверу не посылают. `null` — всё в порядке. `startShown` — открыт ли
- * пользователю первый день: чего он не видит, того с него и не спрашивают.
+ * пользователю первый день, `partShown` — количество компонента: чего он не видит, того с него и не спрашивают.
  */
-export function draftError(draft: LineDraft, startShown = true): string | null {
+export function draftError(draft: LineDraft, startShown = true, partShown = true): string | null {
   const quantity = number(draft.parentKey === null ? draft.quantity : draft.componentQuantity);
-  if (quantity === null) return 'Enter the quantity';
-  if (!DECIMAL.test(quantity) || (Number(quantity) === 0 && !draft.amendment) || Number(quantity) >= 1e10) {
+  // Новому компоненту количество поставит состав бандла.
+  const optional = draft.parentKey !== null && (draft.id === null || !partShown);
+  if (quantity === null && !optional) return 'Enter the quantity';
+  if (quantity !== null && (!DECIMAL.test(quantity) || (Number(quantity) === 0 && !draft.amendment) || Number(quantity) >= 1e10)) {
     return draft.amendment
       ? 'The quantity must be a number, zero to cancel, with at most two decimals'
       : 'The quantity must be a number greater than zero with at most two decimals';
@@ -288,14 +290,22 @@ export function inTreeOrder(drafts: readonly LineDraft[]): LineDraft[] {
 /** Без строки и всего, что под ней. */
 export const withoutLine = (drafts: readonly LineDraft[], key: string): LineDraft[] => inTreeOrder(drafts.filter((line) => line.key !== key));
 
+/** Что роль даёт задать новому компоненту: место в бандле и количество. Незаданное количество поставит сервер. */
+export interface PartRights {
+  place: boolean;
+  quantity: boolean;
+}
+
 /** Новый компонент под бандлом `parentKey`. */
-export function newComponent(key: string, parentKey: string, component: OfferedComponent, product: OfferedProduct, entry: OfferedEntry): LineDraft {
+export function newComponent(
+  key: string, parentKey: string, component: OfferedComponent, product: OfferedProduct, entry: OfferedEntry, rights: PartRights,
+): LineDraft {
   return {
     ...newLine(key, entry.id, product.name),
     parentKey,
     componentId: component.id,
     productId: product.id,
-    componentQuantity: text(component.quantity),
+    componentQuantity: rights.quantity ? text(component.quantity) : '',
   };
 }
 
@@ -320,25 +330,53 @@ export interface Adopted {
 /**
  * Компоненты, которые сервер сам добавил к новым бандлам, становятся строками на экране: их можно менять до сохранения.
  * `null` — добавлять нечего.
+ *
+ * Берётся только то, что положено по составу: строку от триггера он добавит снова, и предпросмотры не кончились бы. Если хоть
+ * один положенный компонент пользователь не вправе назвать сам, бандл остаётся на сервере целиком.
  */
-export function adoptComponents(drafts: readonly LineDraft[], answer: QuoteCalculation, keys: readonly string[], nextKey: () => string): Adopted | null {
+export function adoptComponents(
+  drafts: readonly LineDraft[], answer: QuoteCalculation, keys: readonly string[], rights: PartRights, nextKey: () => string,
+): Adopted | null {
+  if (!rights.place) return null;
   const known = new Map((answer.line_ids ?? []).map((id, index) => [id, keys[index]]));
   const mine = new Map(drafts.map((draft) => [draft.key, draft]));
-  const products = productNames(answer);
+  const parts = new Map<string, RecordData[]>();
+  for (const line of answer.lines) {
+    const parent = text(line.parent_line_id);
+    if (parent !== '' && !known.has(line.id)) parts.set(parent, [...(parts.get(parent) ?? []), line]);
+  }
   const added: LineDraft[] = [];
   const ids: string[] = [];
   const filled = new Set<string>();
-  for (const line of answer.lines) {
-    const parentKey = known.get(text(line.parent_line_id));
+  for (const bundle of answer.lines) {
+    const parentKey = known.get(bundle.id);
+    const lines = parts.get(bundle.id);
     // Под сохранённой строкой незнакомое добавил кто-то другой.
-    if (parentKey === undefined || known.has(line.id) || mine.get(parentKey)?.id !== null) continue;
-    const own = lineDraft(line, {});
-    const name = products.get(own.productId) ?? 'Component';
-    const draft = { ...newLine(nextKey(), own.entryId, name), parentKey, componentId: own.componentId, productId: own.productId, componentQuantity: own.componentQuantity };
-    known.set(line.id, draft.key);
-    mine.set(draft.key, draft);
-    added.push(draft);
-    ids.push(line.id);
+    if (parentKey === undefined || !lines || mine.get(parentKey)?.id !== null) continue;
+    const components = answer.bundles?.[text(bundle.product_id)]?.components ?? [];
+    const taken = new Set(drafts.filter((draft) => draft.parentKey === parentKey).map((draft) => draft.componentId));
+    const own: { line: RecordData; draft: LineDraft }[] = [];
+    let named = true;
+    for (const line of lines) {
+      const draft = lineDraft(line, {});
+      const component = components.find((c) => c.id === draft.componentId);
+      const product = component?.products.find((p) => p.id === draft.productId && p.entries.some((e) => e.id === draft.entryId));
+      if (!component || component.is_required === null || component.is_default === null) named = false;
+      else if ((component.is_required || component.is_default) && !taken.has(component.id)) {
+        taken.add(component.id);
+        if (product) {
+          const part = { ...newLine(nextKey(), draft.entryId, product.name), parentKey, componentId: component.id, productId: product.id };
+          own.push({ line, draft: { ...part, componentQuantity: rights.quantity ? draft.componentQuantity : '' } });
+        } else named = false;
+      }
+    }
+    if (!named || own.length === 0) continue;
+    for (const { line, draft } of own) {
+      known.set(line.id, draft.key);
+      mine.set(draft.key, draft);
+      added.push(draft);
+      ids.push(line.id);
+    }
     filled.add(parentKey);
   }
   if (added.length === 0) return null;
@@ -375,6 +413,18 @@ export function linesRequest(drafts: readonly LineDraft[], loaded: readonly Line
   const removed = loaded.filter((l) => !drafts.some((d) => d.key === l.key)).map((l) => l.key);
   if (lines.length === 0 && removed.length === 0 && !reprice) return null;
   return { body: { lines, delete: removed, reprice }, keys };
+}
+
+/** Сколько компонентов новых бандлов посчитано, но строками на экране не стало: по Id строки бандла. */
+export function unlistedParts(answer: QuoteCalculation, keys: readonly string[], drafts: readonly LineDraft[]): Map<string, number> {
+  const known = new Map((answer.line_ids ?? []).map((id, index) => [id, keys[index]]));
+  const fresh = new Set(drafts.filter((draft) => draft.id === null).map((draft) => draft.key));
+  const counts = new Map<string, number>();
+  for (const line of answer.lines) {
+    const parent = text(line.parent_line_id);
+    if (!known.has(line.id) && fresh.has(known.get(parent) ?? '')) counts.set(parent, (counts.get(parent) ?? 0) + 1);
+  }
+  return counts;
 }
 
 /** Чем строка меняет подписку: «Increase, was 9 × 900.00»; у новой продажи — пусто. */

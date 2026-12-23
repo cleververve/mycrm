@@ -273,14 +273,16 @@ pub async fn classes(conn: &mut PgConnection, lines: &[(&str, Option<&str>)]) ->
     let (products, components): (Vec<&str>, Vec<Option<&str>>) = lines.iter().copied().unzip();
     Ok(sqlx::query_scalar(
         "SELECT coalesce(jsonb_object_agg(y.id, y.list), '{}')
-           FROM (SELECT concat_ws(':', p.id, p.component) AS id, jsonb_agg(jsonb_build_object(
+           FROM (SELECT concat_ws(':', p.id, p.component) AS id, coalesce(jsonb_agg(jsonb_build_object(
                             'code', a.code, 'label', a.label, 'type', a.type, 'values', a.options, 'default', a.default_value,
-                            'required', a.required, 'read_only', a.read_only) ORDER BY a.sort_order) AS list
+                            'required', a.required, 'read_only', a.read_only) ORDER BY a.sort_order) FILTER (WHERE a.code IS NOT NULL), '[]') AS list
                    FROM (SELECT DISTINCT u.id, c.id::text AS component
                            FROM unnest($1::text[], $2::text[]) AS u (id, component)
                            LEFT JOIN crm.bundle_component c ON c.id = u.component AND c.attribute_overrides <> '{}') p
-                  CROSS JOIN LATERAL crm.product_attributes(p.id, p.component) a
-                  WHERE NOT a.hidden GROUP BY p.id, p.component) y",
+                   LEFT JOIN LATERAL (SELECT * FROM crm.product_attributes(p.id, p.component) WHERE NOT hidden) a ON true
+                  GROUP BY p.id, p.component
+                  -- Позиция скрыла все атрибуты: пустой набор, иначе её приняли бы за обычную.
+                  HAVING count(a.code) > 0 OR p.component IS NOT NULL) y",
     )
     .bind(products)
     .bind(components)

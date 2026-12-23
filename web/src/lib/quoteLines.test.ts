@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { ApiError, type RecordData } from '../api';
-import { adoptComponents, calculatedLines, describeChange, draftError, isTemporary, isUncertain, lineDraft, linesRequest, money, newLine, preferredEntry, rebase, surprising, withoutLine, type LineDraft } from './quoteLines';
+import { adoptComponents, calculatedLines, describeChange, draftError, isTemporary, isUncertain, lineDraft, linesRequest, money, newLine, preferredEntry, rebase, surprising, unlistedParts, withoutLine, type LineDraft } from './quoteLines';
 
 const record = (id: string, more: Partial<RecordData> = {}): RecordData => ({
   id, name: id, pricebook_entry_id: 'E1', quantity: 2, term: null, discount_percent: 5, discount_amount: null, ...more,
@@ -117,8 +117,10 @@ describe('bundles', () => {
     id, group_id: null, name: id, product_id: null, quantity: 1, quantity_rule: 'Per bundle', is_quantity_editable: true, min_quantity: null,
     max_quantity: null, is_required: false, is_default: false, is_included: false, products: [], ...more,
   });
-  const screen = { id: 'P2', name: 'Screen', entries: [], is_bundle: false };
-  const bundles = { P1: { name: 'Station', groups: [], components: [component('C1', { products: [screen] })] } };
+  const screen = { id: 'P2', name: 'Screen', entries: [entry('E2', 'Term', 'Year')], is_bundle: false };
+  const offer = (more: object = {}) => ({ name: 'Station', groups: [], components: [component('C1', { products: [screen], is_default: true, ...more })] });
+  const bundles = { P1: offer(), P2: offer() };
+  const RIGHTS = { place: true, quantity: true };
   const answer = (lines: RecordData[], line_ids: string[]) => ({ quote: null, lines, pricing: {}, withdrawn: [], line_ids, bundles });
   const part = (id: string, parent: string, more: Partial<RecordData> = {}) =>
     record(id, { pricebook_entry_id: 'E2', product_id: 'P2', parent_line_id: parent, bundle_component_id: 'C1', component_quantity: 2, discount_percent: null, term: 1, ...more });
@@ -128,14 +130,14 @@ describe('bundles', () => {
   it('turns the components added by the server into lines of the new bundle', () => {
     next = 0;
     const drafts = [newLine('new-1', 'E1', 'Station'), newLine('new-2', 'E3', 'Desk')];
-    const lines = [record('X1'), part('X2', 'X1'), part('X3', 'X2'), record('X4')];
-    const adopted = adoptComponents(drafts, answer(lines, ['X1', 'X4']), ['new-1', 'new-2'], key)!;
+    const lines = [record('X1', { product_id: 'P1' }), part('X2', 'X1'), part('X3', 'X2'), record('X4')];
+    const adopted = adoptComponents(drafts, answer(lines, ['X1', 'X4']), ['new-1', 'new-2'], RIGHTS, key)!;
     expect(adopted.drafts.map((d) => [d.key, d.parentKey, d.entryName, d.componentQuantity, d.listed])).toEqual([
       ['new-1', null, 'Station', '', true], ['auto-1', 'new-1', 'Screen', '2', true], ['auto-2', 'auto-1', 'Screen', '2', false], ['new-2', null, 'Desk', '', false],
     ]);
     expect(calculatedLines(adopted.answer, adopted.keys).get('auto-2')?.id).toBe('X3');
     // Второй раз добавлять нечего.
-    expect(adoptComponents(adopted.drafts, adopted.answer, adopted.keys, key)).toBeNull();
+    expect(adoptComponents(adopted.drafts, adopted.answer, adopted.keys, RIGHTS, key)).toBeNull();
     // Срока и дат в запросе нет: они от бандла. Убранный компонент сервер назад не вернёт.
     expect(linesRequest(adopted.drafts, [], false)?.body.lines).toEqual([
       { key: 'new-1', defaults: false, pricebook_entry_id: 'E1', quantity: '1' },
@@ -148,7 +150,30 @@ describe('bundles', () => {
 
   it('leaves alone what somebody else added to a saved bundle', () => {
     const drafts = [lineDraft(record('L1'), names)];
-    expect(adoptComponents(drafts, answer([record('L1'), part('X2', 'L1')], ['L1']), ['L1'], key)).toBeNull();
+    expect(adoptComponents(drafts, answer([record('L1', { product_id: 'P1' }), part('X2', 'L1')], ['L1']), ['L1'], RIGHTS, key)).toBeNull();
+  });
+
+  it('leaves on the server what the user may not name or a trigger has added', () => {
+    const drafts = [newLine('new-1', 'E1', 'Station')];
+    const top = record('X1', { product_id: 'P1' });
+    const adopt = (lines: RecordData[], own: object, rights = RIGHTS, from: readonly LineDraft[] = drafts) =>
+      adoptComponents(from, { ...answer([top, ...lines], ['X1']), bundles: { P1: { ...offer(), ...own } } }, ['new-1'], rights, key);
+    const two = [component('C1', { products: [screen], is_default: true }), component('C2', { products: [screen] })];
+    // Нет прав на место в бандле, состав не виден, цена не видна, признаки закрыты.
+    expect(adopt([part('X2', 'X1')], {}, { place: false, quantity: true })).toBeNull();
+    expect(adoptComponents(drafts, { ...answer([top, part('X2', 'X1')], ['X1']), bundles: {} }, ['new-1'], RIGHTS, key)).toBeNull();
+    expect(adopt([part('X2', 'X1', { pricebook_entry_id: 'E9' })], {})).toBeNull();
+    expect(adopt([part('X2', 'X1')], offer({ is_default: null }))).toBeNull();
+    expect(unlistedParts(answer([top, part('X2', 'X1')], ['X1']), ['new-1'], drafts)).toEqual(new Map([['X1', 1]]));
+    // Триггер кладёт C2 и вторую C1 при каждом предпросмотре: берётся одна C1, и второй раз брать нечего.
+    const lines = [part('X2', 'X1'), part('X3', 'X1'), part('X4', 'X1', { bundle_component_id: 'C2' })];
+    const adopted = adopt(lines, { components: two })!;
+    expect(adopted.drafts.map((d) => d.componentId)).toEqual([null, 'C1']);
+    expect(adopt(lines, { components: two }, RIGHTS, adopted.drafts)).toBeNull();
+    // Количество закрыто: его поставит сервер.
+    const blind = adopt([part('X2', 'X1')], {}, { place: true, quantity: false })!.drafts[1]!;
+    expect([blind.componentQuantity, draftError(blind)]).toEqual(['', null]);
+    expect(linesRequest([drafts[0]!, blind], [], false)?.body.lines?.[1]).not.toHaveProperty('component_quantity');
   });
 
   it('sends the quantity of a component and checks that one', () => {

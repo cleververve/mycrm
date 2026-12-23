@@ -580,6 +580,8 @@ impl Attempt<'_, '_> {
         let access = self.options.access;
         let mut body = entry.body.clone();
         let line = obj.name == quotes::LINE_OBJECT && !self.options.deleting;
+        // Копия берёт значения с готовой строки: присланного в ней нет.
+        let typed = line && self.options.copy_of.is_empty();
         let sent_attributes = entry.body.get(attributes::FIELD).filter(|_| attributes::has(obj));
         let sent_attributes = sent_attributes.map(|sent| attributes::parse(sent, attributes::FIELD)).transpose()?;
         let Some(id) = &entry.id else {
@@ -592,7 +594,7 @@ impl Attempt<'_, '_> {
                 sent.retain(|name, _| !self.options.given.contains(&name.as_str()));
             }
             writable_columns(obj, Some((access, Saving::New)), &sent)?;
-            if line {
+            if typed {
                 bundles::check_sent(conn, None, &body).await?;
             }
             check_references(conn, access, obj, &sent, None).await?;
@@ -625,7 +627,7 @@ impl Attempt<'_, '_> {
             }
         }
         let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-        if line {
+        if typed {
             bundles::check_sent(conn, Some(&current), &body).await?;
         }
         if let Some(sent) = &sent_attributes {
@@ -730,6 +732,10 @@ impl Attempt<'_, '_> {
         let ids: Vec<String> = rows.iter().filter_map(|item| item.id.clone()).collect();
         let olds = if unchecked || ids.is_empty() { None } else { rules::snapshots(conn, run, obj, &ids).await? };
         loop {
+            if event == Event::Delete {
+                // Бандл, которому отказали, свои компоненты больше не отпускает.
+                rows = self.detached(conn, run, obj, rows).await?;
+            }
             if rows.is_empty() {
                 return Ok(Vec::new());
             }
@@ -742,6 +748,14 @@ impl Attempt<'_, '_> {
                     Ok(id) => saved.push((item, id)),
                     Err(error) => refused.push((item.index, error)),
                 }
+            }
+            if event == Event::Delete && obj.name == quotes::LINE_OBJECT && !self.all_or_none && !refused.is_empty() {
+                savepoint.rollback().await?;
+                for (index, error) in refused {
+                    self.fail(index, error, Stage::Early)?;
+                }
+                rows = saved.into_iter().map(|(item, _)| item).collect();
+                continue;
             }
             let stop = self.all_or_none && !refused.is_empty();
             // До пересчёта: он знает, чем кончилось, и пишет шаги поверх.
@@ -882,8 +896,7 @@ impl Attempt<'_, '_> {
     ) -> Result<HashMap<String, ApiError>, ApiError> {
         let header = obj.name == quotes::QUOTE_OBJECT;
         let line = obj.name == quotes::LINE_OBJECT;
-        let mut unsettled = HashMap::new();
-        let mut rebuilt = Vec::new();
+        let mut bundled = bundles::Settled::default();
         if line {
             if event != Event::Delete {
                 let fresh: Vec<(usize, &str, Option<&str>)> = saved
@@ -899,7 +912,8 @@ impl Attempt<'_, '_> {
             let mut quotes: Vec<String> = saved.iter().filter_map(|(item, id)| quote_of(obj, item, id)).collect();
             quotes.sort();
             quotes.dedup();
-            (rebuilt, unsettled) = bundles::settle(conn, &quotes).await?;
+            let lines: Vec<&str> = saved.iter().map(|(_, id)| id.as_str()).collect();
+            bundled = bundles::settle(conn, &quotes, &lines).await?;
         }
         let mut moved = Vec::new();
         let mut touched: Vec<String> = match event {
@@ -914,12 +928,12 @@ impl Attempt<'_, '_> {
             }
             _ => saved.iter().filter_map(|(item, _)| item.pricing.as_ref()?.touched.clone()).collect(),
         };
-        touched.extend(rebuilt);
+        touched.extend(bundled.changed);
         touched.sort();
         touched.dedup();
-        touched.retain(|quote| !unsettled.contains_key(quote));
+        touched.retain(|quote| !bundled.failed.contains(quote));
         let mut refused = quotes::settle(conn, run, &touched, &moved, header).await?;
-        refused.extend(unsettled);
+        refused.extend(bundled.refused);
         if header && event != Event::Delete {
             let accepted: Vec<(&str, Option<&Value>)> = saved
                 .iter()
@@ -1036,20 +1050,7 @@ impl Attempt<'_, '_> {
         obj: &ObjectMeta,
         items: Vec<Item>,
     ) -> Result<Vec<Item>, Halt> {
-        let mut items = items;
-        if obj.name == quotes::LINE_OBJECT {
-            let ids: Vec<&str> = items.iter().filter_map(|item| item.id.as_deref()).collect();
-            let mut held = bundles::undeletable(conn, &ids).await?;
-            let mut free = Vec::with_capacity(items.len());
-            for item in items {
-                match item.id.as_ref().and_then(|id| held.remove(id)) {
-                    Some(error) => self.fail(item.index, error, Stage::Early)?,
-                    None => free.push(item),
-                }
-            }
-            self.check(run)?;
-            items = free;
-        }
+        let items = self.detached(conn, run, obj, items).await?;
         let list: Vec<Saved> =
             items.iter().filter_map(|item| item.id.as_deref()).map(|id| Saved { id, old: None, approving: false }).collect();
         let mut savepoint = conn.begin().await?;
@@ -1078,6 +1079,37 @@ impl Attempt<'_, '_> {
         }
         self.check(run)?;
         Ok(kept)
+    }
+
+    /// Удаляемые строки квоты без тех, которые отдельно от своего бандла не удаляют; сначала верхние. Прочие записи — как есть.
+    async fn detached(
+        &mut self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        mut items: Vec<Item>,
+    ) -> Result<Vec<Item>, Halt> {
+        if obj.name != quotes::LINE_OBJECT {
+            return Ok(items);
+        }
+        loop {
+            let ids: Vec<&str> = items.iter().filter_map(|item| item.id.as_deref()).collect();
+            let mut held = bundles::undeletable(conn, &ids).await?;
+            if held.is_empty() {
+                let levels = bundles::levels(conn, &ids).await?;
+                items.sort_by_key(|item| item.id.as_ref().and_then(|id| levels.get(id)).copied());
+                return Ok(items);
+            }
+            let mut free = Vec::with_capacity(items.len());
+            for item in items {
+                match item.id.as_ref().and_then(|id| held.remove(id)) {
+                    Some(error) => self.fail(item.index, error, Stage::Early)?,
+                    None => free.push(item),
+                }
+            }
+            self.check(run)?;
+            items = free;
+        }
     }
 
     /// Этап 5: after-триггеры. Их отказ — отказ после записи.
@@ -1434,12 +1466,23 @@ async fn write_statement(
     items: &[Item],
 ) -> Result<Vec<Result<String, ApiError>>, sqlx::Error> {
     if event == Event::Delete {
+        let line = obj.name == quotes::LINE_OBJECT;
+        // Компоненты уносит с собой их бандл: иначе из корзины он вернулся бы без них.
         let sql = format!(
-            "UPDATE {} SET is_deleted = true WHERE id = ANY ($1) AND NOT is_deleted RETURNING id::text",
-            obj.table()
+            "UPDATE {} SET is_deleted = true WHERE id = ANY ({}) AND NOT is_deleted RETURNING id::text",
+            obj.table(),
+            if line { "ARRAY(SELECT crm.top_lines($1))" } else { "$1" }
         );
         let ids: Vec<&str> = items.iter().filter_map(|item| item.id.as_deref()).collect();
-        let deleted: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(&ids).fetch_all(conn).await?;
+        let mut deleted: Vec<String> =
+            sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(&ids).fetch_all(&mut *conn).await?;
+        if line {
+            let carried: Vec<String> = sqlx::query_scalar("SELECT record_id::text FROM crm.cascade_delete WHERE record_id = ANY ($1)")
+                .bind(&ids)
+                .fetch_all(conn)
+                .await?;
+            deleted.extend(carried);
+        }
         return Ok(ids
             .into_iter()
             .map(|id| match deleted.iter().any(|d| d == id) {

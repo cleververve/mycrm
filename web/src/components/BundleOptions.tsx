@@ -13,6 +13,8 @@ interface Props {
   canAdd: boolean;
   canRemove: boolean;
   canEdit: boolean;
+  /** Можно ли менять количество купленного компонента: нулём от него отказываются. */
+  canCancel: boolean;
   onAdd: (component: OfferedComponent, product: OfferedProduct, entry: OfferedEntry, instead: LineDraft[]) => void;
   onRemove: (parts: LineDraft[]) => void;
   onEntry: (part: LineDraft, entry: OfferedEntry) => void;
@@ -32,7 +34,7 @@ export function countHint(min: number | null, max: number | null): string {
 }
 
 /** Выбор состава бандла: группы, позиции и их цены (docs/bundles.md). Количество и атрибуты правят в строках под бандлом. */
-export function BundleOptions({ id, name, offer, bundle, parts, canAdd, canRemove, canEdit, onAdd, onRemove, onEntry }: Props) {
+export function BundleOptions({ id, name, offer, bundle, parts, canAdd, canRemove, canEdit, canCancel, onAdd, onRemove, onEntry }: Props) {
   const grouped = offer.groups.map((group) => ({ group, components: offer.components.filter((c) => c.group_id === group.id) }));
   const alone = offer.components.filter((c) => c.group_id === null);
   const partsOf = (component: OfferedComponent, product: OfferedProduct) =>
@@ -47,8 +49,8 @@ export function BundleOptions({ id, name, offer, bundle, parts, canAdd, canRemov
     const rivals = single ? parts.filter((p) => isChosen(p) && !own.includes(p) && offer.components.some((c) => c.id === p.componentId && c.group_id === group.id)) : [];
     const required = component.is_required && component.product_id !== null;
     const current = chosen[0];
-    const removable = (part: LineDraft) => (part.amendment ? canEdit : part.id === null || canRemove);
-    const locked = checked ? !single && (required || !chosen.every(removable)) : !(canAdd || own.length > 0) || !rivals.every(removable);
+    const removable = (part: LineDraft) => (part.amendment ? canCancel : part.id === null || canRemove);
+    const locked = checked ? !single && (required || !chosen.every(removable)) : !(own.length > 0 ? canCancel : canAdd) || !rivals.every(removable);
     const inputId = `${id}-${component.id}-${product.id}`;
     return (
       <div key={inputId} className="bundle-option">
@@ -128,7 +130,7 @@ export function BundleOptions({ id, name, offer, bundle, parts, canAdd, canRemov
                   type="radio"
                   name={`${id}-${group.id}`}
                   checked={chosen.length === 0}
-                  disabled={!chosen.every((p) => (p.amendment ? canEdit : p.id === null || canRemove))}
+                  disabled={!chosen.every((p) => (p.amendment ? canCancel : p.id === null || canRemove))}
                   onChange={() => onRemove(chosen)}
                 />
                 <label htmlFor={`${id}-${group.id}-none`}>None</label>
