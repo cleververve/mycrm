@@ -86,6 +86,16 @@ afterEach(() => {
 });
 
 describe('PriceRulePage', () => {
+  it('keeps the set of a rule when something else is saved', async () => {
+    mocks.listPriceRules.mockResolvedValue([rule({ set: 'Indexation' })]);
+    mocks.replacePriceRule.mockResolvedValue(rule({ set: 'Indexation', label: 'New' }));
+    open('/price-rules/R1');
+    fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'New' } });
+    click('Save');
+    await waitFor(() => expect(mocks.replacePriceRule).toHaveBeenCalledOnce());
+    expect(mocks.replacePriceRule.mock.calls[0]![1]).toMatchObject({ label: 'New', set: 'Indexation' });
+  });
+
   it('creates a rule and goes to its page without asking about unsaved changes', async () => {
     mocks.createPriceRule.mockResolvedValue(rule({ id: 'R2' }));
     const router = open('/price-rules/new');

@@ -3,9 +3,9 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ApiError } from '../api';
+import { ApiError, type ListQuery } from '../api';
 import { SubscriptionChanges } from '../components/SubscriptionChanges';
-import { today } from '../lib/subscriptions';
+import { today, unavailable } from '../lib/subscriptions';
 import { AccountSubscriptions } from './AccountSubscriptions';
 
 const mocks = vi.hoisted(() => ({
@@ -17,7 +17,20 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 
-const row = (id: string, extra = {}) => ({ id, name: `SUB-${id}`, product_id: 'P1', quantity: 9, unit_price: 900, currency: 'EUR', billing_period: 'Year', selling_model: 'Term', start_date: '2027-01-01', end_date: '2027-12-31', ...extra });
+const row = (id: string, extra = {}) => ({ id, name: `SUB-${id}`, product_id: 'P1', quantity: 9, unit_price: 900, currency: 'EUR', billing_period: 'Year', selling_model: 'Term', start_date: '2027-01-01', end_date: '2099-12-31', ...extra });
+
+/** Действующие подписки и те, что продлевают другую. */
+function list(rows: unknown[], renewals: unknown[] = [], total = rows.length) {
+  mocks.listRecords.mockImplementation(async (_: string, query: ListQuery) => {
+    const fields = query.filter!.conditions.map((c) => c.field);
+    if (fields.includes('renewed_from_id')) return { records: renewals, total: renewals.length };
+    // `in` сервер для Id не знает.
+    const one = query.filter!.conditions.find((c) => c.field === 'id' && c.op === 'eq');
+    if (one) return { records: [row(String(one.value))], total: 1 };
+    if (fields.includes('id')) throw new ApiError(400, 'invalid_filter', 'unknown operator', null);
+    return { records: rows, total };
+  });
+}
 
 function open(path = '/o/account/A1/subscriptions') {
   const router = createMemoryRouter(
@@ -34,7 +47,7 @@ const button = () => screen.getByRole('button', { name: /Create the quote/ }) as
 
 beforeEach(() => {
   mocks.getRecord.mockResolvedValue({ id: 'A1', name: 'Acme' });
-  mocks.listRecords.mockResolvedValue({ records: [row('1'), row('2', { selling_model: 'Evergreen', end_date: null })], total: 2 });
+  list([row('1'), row('2', { selling_model: 'Evergreen', end_date: null })]);
   mocks.names.mockResolvedValue({ P1: { object: 'product', name: 'Seat' } });
 });
 afterEach(() => {
@@ -52,20 +65,48 @@ describe('subscriptions of an account', () => {
     fireEvent.click(screen.getByLabelText('Choose SUB-1'));
     fireEvent.click(button());
     await screen.findByText('the price was deleted');
-    expect(mocks.quoteSubscriptions).toHaveBeenCalledWith({ subscriptions: ['1'], kind: 'change', start_date: today(), opportunity_id: null });
+    expect(mocks.quoteSubscriptions).toHaveBeenCalledWith({ subscriptions: ['1'], kind: 'change', start_date: null, opportunity_id: null });
     fireEvent.click(button());
     await screen.findByText('the lines');
   });
 
-  it('renews from the day after the end unless a day is given', async () => {
+  it('keeps the typed day and offers only what the action allows', async () => {
     mocks.quoteSubscriptions.mockResolvedValue({ id: 'Q1', opportunity_id: 'O1' });
+    list([row('1'), row('2', { selling_model: 'Evergreen', end_date: null }), row('3', { end_date: '2020-12-31' }), row('4')], [row('5', { renewed_from_id: '4' })]);
     // Отмеченная по ссылке, которой в списке уже нет, в запрос не попадает.
     open('/o/account/A1/subscriptions?subscription=2&subscription=gone');
     await screen.findByRole('button', { name: 'Create the quote (1)' });
+    screen.getByText('Ended: renew it instead');
+    fireEvent.change(screen.getByLabelText('First day'), { target: { value: '2100-02-01' } });
     fireEvent.change(screen.getByLabelText('What to do'), { target: { value: 'renew' } });
+    // Бессрочной продление не нужно, а продлённую второй раз не примут.
+    screen.getByText('Has no end and needs no renewal');
+    screen.getByText('Already renewed');
+    expect(button().disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText('Choose all'));
     fireEvent.click(button());
     await screen.findByText('the lines');
-    expect(mocks.quoteSubscriptions).toHaveBeenCalledWith({ subscriptions: ['2'], kind: 'renew', start_date: null, opportunity_id: null });
+    expect(mocks.quoteSubscriptions).toHaveBeenCalledWith({ subscriptions: ['1', '3'], kind: 'renew', start_date: '2100-02-01', opportunity_id: null });
+  });
+
+  it('hides what is over and finds the linked one beyond the list', async () => {
+    list([row('1'), row('3', { end_date: '2020-12-31' })], [row('5', { renewed_from_id: '3' })], 300);
+    open('/o/account/A1/subscriptions?subscription=old');
+    await screen.findByRole('button', { name: 'Create the quote (1)' });
+    expect((screen.getByLabelText('Choose SUB-old') as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByText('SUB-3')).toBeNull();
+    screen.getByText('Showing the latest 2 of 300.');
+  });
+
+  it('asks nothing of a role that cannot see the renewals', async () => {
+    const read = mocks.listRecords.getMockImplementation()!;
+    mocks.listRecords.mockImplementation(async (object: string, query: ListQuery) => {
+      if (query.filter!.conditions.some((c) => c.field === 'renewed_from_id')) throw new ApiError(400, 'invalid_filter', 'hidden', null);
+      return read(object, query);
+    });
+    open();
+    await screen.findByText('SUB-1');
+    expect(unavailable(row('1') as never, 'renew', new Set(), '2027-01-01')).toBeNull();
   });
 
   it('shows the history without the prices that are hidden from the user', async () => {

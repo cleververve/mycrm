@@ -43,7 +43,7 @@ const procedure = (extra: Partial<PriceProcedure> = {}): PriceProcedure => ({
   last_modified_date: '2026-12-01T10:00:00Z',
   ...extra,
 });
-const STANDARD = procedure({ id: 'S', label: 'Standard', standard: true, steps: [{ kind: 'price', from: ['contracted', 'list'] }, { kind: 'rules' }, { kind: 'term' }] });
+const STANDARD = procedure({ id: 'S', label: 'Standard', standard: true, steps: [{ kind: 'price', from: ['contracted', 'list'] }, { kind: 'rules' }, { kind: 'manual_discount' }, { kind: 'amendment', mode: 'replace' }, { kind: 'term' }] });
 
 function open(path: string) {
   const router = createMemoryRouter(
@@ -92,23 +92,33 @@ describe('price procedures', () => {
     expect(closingWarns()).toBe(false);
   });
 
-  it('makes a copy: adds a step before the term and sends only the settings of each kind', async () => {
+  it('makes a copy: adds a step where the server accepts it and sends only the settings of each kind', async () => {
     mocks.createPriceProcedure.mockResolvedValue(procedure({ id: 'P3' }));
     const router = open('/price-procedures/new?from=S');
     expect(((await screen.findByLabelText('Name')) as HTMLInputElement).value).toBe('Standard copy');
+    // Нетронутую копию терять не жалко, а сохранить её можно.
+    expect(closingWarns()).toBe(false);
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
     click('Add a step');
-    expect((step(4).getByLabelText('What it does') as HTMLSelectElement).value).toBe('term');
-    choose(step(3).getByLabelText('Set'), 'Indexation');
+    expect(closingWarns()).toBe(true);
+    choose(step(4).getByLabelText('Set'), 'Indexation');
     choose(step(1).getByLabelText('From'), 'subscription');
     choose(step(1).getAllByLabelText('If there is none, from')[0]!, '');
-    fireEvent.click(step(4).getByLabelText('Charge a part of a period as a whole one'));
+    fireEvent.click(step(6).getByLabelText('Charge a part of a period as a whole one'));
     click('Save');
     await waitFor(() => expect(router.state.location.pathname).toBe('/price-procedures/P3'));
     expect(mocks.createPriceProcedure).toHaveBeenCalledWith({
       label: 'Standard copy',
       active: false,
       condition: { conditions: [] },
-      steps: [{ kind: 'price', from: ['subscription'] }, { kind: 'rules' }, { kind: 'rules', set: 'Indexation' }, { kind: 'term', whole_periods: true }],
+      steps: [
+        { kind: 'price', from: ['subscription'] },
+        { kind: 'rules' },
+        { kind: 'manual_discount' },
+        { kind: 'rules', set: 'Indexation' },
+        { kind: 'amendment', mode: 'replace' },
+        { kind: 'term', whole_periods: true },
+      ],
     });
   });
 
@@ -130,6 +140,49 @@ describe('price procedures', () => {
     await screen.findByText('Saved');
     expect(mocks.replacePriceProcedure.mock.calls[0]![1].steps[1]).toEqual({ kind: 'amendment', mode: 'added_only' });
     expect(closingWarns()).toBe(false);
+  });
+
+  it('moves and removes steps together with their settings and conditions', async () => {
+    const some = { conditions: [{ field: 'quantity', op: 'gt' as const, value: 5 }] };
+    const steps = [{ kind: 'price' as const, from: ['list' as const] }, { kind: 'rules' as const, set: 'A', condition: some }, { kind: 'rules' as const, set: 'B' }, { kind: 'term' as const }];
+    mocks.listPriceProcedures.mockResolvedValue([procedure({ steps }), STANDARD]);
+    mocks.replacePriceProcedure.mockImplementation(async (_: string, body: PriceProcedureInput) => procedure(body));
+    open('/price-procedures/P1');
+    await screen.findByLabelText('Name');
+    const saved = async () => {
+      click('Save');
+      await screen.findByText('Saved');
+      return mocks.replacePriceProcedure.mock.calls.at(-1)![1].steps;
+    };
+    click('Move step 2 down');
+    // Поле условия едет вместе со своим шагом.
+    expect((step(3).getByLabelText('Field') as HTMLSelectElement).value).toBe('quantity');
+    const second = JSON.parse(JSON.stringify(steps[1]));
+    expect(await saved()).toEqual([steps[0], steps[2], second, steps[3]].map((s) => (s === second ? expect.objectContaining({ set: 'A', condition: expect.anything() }) : s)));
+    // Недописанное условие удалённого шага сохранению не мешает.
+    fireEvent.click(step(2).getByLabelText('Only for some lines'));
+    choose(step(2).getByLabelText('Field'), 'quantity');
+    click('Remove step 2');
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Remove step 2' }));
+    expect((await saved()).map((s: { set?: string }) => s.set)).toEqual([undefined, 'A', undefined]);
+    expect(closingWarns()).toBe(false);
+    // Недописанное условие есть только на экране: переезжает и оно.
+    fireEvent.click(step(2).getByRole('button', { name: 'Add condition' }));
+    const fields = (n: number) => step(n).queryAllByLabelText('Field').map((f) => (f as HTMLSelectElement).value);
+    const written = fields(2);
+    expect(written).toHaveLength(2);
+    click('Move step 2 down');
+    expect([fields(2), fields(3)]).toEqual([[], written]);
+    click('Move step 1 up');
+    expect((step(1).getByLabelText('What it does') as HTMLSelectElement).value).toBe('price');
+  });
+
+  it('does not save an unfinished condition on the quote: every quote would use the procedure', async () => {
+    open('/price-procedures/P1');
+    choose((await screen.findAllByLabelText('Field'))[0]!, 'status');
+    click('Save');
+    await screen.findByText(/Condition 1 on the quote has no usable value/);
+    expect(mocks.replacePriceProcedure).not.toHaveBeenCalled();
   });
 
   it('tries the draft on quotes and says what the server refused', async () => {

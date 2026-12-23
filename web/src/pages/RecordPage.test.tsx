@@ -31,6 +31,7 @@ const mocks = vi.hoisted(() => ({
   listRecords: vi.fn(),
   createRecord: vi.fn(),
   updateRecord: vi.fn(),
+  subscriptionChanges: vi.fn(),
 }));
 
 // Только то, что карточка зовёт; вызов другого метода упадёт — сети в тесте нет.
@@ -55,6 +56,7 @@ vi.mock('../api', async (importOriginal) => ({
     listRecords: mocks.listRecords,
     createRecord: mocks.createRecord,
     updateRecord: mocks.updateRecord,
+    subscriptionChanges: mocks.subscriptionChanges,
   },
 }));
 
@@ -175,6 +177,36 @@ describe('RecordPage: choices of a dependent picklist', () => {
     expect(choices('City')).toEqual(['kyiv', 'lviv']);
     fireEvent.change(screen.getByLabelText('Country'), { target: { value: 'pl' } });
     expect(choices('City')).toEqual(['krakow']);
+  });
+});
+
+describe('RecordPage: the way to the subscriptions', () => {
+  const known = (name: string, create = true) => ({ name, label: name, permissions: { create } }) as ObjectInfo;
+  afterEach(() => void OBJECTS.splice(0));
+
+  async function open(object: string, record: Partial<RecordData>, objects: ObjectInfo[]) {
+    OBJECTS.splice(0, OBJECTS.length, ...objects);
+    mocks.describe.mockResolvedValue({ ...item(false), name: object });
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue({ ...RECORD, ...record });
+    mocks.subscriptionChanges.mockResolvedValue([]);
+    const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: [`/o/${object}/R1`] });
+    render(<RouterProvider router={router} />);
+    await screen.findByRole('button', { name: 'Edit' });
+    const link = screen.queryByRole('link', { name: /^(Subscriptions|Change or renew)$/ });
+    const found = link && `${link.textContent}: ${link.getAttribute('href')}`;
+    cleanup();
+    return found;
+  }
+
+  it('is on an account and on an active subscription of those who can make quotes', async () => {
+    const both = [known('quote'), known('subscription')];
+    const active = { status: 'Active', account_id: 'A1' };
+    expect(await open('account', {}, both)).toBe('Subscriptions: /o/account/R1/subscriptions');
+    expect(await open('subscription', active, both)).toBe('Change or renew: /o/account/A1/subscriptions?subscription=R1');
+    expect(await open('subscription', { ...active, status: 'Cancelled' }, both)).toBeNull();
+    expect(await open('account', {}, [known('quote', false), known('subscription')])).toBeNull();
+    expect(await open('account', {}, [known('quote')])).toBeNull();
   });
 });
 

@@ -1222,7 +1222,8 @@ impl<'a> Trial<'a> {
 
         let show = |price: &Result<Option<quotes::LinePrice>, ApiError>| match price {
             Ok(Some(price)) => {
-                json!({ "unit_price": price.columns["unit_price"], "total_price": price.columns["total_price"], "steps": price.steps })
+                let steps = if quotes::shown_steps(&access, &price.steps) { price.steps.clone() } else { json!([]) };
+                json!({ "unit_price": price.columns["unit_price"], "total_price": price.columns["total_price"], "steps": steps })
             }
             Ok(None) => Value::Null,
             Err(error) => json!({ "error": error.message }),

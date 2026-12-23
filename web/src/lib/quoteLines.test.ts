@@ -81,6 +81,11 @@ describe('quote lines', () => {
     // Набранное для другого вида срока не мешает.
     expect(draftError({ ...byDay, term: 'x' })).toBeNull();
     expect(sent({ ...line, end: '2027-04-10' })).toBeUndefined();
+    const own = { ...byDay, start: '2027-01-15' };
+    expect(rebase([own], [line], [line], false).drafts[0]?.start).toBe('2027-01-15');
+    // Та же новая строка с другим первым днём — чужая.
+    const added = { ...newLine('new-1', 'E1', 'Seat'), quantity: '2', start: '2027-05-01', discount: '5' };
+    expect(['2027-06-01', '2027-05-01'].map((start) => ({ ...line, key: 'L9', id: 'L9', term: '1', start })).map((l) => rebase([added], [], [l], true).drafts.length)).toEqual([2, 1]);
     const fresh = lineDraft(record('L1', { start_date: '2027-02-01', term: 3, end_date: null, change_type: 'New' }), names);
     expect(rebase([byDay], [line], [fresh], false).drafts[0]).toMatchObject({ start: '2027-02-01', termKind: 'end', end: '2027-04-10' });
   });
@@ -90,6 +95,9 @@ describe('quote lines', () => {
     expect([draftError({ ...line, quantity: '0' }), draftError({ ...line, quantity: '-1' }) === null]).toEqual([null, false]);
     expect(linesRequest([{ ...line, quantity: '0', start: '2027-04-01' }], [line], false)?.body.lines).toEqual([{ id: 'L1', quantity: '0', start_date: '2027-04-01' }]);
     expect(lineDraft(record('L1', { change_type: 'Changed renewal' }), names).amendment).toBe(false);
+    // Вид строки скрыт от пользователя — его выдаёт сама ссылка на подписку.
+    const hidden = [false, true].map((is_renewal) => lineDraft(record('L1', { subscription_id: 'S1', is_renewal }), names).amendment);
+    expect(hidden).toEqual([true, false]);
   });
 
   it('tells what a line does to a subscription', () => {

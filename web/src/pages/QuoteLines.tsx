@@ -12,6 +12,7 @@ import {
   calculatedLines,
   describeChange,
   draftError,
+  isEdited,
   isTemporary,
   isUncertain,
   lineDraft,
@@ -67,6 +68,8 @@ interface Preview {
   answer: QuoteCalculation | null;
   keys: string[];
   error: Error | null;
+  /** Последний удачный ответ: при отказе на экране остаётся он — с полями строк, которых в базе ещё нет. */
+  shown: { answer: QuoteCalculation; keys: string[] } | null;
 }
 
 const failure = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
@@ -100,7 +103,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
 
   const request = useMemo(() => linesRequest(drafts, loaded.drafts, reprice), [drafts, loaded.drafts, reprice]);
   const dirty = request !== null;
-  const wrong = drafts.map((draft) => ({ key: draft.key, message: draftError(draft) })).find((d) => d.message !== null);
+  const wrong = drafts
+    .filter((draft) => isEdited(draft, loaded.drafts))
+    .map((draft) => ({ key: draft.key, message: draftError(draft, readable('start_date')) })).find((d) => d.message !== null);
   // Негодную строку не посылаем: сервер отказал бы всей квоте словами базы.
   const requestText = wrong ? 'null' : JSON.stringify(request);
   const settled = useDebounced(requestText, 300);
@@ -114,10 +119,11 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     const controller = new AbortController();
     api.calculateQuote(id, { ...body, preview: true }, controller.signal).then(
       (answer) => {
-        if (!controller.signal.aborted) setPreview({ request: due, answer, keys, error: null });
+        if (!controller.signal.aborted) setPreview({ request: due, answer, keys, error: null, shown: { answer, keys } });
       },
       (error: unknown) => {
-        if (!controller.signal.aborted) setPreview({ request: due, answer: null, keys, error: failure(error) });
+        if (controller.signal.aborted) return;
+        setPreview((last) => ({ request: due, answer: null, keys, error: failure(error), shown: last?.shown ?? null }));
       },
     );
     return () => controller.abort();
@@ -128,9 +134,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
 
   /** Ответ на то, что сейчас на экране; прежние цены до него показываются приглушёнными. */
   const current = preview?.request === requestText ? preview : null;
-  const answer = dirty ? (preview?.answer ?? loaded.answer) : loaded.answer;
+  const answer = dirty ? (preview?.shown?.answer ?? loaded.answer) : loaded.answer;
   const stale = dirty && current?.answer == null;
-  const calculated = useMemo(() => calculatedLines(answer, preview?.keys ?? []), [answer, preview]);
+  const calculated = useMemo(() => calculatedLines(answer, preview?.shown?.keys ?? []), [answer, preview]);
   const before = useMemo(() => new Map(loaded.answer.lines.map((line) => [line.id, line])), [loaded.answer]);
   const refused = dirty ? (current?.error ?? null) : null;
   const error = wrong ? new Error(wrong.message ?? '') : refused;
@@ -219,7 +225,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           error = failure(failed);
         }
       }
-      setPreview({ request: requestText, answer: current?.answer ?? null, keys: request.keys, error });
+      setPreview({ request: requestText, answer: current?.answer ?? null, keys: request.keys, error, shown: preview?.shown ?? null });
       setSaving(false);
       return;
     }
@@ -367,7 +373,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                         {line?.selling_model === 'Term' && !draft.amendment && (
                           <span className="with-unit">
                             {draft.termKind === 'end' ? day('end', 'end_date', 'Last day') : input('term', 'Periods')}
-                            {readable('term') && readable('end_date') ? (
+                            {readable('term') && readable('end_date') && showStart ? (
                               <select
                                 aria-label={`Term type, ${draft.entryName}`}
                                 disabled={!writable('term', draft) || !writable('end_date', draft) || saving}
@@ -378,7 +384,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                                 <option value="end">last day</option>
                               </select>
                             ) : (
-                              <span className="hint">× {String(line.billing_period)}</span>
+                              draft.termKind === 'periods' && <span className="hint">× {String(line.billing_period)}</span>
                             )}
                           </span>
                         )}
@@ -448,6 +454,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                   {explained === draft.key && steps && (
                     <tr className="explanation">
                       <td colSpan={columns}>
+                        {steps[0]?.procedure && <div className="hint">By the price procedure “{steps[0].procedure}”</div>}
                         <ol>
                           {steps.map((step, index) => (
                             <li key={index}>

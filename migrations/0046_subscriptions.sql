@@ -27,7 +27,7 @@ SELECT crm.add_field('crm.subscription', 'discount_percent',   'decimal',  'Disc
 SELECT crm.add_field('crm.subscription', 'discount_amount',    'decimal',  'Discount Per Unit');
 SELECT crm.add_field('crm.subscription', 'version',            'integer',  'Version');
 SELECT crm.add_field('crm.subscription', 'pricebook_entry_id', 'lookup',   'Price Book Entry', p_parent => 'crm.pricebook_entry');
-SELECT crm.add_field('crm.subscription', 'quote_line_id',      'lookup',   'Last Quote Line', p_parent => 'crm.quote_line');
+SELECT crm.add_field('crm.subscription', 'quote_line_id',      'lookup',   'Bought With', p_parent => 'crm.quote_line');
 SELECT crm.add_field('crm.subscription', 'renewed_from_id',    'lookup',   'Renewal Of', p_parent => 'crm.subscription');
 
 SELECT crm.set_picklist_values('crm.subscription', 'status', ARRAY['Active', 'Cancelled']);
@@ -163,38 +163,67 @@ LANGUAGE sql STABLE AS $$
                 ELSE (SELECT crm.subscription_periods(s, p_start) FROM crm.subscription s WHERE s.id = p_subscription) END
 $$;
 
--- Срок в месяцах для порогов: у изменения — весь срок подписки, скидка за три года в последний год не пропадает.
+-- Срок для порогов правил, в периодах: у изменения — весь срок подписки, а не остаток. Скидка за три года или за сумму
+-- не пропадает оттого, что подписка подходит к концу.
+CREATE FUNCTION crm.line_whole_periods(p_model text, p_period text, p_term bigint, p_start date, p_end date,
+                                       p_subscription text, p_renewal boolean) RETURNS numeric
+LANGUAGE sql STABLE AS $$
+    SELECT CASE WHEN p_subscription IS NULL OR p_renewal
+                THEN crm.line_periods(p_model, p_period, p_term, p_start, p_end)
+                ELSE (SELECT crm.subscription_periods(s, s.start_date) FROM crm.subscription s WHERE s.id = p_subscription) END
+$$;
+
 CREATE FUNCTION crm.line_months(p_model text, p_period text, p_term bigint, p_start date, p_end date,
                                 p_subscription text, p_renewal boolean) RETURNS numeric
 LANGUAGE sql STABLE AS $$
     SELECT CASE WHEN p_model IS DISTINCT FROM 'Term' THEN 0
-                ELSE crm.period_months(p_period) * CASE
-                     WHEN p_subscription IS NULL OR p_renewal THEN crm.line_periods(p_model, p_period, p_term, p_start, p_end)
-                     ELSE (SELECT crm.subscription_periods(s, s.start_date) FROM crm.subscription s WHERE s.id = p_subscription)
-                     END END
+                ELSE crm.period_months(p_period)
+                     * crm.line_whole_periods(p_model, p_period, p_term, p_start, p_end, p_subscription, p_renewal) END
 $$;
 
--- Точная сумма подписки за период и что вернуть, если отменить её с p_from: оставленное клиенту минус всё проданное.
--- Остатком, а не долей: полная отмена возвращает ровно то, что взяли.
+-- Точная сумма подписки за период и что вернуть, если отменить её с p_from: использованное минус всё проданное.
+-- Остатком, а не долей: полная отмена возвращает ровно то, что взяли. Каждая продажа оплачивает срок от своей даты до
+-- конца подписки, и использована та её часть, что прошла. Считают от самой продажи: процедура могла взять неполный
+-- период как целый или один период за весь срок. Где округлили только итог, берут его точное значение.
 CREATE FUNCTION crm.subscription_state(s crm.subscription, p_from date, OUT period_total numeric, OUT refund numeric)
 LANGUAGE sql STABLE AS $$
     SELECT (array_agg(c.period_total ORDER BY c.version DESC))[1],
            CASE WHEN s.end_date IS NULL THEN -round((array_agg(c.period_total ORDER BY c.version DESC))[1], 2)
-                ELSE round(sum(c.period_total * (crm.subscription_periods(s, c.changed_on)
-                                                 - crm.subscription_periods(s, least(c.until, p_from)))), 2) - sum(c.amount) END
-      FROM (SELECT x.*, coalesce(lead(x.changed_on) OVER (ORDER BY x.version), 'infinity') AS until
+                ELSE round(sum(CASE WHEN c.amount = round(c.added * c.periods, 2) THEN c.added * c.periods ELSE c.amount END
+                               * (c.periods - crm.subscription_periods(s, p_from)) / nullif(c.periods, 0)), 2) - sum(c.amount) END
+      FROM (SELECT x.*, x.period_total - lag(x.period_total, 1, 0) OVER (ORDER BY x.version) AS added,
+                   crm.subscription_periods(s, x.changed_on) AS periods
               FROM crm.subscription_change x WHERE x.subscription_id = s.id) c
+$$;
+
+-- Почему строке нельзя менять или продлевать подписку в её нынешнем состоянии; NULL — можно.
+CREATE FUNCTION crm.subscription_refusal(s crm.subscription, p_start date, p_renewal boolean, OUT field text, OUT message text)
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT x.field, x.message
+      FROM (VALUES
+            (s.is_deleted OR s.status = 'Cancelled', 'subscription_id',
+             format('subscription %s is cancelled: remove this line', s.name)),
+            (p_renewal AND s.end_date IS NULL, 'is_renewal',
+             format('subscription %s has no end and needs no renewal', s.name)),
+            (p_renewal AND p_start <= s.end_date, 'start_date',
+             format('subscription %s runs until %s: the renewal must start later', s.name, s.end_date)),
+            -- Задним числом клиенту вернули бы и то, чего он ещё не покупал.
+            (NOT p_renewal AND p_start < s.changed_on, 'start_date',
+             format('subscription %s is in effect from %s: choose that day or a later one', s.name, s.changed_on)),
+            (NOT p_renewal AND p_start > s.end_date, 'start_date',
+             format('subscription %s ended on %s: renew it instead', s.name, s.end_date))) AS x (wrong, field, message)
+     WHERE s.id IS NOT NULL AND x.wrong LIMIT 1
 $$;
 
 CREATE FUNCTION crm.check_subscription_line(l crm.quote_line, q crm.quote, s crm.subscription) RETURNS void
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    v_entry crm.pricebook_entry;
+    v_entry   crm.pricebook_entry;
+    v_refusal record;
 BEGIN
     SELECT * INTO v_entry FROM crm.pricebook_entry WHERE id = l.pricebook_entry_id;
-    IF s.is_deleted OR s.status = 'Cancelled' THEN
-        RAISE EXCEPTION 'subscription % is cancelled', s.name USING COLUMN = 'subscription_id', HINT = 'validation_failed';
-    ELSIF q.account_id IS DISTINCT FROM s.account_id::text THEN
+    SELECT * INTO v_refusal FROM crm.subscription_refusal(s, l.start_date, l.is_renewal);
+    IF q.account_id IS DISTINCT FROM s.account_id::text THEN
         RAISE EXCEPTION 'subscription % belongs to another account', s.name USING COLUMN = 'subscription_id', HINT = 'validation_failed';
     ELSIF ROW(v_entry.product_id::text, v_entry.selling_model, v_entry.billing_period, q.currency)
           IS DISTINCT FROM ROW(s.product_id::text, s.selling_model, s.billing_period, s.currency) THEN
@@ -203,17 +232,8 @@ BEGIN
     ELSIF EXISTS (SELECT 1 FROM crm.quote_line
                    WHERE quote_id = l.quote_id AND subscription_id = s.id AND id <> l.id AND NOT is_deleted) THEN
         RAISE EXCEPTION 'subscription % is already in this quote', s.name USING COLUMN = 'subscription_id', HINT = 'validation_failed';
-    ELSIF l.is_renewal AND s.end_date IS NULL THEN
-        RAISE EXCEPTION 'subscription % has no end and needs no renewal', s.name USING COLUMN = 'is_renewal', HINT = 'validation_failed';
-    ELSIF l.is_renewal AND l.start_date <= s.end_date THEN
-        RAISE EXCEPTION 'subscription % runs until %: the renewal must start later', s.name, s.end_date
-            USING COLUMN = 'start_date', HINT = 'validation_failed';
-    ELSIF NOT l.is_renewal AND l.start_date < s.changed_on THEN
-        RAISE EXCEPTION 'subscription % is in effect from %: choose that day or a later one', s.name, s.changed_on
-            USING COLUMN = 'start_date', HINT = 'validation_failed';
-    ELSIF NOT l.is_renewal AND l.start_date > s.end_date THEN
-        RAISE EXCEPTION 'subscription % ended on %: renew it instead', s.name, s.end_date
-            USING COLUMN = 'start_date', HINT = 'validation_failed';
+    ELSIF v_refusal.message IS NOT NULL THEN
+        RAISE EXCEPTION '%', v_refusal.message USING COLUMN = v_refusal.field, HINT = 'validation_failed';
     END IF;
 END;
 $$;
@@ -225,14 +245,23 @@ DECLARE
     v_entry crm.pricebook_entry;
     v_quote crm.quote;
     v_sub   crm.subscription;
+    v_with_quote boolean := false;
 BEGIN
+    -- Подписку удалили окончательно: ссылку на неё очищает сама база (crm.clear_lookups).
+    IF TG_OP = 'UPDATE' AND pg_trigger_depth() > 1 AND NEW.subscription_id IS NULL AND OLD.subscription_id IS NOT NULL THEN
+        RETURN NEW;
+    END IF;
     IF TG_OP = 'UPDATE' AND NEW.quote_id <> OLD.quote_id THEN
         RAISE EXCEPTION 'a line cannot be moved to another quote' USING COLUMN = 'quote_id';
     END IF;
     SELECT * INTO v_quote FROM crm.quote WHERE id = NEW.quote_id;
+    -- Возвращается вместе со своей квотой, а не сама по себе.
+    IF TG_OP = 'UPDATE' AND OLD.is_deleted AND NOT NEW.is_deleted THEN
+        v_with_quote := EXISTS (SELECT 1 FROM crm.cascade_delete WHERE record_id = NEW.id AND master_id = NEW.quote_id);
+    END IF;
     -- На строках принятой квоты держатся подписки. Удаление и возврат вместе с самой квотой им не мешают.
     IF v_quote.accepted_date IS NOT NULL AND NOT v_quote.is_deleted
-       AND (TG_OP = 'INSERT' OR (NEW.is_deleted AND NOT OLD.is_deleted)
+       AND (TG_OP = 'INSERT' OR (NEW.is_deleted <> OLD.is_deleted AND NOT v_with_quote)
             OR ROW(NEW.pricebook_entry_id, NEW.subscription_id, NEW.is_renewal, NEW.quantity, NEW.term, NEW.start_date, NEW.end_date,
                    NEW.discount_percent, NEW.discount_amount, NEW.list_price, NEW.unit_price, NEW.total_price)
                IS DISTINCT FROM
@@ -241,9 +270,7 @@ BEGIN
         RAISE EXCEPTION 'this quote is accepted, and its lines cannot change: make a new quote instead'
             USING HINT = 'quote_accepted';
     END IF;
-    IF TG_OP = 'UPDATE' AND ROW(NEW.subscription_id, NEW.is_renewal) IS DISTINCT FROM ROW(OLD.subscription_id, OLD.is_renewal)
-       -- Подписку удалили окончательно: ссылку на неё очищает сама база.
-       AND NOT (NEW.subscription_id IS NULL AND NOT EXISTS (SELECT 1 FROM crm.subscription WHERE id = OLD.subscription_id)) THEN
+    IF TG_OP = 'UPDATE' AND ROW(NEW.subscription_id, NEW.is_renewal) IS DISTINCT FROM ROW(OLD.subscription_id, OLD.is_renewal) THEN
         RAISE EXCEPTION 'the subscription of a line cannot be changed: add another line'
             USING COLUMN = 'subscription_id', HINT = 'validation_failed';
     END IF;
@@ -268,9 +295,10 @@ BEGIN
     SELECT t.term, t.start_date, t.end_date INTO NEW.term, NEW.start_date, NEW.end_date
       FROM crm.line_dates(NEW.selling_model, NEW.term, NEW.start_date, NEW.end_date, OLD.term, OLD.end_date,
                           v_sub, NEW.is_renewal) t;
-    -- Подписку проверяют, когда строку пишут по существу; правка описания о ней не спрашивает.
+    -- Подписку проверяют, когда строку пишут по существу; правка описания о ней не спрашивает, а квоту возвращают из
+    -- корзины и тогда, когда подписка с тех пор изменилась: принять такую не дадут.
     IF v_sub.id IS NOT NULL AND NOT NEW.is_deleted
-       AND (TG_OP = 'INSERT' OR OLD.is_deleted
+       AND (TG_OP = 'INSERT' OR (OLD.is_deleted AND NOT v_with_quote)
             OR ROW(NEW.pricebook_entry_id, NEW.quantity, NEW.start_date, NEW.end_date)
                IS DISTINCT FROM ROW(OLD.pricebook_entry_id, OLD.quantity, OLD.start_date, OLD.end_date)) THEN
         PERFORM crm.check_subscription_line(NEW, v_quote, v_sub);
@@ -291,10 +319,33 @@ BEGIN
 END;
 $$;
 
+-- 0041 + принятая квота: её строку не удалить окончательно в обход квоты, пока та лежит в корзине.
+CREATE OR REPLACE FUNCTION crm.tg_quote_line_purge() RETURNS trigger
+LANGUAGE plpgsql
+SET crm.quote_sync = 'on'
+AS $$
+BEGIN
+    IF OLD.is_deleted THEN
+        IF pg_trigger_depth() = 1
+           AND EXISTS (SELECT 1 FROM crm.quote WHERE id = OLD.quote_id AND accepted_date IS NOT NULL)
+           AND EXISTS (SELECT 1 FROM crm.cascade_delete WHERE record_id = OLD.id AND master_id = OLD.quote_id) THEN
+            RAISE EXCEPTION 'the quote of this line is accepted: delete the quote itself' USING HINT = 'quote_accepted';
+        END IF;
+        UPDATE crm.opportunity_product SET is_deleted = true WHERE quote_line_id = OLD.id AND NOT is_deleted;
+        DELETE FROM crm.opportunity_product WHERE quote_line_id = OLD.id;
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
 -- Принятую квоту не вернуть, а клиента не сменить, пока в квоте есть строки о его подписках.
 CREATE FUNCTION crm.tg_quote_accepted() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    -- Клиента удалили окончательно: ссылку на него очищает сама база.
+    IF pg_trigger_depth() > 1 AND NEW.account_id IS NULL AND NEW.status IS NOT DISTINCT FROM OLD.status THEN
+        RETURN NEW;
+    END IF;
     IF OLD.accepted_date IS NOT NULL
        AND ROW(NEW.status, NEW.account_id) IS DISTINCT FROM ROW(OLD.status, OLD.account_id) THEN
         RAISE EXCEPTION 'this quote is accepted and has changed the subscriptions of its account: make a new quote instead'
@@ -366,6 +417,7 @@ DECLARE
     v_id    crm.record_id;
     v_start date;
     v_end   date;
+    v_wrong text;
 BEGIN
     SELECT * INTO q FROM crm.quote WHERE id = p_quote FOR NO KEY UPDATE;
     -- Другая квота могла изменить ту же подписку: по очереди и всегда в одном порядке.
@@ -382,9 +434,16 @@ BEGIN
                 USING COLUMN = 'account_id', HINT = 'validation_failed';
         END IF;
         s := NULL;
+        -- Строка была о подписке, которую с тех пор удалили окончательно.
+        IF l.subscription_id IS NULL AND (l.quantity = 0 OR l.change_type <> 'New') THEN
+            RAISE EXCEPTION 'line %: its subscription was deleted: remove this line', l.name USING HINT = 'subscription_changed';
+        END IF;
         IF l.subscription_id IS NOT NULL THEN
             SELECT * INTO s FROM crm.subscription WHERE id = l.subscription_id;
-            IF s.version IS DISTINCT FROM l.prior_version OR s.is_deleted OR s.status = 'Cancelled' THEN
+            SELECT message INTO v_wrong FROM crm.subscription_refusal(s, l.start_date, l.is_renewal);
+            IF v_wrong IS NOT NULL THEN
+                RAISE EXCEPTION 'line %: %', l.name, v_wrong USING HINT = 'subscription_changed';
+            ELSIF s.version IS DISTINCT FROM l.prior_version THEN
                 RAISE EXCEPTION 'line %: subscription % has changed since the quote was made: update the prices of the quote first',
                     l.name, s.name USING HINT = 'subscription_changed';
             END IF;

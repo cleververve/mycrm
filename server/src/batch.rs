@@ -784,7 +784,11 @@ impl Attempt<'_, '_> {
         touched.dedup();
         let mut refused = quotes::settle(conn, run, &touched, &moved, header).await?;
         if header && event != Event::Delete {
-            let accepted: Vec<&str> = saved.iter().map(|(_, id)| id.as_str()).filter(|id| !refused.contains_key(*id)).collect();
+            let accepted: Vec<(&str, Option<&Value>)> = saved
+                .iter()
+                .filter(|(_, id)| !refused.contains_key(id))
+                .map(|(item, id)| (id.as_str(), item.current.as_ref()))
+                .collect();
             refused.extend(quotes::accept(conn, &accepted).await?);
         }
         Ok(refused)

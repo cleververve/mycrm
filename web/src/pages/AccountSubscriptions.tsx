@@ -1,12 +1,20 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
-import { api } from '../api';
+import { api, type ListFilter } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync } from '../hooks';
 import { QUOTE_OBJECT, money } from '../lib/quoteLines';
-import { ACCOUNT_OBJECT, ACTIONS, SUBSCRIPTION_OBJECT, today, type SubscriptionAction } from '../lib/subscriptions';
+import {
+  ACCOUNT_OBJECT,
+  ACTIONS,
+  SUBSCRIPTION_OBJECT,
+  hasEnded,
+  today,
+  unavailable,
+  type SubscriptionAction,
+} from '../lib/subscriptions';
 
 /** Подписок на экране не больше. */
 const LIMIT = 200;
@@ -16,48 +24,53 @@ export function AccountSubscriptions() {
   const { id = '' } = useParams();
   const [search] = useSearchParams();
   const navigate = useNavigate();
+  const linked = search.getAll('subscription');
   const loaded = useAsync(
     async (signal) => {
-      const [account, list] = await Promise.all([
+      const own = (...more: ListFilter['conditions']): ListFilter => ({
+        conditions: [{ field: 'account_id', op: 'eq', value: id }, ...more],
+      });
+      const active = { field: 'status', op: 'eq', value: 'Active' } as const;
+      const read = (filter: ListFilter) =>
+        api.listRecords(SUBSCRIPTION_OBJECT, { filter, sort: '-created_date', limit: LIMIT }, signal);
+      const [account, found, renewals] = await Promise.all([
         api.getRecord(ACCOUNT_OBJECT, id, signal),
-        api.listRecords(
-          SUBSCRIPTION_OBJECT,
-          {
-            filter: {
-              conditions: [
-                { field: 'account_id', op: 'eq', value: id },
-                { field: 'status', op: 'eq', value: 'Active' },
-              ],
-            },
-            limit: LIMIT,
-          },
-          signal,
-        ),
+        read(own(active)),
+        // Поле скрыто от пользователя — о продлении скажет сервер.
+        read(own({ field: 'renewed_from_id', op: 'not_empty' })).catch(() => ({ records: [] })),
       ]);
-      const products = [...new Set(list.records.flatMap((r) => (r.product_id ? [String(r.product_id)] : [])))];
+      const renewed = new Set(renewals.records.map((r) => String(r.renewed_from_id)));
+      // По ссылке с карточки приходят и за той, что в список не поместилась.
+      const missing = linked.filter((one) => !found.records.some((r) => r.id === one));
+      const extra =
+        found.total > found.records.length
+          ? (await Promise.all(missing.map((one) => read(own(active, { field: 'id', op: 'eq', value: one }))))).flatMap((r) => r.records)
+          : [];
+      const day = today();
+      // С закончившейся и уже продлённой делать нечего.
+      const rows = [...extra, ...found.records].filter((r) => !(hasEnded(r, day) && renewed.has(r.id)));
+      const list = { rows, shown: found.records.length, total: found.total };
+      const products = [...new Set(rows.flatMap((r) => (r.product_id ? [String(r.product_id)] : [])))];
       const names = products.length > 0 ? await api.names(products, signal) : {};
-      return { account, list, names };
+      return { account, list, names, renewed, day };
     },
     [id],
   );
-  const [chosen, setChosen] = useState<ReadonlySet<string>>(() => new Set(search.getAll('subscription')));
+  const [chosen, setChosen] = useState<ReadonlySet<string>>(() => new Set(linked));
   const [kind, setKind] = useState<SubscriptionAction>('change');
-  const [start, setStart] = useState(today);
+  const [start, setStart] = useState('');
   const [deal, setDeal] = useState({ id: '', name: '' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
   if (!loaded.data) return <p className="empty">Loading…</p>;
-  const { account, list, names } = loaded.data;
-  // Отмеченная по ссылке подписка могла закончиться: её в списке нет.
-  const picked = list.records.filter((r) => chosen.has(r.id)).map((r) => r.id);
+  const { account, list, names, renewed, day } = loaded.data;
+  const reason = (row: (typeof list.rows)[number]) => unavailable(row, kind, renewed, day);
+  const available = list.rows.filter((row) => reason(row) === null).map((row) => row.id);
+  // Отметка остаётся и тогда, когда для этого действия подписка не годится: вернутся к прежнему — вернётся и она.
+  const picked = available.filter((one) => chosen.has(one));
 
-  const choose = (action: SubscriptionAction) => {
-    setKind(action);
-    // Продление по умолчанию начинается, когда кончается подписка, — у каждой в свой день.
-    setStart(action === 'renew' ? '' : today());
-  };
   const toggle = (ids: string[], on: boolean) => {
     const next = new Set(chosen);
     ids.forEach((one) => (on ? next.add(one) : next.delete(one)));
@@ -93,7 +106,7 @@ export function AccountSubscriptions() {
         </div>
       </header>
       <ErrorBanner error={error} />
-      {list.records.length === 0 ? (
+      {list.rows.length === 0 ? (
         <p className="empty">No active subscriptions. An accepted quote creates them.</p>
       ) : (
         <form onSubmit={submit}>
@@ -105,8 +118,9 @@ export function AccountSubscriptions() {
                     <input
                       type="checkbox"
                       aria-label="Choose all"
-                      checked={picked.length === list.records.length}
-                      onChange={(e) => toggle(list.records.map((r) => r.id), e.target.checked)}
+                      checked={available.length > 0 && picked.length === available.length}
+                      disabled={available.length === 0}
+                      onChange={(e) => toggle(available, e.target.checked)}
                     />
                   </th>
                   <th>Subscription</th>
@@ -118,18 +132,25 @@ export function AccountSubscriptions() {
                 </tr>
               </thead>
               <tbody>
-                {list.records.map((row) => (
+                {list.rows.map((row) => (
                   <tr key={row.id}>
                     <td>
                       <input
                         type="checkbox"
                         aria-label={`Choose ${row.name}`}
-                        checked={chosen.has(row.id)}
+                        checked={picked.includes(row.id)}
+                        disabled={reason(row) !== null}
+                        aria-describedby={reason(row) !== null ? `why-${row.id}` : undefined}
                         onChange={(e) => toggle([row.id], e.target.checked)}
                       />
                     </td>
                     <td>
                       <Link to={`/o/${SUBSCRIPTION_OBJECT}/${row.id}`}>{row.name}</Link>
+                      {reason(row) !== null && (
+                        <div className="hint" id={`why-${row.id}`}>
+                          {reason(row)}
+                        </div>
+                      )}
                     </td>
                     <td>{names[String(row.product_id)]?.name}</td>
                     <td className="number">{row.quantity != null && Number(row.quantity)}</td>
@@ -145,9 +166,9 @@ export function AccountSubscriptions() {
                 ))}
               </tbody>
             </table>
-            {list.total > list.records.length && (
+            {list.total > list.shown && (
               <p className="hint">
-                Showing the first {list.records.length} of {list.total}.
+                Showing the latest {list.shown} of {list.total}.
               </p>
             )}
           </section>
@@ -156,7 +177,7 @@ export function AccountSubscriptions() {
             <div className="fields">
               <div className="field">
                 <label htmlFor="subscription-kind">What to do</label>
-                <select id="subscription-kind" value={kind} disabled={busy} onChange={(e) => choose(e.target.value as SubscriptionAction)}>
+                <select id="subscription-kind" value={kind} disabled={busy} onChange={(e) => setKind(e.target.value as SubscriptionAction)}>
                   {ACTIONS.map((action) => (
                     <option key={action.value} value={action.value}>
                       {action.label}
@@ -168,7 +189,7 @@ export function AccountSubscriptions() {
               <div className="field">
                 <label htmlFor="subscription-start">First day</label>
                 <input id="subscription-start" type="date" value={start} disabled={busy} onChange={(e) => setStart(e.target.value)} />
-                {kind === 'renew' && <div className="hint">Empty: the day after each subscription ends.</div>}
+                <div className="hint">{ACTIONS.find((a) => a.value === kind)?.start}</div>
               </div>
               <div className="field">
                 <label htmlFor="subscription-deal">Opportunity</label>

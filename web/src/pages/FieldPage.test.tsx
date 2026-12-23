@@ -77,6 +77,21 @@ describe('FieldPage', () => {
     expect(screen.queryByText('two records have “A”')).toBeNull();
   });
 
+  it('sends which statuses of a quote mean that the client agreed', async () => {
+    const value = (name: string, accepted?: boolean) => ({ value: name, label: name, active: true, default: false, ...(accepted === undefined ? {} : { accepted }) });
+    const status = testField('status', 'picklist', { picklist_values: [value('Draft', false), value('Accepted', true)] });
+    mocks.replacePicklistValues.mockResolvedValue(testInvoice([status]));
+    await open(status);
+    fireEvent.click(screen.getAllByLabelText('Accepted')[0]!);
+    fireEvent.submit(screen.getAllByLabelText('Accepted')[0]!.closest('form')!);
+    await waitFor(() => expect(mocks.replacePicklistValues).toHaveBeenCalledOnce());
+    expect(mocks.replacePicklistValues.mock.calls[0]![2]).toEqual([value('Draft', true), value('Accepted', true)]);
+    cleanup();
+    // У прочих пиклистов такой отметки нет, и на сервер она не уходит.
+    await open(testField('status', 'picklist', { picklist_values: [value('Draft')] }));
+    expect(screen.queryByLabelText('Accepted')).toBeNull();
+  });
+
   it('changes only the named roles', async () => {
     await open(testField('due', 'date'));
     const level = (name: string) => screen.getByRole<HTMLInputElement>('radio', { name });

@@ -449,6 +449,8 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
 
 /** Шаг цены: `before` нет у первого — цены прайс-листа. Числа — текстом. */
 export interface PriceStep {
+  /** Процедура, которая считала цену, — у первого шага, если это не стандартная. */
+  procedure?: string;
   label: string;
   before: string | null;
   after: string;

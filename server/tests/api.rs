@@ -16291,6 +16291,160 @@ async fn a_wrong_subscription_line_is_refused(db: PgPool) {
     assert_eq!((change(&copied), &copied["subscription_id"], &copied["prior_version"]), (change(&source), &json!(id), &json!(1)));
 }
 
+/// Изменение задним числом: квота, сделанная раньше, не вернёт клиенту больше, чем он заплатил, как её ни обновляй.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_change_before_the_last_one_is_refused(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let id = sell(&u, &s.deal, year(&s.seat, 9)).await;
+    let (later, line) = about(&u, &id, "change", json!("2027-08-08")).await;
+    let (early, early_line) = about(&u, &id, "cancel", json!("2027-03-01")).await;
+    accept_with(&u, &later, json!([{ "id": line["id"], "quantity": 10 }])).await;
+    let path = format!("quotes/{early}/calculate");
+    let accept = json!({ "status": "Accepted" });
+    let reprice = Some(json!({ "reprice": true }));
+    assert_eq!(u.refused("root", "POST", &path, reprice.clone(), "validation_failed").await, "start_date");
+    u.refused("root", "POST", &path, Some(json!({ "quote": accept })), "subscription_changed").await;
+    // Другую строку править можно, но принять такую квоту — нельзя.
+    let added = json!({ "lines": [{ "pricebook_entry_id": s.setup, "quantity": 1 }] });
+    u.ok("root", "POST", &path, Some(added.clone())).await;
+    let both = json!({ "lines": added["lines"], "quote": accept });
+    u.refused("root", "POST", &path, Some(both), "subscription_changed").await;
+    assert_eq!(state(&u, &id).await, "Active 10.0 x 800.0 v2");
+    // С верного дня — ровно остаток: 8000 × 146 / 365.
+    let moved = json!({ "lines": [{ "id": early_line["id"], "start_date": "2027-08-08" }], "quote": accept });
+    let done = u.ok("root", "POST", &path, Some(moved)).await;
+    assert_eq!(done["lines"][0]["total_price"], -3200.0);
+    // Черновик об отменённой: пересчёт называет причину, строку можно убрать.
+    let other = sell(&u, &s.deal, year(&s.seat, 5)).await;
+    let (draft, line) = about(&u, &other, "change", json!("2027-02-01")).await;
+    let (cancel, _) = about(&u, &other, "cancel", json!("2027-02-01")).await;
+    accept_with(&u, &cancel, json!([])).await;
+    let path = format!("quotes/{draft}/calculate");
+    assert_eq!(u.refused("root", "POST", &path, reprice, "validation_failed").await, "subscription_id");
+    u.ok("root", "POST", &path, Some(json!({ "delete": [line["id"]] }))).await;
+}
+
+/// Возврат — от того, что клиент заплатил на деле, а не от точных долей: процедура могла взять один период за весь срок
+/// или неполный как целый.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_refund_follows_what_was_charged(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let own = |steps: Value| json!({ "steps": steps });
+    let id = add_procedure(&u, "One period", own(json!([{ "kind": "price", "from": ["list"] }]))).await;
+    let three = json!({ "pricebook_entry_id": s.seat, "quantity": 1, "start_date": "2027-01-01", "term": 3 });
+    let subscription = sell(&u, &s.deal, three).await;
+    for (start, refund) in [("2027-01-01", -1000.0), ("2029-01-01", -333.33)] {
+        let (_, line) = about(&u, &subscription, "cancel", json!(start)).await;
+        assert_eq!(line["total_price"], refund, "{start}");
+    }
+    u.ok("root", "DELETE", &format!("price-procedures/{id}"), None).await;
+    let whole = json!([{ "kind": "price", "from": ["list"] }, { "kind": "term", "whole_periods": true }]);
+    add_procedure(&u, "Whole", own(whole)).await;
+    let days = json!({ "pricebook_entry_id": s.seat, "quantity": 1, "start_date": "2027-01-01", "end_date": "2027-04-10" });
+    let subscription = sell(&u, &s.deal, days).await;
+    for (start, refund) in [("2027-01-01", -1000.0), ("2027-02-20", -500.0), ("2027-04-10", -10.0)] {
+        let (_, line) = about(&u, &subscription, "cancel", json!(start)).await;
+        assert_eq!(line["total_price"], refund, "{start}");
+    }
+}
+
+/// Порог по сумме у изменения — за весь срок подписки: скидка за объём не пропадает к его концу.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_amount_tier_counts_the_whole_subscription(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "account_id": account }))).await;
+    let table = json!({ "kind": "table", "keys": [], "measure": "amount" });
+    add_price_rule(&u, "Big", json!({ "value": table, "rows": [{ "keys": [], "from": 5000, "value": 10 }] })).await;
+    let id = sell(&u, &s.deal, year(&s.seat, 5)).await;
+    let (quote, line) = about(&u, &id, "change", json!("2027-12-02")).await;
+    let body = json!({ "lines": [{ "id": line["id"], "quantity": 6 }] });
+    let more = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(body)).await;
+    assert_eq!(change(&more["lines"][0]), "Increase: 6.0 x 900.0 = 73.97");
+}
+
+/// Принимают сменой статуса, а не любой правкой квоты, которая в нём уже стоит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_quote_is_accepted_by_a_change_of_status(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("records/quote/{quote}");
+    let body = json!({ "lines": [year(&s.seat, 1)], "quote": { "status": "Sent" } });
+    u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(body)).await;
+    let marked = json!([{ "value": "Draft" }, { "value": "Sent", "accepted": true }, { "value": "Accepted" }]);
+    u.ok("root", "PUT", "objects/quote/fields/status/picklist-values", Some(marked)).await;
+    u.ok("root", "PATCH", &path, Some(json!({ "description": "x", "status": "Sent" }))).await;
+    assert!(u.listed("root", "subscription").await.is_empty());
+    u.ok("root", "PATCH", &path, Some(json!({ "status": "Accepted" }))).await;
+    assert_eq!(u.listed("root", "subscription").await.len(), 1);
+}
+
+/// Корзина не меняет принятую квоту, но возвращает её и тогда, когда подписка с тех пор изменилась.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_recycle_bin_keeps_an_accepted_quote(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    sqlx::query("UPDATE crm.validation_rule SET is_active = false").execute(&db).await.unwrap();
+    let id = sell(&u, &s.deal, year(&s.seat, 9)).await;
+    let (quote, line) = about(&u, &id, "change", json!("2027-03-01")).await;
+    let spare = json!([{ "id": line["id"], "quantity": 10 }, { "pricebook_entry_id": s.setup, "quantity": 1 }]);
+    let two = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": spare }))).await;
+    let spare = format!("records/quote_line/{}", two["lines"][1]["id"].as_str().unwrap());
+    u.ok("root", "DELETE", &spare, None).await;
+    let total = accept_with(&u, &quote, json!([])).await["quote"]["total"].clone();
+    let (cancel, _) = about(&u, &id, "cancel", json!("2027-06-01")).await;
+    accept_with(&u, &cancel, json!([])).await;
+    u.refused("root", "POST", &format!("{spare}/undelete"), None, "quote_accepted").await;
+
+    let path = format!("records/quote/{quote}");
+    u.ok("root", "DELETE", &path, None).await;
+    let own = format!("records/quote_line/{}?permanent=true", line["id"].as_str().unwrap());
+    u.refused("root", "DELETE", &own, None, "quote_accepted").await;
+    u.ok("root", "POST", &format!("{path}/undelete"), None).await;
+    let back = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    assert_eq!((back["lines"].as_array().unwrap().len(), &back["quote"]["total"]), (1, &total));
+    // Правило, которое читает шапку, принятую квоту не пересчитывает.
+    add_price_rule(&u, "Note", json!({ "condition": when("quote_id.description", "x"), "value": { "kind": "number", "value": 5 } })).await;
+    u.ok("root", "PATCH", &path, Some(json!({ "description": "x" }))).await;
+    assert_eq!(u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await["quote"]["total"], total);
+    // И примерка про её изменение цен не выдумывает.
+    let rule = json!({ "label": "T", "active": false, "condition": { "conditions": [] }, "effect": "discount_percent",
+        "base": "current", "value": { "kind": "number", "value": 5 } });
+    let tried = u.ok("root", "POST", "price-rules/try", Some(json!({ "rule": rule, "quotes": [quote] }))).await;
+    assert!(tried["quotes"][0]["lines"][0]["after"]["error"].as_str().unwrap().contains("accepted"), "{tried}");
+
+    // Окончательно удалить можно и подписку, и клиента: ссылки на них очищает база.
+    let (draft, _) = about(&u, &sell(&u, &s.deal, year(&s.seat, 5)).await, "cancel", json!("2027-02-01")).await;
+    for record in [format!("records/subscription/{id}"), format!("records/account/{account}")] {
+        u.ok("root", "DELETE", &record, None).await;
+        u.ok("root", "DELETE", &format!("{record}?permanent=true"), None).await;
+    }
+    assert_eq!(u.ok("root", "GET", &path, None).await["account_id"], Value::Null);
+    let answer = u.call("root", "POST", &format!("quotes/{draft}/calculate"), Some(json!({ "quote": { "status": "Accepted" } }))).await;
+    assert!(answer.0.is_client_error(), "{answer:?}");
+}
+
+/// Смена одной скидки, от которой цена не зависит, при `added_only` не стоит ничего и на миллионе мест.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn added_units_leave_the_bought_ones_alone(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let steps = json!([{ "kind": "price", "from": ["list"] }, { "kind": "manual_discount" }, { "kind": "amendment", "mode": "added_only" }, { "kind": "term" }]);
+    add_procedure(&u, "Own", json!({ "steps": steps })).await;
+    let id = sell(&u, &s.deal, year(&s.seat, 700_000)).await;
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.seat), Some(json!({ "unit_price": 1100.01 }))).await;
+    let (quote, line) = about(&u, &id, "change", json!("2027-01-01")).await;
+    accept_with(&u, &quote, json!([{ "id": line["id"], "quantity": 1_100_000 }])).await;
+    let (quote, line) = about(&u, &id, "change", json!("2027-01-01")).await;
+    let body = json!({ "lines": [{ "id": line["id"], "discount_percent": 5 }] });
+    let same = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(body)).await;
+    assert_eq!((&same["lines"][0]["change_type"], &same["lines"][0]["total_price"]), (&json!("New terms"), &json!(0.0)));
+}
+
 /// Подписки и квоты по ним — по правам: чужого клиента и закрытых цен не видно.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn subscriptions_respect_rights(db: PgPool) {
@@ -16317,6 +16471,19 @@ async fn subscriptions_respect_rights(db: PgPool) {
     let changes = u.ok("eve", "GET", &format!("subscriptions/{id}/changes"), None).await;
     assert_eq!((&changes["changes"][0]["quantity"], &changes["changes"][0]["unit_price"], &changes["changes"][0]["amount"]),
         (&json!("5.00"), &Value::Null, &Value::Null));
+    // Объяснение не называет цену, поле которой закрыто: ни в квоте, ни в примерке.
+    let steps = json!([{ "kind": "price", "from": ["first_purchase", "list"] }, { "kind": "amendment" }, { "kind": "term" }]);
+    add_procedure(&u, "First", json!({ "steps": steps })).await;
+    let quote = made["id"].as_str().unwrap();
+    let body = json!({ "lines": [{ "id": read["lines"][0]["id"], "quantity": 6 }] });
+    let priced = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(body)).await;
+    assert_eq!(step_labels(&priced, 0), ["List price", "First purchase price"]);
+    let explained = |answer: &Value| answer["pricing"].as_object().unwrap().len();
+    let path = format!("quotes/{quote}/lines");
+    set_fields(&u, &role, "quote_line", json!({ "discount_percent": "read", "prior_price": "none" })).await;
+    assert_eq!(explained(&u.ok("eve", "GET", &path, None).await), 1);
+    set_fields(&u, &role, "subscription", json!({ "list_price": "none" })).await;
+    assert_eq!(explained(&u.ok("eve", "GET", &path, None).await), 0);
     u.ok("root", "PUT", "objects/account/sharing", Some(json!({ "sharing": "private" }))).await;
     let ask = Some(json!({ "subscriptions": [id], "kind": "cancel" }));
     u.refused("eve", "POST", "subscriptions/quote", ask, "not_found").await;

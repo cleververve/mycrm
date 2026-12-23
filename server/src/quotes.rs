@@ -28,6 +28,7 @@ use crate::price_rules;
 use crate::pricing::{self, Amount, Applied, Base, Effect, LineFields, Rule, RuleValue};
 use crate::records::{raw_record, require_record};
 use crate::rules::{self, ClientTimeZone, Saved};
+use crate::subscriptions::SUBSCRIPTION_OBJECT;
 use crate::triggers::Run;
 use crate::values::is_record_id;
 use crate::{AppState, begin_as};
@@ -41,6 +42,9 @@ pub const MAX_LINES: usize = 1000;
 const PRICE_PLACES: u32 = 6;
 /// Прайсовая цена в объяснении.
 const LIST_PRICE: &str = "List price";
+const CONTRACTED_PRICE: &str = "Contracted price";
+const SUBSCRIPTION_PRICE: &str = "Subscription price";
+const FIRST_PRICE: &str = "First purchase price";
 /// Поля строки, от которых цена зависит всегда; к ним — те, что читают правила цены
 /// ([`price_rules::Active::line_fields`]). Правка остальных цену не трогает.
 pub const PRICED_BY: [&str; 9] = [
@@ -53,8 +57,8 @@ const LINE_FIELDS: LineFields = LineFields {
     document: "g.quote_id",
     product: "g.product_id",
     quantity: "g.quantity",
-    amount: "g.quantity * g.list_price * crm.line_periods(g.selling_model, g.billing_period, g.term, g.start_date, g.end_date,
-                                                               g.subscription_id, g.is_renewal)",
+    amount: "g.quantity * g.list_price * crm.line_whole_periods(g.selling_model, g.billing_period, g.term, g.start_date,
+                                                                g.end_date, g.subscription_id, g.is_renewal)",
     months: "crm.line_months(g.selling_model, g.billing_period, g.term, g.start_date, g.end_date, g.subscription_id, g.is_renewal)",
 };
 
@@ -103,6 +107,9 @@ struct Line {
     first_price: Option<String>,
     /// Сколько вернуть при отмене, со знаком.
     refund: Option<String>,
+    /// Почему строке нельзя менять подписку в её нынешнем состоянии, и какое поле тому виной.
+    refusal: Option<String>,
+    refusal_field: Option<String>,
     discount_percent: Option<String>,
     discount_amount: Option<String>,
     /// Цена исходной строки копии.
@@ -221,6 +228,7 @@ async fn draft_lines(
                 crm.line_periods(e.selling_model, e.billing_period, c.term, c.start_date, c.end_date, b.id, r.is_renewal)::text AS periods,
                 g.change_type, b.quantity::text AS prior_quantity, b.unit_price::text AS prior_price, b.version AS prior_version,
                 v.period_total::text AS prior_total, b.list_price::text AS first_price, v.refund::text,
+                w.message AS refusal, w.field AS refusal_field,
                 r.discount_percent::text, r.discount_amount::text,
                 CASE WHEN s.id IS NOT NULL THEN jsonb_build_object(
                     'list_price', s.list_price::text, 'contracted_price', s.contracted_price::text, 'unit_price', s.unit_price::text,
@@ -244,6 +252,7 @@ async fn draft_lines(
           CROSS JOIN LATERAL (
                 SELECT crm.line_change(b, coalesce(r.is_renewal, false), r.quantity, r.discount_percent, r.discount_amount)) AS g (change_type)
            LEFT JOIN LATERAL crm.subscription_state(b, k.start_date) v ON b.id IS NOT NULL
+           LEFT JOIN LATERAL crm.subscription_refusal(b, k.start_date, coalesce(r.is_renewal, false)) w ON b.id IS NOT NULL
           CROSS JOIN LATERAL (
                 SELECT k.term, k.start_date, k.end_date,
                        t.id IS NULL
@@ -304,6 +313,10 @@ async fn stored_lines(
                 crm.line_periods(t.selling_model, t.billing_period, t.term, t.start_date, t.end_date, b.id, t.is_renewal)::text AS periods,
                 g.change_type, b.quantity::text AS prior_quantity, b.unit_price::text AS prior_price, b.version AS prior_version,
                 v.period_total::text AS prior_total, b.list_price::text AS first_price, v.refund::text,
+                -- Подписка уже такая, какой её сделала эта строка: прежнего состояния, чтобы считать заново, нет.
+                CASE WHEN q.accepted_date IS NOT NULL AND b.id IS NOT NULL AND NOT t.is_renewal
+                     THEN 'this quote is accepted: the change of the subscription is not priced again'
+                     ELSE w.message END AS refusal, w.field AS refusal_field,
                 t.discount_percent::text, t.discount_amount::text, NULL::jsonb AS ready,
                 t.unit_price::text, t.total_price::text, p.steps,
                 ROW(t.contracted_price, t.change_type, t.prior_quantity, t.prior_price, t.prior_version)
@@ -317,6 +330,7 @@ async fn stored_lines(
           CROSS JOIN LATERAL (
                 SELECT crm.line_change(b, t.is_renewal, t.quantity, t.discount_percent, t.discount_amount)) AS g (change_type)
            LEFT JOIN LATERAL crm.subscription_state(b, t.start_date) v ON b.id IS NOT NULL
+           LEFT JOIN LATERAL crm.subscription_refusal(b, t.start_date, t.is_renewal) w ON b.id IS NOT NULL
           CROSS JOIN LATERAL (
                 SELECT CASE WHEN t.quote_id = ANY ($3)
                             THEN crm.contracted_price_of(q.account_id, q.currency, t.product_id, t.selling_model, t.billing_period)
@@ -418,6 +432,15 @@ impl Line {
 
     /// Цена строки по шагам процедуры.
     fn price(&self, rules: &[Rule], applied: &[Applied], procedure: &Procedure) -> Result<Option<LinePrice>, ApiError> {
+        if let Some(message) = &self.refusal {
+            // Соседям такая строка править квоту не мешает: у неё остаётся прежняя цена, а принять её не дадут.
+            return if self.touched {
+                let error = ApiError::bad_request("validation_failed", message.clone());
+                Err(match &self.refusal_field { Some(field) => error.with_field(field), None => error })
+            } else {
+                Ok(None)
+            };
+        }
         let (Some(list), Some(quantity)) = (number(&self.list_price)?, number(&self.quantity)?) else { return Ok(None) };
         let step = |label: &str, before: Option<Decimal>, after: Decimal| {
             json!({ "label": label, "before": before.map(|n| n.normalize().to_string()), "after": after.normalize().to_string() })
@@ -439,7 +462,7 @@ impl Line {
         // Отменяют и оставляют как есть по цене подписки: пересчитывать нечего.
         let untouched = matches!(self.change_type.as_deref(), Some("No change" | "Cancellation"));
         if let (true, Some((_, prior, _))) = (untouched, kept) {
-            steps.push(step("Subscription price", None, prior));
+            steps.push(step(SUBSCRIPTION_PRICE, None, prior));
             price = prior;
         }
         for part in &procedure.steps {
@@ -486,18 +509,22 @@ impl Line {
             first["procedure"] = json!(procedure.label);
         }
         let too_large = || ApiError::bad_request("price_overflow", "the total price is too large");
+        // Точная сумма за период, когда она не «количество × цена»: средняя цена уже поделена.
+        let mut exact = None;
         if let (true, false, Some((prior_quantity, prior, prior_total))) = (added_only, untouched, kept) {
             // У подписки одна цена за единицу, поэтому прежнее и добавленное сходятся в среднюю.
             let sum = if quantity > prior_quantity {
                 (quantity - prior_quantity).checked_mul(price).and_then(|added| prior_total.checked_add(added))
             } else {
                 prior_total.checked_mul(quantity).and_then(|sum| sum.checked_div(prior_quantity))
-            };
-            let average = if quantity == prior_quantity { prior } else { sum.and_then(|sum| sum.checked_div(quantity)).ok_or_else(too_large)? };
+            }
+            .ok_or_else(too_large)?;
+            let average = if quantity == prior_quantity { prior } else { sum.checked_div(quantity).ok_or_else(too_large)? };
+            exact = Some(sum);
             steps.push(step("Added units only", Some(price), average));
             price = average;
         }
-        let period_total = quantity.checked_mul(price).ok_or_else(too_large)?;
+        let period_total = exact.or_else(|| quantity.checked_mul(price)).ok_or_else(too_large)?;
         let total = match (self.change_type.as_deref(), kept) {
             (Some("No change"), _) => Some(Decimal::ZERO),
             (Some("Cancellation"), Some(_)) => number(&self.refund)?,
@@ -530,9 +557,9 @@ impl Line {
     fn starting(&self, source: PriceSource, list: Decimal) -> Result<Option<(&'static str, Decimal)>, ApiError> {
         Ok(match source {
             PriceSource::List => Some((LIST_PRICE, list)),
-            PriceSource::Subscription => number(&self.prior_price)?.map(|price| ("Subscription price", price)),
-            PriceSource::FirstPurchase => number(&self.first_price)?.map(|price| ("First purchase price", price)),
-            PriceSource::Contracted => number(&self.contracted_price)?.map(|price| ("Contracted price", price)),
+            PriceSource::Subscription => number(&self.prior_price)?.map(|price| (SUBSCRIPTION_PRICE, price)),
+            PriceSource::FirstPurchase => number(&self.first_price)?.map(|price| (FIRST_PRICE, price)),
+            PriceSource::Contracted => number(&self.contracted_price)?.map(|price| (CONTRACTED_PRICE, price)),
         })
     }
 
@@ -592,7 +619,8 @@ impl Line {
 /// не спросили, поэтому их спрашивают здесь, и правку, от которой сменилась бы замороженная цена, отвергают.
 /// Другое объяснение той же цены — не повод для отказа: у замороженной строки оно просто остаётся прежним.
 ///
-/// `moved` — те из квот, у которых сменился клиент. Ответ — отказы по Id квоты.
+/// `moved` — те из квот, у которых сменился клиент. Принятая квота не пересчитывается никогда. Ответ — отказы по Id
+/// квоты.
 pub async fn settle(
     conn: &mut PgConnection,
     run: &mut Run,
@@ -604,8 +632,12 @@ pub async fn settle(
     if quotes.is_empty() {
         return Ok(refused);
     }
+    let quotes: Vec<String> = sqlx::query_scalar("SELECT id::text FROM crm.quote WHERE id = ANY ($1) AND accepted_date IS NULL")
+        .bind(quotes)
+        .fetch_all(&mut *conn)
+        .await?;
     let rules = price_rules::active(conn, run).await?;
-    let lines = stored_lines(conn, quotes, &[], moved).await?;
+    let lines = stored_lines(conn, &quotes, &[], moved).await?;
     let found = calculate_lines(conn, run, &rules, &lines).await?;
     // Строка, её новая цена и отличается ли она от прежней или только объяснена иначе.
     let mut changed: Vec<(&Line, LinePrice, bool)> = Vec::new();
@@ -711,7 +743,12 @@ pub struct Quoted {
 pub async fn quoted(conn: &mut PgConnection, run: &mut Run, quotes: &[String]) -> Result<Vec<Quoted>, ApiError> {
     let rules = price_rules::active(conn, run).await?;
     let lines = stored_lines(conn, quotes, &[], &[]).await?;
-    let found = calculate_lines(conn, run, &rules, &lines).await?;
+    let mut found = calculate_lines(conn, run, &rules, &lines).await?;
+    for (line, price) in lines.iter().zip(&mut found) {
+        if let Some(message) = &line.refusal {
+            *price = Err(ApiError::bad_request("validation_failed", message.clone()));
+        }
+    }
     let ids = lines.into_iter().map(|line| (line.quote_id.unwrap_or_default(), line.id.unwrap_or_default()));
     Ok(ids.zip(found).map(|((quote_id, line_id), price)| Quoted { quote_id, line_id, price }).collect())
 }
@@ -729,13 +766,25 @@ pub async fn save_steps(conn: &mut PgConnection, prices: &[(&str, &LinePrice)]) 
     Ok(())
 }
 
-/// Принимает те из квот, что этого ждут: статус значит «клиент согласился». Ответ — отказы по Id квоты.
-pub async fn accept(conn: &mut PgConnection, quotes: &[&str]) -> Result<HashMap<String, ApiError>, ApiError> {
-    let waiting: Vec<String> =
-        sqlx::query_scalar("SELECT id::text FROM crm.quote q WHERE id = ANY ($1) AND crm.awaits_acceptance(q) ORDER BY id")
-            .bind(quotes)
-            .fetch_all(&mut *conn)
-            .await?;
+/// Принимает те из квот, что этого ждут: статус значит «клиент согласился». `quotes` — Id и шапка до правки, у новой её
+/// нет. Согласие — это смена статуса или признака «основная»: правка описания у квоты, которая стояла в этом статусе
+/// ещё до подписок или до его отметки, подписок не заводит. Ответ — отказы по Id квоты.
+pub async fn accept(
+    conn: &mut PgConnection,
+    quotes: &[(&str, Option<&Value>)],
+) -> Result<HashMap<String, ApiError>, ApiError> {
+    let items: Vec<Value> = quotes.iter().map(|(id, old)| json!({ "id": id, "old": old })).collect();
+    let waiting: Vec<String> = sqlx::query_scalar(
+        "SELECT q.id::text FROM jsonb_array_elements($1::jsonb) AS x (item) JOIN crm.quote q ON q.id = x.item ->> 'id'
+          WHERE crm.awaits_acceptance(q)
+            AND (jsonb_typeof(x.item -> 'old') = 'null'
+                 OR ROW(q.status, q.is_primary) IS DISTINCT FROM
+                    ROW(x.item -> 'old' ->> 'status', (x.item -> 'old' ->> 'is_primary')::boolean))
+          ORDER BY q.id",
+    )
+    .bind(json!(items))
+    .fetch_all(&mut *conn)
+    .await?;
     let mut refused = HashMap::new();
     for quote in waiting {
         let mut savepoint = conn.begin().await?;
@@ -982,6 +1031,19 @@ pub fn first_error(results: Vec<Result<batch::Done, ApiError>>) -> Result<Vec<St
     other.map_or(Ok(ids), Err)
 }
 
+/// Шаги объяснения, если пользователю открыты поля, чьи цены они называют; прайсовую и чистую цену и скидку
+/// вызывающий проверяет сам.
+pub fn shown_steps(access: &Access, steps: &Value) -> bool {
+    steps.as_array().into_iter().flatten().all(|step| match step["label"].as_str() {
+        Some(CONTRACTED_PRICE) => !access.field_hidden(LINE_OBJECT, "contracted_price"),
+        Some(SUBSCRIPTION_PRICE) => !access.field_hidden(LINE_OBJECT, "prior_price"),
+        Some(FIRST_PRICE) => {
+            access.can(SUBSCRIPTION_OBJECT, Action::Read) && !access.field_hidden(SUBSCRIPTION_OBJECT, "list_price")
+        }
+        _ => true,
+    })
+}
+
 /// Квота глазами пользователя: шапка, строки по порядку, шаги цен по Id строки.
 async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta, id: &str) -> Result<Value, ApiError> {
     let sql = format!("SELECT {} FROM {} t WHERE t.id = $1", access.record_json(QUOTE_OBJECT), quote.view());
@@ -1008,7 +1070,7 @@ async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta
         if !sold {
             withdrawn.push(line["id"].clone());
         }
-        if let (Some(id), Some(steps)) = (line["id"].as_str(), steps) {
+        if let (Some(id), Some(steps)) = (line["id"].as_str(), steps.filter(|steps| shown_steps(access, steps))) {
             pricing.insert(id.to_string(), steps);
         }
         lines.push(line);

@@ -43,7 +43,8 @@ export function lineDraft(line: RecordData, names: NameMap): LineDraft {
     id: line.id,
     entryId,
     entryName: names[entryId]?.name ?? entryId,
-    amendment: AMENDMENTS.has(line.change_type),
+    // Одно из полей может быть скрыто от пользователя.
+    amendment: AMENDMENTS.has(line.change_type) || (text(line.subscription_id) !== '' && line.is_renewal === false),
     quantity: text(line.quantity),
     start: text(line.start_date),
     term: text(line.term),
@@ -77,8 +78,11 @@ const number = (value: string): string | null => value.trim().replace(',', '.') 
 /** Больше двух знаков база округлила бы молча. */
 const DECIMAL = /^(\d+(\.\d{0,2})?|\.\d{1,2})$/;
 
-/** Что не так с набранным: такую строку серверу не посылают. `null` — всё в порядке. */
-export function draftError(draft: LineDraft): string | null {
+/**
+ * Что не так с набранным: такую строку серверу не посылают. `null` — всё в порядке. `startShown` — открыт ли
+ * пользователю первый день: чего он не видит, того с него и не спрашивают.
+ */
+export function draftError(draft: LineDraft, startShown = true): string | null {
   const quantity = number(draft.quantity);
   if (quantity === null) return 'Enter the quantity';
   if (!DECIMAL.test(quantity) || (Number(quantity) === 0 && !draft.amendment) || Number(quantity) >= 1e10) {
@@ -87,7 +91,7 @@ export function draftError(draft: LineDraft): string | null {
       : 'The quantity must be a number greater than zero with at most two decimals';
   }
   if (!draft.amendment && draft.termKind === 'end') {
-    if (draft.start === '' || draft.end === '') return 'Enter the first and the last day';
+    if (draft.end === '' || (startShown && draft.start === '')) return 'Enter the first and the last day';
     if (draft.end < draft.start) return 'The last day is before the first';
   }
   const term = draft.termKind === 'periods' ? number(draft.term) : null;
@@ -125,6 +129,11 @@ function changes(draft: LineDraft, loaded: LineDraft | undefined): Values {
   }
   const before = values(loaded);
   return Object.fromEntries(Object.entries(now).filter(([name, value]) => value !== before[name]));
+}
+
+/** Правили ли строку. Нетронутую не посылают, поэтому и не проверяют. */
+export function isEdited(draft: LineDraft, loaded: readonly LineDraft[]): boolean {
+  return draft.id === null || Object.keys(changes(draft, loaded.find((l) => l.key === draft.key))).length > 0;
 }
 
 /** Отказ не о данных: связь, сервер, столкновение с другим запросом. Тот же запрос можно повторить. */

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useBlocker, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import {
@@ -104,15 +104,25 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [status, setStatus] = useState('');
+  const [untouched] = useState(() => procedureKey(initial));
   const nextKey = useRef(initial.steps.length);
+  /** Куда перейти фокусу после удаления шага: его кнопки больше нет. */
+  const nextFocus = useRef<string | null>(null);
+  useEffect(() => {
+    if (nextFocus.current === null) return;
+    document.getElementById(nextFocus.current)?.focus();
+    nextFocus.current = null;
+  }, [draft.steps]);
   const leaving = useRef(false);
   const standard = loaded?.standard === true;
   const pending = Object.values(unfinished).some((n) => n !== null);
   const changed = !standard && (procedureKey(draft) !== saved || pending);
+  // Копию, в которой ничего не правили, терять не жалко.
+  const edited = changed && (saved !== null || pending || procedureKey(draft) !== untouched);
   const field = error instanceof ApiError ? error.field : null;
 
-  useUnloadWarning(changed);
-  const blocker = useBlocker(() => changed && !leaving.current);
+  useUnloadWarning(edited);
+  const blocker = useBlocker(() => edited && !leaving.current);
 
   const patch = (change: Partial<ProcedureDraft>) => {
     setStatus('');
@@ -124,13 +134,17 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
   };
   const drop = (key: number) => {
     setUnfinished((current) => ({ ...current, [key]: null }));
+    const at = draft.steps.findIndex((item) => item.key === key);
+    const neighbour = draft.steps[at + 1] ?? draft.steps[at - 1];
+    nextFocus.current = neighbour ? `step-${neighbour.key}-remove` : null;
     patch({ steps: draft.steps.filter((item) => item.key !== key) });
   };
   const add = () => {
     const step = stepDraft(nextKey.current, { kind: 'rules' });
     nextKey.current += 1;
-    // Срок — всегда последний шаг: новый встаёт перед ним.
-    const at = draft.steps.at(-1)?.step.kind === 'term' ? draft.steps.length - 1 : draft.steps.length;
+    // После изменения подписки может идти только срок: новый шаг встаёт перед ними.
+    const end = draft.steps.findIndex((item) => item.step.kind === 'amendment' || item.step.kind === 'term');
+    const at = end === -1 ? draft.steps.length : end;
     patch({ steps: [...draft.steps.slice(0, at), step, ...draft.steps.slice(at)] });
   };
 
@@ -339,13 +353,13 @@ function StepCard({ item, index, count, fields, names, sets, onNames, onChange, 
       <div className="step-header">
         <h2>Step {index + 1}</h2>
         <div className="form-actions">
-          <button type="button" aria-label={`Move step ${index + 1} up`} disabled={first} onClick={() => onMove(-1)}>
+          <button type="button" aria-label={`Move step ${index + 1} up`} aria-disabled={first} onClick={() => !first && onMove(-1)}>
             ↑
           </button>
-          <button type="button" aria-label={`Move step ${index + 1} down`} disabled={index === count - 1} onClick={() => onMove(1)}>
+          <button type="button" aria-label={`Move step ${index + 1} down`} aria-disabled={index === count - 1} onClick={() => index < count - 1 && onMove(1)}>
             ↓
           </button>
-          <button type="button" aria-label={`Remove step ${index + 1}`} disabled={count === 1} onClick={onRemove}>
+          <button type="button" id={`${id}-remove`} aria-label={`Remove step ${index + 1}`} disabled={count === 1} onClick={onRemove}>
             Remove
           </button>
         </div>

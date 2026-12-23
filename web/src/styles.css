@@ -2333,7 +2333,7 @@ fieldset.events > label {
   padding: 2px 8px;
 }
 
-.price-rules button[aria-disabled='true'] {
+:is(.price-rules, .price-procedure) button[aria-disabled='true'] {
   opacity: 0.55;
   cursor: default;
 }

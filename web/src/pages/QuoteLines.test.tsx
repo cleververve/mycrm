@@ -152,6 +152,37 @@ describe('quote lines', () => {
     expect(bodies().at(-1)!.lines).toEqual([{ id: 'L1', quantity: '10' }, { id: 'L2', term: null, end_date: '2027-06-30' }]);
   });
 
+  it('keeps the dates of a new line when the server refuses them, and names the procedure', async () => {
+    const dates = [...FIELDS, 'start_date', 'end_date'];
+    const added = line('N1', 1, { pricebook_entry_id: 'E2' });
+    const steps = [{ procedure: 'Own', label: 'List price', before: null, after: '1000' }, { label: 'Volume', before: '1000', after: '900' }];
+    mocks.calculateQuote.mockResolvedValueOnce(answer([line('L1', 2), added], ['N1'], { L1: steps }));
+    mocks.calculateQuote.mockRejectedValueOnce(new ApiError(400, 'validation_failed', 'too early', 'start_date', [], 0));
+    open(true, RIGHTS, {}, dates);
+    fireEvent.focus(await screen.findByLabelText('Add a product'));
+    fireEvent.mouseDown(await screen.findByRole('option', { name: 'Setup' }));
+    fireEvent.change(await screen.findByLabelText('First day, Setup'), { target: { value: '2020-01-01' } });
+    await screen.findByText('too early');
+    expect((screen.getByLabelText('First day, Setup') as HTMLInputElement).value).toBe('2020-01-01');
+    fireEvent.click(screen.getByRole('button', { name: /how it was calculated/ }));
+    screen.getByText('By the price procedure “Own”');
+  });
+
+  it('does not mind untouched lines whose fields are hidden', async () => {
+    // Отмена и срок до даты: ни вида строки, ни первого дня роль не видит.
+    const cancelled = line('L1', 0, { term: null, end_date: '2027-12-31', subscription_id: 'S1' });
+    const dated = line('L2', 1, { pricebook_entry_id: 'E2', term: null, end_date: '2027-06-30' });
+    mocks.names.mockResolvedValue({ E1: { object: 'pricebook_entry', name: 'Seat' }, E2: { object: 'pricebook_entry', name: 'Desk' } });
+    mocks.quoteLines.mockResolvedValue(answer([cancelled, dated]));
+    mocks.calculateQuote.mockResolvedValue(answer([cancelled, { ...dated, quantity: 3 }], ['L2']));
+    open(true, RIGHTS, {}, [...FIELDS, 'end_date']);
+    fireEvent.change(await screen.findByLabelText('Quantity, Desk'), { target: { value: '3' } });
+    await waitFor(() => expect(bodies()).toHaveLength(1));
+    expect(bodies()[0]!.lines).toEqual([{ id: 'L2', quantity: '3' }]);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByLabelText('Term type, Desk')).toBeNull();
+  });
+
   it('closes the lines of an accepted quote', async () => {
     open(true, RIGHTS, { accepted_date: '2026-12-23T10:00:00Z' });
     await screen.findByText(/This quote is accepted/);
