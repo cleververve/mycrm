@@ -956,7 +956,9 @@ impl Attempt<'_, '_> {
             let lines: Vec<&str> = saved.iter().map(|(_, id)| id.as_str()).collect();
             bundled = bundles::settle(conn, &quotes, &lines).await?;
             quotes.retain(|quote| !bundled.failed.contains(quote));
-            let refused = self.rule(conn, run, &quotes, false, &lines).await?;
+            // Удалённую строку правила не убирали: отказывать ей не в чем.
+            let kept: &[&str] = if event == Event::Delete { &[] } else { &lines };
+            let refused = self.rule(conn, run, &quotes, false, kept).await?;
             if !refused.is_empty() {
                 return Ok(refused.into_iter().chain(bundled.refused).collect());
             }
@@ -1005,7 +1007,7 @@ impl Attempt<'_, '_> {
         conn: &mut PgConnection,
         run: &mut Run,
         quotes: &[String],
-        frozen: bool,
+        header: bool,
         lines: &[&str],
     ) -> Result<HashMap<String, ApiError>, ApiError> {
         if quotes.is_empty() {
@@ -1015,7 +1017,7 @@ impl Attempt<'_, '_> {
             run.unruled.extend(quotes.iter().cloned());
             return Ok(HashMap::new());
         }
-        configurator::settle(conn, run, quotes, frozen, lines).await
+        configurator::settle(conn, run, quotes, header, lines).await
     }
 
     /// Ставит компонентам бандлов то, что считает сервер: цену по умолчанию, количество, даты.

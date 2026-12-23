@@ -1180,7 +1180,7 @@ async fn run_changes(
         ids = saved.into_iter().take(sent).collect();
     }
     run.held_rules -= 1;
-    rule(&mut tx, &mut run, id).await?;
+    rule(&mut tx, &mut run).await?;
     if !header.is_empty() {
         let header = Entry { id: Some(id.to_string()), body: Value::Object(header.clone()) };
         let results = batch::save(&mut tx, &mut run, &quote, &options, &[header]).await?;
@@ -1199,11 +1199,13 @@ async fn run_changes(
 }
 
 /// Правила состава после правок, которые их откладывали.
-pub async fn rule(conn: &mut PgConnection, run: &mut Run, quote: &str) -> Result<(), ApiError> {
-    if std::mem::take(&mut run.unruled).is_empty() {
+/// Среди квот бывают и чужие: их строки мог поправить триггер.
+pub async fn rule(conn: &mut PgConnection, run: &mut Run) -> Result<(), ApiError> {
+    let quotes: Vec<String> = std::mem::take(&mut run.unruled).into_iter().collect();
+    if quotes.is_empty() {
         return Ok(());
     }
-    let refused = configurator::settle(conn, run, &[quote.to_string()], false, &[]).await?;
+    let refused = configurator::settle(conn, run, &quotes, false, &[]).await?;
     refused.into_values().next().map_or(Ok(()), Err)
 }
 

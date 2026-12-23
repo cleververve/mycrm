@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use rust_decimal::Decimal;
-use serde::Deserialize;
+use rust_decimal::{Decimal, RoundingStrategy};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
@@ -20,10 +20,11 @@ use crate::bundles::{self, COMPONENT, PARENT};
 use crate::config_rules::{self, Action, Level, Per, Place, Row, Rule, Scope, SetValue, own_attribute};
 use crate::counts::{Count, Tallies};
 use crate::error::ApiError;
-use crate::filter::Filter;
+use crate::filter::{Filter, Moment};
 use crate::formula;
 use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::quotes::{self, LINE_OBJECT, MAX_LINES, QUOTE_OBJECT};
+use crate::rules::{self, Saved};
 use crate::source::Source;
 use crate::triggers::Run;
 
@@ -31,6 +32,8 @@ use crate::triggers::Run;
 const ROUNDS: usize = 10;
 /// Правил в одном запросе.
 const RULES_PER_QUERY: usize = 40;
+/// Знаков после точки у количества строки.
+const QUANTITY_PLACES: u32 = 2;
 /// Знаков после точки у числа из формулы.
 const FORMULA_PLACES: i32 = 6;
 /// Правка этих полей строку, добавленную правилом, своей для человека не делает: место в квоте, а не условия.
@@ -58,13 +61,15 @@ struct Line {
     attributes: Value,
     selling_model: Option<String>,
     billing_period: Option<String>,
-    term: Option<i64>,
-    start_date: Option<String>,
-    end_date: Option<String>,
 }
 
 fn number(text: &str) -> Decimal {
     text.parse::<Decimal>().unwrap_or_default().normalize()
+}
+
+/// Количество, каким его хранит строка: точнее правило сравнивать не может — считало бы своё же значение чужим.
+fn stored(quantity: Decimal, how: RoundingStrategy) -> Decimal {
+    quantity.round_dp_with_strategy(QUANTITY_PLACES, how).normalize()
 }
 
 impl Line {
@@ -115,6 +120,18 @@ struct Message {
     text: String,
     rule: String,
     add: Option<Value>,
+    about: Option<About>,
+}
+
+/// Что называет обычный текст сообщения: кому это закрыто, тот увидит только имя правила ([`shown`]).
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "snake_case")]
+enum About {
+    /// Атрибуты строки.
+    Attributes,
+    Product(String),
+    /// Почему не выполняется само правило: это чинит администратор.
+    Broken,
 }
 
 /// Сколько продукта требует правило в одном месте.
@@ -123,6 +140,17 @@ struct Demand {
     amount: Decimal,
     /// Первая строка, ради которой он нужен.
     first: Option<usize>,
+}
+
+/// Цена и срок требуемого продукта.
+#[derive(sqlx::FromRow, Default)]
+struct Offer {
+    entry: Option<String>,
+    term: Option<i64>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    /// Почему на срок той строки его не продать.
+    refusal: Option<String>,
 }
 
 /// Новая строка.
@@ -138,8 +166,10 @@ struct Addition {
 struct Removal {
     line: usize,
     label: String,
-    /// Что сказать менеджеру; правило убирает за собой молча.
-    notice: Option<String>,
+    /// Что сказать менеджеру и какой продукт при этом назван; правило убирает за собой молча.
+    notice: Option<(String, About)>,
+    /// Чья это строка: не удалится — правила её не забудут.
+    marks: Vec<Mark>,
 }
 
 /// Правка строки.
@@ -164,6 +194,8 @@ struct Plan {
     products: BTreeSet<String>,
     classes: BTreeSet<String>,
     added: BTreeMap<String, String>,
+    /// Запрещённые продукты и классы и правило, которое их запрещает.
+    banned: HashMap<String, String>,
 }
 
 impl Plan {
@@ -209,18 +241,18 @@ pub async fn ruled_headers(conn: &mut PgConnection, run: &mut Run, olds: &[&Valu
 
 /// Приводит квоты к правилам состава. Принятая квота не меняется никогда.
 ///
-/// `frozen` — правят не строки, а шапку: отказ сохранить правку правила отвергает и её. `saved` — только что сохранённые
-/// строки: если правило убирает такую, отказ получает она. Ответ — отказы по Id строки или квоты.
+/// `header` — правят не строки, а шапку: если строки квоты заморожены, а правилам их надо менять, отказ получает она.
+/// `saved` — только что сохранённые строки: если правило убирает такую, отказ получает она. Ответ — отказы по Id строки или квоты.
 pub async fn settle(
     conn: &mut PgConnection,
     run: &mut Run,
     quotes: &[String],
-    frozen: bool,
+    header: bool,
     saved: &[&str],
 ) -> Result<HashMap<String, ApiError>, ApiError> {
     // Свои же пачки правил второй раз их не запускают.
     run.held_rules += 1;
-    let settled = settle_all(conn, run, quotes, frozen, saved).await;
+    let settled = settle_all(conn, run, quotes, header, saved).await;
     run.held_rules -= 1;
     settled
 }
@@ -229,7 +261,7 @@ async fn settle_all(
     conn: &mut PgConnection,
     run: &mut Run,
     quotes: &[String],
-    frozen: bool,
+    header: bool,
     saved: &[&str],
 ) -> Result<HashMap<String, ApiError>, ApiError> {
     let mut refused = HashMap::new();
@@ -238,7 +270,7 @@ async fn settle_all(
     while let Some(quote) = waiting.pop_front() {
         if seen.insert(quote.clone()) {
             let own = quotes.contains(&quote);
-            settle_one(conn, run, &quote, frozen && own, saved, &mut refused).await?;
+            settle_one(conn, run, &quote, header && own, saved, &mut refused).await?;
         }
         // Строки других квот, которые по дороге поменяли триггеры.
         waiting.extend(std::mem::take(&mut run.unruled));
@@ -250,7 +282,7 @@ async fn settle_one(
     conn: &mut PgConnection,
     run: &mut Run,
     quote: &str,
-    frozen: bool,
+    header: bool,
     saved: &[&str],
     refused: &mut HashMap<String, ApiError>,
 ) -> Result<(), ApiError> {
@@ -280,7 +312,7 @@ async fn settle_one(
         marks: Vec::new(),
         attributes: HashMap::new(),
         positions: HashMap::new(),
-        names: HashMap::new(),
+        products: HashMap::new(),
     };
     engine.read_marks(conn).await?;
     let at_first = engine.marks.clone();
@@ -302,7 +334,7 @@ async fn settle_one(
         if round + 3 > ROUNDS {
             disputed.extend(plan.labels(engine.rules));
         }
-        if let Err(error) = engine.apply(&mut savepoint, run, &lines, plan, frozen).await? {
+        if let Err(error) = engine.apply(&mut savepoint, run, &lines, plan, header).await? {
             savepoint.rollback().await?;
             refused.insert(quote.to_string(), error);
             return Ok(());
@@ -335,6 +367,7 @@ async fn settle_one(
                 text: format!("the rules {} contradict each other, so their changes were not made", names.join(", ")),
                 rule: disputed.iter().next().cloned().unwrap_or_default(),
                 add: None,
+                about: None,
             });
             engine.finish(conn, &lines, plan, &before).await
         }
@@ -359,8 +392,8 @@ struct Engine<'a> {
     attributes: HashMap<(String, String), Arc<Vec<Attribute>>>,
     /// Позиция продукта в составе бандла: по Id бандла и продукта.
     positions: HashMap<(String, String), Option<String>>,
-    /// Имена требуемых продуктов.
-    names: HashMap<String, String>,
+    /// Имя и класс требуемых продуктов.
+    products: HashMap<String, (String, Option<String>)>,
 }
 
 /// Поля строк, которые нужны действию: у самой строки и у складываемых.
@@ -396,7 +429,7 @@ impl Engine<'_> {
                     l.parent_line_id IS NOT NULL AND coalesce(c.is_required AND NOT c.is_deleted, false) AS required,
                     EXISTS (SELECT 1 FROM crm.bundle_component b WHERE b.product_id = l.product_id AND NOT b.is_deleted) AS is_bundle,
                     l.subscription_id IS NOT NULL AS sold, l.quantity::text, l.component_quantity::text, l.attributes,
-                    l.selling_model::text, l.billing_period::text, l.term::bigint, l.start_date::text, l.end_date::text
+                    l.selling_model::text, l.billing_period::text
                FROM crm.quote_line l
                JOIN crm.product p ON p.id = l.product_id
                LEFT JOIN crm.bundle_component c ON c.id = l.bundle_component_id
@@ -568,9 +601,10 @@ impl Engine<'_> {
             plan.messages.push(Message {
                 line: None,
                 level: Level::Error,
-                text: format!("the rule \"{}\" does not work: {reason}", self.rules[*rule].label),
+                text: format!("{}: {reason}", broken(&self.rules[*rule].label)),
                 rule: self.rules[*rule].label.clone(),
                 add: None,
+                about: Some(About::Broken),
             });
         }
         // Поле строки, которым распорядилось правило: следующие его уже не трогают.
@@ -654,7 +688,8 @@ impl Engine<'_> {
                     if !claimed.insert((n, field.to_string())) {
                         continue;
                     }
-                    let quantity = found.parse::<Decimal>().map(|q| q.normalize()).ok().filter(|q| *q >= Decimal::ZERO);
+                    let quantity = found.parse::<Decimal>().ok().filter(|q| *q >= Decimal::ZERO);
+                    let quantity = quantity.map(|q| stored(q, RoundingStrategy::MidpointAwayFromZero));
                     let Some(quantity) = quantity else {
                         plan.complain(line, rule, format!("the quantity cannot be {found}"));
                         continue;
@@ -698,7 +733,7 @@ impl Engine<'_> {
         for (wanted, (value, refusal)) in wanted.into_iter().zip(values) {
             let line = &lines[wanted.line];
             match value {
-                None => plan.complain(line, &self.rules[wanted.rule], refusal),
+                None => plan.complain_about(line, &self.rules[wanted.rule], Some(About::Attributes), refusal),
                 Some(value) if line.attribute(&wanted.code) == Some(&value) => {}
                 Some(value) => {
                     let field = format!("{}.{}", attributes::ATTR, wanted.code);
@@ -754,7 +789,8 @@ impl Engine<'_> {
                         plan.narrow(line, attribute, |value| values.iter().any(|v| v == value) != *except);
                         let chosen = line.attribute(&attribute.code).and_then(Value::as_str);
                         if chosen.is_some_and(|chosen| values.iter().any(|v| v == chosen) == *except) {
-                            plan.complain(line, rule, rule.says(|| format!("{} has a value that is not available here", attribute.label)));
+                            let text = rule.says(|| format!("{} has a value that is not available here", attribute.label));
+                            plan.complain_about(line, rule, rule.names(About::Attributes), text);
                         }
                     }
                     // Пустая таблица ничего не говорит: иначе только что заведённое правило запретило бы всё.
@@ -779,7 +815,7 @@ impl Engine<'_> {
                                     false => format!("this combination is not possible: {}", labels.join(", ")),
                                 }
                             };
-                            plan.complain(line, rule, rule.says(labels));
+                            plan.complain_about(line, rule, rule.names(About::Attributes), rule.says(labels));
                         }
                         for (k, attribute) in own.iter().enumerate().filter_map(|(k, a)| Some((k, (*a)?))) {
                             let rows: Vec<&str> =
@@ -807,6 +843,9 @@ impl Engine<'_> {
                 continue;
             }
             let itself = products.is_empty() && classes.is_empty();
+            for named in products.iter().chain(classes) {
+                plan.banned.entry(named.clone()).or_insert_with(|| rule.label.clone());
+            }
             if !itself && rule.scope == Scope::Quote {
                 plan.products.extend(products.iter().cloned());
                 plan.classes.extend(classes.iter().cloned());
@@ -818,13 +857,14 @@ impl Engine<'_> {
             });
             for (n, line) in banned {
                 let text = || format!("\"{}\" cannot be sold in this quote", line.product);
+                let about = About::Product(line.product_id.clone());
                 if !remove || line.required {
-                    plan.complain(line, rule, rule.says(text));
+                    plan.complain_about(line, rule, rule.names(about), rule.says(text));
                 } else if let Some(reason) = self.blocked.get(&line.id) {
-                    plan.complain(line, rule, format!("\"{}\" cannot be removed: {reason}", line.product));
+                    plan.complain_about(line, rule, Some(about), format!("\"{}\" cannot be removed: {reason}", line.product));
                 } else if !plan.removals.iter().any(|removal| removal.line == n) {
                     let notice = format!("\"{}\" was removed: {}", line.product, rule.says(|| rule.label.clone()));
-                    plan.removals.push(Removal { line: n, label: rule.label.clone(), notice: Some(notice) });
+                    plan.removals.push(Removal { line: n, label: rule.label.clone(), notice: Some((notice, about)), marks: Vec::new() });
                 }
             }
         }
@@ -879,16 +919,13 @@ impl Engine<'_> {
                 continue;
             }
             if mark.touched {
-                plan.messages.push(Message {
-                    line: mark.line.clone(),
-                    level: Level::Warning,
-                    text: format!("the rule \"{}\" no longer needs this line; it was changed by hand, so it stays", mark.label),
-                    rule: mark.label.clone(),
-                    add: None,
-                });
+                plan.stays(&mark, "it was changed by hand, so it stays");
                 self.marks.push(mark);
-            } else if !self.blocked.contains_key(&lines[n].id) && !plan.removals.iter().any(|removal| removal.line == n) {
-                plan.removals.push(Removal { line: n, label: mark.label, notice: None });
+            } else if let Some(reason) = self.blocked.get(&lines[n].id) {
+                plan.stays(&mark, &format!("it cannot be removed: {reason}"));
+                self.marks.push(mark);
+            } else if !plan.removals.iter().any(|removal| removal.line == n) {
+                plan.removals.push(Removal { line: n, label: mark.label.clone(), notice: None, marks: vec![mark] });
             }
         }
         for ((product, anchor), demands) in demands {
@@ -915,6 +952,8 @@ impl Engine<'_> {
             let Action::Require { product_id, quantity, per, place, .. } = &rule.action else { continue };
             let quantity = number(quantity.as_str().unwrap_or("1"));
             let mut demand = |anchor: String, amount: Decimal, first: Option<usize>| {
+                // Нужное не занижают.
+                let amount = stored(amount, RoundingStrategy::AwayFromZero);
                 demands.entry((product_id.clone(), anchor)).or_default().push(Demand { rule: index, amount, first });
             };
             if rule.scope == Scope::Quote {
@@ -1003,14 +1042,24 @@ impl Engine<'_> {
         let wanted = (most - present).max(Decimal::ZERO);
         let short: Vec<usize> =
             demands.iter().filter(|demand| options(demand).0 && demand.amount > present).map(|demand| demand.rule).collect();
+        let class = self.product(conn, &product).await?.1;
+        let banned = plan.banned.get(&product).or_else(|| plan.banned.get(class.as_ref()?)).cloned();
         let mut have = present;
         let mut adding = false;
         if let Some(n) = own {
             if wanted.is_zero() {
                 let line = &lines[n];
-                self.marks.retain(|mark| mark.line.as_ref() != Some(&line.id));
-                if !self.blocked.contains_key(&line.id) && !plan.removals.iter().any(|removal| removal.line == n) {
-                    plan.removals.push(Removal { line: n, label: self.rules[demands[0].rule].label.clone(), notice: None });
+                if let Some(reason) = self.blocked.get(&line.id) {
+                    for mark in self.marks.iter().filter(|mark| mark.line.as_ref() == Some(&line.id)) {
+                        plan.stays(mark, &format!("it cannot be removed: {reason}"));
+                    }
+                    return Ok(());
+                }
+                let (marks, kept) =
+                    std::mem::take(&mut self.marks).into_iter().partition(|mark: &Mark| mark.line.as_ref() == Some(&line.id));
+                self.marks = kept;
+                if !plan.removals.iter().any(|removal| removal.line == n) {
+                    plan.removals.push(Removal { line: n, label: self.rules[demands[0].rule].label.clone(), notice: None, marks });
                 }
                 return Ok(());
             }
@@ -1024,7 +1073,7 @@ impl Engine<'_> {
                     self.marks.push(self.mark(rule, &anchor, Some(lines[n].id.clone())));
                 }
             }
-        } else {
+        } else if banned.is_none() {
             adding = short.iter().any(|&rule| !self.marks.iter().any(|mark| mark.rule == self.rules[rule].id && mark.anchor == anchor));
         }
         let missing = demands.iter().filter(|demand| demand.amount > have);
@@ -1032,33 +1081,43 @@ impl Engine<'_> {
         let first = loudest.first.map(|n| &lines[n]);
         let blamed = if anchor.is_empty() { first.map(|line| line.id.clone()) } else { Some(anchor.clone()) };
         let key = format!("{product}@{anchor}");
-        let name = self.product_name(conn, &product).await?;
+        let name = self.product(conn, &product).await?.0;
         let rule = &self.rules[loudest.rule];
-        let must = options(loudest).1;
-        let entry = self.entry(conn, &product, &anchor, first).await?;
+        let (add, must) = options(loudest);
+        if let Some(ban) = banned {
+            // Запрет сильнее: добавленное он убрал бы тут же.
+            let level = if must { Level::Error } else if add { Level::Warning } else { Level::Info };
+            let text = format!("\"{name}\" is needed but cannot be added: the rule \"{ban}\" forbids it");
+            let about = Some(About::Product(product));
+            plan.messages.push(Message { line: blamed, level, text, rule: rule.label.clone(), add: None, about });
+            return Ok(());
+        }
+        let offer = self.offer(conn, &product, &anchor, first).await?;
         let amount = if adding { wanted } else { loudest.amount - have };
         let component = match places.get(anchor.as_str()) {
             Some(&bundle) => self.positions.get(&(lines[bundle].product_id.clone(), product.clone())).cloned().flatten(),
             None => None,
         };
-        let reason = match &entry {
+        let reason = match &offer.entry {
             None => Some("it has no price in the price book of this quote".to_string()),
-            Some(_) => self.blocked.get(&key).cloned(),
+            Some(_) => offer.refusal.clone().or_else(|| self.blocked.get(&key).cloned()),
         };
-        if let (true, Some(reason)) = (adding || entry.is_none(), &reason) {
+        if let (true, Some(reason)) = (adding || offer.entry.is_none(), &reason) {
             // Предложение, которое не принять, никого не держит.
             let level = if adding || must { Level::Error } else { Level::Info };
             let text = format!("\"{name}\" is needed but cannot be added: {reason}");
-            plan.messages.push(Message { line: blamed, level, text, rule: rule.label.clone(), add: None });
+            let about = Some(About::Product(product));
+            plan.messages.push(Message { line: blamed, level, text, rule: rule.label.clone(), add: None, about });
             return Ok(());
         }
         if adding {
-            let mut body = json!({ "quote_id": self.quote, "pricebook_entry_id": entry });
+            let mut body = json!({ "quote_id": self.quote, "pricebook_entry_id": offer.entry });
             if anchor.is_empty() {
                 body["quantity"] = json!(amount.to_string());
-                // Срок — тот же, что у строки, ради которой продукт нужен.
-                for (field, value) in first.map(terms).unwrap_or_default() {
-                    body[field] = value;
+                for (field, value) in [("term", json!(offer.term)), ("start_date", json!(offer.start_date)), ("end_date", json!(offer.end_date))] {
+                    if !value.is_null() {
+                        body[field] = value;
+                    }
                 }
             } else {
                 body[PARENT] = json!(anchor);
@@ -1078,10 +1137,13 @@ impl Engine<'_> {
             level,
             text: rule.says(text),
             rule: rule.label.clone(),
+            // Когда нужное добавит человек, свою строку правило уберёт, поэтому Add берёт и её количество.
             add: Some(json!({
-                "product_id": product, "pricebook_entry_id": entry, "quantity": amount.to_string(),
+                "product_id": product, "pricebook_entry_id": offer.entry, "quantity": (loudest.amount - present).to_string(),
                 "parent": (!anchor.is_empty()).then_some(&anchor), COMPONENT: component,
+                "term": offer.term, "start_date": offer.start_date, "end_date": offer.end_date,
             })),
+            about: rule.names(About::Product(product)),
         });
         Ok(())
     }
@@ -1091,51 +1153,65 @@ impl Engine<'_> {
         Mark { rule: rule.id.clone(), label: rule.label.clone(), anchor: anchor.to_string(), line, touched: false }
     }
 
-    async fn product_name(&mut self, conn: &mut PgConnection, product: &str) -> Result<String, ApiError> {
-        if let Some(name) = self.names.get(product) {
-            return Ok(name.clone());
+    /// Имя и класс продукта.
+    async fn product(&mut self, conn: &mut PgConnection, product: &str) -> Result<(String, Option<String>), ApiError> {
+        if let Some(known) = self.products.get(product) {
+            return Ok(known.clone());
         }
-        let name: Option<String> =
-            sqlx::query_scalar("SELECT name FROM crm.product WHERE id = $1").bind(product).fetch_optional(conn).await?;
-        let name = name.unwrap_or_default();
-        self.names.insert(product.to_string(), name.clone());
-        Ok(name)
+        let found: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT name, product_class_id::text FROM crm.product WHERE id = $1").bind(product).fetch_optional(conn).await?;
+        let found = found.unwrap_or_default();
+        self.products.insert(product.to_string(), found.clone());
+        Ok(found)
     }
 
-    /// Цена, по которой встанет требуемый продукт.
-    async fn entry(
+    /// По какой цене и на какой срок встанет требуемый продукт. Срок — как у строки `first`, ради которой он нужен; у
+    /// компонента он от бандла, и его ставит запись.
+    async fn offer(
         &self,
         conn: &mut PgConnection,
         product: &str,
         anchor: &str,
         first: Option<&Line>,
-    ) -> Result<Option<String>, ApiError> {
+    ) -> Result<Offer, ApiError> {
         if !anchor.is_empty() {
             let sql = "SELECT (crm.component_entry(l, $2)).id::text FROM crm.quote_line l WHERE l.id = $1";
-            return Ok(sqlx::query_scalar(sql).bind(anchor).bind(product).fetch_one(conn).await?);
+            let entry = sqlx::query_scalar(sql).bind(anchor).bind(product).fetch_one(conn).await?;
+            return Ok(Offer { entry, ..Offer::default() });
         }
-        Ok(sqlx::query_scalar("SELECT crm.rule_entry($1, $2, $3, $4)")
-            .bind(self.quote)
-            .bind(product)
-            .bind(first.and_then(|line| line.selling_model.as_deref()))
-            .bind(first.and_then(|line| line.billing_period.as_deref()))
-            .fetch_one(conn)
-            .await?)
+        let found: Option<Offer> = sqlx::query_as(
+            "SELECT e.id::text AS entry, d.term, d.start_date::text, d.end_date::text,
+                    CASE WHEN d.message IS NOT NULL
+                         THEN format('its price is per %s, and the term of \"%s\" is not a whole number of them: set the start date of that line',
+                                     lower(e.billing_period::text), (SELECT name FROM crm.product WHERE id = l.product_id)) END AS refusal
+               FROM crm.pricebook_entry e
+               LEFT JOIN crm.quote_line l ON l.id = $5
+               LEFT JOIN LATERAL crm.component_dates(l, e.selling_model::text, e.billing_period::text, NULL, NULL, NULL) d ON l.id IS NOT NULL
+              WHERE e.id = crm.rule_entry($1, $2, $3, $4)",
+        )
+        .bind(self.quote)
+        .bind(product)
+        .bind(first.and_then(|line| line.selling_model.as_deref()))
+        .bind(first.and_then(|line| line.billing_period.as_deref()))
+        .bind(first.map(|line| line.id.as_str()))
+        .fetch_optional(conn)
+        .await?;
+        Ok(found.unwrap_or_default())
     }
 
     // -----------------------------------------------------------------------
     // Сохранить
     // -----------------------------------------------------------------------
 
-    /// Сохраняет правки круга. Не вышло — правка запоминается в `blocked`; у шапки замороженной квоты (`frozen`) это отказ,
-    /// внутренняя ошибка.
+    /// Сохраняет правки круга. Не вышло — правка запоминается в `blocked`; при правке шапки (`header`) замороженной квоты это
+    /// отказ, внутренняя ошибка.
     async fn apply(
         &mut self,
         conn: &mut PgConnection,
         run: &mut Run,
         lines: &[Line],
         plan: Plan,
-        frozen: bool,
+        header: bool,
     ) -> Result<Result<(), ApiError>, ApiError> {
         let system = self.system.clone();
         let options = Options::partial(&system);
@@ -1162,16 +1238,24 @@ impl Engine<'_> {
             let results = bundles::save_parts(conn, run, &self.line, &options.to_delete(), &entries).await?;
             for ((removal, id), result) in removals.into_iter().zip(ids).zip(results) {
                 match result {
-                    Ok(_) => self.notices.extend(removal.notice.map(|text| {
-                        (id, Message { line: None, level: Level::Warning, text, rule: removal.label, add: None })
-                    })),
-                    Err(error) => failures.push((id, removal.label, error)),
+                    Ok(_) => {
+                        // Убрало правило, а не человек: снимут запрет — строка вернётся.
+                        self.marks.retain(|mark| mark.line.as_ref() != Some(&id));
+                        self.notices.extend(removal.notice.map(|(text, about)| {
+                            (id, Message { line: None, level: Level::Warning, text, rule: removal.label, add: None, about: Some(about) })
+                        }));
+                    }
+                    Err(error) => {
+                        self.marks.extend(removal.marks);
+                        failures.push((id, removal.label, error));
+                    }
                 }
             }
         }
         // Компонент, который правило убирало и само, назвать надо тоже: его бандл ушёл по другой причине.
         self.notices.extend(inner.into_iter().filter_map(|removal| {
-            let message = Message { line: None, level: Level::Warning, text: removal.notice?, rule: removal.label, add: None };
+            let (text, about) = removal.notice?;
+            let message = Message { line: None, level: Level::Warning, text, rule: removal.label, add: None, about: Some(about) };
             Some((lines[removal.line].id.clone(), message))
         }));
         let changes: Vec<(usize, Change)> = plan
@@ -1228,10 +1312,11 @@ impl Engine<'_> {
                 }
             }
         }
+        if let Some(everyones) = failures.iter().position(|(.., error)| quotes::is_everyones(error)) {
+            return Err(failures.swap_remove(everyones).2);
+        }
+        let frozen = header && !failures.is_empty() && self.is_frozen(conn, run, lines).await?;
         for (key, label, error) in failures {
-            if quotes::is_everyones(&error) {
-                return Err(error);
-            }
             let error = run.generic_for_user(conn, LINE_OBJECT.to_string(), error).await?.without_fields();
             if frozen {
                 let message = format!("the change makes the rule \"{label}\" change the lines, and they cannot change: {}", error.message);
@@ -1242,17 +1327,32 @@ impl Engine<'_> {
         Ok(Ok(()))
     }
 
-    /// Почему только что сохранённой строки больше нет: её убрали правила. `None` — она не из этой квоты.
+    /// Не дают ли правила проверки сохранить ни одной строки квоты, даже ничего в ней не меняя. Отказ в самой правке — о ней,
+    /// а не о квоте: черновик он сохранить не мешает.
+    async fn is_frozen(&self, conn: &mut PgConnection, run: &mut Run, lines: &[Line]) -> Result<bool, ApiError> {
+        let ids: Vec<String> = lines.iter().map(|line| line.id.clone()).collect();
+        let Some(now) = rules::snapshots(conn, run, &self.line, &ids).await? else { return Ok(false) };
+        let saved: Vec<Saved> = ids.iter().map(|id| Saved { id, old: now.get(id).map(String::as_str), approving: false }).collect();
+        let fired = rules::failures(conn, run, &self.line, &saved, Moment::Save).await?;
+        Ok(!fired.is_empty() && fired.iter().all(|errors| !errors.is_empty()))
+    }
+
+    /// Почему только что сохранённой строки больше нет: правило убрало её или бандл, в котором она стояла.
     async fn removal_of(&self, conn: &mut PgConnection, line: &str) -> Result<Option<String>, ApiError> {
-        let ours: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.quote_line WHERE id = $1 AND quote_id = $2 AND is_deleted)")
-            .bind(line)
-            .bind(self.quote)
-            .fetch_one(conn)
-            .await?;
-        if !ours {
+        if self.notices.is_empty() {
             return Ok(None);
         }
-        let notice = self.notices.iter().find(|(id, _)| id == line).or(self.notices.last());
+        let above: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE above AS (
+                 SELECT id, parent_line_id, 0 AS depth FROM crm.quote_line WHERE id = $1 AND is_deleted
+                 UNION ALL
+                 SELECT l.id, l.parent_line_id, a.depth + 1 FROM above a JOIN crm.quote_line l ON l.id = a.parent_line_id)
+             SELECT id::text FROM above ORDER BY depth",
+        )
+        .bind(line)
+        .fetch_all(conn)
+        .await?;
+        let notice = above.iter().find_map(|line| self.notices.iter().find(|(id, _)| id == line));
         Ok(notice.map(|(_, message)| message.text.clone()))
     }
 
@@ -1274,7 +1374,9 @@ impl Engine<'_> {
         self.marks = rows
             .into_iter()
             .map(|(rule, label, anchor, line, made)| {
-                let touched = line.as_ref().is_some_and(|line| made.is_none() || now.get(line).is_some_and(|now| Some(now) != made.as_ref()));
+                let touched = line.as_ref().is_some_and(|line| {
+                    made.is_none() || now.get(line).is_some_and(|now| made.as_ref().is_some_and(|made| !alike(made, now)))
+                });
                 Mark { rule, label, anchor, line, touched }
             })
             .collect();
@@ -1328,7 +1430,7 @@ impl Engine<'_> {
                  SELECT t.top, l.id FROM tree t JOIN crm.quote_line l ON l.parent_line_id = t.id AND NOT l.is_deleted)
              SELECT t.top::text, jsonb_agg(
                         (SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(to_jsonb(l)) e
-                          WHERE e.key = ANY ($2) AND e.value <> 'null' AND NOT (l.parent_line_id IS NOT NULL AND e.key = ANY ($3)))
+                          WHERE e.key = ANY ($2) AND NOT (l.parent_line_id IS NOT NULL AND e.key = ANY ($3)))
                         ORDER BY (l.id <> t.top), l.bundle_component_id, l.id)
                FROM tree t JOIN crm.quote_line l ON l.id = t.id GROUP BY t.top",
         )
@@ -1347,16 +1449,19 @@ impl Engine<'_> {
         // Сначала — что не даёт отправить.
         messages.sort_by(|a, b| b.level.partial_cmp(&a.level).unwrap_or(std::cmp::Ordering::Equal));
         let errors = |line: Option<&str>| -> Option<String> {
-            let mut texts: Vec<&str> = Vec::new();
+            let mut texts: Vec<String> = Vec::new();
             for message in messages.iter().filter(|m| m.level == Level::Error && m.line.as_deref() == line) {
-                if !texts.contains(&message.text.as_str()) {
-                    texts.push(&message.text);
+                // Поле видят все, кому открыта квота: причину поломки правила показывает только [`shown`].
+                let text = if matches!(message.about, Some(About::Broken)) { broken(&message.rule) } else { message.text.clone() };
+                if !texts.contains(&text) {
+                    texts.push(text);
                 }
             }
             (!texts.is_empty()).then(|| texts.join("; "))
         };
         let wrong: Map<String, Value> =
             lines.iter().filter_map(|line| Some((line.id.clone(), json!(errors(Some(&line.id))?)))).collect();
+        let broken_quote = errors(None);
         let mut missing = Map::new();
         for line in lines.iter().filter(|line| plan.hidden.contains_key(&line.id) || before["hidden"].get(&line.id).is_some()) {
             let hidden = plan.hidden.get(&line.id);
@@ -1377,9 +1482,9 @@ impl Engine<'_> {
             && plan.classes.is_empty()
             && plan.added.is_empty();
         let result = (!quiet).then(|| {
-            let messages: Vec<Value> = messages
-                .iter()
-                .map(|m| json!({ "line_id": m.line, "level": m.level, "text": m.text, "rule": m.rule, "add": m.add }))
+            let messages: Vec<Shown> = messages
+                .into_iter()
+                .map(|m| Shown { line_id: m.line, level: m.level, text: m.text, rule: m.rule, add: m.add, about: m.about })
                 .collect();
             json!({
                 "messages": messages, "choices": plan.choices, "hidden": plan.hidden,
@@ -1389,7 +1494,7 @@ impl Engine<'_> {
         sqlx::query("SELECT crm.save_configuration($1, $2, $3, $4, $5)")
             .bind(self.quote)
             .bind(result)
-            .bind(errors(None))
+            .bind(broken_quote)
             .bind(Value::Object(wrong))
             .bind(Value::Object(missing))
             .execute(conn)
@@ -1399,9 +1504,26 @@ impl Engine<'_> {
 }
 
 impl Plan {
+    /// Строка, которая правилу больше не нужна, осталась.
+    fn stays(&mut self, mark: &Mark, why: &str) {
+        self.messages.push(Message {
+            line: mark.line.clone(),
+            level: Level::Warning,
+            text: format!("the rule \"{}\" no longer needs this line; {why}", mark.label),
+            rule: mark.label.clone(),
+            add: None,
+            about: None,
+        });
+    }
+
     /// Ошибка у строки.
     fn complain(&mut self, line: &Line, rule: &Rule, text: String) {
-        self.messages.push(Message { line: Some(line.id.clone()), level: Level::Error, text, rule: rule.label.clone(), add: None });
+        self.complain_about(line, rule, None, text);
+    }
+
+    /// Ошибка у строки, которая что-то называет, — если текст не дал само правило.
+    fn complain_about(&mut self, line: &Line, rule: &Rule, about: Option<About>, text: String) {
+        self.messages.push(Message { line: Some(line.id.clone()), level: Level::Error, text, rule: rule.label.clone(), add: None, about });
     }
 
     /// Оставляет в списке значений атрибута только подходящие.
@@ -1418,32 +1540,38 @@ impl Plan {
 }
 
 impl Rule {
+    /// Что называет обычный текст; своё сообщение правила видят все.
+    fn names(&self, about: About) -> Option<About> {
+        self.message.is_none().then_some(about)
+    }
+
     /// Сообщение правила, а если его нет — обычный текст действия.
     fn says(&self, usual: impl FnOnce() -> String) -> String {
         self.message.clone().unwrap_or_else(usual)
     }
 
     fn message(&self, line: Option<&Line>, level: Level, usual: impl FnOnce() -> String) -> Message {
-        Message { line: line.map(|line| line.id.clone()), level, text: self.says(usual), rule: self.label.clone(), add: None }
+        Message { line: line.map(|line| line.id.clone()), level, text: self.says(usual), rule: self.label.clone(), add: None, about: None }
     }
+}
+
+/// Та же ли это строка, что была. Поля, которых тогда ещё не было или уже нет, — не правка.
+fn alike(made: &Value, now: &Value) -> bool {
+    let (Some(made), Some(now)) = (made.as_array(), now.as_array()) else { return made == now };
+    made.len() == now.len()
+        && made.iter().zip(now).all(|(made, now)| match (made.as_object(), now.as_object()) {
+            (Some(made), Some(now)) => made.iter().all(|(field, value)| now.get(field).is_none_or(|now| now == value)),
+            _ => made == now,
+        })
+}
+
+/// Текст о правиле, которое не выполняется, без причины.
+fn broken(label: &str) -> String {
+    format!("the rule \"{label}\" does not work")
 }
 
 fn attribute_key(line: &Line) -> (String, String) {
     (line.product_id.clone(), line.component_id.clone().unwrap_or_default())
-}
-
-/// Срок строки — для той, что встаёт рядом с ней.
-fn terms(line: &Line) -> Vec<(&'static str, Value)> {
-    let mut terms = Vec::new();
-    if let Some(start) = &line.start_date {
-        terms.push(("start_date", json!(start)));
-    }
-    match (&line.end_date, line.term) {
-        (_, Some(term)) => terms.push(("term", json!(term))),
-        (Some(end), None) => terms.push(("end_date", json!(end))),
-        _ => {}
-    }
-    terms
 }
 
 /// Значение строки таблицы, подошедшей точнее всех: больше совпавших ключей, при равенстве — левее.
@@ -1482,17 +1610,26 @@ pub async fn carry(conn: &mut PgConnection, from: &str, to: &str, lines: &[(&str
     let (old, new): (Vec<&str>, Vec<&str>) = lines.iter().copied().unzip();
     if let Some((result, error)) = known {
         let ids: HashMap<&str, &str> = lines.iter().copied().collect();
-        let wrong: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT u.new, l.rule_error, l.configuration_error FROM unnest($1::text[], $2::text[]) AS u (old, new)
-               JOIN crm.quote_line l ON l.id = u.old",
+        // Полноту строки со скрытыми атрибутами запись посчитала, не зная о них; остальные верны и так.
+        let wrong: Vec<(String, Option<String>, bool, Option<String>)> = sqlx::query_as(
+            "SELECT u.new, o.rule_error, $3::jsonb ? u.old,
+                    (SELECT 'Enter ' || string_agg(a.label, ', ' ORDER BY a.sort_order)
+                       FROM crm.product_attributes(l.product_id, l.bundle_component_id) a
+                      WHERE $3::jsonb ? u.old AND l.quantity <> 0 AND a.required AND NOT a.hidden
+                        AND NOT ($3::jsonb -> u.old) ? a.code AND coalesce(l.attributes -> a.code, 'null') = 'null')
+               FROM unnest($1::text[], $2::text[]) AS u (old, new)
+               JOIN crm.quote_line o ON o.id = u.old
+               JOIN crm.quote_line l ON l.id = u.new",
         )
         .bind(&old)
         .bind(&new)
+        .bind(&result["hidden"])
         .fetch_all(&mut *conn)
         .await?;
         let errors: Map<String, Value> =
-            wrong.iter().filter_map(|(id, error, _)| Some((id.clone(), json!(error.as_ref()?)))).collect();
-        let missing: Map<String, Value> = wrong.iter().map(|(id, _, missing)| (id.clone(), json!(missing))).collect();
+            wrong.iter().filter_map(|(id, error, ..)| Some((id.clone(), json!(error.as_ref()?)))).collect();
+        let missing: Map<String, Value> =
+            wrong.iter().filter(|(_, _, hidden, _)| *hidden).map(|(id, _, _, missing)| (id.clone(), json!(missing))).collect();
         sqlx::query("SELECT crm.save_configuration($1, $2, $3, $4, $5)")
             .bind(to)
             .bind(renamed(result, &ids))
@@ -1539,37 +1676,74 @@ pub async fn shown(conn: &mut PgConnection, access: &Access, quote: &str) -> Res
     .bind(quote)
     .fetch_one(&mut *conn)
     .await?;
-    if access.field_hidden(LINE_OBJECT, ATTRIBUTES) {
+    let attributes = !access.field_hidden(LINE_OBJECT, ATTRIBUTES);
+    if !attributes {
         result["choices"] = json!({});
         result["hidden"] = json!({});
     }
-    // Продукт и цену, которых пользователь не видит, он не добавит.
-    let entries: Vec<String> = result["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|message| message["add"]["pricebook_entry_id"].as_str().map(str::to_string))
-        .collect();
-    if entries.is_empty() {
-        return Ok(result);
+    // Поиск продукта отбирает по этим спискам: по закрытому полю он не вышел бы вовсе.
+    let entry = |field: &str| access.can("pricebook_entry", Right::Read) && !access.field_hidden("pricebook_entry", field);
+    let product = entry("product_id") && access.can("product", Right::Read);
+    if !product {
+        result["unavailable"]["products"] = json!([]);
     }
-    let visible: Vec<String> = if access.can("pricebook_entry", Right::Read) && access.can("product", Right::Read) {
-        let sql = format!(
-            "SELECT t.id::text FROM crm.pricebook_entry t WHERE t.id = ANY ($1) AND NOT t.is_deleted AND {}
-                AND EXISTS (SELECT 1 FROM (SELECT p.* FROM crm.product p WHERE p.id = t.product_id) t WHERE NOT t.is_deleted AND {})",
-            access.row_condition("pricebook_entry", Right::Read),
-            access.row_condition("product", Right::Read)
-        );
-        sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(entries).fetch_all(conn).await?
-    } else {
-        Vec::new()
-    };
-    for message in result["messages"].as_array_mut().into_iter().flatten() {
-        if message["add"]["pricebook_entry_id"].as_str().is_some_and(|entry| !visible.iter().any(|v| v == entry)) {
-            message["add"] = Value::Null;
+    if !product || access.field_hidden("product", "product_class_id") {
+        result["unavailable"]["classes"] = json!([]);
+    }
+    let mut messages: Vec<Shown> = serde_json::from_value(result["messages"].take()).unwrap_or_default();
+    // Продукт и цену, которых пользователь не видит, он не добавит, а закрытое обычный текст не назовёт.
+    let adds = || messages.iter().filter_map(|m| m.add.as_ref());
+    let entries: Vec<&str> = adds().filter_map(|add| add["pricebook_entry_id"].as_str()).collect();
+    let named = messages.iter().filter_map(|m| if let Some(About::Product(product)) = &m.about { Some(product.as_str()) } else { None });
+    let named: Vec<&str> = named.chain(adds().filter_map(|add| add["product_id"].as_str())).collect();
+    let entries = visible(conn, access, "pricebook_entry", &entries).await?;
+    let named = visible(conn, access, "product", &named).await?;
+    for message in &mut messages {
+        let known = match &message.about {
+            None => true,
+            Some(About::Attributes) => attributes,
+            Some(About::Product(product)) => named.contains(product),
+            Some(About::Broken) => access.is_admin(),
+        };
+        if !known {
+            message.text = match message.about {
+                Some(About::Broken) => broken(&message.rule),
+                _ => format!("the rule \"{}\" is not met", message.rule),
+            };
         }
+        let sees = |seen: &HashSet<String>, id: &Value| id.as_str().is_some_and(|id| seen.contains(id));
+        let addable = |add: &Value| sees(&entries, &add["pricebook_entry_id"]) && sees(&named, &add["product_id"]);
+        message.add = message.add.take().filter(addable);
+        message.about = None;
     }
+    result["messages"] = json!(messages);
     Ok(result)
+}
+
+/// Сообщение в сохранённом итоге.
+#[derive(Serialize, Deserialize)]
+struct Shown {
+    line_id: Option<String>,
+    level: Level,
+    text: String,
+    rule: String,
+    add: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    about: Option<About>,
+}
+
+/// Какие из этих записей видит пользователь.
+async fn visible(conn: &mut PgConnection, access: &Access, object: &str, ids: &[&str]) -> Result<HashSet<String>, ApiError> {
+    if ids.is_empty() || !access.can(object, Right::Read) {
+        return Ok(HashSet::new());
+    }
+    let sql = format!(
+        "SELECT t.id::text FROM crm.{} t WHERE t.id = ANY ($1) AND NOT t.is_deleted AND {}",
+        quote_ident(object),
+        access.row_condition(object, Right::Read)
+    );
+    let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(ids).fetch_all(conn).await?;
+    Ok(ids.into_iter().collect())
 }
 
 #[cfg(test)]

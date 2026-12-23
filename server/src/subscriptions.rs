@@ -252,7 +252,7 @@ pub async fn quote(
         ApiError { message: format!("subscription {name}: {}", error.message), ..error }
     })?;
     run.held_rules -= 1;
-    quotes::rule(&mut tx, &mut run, &quote).await?;
+    quotes::rule(&mut tx, &mut run).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": quote, "opportunity_id": deal }))))
 }

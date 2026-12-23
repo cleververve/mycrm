@@ -29,7 +29,7 @@ use crate::source::Source;
 use crate::triggers::Run;
 use crate::values::is_record_id;
 use crate::counts::{self, CountBody};
-use crate::{AppState, attributes, begin_as, formula, price_procedures};
+use crate::{AppState, attributes, begin_as, config_rules, formula, price_procedures};
 
 /// Строк в таблице одного правила.
 const MAX_ROWS: usize = 20_000;
@@ -807,6 +807,16 @@ pub(crate) fn split(used: &BTreeSet<(String, String)>) -> (Vec<String>, Vec<Stri
 
 /// Правило не читает цену, которую само и меняет, — ни прямо, ни через формулу или сводное поле.
 pub(crate) async fn refuse_circle(conn: &mut PgConnection, used: &BTreeSet<(String, String)>) -> Result<(), ApiError> {
+    refuse_reading(conn, used, &OUTCOME, "the price that rules set").await
+}
+
+/// Правило не читает ничего из `outcome`. `what` — как это назвать в отказе.
+pub(crate) async fn refuse_reading(
+    conn: &mut PgConnection,
+    used: &BTreeSet<(String, String)>,
+    outcome: &[(&str, &str)],
+    what: &str,
+) -> Result<(), ApiError> {
     for (object, field) in used {
         let behind: Vec<(String, String)> = sqlx::query_as(
             "SELECT c.relname::text, b.used_column
@@ -817,10 +827,10 @@ pub(crate) async fn refuse_circle(conn: &mut PgConnection, used: &BTreeSet<(Stri
         .bind(field)
         .fetch_all(&mut *conn)
         .await?;
-        if behind.iter().any(|(o, f)| OUTCOME.contains(&(o.as_str(), f.as_str()))) {
+        if behind.iter().any(|(o, f)| outcome.contains(&(o.as_str(), f.as_str()))) {
             return Err(ApiError::bad_request(
                 "circular_rule",
-                format!("\"{field}\" depends on the price that rules set, so a rule cannot use it"),
+                format!("\"{field}\" depends on {what}, so a rule cannot use it"),
             )
             .with_field(field));
         }
@@ -853,26 +863,34 @@ async fn lock_shared(conn: &mut PgConnection) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Правило или процедура, которые после правки формулы читают цену, которую сами и ставят.
+/// Правило или процедура, которые после правки формулы читают то, что сами и ставят: цену, а правило состава — и свои ошибки.
 pub async fn circular(conn: &mut PgConnection) -> Result<Option<String>, ApiError> {
-    let (objects, fields): (Vec<&str>, Vec<&str>) = OUTCOME.into_iter().unzip();
+    let set = OUTCOME.into_iter().map(|(object, field)| (object, field, true));
+    let set = set.chain(config_rules::OUTCOME.into_iter().map(|(object, field)| (object, field, false)));
+    let (mut objects, mut fields, mut every) = (Vec::new(), Vec::new(), Vec::new());
+    for (object, field, everyones) in set {
+        objects.push(object);
+        fields.push(field);
+        every.push(everyones);
+    }
     Ok(sqlx::query_scalar(
         "SELECT r.name FROM (
-                SELECT format('price rule \"%s\"', p.label) AS name, array_agg(f.used_rel) AS rels, array_agg(f.used_column) AS columns
+                SELECT format('price rule \"%s\"', p.label) AS name, array_agg(f.used_rel) AS rels, array_agg(f.used_column) AS columns, false AS configures
                   FROM crm.price_rule p JOIN crm.price_rule_field f ON f.rule_id = p.id GROUP BY p.id
                 UNION ALL
-                SELECT format('price procedure \"%s\"', p.label), array_agg(f.used_rel), array_agg(f.used_column)
+                SELECT format('price procedure \"%s\"', p.label), array_agg(f.used_rel), array_agg(f.used_column), false
                   FROM crm.price_procedure p JOIN crm.price_procedure_field f ON f.procedure_id = p.id GROUP BY p.id
                 UNION ALL
-                SELECT format('configuration rule \"%s\"', p.label), array_agg(f.used_rel), array_agg(f.used_column)
+                SELECT format('configuration rule \"%s\"', p.label), array_agg(f.used_rel), array_agg(f.used_column), true
                   FROM crm.config_rule p JOIN crm.config_rule_field f ON f.rule_id = p.id GROUP BY p.id) r
           WHERE EXISTS (SELECT 1 FROM crm.fields_behind(r.rels, r.columns) b JOIN pg_class c ON c.oid = b.used_rel
-                          JOIN unnest($1::text[], $2::text[]) AS o (object, field)
-                            ON o.object = c.relname AND o.field = b.used_column)
+                          JOIN unnest($1::text[], $2::text[], $3::bool[]) AS o (object, field, every)
+                            ON o.object = c.relname AND o.field = b.used_column AND (o.every OR r.configures))
           ORDER BY r.name DESC LIMIT 1",
     )
     .bind(objects)
     .bind(fields)
+    .bind(every)
     .fetch_optional(conn)
     .await?)
 }

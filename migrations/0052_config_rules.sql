@@ -273,8 +273,9 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_rule text;
 BEGIN
-    SELECT label INTO v_rule FROM crm.config_rule
+    SELECT label INTO v_rule FROM crm.config_rule r
      WHERE action ->> 'product_id' = NEW.id OR action -> 'products' ? NEW.id OR action -> 'classes' ? NEW.id
+        OR EXISTS (SELECT 1 FROM crm.config_rule_row w WHERE w.rule_id = r.id AND NEW.id IN (w.key1, w.key2, w.key3, w.key4))
      ORDER BY lower(label) LIMIT 1;
     IF v_rule IS NOT NULL THEN
         RAISE EXCEPTION '"%" is used by configuration rule "%"', NEW.name, v_rule USING HINT = 'validation_failed';
@@ -291,13 +292,25 @@ CREATE TRIGGER config_rule_target BEFORE UPDATE ON crm.product_class
 CREATE FUNCTION crm.tg_config_rule_values() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
+    v_field text := 'attr.' || NEW.code;
     v_value text;
     v_rule  text;
 BEGIN
-    SELECT v, r.label INTO v_value, v_rule
-      FROM crm.config_rule r CROSS JOIN LATERAL jsonb_array_elements_text(r.action -> 'values') v
-     WHERE r.action ->> 'kind' = 'limit' AND r.action ->> 'attribute' = 'attr.' || NEW.code
-       AND v <> ALL (crm.text_lines(NEW.options))
+    SELECT u.value, r.label INTO v_value, v_rule
+      FROM crm.config_rule r
+     CROSS JOIN LATERAL (
+           SELECT v FROM jsonb_array_elements_text(CASE WHEN r.action ->> 'attribute' = v_field THEN r.action -> 'values' END) v
+           UNION ALL
+           SELECT r.action -> 'value' ->> 'value' WHERE r.action ->> 'field' = v_field
+           UNION ALL
+           SELECT w.value FROM crm.config_rule_row w WHERE w.rule_id = r.id AND r.action ->> 'field' = v_field
+           UNION ALL
+           -- Колонка таблицы бывает и об атрибуте другой строки: «parent_line_id.attr.color».
+           SELECT (ARRAY[w.key1, w.key2, w.key3, w.key4])[k.n]
+             FROM jsonb_array_elements_text(coalesce(r.action -> 'keys', r.action -> 'value' -> 'keys')) WITH ORDINALITY k (path, n)
+             JOIN crm.config_rule_row w ON w.rule_id = r.id
+            WHERE k.path = v_field OR right(k.path, length(v_field) + 1) = '.' || v_field) AS u (value)
+     WHERE u.value <> '' AND u.value <> ALL (crm.text_lines(NEW.options))
      ORDER BY lower(r.label) LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION 'value "%" is used by configuration rule "%": change the rule first', v_value, v_rule

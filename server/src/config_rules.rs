@@ -23,7 +23,7 @@ use crate::filter::{Filter, is_date};
 use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::price_rules::{
     KeyField, OrderBody, RowErrors, check_condition, decimal, held_keys, invalid, key_columns, key_fields, no_conditions,
-    refuse_circle, split, text, walk, with_names,
+    refuse_circle, refuse_reading, split, text, walk, with_names,
 };
 use crate::quotes::{LINE_OBJECT, QUOTE_OBJECT};
 use crate::triggers::Run;
@@ -36,7 +36,7 @@ const MAX_NAMED: usize = 200;
 /// Знаков после точки у числа из формулы.
 const FORMULA_PLACES: i32 = 6;
 /// Что ставят сами правила: читать этого они не могут.
-const OUTCOME: [(&str, &str); 4] = [
+pub(crate) const OUTCOME: [(&str, &str); 4] = [
     (LINE_OBJECT, "rule_error"),
     (LINE_OBJECT, "problem_count"),
     (QUOTE_OBJECT, "rule_error"),
@@ -493,6 +493,7 @@ impl RuleBody {
             let message = format!("\"{field}\" is what the rules set, so a rule cannot use it");
             return Err(ApiError::bad_request("circular_rule", message).with_field(field));
         }
+        refuse_reading(conn, &used, &OUTCOME, "what the rules set").await?;
         refuse_circle(conn, &used).await?;
         Ok(Definition { label, valid_from, valid_to, action, message, used, rows })
     }
