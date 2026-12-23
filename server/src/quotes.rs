@@ -7,7 +7,7 @@
 //! [`calculate`] сохраняет правки шапки и строк в одной транзакции. Предпросмотр — то же самое с
 //! откатом в конце, поэтому показанная и сохранённая цены не расходятся.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -22,7 +22,7 @@ use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
-use crate::meta::{ObjectMeta, load_object};
+use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::pricing::{self, Amount, Applied, Base, Effect, Rule, RuleValue};
 use crate::records::{raw_record, require_record};
 use crate::rules::ClientTimeZone;
@@ -79,13 +79,14 @@ pub async fn price_lines(
     if wanted.is_empty() {
         return Ok(prices);
     }
-    // Новая строка ещё не видна тому, кто меняет модель продажи её цены: пусть дождётся.
+    // Новая строка ещё не видна тому, кто меняет модель продажи её цены: пусть дождётся. Обычной правке цены
+    // и сводным полям эта блокировка не мешает.
     let entries: Vec<&str> = wanted
         .iter()
         .filter_map(|&i| drafts[i].values.get("pricebook_entry_id")?.as_str())
         .filter(|id| is_record_id(id))
         .collect();
-    sqlx::query("SELECT 1 FROM crm.pricebook_entry WHERE id = ANY ($1) ORDER BY id FOR SHARE")
+    sqlx::query("SELECT 1 FROM crm.pricebook_entry WHERE id = ANY ($1) ORDER BY id FOR KEY SHARE")
         .bind(entries)
         .execute(&mut *conn)
         .await?;
@@ -540,6 +541,32 @@ pub async fn lock_deals<'e>(
     Ok(())
 }
 
+/// Id записей, на которые ссылаются эти записи и которые пользователь видит.
+async fn visible_links(
+    conn: &mut PgConnection,
+    access: &Access,
+    obj: &ObjectMeta,
+    records: &[Value],
+) -> Result<HashSet<String>, ApiError> {
+    let mut visible = HashSet::new();
+    for field in &obj.fields {
+        let Some(object) = &field.references else { continue };
+        let ids: Vec<&str> = records.iter().filter_map(|r| r.get(&field.name)?.as_str()).collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT t.id::text FROM crm.{} t WHERE t.id = ANY ($1) AND NOT t.is_deleted AND {}",
+            quote_ident(object),
+            access.row_condition(object, Action::Read)
+        );
+        let found: Vec<String> =
+            sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(ids).fetch_all(&mut *conn).await?;
+        visible.extend(found);
+    }
+    Ok(visible)
+}
+
 /// `POST /api/quotes/{id}/copy` — новая квота той же сделки с теми же строками и прежними ценами: в
 /// черновике и не основная. Всё, от чего зависит цена, переносится и закрытым для пользователя: иначе
 /// сумма молча стала бы другой. Остальное — только то, что он мог бы заполнить сам, чтобы с копией не
@@ -576,13 +603,20 @@ pub async fn copy(
         let text = format!("the price of line {name} was deleted from the price book: this quote cannot be copied");
         return Err(ApiError::conflict("price_deleted", text));
     }
+    let mut visible = visible_links(&mut tx, &access, &quote, std::slice::from_ref(&source)).await?;
+    visible.extend(visible_links(&mut tx, &access, &line, &old).await?);
     let copied = |obj: &ObjectMeta, record: &Value, except: &[&str], given: &[&str]| -> Map<String, Value> {
         obj.fields
             .iter()
             // Свой ключ у каждой записи один.
             .filter(|f| !f.read_only && !f.external_id && !except.contains(&f.name.as_str()))
             .filter(|f| given.contains(&f.name.as_str()) || access.field_writable(&obj.name, &f.name, Saving::New))
-            .filter_map(|f| Some((f.name.clone(), record.get(&f.name).filter(|v| !v.is_null())?.clone())))
+            .filter_map(|f| {
+                let value = record.get(&f.name).filter(|v| !v.is_null())?;
+                // Ссылку на запись, которой пользователь не видит, он бы не поставил.
+                let link = f.references.is_some() && f.field_type != "masterdetail" && !given.contains(&f.name.as_str());
+                (!link || value.as_str().is_some_and(|id| visible.contains(id))).then(|| (f.name.clone(), value.clone()))
+            })
             .collect()
     };
     let mut run = Run::new(&user).in_time_zone(&zone);

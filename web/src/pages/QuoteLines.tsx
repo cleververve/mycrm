@@ -80,7 +80,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const [attempt, setAttempt] = useState(0);
   const created = useRef(0);
   /** Ответ на прошлый Save не дошёл: правки могли и сохраниться. */
-  const uncertain = useRef(false);
+  const [uncertain, setUncertain] = useState(false);
   /** Куда перейти фокусу после удаления строки: её кнопки больше нет. */
   const nextFocus = useRef<string | null>(null);
 
@@ -156,7 +156,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     nextFocus.current = null;
   }, [drafts]);
   const adopt = (fresh: Loaded, message: string) => {
-    uncertain.current = false;
+    setUncertain(false);
     onSaved(fresh);
     setDrafts(fresh.drafts);
     setReprice(false);
@@ -164,7 +164,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     setStatus(message);
   };
   const reset = async () => {
-    if (uncertain.current) {
+    if (uncertain) {
       // Прошлый Save мог дойти: прежние строки, возможно, уже неправда.
       setSaving(true);
       try {
@@ -189,17 +189,25 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       await api.calculateQuote(id, { ...request.body, seen: seenLines(loaded.answer) });
     } catch (e) {
       let error = failure(e);
-      uncertain.current ||= isUncertain(error);
+      if (isUncertain(error)) setUncertain(true);
       if (error instanceof ApiError && error.code === 'lines_changed') {
         try {
           const fresh = await load(id);
-          const next = rebase(drafts, loaded.drafts, fresh.drafts);
-          const done = linesRequest(next, fresh.drafts, reprice) === null;
-          uncertain.current = false;
+          const next = rebase(drafts, loaded.drafts, fresh.drafts, uncertain);
+          const done = linesRequest(next.drafts, fresh.drafts, reprice) === null;
+          setUncertain(false);
           onSaved(fresh);
-          setDrafts(next);
+          setDrafts(next.drafts);
           setPreview(null);
-          setStatus(done ? 'Saved' : 'The lines have changed on the server. Your changes are still here: check them and save again.');
+          setStatus(
+            next.lost.length > 0
+              ? `Deleted on the server together with your changes: ${next.lost.join(', ')}. Check the lines${done ? '' : ' and save the rest'}.`
+              : !done
+                ? 'The lines have changed on the server. Your changes are still here: check them and save again.'
+                : uncertain
+                  ? 'Saved'
+                  : 'The lines have changed on the server and already match your changes.',
+          );
           setSaving(false);
           return;
         } catch (failed) {
@@ -243,7 +251,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                 Update prices
               </button>
             )}
-            <button type="button" disabled={saving || !dirty} onClick={reset}>
+            <button type="button" disabled={saving || !(dirty || uncertain)} onClick={reset}>
               Cancel
             </button>
             <button type="button" className="primary" disabled={saving || !dirty || (error !== null && !temporary)} onClick={save}>
@@ -273,7 +281,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         </div>
       )}
       <p className="hint" role="status">
-        {status || (reprice ? 'Prices are taken from the price book again. Save to keep them.' : '')}
+        {status ||
+          (uncertain && !dirty ? 'The last Save may have reached the server. Cancel reads the lines again.' : '') ||
+          (reprice ? 'Prices are taken from the price book again. Save to keep them.' : '')}
       </p>
 
       <section className="card">

@@ -15099,20 +15099,22 @@ async fn a_quote_copy_keeps_prices_the_user_cannot_edit(db: PgPool) {
         }
         u.ok("root", "POST", "objects/quote/fields", Some(field)).await;
     }
+    let partner = json!({ "name": "partner", "label": "Partner", "type": "lookup", "references": "account" });
+    u.ok("root", "POST", "objects/quote/fields", Some(partner)).await;
     let account = u.create("root", "account", json!({ "name": "Hidden" })).await;
-    let quote = json!({ "opportunity_id": s.deal, "account_id": account, "approved": true, "erp_key": "Q1" });
+    let quote = json!({ "opportunity_id": s.deal, "account_id": account, "partner": account, "approved": true, "erp_key": "Q1" });
     let quote = u.create("root", "quote", quote).await;
     let line = json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 5, "term": 3, "discount_percent": 10 });
     u.create("root", "quote_line", line).await;
     let all = json!({ "read": true, "create": true, "edit": true, "delete": true });
     let role = u.give_role("dana", "Clerk", json!({ "opportunity": all, "quote": all, "quote_line": all })).await;
-    let fields = json!({ "fields": { "quote": { "approved": "read", "account_id": "read" },
+    let fields = json!({ "fields": { "quote": { "approved": "read", "account_id": "read", "partner": "edit" },
         "quote_line": { "term": "read", "discount_percent": "none", "discount_amount": "none", "list_price": "none" } } });
     u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(fields)).await;
     let copy = u.ok("dana", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
     let copy = u.ok("root", "GET", &format!("records/quote/{copy}"), None).await;
     assert_eq!((&copy["total"], &copy["account_id"]), (&json!(13500.0), &json!(account)));
-    assert_eq!((&copy["approved"], &copy["erp_key"]), (&json!(false), &Value::Null));
+    assert_eq!((&copy["approved"], &copy["erp_key"], &copy["partner"]), (&json!(false), &Value::Null, &Value::Null));
 
     // Удалённую цену отказ называет строкой квоты: продуктов эта роль не читает.
     u.ok("root", "DELETE", &format!("records/pricebook_entry/{}", s.seat), None).await;
@@ -15157,7 +15159,7 @@ async fn price_settings_wait_for_a_new_quote_line(db: PgPool) {
         let quote = new_quote(&u, &s.deal, false).await;
         let mut tx = lock_record(&db, &u, "root", "quote", &quote).await;
         // Как путь записи: цену держат с её чтения.
-        sqlx::query("SELECT 1 FROM crm.pricebook_entry WHERE id = $1 FOR SHARE").bind(entry).execute(&mut *tx).await.unwrap();
+        sqlx::query("SELECT 1 FROM crm.pricebook_entry WHERE id = $1 FOR KEY SHARE").bind(entry).execute(&mut *tx).await.unwrap();
         let line = "INSERT INTO crm.quote_line (quote_id, pricebook_entry_id, quantity) VALUES ($1, $2, 1)";
         sqlx::query(line).bind(&quote).bind(entry).execute(&mut *tx).await.unwrap();
         let task = {
@@ -15168,4 +15170,42 @@ async fn price_settings_wait_for_a_new_quote_line(db: PgPool) {
         tx.commit().await.unwrap();
         assert_eq!(error_code(&task.await.unwrap()), "rejected");
     }
+}
+
+/// Сводные поля цены и прайс-листа не сталкивают квоты разных сделок: их пересчёт ждёт очереди, а не
+/// взаимоблокировки.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn quotes_of_different_deals_share_a_price(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let s = shop(&u).await;
+    for (object, child) in [("pricebook_entry", "quote_line"), ("pricebook", "quote")] {
+        let field = json!({ "name": "offers", "label": "Offers", "type": "rollup", "rollup": { "object": child, "function": "count" } });
+        u.ok("root", "POST", &format!("objects/{object}/fields"), Some(field)).await;
+    }
+    let book = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.seat), None).await["pricebook_id"].clone();
+    let mut deals = Vec::new();
+    for n in 0..4 {
+        let deal = json!({ "name": format!("Deal {n}"), "close_date": "2027-01-31", "stage": "Prospecting", "pricebook_id": book });
+        deals.push(u.create("root", "opportunity", deal).await);
+    }
+    for round in 0..4 {
+        let mut tasks = Vec::new();
+        for deal in deals.clone() {
+            let (u, seat) = (u.clone(), s.seat.clone());
+            tasks.push(tokio::spawn(async move {
+                let quote = u.call("root", "POST", "records/quote", Some(json!({ "opportunity_id": deal }))).await.1;
+                let path = format!("quotes/{}/calculate", quote["id"].as_str().unwrap_or("none"));
+                let lines = json!({ "lines": [{ "pricebook_entry_id": seat, "quantity": 1 }] });
+                (quote, u.call("root", "POST", &path, Some(lines)).await)
+            }));
+        }
+        for task in tasks {
+            let (quote, (status, answer)) = task.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "round {round}: {quote} {answer}");
+        }
+    }
+    let entry = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.seat), None).await;
+    assert_eq!(entry["offers"], 16);
+    let deadlocks: i64 = sqlx::query_scalar("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()").fetch_one(&db).await.unwrap();
+    assert_eq!(deadlocks, 0);
 }

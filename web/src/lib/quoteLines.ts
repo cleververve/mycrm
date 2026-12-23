@@ -119,13 +119,25 @@ const sameLine = (added: LineDraft, saved: LineDraft): boolean =>
   (equal(added.term, saved.term) || (number(added.term) === null && equal(saved.term, '1'))) &&
   sameDiscount(added, saved);
 
+export interface Rebased {
+  drafts: LineDraft[];
+  /** Названия строк, правки которых положить некуда: их удалили на сервере. */
+  lost: string[];
+}
+
 /**
  * Правки пользователя поверх строк, которые за это время изменились на сервере: чужие изменения видны, своё не
- * потеряно, а уже сохранившееся вторым разом не добавится.
+ * потеряно. `uncertain` — прошлый Save мог дойти: такая же новая строка тогда своя, и второй раз её не добавляют.
+ * Иначе это чужая строка, и нужны обе.
  */
-export function rebase(drafts: readonly LineDraft[], loaded: readonly LineDraft[], fresh: readonly LineDraft[]): LineDraft[] {
+export function rebase(drafts: readonly LineDraft[], loaded: readonly LineDraft[], fresh: readonly LineDraft[], uncertain: boolean): Rebased {
   const before = new Map(loaded.map((line) => [line.key, line]));
   const mine = new Map(drafts.map((line) => [line.key, line]));
+  const alive = new Set(fresh.map((line) => line.key));
+  const lost = drafts.filter((draft) => {
+    const old = before.get(draft.key);
+    return old !== undefined && !alive.has(draft.key) && Object.keys(changes(draft, old)).length > 0;
+  });
   const kept = fresh.flatMap((line) => {
     const old = before.get(line.key);
     if (!old) return [line];
@@ -135,14 +147,14 @@ export function rebase(drafts: readonly LineDraft[], loaded: readonly LineDraft[
     const discount = sameDiscount(draft, old) || sameDiscount(draft, line) ? line : draft;
     return [{ ...line, quantity: own('quantity'), term: own('term'), discount: discount.discount, discountKind: discount.discountKind }];
   });
-  const appeared = fresh.filter((line) => !before.has(line.key));
+  const appeared = uncertain ? fresh.filter((line) => !before.has(line.key)) : [];
   const added = drafts.filter((draft) => {
     if (draft.id !== null) return false;
     const at = appeared.findIndex((line) => sameLine(draft, line));
     if (at >= 0) appeared.splice(at, 1);
     return at < 0;
   });
-  return [...kept, ...added];
+  return { drafts: [...kept, ...added], lost: lost.map((line) => line.entryName) };
 }
 
 export interface LinesRequest {

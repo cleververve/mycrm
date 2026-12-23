@@ -175,6 +175,32 @@ describe('quote lines', () => {
     expect(screen.getAllByLabelText('Quantity, Seat').map((input) => (input as HTMLInputElement).value)).toEqual(['3', '1']);
   });
 
+  it('says which edited line somebody else has deleted', async () => {
+    mocks.quoteLines.mockResolvedValue(answer([line('L1', 2), line('L2', 1)]));
+    mocks.calculateQuote.mockResolvedValueOnce(answer([line('L1', 3), line('L2', 1)]));
+    mocks.calculateQuote.mockRejectedValueOnce(new ApiError(409, 'lines_changed', 'changed', null));
+    open();
+    fireEvent.change((await screen.findAllByLabelText('Quantity, Seat'))[0]!, { target: { value: '3' } });
+    await screen.findByText('4,000.00 EUR');
+    mocks.quoteLines.mockResolvedValue(answer([line('L2', 1)]));
+    fireEvent.click(save());
+    await screen.findByText(/Deleted on the server together with your changes: Seat/);
+    expect(screen.queryByText('Saved')).toBeNull();
+  });
+
+  it('offers to read the lines again when the changes were undone after a lost Save', async () => {
+    mocks.calculateQuote.mockResolvedValueOnce(answer([line('L1', 3)]));
+    mocks.calculateQuote.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    open();
+    await edit('3');
+    await screen.findByText('3,000.00 EUR');
+    fireEvent.click(save());
+    await screen.findByText('Failed to fetch');
+    await edit('2');
+    await screen.findByText(/may have reached the server/);
+    expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('reads the lines again on Cancel after a lost Save', async () => {
     mocks.calculateQuote.mockResolvedValueOnce(answer([line('L1', 3)]));
     mocks.calculateQuote.mockRejectedValueOnce(new TypeError('Failed to fetch'));

@@ -159,8 +159,9 @@ BEGIN
     END IF;
     -- Валюта квоты — та, что была у прайс-листа, когда его выбрали.
     IF TG_OP = 'INSERT' OR NEW.pricebook_id IS DISTINCT FROM OLD.pricebook_id THEN
-        -- Под блокировкой: валюту прямо сейчас могут менять, а этой квоты ещё не видят.
-        SELECT currency INTO NEW.currency FROM crm.pricebook WHERE id = NEW.pricebook_id FOR SHARE;
+        -- Под блокировкой: валюту прямо сейчас могут менять, а этой квоты ещё не видят. Самой слабой: сильнее
+        -- нельзя, иначе сводное поле прайс-листа сталкивало бы квоты разных сделок.
+        SELECT currency INTO NEW.currency FROM crm.pricebook WHERE id = NEW.pricebook_id FOR KEY SHARE;
     END IF;
     IF NEW.is_primary AND NOT NEW.is_deleted AND (TG_OP = 'INSERT' OR NOT OLD.is_primary OR OLD.is_deleted) THEN
         -- Сделка — замок: две квоты, которые делают основными разом, идут по очереди.
@@ -226,6 +227,8 @@ LANGUAGE plpgsql
 SET crm.system_update = 'on'
 AS $$
 BEGIN
+    -- Дождаться новых квот, которые уже прочли прежнюю валюту.
+    PERFORM 1 FROM crm.pricebook WHERE id = NEW.id FOR UPDATE;
     -- Сначала правка: она дождётся того, кто сейчас добавляет строки, и проверка их увидит.
     UPDATE crm.quote SET currency = NEW.currency WHERE pricebook_id = NEW.id;
     IF EXISTS (SELECT 1 FROM crm.quote q JOIN crm.quote_line l ON l.quote_id = q.id WHERE q.pricebook_id = NEW.id) THEN
@@ -245,6 +248,8 @@ CREATE TRIGGER quotes_currency AFTER UPDATE ON crm.pricebook
 CREATE FUNCTION crm.tg_pricebook_entry_model() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    -- Дождаться новых строк, которым уже посчитали цену по прежней модели.
+    PERFORM 1 FROM crm.pricebook_entry WHERE id = NEW.id FOR UPDATE;
     IF EXISTS (SELECT 1 FROM crm.quote_line WHERE pricebook_entry_id = NEW.id) THEN
         RAISE EXCEPTION 'the selling model and the billing period cannot be changed: there are quotes with this price. Create another price instead'
             USING COLUMN = CASE WHEN NEW.selling_model <> OLD.selling_model THEN 'selling_model' ELSE 'billing_period' END;
