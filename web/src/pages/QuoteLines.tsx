@@ -634,7 +634,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           <tfoot>
             <tr className={stale ? 'stale' : undefined}>
               <th colSpan={columns - 2}>Total</th>
-              <td className="number total">{money(answer.quote?.total ?? 0, currency)}</td>
+              <td className="number total">{answer.quote?.total === undefined ? '' : money(answer.quote.total ?? 0, currency)}</td>
               <td />
             </tr>
           </tfoot>

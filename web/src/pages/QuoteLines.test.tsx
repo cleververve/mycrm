@@ -452,6 +452,13 @@ describe('bundles', () => {
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it('leaves the total empty for a role that may not see it', async () => {
+    mocks.quoteLines.mockResolvedValue({ ...withBundles([station()]), quote: { id: 'Q1', name: 'Q-1' } });
+    open(true, RIGHTS, {}, FULL);
+    await screen.findByText('Station');
+    expect(document.querySelector('tfoot td')!.textContent).toBe('');
+  });
+
   it('saves a new bundle for a role that may not choose its components', async () => {
     const made = [station({ id: 'X1' }), { ...keyboard, id: 'X2', parent_line_id: 'X1' }];
     mocks.quoteLines.mockResolvedValue(withBundles([]));

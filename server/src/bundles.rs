@@ -46,7 +46,7 @@ pub enum Expand<'a> {
 pub struct Listed {
     /// Названные позиции.
     pub components: Vec<String>,
-    /// Добавить и обычные из неназванных.
+    /// Добавить и обычные из неназванных — сколько ещё помещается в их группы.
     pub defaults: bool,
 }
 
@@ -63,21 +63,21 @@ pub async fn check_sent(conn: &mut PgConnection, current: Option<&Value>, body: 
     }) else {
         return Ok(None);
     };
-    // Строку о подписке собрал сервер: её условия — от подписки, а не от нынешнего состава.
-    if current.is_none() && given("subscription_id").is_some() {
-        return Ok(None);
-    }
     let discount = ["discount_percent", "discount_amount"]
         .into_iter()
         .find(|name| changed(name) && given(name).is_some_and(|value| !same(value, &json!(0))));
     if let Some(field) = discount {
         let included = match current {
             Some(current) => current["is_included"] == true,
-            None => sqlx::query_scalar("SELECT is_included FROM crm.bundle_component WHERE id = $1")
-                .bind(given(COMPONENT).and_then(Value::as_str))
-                .fetch_optional(&mut *conn)
-                .await?
-                .unwrap_or(false),
+            // Условия купленного — от подписки, а не от нынешнего состава.
+            None => sqlx::query_scalar(
+                "SELECT coalesce((SELECT is_included FROM crm.subscription WHERE id = $2),
+                                 (SELECT is_included FROM crm.bundle_component WHERE id = $1), false)",
+            )
+            .bind(given(COMPONENT).and_then(Value::as_str))
+            .bind(given("subscription_id").and_then(Value::as_str))
+            .fetch_one(&mut *conn)
+            .await?,
         };
         if included {
             return refused(field, "this component is included in the price of the bundle: there is nothing to discount");
@@ -218,29 +218,58 @@ pub async fn expand(
     }
     let ids: Vec<&str> = lines.iter().map(|(_, id, _)| *id).collect();
     let olds: Vec<Option<&str>> = lines.iter().map(|(.., old)| *old).collect();
-    let missing: Vec<(i32, String, String, bool)> = sqlx::query_as(
-        "SELECT u.n::int, l.quote_id::text, c.id::text, c.is_required
+    let missing: Vec<(i32, String, String, bool, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT u.n::int, l.quote_id::text, c.id::text, c.is_required, g.id::text, g.max_count::bigint
            FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS u (id, old, n)
            JOIN crm.quote_line l ON l.id = u.id AND l.subscription_id IS NULL AND l.product_id IS DISTINCT FROM u.old
            JOIN crm.bundle_component c ON c.product_id = l.product_id AND NOT c.is_deleted AND (c.is_required OR c.is_default)
-          ORDER BY u.n, c.sort_order NULLS LAST, c.name",
+           LEFT JOIN crm.bundle_group g ON g.id = c.group_id AND NOT g.is_deleted
+          ORDER BY u.n, c.is_required DESC, c.sort_order NULLS LAST, c.name",
     )
     .bind(ids)
     .bind(olds)
     .fetch_all(&mut *conn)
     .await?;
+    let listed = |index: usize| match options.expand {
+        Expand::Listed(listed) => listed.get(index).and_then(Option::as_ref),
+        _ => None,
+    };
+    // Сколько мест в группах уже занято названными.
+    let named: Vec<&str> = lines
+        .iter()
+        .filter_map(|(index, ..)| listed(*index).filter(|listed| listed.defaults))
+        .flat_map(|listed| listed.components.iter().map(String::as_str))
+        .collect();
+    let groups: HashMap<String, String> = if named.is_empty() {
+        HashMap::new()
+    } else {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id::text, group_id::text FROM crm.bundle_component WHERE id = ANY ($1) AND group_id IS NOT NULL")
+                .bind(named)
+                .fetch_all(&mut *conn)
+                .await?;
+        rows.into_iter().collect()
+    };
     let mut parents = Vec::new();
     let mut entries = Vec::new();
-    for (n, quote, component, required) in missing {
+    let mut taken: HashMap<(i32, String), i64> = HashMap::new();
+    for (n, quote, component, required, group, most) in missing {
         let (index, line, _) = lines[n as usize - 1];
-        let listed = match options.expand {
-            Expand::Listed(listed) => listed.get(index).and_then(Option::as_ref),
-            _ => None,
-        };
-        if listed.is_none_or(|listed| (required || listed.defaults) && !listed.components.contains(&component)) {
-            entries.push(Entry { id: None, body: json!({ "quote_id": quote, PARENT: line, COMPONENT: component }) });
-            parents.push(line);
+        if let Some(listed) = listed(index) {
+            if listed.components.contains(&component) || !(required || listed.defaults) {
+                continue;
+            }
+            if let Some(group) = group {
+                let in_group = listed.components.iter().filter(|c| groups.get(*c) == Some(&group)).count() as i64;
+                let taken = taken.entry((n, group)).or_insert(in_group);
+                if !required && most.is_some_and(|most| *taken >= most) {
+                    continue;
+                }
+                *taken += 1;
+            }
         }
+        entries.push(Entry { id: None, body: json!({ "quote_id": quote, PARENT: line, COMPONENT: component }) });
+        parents.push(line);
     }
     if entries.is_empty() {
         return Ok(HashMap::new());

@@ -18268,6 +18268,12 @@ async fn a_part_of_a_bundle_may_be_named(db: PgPool) {
     assert_eq!(sold(Value::Null, &["Screen"]).await, "Keyboard M24");
     assert_eq!(sold(json!(false), &["Screen"]).await, "Keyboard M24");
     assert_eq!(sold(json!(true), &[]).await, "Keyboard Support");
+    // Support — в той же группе «не больше одного», что и экран: место занято названным, без него — свободно.
+    let screen = u.ok("root", "GET", &format!("records/bundle_component/{}", s.parts["Screen"]), None).await;
+    u.ok("root", "PATCH", &format!("records/bundle_group/{}", screen["group_id"].as_str().unwrap()), Some(json!({ "max_count": 1 }))).await;
+    u.ok("root", "PATCH", &format!("records/bundle_component/{}", s.parts["Support"]), Some(json!({ "group_id": screen["group_id"] }))).await;
+    assert_eq!(sold(json!(true), &["Screen"]).await, "Keyboard M24");
+    assert_eq!(sold(json!(true), &[]).await, "Keyboard Support");
 }
 
 /// Удалённое целиком возвращается целиком, как бы ни назвали строки; компонент не уходит, если бандлу отказано.
@@ -18357,6 +18363,28 @@ async fn a_refused_bundle_leaves_its_neighbours(db: PgPool) {
     let both = json!({ "all_or_none": false, "records": [{ "id": ids[2], "quantity": 5 }, { "id": support, "quantity": 9 }] });
     let answer = u.ok("root", "POST", "records/quote_line/batch", Some(both)).await;
     assert_eq!((&answer["results"][0]["error"], &answer["results"][1]["error"]["field"]), (&Value::Null, &json!("quantity")), "{answer}");
+    u.ok("root", "POST", &path, Some(json!({ "lines": [{ "id": ids[2], "quantity": 4 }] }))).await;
+    // Бандл правят, а компонент к нему добавляют: верно тоже то, что выйдет в конце.
+    let mixed = |bundle: i32, screen: i32| {
+        let mut part = s.part(ids[2].as_str().unwrap(), "Screen");
+        part.as_object_mut().unwrap().extend(json!({ "pricebook_entry_id": s.entries["M24"], "component_quantity": 2, "quantity": screen })
+            .as_object().unwrap().clone());
+        json!([{ "id": ids[2], "quantity": bundle }, part])
+    };
+    assert_eq!(u.refused("root", "POST", &path, Some(json!({ "lines": mixed(6, 8) })), "validation_failed").await, "quantity");
+    let shown = u.ok("root", "POST", &path, Some(json!({ "lines": mixed(6, 12), "preview": true }))).await;
+    let rows = tree(&u, &shown).await;
+    assert!(rows.contains(&"- M24 12.0 x 200.0 = 2400.0".to_string()), "{rows:?}");
+    let mut records = mixed(6, 8);
+    let part = records[1].as_object_mut().unwrap();
+    let parent = part.remove("parent").unwrap();
+    part.extend(json!({ "quote_id": quote, "parent_line_id": parent }).as_object().unwrap().clone());
+    let body = json!({ "all_or_none": false, "records": records });
+    let answer = u.ok("root", "POST", "records/quote_line/batch", Some(body)).await;
+    assert_eq!((&answer["results"][0]["error"], &answer["results"][1]["error"]["field"]), (&Value::Null, &json!("quantity")), "{answer}");
+    let now = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    let rows = tree(&u, &now).await;
+    assert!(rows.iter().all(|line| !line.contains("M24")) && rows[4].starts_with("Station 6.0"), "{rows:?}");
     u.ok("root", "POST", &path, Some(json!({ "lines": [{ "id": ids[2], "quantity": 4 }] }))).await;
     let edit = |quantity: i32| Some(json!({ "lines": [{ "id": support, "quantity": quantity, "component_quantity": 2 }] }));
     assert_eq!(u.refused("root", "POST", &path, edit(7), "validation_failed").await, "quantity");
@@ -18458,6 +18486,15 @@ async fn a_renewal_knows_the_parts_of_its_bundle(db: PgPool) {
     assert_eq!(without["lines"][0]["bundle_error"], "Screens: choose at least 1");
     let without = u.ok("root", "POST", &path, Some(json!({ "delete": [id("Support")] }))).await;
     assert_eq!(without["quote"]["configuration_problems"], 0);
+    // Убранное возвращают строкой о той же подписке: своего количества ей не навязать.
+    let gone = read["lines"].as_array().unwrap().iter().find(|l| l["product_id"] == s.products["Support"]).unwrap();
+    let mut back = s.part(read["lines"][0]["id"].as_str().unwrap(), "Support");
+    back.as_object_mut().unwrap().extend(json!({ "subscription_id": gone["subscription_id"], "is_renewal": true,
+        "pricebook_entry_id": gone["pricebook_entry_id"], "quantity": 77 }).as_object().unwrap().clone());
+    assert_eq!(u.refused("root", "POST", &path, Some(json!({ "lines": [back.clone()] })), "validation_failed").await, "quantity");
+    back["quantity"] = json!(1);
+    back["discount_percent"] = json!(10);
+    u.ok("root", "POST", &path, Some(json!({ "lines": [back], "preview": true }))).await;
     // Копия с тем, что убрали нарочно, — можно.
     u.ok("root", "POST", &format!("quotes/{renewal}/copy"), None).await;
     accept_with(&u, &renewal, json!([])).await;
