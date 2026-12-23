@@ -105,20 +105,18 @@ pub async fn check_sent(conn: &mut PgConnection, current: Option<&Value>, body: 
     Ok(quantity)
 }
 
-/// Отказы компонентам, чьё присланное количество (`sent` — Id строки и оно) не вышло у их бандлов. Квоты `failed` не считались.
+/// Отказы компонентам, чьё присланное количество (`sent` — Id строки и оно) не вышло у их бандлов.
 pub async fn check_quantities(
     conn: &mut PgConnection,
     sent: &[(&str, &Value)],
-    failed: &[String],
 ) -> Result<HashMap<String, ApiError>, ApiError> {
     if sent.is_empty() {
         return Ok(HashMap::new());
     }
     let ids: Vec<&str> = sent.iter().map(|(id, _)| *id).collect();
     let made: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT id::text, quantity::text FROM crm.quote_line WHERE id = ANY ($1) AND quote_id <> ALL ($2)")
+        sqlx::query_as("SELECT id::text, quantity::text FROM crm.quote_line WHERE id = ANY ($1)")
             .bind(ids)
-            .bind(failed)
             .fetch_all(conn)
             .await?;
     let made: HashMap<String, Option<String>> = made.into_iter().collect();
@@ -224,7 +222,7 @@ pub async fn expand(
            JOIN crm.quote_line l ON l.id = u.id AND l.subscription_id IS NULL AND l.product_id IS DISTINCT FROM u.old
            JOIN crm.bundle_component c ON c.product_id = l.product_id AND NOT c.is_deleted AND (c.is_required OR c.is_default)
            LEFT JOIN crm.bundle_group g ON g.id = c.group_id AND NOT g.is_deleted
-          ORDER BY u.n, c.is_required DESC, c.sort_order NULLS LAST, c.name",
+          ORDER BY u.n, c.sort_order NULLS LAST, c.name",
     )
     .bind(ids)
     .bind(olds)
@@ -250,19 +248,26 @@ pub async fn expand(
                 .await?;
         rows.into_iter().collect()
     };
+    // Обязательные займут свои места в группах, где бы ни стояли в составе.
+    let mut taken: HashMap<(i32, &str), i64> = HashMap::new();
+    for (n, _, component, required, group, _) in &missing {
+        if let (Some(listed), Some(group)) = (listed(lines[*n as usize - 1].0), group) {
+            let taken = taken
+                .entry((*n, group))
+                .or_insert_with(|| listed.components.iter().filter(|c| groups.get(*c) == Some(group)).count() as i64);
+            *taken += i64::from(*required && !listed.components.contains(component));
+        }
+    }
     let mut parents = Vec::new();
     let mut entries = Vec::new();
-    let mut taken: HashMap<(i32, String), i64> = HashMap::new();
-    for (n, quote, component, required, group, most) in missing {
-        let (index, line, _) = lines[n as usize - 1];
+    for (n, quote, component, required, group, most) in &missing {
+        let (index, line, _) = lines[*n as usize - 1];
         if let Some(listed) = listed(index) {
-            if listed.components.contains(&component) || !(required || listed.defaults) {
+            if listed.components.contains(component) || !(*required || listed.defaults) {
                 continue;
             }
-            if let Some(group) = group {
-                let in_group = listed.components.iter().filter(|c| groups.get(*c) == Some(&group)).count() as i64;
-                let taken = taken.entry((n, group)).or_insert(in_group);
-                if !required && most.is_some_and(|most| *taken >= most) {
+            if let Some(taken) = group.as_deref().and_then(|group| taken.get_mut(&(*n, group))).filter(|_| !required) {
+                if most.is_some_and(|most| *taken >= most) {
                     continue;
                 }
                 *taken += 1;

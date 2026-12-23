@@ -18268,6 +18268,13 @@ async fn a_part_of_a_bundle_may_be_named(db: PgPool) {
     assert_eq!(sold(Value::Null, &["Screen"]).await, "Keyboard M24");
     assert_eq!(sold(json!(false), &["Screen"]).await, "Keyboard M24");
     assert_eq!(sold(json!(true), &[]).await, "Keyboard Support");
+    // Строки встают в порядке состава, а не обязательные вперёд.
+    for (part, order) in [("Support", 1), ("Keyboard", 2), ("Screen", 3)] {
+        u.ok("root", "PATCH", &format!("records/bundle_component/{}", s.parts[part]), Some(json!({ "sort_order": order }))).await;
+    }
+    let quote = new_quote(&u, &s.deal, false).await;
+    let made = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": [s.line("Station", 1)] }))).await;
+    assert_eq!(tree(&u, &made).await[1..], ["- Support 1.0 x 100.0 = 100.0", "- Keyboard 1.0 x 0.0 = 0.0"]);
     // Support — в той же группе «не больше одного», что и экран: место занято названным, без него — свободно.
     let screen = u.ok("root", "GET", &format!("records/bundle_component/{}", s.parts["Screen"]), None).await;
     u.ok("root", "PATCH", &format!("records/bundle_group/{}", screen["group_id"].as_str().unwrap()), Some(json!({ "max_count": 1 }))).await;

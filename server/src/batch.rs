@@ -210,7 +210,6 @@ pub async fn save(
             early: false,
             saved: Vec::new(),
             named: entries.iter().filter_map(|entry| entry.id.as_deref()).collect(),
-            mixed: false,
             sent_quantities: HashMap::new(),
         };
         let halt = state.run(&mut savepoint, run, obj, entries, &live).await;
@@ -330,9 +329,8 @@ struct Attempt<'o, 'a> {
     saved: Vec<(usize, Done)>,
     /// Id всех записей пачки, и уже выпавших.
     named: Vec<&'o str>,
-    /// Пачка и создаёт строки, и правит: что вышло у бандлов, видно лишь после обеих групп.
-    mixed: bool,
-    /// Присланные количества компонентов по номеру в пачке ([`Item::sent_quantity`]).
+    /// Присланные количества компонентов по номеру в пачке ([`Item::sent_quantity`]): что вышло у бандлов, видно лишь
+    /// после обеих групп.
     sent_quantities: HashMap<usize, Value>,
 }
 
@@ -431,16 +429,15 @@ impl Attempt<'_, '_> {
         if live.len() > 1 {
             self.lock(conn, obj, &saving).await?;
         }
-        self.mixed = !creates.is_empty() && !updates.is_empty();
         self.group(conn, run, obj, entries, &creates, Event::Insert, &saving).await?;
         let event = if self.options.deleting { Event::Delete } else { Event::Update };
         self.group(conn, run, obj, entries, &updates, event, &saving).await?;
-        if !self.mixed || self.sent_quantities.is_empty() {
+        if self.sent_quantities.is_empty() {
             return Ok(());
         }
         let sent: Vec<(&str, &Value)> =
             self.saved.iter().filter_map(|(index, done)| Some((done.id.as_str(), self.sent_quantities.get(index)?))).collect();
-        let mut wrong = bundles::check_quantities(conn, &sent, &[]).await?;
+        let mut wrong = bundles::check_quantities(conn, &sent).await?;
         let refused: Vec<(usize, ApiError)> =
             self.saved.iter().filter_map(|(index, done)| Some((*index, wrong.remove(&done.id)?))).collect();
         for (index, error) in refused {
@@ -509,8 +506,8 @@ impl Attempt<'_, '_> {
         let mut items = Vec::with_capacity(indices.len());
         for (index, prepared) in self.prepare_all(conn, obj, entries, indices, picklists.as_ref()).await? {
             match prepared {
-                Ok(item) => {
-                    if let Some(sent) = item.sent_quantity.clone().filter(|_| self.mixed) {
+                Ok(mut item) => {
+                    if let Some(sent) = item.sent_quantity.take() {
                         self.sent_quantities.insert(index, sent);
                     }
                     items.push(item);
@@ -939,11 +936,6 @@ impl Attempt<'_, '_> {
             quotes.dedup();
             let lines: Vec<&str> = saved.iter().map(|(_, id)| id.as_str()).collect();
             bundled = bundles::settle(conn, &quotes, &lines).await?;
-            if event != Event::Delete && !self.mixed {
-                let sent: Vec<(&str, &Value)> =
-                    saved.iter().filter_map(|(item, id)| Some((id.as_str(), item.sent_quantity.as_ref()?))).collect();
-                bundled.refused.extend(bundles::check_quantities(conn, &sent, &bundled.failed).await?);
-            }
         }
         let mut moved = Vec::new();
         let mut touched: Vec<String> = match event {
