@@ -47,7 +47,7 @@ use crate::rules::{self, ClientTimeZone, Saved};
 use crate::source::FIELDS_PER_CALL;
 use crate::triggers::{Event, Run, Subject, Timing};
 use crate::quotes::LinePrice;
-use crate::{AppState, begin_as, formula, quotes};
+use crate::{AppState, attributes, begin_as, formula, quotes};
 
 /// Записей в одной пачке.
 pub const MAX_RECORDS: usize = 200;
@@ -347,6 +347,8 @@ struct Item {
     pricing: Option<LinePrice>,
     /// Чьё согласование задевает запись; ставит [`Attempt::unlocked`].
     family: Family,
+    /// Атрибуты в самом запросе, до триггеров.
+    sent_attributes: Option<Value>,
 }
 
 impl Item {
@@ -567,7 +569,14 @@ impl Attempt<'_, '_> {
     ) -> Result<Item, ApiError> {
         let access = self.options.access;
         let mut body = entry.body.clone();
+        let sent_attributes = entry.body.get(attributes::FIELD).filter(|_| attributes::has(obj));
+        let sent_attributes = sent_attributes.map(|sent| attributes::merge(None, sent)).transpose()?;
         let Some(id) = &entry.id else {
+            if attributes::has(obj)
+                && let Some(sent) = body.get(attributes::FIELD)
+            {
+                body[attributes::FIELD] = attributes::merge(None, sent)?;
+            }
             access.require(&obj.name, Action::Create)?;
             let mut sent = body.clone();
             if let Some(sent) = sent.as_object_mut() {
@@ -579,7 +588,7 @@ impl Attempt<'_, '_> {
             if let Some(picklists) = picklists {
                 picklists.add_defaults(&mut body);
             }
-            return Ok(Item { index, id: None, body, current: None, pricing: None, family: Family::new() });
+            return Ok(Item { index, id: None, body, current: None, pricing: None, family: Family::new(), sent_attributes });
         };
         if self.options.deleting {
             access.require(&obj.name, Action::Delete)?;
@@ -589,7 +598,7 @@ impl Attempt<'_, '_> {
             require_record(conn, access, obj, id, Action::Delete, false).await?;
             check_role_unused(conn, obj, id).await?;
             let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new() });
+            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes });
         }
         if let Some(step) = self.options.approval {
             body[approvals::STATUS_FIELD] = step.status.clone();
@@ -604,11 +613,16 @@ impl Attempt<'_, '_> {
             }
         }
         let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
+        if attributes::has(obj)
+            && let Some(sent) = body.get(attributes::FIELD)
+        {
+            body[attributes::FIELD] = attributes::merge(current.get(attributes::FIELD), sent)?;
+        }
         if !self.options.conversion {
             check_owner_change(conn, access, obj, id, &body, &current).await?;
             check_references(conn, access, obj, &body, Some(&current)).await?;
         }
-        Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new() })
+        Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes })
     }
 
     /// Этап 2: before-триггеры. То, что они поменяли в записи, добавляется к её значениям.
@@ -880,7 +894,30 @@ impl Attempt<'_, '_> {
 
     /// Ставит строкам квоты цену: после триггеров, которые могли изменить количество или скидку, и до
     /// записи, чтобы правила проверки видели готовую.
-    async fn price(&mut self, conn: &mut PgConnection, run: &mut Run, items: Vec<Item>) -> Result<Vec<Item>, Halt> {
+    async fn price(&mut self, conn: &mut PgConnection, run: &mut Run, mut items: Vec<Item>) -> Result<Vec<Item>, Halt> {
+        // Копия квоты несёт атрибуты дословно, даже если класс уже другой.
+        if self.options.copy_of.is_empty() {
+            let system = run.is_system(self.options.access);
+            let drafts: Vec<attributes::Draft> = items
+                .iter()
+                .map(|item| attributes::Draft { id: item.id.as_deref(), values: &item.body, sent: item.sent_attributes.as_ref().filter(|_| !system) })
+                .collect();
+            let settled = attributes::settle(conn, &drafts).await?;
+            let mut kept = Vec::with_capacity(items.len());
+            for (mut item, columns) in items.into_iter().zip(settled) {
+                match columns {
+                    Ok(columns) => {
+                        if let Some(body) = item.body.as_object_mut() {
+                            body.extend(columns);
+                        }
+                        kept.push(item);
+                    }
+                    Err(error) => self.fail(item.index, error, Stage::Early)?,
+                }
+            }
+            self.check(run)?;
+            items = kept;
+        }
         let drafts: Vec<quotes::Draft> = items
             .iter()
             .map(|item| quotes::Draft {

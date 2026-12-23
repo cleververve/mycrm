@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
+use crate::attributes;
 use crate::error::ApiError;
 use crate::meta::quote_ident;
 
@@ -346,13 +347,24 @@ struct Field {
     formula: Option<Node>,
 }
 
+/// Поля `attr.<code>` лежат среди полей объекта под полным именем: ступень `attr` — не ссылка.
+fn names(path: &str) -> Vec<&str> {
+    let start = path.rfind(&format!("{}.", attributes::ATTR)).filter(|at| *at == 0 || path.as_bytes()[at - 1] == b'.');
+    match start {
+        Some(at) if !path[at + attributes::ATTR.len() + 1..].contains('.') => {
+            path[..at].split('.').filter(|name| !name.is_empty()).chain([&path[at..]]).collect()
+        }
+        _ => path.split('.').collect(),
+    }
+}
+
 /// Поля всех объектов, до которых дотягивается формула (и формулы внутри неё).
 type Schema = HashMap<String, HashMap<String, Field>>;
 
 /// Ступени пути: `account_id.owner_id.name` → (contact, account_id), (account, owner_id),
 /// (app_user, name). Объекты по пути уже загружены.
 fn steps<'s>(schema: &'s Schema, object: &str, path: &str, at: usize) -> Parsed<Vec<(String, String, &'s Field)>> {
-    let names: Vec<&str> = path.split('.').collect();
+    let names = names(path);
     if names.len() > MAX_LINKS + 1 {
         return problem(at, format!("\"{path}\" goes through more than {MAX_LINKS} lookups"));
     }
@@ -384,14 +396,22 @@ async fn load_fields(conn: &mut PgConnection, object: &str) -> Result<HashMap<St
             AND f.column_name NOT IN ('last_viewed_date', 'last_referenced_date')",
     )
     .bind(object)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
+    let mut attributes = Vec::new();
+    if rows.iter().any(|(name, field_type, ..)| name == attributes::FIELD && field_type == attributes::FIELD_TYPE) {
+        attributes = attributes::values_object(conn).await?.fields;
+    }
+    let attributes = attributes.into_iter().map(|f| {
+        Ok((format!("{}.{}", attributes::ATTR, f.name), Field { field_type: f.field_type, references: None, scale: None, formula: None }))
+    });
     rows.into_iter()
         .map(|(name, field_type, references, scale, expression)| {
             // Сохранённая формула уже разбиралась.
             let formula = expression.map(|e| parse(&e).map_err(|p| p.into_error(&e))).transpose()?;
             Ok((name, Field { field_type, references, scale, formula }))
         })
+        .chain(attributes)
         .collect()
 }
 
@@ -407,7 +427,7 @@ async fn load_schema(conn: &mut PgConnection, object: &str, node: &Node, source:
         for (path, at) in paths {
             // Объекты по пути — по одному: следующий известен только из предыдущего.
             let mut current = object.clone();
-            for name in path.split('.').take(MAX_LINKS + 1) {
+            for name in names(&path).into_iter().take(MAX_LINKS + 1) {
                 if !schema.contains_key(&current) {
                     let fields = load_fields(conn, &current).await?;
                     schema.insert(current.clone(), fields);
@@ -599,7 +619,13 @@ impl Compiler<'_> {
                 self.whole(last_object, &current, inner, &field.field_type, field.scale.unwrap_or(0), nesting + 1)
                     .map_err(|p| Problem { message: format!("formula field \"{path}\": {}", p.message), at })?
             }
-            None => stored(&format!("{current}.{}", quote_ident(name)), &field.field_type)
+            None => match name.strip_prefix(&format!("{}.", attributes::ATTR)) {
+                Some(code) => {
+                    let values = format!("{current}.{}", quote_ident(attributes::FIELD));
+                    stored(&attributes::value_sql(&values, code, &field.field_type), &field.field_type)
+                }
+                None => stored(&format!("{current}.{}", quote_ident(name)), &field.field_type),
+            }
                 .ok_or_else(|| Problem { message: format!("\"{path}\" cannot be used in a formula"), at })?,
         };
         Ok(match wrap {
@@ -980,7 +1006,11 @@ pub async fn compile(
     node.fields(&mut paths);
     for (path, at) in paths {
         let steps = steps(&schema, object, path, at).map_err(|p| p.into_error(expression))?;
-        used.extend(steps.into_iter().map(|(object, name, _)| (object, name)));
+        used.extend(steps.into_iter().map(|(object, name, _)| {
+            // В реестре полей атрибуты — одно поле.
+            let attribute = name.starts_with(&format!("{}.", attributes::ATTR));
+            (object, if attribute { attributes::FIELD.to_string() } else { name })
+        }));
     }
     Ok(Compiled { sql: compiled.sql, used })
 }

@@ -22,7 +22,7 @@ use sqlx::PgConnection;
 
 use crate::access::{Access, Action};
 use crate::error::ApiError;
-use crate::{batch, formula};
+use crate::{attributes, batch, formula};
 use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
 
 /// Аргументов у функции в PostgreSQL не больше 100, а на поле их уходит два.
@@ -52,6 +52,8 @@ struct Related {
     obj: ObjectMeta,
     /// Какие из записей видны пользователю.
     readable: String,
+    /// Не запись, а атрибуты продукта ([`attributes::values_object`]) из этой колонки.
+    values: Option<String>,
 }
 
 impl<'a> Source<'a> {
@@ -116,6 +118,12 @@ impl<'a> Source<'a> {
         if self.related.iter().any(|r| r.link == link) {
             return Ok(());
         }
+        if let Some(values) = self.values_of(link) {
+            let obj = attributes::values_object(conn).await?;
+            let related = Related { link: link.to_string(), column: String::new(), obj, readable: String::new(), values: Some(values) };
+            self.related.push(related);
+            return Ok(());
+        }
         let Some((column, field)) = self.column(link) else { return Ok(()) };
         let Some(target) = field.references.clone() else { return Ok(()) };
         if self.view && !self.access.can(&target, Action::Read) {
@@ -129,8 +137,18 @@ impl<'a> Source<'a> {
         self.access.require(&target, Action::Read)?;
         let obj = load_object(conn, &target).await?;
         let readable = self.access.condition(&target, Action::Read);
-        self.related.push(Related { link: link.to_string(), column, obj, readable });
+        self.related.push(Related { link: link.to_string(), column, obj, readable, values: None });
         Ok(())
+    }
+
+    /// Колонка атрибутов, если `link` ведёт к ним: `attr` или `quote_line_id.attr`.
+    fn values_of(&self, link: &str) -> Option<String> {
+        let (owner, name) = link.rsplit_once('.').map_or((None, link), |(owner, name)| (Some(owner), name));
+        if name != attributes::ATTR {
+            return None;
+        }
+        let path = owner.map_or(attributes::FIELD.to_string(), |owner| format!("{owner}.{}", attributes::FIELD));
+        self.column(&path).filter(|(_, field)| field.field_type == attributes::FIELD_TYPE).map(|(column, _)| column)
     }
 
     /// Объекты за ссылками, которые подключает путь `path` и которые поэтому нужно читать
@@ -164,6 +182,9 @@ impl<'a> Source<'a> {
     pub fn from_sql(&self) -> String {
         let mut sql = format!("{} t", self.rows.clone().unwrap_or_else(|| self.obj.view()));
         for (index, related) in self.related.iter().enumerate() {
+            if related.values.is_some() {
+                continue;
+            }
             if let Some(rows) = self.rows.as_ref().filter(|_| related.obj.name == self.obj.name) {
                 sql.push_str(&format!(" LEFT JOIN {rows} r{index} ON r{index}.id = {}", related.column));
                 continue;
@@ -184,6 +205,12 @@ impl<'a> Source<'a> {
             None => ("t".to_string(), self.obj, path),
             Some((link, name)) => {
                 let index = self.related.iter().position(|r| r.link == link)?;
+                if self.related[index].values.is_some() {
+                    // Право — на всё поле с атрибутами; его же, вместе со ссылками по пути, проверит `values_of`.
+                    let values = self.values_of(link)?;
+                    let field = self.related[index].obj.field(name)?;
+                    return Some((attributes::value_sql(&values, &field.name, &field.field_type), field));
+                }
                 (format!("r{index}"), &self.related[index].obj, name)
             }
         };
@@ -206,6 +233,7 @@ impl<'a> Source<'a> {
         let Some((link, name)) = path.split_once('.') else {
             return self.access.field_hidden(&self.obj.name, path);
         };
+        let link = if link == attributes::ATTR && attributes::has(self.obj) { attributes::FIELD } else { link };
         if self.access.field_hidden(&self.obj.name, link) {
             return true;
         }
@@ -347,7 +375,7 @@ mod tests {
         // Связанные объекты подключает `connect` из базы; здесь — сразу.
         for link in ["account_id", "hidden_link"] {
             let column = format!("t.{}", quote_ident(link));
-            source.related.push(Related { link: link.to_string(), column, obj: account(), readable: "true".into() });
+            source.related.push(Related { link: link.to_string(), column, obj: account(), readable: "true".into(), values: None });
         }
         let known = |source: &Source, path: &str| source.column(path).is_some();
         assert!(known(&source, "name"));
@@ -382,7 +410,7 @@ mod tests {
         let mut source = Source::new(&contact, &access);
         let column = format!("t.{}", quote_ident("hidden_link"));
         let account = object("account", vec![field("name", None)]);
-        source.related.push(Related { link: "hidden_link".into(), column, obj: account, readable: "true".into() });
+        source.related.push(Related { link: "hidden_link".into(), column, obj: account, readable: "true".into(), values: None });
         let error = source.sort_expression("hidden_link", "ASC").unwrap_err();
         assert_eq!((error.code.as_ref(), error.field.as_deref()), ("unknown_field", Some("hidden_link")));
         assert!(source.sort_expression("name", "ASC").is_ok());

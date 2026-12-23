@@ -241,7 +241,9 @@ pub async fn typed(
     for (name, value) in map {
         let list = obj.field(name).is_some_and(|f| f.field_type == "multipicklist");
         // База молча записала бы в текстовое поле JSON.
-        let fits = value.is_null() || if list { value.is_array() } else { !value.is_array() && !value.is_object() };
+        let attributes = obj.field(name).is_some_and(|f| f.field_type == crate::attributes::FIELD_TYPE);
+        let fits = value.is_null()
+            || if attributes { value.is_object() } else if list { value.is_array() } else { !value.is_array() && !value.is_object() };
         if !fits {
             let expected = if list { "a list of values" } else { "a single value" };
             return Err(ApiError::bad_request("invalid_value", format!("field \"{name}\" needs {expected}"))

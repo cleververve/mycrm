@@ -32,7 +32,7 @@ use crate::rules::{self, ClientTimeZone, Saved};
 use crate::subscriptions::SUBSCRIPTION_OBJECT;
 use crate::triggers::Run;
 use crate::values::is_record_id;
-use crate::{AppState, begin_as};
+use crate::{AppState, attributes, begin_as};
 
 pub const QUOTE_OBJECT: &str = "quote";
 pub const LINE_OBJECT: &str = "quote_line";
@@ -48,9 +48,9 @@ const SUBSCRIPTION_PRICE: &str = "Subscription price";
 const FIRST_PRICE: &str = "First purchase price";
 /// Поля строки, от которых цена зависит всегда; к ним — те, что читают правила цены
 /// ([`price_rules::Active::line_fields`]). Правка остальных цену не трогает.
-pub const PRICED_BY: [&str; 9] = [
+pub const PRICED_BY: [&str; 10] = [
     "pricebook_entry_id", "quantity", "term", "start_date", "end_date", "discount_percent", "discount_amount", "subscription_id",
-    "is_renewal",
+    "is_renewal", "attributes",
 ];
 
 /// Что ядру нужно знать о строке квоты. Порог по сроку считается в месяцах.
@@ -258,7 +258,7 @@ async fn draft_lines(
           CROSS JOIN LATERAL crm.line_dates(e.selling_model, r.term, r.start_date, r.end_date, t.term, t.end_date,
                                             b, coalesce(r.is_renewal, false)) k
           CROSS JOIN LATERAL (
-                SELECT crm.line_change(b, coalesce(r.is_renewal, false), r.quantity, r.discount_percent, r.discount_amount)) AS g (change_type)
+                SELECT crm.line_change(b, coalesce(r.is_renewal, false), r.quantity, r.discount_percent, r.discount_amount, r.attributes)) AS g (change_type)
            LEFT JOIN LATERAL crm.subscription_state(b, k.start_date) v ON b.id IS NOT NULL
            -- Копия строки, подписку которой удалили, новой продажей не становится.
            LEFT JOIN crm.quote_line y ON y.id = x.item ->> 'copy_of' AND y.subscription_id IS NULL
@@ -270,13 +270,15 @@ async fn draft_lines(
                        OR ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term, k.start_date, k.end_date)
                           IS DISTINCT FROM ROW(t.pricebook_entry_id, t.quantity, t.discount_percent, t.discount_amount, t.term,
                                                t.start_date, t.end_date)
+                       -- У подписки другие атрибуты — это уже новые условия.
+                       OR (b.id IS NOT NULL AND r.attributes IS DISTINCT FROM t.attributes)
                        OR ($2 AND coalesce(crm.is_on_sale(e), false))) AS c (term, start_date, end_date, fresh)
            -- Копия со всеми прежними значениями сохраняет и цену.
            LEFT JOIN crm.quote_line s ON s.id = x.item ->> 'copy_of'
                  AND ROW(s.pricebook_entry_id, s.quantity, s.discount_percent, s.discount_amount, s.term, s.start_date, s.end_date,
-                         s.subscription_id, s.is_renewal)
+                         s.subscription_id, s.is_renewal, s.attributes)
                      IS NOT DISTINCT FROM ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term,
-                                              k.start_date, k.end_date, r.subscription_id, r.is_renewal)
+                                              k.start_date, k.end_date, r.subscription_id, r.is_renewal, coalesce(r.attributes, '{{}}'))
            LEFT JOIN crm.quote_line_pricing p ON p.line_id = s.id
            LEFT JOIN crm.quote_line o ON o.id = x.item ->> 'copy_of' AND o.pricebook_entry_id = e.id
            LEFT JOIN crm.quote q ON q.id = r.quote_id
@@ -340,7 +342,7 @@ async fn stored_lines(
            LEFT JOIN crm.quote_line_pricing p ON p.line_id = t.id
            LEFT JOIN crm.subscription b ON b.id = t.subscription_id
           CROSS JOIN LATERAL (
-                SELECT crm.line_change(b, t.is_renewal, t.quantity, t.discount_percent, t.discount_amount)) AS g (change_type)
+                SELECT crm.line_change(b, t.is_renewal, t.quantity, t.discount_percent, t.discount_amount, t.attributes)) AS g (change_type)
            LEFT JOIN LATERAL crm.subscription_state(b, t.start_date) v ON b.id IS NOT NULL
           CROSS JOIN LATERAL crm.subscription_refusal(b, t.start_date, t.is_renewal, t.prior_version) w
           CROSS JOIN LATERAL (
@@ -1155,7 +1157,7 @@ async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta
         access.record_json(LINE_OBJECT)
     );
     let rows: Vec<(Value, Option<Value>, bool)> =
-        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(id).bind(open).fetch_all(conn).await?;
+        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(id).bind(open).fetch_all(&mut *conn).await?;
     let mut lines = Vec::with_capacity(rows.len());
     let mut pricing = Map::new();
     let mut withdrawn = Vec::new();
@@ -1168,7 +1170,12 @@ async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta
         }
         lines.push(line);
     }
-    Ok(json!({ "quote": header, "lines": lines, "pricing": pricing, "withdrawn": withdrawn }))
+    let mut classes = json!({});
+    if !access.field_hidden(LINE_OBJECT, attributes::FIELD) {
+        let products: Vec<&str> = lines.iter().filter_map(|line| line["product_id"].as_str()).collect();
+        classes = attributes::classes(conn, &products).await?;
+    }
+    Ok(json!({ "quote": header, "lines": lines, "pricing": pricing, "withdrawn": withdrawn, "classes": classes }))
 }
 
 /// `GET /api/quotes/{id}/lines` — квота, её строки и объяснение цен, как в ответе расчёта.

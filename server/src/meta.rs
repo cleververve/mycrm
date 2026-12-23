@@ -13,7 +13,7 @@ use sqlx::postgres::PgDatabaseError;
 use crate::access::{Access, Action, FieldAccess, Saving, add_owner_field, lock_roles, set_field_access};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::{AppState, begin_as, formula};
+use crate::{AppState, attributes, begin_as, formula};
 
 /// Поле объекта в объёме, нужном для работы с записями.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -106,7 +106,7 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 /// записи (`docs/field-history.md`); `searchable` — поле участвует в глобальном
 /// поиске (`docs/global-search.md`), у Name — всегда; `external_id` — поле —
 /// свой ключ записи (`docs/import-by-key.md`). `approvals` — записи согласуют
-/// (`docs/approvals.md`). `permissions` — права того, кто спрашивает;
+/// (`docs/approvals.md`). `attributes` — поля `attr.*` (`docs/attributes.md`). `permissions` — права того, кто спрашивает;
 /// связи с объектами, которые ему не видны, в описание не попадают. Описание —
 /// глазами спрашивающего (`docs/field-permissions.md`): скрытых от него полей нет,
 /// текст формулы (`formula`, `docs/formula-fields.md`) — только у администратора,
@@ -202,6 +202,12 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
         described.ok_or_else(|| ApiError::not_found(format!("object \"{name}\" not found")))?;
     access.require(name, Action::Read)?;
     add_access(&mut described, access);
+    let attributes = described["fields"].as_array().into_iter().flatten();
+    if attributes.into_iter().any(|f| f["name"] == attributes::FIELD && f["type"] == attributes::FIELD_TYPE)
+        && !access.field_hidden(name, attributes::FIELD)
+    {
+        described["attributes"] = attributes::described(conn).await?;
+    }
     if let Some(children) = described["child_relationships"].as_array_mut() {
         children.retain(|r| {
             r["object"].as_str().is_some_and(|o| {

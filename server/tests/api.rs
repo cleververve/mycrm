@@ -764,6 +764,8 @@ async fn standard_objects_are_described(db: PgPool) {
         names,
         [
             "account",
+            "attribute",
+            "class_attribute",
             "contact",
             "contracted_price",
             "user_group",
@@ -773,6 +775,7 @@ async fn standard_objects_are_described(db: PgPool) {
             "pricebook",
             "pricebook_entry",
             "product",
+            "product_class",
             "quote",
             "quote_line",
             "role",
@@ -3647,7 +3650,7 @@ async fn object_manager(db: PgPool) {
     let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
     assert_eq!(described["fields"].as_array().unwrap().len(), 16);
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 17);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 20);
 }
 
 /// Представление списка одной строкой: «поля условий | сортировка | колонки».
@@ -3985,7 +3988,7 @@ async fn malformed_bodies_get_json_errors(db: PgPool) {
         assert_eq!(error_code(&response), "invalid_body");
     }
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 15);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 18);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -17411,4 +17414,202 @@ async fn a_master_in_the_middle_is_locked_in_turn(db: PgPool) {
         );
         assert!(low.is_success() && middle.is_success(), "{a} {b}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Классы и атрибуты продуктов (MC-34, docs/attributes.md)
+// ---------------------------------------------------------------------------
+
+/// Класс «Laptop» у продукта Seat: ram (список, обязателен, 16 по умолчанию), color (список, обязателен), seats (число),
+/// rush (флажок), tier (скрыт, Gold). Ответ — магазин и Id продукта.
+async fn laptop(u: &Users) -> (Shop, String) {
+    let (s, _) = subscriber(u).await;
+    let class = u.create("root", "product_class", json!({ "name": "Laptop" })).await;
+    let list = |options: &str| json!({ "type": "List", "options": options });
+    for (order, (code, label, kind, extra)) in [
+        ("ram", "RAM", list("16\n32\n64"), json!({ "is_required": true, "default_value": "16", "allowed_values": "16\n32" })),
+        ("color", "Color", list("Red\nBlue"), json!({ "is_required": true })),
+        ("seats", "Seats", json!({ "type": "Number" }), json!({})),
+        ("rush", "Rush", json!({ "type": "Checkbox" }), json!({})),
+        ("tier", "Tier", json!({ "type": "Text" }), json!({ "is_hidden": true, "default_value": "Gold" })),
+    ].into_iter().enumerate() {
+        let mut body = json!({ "name": label, "code": code });
+        body.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+        let attribute = u.create("root", "attribute", body).await;
+        let mut body = json!({ "product_class_id": class, "attribute_id": attribute, "sort_order": order + 1 });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        u.create("root", "class_attribute", body).await;
+    }
+    let product = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.seat), None).await["product_id"].as_str().unwrap().to_string();
+    u.ok("root", "PATCH", &format!("records/product/{product}"), Some(json!({ "product_class_id": class }))).await;
+    (s, product)
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_line_holds_the_attributes_of_its_product(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, product) = laptop(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let line = |attributes: Value| json!({ "pricebook_entry_id": s.seat, "quantity": 1, "attributes": attributes });
+    // Умолчания; обязательного нет — черновик сохраняется, но не уходит.
+    let saved = u.ok("root", "POST", &path, Some(json!({ "lines": [line(json!({ "seats": "2,50" }))] }))).await;
+    assert_eq!(saved["lines"][0]["attributes"], json!({ "ram": "16", "seats": 2.5, "tier": "Gold" }));
+    assert_eq!((&saved["lines"][0]["configuration_error"], &saved["quote"]["configuration_problems"]), (&json!("Enter Color"), &json!(1)));
+    let shown = saved["classes"][&product].as_array().unwrap();
+    assert_eq!(shown.iter().map(|a| a["code"].as_str().unwrap()).collect::<Vec<_>>(), ["ram", "color", "seats", "rush"]);
+    assert_eq!((&shown[0]["values"], &shown[0]["default"], &shown[0]["required"]), (&json!(["16", "32"]), &json!("16"), &json!(true)));
+    let sent = || Some(json!({ "quote": { "status": "Sent" } }));
+    let text = refusal(&u, "root", "POST", &path, sent(), "validation_failed").await;
+    assert!(text.contains("not complete"), "{text}");
+
+    let id = saved["line_ids"][0].as_str().unwrap().to_string();
+    let record = format!("records/quote_line/{id}");
+    // Правка дополняет; регистр не важен; негодное названо по полю.
+    u.ok("root", "PATCH", &record, Some(json!({ "attributes": { "color": "blue", "rush": "yes", "seats": null } }))).await;
+    let now = u.ok("root", "GET", &record, None).await;
+    assert_eq!(now["attributes"], json!({ "ram": "16", "tier": "Gold", "color": "Blue", "rush": true }));
+    assert_eq!((&now["configuration_error"], &now["problem_count"]), (&Value::Null, &json!(0)));
+    for (attributes, field) in [
+        (json!({ "ram": "64" }), "attr.ram"), (json!({ "seats": "many" }), "attr.seats"), (json!({ "size": 1 }), "attr.size"),
+        (json!({ "tier": "Silver" }), "attr.tier"), (json!([1]), "attributes"),
+    ] {
+        let (_, answer) = u.call("root", "PATCH", &record, Some(json!({ "attributes": attributes }))).await;
+        assert_eq!(answer["error"]["field"], field, "{answer}");
+    }
+    // Значение убрали из класса: в строке оно остаётся, выбрать его заново нельзя.
+    u.ok("root", "PATCH", &record, Some(json!({ "attributes": { "ram": "32" } }))).await;
+    let overrides = json!({ "ram": { "values": ["16"], "default": "16" }, "color": { "required": false } });
+    u.ok("root", "PATCH", &format!("records/product/{product}"), Some(json!({ "attribute_overrides": overrides }))).await;
+    u.ok("root", "PATCH", &record, Some(json!({ "attributes": { "color": null }, "quantity": 2 }))).await;
+    let now = u.ok("root", "GET", &record, None).await;
+    assert_eq!((&now["attributes"]["ram"], &now["configuration_error"]), (&json!("32"), &Value::Null));
+    let list = u.ok("root", "GET", &format!("products/{product}/attributes"), None).await;
+    let ram = &list["attributes"][0];
+    assert_eq!((&ram["values"], &ram["class"]["values"], list["attributes"].as_array().unwrap().len()), (&json!(["16"]), &json!(["16", "32"]), 5));
+
+    // Копия дословна, даже с тем, чего уже не выбрать.
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let copied = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+    assert_eq!(copied["lines"][0]["attributes"], now["attributes"]);
+    // Сменили продукт на простой: атрибутов у него нет.
+    u.ok("root", "PATCH", &record, Some(json!({ "pricebook_entry_id": s.setup }))).await;
+    assert_eq!(u.ok("root", "GET", &record, None).await["attributes"], json!({}));
+    u.ok("root", "POST", &path, sent()).await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_catalog_refuses_a_wrong_attribute(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (_, product) = laptop(&u).await;
+    let attributes = u.ok("root", "GET", "records/attribute", None).await;
+    let id = |code: &str| attributes["records"].as_array().unwrap().iter().find(|a| a["code"] == code).unwrap()["id"].as_str().unwrap().to_string();
+    let field = |method: &'static str, path: String, body: Value| {
+        let u = &u;
+        async move {
+            let (status, answer) = u.call("root", method, &path, Some(body)).await;
+            assert!(status.is_client_error(), "{path}: {answer}");
+            answer["error"]["field"].as_str().unwrap_or("").to_string()
+        }
+    };
+    let new = |body: Value| field("POST", "records/attribute".into(), body);
+    assert_eq!(new(json!({ "name": "A", "code": "Bad Code", "type": "Text" })).await, "code");
+    assert_eq!(new(json!({ "name": "A", "code": "empty", "type": "List" })).await, "options");
+    let ram = format!("records/attribute/{}", id("ram"));
+    assert_eq!(field("PATCH", ram.clone(), json!({ "type": "Text" })).await, "type");
+    assert_eq!(field("PATCH", ram.clone(), json!({ "code": "memory" })).await, "code");
+    let text = refusal(&u, "root", "DELETE", &ram, None, "validation_failed").await;
+    assert!(text.contains("product class \"Laptop\""), "{text}");
+
+    let classes = u.ok("root", "GET", "records/class_attribute", None).await;
+    let of = |code: &str| classes["records"].as_array().unwrap().iter().find(|a| a["attribute_id"] == id(code)).unwrap()["id"].as_str().unwrap().to_string();
+    let (ram, seats) = (format!("records/class_attribute/{}", of("ram")), format!("records/class_attribute/{}", of("seats")));
+    assert_eq!(field("PATCH", ram.clone(), json!({ "allowed_values": "128" })).await, "allowed_values");
+    assert_eq!(field("PATCH", ram, json!({ "default_value": "64" })).await, "default_value");
+    assert_eq!(field("PATCH", seats, json!({ "default_value": "many" })).await, "default_value");
+    let product = format!("records/product/{product}");
+    for wrong in [json!({ "size": {} }), json!({ "ram": { "values": ["64"] } }), json!({ "ram": { "values": ["32"], "default": "16" } }),
+        json!({ "ram": { "required": "yes" } }), json!({ "ram": { "color": 1 } }), json!({ "ram": 5 })] {
+        assert_eq!(field("PATCH", product.clone(), json!({ "attribute_overrides": wrong })).await, "attribute_overrides");
+    }
+}
+
+/// `attr.*` — обычное поле: таблица и условие правила цены, формула, проверка, список, права.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_attribute_is_a_field_for_rules_and_lists(db: PgPool) {
+    let u = Users::new(&db, &["root", "sam"]).await;
+    let (s, _) = laptop(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let line = |ram: &str, seats: Value| json!({ "pricebook_entry_id": s.seat, "quantity": 1, "attributes": { "ram": ram, "color": "Red", "seats": seats } });
+    let saved = u.ok("root", "POST", &path, Some(json!({ "lines": [line("16", json!(3)), line("32", Value::Null)] }))).await;
+    let id = saved["line_ids"][0].as_str().unwrap().to_string();
+    let prices = |answer: &Value| answer["lines"].as_array().unwrap().iter().map(|l| l["unit_price"].as_f64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(prices(&saved), [1000.0, 1000.0]);
+
+    let table = json!({ "kind": "table", "keys": ["attr.ram"] });
+    add_price_rule(&u, "Memory", json!({ "effect": "markup_amount", "value": table, "rows": [{ "keys": ["32"], "value": 200 }] })).await;
+    let seats = json!({ "conditions": [{ "field": "attr.seats", "op": "gt", "value": "2" }] });
+    let formula = json!({ "kind": "formula", "expression": "IF(attr.color = 'Red', attr.seats * 10, NULL)" });
+    add_price_rule(&u, "Seats", json!({ "effect": "markup_amount", "condition": seats, "value": formula })).await;
+    let wrong = price_rule("Bad", json!({ "value": table, "rows": [{ "keys": ["128"], "value": 1 }] }));
+    u.refused("root", "POST", "price-rules", Some(wrong), "validation_failed").await;
+    let wrong = price_rule("Bad", json!({ "condition": { "conditions": [{ "field": "attr.size", "op": "eq", "value": "1" }] } }));
+    u.refused("root", "POST", "price-rules", Some(wrong), "unknown_field").await;
+    // Атрибут читают правила — его правка пересчитывает квоту.
+    let answer = u.ok("root", "POST", &path, Some(json!({ "lines": [{ "id": id, "attributes": { "seats": 4 } }] }))).await;
+    assert_eq!(prices(&answer), [1040.0, 1200.0]);
+
+    // Удалить названный правилом атрибут нельзя, даже если в классах его больше нет.
+    let of = |list: &Value, key: &str, value: &str| list["records"].as_array().unwrap().iter().find(|a| a[key] == value).unwrap()["id"].as_str().unwrap().to_string();
+    let seats = of(&u.ok("root", "GET", "records/attribute", None).await, "code", "seats");
+    let link = of(&u.ok("root", "GET", "records/class_attribute", None).await, "attribute_id", &seats);
+    u.ok("root", "DELETE", &format!("records/class_attribute/{link}"), None).await;
+    let text = refusal(&u, "root", "DELETE", &format!("records/attribute/{seats}"), None, "validation_failed").await;
+    assert!(text.contains("price rule \"Seats\""), "{text}");
+
+    // Список: отбор, порядок, колонка. Поле-формула и правило проверки.
+    add_formula(&u, "quote_line", "memory", "text", "\"RAM \" & attr.ram").await;
+    let filter = json!({ "conditions": [{ "field": "attr.ram", "op": "in", "value": ["32"] }] }).to_string();
+    let query: String = filter.bytes().map(|b| format!("%{b:02X}")).collect();
+    let list = u.ok("root", "GET", &format!("records/quote_line?filter={query}&sort=-attr.ram&include=attr.ram,attr.rush"), None).await;
+    let found = list["records"].as_array().unwrap();
+    assert_eq!((found.len(), &found[0]["attr.ram"], &found[0]["attr.rush"], &found[0]["memory"]),
+        (1, &json!("32"), &json!(false), &json!("RAM 32")));
+    add_rule(&u, "quote_line", "No rush", json!([{ "field": "attr.rush", "op": "eq", "value": true }]), "No rush", None).await;
+    let rush = Some(json!({ "attributes": { "rush": true } }));
+    u.refused("root", "PATCH", &format!("records/quote_line/{id}"), rush, "validation_failed").await;
+    let describe = u.ok("root", "GET", "objects/quote_line", None).await;
+    let ram = describe["attributes"].as_array().unwrap().iter().find(|f| f["name"] == "attr.ram").unwrap();
+    assert_eq!((&ram["type"], ram["picklist_values"].as_array().unwrap().len()), (&json!("picklist"), 3));
+
+    // Кому закрыто поле `attributes`, тому неизвестен и любой атрибут.
+    let role = u.give_role("sam", "Seller", json!({ "opportunity": full(), "quote": full(), "quote_line": full() })).await;
+    set_fields(&u, &role, "quote_line", json!({ "attributes": "none" })).await;
+    u.refused("sam", "GET", &format!("records/quote_line?filter={query}"), None, "unknown_field").await;
+    assert!(u.ok("sam", "GET", "objects/quote_line", None).await.get("attributes").is_none());
+    assert_eq!(u.ok("sam", "GET", &format!("quotes/{quote}/lines"), None).await["classes"], json!({}));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_subscription_keeps_its_attributes(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, product) = laptop(&u).await;
+    let mut line = year(&s.seat, 1);
+    line["attributes"] = json!({ "color": "Red" });
+    let id = sell(&u, &s.deal, line).await;
+    let bought = json!({ "ram": "16", "color": "Red", "tier": "Gold" });
+    assert_eq!(u.ok("root", "GET", &format!("records/subscription/{id}"), None).await["attributes"], bought);
+    // Класс с тех пор изменился: нетронутая строка подписку не меняет и ничего не требует.
+    u.ok("root", "PATCH", &format!("records/product/{product}"), Some(json!({ "attribute_overrides": { "seats": { "required": true, "default": 1 } } }))).await;
+    let (quote, line) = about(&u, &id, "change", json!("2027-08-08")).await;
+    assert_eq!((change(&line), &line["attributes"], &line["configuration_error"]), ("No change: 1.0 x 1000.0 = 0.0".into(), &bought, &Value::Null));
+    // Другой атрибут — новые условия: прежнее отменяется, новое по нынешнему прайсу. До конца 146 дней.
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.seat), Some(json!({ "unit_price": 1100 }))).await;
+    let changed = accept_with(&u, &quote, json!([{ "id": line["id"], "attributes": { "ram": "32", "seats": 1 } }])).await;
+    assert_eq!(change(&changed["lines"][0]), "New terms: 1.0 x 1100.0 = 40.0");
+    let now = u.ok("root", "GET", &format!("records/subscription/{id}"), None).await;
+    assert_eq!((&now["attributes"]["ram"], &now["version"]), (&json!("32"), &json!(2)));
+    let (_, renewed) = about(&u, &id, "renew", Value::Null).await;
+    assert_eq!((&renewed["change_type"], &renewed["attributes"]), (&json!("Renewal"), &now["attributes"]));
 }

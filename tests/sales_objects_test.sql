@@ -33,7 +33,7 @@ LANGUAGE sql AS $$
                     AND column_name NOT IN ('last_viewed_date', 'last_referenced_date')) f
         ON f.column_name = a.attname
      WHERE a.attname IS NULL OR f.column_name IS NULL
-        OR (NOT f.is_system AND f.type <> 'checkbox' AND a.attnotnull
+        OR (NOT f.is_system AND f.type NOT IN ('checkbox', 'attributes') AND a.attnotnull
             AND NOT f.is_required AND NOT EXISTS (
                 SELECT 1 FROM crm.rollup ru WHERE ru.object_rel = p_object AND ru.column_name = f.column_name))
         OR (NOT f.is_system AND f.is_required AND NOT a.attnotnull)

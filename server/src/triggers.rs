@@ -245,6 +245,11 @@ impl Run {
         Ok(access)
     }
 
+    /// Сохраняет ли с этим доступом триггер или сама CRM, а не пользователь.
+    pub fn is_system(&self, access: &Access) -> bool {
+        self.system.as_ref().is_some_and(|system| std::ptr::eq(Arc::as_ptr(system), access))
+    }
+
     /// Текст ошибки вложенной операции без скрытых от пользователя запуска подробностей.
     /// Вынесено из рекурсивного `call`, чтобы его будущее не росло в стеке.
     async fn generic_for_user(&mut self, conn: &mut PgConnection, object: String, e: ApiError) -> Result<ApiError, ApiError> {

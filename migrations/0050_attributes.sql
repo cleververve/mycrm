@@ -1,0 +1,472 @@
+-- 0050_attributes.sql
+-- Классы и атрибуты продуктов (MC-34, docs/attributes.md). Номера 0048 и 0049 оставлены представлению kanban.
+
+-- ---------------------------------------------------------------------------
+-- Объекты
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE crm.attribute () INHERITS (crm.sobject);
+SELECT crm.register_object('crm.attribute', '0AT', 'Attribute');
+SELECT crm.add_field('crm.attribute', 'code',        'text',     'Code', p_required => true, p_length => 40);
+SELECT crm.add_field('crm.attribute', 'type',        'picklist', 'Type', p_required => true);
+SELECT crm.add_field('crm.attribute', 'options',     'textarea', 'Values (one per line)');
+SELECT crm.add_field('crm.attribute', 'description', 'textarea', 'Description');
+SELECT crm.set_picklist_values('crm.attribute', 'type', ARRAY['Text', 'Number', 'Checkbox', 'Date', 'List']);
+CREATE UNIQUE INDEX attribute_code_key ON crm.attribute (code) WHERE NOT is_deleted;
+COMMENT ON TABLE crm.attribute IS 'Attribute — то, что выбирают при продаже продукта; правила видят его как attr.<code>.';
+
+CREATE TABLE crm.product_class () INHERITS (crm.sobject);
+SELECT crm.register_object('crm.product_class', '0PC', 'Product Class');
+SELECT crm.add_field('crm.product_class', 'description', 'textarea', 'Description');
+COMMENT ON TABLE crm.product_class IS 'Product Class — набор атрибутов для похожих продуктов.';
+
+CREATE TABLE crm.class_attribute () INHERITS (crm.sobject);
+SELECT crm.register_object('crm.class_attribute', '0CA', 'Class Attribute', 'CA-{000000}');
+SELECT crm.add_field('crm.class_attribute', 'product_class_id', 'masterdetail', 'Product Class', p_parent => 'crm.product_class');
+SELECT crm.add_field('crm.class_attribute', 'attribute_id',   'lookup',   'Attribute', p_required => true, p_parent => 'crm.attribute');
+SELECT crm.add_field('crm.class_attribute', 'sort_order',     'integer',  'Order');
+SELECT crm.add_field('crm.class_attribute', 'is_required',    'checkbox', 'Required');
+SELECT crm.add_field('crm.class_attribute', 'default_value',  'text',     'Default Value');
+SELECT crm.add_field('crm.class_attribute', 'allowed_values', 'textarea', 'Allowed Values (one per line)');
+SELECT crm.add_field('crm.class_attribute', 'is_read_only',   'checkbox', 'Read Only');
+SELECT crm.add_field('crm.class_attribute', 'is_hidden',      'checkbox', 'Hidden');
+CREATE UNIQUE INDEX class_attribute_key ON crm.class_attribute (product_class_id, attribute_id) WHERE NOT is_deleted;
+COMMENT ON TABLE crm.class_attribute IS 'Class Attribute — атрибут в классе: порядок, умолчание, разрешённые значения.';
+
+-- ---------------------------------------------------------------------------
+-- Поле с набором значений атрибутов. В менеджере объектов такого не завести.
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE crm.field
+    DROP CONSTRAINT field_type_check,
+    ADD CONSTRAINT field_type_check CHECK (type IN (
+        'id', 'autonumber', 'text', 'textarea', 'integer', 'decimal', 'checkbox',
+        'date', 'datetime', 'picklist', 'multipicklist', 'lookup', 'masterdetail', 'attributes'));
+
+CREATE FUNCTION crm.add_attributes_field(p_object regclass, p_column text, p_label text) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE format('ALTER TABLE %s ADD COLUMN %I jsonb NOT NULL DEFAULT ''{}'' CONSTRAINT %I CHECK (jsonb_typeof(%2$I) = ''object'')',
+                   p_object, p_column, (SELECT relname FROM pg_class WHERE oid = p_object) || '_' || p_column || '_check');
+    INSERT INTO crm.field (object_rel, column_name, label, type) VALUES (p_object, p_column, p_label, 'attributes');
+    PERFORM crm.refresh_object_view(p_object);
+END;
+$$;
+
+SELECT crm.add_field('crm.product', 'product_class_id', 'lookup', 'Product Class', p_parent => 'crm.product_class');
+SELECT crm.add_attributes_field('crm.product', 'attribute_overrides', 'Attribute Exceptions');
+SELECT crm.add_attributes_field('crm.quote_line', 'attributes', 'Attributes');
+SELECT crm.add_attributes_field('crm.subscription', 'attributes', 'Attributes');
+
+-- ---------------------------------------------------------------------------
+-- Значения
+-- ---------------------------------------------------------------------------
+
+-- Непустые строки текста, каждая один раз, в прежнем порядке.
+CREATE FUNCTION crm.text_lines(p_text text) RETURNS text[]
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT coalesce(array_agg(line ORDER BY n), '{}')
+      FROM (SELECT btrim(l, E' \t\r') AS line, min(n) AS n
+              FROM string_to_table(p_text, E'\n') WITH ORDINALITY AS x (l, n) GROUP BY 1) y
+     WHERE line <> ''
+$$;
+
+-- Значение в том виде, в котором его хранит строка квоты; негодное — NULL. Чисел длиннее 15 цифр JSON клиента не передал бы
+-- точно.
+CREATE FUNCTION crm.attribute_value(p_type text, p_options text[], p_value jsonb) RETURNS jsonb
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE
+        WHEN jsonb_typeof(p_value) NOT IN ('string', 'number', 'boolean') THEN NULL
+        WHEN p_type = 'Text' THEN CASE WHEN char_length(v) <= 255 THEN to_jsonb(v) END
+        WHEN p_type = 'Number' THEN
+            CASE WHEN v ~ '^[+-]?(\d+([.,]\d*)?|[.,]\d+)$' AND char_length(regexp_replace(v, '\D', '', 'g')) <= 15
+                 THEN to_jsonb(trim_scale(replace(v, ',', '.')::numeric)) END
+        WHEN p_type = 'Checkbox' THEN
+            CASE WHEN lower(v) IN ('true', 'yes', '1') THEN 'true'::jsonb WHEN lower(v) IN ('false', 'no', '0') THEN 'false'::jsonb END
+        WHEN p_type = 'Date' THEN CASE WHEN v ~ '^\d{4}-\d\d-\d\d$' AND pg_input_is_valid(v, 'date') THEN to_jsonb(v) END
+        WHEN p_type = 'List' THEN (SELECT to_jsonb(o) FROM unnest(p_options) o WHERE lower(o) = lower(v) ORDER BY o <> v LIMIT 1)
+        END
+      FROM (SELECT btrim(p_value #>> '{}') AS v) x
+$$;
+
+-- Атрибуты продукта: что задал класс и что изменил сам продукт. Умолчание, которого больше нет среди значений, не
+-- действует.
+CREATE FUNCTION crm.product_attributes(p_product text)
+RETURNS TABLE (code text, label text, type text, options text[], default_value jsonb, required boolean, read_only boolean,
+               hidden boolean, sort_order bigint, class_options text[], class_default jsonb, class_required boolean,
+               class_read_only boolean, class_hidden boolean)
+LANGUAGE sql STABLE AS $$
+    SELECT a.code, a.name, a.type, o.own, crm.attribute_value(a.type, o.own, coalesce(x.item -> 'default', to_jsonb(c.default_value))),
+           coalesce((x.item ->> 'required')::boolean, c.is_required), coalesce((x.item ->> 'read_only')::boolean, c.is_read_only),
+           coalesce((x.item ->> 'hidden')::boolean, c.is_hidden), row_number() OVER (ORDER BY c.sort_order NULLS LAST, c.name),
+           k.class, crm.attribute_value(a.type, k.class, to_jsonb(c.default_value)), c.is_required, c.is_read_only, c.is_hidden
+      FROM crm.product p
+      JOIN crm.product_class pc ON pc.id = p.product_class_id AND NOT pc.is_deleted
+      JOIN crm.class_attribute c ON c.product_class_id = pc.id AND NOT c.is_deleted
+      JOIN crm.attribute a ON a.id = c.attribute_id AND NOT a.is_deleted
+     CROSS JOIN LATERAL (SELECT p.attribute_overrides -> a.code) AS x (item)
+     CROSS JOIN LATERAL (
+           SELECT CASE WHEN a.type = 'List' THEN ARRAY(
+                      SELECT v FROM unnest(crm.text_lines(a.options)) WITH ORDINALITY AS u (v, n)
+                       WHERE c.allowed_values IS NULL OR btrim(c.allowed_values) = '' OR v = ANY (crm.text_lines(c.allowed_values))
+                       ORDER BY n) END) AS k (class)
+     CROSS JOIN LATERAL (
+           SELECT CASE WHEN x.item -> 'values' IS NULL OR k.class IS NULL THEN k.class
+                       ELSE ARRAY(SELECT v FROM unnest(k.class) WITH ORDINALITY AS u (v, n) WHERE x.item -> 'values' ? v ORDER BY n)
+                       END) AS o (own)
+     WHERE p.id = p_product
+     ORDER BY 9
+$$;
+
+-- Атрибуты строки квоты перед записью. p_old — что в ней лежит, p_new — что должно лечь, p_sent — что прислал пользователь
+-- (триггеру можно больше), p_fresh — строка новая или ей сменили продукт, p_fill — подставить умолчания.
+CREATE FUNCTION crm.settle_attributes(p_product text, p_old jsonb, p_new jsonb, p_sent jsonb, p_fresh boolean, p_fill boolean)
+RETURNS TABLE (attributes jsonb, missing text[], wrong text, message text)
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_code  text;
+    v_value jsonb;
+    v_ready jsonb;
+    v_types jsonb;
+    d       record;
+BEGIN
+    attributes := '{}';
+    missing := '{}';
+    SELECT coalesce(jsonb_object_agg(x.code, to_jsonb(x)), '{}') INTO v_types FROM crm.product_attributes(p_product) x;
+    FOR v_code, v_value IN SELECT * FROM jsonb_each(p_new) LOOP
+        CONTINUE WHEN v_value = 'null' OR v_value = '""';
+        IF NOT p_fresh AND v_value = p_old -> v_code THEN
+            attributes := attributes || jsonb_build_object(v_code, v_value);
+            CONTINUE;
+        END IF;
+        SELECT * INTO d FROM jsonb_to_record(v_types -> v_code)
+            AS (label text, type text, options text[], default_value jsonb, read_only boolean, hidden boolean);
+        v_ready := crm.attribute_value(d.type, d.options, v_value);
+        IF v_ready IS NULL THEN
+            -- Осталось от прежнего продукта.
+            CONTINUE WHEN p_fresh AND v_value = p_old -> v_code AND NOT coalesce(p_sent ? v_code, false);
+            wrong := v_code;
+            message := CASE WHEN d.type IS NULL THEN format('this product has no attribute "%s"', v_code)
+                            ELSE format('%s of %s is not allowed', v_value, d.label) END;
+            RETURN NEXT;
+            RETURN;
+        END IF;
+        IF (d.read_only OR d.hidden) AND p_sent ? v_code
+           AND v_ready IS DISTINCT FROM (CASE WHEN p_fresh THEN d.default_value ELSE p_old -> v_code END) THEN
+            wrong := v_code;
+            message := format('%s is read-only', d.label);
+            RETURN NEXT;
+            RETURN;
+        END IF;
+        attributes := attributes || jsonb_build_object(v_code, v_ready);
+    END LOOP;
+    FOR d IN SELECT * FROM crm.product_attributes(p_product) x LOOP
+        -- Умолчание убрали нарочно: в запросе пустое значение.
+        IF p_fill AND d.default_value IS NOT NULL AND NOT p_new ? d.code THEN
+            attributes := attributes || jsonb_build_object(d.code, d.default_value);
+        END IF;
+        IF d.required AND NOT d.hidden AND NOT attributes ? d.code THEN
+            missing := missing || d.label;
+        END IF;
+    END LOOP;
+    RETURN NEXT;
+END;
+$$;
+
+-- Значение атрибута колонкой: attr.<code> в условиях, таблицах, списках и формулах (server/src/source.rs, formula.rs).
+CREATE FUNCTION crm.attr_text(p_values jsonb, p_code text) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$ SELECT p_values ->> p_code $$;
+CREATE FUNCTION crm.attr_number(p_values jsonb, p_code text) RETURNS numeric
+LANGUAGE sql IMMUTABLE AS $$ SELECT CASE WHEN jsonb_typeof(p_values -> p_code) = 'number' THEN (p_values ->> p_code)::numeric END $$;
+CREATE FUNCTION crm.attr_flag(p_values jsonb, p_code text) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$ SELECT coalesce(p_values -> p_code = 'true', false) $$;
+CREATE FUNCTION crm.attr_date(p_values jsonb, p_code text) RETURNS date
+LANGUAGE sql STABLE AS $$ SELECT CASE WHEN pg_input_is_valid(p_values ->> p_code, 'date') THEN (p_values ->> p_code)::date END $$;
+
+-- ---------------------------------------------------------------------------
+-- Что нельзя сохранить в самих объектах
+-- ---------------------------------------------------------------------------
+
+-- Кто называет attr.<code>.
+CREATE FUNCTION crm.attribute_users(p_code text) RETURNS text[]
+LANGUAGE sql STABLE AS $$
+    SELECT coalesce(array_agg(u.name ORDER BY u.name), '{}')
+      FROM (SELECT format('price rule "%s"', label) AS name, condition::text || value::text AS body FROM crm.price_rule
+            UNION ALL SELECT format('price procedure "%s"', label), condition::text || steps::text FROM crm.price_procedure
+            UNION ALL SELECT format('validation rule "%s"', label), condition::text FROM crm.validation_rule
+            UNION ALL SELECT format('approval process "%s"', label), condition::text || levels::text FROM crm.approval_process
+            UNION ALL SELECT format('formula field "%s"', f.label), x.expression
+                        FROM crm.formula x JOIN crm.field f ON f.object_rel = x.object_rel AND f.column_name = x.column_name
+            UNION ALL SELECT CASE WHEN v.owner_id IS NULL THEN format('list view "%s"', v.label) ELSE 'a personal list view' END,
+                             to_jsonb(v)::text FROM crm.list_view v) u
+     WHERE u.body ~ ('\mattr\.' || p_code || '\M')
+$$;
+
+CREATE FUNCTION crm.tg_attribute() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_users text[];
+BEGIN
+    IF TG_OP = 'UPDATE' AND (NEW.code <> OLD.code OR NEW.type <> OLD.type) THEN
+        RAISE EXCEPTION 'the code and the type of an attribute cannot be changed'
+            USING COLUMN = CASE WHEN NEW.code <> OLD.code THEN 'code' ELSE 'type' END, HINT = 'validation_failed';
+    END IF;
+    IF NEW.code !~ '^[a-z][a-z0-9_]*$' THEN
+        RAISE EXCEPTION 'use lowercase latin letters, digits and underscores, starting with a letter'
+            USING COLUMN = 'code', HINT = 'validation_failed';
+    END IF;
+    IF NEW.type = 'List' AND cardinality(crm.text_lines(NEW.options)) = 0 THEN
+        RAISE EXCEPTION 'enter the values, one per line' USING COLUMN = 'options', HINT = 'validation_failed';
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.is_deleted AND NOT OLD.is_deleted THEN
+        SELECT array_agg(format('product class "%s"', p.name) ORDER BY p.name) INTO v_users
+          FROM crm.class_attribute c JOIN crm.product_class p ON p.id = c.product_class_id
+         WHERE c.attribute_id = NEW.id AND NOT c.is_deleted;
+        v_users := v_users || crm.attribute_users(NEW.code);
+        IF cardinality(v_users) > 0 THEN
+            RAISE EXCEPTION 'attribute "%" is used by %', NEW.name, array_to_string(v_users[:5], ', ') USING HINT = 'validation_failed';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER attribute_check BEFORE INSERT OR UPDATE ON crm.attribute FOR EACH ROW EXECUTE FUNCTION crm.tg_attribute();
+
+CREATE FUNCTION crm.tg_class_attribute() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    a         crm.attribute;
+    v_options text[];
+    v_wrong   text;
+BEGIN
+    SELECT * INTO a FROM crm.attribute WHERE id = NEW.attribute_id;
+    IF TG_OP = 'UPDATE' AND NEW.attribute_id <> OLD.attribute_id THEN
+        RAISE EXCEPTION 'choose another attribute in a new record' USING COLUMN = 'attribute_id', HINT = 'validation_failed';
+    END IF;
+    IF NOT FOUND OR NEW.is_deleted THEN
+        RETURN NEW;
+    END IF;
+    IF a.type = 'List' THEN
+        v_options := crm.text_lines(a.options);
+        SELECT v INTO v_wrong FROM unnest(crm.text_lines(NEW.allowed_values)) v WHERE v <> ALL (v_options) LIMIT 1;
+        IF v_wrong IS NOT NULL THEN
+            RAISE EXCEPTION '"%" is not a value of %', v_wrong, a.name USING COLUMN = 'allowed_values', HINT = 'validation_failed';
+        END IF;
+        IF cardinality(crm.text_lines(NEW.allowed_values)) > 0 THEN
+            v_options := crm.text_lines(NEW.allowed_values);
+        END IF;
+    ELSIF cardinality(crm.text_lines(NEW.allowed_values)) > 0 THEN
+        RAISE EXCEPTION 'only a list has allowed values' USING COLUMN = 'allowed_values', HINT = 'validation_failed';
+    END IF;
+    IF btrim(NEW.default_value) <> '' AND crm.attribute_value(a.type, v_options, to_jsonb(NEW.default_value)) IS NULL THEN
+        RAISE EXCEPTION '"%" is not allowed here', NEW.default_value USING COLUMN = 'default_value', HINT = 'validation_failed';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER class_attribute_check BEFORE INSERT OR UPDATE ON crm.class_attribute
+    FOR EACH ROW EXECUTE FUNCTION crm.tg_class_attribute();
+
+-- Исключения продукта — после записи: класс уже новый. Чего в новом классе нет, уходит.
+CREATE FUNCTION crm.tg_product_overrides() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_code  text;
+    v_item  jsonb;
+    v_key   text;
+    v_value jsonb;
+    d       record;
+BEGIN
+    IF NEW.attribute_overrides = '{}' THEN
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.product_class_id IS DISTINCT FROM OLD.product_class_id
+       AND NEW.attribute_overrides = OLD.attribute_overrides THEN
+        NEW.attribute_overrides := '{}';
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.attribute_overrides = OLD.attribute_overrides THEN
+        RETURN NEW;
+    END IF;
+    FOR v_code, v_item IN SELECT * FROM jsonb_each(NEW.attribute_overrides) LOOP
+        SELECT a.name, a.type, CASE WHEN a.type = 'List' THEN
+                   CASE WHEN cardinality(crm.text_lines(c.allowed_values)) > 0 THEN crm.text_lines(c.allowed_values)
+                        ELSE crm.text_lines(a.options) END END AS options
+          INTO d
+          FROM crm.class_attribute c JOIN crm.attribute a ON a.id = c.attribute_id AND NOT a.is_deleted
+         WHERE c.product_class_id = NEW.product_class_id AND NOT c.is_deleted AND a.code = v_code;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'the class of this product has no attribute "%"', v_code
+                USING COLUMN = 'attribute_overrides', HINT = 'validation_failed';
+        ELSIF jsonb_typeof(v_item) <> 'object' THEN
+            RAISE EXCEPTION 'the exception of "%" must be an object', v_code USING COLUMN = 'attribute_overrides', HINT = 'validation_failed';
+        END IF;
+        IF v_item ? 'values' THEN
+            IF jsonb_typeof(v_item -> 'values') <> 'array' OR d.options IS NULL OR v_item -> 'values' = '[]'
+               OR NOT v_item -> 'values' <@ to_jsonb(d.options) THEN
+                RAISE EXCEPTION 'choose the values of % among those of its class', d.name
+                    USING COLUMN = 'attribute_overrides', HINT = 'validation_failed';
+            END IF;
+            d.options := ARRAY(SELECT jsonb_array_elements_text(v_item -> 'values'));
+        END IF;
+        FOR v_key, v_value IN SELECT * FROM jsonb_each(v_item) LOOP
+            IF v_key = 'default' THEN
+                -- null — умолчания класса у продукта нет.
+                IF v_value <> 'null' AND crm.attribute_value(d.type, d.options, v_value) IS NULL THEN
+                    RAISE EXCEPTION '% of % is not allowed', v_value, d.name USING COLUMN = 'attribute_overrides', HINT = 'validation_failed';
+                END IF;
+            ELSIF v_key IN ('required', 'read_only', 'hidden') THEN
+                IF jsonb_typeof(v_value) <> 'boolean' THEN
+                    RAISE EXCEPTION '"%" of % must be true or false', v_key, d.name
+                        USING COLUMN = 'attribute_overrides', HINT = 'validation_failed';
+                END IF;
+            ELSIF v_key <> 'values' THEN
+                RAISE EXCEPTION 'unknown setting "%" of %', v_key, d.name USING COLUMN = 'attribute_overrides', HINT = 'validation_failed';
+            END IF;
+        END LOOP;
+    END LOOP;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER product_overrides BEFORE INSERT OR UPDATE ON crm.product
+    FOR EACH ROW EXECUTE FUNCTION crm.tg_product_overrides();
+
+-- ---------------------------------------------------------------------------
+-- Чего строке не хватает
+-- ---------------------------------------------------------------------------
+
+SELECT crm.add_field('crm.quote_line', 'configuration_error', 'textarea', 'Configuration Problem');
+SELECT crm.add_field('crm.quote_line', 'problem_count', 'integer', 'Configuration Problems');
+SET LOCAL crm.system_update = 'on';
+SELECT crm.add_rollup('crm.quote', 'configuration_problems', 'Configuration Problems', 'crm.quote_line', 'sum', 'problem_count');
+SET LOCAL crm.system_update = 'off';
+
+INSERT INTO crm.validation_rule (object_rel, label, is_active, condition, message, error_field) VALUES
+    ('crm.quote', 'An incomplete quote cannot be sent', true,
+     '{"logic": "and", "conditions": [
+         {"field": "status", "op": "changed"},
+         {"field": "status", "op": "not_in", "value": ["Draft", "Rejected"]},
+         {"field": "configuration_problems", "op": "gt", "value": "0"}]}',
+     'Some lines are not complete: open the lines and fill in what is marked.', 'status');
+
+-- ---------------------------------------------------------------------------
+-- Подписка
+-- ---------------------------------------------------------------------------
+
+DROP FUNCTION crm.line_change(crm.subscription, boolean, numeric, numeric, numeric);
+CREATE FUNCTION crm.line_change(
+    s crm.subscription, p_renewal boolean, p_quantity numeric, p_percent numeric, p_amount numeric, p_attributes jsonb)
+RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN s.id IS NULL THEN 'New'
+                WHEN p_renewal THEN CASE WHEN p_quantity = s.quantity AND same THEN 'Renewal' ELSE 'Changed renewal' END
+                WHEN p_quantity = 0 THEN 'Cancellation'
+                WHEN p_quantity > s.quantity THEN 'Increase'
+                WHEN p_quantity < s.quantity THEN 'Decrease'
+                WHEN same THEN 'No change'
+                ELSE 'New terms' END
+      FROM (SELECT ROW(nullif(p_percent, 0), nullif(p_amount, 0), coalesce(p_attributes, '{}'))
+                   IS NOT DISTINCT FROM ROW(nullif(s.discount_percent, 0), nullif(s.discount_amount, 0), s.attributes)) AS x (same)
+$$;
+
+-- 0046 + атрибуты.
+CREATE OR REPLACE FUNCTION crm.accept_quote(p_quote text) RETURNS void
+LANGUAGE plpgsql
+SET crm.system_update = 'on'
+AS $$
+DECLARE
+    q       crm.quote;
+    l       record;
+    s       crm.subscription;
+    v_id    crm.record_id;
+    v_start date;
+    v_end   date;
+    v_wrong text;
+BEGIN
+    SELECT * INTO q FROM crm.quote WHERE id = p_quote FOR NO KEY UPDATE;
+    -- Другая квота могла изменить ту же подписку: по очереди и всегда в одном порядке.
+    PERFORM 1 FROM crm.subscription
+      WHERE id IN (SELECT subscription_id FROM crm.quote_line WHERE quote_id = p_quote AND NOT is_deleted)
+      ORDER BY id FOR NO KEY UPDATE;
+    FOR l IN SELECT x.*, coalesce(p.period_total, x.quantity * x.unit_price) AS exact_total
+               FROM crm.quote_line x LEFT JOIN crm.quote_line_pricing p ON p.line_id = x.id
+              WHERE x.quote_id = p_quote AND NOT x.is_deleted AND x.selling_model <> 'One-time'
+              ORDER BY x.sort_order, x.id
+    LOOP
+        SELECT * INTO s FROM crm.subscription WHERE id = l.subscription_id;
+        SELECT message INTO v_wrong FROM crm.subscription_refusal(s, l.start_date, l.is_renewal, l.prior_version);
+        IF v_wrong IS NOT NULL THEN
+            RAISE EXCEPTION 'line %: %', l.name, v_wrong USING HINT = 'subscription_changed';
+        ELSIF s.version IS DISTINCT FROM l.prior_version THEN
+            RAISE EXCEPTION 'line %: subscription % has changed since the quote was made: update the prices of the quote first',
+                l.name, s.name USING HINT = 'subscription_changed';
+        END IF;
+        IF q.account_id IS NULL THEN
+            RAISE EXCEPTION 'choose the account of the quote: its subscriptions belong to it'
+                USING COLUMN = 'account_id', HINT = 'validation_failed';
+        END IF;
+        IF s.id IS NOT NULL AND NOT l.is_renewal THEN
+            CONTINUE WHEN l.change_type = 'No change';
+            UPDATE crm.subscription
+               SET quantity = l.quantity, unit_price = l.unit_price, period_total = round(l.exact_total, 2),
+                   discount_percent = l.discount_percent, discount_amount = l.discount_amount,
+                   changed_on = l.start_date, version = s.version + 1, pricebook_entry_id = l.pricebook_entry_id,
+                   attributes = l.attributes,
+                   status = CASE WHEN l.quantity = 0 THEN 'Cancelled' ELSE 'Active' END,
+                   cancelled_on = CASE WHEN l.quantity = 0 THEN l.start_date END
+             WHERE id = s.id;
+            v_id := s.id;
+            v_start := l.start_date;
+        ELSE
+            IF s.id IS NOT NULL AND EXISTS (SELECT 1 FROM crm.subscription WHERE renewed_from_id = s.id AND NOT is_deleted) THEN
+                RAISE EXCEPTION 'line %: subscription % is already renewed', l.name, s.name USING HINT = 'subscription_changed';
+            END IF;
+            v_start := coalesce(l.start_date, crm.local_date(now()));
+            v_end := CASE WHEN l.selling_model = 'Term'
+                          THEN coalesce(l.end_date, crm.add_periods(v_start, l.term::integer, l.billing_period) - 1) END;
+            INSERT INTO crm.subscription
+                   (account_id, product_id, status, quantity, unit_price, period_total, currency, selling_model, billing_period,
+                    start_date, end_date, changed_on, list_price, discount_percent, discount_amount, version,
+                    pricebook_entry_id, quote_line_id, renewed_from_id, attributes)
+            VALUES (q.account_id, l.product_id, 'Active', l.quantity, l.unit_price, round(l.exact_total, 2), q.currency,
+                    l.selling_model, l.billing_period, v_start, v_end, v_start, l.list_price, l.discount_percent,
+                    l.discount_amount, 1, l.pricebook_entry_id, l.id, s.id, l.attributes)
+            RETURNING id INTO v_id;
+        END IF;
+        INSERT INTO crm.subscription_change
+               (subscription_id, version, quote_line_id, changed_on, quantity, unit_price, period_total, amount)
+        VALUES (v_id, CASE WHEN s.id IS NULL OR l.is_renewal THEN 1 ELSE s.version + 1 END, l.id, v_start, l.quantity,
+                l.unit_price, l.exact_total, l.total_price);
+    END LOOP;
+    UPDATE crm.quote SET accepted_date = now() WHERE id = p_quote;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Права: каталог — как у продуктов, значения в строке — кому открыта сама строка.
+-- ---------------------------------------------------------------------------
+
+UPDATE crm.field SET is_read_only = true
+ WHERE (object_rel = 'crm.quote_line'::regclass AND column_name IN ('configuration_error', 'problem_count'))
+    OR (object_rel = 'crm.subscription'::regclass AND column_name = 'attributes');
+
+INSERT INTO crm.object_permission (role_id, object_rel, can_read, can_create, can_edit, can_delete, view_all, modify_all)
+SELECT p.role_id, o.rel, p.can_read, p.can_create, p.can_edit, p.can_delete, p.view_all, p.modify_all
+  FROM crm.object_permission p
+ CROSS JOIN (VALUES ('crm.attribute'::regclass), ('crm.product_class'::regclass), ('crm.class_attribute'::regclass)) AS o (rel)
+ WHERE p.object_rel = 'crm.product'::regclass
+ON CONFLICT DO NOTHING;
+
+INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
+SELECT r.id, f.object_rel, f.column_name, NOT f.is_read_only
+  FROM crm.role r CROSS JOIN crm.field f
+ WHERE NOT crm.field_is_open(f)
+   AND (f.object_rel IN ('crm.attribute'::regclass, 'crm.product_class'::regclass, 'crm.class_attribute'::regclass)
+        OR (f.object_rel = 'crm.product'::regclass AND f.column_name IN ('product_class_id', 'attribute_overrides'))
+        OR (f.object_rel = 'crm.quote_line'::regclass AND f.column_name IN ('attributes', 'configuration_error', 'problem_count'))
+        OR (f.object_rel = 'crm.quote'::regclass AND f.column_name = 'configuration_problems')
+        OR (f.object_rel = 'crm.subscription'::regclass AND f.column_name = 'attributes'))
+ON CONFLICT DO NOTHING;

@@ -28,7 +28,7 @@ use crate::rules::ClientTimeZone;
 use crate::source::Source;
 use crate::triggers::Run;
 use crate::values::is_record_id;
-use crate::{AppState, begin_as, formula, price_procedures};
+use crate::{AppState, attributes, begin_as, formula, price_procedures};
 
 /// Строк в таблице одного правила.
 const MAX_ROWS: usize = 20_000;
@@ -632,6 +632,19 @@ impl KeyField {
             }
             return Ok(known);
         }
+        if self.object == attributes::ATTR && self.field.field_type == "picklist" {
+            let found: Vec<(String, String)> = sqlx::query_as(
+                "SELECT w.value, o FROM unnest($1::text[]) AS w (value)
+                   JOIN crm.attribute a ON a.code = $2 AND NOT a.is_deleted
+                  CROSS JOIN LATERAL unnest(crm.text_lines(a.options)) o
+                  WHERE lower(o) = lower(w.value) ORDER BY o = w.value",
+            )
+            .bind(&wanted)
+            .bind(&self.field.name)
+            .fetch_all(conn)
+            .await?;
+            return Ok(found.into_iter().map(|(value, stored)| (value, Ok(stored))).collect());
+        }
         if self.field.field_type == "picklist" {
             let found: Vec<(String, String)> = sqlx::query_as(
                 "SELECT w.value, p.value FROM unnest($1::text[]) AS w (value)
@@ -704,6 +717,15 @@ pub(crate) async fn walk(
     let mut next: Option<ObjectMeta> = None;
     for (index, name) in names.iter().enumerate() {
         let current = next.as_ref().unwrap_or(obj);
+        if *name == attributes::ATTR && attributes::has(current) {
+            if access.field_hidden(&current.name, attributes::FIELD) || index + 2 != names.len() {
+                return Err(unknown());
+            }
+            used.insert((current.name.clone(), attributes::FIELD.to_string()));
+            let values = attributes::values_object(conn).await?;
+            let field = values.field(names[index + 1]).cloned().ok_or_else(unknown)?;
+            return Ok((values.name, field));
+        }
         // «Когда смотрели» у каждого своё, а цена от того, кто её считает, не зависит.
         let own = matches!(*name, "last_viewed_date" | "last_referenced_date");
         let field = current

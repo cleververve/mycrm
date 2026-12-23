@@ -1,0 +1,237 @@
+//! Атрибуты продуктов (MC-34, контракт — `docs/attributes.md`). Значения строки квоты лежат одним JSON; проверяет их и
+//! подставляет умолчания база (`crm.settle_attributes`), вызывает её путь записи ([`crate::batch`]) перед расчётом цены.
+//!
+//! Путь `attr.<code>` подключается как запись за ссылкой: [`ATTR`] ведёт на [`values_object`] — объект, которого нет в базе,
+//! с полем на каждый атрибут. Поэтому атрибуты видят условия, таблицы, согласование и списки ([`crate::source`]).
+
+use axum::Json;
+use axum::extract::{Path, State};
+use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
+
+use crate::access::{Access, Action};
+use crate::auth::CurrentUser;
+use crate::error::ApiError;
+use crate::meta::{FieldMeta, ObjectMeta, load_object};
+use crate::records::require_record;
+use crate::{AppState, begin_as};
+
+/// Поле с набором значений.
+pub const FIELD: &str = "attributes";
+/// Тип таких полей.
+pub const FIELD_TYPE: &str = "attributes";
+/// Первая ступень пути к одному атрибуту.
+pub const ATTR: &str = "attr";
+
+/// Есть ли у объекта атрибуты, то есть путь `attr.*`.
+pub fn has(obj: &ObjectMeta) -> bool {
+    obj.field(FIELD).is_some_and(|f| f.field_type == FIELD_TYPE)
+}
+
+fn field_type(attribute: &str) -> &'static str {
+    match attribute {
+        "Number" => "decimal",
+        "Checkbox" => "checkbox",
+        "Date" => "date",
+        "List" => "picklist",
+        _ => "text",
+    }
+}
+
+/// Выражение SQL: значение атрибута `code` типа `field_type` из колонки `values`. `code` — из реестра атрибутов.
+pub fn value_sql(values: &str, code: &str, field_type: &str) -> String {
+    let function = match field_type {
+        "decimal" => "attr_number",
+        "checkbox" => "attr_flag",
+        "date" => "attr_date",
+        _ => "attr_text",
+    };
+    format!("crm.{function}({values}, '{code}')")
+}
+
+/// Все атрибуты — полями одного объекта.
+pub async fn values_object(conn: &mut PgConnection) -> Result<ObjectMeta, ApiError> {
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT code, name, type FROM crm.attribute WHERE NOT is_deleted ORDER BY lower(name), code").fetch_all(conn).await?;
+    let fields = rows
+        .into_iter()
+        .map(|(name, label, kind)| FieldMeta {
+            name,
+            label,
+            field_type: field_type(&kind).to_string(),
+            read_only: false,
+            system: false,
+            references: None,
+            external_id: false,
+        })
+        .collect();
+    Ok(ObjectMeta { name: ATTR.to_string(), fields })
+}
+
+/// Поля `attr.*` для описания объекта — в том же виде, что его собственные.
+pub async fn described(conn: &mut PgConnection) -> Result<Value, ApiError> {
+    let rows: Vec<(String, String, String, Vec<String>)> = sqlx::query_as(
+        "SELECT code, name, type, crm.text_lines(options) FROM crm.attribute WHERE NOT is_deleted ORDER BY lower(name), code",
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(code, label, kind, options)| {
+            let values: Vec<Value> =
+                options.iter().map(|v| json!({ "value": v, "label": v, "active": true, "default": false })).collect();
+            json!({
+                "name": format!("{ATTR}.{code}"), "label": label, "type": field_type(&kind), "required": false, "read_only": true,
+                "system": false, "custom": false, "track_history": false, "searchable": false, "external_id": false,
+                "length": null, "precision": null, "scale": null, "references": null, "controlling_field": null,
+                "default_checked": null, "formula": null, "rollup": null, "dependencies": null,
+                "picklist_values": if kind == "List" { json!(values) } else { Value::Null },
+            })
+        })
+        .collect())
+}
+
+/// Накладывает присланные атрибуты на прежние: `null` убирает значение. Текст — JSON целиком, так их несёт CSV.
+pub fn merge(old: Option<&Value>, sent: &Value) -> Result<Value, ApiError> {
+    let wrong = || ApiError::bad_request("invalid_value", "attributes must be an object: {\"code\": value}").with_field(FIELD);
+    let parsed: Value = match sent {
+        Value::String(text) if text.trim().is_empty() => json!({}),
+        Value::String(text) => serde_json::from_str(text).map_err(|_| wrong())?,
+        sent => sent.clone(),
+    };
+    let Value::Object(sent) = parsed else {
+        return if parsed.is_null() { Ok(json!({})) } else { Err(wrong()) };
+    };
+    let mut merged = old.and_then(Value::as_object).cloned().unwrap_or_default();
+    merged.extend(sent);
+    Ok(Value::Object(merged))
+}
+
+/// Строка квоты перед записью.
+pub struct Draft<'a> {
+    pub id: Option<&'a str>,
+    pub values: &'a Value,
+    /// Что прислал пользователь; у триггеров и копии — пусто.
+    pub sent: Option<&'a Value>,
+}
+
+/// Меняет ли запрос то, от чего зависят атрибуты строки или их полнота.
+fn matters(draft: &Draft) -> bool {
+    let fields = [FIELD, "pricebook_entry_id", "quantity", "subscription_id", "is_renewal"];
+    draft.id.is_none() || fields.iter().any(|name| draft.values.get(name).is_some())
+}
+
+/// Колонки, которые нужно записать строкам: проверенные атрибуты и чего строке не хватает. Пусто — менять нечего.
+pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec<Result<Map<String, Value>, ApiError>>, ApiError> {
+    let mut settled: Vec<Result<Map<String, Value>, ApiError>> = drafts.iter().map(|_| Ok(Map::new())).collect();
+    let items: Vec<Value> = drafts
+        .iter()
+        .enumerate()
+        .filter(|(_, draft)| matters(draft))
+        .map(|(n, draft)| json!({ "n": n, "id": draft.id, "values": draft.values, "sent": draft.sent }))
+        .collect();
+    if items.is_empty() {
+        return Ok(settled);
+    }
+    type Row = (i32, Value, Vec<String>, Option<String>, Option<String>);
+    // У новой строки о подписке за основу — атрибуты подписки, и умолчаний она не получает: иначе нетронутая строка уже
+    // меняла бы подписку. Не спрашивается недостающее и у отмены, и у строки, которая подписку не меняет.
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT x.n, s.attributes,
+                CASE WHEN x.quantity = 0 OR (b.id IS NOT NULL AND NOT x.renewal AND s.attributes = b.attributes)
+                     THEN '{}' ELSE s.missing END,
+                s.wrong, s.message
+           FROM (SELECT (i ->> 'n')::int AS n, t, i -> 'values' AS v, nullif(i -> 'sent', 'null') AS sent,
+                        CASE WHEN i -> 'values' ? 'pricebook_entry_id' THEN i -> 'values' ->> 'pricebook_entry_id'
+                             ELSE t.pricebook_entry_id END AS entry,
+                        CASE WHEN i -> 'values' ? 'subscription_id' THEN i -> 'values' ->> 'subscription_id'
+                             ELSE t.subscription_id END AS subscription,
+                        coalesce(CASE WHEN pg_input_is_valid(i -> 'values' ->> 'is_renewal', 'boolean')
+                                      THEN (i -> 'values' ->> 'is_renewal')::boolean END, t.is_renewal, false) AS renewal,
+                        coalesce(CASE WHEN pg_input_is_valid(i -> 'values' ->> 'quantity', 'numeric')
+                                      THEN (i -> 'values' ->> 'quantity')::numeric END, t.quantity) AS quantity
+                   FROM jsonb_array_elements($1::jsonb) i LEFT JOIN crm.quote_line t ON t.id = i ->> 'id') x
+           LEFT JOIN crm.pricebook_entry e ON e.id = x.entry
+           LEFT JOIN crm.subscription b ON b.id = x.subscription
+          CROSS JOIN LATERAL (SELECT CASE WHEN (x.t).id IS NOT NULL THEN (x.t).attributes ELSE coalesce(b.attributes, '{}') END) AS o (old)
+          CROSS JOIN LATERAL crm.settle_attributes(
+                e.product_id, o.old,
+                CASE WHEN (x.t).id IS NULL THEN o.old || coalesce(x.v -> 'attributes', '{}') ELSE coalesce(x.v -> 'attributes', o.old) END,
+                x.sent, (x.t).id IS NOT NULL AND (x.t).product_id IS DISTINCT FROM e.product_id OR ((x.t).id IS NULL AND b.id IS NULL),
+                (x.t).id IS NOT NULL AND (x.t).product_id IS DISTINCT FROM e.product_id OR ((x.t).id IS NULL AND b.id IS NULL)) s
+          WHERE e.id IS NOT NULL",
+    )
+    .bind(json!(items))
+    .fetch_all(conn)
+    .await?;
+    for (n, attributes, missing, wrong, message) in rows {
+        settled[n as usize] = match (wrong, message) {
+            (Some(code), message) => Err(ApiError::bad_request("validation_failed", message.unwrap_or_default())
+                .with_field(&format!("{ATTR}.{code}"))),
+            _ => {
+                let error = if missing.is_empty() { Value::Null } else { json!(format!("Enter {}", missing.join(", "))) };
+                Ok(Map::from_iter([
+                    (FIELD.to_string(), attributes),
+                    ("configuration_error".to_string(), error),
+                    ("problem_count".to_string(), json!(missing.len())),
+                ]))
+            }
+        };
+    }
+    Ok(settled)
+}
+
+/// Атрибуты продуктов, которые выбирают в строке: `{Id продукта: […]}`.
+pub async fn classes(conn: &mut PgConnection, products: &[&str]) -> Result<Value, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT coalesce(jsonb_object_agg(y.id, y.list), '{}')
+           FROM (SELECT p.id, jsonb_agg(jsonb_build_object(
+                            'code', a.code, 'label', a.label, 'type', a.type, 'values', a.options, 'default', a.default_value,
+                            'required', a.required, 'read_only', a.read_only) ORDER BY a.sort_order) AS list
+                   FROM (SELECT DISTINCT unnest($1::text[])) AS p (id) CROSS JOIN LATERAL crm.product_attributes(p.id) a
+                  WHERE NOT a.hidden GROUP BY p.id) y",
+    )
+    .bind(products)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// `GET /api/products/{id}/attributes` — атрибуты продукта, вместе со скрытыми и с тем, что задано классом.
+pub async fn of_product(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let product = load_object(&mut tx, "product").await?;
+    require_record(&mut tx, &access, &product, &id, Action::Read, false).await?;
+    if access.field_hidden("product", "attribute_overrides") {
+        return Err(ApiError::forbidden("your roles do not allow you to see the attributes of products"));
+    }
+    let list: Value = sqlx::query_scalar(
+        "SELECT coalesce(jsonb_agg(jsonb_build_object(
+                    'code', a.code, 'label', a.label, 'type', a.type, 'values', a.options, 'default', a.default_value,
+                    'required', a.required, 'read_only', a.read_only, 'hidden', a.hidden,
+                    'class', jsonb_build_object('values', a.class_options, 'default', a.class_default, 'required', a.class_required,
+                                                'read_only', a.class_read_only, 'hidden', a.class_hidden)) ORDER BY a.sort_order), '[]')
+           FROM crm.product_attributes($1) a",
+    )
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(Json(json!({ "attributes": list })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sent_attributes_go_over_the_old_ones() {
+        let old = json!({ "ram": "16", "color": "Red" });
+        assert_eq!(merge(Some(&old), &json!({ "ram": "32" })).unwrap(), json!({ "ram": "32", "color": "Red" }));
+        assert_eq!(merge(Some(&old), &json!({ "ram": null })).unwrap(), json!({ "ram": null, "color": "Red" }));
+        assert_eq!(merge(None, &json!("{\"seats\": 5}")).unwrap(), json!({ "seats": 5 }));
+        assert_eq!(merge(Some(&old), &Value::Null).unwrap(), json!({}));
+        for wrong in [json!("ram=32"), json!([1]), json!(5)] {
+            assert_eq!(merge(Some(&old), &wrong).unwrap_err().field.as_deref(), Some("attributes"));
+        }
+    }
+}
