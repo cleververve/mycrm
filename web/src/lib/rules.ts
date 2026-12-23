@@ -43,10 +43,18 @@ const RECORD_OPERATORS: FilterOperator[] = [
   { op: 'restored', label: 'is being restored', input: 'none' },
 ];
 
+const NEEDS_APPROVAL: FilterOperator = { op: 'needs_approval', label: 'needs approval', input: 'none' };
+
 const CHANGE_OPERATORS: FilterOperator[] = [
   { op: 'changed', label: 'changed', input: 'none' },
   { op: 'unchanged', label: 'did not change', input: 'none' },
 ];
+
+/** Операции условия правила; `approvals` — записи объекта согласуют (docs/approvals.md). */
+export function ruleOperatorsOf(describe: ObjectDescribe): (field: FieldMeta) => FilterOperator[] {
+  if (!describe.approvals) return ruleOperators;
+  return (field) => (field.name === RECORD_FIELD ? [...RECORD_OPERATORS, NEEDS_APPROVAL] : ruleOperators(field));
+}
 
 /** Операции условия правила: как в фильтре, а у полей самой записи — ещё и «изменилось». */
 export function ruleOperators(field: FieldMeta): FilterOperator[] {

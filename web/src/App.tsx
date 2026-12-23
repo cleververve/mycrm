@@ -1,11 +1,12 @@
 import { createContext, useContext, useEffect, useState } from 'react';
-import { NavLink, Navigate, Outlet, useNavigate } from 'react-router-dom';
+import { NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { api, ApiError, setUnauthorizedHandler, type CurrentUser, type ObjectInfo } from './api';
 import { ErrorBanner } from './components/ErrorBanner';
 import { GlobalSearch } from './components/GlobalSearch';
 import { useAsync } from './hooks';
 import { isAdminObject, menuObjects } from './lib/access';
+import { APPROVALS_PATH, ApprovalsChanged } from './lib/approvals';
 import { binObjects } from './lib/recycleBin';
 import { Login } from './pages/Login';
 
@@ -75,6 +76,14 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
   const objects = data ?? [];
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const navigate = useNavigate();
+  // Счётчик свежий на каждой странице и после возвращения в окно. По таймеру не спрашивается:
+  // забытая вкладка держала бы сеанс открытым.
+  const { pathname } = useLocation();
+  const { data: waiting, reload: recount } = useAsync((signal) => api.approvalCount(signal), [pathname]);
+  useEffect(() => {
+    window.addEventListener('focus', recount);
+    return () => window.removeEventListener('focus', recount);
+  }, [recount]);
 
   const signOut = async () => {
     setSignOutError(null);
@@ -102,6 +111,10 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
             ))}
           </ul>
           <div className="sidebar-footer">
+            <NavLink to={APPROVALS_PATH}>
+              My Approvals
+              {waiting !== null && waiting > 0 && <span className="menu-count"> {waiting}</span>}
+            </NavLink>
             {binObjects(objects).length > 0 && <NavLink to="/recycle-bin">Recycle Bin</NavLink>}
             {me.manages_pricing && <NavLink to="/price-rules">Price Rules</NavLink>}
             {me.manages_pricing && <NavLink to="/price-procedures">Price Procedures</NavLink>}
@@ -126,7 +139,9 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
             <GlobalSearch />
           </header>
           <div className="content-body">
-            {loading && !data ? <p className="empty">Loading…</p> : error ? <ErrorBanner error={error} /> : <Outlet />}
+            <ApprovalsChanged.Provider value={recount}>
+              {loading && !data ? <p className="empty">Loading…</p> : error ? <ErrorBanner error={error} /> : <Outlet />}
+            </ApprovalsChanged.Provider>
           </div>
         </main>
       </div>

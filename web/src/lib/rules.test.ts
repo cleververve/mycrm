@@ -11,6 +11,7 @@ import {
   ruleFields,
   ruleLocation,
   ruleOperators,
+  ruleOperatorsOf,
   withoutFieldError,
 } from './rules';
 
@@ -55,6 +56,15 @@ group('conditions of a validation rule', () => {
     expect(ops(byName('account_id.type'))).not.toContain('changed');
     // У Id условий нет вовсе: редактор его не предложил бы.
     expect(ops(opportunity.fields[0]!)).toEqual([]);
+  });
+
+  it('asks about approval only where records are approved', () => {
+    const record = byName(RECORD_FIELD);
+    const asked = (describe: ObjectDescribe) => ruleOperatorsOf(describe)(record).map((o) => o.op);
+    expect(asked(opportunity)).not.toContain('needs_approval');
+    expect(asked({ ...opportunity, approvals: true })).toContain('needs_approval');
+    const item = withOperator(withField({ id: 1, field: '', operator: '' }, record, ruleOperatorsOf({ ...opportunity, approvals: true })), record, 'needs_approval', ruleOperatorsOf({ ...opportunity, approvals: true }));
+    expect(toCondition(item)).toEqual({ field: RECORD_FIELD, op: 'needs_approval' });
   });
 
   it('sends “changed” of a checkbox without a value', () => {

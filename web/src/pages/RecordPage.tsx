@@ -8,6 +8,7 @@ import { GroupMembers } from '../components/GroupMembers';
 import { FieldInput } from '../components/FieldInput';
 import { FieldValue } from '../components/FieldValue';
 import { HistoryList } from '../components/HistoryList';
+import { RecordApproval } from '../components/RecordApproval';
 import { RecordSharing } from '../components/RecordSharing';
 import { RelatedList } from '../components/RelatedLists';
 import { RoleAssignments } from '../components/RoleAssignments';
@@ -17,6 +18,7 @@ import { SharedRecords } from '../components/SharedRecords';
 import { UserRights } from '../components/UserRights';
 import { useAsync } from '../hooks';
 import { GROUP_OBJECT, ROLE_OBJECT, USER_OBJECT, isAdminObject, isOwnUser, newRecordPreset, withoutOwnAccess } from '../lib/access';
+import { APPROVALS_PATH } from '../lib/approvals';
 import { ignoreKeyRepeat } from '../lib/assignments';
 import {
   applyChange,
@@ -329,6 +331,18 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
       setError(e instanceof Error ? e : new Error(String(e)));
       setSaving(false);
       setConfirmingDelete(false);
+    }
+  };
+
+  /** Согласование поменяло запись. Решивший мог видеть её только на время своего уровня. */
+  const reread = async () => {
+    if (!record) return;
+    try {
+      const fresh = await api.getRecord(object, record.id);
+      onSaved(fresh, await api.names(lookupIds(describe.fields, [fresh])));
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) throw e;
+      navigate(APPROVALS_PATH);
     }
   };
 
@@ -656,6 +670,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 }}
               />
             )}
+            {describe.approvals && <RecordApproval object={object} record={record} onChanged={reread} />}
             {/* Дополнительные роли — только администратору. В правке панели нет: после
                 сохранения она монтируется заново и перечитывает перечень — новая основная
                 роль из него уходит. */}

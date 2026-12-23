@@ -94,6 +94,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   // Принятая квота уже завела подписки: её строки закрыты навсегда.
   const accepted = quote.accepted_date !== null && quote.accepted_date !== undefined;
   const open = quote._access?.edit === true && !accepted;
+  const waiting = quote.approval_status === 'Pending';
   const canEdit = open && describe.permissions.edit;
   const canAdd = open && describe.permissions.create;
   const canRemove = open && describe.permissions.delete;
@@ -296,6 +297,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         {status ||
           (uncertain && !dirty ? 'The last Save may have reached the server. Cancel reads the lines again.' : '') ||
           (reprice ? 'Prices are taken from the price book again. Save to keep them.' : '') ||
+          (waiting ? 'This quote is waiting for approval: its lines cannot change until the approval is finished or recalled.' : '') ||
           (accepted ? 'This quote is accepted: its lines cannot change. Make a new quote instead.' : '')}
       </p>
 

@@ -200,6 +200,8 @@ export interface ChildRelationship {
 }
 
 export interface ObjectDescribe extends ObjectInfo {
+  /** Записи объекта согласуют (docs/approvals.md). Сервер до MC-33 ключа не отдаёт. */
+  approvals?: boolean;
   fields: FieldMeta[];
   child_relationships: ChildRelationship[];
 }
@@ -542,7 +544,8 @@ export type FilterOp =
   | 'new'
   | 'existing'
   | 'deleted'
-  | 'restored';
+  | 'restored'
+  | 'needs_approval';
 
 export interface FilterCondition {
   /** Поле объекта или, через точку, записи, на которую он ссылается: `account_id.industry`. */
@@ -1117,6 +1120,100 @@ export interface PriceProcedure extends Omit<PriceProcedureInput, 'condition' | 
   last_modified_date: string;
 }
 
+// --- Согласование (docs/approvals.md) ------------------------------------------
+
+/** Кто решает на уровне: `manager` — руководитель отправителя, `field` — пользователь из поля записи. */
+export type Approver =
+  | { kind: 'user' | 'role' | 'group'; id: string; name?: string | null }
+  | { kind: 'manager' }
+  | { kind: 'field'; field: string };
+
+export interface ApprovalLevel {
+  /** Ставит сервер; по нему уровень узнают при повторной отправке. */
+  id?: string;
+  label: string;
+  /** Когда уровень нужен; без условий — всегда. */
+  condition: ListFilter;
+  /** Поля, смена которых требует согласовать заново, кроме тех, что в условии. */
+  watch: string[];
+  approver: Approver;
+  /** У роли и группы: нужны решения всех, а не одного. */
+  everyone: boolean;
+}
+
+export type ApprovalStep = 'submit' | 'approve' | 'reject' | 'withdraw';
+
+export interface ApprovalProcessInput {
+  label: string;
+  active: boolean;
+  condition: ListFilter;
+  levels: ApprovalLevel[];
+  /** Какие поля записи поставить на каждом шаге. */
+  updates: Partial<Record<ApprovalStep, Record<string, unknown>>>;
+}
+
+export interface ApprovalProcess extends ApprovalProcessInput {
+  id: string;
+  last_modified_by: string | null;
+  last_modified_date: string;
+}
+
+export interface Person {
+  id: string;
+  name: string;
+}
+
+export interface ApprovalRequestLevel {
+  number: number;
+  label: string;
+  status: 'waiting' | 'pending' | 'approved' | 'rejected' | 'skipped';
+  everyone: boolean;
+  approver: (Person & { kind: 'user' | 'role' | 'group' }) | null;
+  /** Чьего решения ждёт; `null` — не ждёт. */
+  waiting_for: Person[] | null;
+  decisions: { user: Person | null; approved: boolean; comment: string | null; date: string }[];
+}
+
+export interface ApprovalRequest {
+  id: string;
+  process: string;
+  status: 'pending' | 'approved' | 'rejected' | 'recalled' | 'withdrawn';
+  submitted_by: Person | null;
+  submitted_date: string;
+  comment: string | null;
+  finished_by: Person | null;
+  finished_date: string | null;
+  finish_comment: string | null;
+  levels: ApprovalRequestLevel[];
+}
+
+/** Согласование записи: состояние, что пользователю можно, и запросы, новые сверху. */
+export interface RecordApproval {
+  status: 'Pending' | 'Approved' | 'Rejected' | null;
+  /** Без согласования запись не пройдёт. */
+  needed: boolean;
+  can_submit: boolean;
+  can_recall: boolean;
+  can_decide: boolean;
+  can_reassign: boolean;
+  requests: ApprovalRequest[];
+}
+
+/** Запрос, который ждёт решения пользователя. */
+export interface WaitingApproval {
+  request: string;
+  level: number;
+  level_label: string;
+  process: string;
+  object: string;
+  object_label: string;
+  record_id: string;
+  record_name: string;
+  submitted_by: Person | null;
+  submitted_date: string;
+  comment: string | null;
+}
+
 /** Квота по подпискам (docs/subscriptions.md). */
 export interface SubscriptionQuoteRequest {
   subscriptions: string[];
@@ -1323,6 +1420,48 @@ export const api = {
     request<ValidationRule>('PUT', `/objects/${enc(object)}/rules/${enc(id)}`, body),
 
   deleteRule: (object: string, id: string) => request<void>('DELETE', `/objects/${enc(object)}/rules/${enc(id)}`),
+
+  listApprovalProcesses: (object: string, signal?: AbortSignal) =>
+    request<{ processes: ApprovalProcess[] }>('GET', `/objects/${enc(object)}/approval-processes`, undefined, signal).then(
+      (r) => r.processes,
+    ),
+
+  createApprovalProcess: (object: string, body: ApprovalProcessInput) =>
+    request<ApprovalProcess>('POST', `/objects/${enc(object)}/approval-processes`, body),
+
+  replaceApprovalProcess: (object: string, id: string, body: ApprovalProcessInput) =>
+    request<ApprovalProcess>('PUT', `/objects/${enc(object)}/approval-processes/${enc(id)}`, body),
+
+  deleteApprovalProcess: (object: string, id: string) =>
+    request<void>('DELETE', `/objects/${enc(object)}/approval-processes/${enc(id)}`),
+
+  orderApprovalProcesses: (object: string, ids: string[]) =>
+    request<{ processes: ApprovalProcess[] }>('PUT', `/objects/${enc(object)}/approval-processes/order`, { ids }).then(
+      (r) => r.processes,
+    ),
+
+  recordApproval: (object: string, id: string, signal?: AbortSignal) =>
+    request<RecordApproval>('GET', `/records/${enc(object)}/${enc(id)}/approval`, undefined, signal),
+
+  submitForApproval: (object: string, id: string, comment: string) =>
+    request<void>('POST', `/records/${enc(object)}/${enc(id)}/approval`, { comment }),
+
+  /** `level` — номер уровня, который видел решающий: запрос мог уйти дальше. */
+  decideApproval: (request_id: string, body: { level: number; approve: boolean; comment: string }) =>
+    request<void>('POST', `/approvals/${enc(request_id)}/decision`, body),
+
+  recallApproval: (request_id: string, comment: string) =>
+    request<void>('POST', `/approvals/${enc(request_id)}/recall`, { comment }),
+
+  reassignApproval: (request_id: string, body: { level: number; user_id: string }) =>
+    request<void>('POST', `/approvals/${enc(request_id)}/reassign`, body),
+
+  /** Что ждёт решения пользователя, старое сверху. */
+  waitingApprovals: (signal?: AbortSignal) =>
+    request<{ approvals: WaitingApproval[] }>('GET', '/approvals', undefined, signal).then((r) => r.approvals),
+
+  approvalCount: (signal?: AbortSignal) =>
+    request<{ count: number }>('GET', '/approvals/count', undefined, signal).then((r) => r.count),
 
   listPriceRules: (signal?: AbortSignal) =>
     request<{ rules: PriceRule[] }>('GET', '/price-rules', undefined, signal).then((r) => r.rules),

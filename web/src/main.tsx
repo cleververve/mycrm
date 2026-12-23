@@ -6,6 +6,8 @@ import '@cleververve/datagrid/style.css';
 import './styles.css';
 
 import { AdminOnly, App, Home, PricingOnly } from './App';
+import { ApprovalProcessPage } from './pages/ApprovalProcessPage';
+import { Approvals } from './pages/Approvals';
 import { ChangePassword } from './pages/ChangePassword';
 import { ConvertLead } from './pages/ConvertLead';
 import { FieldPage } from './pages/FieldPage';
@@ -74,11 +76,13 @@ const router = createBrowserRouter(
           }
         />
         <Route path="setup/:object/rules/:id" element={<RulePage />} />
+        <Route path="setup/:object/approvals/:id" element={<ApprovalProcessPage />} />
         <Route path="setup/:object/new-field" element={<NewFieldPage />} />
         <Route path="setup/:object/fields/:field" element={<FieldPage />} />
         <Route path="o/app_user/:id/password" element={<SetUserPassword />} />
       </Route>
       <Route path="search" element={<SearchPage />} />
+      <Route path="approvals" element={<Approvals />} />
       <Route path="recycle-bin" element={<RecycleBin />} />
       <Route path="password" element={<ChangePassword />} />
       <Route path="*" element={<p className="empty">Page not found.</p>} />

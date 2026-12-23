@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import {
@@ -16,7 +16,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync, useUnloadWarning } from '../hooks';
 import { filterRecordIds } from '../lib/filters';
 import { relatedObjects } from '../lib/relatedFields';
-import { NEW_RULE, errorFields, isRuleChanged, newRule, ruleFields, ruleOperators } from '../lib/rules';
+import { NEW_RULE, errorFields, isRuleChanged, newRule, ruleFields, ruleOperatorsOf } from '../lib/rules';
 
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
@@ -77,6 +77,7 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<Error | null>(null);
+  const operators = useMemo(() => ruleOperatorsOf(describe), [describe]);
   const changed = isRuleChanged(draft, saved);
   const fieldError = error instanceof ApiError ? error.field : null;
 
@@ -185,7 +186,7 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
           names={names}
           onNames={(more) => setNames((current) => ({ ...current, ...more }))}
           onChange={(condition) => patch({ condition: condition ?? { conditions: [] } })}
-          operators={ruleOperators}
+          operators={operators}
           emptyHint="Add at least one condition."
         />
         <p className="hint">

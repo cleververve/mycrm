@@ -2387,3 +2387,55 @@ fieldset.events > label {
 .price-trial .field {
   max-width: 420px;
 }
+
+/* --- Согласование --------------------------------------------------------- */
+
+.menu-count {
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+}
+
+:is(.approval-processes, .record-approval) {
+  overflow-x: auto;
+}
+
+.approval-processes .rule-order {
+  white-space: nowrap;
+}
+
+.approval-processes .rule-order button {
+  padding: 2px 8px;
+}
+
+.approval-processes button[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.watched {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.watched button.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.approval-action {
+  max-width: 640px;
+  margin-bottom: 14px;
+}
+
+.approval-comment {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}

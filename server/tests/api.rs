@@ -16894,6 +16894,10 @@ async fn a_discounted_quote_is_approved_level_by_level(db: PgPool) {
         "levels": [level("Manager", over("10"), &[], json!({ "kind": "manager" })), level("Director", over("20"), &[], user(&u, "dir"))],
         "updates": { "withdraw": { "status": "Draft" }, "reject": { "status": "Rejected" } },
     })).await;
+    // Карточка спрашивает о согласовании только у объектов, записи которых согласуют.
+    for (object, approved) in [("quote", true), ("opportunity", false)] {
+        assert_eq!(u.ok("sam", "GET", &format!("objects/{object}"), None).await["approvals"], json!(approved));
+    }
     let record = u.ok("sam", "GET", &path, None).await;
     assert_eq!((&record["average_discount"], &record["max_discount"], &record["list_total"]), (&json!(25.0), &json!(25.0), &json!(2000.0)));
 

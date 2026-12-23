@@ -105,7 +105,8 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 /// новой записи по умолчанию); `track_history` — изменения поля пишутся в историю
 /// записи (`docs/field-history.md`); `searchable` — поле участвует в глобальном
 /// поиске (`docs/global-search.md`), у Name — всегда; `external_id` — поле —
-/// свой ключ записи (`docs/import-by-key.md`). `permissions` — права того, кто спрашивает;
+/// свой ключ записи (`docs/import-by-key.md`). `approvals` — записи согласуют
+/// (`docs/approvals.md`). `permissions` — права того, кто спрашивает;
 /// связи с объектами, которые ему не видны, в описание не попадают. Описание —
 /// глазами спрашивающего (`docs/field-permissions.md`): скрытых от него полей нет,
 /// текст формулы (`formula`, `docs/formula-fields.md`) — только у администратора,
@@ -132,6 +133,7 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
             'key_prefix', o.key_prefix,
             'name_format', o.name_format,
             'custom', o.is_custom,
+            'approvals', crm.is_approved_object(o.rel),
             'child_relationships', (
                 SELECT coalesce(jsonb_agg(jsonb_build_object(
                            'object', cc.relname, 'field', rl.column_name, 'type', rl.type)
