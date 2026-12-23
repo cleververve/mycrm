@@ -536,14 +536,23 @@ fn seen(report: Stored, user: &CurrentUser, access: &Access, obj: &ObjectMeta) -
     })
 }
 
-async fn find(conn: &mut PgConnection, user: &CurrentUser, access: &Access, id: &str) -> Result<Value, ApiError> {
+/// Отчёт глазами пользователя; `None` — для него такого нет: удалён, чужой или по объекту, который он не читает.
+pub(crate) async fn visible(
+    conn: &mut PgConnection,
+    user: &CurrentUser,
+    access: &Access,
+    id: &str,
+) -> Result<Option<Value>, ApiError> {
     let sql = format!("{STORED} WHERE r.id::text = $1 AND (r.owner_id IS NULL OR r.owner_id = $2)");
     let found: Option<Stored> =
         sqlx::query_as(AssertSqlSafe(sql)).bind(id).bind(&user.id).fetch_optional(&mut *conn).await?;
-    // Отчёт по объекту, который пользователь не читает, для него не существует.
-    let report = found.filter(|r| access.can(&r.object, Action::Read)).ok_or_else(|| report_not_found(id))?;
+    let Some(report) = found.filter(|r| access.can(&r.object, Action::Read)) else { return Ok(None) };
     let obj = load_object(conn, &report.object).await?;
-    Ok(seen(report, user, access, &obj))
+    Ok(Some(seen(report, user, access, &obj)))
+}
+
+async fn find(conn: &mut PgConnection, user: &CurrentUser, access: &Access, id: &str) -> Result<Value, ApiError> {
+    visible(conn, user, access, id).await?.ok_or_else(|| report_not_found(id))
 }
 
 /// `GET /api/reports` — общие отчёты и свои.

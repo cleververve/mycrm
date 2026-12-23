@@ -501,3 +501,89 @@ async fn a_shared_report_waits_for_the_deletion_of_its_field(db: PgPool) {
     let (refusal, ()) = tokio::join!(u.refused("root", "POST", "reports", Some(body)), delete);
     assert_eq!(refusal, ("unknown_field".into(), json!("code")));
 }
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_dashboard_shows_each_report_with_the_rights_of_the_viewer(db: PgPool) {
+    let u = Crm::new(&db, &["root", "dana", "eve"]).await;
+    gizmo(&u).await;
+    u.role("dana", json!({ "gizmo": { "read": true } }), json!({ "gizmo": { "kind": "read" } })).await;
+    let by_kind = report(json!({ "field": "kind" }), count());
+    let price = json!({ "object": "gizmo", "chart": "number", "measure": { "function": "sum", "field": "price" } });
+    let save = |label: &str, shared: bool, definition: &Value| Some(json!({ "label": label, "shared": shared, "definition": definition }));
+    let id = |saved: Value| saved["id"].as_str().unwrap().to_string();
+    let open = id(u.ok("root", "POST", "reports", save("Kinds", true, &by_kind)).await);
+    let money = id(u.ok("root", "POST", "reports", save("Money", true, &price)).await);
+    let own = id(u.ok("root", "POST", "reports", save("Secret plan", false, &by_kind)).await);
+    let board = |label: &str, shared: bool, items: Value| Some(json!({ "label": label, "shared": shared, "items": items }));
+    let items = json!([{ "report_id": money, "width": 1, "goal": "9007199254740993.10" }, { "report_id": open, "width": 2 }]);
+
+    let made = u.ok("root", "POST", "dashboards", board(" Sales ", true, items.clone())).await;
+    assert_eq!((&made["label"], &made["editable"]), (&json!("Sales"), &json!(true)));
+    let shown = |d: &Value| -> Vec<_> {
+        d["items"].as_array().unwrap().iter().map(|i| (i["report"]["label"].clone(), i["report"]["available"].clone(), i["width"].clone(), i["goal"].clone())).collect()
+    };
+    assert_eq!(shown(&made), [(json!("Money"), json!(true), json!(1), json!("9007199254740993.10")), (json!("Kinds"), json!(true), json!(2), Value::Null)]);
+    let path = format!("dashboards/{}", made["id"].as_str().unwrap());
+
+    // Dana не видит цены, Eve — самого объекта: ей об отчётах не сообщается ничего.
+    let hers = u.ok("dana", "GET", &path, None).await;
+    assert_eq!(hers["editable"], false);
+    assert_eq!((&shown(&hers)[0].1, &shown(&hers)[1].1), (&json!(false), &json!(true)));
+    assert_eq!(hers["items"][0]["report"]["definition"], Value::Null);
+    let blind = u.ok("eve", "GET", &path, None).await;
+    assert!(blind["items"].as_array().unwrap().iter().all(|i| i["report"].is_null()));
+    assert!(!blind.to_string().contains("Money"));
+
+    // Общий — только из общих отчётов, только администратором; чужой отчёт — как несуществующий.
+    let with = |report: &str| json!([{ "report_id": report, "width": 1 }]);
+    let place = json!("items.0.report_id");
+    assert_eq!(u.refused("root", "POST", "dashboards", board("x", true, with(&own))).await, ("invalid_dashboard".into(), place.clone()));
+    for unknown in [own.as_str(), "nonsense", "00000000-0000-0000-0000-000000000000"] {
+        assert_eq!(u.refused("dana", "POST", "dashboards", board("x", false, with(unknown))).await, ("invalid_dashboard".into(), place.clone()));
+    }
+    assert_eq!(u.refused("dana", "POST", "dashboards", board("x", true, with(&open))).await.0, "forbidden");
+    assert_eq!(u.refused("dana", "PUT", &path, board("x", false, with(&open))).await.0, "forbidden");
+    assert_eq!(u.refused("dana", "DELETE", &path, None).await.0, "forbidden");
+
+    let mine = u.ok("dana", "POST", "dashboards", board("sales", false, with(&open))).await;
+    let mine = format!("dashboards/{}", mine["id"].as_str().unwrap());
+    assert_eq!(u.refused("root", "GET", &mine, None).await.0, "not_found", "a personal dashboard is only of its owner");
+    let labels = |list: Value| -> Vec<Value> { list["dashboards"].as_array().unwrap().iter().map(|d| d["label"].clone()).collect() };
+    assert_eq!(labels(u.ok("dana", "GET", "dashboards", None).await), ["Sales", "sales"]);
+    assert_eq!(labels(u.ok("root", "GET", "dashboards", None).await), ["Sales"]);
+    assert_eq!(u.refused("dana", "POST", "dashboards", board("SALES", false, json!([]))).await, ("duplicate_value".into(), json!("label")));
+
+    // Отчёт перестал быть общим: у других плитка пустеет, имени не видно.
+    u.ok("root", "PUT", &format!("reports/{open}"), save("Kinds of mine", false, &by_kind)).await;
+    let hers = u.ok("dana", "GET", &mine, None).await;
+    assert_eq!((&hers["items"][0]["report"], hers.to_string().contains("of mine")), (&Value::Null, false));
+
+    // Порядок и состав заменяются целиком; удалённый отчёт уходит с дашборда.
+    let swapped = json!([{ "report_id": own, "width": 3 }, { "report_id": money, "width": 1, "goal": "10" }]);
+    let changed = u.ok("root", "PUT", &path, board("Mine now", false, swapped)).await;
+    assert_eq!((shown(&changed)[0].0.clone(), shown(&changed)[1].3.clone()), (json!("Secret plan"), json!("10")));
+    u.ok("root", "DELETE", &format!("reports/{own}"), None).await;
+    assert_eq!(shown(&u.ok("root", "GET", &path, None).await).len(), 1);
+    u.ok("root", "DELETE", &path, None).await;
+    assert_eq!(u.refused("root", "GET", &path, None).await.0, "not_found");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_dashboard_that_makes_no_sense_is_refused(db: PgPool) {
+    let u = Crm::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let saved = u.ok("root", "POST", "reports", Some(json!({ "label": "r", "definition": report(json!({ "field": "kind" }), count()) }))).await;
+    let item = |width: i32, goal: Value| json!({ "report_id": saved["id"], "width": width, "goal": goal });
+    let fine = item(1, Value::Null);
+    for (label, items, code, field) in [
+        (" ", json!([]), "validation_failed", "label"),
+        ("x", json!([fine, item(4, Value::Null)]), "invalid_dashboard", "items.1.width"),
+        ("x", json!([item(0, Value::Null)]), "invalid_dashboard", "items.0.width"),
+        ("x", json!([item(1, json!("0"))]), "invalid_dashboard", "items.0.goal"),
+        ("x", json!([item(1, json!("many"))]), "invalid_dashboard", "items.0.goal"),
+        ("x", json!(vec![fine.clone(); 21]), "invalid_dashboard", "items"),
+    ] {
+        let body = json!({ "label": label, "items": items });
+        assert_eq!(u.refused("root", "POST", "dashboards", Some(body)).await, (code.into(), json!(field)));
+    }
+}

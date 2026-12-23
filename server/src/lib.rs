@@ -18,6 +18,7 @@ pub mod condition_logic;
 pub mod config_rules;
 pub mod configurator;
 pub mod counts;
+pub mod dashboards;
 pub mod error;
 pub mod groups;
 pub mod filter;
@@ -162,6 +163,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/price-procedures/order", put(price_procedures::reorder))
         .route("/api/price-procedures/try", post(price_procedures::try_out))
         .route("/api/price-procedures/{id}", put(price_procedures::replace).delete(price_procedures::delete))
+        .route("/api/dashboards", get(dashboards::list).post(dashboards::create))
+        .route(
+            "/api/dashboards/{id}",
+            get(dashboards::get).put(dashboards::replace).delete(dashboards::delete),
+        )
         .route("/api/reports", get(reports::list).post(reports::create))
         .route("/api/reports/run", post(reports::run))
         .route("/api/reports/{id}", get(reports::get).put(reports::replace).delete(reports::delete))
