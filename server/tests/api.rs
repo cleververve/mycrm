@@ -19415,3 +19415,55 @@ async fn a_wrong_line_does_not_freeze_a_draft(db: PgPool) {
     assert!(said(&odd)[0].starts_with("info @line \"Support\" is needed but cannot be added: its price is per year"), "{:?}", said(&odd));
     assert_eq!(odd["rules"]["messages"][0]["add"], Value::Null);
 }
+
+/// Запрет, который к концу расчёта уже ничего не запрещает, требованию не мешает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_ban_that_has_passed_holds_nothing(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    add_config_rule(&u, "Dock for M24", "line", json!({ "kind": "require", "product_id": s.products["Dock"], "must": true }), of_product(&s.products["M24"])).await;
+    let beside = json!({ "counts": [{ "within": "quote", "condition": { "conditions": [{ "field": "product_id", "op": "eq", "value": s.products["M27"] }] }, "op": "gt", "value": 0 }] });
+    add_config_rule(&u, "No dock next to M27", "quote", json!({ "kind": "forbid", "products": [s.products["Dock"]], "remove": true }), beside).await;
+    add_config_rule(&u, "No M27", "quote", json!({ "kind": "forbid", "products": [s.products["M27"]], "remove": true }), json!({})).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("M24", 1)] }))).await;
+    let mixed = u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("M27", 1)] }))).await;
+    assert_eq!(tree(&u, &mixed).await, ["M24 1.0 x 200.0 = 200.0", "Dock 1.0 x 80.0 = 80.0"]);
+    assert_eq!(said(&mixed), ["warning \"M27\" was removed: No M27"]);
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Sent" }))).await;
+}
+
+/// Продукт в правиле сменили, а прежнюю строку удалить не дают: правило помнит обе и уберёт её, когда сможет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_about_another_product_keeps_both_lines_in_mind(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let need = |product: &str| json!({ "kind": "require", "product_id": s.products[product] });
+    for with_other in [false, true] {
+        let label = format!("A {with_other}");
+        let rule = add_config_rule(&u, &label, "line", need("Dock"), of_product(&s.products["M24"])).await;
+        if with_other {
+            add_config_rule(&u, "B", "line", need("Keyboard"), of_product(&s.products["M27"])).await;
+        }
+        let quote = new_quote(&u, &s.deal, !with_other).await;
+        let path = format!("quotes/{quote}/calculate");
+        let made = u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("M24", 1), s.line("M27", 1)] }))).await;
+        let keep = format!("if (record.product_id === '{}') fail('docks stay');", s.products["Dock"]);
+        let trigger = add_trigger(&u, "quote_line", "Keep", "before delete", &keep).await;
+        let moved = config_rule(&label, "line", need("Keyboard"), of_product(&s.products["M24"]));
+        u.ok("root", "PUT", &format!("config-rules/{rule}"), Some(moved)).await;
+        let screen = line_of(&made, &s.entries["M24"])["id"].clone();
+        let save = async |text: &str| {
+            let answer = u.ok("root", "POST", &path, Some(json!({ "lines": [{ "id": screen, "description": text }] }))).await;
+            (tree(&u, &answer).await.len(), said(&answer))
+        };
+        let stays = format!("warning @line the rule \"{label}\" no longer needs this line; it cannot be removed: docks stay");
+        for text in ["one", "two"] {
+            assert_eq!(save(text).await, (4, vec![stays.clone()]), "{with_other}");
+        }
+        u.ok("root", "DELETE", &format!("objects/quote_line/triggers/{trigger}"), None).await;
+        assert_eq!(save("free").await, (3, vec![]), "{with_other}");
+        u.ok("root", "DELETE", &format!("config-rules/{rule}"), None).await;
+    }
+}

@@ -90,10 +90,12 @@ CREATE TABLE crm.quote_rule_state (
     rule_id  uuid          NOT NULL REFERENCES crm.config_rule (id) ON DELETE CASCADE,
     anchor   text          NOT NULL DEFAULT '',
     line_id  crm.record_id REFERENCES crm.quote_line (id) ON DELETE SET NULL,
-    made     jsonb,
-    PRIMARY KEY (quote_id, rule_id, anchor)
+    made     jsonb
 );
 
+-- На одном месте у правила бывает и две строки: продукт в нём сменили, а прежний удалить не дали.
+CREATE INDEX quote_rule_state_quote_idx ON crm.quote_rule_state (quote_id);
+CREATE INDEX quote_rule_state_rule_idx ON crm.quote_rule_state (rule_id);
 CREATE INDEX quote_rule_state_line_idx ON crm.quote_rule_state (line_id);
 
 COMMENT ON TABLE crm.quote_rule_state IS 'Где правила состава уже сработали и какие строки добавили.';

@@ -157,6 +157,7 @@ struct Offer {
 struct Addition {
     /// Продукт и место: по ним узнаётся отказ.
     key: String,
+    product: String,
     body: Value,
     rules: Vec<usize>,
     anchor: String,
@@ -308,6 +309,7 @@ async fn settle_one(
         zone: crate::rules::known_zone(conn, &run.time_zone).await?.to_string(),
         broken: HashMap::new(),
         blocked: HashMap::new(),
+        fresh: HashSet::new(),
         forbidden: HashMap::new(),
         notices: Vec::new(),
         marks: Vec::new(),
@@ -387,7 +389,10 @@ struct Engine<'a> {
     broken: HashMap<usize, String>,
     /// Правки, которые не удалось сохранить: второй раз их не пробуют.
     blocked: HashMap<String, String>,
-    /// Требуемое, которое тут же убрал запрет, — «продукт@место», и сам запрет: второй раз его не добавляют.
+    /// Строки, добавленные в этом расчёте.
+    fresh: HashSet<String>,
+    /// Требуемое, которое тут же убрал запрет, — «продукт@место», и сам запрет: второй раз его не добавляют. Строку, стоявшую и
+    /// раньше, запрет мог убрать из-за того, чего в квоте уже нет, — её пробуют вернуть.
     forbidden: HashMap<String, String>,
     /// Что правила убрали из квоты: Id строки и сообщение.
     notices: Vec<(String, Message)>,
@@ -1027,12 +1032,16 @@ impl Engine<'_> {
             Action::Require { add, must, .. } => (add, must),
             _ => (false, false),
         };
-        let marked = |marks: &[Mark], demand: &Demand| {
-            marks.iter().position(|mark| mark.rule == self.rules[demand.rule].id && mark.anchor == anchor)
+        // Метка правила здесь — но не о прежнем его продукте, который не дали удалить.
+        let marked = |marks: &[Mark], rule: usize| {
+            marks.iter().position(|mark| {
+                let line = mark.line.as_deref().and_then(|id| places.get(id));
+                mark.rule == self.rules[rule].id && mark.anchor == anchor && line.is_none_or(|&line| lines[line].product_id == product)
+            })
         };
         // Своя строка: добавлена правилом и человеком не тронута.
         let own = demands.iter().find_map(|demand| {
-            let mark = &self.marks[marked(&self.marks, demand)?];
+            let mark = &self.marks[marked(&self.marks, demand.rule)?];
             mark.line.as_deref().filter(|_| !mark.touched).and_then(|id| places.get(id)).copied()
         });
         let held = |line: &Line| match anchor.is_empty() {
@@ -1074,12 +1083,12 @@ impl Engine<'_> {
                 self.change(plan, lines, n, short[0], field, json!(wanted.to_string()), false);
             }
             for &rule in &short {
-                if !self.marks.iter().any(|mark| mark.rule == self.rules[rule].id && mark.anchor == anchor) {
+                if marked(&self.marks, rule).is_none() {
                     self.marks.push(self.mark(rule, &anchor, Some(lines[n].id.clone())));
                 }
             }
         } else if banned.is_none() {
-            adding = short.iter().any(|&rule| !self.marks.iter().any(|mark| mark.rule == self.rules[rule].id && mark.anchor == anchor));
+            adding = short.iter().any(|&rule| marked(&self.marks, rule).is_none());
         }
         let missing = demands.iter().filter(|demand| demand.amount > have);
         let Some(loudest) = missing.max_by_key(|demand| (options(demand).1, std::cmp::Reverse(demand.rule))) else { return Ok(()) };
@@ -1128,7 +1137,7 @@ impl Engine<'_> {
                 body[COMPONENT] = json!(component);
                 body[bundles::QUANTITY] = json!(amount.to_string());
             }
-            plan.additions.push(Addition { key, body, rules: short, anchor });
+            plan.additions.push(Addition { key, product, body, rules: short, anchor });
             return Ok(());
         }
         let text = || {
@@ -1302,10 +1311,15 @@ impl Engine<'_> {
             for (addition, result) in plan.additions.into_iter().zip(results) {
                 match result {
                     Ok(done) => {
+                        self.fresh.insert(done.id.clone());
                         for rule in addition.rules {
-                            // Строку, которую прежде удалили, правило B вернуло ради себя: теперь она нужна обоим.
+                            // Строку, которую прежде удалили, правило B вернуло ради себя: теперь она нужна обоим. О прежнем
+                            // продукте, который не дали удалить, правило помнит отдельно.
                             let mark = self.mark(rule, &addition.anchor, Some(done.id.clone()));
-                            self.marks.retain(|old| old.rule != mark.rule || old.anchor != mark.anchor);
+                            let other = |old: &Mark| {
+                                lines.iter().any(|line| old.line.as_ref() == Some(&line.id) && line.product_id != addition.product)
+                            };
+                            self.marks.retain(|old| old.rule != mark.rule || old.anchor != mark.anchor || other(old));
                             self.marks.push(mark);
                         }
                     }
@@ -1336,8 +1350,10 @@ impl Engine<'_> {
         let (own, kept) = std::mem::take(&mut self.marks).into_iter().partition(|mark: &Mark| mark.line.as_ref() == Some(&line.id));
         self.marks = kept;
         let Some((text, about)) = removal.notice else { return };
-        for mark in own.into_iter().chain(removal.marks) {
-            self.forbidden.insert(format!("{}@{}", line.product_id, mark.anchor), removal.label.clone());
+        if self.fresh.contains(&line.id) {
+            for mark in own.into_iter().chain(removal.marks) {
+                self.forbidden.insert(format!("{}@{}", line.product_id, mark.anchor), removal.label.clone());
+            }
         }
         let message = Message { line: None, level: Level::Warning, text, rule: removal.label, add: None, about: Some(about) };
         self.notices.push((line.id.clone(), message));
@@ -1466,7 +1482,12 @@ impl Engine<'_> {
     /// Записывает итог: ошибки — строкам и квоте, остальное — для редактора строк.
     async fn finish(self, conn: &mut PgConnection, lines: &[Line], plan: Plan, before: &Value) -> Result<(), ApiError> {
         let mut messages = plan.messages;
-        messages.extend(self.notices.into_iter().map(|(_, message)| message));
+        // Убранное, что к концу расчёта вернулось, не убрано.
+        let back = |message: &Message| match &message.about {
+            Some(About::Product(product)) => lines.iter().any(|line| line.product_id == *product && self.fresh.contains(&line.id)),
+            _ => false,
+        };
+        messages.extend(self.notices.into_iter().map(|(_, message)| message).filter(|message| !back(message)));
         // Сначала — что не даёт отправить.
         messages.sort_by(|a, b| b.level.partial_cmp(&a.level).unwrap_or(std::cmp::Ordering::Equal));
         let errors = |line: Option<&str>| -> Option<String> {
