@@ -236,8 +236,10 @@ async fn read_one(conn: &mut PgConnection, obj: &ObjectMeta, id: &str) -> Result
         .ok_or_else(|| ApiError::not_found(format!("approval process \"{id}\" not found")))
 }
 
-/// Правки процессов объекта идут по очереди: порядок и предел числа считаются по всем.
+/// Правки процессов объекта идут по очереди: порядок и предел числа считаются по всем. С правкой формул — тоже
+/// ([`moving`] видит и те, и другие).
 async fn lock(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<(), ApiError> {
+    crate::formula::lock(conn).await?;
     sqlx::query("SELECT 1 FROM crm.object_type WHERE rel = $1::regclass FOR NO KEY UPDATE")
         .bind(obj.table())
         .execute(conn)
@@ -316,9 +318,28 @@ async fn save(
     .bind(&id)
     .bind(rels)
     .bind(columns)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    if let Some((_, field)) = moving(conn).await? {
+        let text = format!("\"{field}\" changes with time, so a decision about it would not last: compare the date itself instead");
+        return Err(ApiError::bad_request("validation_failed", text).with_field(field));
+    }
     Ok(id)
+}
+
+/// Процесс и его поле, которое зависит от `TODAY()` или `NOW()`: такое меняется само, и завтра согласованное вчера уже
+/// считалось бы другим.
+pub async fn moving(conn: &mut PgConnection) -> Result<Option<(String, String)>, ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT p.label, u.used_column
+           FROM crm.approval_process p JOIN crm.approval_process_field u ON u.process_id = p.id
+          WHERE EXISTS (SELECT 1 FROM crm.fields_behind(ARRAY[u.used_rel], ARRAY[u.used_column]) b
+                          JOIN crm.formula x ON x.object_rel = b.used_rel AND x.column_name = b.used_column
+                         WHERE strpos(x.sql, 'now()') > 0)
+          ORDER BY p.label, u.used_column LIMIT 1",
+    )
+    .fetch_optional(conn)
+    .await?)
 }
 
 /// Объект, записи которого согласуют. Пользователей, роли и группы ведёт администратор, и согласовывать там нечего.

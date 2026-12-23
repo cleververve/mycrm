@@ -1033,6 +1033,9 @@ pub async fn save(conn: &mut PgConnection, object: &str, name: &str, expression:
     if let Some(rule) = crate::price_rules::circular(conn).await? {
         return Err(invalid(format!("{rule} uses this field, so it cannot depend on the price that rules set")));
     }
+    if let Some((process, _)) = crate::approval_processes::moving(conn).await? {
+        return Err(invalid(format!("approval process \"{process}\" uses this field, so it cannot depend on TODAY() or NOW()")));
+    }
     for object in objects {
         sqlx::query("SELECT crm.refresh_object_view(('crm.' || quote_ident($1))::regclass)")
             .bind(object)

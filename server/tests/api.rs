@@ -17336,6 +17336,10 @@ async fn a_quote_does_not_change_what_waits_for_approval(db: PgPool) {
     let first = || Some(json!({ "is_primary": true }));
     let text = refusal(&u, "root", "PATCH", &format!("records/quote/{rival}"), first(), "approval_pending").await;
     assert!(text.starts_with("another Quote"), "{text}");
+    // База читает эти значения как «да».
+    for yes in [json!("true"), json!("on"), json!(1)] {
+        u.refused("root", "PATCH", &format!("records/quote/{rival}"), Some(json!({ "is_primary": yes })), "approval_pending").await;
+    }
     let request = approval(&u, "root", "quote", &quote).await["requests"][0]["id"].as_str().unwrap().to_string();
     u.ok("root", "POST", &format!("approvals/{request}/recall"), Some(json!({}))).await;
     off("quote").await;
@@ -17348,4 +17352,63 @@ async fn a_quote_does_not_change_what_waits_for_approval(db: PgPool) {
     u.ok("root", "POST", &path, body("Accepted")).await;
     let subscription = u.ok("root", "GET", &format!("records/subscription/{id}"), None).await;
     assert_eq!((&subscription["approval_status"], &subscription["quantity"]), (&Value::Null, &json!(10.0)));
+
+    // Клиент на рассмотрении: ни продлить подписку, ни завести новую.
+    off("subscription").await;
+    let client = subscription["account_id"].as_str().unwrap();
+    add_process(&u, "account", "Clients", json!({ "levels": [level("L", json!([]), &["name"], json!({ "kind": "manager" }))] })).await;
+    let (renewal, _) = about(&u, &id, "renew", Value::Null).await;
+    let bought = new_quote(&u, &s.deal, true).await;
+    u.ok("root", "POST", &format!("quotes/{bought}/calculate"), Some(json!({ "lines": [year(&s.seat, 1)] }))).await;
+    submit(&u, "root", "account", client).await;
+    for quote in [renewal, bought] {
+        let accept = Some(json!({ "quote": { "status": "Accepted" } }));
+        u.refused("root", "POST", &format!("quotes/{quote}/calculate"), accept, "approval_pending").await;
+    }
+}
+
+/// Поле, которое меняется само по себе, согласовать нельзя: ни прямо, ни через другую формулу, ни правкой формулы потом.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_approval_does_not_watch_the_clock(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    plan(&u).await;
+    u.ok("root", "POST", "objects/plan/fields", Some(json!({ "name": "due", "type": "date", "label": "Due" }))).await;
+    add_formula(&u, "plan", "days_left", "decimal", "due - TODAY()").await;
+    add_formula(&u, "plan", "urgent", "decimal", "days_left * 2").await;
+    add_formula(&u, "plan", "year", "decimal", "YEAR(due)").await;
+    let process = |field: &str| json!({ "label": "P", "active": true, "levels": [level("L", json!([]), &[field], json!({ "kind": "manager" }))] });
+    for field in ["days_left", "urgent"] {
+        let text = refusal(&u, "root", "POST", "objects/plan/approval-processes", Some(process(field)), "validation_failed").await;
+        assert!(text.starts_with(&format!("\"{field}\" changes with time")), "{text}");
+    }
+    u.ok("root", "POST", "objects/plan/approval-processes", Some(process("year"))).await;
+    let (status, answer) = u.call("root", "PATCH", "objects/plan/fields/year", Some(json!({ "formula": "YEAR(TODAY())" }))).await;
+    assert!(status.is_client_error() && answer.to_string().contains("cannot depend on TODAY()"), "{status} {answer}");
+}
+
+/// Над записью два уровня главных, согласуют только верхний: правки внизу и посередине не ждут друг друга.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_master_in_the_middle_is_locked_in_turn(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    plan(&u).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "part", "label": "Part" }))).await;
+    let field = json!({ "name": "step_id", "type": "masterdetail", "label": "Step", "references": "step", "required": true });
+    u.ok("root", "POST", "objects/part/fields", Some(field)).await;
+    let rollup = json!({ "object": "part", "function": "count", "relationship": "step_id" });
+    u.ok("root", "POST", "objects/step/fields", Some(json!({ "name": "parts", "type": "rollup", "label": "Parts", "rollup": rollup }))).await;
+    add_process(&u, "plan", "Plans", json!({ "levels": [level("L", json!([]), &["note"], json!({ "kind": "manager" }))] })).await;
+    let plan = u.create("root", "plan", json!({ "name": "P" })).await;
+    let step = u.create("root", "step", json!({ "name": "S", "plan_id": plan })).await;
+    let part = u.create("root", "part", json!({ "name": "D", "step_id": step })).await;
+    let locked: Vec<String> = sqlx::query_scalar("SELECT object_rel::text FROM crm.approval_scope('crm.part', ARRAY[$1]) ORDER BY 1")
+        .bind(&part).fetch_all(&db).await.unwrap();
+    assert_eq!(locked, ["crm.part", "crm.plan", "crm.step"]);
+    let (part, step) = (format!("records/part/{part}"), format!("records/step/{step}"));
+    for n in 0..30 {
+        let ((low, a), (middle, b)) = tokio::join!(
+            u.call("root", "PATCH", &part, Some(json!({ "name": format!("D{n}") }))),
+            u.call("root", "PATCH", &step, Some(json!({ "price": n }))),
+        );
+        assert!(low.is_success() && middle.is_success(), "{a} {b}");
+    }
 }

@@ -206,7 +206,8 @@ LANGUAGE sql STABLE AS $$
     SELECT max(n) FROM up
 $$;
 
--- id — запись из p_ids, object_rel и record_id — она сама или главная над ней, если такие записи согласуют.
+-- id — запись из p_ids, object_rel и record_id — она сама или главная над ней, вплоть до самой
+-- верхней, которую согласуют.
 CREATE FUNCTION crm.approval_scope(p_object regclass, p_ids text[]) RETURNS TABLE (id text, object_rel regclass, record_id text)
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
@@ -214,7 +215,9 @@ DECLARE
     v_children text[];
     v_masters  text[];
 BEGIN
-    IF crm.is_approved_object(p_object) THEN
+    -- И тех, кого не согласуют, но кто стоит между записью и согласуемой: блокировать надо всех по дороге, иначе правка
+    -- посередине и правка внизу ждали бы друг друга.
+    IF crm.has_approvals(p_object) THEN
         RETURN QUERY SELECT DISTINCT x, p_object, x FROM unnest(p_ids) x;
     END IF;
     FOR r IN SELECT parent_rel, column_name FROM crm.relationship

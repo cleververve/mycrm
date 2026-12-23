@@ -842,10 +842,15 @@ async fn accept_one(conn: &mut PgConnection, run: &mut Run, quote: &str) -> Resu
     .fetch_one(&mut *conn)
     .await?;
     let obj = load_object(conn, SUBSCRIPTION_OBJECT).await?;
-    sqlx::query("SELECT 1 FROM crm.subscription WHERE id = ANY ($1) ORDER BY id FOR NO KEY UPDATE")
-        .bind(&subscriptions)
-        .execute(&mut *conn)
-        .await?;
+    // Все сразу, как и `accept_quote`: взять часть до клиента, а остальные после — верный путь к взаимоблокировке.
+    sqlx::query(
+        "SELECT 1 FROM crm.subscription
+          WHERE id IN (SELECT subscription_id FROM crm.quote_line WHERE quote_id = $1 AND NOT is_deleted)
+          ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(quote)
+    .execute(&mut *conn)
+    .await?;
     let created = account.map(|id| json!({ "account_id": id }));
     let places: Vec<Place> = subscriptions
         .iter()
@@ -862,7 +867,7 @@ async fn accept_one(conn: &mut PgConnection, run: &mut Run, quote: &str) -> Resu
 }
 
 /// Основные квоты тех же сделок, которые перестанут быть основными: номер сохраняемой записи и Id квоты. `saved` —
-/// прежняя шапка, если квота уже есть, и новые значения. Снимает отметку база (`tg_quote`).
+/// прежняя шапка, если квота уже есть, и новые значения, какими их прислали: `"true"` и `1` для базы — тоже да. Снимает отметку база (`tg_quote`).
 pub async fn replaced_primaries(
     conn: &mut PgConnection,
     saved: &[(Option<&Value>, &Value)],
@@ -870,18 +875,20 @@ pub async fn replaced_primaries(
     let chosen: Vec<Value> = saved
         .iter()
         .enumerate()
-        .filter(|(_, (old, new))| new["is_primary"] == true && old.is_none_or(|old| old["is_primary"] != true))
+        .filter(|(_, (old, new))| !new["is_primary"].is_null() && old.is_none_or(|old| old["is_primary"] != true))
         .map(|(n, (old, new))| {
             let deal = new.get("opportunity_id").or_else(|| old.as_ref()?.get("opportunity_id"));
-            json!({ "n": n, "deal": deal })
+            json!({ "n": n, "deal": deal, "chosen": new["is_primary"] })
         })
         .collect();
     if chosen.is_empty() {
         return Ok(Vec::new());
     }
     let rows: Vec<(i32, String)> = sqlx::query_as(
-        "SELECT x.n, q.id::text FROM jsonb_to_recordset($1) AS x (n integer, deal text)
-           JOIN crm.quote q ON q.opportunity_id = x.deal AND q.is_primary AND NOT q.is_deleted ORDER BY q.id",
+        "SELECT x.n, q.id::text FROM jsonb_to_recordset($1) AS x (n integer, deal text, chosen text)
+           JOIN crm.quote q ON q.opportunity_id = x.deal AND q.is_primary AND NOT q.is_deleted
+          WHERE CASE WHEN pg_input_is_valid(x.chosen, 'boolean') THEN x.chosen::boolean END
+          ORDER BY q.id",
     )
     .bind(json!(chosen))
     .fetch_all(conn)
