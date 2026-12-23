@@ -307,6 +307,7 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
               patch({ condition: condition ?? { conditions: [] } });
             }}
             emptyHint="No conditions: applies to every line."
+            unfinishedHint="Without conditions the rule applies to every line. A condition with a field needs a value."
           />
         </section>
 

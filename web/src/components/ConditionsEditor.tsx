@@ -48,6 +48,8 @@ interface Props {
   operators?: OperatorsOf;
   /** Что значит отсутствие условий. */
   emptyHint?: string;
+  /** Что будет с недописанной строкой. */
+  unfinishedHint?: string;
 }
 
 const BLANK: Omit<FilterItem, 'id'> = { field: '', operator: '' };
@@ -69,6 +71,7 @@ export function ConditionsEditor({
   onChange,
   operators: operatorsOf = filterOperators,
   emptyHint = 'No conditions: always shown.',
+  unfinishedHint = 'A condition without a field or a usable value is ignored.',
 }: Props) {
   const [model, setModel] = useState<FilterModel>(() => {
     const saved = toModel(value ?? NO_FILTER);
@@ -262,7 +265,7 @@ export function ConditionsEditor({
       {model.items.length === 0 ? (
         <p className="hint">{emptyHint}</p>
       ) : (
-        unfinished && <p className="hint">A condition without a field or a usable value is ignored.</p>
+        unfinished && <p className="hint">{unfinishedHint}</p>
       )}
     </div>
   );

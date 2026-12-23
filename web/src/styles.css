@@ -2294,6 +2294,14 @@ fieldset.events > label {
 
 /* --- Правила цены --------------------------------------------------------- */
 
+/* Карточки внутри — с теми же промежутками, что у страницы. */
+.price-rule > .plain-fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 0;
+}
+
 .price-rules .rule-order {
   white-space: nowrap;
 }
