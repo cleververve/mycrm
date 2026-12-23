@@ -191,4 +191,17 @@ describe('quote lines', () => {
     fireEvent.click(document.activeElement!);
     expect(document.activeElement?.id).toBe('add-line');
   });
+
+  it('previews a cancelled change again and marks the withdrawn price', async () => {
+    mocks.calculateQuote.mockResolvedValueOnce(answer([line('L1', 2)]));
+    mocks.calculateQuote.mockResolvedValue({ ...answer([line('L1', 2)]), withdrawn: ['L1'] });
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Update prices' }));
+    await waitFor(() => expect(bodies()).toHaveLength(1));
+    await waitFor(() => expect(document.querySelector('.stale')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Update prices' }));
+    await screen.findByText('No longer sold at this price');
+    expect(bodies()).toHaveLength(2);
+  });
 });

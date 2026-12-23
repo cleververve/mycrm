@@ -98,22 +98,24 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   // Негодную строку не посылаем: сервер отказал бы всей квоте словами базы.
   const requestText = wrong ? 'null' : JSON.stringify(request);
   const settled = useDebounced(requestText, 300);
+  // Отменённую правку могут тут же повторить слово в слово: тогда предпросмотр нужен заново.
+  const due = settled === requestText ? settled : 'null';
 
   // Каждая правка считается на сервере тем же кодом, что и сохранение.
   useEffect(() => {
-    if (settled === 'null') return;
-    const { body, keys } = JSON.parse(settled) as NonNullable<typeof request>;
+    if (due === 'null') return;
+    const { body, keys } = JSON.parse(due) as NonNullable<typeof request>;
     const controller = new AbortController();
     api.calculateQuote(id, { ...body, preview: true }, controller.signal).then(
       (answer) => {
-        if (!controller.signal.aborted) setPreview({ request: settled, answer, keys, error: null });
+        if (!controller.signal.aborted) setPreview({ request: due, answer, keys, error: null });
       },
       (error: unknown) => {
-        if (!controller.signal.aborted) setPreview({ request: settled, answer: null, keys, error: failure(error) });
+        if (!controller.signal.aborted) setPreview({ request: due, answer: null, keys, error: failure(error) });
       },
     );
     return () => controller.abort();
-  }, [id, settled, attempt]);
+  }, [id, due, attempt]);
 
   useUnloadWarning(dirty);
   const blocker = useBlocker(dirty);
