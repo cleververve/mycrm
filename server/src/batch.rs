@@ -349,6 +349,8 @@ struct Item {
     family: Family,
     /// Атрибуты в самом запросе, до триггеров.
     sent_attributes: Option<Map<String, Value>>,
+    /// Строке квоты сменили продукт ([`attributes::leave_behind`]).
+    cleared: Option<String>,
 }
 
 impl Item {
@@ -586,7 +588,7 @@ impl Attempt<'_, '_> {
             if let Some(picklists) = picklists {
                 picklists.add_defaults(&mut body);
             }
-            return Ok(Item { index, id: None, body, current: None, pricing: None, family: Family::new(), sent_attributes });
+            return Ok(Item { index, id: None, body, current: None, pricing: None, family: Family::new(), sent_attributes, cleared: None });
         };
         if self.options.deleting {
             access.require(&obj.name, Action::Delete)?;
@@ -596,7 +598,7 @@ impl Attempt<'_, '_> {
             require_record(conn, access, obj, id, Action::Delete, false).await?;
             check_role_unused(conn, obj, id).await?;
             let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes });
+            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes, cleared: None });
         }
         if let Some(step) = self.options.approval {
             body[approvals::STATUS_FIELD] = step.status.clone();
@@ -614,11 +616,12 @@ impl Attempt<'_, '_> {
         if let Some(sent) = &sent_attributes {
             body[attributes::FIELD] = attributes::merge(current.get(attributes::FIELD), sent);
         }
+        let cleared = if obj.name == quotes::LINE_OBJECT { attributes::leave_behind(conn, &current, &mut body).await? } else { None };
         if !self.options.conversion {
             check_owner_change(conn, access, obj, id, &body, &current).await?;
             check_references(conn, access, obj, &body, Some(&current)).await?;
         }
-        Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes })
+        Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes, cleared })
     }
 
     /// Этап 2: before-триггеры. То, что они поменяли в записи, добавляется к её значениям.
@@ -900,6 +903,7 @@ impl Attempt<'_, '_> {
                 values: &item.body,
                 sent: item.sent_attributes.as_ref().filter(|_| !system),
                 copy_of: self.options.copy_of.get(item.index).map(String::as_str),
+                cleared: item.cleared.as_deref(),
             })
             .collect();
         let settled = attributes::settle(conn, &drafts).await?;

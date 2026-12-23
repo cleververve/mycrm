@@ -140,7 +140,8 @@ LANGUAGE sql STABLE AS $$
                        WHERE c.allowed_values IS NULL OR btrim(c.allowed_values) = '' OR v = ANY (crm.text_lines(c.allowed_values))
                        ORDER BY n) END) AS k (class)
      CROSS JOIN LATERAL (
-           SELECT CASE WHEN x.item -> 'values' IS NULL OR k.class IS NULL THEN k.class
+           -- Исключение могло пережить запись класса и не совпасть с новой: тогда значения — от класса.
+           SELECT CASE WHEN k.class IS NULL OR NOT coalesce(x.item -> 'values' ?| k.class, false) THEN k.class
                        ELSE ARRAY(SELECT v FROM unnest(k.class) WITH ORDINALITY AS u (v, n) WHERE x.item -> 'values' ? v ORDER BY n)
                        END) AS o (own)
      WHERE p.id = p_product
@@ -150,8 +151,10 @@ $$;
 -- Атрибуты строки квоты перед записью. p_attributes — массив строк crm.product_attributes её продукта: у тысячи строк его
 -- собирают один раз на продукт. p_old — что было: у самой строки, у исходной строки копии или у подписки; p_new — что должно
 -- лечь; p_sent — что прислал пользователь (триггеру можно больше); p_fresh — новая продажа или строке сменили продукт:
--- прежнее проверяется заново и подставляются умолчания.
-CREATE FUNCTION crm.settle_attributes(p_attributes jsonb, p_old jsonb, p_new jsonb, p_sent jsonb, p_fresh boolean)
+-- прежнее проверяется заново и подставляются умолчания; p_cleared — закрытое от прежнего продукта сервер убрал ещё до
+-- триггеров, значит, то, что есть, поставил триггер.
+CREATE FUNCTION crm.settle_attributes(p_attributes jsonb, p_old jsonb, p_new jsonb, p_sent jsonb, p_fresh boolean,
+                                      p_cleared boolean)
 RETURNS TABLE (attributes jsonb, missing text[], wrong text, message text)
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
@@ -190,7 +193,7 @@ BEGIN
             AS (label text, type text, options text[], default_value jsonb, read_only boolean, hidden boolean);
         v_closed := coalesce(d.read_only OR d.hidden, false);
         v_ready := crm.attribute_value(d.type, d.options, v_value);
-        IF v_value = p_old -> v_code AND (v_closed OR (v_ready IS NULL AND NOT coalesce(p_sent ? v_code, false))) THEN
+        IF v_value = p_old -> v_code AND ((v_closed AND NOT p_cleared) OR (v_ready IS NULL AND NOT coalesce(p_sent ? v_code, false))) THEN
             v_left := v_left || v_code;
             CONTINUE;
         END IF;
@@ -247,7 +250,7 @@ LANGUAGE sql STABLE AS $$
             UNION ALL SELECT format('formula field "%s"', f.label), x.expression
                         FROM crm.formula x JOIN crm.field f ON f.object_rel = x.object_rel AND f.column_name = x.column_name
             UNION ALL SELECT CASE WHEN v.owner_id IS NULL THEN format('list view "%s"', v.label) ELSE 'a personal list view' END,
-                             crm.json_words(to_jsonb(v)) FROM crm.list_view v) u
+                             crm.json_words(to_jsonb(v) - 'label') FROM crm.list_view v) u
      WHERE u.body ~ ('\mattr\.' || p_code || '\M')
 $$;
 
@@ -263,7 +266,7 @@ BEGIN
     IF v_codes = '{}' THEN
         RETURN NEW;
     END IF;
-    PERFORM 1 FROM crm.attribute WHERE code = ANY (v_codes) AND NOT is_deleted ORDER BY code FOR SHARE;
+    PERFORM 1 FROM crm.attribute WHERE code = ANY (v_codes) AND NOT is_deleted ORDER BY id FOR SHARE;
     SELECT code INTO v_gone FROM crm.attribute WHERE code = ANY (v_codes) GROUP BY code HAVING bool_and(is_deleted) LIMIT 1;
     IF v_gone IS NOT NULL THEN
         RAISE EXCEPTION 'the attribute "%" is in the Recycle Bin', v_gone USING HINT = 'validation_failed';
@@ -279,6 +282,29 @@ BEGIN
     FOREACH v_table IN ARRAY ARRAY['price_rule', 'price_procedure', 'validation_rule', 'approval_process', 'formula', 'list_view'] LOOP
         EXECUTE format('CREATE TRIGGER names_attributes BEFORE INSERT OR UPDATE ON crm.%I FOR EACH ROW EXECUTE FUNCTION crm.tg_names_attributes()', v_table);
     END LOOP;
+END;
+$$;
+
+-- Не остаётся ли продукт без значений, которые выбрал в своих исключениях. p_class — только продукты этого класса.
+CREATE FUNCTION crm.check_product_values(p_attribute text, p_class text, p_options text[], p_column text) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_value   text;
+    v_product text;
+BEGIN
+    SELECT u.v, p.name INTO v_value, v_product
+      FROM crm.attribute a
+      JOIN crm.class_attribute c ON c.attribute_id = a.id AND NOT c.is_deleted AND (p_class IS NULL OR c.product_class_id = p_class)
+      JOIN crm.product p ON p.product_class_id = c.product_class_id AND NOT p.is_deleted AND p.attribute_overrides ? a.code
+     CROSS JOIN LATERAL (SELECT jsonb_array_elements_text(p.attribute_overrides -> a.code -> 'values'), true
+                         UNION ALL SELECT p.attribute_overrides -> a.code ->> 'default', false) u (v, exact)
+     WHERE a.id = p_attribute AND btrim(u.v) <> ''
+       AND NOT EXISTS (SELECT 1 FROM unnest(p_options) o WHERE o = u.v OR (NOT u.exact AND lower(o) = lower(btrim(u.v))))
+     ORDER BY p.name LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'value "%" is used by product "%": change its attributes first', v_value, v_product
+            USING COLUMN = p_column, HINT = 'validation_failed';
+    END IF;
 END;
 $$;
 
@@ -301,14 +327,15 @@ BEGIN
     IF TG_OP = 'UPDATE' AND NEW.type = 'List' AND NEW.options IS DISTINCT FROM OLD.options THEN
         SELECT ARRAY[u.v, p.name] INTO v_users
           FROM crm.class_attribute c JOIN crm.product_class p ON p.id = c.product_class_id
-         CROSS JOIN LATERAL (SELECT unnest(crm.text_lines(c.allowed_values)) UNION ALL SELECT btrim(c.default_value)) u (v)
+         CROSS JOIN LATERAL (SELECT unnest(crm.text_lines(c.allowed_values)), true UNION ALL SELECT btrim(c.default_value), false) u (v, exact)
          WHERE c.attribute_id = NEW.id AND NOT c.is_deleted AND u.v <> ''
-           AND NOT EXISTS (SELECT 1 FROM unnest(crm.text_lines(NEW.options)) o WHERE lower(o) = lower(u.v))
+           AND NOT EXISTS (SELECT 1 FROM unnest(crm.text_lines(NEW.options)) o WHERE o = u.v OR (NOT u.exact AND lower(o) = lower(u.v)))
          ORDER BY p.name LIMIT 1;
         IF FOUND THEN
             RAISE EXCEPTION 'value "%" is used by product class "%": take it out of the class first', v_users[1], v_users[2]
                 USING COLUMN = 'options', HINT = 'validation_failed';
         END IF;
+        PERFORM crm.check_product_values(NEW.id, NULL, crm.text_lines(NEW.options), 'options');
     END IF;
     IF TG_OP = 'UPDATE' AND NEW.is_deleted AND NOT OLD.is_deleted THEN
         SELECT array_agg(format('product class "%s"', p.name) ORDER BY p.name) INTO v_users
@@ -352,6 +379,9 @@ BEGIN
         END IF;
         IF cardinality(crm.text_lines(NEW.allowed_values)) > 0 THEN
             v_options := crm.text_lines(NEW.allowed_values);
+        END IF;
+        IF TG_OP = 'UPDATE' AND NEW.allowed_values IS DISTINCT FROM OLD.allowed_values THEN
+            PERFORM crm.check_product_values(NEW.attribute_id, NEW.product_class_id, v_options, 'allowed_values');
         END IF;
     ELSIF cardinality(crm.text_lines(NEW.allowed_values)) > 0 THEN
         RAISE EXCEPTION 'only a list has allowed values' USING COLUMN = 'allowed_values', HINT = 'validation_failed';
@@ -452,6 +482,91 @@ INSERT INTO crm.validation_rule (object_rel, label, is_active, condition, messag
 -- ---------------------------------------------------------------------------
 -- Подписка
 -- ---------------------------------------------------------------------------
+
+-- 0046 + атрибуты строки принятой квоты тоже закрыты: они уже в подписке.
+CREATE OR REPLACE FUNCTION crm.tg_quote_line() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_entry crm.pricebook_entry;
+    v_quote crm.quote;
+    v_sub   crm.subscription;
+    v_with_quote boolean := false;
+BEGIN
+    -- Подписку удалили окончательно: ссылку на неё очищает сама база (crm.clear_lookups).
+    IF TG_OP = 'UPDATE' AND pg_trigger_depth() > 1 AND NEW.subscription_id IS NULL AND OLD.subscription_id IS NOT NULL THEN
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.quote_id <> OLD.quote_id THEN
+        RAISE EXCEPTION 'a line cannot be moved to another quote' USING COLUMN = 'quote_id';
+    END IF;
+    SELECT * INTO v_quote FROM crm.quote WHERE id = NEW.quote_id;
+    -- Возвращается вместе со своей квотой, а не сама по себе.
+    IF TG_OP = 'UPDATE' AND OLD.is_deleted AND NOT NEW.is_deleted THEN
+        v_with_quote := EXISTS (SELECT 1 FROM crm.cascade_delete WHERE record_id = NEW.id AND master_id = NEW.quote_id);
+    END IF;
+    -- На строках принятой квоты держатся подписки. Удаление и возврат вместе с самой квотой им не мешают.
+    IF v_quote.accepted_date IS NOT NULL AND NOT v_quote.is_deleted
+       AND (TG_OP = 'INSERT' OR (NEW.is_deleted <> OLD.is_deleted AND NOT v_with_quote)
+            OR ROW(NEW.pricebook_entry_id, NEW.subscription_id, NEW.is_renewal, NEW.quantity, NEW.term, NEW.start_date, NEW.end_date,
+                   NEW.discount_percent, NEW.discount_amount, NEW.list_price, NEW.unit_price, NEW.total_price, NEW.attributes)
+               IS DISTINCT FROM
+               ROW(OLD.pricebook_entry_id, OLD.subscription_id, OLD.is_renewal, OLD.quantity, OLD.term, OLD.start_date, OLD.end_date,
+                   OLD.discount_percent, OLD.discount_amount, OLD.list_price, OLD.unit_price, OLD.total_price, OLD.attributes)) THEN
+        RAISE EXCEPTION 'this quote is accepted, and its lines cannot change: make a new quote instead'
+            USING HINT = 'quote_accepted';
+    END IF;
+    IF TG_OP = 'UPDATE' AND ROW(NEW.subscription_id, NEW.is_renewal) IS DISTINCT FROM ROW(OLD.subscription_id, OLD.is_renewal) THEN
+        RAISE EXCEPTION 'the subscription of a line cannot be changed: add another line'
+            USING COLUMN = 'subscription_id', HINT = 'validation_failed';
+    END IF;
+    IF TG_OP = 'INSERT' OR NEW.pricebook_entry_id IS DISTINCT FROM OLD.pricebook_entry_id THEN
+        SELECT * INTO v_entry FROM crm.pricebook_entry WHERE id = NEW.pricebook_entry_id;
+        IF FOUND THEN
+            IF EXISTS (SELECT 1 FROM crm.quote WHERE id = NEW.quote_id AND pricebook_id <> v_entry.pricebook_id) THEN
+                RAISE EXCEPTION 'this price is from another price book than the quote' USING COLUMN = 'pricebook_entry_id';
+            END IF;
+            NEW.product_id     := v_entry.product_id;
+            NEW.selling_model  := v_entry.selling_model;
+            NEW.billing_period := v_entry.billing_period;
+        END IF;
+    ELSIF OLD.is_deleted AND NOT NEW.is_deleted
+          AND EXISTS (SELECT 1 FROM crm.quote q JOIN crm.pricebook_entry e ON e.id = NEW.pricebook_entry_id
+                       WHERE q.id = NEW.quote_id AND q.pricebook_id <> e.pricebook_id) THEN
+        -- Пока строка лежала в корзине, квоте сменили прайс-лист, а с ним и валюту.
+        RAISE EXCEPTION 'this price is from another price book than the quote' USING COLUMN = 'pricebook_entry_id';
+    END IF;
+    -- Число периодов бывает только у подписки на срок.
+    SELECT * INTO v_sub FROM crm.subscription WHERE id = NEW.subscription_id;
+    -- Строка об удалённой подписке хранит даты, какие были.
+    IF NEW.subscription_id IS NOT NULL OR NEW.prior_version IS NULL THEN
+        SELECT t.term, t.start_date, t.end_date INTO NEW.term, NEW.start_date, NEW.end_date
+          FROM crm.line_dates(NEW.selling_model, NEW.term, NEW.start_date, NEW.end_date, OLD.term, OLD.end_date,
+                              v_sub, NEW.is_renewal) t;
+    END IF;
+    -- Подписку проверяют, когда строку пишут по существу; правка описания о ней не спрашивает, а квоту возвращают из
+    -- корзины и тогда, когда подписка с тех пор изменилась: принять такую не дадут.
+    IF v_sub.id IS NOT NULL AND NOT NEW.is_deleted
+       AND (TG_OP = 'INSERT' OR (OLD.is_deleted AND NOT v_with_quote)
+            OR ROW(NEW.pricebook_entry_id, NEW.quantity, NEW.start_date, NEW.end_date)
+               IS DISTINCT FROM ROW(OLD.pricebook_entry_id, OLD.quantity, OLD.start_date, OLD.end_date)) THEN
+        PERFORM crm.check_subscription_line(NEW, v_quote, v_sub);
+    END IF;
+    -- Записанный ноль не трогаем: подписку отмены могли удалить окончательно, а квоту всё ещё удаляют и возвращают.
+    IF NEW.quantity = 0 AND (v_sub.id IS NULL OR NEW.is_renewal) AND (TG_OP = 'INSERT' OR OLD.quantity <> 0) THEN
+        RAISE EXCEPTION 'the quantity must be more than zero' USING COLUMN = 'quantity', HINT = 'validation_failed';
+    END IF;
+    IF NEW.end_date IS NOT NULL AND NEW.start_date IS NULL THEN
+        RAISE EXCEPTION 'a line with an end date needs a start date' USING COLUMN = 'start_date', HINT = 'validation_failed';
+    ELSIF NEW.end_date < NEW.start_date THEN
+        RAISE EXCEPTION 'the line ends before it starts' USING COLUMN = 'end_date', HINT = 'validation_failed';
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        NEW.sort_order := coalesce(NEW.sort_order,
+            (SELECT max(sort_order) FROM crm.quote_line WHERE quote_id = NEW.quote_id AND NOT is_deleted) + 1, 1);
+    END IF;
+    RETURN NEW;
+END;
+$$;
 
 DROP FUNCTION crm.line_change(crm.subscription, boolean, numeric, numeric, numeric);
 CREATE FUNCTION crm.line_change(

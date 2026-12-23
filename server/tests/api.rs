@@ -17565,13 +17565,23 @@ async fn closed_attributes_and_defaults_hold(db: PgPool) {
     let record = format!("records/quote_line/{}", sold["line_ids"][0].as_str().unwrap());
     u.ok("root", "PATCH", &record, Some(json!({ "pricebook_entry_id": s.setup }))).await;
     assert_eq!(u.ok("root", "GET", &record, None).await["attributes"], json!({ "ram": "32", "color": "Red", "tier": "Silver" }));
+    // Триггер ставит закрытое: при смене продукта оно его, даже если такое же, как было.
+    let source = "if (record.quantity > 5) record.attributes = { ...record.attributes, tier: 'Platinum' };";
+    add_trigger(&u, "quote_line", "Tier", "before insert,update", source).await;
+    u.ok("root", "PATCH", &record, Some(json!({ "quantity": 9 }))).await;
+    for (entry, ram) in [(&s.seat, "32"), (&s.setup, "32")] {
+        u.ok("root", "PATCH", &record, Some(json!({ "pricebook_entry_id": entry, "attributes": { "tier": "Platinum" } }))).await;
+        assert_eq!(u.ok("root", "GET", &record, None).await["attributes"], json!({ "ram": ram, "color": "Red", "tier": "Platinum" }));
+    }
+    u.ok("root", "PATCH", &record, Some(json!({ "quantity": 1, "pricebook_entry_id": s.seat }))).await;
+    assert_eq!(u.ok("root", "GET", &record, None).await["attributes"]["tier"], "Gold");
 }
 
 /// Атрибут, который называют настройки, не исчезает, а настройка не называет удалённый.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn an_attribute_in_use_stays(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
-    laptop(&u).await;
+    let (_, product) = laptop(&u).await;
     let find = |list: Value, key: &str, value: &str| list["records"].as_array().unwrap().iter().find(|a| a[key] == value).unwrap()["id"].as_str().unwrap().to_string();
     let seats = find(u.ok("root", "GET", "records/attribute", None).await, "code", "seats");
     let ram = find(u.ok("root", "GET", "records/attribute", None).await, "code", "ram");
@@ -17580,7 +17590,27 @@ async fn an_attribute_in_use_stays(db: PgPool) {
     // Умолчание и разрешённые значения класса из атрибута не убрать.
     let text = refusal(&u, "root", "PATCH", &format!("records/attribute/{ram}"), Some(json!({ "options": "32\n64" })), "validation_failed").await;
     assert!(text.contains("\"16\" is used by product class \"Laptop\""), "{text}");
-    u.ok("root", "PATCH", &format!("records/attribute/{ram}"), Some(json!({ "options": "16\n32" }))).await;
+    let ram_link = find(u.ok("root", "GET", "records/class_attribute", None).await, "attribute_id", &ram);
+    let ram_link = format!("records/class_attribute/{ram_link}");
+    let ram = format!("records/attribute/{ram}");
+    // И то, что выбрал продукт; регистр значения — часть значения.
+    let over = |value: Value| Some(json!({ "attribute_overrides": value }));
+    let product = format!("records/product/{product}");
+    u.ok("root", "PATCH", &product, over(json!({ "ram": { "values": ["32"], "default": "32" } }))).await;
+    let narrow = Some(json!({ "allowed_values": "16", "default_value": "16" }));
+    let text = refusal(&u, "root", "PATCH", &ram_link, narrow.clone(), "validation_failed").await;
+    assert!(text.contains("\"32\" is used by product"), "{text}");
+    u.ok("root", "PATCH", &ram_link, Some(json!({ "allowed_values": null }))).await;
+    let text = refusal(&u, "root", "PATCH", &ram, Some(json!({ "options": "16\n64" })), "validation_failed").await;
+    assert!(text.contains("\"32\" is used by product"), "{text}");
+    u.ok("root", "PATCH", &product, over(json!({}))).await;
+    u.ok("root", "PATCH", &ram, Some(json!({ "options": "16\n64" }))).await;
+    let color = find(u.ok("root", "GET", "records/attribute", None).await, "code", "color");
+    let link_color = find(u.ok("root", "GET", "records/class_attribute", None).await, "attribute_id", &color);
+    u.ok("root", "PATCH", &format!("records/class_attribute/{link_color}"), Some(json!({ "allowed_values": "Red" }))).await;
+    u.refused("root", "PATCH", &format!("records/attribute/{color}"), Some(json!({ "options": "RED\nBlue" })), "validation_failed").await;
+    // Название представления — не использование.
+    u.ok("root", "POST", "objects/quote_line/views", Some(json!({ "label": "see attr.seats", "shared": false, "filter": { "conditions": [] } }))).await;
 
     u.ok("root", "DELETE", &format!("records/class_attribute/{link}"), None).await;
     let formula = json!({ "kind": "formula", "expression": "IF(quantity > 0,\nattr.seats * 5, NULL)" });
@@ -17749,4 +17779,9 @@ async fn a_subscription_keeps_its_attributes(db: PgPool) {
     assert_eq!((&now["attributes"]["ram"], &now["version"]), (&json!("32"), &json!(2)));
     let (_, renewed) = about(&u, &id, "renew", Value::Null).await;
     assert_eq!((&renewed["change_type"], &renewed["attributes"]), (&json!("Renewal"), &now["attributes"]));
+    // Строка принятой квоты закрыта и без правила о черновиках.
+    sqlx::query("UPDATE crm.validation_rule SET is_active = false WHERE object_rel = 'crm.quote_line'::regclass").execute(&db).await.unwrap();
+    let line = format!("records/quote_line/{}", line["id"].as_str().unwrap());
+    u.refused("root", "PATCH", &line, Some(json!({ "attributes": { "ram": "16" } })), "quote_accepted").await;
+    u.ok("root", "PATCH", &line, Some(json!({ "description": "note" }))).await;
 }

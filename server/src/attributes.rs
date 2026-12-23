@@ -119,6 +119,31 @@ pub struct Draft<'a> {
     pub sent: Option<&'a Map<String, Value>>,
     /// Строка, с которой снята копия: её значения переносятся дословно.
     pub copy_of: Option<&'a str>,
+    /// Цена, для продукта которой закрытые значения уже убраны ([`leave_behind`]).
+    pub cleared: Option<&'a str>,
+}
+
+/// Строке меняют продукт: прежние значения атрибутов, которые у нового закрыты, уходят из `body` до триггеров — иначе
+/// такое же значение, поставленное триггером, было бы не отличить от прежнего. Возвращает новую цену, если что-то закрыто.
+pub async fn leave_behind(conn: &mut PgConnection, current: &Value, body: &mut Value) -> Result<Option<String>, ApiError> {
+    let entry = body.get("pricebook_entry_id").and_then(Value::as_str).filter(|entry| current["pricebook_entry_id"] != *entry);
+    let Some(entry) = entry.map(str::to_string) else { return Ok(None) };
+    let closed: Vec<String> = sqlx::query_scalar(
+        "SELECT a.code FROM crm.pricebook_entry e CROSS JOIN LATERAL crm.product_attributes(e.product_id) a
+          WHERE e.id = $1 AND e.product_id::text IS DISTINCT FROM $2 AND (a.read_only OR a.hidden)",
+    )
+    .bind(&entry)
+    .bind(current["product_id"].as_str())
+    .fetch_all(conn)
+    .await?;
+    if closed.is_empty() {
+        return Ok(None);
+    }
+    let old = &current[FIELD];
+    let mut values = body.get(FIELD).unwrap_or(old).as_object().cloned().unwrap_or_default();
+    values.retain(|code, value| !closed.contains(code) || old.get(code) != Some(value));
+    body[FIELD] = Value::Object(values);
+    Ok(Some(entry))
 }
 
 /// Меняет ли запрос то, от чего зависят атрибуты строки или их полнота.
@@ -148,7 +173,7 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
                 },
                 _ => {}
             }
-            Some(json!({ "n": n, "id": draft.id, "values": values, "sent": draft.sent, "copy_of": draft.copy_of }))
+            Some(json!({ "n": n, "id": draft.id, "values": values, "sent": draft.sent, "copy_of": draft.copy_of, "cleared": draft.cleared }))
         })
         .collect();
     if items.is_empty() {
@@ -159,7 +184,7 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
     // меняла бы подписку. Не спрашивается недостающее и у отмены, и у строки, которая подписку не меняет.
     let rows: Vec<Row> = sqlx::query_as(
         "WITH x AS MATERIALIZED (
-             SELECT (i ->> 'n')::int AS n, t, c.id AS origin, c.attributes AS copied, i -> 'values' AS v, nullif(i -> 'sent', 'null') AS sent,
+             SELECT (i ->> 'n')::int AS n, t, c.id AS origin, c.attributes AS copied, i ->> 'cleared' AS cleared, i -> 'values' AS v, nullif(i -> 'sent', 'null') AS sent,
                     CASE WHEN i -> 'values' ? 'pricebook_entry_id' THEN i -> 'values' ->> 'pricebook_entry_id'
                          ELSE t.pricebook_entry_id END AS entry,
                     CASE WHEN i -> 'values' ? 'subscription_id' THEN i -> 'values' ->> 'subscription_id'
@@ -186,7 +211,8 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
                 p.list, o.old,
                 CASE WHEN (x.t).id IS NULL AND x.origin IS NULL THEN o.old || coalesce(x.v -> 'attributes', '{}') ELSE coalesce(x.v -> 'attributes', o.old) END,
                 x.sent, CASE WHEN (x.t).id IS NULL THEN b.id IS NULL AND x.origin IS NULL
-                             ELSE (x.t).product_id IS DISTINCT FROM e.product_id END) s",
+                             ELSE (x.t).product_id IS DISTINCT FROM e.product_id END,
+                coalesce(x.cleared = x.entry, false)) s",
     )
     .bind(json!(items))
     .fetch_all(conn)

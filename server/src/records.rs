@@ -245,7 +245,7 @@ pub async fn typed(
         let fits = value.is_null()
             || if attributes { value.is_object() } else if list { value.is_array() } else { !value.is_array() && !value.is_object() };
         if !fits {
-            let expected = if list { "a list of values" } else { "a single value" };
+            let expected = if attributes { "an object: {\"code\": value}" } else if list { "a list of values" } else { "a single value" };
             return Err(ApiError::bad_request("invalid_value", format!("field \"{name}\" needs {expected}"))
                 .with_field(name));
         }
