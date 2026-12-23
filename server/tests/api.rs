@@ -10501,6 +10501,55 @@ async fn a_closed_activity_is_not_seen_by_managers(db: PgPool) {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// То же, когда закрыты и связанные записи: список отбирает активности набором Id, а не
+/// построчно, и область видимости обязана действовать в каждой его части.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_closed_activity_of_private_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve", "eva"]).await;
+    set_manager(&u, "dana", Some("boss")).await;
+    set_manager(&u, "eve", Some("eva")).await;
+    let all = ["root", "boss", "dana", "eve", "eva"];
+    for object in ["account", "contact", "lead", "opportunity"] {
+        u.share(object, "private").await;
+    }
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    let task = u.create("dana", "task", json!({ "name": "Ring", "account_id": acme })).await;
+    let path = format!("records/task/{task}");
+    let set = |level: &str| Some(json!({ "visibility": level }));
+    assert_eq!(viewers(&u, &all, "task", &task).await, all);
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "boss", "dana"]);
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "dana"]);
+
+    // Получатель — сам, по роли, по группе; его руководитель — только пока запись не `Owner`.
+    let role = role_with(&u, "Readers", json!({ "task": { "read": true } })).await;
+    add_role(&u, "eve", &role).await;
+    let group = u.create("root", "user_group", json!({ "name": "Desk" })).await;
+    u.ok("root", "PUT", &format!("groups/{group}/members/{}", u.ids["eve"]), None).await;
+    for recipient in [&u.ids["eve"], &role, &group] {
+        let share = format!("{path}/shares/{recipient}");
+        u.ok("dana", "PATCH", &path, set("Owner")).await;
+        u.ok("dana", "PUT", &share, Some(json!({ "access": "read" }))).await;
+        assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "dana", "eve"], "{recipient}");
+        u.ok("dana", "PATCH", &path, set("Managers")).await;
+        assert_eq!(viewers(&u, &all, "task", &task).await, all, "{recipient}");
+        u.ok("dana", "DELETE", &share, None).await;
+    }
+
+    // Руководитель, которому владелец открыл свою запись, видит её, но дальше не раздаёт.
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    share_record(&u, "dana", "task", &task, "boss", "edit").await;
+    assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "boss", "dana"]);
+    assert_eq!(
+        u.ok("boss", "GET", &path, None).await["_access"],
+        json!({ "read": true, "edit": true, "delete": false, "share": false })
+    );
+    u.refused("boss", "GET", &format!("{path}/shares"), None, "forbidden").await;
+    u.refused("boss", "PATCH", &path, Some(json!({ "owner_id": u.ids["boss"] })), "forbidden").await;
+}
+
 /// Объект, где руководителям не открыто ничего, и область видимости у объекта, открытого всем.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn an_object_may_leave_managers_out(db: PgPool) {
