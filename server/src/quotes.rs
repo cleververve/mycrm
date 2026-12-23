@@ -396,15 +396,15 @@ impl Line {
         Ok(Some(LinePrice { columns, steps: Value::Array(steps), touched: None }))
     }
 
-    /// Отличается ли посчитанное от того, что в базе; `steps` — и по объяснению.
-    fn differs(&self, price: &LinePrice, steps: bool) -> Result<bool, ApiError> {
+    /// Отличается ли посчитанная цена от той, что в базе.
+    fn differs(&self, price: &LinePrice) -> Result<bool, ApiError> {
         for (column, stored) in [("unit_price", &self.unit_price), ("total_price", &self.total_price)] {
             let now = price.columns[column].as_str().map(str::to_string);
             if number(stored)? != number(&now)? {
                 return Ok(true);
             }
         }
-        Ok(steps && self.steps.as_ref() != Some(&price.steps))
+        Ok(false)
     }
 }
 
@@ -414,7 +414,7 @@ impl Line {
 ///
 /// `frozen` — правят не строки, а шапку: правила проверки строк (заморозка отправленной квоты) об этой правке
 /// не спросили, поэтому их спрашивают здесь, и правку, от которой сменилась бы замороженная цена, отвергают.
-/// Объяснение при той же цене остаётся прежним: переименованное правило — не повод для отказа.
+/// Другое объяснение той же цены — не повод для отказа: у замороженной строки оно просто остаётся прежним.
 ///
 /// Ответ — отказы по Id квоты.
 pub async fn settle(
@@ -430,31 +430,34 @@ pub async fn settle(
     let rules = price_rules::active(conn, run).await?;
     let lines = stored_lines(conn, quotes, &[]).await?;
     let found = calculate_lines(conn, run, &rules, &lines).await?;
-    let mut changed: Vec<(&Line, LinePrice)> = Vec::new();
+    // Строка, её новая цена и отличается ли она от прежней или только объяснена иначе.
+    let mut changed: Vec<(&Line, LinePrice, bool)> = Vec::new();
     for (line, price) in lines.iter().zip(found) {
         let differs = match price {
-            Ok(Some(price)) => line.differs(&price, !frozen).map(|differs| differs.then_some(price)),
+            Ok(Some(price)) => line.differs(&price).map(|differs| {
+                (differs || line.steps.as_ref() != Some(&price.steps)).then_some((price, differs))
+            }),
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
         match (differs, &line.quote_id) {
-            (Ok(Some(price)), _) => changed.push((line, price)),
+            (Ok(Some((price, differs))), _) => changed.push((line, price, differs)),
             (Err(error), Some(quote)) => {
                 refused.entry(quote.clone()).or_insert_with(|| line.blame(error));
             }
             _ => {}
         }
     }
-    changed.retain(|(line, _)| !line.quote_id.as_ref().is_some_and(|quote| refused.contains_key(quote)));
+    changed.retain(|(line, ..)| !line.quote_id.as_ref().is_some_and(|quote| refused.contains_key(quote)));
     if changed.is_empty() {
         return Ok(refused);
     }
-    let ids: Vec<String> = changed.iter().filter_map(|(line, _)| line.id.clone()).collect();
+    let ids: Vec<String> = changed.iter().filter_map(|(line, ..)| line.id.clone()).collect();
     let obj = load_object(conn, LINE_OBJECT).await?;
     let olds = if frozen { rules::snapshots(conn, run, &obj, &ids).await? } else { None };
     let prices: Vec<Value> = changed
         .iter()
-        .map(|(line, price)| {
+        .map(|(line, price, _)| {
             let mut item = price.columns.clone();
             item.insert("id".to_string(), json!(line.id));
             item.insert("steps".to_string(), price.steps.clone());
@@ -466,8 +469,14 @@ pub async fn settle(
         let saved: Vec<Saved> =
             ids.iter().map(|id| Saved { id, old: olds.get(id).map(String::as_str) }).collect();
         let fired = rules::failures(conn, run, &obj, &saved, Moment::Save).await?;
-        for ((line, _), errors) in changed.iter().zip(fired) {
-            if let (Some(quote), false) = (&line.quote_id, errors.is_empty()) {
+        let mut kept: Vec<(&str, &Value)> = Vec::new();
+        for ((line, _, differs), errors) in changed.iter().zip(fired) {
+            if errors.is_empty() {
+                continue;
+            }
+            if !differs {
+                kept.extend(line.id.as_deref().zip(line.steps.as_ref()));
+            } else if let Some(quote) = &line.quote_id {
                 refused.entry(quote.clone()).or_insert_with(|| {
                     let error = line.blame(ApiError::several("validation_failed", errors));
                     let message = format!("the change gives this quote new prices, and they cannot change: {}", error.message);
@@ -475,6 +484,7 @@ pub async fn settle(
                 });
             }
         }
+        save_steps(conn, &kept).await?;
     }
     Ok(refused)
 }

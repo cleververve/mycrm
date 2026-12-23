@@ -676,7 +676,12 @@ async fn walk(
     let mut next: Option<ObjectMeta> = None;
     for (index, name) in names.iter().enumerate() {
         let current = next.as_ref().unwrap_or(obj);
-        let field = current.field(name).filter(|f| !access.field_hidden(&current.name, &f.name)).ok_or_else(unknown)?;
+        // «Когда смотрели» у каждого своё, а цена от того, кто её считает, не зависит.
+        let own = matches!(*name, "last_viewed_date" | "last_referenced_date");
+        let field = current
+            .field(name)
+            .filter(|f| !own && !access.field_hidden(&current.name, &f.name))
+            .ok_or_else(unknown)?;
         used.insert((current.name.clone(), field.name.clone()));
         if index + 1 == names.len() {
             return Ok((current.name.clone(), field.clone()));
@@ -725,8 +730,11 @@ async fn require_manager(conn: &mut PgConnection, user: &CurrentUser) -> Result<
     if allowed { Ok(()) } else { Err(ApiError::forbidden("your roles do not allow you to manage price rules")) }
 }
 
-/// Правки правил идут по очереди: порядок у них общий. Расчёты цен ([`lock_shared`]) они пережидают.
-pub async fn lock(conn: &mut PgConnection) -> Result<(), ApiError> {
+/// Правки правил идут по очереди: порядок у них общий. Расчёты цен ([`lock_shared`]) они пережидают. С правкой
+/// формул — тоже по очереди ([`circular`] видит все правила), но сама правка формулы этой блокировки не берёт:
+/// она пересобирает представления, которые расчёт прочёл раньше, чем занял правила, и вышел бы круг.
+async fn lock(conn: &mut PgConnection) -> Result<(), ApiError> {
+    formula::lock(conn).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('crm.price_rule'))").execute(conn).await?;
     Ok(())
 }

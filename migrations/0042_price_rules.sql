@@ -179,33 +179,13 @@ CREATE UNIQUE INDEX pricebook_entry_product_key
     ON crm.pricebook_entry (pricebook_id, product_id, selling_model, billing_period, valid_from) NULLS NOT DISTINCT
     WHERE NOT is_deleted;
 
-CREATE FUNCTION crm.tg_pricebook_entry_dates() RETURNS trigger
-LANGUAGE plpgsql AS $$
-DECLARE
-    v_other text;
-BEGIN
-    -- Цены одного продукта заводятся по очереди: встречную, ещё не зафиксированную, запрос ниже не увидел бы.
-    PERFORM pg_advisory_xact_lock(hashtextextended('crm.pricebook_entry ' || NEW.pricebook_id || ' ' || NEW.product_id, 0));
-    SELECT e.name INTO v_other
-      FROM crm.pricebook_entry e
-     WHERE e.pricebook_id = NEW.pricebook_id AND e.product_id = NEW.product_id
-       AND e.selling_model = NEW.selling_model AND e.billing_period IS NOT DISTINCT FROM NEW.billing_period
-       AND e.id <> NEW.id AND NOT e.is_deleted
-       -- Одинаковое начало отвергает уникальный индекс: это повтор цены.
-       AND e.valid_from IS DISTINCT FROM NEW.valid_from
-       AND daterange(e.valid_from, e.valid_to, '[]') && daterange(NEW.valid_from, NEW.valid_to, '[]')
-     LIMIT 1;
-    IF FOUND THEN
-        RAISE EXCEPTION 'the dates overlap with another price of this product: %', v_other USING COLUMN = 'valid_from';
-    END IF;
-    RETURN NULL;
-END;
-$$;
-
-CREATE TRIGGER dates_do_not_overlap
-    AFTER INSERT OR UPDATE OF pricebook_id, product_id, selling_model, billing_period, valid_from, valid_to, is_deleted
-    ON crm.pricebook_entry
-    FOR EACH ROW WHEN (NOT NEW.is_deleted) EXECUTE FUNCTION crm.tg_pricebook_entry_dates();
+-- Одинаковое начало отвергает уникальный индекс: это повтор цены. Ограничение, а не триггер: его видят и
+-- встречные транзакции.
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+ALTER TABLE crm.pricebook_entry ADD CONSTRAINT pricebook_entry_dates_overlap
+    EXCLUDE USING gist (pricebook_id WITH =, product_id WITH =, selling_model WITH =,
+                        (coalesce(billing_period, '')) WITH =, daterange(valid_from, valid_to, '[]') WITH &&)
+    WHERE (NOT is_deleted);
 
 -- 0041 + начало срока: «Seat (Retail, Term, Year, from 2027-01-01)».
 CREATE OR REPLACE FUNCTION crm.tg_pricebook_entry_name() RETURNS trigger

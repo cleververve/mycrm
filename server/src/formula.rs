@@ -994,8 +994,6 @@ pub async fn lock(conn: &mut PgConnection) -> Result<(), ApiError> {
 /// Записывает формулу поля, пересобирает формулы, которые её читают, и представления всех
 /// затронутых объектов. Перед ним — [`lock`].
 pub async fn save(conn: &mut PgConnection, object: &str, name: &str, expression: &str) -> Result<(), ApiError> {
-    // Правила цены в это время не меняются: проверка в конце видит их все.
-    crate::price_rules::lock(conn).await?;
     let changed = (object.to_string(), name.to_string());
     let mut expression = expression.to_string();
     refuse_cycle(conn, &changed, &expression).await?;

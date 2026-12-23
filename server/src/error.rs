@@ -153,6 +153,11 @@ impl From<sqlx::Error> for ApiError {
                 }
                 // check_violation
                 "23514" => return ApiError::bad_request("validation_failed", message),
+                // exclusion_violation: сроки двух цен одного продукта.
+                "23P01" => {
+                    let message = "the dates overlap with another price of this product";
+                    return ApiError::bad_request("validation_failed", message).with_field("valid_from");
+                }
                 // foreign_key_violation: неверная ссылка либо запись, на которую ссылаются
                 "23503" => {
                     return if message.starts_with("insert or update") {

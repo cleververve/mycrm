@@ -15493,7 +15493,15 @@ async fn a_header_change_reprices_only_a_draft(db: PgPool) {
     u.create("root", "quote_line", json!({ "quote_id": quote, "pricebook_entry_id": s.setup, "quantity": 1 })).await;
     let path = format!("records/quote/{quote}");
     let total = |answer: Value| answer["total"].as_f64().unwrap();
-    assert_eq!(total(u.ok("root", "PATCH", &path, Some(json!({ "account_id": acme }))).await), 45.0);
+    // Цена та же, а правило другое: у черновика объяснение меняется вместе с ним.
+    let shop_rule = add_price_rule(&u, "Shops", json!({ "condition": when("quote_id.account_id.industry", "Retail") })).await;
+    let store = u.create("root", "account", json!({ "name": "Store", "industry": "Retail" })).await;
+    for (account, label) in [(&store, "Shops"), (&acme, "Energy")] {
+        assert_eq!(total(u.ok("root", "PATCH", &path, Some(json!({ "account_id": account }))).await), 45.0);
+        let now = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+        assert_eq!(step_labels(&now, 0), ["List price", label]);
+    }
+    u.ok("root", "DELETE", &format!("price-rules/{shop_rule}"), None).await;
     assert_eq!(deal_amount(&u, &s.deal).await, 45.0);
     // Предпросмотр шапки показывает то же до сохранения.
     let shown = json!({ "quote": { "account_id": other }, "preview": true });
@@ -15509,6 +15517,8 @@ async fn a_header_change_reprices_only_a_draft(db: PgPool) {
     u.ok("root", "PUT", &format!("price-rules/{rule}"), Some(renamed)).await;
     let twin = u.create("root", "account", json!({ "name": "Twin", "industry": "Energy" })).await;
     assert_eq!(total(u.ok("root", "PATCH", &path, Some(json!({ "account_id": twin }))).await), 45.0);
+    let now = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    assert_eq!(step_labels(&now, 0), ["List price", "Energy"]);
     // То, что цен не касается, у отправленной квоты меняется.
     assert_eq!(total(u.ok("root", "PATCH", &path, Some(json!({ "account_id": acme, "status": "Accepted" }))).await), 45.0);
 }
@@ -15658,7 +15668,7 @@ async fn an_expired_price_is_replaced_on_request(db: PgPool) {
     let next = |from: Option<&str>| json!({ "pricebook_id": entry["pricebook_id"], "product_id": entry["product_id"], "unit_price": 1200,
         "selling_model": "Term", "billing_period": "Year", "valid_from": from });
     u.refused("root", "POST", "records/pricebook_entry", Some(next(None)), "duplicate_value").await;
-    assert_eq!(u.refused("root", "POST", "records/pricebook_entry", Some(next(Some("2020-01-01"))), "rejected").await, "valid_from");
+    assert_eq!(u.refused("root", "POST", "records/pricebook_entry", Some(next(Some("2020-01-01"))), "validation_failed").await, "valid_from");
     let old = format!("records/pricebook_entry/{}", s.seat);
     let ended = u.ok("root", "PATCH", &old, Some(json!({ "valid_to": "2019-12-31" }))).await;
     assert_eq!(ended["on_sale"], false);
@@ -15671,7 +15681,7 @@ async fn an_expired_price_is_replaced_on_request(db: PgPool) {
     let answer = u.ok("root", "POST", &path, Some(json!({ "reprice": true }))).await;
     assert_eq!((prices(&answer), &answer["withdrawn"]), (vec!["1.0 x 1200.0 = 1200.0".to_string()], &json!([])));
     assert_eq!(answer["lines"][0]["pricebook_entry_id"], fresh["id"]);
-    u.refused("root", "PATCH", &old, Some(json!({ "valid_to": "2020-01-01" })), "rejected").await;
+    u.refused("root", "PATCH", &old, Some(json!({ "valid_to": "2020-01-01" })), "validation_failed").await;
 }
 
 /// Пачка принята не вся: сосед отвергнутой строки не остаётся с ценой, посчитанной вместе с ней.
@@ -15772,10 +15782,19 @@ async fn a_price_rule_stays_stable(db: PgPool) {
     let (status, answer) = u.call("root", "PATCH", path, Some(circle.clone())).await;
     assert_eq!((status, error_code(&answer)), (StatusCode::BAD_REQUEST, "invalid_formula"));
     assert!(answer["error"]["message"].as_str().unwrap().contains("price rule \"Base\""), "{answer}");
-    u.ok("root", "PATCH", path, Some(json!({ "formula": "list_price * 1" }))).await;
+    // Идущих расчётов правка формулы не ждёт: ждала бы — встречное сохранение квоты замкнуло бы круг.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext('crm.price_rule'))").execute(&mut *tx).await.unwrap();
+    let change = u.ok("root", "PATCH", path, Some(json!({ "formula": "list_price * 1" })));
+    tokio::time::timeout(std::time::Duration::from_secs(20), change).await.expect("the formula waits for calculations");
+    tx.commit().await.unwrap();
 
     let mine = json!({ "condition": { "conditions": [{ "field": "quote_id.opportunity_id.owner_id", "op": "me" }] } });
     u.refused("root", "POST", "price-rules", Some(price_rule("Mine", mine)), "invalid_filter").await;
+
+    // И «когда смотрели»: у каждого пользователя своё.
+    let seen = json!({ "condition": { "conditions": [{ "field": "quote_id.last_viewed_date", "op": "not_empty" }] } });
+    u.refused("root", "POST", "price-rules", Some(price_rule("Seen", seen)), "unknown_field").await;
 
     let negative = json!({ "value": { "kind": "formula", "expression": "0 - quantity" } });
     u.ok("root", "PUT", &format!("price-rules/{rule}"), Some(price_rule("Base", negative))).await;
