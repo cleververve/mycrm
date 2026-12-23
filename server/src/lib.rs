@@ -20,6 +20,7 @@ pub mod layouts;
 pub mod leads;
 pub mod meta;
 pub mod picklists;
+pub mod pricing;
 pub mod records;
 pub mod recycle_bin;
 pub mod role_assignments;
@@ -93,6 +94,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/records/{object}", get(records::list).post(records::create))
         .route("/api/records/{object}/import", post(import::import))
         .route("/api/records/{object}/batch", post(batch::save_records))
+        .route("/api/records/{object}/batch-delete", post(batch::delete_records))
         .route(
             "/api/records/{object}/{id}",
             get(records::get_one).patch(records::update).delete(records::delete),

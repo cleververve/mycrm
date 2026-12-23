@@ -1030,6 +1030,11 @@ pub async fn save(conn: &mut PgConnection, object: &str, name: &str, expression:
 /// Кусок SQL ` || {формулы объекта}` к JSON записи, собранной не из представления
 /// (псевдоним `t`): формулы считаются по её значениям. Нет формул — пусто.
 pub async fn recalculated(conn: &mut PgConnection, object: &str) -> Result<String, ApiError> {
+    Ok(values(conn, object).await?.map(|formulas| format!(" || {formulas}")).unwrap_or_default())
+}
+
+/// Выражение SQL: JSON со значениями всех формул объекта для записи `t`. `None` — формул нет.
+pub async fn values(conn: &mut PgConnection, object: &str) -> Result<Option<String>, ApiError> {
     let formulas: Vec<(String, String)> = sqlx::query_as(
         "SELECT column_name, sql FROM crm.formula WHERE object_rel = ('crm.' || quote_ident($1))::regclass
           ORDER BY column_name",
@@ -1038,10 +1043,10 @@ pub async fn recalculated(conn: &mut PgConnection, object: &str) -> Result<Strin
     .fetch_all(conn)
     .await?;
     if formulas.is_empty() {
-        return Ok(String::new());
+        return Ok(None);
     }
     let columns: Vec<String> = formulas.iter().map(|(name, sql)| format!("{sql} AS {}", quote_ident(name))).collect();
-    Ok(format!(" || (SELECT to_jsonb(f) FROM (SELECT {}) f)", columns.join(", ")))
+    Ok(Some(format!("(SELECT to_jsonb(f) FROM (SELECT {}) f)", columns.join(", "))))
 }
 
 type FieldKey = (String, String);

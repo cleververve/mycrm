@@ -336,8 +336,7 @@ impl Run {
         Ok(self.triggers(conn, obj).await?.iter().any(|t| t.fires(timing, event)))
     }
 
-    /// Выполняет триггеры объекта на событие для одной записи: удаление,
-    /// восстановление. `record` — запись после операции, `old` — до неё. Отказ — ошибка.
+    /// Выполняет триггеры объекта на событие для одной записи: восстановление. `record` — запись после операции, `old` — до неё. Отказ — ошибка.
     pub async fn fire(
         &mut self,
         conn: &mut PgConnection,
@@ -829,17 +828,25 @@ impl Run {
                 let obj = self.object(conn, &object).await?;
                 self.save_many(conn, &access, &obj, entries).await
             }
-            Call::Delete { object, id } => {
+            Call::Delete { object, id: OneOrMany::One(id) } => {
                 check_free(self, &id)?;
                 let obj = self.object(conn, &object).await?;
                 records::delete_record(conn, self, &access, &obj, &id).await?;
                 Ok(Value::Null)
             }
+            Call::Delete { object, id: OneOrMany::Many(ids) } => {
+                for (index, id) in ids.iter().enumerate() {
+                    check_free(self, id).map_err(|error| ApiError { index: Some(index), ..error })?;
+                }
+                let obj = self.object(conn, &object).await?;
+                let options = batch::Options::all_or_none(&access);
+                let deleted = self.run_many(conn, &obj, &options.to_delete(), batch::deletions(ids)).await?;
+                Ok(json!(deleted))
+            }
         }
     }
 
-    /// `db.insert`/`db.update` с массивом: одна пачка, всё или ничего. Ошибка — первой
-    /// упавшей записи, с её номером `index`; ответ — сохранённые записи по порядку.
+    /// `db.insert`/`db.update` с массивом: ответ — сохранённые записи по порядку.
     async fn save_many(
         &mut self,
         conn: &mut PgConnection,
@@ -847,19 +854,41 @@ impl Run {
         obj: &ObjectMeta,
         entries: Vec<Entry>,
     ) -> Result<Value, ApiError> {
+        let ids = self.run_many(conn, obj, &batch::Options::all_or_none(access), entries).await?;
+        let saved = batch::read_records(conn, obj, &ids).await?;
+        let mut list = Vec::with_capacity(ids.len());
+        for (index, id) in ids.iter().enumerate() {
+            let record = saved.get(id).cloned().ok_or_else(|| ApiError {
+                index: Some(index),
+                ..ApiError::bad_request("trigger_failed", "a trigger deleted this record while it was being saved")
+            })?;
+            list.push(record);
+        }
+        Ok(Value::Array(list))
+    }
+
+    /// Массив в `db.insert`/`db.update`/`db.delete`: одна пачка, всё или ничего. Ошибка — первой
+    /// упавшей записи, с её номером `index`; ответ — Id записей по порядку.
+    async fn run_many(
+        &mut self,
+        conn: &mut PgConnection,
+        obj: &ObjectMeta,
+        options: &batch::Options<'_>,
+        entries: Vec<Entry>,
+    ) -> Result<Vec<String>, ApiError> {
         if entries.is_empty() {
-            return Ok(json!([]));
+            return Ok(Vec::new());
         }
         if entries.len() > batch::MAX_RECORDS {
             return Err(ApiError::bad_request(
                 "invalid_body",
-                format!("db.insert and db.update take at most {} records at once", batch::MAX_RECORDS),
+                format!("db.insert, db.update and db.delete take at most {} records at once", batch::MAX_RECORDS),
             ));
         }
         if let Some((first, second)) = batch::repeated_id(&entries) {
             return Err(ApiError { index: Some(second), ..batch::duplicate_id(first, second) });
         }
-        let results = batch::save(conn, self, obj, &batch::Options::all_or_none(access), &entries).await?;
+        let results = batch::save(conn, self, obj, options, &entries).await?;
         let mut ids = Vec::with_capacity(results.len());
         let mut rolled_back = None;
         for (index, result) in results.into_iter().enumerate() {
@@ -872,16 +901,7 @@ impl Run {
         if let Some((index, error)) = rolled_back {
             return Err(ApiError { index: Some(index), ..error });
         }
-        let saved = batch::read_records(conn, obj, &ids).await?;
-        let mut list = Vec::with_capacity(ids.len());
-        for (index, id) in ids.iter().enumerate() {
-            let record = saved.get(id).cloned().ok_or_else(|| ApiError {
-                index: Some(index),
-                ..ApiError::bad_request("trigger_failed", "a trigger deleted this record while it was being saved")
-            })?;
-            list.push(record);
-        }
-        Ok(Value::Array(list))
+        Ok(ids)
     }
 
     fn write_log(&mut self, trigger: &str, text: String) {
@@ -955,10 +975,18 @@ enum Call {
         id: Option<String>,
         values: Value,
     },
+    /// Массив `id` — удаление нескольких записей.
     Delete {
         object: String,
-        id: String,
+        id: OneOrMany,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "the id must be text or an array of texts")]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
 }
 
 impl Call {

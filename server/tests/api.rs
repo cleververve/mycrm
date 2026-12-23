@@ -8050,6 +8050,22 @@ async fn add_scoped_trigger(u: &Users, object: &str, label: &str, when: &str, sc
     assert_eq!(created["scope"], scope);
 }
 
+/// У функции базы не больше 100 аргументов: умолчания многих флажков собираются частями.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn triggers_see_the_defaults_of_many_checkboxes(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "form", "label": "Form" }))).await;
+    for n in 0..51 {
+        let field = json!({ "name": format!("c{n}"), "label": format!("C{n}"), "type": "checkbox" });
+        u.ok("root", "POST", "objects/form/fields", Some(field)).await;
+    }
+    add_trigger(&u, "form", "Look", "before insert",
+        "for (let n = 0; n < 51; n++) if (record[`c${n}`] !== false) fail(`c${n}`); record.c50 = true;").await;
+    let id = u.create("root", "form", json!({ "name": "F" })).await;
+    let form = u.ok("root", "GET", &format!("records/form/{id}"), None).await;
+    assert_eq!((&form["c0"], &form["c50"]), (&json!(false), &json!(true)));
+}
+
 /// Счётчик, который переживает откат: Name объекта `tick` нумерует последовательность
 /// базы, а последовательность не откатывается. Триггер считает свои вызовы, создавая tick.
 async fn ticker(u: &Users) {
@@ -8548,6 +8564,154 @@ async fn batch_triggers_on_delete_and_undelete_get_one_record(db: PgPool) {
     add_scoped_trigger(&u, "account", "Undel", "after undelete", "batch", 0,
         "fail(records[0], `undelete of ${records.length}`);").await;
     assert_eq!(refusal(&u, "root", "POST", &format!("{path}/undelete"), None, "trigger_rejected").await, "undelete of 1");
+}
+
+/// `POST /api/records/{object}/batch-delete`: исходы по записям.
+async fn batch_delete(u: &Users, who: &str, object: &str, all_or_none: bool, ids: &[&str]) -> Vec<Value> {
+    let body = json!({ "all_or_none": all_or_none, "ids": ids });
+    let answer = u.ok(who, "POST", &format!("records/{object}/batch-delete"), Some(body)).await;
+    answer["results"].as_array().unwrap().clone()
+}
+
+/// Счёт со строками master-detail и сводным полем — их числом.
+async fn bill_with_lines(u: &Users, names: &[&str]) -> (String, Vec<String>) {
+    u.ok("root", "POST", "objects", Some(json!({ "name": "bill", "label": "Bill" }))).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "bill_line", "label": "Bill Line" }))).await;
+    for (object, field) in [
+        ("bill_line", json!({ "name": "bill_id", "label": "Bill", "type": "masterdetail", "references": "bill" })),
+        ("bill", json!({ "name": "lines", "label": "Lines", "type": "rollup",
+                         "rollup": { "object": "bill_line", "function": "count" } })),
+    ] {
+        u.ok("root", "POST", &format!("objects/{object}/fields"), Some(field)).await;
+    }
+    let bill = u.create("root", "bill", json!({ "name": "One" })).await;
+    let mut lines = Vec::new();
+    for name in names {
+        lines.push(u.create("root", "bill_line", json!({ "name": name, "bill_id": bill })).await);
+    }
+    (bill, lines)
+}
+
+async fn accounts(u: &Users, names: &[&str]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for name in names {
+        ids.push(u.create("root", "account", json!({ "name": name })).await);
+    }
+    ids
+}
+
+async fn names_left(u: &Users) -> Vec<String> {
+    let mut names = u.listed("root", "account").await;
+    names.sort();
+    names
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn batch_delete_answers_for_every_record(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let ids = accounts(&u, &["A", "B", "C"]).await;
+    let [a, b, c] = [&ids[0], &ids[1], &ids[2]].map(String::as_str);
+    let results = batch_delete(&u, "root", "account", false, &[b, "nothing", "\u{0}", a]).await;
+    assert_eq!(results[0], json!({ "id": b, "action": "deleted" }));
+    assert_eq!(outcomes(&json!({ "results": results })), ["deleted", "not_found", "invalid_value", "deleted"]);
+    assert_eq!(names_left(&u).await, ["C"]);
+    // Удалённая раньше — как несуществующая; «всё или ничего» не трогает и остальных.
+    let results = batch_delete(&u, "root", "account", true, &[c, a]).await;
+    assert_eq!(outcomes(&json!({ "results": results })), ["rolled_back", "not_found"]);
+    assert_eq!(results[0]["error"]["message"], "not deleted because other records in the batch failed");
+    assert_eq!(names_left(&u).await, ["C"]);
+    // Записи лежат в корзине и возвращаются.
+    u.ok("root", "POST", &format!("records/account/{a}/undelete"), None).await;
+    assert_eq!(names_left(&u).await, ["A", "C"]);
+
+    let path = "records/account/batch-delete";
+    u.refused("root", "POST", path, Some(json!({ "ids": [a, c, a] })), "duplicate_id").await;
+    u.refused("root", "POST", path, Some(json!({ "ids": [] })), "invalid_body").await;
+    u.refused("root", "POST", path, Some(json!({ "ids": vec!["x"; 201] })), "invalid_body").await;
+    assert_eq!(names_left(&u).await, ["A", "C"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn batch_delete_checks_rights_to_every_record(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.share("account", "read").await;
+    let theirs = accounts(&u, &["Theirs"]).await.remove(0);
+    u.give_role("dana", "Seller", json!({ "account": full() })).await;
+    let own = u.create("dana", "account", json!({ "name": "Own" })).await;
+    let results = batch_delete(&u, "dana", "account", false, &[&theirs, &own]).await;
+    assert_eq!(outcomes(&json!({ "results": results })), ["forbidden", "deleted"]);
+    u.give_role("dana", "Reader", json!({ "account": rights(&["read"]) })).await;
+    let results = batch_delete(&u, "dana", "account", false, &[&theirs]).await;
+    assert_eq!(outcomes(&json!({ "results": results })), ["forbidden"]);
+    assert_eq!(names_left(&u).await, ["Theirs"]);
+
+    // Своя учётка и назначенная роль удаляются не иначе, чем поштучно.
+    let results = batch_delete(&u, "root", "app_user", false, &[&u.ids["root"]]).await;
+    assert_eq!(results[0]["error"]["message"], "you cannot delete your own user");
+    let role = u.role_of("dana").await;
+    let results = batch_delete(&u, "root", "role", false, &[&role]).await;
+    assert_eq!(outcomes(&json!({ "results": results })), ["record_in_use"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn batch_delete_runs_triggers_once_and_retries_without_the_failed(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let ids = accounts(&u, &["A", "B", "C", "D"]).await;
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    add_scoped_trigger(&u, "account", "Before", "before delete", "batch", 0,
+        "db.insert('contact', { last_name: `before ${records.map((r) => r.name)} ${Object.keys(old).length}` });
+         for (const r of records) if (r.name === 'A') fail(r, 'keep A');").await;
+    add_scoped_trigger(&u, "account", "After", "after delete", "record", 0,
+        "if (record.name === 'C') fail('keep C'); db.insert('contact', { last_name: `after ${record.name}` });").await;
+    let results = batch_delete(&u, "root", "account", false, &ids).await;
+    assert_eq!(outcomes(&json!({ "results": results })), ["trigger_rejected", "deleted", "trigger_rejected", "deleted"]);
+    assert_eq!(results[2]["error"]["message"], "keep C");
+    assert_eq!(names_left(&u).await, ["A", "C"]);
+    // Попытки с отказами откатились вместе с тем, что записали их триггеры.
+    let mut left = u.listed("root", "contact").await;
+    left.sort();
+    assert_eq!(left, ["after B", "after D", "before B,D 0"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn batch_delete_takes_children_and_recalculates_masters(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (bill, lines) = bill_with_lines(&u, &["x", "y", "z"]).await;
+    let count = async || u.ok("root", "GET", &format!("records/bill/{bill}"), None).await["lines"].clone();
+    assert_eq!(count().await, 3);
+    batch_delete(&u, "root", "bill_line", true, &[&lines[0], &lines[2]]).await;
+    assert_eq!(count().await, 1);
+    // Главная уводит оставшуюся строку и возвращает только её.
+    batch_delete(&u, "root", "bill", true, &[&bill]).await;
+    assert_eq!(u.listed("root", "bill_line").await.len(), 0);
+    u.ok("root", "POST", &format!("records/bill/{bill}/undelete"), None).await;
+    assert_eq!(u.listed("root", "bill_line").await, ["y"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn scripts_delete_arrays_as_one_batch(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let source = "
+        const made = db.insert('contact', ['A', 'B', 'C'].map((last_name) => ({ last_name }))).map((c) => c.id);
+        const left = () => db.query('contact', { sort: 'last_name' }).map((c) => c.last_name).join('');
+        const attempt = (ids) => { try { db.delete('contact', ids); console.log('ok'); }
+                                   catch (e) { console.log(e.code, e.index ?? '-'); } };
+        attempt([made[0], 'nothing']); attempt([made[0], made[0]]); console.log(left());
+        attempt([]); attempt([made[2], made[0]]); console.log(left());
+        attempt(made[1]); console.log(left());
+        attempt(5);";
+    let body = json!({ "timing": "before", "event": "insert", "values": { "name": "X" }, "source": source });
+    let answer = u.ok("root", "POST", "objects/account/triggers/test", Some(body)).await;
+    assert_eq!(answer["error"], Value::Null, "{answer}");
+    let log: Vec<&str> = answer["log"].as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap()).collect();
+    assert_eq!(log[..8], ["not_found 1", "duplicate_id 1", "ABC", "ok", "ok", "B", "ok", ""], "{log:?}");
+
+    // Запись, которую сейчас удаляют, before-триггер не удалит и в массиве.
+    let ids = accounts(&u, &["A", "B"]).await;
+    add_scoped_trigger(&u, "account", "Again", "before delete", "batch", 0, "db.delete('account', records.map((r) => r.id));").await;
+    let results = batch_delete(&u, "root", "account", false, &[&ids[0], &ids[1]]).await;
+    assert_eq!(outcomes(&json!({ "results": results })), ["trigger_failed"; 2]);
+    assert_eq!(names_left(&u).await, ["A", "B"]);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -13362,6 +13526,51 @@ async fn opposite_batches_take_turns(db: PgPool) {
         for task in [there, back] {
             assert_eq!(outcomes(&task.await.unwrap()), ["updated"; 60], "round {round}");
         }
+    }
+}
+
+/// Удаление строк навстречу запросу, который держит их главную: вторая взаимоблокировка подряд — отказ
+/// всей пачки, а не ожидание на каждой записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_deletion_gives_up_after_the_second_deadlock(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let (bill, lines) = bill_with_lines(&u, &["x", "y", "z"]).await;
+    let mut tx = lock_record(&db, &u, "root", "bill", &bill).await;
+    sqlx::query("SET LOCAL deadlock_timeout = '20s'").execute(&mut *tx).await.unwrap();
+    let task = {
+        let (u, ids) = (u.clone(), lines.clone());
+        tokio::spawn(async move { u.call("root", "POST", "records/bill_line/batch-delete", Some(json!({ "ids": ids }))).await.1 })
+    };
+    wait_for_lock(&db, &task).await;
+    // Строки освобождает только отказ всей пачки: их она держит с первого этапа.
+    sqlx::query("SELECT 1 FROM crm.bill_line FOR NO KEY UPDATE").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(error_code(&task.await.unwrap()), "conflict");
+    assert_eq!(u.listed("root", "bill_line").await.len(), 3);
+}
+
+/// Встречные удаления и правка одних записей идут по очереди: запись удаляет ровно одна пачка.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn opposite_deletions_take_turns(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    for round in 0..3 {
+        let new: Vec<Value> = (0..60).map(|n| json!({ "name": format!("A{n}") })).collect();
+        let made = u.ok("root", "POST", "records/account/batch", Some(json!({ "records": new }))).await;
+        let ids: Vec<Value> = made["results"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect();
+        let send = |path: &'static str, body: Value| {
+            let u = u.clone();
+            tokio::spawn(async move { outcomes(&u.ok("root", "POST", path, Some(body)).await) })
+        };
+        let back: Vec<Value> = ids.iter().rev().cloned().collect();
+        let edits: Vec<Value> = back.iter().map(|id| json!({ "id": id, "phone": "1" })).collect();
+        let edit = send("records/account/batch", json!({ "records": edits }));
+        let first = send("records/account/batch-delete", json!({ "ids": ids }));
+        let second = send("records/account/batch-delete", json!({ "ids": back }));
+        let (edit, first, second) = (edit.await.unwrap(), first.await.unwrap(), second.await.unwrap());
+        let mut both = [first, second];
+        both.sort();
+        assert_eq!(both, [vec!["deleted"; 60], vec!["not_found"; 60]], "round {round}");
+        assert!(edit == ["updated"; 60] || edit == ["not_found"; 60], "round {round}: {edit:?}");
     }
 }
 

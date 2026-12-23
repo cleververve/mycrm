@@ -340,8 +340,7 @@ pub async fn mark_converted(
     Ok(())
 }
 
-/// Переносит запись в корзину. Дочерние записи master-detail уходят вместе с ней;
-/// их триггеры при этом не вызываются.
+/// Переносит запись в корзину — пачкой из одной ([`batch::delete`]).
 pub async fn delete_record(
     conn: &mut PgConnection,
     run: &mut Run,
@@ -349,20 +348,8 @@ pub async fn delete_record(
     obj: &ObjectMeta,
     id: &str,
 ) -> Result<(), ApiError> {
-    require_record(conn, access, obj, id, Action::Delete, false).await?;
-    check_role_unused(conn, obj, id).await?;
-    let record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-    // Удаляемую запись before-триггер меняет только через `record`.
-    let mark = run.hold_saving([id.to_string()]);
-    let fired = run.fire(conn, obj, Timing::Before, Event::Delete, record.clone(), None).await;
-    run.release_saving(mark);
-    // Ошибки триггеров, как и при сохранении, не называют скрытых полей.
-    fired.map_err(|e| access.without_hidden_fields(&obj.name, e))?;
-    sqlx::query("SELECT crm.delete_record($1)").bind(id).execute(&mut *conn).await?;
-    run.fire(conn, obj, Timing::After, Event::Delete, record, None)
-        .await
-        .map_err(|e| access.without_hidden_fields(&obj.name, e))?;
-    Ok(())
+    let mut results = batch::delete(conn, run, obj, &Options::all_or_none(access), vec![id.to_string()]).await?;
+    results.pop().expect("one record, one result").map(|_| ())
 }
 
 /// Возвращает запись из корзины.
@@ -860,7 +847,7 @@ pub async fn delete(
 /// люди разом потеряли бы доступ. Строка роли уже заблокирована (`require_record`), и
 /// счёт идёт отдельным оператором после блокировки: назначение, сделанное, пока
 /// удаление её ждало, он видит.
-async fn check_role_unused(conn: &mut PgConnection, obj: &ObjectMeta, id: &str) -> Result<(), ApiError> {
+pub(crate) async fn check_role_unused(conn: &mut PgConnection, obj: &ObjectMeta, id: &str) -> Result<(), ApiError> {
     if obj.name != ROLE_OBJECT {
         return Ok(());
     }

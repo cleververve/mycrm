@@ -465,7 +465,7 @@ const COMMON_REFERENCE: { code: string; text: string }[] = [
     text: 'Change other records; their triggers run too.',
   },
   {
-    code: "db.insert('contact', [values, …]), db.update('contact', [{ id, …values }, …])",
+    code: "db.insert('contact', [values, …]), db.update('contact', [{ id, …values }, …]), db.delete('contact', [id, …])",
     text: 'Up to 200 records at once, all or none, as one db call; an error tells the failed one in error.index.',
   },
   { code: 'console.log(record)', text: 'Shows a value in the test results and writes it to the server log.' },

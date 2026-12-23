@@ -5,6 +5,10 @@
 //! [`crate::records::update_record`]), `db.insert`/`db.update` из скриптов, импорт,
 //! пакетный API `POST /api/records/{object}/batch` и конвертация лида.
 //!
+//! Перенос в корзину ([`delete`]) — такая же пачка: те же блокировка, триггеры, попытки и
+//! режим «всё или ничего», только без полей и правил проверки. Через неё идут `DELETE`,
+//! `db.delete` и `POST /api/records/{object}/batch-delete`.
+//!
 //! Пачка — до 200 записей одного объекта; запись с Id меняется, без него создаётся.
 //! Записи, которые пачка правит, блокируются разом и по порядку Id ([`Attempt::lock`]).
 //! Сначала все создания, затем все правки; каждая группа проходит этапы:
@@ -34,9 +38,10 @@ use crate::error::{ApiError, ApiJson};
 use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
 use crate::picklists::Picklists;
 use crate::records::{
-    check_own_user, check_references, key_equals, raw_record, record_not_found, require_record, writable_columns,
+    check_own_user, check_references, check_role_unused, key_equals, raw_record, record_not_found, require_record, writable_columns,
 };
 use crate::rules::{self, ClientTimeZone, Saved};
+use crate::source::FIELDS_PER_CALL;
 use crate::triggers::{Event, Run, Subject, Timing};
 use crate::{AppState, begin_as, formula};
 
@@ -79,11 +84,18 @@ pub struct Options<'a> {
     /// Отметка лида конвертированным: поля конвертации закрыты для записи, поэтому
     /// права и поля не проверяются, а правила проверки, как и в crmsf, — тоже.
     pub conversion: bool,
+    /// Записи переносятся в корзину, а не сохраняются ([`delete`]).
+    pub deleting: bool,
 }
 
 impl<'a> Options<'a> {
     pub fn all_or_none(access: &'a Access) -> Self {
-        Options { access, all_or_none: true, user: None, conversion: false }
+        Options { access, all_or_none: true, user: None, conversion: false, deleting: false }
+    }
+
+    /// То же, но записи переносятся в корзину; записи пачки — [`deletions`].
+    pub fn to_delete(&self) -> Self {
+        Options { deleting: true, ..*self }
     }
 
     pub fn partial(access: &'a Access) -> Self {
@@ -109,12 +121,31 @@ pub fn duplicate_id(first: usize, second: usize) -> ApiError {
     ApiError::bad_request("duplicate_id", format!("record {second} has the same id as record {first}"))
 }
 
-fn rolled_back() -> ApiError {
-    ApiError::bad_request(ROLLED_BACK, "not saved because other records in the batch failed")
+fn rolled_back(deleting: bool) -> ApiError {
+    let done = if deleting { "deleted" } else { "saved" };
+    ApiError::bad_request(ROLLED_BACK, format!("not {done} because other records in the batch failed"))
 }
 
-fn batch_failed() -> ApiError {
-    ApiError::bad_request("batch_failed", "not saved: the batch failed three times; save this record again")
+fn batch_failed(deleting: bool) -> ApiError {
+    let (done, again) = if deleting { ("deleted", "delete") } else { ("saved", "save") };
+    ApiError::bad_request("batch_failed", format!("not {done}: the batch failed three times; {again} this record again"))
+}
+
+/// Переносит записи в корзину одной пачкой; этапы, ответ и `Err` — как у [`save`]. Дочерние записи
+/// master-detail уходят вместе с ними, их триггеры не вызываются.
+pub async fn delete(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    options: &Options<'_>,
+    ids: Vec<String>,
+) -> Result<Vec<Result<Done, ApiError>>, ApiError> {
+    save(conn, run, obj, &options.to_delete(), &deletions(ids)).await
+}
+
+/// Записи пачки удаления.
+pub fn deletions(ids: Vec<String>) -> Vec<Entry> {
+    ids.into_iter().map(|id| Entry { id: Some(id), body: json!({}) }).collect()
 }
 
 /// Сохраняет пачку. Ответ — по элементу на запись в порядке `entries`: сохранённая
@@ -178,7 +209,7 @@ pub async fn save(
                 savepoint.rollback().await?;
                 run.rearm_timeout(conn).await?;
                 for &i in &live {
-                    results[i] = Some(Err(failed.remove(&i).unwrap_or_else(rolled_back)));
+                    results[i] = Some(Err(failed.remove(&i).unwrap_or_else(|| rolled_back(options.deleting))));
                 }
                 live.clear();
             }
@@ -203,7 +234,7 @@ pub async fn save(
                 live.retain(|&i| results[i].is_none());
                 if attempt == ATTEMPTS {
                     for &i in &live {
-                        results[i] = Some(Err(batch_failed()));
+                        results[i] = Some(Err(batch_failed(options.deleting)));
                     }
                     live.clear();
                 }
@@ -287,8 +318,15 @@ struct Item {
     id: Option<String>,
     /// Значения из запроса вместе с тем, что поставили before-триггеры.
     body: Value,
-    /// Запись до правки.
+    /// Запись до правки или удаления.
     current: Option<Value>,
+}
+
+impl Item {
+    /// Прежние значения для триггера: у удаления их нет, удаляемая запись — сам `record`.
+    fn old(&self, event: Event) -> Option<Value> {
+        self.current.clone().filter(|_| event != Event::Delete)
+    }
 }
 
 /// Значения по умолчанию колонок таблицы: имя → (выражение, тип).
@@ -346,10 +384,11 @@ impl Attempt<'_, '_> {
             self.lock(conn, obj, &saving).await?;
         }
         self.group(conn, run, obj, entries, &creates, Event::Insert, &saving).await?;
-        self.group(conn, run, obj, entries, &updates, Event::Update, &saving).await
+        let event = if self.options.deleting { Event::Delete } else { Event::Update };
+        self.group(conn, run, obj, entries, &updates, event, &saving).await
     }
 
-    /// Блокирует записи, которые пачка правит, разом и в порядке Id: встречные пачки с общими
+    /// Блокирует записи, которые пачка правит или удаляет, разом и в порядке Id: встречные пачки с общими
     /// записями идут по очереди, а не во взаимоблокировку. Берутся только видимые: чужую запись
     /// пользователь не держит. С запросом, который блокирует иначе (импорт, триггеры), круг
     /// возможен; жертва отпускает взятое и пробует ещё раз, второй круг подряд — `conflict` всей пачке.
@@ -358,8 +397,9 @@ impl Attempt<'_, '_> {
     async fn lock(&self, conn: &mut PgConnection, obj: &ObjectMeta, ids: &[String]) -> Result<(), Halt> {
         // Id другого вида не найти.
         let ids: Vec<&String> = ids.iter().filter(|id| crate::values::is_record_id(id)).collect();
-        // Без права на правку записи отклонит проверка: держать и ждать чужие строки незачем.
-        if ids.is_empty() || self.options.conversion || !self.options.access.can(&obj.name, Action::Edit) {
+        let action = if self.options.deleting { Action::Delete } else { Action::Edit };
+        // Без права на это записи отклонит проверка: держать и ждать чужие строки незачем.
+        if ids.is_empty() || self.options.conversion || !self.options.access.can(&obj.name, action) {
             return Ok(());
         }
         let sql = format!(
@@ -385,7 +425,7 @@ impl Attempt<'_, '_> {
         }
     }
 
-    /// Этапы 1–5 для созданий или для правок.
+    /// Этапы 1–5 для созданий, правок или удалений.
     #[allow(clippy::too_many_arguments)]
     async fn group(
         &mut self,
@@ -507,6 +547,16 @@ impl Attempt<'_, '_> {
             }
             return Ok(Item { index, id: None, body, current: None });
         };
+        if self.options.deleting {
+            access.require(&obj.name, Action::Delete)?;
+            if let Some(user) = self.options.user {
+                check_own_user(user, obj, id, None)?;
+            }
+            require_record(conn, access, obj, id, Action::Delete, false).await?;
+            check_role_unused(conn, obj, id).await?;
+            let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
+            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current) });
+        }
         if !self.options.conversion {
             access.require(&obj.name, Action::Edit)?;
             if let Some(user) = self.options.user {
@@ -534,17 +584,17 @@ impl Attempt<'_, '_> {
         event: Event,
         items: &mut Vec<Item>,
     ) -> Result<(), Halt> {
-        let records = if event == Event::Insert {
-            upcoming_records(conn, obj, items).await?
-        } else {
-            edited_records(conn, obj, items).await?
+        let records = match event {
+            Event::Insert => upcoming_records(conn, obj, items).await?,
+            Event::Delete => items.iter().map(|item| Ok(item.current.clone().unwrap_or_default())).collect(),
+            _ => edited_records(conn, obj, items).await?,
         };
         let mut kept = Vec::with_capacity(items.len());
         let mut subjects = Vec::with_capacity(items.len());
         for (item, record) in items.drain(..).zip(records) {
             match record {
                 Ok(record) => {
-                    subjects.push(Subject::new(record, item.current.clone()));
+                    subjects.push(Subject::new(record, item.old(event)));
                     kept.push(item);
                 }
                 Err(error) => self.fail(item.index, error, Stage::Prepare)?,
@@ -583,6 +633,8 @@ impl Attempt<'_, '_> {
         items: Vec<Item>,
     ) -> Result<Vec<(Item, String)>, Halt> {
         let conversion = self.options.conversion;
+        // Правила проверяют сохраняемые значения; у удаления их нет.
+        let unchecked = conversion || event == Event::Delete;
         let mut rows = Vec::with_capacity(items.len());
         for item in items {
             // Поля, которые поставили триггеры, тоже должны быть доступны для записи — по
@@ -594,7 +646,7 @@ impl Attempt<'_, '_> {
         }
         self.check(run)?;
         let ids: Vec<String> = rows.iter().filter_map(|item| item.id.clone()).collect();
-        let olds = if conversion || ids.is_empty() { None } else { rules::snapshots(conn, run, obj, &ids).await? };
+        let olds = if unchecked || ids.is_empty() { None } else { rules::snapshots(conn, run, obj, &ids).await? };
         loop {
             if rows.is_empty() {
                 return Ok(Vec::new());
@@ -610,7 +662,7 @@ impl Attempt<'_, '_> {
                 }
             }
             let stop = self.all_or_none && !refused.is_empty();
-            let fired = if conversion || saved.is_empty() || stop {
+            let fired = if unchecked || saved.is_empty() || stop {
                 Ok(Vec::new())
             } else {
                 let list: Vec<Saved> = saved
@@ -678,13 +730,18 @@ impl Attempt<'_, '_> {
         let mut survivors = written;
         if !survivors.is_empty() && run.has(conn, obj, Timing::After, event).await? {
             let ids: Vec<String> = survivors.iter().map(|(_, id)| id.clone()).collect();
-            let mut records = read_records(conn, obj, &ids).await?;
+            let mut records = if event == Event::Delete {
+                // Из корзины представление записи не отдаёт: триггер получает ту, что была.
+                survivors.iter().map(|(item, id)| (id.clone(), item.current.clone().unwrap_or_default())).collect()
+            } else {
+                read_records(conn, obj, &ids).await?
+            };
             let mut kept = Vec::with_capacity(survivors.len());
             let mut subjects = Vec::with_capacity(survivors.len());
             for (item, id) in survivors {
                 match records.remove(&id) {
                     Some(record) => {
-                        subjects.push(Subject::new(record, item.current.clone()));
+                        subjects.push(Subject::new(record, item.old(event)));
                         kept.push((item, id));
                     }
                     None => self.fail(item.index, record_not_found(&id), Stage::After)?,
@@ -842,6 +899,22 @@ async fn column_defaults(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<De
     Ok(rows.into_iter().map(|(name, expr, sql_type)| (name, (expr, sql_type))).collect())
 }
 
+/// Выражение SQL: JSON со значениями по умолчанию полей, которые можно записать.
+pub(crate) async fn default_values(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<String, ApiError> {
+    let given: Vec<String> = column_defaults(conn, obj)
+        .await?
+        .iter()
+        .filter(|(name, _)| obj.field(name).is_some_and(|f| !f.read_only))
+        .map(|(name, (default, _))| format!("{}, {default}", literal(name)))
+        .collect();
+    if given.is_empty() {
+        return Ok("'{}'::jsonb".to_string());
+    }
+    let parts: Vec<String> =
+        given.chunks(FIELDS_PER_CALL).map(|part| format!("jsonb_build_object({})", part.join(", "))).collect();
+    Ok(format!("({})", parts.join(" || ")))
+}
+
 /// Будущие записи для before-триггеров вставки: значения из запроса, остальное — по
 /// умолчанию. Чего до вставки ещё нет (Id, номер, даты), пусто; формулы — по этим значениям.
 async fn upcoming_records(
@@ -849,18 +922,12 @@ async fn upcoming_records(
     obj: &ObjectMeta,
     items: &[Item],
 ) -> Result<Vec<Result<Value, ApiError>>, ApiError> {
-    let defaults = column_defaults(conn, obj).await?;
-    let given: Vec<String> = defaults
-        .iter()
-        .filter(|(name, _)| obj.field(name).is_some_and(|f| !f.read_only))
-        .map(|(name, (default, _))| format!("'{}', {default}", name.replace('\'', "''")))
-        .collect();
     let sql = format!(
         "SELECT x.n::int, to_jsonb(t){} FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n)
-          CROSS JOIN LATERAL jsonb_populate_record(NULL::{}, jsonb_build_object({}) || x.item) t",
+          CROSS JOIN LATERAL jsonb_populate_record(NULL::{}, {} || x.item) t",
         formula::recalculated(conn, &obj.name).await?,
         obj.view(),
-        given.join(", ")
+        default_values(conn, obj).await?
     );
     let found = each_or_all(conn, &sql, items.iter().map(|item| item.body.clone()).collect()).await?;
     Ok(found.into_iter().map(|r| r.map(|v| v.unwrap_or_default())).collect())
@@ -969,8 +1036,10 @@ async fn write_rows(
             Err(error) => {
                 savepoint.rollback().await?;
                 let error = write_error(conn, obj, error, item).await?;
-                // Сервер или время, а не данные: остальные записи не пишутся, пачка падает.
-                if error.status.is_server_error() || error.code == "trigger_limit" {
+                // Сервер или время, а не данные: остальные записи не пишутся, пачка падает. Удаление
+                // падает и от второй взаимоблокировки подряд: ждать её на каждой записи — по секунде.
+                let collided = event == Event::Delete && error.code == "conflict";
+                if collided || error.status.is_server_error() || error.code == "trigger_limit" {
                     return Err(error);
                 }
                 results.push(Err(error));
@@ -980,7 +1049,7 @@ async fn write_rows(
     Ok(results)
 }
 
-/// Один INSERT или UPDATE на все записи. Значения разбирает база: записи передаются
+/// Один INSERT или UPDATE на все записи; удаление — UPDATE, как в `crm.delete_record`. Значения разбирает база: записи передаются
 /// JSON-массивом, `jsonb_populate_record` раскладывает их по колонкам представления.
 async fn write_statement(
     conn: &mut PgConnection,
@@ -990,6 +1059,21 @@ async fn write_statement(
     defaults: &Defaults,
     items: &[Item],
 ) -> Result<Vec<Result<String, ApiError>>, sqlx::Error> {
+    if event == Event::Delete {
+        let sql = format!(
+            "UPDATE {} SET is_deleted = true WHERE id = ANY ($1) AND NOT is_deleted RETURNING id::text",
+            obj.table()
+        );
+        let ids: Vec<&str> = items.iter().filter_map(|item| item.id.as_deref()).collect();
+        let deleted: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(&ids).fetch_all(conn).await?;
+        return Ok(ids
+            .into_iter()
+            .map(|id| match deleted.iter().any(|d| d == id) {
+                true => Ok(id.to_string()),
+                false => Err(ApiError::bad_request("trigger_failed", "a trigger deleted this record while it was being deleted")),
+            })
+            .collect());
+    }
     let view = obj.view();
     let bodies: Vec<&Map<String, Value>> = items.iter().filter_map(|item| item.body.as_object()).collect();
     let columns = columns_of(&bodies);
@@ -1204,13 +1288,55 @@ pub async fn save_records(
         sqlx::query("SELECT crm.lock_manager_hierarchy()").execute(&mut *tx).await?;
     }
     let mut run = Run::new(&user).in_time_zone(&zone);
-    let options = Options { access: &access, all_or_none: body.all_or_none, user: Some(&user), conversion: false };
+    let options = Options { all_or_none: body.all_or_none, user: Some(&user), ..Options::all_or_none(&access) };
     let results = save(&mut tx, &mut run, &obj, &options, &entries).await?;
     tx.commit().await?;
     let results: Vec<Value> = results
         .into_iter()
         .map(|result| match result {
             Ok(done) => done.to_json(),
+            Err(error) => json!({ "error": error.body() }),
+        })
+        .collect();
+    Ok(Json(json!({ "results": results })))
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/records/{object}/batch-delete
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRequest {
+    /// Первая же ошибка отменяет всю пачку; по умолчанию удаляется всё, что можно.
+    #[serde(default)]
+    all_or_none: bool,
+    ids: Vec<String>,
+}
+
+/// `POST /api/records/{object}/batch-delete` — переносит в корзину до 200 записей. Ответ —
+/// `{"results": [{"id", "action": "deleted"} | {"error": {…}}]}` в порядке запроса.
+pub async fn delete_records(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
+    Path(object): Path<String>,
+    ApiJson(body): ApiJson<DeleteRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if body.ids.is_empty() || body.ids.len() > MAX_RECORDS {
+        return Err(ApiError::bad_request("invalid_body", format!("send from 1 to {MAX_RECORDS} ids")));
+    }
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let mut run = Run::new(&user).in_time_zone(&zone);
+    let options = Options { all_or_none: body.all_or_none, user: Some(&user), ..Options::all_or_none(&access) };
+    let results = delete(&mut tx, &mut run, &obj, &options, body.ids).await?;
+    tx.commit().await?;
+    let results: Vec<Value> = results
+        .into_iter()
+        .map(|result| match result {
+            Ok(done) => json!({ "id": done.id, "action": "deleted" }),
             Err(error) => json!({ "error": error.body() }),
         })
         .collect();

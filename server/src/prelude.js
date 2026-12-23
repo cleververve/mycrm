@@ -94,7 +94,7 @@
     };
   };
 
-  // Массив в db.insert / db.update — одна пачка: всё или ничего, ошибка называет `index`.
+  // Массив в db.insert / db.update / db.delete — одна пачка: всё или ничего, ошибка называет `index`.
   const db = Object.freeze({
     get: (object, id) => fetched(call({ op: 'get', object, id }), object),
     query: (object, options) =>

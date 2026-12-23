@@ -22,10 +22,11 @@ use sqlx::PgConnection;
 
 use crate::access::{Access, Action};
 use crate::error::ApiError;
+use crate::{batch, formula};
 use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
 
 /// Аргументов у функции в PostgreSQL не больше 100, а на поле их уходит два.
-const FIELDS_PER_CALL: usize = 50;
+pub(crate) const FIELDS_PER_CALL: usize = 50;
 
 /// Записи объекта — псевдоним `t`, связанные — `r0`, `r1`…
 pub struct Source<'a> {
@@ -37,6 +38,8 @@ pub struct Source<'a> {
     trusted: bool,
     /// Список открыт в сохранённом представлении: отказ из-за объекта за ссылкой это называет.
     view: bool,
+    /// Записи берутся не из базы, а из этой таблицы запроса ([`Self::over`]).
+    rows: Option<String>,
 }
 
 struct Related {
@@ -52,7 +55,15 @@ struct Related {
 impl<'a> Source<'a> {
     /// Записи `obj` глазами владельца `access`. Системный доступ видит всё.
     pub fn new(obj: &'a ObjectMeta, access: &'a Access) -> Self {
-        Source { obj, access, related: Vec::new(), trusted: false, view: false }
+        Source { obj, access, related: Vec::new(), trusted: false, view: false, rows: None }
+    }
+
+    /// Записи — не из базы, а из `rows`: имени подзапроса `WITH`, у которого колонки
+    /// представления объекта ([`unsaved_rows`]). Ссылка записи на запись того же объекта ведёт
+    /// туда же: строка-родитель тоже ещё не сохранена.
+    pub fn over(mut self, rows: &str) -> Self {
+        self.rows = Some(rows.to_string());
+        self
     }
 
     /// Список открыт в сохранённом представлении (параметр `view`): путь через ссылку на объект,
@@ -131,8 +142,12 @@ impl<'a> Source<'a> {
 
     /// `FROM` запроса. Связанная запись не больше чем одна, строк не прибавляется.
     pub fn from_sql(&self) -> String {
-        let mut sql = format!("{} t", self.obj.view());
+        let mut sql = format!("{} t", self.rows.clone().unwrap_or_else(|| self.obj.view()));
         for (index, related) in self.related.iter().enumerate() {
+            if let Some(rows) = self.rows.as_ref().filter(|_| related.obj.name == self.obj.name) {
+                sql.push_str(&format!(" LEFT JOIN {rows} r{index} ON r{index}.id = {}", related.column));
+                continue;
+            }
             sql.push_str(&format!(
                 " LEFT JOIN (SELECT t.* FROM {} t WHERE {}) r{index} ON r{index}.id = {}",
                 related.obj.view(),
@@ -228,6 +243,26 @@ impl<'a> Source<'a> {
             parts.chunks(FIELDS_PER_CALL).map(|part| format!("jsonb_build_object({})", part.join(", "))).collect();
         Ok(calls.join(" || "))
     }
+}
+
+/// Подзапрос с записями из JSON-массива `$1` — для [`Source::over`]: колонки представления
+/// объекта и `"$n"`, номер записи с единицы (`$` в имени поля быть не может). Чего в JSON нет,
+/// получает умолчание колонки, как при сохранении: у уже сохранённой записи передавать все поля.
+/// Поля-формулы посчитаны по значениям из JSON; всё, что формула берёт по ссылке, — из базы.
+/// Id в JSON — настоящий или пустой: другой вид отвергнет сам тип колонки.
+pub async fn unsaved_rows(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<String, ApiError> {
+    let view = obj.view();
+    let defaults = batch::default_values(conn, obj).await?;
+    let from = format!(
+        "jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n)
+          CROSS JOIN LATERAL jsonb_populate_record(NULL::{view}, {defaults} || x.item) t"
+    );
+    Ok(match formula::values(conn, &obj.name).await? {
+        None => format!("SELECT x.n AS \"$n\", t.* FROM {from}"),
+        Some(formulas) => {
+            format!("SELECT x.n AS \"$n\", f.* FROM {from} CROSS JOIN LATERAL jsonb_populate_record(t, {formulas}) f")
+        }
+    })
 }
 
 /// Доверенный разбор источника; кончается вместе с этим значением.

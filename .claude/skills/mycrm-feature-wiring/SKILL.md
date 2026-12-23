@@ -26,8 +26,9 @@ description: Куда и как встраивать новую функцию m
   (`write_error`/`duplicate_key`), поиск колонки индекса — `crm.external_id_index` (по `pg_depend`, не по имени).
 - Чего путь записи не видит: пересчёт сводных полей и каскадное удаление делает база (триггеры `rollup_*` —
   на оператор, `REFERENCING NEW TABLE`), отметка лида конвертированным — ``batch::save` в режиме конвертации`.
-  Корзина и возврат — `crm.delete_record`/`undelete_record` (UPDATE `is_deleted`), каскад master-detail —
-  `tg_cascade_bin`, очистка ссылок при purge — `crm.clear_lookups`: всё мимо пачки.
+  Возврат из корзины — `crm.undelete_record` (UPDATE `is_deleted`), каскад master-detail —
+  `tg_cascade_bin`, очистка ссылок при purge — `crm.clear_lookups`: всё мимо пачки. Удаление с MC-29 — пачка
+  (`batch::delete`, `Event::Delete`): своё действие при удалении вешать туда же.
 - Побочный эффект на КАЖДОЕ изменение строки (вкл. корзину, каскады, очистку ссылок) — триггер базы
   `AFTER INSERT OR UPDATE FOR EACH ROW` на таблице объекта (образец — `_field_history`, 0023): откатывается
   вместе с savepoint строки импорта/вызова `db.*`. Пользователь — `nullif(current_setting('crm.user_id',
@@ -82,6 +83,10 @@ description: Куда и как встраивать новую функцию m
   цикле, держа блокировку объекта (ревью MC-27). Отвергать при разборе (`deserialize_with = "present"`,
   `filter.rs`), SQL-функции — `STRICT` и с выходом из цикла на NULL; тест — тело с явным `null`.
 - Особые условия правил — `Filter::to_rule_sql` + `Saving` (`changed`/`unchanged`, `$record` new/existing).
+- Условия и формулы по несохранённым записям (MC-29) — `Source::over` + `source::unsaved_rows`: записи из JSON `$1`,
+  связанные — из базы; образец — `pricing.rs`.
+- Id записи — `COLLATE "C"`: колонку, которую сравнивают с Id, объявлять так же, иначе индекс к сравнению
+  неприменим (MC-29: полный перебор таблицы на каждую строку).
 - Поля связанной записи — `Source::connect` + `from_sql()`; системный доступ — `run.system_access(conn)`.
 - Часовой пояс: клиент шлёт `X-Time-Zone` с каждым запросом (`web/src/api.ts`), сервер — экстрактор
   `rules::ClientTimeZone` → `Run::in_time_zone`; незнакомый базе пояс → UTC через кэш (`pg_timezone_names`
