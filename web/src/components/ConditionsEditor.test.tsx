@@ -83,9 +83,33 @@ describe('ConditionsEditor', () => {
     fireEvent.change(logic(), { target: { value: '1 OR 3' } });
     expect(logic().getAttribute('aria-invalid')).toBe('false');
     expect(sent()).toEqual({ conditions: [is('a'), is('c')], expression: '1 OR 2' });
+    // Строки добавляются и уходят, не спотыкаясь о неупомянутый черновик.
+    click('Add condition');
+    expect(logic().value).toBe('(1 OR 3) AND 4');
+    click('Remove condition 4');
+    expect(logic().value).toBe('1 OR 3');
     // Дописана — упомянуть её уже нужно.
     fireEvent.change(screen.getAllByLabelText('Value')[1]!, { target: { value: 'b' } });
     expect(screen.getByText(/condition 2 is not used/)).toBeTruthy();
+  });
+
+  it('goes back to "all" when only unmentioned drafts are left', () => {
+    const sent = open({ conditions: ABC.slice(0, 2), expression: 'NOT 1 OR 2' });
+    click('Remove condition 2');
+    fireEvent.change(combine(), { target: { value: 'custom' } });
+    click('Add condition');
+    fireEvent.change(logic(), { target: { value: 'NOT 1' } });
+    click('Remove condition 1');
+    expect(screen.queryByLabelText('Condition logic')).toBeNull();
+    expect(sent()).toBeNull();
+  });
+
+  it('drops even a broken expression with the last row', () => {
+    const sent = open({ conditions: ABC.slice(0, 1), expression: 'NOT 1' });
+    fireEvent.change(logic(), { target: { value: '1 AND' } });
+    click('Remove condition 1');
+    expect(screen.queryByLabelText('Condition logic')).toBeNull();
+    expect(sent()).toBeNull();
   });
 
   it('names the error and never sends a broken expression as a good one', () => {

@@ -94,6 +94,9 @@ export function ConditionsEditor({
   const replace = (item: FilterItem, next: FilterItem) =>
     change({ ...model, items: model.items.map((i) => (i === item ? next : i)) });
   const count = model.items.length;
+  /** Недописанные строки: они не сохраняются, и выражение может их не упоминать. */
+  const drafts = withNumbers(model, fields).items.map((item) => item.field === '' || toCondition(item) === null);
+  const isDraft = (number: number) => drafts[number - 1] === true;
   const move = (index: number, delta: number) => {
     const items = [...model.items];
     const [item] = items.splice(index, 1);
@@ -111,16 +114,18 @@ export function ConditionsEditor({
     const { expression, ...rest } = model;
     const items = model.items.filter((_, i) => i !== index);
     const kept = new Set(model.items.flatMap((_, i) => (i === index ? [] : [i + 1])));
-    // Без условий соединять нечего: следующее начнётся с обычного «все».
-    if (expression === undefined || items.length === 0) change({ ...rest, items });
-    else change({ ...rest, items, expression: keepInLogic(expression, count, kept) });
+    if (expression === undefined) return change({ ...rest, items });
+    const left = keepInLogic(expression, count, kept, isDraft);
+    // Упомянутых условий не осталось — соединять нечего: дальше обычное «все».
+    if (items.length === 0 || (left === '' && expression !== '')) change({ ...rest, items, logicOperator: 'and' });
+    else change({ ...rest, items, expression: left });
   };
   const add = () => {
     const { expression } = model;
     change({
       ...model,
       items: [...model.items, { ...BLANK, id: nextId }],
-      ...(expression === undefined ? {} : { expression: addToLogic(expression, count + 1) }),
+      ...(expression === undefined ? {} : { expression: addToLogic(expression, count + 1, isDraft) }),
     });
     setNextId((n) => n + 1);
   };
@@ -130,11 +135,9 @@ export function ConditionsEditor({
     const glue = model.logicOperator === 'or' ? ' OR ' : ' AND ';
     change({ ...rest, expression: model.items.map((_item, i) => i + 1).join(glue) });
   };
-  /** Недописанные строки: они не сохраняются, и выражение может их не упоминать. */
-  const drafts = withNumbers(model, fields).items.map((item) => item.field === '' || toCondition(item) === null);
   const unfinished = drafts.includes(true);
   const logicError =
-    model.expression === undefined ? null : parseLogic(model.expression, count, (n) => drafts[n - 1] === true).error;
+    model.expression === undefined ? null : parseLogic(model.expression, count, isDraft).error;
 
   return (
     <div className="conditions" ref={root}>

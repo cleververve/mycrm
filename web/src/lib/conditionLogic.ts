@@ -153,21 +153,31 @@ export function swapInLogic(text: string, a: number, b: number): string {
 /**
  * Оставляет из `count` условий те, что в `kept`, и нумерует их подряд. Выражение, которое
  * не понять, понятным от этого не становится: номер убранного условия в нём — `0`.
+ * `optional` — как у `parseLogic`; пустая строка — упомянутых условий не осталось.
  */
-export function keepInLogic(text: string, count: number, kept: ReadonlySet<number>): string {
+export function keepInLogic(
+  text: string,
+  count: number,
+  kept: ReadonlySet<number>,
+  optional: (number: number) => boolean = () => false,
+): string {
   const order = [...kept].sort((a, b) => a - b);
   const next = (n: number) => String(order.indexOf(n) + 1);
   if (kept.size === count) return text;
-  const { tree } = parseLogic(text, count, (n) => !kept.has(n));
+  const { tree } = parseLogic(text, count, (n) => !kept.has(n) || optional(n));
   if (!tree) return replaceNumbers(text, next);
   const left = without(tree, (n) => !kept.has(n));
   return left ? replaceNumbers(formatLogic(left), next) : '';
 }
 
 /** Новое условие `number` — ещё одно обязательное, как в Salesforce. */
-export function addToLogic(text: string, number: number): string {
+export function addToLogic(
+  text: string,
+  number: number,
+  optional: (number: number) => boolean = () => false,
+): string {
   if (number === 1) return '1';
-  const { tree } = parseLogic(text, number - 1);
+  const { tree } = parseLogic(text, number - 1, optional);
   if (!tree) return text;
   return `${tree.type === 'or' ? `(${text.trim()})` : text.trim()} AND ${number}`;
 }
