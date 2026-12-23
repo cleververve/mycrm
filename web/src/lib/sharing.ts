@@ -124,6 +124,18 @@ export function defaultShareAccess(sharing: Sharing | 'master'): ShareAccess {
 }
 
 /**
+ * Как открыты записи объекта, если у записи своя область видимости (`visibility`, docs/activities.md):
+ * закрытую видят только владелец, его руководители и те, кому её открыли, — как при `private`.
+ * Без `visibility` речь обо всех записях объекта: среди них могут быть закрытые.
+ */
+export function effectiveSharing(
+  describe: Pick<ObjectDescribe, 'sharing' | 'record_visibility'>,
+  visibility?: unknown,
+): Sharing | 'master' {
+  return describe.record_visibility && visibility !== 'Related' ? 'private' : describe.sharing;
+}
+
+/**
  * Подсказка под перечнем, когда все и так читают все записи объекта (`objectLabel` — подпись
  * объекта). Оба уровня при этом остаются: перечень переживает возврат объекта к `private`.
  */

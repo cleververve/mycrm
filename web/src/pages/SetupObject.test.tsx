@@ -2,7 +2,7 @@
 // Проводка обзора «Manual sharing» в настройке объекта (MC-18): он есть у объекта с полем владельца,
 // не дочернего, и получает имя, подпись и настройку доступа объекта. Сервер подменён на уровне
 // модуля `../api`.
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   listRules: vi.fn(),
   listApprovalProcesses: vi.fn(),
   listObjectShares: vi.fn(),
+  setSharing: vi.fn(),
 }));
 
 // Только то, что страница зовёт; вызов другого метода упадёт — сети в тесте нет.
@@ -29,6 +30,7 @@ vi.mock('../api', async (importOriginal) => ({
     listRules: mocks.listRules,
     listApprovalProcesses: mocks.listApprovalProcesses,
     listObjectShares: mocks.listObjectShares,
+    setSharing: mocks.setSharing,
   },
 }));
 
@@ -129,6 +131,52 @@ describe('SetupObject: the Manual sharing overview', () => {
     expect(screen.getByText(/Invoice records have no owner/)).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'Manual sharing' })).toBeNull();
     expect(mocks.listObjectShares).not.toHaveBeenCalled();
+  });
+});
+
+describe('SetupObject: access to records of other users', () => {
+  const radio = (name: RegExp) => screen.getByRole<HTMLInputElement>('radio', { name });
+  const box = (name: RegExp) => screen.getByRole<HTMLInputElement>('checkbox', { name });
+
+  it('sends only the setting that was changed and shows the answer', async () => {
+    await open(invoice('private'));
+    expect(box(/^Managers/).checked).toBe(true);
+    expect(box(/^Visibility of each record/).checked).toBe(false);
+
+    mocks.setSharing.mockResolvedValueOnce(invoice('related'));
+    fireEvent.click(radio(/^Same as related records/));
+    await vi.waitFor(() => expect(radio(/^Same as related records/).checked).toBe(true));
+    expect(mocks.setSharing).toHaveBeenLastCalledWith('invoice', { sharing: 'related' });
+
+    mocks.setSharing.mockResolvedValueOnce({ ...invoice('related'), manager_access: false });
+    fireEvent.click(box(/^Managers/));
+    await vi.waitFor(() => expect(box(/^Managers/).checked).toBe(false));
+    expect(mocks.setSharing).toHaveBeenLastCalledWith('invoice', { manager_access: false });
+
+    mocks.setSharing.mockResolvedValueOnce({ ...invoice('related'), record_visibility: true });
+    fireEvent.click(box(/^Visibility of each record/));
+    await vi.waitFor(() => expect(box(/^Visibility of each record/).checked).toBe(true));
+    expect(mocks.setSharing).toHaveBeenLastCalledWith('invoice', { record_visibility: true });
+    expect(screen.getByText(/except those visible to the owner only/)).toBeTruthy();
+  });
+
+  it('shows why closed records cannot be opened all at once', async () => {
+    await open({ ...invoice('read_write'), record_visibility: true });
+    expect(screen.queryByText(/Manual sharing has no effect/)).toBeNull();
+    mocks.setSharing.mockRejectedValueOnce(new Error('some records are visible only to their owners'));
+    fireEvent.click(box(/^Visibility of each record/));
+    expect(await screen.findByText(/some records are visible only to their owners/)).toBeTruthy();
+    expect(box(/^Visibility of each record/).checked).toBe(true);
+  });
+
+  it('has nothing to limit without an owner or under a master record', async () => {
+    await open(invoice('read', false));
+    expect(radio(/^Private/).disabled && radio(/^Same as related records/).disabled).toBe(true);
+    expect(radio(/^Read only/).disabled).toBe(false);
+    expect(screen.queryByRole('checkbox', { name: /^Managers/ })).toBeNull();
+    cleanup();
+    await open(invoice('master'));
+    expect(screen.queryByRole('checkbox', { name: /^Managers/ })).toBeNull();
   });
 });
 

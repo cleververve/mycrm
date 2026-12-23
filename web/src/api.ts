@@ -178,7 +178,14 @@ export interface UserFieldRights {
 }
 
 /** Доступ к записям, которыми владеет другой: скрыты, только чтение, чтение и правка. */
-export type Sharing = 'private' | 'read' | 'read_write';
+export type Sharing = 'private' | 'related' | 'read' | 'read_write';
+
+/** Настройки доступа к чужим записям; меняются только названные. */
+export interface SharingSettings {
+  sharing?: Sharing;
+  manager_access?: boolean;
+  record_visibility?: boolean;
+}
 
 export interface ObjectInfo {
   name: string;
@@ -189,6 +196,10 @@ export interface ObjectInfo {
   custom: boolean;
   /** `master` — дочерний объект master-detail: доступ как у главной записи. */
   sharing: Sharing | 'master';
+  /** Получают ли руководители доступ к записям подчинённых; нет ключа — получают. */
+  manager_access?: boolean;
+  /** Есть ли у записи своя область видимости — поле `visibility` (docs/activities.md). */
+  record_visibility?: boolean;
   /** Права текущего пользователя. */
   permissions: Permissions;
 }
@@ -1516,8 +1527,8 @@ export const api = {
   replacePicklistValues: (object: string, field: string, values: PicklistValueInput[]) =>
     request<ObjectDescribe>('PUT', `/objects/${enc(object)}/fields/${enc(field)}/picklist-values`, values),
 
-  setSharing: (object: string, sharing: Sharing) =>
-    request<ObjectDescribe>('PUT', `/objects/${enc(object)}/sharing`, { sharing }),
+  setSharing: (object: string, settings: SharingSettings) =>
+    request<ObjectDescribe>('PUT', `/objects/${enc(object)}/sharing`, settings),
 
   /** Даёт записям объекта владельца; у существующих им становится автор. */
   addOwner: (object: string) => request<ObjectDescribe>('POST', `/objects/${enc(object)}/owner`),

@@ -7,6 +7,7 @@
 //! объекты и записи — модуль [`access`]; база их не проверяет.
 
 pub mod access;
+pub mod activities;
 pub mod approval_processes;
 pub mod approvals;
 pub mod attributes;
@@ -130,6 +131,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/approvals/{id}/decision", post(approvals::decide))
         .route("/api/approvals/{id}/recall", post(approvals::recall))
         .route("/api/approvals/{id}/reassign", post(approvals::reassign))
+        .route("/api/activity-kinds", get(activities::list))
+        .route("/api/activity-kinds/{key}", put(activities::put).delete(activities::delete))
         .route("/api/recycle-bin", get(recycle_bin::list))
         .route("/api/recycle-bin/deleted-by", get(recycle_bin::deleted_by))
         .route("/api/leads/{id}/convert", post(leads::convert))
