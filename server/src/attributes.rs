@@ -124,8 +124,8 @@ pub struct Draft<'a> {
 }
 
 /// Строке меняют продукт: прежние значения атрибутов, которые у нового закрыты, уходят из `body` до триггеров — иначе
-/// такое же значение, поставленное триггером, было бы не отличить от прежнего. Возвращает новую цену, если что-то закрыто.
-pub async fn leave_behind(conn: &mut PgConnection, current: &Value, body: &mut Value) -> Result<Option<String>, ApiError> {
+/// такое же значение, поставленное триггером, было бы не отличить от прежнего. `None` — убирать нечего.
+pub async fn leave_behind(conn: &mut PgConnection, current: &Value, body: &mut Value) -> Result<Option<Cleared>, ApiError> {
     let entry = body.get("pricebook_entry_id").and_then(Value::as_str).filter(|entry| current["pricebook_entry_id"] != *entry);
     let Some(entry) = entry.map(str::to_string) else { return Ok(None) };
     let closed: Vec<String> = sqlx::query_scalar(
@@ -141,9 +141,38 @@ pub async fn leave_behind(conn: &mut PgConnection, current: &Value, body: &mut V
     }
     let old = &current[FIELD];
     let mut values = body.get(FIELD).unwrap_or(old).as_object().cloned().unwrap_or_default();
-    values.retain(|code, value| !closed.contains(code) || old.get(code) != Some(value));
+    let mut left = Map::new();
+    values.retain(|code, value| {
+        let stays = !closed.contains(code) || old.get(code) != Some(value);
+        if !stays {
+            left.insert(code.clone(), value.clone());
+        }
+        stays
+    });
     body[FIELD] = Value::Object(values);
-    Ok(Some(entry))
+    Ok(Some(Cleared { entry, values: left }))
+}
+
+impl Cleared {
+    /// После триггеров: продукт в итоге не тот, ради которого значения убирали, — они возвращаются. Иначе возвращаются
+    /// лишь те, что назвала сама система (`sent`): это не остаток, а её значение. Триггер мог поставить своё — оно главнее.
+    pub fn settle<'a>(&'a self, body: &mut Value, sent: Option<&Map<String, Value>>) -> Option<&'a str> {
+        let kept = body["pricebook_entry_id"] == self.entry.as_str();
+        if let Some(values) = body.get_mut(FIELD).and_then(Value::as_object_mut) {
+            for (code, value) in &self.values {
+                if (!kept || sent.is_some_and(|sent| sent.contains_key(code))) && !values.contains_key(code) {
+                    values.insert(code.clone(), value.clone());
+                }
+            }
+        }
+        kept.then_some(self.entry.as_str())
+    }
+}
+
+/// Значения прежнего продукта, убранные ради цены `entry` ([`leave_behind`]).
+pub struct Cleared {
+    entry: String,
+    values: Map<String, Value>,
 }
 
 /// Меняет ли запрос то, от чего зависят атрибуты строки или их полнота.

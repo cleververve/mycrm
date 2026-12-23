@@ -17575,6 +17575,21 @@ async fn closed_attributes_and_defaults_hold(db: PgPool) {
     }
     u.ok("root", "PATCH", &record, Some(json!({ "quantity": 1, "pricebook_entry_id": s.seat }))).await;
     assert_eq!(u.ok("root", "GET", &record, None).await["attributes"]["tier"], "Gold");
+    // Триггер вернул прежний продукт: строка осталась какой была.
+    let before = u.ok("root", "GET", &record, None).await;
+    let source = "if (record.quantity === 2) record.pricebook_entry_id = old.pricebook_entry_id;";
+    add_trigger(&u, "quote_line", "Same product", "before update", source).await;
+    u.ok("root", "PATCH", &record, Some(json!({ "quantity": 2, "pricebook_entry_id": s.setup }))).await;
+    let now = u.ok("root", "GET", &record, None).await;
+    assert_eq!((&now["attributes"], &now["pricebook_entry_id"]), (&before["attributes"], &before["pricebook_entry_id"]));
+    // Явно присланное системой — её значение, даже равное прежнему.
+    let source = format!("if (record.description === 'move') db.update('quote_line', '{}', {{ pricebook_entry_id: '{}', attributes: {{ tier: 'Gold' }} }});",
+        now["id"].as_str().unwrap(), s.setup);
+    add_trigger(&u, "quote", "Move", "after update", &source).await;
+    u.ok("root", "PATCH", &record, Some(json!({ "quantity": 1 }))).await;
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "description": "move" }))).await;
+    let now = u.ok("root", "GET", &record, None).await;
+    assert_eq!((&now["attributes"]["tier"], &now["pricebook_entry_id"]), (&json!("Gold"), &json!(s.setup)));
 }
 
 /// Атрибут, который называют настройки, не исчезает, а настройка не называет удалённый.

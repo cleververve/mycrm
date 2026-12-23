@@ -350,7 +350,7 @@ struct Item {
     /// Атрибуты в самом запросе, до триггеров.
     sent_attributes: Option<Map<String, Value>>,
     /// Строке квоты сменили продукт ([`attributes::leave_behind`]).
-    cleared: Option<String>,
+    cleared: Option<attributes::Cleared>,
 }
 
 impl Item {
@@ -896,14 +896,23 @@ impl Attempt<'_, '_> {
     async fn price(&mut self, conn: &mut PgConnection, run: &mut Run, items: Vec<Item>) -> Result<Vec<Item>, Halt> {
         // Копию собрал сервер: пользователь её атрибутов не присылал.
         let system = run.is_system(self.options.access) || !self.options.copy_of.is_empty();
+        let mut items = items;
+        let cleared: Vec<Option<String>> = items
+            .iter_mut()
+            .map(|item| {
+                let sent = item.sent_attributes.as_ref().filter(|_| system);
+                item.cleared.as_ref()?.settle(&mut item.body, sent).map(str::to_string)
+            })
+            .collect();
         let drafts: Vec<attributes::Draft> = items
             .iter()
-            .map(|item| attributes::Draft {
+            .zip(&cleared)
+            .map(|(item, cleared)| attributes::Draft {
                 id: item.id.as_deref(),
                 values: &item.body,
                 sent: item.sent_attributes.as_ref().filter(|_| !system),
                 copy_of: self.options.copy_of.get(item.index).map(String::as_str),
-                cleared: item.cleared.as_deref(),
+                cleared: cleared.as_deref(),
             })
             .collect();
         let settled = attributes::settle(conn, &drafts).await?;
