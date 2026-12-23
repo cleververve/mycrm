@@ -14874,6 +14874,59 @@ async fn a_quote_is_calculated_and_drives_its_deal(db: PgPool) {
     assert_eq!((&read["lines"], &read["pricing"]), (&changed["lines"], &changed["pricing"]));
 }
 
+/// Срок датами: сумма — за долю периода; дату конца и число периодов сменяет то, что поменяли последним.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_line_may_run_between_dates(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let line = json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 5, "discount_percent": 19,
+        "start_date": "2027-01-01", "end_date": "2027-04-10" });
+    let id = u.create("root", "quote_line", line.clone()).await;
+    let path = format!("records/quote_line/{id}");
+    let read = || async {
+        let line = u.ok("root", "GET", &path, None).await;
+        (priced(&line), line["term"].clone(), line["end_date"].clone())
+    };
+    // 5 × 810 × 100 / 365.
+    assert_eq!(read().await, ("5.0 x 810.0 = 1109.59".into(), Value::Null, json!("2027-04-10")));
+    assert_eq!(deal_amount(&u, &s.deal).await, 1109.59);
+    let patch = |body: Value| { let (u, path) = (&u, &path); async move { u.ok("root", "PATCH", path, Some(body)).await; } };
+    patch(json!({ "term": 2 })).await;
+    assert_eq!(read().await, ("5.0 x 810.0 = 8100.0".into(), json!(2), Value::Null));
+    patch(json!({ "end_date": "2027-12-31" })).await;
+    assert_eq!(read().await, ("5.0 x 810.0 = 4050.0".into(), Value::Null, json!("2027-12-31")));
+    // Прежние значения, присланные обратно, ничего не меняют.
+    patch(json!({ "term": null, "end_date": "2027-12-31", "quantity": 5 })).await;
+    assert_eq!(read().await, ("5.0 x 810.0 = 4050.0".into(), Value::Null, json!("2027-12-31")));
+    patch(json!({ "end_date": null })).await;
+    assert_eq!(read().await, ("5.0 x 810.0 = 4050.0".into(), json!(1), Value::Null));
+    assert_eq!(u.refused("root", "PATCH", &path, Some(json!({ "end_date": "2026-12-31" })), "validation_failed").await, "end_date");
+    let floating = json!({ "start_date": null, "end_date": "2027-12-31" });
+    assert_eq!(u.refused("root", "PATCH", &path, Some(floating), "validation_failed").await, "start_date");
+    // У разовой продажи срока нет.
+    let setup = json!({ "quote_id": quote, "pricebook_entry_id": s.setup, "quantity": 1, "start_date": "2027-01-01", "end_date": "2027-02-01" });
+    let setup = u.create("root", "quote_line", setup).await;
+    let setup = u.ok("root", "GET", &format!("records/quote_line/{setup}"), None).await;
+    assert_eq!((priced(&setup), &setup["end_date"]), ("1.0 x 50.0 = 50.0".into(), &Value::Null));
+
+    // Порог по сроку видит долю: 100 дней — меньше четырёх месяцев; копия держит даты и цену.
+    let months = json!({ "kind": "table", "measure": "months" });
+    add_price_rule(&u, "Long", json!({ "value": months, "rows": [{ "from": 4, "value": 50 }] })).await;
+    patch(json!({ "end_date": "2027-04-10" })).await;
+    assert_eq!(read().await.0, "5.0 x 810.0 = 1109.59");
+    patch(json!({ "end_date": "2027-05-10" })).await;
+    assert_eq!(read().await.0, "5.0 x 405.0 = 721.23");
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let copied = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+    assert_eq!((priced(&copied["lines"][0]), &copied["lines"][0]["end_date"]), ("5.0 x 405.0 = 721.23".into(), &json!("2027-05-10")));
+
+    // Своя процедура считает неполный год целым.
+    add_procedure(&u, "Whole", json!({ "steps": [{ "kind": "price", "from": ["list"] }, { "kind": "term", "whole_periods": true }] })).await;
+    patch(json!({ "quantity": 1 })).await;
+    assert_eq!(read().await.0, "1.0 x 1000.0 = 1000.0");
+}
+
 /// Заморозка — обычные правила: они держат любой путь к строке, а выключенные не держат ничего.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_sent_quote_is_frozen_by_rules(db: PgPool) {

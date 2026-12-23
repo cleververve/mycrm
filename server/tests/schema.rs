@@ -212,3 +212,44 @@ async fn the_on_sale_formula_is_what_the_server_compiles(db: PgPool) {
         mycrm_server::formula::compile(&mut conn, "pricebook_entry", &expression, "checkbox", None).await.unwrap();
     assert_eq!(sql, compiled.sql());
 }
+
+/// Доля срока: целые периоды от даты начала и дни остатка, делённые на длину неполного периода.
+#[sqlx::test(migrations = "../migrations")]
+async fn periods_are_counted_from_the_start_date(db: PgPool) {
+    for (start, end, period, expected) in [
+        ("2027-01-01", "2027-12-31", "Year", "1"),
+        ("2027-01-01", "2027-04-10", "Year", "100/365"),
+        // В неполном году с 29 февраля внутри — 366 дней.
+        ("2027-06-01", "2027-08-31", "Year", "92/366"),
+        ("2028-02-29", "2029-02-28", "Year", "1"),
+        ("2028-02-29", "2032-02-28", "Year", "4"),
+        ("2027-01-31", "2027-02-28", "Month", "1"),
+        ("2027-01-31", "2027-03-30", "Month", "2"),
+        ("2027-01-15", "2027-03-14", "Month", "2"),
+        ("2027-01-15", "2027-02-20", "Month", "1 + 6/28"),
+        ("2027-11-30", "2028-02-29", "Quarter", "1"),
+        ("2027-05-05", "2027-05-05", "Month", "1/31"),
+        ("2027-05-05", "2027-05-04", "Month", "0"),
+    ] {
+        let sql = format!(
+            "SELECT crm.periods_between('{start}', '{end}', '{period}')::text, round({}, 18)::text,
+                    crm.periods_between('{start}', '{end}', '{period}') = round({0}, 18)",
+            expected.replace('/', "::numeric/")
+        );
+        let (found, wanted, same): (String, String, bool) =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_one(&db).await.unwrap();
+        assert!(same, "{start}..{end} by {period}: {found}, expected {wanted}");
+    }
+    // С каждым днём срок растёт, а целое число периодов кончается накануне следующего.
+    let broken: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM generate_series('2027-01-01'::date, '2028-03-05', '1 day') s,
+                              unnest(ARRAY['Month', 'Quarter', 'Year']) p, generate_series(1, 13) n
+          WHERE crm.periods_between(s::date, crm.add_periods(s::date, n, p) - 1, p) <> n
+             OR crm.periods_between(s::date, crm.add_periods(s::date, n, p) - 2, p) >= n
+             OR crm.periods_between(s::date, crm.add_periods(s::date, n, p), p) <= n",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(broken, 0);
+}

@@ -1195,11 +1195,14 @@ impl<'a> Trial<'a> {
         };
         let sql = format!(
             "SELECT l.id::text, jsonb_build_object('id', l.id, 'name', l.name, 'product', t.name, 'quantity', {}, 'term', {},
+                                               'start_date', {}, 'end_date', {},
                                                    'list_price', l.list_price::text)
                FROM crm.quote_line l LEFT JOIN crm.product t ON t.id = l.product_id AND {products}
               WHERE l.quote_id = ANY ($1) AND NOT l.is_deleted",
             open(LINE_OBJECT, "quantity", "l.quantity::text"),
             open(LINE_OBJECT, "term", "l.term"),
+            open(LINE_OBJECT, "start_date", "l.start_date"),
+            open(LINE_OBJECT, "end_date", "l.end_date"),
         );
         let facts: Vec<(String, Value)> =
             sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(&quotes).fetch_all(&mut *tx).await?;

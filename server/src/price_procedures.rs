@@ -54,8 +54,8 @@ pub enum Action {
     /// Правила цены: номера в [`Active::rules`].
     Rules(HashSet<usize>),
     ManualDiscount,
-    /// Срок: цена за период, а сумма — за все.
-    Term,
+    /// Срок: цена за период, а сумма — за все. `whole` — неполный период оплачивается целиком.
+    Term { whole: bool },
 }
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug)]
@@ -88,6 +88,9 @@ pub struct StepBody {
     /// У `rules`: набор правил; нет — все, которых не берут другие шаги процедуры.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     set: Option<String>,
+    /// У `term`: неполный период оплачивается целиком, а не долей.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    whole_periods: Option<bool>,
 }
 
 /// Условие в запросе: пустое — то же, что никакого.
@@ -137,7 +140,7 @@ pub(crate) async fn load(conn: &mut PgConnection, active: &mut Active, sets: &[O
                         .collect(),
                 ),
                 Kind::ManualDiscount => Action::ManualDiscount,
-                Kind::Term => Action::Term,
+                Kind::Term => Action::Term { whole: step.whole_periods.unwrap_or(false) },
             };
             steps.push(Step { gate, action });
         }
@@ -237,6 +240,9 @@ impl ProcedureBody {
             }
             if step.kind != Kind::Rules && step.set.is_some() {
                 return wrong("only a step with price rules has a set");
+            }
+            if step.kind != Kind::Term && step.whole_periods.is_some() {
+                return wrong("only the term has whole periods");
             }
             if index == 0 && (step.kind != Kind::Price || step.condition.is_some()) {
                 return wrong("a procedure starts with the price of every line");

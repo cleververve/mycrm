@@ -41,15 +41,17 @@ const MAX_LINES: usize = 1000;
 const PRICE_PLACES: u32 = 6;
 /// Поля строки, от которых цена зависит всегда; к ним — те, что читают правила цены
 /// ([`price_rules::Active::line_fields`]). Правка остальных цену не трогает.
-const PRICED_BY: [&str; 5] = ["pricebook_entry_id", "quantity", "term", "discount_percent", "discount_amount"];
+const PRICED_BY: [&str; 7] =
+    ["pricebook_entry_id", "quantity", "term", "start_date", "end_date", "discount_percent", "discount_amount"];
 
 /// Что ядру нужно знать о строке квоты. Порог по сроку считается в месяцах.
 const LINE_FIELDS: LineFields = LineFields {
     document: "g.quote_id",
     product: "g.product_id",
     quantity: "g.quantity",
-    amount: "g.quantity * g.list_price * coalesce(g.term, 1)",
-    months: "coalesce(g.term * CASE g.billing_period WHEN 'Month' THEN 1 WHEN 'Quarter' THEN 3 WHEN 'Year' THEN 12 END, 0)",
+    amount: "g.quantity * g.list_price * crm.line_periods(g.selling_model, g.billing_period, g.term, g.start_date, g.end_date)",
+    months: "CASE WHEN g.selling_model = 'Term' THEN crm.period_months(g.billing_period)
+             * crm.line_periods(g.selling_model, g.billing_period, g.term, g.start_date, g.end_date) ELSE 0 END",
 };
 
 /// Цена строки: колонки для записи и шаги объяснения.
@@ -80,10 +82,10 @@ struct Line {
     quote_id: Option<String>,
     /// Меняет ли черновик то, от чего зависят цены квоты.
     touched: bool,
-    selling_model: Option<String>,
     list_price: Option<String>,
     quantity: Option<String>,
-    term: Option<String>,
+    /// Сколько периодов оплачивает строка: у срока датами — с долей.
+    periods: Option<String>,
     discount_percent: Option<String>,
     discount_amount: Option<String>,
     /// Цена исходной строки копии.
@@ -195,7 +197,8 @@ async fn draft_lines(
     let sql = format!(
         "SELECT (x.item ->> 'n')::int AS n, t.id::text, t.name, r.quote_id::text,
                 (s.id IS NULL AND ($2 OR c.fresh OR {} IS DISTINCT FROM {})) AS touched,
-                e.selling_model, l.list_price::text, r.quantity::text, c.term::text,
+                l.list_price::text, r.quantity::text,
+                crm.line_periods(e.selling_model, e.billing_period, c.term, r.start_date, c.end_date)::text AS periods,
                 r.discount_percent::text, r.discount_amount::text,
                 CASE WHEN s.id IS NOT NULL THEN jsonb_build_object(
                     'list_price', s.list_price::text, 'unit_price', s.unit_price::text,
@@ -203,22 +206,24 @@ async fn draft_lines(
                 t.unit_price::text, t.total_price::text, NULL::jsonb AS steps,
                 (coalesce(to_jsonb(t), '{{}}') || (x.item -> 'values') || jsonb_build_object(
                     'product_id', e.product_id, 'selling_model', e.selling_model, 'billing_period', e.billing_period,
-                    'term', c.term, 'list_price', l.list_price))::text AS record
+                    'term', c.term, 'end_date', c.end_date, 'list_price', l.list_price))::text AS record
            FROM jsonb_array_elements($1::jsonb) AS x (item)
            LEFT JOIN crm.quote_line t ON t.id = x.item ->> 'id'
           CROSS JOIN LATERAL jsonb_populate_record(t, x.item -> 'values') r
            LEFT JOIN crm.pricebook_entry e ON e.id = r.pricebook_entry_id
-          CROSS JOIN LATERAL (SELECT CASE WHEN e.selling_model = 'Term' THEN coalesce(r.term, 1) END) AS k (term)
+          CROSS JOIN LATERAL crm.line_term(e.selling_model, r.term, r.end_date, t.term, t.end_date) k
           CROSS JOIN LATERAL (
-                SELECT k.term,
+                SELECT k.term, k.end_date,
                        t.id IS NULL
-                       OR ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term)
-                          IS DISTINCT FROM ROW(t.pricebook_entry_id, t.quantity, t.discount_percent, t.discount_amount, t.term)
-                       OR ($2 AND coalesce(crm.is_on_sale(e), false))) AS c (term, fresh)
+                       OR ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term, r.start_date, k.end_date)
+                          IS DISTINCT FROM ROW(t.pricebook_entry_id, t.quantity, t.discount_percent, t.discount_amount, t.term,
+                                               t.start_date, t.end_date)
+                       OR ($2 AND coalesce(crm.is_on_sale(e), false))) AS c (term, end_date, fresh)
            -- Копия со всеми прежними значениями сохраняет и цену.
            LEFT JOIN crm.quote_line s ON s.id = x.item ->> 'copy_of'
-                 AND ROW(s.pricebook_entry_id, s.quantity, s.discount_percent, s.discount_amount, s.term)
-                     IS NOT DISTINCT FROM ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term)
+                 AND ROW(s.pricebook_entry_id, s.quantity, s.discount_percent, s.discount_amount, s.term, s.start_date, s.end_date)
+                     IS NOT DISTINCT FROM ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term,
+                                              r.start_date, k.end_date)
            LEFT JOIN crm.quote_line_pricing p ON p.line_id = s.id
            LEFT JOIN crm.quote_line o ON o.id = x.item ->> 'copy_of' AND o.pricebook_entry_id = e.id
           CROSS JOIN LATERAL (
@@ -250,8 +255,10 @@ async fn draft_lines(
 /// Строки квот из базы, кроме названных.
 async fn stored_lines(conn: &mut PgConnection, quotes: &[String], except: &[&str]) -> Result<Vec<Line>, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT 0 AS n, t.id::text, t.name, t.quote_id::text, false AS touched, t.selling_model, t.list_price::text,
-                t.quantity::text, t.term::text, t.discount_percent::text, t.discount_amount::text, NULL::jsonb AS ready,
+        "SELECT 0 AS n, t.id::text, t.name, t.quote_id::text, false AS touched, t.list_price::text,
+                t.quantity::text,
+                crm.line_periods(t.selling_model, t.billing_period, t.term, t.start_date, t.end_date)::text AS periods,
+                t.discount_percent::text, t.discount_amount::text, NULL::jsonb AS ready,
                 t.unit_price::text, t.total_price::text, p.steps, to_jsonb(t)::text AS record
            FROM crm.quote_line t LEFT JOIN crm.quote_line_pricing p ON p.line_id = t.id
           WHERE t.quote_id = ANY ($1) AND NOT t.is_deleted AND t.id <> ALL ($2)
@@ -380,9 +387,10 @@ impl Line {
                         price = discounted;
                     }
                 }
-                StepAction::Term => {
-                    if self.selling_model.as_deref() == Some("Term") {
-                        periods = number(&self.term)?.unwrap_or(Decimal::ONE);
+                StepAction::Term { whole } => {
+                    periods = number(&self.periods)?.unwrap_or(Decimal::ONE);
+                    if *whole {
+                        periods = periods.ceil();
                     }
                 }
             }
