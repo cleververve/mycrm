@@ -36,24 +36,26 @@ pub const QUOTE_OBJECT: &str = "quote";
 pub const LINE_OBJECT: &str = "quote_line";
 
 /// Строк в одной квоте; столько же принимает один расчёт.
-const MAX_LINES: usize = 1000;
+pub const MAX_LINES: usize = 1000;
 /// Знаков у цены за единицу (`quote_line.unit_price`): округляется хранимая цена, но не сумма.
 const PRICE_PLACES: u32 = 6;
 /// Прайсовая цена в объяснении.
 const LIST_PRICE: &str = "List price";
 /// Поля строки, от которых цена зависит всегда; к ним — те, что читают правила цены
 /// ([`price_rules::Active::line_fields`]). Правка остальных цену не трогает.
-const PRICED_BY: [&str; 7] =
-    ["pricebook_entry_id", "quantity", "term", "start_date", "end_date", "discount_percent", "discount_amount"];
+pub const PRICED_BY: [&str; 9] = [
+    "pricebook_entry_id", "quantity", "term", "start_date", "end_date", "discount_percent", "discount_amount", "subscription_id",
+    "is_renewal",
+];
 
 /// Что ядру нужно знать о строке квоты. Порог по сроку считается в месяцах.
 const LINE_FIELDS: LineFields = LineFields {
     document: "g.quote_id",
     product: "g.product_id",
     quantity: "g.quantity",
-    amount: "g.quantity * g.list_price * crm.line_periods(g.selling_model, g.billing_period, g.term, g.start_date, g.end_date)",
-    months: "CASE WHEN g.selling_model = 'Term' THEN crm.period_months(g.billing_period)
-             * crm.line_periods(g.selling_model, g.billing_period, g.term, g.start_date, g.end_date) ELSE 0 END",
+    amount: "g.quantity * g.list_price * crm.line_periods(g.selling_model, g.billing_period, g.term, g.start_date, g.end_date,
+                                                               g.subscription_id, g.is_renewal)",
+    months: "crm.line_months(g.selling_model, g.billing_period, g.term, g.start_date, g.end_date, g.subscription_id, g.is_renewal)",
 };
 
 /// Цена строки: колонки для записи и шаги объяснения.
@@ -61,6 +63,8 @@ const LINE_FIELDS: LineFields = LineFields {
 pub struct LinePrice {
     pub columns: Map<String, Value>,
     pub steps: Value,
+    /// Количество × цена за период, до округления: по этой сумме подписку потом меняют.
+    pub period_total: String,
     /// Квота, которую эта строка заставила пересчитать целиком ([`settle`]). Нет — цена взята готовой (копия
     /// квоты) или посчитана вместе с другими правками.
     pub touched: Option<String>,
@@ -87,8 +91,18 @@ struct Line {
     list_price: Option<String>,
     contracted_price: Option<String>,
     quantity: Option<String>,
-    /// Сколько периодов оплачивает строка: у срока датами — с долей.
+    /// Сколько периодов оплачивает строка: у срока датами — с долей, у изменения подписки — остаток её срока.
     periods: Option<String>,
+    change_type: Option<String>,
+    prior_quantity: Option<String>,
+    prior_price: Option<String>,
+    prior_version: Option<i64>,
+    /// Точная сумма подписки за период.
+    prior_total: Option<String>,
+    /// Прайсовая цена первой покупки.
+    first_price: Option<String>,
+    /// Сколько вернуть при отмене, со знаком.
+    refund: Option<String>,
     discount_percent: Option<String>,
     discount_amount: Option<String>,
     /// Цена исходной строки копии.
@@ -97,6 +111,8 @@ struct Line {
     unit_price: Option<String>,
     total_price: Option<String>,
     steps: Option<Value>,
+    /// Записано не то, что посчитали бы сейчас, хотя цена, может быть, и та же.
+    stale: bool,
     /// Запись строки, какой её увидят правила: JSON текстом, чтобы числа не потеряли знаков.
     record: String,
 }
@@ -152,7 +168,8 @@ pub async fn price_lines(
         if let Some(Value::Object(ready)) = &line.ready {
             let mut columns = ready.clone();
             let steps = columns.remove("steps").unwrap_or_default();
-            prices[line.n as usize - 1] = Ok(Some(LinePrice { columns, steps, touched: None }));
+            let period_total = columns.remove("period_total").and_then(|n| n.as_str().map(str::to_string)).unwrap_or_default();
+            prices[line.n as usize - 1] = Ok(Some(LinePrice { columns, steps, period_total, touched: None }));
         }
     }
     lines.retain(|l| l.quote_id.as_ref().is_none_or(|quote| touched.contains(quote)));
@@ -201,32 +218,45 @@ async fn draft_lines(
         "SELECT (x.item ->> 'n')::int AS n, t.id::text, t.name, r.quote_id::text,
                 (s.id IS NULL AND ($2 OR c.fresh OR {} IS DISTINCT FROM {})) AS touched,
                 l.list_price::text, l.contracted_price::text, r.quantity::text,
-                crm.line_periods(e.selling_model, e.billing_period, c.term, r.start_date, c.end_date)::text AS periods,
+                crm.line_periods(e.selling_model, e.billing_period, c.term, c.start_date, c.end_date, b.id, r.is_renewal)::text AS periods,
+                g.change_type, b.quantity::text AS prior_quantity, b.unit_price::text AS prior_price, b.version AS prior_version,
+                v.period_total::text AS prior_total, b.list_price::text AS first_price, v.refund::text,
                 r.discount_percent::text, r.discount_amount::text,
                 CASE WHEN s.id IS NOT NULL THEN jsonb_build_object(
                     'list_price', s.list_price::text, 'contracted_price', s.contracted_price::text, 'unit_price', s.unit_price::text,
-                    'total_price', s.total_price::text, 'steps', coalesce(p.steps, '[]')) END AS ready,
-                t.unit_price::text, t.total_price::text, NULL::jsonb AS steps,
+                    'total_price', s.total_price::text, 'steps', coalesce(p.steps, '[]'),
+                    'period_total', coalesce(p.period_total, s.quantity * s.unit_price)::text, 'change_type', s.change_type,
+                    'prior_quantity', s.prior_quantity::text, 'prior_price', s.prior_price::text,
+                    'prior_version', s.prior_version) END AS ready,
+                t.unit_price::text, t.total_price::text, NULL::jsonb AS steps, false AS stale,
                 (coalesce(to_jsonb(t), '{{}}') || (x.item -> 'values') || jsonb_build_object(
                     'product_id', e.product_id, 'selling_model', e.selling_model, 'billing_period', e.billing_period,
-                    'term', c.term, 'end_date', c.end_date, 'list_price', l.list_price, 'contracted_price', l.contracted_price))::text AS record
+                    'term', c.term, 'start_date', c.start_date, 'end_date', c.end_date, 'list_price', l.list_price,
+                    'contracted_price', l.contracted_price, 'change_type', g.change_type, 'prior_quantity', b.quantity,
+                    'prior_price', b.unit_price, 'prior_version', b.version))::text AS record
            FROM jsonb_array_elements($1::jsonb) AS x (item)
            LEFT JOIN crm.quote_line t ON t.id = x.item ->> 'id'
           CROSS JOIN LATERAL jsonb_populate_record(t, x.item -> 'values') r
            LEFT JOIN crm.pricebook_entry e ON e.id = r.pricebook_entry_id
-          CROSS JOIN LATERAL crm.line_term(e.selling_model, r.term, r.end_date, t.term, t.end_date) k
+           LEFT JOIN crm.subscription b ON b.id = r.subscription_id
+          CROSS JOIN LATERAL crm.line_dates(e.selling_model, r.term, r.start_date, r.end_date, t.term, t.end_date,
+                                            b, coalesce(r.is_renewal, false)) k
           CROSS JOIN LATERAL (
-                SELECT k.term, k.end_date,
+                SELECT crm.line_change(b, coalesce(r.is_renewal, false), r.quantity, r.discount_percent, r.discount_amount)) AS g (change_type)
+           LEFT JOIN LATERAL crm.subscription_state(b, k.start_date) v ON b.id IS NOT NULL
+          CROSS JOIN LATERAL (
+                SELECT k.term, k.start_date, k.end_date,
                        t.id IS NULL
-                       OR ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term, r.start_date, k.end_date)
+                       OR ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term, k.start_date, k.end_date)
                           IS DISTINCT FROM ROW(t.pricebook_entry_id, t.quantity, t.discount_percent, t.discount_amount, t.term,
                                                t.start_date, t.end_date)
-                       OR ($2 AND coalesce(crm.is_on_sale(e), false))) AS c (term, end_date, fresh)
+                       OR ($2 AND coalesce(crm.is_on_sale(e), false))) AS c (term, start_date, end_date, fresh)
            -- Копия со всеми прежними значениями сохраняет и цену.
            LEFT JOIN crm.quote_line s ON s.id = x.item ->> 'copy_of'
-                 AND ROW(s.pricebook_entry_id, s.quantity, s.discount_percent, s.discount_amount, s.term, s.start_date, s.end_date)
+                 AND ROW(s.pricebook_entry_id, s.quantity, s.discount_percent, s.discount_amount, s.term, s.start_date, s.end_date,
+                         s.subscription_id, s.is_renewal)
                      IS NOT DISTINCT FROM ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term,
-                                              r.start_date, k.end_date)
+                                              k.start_date, k.end_date, r.subscription_id, r.is_renewal)
            LEFT JOIN crm.quote_line_pricing p ON p.line_id = s.id
            LEFT JOIN crm.quote_line o ON o.id = x.item ->> 'copy_of' AND o.pricebook_entry_id = e.id
            LEFT JOIN crm.quote q ON q.id = r.quote_id
@@ -271,13 +301,22 @@ async fn stored_lines(
     Ok(sqlx::query_as(
         "SELECT 0 AS n, t.id::text, t.name, t.quote_id::text, false AS touched, t.list_price::text, c.contracted_price::text,
                 t.quantity::text,
-                crm.line_periods(t.selling_model, t.billing_period, t.term, t.start_date, t.end_date)::text AS periods,
+                crm.line_periods(t.selling_model, t.billing_period, t.term, t.start_date, t.end_date, b.id, t.is_renewal)::text AS periods,
+                g.change_type, b.quantity::text AS prior_quantity, b.unit_price::text AS prior_price, b.version AS prior_version,
+                v.period_total::text AS prior_total, b.list_price::text AS first_price, v.refund::text,
                 t.discount_percent::text, t.discount_amount::text, NULL::jsonb AS ready,
                 t.unit_price::text, t.total_price::text, p.steps,
-                (to_jsonb(t) || jsonb_build_object('contracted_price', c.contracted_price))::text AS record
+                ROW(t.contracted_price, t.change_type, t.prior_quantity, t.prior_price, t.prior_version)
+                    IS DISTINCT FROM ROW(c.contracted_price, g.change_type, b.quantity, b.unit_price, b.version) AS stale,
+                (to_jsonb(t) || jsonb_build_object('contracted_price', c.contracted_price, 'change_type', g.change_type,
+                    'prior_quantity', b.quantity, 'prior_price', b.unit_price, 'prior_version', b.version))::text AS record
            FROM crm.quote_line t
            JOIN crm.quote q ON q.id = t.quote_id
            LEFT JOIN crm.quote_line_pricing p ON p.line_id = t.id
+           LEFT JOIN crm.subscription b ON b.id = t.subscription_id
+          CROSS JOIN LATERAL (
+                SELECT crm.line_change(b, t.is_renewal, t.quantity, t.discount_percent, t.discount_amount)) AS g (change_type)
+           LEFT JOIN LATERAL crm.subscription_state(b, t.start_date) v ON b.id IS NOT NULL
           CROSS JOIN LATERAL (
                 SELECT CASE WHEN t.quote_id = ANY ($3)
                             THEN crm.contracted_price_of(q.account_id, q.currency, t.product_id, t.selling_model, t.billing_period)
@@ -386,11 +425,29 @@ impl Line {
         let mut steps: Vec<Value> = Vec::new();
         let mut price = list;
         let mut periods = Decimal::ONE;
+        let mut added_only = false;
+        // О подписке: её количество, цена и сумма за период. У новой строки и у продления их нет.
+        let kept = match self.change_type.as_deref() {
+            Some("Increase" | "Decrease" | "New terms" | "No change" | "Cancellation") => {
+                match (number(&self.prior_quantity)?, number(&self.prior_price)?, number(&self.prior_total)?) {
+                    (Some(quantity), Some(price), Some(total)) => Some((quantity, price, total)),
+                    _ => return Err(ApiError::bad_request("invalid_value", "the subscription of this line has no price")),
+                }
+            }
+            _ => None,
+        };
+        // Отменяют и оставляют как есть по цене подписки: пересчитывать нечего.
+        let untouched = matches!(self.change_type.as_deref(), Some("No change" | "Cancellation"));
+        if let (true, Some((_, prior, _))) = (untouched, kept) {
+            steps.push(step("Subscription price", None, prior));
+            price = prior;
+        }
         for part in &procedure.steps {
             if part.gate.is_some_and(|gate| !applied.iter().any(|a| a.rule == gate)) {
                 continue;
             }
             match &part.action {
+                StepAction::Price(_) | StepAction::Rules(_) | StepAction::ManualDiscount if untouched => {}
                 StepAction::Price(sources) => {
                     let starting = sources.iter().find_map(|source| self.starting(*source, list).transpose()).transpose()?;
                     if let Some((label, found)) = starting {
@@ -414,9 +471,11 @@ impl Line {
                         price = discounted;
                     }
                 }
+                StepAction::Amendment { added_only: mode } => added_only = *mode,
                 StepAction::Term { whole } => {
                     periods = number(&self.periods)?.unwrap_or(Decimal::ONE);
-                    if *whole {
+                    // Остаток подписки — всегда точный: он кончается вместе с ней.
+                    if *whole && kept.is_none() {
                         periods = periods.ceil();
                     }
                 }
@@ -426,25 +485,53 @@ impl Line {
         if !procedure.standard && let Some(first) = steps.first_mut() {
             first["procedure"] = json!(procedure.label);
         }
-        let total = quantity
-            .checked_mul(periods)
-            .and_then(|units| pricing::total(price, units, 2))
+        let too_large = || ApiError::bad_request("price_overflow", "the total price is too large");
+        if let (true, false, Some((prior_quantity, prior, prior_total))) = (added_only, untouched, kept) {
+            // У подписки одна цена за единицу, поэтому прежнее и добавленное сходятся в среднюю.
+            let sum = if quantity > prior_quantity {
+                (quantity - prior_quantity).checked_mul(price).and_then(|added| prior_total.checked_add(added))
+            } else {
+                prior_total.checked_mul(quantity).and_then(|sum| sum.checked_div(prior_quantity))
+            };
+            let average = if quantity == prior_quantity { prior } else { sum.and_then(|sum| sum.checked_div(quantity)).ok_or_else(too_large)? };
+            steps.push(step("Added units only", Some(price), average));
+            price = average;
+        }
+        let period_total = quantity.checked_mul(price).ok_or_else(too_large)?;
+        let total = match (self.change_type.as_deref(), kept) {
+            (Some("No change"), _) => Some(Decimal::ZERO),
+            (Some("Cancellation"), Some(_)) => number(&self.refund)?,
+            // Прежнее отменяется, новое добавляется; округляется только разница.
+            (_, Some((_, _, prior_total))) => {
+                period_total.checked_sub(prior_total).and_then(|difference| pricing::total(difference, periods, 2))
+            }
+            (_, None) => quantity.checked_mul(periods).and_then(|units| pricing::total(price, units, 2)),
+        };
+        let total = total
             // Дальше сумма не помещается в колонку.
-            .filter(|total| *total < Decimal::from(10_000_000_000_000_000_i64))
-            .ok_or_else(|| ApiError::bad_request("price_overflow", "the total price is too large"))?;
+            .filter(|total| total.abs() < Decimal::from(10_000_000_000_000_000_i64))
+            .ok_or_else(too_large)?;
+        let period_total = if self.change_type.as_deref() == Some("No change") {
+            kept.map_or(period_total, |(_, _, total)| total)
+        } else {
+            period_total
+        };
         let unit_price = price.round_dp_with_strategy(PRICE_PLACES, RoundingStrategy::MidpointAwayFromZero);
         // Числа — текстом: JSON-число потеряло бы знаки после пятнадцатого.
         let columns = json!({
-            "list_price": list.to_string(), "contracted_price": self.contracted_price, "unit_price": unit_price.to_string(), "total_price": total.to_string(),
+            "list_price": list.to_string(), "contracted_price": self.contracted_price, "unit_price": unit_price.to_string(), "total_price": total.to_string(), "change_type": self.change_type,
+            "prior_quantity": self.prior_quantity, "prior_price": self.prior_price, "prior_version": self.prior_version,
         });
         let Value::Object(columns) = columns else { return Ok(None) };
-        Ok(Some(LinePrice { columns, steps: Value::Array(steps), touched: None }))
+        Ok(Some(LinePrice { columns, steps: Value::Array(steps), period_total: period_total.to_string(), touched: None }))
     }
 
     /// Исходная цена и её название в объяснении; `None` — в этом источнике цены для строки нет.
     fn starting(&self, source: PriceSource, list: Decimal) -> Result<Option<(&'static str, Decimal)>, ApiError> {
         Ok(match source {
             PriceSource::List => Some((LIST_PRICE, list)),
+            PriceSource::Subscription => number(&self.prior_price)?.map(|price| ("Subscription price", price)),
+            PriceSource::FirstPurchase => number(&self.first_price)?.map(|price| ("First purchase price", price)),
             PriceSource::Contracted => number(&self.contracted_price)?.map(|price| ("Contracted price", price)),
         })
     }
@@ -482,7 +569,7 @@ impl Line {
 
     /// Записано ли при той же цене другое её объяснение.
     fn outdated(&self, price: &LinePrice) -> bool {
-        self.steps.as_ref() != Some(&price.steps)
+        self.stale || self.steps.as_ref() != Some(&price.steps)
     }
 
     /// Отличается ли посчитанная цена от той, что в базе.
@@ -551,6 +638,7 @@ pub async fn settle(
             let mut item = price.columns.clone();
             item.insert("id".to_string(), json!(line.id));
             item.insert("steps".to_string(), price.steps.clone());
+            item.insert("period_total".to_string(), json!(price.period_total));
             Value::Object(item)
         })
         .collect();
@@ -574,7 +662,14 @@ pub async fn settle(
                 });
             }
         }
-        save_steps(conn, &kept).await?;
+        let kept: Vec<Value> = kept.iter().map(|(id, steps)| json!({ "id": id, "steps": steps })).collect();
+        sqlx::query(
+            "UPDATE crm.quote_line_pricing p SET steps = x -> 'steps'
+               FROM jsonb_array_elements($1::jsonb) AS x WHERE p.line_id = x ->> 'id'",
+        )
+        .bind(json!(kept))
+        .execute(conn)
+        .await?;
     }
     Ok(refused)
 }
@@ -621,21 +716,42 @@ pub async fn quoted(conn: &mut PgConnection, run: &mut Run, quotes: &[String]) -
     Ok(ids.zip(found).map(|((quote_id, line_id), price)| Quoted { quote_id, line_id, price }).collect())
 }
 
-/// Запоминает, из чего сложились цены: (Id строки, шаги).
-pub async fn save_steps(conn: &mut PgConnection, steps: &[(&str, &Value)]) -> Result<(), ApiError> {
-    if steps.is_empty() {
+/// Запоминает, из чего сложились цены: по Id строки.
+pub async fn save_steps(conn: &mut PgConnection, prices: &[(&str, &LinePrice)]) -> Result<(), ApiError> {
+    if prices.is_empty() {
         return Ok(());
     }
-    let items: Vec<Value> = steps.iter().map(|(id, steps)| json!({ "id": id, "steps": steps })).collect();
-    sqlx::query(
-        "INSERT INTO crm.quote_line_pricing (line_id, steps)
-         SELECT x ->> 'id', x -> 'steps' FROM jsonb_array_elements($1::jsonb) AS x
-             ON CONFLICT (line_id) DO UPDATE SET steps = excluded.steps",
-    )
-    .bind(json!(items))
-    .execute(conn)
-    .await?;
+    let items: Vec<Value> = prices
+        .iter()
+        .map(|(id, price)| json!({ "id": id, "steps": price.steps, "period_total": price.period_total }))
+        .collect();
+    sqlx::query("SELECT crm.save_line_steps($1)").bind(json!(items)).execute(conn).await?;
     Ok(())
+}
+
+/// Принимает те из квот, что этого ждут: статус значит «клиент согласился». Ответ — отказы по Id квоты.
+pub async fn accept(conn: &mut PgConnection, quotes: &[&str]) -> Result<HashMap<String, ApiError>, ApiError> {
+    let waiting: Vec<String> =
+        sqlx::query_scalar("SELECT id::text FROM crm.quote q WHERE id = ANY ($1) AND crm.awaits_acceptance(q) ORDER BY id")
+            .bind(quotes)
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut refused = HashMap::new();
+    for quote in waiting {
+        let mut savepoint = conn.begin().await?;
+        match sqlx::query("SELECT crm.accept_quote($1)").bind(&quote).execute(&mut *savepoint).await {
+            Ok(_) => savepoint.commit().await?,
+            Err(error) => {
+                savepoint.rollback().await?;
+                let error = ApiError::from(error);
+                if is_everyones(&error) {
+                    return Err(error);
+                }
+                refused.insert(quote, error);
+            }
+        }
+    }
+    Ok(refused)
 }
 
 // ---------------------------------------------------------------------------
@@ -852,7 +968,7 @@ fn too_many_lines() -> ApiError {
 }
 
 /// Id сохранённых записей либо номер и ошибка той, из-за которой упала пачка.
-fn first_error(results: Vec<Result<batch::Done, ApiError>>) -> Result<Vec<String>, (usize, ApiError)> {
+pub fn first_error(results: Vec<Result<batch::Done, ApiError>>) -> Result<Vec<String>, (usize, ApiError)> {
     let mut ids = Vec::with_capacity(results.len());
     let mut other = None;
     for (index, result) in results.into_iter().enumerate() {
@@ -924,6 +1040,7 @@ pub async fn lock_deals<'e>(
 ) -> Result<(), ApiError> {
     // Где найти сделку по Id записи и по ссылке новой.
     let (own, link, by_link) = match object {
+        "opportunity" => ("SELECT unnest($1::text[])", "id", "SELECT unnest($2::text[])"),
         QUOTE_OBJECT => ("SELECT opportunity_id FROM crm.quote WHERE id = ANY ($1)", "opportunity_id", "SELECT unnest($2::text[])"),
         LINE_OBJECT => (
             "SELECT q.opportunity_id FROM crm.quote_line l JOIN crm.quote q ON q.id = l.quote_id WHERE l.id = ANY ($1)",

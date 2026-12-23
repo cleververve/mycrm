@@ -32,6 +32,7 @@ pub mod script;
 pub mod search;
 pub mod shares;
 pub mod source;
+pub mod subscriptions;
 pub mod triggers;
 pub mod user_roles;
 pub mod values;
@@ -118,6 +119,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/price-rules/try", post(price_rules::try_out).layer(price_table()))
         .route("/api/price-rules/{id}", put(price_rules::replace).delete(price_rules::delete).layer(price_table()))
         .route("/api/price-rules/{id}/rows", get(price_rules::rows))
+        .route("/api/subscriptions/quote", post(subscriptions::quote))
+        .route("/api/subscriptions/{id}/changes", get(subscriptions::changes))
         .route("/api/price-procedures", get(price_procedures::list).post(price_procedures::create))
         .route("/api/price-procedures/order", put(price_procedures::reorder))
         .route("/api/price-procedures/try", post(price_procedures::try_out))

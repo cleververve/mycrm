@@ -54,6 +54,9 @@ pub enum Action {
     /// Правила цены: номера в [`Active::rules`].
     Rules(HashSet<usize>),
     ManualDiscount,
+    /// Изменение подписки: `added_only` — купленное остаётся по своей цене, по новой — только добавленное. Без шага и
+    /// без отметки купленное отменяется, а новое количество считается заново.
+    Amendment { added_only: bool },
     /// Срок: цена за период, а сумма — за все. `whole` — неполный период оплачивается целиком.
     Term { whole: bool },
 }
@@ -65,6 +68,10 @@ pub enum PriceSource {
     Contracted,
     /// Прайс-лист.
     List,
+    /// Чистая цена подписки, о которой строка.
+    Subscription,
+    /// Прайсовая цена, по которой подписку купили.
+    FirstPurchase,
 }
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug)]
@@ -73,7 +80,15 @@ enum Kind {
     Price,
     Rules,
     ManualDiscount,
+    Amendment,
     Term,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+enum AmendmentMode {
+    Replace,
+    AddedOnly,
 }
 
 /// Шаг в запросе и в базе.
@@ -93,6 +108,9 @@ pub struct StepBody {
     /// У `term`: неполный период оплачивается целиком, а не долей.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     whole_periods: Option<bool>,
+    /// У `amendment`: `replace`, если не названо.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<AmendmentMode>,
 }
 
 /// Условие в запросе: пустое — то же, что никакого.
@@ -142,6 +160,7 @@ pub(crate) async fn load(conn: &mut PgConnection, active: &mut Active, sets: &[O
                         .collect(),
                 ),
                 Kind::ManualDiscount => Action::ManualDiscount,
+                Kind::Amendment => Action::Amendment { added_only: step.mode == Some(AmendmentMode::AddedOnly) },
                 Kind::Term => Action::Term { whole: step.whole_periods.unwrap_or(false) },
             };
             steps.push(Step { gate, action });
@@ -231,6 +250,7 @@ impl ProcedureBody {
         let count = self.steps.len();
         let mut sets = HashSet::new();
         let mut discounted = false;
+        let mut amended = false;
         for (index, step) in self.steps.iter_mut().enumerate() {
             let wrong = |message: &str| Err(invalid(format!("step {}: {message}", index + 1), "steps"));
             if condition(&step.condition).is_none() {
@@ -246,8 +266,15 @@ impl ProcedureBody {
             if step.kind != Kind::Term && step.whole_periods.is_some() {
                 return wrong("only the term has whole periods");
             }
+            if step.kind != Kind::Amendment && step.mode.is_some() {
+                return wrong("only an amendment has a mode");
+            }
             if index == 0 && (step.kind != Kind::Price || step.condition.is_some()) {
                 return wrong("a procedure starts with the price of every line");
+            }
+            // Дальше меняли бы и цену уже купленных единиц.
+            if amended && step.kind != Kind::Term {
+                return wrong("only the term may follow the amendment");
             }
             match step.kind {
                 Kind::Price => {
@@ -270,6 +297,7 @@ impl ProcedureBody {
                         return wrong("the manual discount is already applied by another step");
                     }
                 }
+                Kind::Amendment => amended = true,
                 Kind::Term => {
                     if index + 1 != count {
                         return wrong("the term is the last step: it turns the price into the total");

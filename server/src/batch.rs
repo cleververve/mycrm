@@ -686,8 +686,8 @@ impl Attempt<'_, '_> {
             }
             let stop = self.all_or_none && !refused.is_empty();
             // До пересчёта: он знает, чем кончилось, и пишет шаги поверх.
-            let steps: Vec<(&str, &Value)> =
-                saved.iter().filter_map(|(item, id)| Some((id.as_str(), &item.pricing.as_ref()?.steps))).collect();
+            let steps: Vec<(&str, &quotes::LinePrice)> =
+                saved.iter().filter_map(|(item, id)| Some((id.as_str(), item.pricing.as_ref()?))).collect();
             quotes::save_steps(&mut savepoint, &steps).await?;
             let settled = if saved.is_empty() || stop {
                 Ok(HashMap::new())
@@ -782,7 +782,12 @@ impl Attempt<'_, '_> {
         };
         touched.sort();
         touched.dedup();
-        quotes::settle(conn, run, &touched, &moved, header).await
+        let mut refused = quotes::settle(conn, run, &touched, &moved, header).await?;
+        if header && event != Event::Delete {
+            let accepted: Vec<&str> = saved.iter().map(|(_, id)| id.as_str()).filter(|id| !refused.contains_key(*id)).collect();
+            refused.extend(quotes::accept(conn, &accepted).await?);
+        }
+        Ok(refused)
     }
 
     /// Ставит строкам квоты цену: после триггеров, которые могли изменить количество или скидку, и до

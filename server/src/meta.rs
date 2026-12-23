@@ -173,6 +173,8 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
                         SELECT coalesce(jsonb_agg(jsonb_build_object(
                                    'value', v.value, 'label', v.label,
                                    'active', v.is_active, 'default', v.is_default)
+                                   || CASE WHEN c.relname = 'quote' AND f.column_name = 'status'
+                                           THEN jsonb_build_object('accepted', v.is_accepted) ELSE '{{}}' END
                                    ORDER BY v.sort_order, v.value), '[]'::jsonb)
                           FROM crm.picklist_value v
                          WHERE v.object_rel = f.object_rel AND v.column_name = f.column_name) END,
@@ -871,6 +873,9 @@ pub struct PicklistValue {
     label: Option<String>,
     active: Option<bool>,
     default: Option<bool>,
+    /// Только у статуса квоты: «клиент согласился» (`docs/subscriptions.md`). Не прислано — остаётся прежним.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted: Option<bool>,
 }
 
 /// Заменяет весь список значений пиклиста; порядок в запросе — порядок показа.
@@ -919,6 +924,10 @@ async fn save_picklist_values(
         .with_field(field));
     }
 
+    if (obj.name.as_str(), field) != ("quote", "status") && values.iter().any(|v| v.accepted == Some(true)) {
+        return Err(ApiError::bad_request("validation_failed", "only a quote status can mean that the quote is accepted"));
+    }
+
     let rel = regclass_text(&obj.name);
     let payload = serde_json::to_value(values).expect("picklist values serialize to JSON");
     sqlx::query(
@@ -933,16 +942,20 @@ async fn save_picklist_values(
     .await?;
     sqlx::query(
         "INSERT INTO crm.picklist_value AS pv
-                (object_rel, column_name, value, label, sort_order, is_active, is_default)
+                (object_rel, column_name, value, label, sort_order, is_active, is_default, is_accepted)
          SELECT $1::regclass, $2, x.e->>'value',
                 coalesce(nullif(btrim(x.e->>'label'), ''), x.e->>'value'),
                 x.ord::integer,
                 coalesce((x.e->>'active')::boolean, true),
-                coalesce((x.e->>'default')::boolean, false)
+                coalesce((x.e->>'default')::boolean, false),
+                coalesce((x.e->>'accepted')::boolean,
+                         (SELECT o.is_accepted FROM crm.picklist_value o
+                           WHERE o.object_rel = $1::regclass AND o.column_name = $2 AND o.value = x.e->>'value'), false)
            FROM jsonb_array_elements($3) WITH ORDINALITY AS x (e, ord)
          ON CONFLICT (object_rel, column_name, value) DO UPDATE
             SET label = excluded.label, sort_order = excluded.sort_order,
-                is_active = excluded.is_active, is_default = excluded.is_default",
+                is_active = excluded.is_active, is_default = excluded.is_default,
+                is_accepted = excluded.is_accepted",
     )
     .bind(&rel)
     .bind(field)
