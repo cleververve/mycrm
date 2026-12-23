@@ -29,7 +29,7 @@ LANGUAGE sql AS $$
       FROM (SELECT attname, attnotnull FROM pg_attribute
              WHERE attrelid = p_object AND attnum > 0 AND NOT attisdropped) a
       FULL JOIN (SELECT column_name, is_required, type, is_system FROM crm.field
-                  WHERE object_rel = p_object
+                  WHERE object_rel = p_object AND NOT crm.is_formula(object_rel, column_name)
                     AND column_name NOT IN ('last_viewed_date', 'last_referenced_date')) f
         ON f.column_name = a.attname
      WHERE a.attname IS NULL OR f.column_name IS NULL

@@ -19,13 +19,16 @@ use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::error::ApiError;
 use crate::filter::Filter;
-use crate::meta::{ObjectMeta, quote_ident};
+use crate::formula;
+use crate::meta::ObjectMeta;
 use crate::rules::known_zone;
 use crate::source::{self, Source};
 use crate::triggers::Run;
 
 /// Колонок-ключей в таблице правила: `key1`…`key4`.
 pub const MAX_KEYS: usize = 4;
+/// Знаков после запятой у значения-формулы.
+pub const FORMULA_PLACES: i32 = 10;
 
 /// Правило цены.
 pub struct Rule {
@@ -64,6 +67,8 @@ pub enum Base {
 
 pub enum RuleValue {
     Constant(Decimal),
+    /// Текст формулы (`docs/formula-fields.md`) над строкой. Пустой результат — правило не действует.
+    Formula(String),
     Table(Table),
 }
 
@@ -74,16 +79,29 @@ pub enum RuleValue {
 pub struct Table {
     /// Поля строки, с которыми сравниваются ключи, по порядку: `product_id.family`.
     pub keys: Vec<String>,
-    pub quantity: Quantity,
+    pub measure: Measure,
+    pub scope: Scope,
     pub tiers: Tiers,
 }
 
-/// Какое количество сравнивается с порогом.
+/// Что сравнивается с порогом.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Quantity {
+pub enum Measure {
+    Quantity,
+    /// Сумма по прайсовой цене: чистая зависела бы от самих правил.
+    Amount,
+    /// Срок в месяцах; у строки без срока — 0.
+    Months,
+}
+
+/// По каким строкам складывается сравниваемое с порогом.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Scope {
     Line,
     /// Этого продукта во всём документе. У строки без продукта — её собственное.
     Product,
+    /// Все строки документа, подходящие условию правила.
+    Matching,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -91,14 +109,18 @@ pub enum Tiers {
     /// Значение достигнутой ступени — на всё количество.
     Whole,
     /// Каждая единица — по своей ступени: при порогах 1 и 5 первые четыре по первой, с пятой — по
-    /// второй.
+    /// второй. Только у порога по количеству.
     Steps,
 }
 
-/// Поля строки, которые нужны расчёту.
+/// Что расчёту нужно от строки: выражения SQL над её записью `g`.
 pub struct LineFields<'a> {
-    pub quantity: &'a str,
+    pub document: &'a str,
     pub product: &'a str,
+    pub quantity: &'a str,
+    /// Сумма по прайсовой цене.
+    pub amount: &'a str,
+    pub months: &'a str,
 }
 
 /// Правило, действующее на строку: номер в списке правил и его значения.
@@ -143,7 +165,7 @@ pub async fn applicable(
     check_ids(lines)?;
     let access = run.system_access(conn).await?;
     let time_zone = known_zone(conn, &run.time_zone).await?;
-    let mut source = Source::new(obj, &access).over("line");
+    let mut source = Source::new(obj, &access).over("line").deep();
     for rule in rules {
         for path in rule.condition.fields() {
             source.connect(conn, path).await.map_err(|e| rule.blame(e))?;
@@ -156,26 +178,54 @@ pub async fn applicable(
     }
     let mut binds = vec![lines.to_string()];
     let mut parts = Vec::with_capacity(rules.len());
-    for rule in rules {
+    let mut totals = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
         let condition = rule.condition.to_sql(&source, time_zone, &mut binds).map_err(|e| rule.blame(e))?;
         let value = match &rule.value {
             RuleValue::Constant(_) => "'true'::jsonb".to_string(),
-            RuleValue::Table(table) => table.to_sql(&rule.id, &source, &mut binds).map_err(|e| rule.blame(e))?,
+            RuleValue::Formula(expression) => {
+                let compiled = formula::compile(conn, &obj.name, expression, "decimal", Some(FORMULA_PLACES)).await;
+                format!("to_jsonb(({})::text)", compiled.map_err(|e| rule.blame(e))?.sql())
+            }
+            RuleValue::Table(table) => {
+                let mut threshold = table.threshold();
+                if table.scope == Scope::Matching {
+                    // Условие уже переведено — складываются строки, которым оно подошло.
+                    totals.push(format!(
+                        "sum({threshold}) FILTER (WHERE coalesce({condition}, false)) OVER (PARTITION BY t.\"$document\") AS \"m{index}\""
+                    ));
+                    threshold = format!("\"$total\".\"m{index}\"");
+                }
+                table.to_sql(&rule.id, &threshold, &source, &mut binds).map_err(|e| rule.blame(e))?
+            }
         };
         parts.push(format!("CASE WHEN coalesce({condition}, false) THEN {value} END"));
     }
-    let (quantity, product) = (quote_ident(fields.quantity), quote_ident(fields.product));
+    let LineFields { document, product, quantity, amount, months } = fields;
+    let from = source.from_sql();
+    let (total, joined) = if totals.is_empty() {
+        (String::new(), String::new())
+    } else {
+        (
+            format!(", total AS MATERIALIZED (SELECT t.\"$n\" AS n, {} FROM {from})", totals.join(", ")),
+            " JOIN total \"$total\" ON \"$total\".n = t.\"$n\"".to_string(),
+        )
+    };
+    let of_product = |own: &str| {
+        format!("CASE WHEN {product} IS NULL THEN {own} ELSE sum({own}) OVER (PARTITION BY {document}, {product}) END::numeric")
+    };
     let sql = format!(
         "WITH given AS MATERIALIZED ({}),
               line AS MATERIALIZED (
-                  SELECT g.*, g.{quantity}::numeric AS \"$line\",
-                         CASE WHEN g.{product} IS NULL THEN g.{quantity}
-                              ELSE sum(g.{quantity}) OVER (PARTITION BY g.{product}) END::numeric AS \"$product\"
-                    FROM given g)
-         SELECT t.\"$n\", ARRAY[{}]::text[] FROM {} ORDER BY t.\"$n\"",
+                  SELECT g.*, {document} AS \"$document\", ({quantity})::numeric AS \"$quantity\",
+                         ({amount})::numeric AS \"$amount\", ({months})::numeric AS \"$months\",
+                         {} AS \"$product_quantity\", {} AS \"$product_amount\"
+                    FROM given g){total}
+         SELECT t.\"$n\", ARRAY[{}]::text[] FROM {from}{joined} ORDER BY t.\"$n\"",
         source::unsaved_rows(conn, obj).await?,
+        of_product(quantity),
+        of_product(amount),
         parts.join(", "),
-        source.from_sql(),
     );
     let mut query = sqlx::query_as::<_, (i64, Vec<Option<String>>)>(AssertSqlSafe(sql)).persistent(false);
     for value in &binds {
@@ -221,11 +271,15 @@ impl Rule {
 
     /// Значение, пришедшее из запроса: у таблицы — `[количество, [[от, значение], …]]`, числа текстом.
     fn amount(&self, found: &str) -> Result<Amount, ApiError> {
+        let broken = || self.blame(ApiError::bad_request("invalid_rule", "the value of the rule is not a usable number"));
         let table = match &self.value {
             RuleValue::Constant(value) => return Ok(Amount::Single(*value)),
+            RuleValue::Formula(_) => {
+                let text: String = serde_json::from_str(found).map_err(|_| broken())?;
+                return text.parse().map(Amount::Single).map_err(|_| broken());
+            }
             RuleValue::Table(table) => table,
         };
-        let broken = || self.blame(ApiError::bad_request("invalid_rule", "the rule table holds an unusable number"));
         let number = |v: &Value| v.as_str().and_then(|text| text.parse::<Decimal>().ok());
         let found: Value = serde_json::from_str(found).map_err(|_| broken())?;
         let quantity = number(&found[0])
@@ -284,17 +338,32 @@ impl Rule {
 }
 
 impl Table {
-    /// Подзапрос с подошедшими строками таблицы: `[количество, [[от, значение], …]]` или NULL.
-    fn to_sql(&self, rule: &str, source: &Source, binds: &mut Vec<String>) -> Result<String, ApiError> {
+    /// Колонка строки, которая сравнивается с порогом; у [`Scope::Matching`] — слагаемое.
+    fn threshold(&self) -> String {
+        let column = match (self.measure, self.scope) {
+            (Measure::Quantity, Scope::Product) => "$product_quantity",
+            (Measure::Amount, Scope::Product) => "$product_amount",
+            (Measure::Quantity, _) => "$quantity",
+            (Measure::Amount, _) => "$amount",
+            (Measure::Months, _) => "$months",
+        };
+        format!("t.\"{column}\"")
+    }
+
+    /// Подзапрос с подошедшими строками таблицы: `[количество, [[от, значение], …]]` или NULL. `quantity` —
+    /// то, что сравнивается с порогом.
+    fn to_sql(
+        &self,
+        rule: &str,
+        quantity: &str,
+        source: &Source,
+        binds: &mut Vec<String>,
+    ) -> Result<String, ApiError> {
         if self.keys.len() > MAX_KEYS {
             return Err(ApiError::bad_request("invalid_rule", format!("a table takes at most {MAX_KEYS} columns")));
         }
         binds.push(rule.to_string());
         let id = binds.len();
-        let quantity = match self.quantity {
-            Quantity::Line => "t.\"$line\"",
-            Quantity::Product => "t.\"$product\"",
-        };
         let mut values = Vec::with_capacity(self.keys.len());
         for path in &self.keys {
             let (column, field) = source.column(path).ok_or_else(|| {
@@ -331,7 +400,7 @@ impl Table {
             Tiers::Steps => format!(
                 "(SELECT jsonb_agg(jsonb_build_array(s.quantity_from::text, s.value::text) ORDER BY s.quantity_from)
                     FROM crm.price_rule_row s
-                   WHERE s.rule_id = ${id} AND s.quantity_from <= {quantity} AND {})",
+                   WHERE s.rule_id = ${id}::uuid AND s.quantity_from <= {quantity} AND {})",
                 same("s", "r")
             ),
         };
@@ -340,7 +409,7 @@ impl Table {
                 FROM (VALUES {}) c (n, {names})
                CROSS JOIN LATERAL (
                      SELECT * FROM crm.price_rule_row r
-                      WHERE r.rule_id = ${id} AND r.quantity_from <= {quantity} AND {}
+                      WHERE r.rule_id = ${id}::uuid AND r.quantity_from <= {quantity} AND {}
                       ORDER BY r.quantity_from DESC LIMIT 1) r
                ORDER BY c.n LIMIT 1)",
             probes.join(", "),

@@ -289,7 +289,8 @@ fn too_many_attempts() -> ApiError {
 async fn user_json(db: &PgPool, user_id: &str) -> Result<Value, ApiError> {
     let user: Option<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id', id, 'name', name, 'username', username, 'is_admin', is_admin,
-                                  'system_user_id', crm.system_user_id())
+                                  'system_user_id', crm.system_user_id(),
+                                  'manages_pricing', crm.manages_pricing(id))
            FROM crm.app_user WHERE id = $1",
     )
     .bind(user_id)

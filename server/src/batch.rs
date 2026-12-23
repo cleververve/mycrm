@@ -44,6 +44,7 @@ use crate::records::{
 use crate::rules::{self, ClientTimeZone, Saved};
 use crate::source::FIELDS_PER_CALL;
 use crate::triggers::{Event, Run, Subject, Timing};
+use crate::quotes::LinePrice;
 use crate::{AppState, begin_as, formula, quotes};
 
 /// Записей в одной пачке.
@@ -327,8 +328,8 @@ struct Item {
     body: Value,
     /// Запись до правки или удаления.
     current: Option<Value>,
-    /// Из чего сложилась цена строки квоты ([`quotes::price_lines`]).
-    pricing: Option<Value>,
+    /// Новая цена строки квоты ([`quotes::price_lines`]).
+    pricing: Option<LinePrice>,
 }
 
 impl Item {
@@ -684,8 +685,13 @@ impl Attempt<'_, '_> {
                 }
             }
             let stop = self.all_or_none && !refused.is_empty();
-            let fired = if unchecked || saved.is_empty() || stop {
-                Ok(Vec::new())
+            let settled = if saved.is_empty() || stop {
+                Ok(HashMap::new())
+            } else {
+                self.settle(&mut savepoint, run, obj, event, &saved).await
+            };
+            let fired = if settled.is_err() || unchecked || saved.is_empty() || stop {
+                Ok(vec![Vec::new(); saved.len()])
             } else {
                 let list: Vec<Saved> = saved
                     .iter()
@@ -696,8 +702,16 @@ impl Attempt<'_, '_> {
                     .collect();
                 rules::failures(&mut savepoint, run, obj, &list, Moment::Save).await
             };
-            let fired = match fired {
-                Ok(fired) => fired,
+            let verdicts = settled.and_then(|unsettled| {
+                let verdict = |((item, id), errors): (&(Item, String), Vec<_>)| match quote_of(obj, item, id) {
+                    _ if !errors.is_empty() => Some(ApiError::several("validation_failed", errors)),
+                    Some(quote) => unsettled.get(&quote).cloned(),
+                    None => None,
+                };
+                Ok(saved.iter().zip(fired?).map(verdict).collect::<Vec<Option<ApiError>>>())
+            });
+            let verdicts = match verdicts {
+                Ok(verdicts) => verdicts,
                 Err(error) => {
                     // Не выполнилось само условие правила: ни одна запись группы не проходит.
                     savepoint.rollback().await?;
@@ -711,12 +725,12 @@ impl Attempt<'_, '_> {
                     return Ok(Vec::new());
                 }
             };
-            if fired.iter().all(Vec::is_empty) {
+            if verdicts.iter().all(Option::is_none) {
                 if stop {
                     savepoint.rollback().await?;
                 } else {
                     let steps: Vec<(&str, &Value)> =
-                        saved.iter().filter_map(|(item, id)| Some((id.as_str(), item.pricing.as_ref()?))).collect();
+                        saved.iter().filter_map(|(item, id)| Some((id.as_str(), &item.pricing.as_ref()?.steps))).collect();
                     quotes::save_steps(&mut savepoint, &steps).await?;
                     savepoint.commit().await?;
                 }
@@ -732,20 +746,44 @@ impl Attempt<'_, '_> {
                 self.fail(index, error, Stage::Early)?;
             }
             rows = Vec::with_capacity(saved.len());
-            for ((item, _), errors) in saved.into_iter().zip(fired) {
-                if errors.is_empty() {
-                    rows.push(item);
-                } else {
-                    self.fail(item.index, ApiError::several("validation_failed", errors), Stage::Early)?;
+            for ((item, _), verdict) in saved.into_iter().zip(verdicts) {
+                match verdict {
+                    None => rows.push(item),
+                    Some(error) => self.fail(item.index, error, Stage::Early)?,
                 }
             }
             self.check(run)?;
         }
     }
 
+    /// Пересчитывает квоты, цены которых задела запись: её строк или шапки. Ответ — отказы по Id квоты.
+    async fn settle(
+        &self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        event: Event,
+        saved: &[(Item, String)],
+    ) -> Result<HashMap<String, ApiError>, ApiError> {
+        let header = obj.name == quotes::QUOTE_OBJECT;
+        let mut touched = match event {
+            Event::Update if header => {
+                let olds: Vec<&Value> = saved.iter().filter_map(|(item, _)| item.current.as_ref()).collect();
+                quotes::repriced_headers(conn, run, &olds).await?
+            }
+            Event::Delete if obj.name == quotes::LINE_OBJECT => {
+                saved.iter().filter_map(|(item, id)| quote_of(obj, item, id)).collect()
+            }
+            _ => saved.iter().filter_map(|(item, _)| item.pricing.as_ref()?.touched.clone()).collect(),
+        };
+        touched.sort();
+        touched.dedup();
+        quotes::settle(conn, run, &touched, header).await
+    }
+
     /// Ставит строкам квоты цену: после триггеров, которые могли изменить количество или скидку, и до
     /// записи, чтобы правила проверки видели готовую.
-    async fn price(&mut self, conn: &mut PgConnection, run: &Run, items: Vec<Item>) -> Result<Vec<Item>, Halt> {
+    async fn price(&mut self, conn: &mut PgConnection, run: &mut Run, items: Vec<Item>) -> Result<Vec<Item>, Halt> {
         let drafts: Vec<quotes::Draft> = items
             .iter()
             .map(|item| quotes::Draft {
@@ -754,16 +792,16 @@ impl Attempt<'_, '_> {
                 copy_of: self.options.copy_of.get(item.index).map(String::as_str),
             })
             .collect();
-        let prices = quotes::price_lines(conn, &drafts, self.options.reprice).await?;
+        let prices = quotes::price_lines(conn, run, &drafts, self.options.reprice).await?;
         let mut kept = Vec::with_capacity(items.len());
         for (mut item, price) in items.into_iter().zip(prices) {
             match price {
                 Ok(None) => kept.push(item),
                 Ok(Some(price)) => {
                     if let Some(body) = item.body.as_object_mut() {
-                        body.extend(price.columns);
+                        body.extend(price.columns.clone());
                     }
-                    item.pricing = Some(price.steps);
+                    item.pricing = Some(price);
                     kept.push(item);
                 }
                 Err(error) => self.fail(item.index, error, Stage::Early)?,
@@ -854,6 +892,18 @@ impl Attempt<'_, '_> {
         let created = event == Event::Insert;
         self.saved.extend(survivors.into_iter().map(|(item, id)| (item.index, Done { id, created })));
         Ok(())
+    }
+}
+
+/// Квота, к которой относится запись: сама шапка или квота строки.
+fn quote_of(obj: &ObjectMeta, item: &Item, id: &str) -> Option<String> {
+    match obj.name.as_str() {
+        quotes::QUOTE_OBJECT => Some(id.to_string()),
+        quotes::LINE_OBJECT => {
+            let quote = item.current.as_ref().or(Some(&item.body))?.get("quote_id")?;
+            quote.as_str().map(str::to_string)
+        }
+        _ => None,
     }
 }
 

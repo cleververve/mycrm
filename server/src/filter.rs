@@ -280,7 +280,7 @@ fn is_number(text: &str) -> bool {
 }
 
 /// Существующий день `YYYY-MM-DD`.
-fn is_date(text: &str) -> bool {
+pub(crate) fn is_date(text: &str) -> bool {
     let parts: Vec<&str> = text.split('-').collect();
     let [y, m, d] = parts[..] else { return false };
     let number = |part: &str, len: usize| {

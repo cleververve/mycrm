@@ -201,3 +201,14 @@ async fn migration_0041_keeps_prices_and_does_not_open_amounts(db: PgPool) {
     ).fetch_all(&db).await.unwrap();
     assert_eq!(open, [("Closed".to_string(), false, true), ("Open".to_string(), true, true)]);
 }
+
+/// Формула «On Sale» заведена миграцией (0042): её SQL — тот же, что собрал бы сервер.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_on_sale_formula_is_what_the_server_compiles(db: PgPool) {
+    let mut conn = db.acquire().await.unwrap();
+    let (expression, sql): (String, String) =
+        sqlx::query_as("SELECT expression, sql FROM crm.formula WHERE column_name = 'on_sale'").fetch_one(&mut *conn).await.unwrap();
+    let compiled =
+        mycrm_server::formula::compile(&mut conn, "pricebook_entry", &expression, "checkbox", None).await.unwrap();
+    assert_eq!(sql, compiled.sql());
+}

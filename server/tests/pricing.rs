@@ -20,7 +20,22 @@ use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use tower::ServiceExt;
 
 const LINE: &str = "opportunity_product";
-const FIELDS: LineFields = LineFields { quantity: "quantity", product: "product_id" };
+const FIELDS: LineFields = LineFields {
+    document: "g.opportunity_id",
+    product: "g.product_id",
+    quantity: "g.quantity",
+    amount: "g.quantity * g.unit_price",
+    months: "g.discount",
+};
+
+/// Id правила по его имени в тесте.
+fn rule_id(name: &str) -> String {
+    let mut id = String::new();
+    for n in 0..16 {
+        id.push_str(&format!("{:02x}", name.as_bytes().get(n).copied().unwrap_or(0)));
+    }
+    format!("{}-{}-{}-{}-{}", &id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..])
+}
 
 fn d(text: &str) -> Decimal {
     text.parse().unwrap()
@@ -28,7 +43,7 @@ fn d(text: &str) -> Decimal {
 
 fn discount(id: &str, condition: Value, value: RuleValue) -> Rule {
     Rule {
-        id: id.into(),
+        id: rule_id(id),
         label: id.into(),
         condition: Filter::conditions_from_json(condition).unwrap(),
         effect: Effect::DiscountPercent,
@@ -47,24 +62,27 @@ fn when(field: &str, op: &str, value: Value) -> Value {
     json!({ "logic": "and", "conditions": [{ "field": field, "op": op, "value": value }] })
 }
 
-fn table(keys: &[&str], quantity: Quantity, tiers: Tiers) -> RuleValue {
-    RuleValue::Table(Table { keys: keys.iter().map(|k| k.to_string()).collect(), quantity, tiers })
+fn table(keys: &[&str], scope: Scope, tiers: Tiers) -> RuleValue {
+    measured(keys, Measure::Quantity, scope, tiers)
 }
 
-/// Правила и таблицы ещё не хранятся (MC-31): таблицу строк создаёт тест.
+fn measured(keys: &[&str], measure: Measure, scope: Scope, tiers: Tiers) -> RuleValue {
+    RuleValue::Table(Table { keys: keys.iter().map(|k| k.to_string()).collect(), measure, scope, tiers })
+}
+
 async fn setup(conn: &mut PgConnection) {
-    sqlx::raw_sql(
-        "SELECT set_config('crm.user_id', crm.system_user_id(), false);
-         CREATE TABLE crm.price_rule_row (
-             rule_id text NOT NULL,
-             key1 text COLLATE \"C\" NOT NULL DEFAULT '', key2 text COLLATE \"C\" NOT NULL DEFAULT '',
-             key3 text COLLATE \"C\" NOT NULL DEFAULT '', key4 text COLLATE \"C\" NOT NULL DEFAULT '',
-             quantity_from numeric NOT NULL DEFAULT 0, value numeric NOT NULL,
-             PRIMARY KEY (rule_id, key1, key2, key3, key4, quantity_from))",
-    )
-    .execute(conn)
-    .await
-    .unwrap();
+    sqlx::raw_sql("SELECT set_config('crm.user_id', crm.system_user_id(), false)").execute(conn).await.unwrap();
+}
+
+/// Строки таблиц держит внешний ключ: правило должно быть.
+async fn stored(conn: &mut PgConnection, rule: &str) {
+    sqlx::query("INSERT INTO crm.price_rule (id, label, position, condition, effect, value)
+                 VALUES ($1::uuid, $2, 1, '{\"conditions\": []}', 'discount_percent', '{\"kind\": \"table\"}') ON CONFLICT DO NOTHING")
+        .bind(rule_id(rule))
+        .bind(rule)
+        .execute(conn)
+        .await
+        .unwrap();
 }
 
 async fn insert(conn: &mut PgConnection, sql: &str) -> String {
@@ -72,8 +90,9 @@ async fn insert(conn: &mut PgConnection, sql: &str) -> String {
 }
 
 async fn row(conn: &mut PgConnection, rule: &str, keys: [&str; 2], from: i32, value: i32) {
-    sqlx::query("INSERT INTO crm.price_rule_row (rule_id, key1, key2, quantity_from, value) VALUES ($1, $2, $3, $4, $5)")
-        .bind(rule)
+    stored(conn, rule).await;
+    sqlx::query("INSERT INTO crm.price_rule_row (rule_id, key1, key2, quantity_from, value) VALUES ($1::uuid, $2, $3, $4, $5)")
+        .bind(rule_id(rule))
         .bind(keys[0])
         .bind(keys[1])
         .bind(from)
@@ -166,7 +185,7 @@ async fn conditions_read_formula_fields_of_unsaved_lines(db: PgPool) {
     row(&mut conn, "by size", ["12", ""], 0, 30).await;
     let rules = [
         discount("size", when("size", "gte", json!(10)), RuleValue::Constant(d("10"))),
-        discount("by size", always(), table(&["size"], Quantity::Line, Tiers::Whole)),
+        discount("by size", always(), table(&["size"], Scope::Line, Tiers::Whole)),
     ];
     // Присланное значение формулы ничего не решает: она считается заново.
     let lines = json!([
@@ -194,7 +213,7 @@ async fn a_table_prefers_the_most_specific_row(db: PgPool) {
         row(&mut conn, "r", keys, from, value).await;
         row(&mut conn, "other", keys, from, 77).await;
     }
-    let rules = [discount("r", always(), table(&["product_id", "product_id.family"], Quantity::Line, Tiers::Whole))];
+    let rules = [discount("r", always(), table(&["product_id", "product_id.family"], Scope::Line, Tiers::Whole))];
     let line = |product: &Value, quantity: i32| json!({ "opportunity_id": deal, "product_id": product, "quantity": quantity });
     let (laptop, mouse, license) = (json!(laptop), json!(mouse), json!(license));
     let lines = json!([
@@ -223,12 +242,12 @@ async fn a_threshold_counts_the_line_or_the_product_in_the_document(db: PgPool) 
     }
     let line = |product: &str, quantity: i32| json!({ "opportunity_id": deal, "product_id": product, "quantity": quantity });
     let lines = json!([line(&laptop, 4), line(&mouse, 1), line(&laptop, 8)]);
-    let by = |quantity, tiers| [discount("r", always(), table(&["product_id"], quantity, tiers))];
+    let by = |scope, tiers| [discount("r", always(), table(&["product_id"], scope, tiers))];
     let text = |list: [&str; 3]| list.map(|v| Some(v.to_string()));
-    assert_eq!(values(&run(&mut conn, &lines, &by(Quantity::Line, Tiers::Whole)).await), text(["0", "1", "10"]));
-    assert_eq!(values(&run(&mut conn, &lines, &by(Quantity::Product, Tiers::Whole)).await), text(["20", "1", "20"]));
+    assert_eq!(values(&run(&mut conn, &lines, &by(Scope::Line, Tiers::Whole)).await), text(["0", "1", "10"]));
+    assert_eq!(values(&run(&mut conn, &lines, &by(Scope::Product, Tiers::Whole)).await), text(["20", "1", "20"]));
     // По частям: ступени только тех же ключей и только достигнутые.
-    let rules = by(Quantity::Product, Tiers::Steps);
+    let rules = by(Scope::Product, Tiers::Steps);
     let found = run(&mut conn, &lines, &rules).await;
     assert_eq!(values(&found)[0], Some("12: [(1, 0), (5, 10), (10, 20)]".to_string()));
     // 4 штуки по 100, с пятой по девятую — по 90, ещё 3 по 80 — на 12 штук двух строк.
@@ -247,7 +266,7 @@ async fn reference_prices(db: PgPool) {
     for (from, value) in [(1, 0), (5, 10), (10, 20), (20, 30)] {
         row(&mut conn, "seats", ["", ""], from, value).await;
     }
-    let seats = || discount("seats", always(), table(&[], Quantity::Line, Tiers::Whole));
+    let seats = || discount("seats", always(), table(&[], Scope::Line, Tiers::Whole));
     let constant = |value: &str| RuleValue::Constant(d(value));
     let mut markup = discount("markup", always(), constant("10"));
     markup.effect = Effect::MarkupPercent;
@@ -273,7 +292,7 @@ async fn an_error_names_the_rule(db: PgPool) {
     setup(&mut conn).await;
     for rule in [
         discount("Broken", when("missing", "eq", json!(1)), RuleValue::Constant(d("1"))),
-        discount("Broken", always(), table(&["missing"], Quantity::Line, Tiers::Whole)),
+        discount("Broken", always(), table(&["missing"], Scope::Line, Tiers::Whole)),
     ] {
         let error = attempt(&mut conn, &json!([]), &[rule]).await.unwrap_err();
         assert_eq!(error.code, "unknown_field");
@@ -335,7 +354,7 @@ async fn quantities_of_lines_without_a_product_stand_alone(db: PgPool) {
     let deal = opportunity(&mut conn).await;
     row(&mut conn, "r", ["", ""], 1, 1).await;
     row(&mut conn, "r", ["", ""], 10, 10).await;
-    let rules = [discount("r", always(), table(&[], Quantity::Product, Tiers::Whole))];
+    let rules = [discount("r", always(), table(&[], Scope::Product, Tiers::Whole))];
     let lines = json!([{ "opportunity_id": deal, "quantity": 4 }, { "opportunity_id": deal, "quantity": 6 }]);
     assert_eq!(values(&run(&mut conn, &lines, &rules).await), [Some("1".to_string()), Some("1".to_string())]);
     let error = attempt(&mut conn, &json!([{ "opportunity_id": deal, "quantity": "NaN" }]), &rules).await.unwrap_err();
@@ -367,19 +386,25 @@ async fn how_long_a_document_takes(db: PgPool) {
     let mut conn = db.acquire().await.unwrap();
     setup(&mut conn).await;
     let deal = opportunity(&mut conn).await;
-    sqlx::raw_sql(
+    for n in 0..5 {
+        stored(&mut conn, &format!("table {n}")).await;
+    }
+    let table_id = rule_id("table 0");
+    let small = |n: usize| rule_id(&format!("table {n}"));
+    sqlx::raw_sql(AssertSqlSafe(format!(
         "INSERT INTO crm.product (name, family) SELECT 'P' || g, (ARRAY['Hardware','Software','Services','Other'])[1 + g % 4]
            FROM generate_series(1, 2500) g;
          INSERT INTO crm.pricebook (name) VALUES ('Standard');
          INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price)
               SELECT b.id, p.id, 1000 FROM crm.product p, crm.pricebook b;
          INSERT INTO crm.price_rule_row (rule_id, key1, quantity_from, value)
-              SELECT 'table 0', p.id, q, q / 10 FROM crm.product p, unnest(ARRAY[1, 10, 50, 100]) q;
+              SELECT '{table_id}'::uuid, p.id, q, q / 10 FROM crm.product p, unnest(ARRAY[1, 10, 50, 100]) q;
          INSERT INTO crm.price_rule_row (rule_id, key1, key2, quantity_from, value)
-              SELECT 'table ' || n, f, '', q, 1 FROM generate_series(1, 4) n,
+              SELECT n::uuid, f, '', q, 1 FROM unnest(ARRAY['{}', '{}', '{}', '{}']) n,
                      unnest(ARRAY['Hardware','Software','Services','Other','']) f, generate_series(1, 200) q;
          ANALYZE",
-    )
+        small(1), small(2), small(3), small(4)
+    )))
     .execute(&mut *conn)
     .await
     .unwrap();
@@ -392,10 +417,10 @@ async fn how_long_a_document_takes(db: PgPool) {
             discount(&format!("rule {n}"), condition, RuleValue::Constant(d("0.5")))
         })
         .collect();
-    rules.push(discount("table 0", always(), table(&["product_id"], Quantity::Product, Tiers::Whole)));
+    rules.push(discount("table 0", always(), table(&["product_id"], Scope::Product, Tiers::Whole)));
     for n in 1..5 {
         let keys = ["product_id.family", "opportunity_id.stage"];
-        rules.push(discount(&format!("table {n}"), always(), table(&keys, Quantity::Line, Tiers::Steps)));
+        rules.push(discount(&format!("table {n}"), always(), table(&keys, Scope::Line, Tiers::Steps)));
     }
     let entries: Vec<(String, String)> =
         sqlx::query_as("SELECT id::text, product_id::text FROM crm.pricebook_entry ORDER BY id").fetch_all(&mut *conn).await.unwrap();
@@ -439,4 +464,65 @@ async fn how_long_a_document_takes(db: PgPool) {
         }
         println!("{size} lines written: {:?}", start.elapsed());
     }
+}
+
+/// Порог по сумме, сроку и по всем строкам, подходящим условию; каждый документ считается отдельно.
+#[sqlx::test(migrations = "../migrations")]
+async fn a_threshold_may_count_money_months_and_matching_lines(db: PgPool) {
+    let mut conn = db.acquire().await.unwrap();
+    setup(&mut conn).await;
+    let (deal, other) = (opportunity(&mut conn).await, opportunity(&mut conn).await);
+    let laptop = product(&mut conn, "Laptop", "Hardware").await;
+    let mouse = product(&mut conn, "Mouse", "Hardware").await;
+    let license = product(&mut conn, "License", "Software").await;
+    for (from, value) in [(0, 0), (10, 10), (1000, 20)] {
+        row(&mut conn, "r", ["", ""], from, value).await;
+    }
+    let hardware = || when("product_id.family", "eq", json!("Hardware"));
+    let line = |deal: &str, product: &str, quantity: i32, price: i32, months: i32| {
+        json!({ "opportunity_id": deal, "product_id": product, "quantity": quantity, "unit_price": price, "discount": months })
+    };
+    let lines = json!([
+        line(&deal, &laptop, 6, 100, 0), line(&deal, &laptop, 4, 100, 12), line(&deal, &mouse, 1, 1, 9),
+        line(&deal, &license, 500, 1, 0), line(&other, &laptop, 9, 100, 0),
+    ]);
+    let cases = [
+        (Measure::Quantity, Scope::Matching, ["10", "10", "10", "-", "0"]),
+        (Measure::Quantity, Scope::Product, ["10", "10", "0", "-", "0"]),
+        (Measure::Amount, Scope::Line, ["10", "10", "0", "-", "10"]),
+        (Measure::Amount, Scope::Product, ["20", "20", "0", "-", "10"]),
+        (Measure::Amount, Scope::Matching, ["20", "20", "20", "-", "10"]),
+        (Measure::Months, Scope::Line, ["0", "10", "0", "-", "0"]),
+    ];
+    for (measure, scope, expected) in cases {
+        let rules = [discount("other", always(), RuleValue::Constant(d("1"))), discount("r", hardware(), measured(&[], measure, scope, Tiers::Whole))];
+        let found = run(&mut conn, &lines, &rules).await;
+        let second: Vec<Vec<Applied>> = found.into_iter().map(|line| line.into_iter().filter(|a| a.rule == 1).collect()).collect();
+        let text: Vec<String> = values(&second).into_iter().map(|v| v.unwrap_or("-".into())).collect();
+        assert_eq!(text, expected, "{measure:?} {scope:?}");
+    }
+}
+
+/// Значение-формула и поле через две ссылки.
+#[sqlx::test(migrations = "../migrations")]
+async fn a_value_may_be_a_formula(db: PgPool) {
+    let mut conn = db.acquire().await.unwrap();
+    setup(&mut conn).await;
+    let account = insert(&mut conn, "INSERT INTO crm.account (name, industry) VALUES ('Acme', 'Energy')").await;
+    let deal = opportunity(&mut conn).await;
+    sqlx::query("UPDATE crm.opportunity SET account_id = $1").bind(&account).execute(&mut *conn).await.unwrap();
+    let laptop = product(&mut conn, "Laptop", "Hardware").await;
+    let formula = |text: &str| RuleValue::Formula(text.to_string());
+    let rules = [
+        discount("f", always(), formula("IF(opportunity_id.account_id.industry = \"Energy\", MIN(quantity * 2, 30), 0)")),
+        discount("blank", always(), formula("IF(quantity > 5, 1 / 3, NULL)")),
+        discount("deep", when("opportunity_id.account_id.industry", "eq", json!("Energy")), RuleValue::Constant(d("1"))),
+    ];
+    let line = |quantity: i32| json!({ "opportunity_id": deal, "product_id": laptop, "quantity": quantity });
+    let found = run(&mut conn, &json!([line(4), line(100)]), &rules).await;
+    assert_eq!(fired(&found), [vec![0, 2], vec![0, 1, 2]]);
+    assert_eq!(values(&found), [Some("8".to_string()), Some("30".to_string())]);
+    assert_eq!(found[1][1].amount, Amount::Single(d("0.3333333333")));
+    let error = attempt(&mut conn, &json!([]), &[discount("Broken", always(), formula("quantity +"))]).await.unwrap_err();
+    assert!(error.code == "invalid_formula" && error.message.contains("Broken"), "{}", error.message);
 }

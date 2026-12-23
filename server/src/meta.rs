@@ -16,7 +16,7 @@ use crate::error::{ApiError, ApiJson};
 use crate::{AppState, begin_as, formula};
 
 /// Поле объекта в объёме, нужном для работы с записями.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct FieldMeta {
     pub name: String,
     pub label: String,

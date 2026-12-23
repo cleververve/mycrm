@@ -40,6 +40,8 @@ pub struct Source<'a> {
     view: bool,
     /// Записи берутся не из базы, а из этой таблицы запроса ([`Self::over`]).
     rows: Option<String>,
+    /// Путь через несколько ссылок ([`Self::deep`]).
+    deep: bool,
 }
 
 struct Related {
@@ -55,7 +57,7 @@ struct Related {
 impl<'a> Source<'a> {
     /// Записи `obj` глазами владельца `access`. Системный доступ видит всё.
     pub fn new(obj: &'a ObjectMeta, access: &'a Access) -> Self {
-        Source { obj, access, related: Vec::new(), trusted: false, view: false, rows: None }
+        Source { obj, access, related: Vec::new(), trusted: false, view: false, rows: None, deep: false }
     }
 
     /// Записи — не из базы, а из `rows`: имени подзапроса `WITH`, у которого колонки
@@ -82,8 +84,26 @@ impl<'a> Source<'a> {
         Trusted(self)
     }
 
+    /// Разрешает путь через несколько ссылок: `quote_id.account_id.region`. Только для системного доступа: права
+    /// на поля по пути проверяются у первой ссылки и у самого поля.
+    pub fn deep(mut self) -> Self {
+        self.deep = true;
+        self
+    }
+
+    /// Ссылка и поле за ней.
+    fn split<'p>(&self, path: &'p str) -> Option<(&'p str, &'p str)> {
+        if self.deep { path.rsplit_once('.') } else { path.split_once('.') }
+    }
+
     /// Подключает то, что нужно полю `path`; о неизвестном поле скажет [`Self::column`].
     pub async fn connect(&mut self, conn: &mut PgConnection, path: &str) -> Result<(), ApiError> {
+        if self.deep {
+            for (at, _) in path.match_indices('.') {
+                self.join(conn, &path[..at]).await.map_err(|e| e.with_field(path))?;
+            }
+            return Ok(());
+        }
         match path.split_once('.') {
             Some((link, _)) => self.join(conn, link).await.map_err(|e| e.with_field(path)),
             None => Ok(()),
@@ -160,7 +180,7 @@ impl<'a> Source<'a> {
 
     /// Поле и его колонка в запросе.
     pub fn column(&self, path: &str) -> Option<(String, &FieldMeta)> {
-        let (alias, obj, name) = match path.split_once('.') {
+        let (alias, obj, name) = match self.split(path) {
             None => ("t".to_string(), self.obj, path),
             Some((link, name)) => {
                 let index = self.related.iter().position(|r| r.link == link)?;

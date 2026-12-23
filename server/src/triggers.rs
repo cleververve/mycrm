@@ -146,6 +146,8 @@ pub struct Run {
     pub(crate) time_zone: String,
     /// Действующие правила проверки объектов, см. [`crate::rules`].
     pub(crate) rules: HashMap<String, Arc<Vec<crate::rules::Rule>>>,
+    /// Действующие правила цены, см. [`crate::price_rules`].
+    pub(crate) price_rules: Option<Arc<crate::price_rules::Active>>,
 }
 
 impl Run {
@@ -169,6 +171,7 @@ impl Run {
             draft_error: None,
             time_zone: "UTC".to_string(),
             rules: HashMap::new(),
+            price_rules: None,
         }
     }
 

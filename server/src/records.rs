@@ -26,7 +26,7 @@ use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
-use crate::{AppState, begin_as, views};
+use crate::{AppState, begin_as, quotes, views};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
@@ -360,6 +360,9 @@ pub async fn undelete_record(
     obj: &ObjectMeta,
     id: &str,
 ) -> Result<Value, ApiError> {
+    // Сделка — раньше строки, как при сохранении.
+    let entry = batch::Entry { id: Some(id.to_string()), body: Value::Null };
+    quotes::lock_deals(conn, access, &obj.name, std::iter::once(&entry)).await?;
     require_record(conn, access, obj, id, Action::Delete, true).await?;
     check_masters_alive(conn, access, obj, id).await?;
     sqlx::query("SELECT crm.undelete_record($1)").bind(id).execute(&mut *conn).await.map_err(|e| {
@@ -369,7 +372,17 @@ pub async fn undelete_record(
         }
         access.without_hidden_fields(&obj.name, error)
     })?;
-    let record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
+    let mut record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
+    if obj.name == quotes::LINE_OBJECT
+        && let Some(quote) = record["quote_id"].as_str()
+    {
+        // Вернувшаяся строка снова в счёт порогов — и у неё, и у остальных.
+        let refused = quotes::settle(conn, run, &[quote.to_string()], false).await?;
+        if let Some(error) = refused.into_values().next() {
+            return Err(access.without_hidden_fields(&obj.name, error));
+        }
+        record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
+    }
     let saved = [rules::Saved { id, old: None }];
     let errors = rules::failures(conn, run, obj, &saved, Moment::Restore).await?.concat();
     if !errors.is_empty() {

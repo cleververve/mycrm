@@ -949,6 +949,18 @@ pub struct Compiled {
     used: BTreeSet<(String, String)>,
 }
 
+impl Compiled {
+    /// Выражение над записью псевдонима `t`.
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// Поля, названные в тексте, вместе со ссылками по пути: (объект, поле).
+    pub fn used(&self) -> &BTreeSet<(String, String)> {
+        &self.used
+    }
+}
+
 /// Разбирает формулу поля `name` объекта `object` и переводит её в SQL.
 pub async fn compile(
     conn: &mut PgConnection,

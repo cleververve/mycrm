@@ -7,7 +7,7 @@
 //! [`calculate`] сохраняет правки шапки и строк в одной транзакции. Предпросмотр — то же самое с
 //! откатом в конце, поэтому показанная и сохранённая цены не расходятся.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -21,11 +21,12 @@ use crate::access::{Access, Action, Saving};
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
-use crate::filter::Filter;
+use crate::filter::{Filter, Moment};
 use crate::meta::{ObjectMeta, load_object, quote_ident};
-use crate::pricing::{self, Amount, Applied, Base, Effect, Rule, RuleValue};
+use crate::price_rules;
+use crate::pricing::{self, Amount, Applied, Base, Effect, LineFields, Rule, RuleValue};
 use crate::records::{raw_record, require_record};
-use crate::rules::ClientTimeZone;
+use crate::rules::{self, ClientTimeZone, Saved};
 use crate::triggers::Run;
 use crate::values::is_record_id;
 use crate::{AppState, begin_as};
@@ -37,123 +38,290 @@ pub const LINE_OBJECT: &str = "quote_line";
 const MAX_LINES: usize = 1000;
 /// Знаков у цены за единицу (`quote_line.unit_price`): округляется хранимая цена, но не сумма.
 const PRICE_PLACES: u32 = 6;
-/// Поля, от которых зависит цена. Правка остальных её не трогает: прайс мог с тех пор измениться.
+/// Поля строки, от которых цена зависит всегда; к ним — те, что читают правила цены
+/// ([`price_rules::Active::line_fields`]). Правка остальных цену не трогает.
 const PRICED_BY: [&str; 5] = ["pricebook_entry_id", "quantity", "term", "discount_percent", "discount_amount"];
 
+/// Что ядру нужно знать о строке квоты. Порог по сроку считается в месяцах.
+const LINE_FIELDS: LineFields = LineFields {
+    document: "g.quote_id",
+    product: "g.product_id",
+    quantity: "g.quantity",
+    amount: "g.quantity * g.list_price * coalesce(g.term, 1)",
+    months: "coalesce(g.term * CASE g.billing_period WHEN 'Month' THEN 1 WHEN 'Quarter' THEN 3 WHEN 'Year' THEN 12 END, 0)",
+};
+
 /// Цена строки: колонки для записи и шаги объяснения.
+#[derive(Clone)]
 pub struct LinePrice {
     pub columns: Map<String, Value>,
     pub steps: Value,
+    /// Квота, которую эта строка заставила пересчитать целиком ([`settle`]). Нет — цена взята готовой (копия
+    /// квоты) или поменялась вслед за другой строкой.
+    pub touched: Option<String>,
 }
 
 /// Строка перед записью: значения запроса и триггеров, у правки — и Id.
 pub struct Draft<'a> {
     pub id: Option<&'a str>,
     pub values: &'a Value,
-    /// Строка, с которой эта списана: её прайсовая цена остаётся в силе.
+    /// Строка, с которой эта списана: её цена остаётся в силе.
     pub copy_of: Option<&'a str>,
 }
 
-impl Draft<'_> {
-    /// Может ли цена измениться; изменилось ли поле на самом деле, решает запрос.
-    fn may_need_price(&self) -> bool {
-        self.id.is_none() || PRICED_BY.iter().any(|name| self.values.get(name).is_some())
-    }
+/// Строка квоты, готовая к расчёту. Числа — текстом.
+#[derive(sqlx::FromRow, Clone)]
+struct Line {
+    /// Номер черновика с единицы; у строки из базы — ноль.
+    n: i32,
+    id: Option<String>,
+    name: Option<String>,
+    quote_id: Option<String>,
+    /// Меняет ли черновик то, от чего зависят цены квоты.
+    touched: bool,
+    selling_model: Option<String>,
+    list_price: Option<String>,
+    quantity: Option<String>,
+    term: Option<String>,
+    discount_percent: Option<String>,
+    discount_amount: Option<String>,
+    /// Цена исходной строки копии.
+    ready: Option<Value>,
+    /// Цена в базе.
+    unit_price: Option<String>,
+    total_price: Option<String>,
+    steps: Option<Value>,
+    /// Запись строки, какой её увидят правила: JSON текстом, чтобы числа не потеряли знаков.
+    record: String,
 }
-
-/// То, из чего складывается цена: прайсовая цена, модель продажи, количество, периоды, скидки.
-type Inputs = (i32, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
 
 /// Цены строк в порядке `drafts`. `None` — цена не меняется, либо строку всё равно не примет база:
 /// негодное значение или неизвестную цену прайс-листа назовёт она сама.
+///
+/// Правило может смотреть на всю квоту, поэтому считается она целиком, вместе со строками, которых
+/// правка не касается; их цены запишет [`settle`].
 ///
 /// Цену меняет другое значение, а не само поле в запросе: импорт присылает и то, что осталось прежним.
 /// `reprice` — взять свежую цену и так, если она ещё действует.
 pub async fn price_lines(
     conn: &mut PgConnection,
+    run: &mut Run,
     drafts: &[Draft<'_>],
     reprice: bool,
 ) -> Result<Vec<Result<Option<LinePrice>, ApiError>>, ApiError> {
     let mut prices: Vec<Result<Option<LinePrice>, ApiError>> = drafts.iter().map(|_| Ok(None)).collect();
-    let wanted: Vec<usize> = (0..drafts.len()).filter(|&i| drafts[i].may_need_price()).collect();
-    if wanted.is_empty() {
+    let rules = price_rules::active(conn, run).await?;
+    let matters = |draft: &Draft| {
+        let mut names = PRICED_BY.iter().copied().chain(rules.line_fields.iter().map(String::as_str));
+        draft.id.is_none() || names.any(|name| draft.values.get(name).is_some())
+    };
+    if !drafts.iter().any(matters) {
         return Ok(prices);
     }
     // Новая строка ещё не видна тому, кто меняет модель продажи её цены: пусть дождётся. Обычной правке цены
     // и сводным полям эта блокировка не мешает.
-    let entries: Vec<&str> = wanted
+    let entries: Vec<&str> = drafts
         .iter()
-        .filter_map(|&i| drafts[i].values.get("pricebook_entry_id")?.as_str())
+        .filter_map(|draft| draft.values.get("pricebook_entry_id")?.as_str())
         .filter(|id| is_record_id(id))
         .collect();
     sqlx::query("SELECT 1 FROM crm.pricebook_entry WHERE id = ANY ($1) ORDER BY id FOR KEY SHARE")
         .bind(entries)
         .execute(&mut *conn)
         .await?;
-    let mut found = match inputs(conn, drafts, &wanted, reprice).await? {
-        Some(rows) => rows,
+    let all: Vec<usize> = (0..drafts.len()).collect();
+    let mut lines = match draft_lines(conn, &rules, drafts, &all, reprice).await? {
+        Some(lines) => lines,
         // Одно негодное значение роняет общий запрос; остальным строкам цена всё равно нужна.
         None => {
-            let mut rows = Vec::new();
-            for &index in &wanted {
-                rows.extend(inputs(conn, drafts, &[index], reprice).await?.unwrap_or_default());
+            let mut lines = Vec::new();
+            for index in all {
+                lines.extend(draft_lines(conn, &rules, drafts, &[index], reprice).await?.unwrap_or_default());
             }
-            rows
+            lines
         }
     };
-    for (index, row) in found.drain(..) {
-        prices[index] = price(&row);
+    let touched: HashSet<String> = lines.iter().filter(|l| l.touched).filter_map(|l| l.quote_id.clone()).collect();
+    for line in lines.iter().filter(|l| !l.quote_id.as_ref().is_some_and(|quote| touched.contains(quote))) {
+        if let Some(Value::Object(ready)) = &line.ready {
+            let mut columns = ready.clone();
+            let steps = columns.remove("steps").unwrap_or_default();
+            prices[line.n as usize - 1] = Ok(Some(LinePrice { columns, steps, touched: None }));
+        }
+    }
+    lines.retain(|l| l.quote_id.as_ref().is_none_or(|quote| touched.contains(quote)));
+    let known: Vec<&str> = drafts.iter().filter_map(|d| d.id).collect();
+    let quotes: Vec<String> = touched.into_iter().collect();
+    lines.extend(stored_lines(conn, &quotes, &known).await?);
+
+    let found = calculate_lines(conn, run, &rules, &lines).await?;
+    // Ошибка соседней строки не даёт сохранить и ту, что её вызвала.
+    let mut spoiled: HashMap<&str, ApiError> = HashMap::new();
+    for (line, price) in lines.iter().zip(&found).filter(|(line, _)| line.n == 0) {
+        if let (Some(quote), Err(error)) = (&line.quote_id, price) {
+            spoiled.entry(quote).or_insert_with(|| line.blame(error.clone()));
+        }
+    }
+    for (line, price) in lines.iter().zip(found).filter(|(line, _)| line.n > 0) {
+        let neighbour = line.quote_id.as_deref().and_then(|quote| spoiled.get(quote));
+        prices[line.n as usize - 1] = match (price, neighbour) {
+            (Ok(_), Some(error)) => Err(error.clone()),
+            (Ok(Some(price)), None) => {
+                Ok(Some(LinePrice { touched: line.quote_id.clone().filter(|_| line.touched), ..price }))
+            }
+            (price, _) => price,
+        };
     }
     Ok(prices)
 }
 
-/// `None` — значение одной из строк база не поняла.
-async fn inputs(
+/// Черновики `wanted`, наложенные на свои строки в базе. `None` — значение одного из них база не поняла.
+async fn draft_lines(
     conn: &mut PgConnection,
+    rules: &price_rules::Active,
     drafts: &[Draft<'_>],
     wanted: &[usize],
     reprice: bool,
-) -> Result<Option<Vec<(usize, Inputs)>>, ApiError> {
-    let items: Vec<Value> =
-        wanted.iter().map(|&i| json!({ "id": drafts[i].id, "values": drafts[i].values, "copy_of": drafts[i].copy_of })).collect();
-    let mut savepoint = conn.begin().await?;
-    let rows = sqlx::query_as::<_, Inputs>(
-        "SELECT x.n::int,
-                coalesce(s.list_price,
-                         -- Снятую с продажи цену строка сохраняет, что бы в ней ни правили.
-                         CASE WHEN t.pricebook_entry_id = e.id AND (e.is_deleted OR NOT e.is_active) THEN t.list_price END,
-                         e.unit_price)::text,
-                e.selling_model, r.quantity::text, r.term::text, r.discount_percent::text, r.discount_amount::text
-           FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n)
+) -> Result<Option<Vec<Line>>, ApiError> {
+    let items: Vec<Value> = wanted
+        .iter()
+        .map(|&i| json!({ "n": i + 1, "id": drafts[i].id, "values": drafts[i].values, "copy_of": drafts[i].copy_of }))
+        .collect();
+    let row = |alias: &str| {
+        let columns: Vec<String> = rules.line_fields.iter().map(|f| format!("{alias}.{}", quote_ident(f))).collect();
+        format!("ROW({})", columns.join(", "))
+    };
+    let sql = format!(
+        "SELECT (x.item ->> 'n')::int AS n, t.id::text, t.name, r.quote_id::text,
+                (s.id IS NULL AND (c.fresh OR {} IS DISTINCT FROM {})) AS touched,
+                e.selling_model, l.list_price::text, r.quantity::text, c.term::text,
+                r.discount_percent::text, r.discount_amount::text,
+                CASE WHEN s.id IS NOT NULL THEN jsonb_build_object(
+                    'list_price', s.list_price::text, 'unit_price', s.unit_price::text,
+                    'total_price', s.total_price::text, 'steps', coalesce(p.steps, '[]')) END AS ready,
+                t.unit_price::text, t.total_price::text, NULL::jsonb AS steps,
+                (coalesce(to_jsonb(t), '{{}}') || (x.item -> 'values') || jsonb_build_object(
+                    'product_id', e.product_id, 'selling_model', e.selling_model, 'billing_period', e.billing_period,
+                    'term', c.term, 'list_price', l.list_price))::text AS record
+           FROM jsonb_array_elements($1::jsonb) AS x (item)
            LEFT JOIN crm.quote_line t ON t.id = x.item ->> 'id'
           CROSS JOIN LATERAL jsonb_populate_record(t, x.item -> 'values') r
            LEFT JOIN crm.pricebook_entry e ON e.id = r.pricebook_entry_id
-           LEFT JOIN crm.quote_line s ON s.id = x.item ->> 'copy_of' AND s.pricebook_entry_id = e.id
-          WHERE t.id IS NULL
-             OR ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount,
-                    CASE WHEN e.selling_model = 'Term' THEN coalesce(r.term, 1) END)
-                IS DISTINCT FROM
-                ROW(t.pricebook_entry_id, t.quantity, t.discount_percent, t.discount_amount, t.term)
-             OR ($2 AND e.is_active AND NOT e.is_deleted)
-          ORDER BY x.n",
-    )
-    .bind(json!(items))
-    .bind(reprice)
-    .fetch_all(&mut *savepoint)
-    .await;
-    match rows {
-        Ok(rows) => {
+          CROSS JOIN LATERAL (SELECT CASE WHEN e.selling_model = 'Term' THEN coalesce(r.term, 1) END) AS k (term)
+          CROSS JOIN LATERAL (
+                SELECT k.term,
+                       t.id IS NULL
+                       OR ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term)
+                          IS DISTINCT FROM ROW(t.pricebook_entry_id, t.quantity, t.discount_percent, t.discount_amount, t.term)
+                       OR ($2 AND coalesce(crm.is_on_sale(e), false))) AS c (term, fresh)
+           -- Копия со всеми прежними значениями сохраняет и цену.
+           LEFT JOIN crm.quote_line s ON s.id = x.item ->> 'copy_of'
+                 AND ROW(s.pricebook_entry_id, s.quantity, s.discount_percent, s.discount_amount, s.term)
+                     IS NOT DISTINCT FROM ROW(r.pricebook_entry_id, r.quantity, r.discount_percent, r.discount_amount, k.term)
+           LEFT JOIN crm.quote_line_pricing p ON p.line_id = s.id
+           LEFT JOIN crm.quote_line o ON o.id = x.item ->> 'copy_of' AND o.pricebook_entry_id = e.id
+          CROSS JOIN LATERAL (
+                SELECT coalesce(o.list_price,
+                                -- Снятую с продажи цену строка сохраняет, что бы в ней ни правили.
+                                CASE WHEN NOT c.fresh OR (t.pricebook_entry_id = e.id AND NOT crm.is_on_sale(e))
+                                     THEN t.list_price END,
+                                e.unit_price)) AS l (list_price)
+          ORDER BY 1",
+        row("r"),
+        row("t"),
+    );
+    let mut savepoint = conn.begin().await?;
+    let lines =
+        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(json!(items)).bind(reprice).fetch_all(&mut *savepoint).await;
+    match lines {
+        Ok(lines) => {
             savepoint.commit().await?;
-            let at = |n: i32| usize::try_from(n - 1).ok().and_then(|n| wanted.get(n)).copied();
-            Ok(Some(rows.into_iter().filter_map(|row| Some((at(row.0)?, row))).collect()))
+            Ok(Some(lines))
         }
         Err(error) => {
             savepoint.rollback().await?;
             let error = ApiError::from(error);
-            if error.status.is_server_error() || matches!(error.code.as_ref(), "trigger_limit" | "conflict") {
-                return Err(error);
+            if is_everyones(&error) { Err(error) } else { Ok(None) }
+        }
+    }
+}
+
+/// Строки квот из базы, кроме названных.
+async fn stored_lines(conn: &mut PgConnection, quotes: &[String], except: &[&str]) -> Result<Vec<Line>, ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT 0 AS n, t.id::text, t.name, t.quote_id::text, false AS touched, t.selling_model, t.list_price::text,
+                t.quantity::text, t.term::text, t.discount_percent::text, t.discount_amount::text, NULL::jsonb AS ready,
+                t.unit_price::text, t.total_price::text, p.steps, to_jsonb(t)::text AS record
+           FROM crm.quote_line t LEFT JOIN crm.quote_line_pricing p ON p.line_id = t.id
+          WHERE t.quote_id = ANY ($1) AND NOT t.is_deleted AND t.id <> ALL ($2)
+          ORDER BY t.quote_id, t.sort_order, t.id",
+    )
+    .bind(quotes)
+    .bind(except)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Ошибка, которая не о самих строках: сервера, столкновения с другим запросом или времени.
+fn is_everyones(error: &ApiError) -> bool {
+    error.status.is_server_error() || matches!(error.code.as_ref(), "trigger_limit" | "conflict")
+}
+
+/// Цены строк по правилам и ручным скидкам, в том же порядке. Отказ, который дала база, достаётся
+/// строкам своей квоты.
+async fn calculate_lines(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    rules: &price_rules::Active,
+    lines: &[Line],
+) -> Result<Vec<Result<Option<LinePrice>, ApiError>>, ApiError> {
+    let every: Vec<&Line> = lines.iter().collect();
+    let applied = match applied_to(conn, run, rules, &every).await? {
+        Ok(applied) => applied.into_iter().map(Ok).collect(),
+        Err(_) => {
+            let mut applied: Vec<Result<Vec<Applied>, ApiError>> = lines.iter().map(|_| Ok(Vec::new())).collect();
+            let mut quotes: BTreeMap<&Option<String>, Vec<usize>> = BTreeMap::new();
+            for (index, line) in lines.iter().enumerate() {
+                quotes.entry(&line.quote_id).or_default().push(index);
             }
-            Ok(None)
+            for indices in quotes.values() {
+                let group: Vec<&Line> = indices.iter().map(|&i| &lines[i]).collect();
+                match applied_to(conn, run, rules, &group).await? {
+                    Ok(found) => indices.iter().zip(found).for_each(|(&i, found)| applied[i] = Ok(found)),
+                    Err(error) => indices.iter().for_each(|&i| applied[i] = Err(error.clone())),
+                }
+            }
+            applied
+        }
+    };
+    Ok(lines.iter().zip(applied).map(|(line, applied)| line.price(&rules.rules, &applied?)).collect())
+}
+
+/// Правила, действующие на строки. Внутренняя ошибка — о значениях этих строк или о самом правиле.
+async fn applied_to(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    rules: &price_rules::Active,
+    lines: &[&Line],
+) -> Result<Result<Vec<Vec<Applied>>, ApiError>, ApiError> {
+    if rules.rules.is_empty() || lines.is_empty() {
+        return Ok(Ok(vec![Vec::new(); lines.len()]));
+    }
+    let records: Vec<&str> = lines.iter().map(|l| l.record.as_str()).collect();
+    let obj = load_object(conn, LINE_OBJECT).await?;
+    let mut savepoint = conn.begin().await?;
+    let found =
+        pricing::applicable(&mut savepoint, run, &obj, &LINE_FIELDS, &format!("[{}]", records.join(",")), &rules.rules).await;
+    match found {
+        Ok(found) => {
+            savepoint.commit().await?;
+            Ok(Ok(found))
+        }
+        Err(error) if is_everyones(&error) => Err(error),
+        Err(error) => {
+            savepoint.rollback().await?;
+            // Поле условия — не поле строки: у формы его не показать.
+            Ok(Err(error.without_fields()))
         }
     }
 }
@@ -164,58 +332,185 @@ fn number(text: &Option<String>) -> Result<Option<Decimal>, ApiError> {
         .transpose()
 }
 
-fn price((_, list, model, quantity, term, percent, amount): &Inputs) -> Result<Option<LinePrice>, ApiError> {
-    let (Some(list), Some(quantity)) = (number(list)?, number(quantity)?) else { return Ok(None) };
-    // Обе скидки сразу не примет база.
-    let manual = match (number(percent)?, number(amount)?) {
-        (Some(percent), _) => Some((Effect::DiscountPercent, percent, "discount_percent")),
-        (None, Some(amount)) => Some((Effect::DiscountAmount, amount, "discount_amount")),
-        (None, None) => None,
+impl Line {
+    /// Ошибка чужой строки: пользователь правил не её.
+    fn blame(&self, error: ApiError) -> ApiError {
+        let name = self.name.as_deref().unwrap_or("of this quote");
+        ApiError { message: format!("line {name}: {}", error.message), ..error }.without_fields()
     }
-    .filter(|(_, value, _)| !value.is_zero());
-    let mut rules = Vec::new();
-    let mut applied = Vec::new();
-    if let Some((effect, value, _)) = manual {
-        rules.push(Rule {
-            id: String::new(),
-            label: "Manual discount".to_string(),
-            condition: Filter::default(),
-            effect,
-            base: Base::Current,
-            value: RuleValue::Constant(value),
-            group: None,
-            last: false,
-        });
-        applied.push(Applied { rule: 0, amount: Amount::Single(value) });
-    }
-    let priced = pricing::price(list, &rules, &applied).map_err(|error| match manual {
-        Some((_, _, field)) if error.code == "negative_price" => {
-            ApiError::bad_request("negative_price", "the discount is larger than the price").with_field(field)
+
+    /// Цена строки: прайсовая, затем правила, затем ручная скидка.
+    fn price(&self, rules: &[Rule], applied: &[Applied]) -> Result<Option<LinePrice>, ApiError> {
+        let (Some(list), Some(quantity)) = (number(&self.list_price)?, number(&self.quantity)?) else { return Ok(None) };
+        let ruled = pricing::price(list, rules, applied)?;
+        let step = |label: &str, before: Option<Decimal>, after: Decimal| {
+            json!({ "label": label, "before": before.map(|n| n.normalize().to_string()), "after": after.normalize().to_string() })
+        };
+        let mut steps = vec![step("List price", None, list)];
+        steps.extend(ruled.steps.iter().map(|s| step(&rules[s.rule].label, Some(s.before), s.after)));
+        let mut price = ruled.unit_price;
+        // Обе скидки сразу не примет база.
+        let manual = match (number(&self.discount_percent)?, number(&self.discount_amount)?) {
+            (Some(percent), _) => Some((Effect::DiscountPercent, percent, "discount_percent")),
+            (None, Some(amount)) => Some((Effect::DiscountAmount, amount, "discount_amount")),
+            (None, None) => None,
         }
-        _ => error,
-    })?;
-    let periods = match model.as_deref() {
-        Some("Term") => number(term)?.unwrap_or(Decimal::ONE),
-        _ => Decimal::ONE,
+        .filter(|(_, value, _)| !value.is_zero());
+        if let Some((effect, value, field)) = manual {
+            let rule = Rule {
+                id: String::new(),
+                label: "Manual discount".to_string(),
+                condition: Filter::default(),
+                effect,
+                base: Base::Current,
+                value: RuleValue::Constant(value),
+                group: None,
+                last: false,
+            };
+            let applied = [Applied { rule: 0, amount: Amount::Single(value) }];
+            let discounted = pricing::price(price, &[rule], &applied).map_err(|error| match error.code.as_ref() {
+                "negative_price" => {
+                    ApiError::bad_request("negative_price", "the discount is larger than the price").with_field(field)
+                }
+                _ => error,
+            })?;
+            steps.push(step("Manual discount", Some(price), discounted.unit_price));
+            price = discounted.unit_price;
+        }
+        let periods = match self.selling_model.as_deref() {
+            Some("Term") => number(&self.term)?.unwrap_or(Decimal::ONE),
+            _ => Decimal::ONE,
+        };
+        let total = quantity
+            .checked_mul(periods)
+            .and_then(|units| pricing::total(price, units, 2))
+            // Дальше сумма не помещается в колонку.
+            .filter(|total| *total < Decimal::from(10_000_000_000_000_000_i64))
+            .ok_or_else(|| ApiError::bad_request("price_overflow", "the total price is too large"))?;
+        let unit_price = price.round_dp_with_strategy(PRICE_PLACES, RoundingStrategy::MidpointAwayFromZero);
+        // Числа — текстом: JSON-число потеряло бы знаки после пятнадцатого.
+        let columns = json!({
+            "list_price": list.to_string(), "unit_price": unit_price.to_string(), "total_price": total.to_string(),
+        });
+        let Value::Object(columns) = columns else { return Ok(None) };
+        Ok(Some(LinePrice { columns, steps: Value::Array(steps), touched: None }))
+    }
+
+    /// Отличается ли посчитанное от того, что в базе.
+    fn differs(&self, price: &LinePrice) -> Result<bool, ApiError> {
+        for (column, stored) in [("unit_price", &self.unit_price), ("total_price", &self.total_price)] {
+            let now = price.columns[column].as_str().map(str::to_string);
+            if number(stored)? != number(&now)? {
+                return Ok(true);
+            }
+        }
+        Ok(self.steps.as_ref() != Some(&price.steps))
+    }
+}
+
+/// Приводит цены записанных строк к правилам: после правки одной строки у другой может быть другая
+/// ступень или набраться условие. Запись — как у сводных полей: без триггеров и правил проверки, автор
+/// строки прежний.
+///
+/// `frozen` — правят не строки, а шапку: правила проверки строк (заморозка отправленной квоты) об этой правке
+/// не спросили, поэтому их спрашивают здесь, и цену, которую менять нельзя, шапка не изменит.
+///
+/// Ответ — отказы по Id квоты.
+pub async fn settle(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    quotes: &[String],
+    frozen: bool,
+) -> Result<HashMap<String, ApiError>, ApiError> {
+    let mut refused = HashMap::new();
+    if quotes.is_empty() {
+        return Ok(refused);
+    }
+    let rules = price_rules::active(conn, run).await?;
+    let lines = stored_lines(conn, quotes, &[]).await?;
+    let found = calculate_lines(conn, run, &rules, &lines).await?;
+    let mut changed: Vec<(&Line, LinePrice)> = Vec::new();
+    for (line, price) in lines.iter().zip(found) {
+        let differs = match price {
+            Ok(Some(price)) => line.differs(&price).map(|differs| differs.then_some(price)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        match (differs, &line.quote_id) {
+            (Ok(Some(price)), _) => changed.push((line, price)),
+            (Err(error), Some(quote)) => {
+                refused.entry(quote.clone()).or_insert_with(|| line.blame(error));
+            }
+            _ => {}
+        }
+    }
+    changed.retain(|(line, _)| !line.quote_id.as_ref().is_some_and(|quote| refused.contains_key(quote)));
+    if changed.is_empty() {
+        return Ok(refused);
+    }
+    let ids: Vec<String> = changed.iter().filter_map(|(line, _)| line.id.clone()).collect();
+    let obj = load_object(conn, LINE_OBJECT).await?;
+    let olds = if frozen { rules::snapshots(conn, run, &obj, &ids).await? } else { None };
+    let prices: Vec<Value> = changed
+        .iter()
+        .map(|(line, price)| {
+            let mut item = price.columns.clone();
+            item.insert("id".to_string(), json!(line.id));
+            item.insert("steps".to_string(), price.steps.clone());
+            Value::Object(item)
+        })
+        .collect();
+    sqlx::query("SELECT crm.save_line_prices($1)").bind(json!(prices)).execute(&mut *conn).await?;
+    if let Some(olds) = olds {
+        let saved: Vec<Saved> =
+            ids.iter().map(|id| Saved { id, old: olds.get(id).map(String::as_str) }).collect();
+        let fired = rules::failures(conn, run, &obj, &saved, Moment::Save).await?;
+        for ((line, _), errors) in changed.iter().zip(fired) {
+            if let (Some(quote), false) = (&line.quote_id, errors.is_empty()) {
+                refused
+                    .entry(quote.clone())
+                    .or_insert_with(|| line.blame(ApiError::several("validation_failed", errors)));
+            }
+        }
+    }
+    Ok(refused)
+}
+
+/// Квоты, в шапке которых сменилось то, что читают правила цены: `olds` — записи до правки.
+pub async fn repriced_headers(conn: &mut PgConnection, run: &mut Run, olds: &[&Value]) -> Result<Vec<String>, ApiError> {
+    let rules = price_rules::active(conn, run).await?;
+    if rules.quote_fields.is_empty() || olds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let row = |alias: &str| {
+        let columns: Vec<String> = rules.quote_fields.iter().map(|f| format!("{alias}.{}", quote_ident(f))).collect();
+        format!("ROW({})", columns.join(", "))
     };
-    let total = quantity
-        .checked_mul(periods)
-        .and_then(|units| pricing::total(priced.unit_price, units, 2))
-        // Дальше сумма не помещается в колонку.
-        .filter(|total| *total < Decimal::from(10_000_000_000_000_000_i64))
-        .ok_or_else(|| ApiError::bad_request("price_overflow", "the total price is too large"))?;
-    let unit_price = priced.unit_price.round_dp_with_strategy(PRICE_PLACES, RoundingStrategy::MidpointAwayFromZero);
-    // Числа — текстом: JSON-число потеряло бы знаки после пятнадцатого.
-    let columns = json!({
-        "list_price": list.to_string(), "unit_price": unit_price.to_string(), "total_price": total.to_string(),
-    });
-    let mut steps = vec![json!({ "label": "List price", "before": null, "after": list.normalize().to_string() })];
-    steps.extend(priced.steps.iter().map(|step| {
-        json!({ "label": rules[step.rule].label, "before": step.before.normalize().to_string(),
-                "after": step.after.normalize().to_string() })
-    }));
-    let Value::Object(columns) = columns else { return Ok(None) };
-    Ok(Some(LinePrice { columns, steps: Value::Array(steps) }))
+    let sql = format!(
+        "SELECT t.id::text FROM jsonb_array_elements($1::jsonb) AS x (item)
+           JOIN crm.quote t ON t.id = x.item ->> 'id'
+          CROSS JOIN LATERAL jsonb_populate_record(NULL::crm.quote, x.item) o
+          WHERE {} IS DISTINCT FROM {}",
+        row("t"),
+        row("o")
+    );
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(json!(olds)).fetch_all(conn).await?)
+}
+
+/// Цена строки, как её посчитала бы правка квоты, — ничего не записывая.
+pub struct Quoted {
+    pub quote_id: String,
+    pub line_id: String,
+    pub price: Result<Option<LinePrice>, ApiError>,
+}
+
+/// Цены всех строк этих квот по правилам, действующим в `run`.
+pub async fn quoted(conn: &mut PgConnection, run: &mut Run, quotes: &[String]) -> Result<Vec<Quoted>, ApiError> {
+    let rules = price_rules::active(conn, run).await?;
+    let lines = stored_lines(conn, quotes, &[]).await?;
+    let found = calculate_lines(conn, run, &rules, &lines).await?;
+    let ids = lines.into_iter().map(|line| (line.quote_id.unwrap_or_default(), line.id.unwrap_or_default()));
+    Ok(ids.zip(found).map(|((quote_id, line_id), price)| Quoted { quote_id, line_id, price }).collect())
 }
 
 /// Запоминает, из чего сложились цены: (Id строки, шаги).
@@ -386,8 +681,15 @@ async fn run_changes(
     let sent = lines.len();
     if changes.reprice {
         let prices: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id::text, pricebook_entry_id::text FROM crm.quote_line
-              WHERE quote_id = $1 AND NOT is_deleted ORDER BY sort_order, id",
+            // Цену, срок которой вышел, сменяет та, что продаётся вместо неё сегодня.
+            "SELECT l.id::text, coalesce(n.id, l.pricebook_entry_id)::text
+               FROM crm.quote_line l
+               JOIN crm.pricebook_entry e ON e.id = l.pricebook_entry_id
+               LEFT JOIN crm.pricebook_entry n
+                      ON NOT crm.is_on_sale(e) AND crm.is_on_sale(n) AND n.pricebook_id = e.pricebook_id
+                     AND n.product_id = e.product_id AND n.selling_model = e.selling_model
+                     AND n.billing_period IS NOT DISTINCT FROM e.billing_period
+              WHERE l.quote_id = $1 AND NOT l.is_deleted ORDER BY l.sort_order, l.id",
         )
         .bind(&id)
         .fetch_all(&mut *tx)
@@ -466,7 +768,7 @@ async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta
         .iter()
         .any(|field| access.field_hidden(LINE_OBJECT, field));
     let sql = format!(
-        "SELECT {}, CASE WHEN $2 THEN p.steps END, coalesce(e.is_active AND NOT e.is_deleted, false)
+        "SELECT {}, CASE WHEN $2 THEN p.steps END, coalesce(crm.is_on_sale(e), false)
            FROM crm.v_quote_line t
            LEFT JOIN crm.quote_line_pricing p ON p.line_id = t.id
            LEFT JOIN crm.pricebook_entry e ON e.id = t.pricebook_entry_id
@@ -621,7 +923,11 @@ pub async fn copy(
     };
     let mut run = Run::new(&user).in_time_zone(&zone);
     // Клиент и прайс-лист — от исходной квоты, даже если их записи пользователю не видны.
-    let from_quote = ["account_id", "pricebook_id"];
+    let rules = price_rules::active(&mut tx, &mut run).await?;
+    let mut from_quote = vec!["account_id", "pricebook_id"];
+    from_quote.extend(rules.quote_fields.iter().map(String::as_str));
+    let mut from_line = PRICED_BY.to_vec();
+    from_line.extend(rules.line_fields.iter().map(String::as_str));
     let options = Options { user: Some(&user), given: &from_quote, ..Options::all_or_none(&access) };
     let header = Value::Object(copied(&quote, &source, &["status", "is_primary", "name"], &from_quote));
     let results = batch::save(&mut tx, &mut run, &quote, &options, &[Entry { id: None, body: header }]).await?;
@@ -630,13 +936,13 @@ pub async fn copy(
     let entries: Vec<Entry> = old
         .iter()
         .map(|record| {
-            let mut body = copied(&line, record, &["name"], &PRICED_BY);
+            let mut body = copied(&line, record, &["name", "quote_id"], &from_line);
             body.insert("quote_id".to_string(), json!(made));
             Entry { id: None, body: Value::Object(body) }
         })
         .collect();
     if !entries.is_empty() {
-        let options = Options { copy_of: &origins, given: &PRICED_BY, ..options };
+        let options = Options { copy_of: &origins, given: &from_line, ..options };
         let results = batch::save(&mut tx, &mut run, &line, &options, &entries).await?;
         first_error(results).map_err(|(_, error)| error)?;
     }

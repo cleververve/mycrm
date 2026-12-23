@@ -77,7 +77,7 @@ BEGIN
     EXCEPTION WHEN raise_exception THEN NULL;
     END;
     PERFORM crm.drop_field('crm.account', 'high');
-    ASSERT NOT EXISTS (SELECT 1 FROM crm.formula), 'the formula goes with its field';
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.formula WHERE column_name <> 'on_sale'), 'the formula goes with its field';
     ASSERT NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'crm.v_account'::regclass AND attname = 'high'), 'no column';
     ASSERT crm.field_blockers('crm.gauge', 'level') = '{}', 'nothing holds the field';
 END;
