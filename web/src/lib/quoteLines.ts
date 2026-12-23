@@ -99,10 +99,50 @@ export function isUncertain(error: Error): boolean {
   return !(error instanceof ApiError) || error.status >= 500;
 }
 
-/** Изменились ли строки на сервере между двумя чтениями. */
-export function linesChanged(before: QuoteCalculation, after: QuoteCalculation): boolean {
-  const mark = (answer: QuoteCalculation) => JSON.stringify(answer.lines.map((line) => [line.id, line.last_modified_date]));
-  return mark(before) !== mark(after);
+/** Какие строки видел пользователь: по ним сервер узнаёт, что они с тех пор изменились. */
+export function seenLines(answer: QuoteCalculation): Record<string, string> {
+  return Object.fromEntries(answer.lines.map((line) => [line.id, String(line.last_modified_date)]));
+}
+
+const equal = (a: string, b: string): boolean => {
+  const [x, y] = [number(a), number(b)];
+  return x === null || y === null ? x === y : Number(x) === Number(y);
+};
+
+const sameDiscount = (a: LineDraft, b: LineDraft): boolean =>
+  equal(a.discount, b.discount) && (a.discountKind === b.discountKind || number(a.discount) === null);
+
+/** Та ли это строка, которую добавляли: пустое число периодов сервер заменяет единицей. */
+const sameLine = (added: LineDraft, saved: LineDraft): boolean =>
+  added.entryId === saved.entryId &&
+  equal(added.quantity, saved.quantity) &&
+  (equal(added.term, saved.term) || (number(added.term) === null && equal(saved.term, '1'))) &&
+  sameDiscount(added, saved);
+
+/**
+ * Правки пользователя поверх строк, которые за это время изменились на сервере: чужие изменения видны, своё не
+ * потеряно, а уже сохранившееся вторым разом не добавится.
+ */
+export function rebase(drafts: readonly LineDraft[], loaded: readonly LineDraft[], fresh: readonly LineDraft[]): LineDraft[] {
+  const before = new Map(loaded.map((line) => [line.key, line]));
+  const mine = new Map(drafts.map((line) => [line.key, line]));
+  const kept = fresh.flatMap((line) => {
+    const old = before.get(line.key);
+    if (!old) return [line];
+    const draft = mine.get(line.key);
+    if (!draft) return [];
+    const own = (name: 'quantity' | 'term') => (equal(draft[name], old[name]) || equal(draft[name], line[name]) ? line[name] : draft[name]);
+    const discount = sameDiscount(draft, old) || sameDiscount(draft, line) ? line : draft;
+    return [{ ...line, quantity: own('quantity'), term: own('term'), discount: discount.discount, discountKind: discount.discountKind }];
+  });
+  const appeared = fresh.filter((line) => !before.has(line.key));
+  const added = drafts.filter((draft) => {
+    if (draft.id !== null) return false;
+    const at = appeared.findIndex((line) => sameLine(draft, line));
+    if (at >= 0) appeared.splice(at, 1);
+    return at < 0;
+  });
+  return [...kept, ...added];
 }
 
 export interface LinesRequest {

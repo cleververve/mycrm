@@ -32,7 +32,7 @@ const line = (id: string, quantity: number, more: Partial<RecordData> = {}): Rec
   discount_amount: null,
   unit_price: 1000,
   total_price: quantity * 1000,
-  ...more,
+  last_modified_date: 'before', ...more,
 });
 
 const answer = (lines: RecordData[], line_ids: string[] = [], pricing: QuoteCalculation['pricing'] = {}): QuoteCalculation => ({
@@ -93,7 +93,7 @@ describe('quote lines', () => {
     mocks.quoteLines.mockResolvedValue(answer([priced]));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await screen.findByText('Saved');
-    expect(bodies()[1]).toEqual({ lines: [{ id: 'L1', discount_percent: '10.0' }], delete: [], reprice: false });
+    expect(bodies()[1]).toEqual({ lines: [{ id: 'L1', discount_percent: '10.0' }], delete: [], reprice: false, seen: { L1: 'before' } });
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -152,13 +152,41 @@ describe('quote lines', () => {
     await screen.findByText('3,000.00 EUR');
     fireEvent.click(save());
     await screen.findByText('Failed to fetch');
-    // Сервер успел сохранить: второй Save узнаёт это и ничего не шлёт.
+    // Сервер успел сохранить и второй раз то же не примет.
     mocks.quoteLines.mockResolvedValue(answer([line('L1', 3, { last_modified_date: 'later' })]));
+    mocks.calculateQuote.mockRejectedValueOnce(new ApiError(409, 'lines_changed', 'changed', null));
     expect(save().disabled).toBe(false);
     fireEvent.click(save());
-    await screen.findByText(/lines on the server have changed/);
-    expect(bodies()).toHaveLength(2);
+    await screen.findByText('Saved');
+    expect(bodies()[2]?.seen).toEqual(bodies()[1]?.seen);
     expect(save().disabled).toBe(true);
+  });
+
+  it('keeps what was typed when somebody else changed the lines', async () => {
+    mocks.calculateQuote.mockResolvedValueOnce(answer([line('L1', 3)]));
+    mocks.calculateQuote.mockRejectedValueOnce(new ApiError(409, 'lines_changed', 'changed', null));
+    mocks.calculateQuote.mockResolvedValue(answer([line('L1', 3), line('L2', 1)]));
+    open();
+    await edit('3');
+    await screen.findByText('3,000.00 EUR');
+    mocks.quoteLines.mockResolvedValue(answer([line('L1', 2), line('L2', 1)]));
+    fireEvent.click(save());
+    await screen.findByText(/Your changes are still here/);
+    expect(screen.getAllByLabelText('Quantity, Seat').map((input) => (input as HTMLInputElement).value)).toEqual(['3', '1']);
+  });
+
+  it('reads the lines again on Cancel after a lost Save', async () => {
+    mocks.calculateQuote.mockResolvedValueOnce(answer([line('L1', 3)]));
+    mocks.calculateQuote.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    open();
+    await edit('3');
+    await screen.findByText('3,000.00 EUR');
+    fireEvent.click(save());
+    await screen.findByText('Failed to fetch');
+    mocks.quoteLines.mockResolvedValue(answer([line('L1', 3)]));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await screen.findByText(/read from the server again/);
+    expect((screen.getByLabelText('Quantity, Seat') as HTMLInputElement).value).toBe('3');
   });
 
   it('saves again when the lost request had not arrived', async () => {

@@ -45,6 +45,12 @@ BEGIN
     INSERT INTO crm.quote_line (quote_id, pricebook_entry_id, quantity, term, unit_price, total_price)
     VALUES (v_a, v_term, 1, 2, 1000, 2000) RETURNING id INTO v_line;
     PERFORM pg_temp.expect_error(format('UPDATE crm.pricebook SET currency = ''EUR'' WHERE id = %L', v_book), 'currency cannot be changed');
+    ASSERT (SELECT currency FROM crm.quote WHERE id = v_a) = 'GBP', 'a refused currency leaves the quotes alone';
+    PERFORM pg_temp.expect_error(format('UPDATE crm.pricebook_entry SET billing_period = ''Month'' WHERE id = %L', v_term), 'cannot be changed');
+    PERFORM pg_temp.expect_error(format('UPDATE crm.pricebook_entry SET selling_model = ''Evergreen'' WHERE id = %L', v_term), 'cannot be changed');
+    -- Цена, по которой ничего не продавали, свободна.
+    UPDATE crm.pricebook_entry SET selling_model = 'Evergreen', billing_period = 'Month' WHERE id = v_entry;
+    UPDATE crm.pricebook_entry SET selling_model = 'One-time', billing_period = NULL WHERE id = v_entry;
     ASSERT pg_temp.products(v_deal) = '7=350', 'a quote that is not primary leaves the deal alone';
 
     -- Основная квота заменяет введённое вручную; другая основная — её.
@@ -82,6 +88,15 @@ BEGIN
     UPDATE crm.quote SET pricebook_id = v_other WHERE id = v_b;
     ASSERT (SELECT currency FROM crm.quote WHERE id = v_b) = 'EUR', 'the currency follows the price book';
     PERFORM pg_temp.expect_error(format('SELECT crm.undelete_record(%L)', v_line), 'another price book');
+
+    -- Предел строк держит и возврат из корзины.
+    INSERT INTO crm.quote (opportunity_id, pricebook_id) VALUES (v_deal, v_book) RETURNING id INTO v_a;
+    INSERT INTO crm.quote_line (quote_id, pricebook_entry_id, quantity, unit_price, total_price)
+    VALUES (v_a, v_entry, 1, 50, 50) RETURNING id INTO v_line;
+    PERFORM crm.delete_record(v_line);
+    INSERT INTO crm.quote_line (quote_id, pricebook_entry_id, quantity, sort_order, unit_price, total_price)
+    SELECT v_a, v_entry, 1, n, 50, 50 FROM generate_series(1, 1000) n;
+    PERFORM pg_temp.expect_error(format('SELECT crm.undelete_record(%L)', v_line), 'at most 1000 lines');
 END;
 $$;
 ROLLBACK;

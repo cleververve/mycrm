@@ -7,6 +7,8 @@
 //! [`calculate`] сохраняет правки шапки и строк в одной транзакции. Предпросмотр — то же самое с
 //! откатом в конце, поэтому показанная и сохранённая цены не расходятся.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
@@ -22,7 +24,7 @@ use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
 use crate::meta::{ObjectMeta, load_object};
 use crate::pricing::{self, Amount, Applied, Base, Effect, Rule, RuleValue};
-use crate::records::require_record;
+use crate::records::{raw_record, require_record};
 use crate::rules::ClientTimeZone;
 use crate::triggers::Run;
 use crate::values::is_record_id;
@@ -77,6 +79,16 @@ pub async fn price_lines(
     if wanted.is_empty() {
         return Ok(prices);
     }
+    // Новая строка ещё не видна тому, кто меняет модель продажи её цены: пусть дождётся.
+    let entries: Vec<&str> = wanted
+        .iter()
+        .filter_map(|&i| drafts[i].values.get("pricebook_entry_id")?.as_str())
+        .filter(|id| is_record_id(id))
+        .collect();
+    sqlx::query("SELECT 1 FROM crm.pricebook_entry WHERE id = ANY ($1) ORDER BY id FOR SHARE")
+        .bind(entries)
+        .execute(&mut *conn)
+        .await?;
     let mut found = match inputs(conn, drafts, &wanted, reprice).await? {
         Some(rows) => rows,
         // Одно негодное значение роняет общий запрос; остальным строкам цена всё равно нужна.
@@ -105,8 +117,12 @@ async fn inputs(
         wanted.iter().map(|&i| json!({ "id": drafts[i].id, "values": drafts[i].values, "copy_of": drafts[i].copy_of })).collect();
     let mut savepoint = conn.begin().await?;
     let rows = sqlx::query_as::<_, Inputs>(
-        "SELECT x.n::int, coalesce(s.list_price, e.unit_price)::text, e.selling_model, r.quantity::text, r.term::text,
-                r.discount_percent::text, r.discount_amount::text
+        "SELECT x.n::int,
+                coalesce(s.list_price,
+                         -- Снятую с продажи цену строка сохраняет, что бы в ней ни правили.
+                         CASE WHEN t.pricebook_entry_id = e.id AND (e.is_deleted OR NOT e.is_active) THEN t.list_price END,
+                         e.unit_price)::text,
+                e.selling_model, r.quantity::text, r.term::text, r.discount_percent::text, r.discount_amount::text
            FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS x (item, n)
            LEFT JOIN crm.quote_line t ON t.id = x.item ->> 'id'
           CROSS JOIN LATERAL jsonb_populate_record(t, x.item -> 'values') r
@@ -240,6 +256,9 @@ pub struct CalculateRequest {
     /// Посчитать и ничего не сохранять.
     #[serde(default)]
     preview: bool,
+    /// Строки, которые видел пользователь: `{Id: last_modified_date}`. Теперь они другие — отказ
+    /// `lines_changed`: так повтор запроса, ответ на который потерялся, не добавит строки дважды.
+    seen: Option<BTreeMap<String, String>>,
 }
 
 /// `POST /api/quotes/{id}/calculate` — правит шапку и строки квоты и считает её; всё или ничего.
@@ -272,7 +291,7 @@ pub async fn calculate(
         return Err(batch::duplicate_id(first, second));
     }
 
-    let changes = Changes { quote: body.quote, lines, delete: body.delete, reprice: body.reprice, preview: body.preview };
+    let changes = Changes { quote: body.quote, lines, delete: body.delete, reprice: body.reprice, preview: body.preview, seen: body.seen };
     let mut result = run_changes(&state, &user, &zone, &id, &changes).await;
     // Столкновение с другим запросом откатило всё: второй раз соперник обычно уже закончил.
     if matches!(&result, Err(refusal) if refusal.error.code == "conflict") {
@@ -297,6 +316,7 @@ struct Changes {
     delete: Vec<String>,
     reprice: bool,
     preview: bool,
+    seen: Option<BTreeMap<String, String>>,
 }
 
 /// Отказ расчёта; у ошибки строки — её номер в запросе и Id. Строку, добавленную пересчётом, называет
@@ -336,6 +356,18 @@ async fn run_changes(
             .bind(&id)
             .fetch_all(&mut *tx)
             .await?;
+    if let Some(seen) = &changes.seen {
+        // Время — тем же текстом, каким его отдаёт API.
+        let now: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id::text, to_jsonb(last_modified_date) #>> '{}' FROM crm.quote_line WHERE quote_id = $1 AND NOT is_deleted",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if now.into_iter().collect::<BTreeMap<_, _>>() != *seen {
+            return Err(ApiError::conflict("lines_changed", "the lines of this quote have changed since they were read").into());
+        }
+    }
     let named = lines.iter().filter_map(|l| l.id.as_ref()).chain(delete);
     if let Some(stranger) = named.into_iter().find(|line| !existing.contains(line)) {
         return Err(ApiError::not_found(format!("line \"{stranger}\" not found in this quote")).into());
@@ -509,7 +541,9 @@ pub async fn lock_deals<'e>(
 }
 
 /// `POST /api/quotes/{id}/copy` — новая квота той же сделки с теми же строками и прежними ценами: в
-/// черновике и не основная. Копируются поля, которые пользователь мог бы заполнить сам.
+/// черновике и не основная. Всё, от чего зависит цена, переносится и закрытым для пользователя: иначе
+/// сумма молча стала бы другой. Остальное — только то, что он мог бы заполнить сам, чтобы с копией не
+/// ушла, например, чужая отметка о согласовании.
 pub async fn copy(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -524,45 +558,51 @@ pub async fn copy(
     let this = Entry { id: Some(id.clone()), body: json!({}) };
     lock_deals(&mut tx, &access, QUOTE_OBJECT, std::iter::once(&this)).await?;
     require_record(&mut tx, &access, &quote, &id, Action::Read, false).await?;
-    let source = read_quote(&mut tx, &access, &quote, &id).await?;
+    let source = raw_record(&mut tx, &quote, &id).await?.unwrap_or_default();
+    let old: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(t) FROM crm.v_quote_line t WHERE t.quote_id = $1 ORDER BY t.sort_order, t.id",
+    )
+    .bind(&id)
+    .fetch_all(&mut *tx)
+    .await?;
     let gone: Option<String> = sqlx::query_scalar(
-        "SELECT p.name FROM crm.quote_line l
-           JOIN crm.pricebook_entry e ON e.id = l.pricebook_entry_id JOIN crm.product p ON p.id = e.product_id
+        "SELECT l.name FROM crm.quote_line l JOIN crm.pricebook_entry e ON e.id = l.pricebook_entry_id
           WHERE l.quote_id = $1 AND NOT l.is_deleted AND e.is_deleted ORDER BY l.sort_order LIMIT 1",
     )
     .bind(&id)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some(product) = gone {
-        let text = format!("the price of \"{product}\" was deleted from the price book: this quote cannot be copied");
+    if let Some(name) = gone {
+        let text = format!("the price of line {name} was deleted from the price book: this quote cannot be copied");
         return Err(ApiError::conflict("price_deleted", text));
     }
-    let copied = |obj: &ObjectMeta, record: &Value, except: &[&str]| -> Map<String, Value> {
+    let copied = |obj: &ObjectMeta, record: &Value, except: &[&str], given: &[&str]| -> Map<String, Value> {
         obj.fields
             .iter()
-            .filter(|f| !f.read_only && !except.contains(&f.name.as_str()))
-            .filter(|f| access.field_writable(&obj.name, &f.name, Saving::New))
+            // Свой ключ у каждой записи один.
+            .filter(|f| !f.read_only && !f.external_id && !except.contains(&f.name.as_str()))
+            .filter(|f| given.contains(&f.name.as_str()) || access.field_writable(&obj.name, &f.name, Saving::New))
             .filter_map(|f| Some((f.name.clone(), record.get(&f.name).filter(|v| !v.is_null())?.clone())))
             .collect()
     };
     let mut run = Run::new(&user).in_time_zone(&zone);
-    let options = Options { user: Some(&user), ..Options::all_or_none(&access) };
-    let header = Value::Object(copied(&quote, &source["quote"], &["status", "is_primary", "name"]));
+    // Клиент и прайс-лист — от исходной квоты, даже если их записи пользователю не видны.
+    let from_quote = ["account_id", "pricebook_id"];
+    let options = Options { user: Some(&user), given: &from_quote, ..Options::all_or_none(&access) };
+    let header = Value::Object(copied(&quote, &source, &["status", "is_primary", "name"], &from_quote));
     let results = batch::save(&mut tx, &mut run, &quote, &options, &[Entry { id: None, body: header }]).await?;
     let made = first_error(results).map_err(|(_, error)| error)?.swap_remove(0);
-    let empty = Vec::new();
-    let old = source["lines"].as_array().unwrap_or(&empty);
     let origins: Vec<String> = old.iter().filter_map(|l| l["id"].as_str()).map(str::to_string).collect();
     let entries: Vec<Entry> = old
         .iter()
         .map(|record| {
-            let mut body = copied(&line, record, &["name"]);
+            let mut body = copied(&line, record, &["name"], &PRICED_BY);
             body.insert("quote_id".to_string(), json!(made));
             Entry { id: None, body: Value::Object(body) }
         })
         .collect();
     if !entries.is_empty() {
-        let options = Options { copy_of: &origins, ..options };
+        let options = Options { copy_of: &origins, given: &PRICED_BY, ..options };
         let results = batch::save(&mut tx, &mut run, &line, &options, &entries).await?;
         first_error(results).map_err(|(_, error)| error)?;
     }

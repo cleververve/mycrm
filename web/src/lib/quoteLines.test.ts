@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { ApiError, type RecordData } from '../api';
-import { calculatedLines, draftError, isTemporary, isUncertain, lineDraft, linesChanged, linesRequest, money, newLine } from './quoteLines';
+import { calculatedLines, draftError, isTemporary, isUncertain, lineDraft, linesRequest, money, newLine, rebase, type LineDraft } from './quoteLines';
 
 const record = (id: string, more: Partial<RecordData> = {}): RecordData => ({
   id, name: id, pricebook_entry_id: 'E1', quantity: 2, term: null, discount_percent: 5, discount_amount: null, ...more,
@@ -57,9 +57,16 @@ describe('quote lines', () => {
     expect(errors.map(isUncertain)).toEqual([true, true, false, false]);
   });
 
-  it('notices that the lines were saved by somebody', () => {
-    const answer = (date: string) => ({ quote: null, lines: [record('L1', { last_modified_date: date })], pricing: {}, withdrawn: [] });
-    expect([linesChanged(answer('a'), answer('a')), linesChanged(answer('a'), answer('b'))]).toEqual([false, true]);
+  it('puts the changes over lines that changed on the server', () => {
+    const at = (id: string, fields: Partial<LineDraft> = {}): LineDraft => ({ key: id, id, entryId: 'E1', entryName: 'Seat', quantity: '1', term: '1', discount: '', discountKind: 'percent', ...fields });
+    const loaded = [at('L1'), at('L2'), at('L3'), at('L4')];
+    const added = [{ ...newLine('new-1', 'E2', 'Setup'), quantity: '2,0' }, newLine('new-2', 'E2', 'Setup')];
+    // Мои правки: L1 — количество, L2 удалена, L3 не тронута; L4 тем временем удалили на сервере.
+    const drafts = [at('L1', { quantity: '5' }), at('L3'), at('L4', { quantity: '9' }), ...added];
+    const fresh = [at('L1', { discount: '10' }), at('L2'), at('L3', { quantity: '7' }), at('L5', { entryId: 'E2', quantity: '2' })];
+    const next = rebase(drafts, loaded, fresh);
+    expect(next.map((l) => [l.key, l.quantity, l.discount])).toEqual([['L1', '5', '10'], ['L3', '7', ''], ['L5', '2', ''], ['new-2', '1', '']]);
+    expect(linesRequest(next, fresh, false)?.body).toEqual({ lines: [{ id: 'L1', quantity: '5' }, { pricebook_entry_id: 'E2', quantity: '1' }], delete: ['L2'], reprice: false });
   });
 
   it('shows money with at least two decimals and nothing for no value', () => {

@@ -558,7 +558,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                     {canEdit ? 'Edit lines' : 'Lines'}
                   </Link>
                 )}
-                {object === QUOTE_OBJECT && describe.permissions.create && (
+                {object === QUOTE_OBJECT && canEdit && describe.permissions.create && (
                   <button type="button" disabled={saving} onClick={copyQuote}>
                     Copy
                   </button>

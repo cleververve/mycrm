@@ -472,6 +472,8 @@ export interface CalculateRequest {
   /** Взять свежие цены прайс-листа для всех строк. */
   reprice?: boolean;
   preview?: boolean;
+  /** Строки, которые видел пользователь (`{Id: last_modified_date}`): изменились — отказ `lines_changed`. */
+  seen?: Record<string, string>;
 }
 
 export interface ListQuery {

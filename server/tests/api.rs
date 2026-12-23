@@ -14935,6 +14935,10 @@ async fn quote_prices_change_only_on_request(db: PgPool) {
     u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.seat), Some(off)).await;
     let answer = u.ok("root", "POST", &path, Some(json!({ "reprice": true }))).await;
     assert_eq!((&answer["quote"]["total"], answer["withdrawn"].as_array().unwrap().len()), (&json!(5500.0), 2));
+    // И при правке строки: выключенная цена 9999 никому не предлагается.
+    let more = json!({ "preview": true, "lines": [{ "id": answer["lines"][0]["id"], "quantity": 3 }] });
+    let more = u.ok("root", "POST", &path, Some(more)).await;
+    assert_eq!(more["lines"][0]["list_price"], answer["lines"][0]["list_price"]);
 }
 
 /// Скидку, которую поставил триггер, цена учитывает, а правило проверки видит готовую сумму.
@@ -15079,4 +15083,89 @@ async fn quote_calculation_and_edits_take_turns(db: PgPool) {
     }
     let deadlocks: i64 = sqlx::query_scalar("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()").fetch_one(&db).await.unwrap();
     assert_eq!(deadlocks, 0);
+}
+
+/// Копия той же суммы у того, кому закрыты поля цены; чужих отметок и ключей она не берёт, а клиент,
+/// которого пользователь не видит, копии не мешает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_quote_copy_keeps_prices_the_user_cannot_edit(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let s = shop(&u).await;
+    for (name, kind) in [("approved", "checkbox"), ("erp_key", "text")] {
+        let mut field = json!({ "name": name, "label": name, "type": kind });
+        if kind == "text" {
+            field["length"] = json!(40);
+            field["external_id"] = json!(true);
+        }
+        u.ok("root", "POST", "objects/quote/fields", Some(field)).await;
+    }
+    let account = u.create("root", "account", json!({ "name": "Hidden" })).await;
+    let quote = json!({ "opportunity_id": s.deal, "account_id": account, "approved": true, "erp_key": "Q1" });
+    let quote = u.create("root", "quote", quote).await;
+    let line = json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 5, "term": 3, "discount_percent": 10 });
+    u.create("root", "quote_line", line).await;
+    let all = json!({ "read": true, "create": true, "edit": true, "delete": true });
+    let role = u.give_role("dana", "Clerk", json!({ "opportunity": all, "quote": all, "quote_line": all })).await;
+    let fields = json!({ "fields": { "quote": { "approved": "read", "account_id": "read" },
+        "quote_line": { "term": "read", "discount_percent": "none", "discount_amount": "none", "list_price": "none" } } });
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(fields)).await;
+    let copy = u.ok("dana", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let copy = u.ok("root", "GET", &format!("records/quote/{copy}"), None).await;
+    assert_eq!((&copy["total"], &copy["account_id"]), (&json!(13500.0), &json!(account)));
+    assert_eq!((&copy["approved"], &copy["erp_key"]), (&json!(false), &Value::Null));
+
+    // Удалённую цену отказ называет строкой квоты: продуктов эта роль не читает.
+    u.ok("root", "DELETE", &format!("records/pricebook_entry/{}", s.seat), None).await;
+    let refused = u.refused("dana", "POST", &format!("quotes/{quote}/copy"), None, "price_deleted").await;
+    assert!(!refused.to_string().contains("Seat"), "{refused}");
+}
+
+/// Повтор запроса, ответ на который потерялся, не добавляет строки второй раз.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_repeated_calculation_does_not_add_lines_twice(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let path = format!("quotes/{quote}/calculate");
+    let seen = |q: &Value| {
+        let marks = q["lines"].as_array().unwrap().iter();
+        Value::Object(marks.map(|l| (l["id"].as_str().unwrap().to_string(), l["last_modified_date"].clone())).collect())
+    };
+    let add = |seen: Value| Some(json!({ "lines": [{ "pricebook_entry_id": s.seat, "quantity": 1 }], "seen": seen }));
+    let first = u.ok("root", "POST", &path, add(json!({}))).await;
+    u.refused("root", "POST", &path, add(json!({})), "lines_changed").await;
+    let second = u.ok("root", "POST", &path, add(seen(&first))).await;
+    assert_eq!(second["lines"].as_array().unwrap().len(), 2);
+    // Чужая правка строки тоже заметна.
+    let line = format!("records/quote_line/{}", second["lines"][0]["id"].as_str().unwrap());
+    u.ok("root", "PATCH", &line, Some(json!({ "quantity": 4 }))).await;
+    u.refused("root", "POST", &path, add(seen(&second)), "lines_changed").await;
+}
+
+/// Валюту прайс-листа и модель цены меняют, пока строка с ними ещё не зафиксирована: ждут и получают отказ.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn price_settings_wait_for_a_new_quote_line(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let s = shop(&u).await;
+    let book = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.seat), None).await["pricebook_id"].clone();
+    let monthly = json!({ "selling_model": "Evergreen", "billing_period": "Month" });
+    // Второй раз — другая цена: по ней строк ещё нет.
+    for (entry, path, change) in [
+        (&s.seat, format!("records/pricebook/{}", book.as_str().unwrap()), json!({ "currency": "USD" })),
+        (&s.setup, format!("records/pricebook_entry/{}", s.setup), monthly),
+    ] {
+        let quote = new_quote(&u, &s.deal, false).await;
+        let mut tx = lock_record(&db, &u, "root", "quote", &quote).await;
+        // Как путь записи: цену держат с её чтения.
+        sqlx::query("SELECT 1 FROM crm.pricebook_entry WHERE id = $1 FOR SHARE").bind(entry).execute(&mut *tx).await.unwrap();
+        let line = "INSERT INTO crm.quote_line (quote_id, pricebook_entry_id, quantity) VALUES ($1, $2, 1)";
+        sqlx::query(line).bind(&quote).bind(entry).execute(&mut *tx).await.unwrap();
+        let task = {
+            let u = u.clone();
+            tokio::spawn(async move { u.call("root", "PATCH", &path, Some(change)).await.1 })
+        };
+        wait_for_lock(&db, &task).await;
+        tx.commit().await.unwrap();
+        assert_eq!(error_code(&task.await.unwrap()), "rejected");
+    }
 }

@@ -159,7 +159,8 @@ BEGIN
     END IF;
     -- Валюта квоты — та, что была у прайс-листа, когда его выбрали.
     IF TG_OP = 'INSERT' OR NEW.pricebook_id IS DISTINCT FROM OLD.pricebook_id THEN
-        NEW.currency := (SELECT currency FROM crm.pricebook WHERE id = NEW.pricebook_id);
+        -- Под блокировкой: валюту прямо сейчас могут менять, а этой квоты ещё не видят.
+        SELECT currency INTO NEW.currency FROM crm.pricebook WHERE id = NEW.pricebook_id FOR SHARE;
     END IF;
     IF NEW.is_primary AND NOT NEW.is_deleted AND (TG_OP = 'INSERT' OR NOT OLD.is_primary OR OLD.is_deleted) THEN
         -- Сделка — замок: две квоты, которые делают основными разом, идут по очереди.
@@ -225,11 +226,12 @@ LANGUAGE plpgsql
 SET crm.system_update = 'on'
 AS $$
 BEGIN
+    -- Сначала правка: она дождётся того, кто сейчас добавляет строки, и проверка их увидит.
+    UPDATE crm.quote SET currency = NEW.currency WHERE pricebook_id = NEW.id;
     IF EXISTS (SELECT 1 FROM crm.quote q JOIN crm.quote_line l ON l.quote_id = q.id WHERE q.pricebook_id = NEW.id) THEN
         RAISE EXCEPTION 'the currency cannot be changed: there are quotes with prices of this price book'
             USING COLUMN = 'currency';
     END IF;
-    UPDATE crm.quote SET currency = NEW.currency WHERE pricebook_id = NEW.id;
     RETURN NULL;
 END;
 $$;
@@ -237,6 +239,23 @@ $$;
 CREATE TRIGGER quotes_currency AFTER UPDATE ON crm.pricebook
     FOR EACH ROW WHEN (OLD.currency IS DISTINCT FROM NEW.currency)
     EXECUTE FUNCTION crm.tg_pricebook_currency();
+
+-- Модель и период говорят, за что цена. Сменить их под проданным — значит молча сделать из «1000 за год»
+-- «1000 за месяц»: для другой модели заводят другую цену.
+CREATE FUNCTION crm.tg_pricebook_entry_model() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM crm.quote_line WHERE pricebook_entry_id = NEW.id) THEN
+        RAISE EXCEPTION 'the selling model and the billing period cannot be changed: there are quotes with this price. Create another price instead'
+            USING COLUMN = CASE WHEN NEW.selling_model <> OLD.selling_model THEN 'selling_model' ELSE 'billing_period' END;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER quoted_model AFTER UPDATE ON crm.pricebook_entry
+    FOR EACH ROW WHEN (ROW(OLD.selling_model, OLD.billing_period) IS DISTINCT FROM ROW(NEW.selling_model, NEW.billing_period))
+    EXECUTE FUNCTION crm.tg_pricebook_entry_model();
 
 -- ---------------------------------------------------------------------------
 -- Продукты сделки — строки её основной квоты
@@ -384,7 +403,8 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_deal crm.record_id;
 BEGIN
-    IF TG_OP = 'INSERT' AND EXISTS (
+    -- И при возврате из корзины.
+    IF EXISTS (
         SELECT 1 FROM crm.quote_line
          WHERE NOT is_deleted AND quote_id IN (SELECT quote_id FROM new_rows)
          GROUP BY quote_id HAVING count(*) > 1000) THEN

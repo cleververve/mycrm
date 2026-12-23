@@ -91,11 +91,13 @@ pub struct Options<'a> {
     pub reprice: bool,
     /// Копия квоты: Id исходной строки для каждой записи пачки. Прайсовая цена — её, а не нынешняя.
     pub copy_of: &'a [String],
+    /// Поля новых записей, которые ставит сервер, а не пользователь: права на них не проверяются.
+    pub given: &'a [&'a str],
 }
 
 impl<'a> Options<'a> {
     pub fn all_or_none(access: &'a Access) -> Self {
-        Options { access, all_or_none: true, user: None, conversion: false, deleting: false, reprice: false, copy_of: &[] }
+        Options { access, all_or_none: true, user: None, conversion: false, deleting: false, reprice: false, copy_of: &[], given: &[] }
     }
 
     /// То же, но записи переносятся в корзину; записи пачки — [`deletions`].
@@ -549,8 +551,12 @@ impl Attempt<'_, '_> {
         let mut body = entry.body.clone();
         let Some(id) = &entry.id else {
             access.require(&obj.name, Action::Create)?;
-            writable_columns(obj, Some((access, Saving::New)), &body)?;
-            check_references(conn, access, obj, &body, None).await?;
+            let mut sent = body.clone();
+            if let Some(sent) = sent.as_object_mut() {
+                sent.retain(|name, _| !self.options.given.contains(&name.as_str()));
+            }
+            writable_columns(obj, Some((access, Saving::New)), &sent)?;
+            check_references(conn, access, obj, &sent, None).await?;
             // После проверки: умолчание не считается присланным пользователем.
             if let Some(picklists) = picklists {
                 picklists.add_defaults(&mut body);

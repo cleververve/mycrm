@@ -14,10 +14,11 @@ import {
   isTemporary,
   isUncertain,
   lineDraft,
-  linesChanged,
   linesRequest,
   money,
   newLine,
+  rebase,
+  seenLines,
   type DiscountKind,
   type LineDraft,
 } from '../lib/quoteLines';
@@ -78,7 +79,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   /** Номер попытки предпросмотра: «Try again» повторяет его с теми же правками. */
   const [attempt, setAttempt] = useState(0);
   const created = useRef(0);
-  /** Ответ на прошлый Save не дошёл: сначала узнать, не сохранились ли правки. */
+  /** Ответ на прошлый Save не дошёл: правки могли и сохраниться. */
   const uncertain = useRef(false);
   /** Куда перейти фокусу после удаления строки: её кнопки больше нет. */
   const nextFocus = useRef<string | null>(null);
@@ -162,7 +163,19 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     setPreview(null);
     setStatus(message);
   };
-  const reset = () => {
+  const reset = async () => {
+    if (uncertain.current) {
+      // Прошлый Save мог дойти: прежние строки, возможно, уже неправда.
+      setSaving(true);
+      try {
+        adopt(await load(id), 'The lines were read from the server again.');
+      } catch (e) {
+        setPreview({ request: requestText, answer: current?.answer ?? null, keys: request?.keys ?? [], error: failure(e) });
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     setDrafts(loaded.drafts);
     setReprice(false);
     setPreview(null);
@@ -173,19 +186,26 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     setSaving(true);
     setStatus('');
     try {
-      if (uncertain.current) {
-        const fresh = await load(id);
-        if (linesChanged(loaded.answer, fresh.answer)) {
-          adopt(fresh, 'The lines on the server have changed. Check that your changes are there.');
+      await api.calculateQuote(id, { ...request.body, seen: seenLines(loaded.answer) });
+    } catch (e) {
+      let error = failure(e);
+      uncertain.current ||= isUncertain(error);
+      if (error instanceof ApiError && error.code === 'lines_changed') {
+        try {
+          const fresh = await load(id);
+          const next = rebase(drafts, loaded.drafts, fresh.drafts);
+          const done = linesRequest(next, fresh.drafts, reprice) === null;
+          uncertain.current = false;
+          onSaved(fresh);
+          setDrafts(next);
+          setPreview(null);
+          setStatus(done ? 'Saved' : 'The lines have changed on the server. Your changes are still here: check them and save again.');
           setSaving(false);
           return;
+        } catch (failed) {
+          error = failure(failed);
         }
-        uncertain.current = false;
       }
-      await api.calculateQuote(id, request.body);
-    } catch (e) {
-      const error = failure(e);
-      uncertain.current ||= isUncertain(error);
       setPreview({ request: requestText, answer: current?.answer ?? null, keys: request.keys, error });
       setSaving(false);
       return;
