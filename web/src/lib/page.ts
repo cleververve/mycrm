@@ -3,8 +3,8 @@
 //
 // Страница — шаблон (`one_column`, `main_side`, `header_main_side`,
 // `header_two_columns`) и области `header`, `main`, `side` с блоками: секция,
-// связанный список, история записи (History), набор вкладок. Во вкладке — только
-// секции, списки и история. Секции и поля в них правит `lib/layouts.ts`, списки —
+// связанный список, история записи (History), лента активностей (`lib/timeline.ts`), набор
+// вкладок. Во вкладке — всё это, кроме вкладок. Секции и поля в них правит `lib/layouts.ts`, списки —
 // `lib/relatedLists.ts`, историю — `lib/history.ts`; здесь — то, что их
 // объединяет: обход, проверки, вкладки и перестановки блоков.
 //
@@ -29,11 +29,13 @@ import type {
   SectionBlock,
   TabContentBlock,
   TabsBlock,
+  TimelineBlock,
 } from '../api';
 import { conditionsKey, filterRecordIds } from './filters';
 import { HISTORY_TITLE, newHistoryBlock, storedHistory, tracksHistory } from './history';
 import { defaultLayout, shownSection, type ShownSection } from './layouts';
 import { listKey, standardLists, storedList } from './relatedLists';
+import { TIMELINE_TITLE, newTimelineBlock, onStandardPage, storedTimeline } from './timeline';
 import { matchesFilter, type VisibilityContext } from './visibility';
 
 // --- Шаблоны и области ------------------------------------------------------------
@@ -109,7 +111,8 @@ export const asListBlock = (item: RelatedListItem): RelatedListBlock => ({
  * списками. Списков нет (у пользователя или у объекта без связей) — нет и Related.
  * Если у объекта отслеживается хоть одно поле, после списков стоит History: на
  * вкладке Related, а без неё — в конце `main`, как его ставит на сохранённую
- * форму сервер (`crm.set_field_history`). `usersPanel` — см. `standardLists`.
+ * форму сервер (`crm.set_field_history`). У лида, контакта, клиента и сделки есть вкладка
+ * Activity с лентой; списков тех же активностей в Related тогда нет. `usersPanel` — см. `standardLists`.
  */
 export function standardPage(describe: ObjectDescribe, usersPanel = false): RecordPageLayout {
   const tabs: PageTab[] = [
@@ -120,7 +123,9 @@ export function standardPage(describe: ObjectDescribe, usersPanel = false): Reco
       blocks: defaultLayout(describe).sections.map(asSectionBlock),
     },
   ];
-  const lists = standardLists(describe, usersPanel);
+  const timeline = onStandardPage(describe);
+  if (timeline) tabs.push({ id: 'activity', label: TIMELINE_TITLE, visibility: null, blocks: [newTimelineBlock()] });
+  const lists = standardLists(describe, usersPanel).filter((l) => !timeline || !describe.activities?.includes(l.object));
   const history = tracksHistory(describe.fields) ? [newHistoryBlock()] : [];
   if (lists.length > 0)
     tabs.push({
@@ -148,7 +153,7 @@ export interface Container {
   tab?: number;
 }
 
-/** Секция, список или история на своём месте страницы. */
+/** Секция, список, история или лента на своём месте страницы. */
 export interface PlacedBlock {
   block: TabContentBlock;
   container: Container;
@@ -198,6 +203,13 @@ export function pageHistory(page: RecordPageLayout): HistoryBlock[] {
  * не нужны — записанная раньше история остаётся видна и после того, как флажки сняли.
  */
 export const canAddHistory = (page: RecordPageLayout) => pageHistory(page).length === 0;
+
+/** Ленты активностей страницы; сохранить можно не больше одной. */
+export function pageTimelines(page: RecordPageLayout): TimelineBlock[] {
+  return pageContent(page).flatMap(({ block }) => (block.type === 'timeline' ? [block] : []));
+}
+
+export const canAddTimeline = (page: RecordPageLayout) => pageTimelines(page).length === 0;
 
 export function pageTabSets(page: RecordPageLayout): TabsBlock[] {
   return REGION_ORDER.flatMap((region) => regionBlocks(page, region).filter((b): b is TabsBlock => b.type === 'tabs'));
@@ -287,7 +299,7 @@ export function withoutUnknown(page: RecordPageLayout, describe: ObjectDescribe)
   const relationships = new Set(describe.child_relationships.map(listKey));
   const known = mapContent(page, (block) => {
     if (block.type === 'related_list') return relationships.has(listKey(block)) ? block : null;
-    if (block.type === 'history') return block;
+    if (block.type === 'history' || block.type === 'timeline') return block;
     return {
       ...block,
       fields: block.fields.filter((f) => fields.has(f.field)),
@@ -301,7 +313,8 @@ export function withoutUnknown(page: RecordPageLayout, describe: ObjectDescribe)
 export type ShownContent =
   | { type: 'section'; section: ShownSection }
   | { type: 'related_list'; list: RelatedListBlock }
-  | { type: 'history'; history: HistoryBlock };
+  | { type: 'history'; history: HistoryBlock }
+  | { type: 'timeline'; timeline: TimelineBlock };
 
 export interface ShownTab {
   id: string;
@@ -328,7 +341,7 @@ export interface ShownRegion {
 export interface ShowOptions {
   /** Поля, которые показываются; условия считаются по всем полям объекта. */
   fields?: FieldMeta[];
-  /** Показывать ли связанные списки и историю: в правке их нет. */
+  /** Показывать ли связанные списки, историю и ленту: в правке их нет. */
   lists?: boolean;
 }
 
@@ -356,6 +369,9 @@ export function shownPage(
     }
     if (block.type === 'history') {
       return withLists && visible(block.visibility) ? [{ type: 'history', history: block }] : [];
+    }
+    if (block.type === 'timeline') {
+      return withLists && visible(block.visibility) ? [{ type: 'timeline', timeline: block }] : [];
     }
     const section = shownSection(block, sectionIndex, describe, record, context, options.fields);
     sectionIndex += 1;
@@ -900,6 +916,11 @@ export function pageProblem(page: RecordPageLayout): string | null {
       return `The ${HISTORY_TITLE} list: the number of rows must be from 1 to ${MAX_ROWS}`;
     }
   }
+  const timelines = pageTimelines(page);
+  if (timelines.length > 1) return 'The activity timeline is on the form twice';
+  if (timelines.some((t) => labelLength(t.label ?? '') > MAX_LABEL)) {
+    return `The activity timeline: the title must have at most ${MAX_LABEL} characters`;
+  }
   return null;
 }
 
@@ -910,6 +931,7 @@ const storedVisibility = (filter: ListFilter | null) => (filter && filter.condit
 function storedContent(block: TabContentBlock): TabContentBlock {
   if (block.type === 'related_list') return asListBlock(storedList(block));
   if (block.type === 'history') return storedHistory(block);
+  if (block.type === 'timeline') return storedTimeline(block);
   return {
     type: 'section',
     label: block.label.trim(),

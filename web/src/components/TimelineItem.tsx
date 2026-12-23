@@ -1,0 +1,180 @@
+import { useEffect, useId, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+
+import type { ActivityKind, NameMap, ObjectDescribe, TimelineRow } from '../api';
+import { useObjects } from '../App';
+import { isOverdue, otherRecords, rowDate, rowFields, rowPhrase, type TimelineSection } from '../lib/timeline';
+import { ActivityIcon } from './ActivityIcon';
+import { FieldValue } from './FieldValue';
+
+interface Props {
+  row: TimelineRow;
+  kind: ActivityKind;
+  describe: ObjectDescribe;
+  section: TimelineSection;
+  names: NameMap;
+  /** Запись, на карточке которой стоит лента. */
+  pageRecord: string;
+  expanded: boolean;
+  busy: boolean;
+  onExpand: (open: boolean) => void;
+  onComplete: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}
+
+/** Активность в ленте: кто и когда, другие её записи, по раскрытию — заполненные поля. */
+export function TimelineItem({ row, kind, describe, section, names, pageRecord, expanded, busy, onExpand, onComplete, onEdit, onDelete }: Props) {
+  const { me } = useObjects();
+  const [confirming, setConfirming] = useState(false);
+  const detailsId = useId();
+  const { record } = row;
+  const overdue = section === 'upcoming' && isOverdue(row, kind, describe);
+  const ownerId = typeof record.owner_id === 'string' ? record.owner_id : null;
+  const ownerName = ownerId === null ? undefined : ownerId === me?.id ? me.name : names[ownerId]?.name;
+  const owner = ownerName === undefined ? null : { name: ownerName, me: ownerId === me?.id };
+  // Запись, которой пользователь не видит, названия не имеет и не упоминается.
+  const others = otherRecords(row, describe, pageRecord).flatMap((id) => {
+    const target = names[id];
+    return target ? [{ id, ...target }] : [];
+  });
+  const access = record._access;
+
+  return (
+    <li className="timeline-row" data-activity={record.id} data-kind={kind.key}>
+      <button
+        type="button"
+        className="timeline-toggle"
+        aria-expanded={expanded}
+        aria-controls={expanded ? detailsId : undefined}
+        aria-label={`Details of ${record.name}`}
+        onClick={() => onExpand(!expanded)}
+      >
+        <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
+      </button>
+      <ActivityIcon icon={kind.icon} />
+      <div className="timeline-body">
+        <div className="timeline-head">
+          {section === 'upcoming' && kind.completion !== null && access?.edit === true && (
+            <input type="checkbox" aria-label={`Complete ${record.name}`} checked={busy} disabled={busy} onChange={onComplete} />
+          )}
+          <Link className="timeline-name" to={`/o/${row.object}/${record.id}`}>
+            {record.name}
+          </Link>
+          <span className={overdue ? 'timeline-date overdue' : 'timeline-date'}>{rowDate(row, kind, section, describe)}</span>
+          {(access?.edit || access?.delete) && (
+            <RowMenu
+              name={record.name}
+              disabled={busy}
+              items={[
+                ...(access.edit ? [{ label: 'Edit', onSelect: onEdit }] : []),
+                ...(access.delete ? [{ label: 'Delete', onSelect: () => setConfirming(true) }] : []),
+              ]}
+            />
+          )}
+        </div>
+        <p className="hint">
+          {rowPhrase(kind, section, overdue, owner)}
+          {others.map((o, i) => (
+            <span key={o.id}>
+              {i === 0 ? ' · ' : ', '}
+              <Link to={`/o/${o.object}/${o.id}`}>{o.name}</Link>
+            </span>
+          ))}
+        </p>
+        {confirming && (
+          <div className="form-actions timeline-confirm">
+            <span className="hint">Move to the recycle bin?</span>
+            <button type="button" className="danger" autoFocus disabled={busy} onClick={onDelete}>
+              Delete
+            </button>
+            <button type="button" disabled={busy} onClick={() => setConfirming(false)}>
+              Cancel
+            </button>
+          </div>
+        )}
+        {expanded && (
+          <dl className="fields columns timeline-details" id={detailsId}>
+            {rowFields(row, describe).map((field) => (
+              <div className={`field${field.type === 'textarea' ? ' wide' : ''}`} key={field.name}>
+                <dt>{field.label}</dt>
+                <dd>
+                  <FieldValue field={field} value={record[field.name]} names={names} />
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
+      </div>
+    </li>
+  );
+}
+
+/** Меню строки: стрелки ходят по пунктам, Escape закрывает и возвращает фокус на кнопку. */
+function RowMenu({ name, items, disabled }: { name: string; items: { label: string; onSelect: () => void }[]; disabled: boolean }) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    root.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    const outside = (event: PointerEvent) => {
+      if (!(event.target instanceof Node && root.current?.contains(event.target))) setOpen(false);
+    };
+    document.addEventListener('pointerdown', outside, true);
+    return () => document.removeEventListener('pointerdown', outside, true);
+  }, [open]);
+
+  return (
+    <div
+      className="timeline-menu"
+      ref={root}
+      onKeyDown={(event) => {
+        if (!open) return;
+        if (event.key === 'Tab') setOpen(false);
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          setOpen(false);
+          button.current?.focus();
+        }
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          const all = [...(root.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])];
+          const at = all.indexOf(document.activeElement as HTMLElement);
+          all[(at + (event.key === 'ArrowDown' ? 1 : -1) + all.length) % all.length]?.focus();
+        }
+      }}
+    >
+      <button
+        ref={button}
+        type="button"
+        className="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`Actions for ${name}`}
+        disabled={disabled}
+        onClick={() => setOpen(!open)}
+      >
+        <span aria-hidden="true">▾</span>
+      </button>
+      {open && (
+        <div className="timeline-menu-items" role="menu" aria-label={`Actions for ${name}`}>
+          {items.map((item) => (
+            <button
+              type="button"
+              role="menuitem"
+              key={item.label}
+              onClick={() => {
+                setOpen(false);
+                item.onSelect();
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

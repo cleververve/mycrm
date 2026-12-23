@@ -16,14 +16,17 @@ import {
   type SavedLayout,
   type SectionBlock,
   type TabsBlock,
+  type TimelineBlock,
 } from '../api';
 import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { TimelineEditor } from '../components/TimelineEditor';
 import { HistoryEditor } from '../components/HistoryEditor';
 import { DragHandle, LayoutDrag, dragMark, type DragItem, type Drop } from '../components/LayoutDrag';
 import { RelatedListEditor } from '../components/RelatedListEditor';
 import { useAsync } from '../hooks';
 import { formatDateTime } from '../lib/fields';
+import { hasActivities, newTimelineBlock, timelineTitle } from '../lib/timeline';
 import { HISTORY_TITLE, historyTitle, newHistoryBlock, tracksHistory } from '../lib/history';
 import { keyOf, moveBlockByKey, moveTabBefore, withKeys } from '../lib/layoutDrag';
 import {
@@ -49,6 +52,7 @@ import {
   asListBlock,
   asSectionBlock,
   canAddHistory,
+  canAddTimeline,
   changeTemplate,
   containerKey,
   editSections,
@@ -415,16 +419,29 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
     />
   );
 
+  const timelineEditor = (container: Container, index: number, block: TimelineBlock) => (
+    <TimelineEditor
+      block={block}
+      describe={describe}
+      childObjects={childObjects}
+      fields={fields}
+      names={names}
+      onNames={(more) => setNames((current) => ({ ...current, ...more }))}
+      onChange={(patch) => change(patchBlock(page, container, index, (b) => ({ ...b, ...patch }) as PageBlock))}
+    />
+  );
+
   const blockTitle = (block: PageBlock) => {
     if (block.type === 'section') return `section ${block.label.trim() || 'without a name'}`;
     if (block.type === 'tabs') return `tab set ${block.tabs.map((t) => t.label.trim()).join(', ')}`;
     if (block.type === 'history') return `related list ${historyTitle(block)}`;
+    if (block.type === 'timeline') return `timeline ${timelineTitle(block)}`;
     const child = childObjects.get(block.object);
     return `related list ${child ? listTitle(block, describe, child) : block.object}`;
   };
 
   /**
-   * Что можно добавить в контейнер: секцию, список ещё не размещённой связи или History,
+   * Что можно добавить в контейнер: секцию, список ещё не размещённой связи или History, ленту,
    * в область — набор вкладок.
    */
   const addBar = (container: Container) => {
@@ -464,6 +481,15 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
             })}
             {historyAddable && <option value={HISTORY_OPTION}>{HISTORY_TITLE}</option>}
           </select>
+        )}
+        {canAddTimeline(page) && hasActivities(describe) && (
+          <button
+            type="button"
+            aria-label={`Add an activity timeline to ${place}`}
+            onClick={() => change(insertBlock(page, container, newTimelineBlock()))}
+          >
+            + Activity timeline
+          </button>
         )}
         {inRegion && (
           <button
@@ -623,7 +649,9 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
                 ? 'Related list'
                 : block.type === 'history'
                   ? HISTORY_TITLE
-                  : 'Tab set'}
+                  : block.type === 'timeline'
+                    ? 'Activity timeline'
+                    : 'Tab set'}
           </span>
           {targets.length > 0 && (
             <select
@@ -676,6 +704,7 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
         {block.type === 'section' && sectionEditor(block)}
         {block.type === 'related_list' && listEditor(container, index, block)}
         {block.type === 'history' && historyEditor(container, index, block)}
+        {block.type === 'timeline' && timelineEditor(container, index, block)}
         {block.type === 'tabs' && tabsEditor(container.region, index, block)}
       </div>
     );

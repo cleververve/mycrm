@@ -218,6 +218,8 @@ export interface ObjectDescribe extends ObjectInfo {
   /** Поля `attr.*` — атрибуты продуктов (docs/attributes.md); только у объектов с полем `attributes`. */
   attributes?: FieldMeta[];
   child_relationships: ChildRelationship[];
+  /** Объекты, записи которых показывает лента активностей (docs/activities.md); нет ключа — ленты нет. */
+  activities?: string[];
 }
 
 /** Что текущий пользователь может делать с этой записью. */
@@ -879,8 +881,24 @@ export interface HistoryBlock {
   visibility: ListFilter | null;
 }
 
+/** Подчинённая запись ленты: поле `field` объекта `object` ссылается на запись страницы. */
+export interface TimelineChild {
+  object: string;
+  field: string;
+}
+
+/** Блок страницы записи — лента активностей (docs/activities.md): не больше одного на странице. */
+export interface TimelineBlock {
+  type: 'timeline';
+  /** Заголовок; `null` — «Activity». */
+  label: string | null;
+  /** Чьи ещё активности собирать; `null` — стандартный набор объекта, `[]` — ничьи. */
+  rollup: TimelineChild[] | null;
+  visibility: ListFilter | null;
+}
+
 /** Блок, который может стоять во вкладке: вкладки внутри вкладок не бывает. */
-export type TabContentBlock = SectionBlock | RelatedListBlock | HistoryBlock;
+export type TabContentBlock = SectionBlock | RelatedListBlock | HistoryBlock | TimelineBlock;
 
 /** Вкладка набора: подпись, условия видимости и блоки по порядку. */
 export interface PageTab {
@@ -900,7 +918,72 @@ export interface TabsBlock {
   tabs: PageTab[];
 }
 
-export type PageBlock = SectionBlock | RelatedListBlock | HistoryBlock | TabsBlock;
+export type PageBlock = TabContentBlock | TabsBlock;
+
+/** Вид активностей глазами пользователя (`crm.activity_kind`). */
+export interface ActivityKind {
+  key: string;
+  label: string;
+  icon: string;
+  object: string;
+  date_field: string;
+  end_field: string | null;
+  /** Признак выполнения; `null` — активность проходит сама, когда минует её время. */
+  done_field: string | null;
+  done_date_field: string | null;
+  /** Поле, которым новая активность сошлётся на запись страницы. */
+  link_field: string | null;
+  /** Вправе ли пользователь создать такую из ленты. */
+  create: boolean;
+  /** Значения новой активности. */
+  defaults: Record<string, unknown>;
+  /** Значения, которые её завершают; `null` — завершать нечего или нельзя. */
+  completion: Record<string, unknown> | null;
+}
+
+export type TimelineRange = 'all' | 'next_7' | 'last_7' | 'last_30';
+
+export interface TimelineFilter {
+  range: TimelineRange;
+  mine: boolean;
+  /** Ключи видов; `null` — все. */
+  kinds: string[] | null;
+  /** Порядок предстоящих; история всегда от новых. */
+  sort: 'oldest' | 'newest';
+}
+
+/** Что показывает лента записей объекта. */
+export interface TimelineInfo {
+  kinds: ActivityKind[];
+  /** Подчинённые записи, чьи активности можно собрать, и те, что собираются без настройки. */
+  rollup: TimelineChild[];
+  default_rollup: TimelineChild[];
+  /** Сохранённый фильтр пользователя. */
+  filter: TimelineFilter | null;
+}
+
+export interface TimelineRow {
+  kind: string;
+  object: string;
+  /** Место в ленте; `null` — без срока. */
+  at: string | null;
+  record: RecordData;
+}
+
+export interface TimelinePage {
+  rows: TimelineRow[];
+  /** `after` следующей страницы; `null` — больше ничего нет. */
+  next: string | null;
+}
+
+export interface TimelineQuery {
+  section: 'upcoming' | 'past';
+  filter: TimelineFilter;
+  /** `null` — стандартный набор. */
+  rollup: TimelineChild[] | null;
+  limit: number;
+  after?: string;
+}
 
 /** Шаблон раскладки страницы записи; набор фиксированный. */
 export type PageTemplate = 'one_column' | 'main_side' | 'header_main_side' | 'header_two_columns';
@@ -1835,6 +1918,23 @@ export const api = {
       undefined,
       signal,
     ),
+
+  timelineInfo: (object: string, signal?: AbortSignal) =>
+    request<TimelineInfo>('GET', `/objects/${enc(object)}/timeline`, undefined, signal),
+
+  saveTimelineFilter: (object: string, filter: TimelineFilter) =>
+    request<TimelineFilter>('PUT', `/objects/${enc(object)}/timeline/filter`, filter),
+
+  deleteTimelineFilter: (object: string) => request<void>('DELETE', `/objects/${enc(object)}/timeline/filter`),
+
+  timeline: (object: string, id: string, query: TimelineQuery, signal?: AbortSignal) => {
+    const { range, mine, kinds, sort } = query.filter;
+    const params = new URLSearchParams({ section: query.section, range, mine: String(mine), sort, limit: String(query.limit) });
+    if (kinds) params.set('kinds', kinds.join());
+    if (query.rollup) params.set('rollup', query.rollup.map((c) => `${c.object}.${c.field}`).join());
+    if (query.after !== undefined) params.set('after', query.after);
+    return request<TimelinePage>('GET', `/records/${enc(object)}/${enc(id)}/timeline?${params}`, undefined, signal);
+  },
 
   deleteRecord: (object: string, id: string) =>
     request<void>('DELETE', `/records/${enc(object)}/${enc(id)}`),

@@ -30,6 +30,7 @@ import { ReportPage } from './pages/ReportPage';
 import { Reports } from './pages/Reports';
 import { RulePage } from './pages/RulePage';
 import { SearchPage } from './pages/SearchPage';
+import { TimelinePage } from './pages/TimelinePage';
 import { Setup } from './pages/Setup';
 import { SetupObject } from './pages/SetupObject';
 import { SetUserPassword } from './pages/SetUserPassword';
@@ -59,6 +60,7 @@ const router = createBrowserRouter(
       <Route path="o/:object/new" element={<RecordPage />} />
       <Route path="o/:object/import" element={<ImportPage />} />
       <Route path="o/:object/:id" element={<RecordPage />} />
+      <Route path="o/:object/:id/timeline" element={<TimelinePage />} />
       <Route path="o/lead/:id/convert" element={<ConvertLead />} />
       <Route path="o/quote/:id/lines" element={<QuoteLines />} />
       <Route path="o/account/:id/subscriptions" element={<AccountSubscriptions />} />

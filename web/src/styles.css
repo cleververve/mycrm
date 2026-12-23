@@ -2637,3 +2637,252 @@ fieldset.events > label {
   flex: 1;
   min-width: 0;
 }
+
+/* --- Activity Timeline (docs/activities.md) --------------------------------- */
+
+.timeline-create {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.timeline-create .button {
+  gap: 8px;
+}
+
+.timeline .button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.activity-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #5f6672;
+  color: #ffffff;
+}
+
+.activity-icon-event {
+  background: #8a3fd1;
+}
+
+.activity-icon-call {
+  background: #1f7f78;
+}
+
+.activity-icon-task {
+  background: #35803a;
+}
+
+.activity-icon-email {
+  background: #1463d8;
+}
+
+.activity-form {
+  margin-bottom: 14px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.activity-form h3 {
+  margin: 0 0 12px;
+  font-size: 14px;
+}
+
+.timeline-filter {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.timeline-gear {
+  padding: 6px 8px;
+}
+
+.timeline-filter-panel {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 20;
+  width: min(420px, 100%);
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 25%);
+}
+
+.timeline-filter-panel .choices {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 12px;
+}
+
+.timeline .timeline-links {
+  margin: 6px 0 12px;
+  text-align: right;
+}
+
+.timeline-section {
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.timeline-section button {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.timeline-month {
+  margin: 10px 0 4px;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.timeline-empty {
+  margin: 0 0 14px;
+  padding: 10px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.timeline-rows {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.timeline-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 0;
+}
+
+.timeline-row + .timeline-row {
+  border-top: 1px solid var(--border);
+}
+
+.timeline-toggle {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.timeline-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.timeline-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.timeline-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.timeline-date {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.timeline-date.overdue {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.timeline-body p.hint {
+  margin: 2px 0 0;
+}
+
+.timeline-details {
+  margin: 10px 0 0;
+}
+
+.timeline-menu {
+  position: relative;
+  flex: none;
+}
+
+.timeline-menu .button {
+  padding: 1px 8px;
+}
+
+.timeline-menu-items {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 15;
+  min-width: 120px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 25%);
+}
+
+.timeline-menu-items button {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.timeline-menu-items button:is(:hover, :focus-visible) {
+  background: var(--bg);
+}
+
+.timeline-confirm {
+  margin-top: 6px;
+}
+
+.timeline-filtered {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--bg);
+}

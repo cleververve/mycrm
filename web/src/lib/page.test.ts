@@ -19,6 +19,7 @@ import {
   activeTab,
   addTab,
   canAddHistory,
+  canAddTimeline,
   changeTemplate,
   containerKey,
   editSections,
@@ -44,6 +45,7 @@ import {
   setDefaultTab,
   setTabVisibility,
   shownPage,
+  pageTimelines,
   standardPage,
   tabErrors,
   tabForKey,
@@ -171,6 +173,7 @@ function text(page: RecordPageLayout): string {
     if (b.type === 'section') return `[${b.label}: ${b.fields.map((f) => f.field).join(', ')}]`;
     if (b.type === 'related_list') return `[${b.object}.${b.field}]`;
     if (b.type === 'history') return `[History${b.label ? ` ${b.label}` : ''}]`;
+    if (b.type === 'timeline') return `[Timeline${b.label ? ` ${b.label}` : ''}]`;
     return `{${b.tabs
       .map((t) => `${t.id}${t.id === b.default ? '*' : ''}: ${t.blocks.map(content).join(' ')}`)
       .join(' | ')}}`;
@@ -305,12 +308,51 @@ describe('walking a page', () => {
   });
 });
 
+describe('the activity timeline on a page', () => {
+  const timeline = (label: string | null = null): PageBlock => ({ type: 'timeline', label, rollup: null, visibility: null });
+  const children = [...ACCOUNT.child_relationships, { object: 'task', field: 'account_id', type: 'lookup' as const }];
+  const active = { ...ACCOUNT, activities: ['event', 'task'], child_relationships: children };
+
+  it('has its own tab on the standard page, and its activities are not listed again', () => {
+    expect(text(standardPage(active))).toMatch(
+      /\| activity: \[Timeline\] \| related: \[contact\.account_id\] \[invoice\.account_id\] \[invoice\.payer_id\]\}$/,
+    );
+    expect(pageProblem(standardPage(active))).toBeNull();
+    expect((standardPage(active).regions.main?.[0] as TabsBlock).default).toBe('details');
+  });
+
+  it('is not there without activities to show or on an object that has no such tab', () => {
+    expect(text(standardPage({ ...active, activities: [] }))).toMatch(/\[task\.account_id\]\}$/);
+    expect(pageTimelines(standardPage({ ...active, activities: [] }))).toEqual([]);
+    expect(text(standardPage({ ...active, name: 'invoice' }))).toMatch(/\[task\.account_id\]\}$/);
+  });
+
+  it('is placed once, keeps its title short and is stored without editor leftovers', () => {
+    const page = (blocks: PageBlock[]): RecordPageLayout => ({ template: 'one_column', regions: { main: blocks } });
+    expect(canAddTimeline(page([section('Main', ['name'])]))).toBe(true);
+    expect(canAddTimeline(page([timeline()]))).toBe(false);
+    expect(pageProblem(page([timeline(), timeline()]))).toBe('The activity timeline is on the form twice');
+    expect(pageProblem(page([timeline('x'.repeat(81))]))).toMatch(/at most 80/);
+    const edited = { ...timeline('  '), key: 7, visibility: { conditions: [] } } as unknown as PageBlock;
+    expect(savedPage(page([edited])).regions.main).toEqual([timeline()]);
+    expect(withoutUnknown(page([timeline()]), { ...ACCOUNT, activities: [] }).regions.main).toHaveLength(1);
+  });
+
+  it('is shown on the card by its conditions, and never while editing', () => {
+    const block = { ...timeline(), visibility: BANKING } as PageBlock;
+    const page: RecordPageLayout = { template: 'one_column', regions: { main: [block] } };
+    const count = (industry: string, lists: boolean) => shownPage(page, ACCOUNT, { industry }, { userId: null }, { lists }).length;
+    expect([count('Banking', true), count('Retail', true), count('Banking', false)]).toEqual([1, 0, 0]);
+  });
+});
+
 describe('what a record page shows', () => {
   const context = { userId: null };
   const describeBlock = (b: ShownBlock): string => {
     if (b.type === 'section') return `${b.section.index} ${b.section.label}`;
     if (b.type === 'related_list') return `${b.list.object}.${b.list.field}`;
     if (b.type === 'history') return 'History';
+    if (b.type === 'timeline') return 'Timeline';
     return `#${b.index} {${b.tabs.map((t) => `${t.id}: ${t.blocks.map(describeBlock).join(', ')}`).join(' | ')}}`;
   };
   const shown = (page: RecordPageLayout, record: Record<string, unknown>, options = {}) =>

@@ -44,6 +44,8 @@
 - история записи (MC-5, `docs/field-history.md`):
   `{"type":"history","label","rows","visibility"}` — не больше одного на странице,
   в области или на вкладке, считается в предел списков
+- лента активностей (MC-42, `docs/activities.md`): `{"type":"timeline","label","rollup","visibility"}` — не больше одной на
+  странице, в предел списков не входит.
 - набор вкладок:
   `{"type":"tabs","default":"<id вкладки>"|null,"tabs":[{"id","label","visibility","blocks":[секция|список]}]}`
 
@@ -87,6 +89,8 @@
 - вкладка `related` / «Related»: стандартные списки — все связи объекта, как сейчас.
   У объекта `user` стандартных списков нет, и у объекта без связей тоже:
   тогда вкладки Related нет (набор из одной вкладки Details).
+- у Lead, Contact, Account, Opportunity — вкладка Activity с лентой активностей (`docs/activities.md`), если роли видят
+  активности; списков тех же объектов в Related тогда нет;
 - если у объекта есть поле с «Track history», после списков — блок History: последним на вкладке
   Related, без неё — в конце `main` (`docs/field-history.md`).
 

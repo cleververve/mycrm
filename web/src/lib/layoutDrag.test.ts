@@ -38,7 +38,9 @@ function text(page: RecordPageLayout): string {
         ? `{${b.tabs.map((t) => `${t.id}: ${t.blocks.map(content).join(' ')}`).join(' | ')}}`
         : b.type === 'history'
           ? 'History'
-          : b.object;
+          : b.type === 'timeline'
+            ? 'Timeline'
+            : b.object;
   return (['header', 'main', 'side'] as const)
     .filter((r) => page.regions[r])
     .map((r) => `${r}: ${regionBlocks(page, r).map(content).join(' ')}`)

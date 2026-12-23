@@ -88,16 +88,35 @@ mycrm api PUT /api/activity-kinds/voice_call --body '{"label": "Phone call", "ob
 ## Лента
 
 - Блок страницы `{"type":"timeline","label","rollup":[{"object","field"}]|null,"visibility"}`, не больше одного на
-  странице, в области или на вкладке. На стандартной странице Lead, Contact, Account, Opportunity — вкладка Activity;
-  на сохранённую форму его ставит администратор.
-- Кнопки видов (New Event, Log a Call, New Task) открывают краткую форму со ссылкой на текущую запись; видны тому, кто
-  вправе создавать.
+  странице, в области или на вкладке. На стандартной странице Lead, Contact, Account, Opportunity — вкладка Activity
+  (списков тех же активностей в Related тогда нет); на сохранённую форму его ставит администратор: «+ Activity timeline».
+- `rollup`: `null` — стандартный набор, `[]` — не собирать. У Account стандартный набор — Contact, Opportunity, Quote; дочерних
+  клиентов и лидов включают в редакторе. Удалили поле связи — она уходит и из блока.
+- Кнопки видов (New Event, Log a Call, New Task) открывают краткую форму со ссылкой на текущую запись, остальные поля —
+  по «More fields»; видны тому, кто вправе создать запись, поставить эту ссылку и значения `defaults`. Вид, который
+  сразу завершён (звонок), спрашивает время завершения, а не срок.
 - Upcoming & Overdue: флажок выполняет задачу, просроченная выделена, без срока — «No due date». Ниже — история по
   месяцам. Строка раскрывается; меню — Edit, Delete.
 - Фильтр, как на образце: период (All time, Next 7, Last 7, Last 30 days), все или мои, виды, порядок предстоящих.
-  Apply — до ухода со страницы, Apply & Save — для пользователя, Restore Defaults. Refresh, Expand All, View All.
-- `GET /api/records/{object}/{id}/timeline?section=upcoming|past&range&mine&kinds&sort&after&limit` — постранично по
-  ключу (дата, id); поля, скрытые от роли, не приходят.
+  Apply — до ухода со страницы, Apply & Save — для пользователя и объекта (`crm.timeline_filter`), Restore Defaults — забыть.
+  Дни считаются в поясе клиента, «последние» и «следующие» N дней — вместе с сегодняшним. По умолчанию — новые сверху, без
+  срока — всегда последними. Refresh, Expand All, View All (`/o/{object}/{id}/timeline`).
+- Если роли скрыто поле, по которому вид попадает на своё место (срок, выполнение), вида в ленте нет: место выдало бы
+  значение. У пользователей, ролей и групп ленты нет.
+
+API:
+
+- `GET /api/objects/{object}/timeline` → `{"kinds": [{"key","label","icon","object","date_field","end_field","done_field",
+  "done_date_field","link_field","create","defaults","completion"}], "rollup": [{"object","field"}], "default_rollup", "filter"}`.
+- `PUT /api/objects/{object}/timeline/filter` — `{"range": "all|next_7|last_7|last_30", "mine", "kinds": null|[…], "sort":
+  "newest|oldest"}`; `DELETE` — забыть.
+- `GET /api/records/{object}/{id}/timeline?section=upcoming|past&range&mine&kinds=a,b&sort&rollup=объект.поле,…&after&limit` →
+  `{"rows": [{"kind","object","at","record"}], "next"}`: постранично по ключу (дата, id), до 100 за раз; `record` — как в
+  карточке, с `_access`, без скрытых полей. Нет `rollup` — стандартный набор, пустой — не собирать.
+- `describe` объекта: `activities` — объекты, записи которых показывает его лента.
+
+Замер через сервер (сборка для разработки, загруженная машина; у клиента 300 контактов, 200 сделок и около 30 тыс.
+активностей): первая страница раздела — 0,1–0,2 с и у администратора, и у обычного пользователя, при любом доступе объектов.
 
 ## Конвертация лида
 
@@ -116,5 +135,5 @@ mycrm api PUT /api/activity-kinds/voice_call --body '{"label": "Phone call", "ob
 ## Порядок работ
 
 - MC-41: объекты, реестр видов, видимость, конвертация. MC-42: лента и её настройка.
-- Миграции — с 0060: 0052 занята MC-36, следующие оставлены CPQ, 0048–0049 — kanban. `crm.field_blockers` в 0060 включает
+- Миграция ленты — 0062 (0061 — производные цены, MC-37). Миграции MC-41 — с 0060: 0052 занята MC-36, следующие оставлены CPQ, 0048–0049 — kanban. `crm.field_blockers` в 0060 включает
   запреты 0052; ветка, которая меняет эту функцию снова, берёт номер больше 0060.

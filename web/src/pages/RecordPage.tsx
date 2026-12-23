@@ -14,6 +14,7 @@ import { RecordSharing } from '../components/RecordSharing';
 import { RelatedList } from '../components/RelatedLists';
 import { RoleAssignments } from '../components/RoleAssignments';
 import { RolePermissions } from '../components/RolePermissions';
+import { Timeline } from '../components/Timeline';
 import { SubscriptionChanges } from '../components/SubscriptionChanges';
 import { SharedRecords } from '../components/SharedRecords';
 import { UserRights } from '../components/UserRights';
@@ -460,6 +461,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const contentView = (block: ShownContent) => {
     if (block.type === 'section') return sectionView(block.section);
     if (!record) return null;
+    if (block.type === 'timeline') return <Timeline key="timeline" block={block.timeline} describe={describe} record={record} />;
     return block.type === 'history' ? (
       <HistoryList key="history" block={block.history} describe={describe} record={record} />
     ) : (

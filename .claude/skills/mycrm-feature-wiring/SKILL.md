@@ -115,7 +115,7 @@ description: Куда и как встраивать новую функцию m
   сохранения прав, — объект, затем поля; создание поля берёт роли (`lock_roles`) ПОСЛЕ таблицы объекта, MC-25: до неё —
   взаимоблокировка с выдачей доступа к записи),
   `tg_field_not_required` — 0032,
-  `share_recipients`, `field_is_open`, `set_sharing` — 0038, `page_condition_fields` — 0023, `register_object` — 0024 (ставит на новую таблицу и индекс поиска),
+  `share_recipients`, `field_is_open`, `set_sharing` — 0038, `page_condition_fields`, `block_without_list`, `tg_relationship_leave_layout` — 0062, `register_object` — 0024 (ставит на новую таблицу и индекс поиска),
   `tg_relationship_join_layout` и `set_field_history` — 0026 (пределы страницы: 50 списков, 20 вкладок —
   `crm.page_lists_full`, те же числа, что `MAX_RELATED_LISTS`/`MAX_TABS` в `layouts.rs`).
 - Таблица, ссылающаяся на запись ЛЮБОГО объекта (образцы `field_history` 0023, `record_share` 0030): `record_id
