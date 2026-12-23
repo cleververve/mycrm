@@ -113,7 +113,7 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
           <div className="sidebar-footer">
             <NavLink to={APPROVALS_PATH}>
               My Approvals
-              {waiting !== null && waiting > 0 && <span className="menu-count"> {waiting}</span>}
+              {waiting !== null && waiting > 0 && <span className="menu-count">{waiting}</span>}
             </NavLink>
             {binObjects(objects).length > 0 && <NavLink to="/recycle-bin">Recycle Bin</NavLink>}
             {me.manages_pricing && <NavLink to="/price-rules">Price Rules</NavLink>}

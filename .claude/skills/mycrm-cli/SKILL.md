@@ -105,6 +105,19 @@ mycrm api POST /api/subscriptions/quote --body '{"subscriptions": ["<Id>"], "kin
 mycrm api GET /api/subscriptions/<id>/changes                 # история
 ```
 
+## Согласование
+
+Контракт — `docs/approvals.md`. Процесс отправляют целиком; из ответа убрать `approver.name`, `id` процесса и `last_modified_*`,
+а `id` уровней оставить: по ним узнают уже согласованное.
+
+```
+mycrm api GET /api/objects/quote/approval-processes              # заготовка «Quote discount» выключена
+mycrm api PUT /api/objects/quote/approval-processes/<id> --body @process.json
+mycrm api GET /api/approvals                                     # что ждёт вошедшего
+mycrm api GET /api/records/quote/<Id>/approval                   # состояние, кого ждёт, история
+mycrm api POST /api/approvals/<запрос>/reassign --body '{"level": 1, "user_id": "<Id>"}'   # согласующий ушёл
+```
+
 - Standard не правят: своя логика заказчика — копия с условием на квоту. Включать, как и правила, после примерки и «да».
 - Подписку вручную не создать и не поправить: только основной квотой в «принятом» статусе. Принять квоту
   (`status`) — необратимо, спросить пользователя.

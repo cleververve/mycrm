@@ -2391,6 +2391,7 @@ fieldset.events > label {
 /* --- Согласование --------------------------------------------------------- */
 
 .menu-count {
+  margin-left: 6px;
   padding: 1px 7px;
   border-radius: 10px;
   background: var(--accent);
@@ -2400,6 +2401,10 @@ fieldset.events > label {
 
 :is(.approval-processes, .record-approval) {
   overflow-x: auto;
+}
+
+.record-approval .related-header .form-actions {
+  margin: 0;
 }
 
 .approval-processes .rule-order {
@@ -2415,7 +2420,18 @@ fieldset.events > label {
   cursor: default;
 }
 
+:is(.price-procedure, .record-approval) h3 {
+  margin: 16px 0 8px;
+  font-size: 13px;
+}
+
+/* Фокус сюда ставит сама страница, когда кнопки действия больше нет. */
+.record-approval h2:focus {
+  outline: none;
+}
+
 .watched {
+  margin-bottom: 8px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -2428,6 +2444,10 @@ fieldset.events > label {
   background: none;
   color: inherit;
   cursor: pointer;
+}
+
+.approval-updates + .hint {
+  margin-top: 12px;
 }
 
 .approval-action {
