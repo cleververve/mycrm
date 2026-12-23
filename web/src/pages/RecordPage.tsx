@@ -695,6 +695,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 key={String(record.product_class_id)}
                 id={record.id}
                 canEdit={canEdit && describe.fields.some((f) => f.name === 'attribute_overrides' && !f.read_only)}
+                onSaved={reread}
               />
             )}
             {object === SUBSCRIPTION_OBJECT && <SubscriptionChanges id={record.id} currency={record.currency} />}

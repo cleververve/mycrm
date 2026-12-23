@@ -2302,6 +2302,10 @@ fieldset.events > label {
   padding-left: 20px;
 }
 
+.quote-lines td :is(input, select)[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
 /* Атрибуты продолжают строку продукта. */
 .quote-lines tr:has(+ .line-attributes) td {
   border-bottom: 0;
@@ -2318,7 +2322,7 @@ fieldset.events > label {
   margin: 0;
 }
 
-.quote-lines .line-attributes :is(input, select) {
+.quote-lines td .attributes :is(input:not([type='date']), input, select) {
   width: 100%;
 }
 

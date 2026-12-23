@@ -105,6 +105,14 @@ mycrm api POST /api/subscriptions/quote --body '{"subscriptions": ["<Id>"], "kin
 mycrm api GET /api/subscriptions/<id>/changes                 # история
 ```
 
+## Классы и атрибуты продуктов
+
+- Обычные записи: `attribute` (`code`, `type`, `options` — по значению в строке), `product_class`, `class_attribute`; продукту —
+  `product_class_id`. Много — импортом CSV. `code` и `type` потом не поменять: сверить с пользователем до создания.
+- Исключения продукта — `PATCH /api/records/product/<id>` с `attribute_overrides`: поле заменяется целиком, поэтому сначала
+  прочитать `GET /api/products/<id>/attributes`. Атрибуты строки квоты, наоборот, дополняются; `null` убирает значение.
+- Контракт — `docs/attributes.md`.
+
 ## Согласование
 
 Контракт — `docs/approvals.md`. Процесс отправляют целиком; из ответа убрать `approver.name`, `id` процесса и `last_modified_*`,

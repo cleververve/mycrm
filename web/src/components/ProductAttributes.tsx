@@ -13,7 +13,7 @@ const FLAGS = [
 ] as const;
 
 /** Атрибуты продукта на его карточке: что задал класс и чем продукт от него отличается (docs/attributes.md). */
-export function ProductAttributes({ id, canEdit }: { id: string; canEdit: boolean }) {
+export function ProductAttributes({ id, canEdit, onSaved }: { id: string; canEdit: boolean; onSaved: () => Promise<void> }) {
   const { data, error, setData } = useAsync((signal) => api.productAttributes(id, signal), [id]);
   if (error) return <ErrorBanner error={error} />;
   if (!data) return null;
@@ -23,7 +23,12 @@ export function ProductAttributes({ id, canEdit }: { id: string; canEdit: boolea
       {data.length === 0 ? (
         <p className="hint">The class of this product has no attributes yet.</p>
       ) : (
-        <Exceptions key={JSON.stringify(data)} id={id} attributes={data} canEdit={canEdit} onSaved={setData} />
+        <Exceptions key={JSON.stringify(data)} id={id} attributes={data} canEdit={canEdit}
+          onSaved={async (attributes) => {
+            setData(attributes);
+            await onSaved();
+          }}
+        />
       )}
     </section>
   );
@@ -33,7 +38,7 @@ interface Props {
   id: string;
   attributes: ProductAttribute[];
   canEdit: boolean;
-  onSaved: (attributes: ProductAttribute[]) => void;
+  onSaved: (attributes: ProductAttribute[]) => Promise<void>;
 }
 
 function Exceptions({ id, attributes, canEdit, onSaved }: Props) {
@@ -54,7 +59,7 @@ function Exceptions({ id, attributes, canEdit, onSaved }: Props) {
     setError(null);
     try {
       await api.updateRecord('product', id, { attribute_overrides: overrides });
-      onSaved(await api.productAttributes(id));
+      await onSaved(await api.productAttributes(id));
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
     } finally {
@@ -131,7 +136,7 @@ function Exceptions({ id, attributes, canEdit, onSaved }: Props) {
         </tbody>
       </table>
       {canEdit && (
-        <div className="actions">
+        <div className="form-actions">
           <button type="button" className="primary" disabled={!dirty || saving} onClick={save}>
             {saving ? 'Saving…' : 'Save attributes'}
           </button>

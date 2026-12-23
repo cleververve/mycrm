@@ -137,29 +137,34 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
     // У новой строки о подписке за основу — атрибуты подписки, и умолчаний она не получает: иначе нетронутая строка уже
     // меняла бы подписку. Не спрашивается недостающее и у отмены, и у строки, которая подписку не меняет.
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT x.n, s.attributes,
+        "WITH x AS MATERIALIZED (
+             SELECT (i ->> 'n')::int AS n, t, i -> 'values' AS v, nullif(i -> 'sent', 'null') AS sent,
+                    CASE WHEN i -> 'values' ? 'pricebook_entry_id' THEN i -> 'values' ->> 'pricebook_entry_id'
+                         ELSE t.pricebook_entry_id END AS entry,
+                    CASE WHEN i -> 'values' ? 'subscription_id' THEN i -> 'values' ->> 'subscription_id'
+                         ELSE t.subscription_id END AS subscription,
+                    coalesce(CASE WHEN pg_input_is_valid(i -> 'values' ->> 'is_renewal', 'boolean')
+                                  THEN (i -> 'values' ->> 'is_renewal')::boolean END, t.is_renewal, false) AS renewal,
+                    coalesce(CASE WHEN pg_input_is_valid(i -> 'values' ->> 'quantity', 'numeric')
+                                  THEN (i -> 'values' ->> 'quantity')::numeric END, t.quantity) AS quantity
+               FROM jsonb_array_elements($1::jsonb) i LEFT JOIN crm.quote_line t ON t.id = i ->> 'id'),
+         products AS MATERIALIZED (
+             SELECT p.id, (SELECT coalesce(jsonb_agg(a ORDER BY a.sort_order), '[]') FROM crm.product_attributes(p.id) a) AS list
+               FROM (SELECT DISTINCT e.product_id AS id FROM x JOIN crm.pricebook_entry e ON e.id = x.entry) p)
+         SELECT x.n, s.attributes,
                 CASE WHEN x.quantity = 0 OR (b.id IS NOT NULL AND NOT x.renewal AND s.attributes = b.attributes)
                      THEN '{}' ELSE s.missing END,
                 s.wrong, s.message
-           FROM (SELECT (i ->> 'n')::int AS n, t, i -> 'values' AS v, nullif(i -> 'sent', 'null') AS sent,
-                        CASE WHEN i -> 'values' ? 'pricebook_entry_id' THEN i -> 'values' ->> 'pricebook_entry_id'
-                             ELSE t.pricebook_entry_id END AS entry,
-                        CASE WHEN i -> 'values' ? 'subscription_id' THEN i -> 'values' ->> 'subscription_id'
-                             ELSE t.subscription_id END AS subscription,
-                        coalesce(CASE WHEN pg_input_is_valid(i -> 'values' ->> 'is_renewal', 'boolean')
-                                      THEN (i -> 'values' ->> 'is_renewal')::boolean END, t.is_renewal, false) AS renewal,
-                        coalesce(CASE WHEN pg_input_is_valid(i -> 'values' ->> 'quantity', 'numeric')
-                                      THEN (i -> 'values' ->> 'quantity')::numeric END, t.quantity) AS quantity
-                   FROM jsonb_array_elements($1::jsonb) i LEFT JOIN crm.quote_line t ON t.id = i ->> 'id') x
-           LEFT JOIN crm.pricebook_entry e ON e.id = x.entry
+           FROM x
+           JOIN crm.pricebook_entry e ON e.id = x.entry
+           JOIN products p ON p.id = e.product_id
            LEFT JOIN crm.subscription b ON b.id = x.subscription
           CROSS JOIN LATERAL (SELECT CASE WHEN (x.t).id IS NOT NULL THEN (x.t).attributes ELSE coalesce(b.attributes, '{}') END) AS o (old)
           CROSS JOIN LATERAL crm.settle_attributes(
-                e.product_id, o.old,
+                p.list, o.old,
                 CASE WHEN (x.t).id IS NULL THEN o.old || coalesce(x.v -> 'attributes', '{}') ELSE coalesce(x.v -> 'attributes', o.old) END,
                 x.sent, (x.t).id IS NOT NULL AND (x.t).product_id IS DISTINCT FROM e.product_id OR ((x.t).id IS NULL AND b.id IS NULL),
-                (x.t).id IS NOT NULL AND (x.t).product_id IS DISTINCT FROM e.product_id OR ((x.t).id IS NULL AND b.id IS NULL)) s
-          WHERE e.id IS NOT NULL",
+                (x.t).id IS NOT NULL AND (x.t).product_id IS DISTINCT FROM e.product_id OR ((x.t).id IS NULL AND b.id IS NULL)) s",
     )
     .bind(json!(items))
     .fetch_all(conn)

@@ -33,6 +33,8 @@
   к строке не применяется; отрицательная скидка или наценка — ошибка строки (`invalid_rule`);
 - `{"kind": "table", "keys": ["product_id"], "measure": "quantity", "scope": "line", "tiers": "whole"}`.
 
+Условие и колонка таблицы читают и атрибуты продукта: `attr.ram`, `subscription_id.attr.ram` (`docs/attributes.md`).
+
 ### Таблица
 
 Колонок-ключей до четырёх, строк до 20 000. Строка — `{"keys": ["Seat"], "from": "10", "value": "5"}`: ключ-ссылка —

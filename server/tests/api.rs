@@ -17499,6 +17499,26 @@ async fn a_line_holds_the_attributes_of_its_product(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn attributes_come_from_triggers_and_files(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = laptop(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    // Триггеру доступно и то, что закрыто от пользователя; негодное значение отвергается и у него.
+    let source = "record.attributes = { ...record.attributes, tier: record.quantity > 5 ? 'Platinum' : 'Silver' };";
+    add_trigger(&u, "quote_line", "Tier", "before insert", source).await;
+    let row = |quantity: &str, attributes: &str| json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": quantity, "attributes": attributes });
+    let rows = json!([row("9", r#"{"color": "red", "seats": "3"}"#), row("1", ""), row("1", "red"), row("1", r#"{"ram": "7"}"#)]);
+    let answer = u.ok("root", "POST", "records/quote_line/import", Some(json!({ "mode": "insert", "time_zone": "UTC", "rows": rows }))).await;
+    let results = answer["results"].as_array().unwrap();
+    assert_eq!(results.iter().filter(|r| r["id"].is_string()).count(), 2, "{answer}");
+    let text = answer.to_string();
+    assert!(text.contains("attributes must be an object") && text.contains("RAM cannot be"), "{text}");
+    let lines = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    assert_eq!(lines["lines"][0]["attributes"], json!({ "ram": "16", "color": "Red", "seats": 3, "tier": "Platinum" }));
+    assert_eq!(lines["lines"][1]["attributes"], json!({ "ram": "16", "tier": "Silver" }));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_catalog_refuses_a_wrong_attribute(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
     let (_, product) = laptop(&u).await;

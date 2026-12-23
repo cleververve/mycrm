@@ -89,6 +89,17 @@ LANGUAGE sql IMMUTABLE AS $$
       FROM (SELECT btrim(p_value #>> '{}') AS v) x
 $$;
 
+-- Что не так со значением, которого `crm.attribute_value` не приняла.
+CREATE FUNCTION crm.attribute_refusal(p_type text, p_label text, p_value jsonb) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE p_type
+        WHEN 'Number' THEN p_label || ' must be a number of at most 15 digits'
+        WHEN 'Date' THEN p_label || ' must be a date'
+        WHEN 'Checkbox' THEN p_label || ' must be true or false'
+        WHEN 'List' THEN format('%s cannot be %s', p_label, p_value)
+        ELSE p_label || ' must be a text of at most 255 characters' END
+$$;
+
 -- Атрибуты продукта: что задал класс и что изменил сам продукт. Умолчание, которого больше нет среди значений, не
 -- действует.
 CREATE FUNCTION crm.product_attributes(p_product text)
@@ -118,9 +129,10 @@ LANGUAGE sql STABLE AS $$
      ORDER BY 9
 $$;
 
--- Атрибуты строки квоты перед записью. p_old — что в ней лежит, p_new — что должно лечь, p_sent — что прислал пользователь
+-- Атрибуты строки квоты перед записью. p_attributes — массив строк crm.product_attributes её продукта: у тысячи строк его
+-- собирают один раз на продукт. p_old — что в ней лежит, p_new — что должно лечь, p_sent — что прислал пользователь
 -- (триггеру можно больше), p_fresh — строка новая или ей сменили продукт, p_fill — подставить умолчания.
-CREATE FUNCTION crm.settle_attributes(p_product text, p_old jsonb, p_new jsonb, p_sent jsonb, p_fresh boolean, p_fill boolean)
+CREATE FUNCTION crm.settle_attributes(p_attributes jsonb, p_old jsonb, p_new jsonb, p_sent jsonb, p_fresh boolean, p_fill boolean)
 RETURNS TABLE (attributes jsonb, missing text[], wrong text, message text)
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
@@ -132,7 +144,7 @@ DECLARE
 BEGIN
     attributes := '{}';
     missing := '{}';
-    SELECT coalesce(jsonb_object_agg(x.code, to_jsonb(x)), '{}') INTO v_types FROM crm.product_attributes(p_product) x;
+    SELECT coalesce(jsonb_object_agg(x ->> 'code', x), '{}') INTO v_types FROM jsonb_array_elements(p_attributes) x;
     FOR v_code, v_value IN SELECT * FROM jsonb_each(p_new) LOOP
         CONTINUE WHEN v_value = 'null' OR v_value = '""';
         IF NOT p_fresh AND v_value = p_old -> v_code THEN
@@ -147,7 +159,7 @@ BEGIN
             CONTINUE WHEN p_fresh AND v_value = p_old -> v_code AND NOT coalesce(p_sent ? v_code, false);
             wrong := v_code;
             message := CASE WHEN d.type IS NULL THEN format('this product has no attribute "%s"', v_code)
-                            ELSE format('%s of %s is not allowed', v_value, d.label) END;
+                            ELSE crm.attribute_refusal(d.type, d.label, v_value) END;
             RETURN NEXT;
             RETURN;
         END IF;
@@ -160,7 +172,7 @@ BEGIN
         END IF;
         attributes := attributes || jsonb_build_object(v_code, v_ready);
     END LOOP;
-    FOR d IN SELECT * FROM crm.product_attributes(p_product) x LOOP
+    FOR d IN SELECT * FROM jsonb_to_recordset(p_attributes) AS x (code text, label text, default_value jsonb, required boolean, hidden boolean) LOOP
         -- Умолчание убрали нарочно: в запросе пустое значение.
         IF p_fill AND d.default_value IS NOT NULL AND NOT p_new ? d.code THEN
             attributes := attributes || jsonb_build_object(d.code, d.default_value);
@@ -260,7 +272,7 @@ BEGIN
         RAISE EXCEPTION 'only a list has allowed values' USING COLUMN = 'allowed_values', HINT = 'validation_failed';
     END IF;
     IF btrim(NEW.default_value) <> '' AND crm.attribute_value(a.type, v_options, to_jsonb(NEW.default_value)) IS NULL THEN
-        RAISE EXCEPTION '"%" is not allowed here', NEW.default_value USING COLUMN = 'default_value', HINT = 'validation_failed';
+        RAISE EXCEPTION '%', crm.attribute_refusal(a.type, a.name, to_jsonb(NEW.default_value)) USING COLUMN = 'default_value', HINT = 'validation_failed';
     END IF;
     RETURN NEW;
 END;
@@ -315,7 +327,7 @@ BEGIN
             IF v_key = 'default' THEN
                 -- null — умолчания класса у продукта нет.
                 IF v_value <> 'null' AND crm.attribute_value(d.type, d.options, v_value) IS NULL THEN
-                    RAISE EXCEPTION '% of % is not allowed', v_value, d.name USING COLUMN = 'attribute_overrides', HINT = 'validation_failed';
+                    RAISE EXCEPTION '%', crm.attribute_refusal(d.type, d.name, v_value) USING COLUMN = 'attribute_overrides', HINT = 'validation_failed';
                 END IF;
             ELSIF v_key IN ('required', 'read_only', 'hidden') THEN
                 IF jsonb_typeof(v_value) <> 'boolean' THEN

@@ -235,6 +235,42 @@ async fn migration_0047_counts_the_discount_and_keeps_the_dates(db: PgPool) {
     assert_eq!(quote, "300.00 250.00 20.00 16.67");
 }
 
+/// 0050 на базе с квотами и подписками: значений ещё нет, квоты считаются полными, даты и авторы записей прежние.
+#[sqlx::test(migrations = false)]
+async fn migration_0050_leaves_quotes_as_they_were(db: PgPool) {
+    migrate(&db, 1..=47).await;
+    run(&db, "BEGIN;
+        SELECT set_config('crm.user_id', crm.system_user_id(), true);
+        INSERT INTO crm.product (name) VALUES ('Seat');
+        INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price, selling_model, billing_period)
+        SELECT b.id, p.id, 100, 'Evergreen', 'Month' FROM crm.pricebook b, crm.product p;
+        INSERT INTO crm.account (name) VALUES ('Acme');
+        INSERT INTO crm.opportunity (name, account_id, close_date, stage, pricebook_id)
+        SELECT 'Deal', a.id, current_date, 'Prospecting', b.id FROM crm.pricebook b, crm.account a;
+        INSERT INTO crm.quote (opportunity_id, is_primary) SELECT id, n = 1 FROM crm.opportunity, generate_series(1, 2) n;
+        INSERT INTO crm.quote_line (quote_id, pricebook_entry_id, quantity, list_price, unit_price, total_price, start_date)
+        SELECT q.id, e.id, 2, 100, 100, 200, '2027-01-01' FROM crm.quote q, crm.pricebook_entry e;
+        UPDATE crm.quote SET status = 'Accepted' WHERE is_primary;
+        SELECT crm.accept_quote(id) FROM crm.quote WHERE is_primary;
+        CREATE TABLE before AS SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.quote_line
+            UNION ALL SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.quote
+            UNION ALL SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.subscription;
+        COMMIT;").await;
+    migrate(&db, 48..=50).await;
+    let (kept, all): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE n.last_modified_date = b.last_modified_date AND n.last_modified_by_id = b.last_modified_by_id), count(*)
+           FROM before b LEFT JOIN (SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.quote_line
+            UNION ALL SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.quote
+            UNION ALL SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.subscription) n USING (id)",
+    ).fetch_one(&db).await.unwrap();
+    assert_eq!((kept, all), (5, 5));
+    let clean: bool = sqlx::query_scalar(
+        "SELECT bool_and(configuration_problems = 0) AND (SELECT bool_and(attributes = '{}' AND configuration_error IS NULL) FROM crm.quote_line)
+            AND (SELECT bool_and(attributes = '{}') FROM crm.subscription) FROM crm.quote",
+    ).fetch_one(&db).await.unwrap();
+    assert!(clean);
+}
+
 /// Формула «On Sale» заведена миграцией (0042): её SQL — тот же, что собрал бы сервер.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn the_on_sale_formula_is_what_the_server_compiles(db: PgPool) {
