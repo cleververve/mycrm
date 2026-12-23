@@ -489,6 +489,48 @@ export interface ProductAttribute extends AttributeSettings {
   class: AttributeSettings;
 }
 
+/** Цена, по которой продают компонент. */
+export interface OfferedEntry {
+  id: string;
+  selling_model: string;
+  billing_period: string | null;
+  /** `null` — цена пользователю закрыта. */
+  unit_price: number | string | null;
+}
+
+export interface OfferedProduct {
+  id: string;
+  name: string;
+  /** Не пуст: продукта без цены в составе не предлагают. */
+  entries: OfferedEntry[];
+  is_bundle: boolean;
+}
+
+/** Позиция состава и продукты, которые в ней можно выбрать. */
+export interface OfferedComponent {
+  id: string;
+  group_id: string | null;
+  /** Название продукта или класса. */
+  name: string;
+  /** `null` — любой продукт класса. */
+  product_id: string | null;
+  quantity: number;
+  quantity_rule: string;
+  is_quantity_editable: boolean;
+  min_quantity: number | null;
+  max_quantity: number | null;
+  is_required: boolean;
+  is_default: boolean;
+  is_included: boolean;
+  products: OfferedProduct[];
+}
+
+export interface BundleOffer {
+  name: string;
+  groups: { id: string; name: string; description: string | null; min_count: number | null; max_count: number | null }[];
+  components: OfferedComponent[];
+}
+
 export interface QuoteCalculation {
   quote: RecordData | null;
   lines: RecordData[];
@@ -496,8 +538,13 @@ export interface QuoteCalculation {
   pricing: Record<string, PriceStep[]>;
   /** Id строк, чья цена выключена или удалена из прайс-листа. */
   withdrawn: string[];
-  /** Атрибуты по Id продукта. Нет ключа — атрибуты пользователю закрыты. */
+  /**
+   * Атрибуты по Id продукта, а у позиции бандла со своими исключениями — ещё и по «продукт:позиция». Нет поля — атрибуты
+   * пользователю закрыты.
+   */
   classes?: Record<string, LineAttribute[]>;
+  /** Состав бандлов квоты по Id продукта (docs/bundles.md). */
+  bundles?: Record<string, BundleOffer>;
   /** Id строк в порядке `lines` запроса; только в ответе расчёта. */
   line_ids?: string[];
 }
@@ -1669,6 +1716,12 @@ export const api = {
   /** Атрибуты продукта вместе со скрытыми и с тем, что задал класс (`docs/attributes.md`). */
   productAttributes: (id: string, signal?: AbortSignal) =>
     request<{ attributes: ProductAttribute[] }>('GET', `/products/${enc(id)}/attributes`, undefined, signal).then(
+      (r) => r.attributes,
+    ),
+
+  /** То же для позиции бандла: под `class` — что задал её продукт или класс (`docs/bundles.md`). */
+  componentAttributes: (id: string, signal?: AbortSignal) =>
+    request<{ attributes: ProductAttribute[] }>('GET', `/bundle-components/${enc(id)}/attributes`, undefined, signal).then(
       (r) => r.attributes,
     ),
 

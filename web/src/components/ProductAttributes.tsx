@@ -12,18 +12,27 @@ const FLAGS = [
   ['hidden', 'Hidden'],
 ] as const;
 
-/** Атрибуты продукта на его карточке: что задал класс и чем продукт от него отличается (docs/attributes.md). */
-export function ProductAttributes({ id, canEdit, onSaved }: { id: string; canEdit: boolean; onSaved: () => Promise<void> }) {
-  const { data, error, setData } = useAsync((signal) => api.productAttributes(id, signal), [id]);
+/** Чьи исключения: продукта — от его класса, позиции бандла — от её продукта. */
+type Owner = 'product' | 'bundle_component';
+
+const attributesOf = (object: Owner, id: string, signal?: AbortSignal) =>
+  object === 'product' ? api.productAttributes(id, signal) : api.componentAttributes(id, signal);
+
+/**
+ * Атрибуты на карточке продукта: что задал класс и чем продукт от него отличается (docs/attributes.md). На карточке
+ * позиции бандла — чем её продукт отличается в этом бандле (docs/bundles.md).
+ */
+export function ProductAttributes({ object = 'product', id, canEdit, onSaved }: { object?: Owner; id: string; canEdit: boolean; onSaved: () => Promise<void> }) {
+  const { data, error, setData } = useAsync((signal) => attributesOf(object, id, signal), [object, id]);
   if (error) return <ErrorBanner error={error} />;
-  if (!data) return null;
+  if (!data || (object === 'bundle_component' && data.length === 0)) return null;
   return (
     <section className="card product-attributes">
-      <h2>Attributes</h2>
+      <h2>{object === 'product' ? 'Attributes' : 'Attributes in this bundle'}</h2>
       {data.length === 0 ? (
         <p className="hint">The class of this product has no attributes yet.</p>
       ) : (
-        <Exceptions key={JSON.stringify(data)} id={id} attributes={data} canEdit={canEdit}
+        <Exceptions key={JSON.stringify(data)} object={object} id={id} attributes={data} canEdit={canEdit}
           onSaved={async (attributes) => {
             setData(attributes);
             await onSaved();
@@ -35,13 +44,14 @@ export function ProductAttributes({ id, canEdit, onSaved }: { id: string; canEdi
 }
 
 interface Props {
+  object: Owner;
   id: string;
   attributes: ProductAttribute[];
   canEdit: boolean;
   onSaved: (attributes: ProductAttribute[]) => Promise<void>;
 }
 
-function Exceptions({ id, attributes, canEdit, onSaved }: Props) {
+function Exceptions({ object, id, attributes, canEdit, onSaved }: Props) {
   const initial = Object.fromEntries(attributes.map((a) => [a.code, settingsOf(a)]));
   const [settings, setSettings] = useState<Record<string, AttributeSettings>>(initial);
   const [error, setError] = useState<Error | null>(null);
@@ -58,8 +68,8 @@ function Exceptions({ id, attributes, canEdit, onSaved }: Props) {
     setSaving(true);
     setError(null);
     try {
-      await api.updateRecord('product', id, { attribute_overrides: overrides });
-      await onSaved(await api.productAttributes(id));
+      await api.updateRecord(object, id, { attribute_overrides: overrides });
+      await onSaved(await attributesOf(object, id));
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
     } finally {
@@ -89,7 +99,7 @@ function Exceptions({ id, attributes, canEdit, onSaved }: Props) {
               <tr key={a.code}>
                 <td>
                   {a.label}
-                  {overrides[a.code] && <div className="hint">Differs from the class</div>}
+                  {overrides[a.code] && <div className="hint">Differs from the {object === 'product' ? 'class' : 'product'}</div>}
                 </td>
                 <td>
                   {(a.class.values ?? []).map((value) => (

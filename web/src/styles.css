@@ -2292,6 +2292,39 @@ fieldset.events > label {
   font-weight: 600;
 }
 
+.bundle-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.bundle-options fieldset {
+  min-width: 16em;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.bundle-options legend {
+  font-weight: 600;
+}
+
+.bundle-options .bundle-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+}
+
+.bundle-options .bundle-option > :last-child {
+  margin-left: auto;
+}
+
+.quote-lines .bundle-options input {
+  width: auto;
+}
+
 /* Цены ещё считаются или правка не принята: показаны прежние. */
 .quote-lines .stale .number {
   opacity: 0.5;

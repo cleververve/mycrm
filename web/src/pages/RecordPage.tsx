@@ -698,6 +698,15 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 onSaved={reread}
               />
             )}
+            {object === 'bundle_component' && describe.fields.some((f) => f.name === 'attribute_overrides') && (
+              <ProductAttributes
+                key={`${String(record.component_id)}-${String(record.component_class_id)}`}
+                object="bundle_component"
+                id={record.id}
+                canEdit={canEdit && describe.fields.some((f) => f.name === 'attribute_overrides' && !f.read_only)}
+                onSaved={reread}
+              />
+            )}
             {object === SUBSCRIPTION_OBJECT && <SubscriptionChanges id={record.id} currency={record.currency} />}
             {object === ROLE_OBJECT && me?.is_admin && (
               <>

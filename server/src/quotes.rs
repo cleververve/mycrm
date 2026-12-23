@@ -21,6 +21,7 @@ use crate::access::{Access, Action, Saving};
 use crate::approvals::{self, Place};
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
+use crate::bundles::{self, Expand, Node};
 use crate::error::{ApiError, ApiJson};
 use crate::filter::{Filter, Moment};
 use crate::meta::{ObjectMeta, load_object, quote_ident};
@@ -41,6 +42,8 @@ pub const LINE_OBJECT: &str = "quote_line";
 pub const MAX_LINES: usize = 1000;
 /// Знаков у цены за единицу (`quote_line.unit_price`): округляется хранимая цена, но не сумма.
 const PRICE_PLACES: u32 = 6;
+/// Цена компонента, который входит в цену бандла, в объяснении.
+const INCLUDED: &str = "Included in the bundle price";
 /// Прайсовая цена в объяснении.
 const LIST_PRICE: &str = "List price";
 const CONTRACTED_PRICE: &str = "Contracted price";
@@ -48,9 +51,9 @@ const SUBSCRIPTION_PRICE: &str = "Subscription price";
 const FIRST_PRICE: &str = "First purchase price";
 /// Поля строки, от которых цена зависит всегда; к ним — те, что читают правила цены
 /// ([`price_rules::Active::line_fields`]). Правка остальных цену не трогает.
-pub const PRICED_BY: [&str; 10] = [
+pub const PRICED_BY: [&str; 11] = [
     "pricebook_entry_id", "quantity", "term", "start_date", "end_date", "discount_percent", "discount_amount", "subscription_id",
-    "is_renewal", "attributes",
+    "is_renewal", "attributes", bundles::QUANTITY,
 ];
 
 /// Что ядру нужно знать о строке квоты. Порог по сроку считается в месяцах.
@@ -97,6 +100,8 @@ struct Line {
     closed: bool,
     list_price: Option<String>,
     contracted_price: Option<String>,
+    /// Цена компонента уже в цене бандла.
+    included: bool,
     quantity: Option<String>,
     /// Сколько периодов оплачивает строка: у срока датами — с долей, у изменения подписки — остаток её срока.
     periods: Option<String>,
@@ -231,7 +236,7 @@ async fn draft_lines(
         "SELECT (x.item ->> 'n')::int AS n, t.id::text, t.name, r.quote_id::text,
                 ((s.id IS NULL AND ($2 OR c.fresh OR {} IS DISTINCT FROM {})) OR (t.id IS NULL AND w.message IS NOT NULL)) AS touched,
                 q.accepted_date IS NOT NULL AS closed,
-                l.list_price::text, l.contracted_price::text, r.quantity::text,
+                l.list_price::text, l.contracted_price::text, coalesce(r.is_included, false) AS included, r.quantity::text,
                 crm.line_periods(e.selling_model, e.billing_period, c.term, c.start_date, c.end_date, b.id, r.is_renewal)::text AS periods,
                 crm.subscription_periods(b, b.start_date)::text AS whole,
                 g.change_type, b.quantity::text AS prior_quantity, b.unit_price::text AS prior_price, b.version AS prior_version,
@@ -283,12 +288,13 @@ async fn draft_lines(
            LEFT JOIN crm.quote_line o ON o.id = x.item ->> 'copy_of' AND o.pricebook_entry_id = e.id
            LEFT JOIN crm.quote q ON q.id = r.quote_id
           CROSS JOIN LATERAL (
-                SELECT coalesce(o.list_price,
+                SELECT CASE WHEN r.is_included THEN 0 ELSE coalesce(o.list_price,
                                 -- Снятую с продажи цену строка сохраняет, что бы в ней ни правили.
                                 CASE WHEN NOT c.fresh OR (t.pricebook_entry_id = e.id AND NOT crm.is_on_sale(e))
                                      THEN t.list_price END,
-                                e.unit_price),
-                       CASE WHEN o.id IS NOT NULL THEN o.contracted_price
+                                e.unit_price) END,
+                       CASE WHEN r.is_included THEN NULL
+                            WHEN o.id IS NOT NULL THEN o.contracted_price
                             WHEN c.fresh THEN crm.contracted_price_of(q.account_id, q.currency, e.product_id, e.selling_model, e.billing_period)
                             ELSE t.contracted_price END) AS l (list_price, contracted_price)
           ORDER BY 1",
@@ -322,7 +328,7 @@ async fn stored_lines(
 ) -> Result<Vec<Line>, ApiError> {
     Ok(sqlx::query_as(
         "SELECT 0 AS n, t.id::text, t.name, t.quote_id::text, false AS touched, false AS closed, t.list_price::text, c.contracted_price::text,
-                t.quantity::text,
+                t.is_included AS included, t.quantity::text,
                 crm.line_periods(t.selling_model, t.billing_period, t.term, t.start_date, t.end_date, b.id, t.is_renewal)::text AS periods,
                 crm.subscription_periods(b, b.start_date)::text AS whole,
                 g.change_type, b.quantity::text AS prior_quantity, b.unit_price::text AS prior_price, b.version AS prior_version,
@@ -346,7 +352,7 @@ async fn stored_lines(
            LEFT JOIN LATERAL crm.subscription_state(b, t.start_date) v ON b.id IS NOT NULL
           CROSS JOIN LATERAL crm.subscription_refusal(b, t.start_date, t.is_renewal, t.prior_version) w
           CROSS JOIN LATERAL (
-                SELECT CASE WHEN t.quote_id = ANY ($3)
+                SELECT CASE WHEN t.quote_id = ANY ($3) AND NOT t.is_included
                             THEN crm.contracted_price_of(q.account_id, q.currency, t.product_id, t.selling_model, t.billing_period)
                             ELSE t.contracted_price END) AS c (contracted_price)
           WHERE t.quote_id = ANY ($1) AND NOT t.is_deleted AND t.id <> ALL ($2)
@@ -360,7 +366,7 @@ async fn stored_lines(
 }
 
 /// Ошибка, которая не о самих строках: сервера, столкновения с другим запросом или времени.
-fn is_everyones(error: &ApiError) -> bool {
+pub fn is_everyones(error: &ApiError) -> bool {
     error.status.is_server_error() || matches!(error.code.as_ref(), "trigger_limit" | "conflict")
 }
 
@@ -483,6 +489,9 @@ impl Line {
             price = prior;
         }
         for part in &procedure.steps {
+            if self.included {
+                break;
+            }
             if part.gate.is_some_and(|gate| !applied.iter().any(|a| a.rule == gate)) {
                 continue;
             }
@@ -530,8 +539,12 @@ impl Line {
                     .ok_or_else(|| ApiError::bad_request("price_overflow", "the total price is too large"))?
             };
         }
+        if self.included {
+            steps = vec![step(INCLUDED, None, Decimal::ZERO)];
+            price = Decimal::ZERO;
+        }
         // Стандартную не называем: про неё и так все знают.
-        if !procedure.standard && let Some(first) = steps.first_mut() {
+        if !self.included && !procedure.standard && let Some(first) = steps.first_mut() {
             first["procedure"] = json!(procedure.label);
         }
         let too_large = || ApiError::bad_request("price_overflow", "the total price is too large");
@@ -940,7 +953,9 @@ pub async fn calculate(
         return Err(too_many_lines());
     }
     let mut lines = Vec::with_capacity(body.lines.len());
+    let mut places = Vec::with_capacity(body.lines.len());
     for (index, mut values) in body.lines.into_iter().enumerate() {
+        places.push(Spot::take(&mut values, index)?);
         let line = match values.remove("id") {
             None | Some(Value::Null) => None,
             Some(Value::String(line)) => Some(line),
@@ -955,7 +970,8 @@ pub async fn calculate(
         return Err(batch::duplicate_id(first, second));
     }
 
-    let changes = Changes { quote: body.quote, lines, delete: body.delete, reprice: body.reprice, preview: body.preview, seen: body.seen };
+    link_parents(&mut lines, &mut places)?;
+    let changes = Changes { quote: body.quote, lines, places, delete: body.delete, reprice: body.reprice, preview: body.preview, seen: body.seen };
     let mut result = run_changes(&state, &user, &zone, &id, &changes).await;
     // Столкновение с другим запросом откатило всё: второй раз соперник обычно уже закончил.
     if matches!(&result, Err(refusal) if refusal.error.code == "conflict") {
@@ -974,9 +990,69 @@ pub async fn calculate(
     }
 }
 
+/// Место строки запроса в бандле.
+struct Spot {
+    /// Имя новой строки в этом запросе.
+    key: Option<String>,
+    /// Имя или Id строки, частью которой она станет.
+    parent: Option<String>,
+    /// Номер новой строки, частью которой она станет.
+    above: Option<usize>,
+    /// Позиции состава, которые перечислил запрос; нет — добавить обычные.
+    listed: Option<Vec<String>>,
+}
+
+impl Spot {
+    fn take(values: &mut Map<String, Value>, index: usize) -> Result<Self, ApiError> {
+        let mut text = |name: &str| match values.remove(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(ApiError::bad_request("invalid_body", format!("the {name} of line {index} must be text"))),
+        };
+        let (key, parent) = (text("key")?, text("parent")?);
+        let listed = match values.remove("defaults") {
+            None | Some(Value::Null | Value::Bool(true)) => None,
+            Some(Value::Bool(false)) => Some(Vec::new()),
+            Some(_) => return Err(ApiError::bad_request("invalid_body", format!("defaults of line {index} must be true or false"))),
+        };
+        Ok(Spot { key, parent, above: None, listed })
+    }
+}
+
+/// Находит строки, на которые запрос ссылается по имени, и собирает, что в них перечислено.
+fn link_parents(lines: &mut [Entry], places: &mut [Spot]) -> Result<(), ApiError> {
+    let mut keys: HashMap<String, usize> = HashMap::new();
+    for (index, place) in places.iter().enumerate() {
+        if let Some(key) = place.key.clone()
+            && keys.insert(key.clone(), index).is_some()
+        {
+            return Err(ApiError::bad_request("invalid_body", format!("two lines have the key \"{key}\"")));
+        }
+    }
+    for index in 0..lines.len() {
+        let Some(parent) = places[index].parent.take() else { continue };
+        if lines[index].id.is_some() {
+            return Err(ApiError::bad_request("invalid_body", format!("line {index} already has its place: only a new line has a parent")));
+        }
+        let above = keys.get(&parent).copied();
+        match above {
+            Some(above) if lines[above].id.is_none() => {
+                places[index].above = Some(above);
+                let component = lines[index].body[bundles::COMPONENT].as_str().map(str::to_string);
+                places[above].listed.get_or_insert_default().extend(component);
+            }
+            Some(above) => lines[index].body[bundles::PARENT] = json!(lines[above].id),
+            None => lines[index].body[bundles::PARENT] = json!(parent),
+        }
+    }
+    Ok(())
+}
+
 struct Changes {
     quote: Map<String, Value>,
     lines: Vec<Entry>,
+    /// По одному на строку.
+    places: Vec<Spot>,
     delete: Vec<String>,
     reprice: bool,
     preview: bool,
@@ -1085,10 +1161,18 @@ async fn run_changes(
     }
     let mut ids = Vec::new();
     if !lines.is_empty() {
-        let results = batch::save(&mut tx, &mut run, &line, &options, &lines).await?;
-        let saved = first_error(results).map_err(|(index, error)| Refusal {
+        let known: Vec<Option<String>> = lines.iter().map(|l| l.id.clone()).collect();
+        let nodes = lines
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let place = changes.places.get(index);
+                Node { entry, parent: place.and_then(|p| p.above), listed: place.and_then(|p| p.listed.clone()) }
+            })
+            .collect();
+        let saved = bundles::save_tree(&mut tx, &mut run, &line, &options, nodes).await.map_err(|(index, error)| Refusal {
             error,
-            line: Some(((index < sent).then_some(index), lines[index].id.clone())),
+            line: index.map(|index| ((index < sent).then_some(index), known[index].clone())),
         })?;
         ids = saved.into_iter().take(sent).collect();
     }
@@ -1098,6 +1182,8 @@ async fn run_changes(
         first_error(results).map_err(|(_, error)| error)?;
     }
     let mut answer = read_quote(&mut tx, &access, &quote, id).await?;
+    let keys = changes.places.iter().zip(&ids).filter_map(|(place, id)| Some((place.key.clone()?, json!(id))));
+    answer["keys"] = Value::Object(keys.collect());
     answer["line_ids"] = json!(ids);
     if changes.preview {
         tx.rollback().await?;
@@ -1149,19 +1235,24 @@ async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta
         .iter()
         .any(|field| access.field_hidden(LINE_OBJECT, field));
     let sql = format!(
-        "SELECT {}, CASE WHEN $2 THEN p.steps END, coalesce(crm.is_on_sale(e), false)
+        "SELECT {}, CASE WHEN $2 THEN p.steps END, coalesce(crm.is_on_sale(e), false), t.id::text, t.parent_line_id::text
            FROM crm.v_quote_line t
            LEFT JOIN crm.quote_line_pricing p ON p.line_id = t.id
            LEFT JOIN crm.pricebook_entry e ON e.id = t.pricebook_entry_id
           WHERE t.quote_id = $1 ORDER BY t.sort_order, t.id",
         access.record_json(LINE_OBJECT)
     );
-    let rows: Vec<(Value, Option<Value>, bool)> =
+    let rows: Vec<(Value, Option<Value>, bool, String, Option<String>)> =
         sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(id).bind(open).fetch_all(&mut *conn).await?;
     let mut lines = Vec::with_capacity(rows.len());
     let mut pricing = Map::new();
     let mut withdrawn = Vec::new();
-    for (line, steps, sold) in rows {
+    let rows = bundles::in_tree_order(rows, |(_, _, _, id, parent)| (id.clone(), parent.clone()));
+    let mut products: Vec<(String, Option<String>)> = Vec::new();
+    for (line, steps, sold, _, _) in rows {
+        products.extend(line["product_id"].as_str().map(|product| {
+            (product.to_string(), line[bundles::COMPONENT].as_str().map(str::to_string))
+        }));
         if !sold {
             withdrawn.push(line["id"].clone());
         }
@@ -1172,10 +1263,14 @@ async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta
     }
     let mut classes = json!({});
     if !access.field_hidden(LINE_OBJECT, attributes::FIELD) {
-        let products: Vec<&str> = lines.iter().filter_map(|line| line["product_id"].as_str()).collect();
-        classes = attributes::classes(conn, &products).await?;
+        let lines: Vec<(&str, Option<&str>)> = products.iter().map(|(product, part)| (product.as_str(), part.as_deref())).collect();
+        classes = attributes::classes(conn, &lines).await?;
     }
-    Ok(json!({ "quote": header, "lines": lines, "pricing": pricing, "withdrawn": withdrawn, "classes": classes }))
+    let sold: Vec<&str> = products.iter().map(|(product, _)| product.as_str()).collect();
+    let pricebook: Option<String> =
+        sqlx::query_scalar("SELECT pricebook_id::text FROM crm.quote WHERE id = $1").bind(id).fetch_optional(&mut *conn).await?;
+    let offers = bundles::offers(conn, access, &sold, pricebook.as_deref()).await?;
+    Ok(json!({ "quote": header, "lines": lines, "pricing": pricing, "withdrawn": withdrawn, "classes": classes, "bundles": offers }))
 }
 
 /// `GET /api/quotes/{id}/lines` — квота, её строки и объяснение цен, как в ответе расчёта.
@@ -1314,24 +1409,26 @@ pub async fn copy(
     let mut from_quote = vec!["account_id", "pricebook_id"];
     from_quote.extend(rules.quote_fields.iter().map(String::as_str));
     let mut from_line = PRICED_BY.to_vec();
+    from_line.push(bundles::COMPONENT);
     from_line.extend(rules.line_fields.iter().map(String::as_str));
     let options = Options { user: Some(&user), given: &from_quote, ..Options::all_or_none(&access) };
     let header = Value::Object(copied(&quote, &source, &["status", "is_primary", "name"], &from_quote));
     let results = batch::save(&mut tx, &mut run, &quote, &options, &[Entry { id: None, body: header }]).await?;
     let made = first_error(results).map_err(|(_, error)| error)?.swap_remove(0);
     let origins: Vec<String> = old.iter().filter_map(|l| l["id"].as_str()).map(str::to_string).collect();
-    let entries: Vec<Entry> = old
+    let nodes: Vec<Node> = old
         .iter()
         .map(|record| {
-            let mut body = copied(&line, record, &["name", "quote_id"], &from_line);
+            let mut body = copied(&line, record, &["name", "quote_id", bundles::PARENT], &from_line);
             body.insert("quote_id".to_string(), json!(made));
-            Entry { id: None, body: Value::Object(body) }
+            let parent = record[bundles::PARENT].as_str().and_then(|id| origins.iter().position(|origin| origin == id));
+            Node { entry: Entry { id: None, body: Value::Object(body) }, parent, listed: None }
         })
         .collect();
-    if !entries.is_empty() {
-        let options = Options { copy_of: &origins, given: &from_line, ..options };
-        let results = batch::save(&mut tx, &mut run, &line, &options, &entries).await?;
-        first_error(results).map_err(|(_, error)| error)?;
+    from_line.push(bundles::PARENT);
+    if !nodes.is_empty() {
+        let options = Options { copy_of: &origins, given: &from_line, expand: Expand::Nothing, ..options };
+        bundles::save_tree(&mut tx, &mut run, &line, &options, nodes).await.map_err(|(_, error)| error)?;
     }
     tx.commit().await?;
     Ok(Json(json!({ "id": made })))

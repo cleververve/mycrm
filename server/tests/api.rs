@@ -765,6 +765,8 @@ async fn standard_objects_are_described(db: PgPool) {
         [
             "account",
             "attribute",
+            "bundle_component",
+            "bundle_group",
             "class_attribute",
             "contact",
             "contracted_price",
@@ -3650,7 +3652,7 @@ async fn object_manager(db: PgPool) {
     let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
     assert_eq!(described["fields"].as_array().unwrap().len(), 16);
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 20);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 22);
 }
 
 /// Представление списка одной строкой: «поля условий | сортировка | колонки».
@@ -3988,7 +3990,7 @@ async fn malformed_bodies_get_json_errors(db: PgPool) {
         assert_eq!(error_code(&response), "invalid_body");
     }
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 18);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 20);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -17799,4 +17801,447 @@ async fn a_subscription_keeps_its_attributes(db: PgPool) {
     let line = format!("records/quote_line/{}", line["id"].as_str().unwrap());
     u.refused("root", "PATCH", &line, Some(json!({ "attributes": { "ram": "16" } })), "quote_accepted").await;
     u.ok("root", "PATCH", &line, Some(json!({ "description": "note" }))).await;
+}
+
+// ---------------------------------------------------------------------------
+// Бандлы (MC-35, docs/bundles.md)
+// ---------------------------------------------------------------------------
+
+/// Рабочая станция: 1000 за год. Клавиатура — обязательна и входит в цену; Support — 100 за год, выбран сразу, от 1 до 4 на
+/// станцию; Dock — один на заказ; экраны — любые класса Monitor, по два на станцию, от одного до двух видов.
+struct Station {
+    deal: String,
+    /// Цены прайс-листа по имени продукта.
+    entries: std::collections::HashMap<&'static str, String>,
+    /// Продукты по имени.
+    products: std::collections::HashMap<&'static str, String>,
+    /// Позиции состава по имени.
+    parts: std::collections::HashMap<&'static str, String>,
+}
+
+impl Station {
+    fn line(&self, name: &str, quantity: i32) -> Value {
+        json!({ "pricebook_entry_id": self.entries[name], "quantity": quantity })
+    }
+
+    /// Новая строка-компонент.
+    fn part(&self, parent: &str, name: &str) -> Value {
+        json!({ "parent": parent, "bundle_component_id": self.parts[name] })
+    }
+}
+
+async fn station(u: &Users) -> Station {
+    let s = shop(u).await;
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "account_id": account }))).await;
+    let book = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.seat), None).await["pricebook_id"].clone();
+    let class = u.create("root", "product_class", json!({ "name": "Monitor" })).await;
+    let (mut entries, mut products, mut parts) = (std::collections::HashMap::new(), std::collections::HashMap::new(), std::collections::HashMap::new());
+    for (name, price, term) in [
+        ("Station", 1000, true), ("Keyboard", 50, false), ("Support", 100, true), ("Dock", 80, false), ("M24", 200, false), ("M27", 300, false),
+    ] {
+        let class = if name.starts_with('M') { json!(class) } else { Value::Null };
+        let product = u.create("root", "product", json!({ "name": name, "product_class_id": class })).await;
+        let (model, period) = if term { ("Term", json!("Year")) } else { ("One-time", Value::Null) };
+        let entry = json!({ "pricebook_id": book, "product_id": product, "unit_price": price, "selling_model": model, "billing_period": period });
+        entries.insert(name, u.create("root", "pricebook_entry", entry).await);
+        products.insert(name, product);
+    }
+    let bundle = products["Station"].clone();
+    let screens = u.create("root", "bundle_group", json!({ "name": "Screens", "product_id": bundle, "min_count": 1, "max_count": 2 })).await;
+    for (order, (name, mut body)) in [
+        ("Keyboard", json!({ "component_id": products["Keyboard"], "is_required": true, "is_included": true })),
+        ("Support", json!({ "component_id": products["Support"], "is_default": true, "is_quantity_editable": true, "min_quantity": 1, "max_quantity": 4 })),
+        ("Dock", json!({ "component_id": products["Dock"], "quantity_rule": "Per order" })),
+        ("Screen", json!({ "component_class_id": class, "group_id": screens, "quantity": 2, "is_quantity_editable": true })),
+    ].into_iter().enumerate() {
+        body["product_id"] = json!(bundle);
+        body["sort_order"] = json!(order + 1);
+        parts.insert(name, u.create("root", "bundle_component", body).await);
+    }
+    Station { deal: s.deal, entries, products, parts }
+}
+
+/// Строки ответа: «отступ + продукт количество x цена = сумма».
+async fn tree(u: &Users, answer: &Value) -> Vec<String> {
+    let mut names = std::collections::HashMap::new();
+    for product in u.ok("root", "GET", "records/product?limit=200", None).await["records"].as_array().unwrap() {
+        names.insert(product["id"].as_str().unwrap().to_string(), product["name"].as_str().unwrap().to_string());
+    }
+    let mut depth: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let lines = answer["lines"].as_array().unwrap();
+    lines.iter().map(|line| {
+        let level = line["parent_line_id"].as_str().map_or(0, |parent| depth[parent] + 1);
+        depth.insert(line["id"].as_str().unwrap(), level);
+        format!("{}{} {}", "- ".repeat(level), names[line["product_id"].as_str().unwrap()], priced(line))
+    }).collect()
+}
+
+fn line_of<'a>(answer: &'a Value, entry: &str) -> &'a Value {
+    answer["lines"].as_array().unwrap().iter().find(|l| l["pricebook_entry_id"] == entry).unwrap_or_else(|| panic!("no {entry}: {answer}"))
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_bundle_brings_its_components(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let calculate = async |body: Value| u.ok("root", "POST", &path, Some(body)).await;
+    let mut station = s.line("Station", 2);
+    station["key"] = json!("a");
+    let made = calculate(json!({ "lines": [station] })).await;
+    assert_eq!(tree(&u, &made).await, ["Station 2.0 x 1000.0 = 2000.0", "- Keyboard 2.0 x 0.0 = 0.0", "- Support 2.0 x 100.0 = 200.0"]);
+    let id = made["keys"]["a"].as_str().unwrap().to_string();
+    assert_eq!(made["line_ids"], json!([id]));
+    let support = line_of(&made, &s.entries["Support"]).clone();
+    assert_eq!([&support["parent_line_id"], &support["root_line_id"], &support["quantity_rule"]], [&json!(id), &json!(id), &json!("Per bundle")]);
+    // Экран не выбран: сохраняется, но не уходит.
+    assert_eq!((&made["lines"][0]["bundle_error"], &made["quote"]["configuration_problems"]), (&json!("Screens: choose at least 1"), &json!(1)));
+    u.refused("root", "POST", &path, Some(json!({ "quote": { "status": "Sent" } })), "validation_failed").await;
+    let keyboard = line_of(&made, &s.entries["Keyboard"]);
+    assert_eq!(made["pricing"][keyboard["id"].as_str().unwrap()], json!([{ "label": "Included in the bundle price", "before": null, "after": "0" }]));
+    let offer = &made["bundles"][&s.products["Station"]];
+    let offered: Vec<&str> = offer["components"][3]["products"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!((offered, &offer["groups"][0]["max_count"]), (vec!["M24", "M27"], &json!(2)));
+
+    // Добавили экран и док; станций стало три, поддержки — по две, со второго года.
+    let mut screen = s.part(&id, "Screen");
+    screen["pricebook_entry_id"] = json!(s.entries["M27"]);
+    let body = json!({ "lines": [
+        { "id": id, "quantity": 3, "start_date": "2028-01-01", "term": 2 }, { "id": support["id"], "component_quantity": 2, "discount_percent": 50 },
+        screen, s.part(&id, "Dock"),
+    ] });
+    let grown = calculate(body).await;
+    assert_eq!(tree(&u, &grown).await, [
+        "Station 3.0 x 1000.0 = 6000.0", "- Keyboard 3.0 x 0.0 = 0.0", "- Support 6.0 x 50.0 = 600.0",
+        "- M27 6.0 x 300.0 = 1800.0", "- Dock 1.0 x 80.0 = 80.0",
+    ]);
+    let support = line_of(&grown, &s.entries["Support"]).clone();
+    assert_eq!((&support["start_date"], &support["term"], &grown["quote"]["configuration_problems"]), (&json!("2028-01-01"), &json!(2), &json!(0)));
+    assert_eq!(deal_amount(&u, &s.deal).await, 8480.0);
+    // Правка в обход расчёта ведёт себя так же.
+    u.ok("root", "PATCH", &format!("records/quote_line/{id}"), Some(json!({ "quantity": 1 }))).await;
+    let shrunk = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    assert_eq!(tree(&u, &shrunk).await[1..], ["- Keyboard 1.0 x 0.0 = 0.0", "- Support 2.0 x 50.0 = 200.0", "- M27 2.0 x 300.0 = 600.0", "- Dock 1.0 x 80.0 = 80.0"]);
+
+    // Копия дословна, вместе с деревом.
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let copied = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+    assert_eq!(tree(&u, &copied).await, tree(&u, &shrunk).await);
+    assert_eq!((&copied["quote"]["total"], &copied["lines"][2]["component_quantity"]), (&shrunk["quote"]["total"], &json!(2.0)));
+
+    // Удалили бандл — ушло всё; вернули — вернулось.
+    u.ok("root", "DELETE", &format!("records/quote_line/{id}"), None).await;
+    assert_eq!(u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await["lines"], json!([]));
+    u.refused("root", "POST", &format!("records/quote_line/{}/undelete", support["id"].as_str().unwrap()), None, "master_in_recycle_bin").await;
+    u.ok("root", "POST", &format!("records/quote_line/{id}/undelete"), None).await;
+    assert_eq!(tree(&u, &u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await).await, tree(&u, &shrunk).await);
+    // Окончательно — тоже вместе, и отдельно, и с квотой.
+    u.ok("root", "DELETE", &format!("records/quote_line/{id}"), None).await;
+    sqlx::query("SELECT crm.purge_record($1)").bind(&id).execute(&db).await.unwrap();
+    u.ok("root", "DELETE", &format!("records/quote/{copy}"), None).await;
+    sqlx::query("SELECT crm.purge_record($1)").bind(&copy).execute(&db).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.quote_line").fetch_one(&db).await.unwrap();
+    assert_eq!(left, 0);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_wrong_component_is_refused(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let path = format!("quotes/{quote}/calculate");
+    let made = u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("Station", 2)] }))).await;
+    let id = made["line_ids"][0].as_str().unwrap().to_string();
+    let with = |mut body: Value, extra: Value| {
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let (keyboard, support) = (line_of(&made, &s.entries["Keyboard"])["id"].clone(), line_of(&made, &s.entries["Support"])["id"].clone());
+    for (line, field) in [
+        // Место — только вместе с позицией того же бандла.
+        (json!({ "parent": id, "pricebook_entry_id": s.entries["Dock"] }), "bundle_component_id"),
+        (json!({ "bundle_component_id": s.parts["Dock"], "pricebook_entry_id": s.entries["Dock"], "quantity": 1 }), "parent_line_id"),
+        (s.part(support.as_str().unwrap(), "Dock"), "bundle_component_id"),
+        // Не тот продукт, не то количество.
+        (with(s.part(&id, "Screen"), json!({ "pricebook_entry_id": s.entries["Dock"] })), "pricebook_entry_id"),
+        (with(s.part(&id, "Dock"), json!({ "component_quantity": 2 })), "component_quantity"),
+        (with(s.part(&id, "Dock"), json!({ "quantity": 2 })), "quantity"),
+        (json!({ "id": keyboard, "component_quantity": 2 }), "component_quantity"),
+        (json!({ "id": support, "component_quantity": 0 }), "component_quantity"),
+        (json!({ "id": support, "quantity": 7 }), "quantity"),
+        (json!({ "id": support, "start_date": "2027-01-01" }), "start_date"),
+        (json!({ "id": keyboard, "discount_percent": 10 }), "discount_percent"),
+        (json!({ "id": support, "parent_line_id": keyboard }), "parent_line_id"),
+        (json!({ "id": id, "pricebook_entry_id": s.entries["Dock"] }), "pricebook_entry_id"),
+        (json!({ "id": id, "component_quantity": 1 }), "component_quantity"),
+    ] {
+        let (_, answer) = u.call("root", "POST", &path, Some(json!({ "lines": [line] }))).await;
+        assert_eq!((&answer["error"]["field"], &answer["error"]["line"]), (&json!(field), &json!(0)), "{line}: {answer}");
+    }
+    u.refused("root", "POST", &path, Some(json!({ "delete": [keyboard] })), "validation_failed").await;
+    u.refused("root", "DELETE", &format!("records/quote_line/{}", keyboard.as_str().unwrap()), None, "validation_failed").await;
+    u.ok("root", "POST", &path, Some(json!({ "delete": [id, keyboard, support], "preview": true }))).await;
+    // Прежние значения присылает импорт; за пределами количества — неполный состав.
+    let same = json!({ "id": support, "quantity": "2.00", "component_quantity": 5, "term": 1, "start_date": null });
+    let over = u.ok("root", "POST", &path, Some(json!({ "lines": [same] }))).await;
+    assert_eq!(over["lines"][0]["bundle_error"], "Screens: choose at least 1; Support: quantity at most 4");
+    // Состав перечислен: лишнего не добавляется, кроме обязательного.
+    let mut listed = s.line("Station", 1);
+    listed.as_object_mut().unwrap().extend(json!({ "key": "b", "defaults": false }).as_object().unwrap().clone());
+    let mut screen = s.part("b", "Screen");
+    screen["pricebook_entry_id"] = json!(s.entries["M24"]);
+    let two = u.ok("root", "POST", &path, Some(json!({ "lines": [screen, listed], "delete": [id] }))).await;
+    assert_eq!(tree(&u, &two).await, ["Station 1.0 x 1000.0 = 1000.0", "- Keyboard 1.0 x 0.0 = 0.0", "- M24 2.0 x 200.0 = 400.0"]);
+    assert_eq!(two["line_ids"].as_array().unwrap().len(), 2);
+    for lines in [
+        json!([{ "key": "x", "parent": "y" }, { "key": "y", "parent": "x" }]),
+        json!([{ "key": "x" }, { "key": "x" }]),
+        json!([{ "id": two["line_ids"][1], "parent": "x" }]),
+    ] {
+        u.refused("root", "POST", &path, Some(json!({ "lines": lines })), "invalid_body").await;
+    }
+    // Нет цены у обязательного компонента — бандла не продать; ошибка называет его.
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.entries["Keyboard"]), Some(json!({ "is_active": false }))).await;
+    let text = refusal(&u, "root", "POST", &path, Some(json!({ "lines": [s.line("Station", 1)] })), "validation_failed").await;
+    assert!(text.contains("\"Keyboard\" has no price"), "{text}");
+    // В частичной пачке остальные строки остаются.
+    let body = json!({ "all_or_none": false, "records": [
+        with(s.line("Station", 1), json!({ "quote_id": quote })), with(s.line("Dock", 1), json!({ "quote_id": quote })),
+    ] });
+    let results = u.ok("root", "POST", "records/quote_line/batch", Some(body)).await;
+    assert_eq!((&results["results"][0]["error"]["code"], &results["results"][1]["action"]), (&json!("validation_failed"), &json!("created")), "{results}");
+}
+
+/// Состав проверяется, когда его пишут: круг, глубина, пределы.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_wrong_bundle_is_refused(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let bundle = &s.products["Station"];
+    let class = u.ok("root", "GET", &format!("records/product/{}", s.products["M24"]), None).await["product_class_id"].clone();
+    let group = u.ok("root", "GET", &format!("records/bundle_component/{}", s.parts["Screen"]), None).await["group_id"].clone();
+    for (body, field) in [
+        (json!({}), json!("component_id")),
+        (json!({ "component_id": s.products["Dock"], "component_class_id": class }), json!("component_id")),
+        (json!({ "component_class_id": class, "is_required": true }), json!("is_required")),
+        (json!({ "component_class_id": class, "is_default": true }), json!("is_default")),
+        (json!({ "component_id": s.products["Dock"], "quantity": 0 }), json!("quantity")),
+        (json!({ "component_id": s.products["Dock"], "min_quantity": 2 }), json!("min_quantity")),
+        (json!({ "component_id": s.products["Dock"], "quantity": 3, "max_quantity": 2 }), json!("max_quantity")),
+        (json!({ "component_id": s.products["Dock"], "attribute_overrides": { "ram": { "default": "1" } } }), json!("attribute_overrides")),
+        (json!({ "component_id": bundle }), Value::Null),
+    ] {
+        let mut body = body;
+        body["product_id"] = json!(bundle);
+        assert_eq!(u.refused("root", "POST", "records/bundle_component", Some(body.clone()), "validation_failed").await, field, "{body}");
+    }
+    let other = json!({ "product_id": s.products["Dock"], "component_id": s.products["Keyboard"], "group_id": group });
+    assert_eq!(u.refused("root", "POST", "records/bundle_component", Some(other), "validation_failed").await, "group_id");
+    for (body, field) in [(json!({ "min_count": 3 }), "max_count"), (json!({ "min_count": -1 }), "min_count")] {
+        let path = format!("records/bundle_group/{}", group.as_str().unwrap());
+        assert_eq!(u.refused("root", "PATCH", &path, Some(body), "validation_failed").await, field);
+    }
+    // Круг — и через класс: монитор со станцией внутри, станция, ставшая монитором.
+    let inside = json!({ "product_id": s.products["M24"], "component_id": bundle });
+    u.refused("root", "POST", "records/bundle_component", Some(inside), "validation_failed").await;
+    u.refused("root", "PATCH", &format!("records/product/{bundle}"), Some(json!({ "product_class_id": class })), "validation_failed").await;
+    // Пять уровней можно, шесть — нет.
+    let mut above = bundle.clone();
+    for level in 0..4 {
+        let product = u.create("root", "product", json!({ "name": format!("Outer {level}") })).await;
+        let body = json!({ "product_id": product, "component_id": above });
+        let (status, answer) = u.call("root", "POST", "records/bundle_component", Some(body)).await;
+        assert_eq!(status.is_success(), level < 3, "{level}: {answer}");
+        above = product;
+    }
+}
+
+/// Бандл в бандле, исключения атрибутов в позиции, правило цены на компоненты бандла, триггер.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn bundles_nest_and_rules_see_them(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let monitor = u.ok("root", "GET", &format!("records/product/{}", s.products["M24"]), None).await["product_class_id"].clone();
+    let size = u.create("root", "attribute", json!({ "name": "Size", "code": "size", "type": "List", "options": "24\n27\n32" })).await;
+    u.create("root", "class_attribute", json!({ "product_class_id": monitor, "attribute_id": size, "default_value": "24" })).await;
+    let office = u.create("root", "product", json!({ "name": "Office" })).await;
+    let book = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.entries["Dock"]), None).await["pricebook_id"].clone();
+    let entry = json!({ "pricebook_id": book, "product_id": office, "unit_price": 5000, "selling_model": "Term", "billing_period": "Year" });
+    let entry = u.create("root", "pricebook_entry", entry).await;
+    for body in [
+        json!({ "component_id": s.products["Station"], "quantity": 3, "is_required": true }),
+        json!({ "component_id": s.products["M27"], "is_required": true, "attribute_overrides": { "size": { "values": ["27"], "default": "27" } } }),
+    ] {
+        let mut body = body;
+        body["product_id"] = json!(office);
+        u.create("root", "bundle_component", body).await;
+    }
+    let rule = json!({ "condition": when("root_line_id.product_id.name", "Office"), "effect": "discount_percent", "value": { "kind": "number", "value": 10 } });
+    add_price_rule(&u, "In an office", rule).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let path = format!("quotes/{quote}/calculate");
+    let made = u.ok("root", "POST", &path, Some(json!({ "lines": [{ "pricebook_entry_id": entry, "quantity": 2 }, s.line("M27", 1)] }))).await;
+    assert_eq!(tree(&u, &made).await, [
+        "Office 2.0 x 5000.0 = 10000.0", "- Station 6.0 x 900.0 = 5400.0", "- - Keyboard 6.0 x 0.0 = 0.0", "- - Support 6.0 x 90.0 = 540.0",
+        "- M27 2.0 x 270.0 = 540.0", "M27 1.0 x 300.0 = 300.0",
+    ]);
+    let sizes: Vec<&Value> = made["lines"].as_array().unwrap().iter().filter(|l| l["pricebook_entry_id"] == s.entries["M27"]).map(|l| &l["attributes"]["size"]).collect();
+    assert_eq!(sizes, [&json!("27"), &json!("24")]);
+    let part = made["lines"][4].clone();
+    let own = format!("{}:{}", s.products["M27"], part["bundle_component_id"].as_str().unwrap());
+    assert_eq!((&made["classes"][&own][0]["values"], &made["classes"][&s.products["M27"]][0]["values"]), (&json!(["27"]), &json!(["24", "27", "32"])));
+    let wrong = json!({ "lines": [{ "id": part["id"], "attributes": { "size": "32" } }] });
+    assert_eq!(u.refused("root", "POST", &path, Some(wrong), "validation_failed").await, "attr.size");
+    let list = u.ok("root", "GET", &format!("bundle-components/{}/attributes", part["bundle_component_id"].as_str().unwrap()), None).await;
+    let shown = &list["attributes"][0];
+    assert_eq!((&shown["default"], &shown["class"]["default"], &shown["class"]["values"]), (&json!("27"), &json!("24"), &json!(["24", "27", "32"])));
+    // Значение, занятое позицией бандла, из атрибута не убрать.
+    let text = refusal(&u, "root", "PATCH", &format!("records/attribute/{size}"), Some(json!({ "options": "24\n32" })), "validation_failed").await;
+    assert!(text.contains("of bundle \"Office\""), "{text}");
+    // Вниз — через два уровня.
+    let top = made["lines"][0]["id"].clone();
+    let one = u.ok("root", "POST", &path, Some(json!({ "lines": [{ "id": top, "quantity": 1 }] }))).await;
+    assert_eq!(tree(&u, &one).await[..4], ["Office 1.0 x 5000.0 = 5000.0", "- Station 3.0 x 900.0 = 2700.0", "- - Keyboard 3.0 x 0.0 = 0.0", "- - Support 3.0 x 90.0 = 270.0"]);
+}
+
+/// Бандл покупают, меняют, продлевают и отменяют целиком.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_bundle_subscription_changes_as_a_whole(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let mut line = s.line("Station", 2);
+    line.as_object_mut().unwrap().extend(json!({ "key": "a", "start_date": "2027-01-01", "term": 1 }).as_object().unwrap().clone());
+    let mut screen = s.part("a", "Screen");
+    screen["pricebook_entry_id"] = json!(s.entries["M24"]);
+    let made = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": [line, screen, s.part("a", "Support")] }))).await;
+    assert_eq!(tree(&u, &made).await[2..], ["- M24 4.0 x 200.0 = 800.0", "- Support 2.0 x 100.0 = 200.0"]);
+    accept_with(&u, &quote, json!([])).await;
+    let whole = subscription_with(&u, "product_id", &json!(s.products["Station"])).await;
+    let support = subscription_with(&u, "product_id", &json!(s.products["Support"])).await;
+    assert_eq!([&support["parent_subscription_id"], &support["component_quantity"], &support["end_date"]], [&whole["id"], &json!(1.0), &json!("2027-12-31")]);
+    assert_eq!(u.ok("root", "GET", "records/subscription", None).await["records"].as_array().unwrap().len(), 2);
+    let (whole, support) = (whole["id"].as_str().unwrap().to_string(), support["id"].as_str().unwrap().to_string());
+
+    let text = refusal(&u, "root", "POST", "subscriptions/quote", Some(json!({ "subscriptions": [support], "kind": "change" })), "validation_failed").await;
+    assert!(text.contains("choose the whole bundle"), "{text}");
+    // 73 дня до конца; ещё две станции, новый док и поддержка на новые места.
+    let (more, line) = about(&u, &whole, "change", json!("2027-10-20")).await;
+    let path = format!("quotes/{more}/calculate");
+    let id = line["id"].as_str().unwrap();
+    let grown = u.ok("root", "POST", &path, Some(json!({ "lines": [{ "id": id, "quantity": 4 }, s.part(id, "Dock")] }))).await;
+    assert_eq!(tree(&u, &grown).await, ["Station 4.0 x 1000.0 = 400.0", "- Support 4.0 x 100.0 = 40.0", "- Dock 1.0 x 80.0 = 80.0"]);
+    assert_eq!(grown["quote"]["configuration_problems"], 0);
+    let part = grown["lines"][1]["id"].clone();
+    u.refused("root", "POST", &path, Some(json!({ "delete": [part] })), "validation_failed").await;
+    // Прямая строка о компоненте мимо бандла.
+    let alone = json!({ "quote_id": new_quote(&u, &s.deal, false).await, "subscription_id": support, "pricebook_entry_id": s.entries["Support"], "quantity": 1 });
+    assert_eq!(u.refused("root", "POST", "records/quote_line", Some(alone), "validation_failed").await, "subscription_id");
+    // Станция и поддержка остаются, но от поддержки половины мест отказались.
+    accept_with(&u, &more, json!([])).await;
+    assert_eq!((state(&u, &whole).await, state(&u, &support).await), ("Active 4.0 x 1000.0 v2".into(), "Active 4.0 x 100.0 v2".into()));
+    let (fewer, line) = about(&u, &whole, "change", json!("2027-10-20")).await;
+    let part = u.ok("root", "GET", &format!("quotes/{fewer}/lines"), None).await["lines"][1]["id"].clone();
+    let body = json!({ "lines": [{ "id": part, "component_quantity": 0 }, { "id": line["id"], "quantity": 4 }] });
+    let dropped = u.ok("root", "POST", &format!("quotes/{fewer}/calculate"), Some(body)).await;
+    assert_eq!((change(&dropped["lines"][1]), change(&dropped["lines"][0])), ("Cancellation: 0.0 x 100.0 = -80.0".into(), "No change: 4.0 x 1000.0 = 0.0".into()));
+
+    // Продление — новое дерево.
+    let (renewal, _) = about(&u, &whole, "renew", Value::Null).await;
+    let shown = u.ok("root", "GET", &format!("quotes/{renewal}/lines"), None).await;
+    assert_eq!((tree(&u, &shown).await, &shown["lines"][1]["start_date"]), (vec!["Station 4.0 x 1000.0 = 4000.0".into(), "- Support 4.0 x 100.0 = 400.0".into()], &json!("2028-01-01")));
+    accept_with(&u, &renewal, json!([])).await;
+    let next = subscription_with(&u, "renewed_from_id", &json!(whole)).await;
+    assert_eq!(subscription_with(&u, "renewed_from_id", &json!(support)).await["parent_subscription_id"], next["id"]);
+    // Отмена — всё сразу: 73 дня из 365.
+    let (cancel, _) = about(&u, &whole, "cancel", json!("2027-10-20")).await;
+    let all = u.ok("root", "GET", &format!("quotes/{cancel}/lines"), None).await;
+    assert_eq!(tree(&u, &all).await, ["Station 0.0 x 1000.0 = -800.0", "- Support 0.0 x 100.0 = -80.0"]);
+    accept_with(&u, &cancel, json!([])).await;
+    assert_eq!(state(&u, &support).await, "Cancelled 0.0 x 100.0 v3");
+}
+
+/// Импорт, пачка и триггер складывают бандл так же, как экран; прав на состав для этого не нужно.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_bundle_is_the_same_on_every_path(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let lines = async || u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    let bundle = json!({ "quote_id": quote, "pricebook_entry_id": s.entries["Station"], "quantity": 2 });
+    let made = u.ok("root", "POST", "records/quote_line/batch", Some(json!({ "records": [bundle, bundle] }))).await;
+    let id = made["results"][0]["id"].as_str().unwrap().to_string();
+    let one = ["Station 2.0 x 1000.0 = 2000.0", "- Keyboard 2.0 x 0.0 = 0.0", "- Support 2.0 x 100.0 = 200.0"];
+    assert_eq!(tree(&u, &lines().await).await, [one, one].concat());
+    // Компонент отдельной записью; количество от запроса — его собственное.
+    let part = json!({ "quote_id": quote, "parent_line_id": id, "bundle_component_id": s.parts["Screen"],
+                       "pricebook_entry_id": s.entries["M24"], "component_quantity": 3 });
+    let part = u.ok("root", "POST", "records/quote_line", Some(part)).await["id"].as_str().unwrap().to_string();
+    let other = u.ok("root", "GET", &format!("records/quote_line/{part}"), None).await;
+    assert_eq!((&other["quantity"], &other["root_line_id"], &other["quantity_rule"]), (&json!(6.0), &json!(id), &json!("Per bundle")));
+    // Чужая квота и чужая строка родителем не станут.
+    let second = new_quote(&u, &s.deal, false).await;
+    let stray = json!({ "quote_id": second, "parent_line_id": id, "bundle_component_id": s.parts["Dock"] });
+    let (status, answer) = u.call("root", "POST", "records/quote_line", Some(stray)).await;
+    assert_eq!((status.as_u16(), &answer["error"]["field"]), (400, &json!("parent_line_id")), "{answer}");
+    // Массовая правка двух бандлов: у каждого своё дерево.
+    let ids: Vec<Value> = made["results"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect();
+    let body = json!({ "records": [{ "id": ids[0], "quantity": 1 }, { "id": ids[1], "quantity": 5 }] });
+    u.ok("root", "POST", "records/quote_line/batch", Some(body)).await;
+    assert_eq!(tree(&u, &lines().await).await, [
+        "Station 1.0 x 1000.0 = 1000.0", "- Keyboard 1.0 x 0.0 = 0.0", "- Support 1.0 x 100.0 = 100.0", "- M24 3.0 x 200.0 = 600.0",
+        "Station 5.0 x 1000.0 = 5000.0", "- Keyboard 5.0 x 0.0 = 0.0", "- Support 5.0 x 100.0 = 500.0",
+    ]);
+}
+
+/// Большая квота: тысяча строк деревьями считается за секунды, а не за минуты.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_quote_of_many_bundles_is_counted_quickly(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let path = format!("quotes/{quote}/calculate");
+    let started = std::time::Instant::now();
+    let made = u.ok("root", "POST", &path, Some(json!({ "lines": vec![s.line("Station", 1); 330] }))).await;
+    let added = started.elapsed();
+    assert_eq!(made["lines"].as_array().unwrap().len(), 990);
+    let started = std::time::Instant::now();
+    let changed = json!({ "lines": [{ "id": made["line_ids"][0], "quantity": 7 }], "preview": true });
+    let answer = u.ok("root", "POST", &path, Some(changed)).await;
+    let edited = started.elapsed();
+    assert_eq!(answer["lines"][2]["quantity"], 7.0);
+    println!("added in {added:?}, edited in {edited:?}");
+    assert!(added.as_secs() < 60 && edited.as_secs() < 10, "added in {added:?}, edited in {edited:?}");
+}
+
+/// Бандл продаёт и тот, кому состав и место в бандле закрыты; самого состава он не видит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_bundle_is_sold_without_rights_to_its_catalog(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let s = station(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let all = json!({ "read": true, "create": true, "edit": true, "delete": true });
+    let rights = json!({ "opportunity": all, "quote": all, "quote_line": all,
+        "product": { "read": true }, "pricebook": { "read": true }, "pricebook_entry": { "read": true } });
+    let role = u.give_role("dana", "Clerk", rights).await;
+    let path = format!("quotes/{quote}/calculate");
+    let body = json!({ "lines": [s.line("Station", 2)] });
+    let answer = u.ok("dana", "POST", &path, Some(body.clone())).await;
+    assert_eq!((answer["lines"].as_array().unwrap().len(), &answer["bundles"]), (3, &json!({})));
+    let component = &s.parts["Screen"];
+    u.refused("dana", "GET", &format!("bundle-components/{component}/attributes"), None, "forbidden").await;
+    // Закрыты и сами поля дерева.
+    let fields = json!({ "fields": { "quote_line": { "parent_line_id": "none", "root_line_id": "none", "bundle_component_id": "none",
+        "component_quantity": "none", "bundle_error": "none" } } });
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(fields)).await;
+    let answer = u.ok("dana", "POST", &path, Some(body)).await;
+    assert_eq!(answer["lines"].as_array().unwrap().len(), 6);
+    assert!(!answer.to_string().contains("choose at least") && answer["lines"][1].get("parent_line_id").is_none(), "{answer}");
+    let top = answer["line_ids"][0].as_str().unwrap();
+    let shown = u.ok("dana", "PATCH", &format!("records/quote_line/{top}"), Some(json!({ "quantity": 4 }))).await;
+    assert!(!shown.to_string().contains("choose at least"), "{shown}");
+    let lines = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    assert_eq!(tree(&u, &lines).await[3..], ["Station 4.0 x 1000.0 = 4000.0", "- Keyboard 4.0 x 0.0 = 0.0", "- Support 4.0 x 100.0 = 400.0"]);
 }

@@ -129,11 +129,12 @@ pub async fn leave_behind(conn: &mut PgConnection, current: &Value, body: &mut V
     let entry = body.get("pricebook_entry_id").and_then(Value::as_str).filter(|entry| current["pricebook_entry_id"] != *entry);
     let Some(entry) = entry.map(str::to_string) else { return Ok(None) };
     let closed: Vec<String> = sqlx::query_scalar(
-        "SELECT a.code FROM crm.pricebook_entry e CROSS JOIN LATERAL crm.product_attributes(e.product_id) a
+        "SELECT a.code FROM crm.pricebook_entry e CROSS JOIN LATERAL crm.product_attributes(e.product_id, $3) a
           WHERE e.id = $1 AND e.product_id::text IS DISTINCT FROM $2 AND (a.read_only OR a.hidden)",
     )
     .bind(&entry)
     .bind(current["product_id"].as_str())
+    .bind(current["bundle_component_id"].as_str())
     .fetch_all(conn)
     .await?;
     if closed.is_empty() {
@@ -216,6 +217,8 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
              SELECT (i ->> 'n')::int AS n, t, c.id AS origin, c.attributes AS copied, i ->> 'cleared' AS cleared, i -> 'values' AS v, nullif(i -> 'sent', 'null') AS sent,
                     CASE WHEN i -> 'values' ? 'pricebook_entry_id' THEN i -> 'values' ->> 'pricebook_entry_id'
                          ELSE t.pricebook_entry_id END AS entry,
+                    -- Место в бандле не меняется, поэтому у сохранённой строки оно своё.
+                    coalesce(t.bundle_component_id, i -> 'values' ->> 'bundle_component_id', '') AS component,
                     CASE WHEN i -> 'values' ? 'subscription_id' THEN i -> 'values' ->> 'subscription_id'
                          ELSE t.subscription_id END AS subscription,
                     coalesce(CASE WHEN pg_input_is_valid(i -> 'values' ->> 'is_renewal', 'boolean')
@@ -225,15 +228,16 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
                FROM jsonb_array_elements($1::jsonb) i LEFT JOIN crm.quote_line t ON t.id = i ->> 'id'
                     LEFT JOIN crm.quote_line c ON c.id = i ->> 'copy_of'),
          products AS MATERIALIZED (
-             SELECT p.id, (SELECT coalesce(jsonb_agg(a ORDER BY a.sort_order), '[]') FROM crm.product_attributes(p.id) a) AS list
-               FROM (SELECT DISTINCT e.product_id AS id FROM x JOIN crm.pricebook_entry e ON e.id = x.entry) p)
+             SELECT p.id, p.component,
+                    (SELECT coalesce(jsonb_agg(a ORDER BY a.sort_order), '[]') FROM crm.product_attributes(p.id, p.component) a) AS list
+               FROM (SELECT DISTINCT e.product_id AS id, x.component FROM x JOIN crm.pricebook_entry e ON e.id = x.entry) p)
          SELECT x.n, s.attributes,
                 CASE WHEN x.quantity = 0 OR (b.id IS NOT NULL AND NOT x.renewal AND s.attributes = b.attributes)
                      THEN '{}' ELSE s.missing END,
                 s.wrong, s.message
            FROM x
            JOIN crm.pricebook_entry e ON e.id = x.entry
-           JOIN products p ON p.id = e.product_id
+           JOIN products p ON p.id = e.product_id AND p.component = x.component
            LEFT JOIN crm.subscription b ON b.id = x.subscription
           CROSS JOIN LATERAL (SELECT CASE WHEN (x.t).id IS NOT NULL THEN (x.t).attributes ELSE coalesce(x.copied, b.attributes, '{}') END) AS o (old)
           CROSS JOIN LATERAL crm.settle_attributes(
@@ -263,17 +267,23 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
     Ok(settled)
 }
 
-/// Атрибуты продуктов, которые выбирают в строке: `{Id продукта: […]}`.
-pub async fn classes(conn: &mut PgConnection, products: &[&str]) -> Result<Value, ApiError> {
+/// Атрибуты продуктов, которые выбирают в строке: `{Id продукта: […]}`. У позиции бандла со своими исключениями — отдельный
+/// набор, `{"Id продукта:Id позиции": […]}`. `lines` — продукт и позиция каждой строки.
+pub async fn classes(conn: &mut PgConnection, lines: &[(&str, Option<&str>)]) -> Result<Value, ApiError> {
+    let (products, components): (Vec<&str>, Vec<Option<&str>>) = lines.iter().copied().unzip();
     Ok(sqlx::query_scalar(
         "SELECT coalesce(jsonb_object_agg(y.id, y.list), '{}')
-           FROM (SELECT p.id, jsonb_agg(jsonb_build_object(
+           FROM (SELECT concat_ws(':', p.id, p.component) AS id, jsonb_agg(jsonb_build_object(
                             'code', a.code, 'label', a.label, 'type', a.type, 'values', a.options, 'default', a.default_value,
                             'required', a.required, 'read_only', a.read_only) ORDER BY a.sort_order) AS list
-                   FROM (SELECT DISTINCT unnest($1::text[])) AS p (id) CROSS JOIN LATERAL crm.product_attributes(p.id) a
-                  WHERE NOT a.hidden GROUP BY p.id) y",
+                   FROM (SELECT DISTINCT u.id, c.id::text AS component
+                           FROM unnest($1::text[], $2::text[]) AS u (id, component)
+                           LEFT JOIN crm.bundle_component c ON c.id = u.component AND c.attribute_overrides <> '{}') p
+                  CROSS JOIN LATERAL crm.product_attributes(p.id, p.component) a
+                  WHERE NOT a.hidden GROUP BY p.id, p.component) y",
     )
     .bind(products)
+    .bind(components)
     .fetch_one(conn)
     .await?)
 }
@@ -294,6 +304,35 @@ pub async fn of_product(State(state): State<AppState>, user: CurrentUser, Path(i
                     'class', jsonb_build_object('values', a.class_options, 'default', a.class_default, 'required', a.class_required,
                                                 'read_only', a.class_read_only, 'hidden', a.class_hidden)) ORDER BY a.sort_order), '[]')
            FROM crm.product_attributes($1) a",
+    )
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(Json(json!({ "attributes": list })))
+}
+
+/// `GET /api/bundle-components/{id}/attributes` — то же для позиции бандла; под `class` — что задал её продукт, а у позиции
+/// «любой продукт класса» — сам класс.
+pub async fn of_component(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    const OBJECT: &str = "bundle_component";
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let component = load_object(&mut tx, OBJECT).await?;
+    require_record(&mut tx, &access, &component, &id, Action::Read, false).await?;
+    if access.field_hidden(OBJECT, "attribute_overrides") {
+        return Err(ApiError::forbidden("your roles do not allow you to see the attributes of bundle components"));
+    }
+    let list: Value = sqlx::query_scalar(
+        "SELECT coalesce(jsonb_agg(jsonb_build_object(
+                    'code', a.code, 'label', a.label, 'type', a.type, 'values', a.options, 'default', a.default_value,
+                    'required', a.required, 'read_only', a.read_only, 'hidden', a.hidden,
+                    'class', jsonb_build_object('values', b.options, 'default', b.default_value, 'required', b.required,
+                                                'read_only', b.read_only, 'hidden', b.hidden)) ORDER BY a.sort_order), '[]')
+           FROM crm.bundle_component c LEFT JOIN crm.product p ON p.id = c.component_id
+          CROSS JOIN LATERAL (SELECT coalesce(c.component_class_id, p.product_class_id), coalesce(p.attribute_overrides, '{}')) AS k (class, own)
+          CROSS JOIN LATERAL crm.class_attributes(k.class, crm.merge_overrides(k.own, c.attribute_overrides)) a
+           JOIN LATERAL crm.class_attributes(k.class, k.own) b ON b.code = a.code
+          WHERE c.id = $1",
     )
     .bind(&id)
     .fetch_one(&mut *tx)

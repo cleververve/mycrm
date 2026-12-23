@@ -26,7 +26,7 @@ use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
-use crate::{AppState, approvals, begin_as, quotes, views};
+use crate::{AppState, approvals, begin_as, bundles, quotes, views};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
@@ -391,8 +391,10 @@ pub async fn undelete_record(
     if obj.name == quotes::LINE_OBJECT
         && let Some(quote) = record["quote_id"].as_str()
     {
+        // Бандл, пока компонент лежал в корзине, мог измениться.
+        let (_, mut refused) = bundles::settle(conn, &[quote.to_string()]).await?;
         // Вернувшаяся строка снова в счёт порогов — и у неё, и у остальных.
-        let refused = quotes::settle(conn, run, &[quote.to_string()], &[], false).await?;
+        refused.extend(quotes::settle(conn, run, &[quote.to_string()], &[], false).await?);
         if let Some(error) = refused.into_values().next() {
             return Err(access.without_hidden_fields(&obj.name, error));
         }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { ApiError, type RecordData } from '../api';
-import { calculatedLines, describeChange, draftError, isTemporary, isUncertain, lineDraft, linesRequest, money, newLine, rebase, surprising, type LineDraft } from './quoteLines';
+import { adoptComponents, calculatedLines, describeChange, draftError, isTemporary, isUncertain, lineDraft, linesRequest, money, newLine, preferredEntry, rebase, surprising, withoutLine, type LineDraft } from './quoteLines';
 
 const record = (id: string, more: Partial<RecordData> = {}): RecordData => ({
   id, name: id, pricebook_entry_id: 'E1', quantity: 2, term: null, discount_percent: 5, discount_amount: null, ...more,
@@ -108,5 +108,72 @@ describe('quote lines', () => {
 
   it('shows money with at least two decimals and nothing for no value', () => {
     expect([money(1234.5, 'EUR'), money('49.45'), money(0.333333), money(null)]).toEqual(['1,234.50 EUR', '49.45', '0.333333', '']);
+  });
+});
+
+describe('bundles', () => {
+  const entry = (id: string, selling_model: string, billing_period: string | null) => ({ id, selling_model, billing_period, unit_price: 1 });
+  const component = (id: string, more: object = {}) => ({
+    id, group_id: null, name: id, product_id: null, quantity: 1, quantity_rule: 'Per bundle', is_quantity_editable: true, min_quantity: null,
+    max_quantity: null, is_required: false, is_default: false, is_included: false, products: [], ...more,
+  });
+  const screen = { id: 'P2', name: 'Screen', entries: [], is_bundle: false };
+  const bundles = { P1: { name: 'Station', groups: [], components: [component('C1', { products: [screen] })] } };
+  const answer = (lines: RecordData[], line_ids: string[]) => ({ quote: null, lines, pricing: {}, withdrawn: [], line_ids, bundles });
+  const part = (id: string, parent: string, more: Partial<RecordData> = {}) =>
+    record(id, { pricebook_entry_id: 'E2', product_id: 'P2', parent_line_id: parent, bundle_component_id: 'C1', component_quantity: 2, discount_percent: null, term: 1, ...more });
+  let next = 0;
+  const key = () => `auto-${(next += 1)}`;
+
+  it('turns the components added by the server into lines of the new bundle', () => {
+    next = 0;
+    const drafts = [newLine('new-1', 'E1', 'Station'), newLine('new-2', 'E3', 'Desk')];
+    const lines = [record('X1'), part('X2', 'X1'), part('X3', 'X2'), record('X4')];
+    const adopted = adoptComponents(drafts, answer(lines, ['X1', 'X4']), ['new-1', 'new-2'], key)!;
+    expect(adopted.drafts.map((d) => [d.key, d.parentKey, d.entryName, d.componentQuantity, d.listed])).toEqual([
+      ['new-1', null, 'Station', '', true], ['auto-1', 'new-1', 'Screen', '2', true], ['auto-2', 'auto-1', 'Screen', '2', false], ['new-2', null, 'Desk', '', false],
+    ]);
+    expect(calculatedLines(adopted.answer, adopted.keys).get('auto-2')?.id).toBe('X3');
+    // Второй раз добавлять нечего.
+    expect(adoptComponents(adopted.drafts, adopted.answer, adopted.keys, key)).toBeNull();
+    // Срока и дат в запросе нет: они от бандла. Убранный компонент сервер назад не вернёт.
+    expect(linesRequest(adopted.drafts, [], false)?.body.lines).toEqual([
+      { key: 'new-1', defaults: false, pricebook_entry_id: 'E1', quantity: '1' },
+      { key: 'auto-1', defaults: false, parent: 'new-1', bundle_component_id: 'C1', pricebook_entry_id: 'E2', component_quantity: '2' },
+      { parent: 'auto-1', bundle_component_id: 'C1', pricebook_entry_id: 'E2', component_quantity: '2' },
+      { pricebook_entry_id: 'E3', quantity: '1' },
+    ]);
+    expect(linesRequest(withoutLine(adopted.drafts, 'auto-1'), [], false)?.body.lines?.[0]).toEqual({ defaults: false, pricebook_entry_id: 'E1', quantity: '1' });
+  });
+
+  it('leaves alone what somebody else added to a saved bundle', () => {
+    const drafts = [lineDraft(record('L1'), names)];
+    expect(adoptComponents(drafts, answer([record('L1'), part('X2', 'L1')], ['L1']), ['L1'], key)).toBeNull();
+  });
+
+  it('sends the quantity of a component and checks that one', () => {
+    const loaded = [lineDraft(record('L1'), names), lineDraft(part('L2', 'L1'), names)];
+    const changed = { ...loaded[1]!, componentQuantity: '3', quantity: 'x' };
+    expect(linesRequest([loaded[0]!, changed], loaded, false)?.body.lines).toEqual([{ id: 'L2', component_quantity: '3' }]);
+    expect([draftError(changed), draftError({ ...changed, componentQuantity: '0' }) === null, draftError({ ...changed, componentQuantity: '0', amendment: true })]).toEqual([null, false, null]);
+    expect(linesRequest(withoutLine(loaded, 'L1'), loaded, false)?.body.delete).toEqual(['L1', 'L2']);
+  });
+
+  it('keeps a bundle together when the lines changed on the server', () => {
+    const at = (id: string, fields: Partial<LineDraft> = {}): LineDraft => ({ ...newLine(id, 'E1', 'Station'), id, term: '1', ...fields });
+    const own = (k: string, parentKey: string, fields: Partial<LineDraft> = {}): LineDraft => ({ ...newLine(k, 'E2', 'Screen'), parentKey, componentId: 'C1', componentQuantity: '2', ...fields });
+    const loaded = [at('L1'), at('L2'), { ...own('L3', 'L2'), id: 'L3' }];
+    const drafts = [at('L1'), own('new-1', 'L1'), at('L2'), { ...own('L3', 'L2'), id: 'L3', componentQuantity: '4' }, own('new-2', 'L2'), newLine('new-3', 'E1', 'Station'), own('new-4', 'new-3'), own('new-5', 'new-3', { componentQuantity: '9' })];
+    // L1 удалили; новый бандл дошёл с прошлым Save, а последний его компонент — нет.
+    const fresh = [at('L2'), { ...own('L3', 'L2'), id: 'L3', quantity: '6' }, at('L7'), { ...own('L8', 'L7'), id: 'L8' }];
+    const { drafts: next, lost } = rebase(drafts, loaded, fresh, true);
+    expect(next.map((l) => [l.key, l.parentKey, l.componentQuantity])).toEqual([['L2', null, ''], ['L3', 'L2', '4'], ['new-2', 'L2', '2'], ['L7', null, ''], ['L8', 'L7', '2'], ['new-5', 'L7', '9']]);
+    expect(lost).toEqual(['Screen']);
+  });
+
+  it('takes the price the server would take', () => {
+    const bundle = record('L1', { selling_model: 'Term', billing_period: 'Year' });
+    const [year, month, once, ever] = [entry('y', 'Term', 'Year'), entry('m', 'Term', 'Month'), entry('o', 'One-time', null), entry('e', 'Evergreen', 'Month')];
+    expect([[ever, once, month, year], [ever, once, month], [ever, once], [ever], []].map((list) => preferredEntry(list, bundle)?.id)).toEqual(['y', 'm', 'o', 'e', undefined]);
   });
 });

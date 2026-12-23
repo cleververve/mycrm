@@ -46,6 +46,11 @@ description: Куда и как встраивать новую функцию m
   записывается «какое поле использовано», пишется `attributes`, а не `attr.<code>`. На клиенте список полей для выбора
   берётся из `relatedFields`: он добавляет `describe.attributes`. Системное сохранение от пользовательского отличает
   `Run::is_system`, а не `Options.user`: у одиночной правки он пуст.
+- Бандлы (MC-35, `docs/bundles.md`): компоненты новой строки добавляет `bundles::expand` вложенной пачкой, их количество и
+  даты после любой правки выравнивает `crm.settle_bundles` (мимо триггеров) — оба из `Attempt::settle`, до `quotes::settle`.
+  Место в бандле проверяет `crm.settle_component`, полноту состава — `crm.bundle_problem`. Копию или квоту из готовых строк
+  пишут `bundles::save_tree` с `Expand::Nothing`: иначе состав добавится второй раз. Последняя версия `crm.tg_quote_line`,
+  `crm.accept_quote`, `crm.product_attributes`, `crm.tg_before_delete` — в 0051. Удаление и возврат дерева ведёт корзина базы (`tg_quote_line_bin`).
 
 ## Права: обязательный минимум (подробно — `access.md` рядом)
 

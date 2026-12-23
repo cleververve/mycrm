@@ -1,7 +1,7 @@
 //! Подписки (MC-32, контракт — `docs/subscriptions.md`): квота на их изменение, отмену или продление и история.
 //! Создаёт и меняет подписки принятая квота (`crm.accept_quote`), цены её строк считает [`crate::quotes`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -13,6 +13,7 @@ use sqlx::AssertSqlSafe;
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
+use crate::bundles::{self, Expand, Node};
 use crate::error::{ApiError, ApiJson};
 use crate::filter::is_date;
 use crate::meta::load_object;
@@ -62,6 +63,12 @@ struct Bought {
     /// Продление на тот же срок: целое число периодов либо дата конца.
     term: Option<i64>,
     until: Option<String>,
+    /// Подписка-бандл, частью которой она стоит, и её количество в нём.
+    parent_id: Option<String>,
+    component_quantity: Option<String>,
+    bundle_component_id: Option<String>,
+    /// С какого дня её ещё можно менять.
+    changed_on: Option<String>,
 }
 
 /// `POST /api/subscriptions/quote` — квота со строками о выбранных подписках. Изменение начинается со строк «без
@@ -82,11 +89,28 @@ pub async fn quote(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     access.require(SUBSCRIPTION_OBJECT, Action::Read)?;
+    // Бандл меняют целиком: к выбранному добавляются его компоненты, кроме отменённых раньше.
+    let whole: Vec<String> = sqlx::query_scalar(
+        "WITH RECURSIVE tree AS (
+             SELECT id FROM crm.subscription WHERE id = ANY ($1)
+             UNION
+             SELECT s.id FROM tree JOIN crm.subscription s ON s.parent_subscription_id = tree.id
+              WHERE NOT s.is_deleted AND s.status = 'Active')
+         SELECT id::text FROM tree",
+    )
+    .bind(ids.iter().copied().collect::<Vec<_>>())
+    .fetch_all(&mut *tx)
+    .await?;
+    if whole.len() > MAX_LINES {
+        return Err(invalid(format!("these subscriptions have more than {MAX_LINES} parts: choose fewer"), "subscriptions"));
+    }
     let sql = format!(
         "SELECT t.id::text, t.name, t.account_id::text, a.name AS account_name, t.quantity::text, t.discount_percent::text,
                 t.discount_amount::text, coalesce(n.id, e.id)::text AS entry_id, e.pricebook_id::text,
                 CASE WHEN p.periods = trunc(p.periods) THEN p.periods::bigint END AS term,
-                (coalesce($2::date, t.end_date + 1) + (t.end_date - t.start_date))::text AS until
+                (coalesce($2::date, t.end_date + 1) + (t.end_date - t.start_date))::text AS until,
+                t.parent_subscription_id::text AS parent_id, t.component_quantity::text, t.bundle_component_id::text,
+                greatest(t.changed_on, crm.local_date(now()))::text AS changed_on
            FROM crm.subscription t
            JOIN crm.account a ON a.id = t.account_id
            LEFT JOIN crm.pricebook_entry e ON e.id = t.pricebook_entry_id
@@ -101,12 +125,20 @@ pub async fn quote(
     );
     let bought: Vec<Bought> = sqlx::query_as(AssertSqlSafe(sql))
         .persistent(false)
-        .bind(ids.iter().copied().collect::<Vec<_>>())
+        .bind(&whole)
         .bind(&body.start_date)
         .fetch_all(&mut *tx)
         .await?;
     if let Some(lost) = ids.iter().find(|id| !bought.iter().any(|b| b.id == **id)) {
         return Err(ApiError::not_found(format!("subscription \"{lost}\" not found")));
+    }
+    if let Some(part) = bought.iter().find(|b| b.parent_id.as_ref().is_some_and(|id| !whole.contains(id))) {
+        let name: Option<String> = sqlx::query_scalar("SELECT name FROM crm.subscription WHERE id = $1")
+            .bind(&part.parent_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let text = format!("subscription {} is a part of {}: choose the whole bundle", part.name, name.unwrap_or_default());
+        return Err(invalid(text, "subscriptions"));
     }
     let first = &bought[0];
     if let Some(other) = bought.iter().find(|b| b.account_id != first.account_id) {
@@ -167,33 +199,55 @@ pub async fn quote(
     let options = Options { given: &["account_id", "pricebook_id"], ..own };
     let made = batch::save(&mut tx, &mut run, &quote_object, &options, &[Entry { id: None, body: header }]).await?;
     let quote = quotes::first_error(made).map_err(|(_, error)| error)?.swap_remove(0);
-    let lines: Vec<Entry> = bought
+    let places: HashMap<&str, usize> = bought.iter().enumerate().map(|(n, b)| (b.id.as_str(), n)).collect();
+    let above = |n: usize| bought[n].parent_id.as_deref().and_then(|id| places.get(id).copied());
+    // Без даты всё дерево меняют с одного дня: самого позднего, с которого это можно для каждой его части.
+    let mut from: HashMap<usize, &str> = HashMap::new();
+    for (n, part) in bought.iter().enumerate() {
+        let mut top = n;
+        while let Some(parent) = above(top) {
+            top = parent;
+        }
+        let day = part.changed_on.as_deref().unwrap_or_default();
+        from.entry(top).and_modify(|latest| *latest = day.max(latest)).or_insert(day);
+    }
+    let nodes: Vec<Node> = bought
         .iter()
-        .map(|b| {
+        .enumerate()
+        .map(|(n, b)| {
+            let parent = above(n);
             let mut line = Map::new();
             let mut set = |name: &str, value: Value| line.insert(name.to_string(), value);
             set("quote_id", json!(quote));
             set("subscription_id", json!(b.id));
             set("pricebook_entry_id", json!(b.entry_id));
             set("is_renewal", json!(body.kind == Kind::Renew));
-            set("quantity", if body.kind == Kind::Cancel { json!("0") } else { json!(b.quantity) });
             set("discount_percent", json!(b.discount_percent));
             set("discount_amount", json!(b.discount_amount));
-            set("start_date", json!(body.start_date));
-            if body.kind == Kind::Renew {
-                match b.term {
-                    Some(term) => set("term", json!(term)),
-                    None => set("end_date", json!(b.until)),
-                };
+            if parent.is_some() {
+                // Количество и даты — от бандла: отменили его — отменится и компонент.
+                set(bundles::COMPONENT, json!(b.bundle_component_id));
+                set(bundles::QUANTITY, json!(b.component_quantity));
+            } else {
+                set("quantity", if body.kind == Kind::Cancel { json!("0") } else { json!(b.quantity) });
+                let start = body.start_date.as_deref().or_else(|| from.get(&n).copied().filter(|_| body.kind != Kind::Renew));
+                set("start_date", json!(start));
+                if body.kind == Kind::Renew {
+                    match b.term {
+                        Some(term) => set("term", json!(term)),
+                        None => set("end_date", json!(b.until)),
+                    };
+                }
             }
-            Entry { id: None, body: Value::Object(line) }
+            Node { entry: Entry { id: None, body: Value::Object(line) }, parent, listed: None }
         })
         .collect();
     // Чьи это значения, решила сама подписка, а не пользователь: закрытые ему поля заполняются тоже.
-    let options = Options { given: &quotes::PRICED_BY, ..own };
-    let made = batch::save(&mut tx, &mut run, &line_object, &options, &lines).await?;
-    quotes::first_error(made).map_err(|(index, error)| {
-        let name = bought.get(index).map_or("", |b| b.name.as_str());
+    let mut given = quotes::PRICED_BY.to_vec();
+    given.extend([bundles::PARENT, bundles::COMPONENT]);
+    let options = Options { given: &given, expand: Expand::Nothing, ..own };
+    bundles::save_tree(&mut tx, &mut run, &line_object, &options, nodes).await.map_err(|(index, error)| {
+        let name = index.and_then(|n| bought.get(n)).map_or("", |b| b.name.as_str());
         ApiError { message: format!("subscription {name}: {}", error.message), ..error }
     })?;
     tx.commit().await?;

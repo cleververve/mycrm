@@ -78,7 +78,7 @@
 
 Ответ — как у `GET /api/quotes/{id}/lines`, плюс `line_ids`:
 
-- `quote` — шапка с `total`; `lines` — строки по `sort_order`;
+- `quote` — шапка с `total`; `lines` — строки по `sort_order`, за бандлом — его компоненты;
 - `pricing` — `{Id строки: [{"label", "before", "after"}, …]}`, числа текстом. Кому закрыто хоть одно из полей
   `list_price`, `contracted_price`, `unit_price`, `discount_percent`, `discount_amount`, тому он пуст;
 - `withdrawn` — Id строк, чья цена прайс-листа выключена или удалена;
@@ -117,7 +117,7 @@
 | Only draft quotes can be changed — строки квоты не в `Draft` нельзя создать, изменить, удалить, вернуть из корзины | Quote Line | включено |
 | A sent quote cannot return to draft | Quote | выключено |
 | A quote that needs approval cannot be sent (MC-33) | Quote | включено; без процессов согласования молчит |
-| An incomplete quote cannot be sent (MC-34) — в строке не заполнен обязательный атрибут | Quote | включено |
+| An incomplete quote cannot be sent (MC-34) — в строке не заполнен обязательный атрибут или неполон состав бандла (MC-35) | Quote | включено |
 
 Администратор меняет их, выключает и добавляет свои. Условия «запись удаляется» и «возвращается из корзины» — `docs/validation-rules.md`.
 
@@ -127,6 +127,11 @@
 
 Что выбрано в строке (память, цвет, регион), лежит в её поле `attributes`; ответ расчёта называет атрибуты продуктов в
 `classes`. Контракт — `docs/attributes.md`.
+
+## Бандлы
+
+Продукт с составом в квоте — дерево строк: сервер сам добавляет компоненты, ведёт их количество и даты. Ключи `key`, `parent`
+и `defaults` в запросе расчёта, `keys` и `bundles` в ответе — `docs/bundles.md`.
 
 ## Права
 

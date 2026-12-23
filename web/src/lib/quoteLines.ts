@@ -1,7 +1,7 @@
 // Строки квоты в редакторе: чистая логика, без React и без сети (docs/quotes.md).
 
 import { ApiError } from '../api';
-import type { CalculateRequest, NameMap, QuoteCalculation, RecordData } from '../api';
+import type { CalculateRequest, NameMap, OfferedComponent, OfferedEntry, OfferedProduct, QuoteCalculation, RecordData } from '../api';
 import { attributeChanges, attributeDraft, rebaseAttributes, sameAttribute, type AttributeDraft } from './attributes';
 
 export const QUOTE_OBJECT = 'quote';
@@ -30,6 +30,15 @@ export interface LineDraft {
   discountKind: DiscountKind;
   /** Значения атрибутов по коду; у новой строки — только те, которых коснулся пользователь. */
   attributes: AttributeDraft;
+  /** Ключ строки-бандла, если эта строка — её компонент. */
+  parentKey: string | null;
+  /** Позиция состава, которую занимает компонент. */
+  componentId: string | null;
+  productId: string;
+  /** Количество компонента по его правилу; `quantity` такой строки считает сервер. */
+  componentQuantity: string;
+  /** Компоненты новой строки уже перечислены на экране: своих сервер не добавит. */
+  listed: boolean;
 }
 
 /** Виды строки, которая меняет купленную подписку; продление — уже новая. */
@@ -56,6 +65,11 @@ export function lineDraft(line: RecordData, names: NameMap): LineDraft {
     discount: amount === '' ? text(line.discount_percent) : amount,
     discountKind: amount === '' ? 'percent' : 'amount',
     attributes: attributeDraft(line.attributes),
+    parentKey: text(line.parent_line_id) || null,
+    componentId: text(line.bundle_component_id) || null,
+    productId: text(line.product_id),
+    componentQuantity: text(line.component_quantity),
+    listed: false,
   };
 }
 
@@ -74,6 +88,11 @@ export function newLine(key: string, entryId: string, entryName: string): LineDr
     discount: '',
     discountKind: 'percent',
     attributes: {},
+    parentKey: null,
+    componentId: null,
+    productId: '',
+    componentQuantity: '',
+    listed: false,
   };
 }
 
@@ -88,7 +107,7 @@ const DECIMAL = /^(\d+(\.\d{0,2})?|\.\d{1,2})$/;
  * пользователю первый день: чего он не видит, того с него и не спрашивают.
  */
 export function draftError(draft: LineDraft, startShown = true): string | null {
-  const quantity = number(draft.quantity);
+  const quantity = number(draft.parentKey === null ? draft.quantity : draft.componentQuantity);
   if (quantity === null) return 'Enter the quantity';
   if (!DECIMAL.test(quantity) || (Number(quantity) === 0 && !draft.amendment) || Number(quantity) >= 1e10) {
     return draft.amendment
@@ -116,7 +135,7 @@ function values(draft: LineDraft): Values {
   const byEnd = draft.termKind === 'end';
   return {
     pricebook_entry_id: draft.entryId,
-    quantity: number(draft.quantity),
+    ...(draft.parentKey === null ? { quantity: number(draft.quantity) } : { component_quantity: number(draft.componentQuantity) }),
     start_date: draft.start || null,
     // Конец изменения подписки — всегда её конец.
     term: draft.amendment || byEnd ? null : number(draft.term),
@@ -169,14 +188,20 @@ const sameDiscount = (a: LineDraft, b: LineDraft): boolean =>
 const sameTerm = (a: LineDraft, b: LineDraft): boolean =>
   a.termKind === b.termKind && (a.termKind === 'end' ? a.end === b.end : equal(a.term, b.term));
 
-/** Та ли это строка, которую добавляли: пустое число периодов сервер заменяет единицей. */
+/**
+ * Та ли это строка, которую добавляли: пустое число периодов сервер заменяет единицей, а даты компонента — датами бандла.
+ */
 const sameLine = (added: LineDraft, saved: LineDraft): boolean =>
   added.entryId === saved.entryId &&
-  equal(added.quantity, saved.quantity) &&
-  added.start === saved.start &&
-  (sameTerm(added, saved) || (added.termKind === 'periods' && number(added.term) === null && equal(saved.term, '1'))) &&
+  (added.parentKey === null
+    ? saved.parentKey === null && equal(added.quantity, saved.quantity) && sameDates(added, saved)
+    : added.componentId === saved.componentId && equal(added.componentQuantity, saved.componentQuantity)) &&
   sameDiscount(added, saved) &&
   Object.entries(added.attributes).every(([code, value]) => sameAttribute(value, saved.attributes[code]));
+
+const sameDates = (added: LineDraft, saved: LineDraft): boolean =>
+  added.start === saved.start &&
+  (sameTerm(added, saved) || (added.termKind === 'periods' && number(added.term) === null && equal(saved.term, '1')));
 
 export interface Rebased {
   drafts: LineDraft[];
@@ -202,21 +227,112 @@ export function rebase(drafts: readonly LineDraft[], loaded: readonly LineDraft[
     if (!old) return [line];
     const draft = mine.get(line.key);
     if (!draft) return [];
-    const quantity = equal(draft.quantity, old.quantity) || equal(draft.quantity, line.quantity) ? line.quantity : draft.quantity;
+    const mineOr = (name: 'quantity' | 'componentQuantity') =>
+      equal(draft[name], old[name]) || equal(draft[name], line[name]) ? line[name] : draft[name];
+    const { entryId, entryName } = draft.entryId === old.entryId ? line : draft;
     const { term, end, termKind } = sameTerm(draft, old) || sameTerm(draft, line) ? line : draft;
     const discount = sameDiscount(draft, old) || sameDiscount(draft, line) ? line : draft;
     const start = draft.start === old.start ? line.start : draft.start;
     const attributes = rebaseAttributes(draft.attributes, old.attributes, line.attributes);
-    return [{ ...line, quantity, start, term, end, termKind, discount: discount.discount, discountKind: discount.discountKind, attributes }];
+    return [
+      {
+        ...line, entryId, entryName, quantity: mineOr('quantity'), componentQuantity: mineOr('componentQuantity'), start, term, end, termKind,
+        discount: discount.discount, discountKind: discount.discountKind, attributes,
+      },
+    ];
   });
   const appeared = uncertain ? fresh.filter((line) => !before.has(line.key)) : [];
-  const added = drafts.filter((draft) => {
-    if (draft.id !== null) return false;
-    const at = appeared.findIndex((line) => sameLine(draft, line));
-    if (at >= 0) appeared.splice(at, 1);
-    return at < 0;
+  // Своя строка, нашедшаяся среди сохранённых: её компоненты теперь под сохранённой.
+  const found = new Map<string, string>();
+  const added = drafts.flatMap((draft) => {
+    if (draft.id !== null) return [];
+    const parentKey = draft.parentKey === null ? null : (found.get(draft.parentKey) ?? draft.parentKey);
+    const at = appeared.findIndex((line) => line.parentKey === parentKey && sameLine(draft, line));
+    const [same] = at >= 0 ? appeared.splice(at, 1) : [];
+    if (same) found.set(draft.key, same.key);
+    return same ? [] : [{ ...draft, parentKey }];
   });
-  return { drafts: [...kept, ...added], lost: lost.map((line) => line.entryName) };
+  const next = inTreeOrder([...kept, ...added]);
+  const placed = new Set(next.map((line) => line.key));
+  const homeless = added.filter((line) => !placed.has(line.key));
+  return { drafts: next, lost: [...lost, ...homeless].map((line) => line.entryName) };
+}
+
+// --- Бандлы (docs/bundles.md) ------------------------------------------------
+
+/** За бандлом — его компоненты, в прежнем порядке; компонент без бандла пропадает вместе с ним. */
+export function inTreeOrder(drafts: readonly LineDraft[]): LineDraft[] {
+  const children = new Map<string | null, LineDraft[]>();
+  for (const draft of drafts) children.set(draft.parentKey, [...(children.get(draft.parentKey) ?? []), draft]);
+  const under = (key: string | null): LineDraft[] => (children.get(key) ?? []).flatMap((draft) => [draft, ...under(draft.key)]);
+  return under(null);
+}
+
+/** Без строки и всего, что под ней. */
+export const withoutLine = (drafts: readonly LineDraft[], key: string): LineDraft[] => inTreeOrder(drafts.filter((line) => line.key !== key));
+
+/** Новый компонент под бандлом `parentKey`. */
+export function newComponent(key: string, parentKey: string, component: OfferedComponent, product: OfferedProduct, entry: OfferedEntry): LineDraft {
+  return {
+    ...newLine(key, entry.id, product.name),
+    parentKey,
+    componentId: component.id,
+    productId: product.id,
+    componentQuantity: text(component.quantity),
+  };
+}
+
+const MONTHS: Record<string, number> = { Month: 1, Quarter: 3, Year: 12 };
+
+/** Цена, которую для компонента выбрал бы сервер: как у бандла, той же модели, разовая, самый короткий период. */
+export function preferredEntry(entries: readonly OfferedEntry[], bundle: RecordData | undefined): OfferedEntry | undefined {
+  const rank = (entry: OfferedEntry): number => {
+    const same = entry.selling_model === bundle?.selling_model;
+    const kind = same && entry.billing_period === (bundle?.billing_period ?? null) ? 0 : same ? 1 : entry.selling_model === 'One-time' ? 2 : 3;
+    return kind * 100 + (MONTHS[entry.billing_period ?? ''] ?? 0);
+  };
+  return [...entries].sort((a, b) => rank(a) - rank(b))[0];
+}
+
+export interface Adopted {
+  drafts: LineDraft[];
+  answer: QuoteCalculation;
+  keys: string[];
+}
+
+/**
+ * Компоненты, которые сервер сам добавил к новым бандлам, становятся строками на экране: их можно менять до сохранения.
+ * `null` — добавлять нечего.
+ */
+export function adoptComponents(drafts: readonly LineDraft[], answer: QuoteCalculation, keys: readonly string[], nextKey: () => string): Adopted | null {
+  const known = new Map((answer.line_ids ?? []).map((id, index) => [id, keys[index]]));
+  const mine = new Map(drafts.map((draft) => [draft.key, draft]));
+  const products = new Map<string, string>();
+  for (const offer of Object.values(answer.bundles ?? {})) {
+    for (const component of offer.components) for (const product of component.products) products.set(product.id, product.name);
+  }
+  const added: LineDraft[] = [];
+  const ids: string[] = [];
+  const filled = new Set<string>();
+  for (const line of answer.lines) {
+    const parentKey = known.get(text(line.parent_line_id));
+    // Под сохранённой строкой незнакомое добавил кто-то другой.
+    if (parentKey === undefined || known.has(line.id) || mine.get(parentKey)?.id !== null) continue;
+    const own = lineDraft(line, {});
+    const name = products.get(own.productId) ?? 'Component';
+    const draft = { ...newLine(nextKey(), own.entryId, name), parentKey, componentId: own.componentId, productId: own.productId, componentQuantity: own.componentQuantity };
+    known.set(line.id, draft.key);
+    mine.set(draft.key, draft);
+    added.push(draft);
+    ids.push(line.id);
+    filled.add(parentKey);
+  }
+  if (added.length === 0) return null;
+  return {
+    drafts: inTreeOrder([...drafts, ...added].map((draft) => (filled.has(draft.key) ? { ...draft, listed: true } : draft))),
+    answer: { ...answer, line_ids: [...(answer.line_ids ?? []), ...ids] },
+    keys: [...keys, ...added.map((draft) => draft.key)],
+  };
 }
 
 export interface LinesRequest {
@@ -229,10 +345,17 @@ export interface LinesRequest {
 export function linesRequest(drafts: readonly LineDraft[], loaded: readonly LineDraft[], reprice: boolean): LinesRequest | null {
   const lines: Values[] = [];
   const keys: string[] = [];
+  const before = new Map(loaded.map((line) => [line.key, line]));
+  const parents = new Set(drafts.map((draft) => draft.parentKey));
+  const place = (draft: LineDraft): Values => ({
+    ...(parents.has(draft.key) ? { key: draft.key } : {}),
+    ...(draft.listed ? { defaults: false } : {}),
+    ...(draft.parentKey === null ? {} : { parent: draft.parentKey, bundle_component_id: draft.componentId }),
+  });
   for (const draft of drafts) {
-    const changed = changes(draft, loaded.find((l) => l.key === draft.key));
+    const changed = changes(draft, before.get(draft.key));
     if (Object.keys(changed).length === 0) continue;
-    lines.push(draft.id === null ? changed : { id: draft.id, ...changed });
+    lines.push(draft.id === null ? { ...place(draft), ...changed } : { id: draft.id, ...changed });
     keys.push(draft.key);
   }
   const removed = loaded.filter((l) => !drafts.some((d) => d.key === l.key)).map((l) => l.key);

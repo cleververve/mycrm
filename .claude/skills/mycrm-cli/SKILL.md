@@ -101,7 +101,8 @@ mycrm api POST /api/price-rules/try --body @try.json          # {"id", "rule", "
 mycrm api GET /api/price-procedures                           # Standard — последняя, её шаги — образец для копии
 mycrm api POST /api/price-procedures --body @procedure.json   # {"label", "active": false, "condition", "steps"}
 mycrm api POST /api/price-procedures/try --body @try.json     # {"id", "procedure", "quotes": [Id]}: было → стало
-mycrm api POST /api/subscriptions/quote --body '{"subscriptions": ["<Id>"], "kind": "renew"}'   # или change, cancel
+mycrm api POST /api/subscriptions/quote --body '{"subscriptions": ["<Id>"], "kind": "renew"}'   # или change, cancel; у бандла — Id верхней подписки
+mycrm api GET '/api/products/<Id>/bundle?pricebook_id=<Id>'      # состав бандла: группы, позиции, что в них выбрать и цены
 mycrm api GET /api/subscriptions/<id>/changes                 # история
 ```
 

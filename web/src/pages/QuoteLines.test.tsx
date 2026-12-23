@@ -359,3 +359,94 @@ describe('attributes of the product', () => {
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
+
+describe('bundles', () => {
+  const FULL = [...FIELDS, 'component_quantity', 'attributes'];
+  const entry = (id: string, unit_price: number) => ({ id, selling_model: 'Term', billing_period: 'Year', unit_price });
+  const product = (id: string, name: string, ...entries: ReturnType<typeof entry>[]) => ({ id, name, entries, is_bundle: false });
+  const component = (id: string, group_id: string | null, products: ReturnType<typeof product>[], more: object = {}) => ({
+    id, group_id, name: products[0]!.name, product_id: products[0]!.id, quantity: 1, quantity_rule: 'Per bundle', is_quantity_editable: false,
+    min_quantity: null, max_quantity: null, is_required: false, is_default: false, is_included: false, products, ...more,
+  });
+  const bundles = {
+    P1: {
+      name: 'Station',
+      groups: [{ id: 'G1', name: 'Screens', description: null, min_count: 1, max_count: 1 }],
+      components: [
+        component('C1', null, [product('P2', 'Keyboard', entry('E2', 50))], { is_required: true, is_included: true }),
+        component('C2', 'G1', [product('P3', 'Small', entry('E3', 200)), product('P4', 'Large', entry('E4', 300))], { product_id: null, quantity: 2, is_quantity_editable: true }),
+      ],
+    },
+  };
+  const withBundles = (lines: RecordData[], ids: string[] = []): QuoteCalculation => ({ ...answer(lines, ids), bundles });
+  const station = (more: Partial<RecordData> = {}) => line('L1', 2, { product_id: 'P1', bundle_error: 'Screens: choose at least 1', ...more });
+  const part = (id: string, productId: string, entryId: string, componentId: string, more: Partial<RecordData> = {}) =>
+    line(id, 2, { product_id: productId, pricebook_entry_id: entryId, parent_line_id: 'L1', bundle_component_id: componentId, component_quantity: 1, quantity_rule: 'Per bundle', ...more });
+  const keyboard = part('L2', 'P2', 'E2', 'C1', { is_included: true, unit_price: 0, total_price: 0 });
+
+  beforeEach(() => {
+    mocks.names.mockResolvedValue({
+      E1: { object: 'pricebook_entry', name: 'Station' }, E2: { object: 'pricebook_entry', name: 'Keyboard' }, E3: { object: 'pricebook_entry', name: 'Small' },
+    });
+  });
+
+  it('chooses one of a group and swaps it', async () => {
+    mocks.quoteLines.mockResolvedValue(withBundles([station(), keyboard]));
+    mocks.calculateQuote.mockResolvedValue(withBundles([station({ bundle_error: null }), keyboard]));
+    open(true, RIGHTS, {}, FULL);
+    await screen.findByText('Screens: choose at least 1');
+    // Обязательный не убрать, его количество твёрдое, скидывать с него нечего.
+    expect(screen.queryByRole('button', { name: 'Remove Keyboard' })).toBeNull();
+    expect((screen.getByLabelText('Quantity, Keyboard') as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryByLabelText('Discount, Keyboard')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Configure Station' }));
+    expect((screen.getByRole('checkbox', { name: /Keyboard/ }) as HTMLInputElement).disabled).toBe(true);
+    screen.getByText('Choose 1');
+    fireEvent.click(screen.getByRole('radio', { name: 'Small' }));
+    fireEvent.change(screen.getByLabelText('Quantity, Small'), { target: { value: '3' } });
+    fireEvent.click(screen.getByRole('radio', { name: 'Large' }));
+    expect(screen.queryByLabelText('Quantity, Small')).toBeNull();
+    await waitFor(() => expect(bodies()).toHaveLength(1));
+    expect(bodies()[0]!.lines).toEqual([{ parent: 'L1', bundle_component_id: 'C2', pricebook_entry_id: 'E4', component_quantity: '2' }]);
+  });
+
+  it('shows the components of a new bundle and does not add a removed one again', async () => {
+    const small = part('X3', 'P3', 'E3', 'C2', { parent_line_id: 'X1', component_quantity: 2 });
+    const made = [station({ id: 'X1' }), { ...keyboard, id: 'X2', parent_line_id: 'X1' }];
+    mocks.quoteLines.mockResolvedValue(withBundles([]));
+    mocks.calculateQuote.mockResolvedValueOnce(withBundles([...made, small], ['X1']));
+    mocks.calculateQuote.mockImplementation((_id, body: CalculateRequest) => Promise.resolve(withBundles(body.lines!.length === 3 ? [...made, small] : made, ['X1', 'X2', 'X3'].slice(0, body.lines!.length))));
+    open(true, RIGHTS, {}, FULL);
+    fireEvent.focus(await screen.findByLabelText('Add a product'));
+    fireEvent.mouseDown(await screen.findByRole('option', { name: 'Setup' }));
+    const quantity = (await screen.findByLabelText('Quantity, Small')) as HTMLInputElement;
+    expect([quantity.value, quantity.disabled]).toEqual(['2', false]);
+    // Повторный предпросмотр называет компоненты сам; цены на экране тем временем действительны.
+    expect(document.querySelector('.stale')).toBeNull();
+    await waitFor(() => expect(bodies()).toHaveLength(2));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Small' }));
+    await waitFor(() => expect(bodies()).toHaveLength(3));
+    expect(bodies()[2]!.lines).toEqual([
+      { key: 'new-1', defaults: false, pricebook_entry_id: 'E2', quantity: '1' },
+      { parent: 'new-1', bundle_component_id: 'C1', pricebook_entry_id: 'E2', component_quantity: '1' },
+    ]);
+  });
+
+  it('gives up a bought component with zero and takes it back', async () => {
+    const bought = { change_type: 'No change', subscription_id: 'S1' };
+    const lines = [station({ ...bought, bundle_error: null }), part('L3', 'P3', 'E3', 'C2', { ...bought, component_quantity: 2, prior_quantity: 4 })];
+    mocks.quoteLines.mockResolvedValue(withBundles(lines));
+    mocks.calculateQuote.mockResolvedValue(withBundles(lines));
+    open(true, RIGHTS, {}, FULL);
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure Station' }));
+    expect(screen.queryByRole('button', { name: 'Remove Small' })).toBeNull();
+    fireEvent.click(screen.getByRole('radio', { name: 'Large' }));
+    await waitFor(() => expect(bodies()).toHaveLength(1));
+    expect(bodies()[0]!.lines).toEqual([
+      { id: 'L3', component_quantity: '0' }, { parent: 'L1', bundle_component_id: 'C2', pricebook_entry_id: 'E4', component_quantity: '2' },
+    ]);
+    fireEvent.click(screen.getByRole('radio', { name: 'Small' }));
+    expect((screen.getByLabelText('Quantity, Small') as HTMLInputElement).value).toBe('2');
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
