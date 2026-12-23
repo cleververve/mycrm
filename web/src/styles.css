@@ -2317,11 +2317,11 @@ fieldset.events > label {
   padding: 3px 0;
 }
 
-.bundle-options .bundle-option > :last-child {
+.bundle-options .bundle-option > :last-child:not(label) {
   margin-left: auto;
 }
 
-.quote-lines .bundle-options input {
+.quote-lines td .bundle-options input:is([type='checkbox'], [type='radio']) {
   width: auto;
 }
 

@@ -19,7 +19,7 @@ import {
   isEdited,
   isTemporary,
   isUncertain,
-  lineDraft,
+  lineDrafts,
   linesRequest,
   inTreeOrder,
   money,
@@ -49,7 +49,7 @@ async function load(id: string, signal?: AbortSignal): Promise<Loaded> {
   ]);
   const entries = [...new Set(answer.lines.map((line) => String(line.pricebook_entry_id)))];
   const names = entries.length > 0 ? await api.names(entries, signal) : {};
-  return { quote, answer, describe, drafts: answer.lines.map((line) => lineDraft(line, names)) };
+  return { quote, answer, describe, drafts: lineDrafts(answer, names) };
 }
 
 /** Строки квоты: правка таблицей с мгновенной ценой (маршрут `/o/quote/:id/lines`). */
@@ -381,6 +381,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               const offer = offerOf(draft.key);
               let level = 0;
               for (let up = parent; up; up = up.parentKey === null ? undefined : byKey.get(up.parentKey)) level += 1;
+              const indent = level > 0 ? { paddingLeft: 8 + level * 20 } : undefined;
               const required = component?.is_required === true && component.product_id !== null;
               const saved = (line?.attributes ?? {}) as Record<string, unknown>;
               const errorId = `error-${draft.key}`;
@@ -390,19 +391,19 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                   aria-label={`${label}, ${draft.entryName}`}
                   aria-invalid={invalid && error instanceof ApiError && error.field === field}
                   aria-describedby={invalid ? errorId : undefined}
-                  disabled={follows || !writable(field, draft) || saving}
+                  disabled={!writable(field, draft) || saving}
                   value={draft[name]}
                   onChange={(e) => change(draft.key, { [name]: e.target.value })}
                 />
               );
-              const input = (name: 'quantity' | 'term' | 'componentQuantity', label: string, field: string = name, fixed = false) => (
+              const input = (name: 'quantity' | 'term' | 'componentQuantity', label: string, field: string = name) => (
                 <input
                   type="text"
                   inputMode="decimal"
                   aria-label={`${label}, ${draft.entryName}`}
                   aria-invalid={invalid && error instanceof ApiError && error.field === field}
                   aria-describedby={invalid ? errorId : undefined}
-                  disabled={fixed || !writable(field, draft) || saving}
+                  disabled={!writable(field, draft) || saving}
                   value={draft[name]}
                   onChange={(e) => change(draft.key, { [name]: e.target.value })}
                 />
@@ -410,7 +411,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               return (
                 <Fragment key={draft.key}>
                   <tr className={stale ? 'stale' : undefined}>
-                    <td style={level > 0 ? { paddingLeft: 8 + level * 20 } : undefined}>
+                    <td style={indent}>
                       {draft.entryName}
                       {line?.is_included === true && <div className="hint">Included in the bundle price</div>}
                       {offer && open && (
@@ -437,24 +438,28 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                       ) : (
                         <>
                           {/* Отказаться можно и от купленного компонента с твёрдым количеством. */}
-                          {input('componentQuantity', 'Quantity', 'component_quantity', !draft.amendment && component?.is_quantity_editable !== true)}
+                          {draft.amendment || component?.is_quantity_editable === true
+                            ? input('componentQuantity', 'Quantity', 'component_quantity')
+                            : String(Number(draft.componentQuantity))}
                           <div className="hint">
                             {line?.quantity_rule === 'Per order' ? 'per order' : line && `× ${String(Number(bundle?.quantity ?? 0))} = ${String(Number(line.quantity))}`}
                           </div>
                         </>
                       )}
                     </td>
-                    {showStart && <td>{line && line.selling_model !== 'One-time' && day('start', 'start_date', 'First day')}</td>}
+                    {showStart && <td>{line && line.selling_model !== 'One-time' && (follows ? String(line.start_date ?? '') : day('start', 'start_date', 'First day'))}</td>}
                     {showTerm && (
                       <td className="nowrap">
                         {line?.selling_model === 'Term' && draft.amendment && `until ${String(line.end_date ?? '')}`}
-                        {line?.selling_model === 'Term' && !draft.amendment && (
+                        {line?.selling_model === 'Term' && !draft.amendment && follows &&
+                          (line.end_date ? `until ${String(line.end_date)}` : line.term != null && `${String(line.term)} × ${String(line.billing_period)}`)}
+                        {line?.selling_model === 'Term' && !draft.amendment && !follows && (
                           <span className="with-unit">
-                            {draft.termKind === 'end' ? day('end', 'end_date', 'Last day') : input('term', 'Periods', 'term', follows)}
+                            {draft.termKind === 'end' ? day('end', 'end_date', 'Last day') : input('term', 'Periods')}
                             {readable('term') && readable('end_date') && showStart ? (
                               <select
                                 aria-label={`Term type, ${draft.entryName}`}
-                                disabled={follows || !writable('term', draft) || !writable('end_date', draft) || saving}
+                                disabled={!writable('term', draft) || !writable('end_date', draft) || saving}
                                 value={draft.termKind}
                                 onChange={(e) => change(draft.key, { termKind: e.target.value as TermKind })}
                               >
@@ -532,7 +537,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                   </tr>
                   {configured === draft.key && offer && open && (
                     <tr className="line-attributes">
-                      <td colSpan={columns}>
+                      <td colSpan={columns} style={indent}>
                         <BundleOptions
                           id={`configure-${draft.key}`}
                           name={draft.entryName}
@@ -564,7 +569,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                   )}
                   {attributes.length > 0 && (
                     <tr className="line-attributes">
-                      <td colSpan={columns}>
+                      <td colSpan={columns} style={indent}>
                         <div className="attributes">
                           {attributes.map((a) => {
                             // Чего пользователь не касался, показано как посчитал сервер: умолчания новой строки.

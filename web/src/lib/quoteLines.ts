@@ -73,6 +73,23 @@ export function lineDraft(line: RecordData, names: NameMap): LineDraft {
   };
 }
 
+/** Строки ответа в редакторе. Компонент назван продуктом, как в выборе состава: цену ему могут и сменить. */
+export function lineDrafts(answer: QuoteCalculation, names: NameMap): LineDraft[] {
+  const products = productNames(answer);
+  return answer.lines.map((line) => {
+    const draft = lineDraft(line, names);
+    return draft.parentKey === null ? draft : { ...draft, entryName: products.get(draft.productId) ?? draft.entryName };
+  });
+}
+
+function productNames(answer: QuoteCalculation): Map<string, string> {
+  const names = new Map<string, string>();
+  for (const offer of Object.values(answer.bundles ?? {})) {
+    for (const component of offer.components) for (const product of component.products) names.set(product.id, product.name);
+  }
+  return names;
+}
+
 export function newLine(key: string, entryId: string, entryName: string): LineDraft {
   return {
     key,
@@ -307,10 +324,7 @@ export interface Adopted {
 export function adoptComponents(drafts: readonly LineDraft[], answer: QuoteCalculation, keys: readonly string[], nextKey: () => string): Adopted | null {
   const known = new Map((answer.line_ids ?? []).map((id, index) => [id, keys[index]]));
   const mine = new Map(drafts.map((draft) => [draft.key, draft]));
-  const products = new Map<string, string>();
-  for (const offer of Object.values(answer.bundles ?? {})) {
-    for (const component of offer.components) for (const product of component.products) products.set(product.id, product.name);
-  }
+  const products = productNames(answer);
   const added: LineDraft[] = [];
   const ids: string[] = [];
   const filled = new Set<string>();

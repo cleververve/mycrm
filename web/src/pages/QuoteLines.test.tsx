@@ -397,7 +397,7 @@ describe('bundles', () => {
     await screen.findByText('Screens: choose at least 1');
     // Обязательный не убрать, его количество твёрдое, скидывать с него нечего.
     expect(screen.queryByRole('button', { name: 'Remove Keyboard' })).toBeNull();
-    expect((screen.getByLabelText('Quantity, Keyboard') as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryByLabelText('Quantity, Keyboard')).toBeNull();
     expect(screen.queryByLabelText('Discount, Keyboard')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Configure Station' }));
     expect((screen.getByRole('checkbox', { name: /Keyboard/ }) as HTMLInputElement).disabled).toBe(true);
