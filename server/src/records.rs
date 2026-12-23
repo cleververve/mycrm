@@ -71,7 +71,7 @@ pub(crate) fn record_not_found(id: &str) -> ApiError {
 /// Выражение SQL с ключом `_access` записи псевдонима `t`: `{"read", "edit", "delete",
 /// "share"}` — что с ней может делать пользователь (`share` — вести перечень ручного
 /// доступа, `docs/record-sharing.md`). Одно для карточки, списка и ответа сохранения.
-fn access_json(access: &Access, obj: &ObjectMeta) -> String {
+pub(crate) fn access_json(access: &Access, obj: &ObjectMeta) -> String {
     // Запись на рассмотрении закрыта, пока запрос не отзовут.
     let pending = obj.field(approvals::STATUS_FIELD).is_some_and(|f| f.read_only);
     let condition = |action| match access.row_condition(&obj.name, action) {

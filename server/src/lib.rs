@@ -42,6 +42,7 @@ pub mod search;
 pub mod shares;
 pub mod source;
 pub mod subscriptions;
+pub mod timeline;
 pub mod triggers;
 pub mod user_roles;
 pub mod values;
@@ -94,6 +95,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/objects/{object}/owner", post(access::add_owner))
         .route("/api/objects/{object}/shares", get(shares::of_object))
         .route("/api/roles/{id}/permissions", get(access::get_permissions).put(access::change_permissions))
+        .route("/api/objects/{object}/timeline", get(timeline::describe))
+        .route("/api/objects/{object}/timeline/filter", put(timeline::save_filter).delete(timeline::delete_filter))
         .route("/api/objects/{object}/triggers", get(triggers::list).post(triggers::create))
         .route("/api/objects/{object}/triggers/test", post(triggers::test))
         .route("/api/objects/{object}/triggers/{id}", put(triggers::replace).delete(triggers::delete))
@@ -124,6 +127,7 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/api/records/{object}/{id}/undelete", post(records::undelete))
         .route("/api/records/{object}/{id}/history", get(history::list))
+        .route("/api/records/{object}/{id}/timeline", get(timeline::list))
         .route("/api/records/{object}/{id}/shares", get(shares::list))
         .route("/api/records/{object}/{id}/shares/{recipient_id}", put(shares::put).delete(shares::delete))
         .route("/api/records/{object}/{id}/approval", get(approvals::of_record).post(approvals::submit))

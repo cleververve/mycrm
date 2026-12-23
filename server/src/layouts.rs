@@ -24,8 +24,11 @@
 //!   связанный список History (`docs/field-history.md`): `label` — заголовок
 //!   (`null` — стандартный), `rows` — сколько событий показывать; не больше
 //!   одного на страницу, считается в предел связанных списков;
+//! - лента активностей `{"type": "timeline", "label", "rollup", "visibility"}` (`docs/activities.md`):
+//!   `rollup` — подчинённые записи `[{"object", "field"}]`, чьи активности она собирает (`null` —
+//!   стандартный набор, `[]` — никаких); не больше одной на страницу;
 //! - набор вкладок `{"type": "tabs", "default", "tabs": [{"id", "label",
-//!   "visibility", "blocks"}]}`; во вкладке — секции, списки и история.
+//!   "visibility", "blocks"}]}`; во вкладке — секции, списки, история и лента.
 //!
 //! `visibility` — условия в формате фильтра списка (см. [`crate::filter`]) по
 //! полям самой записи; `null` — показывать всегда. Условия вычисляет клиент —
@@ -59,6 +62,7 @@ use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
 use crate::meta::{ObjectMeta, load_object};
 use crate::source::Source;
+use crate::timeline::Timeline;
 use crate::{AppState, begin_as};
 
 /// Шаблоны страницы и их области, в порядке обхода.
@@ -111,6 +115,7 @@ enum Block {
     Section(SectionBody),
     RelatedList(RelatedListBody),
     History(HistoryBody),
+    Timeline(TimelineBody),
     Tabs(TabsBody),
 }
 
@@ -132,7 +137,7 @@ struct TabBody {
     /// Когда вкладка показана; без условий — всегда.
     #[serde(default)]
     visibility: Option<Value>,
-    /// Секции, связанные списки и история.
+    /// Секции, связанные списки, история и лента активностей.
     blocks: Vec<Block>,
 }
 
@@ -171,6 +176,28 @@ struct HistoryBody {
     /// Когда история показана: условия по полям записи.
     #[serde(default)]
     visibility: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineBody {
+    /// Заголовок; без него — стандартный («Activity»).
+    #[serde(default)]
+    label: Option<String>,
+    /// Подчинённые записи, чьи активности лента собирает; без них — стандартный набор объекта.
+    #[serde(default)]
+    rollup: Option<Vec<ChildBody>>,
+    /// Когда лента показана: условия по полям записи.
+    #[serde(default)]
+    visibility: Option<Value>,
+}
+
+/// Подчинённый объект и его поле, которое ссылается на объект формы.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChildBody {
+    object: String,
+    field: String,
 }
 
 #[derive(Deserialize)]
@@ -244,6 +271,8 @@ struct PageCheck<'a> {
     lists: HashSet<(String, String)>,
     /// Блок истории уже встретился.
     history: bool,
+    /// Лента активностей уже встретилась.
+    timeline: bool,
     tab_ids: HashSet<String>,
     sections: usize,
     tab_sets: usize,
@@ -268,6 +297,7 @@ impl<'a> PageCheck<'a> {
             fields: HashSet::new(),
             lists: HashSet::new(),
             history: false,
+            timeline: false,
             tab_ids: HashSet::new(),
             sections: 0,
             tab_sets: 0,
@@ -310,12 +340,13 @@ impl<'a> PageCheck<'a> {
         }
     }
 
-    /// Блок, который может стоять и во вкладке: секция, список или история.
+    /// Блок, который может стоять и во вкладке: секция, список, история или лента.
     async fn leaf(&mut self, conn: &mut PgConnection, block: &Block) -> Result<Value, ApiError> {
         match block {
             Block::Section(section) => self.section(section),
             Block::RelatedList(list) => self.related_list(conn, list).await,
             Block::History(history) => self.history(history),
+            Block::Timeline(timeline) => self.timeline(timeline),
             Block::Tabs(_) => Err(invalid("a set of tabs cannot be placed on a tab")),
         }
     }
@@ -445,6 +476,36 @@ impl<'a> PageCheck<'a> {
         Ok(json!({ "type": "history", "label": label, "rows": rows, "visibility": visibility }))
     }
 
+    fn timeline(&mut self, item: &TimelineBody) -> Result<Value, ApiError> {
+        if self.timeline {
+            return Err(invalid("the activity timeline is on the form twice"));
+        }
+        self.timeline = true;
+        let label = item.label.as_deref().map(str::trim).filter(|label| !label.is_empty());
+        if label.is_some_and(|label| label.chars().count() > 80) {
+            return Err(invalid("the activity timeline: the title must have at most 80 characters"));
+        }
+        let mut seen = HashSet::new();
+        for child in item.rollup.iter().flatten() {
+            let name = format!("{}.{}", child.object, child.field);
+            if !self.relationships.iter().any(|(object, field)| *object == child.object && *field == child.field) {
+                return Err(ApiError::bad_request(
+                    "unknown_relationship",
+                    format!("\"{name}\" is not a field that refers to \"{}\"", self.obj.name),
+                )
+                .with_field(&name));
+            }
+            if !seen.insert((&child.object, &child.field)) {
+                return Err(invalid(format!("the activity timeline names \"{name}\" twice")).with_field(&name));
+            }
+        }
+        let rollup = item.rollup.as_ref().map(|children| {
+            children.iter().map(|c| json!({ "object": c.object, "field": c.field })).collect::<Vec<_>>()
+        });
+        let visibility = check_visibility(&self.source, item.visibility.as_ref())?;
+        Ok(json!({ "type": "timeline", "label": label, "rollup": rollup, "visibility": visibility }))
+    }
+
     async fn tabs(&mut self, conn: &mut PgConnection, set: &TabsBody) -> Result<Value, ApiError> {
         self.tab_sets += 1;
         if self.tab_sets > MAX_TAB_SETS {
@@ -527,7 +588,7 @@ fn visible(visibility: Option<&mut Value>, hidden: &impl Fn(&str) -> bool) -> bo
 /// скрытому полю — стандартная. Из секции убраны скрытые поля и поля, чьё условие
 /// видимости для читающего не выполнено; секция, оставшаяся без полей, остаётся, как
 /// у клиента (`withoutUnknown` в `web/src/lib/page.ts`): пустую не покажет сам показ.
-fn keep_leaf(block: &mut Value, access: &Access, object: &str) -> bool {
+fn keep_leaf(block: &mut Value, access: &Access, object: &str, activities: bool) -> bool {
     let hidden = |field: &str| access.field_hidden(object, field);
     if !visible(block.get_mut("visibility"), &hidden) {
         return false;
@@ -552,6 +613,17 @@ fn keep_leaf(block: &mut Value, access: &Access, object: &str) -> bool {
             }
             true
         }
+        Some("timeline") => {
+            // `[]` — не собирать ничего, `null` — стандартный набор: пустой список им не становится.
+            if let Some(children) = block.get_mut("rollup").and_then(Value::as_array_mut) {
+                children.retain(|child| {
+                    let object = child["object"].as_str().unwrap_or_default();
+                    access.can(object, Action::Read)
+                        && !access.field_hidden(object, child["field"].as_str().unwrap_or_default())
+                });
+            }
+            activities
+        }
         Some("section") => {
             if let Some(fields) = block.get_mut("fields").and_then(Value::as_array_mut) {
                 fields.retain_mut(|item| {
@@ -569,14 +641,15 @@ fn keep_leaf(block: &mut Value, access: &Access, object: &str) -> bool {
 /// него не выполнено, тоже убрана. Вкладки и наборы вкладок, оставшиеся от этого
 /// пустыми, убраны; `default`, указывавший на убранную вкладку, становится `null`.
 /// История остаётся: она о самой записи, а запись читающему видна. Администратору
-/// доступно всё — форма ему отдаётся как есть.
-fn hide_unavailable(page: &mut Value, access: &Access, object: &str) {
+/// доступно всё — форма ему отдаётся как есть. `activities` — видит ли читающий хоть один вид
+/// активностей записи: без них лента, а с ней и её вкладка, убрана.
+fn hide_unavailable(page: &mut Value, access: &Access, object: &str, activities: bool) {
     let hidden = |field: &str| access.field_hidden(object, field);
     let Some(regions) = page.get_mut("regions").and_then(Value::as_object_mut) else { return };
     for blocks in regions.values_mut().filter_map(Value::as_array_mut) {
         blocks.retain_mut(|block| {
             if block["type"] != "tabs" {
-                return keep_leaf(block, access, object);
+                return keep_leaf(block, access, object, activities);
             }
             let default = block["default"].clone();
             let Some(tabs) = block.get_mut("tabs").and_then(Value::as_array_mut) else { return true };
@@ -587,7 +660,7 @@ fn hide_unavailable(page: &mut Value, access: &Access, object: &str) {
                 }
                 let Some(inner) = tab.get_mut("blocks").and_then(Value::as_array_mut) else { return true };
                 let before = inner.len();
-                inner.retain_mut(|block| keep_leaf(block, access, object));
+                inner.retain_mut(|block| keep_leaf(block, access, object, activities));
                 !(inner.is_empty() && inner.len() < before)
             });
             if tabs.is_empty() && tabs.len() < before {
@@ -617,11 +690,13 @@ pub async fn get(
     .bind(obj.table())
     .fetch_optional(&mut *tx)
     .await?;
+    // Администратор блок видит и без видов: иначе редактор формы молча его потерял бы.
+    let activities = access.is_admin() || !Timeline::load(&mut tx, &access, &obj.name).await?.objects().is_empty();
     tx.commit().await?;
     // Как и в описании объекта: о связях с объектами, которые роль читать не
     // разрешает, и о скрытых от него полях пользователь не узнаёт.
     if let Some(page) = layout.as_mut().and_then(|l| l.get_mut("page")) {
-        hide_unavailable(page, &access, &obj.name);
+        hide_unavailable(page, &access, &obj.name, activities);
     }
     Ok(Json(json!({ "layout": layout })))
 }

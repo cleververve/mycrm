@@ -10943,6 +10943,431 @@ async fn activity_types_are_data(db: PgPool) {
 }
 
 // ---------------------------------------------------------------------------
+// Activity Timeline (MC-42, docs/activities.md).
+// ---------------------------------------------------------------------------
+
+/// День от сегодняшнего (UTC) и момент через столько часов.
+async fn from_now(db: &PgPool, days: i32) -> String {
+    sqlx::query_scalar("SELECT ((now() AT TIME ZONE 'UTC')::date + $1)::text").bind(days).fetch_one(db).await.unwrap()
+}
+
+async fn in_hours(db: &PgPool, hours: i32) -> String {
+    sqlx::query_scalar("SELECT to_jsonb(now() + make_interval(hours => $1)) #>> '{}'").bind(hours).fetch_one(db).await.unwrap()
+}
+
+/// Названия активностей раздела; страницы по одной и целиком обязаны сойтись.
+async fn timeline(u: &Users, who: &str, path: &str, query: &str) -> Vec<String> {
+    let page = async |more: String| u.ok(who, "GET", &format!("records/{path}/timeline?{query}{more}"), None).await;
+    let names = |page: &Value| -> Vec<String> {
+        page["rows"].as_array().unwrap().iter().map(|r| r["record"]["name"].as_str().unwrap().to_string()).collect()
+    };
+    let whole = page(String::new()).await;
+    assert_eq!(whole["next"], Value::Null, "{path} {query}");
+    let (mut paged, mut after) = (Vec::new(), String::new());
+    loop {
+        let one = page(format!("&limit=1{after}")).await;
+        paged.extend(names(&one));
+        let Some(next) = one["next"].as_str() else { break };
+        after = format!("&after={}", next.replace(' ', "%20"));
+        assert!(paged.len() < 50, "{path} {query}: {paged:?}");
+    }
+    assert_eq!(paged, names(&whole), "{who} {path} {query}: page by page");
+    paged
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_timeline_has_what_is_ahead_and_what_is_done(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let ray = u.create("dana", "lead", json!({ "last_name": "Ray", "company": "Rays" })).await;
+    let path = format!("lead/{ray}");
+    let task = async |name: &str, more: Value| {
+        let mut body = json!({ "name": name, "lead_id": ray });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        u.create("dana", "task", body).await
+    };
+    let visit = async |who: &str, name: &str, from: i32, to: i32| {
+        let body = json!({ "name": name, "lead_id": ray, "start_at": in_hours(&db, from).await, "end_at": in_hours(&db, to).await });
+        u.create(who, "event", body).await
+    };
+    let day = async |days: i32| from_now(&db, days).await;
+    let undated = task("Someday", json!({})).await;
+    task("Late", json!({ "due_date": day(-3).await })).await;
+    task("Soon", json!({ "due_date": day(3).await })).await;
+    task("Far", json!({ "due_date": day(40).await })).await;
+    // Закрыта раньше срока: место в истории — по выполнению, а не по сроку.
+    task("Done", json!({ "due_date": day(20).await, "status": "Completed", "completed_at": in_hours(&db, -30).await })).await;
+    task("Old", json!({ "status": "Completed", "completed_at": in_hours(&db, -24 * 20).await })).await;
+    task("Rang", json!({ "type": "Call", "status": "Completed", "completed_at": in_hours(&db, -2).await })).await;
+    task("Ring later", json!({ "type": "Call", "due_date": day(1).await })).await;
+    visit("root", "Now", -1, 1).await;
+    visit("dana", "Met", -5, -4).await;
+    visit("dana", "Trip", -24 * 9, 24 * 9).await;
+    u.create("dana", "task", json!({ "name": "Not about Ray" })).await;
+    let gone = task("Gone", json!({})).await;
+    u.ok("dana", "DELETE", &format!("records/task/{gone}"), None).await;
+
+    let ahead = ["Far", "Soon", "Ring later", "Now", "Late", "Trip", "Someday"];
+    assert_eq!(timeline(&u, "dana", &path, "section=upcoming").await, ahead);
+    // Без срока — последней при любом порядке.
+    assert_eq!(
+        timeline(&u, "dana", &path, "section=upcoming&sort=oldest").await,
+        ["Trip", "Late", "Now", "Ring later", "Soon", "Far", "Someday"]
+    );
+    let past = ["Rang", "Met", "Done", "Old"];
+    assert_eq!(timeline(&u, "dana", &path, "section=past").await, past);
+    assert_eq!(timeline(&u, "dana", &path, "section=past&sort=oldest").await, past, "the order is of what is ahead");
+
+    for (query, expected) in [
+        ("section=upcoming&range=next_7", vec!["Soon", "Ring later", "Now", "Trip"]),
+        ("section=upcoming&range=last_7", vec!["Now", "Late", "Trip"]),
+        ("section=past&range=last_7", vec!["Rang", "Met", "Done"]),
+        ("section=past&range=last_30", vec!["Rang", "Met", "Done", "Old"]),
+        ("section=upcoming&mine=true", vec!["Far", "Soon", "Ring later", "Late", "Trip", "Someday"]),
+        ("section=past&kinds=call", vec!["Rang"]),
+        ("section=past&kinds=task,event,nothing", vec!["Met", "Done", "Old"]),
+        ("section=past&kinds=nothing", vec![]),
+        ("section=upcoming&kinds=task", vec!["Far", "Soon", "Late", "Someday"]),
+    ] {
+        assert_eq!(timeline(&u, "dana", &path, query).await, expected, "{query}");
+    }
+
+    let page = u.ok("dana", "GET", &format!("records/{path}/timeline?section=upcoming"), None).await;
+    let last = page["rows"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!((&last["kind"], &last["object"], &last["at"]), (&json!("task"), &json!("task"), &Value::Null));
+    assert_eq!((&last["record"]["id"], &last["record"]["lead_id"]), (&json!(undated), &json!(ray)));
+    assert_eq!(last["record"]["_access"], json!({ "read": true, "edit": true, "delete": true, "share": true }));
+    let page = u.ok("dana", "GET", &format!("records/{path}/timeline?section=past&kinds=call"), None).await;
+    assert_eq!(page["rows"][0]["at"], page["rows"][0]["record"]["completed_at"]);
+
+    for (query, field) in [
+        ("section=past&after=x", "after"),
+        ("section=past&after=now()|x", "after"),
+        ("section=past&rollup=task.lead_id", "rollup"),
+        ("section=past&limit=0", ""),
+        ("section=past&limit=101", ""),
+    ] {
+        let uri = format!("records/{path}/timeline?{query}");
+        let code = if field == "rollup" { "unknown_relationship" } else { "invalid_parameter" };
+        let named = u.refused("dana", "GET", &uri, None, code).await;
+        assert_eq!(named.as_str().unwrap_or(""), field, "{query}");
+    }
+    for bad in ["", "section=now", "section=past&range=year", "section=past&nothing=1"] {
+        let (status, _) = u.call("dana", "GET", &format!("records/{path}/timeline?{bad}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let (status, _) = u.call("dana", "GET", &format!("records/{path}/timeline?section=past&after=99-99-99|x"), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    u.refused("dana", "GET", "records/lead/00Q000000000000AAA/timeline?section=past", None, "not_found").await;
+
+    // Выключенный вид исчезает, и его записи не становятся задачами.
+    let kinds = u.ok("root", "GET", "activity-kinds", None).await;
+    let mut call = kinds["kinds"][1].clone();
+    call.as_object_mut().unwrap().remove("key");
+    call["is_active"] = json!(false);
+    u.ok("root", "PUT", "activity-kinds/call", Some(call)).await;
+    assert_eq!(timeline(&u, "dana", &path, "section=past").await, ["Met", "Done", "Old"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_day_of_the_timeline_is_a_day_of_the_client(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "holiday", "label": "Holiday", "owner": true }))).await;
+    for field in [
+        json!({ "name": "day", "type": "date", "label": "Day" }),
+        json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" }),
+    ] {
+        u.ok("root", "POST", "objects/holiday/fields", Some(field)).await;
+    }
+    let kind = json!({ "label": "Holiday", "object": "holiday", "date_field": "day" });
+    u.ok("root", "PUT", "activity-kinds/holiday", Some(kind)).await;
+    // Сегодня на Паго-Паго всегда раньше, чем сегодня на Киритимати.
+    let pago: String =
+        sqlx::query_scalar("SELECT (now() AT TIME ZONE 'Pacific/Pago_Pago')::date::text").fetch_one(&db).await.unwrap();
+    u.create("root", "holiday", json!({ "name": "Feast", "day": pago, "account_id": acme })).await;
+    u.create("root", "task", json!({ "name": "Tidy", "due_date": pago, "account_id": acme })).await;
+    let shown = async |zone: &str, query: &str| -> Vec<String> {
+        let headers = [("cookie", u.cookies["root"].as_str()), ("x-time-zone", zone)];
+        let uri = format!("/api/records/account/{acme}/timeline?{query}");
+        let (status, _, page) = call_with(&u.app, "GET", &uri, None, &headers).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page["rows"].as_array().unwrap().iter().map(|r| r["record"]["name"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(shown("Pacific/Pago_Pago", "section=upcoming&range=next_7").await.len(), 2);
+    assert_eq!(shown("Pacific/Pago_Pago", "section=past").await, [""; 0]);
+    assert_eq!(shown("Pacific/Kiritimati", "section=upcoming&range=next_7").await, [""; 0]);
+    assert_eq!(shown("Pacific/Kiritimati", "section=upcoming").await, ["Tidy"]);
+    assert_eq!(shown("Pacific/Kiritimati", "section=past").await, ["Feast"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_timeline_of_an_account_gathers_its_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let unit = u.create("dana", "account", json!({ "name": "Unit", "parent_id": acme })).await;
+    let ann = u.create("dana", "contact", json!({ "last_name": "Ann", "account_id": acme })).await;
+    let bob = u.create("eve", "contact", json!({ "last_name": "Bob", "account_id": acme })).await;
+    let zed = u.create("dana", "contact", json!({ "last_name": "Zed" })).await;
+    let deal = json!({ "name": "Deal", "stage": "Prospecting", "close_date": "2027-01-01", "account_id": acme });
+    let deal = u.create("dana", "opportunity", deal).await;
+    for (day, (name, links)) in [
+        ("Of Acme", json!({ "account_id": acme })),
+        ("Of Ann", json!({ "contact_id": ann })),
+        ("Of Ann and Acme", json!({ "contact_id": ann, "account_id": acme, "opportunity_id": deal })),
+        ("Of Bob", json!({ "contact_id": bob })),
+        ("Of the deal", json!({ "opportunity_id": deal })),
+        ("Of Unit", json!({ "account_id": unit })),
+        ("Of Zed", json!({ "contact_id": zed })),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = json!({ "name": name, "due_date": format!("2027-02-{:02}", day + 1) });
+        body.as_object_mut().unwrap().extend(links.as_object().unwrap().clone());
+        u.create("dana", "task", body).await;
+    }
+    let of = |object: &str, id: &str| format!("{object}/{id}");
+    let account = of("account", &acme);
+    let query = "section=upcoming&sort=oldest";
+    let everything = ["Of Acme", "Of Ann", "Of Ann and Acme", "Of Bob", "Of the deal"];
+    assert_eq!(timeline(&u, "dana", &account, query).await, everything);
+    for (rollup, expected) in [
+        ("", vec!["Of Acme", "Of Ann and Acme"]),
+        ("contact.account_id", vec!["Of Acme", "Of Ann", "Of Ann and Acme", "Of Bob"]),
+        ("opportunity.account_id,opportunity.account_id", vec!["Of Acme", "Of Ann and Acme", "Of the deal"]),
+        ("account.parent_id", vec!["Of Acme", "Of Ann and Acme", "Of Unit"]),
+    ] {
+        assert_eq!(timeline(&u, "dana", &account, &format!("{query}&rollup={rollup}")).await, expected, "{rollup}");
+    }
+    // Только у клиента лента собирает подчинённые записи без просьбы.
+    assert_eq!(timeline(&u, "dana", &of("opportunity", &deal), query).await, ["Of Ann and Acme", "Of the deal"]);
+    let info = u.ok("dana", "GET", "objects/account/timeline", None).await;
+    let children = |key: &str| -> Vec<String> {
+        let list = info[key].as_array().unwrap();
+        list.iter().map(|c| format!("{}.{}", c["object"].as_str().unwrap(), c["field"].as_str().unwrap())).collect()
+    };
+    assert_eq!(children("default_rollup"), ["contact.account_id", "opportunity.account_id", "quote.account_id"]);
+    assert!(children("rollup").contains(&"account.parent_id".to_string()), "{info}");
+    assert!(!children("rollup").iter().any(|c| c.starts_with("task")), "{info}");
+
+    // Контакт в корзине своих активностей не даёт, чужой закрытый — тоже, как и скрытая связь.
+    u.ok("dana", "DELETE", &format!("records/contact/{ann}"), None).await;
+    assert_eq!(timeline(&u, "dana", &account, query).await, ["Of Acme", "Of Ann and Acme", "Of Bob", "Of the deal"]);
+    u.share("contact", "private").await;
+    assert_eq!(timeline(&u, "dana", &account, query).await, ["Of Acme", "Of Ann and Acme", "Of the deal"]);
+    assert_eq!(timeline(&u, "root", &account, query).await, ["Of Acme", "Of Ann and Acme", "Of Bob", "Of the deal"]);
+    let role = u.role_of("dana").await;
+    set_fields(&u, &role, "opportunity", json!({ "account_id": "none" })).await;
+    assert_eq!(timeline(&u, "dana", &account, query).await, ["Of Acme", "Of Ann and Acme"]);
+    let asked = format!("records/{account}/timeline?section=past&rollup=opportunity.account_id");
+    u.refused("dana", "GET", &asked, None, "unknown_relationship").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_timeline_keeps_closed_activities_to_itself(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve"]).await;
+    set_manager(&u, "dana", Some("boss")).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let ann = u.create("dana", "contact", json!({ "last_name": "Ann", "account_id": acme })).await;
+    for (name, link, visibility) in [
+        ("Open 1", json!({ "contact_id": ann }), "Related"),
+        ("Closed 1", json!({ "account_id": acme }), "Owner"),
+        ("Managed", json!({ "account_id": acme }), "Managers"),
+        ("Closed 2", json!({ "contact_id": ann }), "Owner"),
+        ("Open 2", json!({ "account_id": acme }), "Related"),
+    ] {
+        let mut body = json!({ "name": name, "visibility": visibility, "description": "Quiet" });
+        body.as_object_mut().unwrap().extend(link.as_object().unwrap().clone());
+        u.create("dana", "task", body).await;
+    }
+    let path = format!("account/{acme}");
+    let all = async |who: &str| {
+        let mut names = timeline(&u, who, &path, "section=upcoming").await;
+        names.sort();
+        names
+    };
+    let everything = ["Closed 1", "Closed 2", "Managed", "Open 1", "Open 2"];
+    assert_eq!(all("dana").await, everything);
+    assert_eq!(all("root").await, everything);
+    assert_eq!(all("boss").await, ["Managed", "Open 1", "Open 2"]);
+    assert_eq!(all("eve").await, ["Open 1", "Open 2"]);
+    let page = u.ok("eve", "GET", &format!("records/{path}/timeline?section=upcoming"), None).await;
+    assert_eq!(page["rows"][0]["record"]["_access"]["edit"], false);
+
+    // Скрытое поле в записи не приходит; скрыто то, по чему активность встаёт на место, — нет и вида.
+    let role = u.role_of("eve").await;
+    set_fields(&u, &role, "task", json!({ "description": "none" })).await;
+    let page = u.ok("eve", "GET", &format!("records/{path}/timeline?section=upcoming"), None).await;
+    assert!(!has_key(&page["rows"][0]["record"], "description"), "{page}");
+    let kinds = async || -> Vec<String> {
+        let info = u.ok("eve", "GET", "objects/account/timeline", None).await;
+        info["kinds"].as_array().unwrap().iter().map(|k| k["key"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(kinds().await, ["event", "call", "task"]);
+    for field in ["due_date", "completed_at"] {
+        set_fields(&u, &role, "task", json!({ field: "none" })).await;
+        assert_eq!(kinds().await, ["event"], "{field}");
+        assert_eq!(all("eve").await, [""; 0], "{field}");
+        set_fields(&u, &role, "task", json!({ field: "edit" })).await;
+    }
+    // Клиент закрыт — нет и его ленты; ссылка на клиента скрыта — лента её не выдаёт.
+    set_fields(&u, &role, "task", json!({ "account_id": "none" })).await;
+    assert_eq!(all("eve").await, ["Open 1"]);
+    u.share("account", "private").await;
+    u.refused("eve", "GET", &format!("records/{path}/timeline?section=upcoming"), None, "not_found").await;
+    u.give_role("eve", "Tasks only", json!({ "task": full() })).await;
+    for path in [format!("records/{path}/timeline?section=past"), "objects/account/timeline".into()] {
+        u.refused("eve", "GET", &path, None, "forbidden").await;
+    }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_timeline_says_what_one_may_do(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let kind = async |key: &str| {
+        let info = u.ok("dana", "GET", "objects/contact/timeline", None).await;
+        info["kinds"].as_array().unwrap().iter().find(|k| k["key"] == key).cloned().unwrap_or_default()
+    };
+    let call = kind("call").await;
+    assert_eq!((&call["label"], &call["object"], &call["icon"]), (&json!("Call"), &json!("task"), &json!("call")));
+    assert_eq!((&call["create"], &call["link_field"]), (&json!(true), &json!("contact_id")));
+    assert_eq!(call["defaults"], json!({ "type": "Call", "status": "Completed" }));
+    assert_eq!(call["completion"], json!({ "status": "Completed" }));
+    assert_eq!(kind("event").await["completion"], Value::Null);
+
+    let role = u.role_of("dana").await;
+    // Не вправе поставить значение вида — не создаст и не выполнит; значений ему не называют.
+    let mut changed = u.ok("root", "GET", "activity-kinds", None).await["kinds"][1].clone();
+    changed.as_object_mut().unwrap().remove("key");
+    changed["defaults"]["priority"] = json!("High");
+    u.ok("root", "PUT", "activity-kinds/call", Some(changed.clone())).await;
+    assert_eq!(kind("call").await["defaults"]["priority"], "High");
+    set_fields(&u, &role, "task", json!({ "priority": "read" })).await;
+    let call = kind("call").await;
+    assert_eq!((&call["create"], &call["defaults"]), (&json!(false), &json!({})));
+    assert_eq!(call["completion"], json!({ "status": "Completed" }));
+    changed["completion"]["priority"] = json!("Low");
+    u.ok("root", "PUT", "activity-kinds/call", Some(changed)).await;
+    assert_eq!(kind("call").await["completion"], Value::Null);
+    assert_eq!(kind("task").await["create"], true);
+    set_fields(&u, &role, "task", json!({ "contact_id": "read" })).await;
+    let task = kind("task").await;
+    assert_eq!((&task["create"], &task["link_field"]), (&json!(false), &Value::Null));
+
+    // На пользователя ссылается владелец всякой записи: ленты у него нет.
+    let info = u.ok("root", "GET", "objects/app_user/timeline", None).await;
+    assert_eq!((&info["kinds"], &info["rollup"]), (&json!([]), &json!([])));
+    let activities = async |who: &str, object: &str| u.ok(who, "GET", &format!("objects/{object}"), None).await["activities"].clone();
+    assert_eq!(activities("dana", "contact").await, json!(["event", "task"]));
+    assert_eq!(activities("dana", "app_user").await, json!([]));
+    assert_eq!(activities("dana", "product").await, json!([]));
+
+    // Вид, который ссылается только на контакт, виден и в ленте клиента, но не создаётся в ней.
+    u.ok("root", "POST", "objects", Some(json!({ "name": "voice_call", "label": "Voice Call", "owner": true }))).await;
+    for field in [
+        json!({ "name": "started_at", "type": "datetime", "label": "Started" }),
+        json!({ "name": "contact_id", "type": "lookup", "label": "Contact", "references": "contact" }),
+    ] {
+        u.ok("root", "POST", "objects/voice_call/fields", Some(field)).await;
+    }
+    let body = json!({ "label": "Phone call", "object": "voice_call", "date_field": "started_at", "sort_order": 4 });
+    u.ok("root", "PUT", "activity-kinds/voice_call", Some(body)).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let ann = u.create("root", "contact", json!({ "last_name": "Ann", "account_id": acme })).await;
+    let started = json!({ "name": "Rang", "contact_id": ann, "started_at": in_hours(&db, -1).await });
+    u.create("root", "voice_call", started).await;
+    let info = u.ok("root", "GET", "objects/account/timeline", None).await;
+    assert_eq!((&info["kinds"][3]["key"], &info["kinds"][3]["create"]), (&json!("voice_call"), &json!(false)));
+    let path = format!("account/{acme}");
+    assert_eq!(timeline(&u, "root", &path, "section=past").await, ["Rang"]);
+    assert_eq!(timeline(&u, "root", &path, "section=past&rollup=").await, [""; 0]);
+    // Роль без этого объекта вида не видит.
+    assert_eq!(kind("voice_call").await, Value::Null);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_timeline_filter_is_of_the_user_and_the_object(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let path = "objects/account/timeline/filter";
+    let saved = async |who: &str, object: &str| u.ok(who, "GET", &format!("objects/{object}/timeline"), None).await["filter"].clone();
+    assert_eq!(saved("dana", "account").await, Value::Null);
+    let filter = json!({ "range": "last_30", "mine": true, "kinds": ["call", "task"], "sort": "oldest" });
+    assert_eq!(u.ok("dana", "PUT", path, Some(filter.clone())).await, filter);
+    assert_eq!(saved("dana", "account").await, filter);
+    assert_eq!(saved("dana", "contact").await, Value::Null);
+    assert_eq!(saved("eve", "account").await, Value::Null);
+    // Чего нет, то по умолчанию.
+    let whole = json!({ "range": "all", "mine": false, "kinds": null, "sort": "newest" });
+    assert_eq!(u.ok("dana", "PUT", path, Some(json!({}))).await, whole);
+    for bad in [json!({ "range": "year" }), json!({ "nothing": 1 }), json!({ "kinds": "call" })] {
+        let (status, _) = u.call("dana", "PUT", path, Some(bad.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    assert_eq!(u.refused("dana", "PUT", path, Some(json!({ "kinds": [] })), "validation_failed").await, "kinds");
+
+    // Убранный вид из фильтра пропадает; остался бы пустой — показывает всё.
+    u.ok("dana", "PUT", path, Some(filter)).await;
+    u.ok("root", "DELETE", "activity-kinds/call", None).await;
+    assert_eq!(saved("dana", "account").await["kinds"], json!(["task"]));
+    u.ok("root", "DELETE", "activity-kinds/task", None).await;
+    assert_eq!(saved("dana", "account").await["kinds"], Value::Null);
+    u.ok("dana", "DELETE", path, None).await;
+    assert_eq!(saved("dana", "account").await, Value::Null);
+    u.give_role("dana", "Tasks only", json!({ "task": full() })).await;
+    u.refused("dana", "PUT", path, Some(json!({})), "forbidden").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_form_places_the_timeline(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let path = "objects/account/layout";
+    u.ok("root", "POST", "objects", Some(json!({ "name": "visit", "label": "Visit", "owner": true }))).await;
+    let lookup = json!({ "name": "account_id", "type": "lookup", "label": "Account", "references": "account" });
+    u.ok("root", "POST", "objects/visit/fields", Some(lookup)).await;
+    let child = |object: &str| json!({ "object": object, "field": "account_id" });
+    let form = |blocks: Value| {
+        let tabs = json!({ "type": "tabs", "default": "activity", "tabs": [
+            { "id": "activity", "label": "Activity", "blocks": blocks },
+            { "id": "details", "label": "Details", "blocks": [
+                { "type": "section", "label": "Main", "fields": [{ "field": "name" }] }] },
+        ] });
+        Some(json!({ "page": { "template": "one_column", "regions": { "main": [tabs] } } }))
+    };
+    let block = |layout: &Value| layout["layout"]["page"]["regions"]["main"][0]["tabs"][0]["blocks"][0].clone();
+    // Без настройки — стандартный набор; пустой заголовок — стандартный.
+    let saved = u.ok("root", "PUT", path, form(json!([{ "type": "timeline", "label": " " }]))).await;
+    assert_eq!(block(&saved), json!({ "type": "timeline", "label": null, "rollup": null, "visibility": null }));
+    for (blocks, code) in [
+        (json!([{ "type": "timeline" }, { "type": "timeline" }]), "validation_failed"),
+        (json!([{ "type": "timeline", "label": "x".repeat(81) }]), "validation_failed"),
+        (json!([{ "type": "timeline", "rollup": [child("contact"), child("contact")] }]), "validation_failed"),
+        (json!([{ "type": "timeline", "rollup": [child("lead")] }]), "unknown_relationship"),
+        (json!([{ "type": "timeline", "visibility": { "conditions": [{ "field": "nope", "op": "empty" }] } }]), "unknown_field"),
+    ] {
+        u.refused("root", "PUT", path, form(blocks.clone()), code).await;
+    }
+    let when = json!({ "logic": "and", "conditions": [{ "field": "industry", "op": "not_empty" }] });
+    let full_block = json!({ "type": "timeline", "label": "Story", "rollup": [child("visit"), child("contact")], "visibility": when });
+    let saved = u.ok("root", "PUT", path, form(json!([full_block]))).await;
+    assert_eq!(block(&saved), full_block);
+    let usage = u.ok("root", "GET", "objects/account/fields/industry/usage", None).await;
+    assert_eq!(usage["layout"]["conditions"], 1, "{usage}");
+
+    // Роль без объекта Visit о нём из формы не узнаёт; без активностей нет ни ленты, ни её вкладки.
+    let seen = u.ok("dana", "GET", path, None).await;
+    assert_eq!(block(&seen)["rollup"], json!([child("contact")]));
+    u.give_role("eve", "Accounts only", json!({ "account": full() })).await;
+    let tabs = u.ok("eve", "GET", path, None).await["layout"]["page"]["regions"]["main"][0].clone();
+    assert_eq!((&tabs["default"], tabs["tabs"].as_array().unwrap().len()), (&Value::Null, 1), "{tabs}");
+    assert_eq!(tabs["tabs"][0]["id"], "details");
+
+    // Связь удалили — лента по ней не собирает, и пустой набор стандартным не становится.
+    u.ok("root", "PUT", path, form(json!([{ "type": "timeline", "rollup": [child("visit")] }]))).await;
+    u.ok("root", "DELETE", "objects/visit/fields/account_id", None).await;
+    assert_eq!(block(&u.ok("root", "GET", path, None).await)["rollup"], json!([]));
+}
+
+// ---------------------------------------------------------------------------
 // Ручное расшаривание записи (MC-15, docs/record-sharing.md).
 // ---------------------------------------------------------------------------
 
