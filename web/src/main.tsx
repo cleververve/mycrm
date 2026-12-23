@@ -12,6 +12,9 @@ import { FieldPage } from './pages/FieldPage';
 import { ImportPage } from './pages/ImportPage';
 import { LayoutPage } from './pages/LayoutPage';
 import { NewFieldPage } from './pages/NewFieldPage';
+import { AccountSubscriptions } from './pages/AccountSubscriptions';
+import { PriceProcedurePage } from './pages/PriceProcedurePage';
+import { PriceProcedures } from './pages/PriceProcedures';
 import { PriceRulePage } from './pages/PriceRulePage';
 import { PriceRules } from './pages/PriceRules';
 import { QuoteLines } from './pages/QuoteLines';
@@ -51,9 +54,12 @@ const router = createBrowserRouter(
       <Route path="o/:object/:id" element={<RecordPage />} />
       <Route path="o/lead/:id/convert" element={<ConvertLead />} />
       <Route path="o/quote/:id/lines" element={<QuoteLines />} />
+      <Route path="o/account/:id/subscriptions" element={<AccountSubscriptions />} />
       <Route element={<PricingOnly />}>
         <Route path="price-rules" element={<PriceRules />} />
         <Route path="price-rules/:id" element={<PriceRulePage />} />
+        <Route path="price-procedures" element={<PriceProcedures />} />
+        <Route path="price-procedures/:id" element={<PriceProcedurePage />} />
       </Route>
       <Route element={<AdminOnly />}>
         <Route path="setup" element={<Setup />} />

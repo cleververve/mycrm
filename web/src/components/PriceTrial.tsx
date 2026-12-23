@@ -1,24 +1,26 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
-import { api, type PriceRuleInput, type TriedPrice, type TriedQuote } from '../api';
+import type { TriedPrice, TriedQuote } from '../api';
 import { MAX_TRIED, QUOTE_OBJECT } from '../lib/priceRules';
 import { money } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
 import { LookupInput } from './LookupInput';
 
 interface Props {
-  /** Сохранённое правило, которое правят; `null` — новое. */
-  id: string | null;
-  /** Черновик целиком, со строками таблицы. */
-  rule: () => PriceRuleInput;
+  /** Что примеряют: правило цены или процедуру расчёта. */
+  what: 'rule' | 'procedure';
+  /** Считает выбранные квоты с черновиком. */
+  run: (quotes: string[]) => Promise<TriedQuote[]>;
+  /** Что именно показано. */
+  children: ReactNode;
   /** Меняется с каждой правкой черновика: показанный итог уже не о нём. */
   version: unknown;
 }
 
 const unit = (price: TriedPrice) => (price && 'unit_price' in price ? price.unit_price : null);
 
-/** Примерка правила: чем станут цены выбранных квот, если его включить. Ничего не сохраняет. */
-export function PriceTrial({ id, rule, version }: Props) {
+/** Примерка: чем станут цены выбранных квот, если включить правило или процедуру. Ничего не сохраняет. */
+export function PriceTrial({ what, run: calculate, version, children }: Props) {
   const [quotes, setQuotes] = useState<{ id: string; name: string }[]>([]);
   const [result, setResult] = useState<TriedQuote[] | null>(null);
   const [error, setError] = useState<Error | null>(null);
@@ -34,7 +36,7 @@ export function PriceTrial({ id, rule, version }: Props) {
     setBusy(true);
     setError(null);
     try {
-      const answer = await api.tryPriceRule(id, rule(), quotes.map((q) => q.id));
+      const answer = await calculate(quotes.map((q) => q.id));
       // Пока считали, правило изменили — ответ уже не о нём.
       if (shown.current === asked) setResult(answer);
     } catch (e) {
@@ -48,10 +50,7 @@ export function PriceTrial({ id, rule, version }: Props) {
   return (
     <section className="card price-trial">
       <h2>Try it on quotes</h2>
-      <p className="hint">
-        Shows the prices with this rule turned on, whatever its dates, next to the prices by the rules in force today.
-        Nothing is saved, neither the rule nor the quotes.
-      </p>
+      <p className="hint">{children}</p>
       <ul className="tried-quotes">
         {quotes.map((quote) => (
           <li key={quote.id}>
@@ -86,12 +85,12 @@ export function PriceTrial({ id, rule, version }: Props) {
         </button>
       </div>
       <ErrorBanner error={error} />
-      <div role="status">{result?.map((quote) => <Tried key={quote.id} quote={quote} />)}</div>
+      <div role="status">{result?.map((quote) => <Tried key={quote.id} quote={quote} what={what} />)}</div>
     </section>
   );
 }
 
-function Tried({ quote }: { quote: TriedQuote }) {
+function Tried({ quote, what }: { quote: TriedQuote; what: Props['what'] }) {
   const shown = (value: unknown) => money(value, quote.currency);
   const changed = quote.lines.filter((line) => unit(line.before) !== unit(line.after) || (line.after && 'error' in line.after));
   const show = (price: TriedPrice) =>
@@ -104,7 +103,7 @@ function Tried({ quote }: { quote: TriedQuote }) {
         {quote.after === null ? 'no price' : shown(quote.after)}
       </h3>
       {changed.length === 0 ? (
-        <p className="hint">The rule changes nothing here.</p>
+        <p className="hint">The {what} changes nothing here.</p>
       ) : (
         <table className="plain">
           <thead>
@@ -112,7 +111,7 @@ function Tried({ quote }: { quote: TriedQuote }) {
               <th>Product</th>
               <th className="number">Quantity</th>
               <th className="number">Net price now</th>
-              <th className="number">With the rule</th>
+              <th className="number">With the {what}</th>
             </tr>
           </thead>
           <tbody>

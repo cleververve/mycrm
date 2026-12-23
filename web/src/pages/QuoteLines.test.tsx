@@ -47,14 +47,14 @@ const FIELDS = ['quantity', 'term', 'list_price', 'discount_percent', 'discount_
 
 const RIGHTS = { read: true, create: true, edit: true, delete: true };
 
-function open(edit = true, rights = RIGHTS) {
+function open(edit = true, rights = RIGHTS, quote: Partial<RecordData> = {}, fields = FIELDS) {
   mocks.describe.mockResolvedValue({
     name: 'quote_line',
     label: 'Quote Line',
     permissions: rights,
-    fields: FIELDS.map((name) => ({ name, read_only: false }) as FieldMeta),
+    fields: fields.map((name) => ({ name, read_only: false }) as FieldMeta),
   });
-  mocks.getRecord.mockResolvedValue({ id: 'Q1', name: 'Q-1', pricebook_id: 'B1', _access: { read: true, edit, delete: edit, share: false } });
+  mocks.getRecord.mockResolvedValue({ id: 'Q1', name: 'Q-1', pricebook_id: 'B1', _access: { read: true, edit, delete: edit, share: false }, ...quote });
   const router = createMemoryRouter(
     [
       { path: '/o/quote/:id/lines', element: <QuoteLines /> },
@@ -129,6 +129,35 @@ describe('quote lines', () => {
     open(false);
     await waitFor(() => expect((screen.getByLabelText('Quantity, Seat') as HTMLInputElement).disabled).toBe(true));
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+  });
+
+  it('shows what a line does to a subscription and changes its dates', async () => {
+    const dates = [...FIELDS, 'start_date', 'end_date'];
+    const amended = line('L1', 9, { term: null, start_date: '2027-08-08', end_date: '2027-12-31', change_type: 'No change', prior_quantity: 9, prior_price: 900, unit_price: 900, total_price: 0 });
+    const sold = line('L2', 1, { pricebook_entry_id: 'E2', start_date: '2027-01-01', change_type: 'New' });
+    mocks.names.mockResolvedValue({ E1: { object: 'pricebook_entry', name: 'Seat' }, E2: { object: 'pricebook_entry', name: 'Desk' } });
+    mocks.quoteLines.mockResolvedValue(answer([amended, sold]));
+    mocks.calculateQuote.mockResolvedValue(answer([{ ...amended, quantity: 10, change_type: 'Increase', unit_price: 800, total_price: -40 }, sold], ['L1', 'L2']));
+    open(true, RIGHTS, {}, dates);
+    await screen.findByText('No change, was 9 × 900.00');
+    // У изменения подписки свой конец: срока у него не выбирают.
+    expect(screen.queryByLabelText('Periods, Seat')).toBeNull();
+    screen.getByText('until 2027-12-31');
+    fireEvent.change(screen.getByLabelText('Quantity, Seat'), { target: { value: '10' } });
+    fireEvent.change(screen.getByLabelText('Term type, Desk'), { target: { value: 'end' } });
+    await screen.findByText('Enter the first and the last day');
+    fireEvent.change(screen.getByLabelText('Last day, Desk'), { target: { value: '2027-06-30' } });
+    await screen.findByText('Increase, was 9 × 900.00');
+    screen.getByText('The new price applies to every unit');
+    expect(bodies().at(-1)!.lines).toEqual([{ id: 'L1', quantity: '10' }, { id: 'L2', term: null, end_date: '2027-06-30' }]);
+  });
+
+  it('closes the lines of an accepted quote', async () => {
+    open(true, RIGHTS, { accepted_date: '2026-12-23T10:00:00Z' });
+    await screen.findByText(/This quote is accepted/);
+    expect((screen.getByLabelText('Quantity, Seat') as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Update prices' })).toBeNull();
+    expect(screen.queryByLabelText('Add a product')).toBeNull();
   });
 
   const save = () => screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;

@@ -51,6 +51,7 @@ const rule = (extra: Partial<PriceRule> = {}): PriceRule => ({
   value: { kind: 'table', keys: ['product_id'], measure: 'quantity', scope: 'line', tiers: 'whole' },
   best_of: null,
   last: false,
+  set: null,
   locked: false,
   row_count: 1,
   last_modified_by: 'Ann',
@@ -91,6 +92,7 @@ describe('PriceRulePage', () => {
     type(await screen.findByLabelText('Name').then(() => 'Name'), ' Ten off ');
     type('Discount, %', '10');
     type('Best of', 'Promo');
+    type('Set', ' Indexation ');
     expect(closingWarns()).toBe(true);
     click('Save');
     await waitFor(() => expect(router.state.location.pathname).toBe('/price-rules/R2'));
@@ -105,6 +107,7 @@ describe('PriceRulePage', () => {
       value: { kind: 'number', value: '10' },
       best_of: 'Promo',
       last: false,
+      set: 'Indexation',
     });
   });
 

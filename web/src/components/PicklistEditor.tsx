@@ -16,6 +16,7 @@ interface ValueRow {
   label: string;
   active: boolean;
   default: boolean;
+  accepted?: boolean;
 }
 
 /** Значения пиклиста: порядок, подписи, действующие и по умолчанию. */
@@ -30,6 +31,8 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const multi = field.type === 'multipicklist';
+  // Отметку «принята» сервер отдаёт только у статуса квоты.
+  const accepting = (field.picklist_values ?? []).some((v) => v.accepted !== undefined);
   useUnloadWarning(rows !== stored);
 
   const patch = (key: number, change: Partial<ValueRow>) =>
@@ -53,7 +56,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
     setError(null);
     const values: PicklistValueInput[] = rows
       .filter((r) => r.value.trim() !== '')
-      .map((r) => ({ value: r.value.trim(), label: r.label.trim() || r.value.trim(), active: r.active, default: r.default }));
+      .map((r) => ({ value: r.value.trim(), label: r.label.trim() || r.value.trim(), active: r.active, default: r.default, ...(accepting ? { accepted: r.accepted ?? false } : {}) }));
     try {
       onSaved(await api.replacePicklistValues(object, field.name, values));
       setStored(rows);
@@ -72,6 +75,12 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
         The list only drives what the form offers: records keep whatever value they already have, and removing a value
         here does not change them.
       </p>
+      {accepting && (
+        <p className="hint">
+          A primary quote that gets a status marked Accepted creates and changes the subscriptions of its account, and its
+          lines are closed for good.
+        </p>
+      )}
       <ErrorBanner error={error} />
       <form onSubmit={save}>
         <table className="plain">
@@ -81,6 +90,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
               <th>Label</th>
               <th>Active</th>
               <th>Default</th>
+              {accepting && <th>Accepted</th>}
               <th></th>
             </tr>
           </thead>
@@ -129,6 +139,16 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                     }
                   />
                 </td>
+                {accepting && (
+                  <td>
+                    <input
+                      type="checkbox"
+                      aria-label="Accepted"
+                      checked={row.accepted ?? false}
+                      onChange={(e) => patch(row.key, { accepted: e.target.checked })}
+                    />
+                  </td>
+                )}
                 <td className="row-actions">
                   <button type="button" aria-label="Move up" disabled={index === 0} onClick={() => move(index, -1)}>
                     ↑

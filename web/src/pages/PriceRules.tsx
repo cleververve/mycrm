@@ -56,6 +56,7 @@ export function PriceRules() {
                 <th>Effect</th>
                 <th>Dates</th>
                 <th>Best of</th>
+                <th>Set</th>
                 <th>Last changed</th>
               </tr>
             </thead>
@@ -90,6 +91,7 @@ export function PriceRules() {
                   </td>
                   <td>{describeDates(rule)}</td>
                   <td>{rule.best_of}</td>
+                  <td>{rule.set}</td>
                   <td>
                     {new Date(rule.last_modified_date).toLocaleDateString()}
                     {rule.last_modified_by && <div className="hint">{rule.last_modified_by}</div>}

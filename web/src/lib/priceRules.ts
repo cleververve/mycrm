@@ -108,6 +108,7 @@ export function newPriceRule(): PriceRuleInput {
     value: { kind: 'number', value: '' },
     best_of: null,
     last: false,
+    set: null,
   };
 }
 
@@ -124,6 +125,7 @@ export function toDraft(rule: PriceRule): PriceRuleInput {
     value: rule.value ?? { kind: 'number', value: '' },
     best_of: rule.best_of,
     last: rule.last,
+    set: rule.set,
   };
 }
 
@@ -167,6 +169,7 @@ export function isPriceRuleChanged(draft: PriceRuleInput, saved: PriceRuleInput)
     draft.effect !== saved.effect ||
     draft.base !== saved.base ||
     text(draft.best_of) !== text(saved.best_of) ||
+    text(draft.set) !== text(saved.set) ||
     draft.last !== saved.last ||
     valueKey(draft.value) !== valueKey(saved.value) ||
     conditionsKey(draft.condition) !== conditionsKey(saved.condition)

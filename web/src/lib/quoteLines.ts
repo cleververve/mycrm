@@ -7,6 +7,8 @@ export const QUOTE_OBJECT = 'quote';
 export const QUOTE_LINE_OBJECT = 'quote_line';
 
 export type DiscountKind = 'percent' | 'amount';
+/** Чем задан срок строки: числом периодов или последним днём. */
+export type TermKind = 'periods' | 'end';
 
 /** Строка в редакторе. Числа — текстом, как набраны. */
 export interface LineDraft {
@@ -16,31 +18,57 @@ export interface LineDraft {
   id: string | null;
   entryId: string;
   entryName: string;
+  /** Меняет купленную подписку: конец у неё свой, а количество 0 — отмена. */
+  amendment: boolean;
   quantity: string;
+  start: string;
   term: string;
+  end: string;
+  termKind: TermKind;
   discount: string;
   discountKind: DiscountKind;
 }
+
+/** Виды строки, которая меняет купленную подписку; продление — уже новая. */
+const AMENDMENTS = new Set<unknown>(['No change', 'Increase', 'Decrease', 'New terms', 'Cancellation']);
 
 const text = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
 
 export function lineDraft(line: RecordData, names: NameMap): LineDraft {
   const amount = text(line.discount_amount);
   const entryId = text(line.pricebook_entry_id);
+  const end = text(line.end_date);
   return {
     key: line.id,
     id: line.id,
     entryId,
     entryName: names[entryId]?.name ?? entryId,
+    amendment: AMENDMENTS.has(line.change_type),
     quantity: text(line.quantity),
+    start: text(line.start_date),
     term: text(line.term),
+    end,
+    termKind: end === '' ? 'periods' : 'end',
     discount: amount === '' ? text(line.discount_percent) : amount,
     discountKind: amount === '' ? 'percent' : 'amount',
   };
 }
 
 export function newLine(key: string, entryId: string, entryName: string): LineDraft {
-  return { key, id: null, entryId, entryName, quantity: '1', term: '', discount: '', discountKind: 'percent' };
+  return {
+    key,
+    id: null,
+    entryId,
+    entryName,
+    amendment: false,
+    quantity: '1',
+    start: '',
+    term: '',
+    end: '',
+    termKind: 'periods',
+    discount: '',
+    discountKind: 'percent',
+  };
 }
 
 /** Число, как его поймёт сервер: дробную часть вводят и через запятую. Пусто — значения нет. */
@@ -53,10 +81,16 @@ const DECIMAL = /^(\d+(\.\d{0,2})?|\.\d{1,2})$/;
 export function draftError(draft: LineDraft): string | null {
   const quantity = number(draft.quantity);
   if (quantity === null) return 'Enter the quantity';
-  if (!DECIMAL.test(quantity) || Number(quantity) === 0 || Number(quantity) >= 1e10) {
-    return 'The quantity must be a number greater than zero with at most two decimals';
+  if (!DECIMAL.test(quantity) || (Number(quantity) === 0 && !draft.amendment) || Number(quantity) >= 1e10) {
+    return draft.amendment
+      ? 'The quantity must be a number, zero to cancel, with at most two decimals'
+      : 'The quantity must be a number greater than zero with at most two decimals';
   }
-  const term = number(draft.term);
+  if (!draft.amendment && draft.termKind === 'end') {
+    if (draft.start === '' || draft.end === '') return 'Enter the first and the last day';
+    if (draft.end < draft.start) return 'The last day is before the first';
+  }
+  const term = draft.termKind === 'periods' ? number(draft.term) : null;
   if (term !== null && !(/^\d+$/.test(term) && Number(term) >= 1 && Number(term) <= 1200)) {
     return 'The number of periods must be a whole number from 1 to 1200';
   }
@@ -70,10 +104,14 @@ type Values = Record<string, unknown>;
 
 function values(draft: LineDraft): Values {
   const discount = number(draft.discount);
+  const byEnd = draft.termKind === 'end';
   return {
     pricebook_entry_id: draft.entryId,
     quantity: number(draft.quantity),
-    term: number(draft.term),
+    start_date: draft.start || null,
+    // Конец изменения подписки — всегда её конец.
+    term: draft.amendment || byEnd ? null : number(draft.term),
+    end_date: draft.amendment || !byEnd ? null : draft.end || null,
     discount_percent: draft.discountKind === 'percent' ? discount : null,
     discount_amount: draft.discountKind === 'amount' ? discount : null,
   };
@@ -112,11 +150,15 @@ const equal = (a: string, b: string): boolean => {
 const sameDiscount = (a: LineDraft, b: LineDraft): boolean =>
   equal(a.discount, b.discount) && (a.discountKind === b.discountKind || number(a.discount) === null);
 
+const sameTerm = (a: LineDraft, b: LineDraft): boolean =>
+  a.termKind === b.termKind && (a.termKind === 'end' ? a.end === b.end : equal(a.term, b.term));
+
 /** Та ли это строка, которую добавляли: пустое число периодов сервер заменяет единицей. */
 const sameLine = (added: LineDraft, saved: LineDraft): boolean =>
   added.entryId === saved.entryId &&
   equal(added.quantity, saved.quantity) &&
-  (equal(added.term, saved.term) || (number(added.term) === null && equal(saved.term, '1'))) &&
+  added.start === saved.start &&
+  (sameTerm(added, saved) || (added.termKind === 'periods' && number(added.term) === null && equal(saved.term, '1'))) &&
   sameDiscount(added, saved);
 
 export interface Rebased {
@@ -143,9 +185,11 @@ export function rebase(drafts: readonly LineDraft[], loaded: readonly LineDraft[
     if (!old) return [line];
     const draft = mine.get(line.key);
     if (!draft) return [];
-    const own = (name: 'quantity' | 'term') => (equal(draft[name], old[name]) || equal(draft[name], line[name]) ? line[name] : draft[name]);
+    const quantity = equal(draft.quantity, old.quantity) || equal(draft.quantity, line.quantity) ? line.quantity : draft.quantity;
+    const { term, end, termKind } = sameTerm(draft, old) || sameTerm(draft, line) ? line : draft;
     const discount = sameDiscount(draft, old) || sameDiscount(draft, line) ? line : draft;
-    return [{ ...line, quantity: own('quantity'), term: own('term'), discount: discount.discount, discountKind: discount.discountKind }];
+    const start = draft.start === old.start ? line.start : draft.start;
+    return [{ ...line, quantity, start, term, end, termKind, discount: discount.discount, discountKind: discount.discountKind }];
   });
   const appeared = uncertain ? fresh.filter((line) => !before.has(line.key)) : [];
   const added = drafts.filter((draft) => {
@@ -176,6 +220,20 @@ export function linesRequest(drafts: readonly LineDraft[], loaded: readonly Line
   const removed = loaded.filter((l) => !drafts.some((d) => d.key === l.key)).map((l) => l.key);
   if (lines.length === 0 && removed.length === 0 && !reprice) return null;
   return { body: { lines, delete: removed, reprice }, keys };
+}
+
+/** Чем строка меняет подписку: «Increase, was 9 × 900.00»; у новой продажи — пусто. */
+export function describeChange(line: RecordData | undefined): string {
+  const kind = text(line?.change_type);
+  if (!line || kind === '' || kind === 'New') return '';
+  const was = [text(line.prior_quantity) && String(Number(line.prior_quantity)), money(line.prior_price)].filter(Boolean);
+  return was.length > 0 ? `${kind}, was ${was.join(' × ')}` : kind;
+}
+
+/** Купили больше, а сумма с минусом, или вернули часть, а нужна доплата: новая цена — у всего количества сразу. */
+export function surprising(line: RecordData | undefined): boolean {
+  const total = Number(line?.total_price ?? 0);
+  return (line?.change_type === 'Increase' && total < 0) || (line?.change_type === 'Decrease' && total > 0);
 }
 
 /** Посчитанные строки по ключам редактора: новую строку называет её место в запросе. */

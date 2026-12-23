@@ -12,6 +12,7 @@ import { RecordSharing } from '../components/RecordSharing';
 import { RelatedList } from '../components/RelatedLists';
 import { RoleAssignments } from '../components/RoleAssignments';
 import { RolePermissions } from '../components/RolePermissions';
+import { SubscriptionChanges } from '../components/SubscriptionChanges';
 import { SharedRecords } from '../components/SharedRecords';
 import { UserRights } from '../components/UserRights';
 import { useAsync } from '../hooks';
@@ -33,6 +34,7 @@ import {
 import { formRecord, type ShownSection } from '../lib/layouts';
 import { LEAD_OBJECT, isConvertedLead } from '../lib/leads';
 import { QUOTE_OBJECT } from '../lib/quoteLines';
+import { ACCOUNT_OBJECT, SUBSCRIPTION_OBJECT, subscriptionsUrl } from '../lib/subscriptions';
 import {
   activeTab,
   parseTabParam,
@@ -344,6 +346,15 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     }
   };
 
+  // Где менять подписки: у клиента — все его, у действующей подписки — её саму. Меняет их новая квота.
+  const subscriptions = (() => {
+    const quotes = objects.some((o) => o.name === QUOTE_OBJECT && o.permissions.create);
+    if (!record || !quotes || !objects.some((o) => o.name === SUBSCRIPTION_OBJECT)) return null;
+    if (object === ACCOUNT_OBJECT) return subscriptionsUrl(record.id);
+    if (object !== SUBSCRIPTION_OBJECT || record.status !== 'Active' || !record.account_id) return null;
+    return subscriptionsUrl(String(record.account_id), record.id);
+  })();
+
   const title = record ? record.name : `New ${describe.label}`;
   // Ошибку конкретного поля показываем под ним, остальное — над формой.
   const shownErrors = formErrors(
@@ -525,7 +536,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
           </Link>
           <h1>{title}</h1>
         </div>
-        {record && !editing && (canEdit || canDelete || canShare || object === QUOTE_OBJECT) && (
+        {record && !editing && (canEdit || canDelete || canShare || object === QUOTE_OBJECT || subscriptions !== null) && (
           <div className="actions">
             {confirmingDelete ? (
               <>
@@ -562,6 +573,11 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                   <button type="button" disabled={saving} onClick={copyQuote}>
                     Copy
                   </button>
+                )}
+                {subscriptions && (
+                  <Link className="button" to={subscriptions}>
+                    {object === ACCOUNT_OBJECT ? 'Subscriptions' : 'Change or renew'}
+                  </Link>
                 )}
                 {object === USER_OBJECT && canEdit && (
                   <Link className="button" to={`/o/${object}/${record.id}/password`}>
@@ -658,6 +674,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               </>
             )}
             {layoutView}
+            {object === SUBSCRIPTION_OBJECT && <SubscriptionChanges id={record.id} currency={record.currency} />}
             {object === ROLE_OBJECT && me?.is_admin && (
               <>
                 <RoleAssignments panel="role" recordId={record.id} />

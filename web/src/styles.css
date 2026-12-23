@@ -2244,16 +2244,17 @@ fieldset.events > label {
 
 /* --- Строки квоты -------------------------------------------------------- */
 
-:is(.quote-lines, .price-rules, .price-rule) .card {
+:is(.quote-lines, .price-rules, .price-rule, .account-subscriptions) .card,
+.subscription-changes {
   overflow-x: auto;
 }
 
-:is(.quote-lines, .price-rule) :is(td, th).number {
+:is(.quote-lines, .price-rule, .account-subscriptions, .subscription-changes) :is(td, th).number {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
-.quote-lines td input {
+.quote-lines td input:not([type='date']) {
   width: 6em;
 }
 
@@ -2295,7 +2296,7 @@ fieldset.events > label {
 /* --- Правила цены --------------------------------------------------------- */
 
 /* Карточки внутри — с теми же промежутками, что у страницы. */
-.price-rule > .plain-fieldset {
+:is(.price-rule > .plain-fieldset, .account-subscriptions > form) {
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -2317,6 +2318,21 @@ fieldset.events > label {
 
 .price-rule .fields + :is(.fields, .price-rows, .formula) {
   margin-top: 16px;
+}
+
+.procedure-steps {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.price-procedure .step-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.price-procedure .step-header h2 {
+  flex: 1;
 }
 
 .price-rows td input {

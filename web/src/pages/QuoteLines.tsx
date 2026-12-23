@@ -10,6 +10,7 @@ import {
   QUOTE_LINE_OBJECT,
   QUOTE_OBJECT,
   calculatedLines,
+  describeChange,
   draftError,
   isTemporary,
   isUncertain,
@@ -19,8 +20,10 @@ import {
   newLine,
   rebase,
   seenLines,
+  surprising,
   type DiscountKind,
   type LineDraft,
+  type TermKind,
 } from '../lib/quoteLines';
 
 interface Loaded {
@@ -85,7 +88,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const nextFocus = useRef<string | null>(null);
 
   // Строки доступны вместе с квотой, но у роли могут быть не все права на сам объект строк.
-  const open = quote._access?.edit === true;
+  // Принятая квота уже завела подписки: её строки закрыты навсегда.
+  const accepted = quote.accepted_date !== null && quote.accepted_date !== undefined;
+  const open = quote._access?.edit === true && !accepted;
   const canEdit = open && describe.permissions.edit;
   const canAdd = open && describe.permissions.create;
   const canRemove = open && describe.permissions.delete;
@@ -231,9 +236,10 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   };
 
   const currency = answer.quote?.currency;
-  const showTerm = readable('term');
+  const showStart = readable('start_date');
+  const showTerm = readable('term') || readable('end_date');
   const showDiscount = readable('discount_percent') || readable('discount_amount');
-  const columns = 4 + Number(showTerm) + Number(readable('list_price')) + Number(showDiscount) + Number(readable('unit_price'));
+  const columns = 4 + Number(showStart) + Number(showTerm) + Number(readable('list_price')) + Number(showDiscount) + Number(readable('unit_price'));
 
   return (
     <div className="page quote-lines">
@@ -283,7 +289,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       <p className="hint" role="status">
         {status ||
           (uncertain && !dirty ? 'The last Save may have reached the server. Cancel reads the lines again.' : '') ||
-          (reprice ? 'Prices are taken from the price book again. Save to keep them.' : '')}
+          (reprice ? 'Prices are taken from the price book again. Save to keep them.' : '') ||
+          (accepted ? 'This quote is accepted: its lines cannot change. Make a new quote instead.' : '')}
       </p>
 
       <section className="card">
@@ -292,7 +299,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
             <tr>
               <th>Product</th>
               <th>Quantity</th>
-              {showTerm && <th>Periods</th>}
+              {showStart && <th>First day</th>}
+              {showTerm && <th>Term</th>}
               {readable('list_price') && <th className="number">List price</th>}
               {showDiscount && <th>Discount</th>}
               {readable('unit_price') && <th className="number">Net price</th>}
@@ -315,6 +323,17 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               const changedPrice = old !== undefined && line !== undefined && old.list_price !== line.list_price;
               const invalid = errorKey === draft.key;
               const errorId = `error-${draft.key}`;
+              const day = (name: 'start' | 'end', field: string, label: string) => (
+                <input
+                  type="date"
+                  aria-label={`${label}, ${draft.entryName}`}
+                  aria-invalid={invalid && error instanceof ApiError && error.field === field}
+                  aria-describedby={invalid ? errorId : undefined}
+                  disabled={!writable(field, draft) || saving}
+                  value={draft[name]}
+                  onChange={(e) => change(draft.key, { [name]: e.target.value })}
+                />
+              );
               const input = (name: 'quantity' | 'term', label: string) => (
                 <input
                   type="text"
@@ -332,6 +351,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                   <tr className={stale ? 'stale' : undefined}>
                     <td>
                       {draft.entryName}
+                      {describeChange(line) !== '' && <div className="hint">{describeChange(line)}</div>}
                       {line && answer.withdrawn.includes(line.id) && <div className="hint">No longer sold at this price</div>}
                       {invalid && (
                         <div className="field-error" id={errorId} role="alert">
@@ -340,11 +360,26 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                       )}
                     </td>
                     <td>{input('quantity', 'Quantity')}</td>
+                    {showStart && <td>{line && line.selling_model !== 'One-time' && day('start', 'start_date', 'First day')}</td>}
                     {showTerm && (
                       <td>
-                        {line?.selling_model === 'Term' && (
+                        {line?.selling_model === 'Term' && draft.amendment && `until ${String(line.end_date ?? '')}`}
+                        {line?.selling_model === 'Term' && !draft.amendment && (
                           <span className="with-unit">
-                            {input('term', 'Periods')} <span className="hint">× {String(line.billing_period)}</span>
+                            {draft.termKind === 'end' ? day('end', 'end_date', 'Last day') : input('term', 'Periods')}
+                            {readable('term') && readable('end_date') ? (
+                              <select
+                                aria-label={`Term type, ${draft.entryName}`}
+                                disabled={!writable('term', draft) || !writable('end_date', draft) || saving}
+                                value={draft.termKind}
+                                onChange={(e) => change(draft.key, { termKind: e.target.value as TermKind })}
+                              >
+                                <option value="periods">× {String(line.billing_period)}</option>
+                                <option value="end">last day</option>
+                              </select>
+                            ) : (
+                              <span className="hint">× {String(line.billing_period)}</span>
+                            )}
                           </span>
                         )}
                       </td>
@@ -398,7 +433,10 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                         {old && line && old.unit_price !== line.unit_price && <div className="hint">was {money(old.unit_price)}</div>}
                       </td>
                     )}
-                    <td className="number">{money(line?.total_price)}</td>
+                    <td className="number">
+                      {money(line?.total_price)}
+                      {surprising(line) && <div className="hint">The new price applies to every unit</div>}
+                    </td>
                     <td className="row-actions">
                       {(canRemove || draft.id === null) && (
                         <button type="button" id={`remove-${draft.key}`} disabled={saving} aria-label={`Remove ${draft.entryName}`} onClick={() => remove(draft.key)}>

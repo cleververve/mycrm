@@ -20,6 +20,8 @@ export interface PicklistValue {
   label: string;
   active: boolean;
   default: boolean;
+  /** Только у статуса квоты: с ним квота считается принятой. */
+  accepted?: boolean;
 }
 
 export type RollupFunction = 'count' | 'sum' | 'min' | 'max';
@@ -922,6 +924,7 @@ export interface PicklistValueInput {
   label?: string;
   active?: boolean;
   default?: boolean;
+  accepted?: boolean;
 }
 
 /** Параметры конвертации лида; без `account_id` и `contact_id` записи создаются. */
@@ -1058,6 +1061,8 @@ export interface PriceRuleInput {
   value: PriceValue;
   best_of: string | null;
   last: boolean;
+  /** Набор правил для своего шага процедуры расчёта. */
+  set: string | null;
   /** Строки таблицы целиком; нет — прежние. */
   rows?: PriceRow[];
 }
@@ -1072,6 +1077,64 @@ export interface PriceRule extends Omit<PriceRuleInput, 'condition' | 'value' | 
   row_count: number;
   last_modified_by: string | null;
   last_modified_date: string;
+}
+
+/** Откуда процедура берёт исходную цену. */
+export type PriceSource = 'contracted' | 'list' | 'subscription' | 'first_purchase';
+export type ProcedureStepKind = 'price' | 'rules' | 'manual_discount' | 'amendment' | 'term';
+
+/** Шаг процедуры расчёта; настройка — только своего вида. */
+export interface ProcedureStep {
+  kind: ProcedureStepKind;
+  /** На какие строки действует; нет — на все. */
+  condition?: ListFilter;
+  from?: PriceSource[];
+  set?: string;
+  mode?: 'replace' | 'added_only';
+  whole_periods?: boolean;
+}
+
+export interface PriceProcedureInput {
+  label: string;
+  active: boolean;
+  /** Условие на квоту; без условий — для всех. */
+  condition: ListFilter;
+  steps: ProcedureStep[];
+}
+
+/** Процедура расчёта (docs/price-procedures.md). */
+export interface PriceProcedure extends Omit<PriceProcedureInput, 'condition' | 'steps'> {
+  id: string;
+  /** Стандартную не правят, а копируют. */
+  standard: boolean;
+  /** Процедура читает поле, скрытое от пользователя: условия и шаги сервер не отдаёт. */
+  locked: boolean;
+  condition: ListFilter | null;
+  steps: ProcedureStep[] | null;
+  last_modified_by: string | null;
+  last_modified_date: string;
+}
+
+/** Квота по подпискам (docs/subscriptions.md). */
+export interface SubscriptionQuoteRequest {
+  subscriptions: string[];
+  kind: 'change' | 'cancel' | 'renew';
+  /** Нет — с сегодняшнего дня, а продление — сразу после конца подписки. */
+  start_date: string | null;
+  /** Нет — в новой сделке. */
+  opportunity_id: string | null;
+}
+
+/** Какой подписка стала после принятой квоты; скрытое от пользователя — `null`. */
+export interface SubscriptionChange {
+  version: number;
+  changed_on: string;
+  quantity: string | null;
+  unit_price: string | null;
+  period_total: string | null;
+  amount: string | null;
+  quote_id: string | null;
+  quote: string | null;
 }
 
 export type TriedPrice = { unit_price: string; total_price: string; steps: PriceStep[] } | { error: string } | null;
@@ -1278,6 +1341,24 @@ export const api = {
   tryPriceRule: (id: string | null, rule: PriceRuleInput, quotes: string[]) =>
     request<{ quotes: TriedQuote[] }>('POST', '/price-rules/try', { id, rule, quotes }).then((r) => r.quotes),
 
+  listPriceProcedures: (signal?: AbortSignal) =>
+    request<{ procedures: PriceProcedure[] }>('GET', '/price-procedures', undefined, signal).then((r) => r.procedures),
+
+  createPriceProcedure: (body: PriceProcedureInput) => request<PriceProcedure>('POST', '/price-procedures', body),
+
+  replacePriceProcedure: (id: string, body: PriceProcedureInput) =>
+    request<PriceProcedure>('PUT', `/price-procedures/${enc(id)}`, body),
+
+  deletePriceProcedure: (id: string) => request<void>('DELETE', `/price-procedures/${enc(id)}`),
+
+  /** Порядок всех процедур, кроме стандартной: она всегда последняя. */
+  orderPriceProcedures: (ids: string[]) =>
+    request<{ procedures: PriceProcedure[] }>('PUT', '/price-procedures/order', { ids }).then((r) => r.procedures),
+
+  /** Чем стали бы цены квот с этой процедурой; ничего не сохраняет. */
+  tryPriceProcedure: (id: string | null, procedure: PriceProcedureInput, quotes: string[]) =>
+    request<{ quotes: TriedQuote[] }>('POST', '/price-procedures/try', { id, procedure, quotes }).then((r) => r.quotes),
+
   testTrigger: (object: string, body: TriggerTest) =>
     request<TriggerTestResult>('POST', `/objects/${enc(object)}/triggers/test`, body),
 
@@ -1414,6 +1495,16 @@ export const api = {
 
   /** Новая квота той же сделки с теми же строками и прежними ценами. */
   copyQuote: (id: string) => request<{ id: string }>('POST', `/quotes/${enc(id)}/copy`),
+
+  /** Квота на изменение, отмену или продление подписок. */
+  quoteSubscriptions: (body: SubscriptionQuoteRequest) =>
+    request<{ id: string; opportunity_id: string }>('POST', '/subscriptions/quote', body),
+
+  /** История подписки, последнее — первым. */
+  subscriptionChanges: (id: string, signal?: AbortSignal) =>
+    request<{ changes: SubscriptionChange[] }>('GET', `/subscriptions/${enc(id)}/changes`, undefined, signal).then(
+      (r) => r.changes,
+    ),
 
   /** Названия записей по Id; удалённые, недоступные и неизвестные Id в ответ не попадают. */
   names: async (ids: string[], signal?: AbortSignal): Promise<NameMap> => {

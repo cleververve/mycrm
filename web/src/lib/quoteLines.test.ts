@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { ApiError, type RecordData } from '../api';
-import { calculatedLines, draftError, isTemporary, isUncertain, lineDraft, linesRequest, money, newLine, rebase, type LineDraft } from './quoteLines';
+import { calculatedLines, describeChange, draftError, isTemporary, isUncertain, lineDraft, linesRequest, money, newLine, rebase, surprising, type LineDraft } from './quoteLines';
 
 const record = (id: string, more: Partial<RecordData> = {}): RecordData => ({
   id, name: id, pricebook_entry_id: 'E1', quantity: 2, term: null, discount_percent: 5, discount_amount: null, ...more,
@@ -58,7 +58,7 @@ describe('quote lines', () => {
   });
 
   it('puts the changes over lines that changed on the server', () => {
-    const at = (id: string, fields: Partial<LineDraft> = {}): LineDraft => ({ key: id, id, entryId: 'E1', entryName: 'Seat', quantity: '1', term: '1', discount: '', discountKind: 'percent', ...fields });
+    const at = (id: string, fields: Partial<LineDraft> = {}): LineDraft => ({ ...newLine(id, 'E1', 'Seat'), id, term: '1', ...fields });
     const loaded = [at('L1'), at('L2'), at('L3'), at('L4')];
     const added = [{ ...newLine('new-1', 'E2', 'Setup'), quantity: '2,0' }, newLine('new-2', 'E2', 'Setup')];
     // Мои правки: L1 — количество, L2 удалена, L3 не тронута; L4 тем временем удалили на сервере.
@@ -70,6 +70,32 @@ describe('quote lines', () => {
     expect(linesRequest(next, fresh, false)?.body).toEqual({ lines: [{ id: 'L1', quantity: '5' }, { pricebook_entry_id: 'E2', quantity: '1' }], delete: ['L2'], reprice: false });
     // Прошлый Save точно не дошёл: такая же строка — чужая, и своя остаётся.
     expect(rebase(drafts, loaded, fresh, false).drafts.map((l) => l.key)).toEqual(['L1', 'L3', 'L5', 'new-1', 'new-2']);
+  });
+
+  it('takes the term from the number of periods or from the last day', () => {
+    const line = lineDraft(record('L1', { start_date: '2027-01-01', term: 2, end_date: null, change_type: 'New' }), names);
+    const sent = (draft: LineDraft) => linesRequest([draft], [line], false)?.body.lines;
+    const byDay = { ...line, termKind: 'end' as const, end: '2027-04-10' };
+    expect(sent(byDay)).toEqual([{ id: 'L1', term: null, end_date: '2027-04-10' }]);
+    expect([byDay, { ...byDay, end: '' }, { ...byDay, start: '' }, { ...byDay, end: '2026-12-31' }].map((d) => draftError(d) === null)).toEqual([true, false, false, false]);
+    // Набранное для другого вида срока не мешает.
+    expect(draftError({ ...byDay, term: 'x' })).toBeNull();
+    expect(sent({ ...line, end: '2027-04-10' })).toBeUndefined();
+    const fresh = lineDraft(record('L1', { start_date: '2027-02-01', term: 3, end_date: null, change_type: 'New' }), names);
+    expect(rebase([byDay], [line], [fresh], false).drafts[0]).toMatchObject({ start: '2027-02-01', termKind: 'end', end: '2027-04-10' });
+  });
+
+  it('cancels a subscription with zero and leaves its last day alone', () => {
+    const line = lineDraft(record('L1', { change_type: 'No change', start_date: '2027-03-01', end_date: '2027-12-31' }), names);
+    expect([draftError({ ...line, quantity: '0' }), draftError({ ...line, quantity: '-1' }) === null]).toEqual([null, false]);
+    expect(linesRequest([{ ...line, quantity: '0', start: '2027-04-01' }], [line], false)?.body.lines).toEqual([{ id: 'L1', quantity: '0', start_date: '2027-04-01' }]);
+    expect(lineDraft(record('L1', { change_type: 'Changed renewal' }), names).amendment).toBe(false);
+  });
+
+  it('tells what a line does to a subscription', () => {
+    const line = record('L1', { change_type: 'Increase', prior_quantity: 9, prior_price: 900, total_price: -40 });
+    expect([line, { ...line, prior_price: undefined }, record('L2', { change_type: 'New' }), undefined].map(describeChange)).toEqual(['Increase, was 9 × 900.00', 'Increase, was 9', '', '']);
+    expect([line, { ...line, total_price: 40 }, { ...line, change_type: 'Decrease', total_price: 22 }, { ...line, change_type: 'Decrease' }].map(surprising)).toEqual([true, false, true, false]);
   });
 
   it('shows money with at least two decimals and nothing for no value', () => {

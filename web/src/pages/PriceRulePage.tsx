@@ -64,17 +64,18 @@ export function PriceRulePage() {
         open && rule.value?.kind === 'table' ? api.priceRows(rule.id, signal) : { rows: [], names: {}, by_id: [] },
       ]);
       const groups = [...new Set(rules.flatMap((r) => (r.best_of ? [r.best_of] : [])))];
-      return { id, line, fields, rule, names, table, groups };
+      const sets = [...new Set(rules.flatMap((r) => (r.set ? [r.set] : [])))];
+      return { id, line, fields, rule, names, table, groups, sets };
     },
     [objects, id],
   );
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
   if (!loaded.data || loaded.data.id !== id) return <p className="empty">Loading…</p>;
-  const { line, fields, rule, names, table, groups } = loaded.data;
+  const { line, fields, rule, names, table, groups, sets } = loaded.data;
   if (!rule && id !== NEW_PRICE_RULE) return <p className="empty">Price rule not found.</p>;
   if (rule?.locked) return <p className="empty">This rule uses fields that are hidden from you: ask your administrator.</p>;
-  return <RuleForm key={id} line={line} fields={fields} groups={groups} saved={rule} names={names} table={table} />;
+  return <RuleForm key={id} line={line} fields={fields} groups={groups} sets={sets} saved={rule} names={names} table={table} />;
 }
 
 interface FormProps {
@@ -83,6 +84,8 @@ interface FormProps {
   fields: FieldMeta[];
   /** Имена групп «лучшее из», которые уже есть. */
   groups: string[];
+  /** Имена наборов, которые уже есть. */
+  sets: string[];
   saved: PriceRule | null;
   names: NameMap;
   table: PriceRowsAnswer;
@@ -94,7 +97,7 @@ const insertable = (line: ObjectDescribe): ObjectDescribe => ({
   fields: line.fields.filter((f) => f.name !== 'unit_price' && f.name !== 'total_price'),
 });
 
-function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames, table }: FormProps) {
+function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loadedNames, table }: FormProps) {
   const navigate = useNavigate();
   const [saved, setSaved] = useState(loadedRule);
   const [draft, setDraft] = useState<PriceRuleInput>(() => (loadedRule ? toDraft(loadedRule) : newPriceRule()));
@@ -148,6 +151,7 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
       valid_from: draft.valid_from || null,
       valid_to: draft.valid_to || null,
       best_of: draft.best_of?.trim() || null,
+      set: draft.set?.trim() || null,
       base: usesBase(draft.effect) ? draft.base : 'current',
       ...(rowsChanged ? { rows: sentRows(rows) } : {}),
     };
@@ -433,10 +437,34 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
             </label>
             <div className="hint">Where this rule applies, the rules below it do not.</div>
           </div>
+          <div className="field">
+            <label htmlFor="price-set">Set</label>
+            <input
+              id="price-set"
+              type="text"
+              list="price-sets"
+              maxLength={80}
+              value={draft.set ?? ''}
+              aria-invalid={field === 'set'}
+              aria-describedby="price-set-hint"
+              onChange={(e) => patch({ set: e.target.value })}
+            />
+            <datalist id="price-sets">
+              {sets.map((set) => (
+                <option key={set} value={set} />
+              ))}
+            </datalist>
+            <div className="hint" id="price-set-hint">
+              A price procedure can apply the rules of one set in a step of its own.
+            </div>
+          </div>
         </section>
       </fieldset>
 
-      <PriceTrial id={saved?.id ?? null} rule={body} version={version} />
+      <PriceTrial what="rule" version={version} run={(quotes) => api.tryPriceRule(saved?.id ?? null, body(), quotes)}>
+        Shows the prices with this rule turned on, whatever its dates, next to the prices by the rules in force today.
+        Nothing is saved, neither the rule nor the quotes.
+      </PriceTrial>
     </div>
   );
 }
