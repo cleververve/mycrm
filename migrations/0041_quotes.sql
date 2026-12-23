@@ -161,7 +161,9 @@ BEGIN
     IF TG_OP = 'INSERT' OR NEW.pricebook_id IS DISTINCT FROM OLD.pricebook_id THEN
         -- Под блокировкой: валюту прямо сейчас могут менять, а этой квоты ещё не видят. Самой слабой: сильнее
         -- нельзя, иначе сводное поле прайс-листа сталкивало бы квоты разных сделок.
-        SELECT currency INTO NEW.currency FROM crm.pricebook WHERE id = NEW.pricebook_id FOR KEY SHARE;
+        -- Читать — отдельным оператором: дождавшись, блокировка отдаёт прежнюю версию строки.
+        PERFORM 1 FROM crm.pricebook WHERE id = NEW.pricebook_id FOR KEY SHARE;
+        SELECT currency INTO NEW.currency FROM crm.pricebook WHERE id = NEW.pricebook_id;
     END IF;
     IF NEW.is_primary AND NOT NEW.is_deleted AND (TG_OP = 'INSERT' OR NOT OLD.is_primary OR OLD.is_deleted) THEN
         -- Сделка — замок: две квоты, которые делают основными разом, идут по очереди.

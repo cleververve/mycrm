@@ -170,7 +170,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       try {
         adopt(await load(id), 'The lines were read from the server again.');
       } catch (e) {
-        setPreview({ request: requestText, answer: current?.answer ?? null, keys: request?.keys ?? [], error: failure(e) });
+        setStatus(`The lines could not be read: ${failure(e).message}. Try Cancel again.`);
       } finally {
         setSaving(false);
       }

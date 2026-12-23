@@ -15209,3 +15209,22 @@ async fn quotes_of_different_deals_share_a_price(db: PgPool) {
     let deadlocks: i64 = sqlx::query_scalar("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()").fetch_one(&db).await.unwrap();
     assert_eq!(deadlocks, 0);
 }
+
+/// Квота, созданная, пока прайс-листу меняют валюту, ждёт и получает новую.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_new_quote_waits_for_the_new_currency(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let s = shop(&u).await;
+    let book = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.seat), None).await["pricebook_id"].clone();
+    let book = book.as_str().unwrap();
+    let mut tx = lock_record(&db, &u, "root", "pricebook", book).await;
+    sqlx::query("UPDATE crm.pricebook SET currency = 'USD' WHERE id = $1").bind(book).execute(&mut *tx).await.unwrap();
+    let task = {
+        let (u, deal) = (u.clone(), s.deal.clone());
+        tokio::spawn(async move { new_quote(&u, &deal, false).await })
+    };
+    wait_for_lock(&db, &task).await;
+    tx.commit().await.unwrap();
+    let quote = task.await.unwrap();
+    assert_eq!(u.ok("root", "GET", &format!("records/quote/{quote}"), None).await["currency"], "USD");
+}

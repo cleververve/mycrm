@@ -199,6 +199,9 @@ describe('quote lines', () => {
     await edit('2');
     await screen.findByText(/may have reached the server/);
     expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(false);
+    mocks.quoteLines.mockRejectedValueOnce(new TypeError('Still offline'));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await screen.findByText(/could not be read: Still offline/);
   });
 
   it('reads the lines again on Cancel after a lost Save', async () => {
