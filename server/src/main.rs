@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use mycrm_server::{AppState, MIGRATOR, app, auth};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 const USAGE: &str = "usage:
   mycrm-server                                 run the API server
@@ -47,7 +47,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let database_url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
-    let db = PgPoolOptions::new().max_connections(10).connect(&database_url).await?;
+    let db = PgPoolOptions::new().max_connections(10).connect_with(without_jit(database_url.parse()?)).await?;
     MIGRATOR.run(&db).await?;
 
     match args[..] {
@@ -60,6 +60,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ["revoke-admin", username] => set_admin(&db, username, false).await,
         _ => serve(db).await,
     }
+}
+
+/// JIT PostgreSQL выключен: запросы сервера короткие, но у многих оценка цены выше его
+/// порога, и компиляция занимала сотни миллисекунд ради единиц (MC-28). Свой `jit` в
+/// `options` строки подключения остаётся в силе.
+fn without_jit(options: PgConnectOptions) -> PgConnectOptions {
+    if options.get_options().is_some_and(|o| o.contains("jit")) { options } else { options.options([("jit", "off")]) }
 }
 
 async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
@@ -175,4 +182,17 @@ async fn set_admin(db: &PgPool, username: &str, admin: bool) -> Result<(), Box<d
     }
     println!("\"{username}\" is {} an administrator", if admin { "now" } else { "no longer" });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jit_is_off_unless_the_connection_string_sets_it() {
+        let options = |url: &str| without_jit(url.parse().unwrap()).get_options().unwrap_or_default().to_string();
+        assert_eq!(options("postgres://localhost/mycrm"), "-c jit=off");
+        assert_eq!(options("postgres://localhost/mycrm?options=-c%20jit%3Don"), "-c jit=on");
+        assert_eq!(options("postgres://localhost/mycrm?options=-c%20work_mem%3D8MB"), "-c work_mem=8MB -c jit=off");
+    }
 }
