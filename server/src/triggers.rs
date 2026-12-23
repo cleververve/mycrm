@@ -212,12 +212,12 @@ impl Run {
         Ok(())
     }
 
-    /// Превышенный лимит, если он был.
     /// Кто сохраняет.
     pub(crate) fn user_id(&self) -> &str {
         &self.user_id
     }
 
+    /// Превышенный лимит, если он был.
     pub(crate) fn limit(&self) -> Option<&ApiError> {
         self.limit.as_ref()
     }

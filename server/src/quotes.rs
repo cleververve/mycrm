@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use crate::access::{Access, Action, Saving};
+use crate::approvals::{self, Place};
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
@@ -794,6 +795,7 @@ pub async fn save_steps(conn: &mut PgConnection, prices: &[(&str, &LinePrice)]) 
 /// ещё до подписок или до его отметки, подписок не заводит. Ответ — отказы по Id квоты.
 pub async fn accept(
     conn: &mut PgConnection,
+    run: &mut Run,
     quotes: &[(&str, Option<&Value>)],
 ) -> Result<HashMap<String, ApiError>, ApiError> {
     let items: Vec<Value> = quotes.iter().map(|(id, old)| json!({ "id": id, "old": old })).collect();
@@ -811,11 +813,10 @@ pub async fn accept(
     let mut refused = HashMap::new();
     for quote in waiting {
         let mut savepoint = conn.begin().await?;
-        match sqlx::query("SELECT crm.accept_quote($1)").bind(&quote).execute(&mut *savepoint).await {
-            Ok(_) => savepoint.commit().await?,
+        match accept_one(&mut savepoint, run, &quote).await {
+            Ok(()) => savepoint.commit().await?,
             Err(error) => {
                 savepoint.rollback().await?;
-                let error = ApiError::from(error);
                 if is_everyones(&error) {
                     return Err(error);
                 }
@@ -824,6 +825,68 @@ pub async fn accept(
         }
     }
     Ok(refused)
+}
+
+/// Принимает одну квоту. Подписки меняет база, мимо пачки, поэтому их согласование проверяется здесь: закрытую не
+/// меняет никто, а у согласованной правка его снимает. То же с клиентом, которому подписки принадлежат.
+async fn accept_one(conn: &mut PgConnection, run: &mut Run, quote: &str) -> Result<(), ApiError> {
+    let (subscriptions, account): (Vec<String>, Option<String>) = sqlx::query_as(
+        "SELECT coalesce(array_agg(l.subscription_id::text ORDER BY l.subscription_id)
+                             FILTER (WHERE l.subscription_id IS NOT NULL AND NOT l.is_renewal), '{}'),
+                min(q.account_id::text) FILTER (WHERE l.subscription_id IS NULL OR l.is_renewal)
+           FROM crm.quote_line l JOIN crm.quote q ON q.id = l.quote_id
+          WHERE l.quote_id = $1 AND NOT l.is_deleted AND l.selling_model <> 'One-time'
+            AND l.change_type IS DISTINCT FROM 'No change'",
+    )
+    .bind(quote)
+    .fetch_one(&mut *conn)
+    .await?;
+    let obj = load_object(conn, SUBSCRIPTION_OBJECT).await?;
+    sqlx::query("SELECT 1 FROM crm.subscription WHERE id = ANY ($1) ORDER BY id FOR NO KEY UPDATE")
+        .bind(&subscriptions)
+        .execute(&mut *conn)
+        .await?;
+    let created = account.map(|id| json!({ "account_id": id }));
+    let places: Vec<Place> = subscriptions
+        .iter()
+        .map(|id| Place { id: Some(id), values: Vec::new() })
+        .chain(created.iter().map(|values| Place { id: None, values: vec![values] }))
+        .collect();
+    let families = approvals::families(conn, run, &obj, &places).await?;
+    let nobody = vec![None; families.len()];
+    if let Some(error) = approvals::guard(conn, run, &obj, &families, &nobody, None).await?.into_iter().flatten().next() {
+        return Err(error);
+    }
+    sqlx::query("SELECT crm.accept_quote($1)").bind(quote).execute(&mut *conn).await?;
+    approvals::withdraw(conn, run, families.iter().flatten(), None).await
+}
+
+/// Основные квоты тех же сделок, которые перестанут быть основными: номер сохраняемой записи и Id квоты. `saved` —
+/// прежняя шапка, если квота уже есть, и новые значения. Снимает отметку база (`tg_quote`).
+pub async fn replaced_primaries(
+    conn: &mut PgConnection,
+    saved: &[(Option<&Value>, &Value)],
+) -> Result<Vec<(usize, String)>, ApiError> {
+    let chosen: Vec<Value> = saved
+        .iter()
+        .enumerate()
+        .filter(|(_, (old, new))| new["is_primary"] == true && old.is_none_or(|old| old["is_primary"] != true))
+        .map(|(n, (old, new))| {
+            let deal = new.get("opportunity_id").or_else(|| old.as_ref()?.get("opportunity_id"));
+            json!({ "n": n, "deal": deal })
+        })
+        .collect();
+    if chosen.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT x.n, q.id::text FROM jsonb_to_recordset($1) AS x (n integer, deal text)
+           JOIN crm.quote q ON q.opportunity_id = x.deal AND q.is_primary AND NOT q.is_deleted ORDER BY q.id",
+    )
+    .bind(json!(chosen))
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|(n, id)| (n as usize, id)).collect())
 }
 
 // ---------------------------------------------------------------------------

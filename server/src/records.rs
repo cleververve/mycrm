@@ -375,7 +375,7 @@ pub async fn undelete_record(
     // Вернувшаяся строка меняет главную запись, как и новая. Своё согласование запись хранила и в корзине.
     let place = approvals::Place { id: Some(id), values: Vec::new() };
     let family = approvals::families(conn, run, obj, &[place]).await?;
-    if let Some(error) = approvals::guard(conn, run, obj, &family, Some(id)).await?.into_iter().flatten().next() {
+    if let Some(error) = approvals::guard(conn, run, obj, &family, &[Some(id)], Some(id)).await?.into_iter().flatten().next() {
         return Err(error);
     }
     sqlx::query("SELECT crm.undelete_record($1)").bind(id).execute(&mut *conn).await.map_err(|e| {

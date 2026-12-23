@@ -202,6 +202,39 @@ async fn migration_0041_keeps_prices_and_does_not_open_amounts(db: PgPool) {
     assert_eq!(open, [("Closed".to_string(), false, true), ("Open".to_string(), true, true)]);
 }
 
+/// 0047 на базе с квотами: скидка посчитана и у строки в корзине, а даты и авторы записей прежние.
+#[sqlx::test(migrations = false)]
+async fn migration_0047_counts_the_discount_and_keeps_the_dates(db: PgPool) {
+    migrate(&db, 1..=46).await;
+    run(&db, "BEGIN;
+        SELECT set_config('crm.user_id', crm.system_user_id(), true);
+        INSERT INTO crm.product (name) VALUES ('Seat');
+        INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price) SELECT b.id, p.id, 100 FROM crm.pricebook b, crm.product p;
+        INSERT INTO crm.opportunity (name, close_date, stage, pricebook_id)
+        SELECT 'Deal', current_date, 'Prospecting', id FROM crm.pricebook;
+        INSERT INTO crm.quote (opportunity_id, is_primary) SELECT id, true FROM crm.opportunity;
+        INSERT INTO crm.quote_line (quote_id, pricebook_entry_id, quantity, list_price, unit_price)
+        SELECT q.id, e.id, n, 100, 100 - 10 * n FROM crm.quote q, crm.pricebook_entry e, generate_series(1, 3) n;
+        SELECT crm.delete_record(id) FROM crm.quote_line WHERE quantity = 3;
+        CREATE TABLE before AS SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.quote_line
+            UNION ALL SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.quote;
+        COMMIT;").await;
+    migrate(&db, 47..=47).await;
+    let changed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM before b LEFT JOIN (SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.quote_line
+            UNION ALL SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.quote) n USING (id)
+          WHERE ROW(n.last_modified_date, n.last_modified_by_id) IS DISTINCT FROM ROW(b.last_modified_date, b.last_modified_by_id)",
+    ).fetch_one(&db).await.unwrap();
+    assert_eq!(changed, 0);
+    let lines: String =
+        sqlx::query_scalar("SELECT string_agg(net_discount::text, ' ' ORDER BY quantity) FROM crm.quote_line").fetch_one(&db).await.unwrap();
+    assert_eq!(lines, "10.00 20.00 30.00");
+    // 1 × 90 + 2 × 80 из 300.
+    let quote: String = sqlx::query_scalar("SELECT concat_ws(' ', list_total, net_total, max_discount, average_discount) FROM crm.quote")
+        .fetch_one(&db).await.unwrap();
+    assert_eq!(quote, "300.00 250.00 20.00 16.67");
+}
+
 /// Формула «On Sale» заведена миграцией (0042): её SQL — тот же, что собрал бы сервер.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn the_on_sale_formula_is_what_the_server_compiles(db: PgPool) {

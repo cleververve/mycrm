@@ -110,9 +110,19 @@ describe('approval of a record', () => {
     expect(screen.queryByLabelText('Comment')).toBeNull();
   });
 
-  it('keeps the comment when the server refuses it', async () => {
+  it('offers to submit a record that nobody has to look at', async () => {
+    mocks.recordApproval.mockResolvedValue(approval({ status: null, can_submit: true, requests: [] }));
+    show();
+    await screen.findByText('This record does not need approval now.');
+    click('Submit for approval');
+    click('Submit');
+    await waitFor(() => expect(mocks.submitForApproval).toHaveBeenCalledWith('quote', 'R1', ''));
+  });
+
+  // 409 бывает и о другом: форма закрывается, только если запрос ушёл дальше.
+  it.each([400, 409])('keeps the comment when the server refuses it: %i', async (status) => {
     mocks.recordApproval.mockResolvedValue(approval({ can_recall: true }));
-    mocks.recallApproval.mockRejectedValue(new ApiError(400, 'validation_failed', 'a rule says no', null));
+    mocks.recallApproval.mockRejectedValue(new ApiError(status, 'validation_failed', 'a rule says no', null));
     show();
     await screen.findByText(/waiting for Kim/);
     click('Recall');

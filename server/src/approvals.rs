@@ -139,6 +139,29 @@ impl Plan {
     }
 }
 
+/// Нынешние значения путей у записей; пути, которых больше нет, пропускаются.
+async fn current(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    paths: &BTreeSet<&str>,
+    ids: &[&str],
+) -> Result<HashMap<String, Map<String, Value>>, ApiError> {
+    let access = run.system_access(conn).await?;
+    let mut source = Source::new(obj, &access).deep();
+    for path in paths {
+        source.connect(conn, path).await?;
+    }
+    let sql = format!("SELECT t.id::text, {} FROM {} WHERE t.id = ANY ($1)", values_sql(&source, paths), source.from_sql());
+    let rows: Vec<(String, Value)> = sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(ids).fetch_all(conn).await?;
+    Ok(rows.into_iter().filter_map(|(id, values)| Some((id, values.as_object()?.clone()))).collect())
+}
+
+/// Те же ли значения. Поля, которого больше нет, нет и среди нынешних.
+fn unchanged(watched: &Map<String, Value>, now: &Map<String, Value>) -> bool {
+    watched.iter().all(|(path, value)| now.get(path).is_none_or(|now| now == value))
+}
+
 /// Процессы и нужные уровни записей. Кого в ответе нет — тому не подходит ни один процесс.
 async fn plans(
     conn: &mut PgConnection,
@@ -322,13 +345,15 @@ pub async fn families(
     Ok(families)
 }
 
-/// Отказы записям, которые закрыты: сами или их главные на рассмотрении. Главные блокируются, иначе правка дочерней
-/// проскочила бы мимо отправки, идущей в то же мгновение. `own` — запись, которую сохраняет само согласование.
+/// Отказы записям, которые закрыты: сами или те, кого они задевают, на рассмотрении. Главные блокируются, иначе правка
+/// дочерней проскочила бы мимо отправки, идущей в то же мгновение; записи самого `obj` держит тот, кто зовёт. `saved` —
+/// Id сохраняемых записей, `own` — та, которую сохраняет само согласование.
 pub async fn guard(
     conn: &mut PgConnection,
     run: &mut Run,
     obj: &ObjectMeta,
     families: &[Family],
+    saved: &[Option<&str>],
     own: Option<&str>,
 ) -> Result<Vec<Option<ApiError>>, ApiError> {
     let mut objects: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -338,15 +363,21 @@ pub async fn guard(
     if objects.is_empty() {
         return Ok(vec![None; families.len()]);
     }
-    let mut ids: Vec<&str> = Vec::new();
-    for (object, records) in &objects {
-        let records: Vec<&str> = records.iter().copied().collect();
-        // Свои строки пачка уже держит.
-        if *object != obj.name {
-            let sql = format!("SELECT 1 FROM crm.{} WHERE id = ANY ($1) ORDER BY id FOR NO KEY UPDATE", quote_ident(object));
-            sqlx::query(AssertSqlSafe(sql)).bind(&records).execute(&mut *conn).await?;
-        }
-        ids.extend(records);
+    let ids: Vec<&str> = objects.values().flatten().copied().collect();
+    // Снизу вверх, как их берёт и правка самой главной: она держит себя, а потом блокирует тех, кто над ней.
+    let mut masters: Vec<String> = objects.keys().filter(|object| **object != obj.name).map(|o| o.to_string()).collect();
+    if masters.len() > 1 {
+        masters = sqlx::query_scalar(
+            "SELECT o FROM unnest($1::text[]) o ORDER BY crm.master_depth(('crm.' || quote_ident(o))::regclass) DESC, o",
+        )
+        .bind(&masters)
+        .fetch_all(&mut *conn)
+        .await?;
+    }
+    for object in &masters {
+        let records: Vec<&str> = objects[object.as_str()].iter().copied().collect();
+        let sql = format!("SELECT 1 FROM crm.{} WHERE id = ANY ($1) ORDER BY id FOR NO KEY UPDATE", quote_ident(object));
+        sqlx::query(AssertSqlSafe(sql)).bind(&records).execute(&mut *conn).await?;
     }
     let pending: Vec<String> =
         sqlx::query_scalar("SELECT record_id::text FROM crm.approval_request WHERE record_id = ANY ($1) AND status = 'pending'")
@@ -357,22 +388,25 @@ pub async fn guard(
         return Ok(vec![None; families.len()]);
     }
     let access = run.system_access(conn).await?;
-    let refusal = |(object, id): &(String, String)| {
+    let refusal = |(object, id): &(String, String), saved: Option<&str>| {
         if !pending.contains(id) || own == Some(id) {
             return None;
         }
-        let message = if *object == obj.name {
+        let message = if saved == Some(id) {
             "this record is waiting for approval: recall the request to change it".to_string()
+        } else if *object == obj.name {
+            format!("another {} that this would change is waiting for approval: recall its request first", access.label(object))
         } else {
             format!("the {} this record belongs to is waiting for approval: recall the request to change it", access.label(object))
         };
         Some(ApiError::conflict("approval_pending", message))
     };
-    Ok(families.iter().map(|family| family.iter().find_map(refusal)).collect())
+    let refusals = families.iter().zip(saved).map(|(family, saved)| family.iter().find_map(|member| refusal(member, *saved)));
+    Ok(refusals.collect())
 }
 
 /// Согласованные записи, на которые смотрел процесс и у которых теперь другие значения, больше не согласованы.
-/// `own` — запись, которую сохраняет само согласование: свои правки его не снимают, а становятся новой точкой отсчёта.
+/// `own` — запись, которую сохраняет само согласование: свои правки его не снимают, см. [`carry`].
 pub async fn withdraw(
     conn: &mut PgConnection,
     run: &mut Run,
@@ -395,44 +429,16 @@ pub async fn withdraw(
     for (object, request, record, watched, updates) in approved {
         objects.entry(object).or_default().push((request, record, watched, updates));
     }
-    let access = run.system_access(conn).await?;
     for (object, requests) in objects {
         let obj = load_object(conn, &object).await?;
-        let mut source = Source::new(&obj, &access).deep();
         let paths: BTreeSet<&str> =
             requests.iter().filter_map(|(_, _, watched, _)| watched.as_object()).flat_map(|w| w.keys().map(String::as_str)).collect();
-        for path in &paths {
-            source.connect(conn, path).await?;
-        }
-        let sql = format!(
-            "SELECT t.id::text, {} FROM {} WHERE t.id = ANY ($1)",
-            values_sql(&source, &paths),
-            source.from_sql()
-        );
         let records: Vec<&str> = requests.iter().map(|(_, record, ..)| record.as_str()).collect();
-        let now: HashMap<String, Value> = sqlx::query_as::<_, (String, Value)>(AssertSqlSafe(sql))
-            .persistent(false)
-            .bind(records)
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .collect();
+        let now = current(conn, run, &obj, &paths, &records).await?;
         for (request, record, watched, updates) in &requests {
             // Главная запись в корзине: решать о ней нечего.
             let (Some(now), Some(watched)) = (now.get(record), watched.as_object()) else { continue };
-            // Поля, которого больше нет, нет и среди нынешних значений.
-            let same = watched.iter().all(|(path, value)| now.get(path).is_none_or(|now| now == value));
-            if same {
-                continue;
-            }
-            if own == Some(record) {
-                let watched: Map<String, Value> =
-                    watched.keys().filter_map(|path| Some((path.clone(), now.get(path)?.clone()))).collect();
-                sqlx::query("UPDATE crm.approval_request SET watched = $2 WHERE id = $1::uuid")
-                    .bind(request)
-                    .bind(Value::Object(watched))
-                    .execute(&mut *conn)
-                    .await?;
+            if own == Some(record) || unchanged(watched, now) {
                 continue;
             }
             finish(conn, run, request, "withdrawn", None).await?;
@@ -445,7 +451,42 @@ pub async fn withdraw(
                 sets.join(", ")
             );
             sqlx::query(AssertSqlSafe(sql)).persistent(false).bind(Value::Object(body)).bind(record).execute(&mut *conn).await?;
+            carry(conn, run, &obj, record, request, now).await?;
         }
+    }
+    Ok(())
+}
+
+/// Согласование само поменяло запись: то, что от этого стало другим, — новая точка отсчёта и для запроса, и для уровней.
+/// `before` — значения до этого. Что поменял кто-то другой, остаётся отличием.
+pub async fn carry(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    record: &str,
+    request: &str,
+    before: &Map<String, Value>,
+) -> Result<(), ApiError> {
+    let paths: BTreeSet<&str> = before.keys().map(String::as_str).collect();
+    let Some(after) = current(conn, run, obj, &paths, &[record]).await?.remove(record) else { return Ok(()) };
+    let changed: Map<String, Value> =
+        after.into_iter().filter(|(path, value)| before.get(path).is_some_and(|old| old != value)).collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    for (table, key) in [("approval_request", "id"), ("approval_level", "request_id")] {
+        let sql = format!(
+            "UPDATE crm.{table} AS t
+                SET watched = t.watched || (SELECT coalesce(jsonb_object_agg(x.key, x.value), '{{}}') FROM jsonb_each($3) x
+                                             WHERE t.watched -> x.key = $2 -> x.key)
+              WHERE t.{key} = $1::uuid"
+        );
+        sqlx::query(AssertSqlSafe(sql))
+            .bind(request)
+            .bind(json!(before))
+            .bind(json!(changed))
+            .execute(&mut *conn)
+            .await?;
     }
     Ok(())
 }
@@ -476,24 +517,59 @@ async fn finish(
     Ok(())
 }
 
-/// Сохраняет запись вместе с новым состоянием согласования; `step` — какие правки процесса при этом сделать.
+/// Сохранение записи самим согласованием ([`Options::approval`]).
+pub struct Step<'a> {
+    /// Новое состояние.
+    pub status: &'a Value,
+    pub request: &'a str,
+    /// Значения, за которыми следит запрос, до этого сохранения.
+    pub before: &'a Map<String, Value>,
+}
+
+/// Сохраняет запись вместе с новым состоянием согласования; `updates` — какие правки процесса при этом сделать.
+#[allow(clippy::too_many_arguments)]
 async fn save(
     conn: &mut PgConnection,
     run: &mut Run,
     access: &Access,
     obj: &ObjectMeta,
     id: &str,
+    request: &str,
     status: Option<&str>,
     updates: &Value,
 ) -> Result<(), ApiError> {
     let system = run.system_access(conn).await?;
+    let watched = watched_by(conn, request).await?;
+    let paths: BTreeSet<&str> = watched.keys().map(String::as_str).collect();
+    let before = current(conn, run, obj, &paths, &[id]).await?.remove(id).unwrap_or_default();
+    let approved = status == Some(APPROVED);
     let status = json!(status);
-    let options = Options { approval: Some(&status), ..Options::all_or_none(&system) };
+    let step = Step { status: &status, request, before: &before };
+    let options = Options { approval: Some(&step), ..Options::all_or_none(&system) };
     let entry = Entry { id: Some(id.to_string()), body: Value::Object(known_updates(obj, updates)) };
     let mut results = batch::save(conn, run, obj, &options, std::slice::from_ref(&entry)).await?;
     // Сохраняет система, а ошибку читает пользователь.
     results.pop().expect("one record, one result").map_err(|e| access.without_hidden_fields(&obj.name, e))?;
+    if approved {
+        let kept: bool = sqlx::query_scalar("SELECT status = 'approved' FROM crm.approval_request WHERE id = $1::uuid")
+            .bind(request)
+            .fetch_one(conn)
+            .await?;
+        if !kept {
+            let message = "a trigger changes the fields this approval looks at whenever the record is approved: ask your administrator";
+            return Err(ApiError::conflict("approval_outdated", message));
+        }
+    }
     Ok(())
+}
+
+/// Значения, за которыми следит запрос.
+async fn watched_by(conn: &mut PgConnection, request: &str) -> Result<Map<String, Value>, ApiError> {
+    let watched: Value = sqlx::query_scalar("SELECT watched FROM crm.approval_request WHERE id = $1::uuid")
+        .bind(request)
+        .fetch_one(conn)
+        .await?;
+    Ok(watched.as_object().cloned().unwrap_or_default())
 }
 
 // ---------------------------------------------------------------------------
@@ -609,12 +685,12 @@ pub async fn submit(
     .execute(&mut *conn)
     .await?;
     let status = if waiting {
-        save(conn, &mut run, &access, &obj, &id, Some(PENDING), &process.updates["submit"]).await?;
+        save(conn, &mut run, &access, &obj, &id, &request, Some(PENDING), &process.updates["submit"]).await?;
         PENDING
     } else {
         // Всё уже согласовано раньше или согласовывать нечего.
         finish(conn, &run, &request, "approved", None).await?;
-        save(conn, &mut run, &access, &obj, &id, Some(APPROVED), &process.updates["approve"]).await?;
+        save(conn, &mut run, &access, &obj, &id, &request, Some(APPROVED), &process.updates["approve"]).await?;
         APPROVED
     };
     tx.commit().await?;
@@ -669,6 +745,12 @@ async fn approver_of(
     })
 }
 
+/// Похож ли текст на Id запроса: на другом приведение к `uuid` упало бы.
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(n, b)| if matches!(n, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
 /// Запрос на рассмотрении; запись его заблокирована.
 struct Request {
     id: String,
@@ -676,20 +758,25 @@ struct Request {
     record: String,
     submitter: Option<String>,
     updates: Value,
-    /// Уровень, который решают: номер, пользователь, роль, группа, нужны ли все.
-    level: (i32, Option<String>, Option<String>, Option<String>, bool),
+    /// Номер уровня, который решают.
+    level: i32,
+    everyone: bool,
 }
 
 impl Request {
     /// `readable_by` — запись должна быть видна ему; нет — достаточно, что она есть.
     async fn lock(conn: &mut PgConnection, run: &mut Run, id: &str, readable_by: Option<&Access>) -> Result<Self, ApiError> {
-        let found: Option<(String, String)> = sqlx::query_as(
-            "SELECT c.relname::text, q.record_id::text FROM crm.approval_request q JOIN pg_class c ON c.oid = q.object_rel
-              WHERE q.id::text = $1",
-        )
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let found: Option<(String, String)> = if is_uuid(id) {
+            sqlx::query_as(
+                "SELECT c.relname::text, q.record_id::text FROM crm.approval_request q JOIN pg_class c ON c.oid = q.object_rel
+                  WHERE q.id = $1::uuid",
+            )
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+        } else {
+            None
+        };
         let (object, record) = found.ok_or_else(|| ApiError::not_found(format!("approval request \"{id}\" not found")))?;
         let obj = load_object(conn, &object).await?;
         let system = run.system_access(conn).await?;
@@ -701,42 +788,31 @@ impl Request {
                 _ => e,
             })?;
         }
-        type Row = (Option<String>, Value, i32, Option<String>, Option<String>, Option<String>, bool);
-        let row: Option<Row> = sqlx::query_as(
-            "SELECT q.submitted_by_id::text, q.updates, l.number, l.user_id::text, l.role_id::text, l.group_id::text, l.everyone
+        let row: Option<(Option<String>, Value, i32, bool)> = sqlx::query_as(
+            "SELECT q.submitted_by_id::text, q.updates, l.number, l.everyone
                FROM crm.approval_request q JOIN crm.approval_level l ON l.request_id = q.id AND l.status = 'pending'
-              WHERE q.id::text = $1 AND q.status = 'pending'",
+              WHERE q.id = $1::uuid AND q.status = 'pending'",
         )
         .bind(id)
         .fetch_optional(conn)
         .await?;
-        let (submitter, updates, number, user, role, group, everyone) = row.ok_or_else(moved)?;
-        Ok(Request { id: id.to_string(), obj, record, submitter, updates, level: (number, user, role, group, everyone) })
+        let (submitter, updates, level, everyone) = row.ok_or_else(moved)?;
+        Ok(Request { id: id.to_string(), obj, record, submitter, updates, level, everyone })
     }
 
-    /// Кто вправе решать сейчас и ещё не решил.
-    async fn undecided(&self, conn: &mut PgConnection) -> Result<Vec<String>, ApiError> {
-        let (number, user, role, group, _) = &self.level;
-        Ok(sqlx::query_scalar(
-            "SELECT a FROM crm.approver_ids($1, $2, $3, $4, $5::regclass) a
-              WHERE NOT EXISTS (SELECT 1 FROM crm.approval_decision d
-                                 WHERE d.request_id = $6::uuid AND d.number = $7 AND d.user_id = a)",
-        )
-        .bind(user)
-        .bind(role)
-        .bind(group)
-        .bind(&self.submitter)
-        .bind(self.obj.table())
-        .bind(&self.id)
-        .bind(number)
-        .fetch_all(conn)
-        .await?)
+    /// Кого ждёт уровень: Id и решал ли он уже (`crm.approval_waits_for`).
+    async fn waits_for(&self, conn: &mut PgConnection) -> Result<Vec<(String, bool)>, ApiError> {
+        Ok(sqlx::query_as("SELECT id, decided FROM crm.approval_waits_for($1::uuid, $2)")
+            .bind(&self.id)
+            .bind(self.level)
+            .fetch_all(conn)
+            .await?)
     }
 
     async fn close_level(&self, conn: &mut PgConnection, status: &str) -> Result<(), ApiError> {
         sqlx::query("UPDATE crm.approval_level SET status = $3 WHERE request_id = $1::uuid AND number = $2")
             .bind(&self.id)
-            .bind(self.level.0)
+            .bind(self.level)
             .bind(status)
             .execute(conn)
             .await?;
@@ -771,14 +847,28 @@ pub async fn decide(
     let access = Access::load(conn, &user).await?;
     let mut run = Run::new(&user).in_time_zone(&zone);
     let request = Request::lock(conn, &mut run, &id, Some(&access)).await?;
-    if request.level.0 != body.level {
+    if request.level != body.level {
         return Err(moved());
     }
-    let undecided = request.undecided(conn).await?;
-    if !undecided.contains(&user.id) {
+    let waits_for = request.waits_for(conn).await?;
+    if !waits_for.iter().any(|(id, _)| *id == user.id) {
         return Err(ApiError::forbidden("this request is not waiting for your decision"));
     }
-    sqlx::query("INSERT INTO crm.approval_decision (request_id, number, user_id, approved, comment) VALUES ($1::uuid, $2, $3, $4, $5)")
+    if body.approve {
+        // Связанную запись на рассмотрении меняют свободно: согласовали бы то, чего нужные уровни не видели.
+        let watched = watched_by(conn, &id).await?;
+        let paths: BTreeSet<&str> = watched.keys().map(String::as_str).collect();
+        let now = current(conn, &mut run, &request.obj, &paths, &[&request.record]).await?;
+        if now.get(&request.record).is_some_and(|now| !unchanged(&watched, now)) {
+            let message = "what this approval depends on has changed since the record was submitted: reject it, or have it recalled and submitted again";
+            return Err(ApiError::conflict("approval_outdated", message));
+        }
+    }
+    sqlx::query(
+        "INSERT INTO crm.approval_decision AS d (request_id, number, user_id, approved, comment) VALUES ($1::uuid, $2, $3, $4, $5)
+             ON CONFLICT (request_id, number, user_id)
+             DO UPDATE SET approved = excluded.approved, comment = coalesce(excluded.comment, d.comment), decided_date = clock_timestamp()",
+    )
         .bind(&id)
         .bind(body.level)
         .bind(&user.id)
@@ -791,9 +881,9 @@ pub async fn decide(
     if !body.approve {
         request.close_level(conn, "rejected").await?;
         finish(conn, &run, &id, "rejected", comment).await?;
-        save(conn, &mut run, &access, obj, record, Some(REJECTED), &request.updates["reject"]).await?;
+        save(conn, &mut run, &access, obj, record, &id, Some(REJECTED), &request.updates["reject"]).await?;
         status = REJECTED;
-    } else if !request.level.4 || undecided.len() == 1 {
+    } else if !request.everyone || waits_for.iter().all(|(id, decided)| *decided || *id == user.id) {
         request.close_level(conn, "approved").await?;
         let next = sqlx::query(
             "UPDATE crm.approval_level SET status = 'pending'
@@ -806,7 +896,7 @@ pub async fn decide(
         .rows_affected();
         if next == 0 {
             finish(conn, &run, &id, "approved", None).await?;
-            save(conn, &mut run, &access, obj, record, Some(APPROVED), &request.updates["approve"]).await?;
+            save(conn, &mut run, &access, obj, record, &id, Some(APPROVED), &request.updates["approve"]).await?;
             status = APPROVED;
         }
     }
@@ -833,7 +923,7 @@ pub async fn recall(
     }
     request.close_level(conn, "waiting").await?;
     finish(conn, &run, &id, "recalled", comment).await?;
-    save(conn, &mut run, &access, &request.obj, &request.record, None, &request.updates["withdraw"]).await?;
+    save(conn, &mut run, &access, &request.obj, &request.record, &id, None, &request.updates["withdraw"]).await?;
     tx.commit().await?;
     Ok(Json(json!({ "status": null })))
 }
@@ -855,13 +945,18 @@ pub async fn reassign(
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
     let conn = &mut *tx;
-    let mut request = Request::lock(conn, &mut Run::new(&user), &id, None).await?;
-    if request.level.0 != body.level {
+    let request = Request::lock(conn, &mut Run::new(&user), &id, None).await?;
+    if request.level != body.level {
         return Err(moved());
     }
-    request.level = (body.level, Some(body.user_id.clone()), None, None, false);
-    if request.undecided(conn).await?.is_empty() {
-        let message = "this user cannot decide: they submitted the record, have already decided, cannot sign in or cannot view these records";
+    let able: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.approver_ids($1, NULL, NULL, $2, $3::regclass))")
+        .bind(&body.user_id)
+        .bind(&request.submitter)
+        .bind(request.obj.table())
+        .fetch_one(&mut *conn)
+        .await?;
+    if !able {
+        let message = "this user cannot decide: they submitted the record, cannot sign in or cannot view these records";
         return Err(ApiError::bad_request("no_approver", message).with_field("user_id"));
     }
     sqlx::query(
@@ -918,10 +1013,7 @@ pub async fn of_record(
                                                             FROM crm.user_group g WHERE g.id = l.group_id) END,
                     'waiting_for', CASE WHEN l.status = 'pending' AND q.status = 'pending' THEN coalesce((
                         SELECT jsonb_agg(jsonb_build_object('id', u.id, 'name', u.name) ORDER BY u.name)
-                          FROM crm.approver_ids(l.user_id, l.role_id, l.group_id, q.submitted_by_id, q.object_rel) a
-                          JOIN crm.app_user u ON u.id = a
-                         WHERE NOT EXISTS (SELECT 1 FROM crm.approval_decision d
-                                            WHERE d.request_id = l.request_id AND d.number = l.number AND d.user_id = a)), '[]') END,
+                          FROM crm.approval_waits_for(l.request_id, l.number) a JOIN crm.app_user u ON u.id = a.id), '[]') END,
                     'decisions', coalesce((SELECT jsonb_agg(jsonb_build_object(
                                     'user', {decided}, 'approved', d.approved, 'comment', d.comment, 'date', d.decided_date) ORDER BY d.id)
                                   FROM crm.approval_decision d
@@ -948,11 +1040,19 @@ pub async fn of_record(
         && current["levels"].as_array().into_iter().flatten().any(|level| {
             level["waiting_for"].as_array().into_iter().flatten().any(|person| person["id"] == me)
         });
-    let needed = !pending && needing(conn, &mut Run::new(&user).in_time_zone(&zone), &obj, &[&id]).await?.contains(&id);
+    // Действующий запрос у записи один: пока он есть, отправлять нечего.
+    let plan = if pending || status == Some(APPROVED) || obj.field(STATUS_FIELD).is_none() {
+        None
+    } else {
+        let mut run = Run::new(&user).in_time_zone(&zone);
+        let processes = active(conn, &mut run, &obj).await?;
+        plans(conn, &mut run, &obj, &processes, &[&id]).await?.remove(&id)
+    };
     Ok(Json(json!({
         "status": status,
-        "needed": needed,
-        "can_submit": needed && editable,
+        "needed": plan.as_ref().is_some_and(Plan::waits),
+        // И там, где смотреть некому: запись согласуется сразу — например, когда правку, снявшую согласование, вернули.
+        "can_submit": plan.is_some() && editable,
         "can_recall": pending && (mine || user.is_admin),
         "can_decide": can_decide,
         "can_reassign": pending && user.is_admin,
@@ -970,8 +1070,7 @@ async fn waiting(conn: &mut PgConnection, access: &Access, user: &str) -> Result
            JOIN crm.approval_request q ON q.id = w.request_id
            JOIN crm.approval_level l ON l.request_id = w.request_id AND l.number = w.number
            JOIN pg_class c ON c.oid = w.object_rel
-          WHERE NOT EXISTS (SELECT 1 FROM crm.approval_decision d
-                             WHERE d.request_id = w.request_id AND d.number = w.number AND d.user_id = $1)
+          WHERE EXISTS (SELECT 1 FROM crm.approval_waits_for(w.request_id, w.number) x WHERE x.id = $1)
           ORDER BY q.submitted_date",
         person("q.submitted_by_id")
     );

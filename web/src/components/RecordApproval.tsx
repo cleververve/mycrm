@@ -35,8 +35,8 @@ export function RecordApproval({ object, record, onChanged }: Props) {
   const heading = useRef<HTMLHeadingElement>(null);
 
   if (error) return <ErrorBanner error={error} />;
-  // Записи, которую не согласовывали и не надо, блок не нужен.
-  if (!data || (!data.needed && data.requests.length === 0)) return null;
+  // Записи, которой не подходит ни один процесс и которую не согласовывали, блок не нужен.
+  if (!data || (!data.needed && !data.can_submit && data.requests.length === 0)) return null;
 
   const allowed: Action[] = [
     ...(data.can_submit ? (['submit'] as const) : []),
@@ -63,7 +63,7 @@ export function RecordApproval({ object, record, onChanged }: Props) {
     } catch (e) {
       setFailed(e instanceof Error ? e : new Error(String(e)));
       // Пока решали, запрос ушёл дальше: показать, где он теперь.
-      if (e instanceof ApiError && e.status === 409) {
+      if (e instanceof ApiError && e.code === 'approval_moved') {
         setAction(null);
         approvalsChanged();
         await onChanged().catch(() => reload());
@@ -85,7 +85,7 @@ export function RecordApproval({ object, record, onChanged }: Props) {
               <button
                 type="button"
                 key={name}
-                className={name === 'submit' || name === 'approve' ? 'primary' : undefined}
+                className={(name === 'submit' && data.needed) || name === 'approve' ? 'primary' : undefined}
                 onClick={() => {
                   setFailed(null);
                   setAction(name);

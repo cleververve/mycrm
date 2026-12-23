@@ -98,7 +98,7 @@ pub struct Options<'a> {
     pub given: &'a [&'a str],
     /// Запись сохраняет само согласование ([`crate::approvals`]) с этим состоянием: права проверил оно, а закрытая на
     /// рассмотрении запись для него открыта. Пачка — из одной записи.
-    pub approval: Option<&'a Value>,
+    pub approval: Option<&'a approvals::Step<'a>>,
 }
 
 impl<'a> Options<'a> {
@@ -591,8 +591,8 @@ impl Attempt<'_, '_> {
             let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
             return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new() });
         }
-        if let Some(status) = self.options.approval {
-            body[approvals::STATUS_FIELD] = status.clone();
+        if let Some(step) = self.options.approval {
+            body[approvals::STATUS_FIELD] = step.status.clone();
         } else if !self.options.conversion {
             access.require(&obj.name, Action::Edit)?;
             if let Some(user) = self.options.user {
@@ -678,10 +678,10 @@ impl Attempt<'_, '_> {
             let writable = match (self.options.approval, item.body.as_object_mut()) {
                 _ if conversion => Ok(Vec::new()),
                 // Состояние ставит согласование: триггер его не подменит.
-                (Some(status), Some(body)) => {
+                (Some(step), Some(body)) => {
                     body.remove(approvals::STATUS_FIELD);
                     let writable = writable_columns(obj, None, &item.body);
-                    item.body[approvals::STATUS_FIELD] = status.clone();
+                    item.body[approvals::STATUS_FIELD] = step.status.clone();
                     writable
                 }
                 _ => writable_columns(obj, None, &item.body),
@@ -727,7 +727,15 @@ impl Attempt<'_, '_> {
                     Ok(unsettled) => {
                         let own = self.options.approval.and(saved.first()).map(|(_, id)| id.as_str());
                         let families = saved.iter().flat_map(|(item, _)| &item.family);
-                        approvals::withdraw(&mut savepoint, run, families, own).await.map(|()| unsettled)
+                        let withdrawn = approvals::withdraw(&mut savepoint, run, families, own).await;
+                        // До after-триггеров: их правки — уже чужие.
+                        let carried = match (withdrawn, self.options.approval, own) {
+                            (Ok(()), Some(step), Some(id)) => {
+                                approvals::carry(&mut savepoint, run, obj, id, step.request, step.before).await
+                            }
+                            (withdrawn, ..) => withdrawn,
+                        };
+                        carried.map(|()| unsettled)
                     }
                     Err(error) => Err(error),
                 }
@@ -809,9 +817,16 @@ impl Attempt<'_, '_> {
             .iter()
             .map(|item| Place { id: item.id.as_deref(), values: item.current.iter().chain([&item.body]).collect() })
             .collect();
-        let families = approvals::families(conn, run, obj, &places).await?;
+        let mut families = approvals::families(conn, run, obj, &places).await?;
+        if obj.name == quotes::QUOTE_OBJECT && !self.options.deleting {
+            let saved: Vec<(Option<&Value>, &Value)> = items.iter().map(|item| (item.current.as_ref(), &item.body)).collect();
+            for (n, rival) in quotes::replaced_primaries(conn, &saved).await? {
+                families[n].push((obj.name.clone(), rival));
+            }
+        }
         let own = self.options.approval.and(items.first()).and_then(|item| item.id.clone());
-        let refusals = approvals::guard(conn, run, obj, &families, own.as_deref()).await?;
+        let saved: Vec<Option<&str>> = items.iter().map(|item| item.id.as_deref()).collect();
+        let refusals = approvals::guard(conn, run, obj, &families, &saved, own.as_deref()).await?;
         let mut kept = Vec::with_capacity(items.len());
         for ((mut item, family), refusal) in items.into_iter().zip(families).zip(refusals) {
             match refusal {
@@ -858,7 +873,7 @@ impl Attempt<'_, '_> {
                 .filter(|(_, id)| !refused.contains_key(id))
                 .map(|(item, id)| (id.as_str(), item.current.as_ref()))
                 .collect();
-            refused.extend(quotes::accept(conn, &accepted).await?);
+            refused.extend(quotes::accept(conn, run, &accepted).await?);
         }
         Ok(refused)
     }
