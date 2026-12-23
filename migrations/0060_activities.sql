@@ -311,7 +311,7 @@ $$;
 CREATE TRIGGER check_kind BEFORE INSERT OR UPDATE ON crm.activity_kind
     FOR EACH ROW EXECUTE FUNCTION crm.tg_activity_kind();
 
--- Копия версии 0047 и виды активностей, видимость записи, доступ без руководителей.
+-- Копия версии 0052 и виды активностей, видимость записи, доступ без руководителей.
 CREATE OR REPLACE FUNCTION crm.field_blockers(p_object regclass, p_column text) RETURNS text[]
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
@@ -376,6 +376,12 @@ BEGIN
       FROM crm.price_procedure r
      WHERE EXISTS (SELECT 1 FROM crm.price_procedure_field u
                     WHERE u.procedure_id = r.id AND u.used_rel = p_object AND u.used_column = p_column);
+
+    SELECT v_blockers || coalesce(array_agg(format('configuration rule "%s" uses it', r.label) ORDER BY lower(r.label)), '{}')
+      INTO v_blockers
+      FROM crm.config_rule r
+     WHERE EXISTS (SELECT 1 FROM crm.config_rule_field u
+                    WHERE u.rule_id = r.id AND u.used_rel = p_object AND u.used_column = p_column);
 
     SELECT v_blockers || coalesce(array_agg(format('approval process "%s" of %s uses it', a.label, o.label)
                                             ORDER BY o.label, lower(a.label)), '{}')
