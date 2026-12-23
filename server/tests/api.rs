@@ -16350,6 +16350,31 @@ async fn a_refund_follows_what_was_charged(db: PgPool) {
     }
 }
 
+/// Изменение платит ту же долю, что возвращает отмена: оставшуюся часть взятого за весь срок.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_change_is_a_share_of_what_was_charged(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let one = json!([{ "kind": "price", "from": ["list"] }]);
+    let whole = json!([{ "kind": "price", "from": ["list"] }, { "kind": "term", "whole_periods": true }]);
+    let three = json!({ "pricebook_entry_id": s.seat, "quantity": 2, "start_date": "2027-01-01", "term": 3 });
+    let days = json!({ "pricebook_entry_id": s.seat, "quantity": 2, "start_date": "2027-01-01", "end_date": "2027-04-10" });
+    for (label, steps, sold, start, less, rest) in [
+        ("One", one, three, "2029-01-01", -333.33, -333.34),
+        ("Whole", whole, days, "2027-02-20", -500.0, -500.0),
+    ] {
+        let procedure = add_procedure(&u, label, json!({ "steps": steps })).await;
+        let id = sell(&u, &s.deal, sold).await;
+        let (quote, line) = about(&u, &id, "change", json!(start)).await;
+        let done = accept_with(&u, &quote, json!([{ "id": line["id"], "quantity": 1 }])).await;
+        assert_eq!(done["lines"][0]["total_price"], less, "{label}");
+        // Вместе с отменой остатка — столько же, сколько вернула бы отмена сразу.
+        let (_, line) = about(&u, &id, "cancel", json!(start)).await;
+        assert_eq!(line["total_price"], rest, "{label}");
+        u.ok("root", "DELETE", &format!("price-procedures/{procedure}"), None).await;
+    }
+}
+
 /// Порог по сумме у изменения — за весь срок подписки: скидка за объём не пропадает к его концу.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn an_amount_tier_counts_the_whole_subscription(db: PgPool) {
@@ -16411,6 +16436,9 @@ async fn the_recycle_bin_keeps_an_accepted_quote(db: PgPool) {
     add_price_rule(&u, "Note", json!({ "condition": when("quote_id.description", "x"), "value": { "kind": "number", "value": 5 } })).await;
     u.ok("root", "PATCH", &path, Some(json!({ "description": "x" }))).await;
     assert_eq!(u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await["quote"]["total"], total);
+    add_price_rule(&u, "Line", json!({ "condition": when("description", "note"), "value": { "kind": "number", "value": 7 } })).await;
+    u.ok("root", "PATCH", &format!("records/quote_line/{}", line["id"].as_str().unwrap()), Some(json!({ "description": "note" }))).await;
+    assert_eq!(u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await["quote"]["total"], total);
     // И примерка про её изменение цен не выдумывает.
     let rule = json!({ "label": "T", "active": false, "condition": { "conditions": [] }, "effect": "discount_percent",
         "base": "current", "value": { "kind": "number", "value": 5 } });
@@ -16424,8 +16452,27 @@ async fn the_recycle_bin_keeps_an_accepted_quote(db: PgPool) {
         u.ok("root", "DELETE", &format!("{record}?permanent=true"), None).await;
     }
     assert_eq!(u.ok("root", "GET", &path, None).await["account_id"], Value::Null);
-    let answer = u.call("root", "POST", &format!("quotes/{draft}/calculate"), Some(json!({ "quote": { "status": "Accepted" } }))).await;
-    assert!(answer.0.is_client_error(), "{answer:?}");
+    // Черновик об удалённой не становится новой продажей ни от пересчёта, ни в копии; строку можно убрать.
+    let path = format!("quotes/{draft}/calculate");
+    let accept = json!({ "status": "Accepted" });
+    let more = json!([{ "pricebook_entry_id": s.setup, "quantity": 1 }]);
+    u.refused("root", "POST", &path, Some(json!({ "lines": more, "quote": accept })), "subscription_changed").await;
+    let after = u.ok("root", "POST", &path, Some(json!({ "lines": more }))).await;
+    assert_eq!(after["lines"][0]["change_type"], "Cancellation");
+    u.refused("root", "POST", &path, Some(json!({ "reprice": true })), "validation_failed").await;
+    u.refused("root", "POST", &format!("quotes/{draft}/copy"), None, "validation_failed").await;
+    u.ok("root", "POST", &path, Some(json!({ "delete": [after["lines"][0]["id"]] }))).await;
+    // Принятую отмену по-прежнему правят, удаляют и возвращают.
+    let read = u.ok("root", "GET", &format!("quotes/{cancel}/lines"), None).await;
+    let line = format!("records/quote_line/{}", read["lines"][0]["id"].as_str().unwrap());
+    u.ok("root", "PATCH", &line, Some(json!({ "description": "x" }))).await;
+    u.ok("root", "DELETE", &format!("records/quote/{cancel}"), None).await;
+    u.ok("root", "POST", &format!("records/quote/{cancel}/undelete"), None).await;
+    let back = u.ok("root", "GET", &format!("quotes/{cancel}/lines"), None).await;
+    for name in ["id", "quantity", "unit_price", "total_price", "change_type", "prior_version", "term", "start_date", "end_date"] {
+        assert_eq!(back["lines"][0][name], read["lines"][0][name], "{name}");
+    }
+    assert_eq!(back["quote"]["total"], read["quote"]["total"]);
 }
 
 /// Смена одной скидки, от которой цена не зависит, при `added_only` не стоит ничего и на миллионе мест.

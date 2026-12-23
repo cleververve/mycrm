@@ -92,11 +92,15 @@ struct Line {
     quote_id: Option<String>,
     /// Меняет ли черновик то, от чего зависят цены квоты.
     touched: bool,
+    /// Черновик принятой квоты: её не пересчитывают, а чужую правку отвергнет база.
+    closed: bool,
     list_price: Option<String>,
     contracted_price: Option<String>,
     quantity: Option<String>,
     /// Сколько периодов оплачивает строка: у срока датами — с долей, у изменения подписки — остаток её срока.
     periods: Option<String>,
+    /// Весь срок подписки, которую меняет строка, в периодах.
+    whole: Option<String>,
     change_type: Option<String>,
     prior_quantity: Option<String>,
     prior_price: Option<String>,
@@ -170,6 +174,7 @@ pub async fn price_lines(
             lines
         }
     };
+    lines.retain(|l| !l.closed);
     let touched: HashSet<String> = lines.iter().filter(|l| l.touched).filter_map(|l| l.quote_id.clone()).collect();
     for line in lines.iter().filter(|l| !l.quote_id.as_ref().is_some_and(|quote| touched.contains(quote))) {
         if let Some(Value::Object(ready)) = &line.ready {
@@ -223,9 +228,11 @@ async fn draft_lines(
     };
     let sql = format!(
         "SELECT (x.item ->> 'n')::int AS n, t.id::text, t.name, r.quote_id::text,
-                (s.id IS NULL AND ($2 OR c.fresh OR {} IS DISTINCT FROM {})) AS touched,
+                ((s.id IS NULL AND ($2 OR c.fresh OR {} IS DISTINCT FROM {})) OR (t.id IS NULL AND w.message IS NOT NULL)) AS touched,
+                q.accepted_date IS NOT NULL AS closed,
                 l.list_price::text, l.contracted_price::text, r.quantity::text,
                 crm.line_periods(e.selling_model, e.billing_period, c.term, c.start_date, c.end_date, b.id, r.is_renewal)::text AS periods,
+                crm.subscription_periods(b, b.start_date)::text AS whole,
                 g.change_type, b.quantity::text AS prior_quantity, b.unit_price::text AS prior_price, b.version AS prior_version,
                 v.period_total::text AS prior_total, b.list_price::text AS first_price, v.refund::text,
                 w.message AS refusal, w.field AS refusal_field,
@@ -252,7 +259,10 @@ async fn draft_lines(
           CROSS JOIN LATERAL (
                 SELECT crm.line_change(b, coalesce(r.is_renewal, false), r.quantity, r.discount_percent, r.discount_amount)) AS g (change_type)
            LEFT JOIN LATERAL crm.subscription_state(b, k.start_date) v ON b.id IS NOT NULL
-           LEFT JOIN LATERAL crm.subscription_refusal(b, k.start_date, coalesce(r.is_renewal, false)) w ON b.id IS NOT NULL
+           -- Копия строки, подписку которой удалили, новой продажей не становится.
+           LEFT JOIN crm.quote_line y ON y.id = x.item ->> 'copy_of' AND y.subscription_id IS NULL
+          CROSS JOIN LATERAL crm.subscription_refusal(b, k.start_date, coalesce(r.is_renewal, false),
+                                                      coalesce(t.prior_version, y.prior_version)) w
           CROSS JOIN LATERAL (
                 SELECT k.term, k.start_date, k.end_date,
                        t.id IS NULL
@@ -308,15 +318,16 @@ async fn stored_lines(
     moved: &[String],
 ) -> Result<Vec<Line>, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT 0 AS n, t.id::text, t.name, t.quote_id::text, false AS touched, t.list_price::text, c.contracted_price::text,
+        "SELECT 0 AS n, t.id::text, t.name, t.quote_id::text, false AS touched, false AS closed, t.list_price::text, c.contracted_price::text,
                 t.quantity::text,
                 crm.line_periods(t.selling_model, t.billing_period, t.term, t.start_date, t.end_date, b.id, t.is_renewal)::text AS periods,
+                crm.subscription_periods(b, b.start_date)::text AS whole,
                 g.change_type, b.quantity::text AS prior_quantity, b.unit_price::text AS prior_price, b.version AS prior_version,
                 v.period_total::text AS prior_total, b.list_price::text AS first_price, v.refund::text,
                 -- Подписка уже такая, какой её сделала эта строка: прежнего состояния, чтобы считать заново, нет.
-                CASE WHEN q.accepted_date IS NOT NULL AND b.id IS NOT NULL AND NOT t.is_renewal
-                     THEN 'this quote is accepted: the change of the subscription is not priced again'
-                     ELSE w.message END AS refusal, w.field AS refusal_field,
+                CASE WHEN q.accepted_date IS NULL THEN w.message
+                     WHEN t.prior_version IS NOT NULL AND NOT t.is_renewal
+                     THEN 'this quote is accepted: the change of the subscription is not priced again' END AS refusal, w.field AS refusal_field,
                 t.discount_percent::text, t.discount_amount::text, NULL::jsonb AS ready,
                 t.unit_price::text, t.total_price::text, p.steps,
                 ROW(t.contracted_price, t.change_type, t.prior_quantity, t.prior_price, t.prior_version)
@@ -330,7 +341,7 @@ async fn stored_lines(
           CROSS JOIN LATERAL (
                 SELECT crm.line_change(b, t.is_renewal, t.quantity, t.discount_percent, t.discount_amount)) AS g (change_type)
            LEFT JOIN LATERAL crm.subscription_state(b, t.start_date) v ON b.id IS NOT NULL
-           LEFT JOIN LATERAL crm.subscription_refusal(b, t.start_date, t.is_renewal) w ON b.id IS NOT NULL
+          CROSS JOIN LATERAL crm.subscription_refusal(b, t.start_date, t.is_renewal, t.prior_version) w
           CROSS JOIN LATERAL (
                 SELECT CASE WHEN t.quote_id = ANY ($3)
                             THEN crm.contracted_price_of(q.account_id, q.currency, t.product_id, t.selling_model, t.billing_period)
@@ -448,6 +459,9 @@ impl Line {
         let mut steps: Vec<Value> = Vec::new();
         let mut price = list;
         let mut periods = Decimal::ONE;
+        // За сколько периодов процедура взяла бы плату за весь срок подписки.
+        let whole = number(&self.whole)?.filter(|n| !n.is_zero()).unwrap_or(Decimal::ONE);
+        let mut charged = Decimal::ONE;
         let mut added_only = false;
         // О подписке: её количество, цена и сумма за период. У новой строки и у продления их нет.
         let kept = match self.change_type.as_deref() {
@@ -495,14 +509,23 @@ impl Line {
                     }
                 }
                 StepAction::Amendment { added_only: mode } => added_only = *mode,
-                StepAction::Term { whole } => {
-                    periods = number(&self.periods)?.unwrap_or(Decimal::ONE);
-                    // Остаток подписки — всегда точный: он кончается вместе с ней.
-                    if *whole && kept.is_none() {
-                        periods = periods.ceil();
-                    }
+                StepAction::Term { whole: ceil } => {
+                    let rounded = |n: Decimal| if *ceil { n.ceil() } else { n };
+                    periods = rounded(number(&self.periods)?.unwrap_or(Decimal::ONE));
+                    charged = rounded(whole);
                 }
             }
+        }
+        if kept.is_some() {
+            // Изменение оплачивает оставшуюся долю того, что стоит весь срок: как и возврат при отмене.
+            let rest = number(&self.periods)?.unwrap_or(Decimal::ONE);
+            periods = if charged == whole {
+                rest
+            } else {
+                rest.checked_mul(charged)
+                    .and_then(|n| n.checked_div(whole))
+                    .ok_or_else(|| ApiError::bad_request("price_overflow", "the total price is too large"))?
+            };
         }
         // Стандартную не называем: про неё и так все знают.
         if !procedure.standard && let Some(first) = steps.first_mut() {

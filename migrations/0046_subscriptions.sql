@@ -197,13 +197,17 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- Почему строке нельзя менять или продлевать подписку в её нынешнем состоянии; NULL — можно.
-CREATE FUNCTION crm.subscription_refusal(s crm.subscription, p_start date, p_renewal boolean, OUT field text, OUT message text)
+-- p_prior — prior_version строки: у строки о подписке он есть всегда, поэтому без самой подписки выдаёт, что её
+-- удалили окончательно. Иначе изменение стало бы новой продажей.
+CREATE FUNCTION crm.subscription_refusal(s crm.subscription, p_start date, p_renewal boolean, p_prior bigint,
+                                         OUT field text, OUT message text)
 LANGUAGE sql IMMUTABLE AS $$
     SELECT x.field, x.message
       FROM (VALUES
+            (s.id IS NULL AND p_prior IS NOT NULL, NULL, 'the subscription of this line was deleted: remove this line'),
             (s.is_deleted OR s.status = 'Cancelled', 'subscription_id',
              format('subscription %s is cancelled: remove this line', s.name)),
-            (p_renewal AND s.end_date IS NULL, 'is_renewal',
+            (s.id IS NOT NULL AND p_renewal AND s.end_date IS NULL, 'is_renewal',
              format('subscription %s has no end and needs no renewal', s.name)),
             (p_renewal AND p_start <= s.end_date, 'start_date',
              format('subscription %s runs until %s: the renewal must start later', s.name, s.end_date)),
@@ -212,7 +216,7 @@ LANGUAGE sql IMMUTABLE AS $$
              format('subscription %s is in effect from %s: choose that day or a later one', s.name, s.changed_on)),
             (NOT p_renewal AND p_start > s.end_date, 'start_date',
              format('subscription %s ended on %s: renew it instead', s.name, s.end_date))) AS x (wrong, field, message)
-     WHERE s.id IS NOT NULL AND x.wrong LIMIT 1
+     WHERE x.wrong LIMIT 1
 $$;
 
 CREATE FUNCTION crm.check_subscription_line(l crm.quote_line, q crm.quote, s crm.subscription) RETURNS void
@@ -222,7 +226,7 @@ DECLARE
     v_refusal record;
 BEGIN
     SELECT * INTO v_entry FROM crm.pricebook_entry WHERE id = l.pricebook_entry_id;
-    SELECT * INTO v_refusal FROM crm.subscription_refusal(s, l.start_date, l.is_renewal);
+    SELECT * INTO v_refusal FROM crm.subscription_refusal(s, l.start_date, l.is_renewal, NULL);
     IF q.account_id IS DISTINCT FROM s.account_id::text THEN
         RAISE EXCEPTION 'subscription % belongs to another account', s.name USING COLUMN = 'subscription_id', HINT = 'validation_failed';
     ELSIF ROW(v_entry.product_id::text, v_entry.selling_model, v_entry.billing_period, q.currency)
@@ -292,9 +296,12 @@ BEGIN
     END IF;
     -- Число периодов бывает только у подписки на срок.
     SELECT * INTO v_sub FROM crm.subscription WHERE id = NEW.subscription_id;
-    SELECT t.term, t.start_date, t.end_date INTO NEW.term, NEW.start_date, NEW.end_date
-      FROM crm.line_dates(NEW.selling_model, NEW.term, NEW.start_date, NEW.end_date, OLD.term, OLD.end_date,
-                          v_sub, NEW.is_renewal) t;
+    -- Строка об удалённой подписке хранит даты, какие были.
+    IF NEW.subscription_id IS NOT NULL OR NEW.prior_version IS NULL THEN
+        SELECT t.term, t.start_date, t.end_date INTO NEW.term, NEW.start_date, NEW.end_date
+          FROM crm.line_dates(NEW.selling_model, NEW.term, NEW.start_date, NEW.end_date, OLD.term, OLD.end_date,
+                              v_sub, NEW.is_renewal) t;
+    END IF;
     -- Подписку проверяют, когда строку пишут по существу; правка описания о ней не спрашивает, а квоту возвращают из
     -- корзины и тогда, когда подписка с тех пор изменилась: принять такую не дадут.
     IF v_sub.id IS NOT NULL AND NOT NEW.is_deleted
@@ -303,7 +310,8 @@ BEGIN
                IS DISTINCT FROM ROW(OLD.pricebook_entry_id, OLD.quantity, OLD.start_date, OLD.end_date)) THEN
         PERFORM crm.check_subscription_line(NEW, v_quote, v_sub);
     END IF;
-    IF NEW.quantity = 0 AND (v_sub.id IS NULL OR NEW.is_renewal) THEN
+    -- Записанный ноль не трогаем: подписку отмены могли удалить окончательно, а квоту всё ещё удаляют и возвращают.
+    IF NEW.quantity = 0 AND (v_sub.id IS NULL OR NEW.is_renewal) AND (TG_OP = 'INSERT' OR OLD.quantity <> 0) THEN
         RAISE EXCEPTION 'the quantity must be more than zero' USING COLUMN = 'quantity', HINT = 'validation_failed';
     END IF;
     IF NEW.end_date IS NOT NULL AND NEW.start_date IS NULL THEN
@@ -429,24 +437,17 @@ BEGIN
               WHERE x.quote_id = p_quote AND NOT x.is_deleted AND x.selling_model <> 'One-time'
               ORDER BY x.sort_order, x.id
     LOOP
+        SELECT * INTO s FROM crm.subscription WHERE id = l.subscription_id;
+        SELECT message INTO v_wrong FROM crm.subscription_refusal(s, l.start_date, l.is_renewal, l.prior_version);
+        IF v_wrong IS NOT NULL THEN
+            RAISE EXCEPTION 'line %: %', l.name, v_wrong USING HINT = 'subscription_changed';
+        ELSIF s.version IS DISTINCT FROM l.prior_version THEN
+            RAISE EXCEPTION 'line %: subscription % has changed since the quote was made: update the prices of the quote first',
+                l.name, s.name USING HINT = 'subscription_changed';
+        END IF;
         IF q.account_id IS NULL THEN
             RAISE EXCEPTION 'choose the account of the quote: its subscriptions belong to it'
                 USING COLUMN = 'account_id', HINT = 'validation_failed';
-        END IF;
-        s := NULL;
-        -- Строка была о подписке, которую с тех пор удалили окончательно.
-        IF l.subscription_id IS NULL AND (l.quantity = 0 OR l.change_type <> 'New') THEN
-            RAISE EXCEPTION 'line %: its subscription was deleted: remove this line', l.name USING HINT = 'subscription_changed';
-        END IF;
-        IF l.subscription_id IS NOT NULL THEN
-            SELECT * INTO s FROM crm.subscription WHERE id = l.subscription_id;
-            SELECT message INTO v_wrong FROM crm.subscription_refusal(s, l.start_date, l.is_renewal);
-            IF v_wrong IS NOT NULL THEN
-                RAISE EXCEPTION 'line %: %', l.name, v_wrong USING HINT = 'subscription_changed';
-            ELSIF s.version IS DISTINCT FROM l.prior_version THEN
-                RAISE EXCEPTION 'line %: subscription % has changed since the quote was made: update the prices of the quote first',
-                    l.name, s.name USING HINT = 'subscription_changed';
-            END IF;
         END IF;
         IF s.id IS NOT NULL AND NOT l.is_renewal THEN
             CONTINUE WHEN l.change_type = 'No change';
