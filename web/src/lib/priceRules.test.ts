@@ -10,6 +10,7 @@ import {
   newPriceRule,
   newTable,
   priceFields,
+  priceOperators,
   pricedObjects,
   rowsFromCsv,
   rowsToCsv,
@@ -50,6 +51,12 @@ describe('price rule fields', () => {
 });
 
 describe('price rule draft', () => {
+  it('has no conditions about the current user', () => {
+    const owner = { ...field('owner_id', 'lookup', 'app_user') };
+    expect(priceOperators(owner).map((o) => o.op)).not.toContain('me');
+    expect(priceOperators(owner).length).toBeGreaterThan(0);
+  });
+
   it('keeps only settings that go together', () => {
     const steps = withTable(newTable(), { tiers: 'steps', scope: 'product' });
     expect(withTable(steps, { measure: 'amount' })).toMatchObject({ scope: 'product', tiers: 'whole' });
@@ -92,8 +99,8 @@ describe('price table', () => {
 
   it('is written with names and read back', () => {
     const names = { P1: 'Seat, annual', P2: 'Seat', P3: 'seat' };
-    const text = rowsToCsv(keys, rows, names);
-    // Имя «Seat» носят двое — в файле их Id.
+    const text = rowsToCsv(keys, rows, names, ['P2', 'P3']);
+    // Имя «Seat» носят двое — сервер велел писать их Id.
     expect(text.replace('\uFEFF', '').split('\r\n').slice(0, 4)).toEqual([
       'product_id,quote_id.account_id.industry,from,value',
       '"Seat, annual",Energy,1,10',

@@ -16,6 +16,8 @@ interface Props {
   keys: string[];
   rows: PriceRow[];
   names: Record<string, string>;
+  /** Записи, которых по имени не найти. */
+  byId: string[];
   /** Над порогом: «Quantity from». */
   fromLabel: string;
   valueLabel: string;
@@ -25,7 +27,7 @@ interface Props {
 }
 
 /** Строки таблицы правила цены: правка на месте, загрузка и выгрузка CSV. */
-export function PriceRows({ fields, known, keys, rows, names, fromLabel, valueLabel, fileName, disabled, onChange }: Props) {
+export function PriceRows({ fields, known, keys, rows, names, byId, fromLabel, valueLabel, fileName, disabled, onChange }: Props) {
   const [page, setPage] = useState(0);
   const [failed, setFailed] = useState<string | null>(null);
   const [status, setStatus] = useState('');
@@ -145,7 +147,7 @@ export function PriceRows({ fields, known, keys, rows, names, fromLabel, valueLa
             onChange={(e) => void load(e.target.files?.[0])}
           />
         </label>
-        <button type="button" onClick={() => downloadCsv(fileName, rowsToCsv(keys, rows, names))}>
+        <button type="button" onClick={() => downloadCsv(fileName, rowsToCsv(keys, rows, names, byId))}>
           Download CSV
         </button>
         {pages > 1 && (

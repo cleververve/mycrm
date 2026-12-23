@@ -62,10 +62,24 @@ pub struct Active {
     pub quote_fields: Vec<String>,
 }
 
-/// За ход запроса правила читаются один раз.
+/// Прочитанные правила и отпечаток того, какими они тогда были.
+pub struct Cached {
+    stamp: String,
+    active: Arc<Active>,
+}
+
+/// Правила, по которым считать. Строки таблиц расчёт читает отдельно, поэтому до конца транзакции правила
+/// заняты от правки: иначе скидка одной версии сошлась бы со значениями другой. Блокировка, взятая внутри
+/// отменённой точки сохранения, пропала вместе с ней — прочитанное раньше сверяется каждый раз.
 pub async fn active(conn: &mut PgConnection, run: &mut Run) -> Result<Arc<Active>, ApiError> {
-    if let Some(active) = &run.price_rules {
-        return Ok(active.clone());
+    lock_shared(conn).await?;
+    let stamp: String = sqlx::query_scalar(
+        "SELECT coalesce(string_agg(id::text || ' ' || xmin::text, ',' ORDER BY id), '') FROM crm.price_rule",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if let Some(cached) = run.price_rules.as_ref().filter(|cached| cached.stamp == stamp) {
+        return Ok(cached.active.clone());
     }
     let rows: Vec<StoredRule> = sqlx::query_as(
         "SELECT id::text, label, condition, effect, base, value, best_of, is_last FROM crm.price_rule
@@ -99,7 +113,7 @@ pub async fn active(conn: &mut PgConnection, run: &mut Run) -> Result<Arc<Active
         }
     }
     let active = Arc::new(active);
-    run.price_rules = Some(active.clone());
+    run.price_rules = Some(Cached { stamp, active: active.clone() });
     Ok(active)
 }
 
@@ -344,7 +358,8 @@ impl EffectName {
 }
 
 impl RuleBody {
-    async fn check(&self, conn: &mut PgConnection, access: &Access) -> Result<Definition, ApiError> {
+    /// `id` — правило, которое заменяют.
+    async fn check(&self, conn: &mut PgConnection, access: &Access, id: Option<&str>) -> Result<Definition, ApiError> {
         let label = self.label.trim().to_string();
         if !(1..=80).contains(&label.chars().count()) {
             return Err(invalid("the name must have 1 to 80 characters", "label"));
@@ -369,6 +384,10 @@ impl RuleBody {
         let mut used = BTreeSet::new();
         // Негодное условие обнаружится сейчас, а не при каждом расчёте.
         let condition = Filter::conditions_from_json(self.condition.clone())?;
+        if condition.is_personal() {
+            let message = "the price cannot depend on who calculates it: compare with a user instead of \"me\"";
+            return Err(ApiError::bad_request("invalid_filter", message));
+        }
         for path in condition.fields() {
             walk(conn, access, &obj, path, &mut used).await?;
         }
@@ -403,7 +422,8 @@ impl RuleBody {
             ValueBody::Table { keys, measure, scope, tiers } => {
                 let fields = self.check_table(conn, access, &obj, keys, *measure, *scope, *tiers, &mut used).await?;
                 if let Some(sent) = &self.rows {
-                    rows = Some(self.check_rows(conn, access, &fields, sent, *tiers).await?);
+                    let held = held_keys(conn, id).await?;
+                    rows = Some(self.check_rows(conn, access, &fields, sent, *tiers, &held).await?);
                 }
                 serde_json::to_value(&self.value).map_err(|e| ApiError::bad_request("invalid_body", e.to_string()))?
             }
@@ -466,6 +486,7 @@ impl RuleBody {
         fields: &[KeyField],
         sent: &[RowBody],
         tiers: TiersName,
+        held: &HashMap<String, HashSet<String>>,
     ) -> Result<Vec<Row>, ApiError> {
         if sent.len() > MAX_ROWS {
             return Err(invalid(format!("a table can have at most {MAX_ROWS} rows"), "rows"));
@@ -488,6 +509,10 @@ impl RuleBody {
                         let message = match known.get(*value) {
                             _ if value.is_empty() => return String::new(),
                             Some(Ok(key)) => return key.clone(),
+                            // Уже в таблице: запись могли удалить или закрыть, а правило надо уметь сохранить.
+                            None if held.get(&key.path).is_some_and(|keys| keys.contains(*value)) => {
+                                return value.to_string();
+                            }
                             Some(Err(message)) => message.clone(),
                             None => format!("\"{value}\" is not a value of {}", key.path),
                         };
@@ -542,6 +567,23 @@ impl RuleBody {
         }
         Err(ApiError::several("validation_failed", errors))
     }
+}
+
+/// Ключи, которые уже стоят в таблице правила, — по колонкам.
+async fn held_keys(conn: &mut PgConnection, id: Option<&str>) -> Result<HashMap<String, HashSet<String>>, ApiError> {
+    let found: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT k.path, array_agg(DISTINCT v.key)
+           FROM crm.price_rule r
+          CROSS JOIN LATERAL jsonb_array_elements_text(r.value -> 'keys') WITH ORDINALITY AS k (path, n)
+           JOIN crm.price_rule_row w ON w.rule_id = r.id
+          CROSS JOIN LATERAL (SELECT (ARRAY[w.key1, w.key2, w.key3, w.key4])[k.n]) AS v (key)
+          WHERE r.id::text = $1 AND v.key <> ''
+          GROUP BY k.path",
+    )
+    .bind(id)
+    .fetch_all(conn)
+    .await?;
+    Ok(found.into_iter().map(|(path, keys)| (path, keys.into_iter().collect())).collect())
 }
 
 /// Поле, с которым сравнивается колонка таблицы.
@@ -683,10 +725,35 @@ async fn require_manager(conn: &mut PgConnection, user: &CurrentUser) -> Result<
     if allowed { Ok(()) } else { Err(ApiError::forbidden("your roles do not allow you to manage price rules")) }
 }
 
-/// Правки правил идут по очереди: порядок у них общий.
-async fn lock(conn: &mut PgConnection) -> Result<(), ApiError> {
+/// Правки правил идут по очереди: порядок у них общий. Расчёты цен ([`lock_shared`]) они пережидают.
+pub async fn lock(conn: &mut PgConnection) -> Result<(), ApiError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('crm.price_rule'))").execute(conn).await?;
     Ok(())
+}
+
+/// Правила не меняются, пока по ним считают; друг другу расчёты не мешают.
+async fn lock_shared(conn: &mut PgConnection) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext('crm.price_rule'))").execute(conn).await?;
+    Ok(())
+}
+
+/// Правило, которое после правки формулы читает цену, которую само и ставит.
+pub async fn circular(conn: &mut PgConnection) -> Result<Option<String>, ApiError> {
+    let (objects, fields): (Vec<&str>, Vec<&str>) = OUTCOME.into_iter().unzip();
+    Ok(sqlx::query_scalar(
+        "SELECT r.label FROM crm.price_rule r
+          CROSS JOIN LATERAL (SELECT array_agg(f.used_rel) AS rels, array_agg(f.used_column) AS columns
+                                FROM crm.price_rule_field f WHERE f.rule_id = r.id) u
+          WHERE u.rels IS NOT NULL
+            AND EXISTS (SELECT 1 FROM crm.fields_behind(u.rels, u.columns) b JOIN pg_class c ON c.oid = b.used_rel
+                          JOIN unnest($1::text[], $2::text[]) AS o (object, field)
+                            ON o.object = c.relname AND o.field = b.used_column)
+          ORDER BY r.position LIMIT 1",
+    )
+    .bind(objects)
+    .bind(fields)
+    .fetch_optional(conn)
+    .await?)
 }
 
 fn not_found(id: &str) -> ApiError {
@@ -744,7 +811,8 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Js
     Ok(Json(json!({ "rules": read(&mut tx, &access, None).await? })))
 }
 
-/// `GET /api/price-rules/{id}/rows` — строки таблицы; у ключей-ссылок рядом имена записей.
+/// `GET /api/price-rules/{id}/rows` — строки таблицы; у ключей-ссылок рядом имена записей. `by_id` — записи,
+/// которых по имени не найти: имя носит ещё одна или запись в корзине.
 pub async fn rows(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -766,6 +834,7 @@ pub async fn rows(
     let rows: Value = sqlx::query_scalar(AssertSqlSafe(sql)).bind(&id).fetch_one(&mut *tx).await?;
     let obj = load_object(&mut tx, LINE_OBJECT).await?;
     let mut names: BTreeMap<String, String> = BTreeMap::new();
+    let mut by_id: BTreeSet<String> = BTreeSet::new();
     for (index, path) in keys.iter().enumerate() {
         let (_, field) = walk(&mut tx, &access, &obj, path, &mut BTreeSet::new()).await?;
         let Some(target) = field.references else { continue };
@@ -776,22 +845,32 @@ pub async fn rows(
             .filter_map(|row| row["keys"][index].as_str())
             .filter(|id| is_record_id(id))
             .collect();
+        let table = quote_ident(&target);
         let sql = format!(
-            "SELECT t.id::text, t.name FROM crm.{} t WHERE t.id = ANY ($1) AND {}",
-            quote_ident(&target),
+            "SELECT x.id, x.name, x.is_deleted OR x.namesakes > 1
+               FROM (SELECT t.id::text, t.name, t.is_deleted,
+                            count(*) FILTER (WHERE NOT t.is_deleted) OVER (PARTITION BY lower(t.name)) AS namesakes
+                       FROM crm.{table} t
+                      WHERE lower(t.name) IN (SELECT lower(o.name) FROM crm.{table} o WHERE o.id = ANY ($1)) AND {}) x
+              WHERE x.id = ANY ($1)",
             access.condition(&target, Action::Read)
         );
-        let found: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(sql))
+        let found: Vec<(String, String, bool)> = sqlx::query_as(AssertSqlSafe(sql))
             .persistent(false)
             .bind(ids.into_iter().collect::<Vec<_>>())
             .fetch_all(&mut *tx)
             .await?;
-        names.extend(found);
+        for (id, name, ambiguous) in found {
+            if ambiguous {
+                by_id.insert(id.clone());
+            }
+            names.insert(id, name);
+        }
     }
-    Ok(Json(json!({ "rows": rows, "names": names })))
+    Ok(Json(json!({ "rows": rows, "names": names, "by_id": by_id })))
 }
 
-/// Записывает правило; `id` нет — новое, в конец списка. Ответ — его Id.
+/// Записывает правило; `id` нет — новое, в конец списка. Ответ — его Id. Перед ним — [`lock`].
 async fn save(
     conn: &mut PgConnection,
     user: &CurrentUser,
@@ -799,7 +878,6 @@ async fn save(
     id: Option<&str>,
     body: &RuleBody,
 ) -> Result<String, ApiError> {
-    lock(conn).await?;
     if let Some(id) = id {
         let old = read_open(conn, access, id).await?;
         let new = match &body.value {
@@ -811,7 +889,7 @@ async fn save(
             return Err(invalid("the columns of the table have changed: send its rows too", "rows"));
         }
     }
-    let rule = body.check(conn, access).await?;
+    let rule = body.check(conn, access, id).await?;
     if id.is_some() && rule.rows.is_none() {
         // Прежние строки должны подходить и к новому действию.
         let worst: Option<String> = sqlx::query_scalar(
@@ -912,6 +990,7 @@ pub async fn create(
     let mut tx = begin_as(&state.db, &user.id).await?;
     require_manager(&mut tx, &user).await?;
     let access = Access::load(&mut tx, &user).await?;
+    lock(&mut tx).await?;
     let id = save(&mut tx, &user, &access, None, &body).await?;
     let rule = read_open(&mut tx, &access, &id).await?;
     tx.commit().await?;
@@ -928,6 +1007,7 @@ pub async fn replace(
     let mut tx = begin_as(&state.db, &user.id).await?;
     require_manager(&mut tx, &user).await?;
     let access = Access::load(&mut tx, &user).await?;
+    lock(&mut tx).await?;
     save(&mut tx, &user, &access, Some(&id), &body).await?;
     let rule = read_open(&mut tx, &access, &id).await?;
     tx.commit().await?;
@@ -1019,27 +1099,41 @@ pub async fn try_out(
         require_record(&mut tx, &access, &quote, id, Action::Read, false).await?;
     }
     let before = quotes::quoted(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &body.quotes).await?;
+    // Правило запишется и пропадёт вместе с транзакцией: сохранять квоты примерка не мешает.
     // Правило примеряют и до его срока, и выключенным.
     body.rule.active = true;
     (body.rule.valid_from, body.rule.valid_to) = (None, None);
     save(&mut tx, &user, &access, body.id.as_deref(), &body.rule).await?;
     let after = quotes::quoted(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &body.quotes).await?;
 
-    let facts: Vec<(String, String, Value)> = sqlx::query_as(
-        "SELECT q.id::text, l.id::text, jsonb_build_object(
-                    'id', l.id, 'name', l.name, 'product', p.name, 'quantity', l.quantity::text, 'term', l.term,
-                    'list_price', l.list_price::text)
-           FROM crm.quote_line l JOIN crm.quote q ON q.id = l.quote_id LEFT JOIN crm.product p ON p.id = l.product_id
+    // Чего пользователь не видит в самих записях, не показывает и примерка.
+    let open = |object: &str, field: &str, value: &str| {
+        if access.field_hidden(object, field) { "NULL".to_string() } else { value.to_string() }
+    };
+    let products = if access.can("product", Action::Read) && !access.field_hidden(LINE_OBJECT, "product_id") {
+        access.condition("product", Action::Read)
+    } else {
+        "false".to_string()
+    };
+    let sql = format!(
+        "SELECT l.id::text, jsonb_build_object('id', l.id, 'name', l.name, 'product', t.name, 'quantity', {}, 'term', {},
+                                               'list_price', l.list_price::text)
+           FROM crm.quote_line l LEFT JOIN crm.product t ON t.id = l.product_id AND {products}
           WHERE l.quote_id = ANY ($1) AND NOT l.is_deleted",
-    )
-    .bind(&body.quotes)
-    .fetch_all(&mut *tx)
-    .await?;
-    let facts: HashMap<String, Value> = facts.into_iter().map(|(_, line, facts)| (line, facts)).collect();
-    let headers: Vec<(String, Value)> = sqlx::query_as(
-        "SELECT id::text, jsonb_build_object('id', id, 'name', name, 'status', status, 'currency', currency)
+        open(LINE_OBJECT, "quantity", "l.quantity::text"),
+        open(LINE_OBJECT, "term", "l.term"),
+    );
+    let facts: Vec<(String, Value)> =
+        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(&body.quotes).fetch_all(&mut *tx).await?;
+    let facts: HashMap<String, Value> = facts.into_iter().collect();
+    let sql = format!(
+        "SELECT id::text, jsonb_build_object('id', id, 'name', name, 'status', {}, 'currency', {})
            FROM crm.quote WHERE id = ANY ($1) ORDER BY name, id",
-    )
+        open(QUOTE_OBJECT, "status", "status"),
+        open(QUOTE_OBJECT, "currency", "currency"),
+    );
+    let headers: Vec<(String, Value)> = sqlx::query_as(AssertSqlSafe(sql))
+        .persistent(false)
     .bind(&body.quotes)
     .fetch_all(&mut *tx)
     .await?;

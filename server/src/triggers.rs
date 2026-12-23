@@ -147,7 +147,7 @@ pub struct Run {
     /// Действующие правила проверки объектов, см. [`crate::rules`].
     pub(crate) rules: HashMap<String, Arc<Vec<crate::rules::Rule>>>,
     /// Действующие правила цены, см. [`crate::price_rules`].
-    pub(crate) price_rules: Option<Arc<crate::price_rules::Active>>,
+    pub(crate) price_rules: Option<crate::price_rules::Cached>,
 }
 
 impl Run {

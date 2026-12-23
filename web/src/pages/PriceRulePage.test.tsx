@@ -77,7 +77,7 @@ beforeEach(() => {
   mocks.describe.mockImplementation(async (name: string) => DESCRIBES[name]);
   mocks.names.mockResolvedValue({});
   mocks.listPriceRules.mockResolvedValue([rule()]);
-  mocks.priceRows.mockResolvedValue({ rows: [{ keys: ['P1'], from: '10', value: '5' }], names: { P1: 'Seat' } });
+  mocks.priceRows.mockResolvedValue({ rows: [{ keys: ['P1'], from: '10', value: '5' }], names: { P1: 'Seat' }, by_id: [] });
 });
 afterEach(() => {
   cleanup();
@@ -120,6 +120,7 @@ describe('PriceRulePage', () => {
     mocks.priceRows.mockResolvedValue({
       rows: [{ keys: ['P1'], from: '10', value: '5' }, { keys: ['P2'], from: '0', value: '7' }],
       names: { P1: 'Seat', P2: 'Setup' },
+      by_id: [],
     });
     click('Save');
     await screen.findByText('Saved');
@@ -129,6 +130,21 @@ describe('PriceRulePage', () => {
     ]);
     expect(screen.queryByLabelText('Product, row 3')).toBeNull();
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('does not send rows nobody touched, and takes no edits while saving', async () => {
+    open('/price-rules/R1');
+    await screen.findByLabelText('Product, row 1');
+    fireEvent.click(screen.getByLabelText('Active'));
+    let answer: (rule: PriceRule) => void = () => {};
+    mocks.replacePriceRule.mockReturnValue(new Promise<PriceRule>((resolve) => (answer = resolve)));
+    click('Save');
+    expect(mocks.replacePriceRule.mock.calls[0]?.[1]).not.toHaveProperty('rows');
+    expect(screen.getByLabelText('Name').matches(':disabled')).toBe(true);
+    answer(rule({ active: false }));
+    await screen.findByText('Saved');
+    expect(screen.getByLabelText('Name').matches(':disabled')).toBe(false);
+    expect((screen.getByLabelText('Active') as HTMLInputElement).checked).toBe(false);
   });
 
   it('shows every refused row and keeps what was typed', async () => {
@@ -196,6 +212,9 @@ describe('PriceRulePage', () => {
     expect(mocks.tryPriceRule).toHaveBeenCalledWith('R1', expect.objectContaining({ rows: [{ keys: ['P1'], from: '10', value: '9' }] }), ['Q1']);
     expect(screen.getByText('below zero')).toBeTruthy();
     expect(screen.queryByText('Same')).toBeNull();
+    // Правило изменили — показанный итог уже не о нём.
+    type('Discount, %, row 1', '8');
+    expect(screen.queryByText('below zero')).toBeNull();
   });
 
   it('is not saved with a condition that has no value: it would apply to every line', async () => {

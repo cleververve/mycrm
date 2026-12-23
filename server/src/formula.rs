@@ -994,6 +994,8 @@ pub async fn lock(conn: &mut PgConnection) -> Result<(), ApiError> {
 /// Записывает формулу поля, пересобирает формулы, которые её читают, и представления всех
 /// затронутых объектов. Перед ним — [`lock`].
 pub async fn save(conn: &mut PgConnection, object: &str, name: &str, expression: &str) -> Result<(), ApiError> {
+    // Правила цены в это время не меняются: проверка в конце видит их все.
+    crate::price_rules::lock(conn).await?;
     let changed = (object.to_string(), name.to_string());
     let mut expression = expression.to_string();
     refuse_cycle(conn, &changed, &expression).await?;
@@ -1029,6 +1031,9 @@ pub async fn save(conn: &mut PgConnection, object: &str, name: &str, expression:
             .execute(&mut *conn)
             .await?;
         objects.insert(object.clone());
+    }
+    if let Some(rule) = crate::price_rules::circular(conn).await? {
+        return Err(invalid(format!("price rule \"{rule}\" uses this field, so it cannot depend on the price that rules set")));
     }
     for object in objects {
         sqlx::query("SELECT crm.refresh_object_view(('crm.' || quote_ident($1))::regclass)")

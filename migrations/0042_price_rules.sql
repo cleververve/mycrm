@@ -184,6 +184,8 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_other text;
 BEGIN
+    -- Цены одного продукта заводятся по очереди: встречную, ещё не зафиксированную, запрос ниже не увидел бы.
+    PERFORM pg_advisory_xact_lock(hashtextextended('crm.pricebook_entry ' || NEW.pricebook_id || ' ' || NEW.product_id, 0));
     SELECT e.name INTO v_other
       FROM crm.pricebook_entry e
      WHERE e.pricebook_id = NEW.pricebook_id AND e.product_id = NEW.product_id
@@ -200,7 +202,9 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER dates_do_not_overlap AFTER INSERT OR UPDATE ON crm.pricebook_entry
+CREATE TRIGGER dates_do_not_overlap
+    AFTER INSERT OR UPDATE OF pricebook_id, product_id, selling_model, billing_period, valid_from, valid_to, is_deleted
+    ON crm.pricebook_entry
     FOR EACH ROW WHEN (NOT NEW.is_deleted) EXECUTE FUNCTION crm.tg_pricebook_entry_dates();
 
 -- 0041 + начало срока: «Seat (Retail, Term, Year, from 2027-01-01)».

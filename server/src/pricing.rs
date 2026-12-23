@@ -276,7 +276,13 @@ impl Rule {
             RuleValue::Constant(value) => return Ok(Amount::Single(*value)),
             RuleValue::Formula(_) => {
                 let text: String = serde_json::from_str(found).map_err(|_| broken())?;
-                return text.parse().map(Amount::Single).map_err(|_| broken());
+                let value: Decimal = text.parse().map_err(|_| broken())?;
+                // Как у числа и таблицы: скидка не поднимает цену, а наценка не снижает.
+                if value < Decimal::ZERO && self.effect != Effect::Price {
+                    let message = "the formula gives a negative value: use a markup or a discount instead";
+                    return Err(self.blame(ApiError::bad_request("invalid_rule", message)));
+                }
+                return Ok(Amount::Single(value));
             }
             RuleValue::Table(table) => table,
         };

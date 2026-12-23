@@ -155,7 +155,7 @@ export function ConditionsEditor({
             <span className="condition-number">{index + 1}</span>
             <select
               aria-label="Field"
-              value={field ? item.field : ''}
+              value={item.field}
               onChange={(e) => {
                 const chosen = candidates.find((f) => f.name === e.target.value);
                 if (chosen) replace(item, withField(item, chosen, operatorsOf));
@@ -164,6 +164,8 @@ export function ConditionsEditor({
               <option value="" disabled>
                 — Field —
               </option>
+              {/* Условие, поставленное через API: поля нет среди предложенных, но оно действует. */}
+              {item.field !== '' && !field && <option value={item.field}>{item.field}</option>}
               {candidates.map((f) => (
                 <option key={f.name} value={f.name}>
                   {f.label}

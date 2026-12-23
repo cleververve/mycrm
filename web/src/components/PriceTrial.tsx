@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 
 import { api, type PriceRuleInput, type TriedPrice, type TriedQuote } from '../api';
 import { MAX_TRIED, QUOTE_OBJECT } from '../lib/priceRules';
@@ -11,22 +11,32 @@ interface Props {
   id: string | null;
   /** Черновик целиком, со строками таблицы. */
   rule: () => PriceRuleInput;
+  /** Меняется с каждой правкой черновика: показанный итог уже не о нём. */
+  version: unknown;
 }
 
 const unit = (price: TriedPrice) => (price && 'unit_price' in price ? price.unit_price : null);
 
 /** Примерка правила: чем станут цены выбранных квот, если его включить. Ничего не сохраняет. */
-export function PriceTrial({ id, rule }: Props) {
+export function PriceTrial({ id, rule, version }: Props) {
   const [quotes, setQuotes] = useState<{ id: string; name: string }[]>([]);
   const [result, setResult] = useState<TriedQuote[] | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [busy, setBusy] = useState(false);
+  const shown = useRef(0);
+  useLayoutEffect(() => {
+    shown.current += 1;
+    setResult(null);
+  }, [version, quotes]);
 
   const run = async () => {
+    const asked = shown.current;
     setBusy(true);
     setError(null);
     try {
-      setResult(await api.tryPriceRule(id, rule(), quotes.map((q) => q.id)));
+      const answer = await api.tryPriceRule(id, rule(), quotes.map((q) => q.id));
+      // Пока считали, правило изменили — ответ уже не о нём.
+      if (shown.current === asked) setResult(answer);
     } catch (e) {
       setResult(null);
       setError(e instanceof Error ? e : new Error(String(e)));
@@ -89,7 +99,8 @@ function Tried({ quote }: { quote: TriedQuote }) {
   return (
     <div className="tried-quote">
       <h3>
-        {quote.name} ({quote.status}): {quote.before === null ? 'no price' : shown(quote.before)} →{' '}
+        {quote.name}
+        {quote.status && ` (${quote.status})`}: {quote.before === null ? 'no price' : shown(quote.before)} →{' '}
         {quote.after === null ? 'no price' : shown(quote.after)}
       </h3>
       {changed.length === 0 ? (
@@ -108,7 +119,7 @@ function Tried({ quote }: { quote: TriedQuote }) {
             {changed.map((line) => (
               <tr key={line.id}>
                 <td>{line.product ?? line.name}</td>
-                <td className="number">{Number(line.quantity)}</td>
+                <td className="number">{line.quantity === null ? '' : Number(line.quantity)}</td>
                 <td className="number">{show(line.before)}</td>
                 <td className="number">{show(line.after)}</td>
               </tr>

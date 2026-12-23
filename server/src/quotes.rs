@@ -57,7 +57,7 @@ pub struct LinePrice {
     pub columns: Map<String, Value>,
     pub steps: Value,
     /// Квота, которую эта строка заставила пересчитать целиком ([`settle`]). Нет — цена взята готовой (копия
-    /// квоты) или поменялась вслед за другой строкой.
+    /// квоты) или посчитана вместе с другими правками.
     pub touched: Option<String>,
 }
 
@@ -166,9 +166,9 @@ pub async fn price_lines(
         let neighbour = line.quote_id.as_deref().and_then(|quote| spoiled.get(quote));
         prices[line.n as usize - 1] = match (price, neighbour) {
             (Ok(_), Some(error)) => Err(error.clone()),
-            (Ok(Some(price)), None) => {
-                Ok(Some(LinePrice { touched: line.quote_id.clone().filter(|_| line.touched), ..price }))
-            }
+            // И у строки, которой сама правка не касалась: соседа, вместе с которым она посчитана, могут
+            // отвергнуть, и тогда цену ей вернёт пересчёт.
+            (Ok(Some(price)), None) => Ok(Some(LinePrice { touched: line.quote_id.clone(), ..price })),
             (price, _) => price,
         };
     }
@@ -193,7 +193,7 @@ async fn draft_lines(
     };
     let sql = format!(
         "SELECT (x.item ->> 'n')::int AS n, t.id::text, t.name, r.quote_id::text,
-                (s.id IS NULL AND (c.fresh OR {} IS DISTINCT FROM {})) AS touched,
+                (s.id IS NULL AND ($2 OR c.fresh OR {} IS DISTINCT FROM {})) AS touched,
                 e.selling_model, l.list_price::text, r.quantity::text, c.term::text,
                 r.discount_percent::text, r.discount_amount::text,
                 CASE WHEN s.id IS NOT NULL THEN jsonb_build_object(
@@ -396,15 +396,15 @@ impl Line {
         Ok(Some(LinePrice { columns, steps: Value::Array(steps), touched: None }))
     }
 
-    /// Отличается ли посчитанное от того, что в базе.
-    fn differs(&self, price: &LinePrice) -> Result<bool, ApiError> {
+    /// Отличается ли посчитанное от того, что в базе; `steps` — и по объяснению.
+    fn differs(&self, price: &LinePrice, steps: bool) -> Result<bool, ApiError> {
         for (column, stored) in [("unit_price", &self.unit_price), ("total_price", &self.total_price)] {
             let now = price.columns[column].as_str().map(str::to_string);
             if number(stored)? != number(&now)? {
                 return Ok(true);
             }
         }
-        Ok(self.steps.as_ref() != Some(&price.steps))
+        Ok(steps && self.steps.as_ref() != Some(&price.steps))
     }
 }
 
@@ -413,7 +413,8 @@ impl Line {
 /// строки прежний.
 ///
 /// `frozen` — правят не строки, а шапку: правила проверки строк (заморозка отправленной квоты) об этой правке
-/// не спросили, поэтому их спрашивают здесь, и цену, которую менять нельзя, шапка не изменит.
+/// не спросили, поэтому их спрашивают здесь, и правку, от которой сменилась бы замороженная цена, отвергают.
+/// Объяснение при той же цене остаётся прежним: переименованное правило — не повод для отказа.
 ///
 /// Ответ — отказы по Id квоты.
 pub async fn settle(
@@ -432,7 +433,7 @@ pub async fn settle(
     let mut changed: Vec<(&Line, LinePrice)> = Vec::new();
     for (line, price) in lines.iter().zip(found) {
         let differs = match price {
-            Ok(Some(price)) => line.differs(&price).map(|differs| differs.then_some(price)),
+            Ok(Some(price)) => line.differs(&price, !frozen).map(|differs| differs.then_some(price)),
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
@@ -467,9 +468,11 @@ pub async fn settle(
         let fired = rules::failures(conn, run, &obj, &saved, Moment::Save).await?;
         for ((line, _), errors) in changed.iter().zip(fired) {
             if let (Some(quote), false) = (&line.quote_id, errors.is_empty()) {
-                refused
-                    .entry(quote.clone())
-                    .or_insert_with(|| line.blame(ApiError::several("validation_failed", errors)));
+                refused.entry(quote.clone()).or_insert_with(|| {
+                    let error = line.blame(ApiError::several("validation_failed", errors));
+                    let message = format!("the change gives this quote new prices, and they cannot change: {}", error.message);
+                    ApiError { message, ..error }
+                });
             }
         }
     }

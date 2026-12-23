@@ -685,6 +685,10 @@ impl Attempt<'_, '_> {
                 }
             }
             let stop = self.all_or_none && !refused.is_empty();
+            // До пересчёта: он знает, чем кончилось, и пишет шаги поверх.
+            let steps: Vec<(&str, &Value)> =
+                saved.iter().filter_map(|(item, id)| Some((id.as_str(), &item.pricing.as_ref()?.steps))).collect();
+            quotes::save_steps(&mut savepoint, &steps).await?;
             let settled = if saved.is_empty() || stop {
                 Ok(HashMap::new())
             } else {
@@ -729,9 +733,6 @@ impl Attempt<'_, '_> {
                 if stop {
                     savepoint.rollback().await?;
                 } else {
-                    let steps: Vec<(&str, &Value)> =
-                        saved.iter().filter_map(|(item, id)| Some((id.as_str(), &item.pricing.as_ref()?.steps))).collect();
-                    quotes::save_steps(&mut savepoint, &steps).await?;
                     savepoint.commit().await?;
                 }
                 for (index, error) in refused {

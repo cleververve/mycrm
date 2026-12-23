@@ -152,6 +152,11 @@ impl Filter {
         self.conditions.iter().map(|c| c.field.as_str())
     }
 
+    /// Зависит ли отбор от того, кто смотрит: операция «это я».
+    pub fn is_personal(&self) -> bool {
+        self.conditions.iter().any(|c| c.op == "me")
+    }
+
     /// Проверяют ли такое правило в этот момент. Удаление и возврат из корзины правило должно
     /// назвать само: остальные написаны о сохранении.
     pub fn applies_to(&self, moment: Moment) -> bool {

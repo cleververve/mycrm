@@ -15503,6 +15503,12 @@ async fn a_header_change_reprices_only_a_draft(db: PgPool) {
     let (_, refusal) = u.call("root", "PATCH", &path, Some(json!({ "account_id": other }))).await;
     assert_eq!(error_code(&refusal), "validation_failed");
     assert!(refusal["error"]["message"].as_str().unwrap().contains("frozen"), "{refusal}");
+    // Правило переименовали: цена та же — это не повод отказать.
+    let rule = u.ok("root", "GET", "price-rules", None).await["rules"][0]["id"].as_str().unwrap().to_string();
+    let renamed = price_rule("Renamed", json!({ "condition": when("quote_id.account_id.industry", "Energy") }));
+    u.ok("root", "PUT", &format!("price-rules/{rule}"), Some(renamed)).await;
+    let twin = u.create("root", "account", json!({ "name": "Twin", "industry": "Energy" })).await;
+    assert_eq!(total(u.ok("root", "PATCH", &path, Some(json!({ "account_id": twin }))).await), 45.0);
     // То, что цен не касается, у отправленной квоты меняется.
     assert_eq!(total(u.ok("root", "PATCH", &path, Some(json!({ "account_id": acme, "status": "Accepted" }))).await), 45.0);
 }
@@ -15666,6 +15672,183 @@ async fn an_expired_price_is_replaced_on_request(db: PgPool) {
     assert_eq!((prices(&answer), &answer["withdrawn"]), (vec!["1.0 x 1200.0 = 1200.0".to_string()], &json!([])));
     assert_eq!(answer["lines"][0]["pricebook_entry_id"], fresh["id"]);
     u.refused("root", "PATCH", &old, Some(json!({ "valid_to": "2020-01-01" })), "rejected").await;
+}
+
+/// Пачка принята не вся: сосед отвергнутой строки не остаётся с ценой, посчитанной вместе с ней.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_refused_line_leaves_no_trace_in_prices(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    add_price_rule(&u, "Volume", json!({ "value": { "kind": "table", "scope": "matching" }, "rows": [{ "from": 10, "value": 50 }] })).await;
+    let limit = json!({ "label": "Limit", "message": "too many", "condition": { "conditions": [{ "field": "quantity", "op": "gt", "value": 50 }] } });
+    u.ok("root", "POST", "objects/quote_line/rules", Some(limit)).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let mut ids = Vec::new();
+    for quantity in [1, 2] {
+        ids.push(u.create("root", "quote_line", json!({ "quote_id": quote, "pricebook_entry_id": s.setup, "quantity": quantity })).await);
+    }
+    let rows = |many: Value| json!([{ "id": ids[0], "quantity": many }, { "id": ids[1], "description": "same" }]);
+    let import = json!({ "mode": "upsert", "rows": rows(json!("100")) });
+    for (path, body) in [("batch", json!({ "records": rows(json!(100)) })), ("import", import)] {
+        let answer = u.ok("root", "POST", &format!("records/quote_line/{path}"), Some(body)).await;
+        assert_eq!(outcomes(&answer), ["validation_failed", "updated"], "{path}");
+        let now = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+        assert_eq!(prices(&now), ["1.0 x 50.0 = 50.0", "2.0 x 50.0 = 100.0"], "{path}");
+        assert_eq!(step_labels(&now, 1), ["List price"], "{path}");
+        assert_eq!(deal_amount(&u, &s.deal).await, 150.0, "{path}");
+    }
+}
+
+/// Сводное поле шапки становится известно только после записи строки: объяснение — той же цены, что сохранена.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn price_steps_follow_a_rollup_of_the_quote(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let units = json!({ "name": "units", "label": "Units", "type": "rollup",
+        "rollup": { "object": "quote_line", "relationship": "quote_id", "function": "sum", "field": "quantity" } });
+    u.ok("root", "POST", "objects/quote/fields", Some(units)).await;
+    let many = json!({ "conditions": [{ "field": "quote_id.units", "op": "gte", "value": 10 }] });
+    add_price_rule(&u, "Many", json!({ "condition": many })).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let line = u.create("root", "quote_line", json!({ "quote_id": quote, "pricebook_entry_id": s.setup, "quantity": 12 })).await;
+    let path = format!("quotes/{quote}/lines");
+    let now = u.ok("root", "GET", &path, None).await;
+    assert_eq!((prices(&now), step_labels(&now, 0)), (vec!["12.0 x 45.0 = 540.0".into()], vec!["List price".into(), "Many".into()]));
+    u.ok("root", "PATCH", &format!("records/quote_line/{line}"), Some(json!({ "quantity": 5 }))).await;
+    let now = u.ok("root", "GET", &path, None).await;
+    assert_eq!((prices(&now), step_labels(&now, 0)), (vec!["5.0 x 50.0 = 250.0".into()], vec!["List price".into()]));
+}
+
+/// Правило меняют, пока по нему считают: цена — по старому или по новому, но не по смеси двух.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_price_rule_waits_for_calculations(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let s = shop(&u).await;
+    let table = |effect: &str, value: i32| {
+        price_rule("Table", json!({ "effect": effect, "value": { "kind": "table" }, "rows": [{ "value": value }] }))
+    };
+    let rule = u.ok("root", "POST", "price-rules", Some(table("discount_percent", 10))).await["id"].as_str().unwrap().to_string();
+    let quote = new_quote(&u, &s.deal, false).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.pricebook_entry WHERE id = $1 FOR UPDATE").bind(&s.setup).execute(&mut *tx).await.unwrap();
+    let send = |method: &'static str, path: String, body: Value| {
+        let u = u.clone();
+        tokio::spawn(async move { u.ok("root", method, &path, Some(body)).await })
+    };
+    let line = json!({ "quote_id": quote, "pricebook_entry_id": s.setup, "quantity": 1 });
+    let saving = send("POST", "records/quote_line".into(), line);
+    wait_for_lock(&db, &saving).await;
+    let changing = send("PUT", format!("price-rules/{rule}"), table("price", 42));
+    let mut polls = 0;
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap()
+    {
+        polls += 1;
+        assert!(polls < 500 && !changing.is_finished(), "the rule has changed under the calculation");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(saving.await.unwrap()["unit_price"].as_f64(), Some(45.0));
+    changing.await.unwrap();
+    let again = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "reprice": true }))).await;
+    assert_eq!(prices(&again), ["1.0 x 42.0 = 42.0"]);
+}
+
+/// То, что сделало бы цену плавающей, не проходит и окольным путём: через формулу, «это я» или знак скидки.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_price_rule_stays_stable(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let base = json!({ "name": "base", "label": "Base", "type": "formula", "formula": { "expression": "list_price", "result": "decimal" } });
+    u.ok("root", "POST", "objects/quote_line/fields", Some(base)).await;
+    let value = json!({ "effect": "price", "value": { "kind": "formula", "expression": "base * 0.9" } });
+    let rule = add_price_rule(&u, "Base", value).await;
+    let path = "objects/quote_line/fields/base";
+    let circle = json!({ "formula": "BLANKVALUE(unit_price, list_price)" });
+    let (status, answer) = u.call("root", "PATCH", path, Some(circle.clone())).await;
+    assert_eq!((status, error_code(&answer)), (StatusCode::BAD_REQUEST, "invalid_formula"));
+    assert!(answer["error"]["message"].as_str().unwrap().contains("price rule \"Base\""), "{answer}");
+    u.ok("root", "PATCH", path, Some(json!({ "formula": "list_price * 1" }))).await;
+
+    let mine = json!({ "condition": { "conditions": [{ "field": "quote_id.opportunity_id.owner_id", "op": "me" }] } });
+    u.refused("root", "POST", "price-rules", Some(price_rule("Mine", mine)), "invalid_filter").await;
+
+    let negative = json!({ "value": { "kind": "formula", "expression": "0 - quantity" } });
+    u.ok("root", "PUT", &format!("price-rules/{rule}"), Some(price_rule("Base", negative))).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let line = json!({ "quote_id": quote, "pricebook_entry_id": s.setup, "quantity": 1 });
+    u.refused("root", "POST", "records/quote_line", Some(line), "invalid_rule").await;
+    u.ok("root", "DELETE", &format!("price-rules/{rule}"), None).await;
+    u.ok("root", "PATCH", path, Some(circle)).await;
+}
+
+/// Запись из таблицы удалили или закрыли — правило всё равно можно выключить; выгрузка называет её по Id.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_price_table_outlives_its_records(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let ids = [u.create("root", "product", json!({ "name": "Old" })).await, u.create("root", "product", json!({ "name": "Twin" })).await];
+    let table = json!({ "kind": "table", "keys": ["product_id"] });
+    let rows = json!([{ "keys": [ids[0]], "value": 5 }, { "keys": [ids[1]], "value": 6 }]);
+    let id = add_price_rule(&u, "Table", json!({ "value": table, "rows": rows })).await;
+    u.create("root", "product", json!({ "name": "twin" })).await;
+    let path = format!("price-rules/{id}/rows");
+    assert_eq!(u.ok("root", "GET", &path, None).await["by_id"], json!([ids[1]]));
+    u.ok("root", "DELETE", &format!("records/product/{}", ids[0]), None).await;
+    let mut both = ids.clone();
+    both.sort();
+    assert_eq!(u.ok("root", "GET", &path, None).await["by_id"], json!(both));
+    let off = price_rule("Table", json!({ "active": false, "value": table, "rows": rows }));
+    assert_eq!(u.ok("root", "PUT", &format!("price-rules/{id}"), Some(off)).await["row_count"], 2);
+    // Новому правилу удалённая запись не годится.
+    u.refused("root", "POST", "price-rules", Some(price_rule("New", json!({ "value": table, "rows": rows }))), "validation_failed").await;
+}
+
+/// Примерка не показывает того, что скрыто от роли в самих записях.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_trial_hides_what_the_role_cannot_see(db: PgPool) {
+    let u = Users::new(&db, &["root", "eve"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    u.create("root", "quote_line", json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 1 })).await;
+    let role = role_with(&u, "Pricing", json!({ "opportunity": { "read": true }, "quote": { "read": true }, "quote_line": { "read": true } })).await;
+    u.ok("root", "PATCH", &format!("records/role/{role}"), Some(json!({ "manage_pricing": true }))).await;
+    set_fields(&u, &role, "quote_line", json!({ "term": "none" })).await;
+    set_fields(&u, &role, "quote", json!({ "currency": "none" })).await;
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["eve"]), Some(json!({ "role_id": role }))).await;
+    let trial = json!({ "rule": price_rule("Try", json!({})), "quotes": [quote] });
+    let tried = u.ok("eve", "POST", "price-rules/try", Some(trial)).await["quotes"][0].clone();
+    assert_eq!((&tried["currency"], &tried["status"]), (&Value::Null, &json!("Draft")));
+    let line = &tried["lines"][0];
+    assert_eq!((&line["product"], &line["term"], &line["quantity"]), (&Value::Null, &Value::Null, &json!("1.00")));
+    assert_eq!(line["after"]["unit_price"], "900.00");
+}
+
+/// Две цены одного продукта заводят одновременно: пересечься сроками они не могут и так.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn overlapping_prices_wait_for_each_other(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let s = shop(&u).await;
+    let old = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.setup), None).await;
+    u.ok("root", "DELETE", &format!("records/pricebook_entry/{}", s.setup), None).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&u.ids["root"]).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price, valid_from) VALUES ($1, $2, 1, '2021-01-01')")
+        .bind(old["pricebook_id"].as_str())
+        .bind(old["product_id"].as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let entry = json!({ "pricebook_id": old["pricebook_id"], "product_id": old["product_id"], "unit_price": 2, "valid_from": "2022-01-01" });
+    let sender = u.clone();
+    let task = tokio::spawn(async move { sender.call("root", "POST", "records/pricebook_entry", Some(entry)).await });
+    wait_for_lock(&db, &task).await;
+    tx.commit().await.unwrap();
+    let (status, answer) = task.await.unwrap();
+    assert!(status.is_client_error() && answer.to_string().contains("overlap"), "{answer}");
 }
 
 /// Самая большая таблица больше обычного предела тела запроса.

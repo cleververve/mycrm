@@ -15,7 +15,7 @@ import type {
 } from '../api';
 import { detectDelimiter, escapeFormula, parseCsv, toCsv } from './csv';
 import { availableListFields } from './fields';
-import { conditionsKey } from './filters';
+import { conditionsKey, filterOperators, type OperatorsOf } from './filters';
 import { relatedFields, relatedObjects } from './relatedFields';
 
 export const LINE_OBJECT = 'quote_line';
@@ -75,6 +75,9 @@ export function priceFields(line: ObjectDescribe, objects: ObjectInfo[], describ
     (f) => !OUTCOME.has(f.name),
   );
 }
+
+/** Операции условий — как в фильтре списка, кроме «это я»: цена не зависит от того, кто её считает. */
+export const priceOperators: OperatorsOf = (field) => filterOperators(field).filter((o) => o.op !== 'me');
 
 const KEY_TYPES = new Set<FieldType>([
   'text',
@@ -207,19 +210,15 @@ export function sentRows(rows: PriceRow[]): PriceRow[] {
   return rows.filter((row) => !isBlankRow(row));
 }
 
-/** Ключ, как его видит человек: имя записи вместо Id, если под этим именем она одна. */
+/** Ключ, как его видит человек: имя записи вместо Id. */
 export function keyText(key: string, names: Record<string, string>): string {
   return names[key] ?? key;
 }
 
-/** Таблица файлом. Имя, которое носят две записи, заменяет Id: обратно оно не прочлось бы. */
-export function rowsToCsv(keys: string[], rows: PriceRow[], names: Record<string, string>): string {
-  const owners = new Map<string, number>();
-  for (const name of Object.values(names)) owners.set(name.toLowerCase(), (owners.get(name.toLowerCase()) ?? 0) + 1);
-  const cell = (key: string) => {
-    const name = names[key];
-    return escapeFormula(name !== undefined && owners.get(name.toLowerCase()) === 1 ? name : key);
-  };
+/** Таблица файлом. У записей `byId` вместо имени стоит Id: по имени обратно нашлась бы другая. */
+export function rowsToCsv(keys: string[], rows: PriceRow[], names: Record<string, string>, byId: string[]): string {
+  const ambiguous = new Set(byId);
+  const cell = (key: string) => escapeFormula(ambiguous.has(key) ? key : keyText(key, names));
   return toCsv([[...keys, 'from', 'value'], ...rows.map((row) => [...row.keys.map(cell), row.from, row.value])]);
 }
 

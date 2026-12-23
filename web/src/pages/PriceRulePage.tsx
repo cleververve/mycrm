@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Link, useBlocker, useNavigate, useParams } from 'react-router-dom';
 
 import {
@@ -7,7 +7,7 @@ import {
   type FieldMeta,
   type NameMap,
   type ObjectDescribe,
-  type PriceRow,
+  type PriceRowsAnswer,
   type PriceRule,
   type PriceRuleInput,
   type PriceTable,
@@ -34,6 +34,7 @@ import {
   newPriceRule,
   newTable,
   priceFields,
+  priceOperators,
   pricedObjects,
   sentRows,
   toDraft,
@@ -60,7 +61,7 @@ export function PriceRulePage() {
       const open = rule !== null && !rule.locked;
       const [names, table] = await Promise.all([
         open && rule.condition ? api.names(filterRecordIds(rule.condition, fields), signal) : {},
-        open && rule.value?.kind === 'table' ? api.priceRows(rule.id, signal) : { rows: [], names: {} },
+        open && rule.value?.kind === 'table' ? api.priceRows(rule.id, signal) : { rows: [], names: {}, by_id: [] },
       ]);
       const groups = [...new Set(rules.flatMap((r) => (r.best_of ? [r.best_of] : [])))];
       return { id, line, fields, rule, names, table, groups };
@@ -84,7 +85,7 @@ interface FormProps {
   groups: string[];
   saved: PriceRule | null;
   names: NameMap;
-  table: { rows: PriceRow[]; names: Record<string, string> };
+  table: PriceRowsAnswer;
 }
 
 /** Описание строки квоты для редактора формулы: без цен, которые ставит сам расчёт. */
@@ -99,9 +100,8 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
   const [draft, setDraft] = useState<PriceRuleInput>(() => (loadedRule ? toDraft(loadedRule) : newPriceRule()));
   const [names, setNames] = useState(loadedNames);
   const [rows, setRows] = useState(table.rows);
-  const [rowNames, setRowNames] = useState(table.names);
-  /** Строки, что лежат на сервере: их правку видно по самому массиву. */
-  const [savedRows, setSavedRows] = useState(table.rows);
+  /** Имена записей в строках, что лежат на сервере. */
+  const [stored, setStored] = useState(table);
   /** Значения других видов: переключение туда и обратно их не теряет. */
   const kept = useRef<Partial<Record<PriceValue['kind'], PriceValue>>>({});
   /** Номер недописанного условия: без него правило действовало бы шире, чем хотели. */
@@ -112,7 +112,7 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
   const [status, setStatus] = useState('');
   /** Уход после сохранения или удаления не переспрашивает. */
   const leaving = useRef(false);
-  const rowsChanged = draft.value.kind === 'table' && rows !== savedRows;
+  const rowsChanged = draft.value.kind === 'table' && (saved?.value?.kind !== 'table' || rows !== stored.rows);
   const changed = isPriceRuleChanged(draft, saved ? toDraft(saved) : newPriceRule()) || rowsChanged || unfinished !== null;
   const field = error instanceof ApiError ? error.field : null;
   const several = error instanceof ApiError && error.errors.length > 0;
@@ -139,7 +139,7 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
     patch({ value: { ...draft.value, keys } });
   };
 
-  /** Правило к отправке: строки таблицы — всегда целиком. */
+  /** Правило к отправке. Нетронутые строки таблицы не уходят: их тем временем мог сменить кто-то ещё. */
   const body = (): PriceRuleInput => {
     if (unfinished !== null) throw new Error(`Condition ${unfinished} has no usable value: finish it or remove it.`);
     return {
@@ -149,7 +149,7 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
       valid_to: draft.valid_to || null,
       best_of: draft.best_of?.trim() || null,
       base: usesBase(draft.effect) ? draft.base : 'current',
-      ...(draft.value.kind === 'table' ? { rows: sentRows(rows) } : {}),
+      ...(rowsChanged ? { rows: sentRows(rows) } : {}),
     };
   };
 
@@ -179,10 +179,9 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
       setDraft(toDraft(next));
       if (next.value?.kind === 'table') {
         // Имена, набранные в ячейках, сервер заменил на Id.
-        const stored = await api.priceRows(next.id);
-        setRows(stored.rows);
-        setSavedRows(stored.rows);
-        setRowNames(stored.names);
+        const table = await api.priceRows(next.id);
+        setRows(table.rows);
+        setStored(table);
       }
       setStatus('Saved');
     });
@@ -195,6 +194,7 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
       navigate('/price-rules');
     });
 
+  const version = useMemo(() => ({ draft, rows, unfinished }), [draft, rows, unfinished]);
   const unit = EFFECTS.find((e) => e.value === draft.effect)?.label ?? '';
   const { value } = draft;
 
@@ -252,185 +252,190 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
         {status}
       </p>
 
-      <section className="card fields">
-        <div className="field">
-          <label htmlFor="price-label">Name</label>
-          <input
-            id="price-label"
-            type="text"
-            maxLength={80}
-            value={draft.label}
-            aria-invalid={field === 'label'}
-            onChange={(e) => patch({ label: e.target.value })}
-          />
-        </div>
-        <div className="field">
-          <label htmlFor="price-from">First day</label>
-          <input
-            id="price-from"
-            type="date"
-            value={draft.valid_from ?? ''}
-            aria-invalid={field === 'valid_from'}
-            onChange={(e) => patch({ valid_from: e.target.value || null })}
-          />
-        </div>
-        <div className="field">
-          <label htmlFor="price-to">Last day</label>
-          <input
-            id="price-to"
-            type="date"
-            value={draft.valid_to ?? ''}
-            aria-invalid={field === 'valid_to'}
-            onChange={(e) => patch({ valid_to: e.target.value || null })}
-          />
-        </div>
-        <div className="field">
-          <label>
-            <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> Active
-          </label>
-        </div>
-      </section>
-
-      <section className="card">
-        <h2>Applies to quote lines when</h2>
-        <ConditionsEditor
-          id="price-condition"
-          fields={fields}
-          value={draft.condition.conditions.length > 0 ? draft.condition : null}
-          names={names}
-          onNames={(more) => setNames((current) => ({ ...current, ...more }))}
-          onChange={(condition, draftRow) => {
-            setUnfinished(draftRow);
-            patch({ condition: condition ?? { conditions: [] } });
-          }}
-          emptyHint="No conditions: applies to every line."
-        />
-      </section>
-
-      <section className="card">
-        <h2>Price</h2>
-        <div className="fields">
+      {/* Набранное, пока правило сохраняется, пропало бы: ответ заменяет черновик. */}
+      <fieldset className="plain-fieldset" disabled={busy} aria-label="Price rule">
+        <section className="card fields">
           <div className="field">
-            <label htmlFor="price-effect">Effect</label>
-            <select
-              id="price-effect"
-              value={draft.effect}
-              onChange={(e) => patch({ effect: e.target.value as PriceRuleInput['effect'] })}
-            >
-              {EFFECTS.map((effect) => (
-                <option key={effect.value} value={effect.value}>
-                  {effect.label}
-                </option>
-              ))}
-            </select>
+            <label htmlFor="price-label">Name</label>
+            <input
+              id="price-label"
+              type="text"
+              maxLength={80}
+              value={draft.label}
+              aria-invalid={field === 'label'}
+              onChange={(e) => patch({ label: e.target.value })}
+            />
           </div>
-          {usesBase(draft.effect) && (
+          <div className="field">
+            <label htmlFor="price-from">First day</label>
+            <input
+              id="price-from"
+              type="date"
+              value={draft.valid_from ?? ''}
+              aria-invalid={field === 'valid_from'}
+              onChange={(e) => patch({ valid_from: e.target.value || null })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="price-to">Last day</label>
+            <input
+              id="price-to"
+              type="date"
+              value={draft.valid_to ?? ''}
+              aria-invalid={field === 'valid_to'}
+              onChange={(e) => patch({ valid_to: e.target.value || null })}
+            />
+          </div>
+          <div className="field">
+            <label>
+              <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> Active
+            </label>
+          </div>
+        </section>
+
+        <section className="card">
+          <h2>Applies to quote lines when</h2>
+          <ConditionsEditor
+            id="price-condition"
+            fields={fields}
+            value={draft.condition.conditions.length > 0 ? draft.condition : null}
+            names={names}
+            onNames={(more) => setNames((current) => ({ ...current, ...more }))}
+            operators={priceOperators}
+            onChange={(condition, draftRow) => {
+              setUnfinished(draftRow);
+              patch({ condition: condition ?? { conditions: [] } });
+            }}
+            emptyHint="No conditions: applies to every line."
+          />
+        </section>
+
+        <section className="card">
+          <h2>Price</h2>
+          <div className="fields">
             <div className="field">
-              <label htmlFor="price-base">Percent of</label>
+              <label htmlFor="price-effect">Effect</label>
               <select
-                id="price-base"
-                value={draft.base}
-                onChange={(e) => patch({ base: e.target.value as PriceRuleInput['base'] })}
+                id="price-effect"
+                value={draft.effect}
+                onChange={(e) => patch({ effect: e.target.value as PriceRuleInput['effect'] })}
               >
-                <option value="current">the price after the rules above</option>
-                <option value="list">the list price</option>
+                {EFFECTS.map((effect) => (
+                  <option key={effect.value} value={effect.value}>
+                    {effect.label}
+                  </option>
+                ))}
               </select>
             </div>
-          )}
-          <div className="field">
-            <label htmlFor="price-kind">Value from</label>
-            <select id="price-kind" value={value.kind} onChange={(e) => chooseKind(e.target.value as PriceValue['kind'])}>
-              <option value="number">One number</option>
-              <option value="table">A table</option>
-              <option value="formula">A formula</option>
-            </select>
-          </div>
-          {value.kind === 'number' && (
+            {usesBase(draft.effect) && (
+              <div className="field">
+                <label htmlFor="price-base">Percent of</label>
+                <select
+                  id="price-base"
+                  value={draft.base}
+                  onChange={(e) => patch({ base: e.target.value as PriceRuleInput['base'] })}
+                >
+                  <option value="current">the price after the rules above</option>
+                  <option value="list">the list price</option>
+                </select>
+              </div>
+            )}
             <div className="field">
-              <label htmlFor="price-value">{unit}</label>
-              <input
-                id="price-value"
-                type="text"
-                inputMode="decimal"
-                value={value.value}
-                aria-invalid={field === 'value'}
-                onChange={(e) => patch({ value: { kind: 'number', value: e.target.value } })}
-              />
+              <label htmlFor="price-kind">Value from</label>
+              <select id="price-kind" value={value.kind} onChange={(e) => chooseKind(e.target.value as PriceValue['kind'])}>
+                <option value="number">One number</option>
+                <option value="table">A table</option>
+                <option value="formula">A formula</option>
+              </select>
             </div>
-          )}
-        </div>
-        {value.kind === 'formula' && (
-          <>
-            <FormulaEditor
-              object={insertable(line)}
-              field={null}
-              value={value.expression}
-              error={field === 'formula' ? error : null}
-              checked={null}
-              failed={null}
-              onChange={(expression) => patch({ value: { kind: 'formula', expression } })}
-            />
-            <p className="hint">The formula gives a number for each line. Where it gives nothing, the rule does not apply.</p>
-          </>
-        )}
-        {value.kind === 'table' && (
-          <TableSettings
-            table={value}
-            fields={fields}
-            onChange={(change) => patch({ value: withTable(value, change) })}
-            onKeys={chooseKeys}
-          />
-        )}
-        {value.kind === 'table' && (
-          <PriceRows
-            fields={value.keys.map((key) => fields.find((f) => f.name === key))}
-            known={fields}
-            keys={value.keys}
-            rows={rows}
-            names={rowNames}
-            fromLabel={`${MEASURES.find((m) => m.value === value.measure)?.label ?? ''} from`}
-            valueLabel={unit}
-            fileName={`${draft.label.trim() || 'price rule'}.csv`}
-            disabled={busy}
-            onChange={(next) => {
-              setStatus('');
-              setRows(next);
-            }}
-          />
-        )}
-      </section>
-
-      <section className="card fields">
-        <div className="field">
-          <label htmlFor="price-group">Best of</label>
-          <input
-            id="price-group"
-            type="text"
-            list="price-groups"
-            maxLength={80}
-            value={draft.best_of ?? ''}
-            aria-describedby="price-group-hint"
-            onChange={(e) => patch({ best_of: e.target.value })}
-          />
-          <datalist id="price-groups">
-            {groups.map((group) => (
-              <option key={group} value={group} />
-            ))}
-          </datalist>
-          <div className="hint" id="price-group-hint">
-            Of the rules with the same name here only one applies: the one with the lowest price.
+            {value.kind === 'number' && (
+              <div className="field">
+                <label htmlFor="price-value">{unit}</label>
+                <input
+                  id="price-value"
+                  type="text"
+                  inputMode="decimal"
+                  value={value.value}
+                  aria-invalid={field === 'value'}
+                  onChange={(e) => patch({ value: { kind: 'number', value: e.target.value } })}
+                />
+              </div>
+            )}
           </div>
-        </div>
-        <div className="field">
-          <label>
-            <input type="checkbox" checked={draft.last} onChange={(e) => patch({ last: e.target.checked })} /> Stop after this
-            rule
-          </label>
-          <div className="hint">Where this rule applies, the rules below it do not.</div>
-        </div>
-      </section>
+          {value.kind === 'formula' && (
+            <>
+              <FormulaEditor
+                object={insertable(line)}
+                field={null}
+                value={value.expression}
+                error={field === 'formula' ? error : null}
+                checked={null}
+                failed={null}
+                onChange={(expression) => patch({ value: { kind: 'formula', expression } })}
+              />
+              <p className="hint">The formula gives a number for each line. Where it gives nothing, the rule does not apply.</p>
+            </>
+          )}
+          {value.kind === 'table' && (
+            <TableSettings
+              table={value}
+              fields={fields}
+              onChange={(change) => patch({ value: withTable(value, change) })}
+              onKeys={chooseKeys}
+            />
+          )}
+          {value.kind === 'table' && (
+            <PriceRows
+              fields={value.keys.map((key) => fields.find((f) => f.name === key))}
+              known={fields}
+              keys={value.keys}
+              rows={rows}
+              names={stored.names}
+              byId={stored.by_id}
+              fromLabel={`${MEASURES.find((m) => m.value === value.measure)?.label ?? ''} from`}
+              valueLabel={unit}
+              fileName={`${draft.label.trim() || 'price rule'}.csv`}
+              disabled={busy}
+              onChange={(next) => {
+                setStatus('');
+                setRows(next);
+              }}
+            />
+          )}
+        </section>
 
-      <PriceTrial id={saved?.id ?? null} rule={body} />
+        <section className="card fields">
+          <div className="field">
+            <label htmlFor="price-group">Best of</label>
+            <input
+              id="price-group"
+              type="text"
+              list="price-groups"
+              maxLength={80}
+              value={draft.best_of ?? ''}
+              aria-describedby="price-group-hint"
+              onChange={(e) => patch({ best_of: e.target.value })}
+            />
+            <datalist id="price-groups">
+              {groups.map((group) => (
+                <option key={group} value={group} />
+              ))}
+            </datalist>
+            <div className="hint" id="price-group-hint">
+              Of the rules with the same name here only one applies: the one with the lowest price.
+            </div>
+          </div>
+          <div className="field">
+            <label>
+              <input type="checkbox" checked={draft.last} onChange={(e) => patch({ last: e.target.checked })} /> Stop after this
+              rule
+            </label>
+            <div className="hint">Where this rule applies, the rules below it do not.</div>
+          </div>
+        </section>
+      </fieldset>
+
+      <PriceTrial id={saved?.id ?? null} rule={body} version={version} />
     </div>
   );
 }

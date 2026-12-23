@@ -25,18 +25,18 @@ pub fn keys(rule: &Value) -> Result<Vec<String>, Failure> {
     Ok(serde_json::from_value(rule["value"]["keys"].clone()).unwrap_or_default())
 }
 
-/// Таблица файлом: ключи-ссылки — именем записи; имя, которое носят две записи, заменяет Id.
+/// Таблица файлом: ключи-ссылки — именем записи; там, где по имени её не найти (`by_id`), — Id.
 pub fn to_csv(keys: &[String], answer: &Value) -> Result<String, Failure> {
     let bad = |e: csv::Error| Failure::local(e.to_string());
     let names = answer["names"].as_object().cloned().unwrap_or_default();
-    let lower = |name: &Value| name.as_str().unwrap_or_default().to_lowercase();
+    let by_id = answer["by_id"].as_array().cloned().unwrap_or_default();
     let mut writer = csv::Writer::from_writer(Vec::new());
     writer.write_record(keys.iter().map(String::as_str).chain(["from", "value"])).map_err(bad)?;
     for row in answer["rows"].as_array().into_iter().flatten() {
         let mut cells: Vec<String> = Vec::with_capacity(keys.len() + 2);
         for index in 0..keys.len() {
             let key = row["keys"][index].as_str().unwrap_or_default();
-            let name = names.get(key).filter(|name| names.values().filter(|n| lower(n) == lower(name)).count() == 1);
+            let name = names.get(key).filter(|_| !by_id.iter().any(|id| *id == *key));
             cells.push(escape(name.and_then(Value::as_str).unwrap_or(key)));
         }
         cells.extend(["from", "value"].map(|name| row[name].as_str().unwrap_or_default().to_string()));
@@ -108,6 +108,7 @@ mod tests {
                 { "keys": ["P3", ""], "from": "0", "value": "6" },
             ],
             "names": { "P1": "=Seat, annual", "P2": "Seat", "P3": "seat" },
+            "by_id": ["P2", "P3"],
         });
         let text = to_csv(&keys, &answer).ok().unwrap();
         assert_eq!(text, "product_id,quote_id.status,from,value\n\"'=Seat, annual\",Draft,1,10\nP2,,0,5\nP3,,0,6\n");

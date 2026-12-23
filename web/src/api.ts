@@ -1037,6 +1037,14 @@ export interface PriceRow {
   value: string;
 }
 
+export interface PriceRowsAnswer {
+  rows: PriceRow[];
+  /** Имена записей, на которые ссылаются ключи. */
+  names: Record<string, string>;
+  /** Записи, которых по имени не найти: в файл идёт Id. */
+  by_id: string[];
+}
+
 export interface PriceRuleInput {
   label: string;
   active: boolean;
@@ -1072,7 +1080,8 @@ export type TriedPrice = { unit_price: string; total_price: string; steps: Price
 export interface TriedQuote {
   id: string;
   name: string;
-  status: string;
+  /** Поля, скрытые от пользователя, — `null`, здесь и в строках. */
+  status: string | null;
   currency: string | null;
   before: string | null;
   after: string | null;
@@ -1080,7 +1089,7 @@ export interface TriedQuote {
     id: string;
     name: string;
     product: string | null;
-    quantity: string;
+    quantity: string | null;
     term: number | null;
     list_price: string | null;
     before: TriedPrice;
@@ -1262,9 +1271,8 @@ export const api = {
   orderPriceRules: (ids: string[]) =>
     request<{ rules: PriceRule[] }>('PUT', '/price-rules/order', { ids }).then((r) => r.rules),
 
-  /** Строки таблицы и имена записей, на которые ссылаются ключи. */
   priceRows: (id: string, signal?: AbortSignal) =>
-    request<{ rows: PriceRow[]; names: Record<string, string> }>('GET', `/price-rules/${enc(id)}/rows`, undefined, signal),
+    request<PriceRowsAnswer>('GET', `/price-rules/${enc(id)}/rows`, undefined, signal),
 
   /** Чем стали бы цены квот с этим правилом; ничего не сохраняет. */
   tryPriceRule: (id: string | null, rule: PriceRuleInput, quotes: string[]) =>
