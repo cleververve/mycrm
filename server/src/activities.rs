@@ -77,6 +77,18 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Js
     Ok(Json(kinds))
 }
 
+/// Ключ вида и имя значка: строчные латинские буквы, цифры и `_` (у значка и `-`) — те же
+/// условия, что в `crm.activity_kind`, но с понятным ответом.
+fn check_name(name: &str, hyphen: bool, field: &str) -> Result<(), ApiError> {
+    let known = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || (hyphen && c == '-');
+    if name.len() <= 40 && name.starts_with(|c: char| c.is_ascii_lowercase()) && name.chars().all(known) {
+        return Ok(());
+    }
+    let also = if hyphen { ", _ and -" } else { " and _" };
+    let message = format!("{field} must start with a letter and use only lowercase letters, digits{also}, 40 at most");
+    Err(ApiError::bad_request("validation_failed", message).with_field(field))
+}
+
 /// `PUT /api/activity-kinds/{key}` — заводит вид или заменяет его целиком.
 pub async fn put(
     State(state): State<AppState>,
@@ -85,6 +97,11 @@ pub async fn put(
     ApiJson(body): ApiJson<KindBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require_admin()?;
+    check_name(&key, false, "key")?;
+    check_name(&body.icon, true, "icon")?;
+    if body.label.trim().is_empty() || body.label.trim().chars().count() > 80 {
+        return Err(ApiError::bad_request("validation_failed", "label must have 1 to 80 characters").with_field("label"));
+    }
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &body.object).await?;
     let same: Option<String> = sqlx::query_scalar(

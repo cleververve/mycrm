@@ -709,8 +709,13 @@ impl Access {
     /// владелец и администратор (`docs/activities.md`).
     pub fn may_change_visibility(&self, object: &str, owner: Option<&str>) -> bool {
         self.admin
-            || !self.objects.get(object).is_some_and(|o| o.record_visibility)
+            || !self.record_visibility(object)
             || owner == Some(self.user_id.as_str())
+    }
+
+    /// Есть ли у записей объекта своя область видимости.
+    pub fn record_visibility(&self, object: &str) -> bool {
+        self.objects.get(object).is_some_and(|o| o.record_visibility)
     }
 
     /// Условие доступа как значение в списке выбора: у записи без владельца сравнение

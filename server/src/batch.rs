@@ -1277,8 +1277,9 @@ async fn check_owner_change(
     Err(ApiError::forbidden("only the owner of this record, their managers or users with Modify all can change its owner").with_field("owner_id"))
 }
 
-/// Область видимости записи меняет только её владелец (и администратор): руководитель не
-/// откроет другим то, что владелец закрыл (`docs/activities.md`).
+/// Область видимости записи меняет только её владелец (и администратор), в том числе когда
+/// этим же запросом меняется владелец (`docs/activities.md`). Руководитель, забравший запись
+/// `Managers` себе, — уже владелец; запись `Owner` ему не видна, и забрать её он не может.
 fn check_visibility_change(access: &Access, obj: &ObjectMeta, body: &Value, current: &Value) -> Result<(), ApiError> {
     const FIELD: &str = "visibility";
     match body.get(FIELD) {

@@ -10366,6 +10366,17 @@ async fn viewers<'a>(u: &Users, who: &[&'a str], object: &str, id: &str) -> Vec<
     seen
 }
 
+/// Кому открывается карточка: `viewers` ищет ещё и по названию, а оно бывает у нескольких записей.
+async fn openers<'a>(u: &Users, who: &[&'a str], object: &str, id: &str) -> Vec<&'a str> {
+    let mut seen = Vec::new();
+    for name in who {
+        if u.call(name, "GET", &format!("records/{object}/{id}"), None).await.0 == StatusCode::OK {
+            seen.push(*name);
+        }
+    }
+    seen
+}
+
 fn meeting(name: &str, more: Value) -> Value {
     let mut body = json!({ "name": name, "start_at": "2027-03-01T10:00:00Z", "end_at": "2027-03-01T11:00:00Z" });
     body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -10626,6 +10637,12 @@ async fn access_settings_do_not_open_closed_records(db: PgPool) {
         assert!(answer["error"]["message"].as_str().unwrap().contains("record by record"), "{answer}");
     }
 
+    // Запись без видимости — не открытая: обязательность поля не снять.
+    let loose = Some(json!({ "required": false }));
+    let (status, answer) = u.call("root", "PATCH", "objects/note/fields/visibility", loose).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap().contains("always has a visibility"), "{answer}");
+
     // Пока закрыта хоть одна запись — и в корзине, — выключить видимость нельзя.
     let off = || Some(json!({ "record_visibility": false }));
     u.ok("root", "PATCH", &format!("records/note/{note}"), Some(json!({ "visibility": "Owner" }))).await;
@@ -10732,6 +10749,81 @@ async fn a_converted_lead_takes_its_activities_along(db: PgPool) {
     assert_eq!(u.ok("dana", "GET", &format!("records/task/{alien}"), None).await["account_id"], Value::Null);
 }
 
+/// Лид, закрытый владельцем, конвертирует только он, и новые записи остаются закрытыми там, где
+/// у объекта есть видимость записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_closed_lead_is_converted_by_its_owner(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve"]).await;
+    set_manager(&u, "dana", Some("boss")).await;
+    let all = ["root", "boss", "dana", "eve"];
+    for object in ["lead", "account", "contact"] {
+        u.ok("root", "PUT", &format!("objects/{object}/sharing"), Some(json!({ "record_visibility": true }))).await;
+    }
+    for (level, refused, seen) in [("Owner", "eve", &["root", "dana"][..]), ("Managers", "boss", &["root", "boss", "dana"])] {
+        let lead = u.create("dana", "lead", json!({ "last_name": level, "company": level, "visibility": level })).await;
+        share_record(&u, "dana", "lead", &lead, "eve", "edit").await;
+        let path = format!("leads/{lead}/convert");
+        u.refused(refused, "POST", &path, Some(json!({})), "forbidden").await;
+        let made = u.ok("dana", "POST", &path, Some(json!({}))).await;
+        for object in ["account", "contact"] {
+            let id = made[format!("{object}_id")].as_str().unwrap();
+            assert_eq!(openers(&u, &all, object, id).await, seen, "{level} {object}");
+        }
+        // У сделок видимости записи нет: владелец раскрыл их сам.
+        assert_eq!(openers(&u, &all, "opportunity", made["opportunity_id"].as_str().unwrap()).await, all);
+    }
+    let open = u.create("dana", "lead", json!({ "last_name": "Ray", "company": "Rays" })).await;
+    let made = u.ok("eve", "POST", &format!("leads/{open}/convert"), Some(json!({}))).await;
+    assert_eq!(openers(&u, &all, "account", made["account_id"].as_str().unwrap()).await, all);
+}
+
+/// Доступ, который открыл не владелец, не переживает закрытия записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn closing_a_record_drops_access_given_by_others(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve"]).await;
+    set_manager(&u, "dana", Some("boss")).await;
+    let all = ["root", "boss", "dana", "eve"];
+    let task = u.create("dana", "task", json!({ "name": "Ring" })).await;
+    let path = format!("records/task/{task}");
+    let set = |level: &str| Some(json!({ "visibility": level }));
+    share_record(&u, "boss", "task", &task, "boss", "edit").await;
+    share_record(&u, "dana", "task", &task, "eve", "read").await;
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    assert_eq!(shares_of(&u, "dana", "task", &task).await.len(), 2);
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert_eq!(shares_of(&u, "dana", "task", &task).await, ["eve:read"]);
+    assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "dana", "eve"]);
+    // Уже закрытую запись открывает и администратор: следующая правка этого не стирает.
+    share_record(&u, "root", "task", &task, "boss", "read").await;
+    u.ok("dana", "PATCH", &path, Some(json!({ "name": "Ring back", "visibility": "Owner" }))).await;
+    assert_eq!(viewers(&u, &all, "task", &task).await, all);
+}
+
+/// Значения пиклистов, на которых держатся видимость, выполнение задачи и виды, не убрать.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn values_that_activities_rely_on_stay(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let values = |list: &[&str]| Some(json!(list.iter().map(|v| json!({ "value": v, "label": format!("{v}!") })).collect::<Vec<_>>()));
+    for (field, bad, good) in [
+        ("type", &["Task"][..], &["Call", "Task", "Letter"][..]),
+        ("status", &["Not Started", "Done"], &["Not Started", "Completed"]),
+        ("visibility", &["Related", "Managers", "Owner", "Team"], &["Owner", "Managers", "Related"]),
+        ("visibility", &["Related", "Managers"], &["Related", "Managers", "Owner"]),
+    ] {
+        let path = format!("objects/task/fields/{field}/picklist-values");
+        assert_eq!(u.refused("root", "PUT", &path, values(bad), "validation_failed").await, field, "{bad:?}");
+        u.ok("root", "PUT", &path, values(good)).await;
+    }
+    let off = json!([{ "value": "Not Started" }, { "value": "Completed", "active": false }]);
+    u.refused("root", "PUT", "objects/task/fields/status/picklist-values", Some(off), "validation_failed").await;
+    // Задачу закрывает само значение, даже когда виды, которые его называют, убраны.
+    for key in ["task", "call"] {
+        u.ok("root", "DELETE", &format!("activity-kinds/{key}"), None).await;
+    }
+    u.refused("root", "PUT", "objects/task/fields/status/picklist-values", values(&["Done"]), "validation_failed").await;
+    u.ok("root", "PUT", "objects/task/fields/type/picklist-values", values(&["Task"])).await;
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn activity_types_are_data(db: PgPool) {
     let u = Users::new(&db, &["root", "dana"]).await;
@@ -10771,9 +10863,13 @@ async fn activity_types_are_data(db: PgPool) {
         (json!({ "completion": { "notes": "x" } }), "validation_failed", Value::Null),
         (json!({ "object": "product", "date_field": "created_date" }), "validation_failed", Value::Null),
         (json!({ "object": "nothing" }), "not_found", Value::Null),
+        (json!({ "icon": "Big Phone" }), "validation_failed", json!("icon")),
+        (json!({ "label": " " }), "validation_failed", json!("label")),
+        (json!({ "defaults": { "channel": "None" } }), "validation_failed", json!("defaults")),
     ] {
         assert_eq!(u.refused("root", "PUT", path, with(more.clone()), code).await, field, "{more}");
     }
+    assert_eq!(u.refused("root", "PUT", "activity-kinds/Voice%20Call", with(json!({})), "validation_failed").await, "key");
     assert_eq!(u.refused("root", "PUT", "activity-kinds/again", with(json!({})), "duplicate_value").await, "subtype_value");
     let other = with(json!({ "object": "task", "date_field": "due_date", "end_field": null, "subtype_field": "status", "subtype_value": "Deferred" }));
     assert_eq!(u.refused("root", "PUT", "activity-kinds/deferred", other, "validation_failed").await, "subtype_field");

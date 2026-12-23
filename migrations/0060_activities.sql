@@ -5,6 +5,18 @@
 -- Правило доступа считает сервер (server/src/access.rs), база хранит настройки и не даёт
 -- снять то, на чём оно держится.
 
+DO $$
+DECLARE
+    v_taken text;
+BEGIN
+    SELECT string_agg(n, ', ') INTO v_taken
+      FROM unnest(ARRAY['task', 'event', 'activity_kind']) n WHERE to_regclass('crm.' || n) IS NOT NULL;
+    IF v_taken IS NOT NULL THEN
+        RAISE EXCEPTION 'activities need object names that are already taken: %; delete or recreate them under other names, then update', v_taken;
+    END IF;
+END;
+$$;
+
 -- ---------------------------------------------------------------------------
 -- Настройки доступа объекта
 -- ---------------------------------------------------------------------------
@@ -55,6 +67,31 @@ BEGIN
 END;
 $$;
 
+-- Запись закрыли до владельца — остаётся доступ, который открыл он сам: иначе руководитель,
+-- заранее открывший запись себе, читал бы её и дальше.
+CREATE FUNCTION crm.tg_record_closed() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM crm.record_share WHERE record_id = NEW.id AND created_by_id IS DISTINCT FROM NEW.owner_id;
+    RETURN NULL;
+END;
+$$;
+
+-- Запись без области видимости не принадлежала бы ни одному её значению.
+CREATE FUNCTION crm.tg_visibility_required() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM crm.object_type WHERE rel = NEW.object_rel AND record_visibility) THEN
+        RAISE EXCEPTION 'a record always has a visibility: this field stays required';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER visibility_required BEFORE UPDATE ON crm.field
+    FOR EACH ROW WHEN (NEW.column_name = 'visibility' AND OLD.is_required AND NOT NEW.is_required)
+    EXECUTE FUNCTION crm.tg_visibility_required();
+
 -- Включает или убирает поле visibility. Убрать нельзя, пока им закрыта хоть одна запись, —
 -- в том числе в корзине: вместе с полем она открылась бы всем.
 CREATE FUNCTION crm.set_record_visibility(p_object regclass, p_on boolean) RETURNS void
@@ -89,6 +126,9 @@ BEGIN
         EXECUTE format('ALTER TABLE %s ADD COLUMN visibility text NOT NULL DEFAULT ''Related''
                             CONSTRAINT %I CHECK (visibility IN (''Related'', ''Managers'', ''Owner''))',
                        p_object, v_table || '_visibility_check');
+        EXECUTE format('CREATE TRIGGER record_closed AFTER UPDATE ON %s FOR EACH ROW
+                            WHEN (NEW.visibility = ''Owner'' AND OLD.visibility IS DISTINCT FROM ''Owner'')
+                            EXECUTE FUNCTION crm.tg_record_closed()', p_object);
         PERFORM crm.refresh_object_view(p_object);
         INSERT INTO crm.field (object_rel, column_name, label, type, is_required, is_custom)
         VALUES (p_object, 'visibility', 'Visibility', 'picklist', true, true);
@@ -100,12 +140,13 @@ BEGIN
         UPDATE crm.object_type SET record_visibility = true WHERE rel = p_object;
     ELSE
         EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', p_object);
-        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE visibility <> ''Related'')', p_object) INTO v_closed;
+        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE visibility IS DISTINCT FROM ''Related'')', p_object) INTO v_closed;
         IF v_closed THEN
             RAISE EXCEPTION 'some records are visible only to their owners or managers: open them first'
                 USING HINT = 'visibility_in_use';
         END IF;
         UPDATE crm.object_type SET record_visibility = false WHERE rel = p_object;
+        EXECUTE format('DROP TRIGGER record_closed ON %s', p_object);
         PERFORM crm.drop_field(p_object, 'visibility');
     END IF;
 END;
@@ -168,6 +209,51 @@ LANGUAGE sql STABLE AS $$
         || ARRAY(SELECT jsonb_object_keys(k.defaults || coalesce(k.completion, '{}')))
 $$;
 
+-- Значения пиклистов, без которых вид не работает: своё, новой записи и завершающее. Каких из них
+-- нет среди действующих значений поля.
+CREATE FUNCTION crm.activity_kind_missing(k crm.activity_kind) RETURNS TABLE (setting text, field text, value text)
+LANGUAGE sql STABLE AS $$
+    SELECT u.setting, u.field, u.value
+      FROM (SELECT 'subtype_value' AS setting, k.subtype_field AS field, k.subtype_value AS value
+            UNION ALL SELECT 'defaults', d.key, d.value FROM jsonb_each_text(k.defaults) d
+            UNION ALL SELECT 'completion', c.key, c.value FROM jsonb_each_text(k.completion) c) u
+      JOIN crm.field f ON f.object_rel = k.object_rel AND f.column_name = u.field AND f.type = 'picklist'
+     WHERE u.value IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM crm.picklist_value v
+                        WHERE v.object_rel = k.object_rel AND v.column_name = u.field
+                          AND v.value = u.value AND v.is_active)
+$$;
+
+-- Зовёт сервер, сохранив значения пиклиста: на части значений держатся видимость, выполнение задачи и виды.
+CREATE FUNCTION crm.check_picklist_values(p_object regclass, p_column text) RETURNS void
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    r record;
+BEGIN
+    IF p_column = 'visibility'
+       AND EXISTS (SELECT 1 FROM crm.object_type WHERE rel = p_object AND record_visibility)
+       AND ARRAY(SELECT value FROM crm.picklist_value WHERE object_rel = p_object AND column_name = p_column
+                  ORDER BY value COLLATE "C") <> ARRAY['Managers', 'Owner', 'Related'] THEN
+        RAISE EXCEPTION 'the values of this field decide who sees a record: they can be renamed, but not added or removed'
+            USING HINT = 'validation_failed', COLUMN = p_column;
+    END IF;
+    IF p_object = 'crm.task'::regclass AND p_column = 'status'
+       AND NOT EXISTS (SELECT 1 FROM crm.picklist_value
+                        WHERE object_rel = p_object AND column_name = p_column AND value = 'Completed' AND is_active) THEN
+        RAISE EXCEPTION 'the value "Completed" closes a task: it can be renamed, but not removed'
+            USING HINT = 'validation_failed', COLUMN = p_column;
+    END IF;
+    SELECT k.label, m.value INTO r
+      FROM crm.activity_kind k CROSS JOIN crm.activity_kind_missing(k) m
+     WHERE k.object_rel = p_object AND m.field = p_column
+     ORDER BY k.sort_order, k.key LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'the activity type "%" uses the value "%": it can be renamed, but not removed', r.label, r.value
+            USING HINT = 'validation_failed', COLUMN = p_column;
+    END IF;
+END;
+$$;
+
 CREATE FUNCTION crm.tg_activity_kind() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -192,12 +278,10 @@ BEGIN
         END IF;
     END LOOP;
     -- Опечатка в значении сделала бы вид пустым, а его записи отдала бы виду «остальные».
-    IF NEW.subtype_value IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM crm.picklist_value v
-                        WHERE v.object_rel = NEW.object_rel AND v.column_name = NEW.subtype_field
-                          AND v.value = NEW.subtype_value) THEN
-        RAISE EXCEPTION '"%" is not a value of the field "%"', NEW.subtype_value, NEW.subtype_field
-            USING HINT = 'validation_failed', COLUMN = 'subtype_value';
+    SELECT * INTO r FROM crm.activity_kind_missing(NEW) LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION '"%" is not a value of the field "%"', r.value, r.field
+            USING HINT = 'validation_failed', COLUMN = r.setting;
     END IF;
     SELECT u.key AS field INTO r
       FROM jsonb_object_keys(NEW.defaults || coalesce(NEW.completion, '{}')) AS u (key)

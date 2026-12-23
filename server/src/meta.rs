@@ -971,7 +971,8 @@ async fn save_picklist_values(
     .bind(&rel)
     .bind(field)
     .bind(&payload)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    sqlx::query("SELECT crm.check_picklist_values($1::regclass, $2)").bind(&rel).bind(field).execute(conn).await?;
     Ok(())
 }
