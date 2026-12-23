@@ -35,14 +35,24 @@ const MAX_OFFERED: i32 = 200;
 pub enum Expand<'a> {
     /// Обязательные и выбранные сразу.
     Defaults,
-    /// По записи пачки: `Some` — состав перечислен, и добавить надо лишь обязательные, которых в нём нет.
-    Listed(&'a [Option<Vec<String>>]),
+    /// По записи пачки: `None` — как [`Expand::Defaults`].
+    Listed(&'a [Option<Listed>]),
     /// Никаких: состав уже есть у исходной строки или подписки.
     Nothing,
 }
 
+/// Состав, перечисленный в запросе. Обязательные, которых в нём нет, добавляются всегда.
+#[derive(Clone, Default)]
+pub struct Listed {
+    /// Названные позиции.
+    pub components: Vec<String>,
+    /// Добавить и обычные из неназванных.
+    pub defaults: bool,
+}
+
 /// Правит ли пользователь у компонента то, что считает сервер. Прежнее и верное значение — не правка: их присылает импорт.
-pub async fn check_sent(conn: &mut PgConnection, current: Option<&Value>, body: &Value) -> Result<(), ApiError> {
+/// Верно ли количество, видно лишь после записи всей пачки, поэтому оно возвращается: сверит [`check_quantities`].
+pub async fn check_sent(conn: &mut PgConnection, current: Option<&Value>, body: &Value) -> Result<Option<Value>, ApiError> {
     let refused = |field: &str, message: &str| Err(ApiError::bad_request("validation_failed", message).with_field(field));
     let given = |name: &str| body.get(name).filter(|value| !value.is_null());
     let changed = |name: &str| given(name).is_some() && current.is_none_or(|current| !same(&body[name], &current[name]))
@@ -51,22 +61,30 @@ pub async fn check_sent(conn: &mut PgConnection, current: Option<&Value>, body: 
         Some(current) => current[PARENT].as_str(),
         None => given(PARENT).and_then(Value::as_str),
     }) else {
-        return Ok(());
+        return Ok(None);
     };
+    // Строку о подписке собрал сервер: её условия — от подписки, а не от нынешнего состава.
+    if current.is_none() && given("subscription_id").is_some() {
+        return Ok(None);
+    }
     let discount = ["discount_percent", "discount_amount"]
         .into_iter()
         .find(|name| changed(name) && given(name).is_some_and(|value| !same(value, &json!(0))));
-    if changed("quantity") || discount.is_some() {
-        let (total, included): (Option<String>, bool) = component_facts(conn, current, body, parent).await?;
-        let right = given("quantity").zip(total).is_some_and(|(sent, total)| same(sent, &json!(total)));
-        if changed("quantity") && !right {
-            return refused("quantity", "the quantity of a component follows its bundle: change the component quantity");
-        }
-        if let Some(field) = discount.filter(|_| included) {
+    if let Some(field) = discount {
+        let included = match current {
+            Some(current) => current["is_included"] == true,
+            None => sqlx::query_scalar("SELECT is_included FROM crm.bundle_component WHERE id = $1")
+                .bind(given(COMPONENT).and_then(Value::as_str))
+                .fetch_optional(&mut *conn)
+                .await?
+                .unwrap_or(false),
+        };
+        if included {
             return refused(field, "this component is included in the price of the bundle: there is nothing to discount");
         }
     }
-    let Some(current) = current else { return Ok(()) };
+    let quantity = changed("quantity").then(|| body["quantity"].clone());
+    let Some(current) = current else { return Ok(quantity) };
     if let Some(field) = ["term", "start_date", "end_date"].into_iter().find(|name| changed(name)) {
         // Вместе с датами могли выбрать и цену другой модели.
         let own: Option<bool> = sqlx::query_scalar(
@@ -84,32 +102,34 @@ pub async fn check_sent(conn: &mut PgConnection, current: Option<&Value>, body: 
             return refused(field, "the dates of a component are those of its bundle: change them there");
         }
     }
-    Ok(())
+    Ok(quantity)
 }
 
-/// Какое количество выйдет у компонента с присланным количеством на бандл (не прислали — неизвестно) и входит ли он в цену бандла.
-async fn component_facts(
+/// Отказы компонентам, чьё присланное количество (`sent` — Id строки и оно) не вышло у их бандлов. Квоты `failed` не считались.
+pub async fn check_quantities(
     conn: &mut PgConnection,
-    current: Option<&Value>,
-    body: &Value,
-    parent: &str,
-) -> Result<(Option<String>, bool), ApiError> {
-    let sent = match &body[QUANTITY] {
-        Value::String(text) => text.trim().parse::<Decimal>().ok(),
-        value => value.to_string().parse::<Decimal>().ok(),
-    };
-    let facts: Option<(Option<String>, bool)> = sqlx::query_as(
-        "SELECT crm.component_total(coalesce($4, c.quantity_rule), $2::text::numeric, p.quantity)::text, coalesce($5, c.is_included, false)
-           FROM crm.quote_line p LEFT JOIN crm.bundle_component c ON c.id = $3 WHERE p.id = $1",
-    )
-    .bind(parent)
-    .bind(sent.map(|quantity| quantity.to_string()))
-    .bind(body[COMPONENT].as_str())
-    .bind(current.and_then(|current| current["quantity_rule"].as_str()))
-    .bind(current.map(|current| current["is_included"] == true))
-    .fetch_optional(conn)
-    .await?;
-    Ok(facts.unwrap_or_default())
+    sent: &[(&str, &Value)],
+    failed: &[String],
+) -> Result<HashMap<String, ApiError>, ApiError> {
+    if sent.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<&str> = sent.iter().map(|(id, _)| *id).collect();
+    let made: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id::text, quantity::text FROM crm.quote_line WHERE id = ANY ($1) AND quote_id <> ALL ($2)")
+            .bind(ids)
+            .bind(failed)
+            .fetch_all(conn)
+            .await?;
+    let made: HashMap<String, Option<String>> = made.into_iter().collect();
+    Ok(sent
+        .iter()
+        .filter(|(id, sent)| made.get(*id).is_some_and(|made| !same(sent, &json!(made))))
+        .map(|(id, _)| {
+            let message = "the quantity of a component follows its bundle: change the component quantity";
+            (id.to_string(), ApiError::bad_request("validation_failed", message).with_field("quantity"))
+        })
+        .collect())
 }
 
 /// Одно ли это значение: число бывает и текстом.
@@ -217,7 +237,7 @@ pub async fn expand(
             Expand::Listed(listed) => listed.get(index).and_then(Option::as_ref),
             _ => None,
         };
-        if listed.is_none_or(|listed| required && !listed.contains(&component)) {
+        if listed.is_none_or(|listed| (required || listed.defaults) && !listed.components.contains(&component)) {
             entries.push(Entry { id: None, body: json!({ "quote_id": quote, PARENT: line, COMPONENT: component }) });
             parents.push(line);
         }
@@ -336,13 +356,34 @@ pub async fn undeletable(conn: &mut PgConnection, ids: &[&str]) -> Result<HashMa
         .collect())
 }
 
+/// Какие из удаляемых `ids` унесли бы с собой строку, удалять которую отказались: `{Id: продукт той строки}`.
+pub async fn holding(conn: &mut PgConnection, ids: &[&str], refused: &[&str]) -> Result<HashMap<String, String>, ApiError> {
+    if refused.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "WITH RECURSIVE up AS (
+             SELECT product_id, parent_line_id AS above FROM crm.quote_line
+              WHERE id = ANY ($2) AND NOT is_deleted AND parent_line_id IS NOT NULL
+             UNION ALL
+             SELECT up.product_id, l.parent_line_id FROM up JOIN crm.quote_line l ON l.id = up.above WHERE l.parent_line_id IS NOT NULL)
+         SELECT DISTINCT ON (up.above) up.above::text, p.name FROM up JOIN crm.product p ON p.id = up.product_id
+          WHERE up.above = ANY ($1) ORDER BY up.above, p.name",
+    )
+    .bind(ids)
+    .bind(refused)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Строка, которую сохраняют вместе с другими строками её бандла.
 pub struct Node {
     pub entry: Entry,
     /// Номер строки, частью которой она станет: у той ещё нет Id.
     pub parent: Option<usize>,
-    /// Состав перечислен: какие позиции уже есть среди сохраняемых ([`Expand::Listed`]). Пусто — добавить обычный.
-    pub listed: Option<Vec<String>>,
+    /// Состав, если он перечислен; нет — добавить обычный.
+    pub listed: Option<Listed>,
 }
 
 /// Сохраняет строки: сначала верхние, затем их компоненты, уровень за уровнем. Ответ — Id в порядке `nodes`; отказ — с номером
@@ -369,7 +410,7 @@ pub async fn save_tree(
             }
         }
         let copy_of: Vec<String> = ready.iter().filter_map(|(index, _)| options.copy_of.get(*index).cloned()).collect();
-        let listed: Vec<Option<Vec<String>>> = ready.iter_mut().map(|(_, node)| node.listed.take()).collect();
+        let listed: Vec<Option<Listed>> = ready.iter_mut().map(|(_, node)| node.listed.take()).collect();
         let expand = match options.expand {
             Expand::Nothing => Expand::Nothing,
             _ => Expand::Listed(&listed),

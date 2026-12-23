@@ -18241,6 +18241,35 @@ async fn bundles_come_from_files_and_triggers(db: PgPool) {
     assert_eq!(sold, ["Station 3.0 x 900.0 = 2700.0", "- Keyboard 3.0 x 0.0 = 0.0", "- Support 3.0 x 90.0 = 270.0"]);
 }
 
+/// Состав назван не весь: обычные компоненты добавляются к названным, а сами названные — нет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_part_of_a_bundle_may_be_named(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let sold = async |defaults: Value, parts: &[&str]| {
+        let quote = new_quote(&u, &s.deal, false).await;
+        let mut top = s.line("Station", 1);
+        top.as_object_mut().unwrap().extend(json!({ "key": "a", "defaults": defaults }).as_object().unwrap().clone());
+        let mut lines = vec![top];
+        lines.extend(parts.iter().map(|part| {
+            let mut line = s.part("a", part);
+            if *part == "Screen" {
+                line["pricebook_entry_id"] = json!(s.entries["M24"]);
+            }
+            line
+        }));
+        let made = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": lines }))).await;
+        let mut names: Vec<String> = tree(&u, &made).await.iter().skip(1).map(|l| l.split(' ').nth(1).unwrap().to_string()).collect();
+        names.sort();
+        names.join(" ")
+    };
+    assert_eq!(sold(json!(true), &["Screen"]).await, "Keyboard M24 Support");
+    assert_eq!(sold(json!(true), &["Screen", "Support"]).await, "Keyboard M24 Support");
+    assert_eq!(sold(Value::Null, &["Screen"]).await, "Keyboard M24");
+    assert_eq!(sold(json!(false), &["Screen"]).await, "Keyboard M24");
+    assert_eq!(sold(json!(true), &[]).await, "Keyboard Support");
+}
+
 /// Удалённое целиком возвращается целиком, как бы ни назвали строки; компонент не уходит, если бандлу отказано.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_bundle_is_deleted_as_one(db: PgPool) {
@@ -18267,6 +18296,14 @@ async fn a_bundle_is_deleted_as_one(db: PgPool) {
     assert!(answer["results"].as_array().unwrap().iter().all(|r| r["action"] == "deleted"), "{answer}");
     u.ok("root", "POST", &restore, None).await;
     assert_eq!(tree(&u, &read().await).await, whole);
+
+    // Часть удалить нельзя — остаётся и бандл, который унёс бы её с собой.
+    let kept = json!([{ "field": "$record", "op": "deleted" }, { "field": "product_id.name", "op": "eq", "value": "Support" }]);
+    let rule = add_rule(&u, "quote_line", "Support stays", kept, "support stays", None).await;
+    let answer = delete(json!(ids)).await;
+    assert!(answer["results"].as_array().unwrap().iter().all(|r| !r["error"].is_null()), "{answer}");
+    assert_eq!(tree(&u, &read().await).await, whole);
+    u.ok("root", "DELETE", &format!("objects/quote_line/rules/{rule}"), None).await;
 
     // Верхнюю строку не пускает правило: обязательный компонент остаётся, а Support — свободен.
     let kept = json!([{ "field": "$record", "op": "deleted" }, { "field": "product_id.name", "op": "eq", "value": "Station" }]);
@@ -18311,6 +18348,16 @@ async fn a_refused_bundle_leaves_its_neighbours(db: PgPool) {
     let moved = u.ok("root", "POST", &path, Some(body)).await;
     assert_eq!((&moved["lines"][6]["start_date"], &moved["lines"][6]["selling_model"]), (&json!("2027-03-01"), &json!("Evergreen")));
     // Количество рядом с количеством на бандл: верное можно, другое — отказ.
+    // Верное — то, что выйдет вместе с бандлом из того же запроса, в любом порядке строк.
+    let both = json!({ "lines": [{ "id": support, "quantity": 5, "component_quantity": 1 }, { "id": ids[2], "quantity": 5 }] });
+    u.ok("root", "POST", &path, Some(both)).await;
+    let both = json!({ "all_or_none": false, "records": [{ "id": ids[2], "quantity": 4 }, { "id": support, "quantity": 5, "discount_percent": 1 }] });
+    let answer = u.ok("root", "POST", "records/quote_line/batch", Some(both)).await;
+    assert!(answer["results"].as_array().unwrap().iter().all(|r| r["error"].is_null()), "{answer}");
+    let both = json!({ "all_or_none": false, "records": [{ "id": ids[2], "quantity": 5 }, { "id": support, "quantity": 9 }] });
+    let answer = u.ok("root", "POST", "records/quote_line/batch", Some(both)).await;
+    assert_eq!((&answer["results"][0]["error"], &answer["results"][1]["error"]["field"]), (&Value::Null, &json!("quantity")), "{answer}");
+    u.ok("root", "POST", &path, Some(json!({ "lines": [{ "id": ids[2], "quantity": 4 }] }))).await;
     let edit = |quantity: i32| Some(json!({ "lines": [{ "id": support, "quantity": quantity, "component_quantity": 2 }] }));
     assert_eq!(u.refused("root", "POST", &path, edit(7), "validation_failed").await, "quantity");
     u.ok("root", "POST", &path, edit(8)).await;
@@ -18388,6 +18435,18 @@ async fn a_renewal_knows_the_parts_of_its_bundle(db: PgPool) {
     let accept = Some(json!({ "status": "Accepted", "is_primary": true }));
     let text = refusal(&u, "root", "PATCH", &format!("records/quote/{early}"), accept, "subscription_changed").await;
     assert!(text.contains("was bought after this quote"), "{text}");
+    let text = refusal(&u, "root", "POST", &format!("quotes/{early}/copy"), None, "subscription_changed").await;
+    assert!(text.contains("was bought after this quote"), "{text}");
+    // Проданное — прежнее: в каталоге компонент стал включённым, а у подписки своя цена и скидка.
+    let id = bought("Support").await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&u.ids["root"]).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE crm.subscription SET discount_percent = 10 WHERE id = $1").bind(&id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    u.ok("root", "PATCH", &format!("records/bundle_component/{}", s.parts["Support"]), Some(json!({ "is_included": true }))).await;
+    for kind in ["change", "cancel"] {
+        about(&u, &whole, kind, json!("2027-07-01")).await;
+    }
 
     // В новом продлении Support есть. Убрали экран — выбор неполон, убрали Support — можно.
     let (renewal, _) = about(&u, &whole, "renew", Value::Null).await;
@@ -18399,10 +18458,22 @@ async fn a_renewal_knows_the_parts_of_its_bundle(db: PgPool) {
     assert_eq!(without["lines"][0]["bundle_error"], "Screens: choose at least 1");
     let without = u.ok("root", "POST", &path, Some(json!({ "delete": [id("Support")] }))).await;
     assert_eq!(without["quote"]["configuration_problems"], 0);
+    // Копия с тем, что убрали нарочно, — можно.
+    u.ok("root", "POST", &format!("quotes/{renewal}/copy"), None).await;
     accept_with(&u, &renewal, json!([])).await;
 
     let change = Some(json!({ "subscriptions": [screen], "kind": "cancel" }));
     u.refused("root", "POST", "subscriptions/quote", change, "validation_failed").await;
+    u.ok("root", "DELETE", &format!("records/subscription/{whole}"), None).await;
+    // Изменённое без бандла не вернётся к прежнему вместе с ним.
+    let (alone, line) = about(&u, &screen, "change", json!("2027-09-01")).await;
+    u.ok("root", "POST", &format!("quotes/{alone}/calculate"), Some(json!({ "lines": [{ "id": line["id"], "quantity": 5 }] }))).await;
+    accept_with(&u, &alone, json!([])).await;
+    u.ok("root", "POST", &format!("records/subscription/{whole}/undelete"), None).await;
+    let (again, _) = about(&u, &whole, "change", json!("2027-10-01")).await;
+    let read = u.ok("root", "GET", &format!("quotes/{again}/lines"), None).await;
+    let part = read["lines"].as_array().unwrap().iter().find(|l| l["product_id"] == s.products["M24"]).unwrap();
+    assert_eq!((part["quantity"].as_f64(), &part["change_type"]), (Some(5.0), &json!("No change")), "{part}");
     u.ok("root", "DELETE", &format!("records/subscription/{whole}"), None).await;
     let (cancel, _) = about(&u, &screen, "cancel", json!("2027-10-20")).await;
     accept_with(&u, &cancel, json!([])).await;

@@ -165,6 +165,11 @@ describe('bundles', () => {
     expect(adopt([part('X2', 'X1', { pricebook_entry_id: 'E9' })], {})).toBeNull();
     expect(adopt([part('X2', 'X1')], offer({ is_default: null }))).toBeNull();
     expect(unlistedParts(answer([top, part('X2', 'X1')], ['X1']), ['new-1'], drafts)).toEqual(new Map([['X1', 1]]));
+    // К выбранному здесь сервер добавит и то, чего не показать.
+    const chosen: LineDraft = { ...newLine('new-2', 'E9', 'Screen'), parentKey: 'new-1', componentId: 'C9' };
+    expect(linesRequest([...drafts, chosen], [], false)?.body.lines?.map((line) => [line.key, line.parent, line.defaults])).toEqual([
+      ['new-1', undefined, true], [undefined, 'new-1', undefined],
+    ]);
     // Триггер кладёт C2 и вторую C1 при каждом предпросмотре: берётся одна C1, и второй раз брать нечего.
     const lines = [part('X2', 'X1'), part('X3', 'X1'), part('X4', 'X1', { bundle_component_id: 'C2' })];
     const adopted = adopt(lines, { components: two })!;

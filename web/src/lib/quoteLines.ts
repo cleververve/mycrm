@@ -401,7 +401,8 @@ export function linesRequest(drafts: readonly LineDraft[], loaded: readonly Line
   const parents = new Set(drafts.map((draft) => draft.parentKey));
   const place = (draft: LineDraft): Values => ({
     ...(parents.has(draft.key) ? { key: draft.key } : {}),
-    ...(draft.listed ? { defaults: false } : {}),
+    // Обычный состав, который на экран не попал, сервер добавит к выбранному здесь.
+    ...(draft.listed ? { defaults: false } : parents.has(draft.key) ? { defaults: true } : {}),
     ...(draft.parentKey === null ? {} : { parent: draft.parentKey, bundle_component_id: draft.componentId }),
   });
   for (const draft of drafts) {

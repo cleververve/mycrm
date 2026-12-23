@@ -998,8 +998,8 @@ struct Spot {
     parent: Option<String>,
     /// Номер новой строки, частью которой она станет.
     above: Option<usize>,
-    /// Позиции состава, которые перечислил запрос; нет — добавить обычные.
-    listed: Option<Vec<String>>,
+    /// Состав, который перечислил запрос; нет — добавить обычный.
+    listed: Option<bundles::Listed>,
 }
 
 impl Spot {
@@ -1011,8 +1011,8 @@ impl Spot {
         };
         let (key, parent) = (text("key")?, text("parent")?);
         let listed = match values.remove("defaults") {
-            None | Some(Value::Null | Value::Bool(true)) => None,
-            Some(Value::Bool(false)) => Some(Vec::new()),
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(defaults)) => Some(bundles::Listed { defaults, ..Default::default() }),
             Some(_) => return Err(ApiError::bad_request("invalid_body", format!("defaults of line {index} must be true or false"))),
         };
         Ok(Spot { key, parent, above: None, listed })
@@ -1039,7 +1039,7 @@ fn link_parents(lines: &mut [Entry], places: &mut [Spot]) -> Result<(), ApiError
             Some(above) if lines[above].id.is_none() => {
                 places[index].above = Some(above);
                 let component = lines[index].body[bundles::COMPONENT].as_str().map(str::to_string);
-                places[above].listed.get_or_insert_default().extend(component);
+                places[above].listed.get_or_insert_default().components.extend(component);
             }
             Some(above) => lines[index].body[bundles::PARENT] = json!(lines[above].id),
             None => lines[index].body[bundles::PARENT] = json!(parent),
@@ -1386,6 +1386,22 @@ pub async fn copy(
     if let Some(name) = gone {
         let text = format!("the price of line {name} was deleted from the price book: this quote cannot be copied");
         return Err(ApiError::conflict("price_deleted", text));
+    }
+    // Продление сверяют с докупленным по дате строки, а у копии она новая.
+    let bought: Option<(String, String)> = sqlx::query_as(
+        "SELECT l.name, x.name FROM crm.quote_line l
+           JOIN crm.subscription x ON x.parent_subscription_id = l.subscription_id AND NOT x.is_deleted AND x.status = 'Active'
+                AND x.created_date > l.created_date
+          WHERE l.quote_id = $1 AND NOT l.is_deleted AND l.is_renewal
+            AND NOT EXISTS (SELECT 1 FROM crm.quote_line WHERE quote_id = $1 AND subscription_id = x.id AND NOT is_deleted)
+          ORDER BY l.sort_order, x.name LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((line, component)) = bought {
+        let text = format!("line {line}: component {component} was bought after this quote was made: renew the subscription again");
+        return Err(ApiError::conflict("subscription_changed", text));
     }
     let mut visible = visible_links(&mut tx, &access, &quote, std::slice::from_ref(&source)).await?;
     visible.extend(visible_links(&mut tx, &access, &line, &old).await?);

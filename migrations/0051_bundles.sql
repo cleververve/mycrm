@@ -901,6 +901,18 @@ BEGIN
             -- Столько же всего, но другое число на бандл.
             UPDATE crm.subscription SET component_quantity = l.component_quantity
              WHERE id = s.id AND component_quantity IS DISTINCT FROM l.component_quantity AND l.parent_line_id IS NOT NULL;
+            -- Часть меняли без бандла (он в корзине): вернётся он — её количество должно остаться таким же.
+            IF l.parent_line_id IS NULL AND l.quantity > 0 THEN
+                UPDATE crm.subscription t
+                   SET component_quantity = CASE WHEN x.exact THEN x.per_bundle ELSE l.quantity END,
+                       quantity_rule = CASE WHEN x.exact THEN t.quantity_rule ELSE 'Per order' END
+                  FROM (SELECT v.per_bundle, crm.component_total(s.quantity_rule, v.per_bundle, w.quantity) = l.quantity AS exact
+                          FROM crm.subscription w
+                         CROSS JOIN LATERAL (SELECT CASE WHEN s.quantity_rule = 'Per order' THEN l.quantity
+                                                         ELSE round(l.quantity / nullif(w.quantity, 0), 2) END) AS v (per_bundle)
+                         WHERE w.id = s.parent_subscription_id) x
+                 WHERE t.id = s.id AND l.quantity IS DISTINCT FROM s.quantity;
+            END IF;
             CONTINUE WHEN l.change_type = 'No change';
             SELECT x.name INTO v_wrong FROM crm.subscription x
              WHERE x.parent_subscription_id = s.id AND NOT x.is_deleted AND x.status = 'Active'
@@ -928,7 +940,7 @@ BEGIN
              WHERE x.parent_subscription_id = s.id AND NOT x.is_deleted AND x.status = 'Active' AND x.created_date > l.created_date
                AND NOT EXISTS (SELECT 1 FROM crm.quote_line WHERE quote_id = p_quote AND subscription_id = x.id AND NOT is_deleted) LIMIT 1;
             IF v_wrong IS NOT NULL THEN
-                RAISE EXCEPTION 'line %: component % was bought after this quote was made: make a new quote', l.name, v_wrong
+                RAISE EXCEPTION 'line %: component % was bought after this quote was made: renew the subscription again', l.name, v_wrong
                     USING HINT = 'subscription_changed';
             END IF;
             v_start := coalesce(l.start_date, crm.local_date(now()));

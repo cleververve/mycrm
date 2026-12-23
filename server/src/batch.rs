@@ -25,7 +25,7 @@
 //! и оставшиеся записи сохраняются заново — не больше двух повторов. Превышенный лимит триггеров роняет
 //! попытку целиком. В режиме «всё или ничего» первая же ошибка откатывает всю пачку.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -209,6 +209,7 @@ pub async fn save(
             after: false,
             early: false,
             saved: Vec::new(),
+            named: entries.iter().filter_map(|entry| entry.id.as_deref()).collect(),
         };
         let halt = state.run(&mut savepoint, run, obj, entries, &live).await;
         let mut failed: HashMap<usize, ApiError> = HashMap::new();
@@ -325,6 +326,8 @@ struct Attempt<'o, 'a> {
     /// Была ли запись, выпавшая на этапах 2–4 (before-триггер, правило, отказ базы).
     early: bool,
     saved: Vec<(usize, Done)>,
+    /// Id всех записей пачки, и уже выпавших.
+    named: Vec<&'o str>,
 }
 
 /// Где выпала запись.
@@ -352,6 +355,8 @@ struct Item {
     family: Family,
     /// Атрибуты в самом запросе, до триггеров.
     sent_attributes: Option<Map<String, Value>>,
+    /// Присланное количество компонента: его сверяют с посчитанным ([`bundles::check_quantities`]).
+    sent_quantity: Option<Value>,
     /// Строке квоты сменили продукт ([`attributes::leave_behind`]).
     cleared: Option<attributes::Cleared>,
 }
@@ -594,15 +599,13 @@ impl Attempt<'_, '_> {
                 sent.retain(|name, _| !self.options.given.contains(&name.as_str()));
             }
             writable_columns(obj, Some((access, Saving::New)), &sent)?;
-            if typed {
-                bundles::check_sent(conn, None, &body).await?;
-            }
+            let sent_quantity = if typed { bundles::check_sent(conn, None, &body).await? } else { None };
             check_references(conn, access, obj, &sent, None).await?;
             // После проверки: умолчание не считается присланным пользователем.
             if let Some(picklists) = picklists {
                 picklists.add_defaults(&mut body);
             }
-            return Ok(Item { index, id: None, body, current: None, pricing: None, family: Family::new(), sent_attributes, cleared: None });
+            return Ok(Item { index, id: None, body, current: None, pricing: None, family: Family::new(), sent_attributes, sent_quantity, cleared: None });
         };
         if self.options.deleting {
             access.require(&obj.name, Action::Delete)?;
@@ -612,7 +615,7 @@ impl Attempt<'_, '_> {
             require_record(conn, access, obj, id, Action::Delete, false).await?;
             check_role_unused(conn, obj, id).await?;
             let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes, cleared: None });
+            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes, sent_quantity: None, cleared: None });
         }
         if let Some(step) = self.options.approval {
             body[approvals::STATUS_FIELD] = step.status.clone();
@@ -627,9 +630,7 @@ impl Attempt<'_, '_> {
             }
         }
         let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-        if typed {
-            bundles::check_sent(conn, Some(&current), &body).await?;
-        }
+        let sent_quantity = if typed { bundles::check_sent(conn, Some(&current), &body).await? } else { None };
         if let Some(sent) = &sent_attributes {
             body[attributes::FIELD] = attributes::merge(current.get(attributes::FIELD), sent);
         }
@@ -638,7 +639,7 @@ impl Attempt<'_, '_> {
             check_owner_change(conn, access, obj, id, &body, &current).await?;
             check_references(conn, access, obj, &body, Some(&current)).await?;
         }
-        Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes, cleared })
+        Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes, sent_quantity, cleared })
     }
 
     /// Этап 2: before-триггеры. То, что они поменяли в записи, добавляется к её значениям.
@@ -914,6 +915,11 @@ impl Attempt<'_, '_> {
             quotes.dedup();
             let lines: Vec<&str> = saved.iter().map(|(_, id)| id.as_str()).collect();
             bundled = bundles::settle(conn, &quotes, &lines).await?;
+            if event != Event::Delete {
+                let sent: Vec<(&str, &Value)> =
+                    saved.iter().filter_map(|(item, id)| Some((id.as_str(), item.sent_quantity.as_ref()?))).collect();
+                bundled.refused.extend(bundles::check_quantities(conn, &sent, &bundled.failed).await?);
+            }
         }
         let mut moved = Vec::new();
         let mut touched: Vec<String> = match event {
@@ -1081,7 +1087,8 @@ impl Attempt<'_, '_> {
         Ok(kept)
     }
 
-    /// Удаляемые строки квоты без тех, которые отдельно от своего бандла не удаляют; сначала верхние. Прочие записи — как есть.
+    /// Удаляемые строки квоты без тех, которые отдельно от своего бандла не удаляют, и без бандлов, часть которых удалить
+    /// отказались; сначала верхние. Прочие записи — как есть.
     async fn detached(
         &mut self,
         conn: &mut PgConnection,
@@ -1094,7 +1101,13 @@ impl Attempt<'_, '_> {
         }
         loop {
             let ids: Vec<&str> = items.iter().filter_map(|item| item.id.as_deref()).collect();
+            let left: HashSet<&str> = ids.iter().copied().collect();
+            let refused: Vec<&str> = self.named.iter().filter(|id| !left.contains(*id)).copied().collect();
             let mut held = bundles::undeletable(conn, &ids).await?;
+            for (id, product) in bundles::holding(conn, &ids, &refused).await? {
+                let message = format!("\"{product}\" of this bundle was not deleted, so the bundle stays too");
+                held.entry(id).or_insert_with(|| ApiError::bad_request("validation_failed", message));
+            }
             if held.is_empty() {
                 let levels = bundles::levels(conn, &ids).await?;
                 items.sort_by_key(|item| item.id.as_ref().and_then(|id| levels.get(id)).copied());
