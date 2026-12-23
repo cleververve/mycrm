@@ -148,6 +148,11 @@ pub struct Run {
     pub(crate) rules: HashMap<String, Arc<Vec<crate::rules::Rule>>>,
     /// Действующие правила цены, см. [`crate::price_rules`].
     pub(crate) price_rules: Option<crate::price_rules::Cached>,
+    /// Действующие правила состава, см. [`crate::config_rules`].
+    pub(crate) config_rules: Option<crate::config_rules::Cached>,
+    /// Правила состава ждут конца правок: сколько раз их просили подождать и какие квоты за это время менялись.
+    pub(crate) held_rules: usize,
+    pub(crate) unruled: std::collections::BTreeSet<String>,
     /// Включённые процессы согласования объектов, см. [`crate::approvals`].
     pub(crate) approval_processes: HashMap<String, Arc<Vec<crate::approvals::Process>>>,
     /// Согласуют ли записи объекта или главные над ними.
@@ -176,6 +181,9 @@ impl Run {
             time_zone: "UTC".to_string(),
             rules: HashMap::new(),
             price_rules: None,
+            config_rules: None,
+            held_rules: 0,
+            unruled: Default::default(),
             approval_processes: HashMap::new(),
             approved_objects: HashMap::new(),
         }
@@ -252,7 +260,7 @@ impl Run {
 
     /// Текст ошибки вложенной операции без скрытых от пользователя запуска подробностей.
     /// Вынесено из рекурсивного `call`, чтобы его будущее не росло в стеке.
-    async fn generic_for_user(&mut self, conn: &mut PgConnection, object: String, e: ApiError) -> Result<ApiError, ApiError> {
+    pub(crate) async fn generic_for_user(&mut self, conn: &mut PgConnection, object: String, e: ApiError) -> Result<ApiError, ApiError> {
         let own = self.own_access(conn).await?;
         Ok(own.with_generic_text(&object, e))
     }

@@ -33,7 +33,7 @@ use crate::rules::{self, ClientTimeZone, Saved};
 use crate::subscriptions::SUBSCRIPTION_OBJECT;
 use crate::triggers::Run;
 use crate::values::is_record_id;
-use crate::{AppState, attributes, begin_as};
+use crate::{AppState, attributes, begin_as, configurator};
 
 pub const QUOTE_OBJECT: &str = "quote";
 pub const LINE_OBJECT: &str = "quote_line";
@@ -617,6 +617,7 @@ impl Line {
             id: String::new(),
             label: "Manual discount".to_string(),
             condition: Filter::default(),
+            counts: Vec::new(),
             effect,
             base: Base::Current,
             value: RuleValue::Constant(value),
@@ -1155,6 +1156,8 @@ async fn run_changes(
 
     let mut run = Run::new(user).in_time_zone(zone);
     let options = Options { user: Some(user), reprice: changes.reprice, ..Options::all_or_none(&access) };
+    // Правила состава — один раз, после всех правок строк; шапку, если правят и её, они учтут следом.
+    run.held_rules += 1;
     if !delete.is_empty() {
         let results = batch::delete(&mut tx, &mut run, &line, &options, delete.clone()).await?;
         first_error(results).map_err(|(index, error)| Refusal { error, line: Some((None, delete.get(index).cloned())) })?;
@@ -1176,6 +1179,8 @@ async fn run_changes(
         })?;
         ids = saved.into_iter().take(sent).collect();
     }
+    run.held_rules -= 1;
+    rule(&mut tx, &mut run, id).await?;
     if !header.is_empty() {
         let header = Entry { id: Some(id.to_string()), body: Value::Object(header.clone()) };
         let results = batch::save(&mut tx, &mut run, &quote, &options, &[header]).await?;
@@ -1191,6 +1196,15 @@ async fn run_changes(
         tx.commit().await?;
     }
     Ok(answer)
+}
+
+/// Правила состава после правок, которые их откладывали.
+pub async fn rule(conn: &mut PgConnection, run: &mut Run, quote: &str) -> Result<(), ApiError> {
+    if std::mem::take(&mut run.unruled).is_empty() {
+        return Ok(());
+    }
+    let refused = configurator::settle(conn, run, &[quote.to_string()], false, &[]).await?;
+    refused.into_values().next().map_or(Ok(()), Err)
 }
 
 fn too_many_lines() -> ApiError {
@@ -1270,7 +1284,8 @@ async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta
     let pricebook: Option<String> =
         sqlx::query_scalar("SELECT pricebook_id::text FROM crm.quote WHERE id = $1").bind(id).fetch_optional(&mut *conn).await?;
     let offers = bundles::offers(conn, access, &sold, pricebook.as_deref()).await?;
-    Ok(json!({ "quote": header, "lines": lines, "pricing": pricing, "withdrawn": withdrawn, "classes": classes, "bundles": offers }))
+    let rules = configurator::shown(conn, access, id).await?;
+    Ok(json!({ "quote": header, "lines": lines, "pricing": pricing, "withdrawn": withdrawn, "classes": classes, "bundles": offers, "rules": rules }))
 }
 
 /// `GET /api/quotes/{id}/lines` — квота, её строки и объяснение цен, как в ответе расчёта.
@@ -1444,7 +1459,11 @@ pub async fn copy(
     from_line.push(bundles::PARENT);
     if !nodes.is_empty() {
         let options = Options { copy_of: &origins, given: &from_line, expand: Expand::Nothing, ..options };
-        bundles::save_tree(&mut tx, &mut run, &line, &options, nodes).await.map_err(|(_, error)| error)?;
+        // Копия дословна: правила её не меняют, но помнит она то же, что исходная.
+        run.held_rules += 1;
+        let made_lines = bundles::save_tree(&mut tx, &mut run, &line, &options, nodes).await.map_err(|(_, error)| error)?;
+        let lines: Vec<(&str, &str)> = origins.iter().map(String::as_str).zip(made_lines.iter().map(String::as_str)).collect();
+        configurator::carry(&mut tx, &id, &made, &lines).await?;
     }
     tx.commit().await?;
     Ok(Json(json!({ "id": made })))

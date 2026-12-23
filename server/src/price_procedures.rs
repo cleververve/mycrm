@@ -140,6 +140,7 @@ pub(crate) async fn load(conn: &mut PgConnection, active: &mut Active, sets: &[O
                         id: String::new(),
                         label: format!("{label}, step {}", index + 1),
                         condition: Filter::conditions_from_json(condition.clone()).map_err(|e| broken(e.message))?,
+                        counts: Vec::new(),
                         effect: Effect::DiscountAmount,
                         base: Base::Current,
                         value: RuleValue::Constant(Default::default()),

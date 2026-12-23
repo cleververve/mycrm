@@ -46,6 +46,7 @@ fn discount(id: &str, condition: Value, value: RuleValue) -> Rule {
         id: rule_id(id),
         label: id.into(),
         condition: Filter::conditions_from_json(condition).unwrap(),
+        counts: Vec::new(),
         effect: Effect::DiscountPercent,
         base: Base::Current,
         value,

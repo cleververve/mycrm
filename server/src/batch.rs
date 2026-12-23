@@ -47,7 +47,7 @@ use crate::rules::{self, ClientTimeZone, Saved};
 use crate::source::FIELDS_PER_CALL;
 use crate::triggers::{Event, Run, Subject, Timing};
 use crate::quotes::LinePrice;
-use crate::{AppState, attributes, begin_as, bundles, formula, quotes};
+use crate::{AppState, attributes, begin_as, bundles, configurator, formula, quotes};
 
 /// Записей в одной пачке.
 pub const MAX_RECORDS: usize = 200;
@@ -429,9 +429,28 @@ impl Attempt<'_, '_> {
         if live.len() > 1 {
             self.lock(conn, obj, &saving).await?;
         }
-        self.group(conn, run, obj, entries, &creates, Event::Insert, &saving).await?;
         let event = if self.options.deleting { Event::Delete } else { Event::Update };
-        self.group(conn, run, obj, entries, &updates, event, &saving).await?;
+        // Правила состава смотрят на квоту после обеих групп.
+        let mixed = obj.name == quotes::LINE_OBJECT && !creates.is_empty() && !updates.is_empty();
+        run.held_rules += usize::from(mixed);
+        let mut done = self.group(conn, run, obj, entries, &creates, Event::Insert, &saving).await;
+        if done.is_ok() {
+            done = self.group(conn, run, obj, entries, &updates, event, &saving).await;
+        }
+        run.held_rules -= usize::from(mixed);
+        done?;
+        if mixed && run.held_rules == 0 {
+            let quotes: Vec<String> = std::mem::take(&mut run.unruled).into_iter().collect();
+            let lines: Vec<String> = self.saved.iter().map(|(_, done)| done.id.clone()).collect();
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let mut refused = configurator::settle(conn, run, &quotes, false, &lines).await?;
+            let refused: Vec<(usize, ApiError)> =
+                self.saved.iter().filter_map(|(index, done)| Some((*index, refused.remove(&done.id)?))).collect();
+            for (index, error) in refused {
+                self.fail(index, error, Stage::After)?;
+            }
+            self.check(run)?;
+        }
         if self.sent_quantities.is_empty() {
             return Ok(());
         }
@@ -936,6 +955,19 @@ impl Attempt<'_, '_> {
             quotes.dedup();
             let lines: Vec<&str> = saved.iter().map(|(_, id)| id.as_str()).collect();
             bundled = bundles::settle(conn, &quotes, &lines).await?;
+            quotes.retain(|quote| !bundled.failed.contains(quote));
+            let refused = self.rule(conn, run, &quotes, false, &lines).await?;
+            if !refused.is_empty() {
+                return Ok(refused.into_iter().chain(bundled.refused).collect());
+            }
+        }
+        if header && event == Event::Update {
+            let olds: Vec<&Value> = saved.iter().filter_map(|(item, _)| item.current.as_ref()).collect();
+            let quotes = configurator::ruled_headers(conn, run, &olds).await?;
+            let refused = self.rule(conn, run, &quotes, true, &[]).await?;
+            if !refused.is_empty() {
+                return Ok(refused);
+            }
         }
         let mut moved = Vec::new();
         let mut touched: Vec<String> = match event {
@@ -965,6 +997,25 @@ impl Attempt<'_, '_> {
             refused.extend(quotes::accept(conn, run, &accepted).await?);
         }
         Ok(refused)
+    }
+
+    /// Приводит квоты к правилам состава — или запоминает их до конца правок, если те ещё идут.
+    async fn rule(
+        &self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        quotes: &[String],
+        frozen: bool,
+        lines: &[&str],
+    ) -> Result<HashMap<String, ApiError>, ApiError> {
+        if quotes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if run.held_rules > 0 {
+            run.unruled.extend(quotes.iter().cloned());
+            return Ok(HashMap::new());
+        }
+        configurator::settle(conn, run, quotes, frozen, lines).await
     }
 
     /// Ставит компонентам бандлов то, что считает сервер: цену по умолчанию, количество, даты.

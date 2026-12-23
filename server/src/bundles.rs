@@ -188,10 +188,10 @@ pub async fn place(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec<
     Ok(placed)
 }
 
-type Saving<'x> = Pin<Box<dyn Future<Output = Result<Vec<Result<Done, ApiError>>, ApiError>> + Send + 'x>>;
+pub(crate) type Saving<'x> = Pin<Box<dyn Future<Output = Result<Vec<Result<Done, ApiError>>, ApiError>> + Send + 'x>>;
 
-/// Пачка внутри пачки: компоненты бандла, у которых могут быть свои.
-fn save_parts<'x>(
+/// Пачка внутри пачки: компоненты бандла, у которых могут быть свои, и правки правил состава.
+pub(crate) fn save_parts<'x>(
     conn: &'x mut PgConnection,
     run: &'x mut Run,
     obj: &'x ObjectMeta,

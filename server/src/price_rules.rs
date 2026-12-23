@@ -28,6 +28,7 @@ use crate::rules::ClientTimeZone;
 use crate::source::Source;
 use crate::triggers::Run;
 use crate::values::is_record_id;
+use crate::counts::{self, CountBody};
 use crate::{AppState, attributes, begin_as, formula, price_procedures};
 
 /// Строк в таблице одного правила.
@@ -37,7 +38,7 @@ const MAX_RULES: i64 = 500;
 /// Квот в одной примерке.
 const MAX_QUOTES: usize = 20;
 /// Ошибок строк таблицы в одном ответе.
-const MAX_ROW_ERRORS: usize = 20;
+pub(crate) const MAX_ROW_ERRORS: usize = 20;
 /// Ссылок в пути к полю: `quote_id.account_id.region` — две.
 const MAX_LINKS: usize = 5;
 /// То, что расчёт сам и ставит: читай правило эти поля, каждый пересчёт давал бы новую цену.
@@ -86,7 +87,7 @@ pub async fn active(conn: &mut PgConnection, run: &mut Run) -> Result<Arc<Active
         return Ok(cached.active.clone());
     }
     let rows: Vec<StoredRule> = sqlx::query_as(
-        "SELECT id::text, label, condition, effect, base, value, best_of, is_last, rule_set FROM crm.price_rule
+        "SELECT id::text, label, condition, counts, effect, base, value, best_of, is_last, rule_set FROM crm.price_rule
           WHERE is_active AND coalesce(valid_from <= crm.local_date(now()), true)
             AND coalesce(valid_to >= crm.local_date(now()), true)
           ORDER BY position, label",
@@ -132,6 +133,7 @@ struct StoredRule {
     id: String,
     label: String,
     condition: Value,
+    counts: Value,
     effect: String,
     base: String,
     value: Value,
@@ -148,6 +150,7 @@ impl StoredRule {
         let value: ValueBody = serde_json::from_value(self.value).map_err(|e| broken(e.to_string()))?;
         Ok(Rule {
             condition: Filter::conditions_from_json(self.condition).map_err(|e| broken(e.message))?,
+            counts: counts::parse(self.counts).map_err(|e| broken(e.message))?,
             effect: serde_json::from_value::<EffectName>(json!(self.effect)).map_err(|e| broken(e.to_string()))?.into(),
             base: if self.base == "list" { Base::List } else { Base::Current },
             value: value.to_value().map_err(|e| broken(e.message))?,
@@ -292,6 +295,9 @@ pub struct RuleBody {
     /// Условие в формате фильтра; ни одного — правило действует на все строки.
     #[serde(default = "no_conditions")]
     condition: Value,
+    /// Условия о составе квоты ([`crate::counts`]).
+    #[serde(default)]
+    counts: Vec<CountBody>,
     effect: EffectName,
     #[serde(default)]
     base: BaseName,
@@ -319,7 +325,7 @@ pub(crate) fn invalid(message: impl Into<String>, field: &str) -> ApiError {
 }
 
 /// Число из JSON или текста; дальше триллиона и мельче шести знаков цены не бывает.
-fn decimal(value: &Value) -> Option<Decimal> {
+pub(crate) fn decimal(value: &Value) -> Option<Decimal> {
     let number: Decimal = match value {
         Value::String(text) => text.trim().parse().ok()?,
         Value::Number(number) => number.to_string().parse().ok()?,
@@ -402,6 +408,7 @@ impl RuleBody {
         let obj = load_object(conn, LINE_OBJECT).await?;
         let mut used = BTreeSet::new();
         check_condition(conn, access, &obj, &self.condition, &mut used).await?;
+        counts::check(conn, access, &obj, &obj, &self.counts, &mut used).await?;
 
         let mut rows = None;
         let value = match &self.value {
@@ -427,7 +434,7 @@ impl RuleBody {
             ValueBody::Table { keys, measure, scope, tiers } => {
                 let fields = self.check_table(conn, access, &obj, keys, *measure, *scope, *tiers, &mut used).await?;
                 if let Some(sent) = &self.rows {
-                    let held = held_keys(conn, id).await?;
+                    let held = held_keys(conn, "price_rule", "r.value -> 'keys'", id).await?;
                     rows = Some(self.check_rows(conn, access, &fields, sent, *tiers, &held).await?);
                 }
                 serde_json::to_value(&self.value).map_err(|e| ApiError::bad_request("invalid_body", e.to_string()))?
@@ -456,31 +463,13 @@ impl RuleBody {
         tiers: TiersName,
         used: &mut BTreeSet<(String, String)>,
     ) -> Result<Vec<KeyField>, ApiError> {
-        if keys.len() > MAX_KEYS {
-            return Err(invalid(format!("a table takes at most {MAX_KEYS} columns"), "keys"));
-        }
         if measure == MeasureName::Months && scope != ScopeName::Line {
             return Err(invalid("the term is counted for each line on its own", "scope"));
         }
         if tiers == TiersName::Steps && measure != MeasureName::Quantity {
             return Err(invalid("only tiers by quantity can be split: every unit goes to its own tier", "tiers"));
         }
-        let mut fields: Vec<KeyField> = Vec::with_capacity(keys.len());
-        for path in keys {
-            if fields.iter().any(|known| known.path == *path) {
-                return Err(invalid(format!("\"{path}\" is in the table twice"), "keys"));
-            }
-            let (object, field) = walk(conn, access, obj, path, used).await?;
-            let allowed = matches!(
-                field.field_type.as_str(),
-                "id" | "text" | "picklist" | "checkbox" | "integer" | "decimal" | "date" | "autonumber" | "lookup" | "masterdetail"
-            );
-            if !allowed {
-                return Err(invalid(format!("\"{path}\" cannot be a column of a table"), "keys"));
-            }
-            fields.push(KeyField { path: path.clone(), object, field });
-        }
-        Ok(fields)
+        key_fields(conn, access, obj, keys, used).await
     }
 
     /// Строки таблицы: ключи — к виду, в котором их сравнит расчёт.
@@ -496,44 +485,12 @@ impl RuleBody {
         if sent.len() > MAX_ROWS {
             return Err(invalid(format!("a table can have at most {MAX_ROWS} rows"), "rows"));
         }
-        let mut errors: Vec<FieldError> = Vec::new();
-        let mut unknown = HashSet::new();
-        let mut fail = |row: usize, message: String| {
-            errors.push(FieldError { message: format!("row {}: {message}", row + 1), field: Some("rows".into()), authored: false });
-        };
-        let mut columns: Vec<Vec<String>> = Vec::with_capacity(fields.len());
-        for (index, key) in fields.iter().enumerate() {
-            let values: Vec<&str> =
-                sent.iter().map(|row| row.keys.get(index).and_then(Option::as_deref).unwrap_or("").trim()).collect();
-            let known = key.known(conn, access, &values).await?;
-            columns.push(
-                values
-                    .iter()
-                    .enumerate()
-                    .map(|(row, value)| {
-                        let message = match known.get(*value) {
-                            _ if value.is_empty() => return String::new(),
-                            Some(Ok(key)) => return key.clone(),
-                            // Уже в таблице: запись могли удалить или закрыть, а правило надо уметь сохранить.
-                            None if held.get(&key.path).is_some_and(|keys| keys.contains(*value)) => {
-                                return value.to_string();
-                            }
-                            Some(Err(message)) => message.clone(),
-                            None => format!("\"{value}\" is not a value of {}", key.path),
-                        };
-                        fail(row, message);
-                        unknown.insert(row);
-                        String::new()
-                    })
-                    .collect(),
-            );
-        }
+        let mut errors = RowErrors::default();
+        let keys: Vec<&[Option<String>]> = sent.iter().map(|row| row.keys.as_slice()).collect();
+        let (columns, unknown) = key_columns(conn, access, fields, &keys, held, &mut errors).await?;
         let mut rows = Vec::with_capacity(sent.len());
         let mut seen: HashMap<(Vec<String>, String), usize> = HashMap::new();
         for (index, row) in sent.iter().enumerate() {
-            if row.keys.len() > fields.len() {
-                fail(index, format!("the table has {} key columns, the row has {}", fields.len(), row.keys.len()));
-            }
             let from = match &row.from {
                 Value::Null => Some(Decimal::ZERO),
                 Value::String(text) if text.trim().is_empty() => Some(Decimal::ZERO),
@@ -541,14 +498,14 @@ impl RuleBody {
             };
             let value = decimal(&row.value);
             match (from, value) {
-                (None, _) => fail(index, "\"from\" must be a number, zero or more".into()),
-                (_, None) => fail(index, "the value must be a number".into()),
+                (None, _) => errors.fail(index, "\"from\" must be a number, zero or more".into()),
+                (_, None) => errors.fail(index, "the value must be a number".into()),
                 (Some(from), Some(value)) => {
                     if let Err(message) = self.effect.check(value) {
-                        fail(index, message.into());
+                        errors.fail(index, message.into());
                     }
                     if tiers == TiersName::Steps && !from.is_integer() {
-                        fail(index, "tiers that split the quantity start at whole numbers".into());
+                        errors.fail(index, "tiers that split the quantity start at whole numbers".into());
                     }
                     let keys: Vec<String> = columns.iter().map(|column| column[index].clone()).collect();
                     let (from, value) = (from.to_string(), value.to_string());
@@ -556,15 +513,62 @@ impl RuleBody {
                     if !unknown.contains(&index)
                         && let Some(first) = seen.insert((keys.clone(), from.clone()), index)
                     {
-                        fail(index, format!("it repeats row {}", first + 1));
+                        errors.fail(index, format!("it repeats row {}", first + 1));
                     }
                     rows.push(Row { keys, from, value });
                 }
             }
         }
+        errors.finish(rows)
+    }
+}
+
+/// Поля, с которыми сравниваются колонки таблицы.
+pub(crate) async fn key_fields(
+    conn: &mut PgConnection,
+    access: &Access,
+    obj: &ObjectMeta,
+    keys: &[String],
+    used: &mut BTreeSet<(String, String)>,
+) -> Result<Vec<KeyField>, ApiError> {
+    if keys.len() > MAX_KEYS {
+        return Err(invalid(format!("a table takes at most {MAX_KEYS} columns"), "keys"));
+    }
+    let mut fields: Vec<KeyField> = Vec::with_capacity(keys.len());
+    for path in keys {
+        if fields.iter().any(|known| known.path == *path) {
+            return Err(invalid(format!("\"{path}\" is in the table twice"), "keys"));
+        }
+        let (object, field) = walk(conn, access, obj, path, used).await?;
+        let allowed = matches!(
+            field.field_type.as_str(),
+            "id" | "text" | "picklist" | "checkbox" | "integer" | "decimal" | "date" | "autonumber" | "lookup" | "masterdetail"
+        );
+        if !allowed {
+            return Err(invalid(format!("\"{path}\" cannot be a column of a table"), "keys"));
+        }
+        fields.push(KeyField { path: path.clone(), object, field });
+    }
+    Ok(fields)
+}
+
+/// Ошибки строк таблицы: все сразу, но не больше [`MAX_ROW_ERRORS`].
+#[derive(Default)]
+pub(crate) struct RowErrors(Vec<(usize, FieldError)>);
+
+impl RowErrors {
+    pub(crate) fn fail(&mut self, row: usize, message: String) {
+        let error = FieldError { message: format!("row {}: {message}", row + 1), field: Some("rows".into()), authored: false };
+        self.0.push((row, error));
+    }
+
+    pub(crate) fn finish<T>(self, rows: T) -> Result<T, ApiError> {
+        let mut errors = self.0;
         if errors.is_empty() {
             return Ok(rows);
         }
+        errors.sort_by_key(|(row, _)| *row);
+        let mut errors: Vec<FieldError> = errors.into_iter().map(|(_, error)| error).collect();
         let more = errors.len().saturating_sub(MAX_ROW_ERRORS);
         errors.truncate(MAX_ROW_ERRORS);
         if more > 0 {
@@ -574,17 +578,71 @@ impl RuleBody {
     }
 }
 
+/// Ключи строк — к виду, в котором их сравнит расчёт: по списку на колонку. Второе — строки, где есть неизвестный ключ.
+pub(crate) async fn key_columns(
+    conn: &mut PgConnection,
+    access: &Access,
+    fields: &[KeyField],
+    rows: &[&[Option<String>]],
+    held: &HashMap<String, HashSet<String>>,
+    errors: &mut RowErrors,
+) -> Result<(Vec<Vec<String>>, HashSet<usize>), ApiError> {
+    let mut unknown = HashSet::new();
+    let mut columns: Vec<Vec<String>> = Vec::with_capacity(fields.len());
+    for (index, key) in fields.iter().enumerate() {
+        let values: Vec<&str> =
+            rows.iter().map(|keys| keys.get(index).and_then(Option::as_deref).unwrap_or("").trim()).collect();
+        let known = key.known(conn, access, &values).await?;
+        let mut column = Vec::with_capacity(rows.len());
+        for (row, value) in values.iter().enumerate() {
+            let message = match known.get(*value) {
+                _ if value.is_empty() => {
+                    column.push(String::new());
+                    continue;
+                }
+                Some(Ok(key)) => {
+                    column.push(key.clone());
+                    continue;
+                }
+                // Уже в таблице: запись могли удалить или закрыть, а правило надо уметь сохранить.
+                None if held.get(&key.path).is_some_and(|keys| keys.contains(*value)) => {
+                    column.push(value.to_string());
+                    continue;
+                }
+                Some(Err(message)) => message.clone(),
+                None => format!("\"{value}\" is not a value of {}", key.path),
+            };
+            errors.fail(row, message);
+            unknown.insert(row);
+            column.push(String::new());
+        }
+        columns.push(column);
+    }
+    for (row, keys) in rows.iter().enumerate().filter(|(_, keys)| keys.len() > fields.len()) {
+        errors.fail(row, format!("the table has {} key columns, the row has {}", fields.len(), keys.len()));
+    }
+    Ok((columns, unknown))
+}
+
 /// Ключи, которые уже стоят в таблице правила, — по колонкам.
-async fn held_keys(conn: &mut PgConnection, id: Option<&str>) -> Result<HashMap<String, HashSet<String>>, ApiError> {
-    let found: Vec<(String, Vec<String>)> = sqlx::query_as(
+///
+/// `rules` — таблица правил, `keys` — выражение с путями колонок у правила `r`.
+pub(crate) async fn held_keys(
+    conn: &mut PgConnection,
+    rules: &str,
+    keys: &str,
+    id: Option<&str>,
+) -> Result<HashMap<String, HashSet<String>>, ApiError> {
+    let sql = format!(
         "SELECT k.path, array_agg(DISTINCT v.key)
-           FROM crm.price_rule r
-          CROSS JOIN LATERAL jsonb_array_elements_text(r.value -> 'keys') WITH ORDINALITY AS k (path, n)
-           JOIN crm.price_rule_row w ON w.rule_id = r.id
+           FROM crm.{rules} r
+          CROSS JOIN LATERAL jsonb_array_elements_text({keys}) WITH ORDINALITY AS k (path, n)
+           JOIN crm.{rules}_row w ON w.rule_id = r.id
           CROSS JOIN LATERAL (SELECT (ARRAY[w.key1, w.key2, w.key3, w.key4])[k.n]) AS v (key)
           WHERE r.id::text = $1 AND v.key <> ''
-          GROUP BY k.path",
-    )
+          GROUP BY k.path"
+    );
+    let found: Vec<(String, Vec<String>)> = sqlx::query_as(AssertSqlSafe(sql))
     .bind(id)
     .fetch_all(conn)
     .await?;
@@ -592,16 +650,16 @@ async fn held_keys(conn: &mut PgConnection, id: Option<&str>) -> Result<HashMap<
 }
 
 /// Поле, с которым сравнивается колонка таблицы.
-struct KeyField {
-    path: String,
-    object: String,
-    field: FieldMeta,
+pub(crate) struct KeyField {
+    pub(crate) path: String,
+    pub(crate) object: String,
+    pub(crate) field: FieldMeta,
 }
 
 impl KeyField {
     /// Чему равны присланные значения: сам ключ или почему его нет. Значения, которого здесь нет вовсе,
     /// у поля не бывает.
-    async fn known(
+    pub(crate) async fn known(
         &self,
         conn: &mut PgConnection,
         access: &Access,
@@ -804,7 +862,10 @@ pub async fn circular(conn: &mut PgConnection) -> Result<Option<String>, ApiErro
                   FROM crm.price_rule p JOIN crm.price_rule_field f ON f.rule_id = p.id GROUP BY p.id
                 UNION ALL
                 SELECT format('price procedure \"%s\"', p.label), array_agg(f.used_rel), array_agg(f.used_column)
-                  FROM crm.price_procedure p JOIN crm.price_procedure_field f ON f.procedure_id = p.id GROUP BY p.id) r
+                  FROM crm.price_procedure p JOIN crm.price_procedure_field f ON f.procedure_id = p.id GROUP BY p.id
+                UNION ALL
+                SELECT format('configuration rule \"%s\"', p.label), array_agg(f.used_rel), array_agg(f.used_column)
+                  FROM crm.config_rule p JOIN crm.config_rule_field f ON f.rule_id = p.id GROUP BY p.id) r
           WHERE EXISTS (SELECT 1 FROM crm.fields_behind(r.rels, r.columns) b JOIN pg_class c ON c.oid = b.used_rel
                           JOIN unnest($1::text[], $2::text[]) AS o (object, field)
                             ON o.object = c.relname AND o.field = b.used_column)
@@ -822,7 +883,7 @@ fn not_found(id: &str) -> ApiError {
 
 const RULE_JSON: &str = "jsonb_build_object(
     'id', r.id, 'label', r.label, 'position', r.position, 'active', r.is_active,
-    'valid_from', r.valid_from, 'valid_to', r.valid_to, 'condition', r.condition, 'effect', r.effect, 'base', r.base,
+    'valid_from', r.valid_from, 'valid_to', r.valid_to, 'condition', r.condition, 'counts', r.counts, 'effect', r.effect, 'base', r.base,
     'value', r.value, 'best_of', r.best_of, 'set', r.rule_set, 'last', r.is_last, 'last_modified_date', r.last_modified_date,
     'last_modified_by', (SELECT u.name FROM crm.app_user u WHERE u.id = r.last_modified_by_id),
     'row_count', (SELECT count(*) FROM crm.price_rule_row w WHERE w.rule_id = r.id))";
@@ -852,6 +913,7 @@ async fn read(conn: &mut PgConnection, access: &Access, id: Option<&str>) -> Res
             rule["locked"] = json!(hidden);
             if hidden {
                 rule["condition"] = Value::Null;
+                rule["counts"] = Value::Null;
                 rule["value"] = Value::Null;
             }
             rule
@@ -876,32 +938,19 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Js
     Ok(Json(json!({ "rules": read(&mut tx, &access, None).await? })))
 }
 
-/// `GET /api/price-rules/{id}/rows` — строки таблицы; у ключей-ссылок рядом имена записей. `by_id` — записи,
-/// которых по имени не найти: имя носит ещё одна или запись в корзине.
-pub async fn rows(
-    State(state): State<AppState>,
-    user: CurrentUser,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let mut tx = begin_as(&state.db, &user.id).await?;
-    require_manager(&mut tx, &user).await?;
-    let access = Access::load(&mut tx, &user).await?;
-    let rule = read_open(&mut tx, &access, &id).await?;
-    let keys: Vec<String> = serde_json::from_value(rule["value"]["keys"].clone()).unwrap_or_default();
-    let columns: Vec<String> = (1..=keys.len().min(MAX_KEYS)).map(|n| format!("w.key{n}")).collect();
-    let sql = format!(
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('keys', jsonb_build_array({}), 'from', w.quantity_from::text,
-                                                      'value', w.value::text)
-                                   ORDER BY w.key1, w.key2, w.key3, w.key4, w.quantity_from), '[]')
-           FROM crm.price_rule_row w WHERE w.rule_id::text = $1",
-        columns.join(", ")
-    );
-    let rows: Value = sqlx::query_scalar(AssertSqlSafe(sql)).bind(&id).fetch_one(&mut *tx).await?;
-    let obj = load_object(&mut tx, LINE_OBJECT).await?;
+/// Строки таблицы с именами записей, на которые ссылаются ключи `keys`. `by_id` — записи, которых по имени не найти: имя
+/// носит ещё одна или запись в корзине.
+pub(crate) async fn with_names(
+    conn: &mut PgConnection,
+    access: &Access,
+    obj: &ObjectMeta,
+    keys: &[String],
+    rows: Value,
+) -> Result<Value, ApiError> {
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     let mut by_id: BTreeSet<String> = BTreeSet::new();
     for (index, path) in keys.iter().enumerate() {
-        let (_, field) = walk(&mut tx, &access, &obj, path, &mut BTreeSet::new()).await?;
+        let (_, field) = walk(conn, access, obj, path, &mut BTreeSet::new()).await?;
         let Some(target) = field.references else { continue };
         let ids: BTreeSet<&str> = rows
             .as_array()
@@ -923,7 +972,7 @@ pub async fn rows(
         let found: Vec<(String, String, bool)> = sqlx::query_as(AssertSqlSafe(sql))
             .persistent(false)
             .bind(ids.into_iter().collect::<Vec<_>>())
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *conn)
             .await?;
         for (id, name, ambiguous) in found {
             if ambiguous {
@@ -932,7 +981,31 @@ pub async fn rows(
             names.insert(id, name);
         }
     }
-    Ok(Json(json!({ "rows": rows, "names": names, "by_id": by_id })))
+    Ok(json!({ "rows": rows, "names": names, "by_id": by_id }))
+}
+
+/// `GET /api/price-rules/{id}/rows` — строки таблицы ([`with_names`]).
+pub async fn rows(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    require_manager(&mut tx, &user).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let rule = read_open(&mut tx, &access, &id).await?;
+    let keys: Vec<String> = serde_json::from_value(rule["value"]["keys"].clone()).unwrap_or_default();
+    let columns: Vec<String> = (1..=keys.len().min(MAX_KEYS)).map(|n| format!("w.key{n}")).collect();
+    let sql = format!(
+        "SELECT coalesce(jsonb_agg(jsonb_build_object('keys', jsonb_build_array({}), 'from', w.quantity_from::text,
+                                                      'value', w.value::text)
+                                   ORDER BY w.key1, w.key2, w.key3, w.key4, w.quantity_from), '[]')
+           FROM crm.price_rule_row w WHERE w.rule_id::text = $1",
+        columns.join(", ")
+    );
+    let rows: Value = sqlx::query_scalar(AssertSqlSafe(sql)).bind(&id).fetch_one(&mut *tx).await?;
+    let obj = load_object(&mut tx, LINE_OBJECT).await?;
+    Ok(Json(with_names(&mut tx, &access, &obj, &keys, rows).await?))
 }
 
 /// Записывает правило; `id` нет — новое, в конец списка. Ответ — его Id. Перед ним — [`lock`].
@@ -983,15 +1056,15 @@ async fn save(
     let sql = match id {
         None => {
             "INSERT INTO crm.price_rule (label, is_active, valid_from, valid_to, condition, effect, base, value, best_of,
-                                         is_last, last_modified_by_id, rule_set, position)
-             VALUES ($1, $2, $3::date, $4::date, $5, $6, $7, $8, $9, $10, $11, $13,
+                                         is_last, last_modified_by_id, rule_set, counts, position)
+             VALUES ($1, $2, $3::date, $4::date, $5, $6, $7, $8, $9, $10, $11, $13, $14,
                      (SELECT coalesce(max(position), 0) + 1 FROM crm.price_rule))
              RETURNING id::text, $12::text"
         }
         Some(_) => {
             "UPDATE crm.price_rule
                 SET label = $1, is_active = $2, valid_from = $3::date, valid_to = $4::date, condition = $5, effect = $6,
-                    base = $7, value = $8, best_of = $9, is_last = $10, last_modified_by_id = $11, rule_set = $13,
+                    base = $7, value = $8, best_of = $9, is_last = $10, last_modified_by_id = $11, rule_set = $13, counts = $14,
                     last_modified_date = now()
               WHERE id::text = $12 RETURNING id::text, $12::text"
         }
@@ -1010,6 +1083,7 @@ async fn save(
         .bind(&user.id)
         .bind(id)
         .bind(&rule.set)
+        .bind(json!(body.counts))
         .fetch_one(&mut *conn)
         .await
         .map_err(|e| {

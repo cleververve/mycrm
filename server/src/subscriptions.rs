@@ -246,10 +246,13 @@ pub async fn quote(
     let mut given = quotes::PRICED_BY.to_vec();
     given.extend([bundles::PARENT, bundles::COMPONENT]);
     let options = Options { given: &given, expand: Expand::Nothing, ..own };
+    run.held_rules += 1;
     bundles::save_tree(&mut tx, &mut run, &line_object, &options, nodes).await.map_err(|(index, error)| {
         let name = index.and_then(|n| bought.get(n)).map_or("", |b| b.name.as_str());
         ApiError { message: format!("subscription {name}: {}", error.message), ..error }
     })?;
+    run.held_rules -= 1;
+    quotes::rule(&mut tx, &mut run, &quote).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": quote, "opportunity_id": deal }))))
 }

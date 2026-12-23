@@ -18573,3 +18573,381 @@ async fn a_bundle_is_sold_without_rights_to_its_catalog(db: PgPool) {
     let lines = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
     assert_eq!(tree(&u, &lines).await[3..], ["Station 4.0 x 1000.0 = 4000.0", "- Keyboard 4.0 x 0.0 = 0.0", "- Support 4.0 x 100.0 = 400.0"]);
 }
+
+// ---------------------------------------------------------------------------
+// Правила состава (MC-36, docs/config-rules.md)
+// ---------------------------------------------------------------------------
+
+fn config_rule(label: &str, scope: &str, action: Value, extra: Value) -> Value {
+    let mut rule = json!({ "label": label, "active": true, "scope": scope, "action": action });
+    rule.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    rule
+}
+
+async fn add_config_rule(u: &Users, label: &str, scope: &str, action: Value, extra: Value) -> String {
+    let rule = u.ok("root", "POST", "config-rules", Some(config_rule(label, scope, action, extra))).await;
+    rule["id"].as_str().unwrap().to_string()
+}
+
+/// Условие «строка об этом продукте».
+fn of_product(product: &str) -> Value {
+    json!({ "condition": { "conditions": [{ "field": "product_id", "op": "eq", "value": product }] } })
+}
+
+/// Сообщения правил: «уровень текст», у строки — с её продуктом.
+fn said(answer: &Value) -> Vec<String> {
+    let mut said: Vec<String> = answer["rules"]["messages"].as_array().unwrap_or_else(|| panic!("no rules: {answer}")).iter()
+        .map(|m| format!("{}{} {}", m["level"].as_str().unwrap(), if m["line_id"].is_null() { "" } else { " @line" }, m["text"].as_str().unwrap()))
+        .collect();
+    said.sort();
+    said
+}
+
+async fn read_lines(u: &Users, quote: &str) -> Value {
+    u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await
+}
+
+/// Требуемый продукт встаёт сам, растёт за условием, уходит вместе с ним — и остаётся, если его правил человек.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_adds_what_a_line_needs(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let need = json!({ "kind": "require", "product_id": s.products["Dock"], "per": "unit", "must": true });
+    let rule = add_config_rule(&u, "Dock for a screen", "line", need, of_product(&s.products["M24"])).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let calculate = async |body: Value| u.ok("root", "POST", &path, Some(body)).await;
+
+    // Примерка показывает строку, но ничего не оставляет.
+    let tried = calculate(json!({ "lines": [s.line("M24", 2)], "preview": true })).await;
+    assert_eq!(tree(&u, &tried).await, ["M24 2.0 x 200.0 = 400.0", "Dock 2.0 x 80.0 = 160.0"]);
+    assert_eq!(read_lines(&u, &quote).await["lines"], json!([]));
+
+    let made = calculate(json!({ "lines": [s.line("M24", 2)] })).await;
+    assert_eq!(tree(&u, &made).await, ["M24 2.0 x 200.0 = 400.0", "Dock 2.0 x 80.0 = 160.0"]);
+    assert_eq!((&made["quote"]["total"], said(&made)), (&json!(560.0), vec![]));
+    let (screen, dock) = (made["lines"][0]["id"].clone(), made["lines"][1]["id"].as_str().unwrap().to_string());
+    assert_eq!(made["rules"]["added"], json!({ &dock: "Dock for a screen" }));
+
+    // Количество идёт за строкой, и в обход расчёта тоже.
+    u.ok("root", "PATCH", &format!("records/quote_line/{}", screen.as_str().unwrap()), Some(json!({ "quantity": 5 }))).await;
+    assert_eq!(tree(&u, &read_lines(&u, &quote).await).await[1], "Dock 5.0 x 80.0 = 400.0");
+    // Своя такая же строка покрывает часть.
+    let own = calculate(json!({ "lines": [s.line("Dock", 3)] })).await;
+    assert_eq!(tree(&u, &own).await[1..], ["Dock 2.0 x 80.0 = 160.0", "Dock 3.0 x 80.0 = 240.0"]);
+    let third = own["lines"][2]["id"].clone();
+    // Условие снято — нетронутая уходит, своя остаётся.
+    let bare = calculate(json!({ "delete": [screen] })).await;
+    assert_eq!(tree(&u, &bare).await, ["Dock 3.0 x 80.0 = 240.0"]);
+    calculate(json!({ "delete": [third] })).await;
+
+    // Удалённую вручную не возвращает: ошибка, и квоту не отправить.
+    let again = calculate(json!({ "lines": [s.line("M24", 1)] })).await;
+    let dock = line_of(&again, &s.entries["Dock"])["id"].clone();
+    let without = calculate(json!({ "delete": [dock] })).await;
+    assert_eq!((tree(&u, &without).await.len(), said(&without)), (1, vec!["error @line \"Dock\" is required".to_string()]));
+    assert_eq!((&without["lines"][0]["rule_error"], &without["quote"]["configuration_problems"]), (&json!("\"Dock\" is required"), &json!(1)));
+    u.refused("root", "POST", &path, Some(json!({ "quote": { "status": "Sent" } })), "validation_failed").await;
+    // Подсказка говорит, чем её исполнить.
+    let add = &without["rules"]["messages"][0]["add"];
+    assert_eq!([&add["pricebook_entry_id"], &add["quantity"], &add["parent"]], [&json!(s.entries["Dock"]), &json!("1"), &Value::Null]);
+    let body = json!({ "lines": [{ "pricebook_entry_id": add["pricebook_entry_id"], "quantity": add["quantity"] }] });
+    let agreed = calculate(body).await;
+    assert_eq!((said(&agreed), &agreed["quote"]["configuration_problems"]), (vec![], &json!(0)));
+    // Условие сработало заново — встаёт снова.
+    let ids: Vec<Value> = agreed["lines"].as_array().unwrap().iter().map(|l| l["id"].clone()).collect();
+    assert_eq!(calculate(json!({ "delete": ids })).await["lines"], json!([]));
+    let anew = calculate(json!({ "lines": [s.line("M24", 1)] })).await;
+    let (screen, dock) = (line_of(&anew, &s.entries["M24"])["id"].clone(), line_of(&anew, &s.entries["Dock"])["id"].clone());
+
+    // Копия помнит, чья это строка; сама она дословна.
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let copied = read_lines(&u, &copy).await;
+    assert_eq!(copied["rules"]["added"], json!({ line_of(&copied, &s.entries["Dock"])["id"].as_str().unwrap(): "Dock for a screen" }));
+    let gone = json!({ "delete": [line_of(&copied, &s.entries["M24"])["id"]] });
+    assert_eq!(u.ok("root", "POST", &format!("quotes/{copy}/calculate"), Some(gone)).await["lines"], json!([]));
+
+    // Тронутая человеком остаётся с пояснением, а правило её больше не меняет.
+    calculate(json!({ "lines": [{ "id": dock, "discount_percent": 10 }] })).await;
+    let kept = calculate(json!({ "delete": [screen] })).await;
+    assert_eq!(tree(&u, &kept).await, ["Dock 1.0 x 72.0 = 72.0"]);
+    assert_eq!(said(&kept), ["warning @line the rule \"Dock for a screen\" no longer needs this line; it was changed by hand, so it stays"]);
+    assert_eq!(kept["quote"]["configuration_problems"], json!(0));
+
+    // Правило удалили — и помнить нечего; продукт, который оно называло, можно удалять снова.
+    let dock = format!("records/product/{}", s.products["Dock"]);
+    u.refused("root", "DELETE", &dock, None, "validation_failed").await;
+    u.ok("root", "DELETE", &format!("config-rules/{rule}"), None).await;
+    let plain = calculate(json!({ "lines": [s.line("M27", 1)] })).await;
+    assert_eq!((said(&plain), &plain["rules"]["added"]), (vec![], &json!({})));
+}
+
+/// Правило ставит компонент в тот бандл, где стоит строка, а двум правилам хватает одной строки.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_adds_a_component_to_its_bundle(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let need = |quantity: i32| json!({ "kind": "require", "product_id": s.products["M27"], "place": "bundle", "quantity": quantity });
+    let count = json!([{ "within": "bundle", "condition": { "conditions": [{ "field": "product_id.name", "op": "eq", "value": "Dock" }] }, "op": "gte", "value": 1 }]);
+    let mut docked = of_product(&s.products["Station"]);
+    docked["counts"] = count;
+    add_config_rule(&u, "Dock wants a screen", "line", need(1), docked).await;
+    add_config_rule(&u, "Support wants two", "line", need(2), of_product(&s.products["Support"])).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let calculate = async |body: Value| u.ok("root", "POST", &path, Some(body)).await;
+    let made = calculate(json!({ "lines": [s.line("Station", 3), s.line("M27", 1)] })).await;
+    let wanted = [
+        "Station 3.0 x 1000.0 = 3000.0", "- Keyboard 3.0 x 0.0 = 0.0", "- Support 3.0 x 100.0 = 300.0", "- M27 6.0 x 300.0 = 1800.0",
+        "M27 1.0 x 300.0 = 300.0",
+    ];
+    assert_eq!(tree(&u, &made).await, wanted);
+    // Второму правилу хватает тех же двух.
+    let id = made["lines"][0]["id"].as_str().unwrap();
+    let docked = calculate(json!({ "lines": [s.part(id, "Dock")] })).await;
+    assert_eq!(docked["lines"].as_array().unwrap().len(), 6);
+    // Одно условие снято — осталось одно требование.
+    let support = line_of(&docked, &s.entries["Support"])["id"].clone();
+    let less = calculate(json!({ "delete": [support] })).await;
+    assert_eq!(tree(&u, &less).await[2], "- M27 3.0 x 300.0 = 900.0");
+    let dock = line_of(&less, &s.entries["Dock"])["id"].clone();
+    let none = calculate(json!({ "delete": [dock] })).await;
+    assert_eq!(tree(&u, &none).await, ["Station 3.0 x 1000.0 = 3000.0", "- Keyboard 3.0 x 0.0 = 0.0", "M27 1.0 x 300.0 = 300.0"]);
+}
+
+/// Запрет: ошибка у строки либо продукт убран; недоступное названо редактору. Поле шапки запускает правила.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_forbids_products(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let account = u.ok("root", "GET", &format!("records/opportunity/{}", s.deal), None).await["account_id"].as_str().unwrap().to_string();
+    u.ok("root", "PATCH", &format!("records/account/{account}"), Some(json!({ "industry": "Energy" }))).await;
+    let noted = json!({ "condition": { "conditions": [{ "field": "description", "op": "eq", "value": "CA" }] } });
+    let ban = json!({ "kind": "forbid", "products": [s.products["Dock"]] });
+    add_config_rule(&u, "No docks in CA", "quote", ban, noted).await;
+    let mut few = of_product(&s.products["M24"]);
+    few["counts"] = json!([{ "within": "quote", "condition": { "conditions": [{ "field": "product_id", "op": "eq", "value": s.products["Keyboard"] }] }, "sum": "quantity", "op": "lt", "value": { "field": "quantity" } }]);
+    few["message"] = json!("a screen needs a keyboard");
+    let remove = json!({ "kind": "forbid", "remove": true });
+    add_config_rule(&u, "Screen without a keyboard", "line", remove, few).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let calculate = async |body: Value| u.ok("root", "POST", &path, Some(body)).await;
+
+    calculate(json!({ "lines": [s.line("Dock", 1)] })).await;
+    let banned = calculate(json!({ "quote": { "description": "CA" } })).await;
+    assert_eq!(said(&banned), ["error @line \"Dock\" cannot be sold in this quote"]);
+    assert_eq!((&banned["rules"]["unavailable"]["products"], &banned["quote"]["configuration_problems"]), (&json!([s.products["Dock"]]), &json!(1)));
+    let free = calculate(json!({ "quote": { "description": "NY" } })).await;
+    assert_eq!((said(&free), &free["rules"]["unavailable"]["products"], &free["lines"][0]["rule_error"]), (vec![], &json!([]), &Value::Null));
+
+    // Убирает сам и говорит об этом; клавиатур хватает — экран остаётся.
+    let removed = calculate(json!({ "lines": [s.line("M24", 2), s.line("Keyboard", 1)] })).await;
+    assert_eq!(tree(&u, &removed).await, ["Dock 1.0 x 80.0 = 80.0", "Keyboard 1.0 x 50.0 = 50.0"]);
+    assert_eq!(said(&removed), ["warning \"M24\" was removed: a screen needs a keyboard"]);
+    let both = calculate(json!({ "lines": [s.line("M24", 1)] })).await;
+    assert_eq!((both["lines"].as_array().unwrap().len(), said(&both)), (3, vec![]));
+    // Отдельной записью такую строку не создать: сохранять было бы нечего.
+    let mut lone = s.line("M24", 9);
+    lone["quote_id"] = json!(quote);
+    let (_, answer) = u.call("root", "POST", "records/quote_line", Some(lone)).await;
+    assert_eq!((error_code(&answer), &answer["error"]["message"]), ("validation_failed".into(), &json!("\"M24\" was removed: a screen needs a keyboard")));
+    assert_eq!(read_lines(&u, &quote).await["lines"].as_array().unwrap().len(), 3);
+}
+
+/// Значения атрибутов: ограничить, скрыть, поставить, предложить, сверить с таблицей.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn rules_work_with_attributes(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let class = u.ok("root", "GET", &format!("records/product/{}", s.products["M24"]), None).await["product_class_id"].clone();
+    for (order, (code, kind, options, extra)) in [
+        ("color", "List", "Red\nBlue\nGreen", json!({ "is_required": true })), ("size", "List", "24\n27\n32", json!({ "is_required": true })),
+        ("region", "Text", "", json!({ "is_read_only": true })), ("ports", "Number", "", json!({})),
+    ].into_iter().enumerate() {
+        let body = json!({ "name": code.to_uppercase(), "code": code, "type": kind, "options": options });
+        let attribute = u.create("root", "attribute", body).await;
+        let mut link = json!({ "product_class_id": class, "attribute_id": attribute, "sort_order": order + 1 });
+        link.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        u.create("root", "class_attribute", link).await;
+    }
+    let red = json!({ "condition": { "conditions": [{ "field": "attr.color", "op": "eq", "value": "Red" }] } });
+    add_config_rule(&u, "No green", "line", json!({ "kind": "limit", "attribute": "attr.color", "values": ["Green"], "except": true }), json!({})).await;
+    add_config_rule(&u, "Red has one size", "line", json!({ "kind": "hide", "attribute": "attr.size" }), red.clone()).await;
+    let table = json!({ "kind": "allow", "keys": ["product_id", "attr.color", "attr.size"] });
+    add_config_rule(&u, "What goes together", "line", table, json!({ "rows": [
+        { "keys": ["M24", "blue", "24"] }, { "keys": ["M24", "Blue", "27"] }, { "keys": ["M24", "Red", ""] }, { "keys": ["M27", "", ""] },
+    ] })).await;
+    let region = json!({ "kind": "path", "path": "quote_id.account_id.name" });
+    add_config_rule(&u, "Region of the account", "line", json!({ "kind": "set", "field": "attr.region", "value": region }), json!({})).await;
+    let ports = json!({ "kind": "table", "keys": ["attr.color"] });
+    let ports = json!({ "kind": "set", "field": "attr.ports", "value": ports, "suggest": true });
+    add_config_rule(&u, "Usual ports", "line", ports, json!({ "rows": [{ "keys": [""], "value": "2" }, { "keys": ["Red"], "value": "4" }] })).await;
+    let formula = json!({ "kind": "set", "field": "quantity", "value": { "kind": "formula", "expression": "attr.ports * 2" } });
+    add_config_rule(&u, "Two per port", "line", formula, json!({ "condition": { "conditions": [{ "field": "attr.ports", "op": "gt", "value": 9 }] } })).await;
+
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let calculate = async |body: Value| u.ok("root", "POST", &path, Some(body)).await;
+    let made = calculate(json!({ "lines": [s.line("M24", 1)] })).await;
+    let id = made["lines"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(made["lines"][0]["attributes"], json!({ "region": "Acme", "ports": 2 }));
+    assert_eq!(made["rules"]["choices"][&id], json!({ "color": ["Red", "Blue"] }));
+    assert_eq!((said(&made), &made["lines"][0]["configuration_error"]), (vec![], &json!("Enter COLOR, SIZE")));
+    let set = async |attributes: Value| calculate(json!({ "lines": [{ "id": id, "attributes": attributes }] })).await;
+    // Выбрали синий — остались его размеры; несовместимое — ошибка.
+    let blue = set(json!({ "color": "Blue" })).await;
+    assert_eq!(blue["rules"]["choices"][&id], json!({ "color": ["Red", "Blue"], "size": ["24", "27"] }));
+    let wrong = set(json!({ "size": "32" })).await;
+    assert_eq!(said(&wrong), ["error @line this combination is not possible: COLOR, SIZE"]);
+    let green = set(json!({ "color": "Green", "size": null })).await;
+    assert_eq!(said(&green), ["error @line COLOR has a value that is not available here", "error @line this combination is not possible: COLOR, SIZE"]);
+    // Скрытое пусто и не спрашивается; предложенное один раз не навязывается, поставленное — возвращается.
+    let red = set(json!({ "color": "Red", "size": "24", "ports": null })).await;
+    assert_eq!(red["lines"][0]["attributes"], json!({ "color": "Red", "region": "Acme" }));
+    assert_eq!((&red["rules"]["hidden"][&id], &red["quote"]["configuration_problems"], said(&red)), (&json!(["size"]), &json!(0), vec![]));
+    let shown = set(json!({ "color": "Blue" })).await;
+    assert_eq!((&shown["rules"]["hidden"], &shown["lines"][0]["configuration_error"]), (&json!({}), &json!("Enter SIZE")));
+    // Формула о количестве.
+    let many = set(json!({ "ports": 12, "size": "24" })).await;
+    assert_eq!((prices(&many), &many["quote"]["total"]), (vec!["24.0 x 200.0 = 4800.0".to_string()], &json!(4800.0)));
+    let kept = calculate(json!({ "lines": [{ "id": id, "quantity": 3 }] })).await;
+    assert_eq!(kept["lines"][0]["quantity"], json!(24.0));
+
+    // Значение, на которое ссылается правило, не убрать; атрибут — тоже.
+    let find = async |code: &str| {
+        let list = u.ok("root", "GET", "records/attribute", None).await;
+        list["records"].as_array().unwrap().iter().find(|a| a["code"] == code).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let color = format!("records/attribute/{}", find("color").await);
+    u.refused("root", "PATCH", &color, Some(json!({ "options": "Red\nBlue" })), "validation_failed").await;
+    u.ok("root", "PATCH", &color, Some(json!({ "options": "Red\nBlue\nGreen\nBlack" }))).await;
+    u.refused("root", "DELETE", &format!("records/attribute/{}", find("ports").await), None, "validation_failed").await;
+}
+
+/// Спорящие правила: запрос сохраняется, их правки — нет, а квота называет обоих. Сломанное правило остальным не мешает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn rules_that_disagree_are_named(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let at = |n: i32| json!({ "condition": { "conditions": [{ "field": "quantity", "op": "eq", "value": n }] } });
+    let to = |n: i32| json!({ "kind": "set", "field": "quantity", "value": { "kind": "value", "value": n } });
+    let first = add_config_rule(&u, "One to two", "line", to(2), at(1)).await;
+    add_config_rule(&u, "Two to one", "line", to(1), at(2)).await;
+    let half = json!({ "kind": "set", "field": "quantity", "value": { "kind": "formula", "expression": "10 / (quantity - 5)" } });
+    add_config_rule(&u, "Broken", "line", half, at(5)).await;
+    add_config_rule(&u, "Hello", "quote", json!({ "kind": "message", "level": "info" }), json!({ "message": "Read the manual" })).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let calculate = async |body: Value| u.ok("root", "POST", &path, Some(body)).await;
+    let made = calculate(json!({ "lines": [s.line("M24", 1)] })).await;
+    assert_eq!(prices(&made), ["1.0 x 200.0 = 200.0"]);
+    let error = "the rules \"One to two\", \"Two to one\" contradict each other, so their changes were not made";
+    assert_eq!((said(&made), &made["quote"]["rule_error"]), (vec![format!("error {error}"), "info Read the manual".into()], &json!(error)));
+    u.refused("root", "POST", &path, Some(json!({ "quote": { "status": "Sent" } })), "validation_failed").await;
+    // Одно выключили — спора нет.
+    let id = made["lines"][0]["id"].clone();
+    u.ok("root", "PUT", &format!("config-rules/{first}"), Some(config_rule("One to two", "line", to(2), json!({ "active": false })))).await;
+    let calm = calculate(json!({ "lines": [{ "id": id, "quantity": 2 }] })).await;
+    assert_eq!((prices(&calm), &calm["quote"]["rule_error"]), (vec!["1.0 x 200.0 = 200.0".to_string()], &Value::Null));
+    let broken = calculate(json!({ "lines": [{ "id": id, "quantity": 5 }] })).await;
+    assert_eq!(prices(&broken), ["5.0 x 200.0 = 1000.0"]);
+    // Условие о составе есть и у правил цены.
+    let count = json!({ "counts": [{ "within": "quote", "op": "gte", "value": 2 }] });
+    add_price_rule(&u, "Two lines", count).await;
+    let two = calculate(json!({ "lines": [s.line("M27", 7)] })).await;
+    assert_eq!(prices(&two), ["5.0 x 180.0 = 900.0", "7.0 x 270.0 = 1890.0"]);
+    let one = calculate(json!({ "delete": [two["lines"][1]["id"]] })).await;
+    assert_eq!(prices(&one), ["5.0 x 200.0 = 1000.0"]);
+}
+
+/// Проданное правила не трогают; шапка замороженной квоты не меняет её строк; ведёт правила администратор.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn rules_leave_what_is_sold(db: PgPool) {
+    let u = Users::new(&db, &["root", "seller"]).await;
+    let s = station(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let mut line = s.line("Support", 1);
+    line["start_date"] = json!("2027-01-01");
+    accept_with(&u, &quote, json!([line])).await;
+    let note = json!({ "condition": { "conditions": [{ "field": "quote_id.description", "op": "eq", "value": "big" }] } });
+    let ten = json!({ "kind": "set", "field": "quantity", "value": { "kind": "value", "value": "10" } });
+    add_config_rule(&u, "Ten of all", "line", ten, note).await;
+    add_config_rule(&u, "No support", "line", json!({ "kind": "forbid" }), of_product(&s.products["Support"])).await;
+    // Принятая квота и строки о подписке — как были.
+    let subscription = subscription_with(&u, "status", &json!("Active")).await["id"].as_str().unwrap().to_string();
+    let (change, _) = about(&u, &subscription, "change", json!("2027-03-01")).await;
+    let path = format!("quotes/{change}/calculate");
+    let kept = u.ok("root", "POST", &path, Some(json!({ "quote": { "description": "big" }, "lines": [s.line("M24", 1)] }))).await;
+    assert_eq!(said(&kept), Vec::<String>::new());
+    let quantities: Vec<&Value> = kept["lines"].as_array().unwrap().iter().map(|l| &l["quantity"]).collect();
+    assert_eq!(quantities, [&json!(1.0), &json!(10.0)]);
+
+    // Квоту отправили: правка шапки, от которой сменились бы строки, отклонена целиком.
+    let sent = new_quote(&u, &s.deal, false).await;
+    let path = format!("quotes/{sent}/calculate");
+    u.ok("root", "POST", &path, Some(json!({ "lines": [s.line("M24", 1)], "quote": { "status": "Sent" } }))).await;
+    let (_, answer) = u.call("root", "PATCH", &format!("records/quote/{sent}"), Some(json!({ "description": "big" }))).await;
+    assert_eq!(error_code(&answer), "validation_failed", "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap().starts_with("the change makes the rule \"Ten of all\" change the lines"), "{answer}");
+    let same = u.ok("root", "GET", &format!("records/quote/{sent}"), None).await;
+    assert_eq!((&same["description"], &same["rule_error"]), (&Value::Null, &Value::Null));
+
+    u.refused("seller", "GET", "config-rules", None, "forbidden").await;
+    u.refused("seller", "POST", "config-rules", Some(config_rule("X", "quote", json!({ "kind": "message", "level": "info" }), json!({ "message": "x" }))), "forbidden").await;
+}
+
+/// Негодное правило отклоняется при сохранении; порядок и таблица — как у правил цены.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_wrong_configuration_rule_is_refused(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let color = u.create("root", "attribute", json!({ "name": "Color", "code": "color", "type": "List", "options": "Red\nBlue" })).await;
+    let dock = json!(s.products["Dock"]);
+    let count = |extra: Value| {
+        let mut count = json!({ "within": "quote", "op": "gte", "value": 1 });
+        count.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({ "counts": [count] })
+    };
+    let hello = || json!({ "kind": "message", "level": "info" });
+    for (scope, action, extra, field) in [
+        ("line", hello(), json!({}), "message"),
+        ("line", json!({ "kind": "require", "product_id": color }), json!({}), "product_id"),
+        ("line", json!({ "kind": "require", "product_id": dock, "quantity": 0 }), json!({}), "quantity"),
+        ("quote", json!({ "kind": "require", "product_id": dock, "per": "unit" }), json!({}), "action"),
+        ("quote", json!({ "kind": "forbid" }), json!({}), "products"),
+        ("quote", json!({ "kind": "hide", "attribute": "attr.color" }), json!({}), "scope"),
+        ("line", json!({ "kind": "limit", "attribute": "attr.color", "values": ["Pink"] }), json!({}), "values"),
+        ("line", json!({ "kind": "limit", "attribute": "quantity", "values": ["1"] }), json!({}), "attribute"),
+        ("line", json!({ "kind": "set", "field": "discount_percent", "value": { "kind": "value", "value": 5 } }), json!({}), "field"),
+        ("line", json!({ "kind": "set", "field": "quantity", "value": { "kind": "value", "value": -5 } }), json!({}), "value"),
+        ("line", json!({ "kind": "set", "field": "quantity", "suggest": true, "value": { "kind": "value", "value": 5 } }), json!({}), "suggest"),
+        ("line", json!({ "kind": "allow", "keys": ["attr.color"] }), json!({ "rows": [{ "keys": ["Pink"] }] }), "rows"),
+        ("line", json!({ "kind": "allow", "keys": ["attr.color"] }), json!({ "rows": [{ "keys": ["Red"], "value": 1 }] }), "rows"),
+        ("line", json!({ "kind": "allow", "keys": [] }), json!({}), "keys"),
+        ("quote", hello(), json!({ "message": "x", "counts": [{ "within": "parts", "op": "eq", "value": 1 }] }), "counts"),
+        ("quote", hello(), { let mut c = count(json!({ "sum": "product_id" })); c["message"] = json!("x"); c }, "counts"),
+    ] {
+        let named = u.refused("root", "POST", "config-rules", Some(config_rule("Wrong", scope, action.clone(), extra)), "validation_failed").await;
+        assert_eq!(named, json!(field), "{action}");
+    }
+    // Цену и итог самих правил правило не читает.
+    for path in ["unit_price", "rule_error", "problem_count", "quote_id.total"] {
+        let extra = json!({ "message": "x", "condition": { "conditions": [{ "field": path, "op": "not_empty" }] } });
+        u.refused("root", "POST", "config-rules", Some(config_rule("Wrong", "line", hello(), extra)), "circular_rule").await;
+    }
+    let table = json!({ "kind": "allow", "keys": ["product_id", "attr.color"] });
+    let made = u.ok("root", "POST", "config-rules", Some(config_rule("Pairs", "line", table, json!({ "rows": [{ "keys": ["dock", "red"] }] })))).await;
+    let id = made["id"].as_str().unwrap();
+    assert_eq!((&made["row_count"], &made["position"]), (&json!(1), &json!(1)));
+    let rows = u.ok("root", "GET", &format!("config-rules/{id}/rows"), None).await;
+    assert_eq!((&rows["rows"][0]["keys"], &rows["names"]), (&json!([dock, "Red"]), &json!({ &s.products["Dock"]: "Dock" })));
+    let swapped = config_rule("Pairs", "line", json!({ "kind": "allow", "keys": ["attr.color"] }), json!({}));
+    assert_eq!(u.refused("root", "PUT", &format!("config-rules/{id}"), Some(swapped), "validation_failed").await, json!("rows"));
+    u.refused("root", "POST", "config-rules", Some(config_rule("pairs", "quote", hello(), json!({ "message": "x" }))), "duplicate_value").await;
+    let second = add_config_rule(&u, "Need", "quote", json!({ "kind": "require", "product_id": dock }), json!({})).await;
+    u.refused("root", "PUT", "config-rules/order", Some(json!({ "ids": [second] })), "rules_changed").await;
+    let list = u.ok("root", "PUT", "config-rules/order", Some(json!({ "ids": [second, id] }))).await;
+    let labels: Vec<&str> = list["rules"].as_array().unwrap().iter().map(|r| r["label"].as_str().unwrap()).collect();
+    assert_eq!((labels, &list["rules"][0]["names"]), (vec!["Need", "Pairs"], &json!({ &s.products["Dock"]: "Dock" })));
+}

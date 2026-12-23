@@ -17,6 +17,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection};
 
+use crate::counts::{Count, Tallies};
 use crate::error::ApiError;
 use crate::filter::Filter;
 use crate::formula;
@@ -36,6 +37,8 @@ pub struct Rule {
     pub id: String,
     pub label: String,
     pub condition: Filter,
+    /// Условия о составе документа: нужны все.
+    pub counts: Vec<Count>,
     pub effect: Effect,
     /// От чего считается процент.
     pub base: Base,
@@ -170,6 +173,9 @@ pub async fn applicable(
         for path in rule.condition.fields() {
             source.connect(conn, path).await.map_err(|e| rule.blame(e))?;
         }
+        for path in rule.counts.iter().flat_map(Count::fields) {
+            source.connect(conn, path).await.map_err(|e| rule.blame(e))?;
+        }
         if let RuleValue::Table(table) = &rule.value {
             for path in &table.keys {
                 source.connect(conn, path).await.map_err(|e| rule.blame(e))?;
@@ -179,8 +185,11 @@ pub async fn applicable(
     let mut binds = vec![lines.to_string()];
     let mut parts = Vec::with_capacity(rules.len());
     let mut totals = Vec::new();
+    let mut tallies = Tallies::new("t.\"$document\"", "true");
     for (index, rule) in rules.iter().enumerate() {
         let condition = rule.condition.to_sql(&source, time_zone, &mut binds).map_err(|e| rule.blame(e))?;
+        let counted = tallies.all(&rule.counts, &source, &source, "t.\"$document\"", time_zone, &mut binds).map_err(|e| rule.blame(e))?;
+        let condition = format!("({condition} AND {counted})");
         let value = match &rule.value {
             RuleValue::Constant(_) => "'true'::jsonb".to_string(),
             RuleValue::Formula(expression) => {
@@ -202,7 +211,7 @@ pub async fn applicable(
         parts.push(format!("CASE WHEN coalesce({condition}, false) THEN {value} END"));
     }
     let LineFields { document, product, quantity, amount, months } = fields;
-    let from = source.from_sql();
+    let from = format!("{}{}", source.from_sql(), tallies.joins());
     let (total, joined) = if totals.is_empty() {
         (String::new(), String::new())
     } else {
@@ -220,11 +229,12 @@ pub async fn applicable(
                   SELECT g.*, {document} AS \"$document\", ({quantity})::numeric AS \"$quantity\",
                          ({amount})::numeric AS \"$amount\", ({months})::numeric AS \"$months\",
                          {} AS \"$product_quantity\", {} AS \"$product_amount\"
-                    FROM given g){total}
+                    FROM given g){}{total}
          SELECT t.\"$n\", ARRAY[{}]::text[] FROM {from}{joined} ORDER BY t.\"$n\"",
         source::unsaved_rows(conn, obj).await?,
         of_product(quantity),
         of_product(amount),
+        tallies.with(),
         parts.join(", "),
     );
     let mut query = sqlx::query_as::<_, (i64, Vec<Option<String>>)>(AssertSqlSafe(sql)).persistent(false);
@@ -515,6 +525,7 @@ mod tests {
             id: label.into(),
             label: label.into(),
             condition: Filter::conditions_from_json(serde_json::json!({ "conditions": [] })).unwrap(),
+            counts: Vec::new(),
             effect,
             base: Base::Current,
             value: RuleValue::Constant(d("0")),

@@ -26,7 +26,7 @@ use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
-use crate::{AppState, approvals, begin_as, bundles, quotes, views};
+use crate::{AppState, approvals, begin_as, bundles, configurator, quotes, views};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
@@ -393,6 +393,9 @@ pub async fn undelete_record(
     {
         // Бандл, пока компонент лежал в корзине, мог измениться.
         let mut refused = bundles::settle(conn, &[quote.to_string()], &[]).await?.refused;
+        if refused.is_empty() {
+            refused = configurator::settle(conn, run, &[quote.to_string()], false, &[id]).await?;
+        }
         // Вернувшаяся строка снова в счёт порогов — и у неё, и у остальных.
         refused.extend(quotes::settle(conn, run, &[quote.to_string()], &[], false).await?);
         if let Some(error) = refused.into_values().next() {

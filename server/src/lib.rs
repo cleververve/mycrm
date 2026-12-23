@@ -14,6 +14,9 @@ pub mod auth;
 pub mod batch;
 pub mod bundles;
 pub mod condition_logic;
+pub mod config_rules;
+pub mod configurator;
+pub mod counts;
 pub mod error;
 pub mod groups;
 pub mod filter;
@@ -136,6 +139,10 @@ pub fn app(state: AppState) -> Router {
         .route("/api/products/{id}/attributes", get(attributes::of_product))
         .route("/api/products/{id}/bundle", get(bundles::of_product))
         .route("/api/bundle-components/{id}/attributes", get(attributes::of_component))
+        .route("/api/config-rules", get(config_rules::list).post(config_rules::create).layer(price_table()))
+        .route("/api/config-rules/order", put(config_rules::reorder))
+        .route("/api/config-rules/{id}", put(config_rules::replace).delete(config_rules::delete).layer(price_table()))
+        .route("/api/config-rules/{id}/rows", get(config_rules::rows))
         .route("/api/price-rules", get(price_rules::list).post(price_rules::create).layer(price_table()))
         .route("/api/price-rules/order", put(price_rules::reorder))
         .route("/api/price-rules/try", post(price_rules::try_out).layer(price_table()))
