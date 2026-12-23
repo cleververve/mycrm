@@ -50,7 +50,7 @@ group('conditions of a validation rule', () => {
   });
 
   it('adds “changed” to fields of the record, not to related ones', () => {
-    expect(ops(byName(RECORD_FIELD))).toEqual(['new', 'existing']);
+    expect(ops(byName(RECORD_FIELD))).toEqual(['new', 'existing', 'deleted']);
     expect(ops(byName('stage'))).toEqual(['eq', 'ne', 'in', 'not_in', 'empty', 'not_empty', 'changed', 'unchanged']);
     expect(ops(byName('account_id.type'))).not.toContain('changed');
     // У Id условий нет вовсе: редактор его не предложил бы.

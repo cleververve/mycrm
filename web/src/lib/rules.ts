@@ -39,6 +39,7 @@ export const RECORD_META: FieldMeta = {
 const RECORD_OPERATORS: FilterOperator[] = [
   { op: 'new', label: 'is being created', input: 'none' },
   { op: 'existing', label: 'is being edited', input: 'none' },
+  { op: 'deleted', label: 'is being deleted', input: 'none' },
 ];
 
 const CHANGE_OPERATORS: FilterOperator[] = [

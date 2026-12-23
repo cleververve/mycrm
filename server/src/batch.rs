@@ -633,7 +633,7 @@ impl Attempt<'_, '_> {
         items: Vec<Item>,
     ) -> Result<Vec<(Item, String)>, Halt> {
         let conversion = self.options.conversion;
-        // Правила проверяют сохраняемые значения; у удаления их нет.
+        // Сохраняемые значения правила проверяют после записи; удаляемую запись — до неё.
         let unchecked = conversion || event == Event::Delete;
         let mut rows = Vec::with_capacity(items.len());
         for item in items {
@@ -645,6 +645,9 @@ impl Attempt<'_, '_> {
             }
         }
         self.check(run)?;
+        if event == Event::Delete {
+            rows = self.deletable(conn, run, obj, rows).await?;
+        }
         let ids: Vec<String> = rows.iter().filter_map(|item| item.id.clone()).collect();
         let olds = if unchecked || ids.is_empty() { None } else { rules::snapshots(conn, run, obj, &ids).await? };
         loop {
@@ -672,7 +675,7 @@ impl Attempt<'_, '_> {
                         old: item.id.as_ref().and_then(|i| olds.as_ref()?.get(i)).map(String::as_str),
                     })
                     .collect();
-                rules::failures(&mut savepoint, run, obj, &list).await
+                rules::failures(&mut savepoint, run, obj, &list, false).await
             };
             let fired = match fired {
                 Ok(fired) => fired,
@@ -716,6 +719,45 @@ impl Attempt<'_, '_> {
             }
             self.check(run)?;
         }
+    }
+
+    /// Правила о самом удалении: возвращает записи, которые удалить можно. Проверяются до переноса
+    /// в корзину — потом представление записи уже не отдаст.
+    async fn deletable(
+        &mut self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        items: Vec<Item>,
+    ) -> Result<Vec<Item>, Halt> {
+        let list: Vec<Saved> =
+            items.iter().filter_map(|item| item.id.as_deref()).map(|id| Saved { id, old: None }).collect();
+        let mut savepoint = conn.begin().await?;
+        let fired = match rules::failures(&mut savepoint, run, obj, &list, true).await {
+            Ok(fired) => {
+                savepoint.commit().await?;
+                fired
+            }
+            Err(error) => {
+                // Не выполнилось само условие правила: ни одна запись не удаляется.
+                savepoint.rollback().await?;
+                for item in items {
+                    self.fail(item.index, error.clone(), Stage::Early)?;
+                }
+                self.check(run)?;
+                return Ok(Vec::new());
+            }
+        };
+        let mut kept = Vec::with_capacity(items.len());
+        for (item, errors) in items.into_iter().zip(fired) {
+            if errors.is_empty() {
+                kept.push(item);
+            } else {
+                self.fail(item.index, ApiError::several("validation_failed", errors), Stage::Early)?;
+            }
+        }
+        self.check(run)?;
+        Ok(kept)
     }
 
     /// Этап 5: after-триггеры. Их отказ — отказ после записи.

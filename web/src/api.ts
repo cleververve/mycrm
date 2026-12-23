@@ -502,7 +502,8 @@ export type FilterOp =
   | 'changed'
   | 'unchanged'
   | 'new'
-  | 'existing';
+  | 'existing'
+  | 'deleted';
 
 export interface FilterCondition {
   /** Поле объекта или, через точку, записи, на которую он ссылается: `account_id.industry`. */

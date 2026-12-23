@@ -5997,6 +5997,40 @@ fn rule_errors(answer: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Правило о сохранении удалению не мешает; правило «запись удаляется» держит только свои записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_can_forbid_deletion(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let ids = accounts(&u, &["Free", "Kept", "Gone"]).await;
+    let contact = u.create("root", "contact", json!({ "last_name": "Doe", "account_id": ids[1] })).await;
+    add_rule(&u, "account", "No Kept", json!([{ "field": "name", "op": "eq", "value": "Free" }]), "saving only", None).await;
+    let rule = json!({ "label": "Keep", "message": "Kept stays", "error_field": "name",
+        "condition": { "expression": "1 AND (2 OR 3 OR 4)", "conditions": [
+            { "field": "name", "op": "eq", "value": "Kept" },
+            { "field": "$record", "op": "new" },
+            { "field": "website", "op": "changed" },
+            { "field": "$record", "op": "deleted" }] } });
+    u.ok("root", "POST", "objects/account/rules", Some(rule)).await;
+    add_rule(&u, "contact", "Of Kept", json!([{ "field": "account_id.name", "op": "eq", "value": "Kept" },
+        { "field": "$record", "op": "deleted" }]), "contact of Kept", None).await;
+
+    let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let results = batch_delete(&u, "root", "account", false, &all).await;
+    assert_eq!((&results[0]["action"], &results[2]["action"]), (&json!("deleted"), &json!("deleted")), "{results:?}");
+    assert_eq!(rule_errors(&results[1]), ["Kept stays @name"]);
+    let (status, answer) = u.call("root", "DELETE", &format!("records/account/{}", ids[1]), None).await;
+    assert_eq!((status, rule_errors(&answer)), (StatusCode::BAD_REQUEST, vec!["Kept stays @name".to_string()]));
+    // Поле связанной записи; то же правило сохранению не мешает.
+    u.ok("root", "PATCH", &format!("records/contact/{contact}"), Some(json!({ "title": "CTO" }))).await;
+    let (_, answer) = u.call("root", "DELETE", &format!("records/contact/{contact}"), None).await;
+    assert_eq!(rule_errors(&answer), ["contact of Kept"]);
+    // Другие части того же правила работают при сохранении.
+    u.ok("root", "PATCH", &format!("records/account/{}", ids[1]), Some(json!({ "phone": "1" }))).await;
+    let (_, answer) =
+        u.call("root", "PATCH", &format!("records/account/{}", ids[1]), Some(json!({ "website": "x" }))).await;
+    assert_eq!(rule_errors(&answer), ["Kept stays @name"]);
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn validation_rules_are_managed_by_administrators(db: PgPool) {
     let u = Users::new(&db, &["root", "dana"]).await;
