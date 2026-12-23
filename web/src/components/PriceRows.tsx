@@ -52,7 +52,7 @@ export function PriceRows({ fields, known, keys, rows, names, byId, fromLabel, v
     if (!chosen) return;
     setFailed(null);
     try {
-      const next = rowsFromCsv(decodeCsv(await chosen.arrayBuffer(), 'auto').text, keys, known, columns);
+      const next = rowsFromCsv(decodeCsv(await chosen.arrayBuffer(), 'auto').text, keys, known, columns, !valueField || valueField.type === 'decimal' || valueField.type === 'integer');
       onChange(next);
       setPage(0);
       setStatus(`${next.length} rows read from ${chosen.name}. Save the rule to keep them.`);

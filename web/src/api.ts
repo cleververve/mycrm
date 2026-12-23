@@ -551,7 +551,17 @@ export interface RuleMessage {
   text: string;
   rule: string | null;
   /** Чем исполнить: какую строку добавить. */
-  add?: { product_id: string; pricebook_entry_id: string; quantity: string; parent: string | null; bundle_component_id: string | null } | null;
+  add?: {
+    product_id: string;
+    pricebook_entry_id: string;
+    quantity: string;
+    parent: string | null;
+    bundle_component_id: string | null;
+    /** Срок, с которым строку поставило бы само правило. */
+    start_date?: string | null;
+    term?: number | null;
+    end_date?: string | null;
+  } | null;
 }
 
 export interface QuoteCalculation {
@@ -1164,8 +1174,8 @@ export interface PriceRuleInput {
   valid_to: string | null;
   /** Без условий правило действует на все строки. */
   condition: ListFilter;
-  /** Условия о составе квоты: нужны все. */
-  counts: CountCondition[];
+  /** Условия о составе квоты: нужны все. Пустые не посылают: сервер до MC-36 их не знает. */
+  counts?: CountCondition[];
   effect: PriceEffect;
   /** От чего считается процент: от прайсовой цены или от цены после предыдущих правил. */
   base: 'list' | 'current';

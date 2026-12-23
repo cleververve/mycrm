@@ -112,7 +112,6 @@ describe('PriceRulePage', () => {
       valid_from: null,
       valid_to: null,
       condition: { conditions: [] },
-      counts: [],
       effect: 'discount_percent',
       base: 'current',
       value: { kind: 'number', value: '10' },

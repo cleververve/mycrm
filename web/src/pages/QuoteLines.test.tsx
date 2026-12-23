@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ApiError, type CalculateRequest, type FieldMeta, type LineAttribute, type QuoteCalculation, type QuoteRules, type RecordData } from '../api';
+import { ApiError, type CalculateRequest, type FieldMeta, type LineAttribute, type QuoteCalculation, type QuoteRules, type RecordData, type RuleMessage } from '../api';
 import { QuoteLines } from './QuoteLines';
 
 const mocks = vi.hoisted(() => ({
@@ -533,6 +533,36 @@ describe('configuration rules', () => {
     await waitFor(() => expect(bodies()).toHaveLength(1));
     expect(bodies()[0]!.lines).toEqual([{ parent: 'L1', bundle_component_id: 'C1', pricebook_entry_id: 'E2', component_quantity: '2' }]);
     await waitFor(() => expect(screen.queryByRole('button', { name: /^Add:/ })).toBeNull());
+  });
+
+  it('does not bring back a line of a rule that was just deleted', async () => {
+    mocks.names.mockResolvedValue({ E1: { object: 'pricebook_entry', name: 'Seat' }, E2: { object: 'pricebook_entry', name: 'Dock' } });
+    const dock = line('L2', 1, { pricebook_entry_id: 'E2', product_id: 'P2' });
+    mocks.quoteLines.mockResolvedValue(withRules([chair(), dock], { added: { L2: 'Dock for a seat' } }));
+    mocks.calculateQuote.mockRejectedValue(new ApiError(400, 'validation_failed', 'no', null, [], null));
+    open(true, RIGHTS, {}, FULL);
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove Dock' }));
+    expect(screen.queryByText('Dock')).toBeNull();
+    await screen.findByText('no');
+    expect(screen.queryByText('Dock')).toBeNull();
+  });
+
+  it('shows what is said about a line to come, and Add takes the term the rule would', async () => {
+    mocks.names.mockResolvedValue({ E1: { object: 'pricebook_entry', name: 'Seat' }, E2: { object: 'pricebook_entry', name: 'Dock' } });
+    const add = { product_id: 'P2', pricebook_entry_id: 'E2', quantity: '1', parent: null, bundle_component_id: null, start_date: '2027-01-01', term: 12, end_date: null };
+    const asked: RuleMessage = { line_id: 'L1', level: 'info', text: 'Offer a dock', rule: 'A', add };
+    mocks.quoteLines.mockResolvedValue(withRules([chair()], { messages: [asked] }));
+    const coming = line('X1', 1, { pricebook_entry_id: 'E2' });
+    mocks.calculateQuote.mockResolvedValue(withRules([chair(), coming], { added: { X1: 'B' }, messages: [asked, { line_id: 'X1', level: 'error', text: 'Not sold here', rule: 'C' }] }, ['L1']));
+    open(true, RIGHTS, {}, FULL);
+    fireEvent.change(await screen.findByLabelText('Quantity, Seat'), { target: { value: '3' } });
+    expect((await screen.findByText('Not sold here')).closest('tr')!.textContent).toContain('Added by the rule “B”');
+    const button = screen.getByRole('button', { name: 'Add: Offer a dock' });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Remove Dock');
+    await waitFor(() => expect(bodies()).toHaveLength(2));
+    expect(bodies()[1]!.lines).toEqual([{ id: 'L1', quantity: '3' }, { pricebook_entry_id: 'E2', quantity: '1', start_date: '2027-01-01', term: '12' }]);
   });
 
   it('says when a rule takes a new line away', async () => {

@@ -219,6 +219,12 @@ const sameLine = (added: LineDraft, saved: LineDraft): boolean =>
   sameDiscount(added, saved) &&
   Object.entries(added.attributes).every(([code, value]) => sameAttribute(value, saved.attributes[code]));
 
+/** Строка с тем, что посчитал сервер, вместо набранного. */
+const corrected = (draft: LineDraft, line: RecordData | undefined): LineDraft =>
+  line
+    ? { ...draft, quantity: text(line.quantity), componentQuantity: text(line.component_quantity), attributes: attributeDraft(line.attributes) }
+    : draft;
+
 const sameDates = (added: LineDraft, saved: LineDraft): boolean =>
   added.start === saved.start &&
   (sameTerm(added, saved) || (added.termKind === 'periods' && number(added.term) === null && equal(saved.term, '1')));
@@ -232,9 +238,13 @@ export interface Rebased {
 /**
  * Правки пользователя поверх строк, которые за это время изменились на сервере: чужие изменения видны, своё не
  * потеряно. `uncertain` — прошлый Save мог дойти: такая же новая строка тогда своя, и второй раз её не добавляют.
- * Иначе это чужая строка, и нужны обе.
+ * Иначе это чужая строка, и нужны обе. `calculated` — строки последнего предпросмотра: сохранить могли не набранное, а то, что
+ * поставило правило.
  */
-export function rebase(drafts: readonly LineDraft[], loaded: readonly LineDraft[], fresh: readonly LineDraft[], uncertain: boolean): Rebased {
+export function rebase(
+  drafts: readonly LineDraft[], loaded: readonly LineDraft[], fresh: readonly LineDraft[], uncertain: boolean,
+  calculated: ReadonlyMap<string, RecordData> = new Map(),
+): Rebased {
   const before = new Map(loaded.map((line) => [line.key, line]));
   const mine = new Map(drafts.map((line) => [line.key, line]));
   const alive = new Set(fresh.map((line) => line.key));
@@ -267,7 +277,7 @@ export function rebase(drafts: readonly LineDraft[], loaded: readonly LineDraft[
   const added = drafts.flatMap((draft) => {
     if (draft.id !== null) return [];
     const parentKey = draft.parentKey === null ? null : (found.get(draft.parentKey) ?? draft.parentKey);
-    const at = appeared.findIndex((line) => line.parentKey === parentKey && sameLine(draft, line));
+    const at = appeared.findIndex((line) => line.parentKey === parentKey && (sameLine(draft, line) || sameLine(corrected(draft, calculated.get(draft.key)), line)));
     const [same] = at >= 0 ? appeared.splice(at, 1) : [];
     if (same) found.set(draft.key, same.key);
     return same ? [] : [{ ...draft, parentKey }];
@@ -435,9 +445,12 @@ export function unlistedParts(answer: QuoteCalculation, keys: readonly string[],
 
 /**
  * Строки, которые правило добавит при сохранении: на экране их ещё нет. Ключ — строка, за которой такая встанет: последняя в
- * своём бандле; у самостоятельных — `null`, то есть в конце.
+ * своём бандле; у самостоятельных — `null`, то есть в конце. `saved` — что уже лежит в базе: такой строки на экране нет, потому
+ * что её удалили.
  */
-export function ruleLines(answer: QuoteCalculation, keys: readonly string[], drafts: readonly LineDraft[]): Map<string | null, RecordData[]> {
+export function ruleLines(
+  answer: QuoteCalculation, keys: readonly string[], drafts: readonly LineDraft[], saved: ReadonlySet<string>,
+): Map<string | null, RecordData[]> {
   const known = new Map((answer.line_ids ?? []).map((id, index) => [id, keys[index]]));
   const mine = new Map(drafts.map((draft) => [draft.key, draft]));
   /** Последняя строка каждого бандла. */
@@ -451,7 +464,7 @@ export function ruleLines(answer: QuoteCalculation, keys: readonly string[], dra
   for (const line of answer.lines) {
     const parent = text(line.parent_line_id);
     const inside = places.has(parent);
-    if (mine.has(line.id) || known.has(line.id) || (answer.rules?.added[line.id] === undefined && !inside)) continue;
+    if (mine.has(line.id) || known.has(line.id) || saved.has(line.id) || (answer.rules?.added[line.id] === undefined && !inside)) continue;
     const under = known.get(parent) ?? parent;
     const place = inside ? (places.get(parent) ?? null) : (last.get(under) ?? null);
     places.set(line.id, place);
@@ -465,7 +478,10 @@ export function askedLine(
   add: NonNullable<RuleMessage['add']>, name: string, key: string, parentKey: string | undefined, rights: PartRights,
 ): LineDraft | null {
   const line = { ...newLine(key, add.pricebook_entry_id, name), productId: add.product_id };
-  if (add.parent === null) return { ...line, quantity: add.quantity };
+  if (add.parent === null) {
+    const end = text(add.end_date);
+    return { ...line, quantity: add.quantity, start: text(add.start_date), term: text(add.term), end, termKind: end === '' ? 'periods' : 'end' };
+  }
   if (parentKey === undefined || !rights.place) return null;
   return { ...line, parentKey, componentId: add.bundle_component_id, componentQuantity: rights.quantity ? add.quantity : '' };
 }

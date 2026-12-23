@@ -37,6 +37,7 @@ import {
   priceFields,
   priceOperators,
   pricedObjects,
+  sentCounts,
   sentRows,
   toDraft,
   usesBase,
@@ -148,8 +149,10 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
   const body = (): PriceRuleInput => {
     if (unfinished !== null) throw new Error(`Condition ${unfinished} has no usable value: finish it or remove it.`);
     if (unfinishedCount) throw new Error('A condition about the lines of the quote has no usable value: finish it or remove it.');
+    const { counts = [], ...rest } = draft;
     return {
-      ...draft,
+      ...rest,
+      ...(counts.length > 0 ? { counts: sentCounts(counts) } : {}),
       label: draft.label.trim(),
       valid_from: draft.valid_from || null,
       valid_to: draft.valid_to || null,
@@ -321,7 +324,7 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
             fields={fields}
             ownFields={fields}
             places
-            value={draft.counts}
+            value={draft.counts ?? []}
             names={names}
             onNames={(more) => setNames((current) => ({ ...current, ...more }))}
             onChange={(counts, open) => {

@@ -11,6 +11,7 @@ import {
   type FieldMeta,
   type NameMap,
   type ObjectDescribe,
+  type PriceRow,
 } from '../api';
 import { useObjects } from '../App';
 import { ConditionsEditor } from '../components/ConditionsEditor';
@@ -32,11 +33,16 @@ import {
   toConfigDraft,
   toConfigRows,
   toTableRows,
+  type RuleTables,
+  sentAction,
+  tableOf,
+  withActionTable,
   withScope,
   withTableKeys,
 } from '../lib/configRules';
-import { LINE_OBJECT, QUOTE_OBJECT, priceOperators, pricedObjects, withKeys } from '../lib/priceRules';
+import { LINE_OBJECT, QUOTE_OBJECT, isBlankRow, priceOperators, pricedObjects, sentCounts } from '../lib/priceRules';
 
+const NO_TABLE: PriceRow[] = [];
 const NO_ROWS: ConfigRowsAnswer = { rows: [], names: {}, by_id: [] };
 
 /** Правило состава: о чём оно, когда действует и что делает (docs/config-rules.md). */
@@ -89,8 +95,10 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
   const [saved, setSaved] = useState(loadedRule);
   const [draft, setDraft] = useState<ConfigRuleInput>(() => (loadedRule ? toConfigDraft(loadedRule) : newConfigRule()));
   const [names, setNames] = useState(loadedNames);
-  const [stored, setStored] = useState(() => ({ ...table, rows: toTableRows(table.rows) }));
-  const [rows, setRows] = useState(stored.rows);
+  /** Таблица, какой она лежит на сервере, и действие, которому она принадлежит. */
+  const [stored, setStored] = useState(() => ({ ...table, rows: toTableRows(table.rows), of: loadedRule ? tableOf(loadedRule.action) : null }));
+  /** Таблицы действий: переключение туда и обратно их не теряет. */
+  const [tables, setTables] = useState<RuleTables>(() => (loadedRule ? withActionTable({}, loadedRule.action, stored.rows) : {}));
   /** Недописанные условия по местам: без них правило действовало бы шире, чем хотели. */
   const [unfinished, setUnfinished] = useState({ condition: false, counts: false, action: false });
   const [busy, setBusy] = useState(false);
@@ -101,8 +109,10 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
   const leaving = useRef(false);
   const keys = tableKeys(draft.action);
   const open = unfinished.condition || unfinished.counts || unfinished.action;
-  const rowsChanged = keys !== null && (!saved || tableKeys(saved.action) === null || rows !== stored.rows);
-  const changed = isConfigRuleChanged(draft, saved ? toConfigDraft(saved) : newConfigRule()) || (rowsChanged && rows.length > 0) || rows !== stored.rows || open;
+  const kind = tableOf(draft.action);
+  const rows = (kind && tables[kind]?.rows) ?? NO_TABLE;
+  const rowsChanged = kind !== null && (kind !== stored.of || rows !== stored.rows);
+  const changed = isConfigRuleChanged(draft, saved ? toConfigDraft(saved) : newConfigRule()) || (rowsChanged && (rows.length > 0 || kind === stored.of)) || open;
   const field = error instanceof ApiError ? error.field : null;
   const several = error instanceof ApiError && error.errors.length > 0;
   const inFormula = field === 'formula' && draft.action.kind === 'set' && draft.action.value.kind === 'formula';
@@ -115,18 +125,16 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
     setDraft((current) => ({ ...current, ...change }));
   };
   const addNames = (more: NameMap) => setNames((current) => ({ ...current, ...more }));
-  const chooseAction = (action: ConfigAction, unfinishedAction: boolean) => {
-    // Значения таблицы — другого поля: прежние ему не подошли бы.
-    const before = draft.action.kind === 'set' ? draft.action.field : null;
-    const next = tableKeys(action);
-    if (next && (action.kind === 'set' ? action.field : null) !== before) setRows(withKeys(rows, keys ?? [], next).map((row) => ({ ...row, value: '' })));
-    else if (next && keys === null) setRows(withKeys(rows, [], next));
-    setUnfinished((current) => ({ ...current, action: unfinishedAction }));
+  const setRows = (next: PriceRow[]) => setTables((current) => withActionTable(current, draft.action, next));
+  /** `row` — недописано ли условие суммы; не названо — как было. */
+  const chooseAction = (action: ConfigAction, row?: boolean) => {
+    setTables((current) => withActionTable(current, action));
+    if (row !== undefined) setUnfinished((current) => ({ ...current, action: row }));
     patch({ action });
   };
 
   /** Правило к отправке. Нетронутые строки таблицы не уходят: их тем временем мог сменить кто-то ещё. */
-  const body = (): ConfigRuleInput => {
+  const body = (sent: PriceRow[]): ConfigRuleInput => {
     if (open) throw new Error('One of the conditions has no usable value: finish it or remove it.');
     return {
       ...draft,
@@ -134,7 +142,9 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
       valid_from: draft.valid_from || null,
       valid_to: draft.valid_to || null,
       message: draft.message?.trim() || null,
-      ...(rowsChanged ? { rows: toConfigRows(rows, draft.action.kind === 'set') } : {}),
+      counts: sentCounts(draft.counts),
+      action: sentAction(draft.action, fields.line),
+      ...(rowsChanged ? { rows: toConfigRows(sent, draft.action.kind === 'set') } : {}),
     };
   };
 
@@ -154,19 +164,27 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
 
   const save = () =>
     run(async () => {
-      const next = saved ? await api.replaceConfigRule(saved.id, body()) : await api.createConfigRule(body());
+      // Незаполненные строки уходят и с экрана: сервер называет строку по её номеру.
+      const kept = rows.some(isBlankRow) ? rows.filter((row) => !isBlankRow(row)) : rows;
+      if (kept !== rows) setRows(kept);
+      const next = saved ? await api.replaceConfigRule(saved.id, body(kept)) : await api.createConfigRule(body(kept));
       if (!saved) {
         leaving.current = true;
         navigate(`/config-rules/${next.id}`, { replace: true });
         return;
       }
-      // Имена, набранные в ячейках, сервер заменил на Id.
-      const table = tableKeys(next.action) ? await api.configRows(next.id) : NO_ROWS;
-      const fresh = { ...table, rows: toTableRows(table.rows) };
+      // Правило уже сохранено, даже если перечитать его таблицу не удастся.
+      const of = tableOf(next.action);
       setSaved(next);
       setDraft(toConfigDraft(next));
-      setStored(fresh);
-      setRows(fresh.rows);
+      setStored((current) => ({ ...current, rows: kept, of }));
+      if (of !== null) {
+        // Имена, набранные в ячейках, сервер заменил на Id.
+        const table = await api.configRows(next.id);
+        const fresh = { ...table, rows: toTableRows(table.rows), of };
+        setStored(fresh);
+        setTables((current) => withActionTable(current, next.action, fresh.rows));
+      }
       setStatus('Saved');
     });
 
@@ -324,10 +342,7 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
                 <KeyColumns
                   fields={fields.line}
                   keys={keys}
-                  onChange={(next) => {
-                    setRows(withKeys(rows, keys, next));
-                    patch({ action: withTableKeys(draft.action, next) });
-                  }}
+                  onChange={(next) => chooseAction(withTableKeys(draft.action, next))}
                 />
               </div>
               <PriceRows

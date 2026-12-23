@@ -21,8 +21,8 @@ interface Props {
   invalid: string | null;
   formulaError: Error | null;
   onNames: (names: NameMap) => void;
-  /** `unfinished` — недописано условие суммы. */
-  onChange: (action: ConfigAction, unfinished: boolean) => void;
+  /** `unfinished` — недописано ли условие суммы; не названо — этого правка не касалась. */
+  onChange: (action: ConfigAction, unfinished?: boolean) => void;
 }
 
 /** Действие правила состава и его настройки; колонки и строки таблицы — на странице правила. */
@@ -31,8 +31,8 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
   const kept = useRef<Partial<Record<ConfigAction['kind'], ConfigAction>>>({});
   const keptSources = useRef<Partial<Record<ConfigSetValue['kind'], ConfigSetValue>>>({});
   const attributes = fields.filter((f) => f.name.startsWith('attr.'));
-  const set = (next: ConfigAction) => onChange(next, false);
-  const source = (value: ConfigSetValue, unfinished = false) => {
+  const set = (next: ConfigAction) => onChange(next);
+  const source = (value: ConfigSetValue, unfinished?: boolean) => {
     if (action.kind === 'set') onChange({ ...action, value }, unfinished);
   };
   const choices = (list: FieldMeta[], chosen: string) => (
@@ -63,7 +63,7 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
               kept.current[action.kind] = action;
               const kind = e.target.value as ConfigAction['kind'];
               const next = kept.current[kind] ?? newAction(kind);
-              set(scope === 'quote' && next.kind === 'require' ? { ...next, per: 'quote', place: 'quote' } : next);
+              onChange(scope === 'quote' && next.kind === 'require' ? { ...next, per: 'quote', place: 'quote' } : next, false);
             }}
           >
             {ACTIONS.filter((a) => scope === 'line' || a.quote).map((a) => (
@@ -201,7 +201,7 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
                 onChange={(e) => {
                   keptSources.current[action.value.kind] = action.value;
                   const kind = e.target.value as ConfigSetValue['kind'];
-                  source(keptSources.current[kind] ?? newSource(kind));
+                  source(keptSources.current[kind] ?? newSource(kind), false);
                 }}
               >
                 {SOURCES.map((s) => (

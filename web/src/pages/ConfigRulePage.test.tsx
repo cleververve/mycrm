@@ -136,6 +136,60 @@ describe('ConfigRulePage', () => {
     });
   });
 
+  it('keeps the table while another action or source is looked at', async () => {
+    mocks.replaceConfigRule.mockImplementation(async (_id: string, body: ConfigRule) => rule(body));
+    open('/config-rules/R1');
+    await screen.findByLabelText('Product, row 1');
+    type('Action', 'set');
+    type('Value from', 'table');
+    expect(screen.queryByLabelText(/, row 1/)).toBeNull();
+    type('Action', 'hide');
+    type('Action', 'allow');
+    expect((screen.getByLabelText('Product, row 1') as HTMLInputElement).value).toBe('Dock');
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    type('Name', 'Again');
+    click('Save');
+    await screen.findByText('Saved');
+    expect(mocks.replaceConfigRule.mock.calls[0]![1]).not.toHaveProperty('rows');
+  });
+
+  it('keeps the values of a table while its source is switched, and asks to finish the condition of a sum', async () => {
+    const set = { kind: 'set', field: 'quantity', suggest: false, value: { kind: 'table', keys: ['product_id'] } } as const;
+    mocks.listConfigRules.mockResolvedValue([rule({ action: { ...set, value: { ...set.value, keys: ['product_id'] } } })]);
+    mocks.configRows.mockResolvedValue({ rows: [{ keys: ['P1'], value: '5' }], names: { P1: 'Dock' }, by_id: [] });
+    open('/config-rules/R1');
+    await screen.findByLabelText('Quantity, row 1');
+    type('Value from', 'value');
+    type('Value from', 'table');
+    expect((screen.getByLabelText('Product, row 1') as HTMLInputElement).value).toBe('Dock');
+    expect((screen.getByLabelText('Quantity, row 1') as HTMLInputElement).value).toBe('5');
+    type('Value from', 'sum');
+    const conditions = document.querySelectorAll<HTMLSelectElement>('select[aria-label="Field"]');
+    fireEvent.change(conditions[conditions.length - 1]!, { target: { value: 'product_id.family' } });
+    type('Over', 'quote');
+    click('Save');
+    await screen.findByText(/no usable value/);
+    expect(mocks.replaceConfigRule).not.toHaveBeenCalled();
+    type('Value from', 'value');
+    type('Value', '2,5');
+    mocks.replaceConfigRule.mockImplementation(async (_id: string, body: ConfigRule) => rule(body));
+    click('Save');
+    await screen.findByText('Saved');
+    expect(mocks.replaceConfigRule.mock.calls[0]![1].action.value).toEqual({ kind: 'value', value: '2.5' });
+  });
+
+  it('knows the rule is saved even when its table cannot be read again', async () => {
+    mocks.replaceConfigRule.mockImplementation(async (_id: string, body: ConfigRule) => rule(body));
+    open('/config-rules/R1');
+    await screen.findByLabelText('Product, row 1');
+    mocks.configRows.mockRejectedValue(new Error('offline'));
+    type('Name', 'Renamed');
+    click('Save');
+    await screen.findByText('offline');
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Renamed');
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it('lists the rules in order and moves them', async () => {
     const second = rule({ id: 'R2', label: 'Hello', action: { kind: 'message', level: 'error' }, scope: 'quote' });
     mocks.listConfigRules.mockResolvedValue([rule(), second]);

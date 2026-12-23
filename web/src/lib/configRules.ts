@@ -14,7 +14,7 @@ import type {
 } from '../api';
 import { availableListFields } from './fields';
 import { conditionsKey, filterRecordIds } from './filters';
-import { countRecordIds, countsKey, isBlankRow, priceFields } from './priceRules';
+import { countRecordIds, countsKey, isBlankRow, plainNumber, priceFields, withKeys } from './priceRules';
 import { relatedFields } from './relatedFields';
 
 export const NEW_CONFIG_RULE = 'new';
@@ -102,6 +102,44 @@ export function tableKeys(action: ConfigAction): string[] | null {
 export function withTableKeys(action: ConfigAction, keys: string[]): ConfigAction {
   if (action.kind === 'allow') return { ...action, keys };
   return action.kind === 'set' && action.value.kind === 'table' ? { ...action, value: { kind: 'table', keys } } : action;
+}
+
+/** Таблица, пока правило правят: чьи в ней колонки и значения какого поля. */
+interface RuleTable {
+  keys: string[];
+  field: string | null;
+  rows: PriceRow[];
+}
+export type RuleTables = Partial<Record<'allow' | 'set', RuleTable>>;
+
+/** У какого действия таблица своя. */
+export const tableOf = (action: ConfigAction): keyof RuleTables | null =>
+  action.kind === 'allow' ? 'allow' : action.kind === 'set' && action.value.kind === 'table' ? 'set' : null;
+
+/**
+ * Таблица действия под его нынешние колонки; `rows` — новые строки. Действию без таблицы чужая не мешает: она ждёт, пока к ней
+ * вернутся.
+ */
+export function withActionTable(tables: RuleTables, action: ConfigAction, rows?: PriceRow[]): RuleTables {
+  const kind = tableOf(action);
+  const keys = tableKeys(action);
+  if (kind === null || keys === null) return tables;
+  const field = action.kind === 'set' ? action.field : null;
+  if (rows) return { ...tables, [kind]: { keys, field, rows } };
+  const now = tables[kind] ?? { keys, field, rows: [] };
+  let next = now.rows;
+  if (JSON.stringify(now.keys) !== JSON.stringify(keys)) next = withKeys(next, now.keys, keys);
+  // Значения были о другом поле.
+  if (now.field !== field) next = next.map((row) => ({ ...row, value: '' }));
+  return { ...tables, [kind]: { keys, field, rows: next } };
+}
+
+/** Действие к отправке: дробную часть числа вводят и через запятую. */
+export function sentAction(action: ConfigAction, fields: FieldMeta[]): ConfigAction {
+  if (action.kind === 'require') return { ...action, quantity: plainNumber(action.quantity) };
+  if (action.kind !== 'set' || action.value.kind !== 'value') return action;
+  const type = fields.find((f) => f.name === action.field)?.type;
+  return type === 'decimal' || type === 'integer' ? { ...action, value: { kind: 'value', value: plainNumber(action.value.value) } } : action;
 }
 
 /** Правило о строке становится правилом о квоте и обратно: условия были о полях другого объекта. */

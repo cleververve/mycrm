@@ -176,7 +176,7 @@ export function isPriceRuleChanged(draft: PriceRuleInput, saved: PriceRuleInput)
     draft.last !== saved.last ||
     valueKey(draft.value) !== valueKey(saved.value) ||
     conditionsKey(draft.condition) !== conditionsKey(saved.condition) ||
-    countsKey(draft.counts) !== countsKey(saved.counts)
+    countsKey(draft.counts ?? []) !== countsKey(saved.counts ?? [])
   );
 }
 
@@ -186,6 +186,12 @@ export function countsKey(counts: readonly CountCondition[]): string {
     counts.map((c) => [c.within, conditionsKey(c.condition), c.sum || null, c.op, typeof c.value === 'object' ? [c.value.field] : String(c.value).trim()]),
   );
 }
+
+/** Число, как его поймёт сервер. */
+export const plainNumber = (value: string): string => value.trim().replace(',', '.');
+
+export const sentCounts = (counts: readonly CountCondition[]): CountCondition[] =>
+  counts.map((c) => (typeof c.value === 'string' ? { ...c, value: plainNumber(c.value) } : c));
 
 /** Записи, выбранные в условиях о составе: их имена покажет редактор. */
 export function countRecordIds(counts: readonly CountCondition[], fields: FieldMeta[]): string[] {
@@ -252,10 +258,10 @@ export function rowsToCsv(
 
 /**
  * Таблица из файла: колонки — по имени поля или его подписи, `from` и `value`; порядок любой, `from` можно не
- * давать. Ошибка — исключением с текстом для пользователя.
+ * давать. `numeric` — значения числовые: дробную часть таблицы пишут и через запятую. Ошибка — исключением с текстом для пользователя.
  */
 export function rowsFromCsv(
-  text: string, keys: string[], fields: FieldMeta[], extras: readonly RowColumn[] = PRICE_COLUMNS,
+  text: string, keys: string[], fields: FieldMeta[], extras: readonly RowColumn[] = PRICE_COLUMNS, numeric = true,
 ): PriceRow[] {
   const delimiter = detectDelimiter(text);
   const [header = [], ...records] = parseCsv(text, delimiter);
@@ -277,7 +283,7 @@ export function rowsFromCsv(
     .map((record) => ({
       keys: columns.map((index) => read(record, index)),
       from: number(read(record, from)),
-      value: number(read(record, value)),
+      value: numeric ? number(read(record, value)) : read(record, value),
     }))
     .filter((row) => !isBlankRow(row));
 }

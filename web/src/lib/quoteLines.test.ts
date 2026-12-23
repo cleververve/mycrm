@@ -86,6 +86,10 @@ describe('quote lines', () => {
     // Та же новая строка с другим первым днём — чужая.
     const added = { ...newLine('new-1', 'E1', 'Seat'), quantity: '2', start: '2027-05-01', discount: '5' };
     expect(['2027-06-01', '2027-05-01'].map((start) => ({ ...line, key: 'L9', id: 'L9', term: '1', start })).map((l) => rebase([added], [], [l], true).drafts.length)).toEqual([2, 1]);
+    // Правило поставило своё количество: сохранена всё равно наша строка.
+    const made = { ...line, key: 'L9', id: 'L9', quantity: '4', term: '1', start: added.start };
+    const counted = new Map([[added.key, { quantity: 4, attributes: {} } as unknown as RecordData]]);
+    expect([undefined, counted].map((known) => rebase([added], [], [made], true, known).drafts.length)).toEqual([2, 1]);
     const fresh = lineDraft(record('L1', { start_date: '2027-02-01', term: 3, end_date: null, change_type: 'New' }), names);
     expect(rebase([byDay], [line], [fresh], false).drafts[0]).toMatchObject({ start: '2027-02-01', termKind: 'end', end: '2027-04-10' });
   });

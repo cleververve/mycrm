@@ -76,7 +76,7 @@ export function QuoteLines() {
 
 const LEVELS = { error: 'field-error', warning: 'warning', info: 'hint' } as const;
 
-/** Сообщения правил состава; `onAdd` — исполнить подсказку. */
+/** Сообщения правил состава; `onAdd` — исполнить подсказку. `busy` — ответ ещё не о том, что на экране, и она могла устареть. */
 function RuleMessages({ messages, busy, onAdd }: { messages: RuleMessage[]; busy: boolean; onAdd: (message: RuleMessage) => (() => void) | null }) {
   if (messages.length === 0) return null;
   return (
@@ -202,7 +202,10 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const unlisted = useMemo(() => (dirty ? unlistedParts(answer, preview?.shown?.keys ?? [], drafts) : new Map<string, number>()), [dirty, answer, preview, drafts]);
   const rules = answer.rules;
   /** Что правила добавят при сохранении: на экране этих строк ещё нет. */
-  const coming = useMemo(() => (dirty ? ruleLines(answer, preview?.shown?.keys ?? [], drafts) : new Map<string | null, RecordData[]>()), [dirty, answer, preview, drafts]);
+  const coming = useMemo(
+    () => (dirty ? ruleLines(answer, preview?.shown?.keys ?? [], drafts, new Set(loaded.answer.lines.map((l) => l.id))) : new Map<string | null, RecordData[]>()),
+    [dirty, answer, preview, drafts, loaded.answer],
+  );
   /** Имена продуктов, которых среди загруженных строк не было. */
   const [entryNames, setEntryNames] = useState<ReadonlyMap<string, string>>(new Map());
   /** Компонент назван продуктом, как и строки на экране. */
@@ -226,7 +229,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       () => {},
     );
     return () => controller.abort();
-  }, [unnamed]);
+    // Сорвавшийся запрос повторит следующий ответ.
+  }, [unnamed, answer]);
   const before = useMemo(() => new Map(loaded.answer.lines.map((line) => [line.id, line])), [loaded.answer]);
   const refused = dirty ? (current?.error ?? null) : null;
   const error = wrong ? new Error(wrong.message ?? '') : refused;
@@ -259,13 +263,14 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   };
   const fulfil = ({ add: asked }: RuleMessage): (() => void) | null => {
     const name = asked && ((asked.parent !== null && offered.get(asked.product_id)) || entryNames.get(asked.pricebook_entry_id));
-    // Пока ответ не о том, что на экране, просьба могла и устареть.
-    if (!asked || !name || !canAdd || stale) return null;
+    if (!asked || !name || !canAdd) return null;
     if (askedLine(asked, name, '', keyOf(asked.parent), rights) === null) return null;
     return () => {
       const line = askedLine(asked, name, nextKey(), keyOf(asked.parent), rights);
       if (!line) return;
       setStatus('');
+      // Кнопки сейчас не станет.
+      nextFocus.current = `remove-${line.key}`;
       setDrafts((list) => inTreeOrder([...list, line]));
     };
   };
@@ -315,7 +320,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       if (error instanceof ApiError && error.code === 'lines_changed') {
         try {
           const fresh = await load(id);
-          const next = rebase(drafts, loaded.drafts, fresh.drafts, uncertain);
+          const next = rebase(drafts, loaded.drafts, fresh.drafts, uncertain, calculated);
           const done = linesRequest(next.drafts, fresh.drafts, reprice) === null;
           setUncertain(false);
           onSaved(fresh);
@@ -374,10 +379,11 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         {rules?.added[line.id] !== undefined && <div className="hint">Added by the rule “{rules.added[line.id]}” when you save</div>}
         {line.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
         {line.configuration_error != null && <div className="warning">{String(line.configuration_error)}</div>}
+        <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === line.id)} busy={saving || stale} onAdd={fulfil} />
       </td>
       <td>{String(Number(line.quantity))}</td>
       {showStart && <td>{String(line.start_date ?? '')}</td>}
-      {showTerm && <td className="nowrap">{line.selling_model === 'Term' && line.term != null && `${String(line.term)} × ${String(line.billing_period)}`}</td>}
+      {showTerm && <td className="nowrap">{line.selling_model === 'Term' && (line.end_date ? `until ${String(line.end_date)}` : line.term != null && `${String(line.term)} × ${String(line.billing_period)}`)}</td>}
       {readable('list_price') && <td className="number">{money(line.list_price)}</td>}
       {showDiscount && <td />}
       {readable('unit_price') && <td className="number">{money(line.unit_price)}</td>}
@@ -439,7 +445,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           (accepted ? 'This quote is accepted: its lines cannot change. Make a new quote instead.' : '')}
       </p>
 
-      <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === null)} busy={saving} onAdd={fulfil} />
+      <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === null)} busy={saving || stale} onAdd={fulfil} />
 
       <section className="card">
         <table className="plain">
@@ -531,8 +537,10 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                       )}
                       {line?.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
                       {line && rules?.added[line.id] !== undefined && <div className="hint">Added by the rule “{rules.added[line.id]}”</div>}
-                      {removed && <div className="warning">A rule removes this line</div>}
-                      {line && <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === line.id)} busy={saving} onAdd={fulfil} />}
+                      {removed && (
+                        <div className="warning">{draft.id === null ? 'A rule removes this line' : 'No longer in the quote: removed by a rule or by another user'}</div>
+                      )}
+                      {line && <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === line.id)} busy={saving || stale} onAdd={fulfil} />}
                       {describeChange(line) !== '' && <div className="hint">{describeChange(line)}</div>}
                       {line && answer.withdrawn.includes(line.id) && <div className="hint">No longer sold at this price</div>}
                       {invalid && (
