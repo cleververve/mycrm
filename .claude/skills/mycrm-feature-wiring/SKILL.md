@@ -172,6 +172,8 @@ description: Куда и как встраивать новую функцию m
 - Соседние строки квоты пересчитывает `Attempt::settle` после записи (`docs/price-rules.md`) — мимо триггеров, через
   `crm.save_line_prices`. Новое поле, от которого зависит цена, добавить в `Line` и `LINE_FIELDS` (`quotes.rs`); новый путь
   записи строк, минующий `Attempt`, обязан вызвать `quotes::settle` сам (так делает возврат из корзины).
+- Последние версии `tg_quote_line`, `save_line_prices`, `save_line_steps` — миграция 0046. Подписки меняет только
+  `crm.accept_quote`: его зовёт `quotes::accept` в конце `settle`, после строк и пересчёта.
 - Что читают правила цены — `price_rules::active`, поля формул раскрывает `crm.fields_behind`. Право вести правила —
   `crm.manages_pricing`, а не `is_admin`.
 - Пока квоты считаются, правила заняты общей advisory-блокировкой (`price_rules::active`), правка правил берёт

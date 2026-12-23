@@ -362,7 +362,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                     <td>{input('quantity', 'Quantity')}</td>
                     {showStart && <td>{line && line.selling_model !== 'One-time' && day('start', 'start_date', 'First day')}</td>}
                     {showTerm && (
-                      <td>
+                      <td className="nowrap">
                         {line?.selling_model === 'Term' && draft.amendment && `until ${String(line.end_date ?? '')}`}
                         {line?.selling_model === 'Term' && !draft.amendment && (
                           <span className="with-unit">
@@ -440,7 +440,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                     <td className="row-actions">
                       {(canRemove || draft.id === null) && (
                         <button type="button" id={`remove-${draft.key}`} disabled={saving} aria-label={`Remove ${draft.entryName}`} onClick={() => remove(draft.key)}>
-                          Remove
+                          ×
                         </button>
                       )}
                     </td>

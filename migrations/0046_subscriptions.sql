@@ -27,7 +27,7 @@ SELECT crm.add_field('crm.subscription', 'discount_percent',   'decimal',  'Disc
 SELECT crm.add_field('crm.subscription', 'discount_amount',    'decimal',  'Discount Per Unit');
 SELECT crm.add_field('crm.subscription', 'version',            'integer',  'Version');
 SELECT crm.add_field('crm.subscription', 'pricebook_entry_id', 'lookup',   'Price Book Entry', p_parent => 'crm.pricebook_entry');
-SELECT crm.add_field('crm.subscription', 'quote_line_id',      'lookup',   'Bought With', p_parent => 'crm.quote_line');
+SELECT crm.add_field('crm.subscription', 'quote_line_id',      'lookup',   'Last Quote Line', p_parent => 'crm.quote_line');
 SELECT crm.add_field('crm.subscription', 'renewed_from_id',    'lookup',   'Renewal Of', p_parent => 'crm.subscription');
 
 SELECT crm.set_picklist_values('crm.subscription', 'status', ARRAY['Active', 'Cancelled']);

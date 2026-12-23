@@ -295,7 +295,7 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
               onRemove={() => drop(item.key)}
             />
           ))}
-          <div>
+          <div className="form-actions">
             <button type="button" disabled={draft.steps.length >= MAX_STEPS} onClick={add}>
               Add a step
             </button>
@@ -338,15 +338,17 @@ function StepCard({ item, index, count, fields, names, sets, onNames, onChange, 
     <section className="card" aria-label={`Step ${index + 1}`}>
       <div className="step-header">
         <h2>Step {index + 1}</h2>
-        <button type="button" aria-label={`Move step ${index + 1} up`} disabled={first} onClick={() => onMove(-1)}>
-          ↑
-        </button>
-        <button type="button" aria-label={`Move step ${index + 1} down`} disabled={index === count - 1} onClick={() => onMove(1)}>
-          ↓
-        </button>
-        <button type="button" aria-label={`Remove step ${index + 1}`} disabled={count === 1} onClick={onRemove}>
-          Remove
-        </button>
+        <div className="form-actions">
+          <button type="button" aria-label={`Move step ${index + 1} up`} disabled={first} onClick={() => onMove(-1)}>
+            ↑
+          </button>
+          <button type="button" aria-label={`Move step ${index + 1} down`} disabled={index === count - 1} onClick={() => onMove(1)}>
+            ↓
+          </button>
+          <button type="button" aria-label={`Remove step ${index + 1}`} disabled={count === 1} onClick={onRemove}>
+            Remove
+          </button>
+        </div>
       </div>
       <div className="fields">
         <div className="field">

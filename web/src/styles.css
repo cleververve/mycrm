@@ -2255,13 +2255,35 @@ fieldset.events > label {
 }
 
 .quote-lines td input:not([type='date']) {
-  width: 6em;
+  width: 5em;
+}
+
+.quote-lines .with-unit input {
+  width: 100%;
+}
+
+.quote-lines :is(td, th) {
+  padding-inline: 8px;
 }
 
 :is(.quote-lines, .price-rule) .with-unit {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
+}
+
+/* Единица — под значением: рядом в строке стоят два поля даты и две цены. */
+.quote-lines .with-unit {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.quote-lines tbody td:first-child {
+  min-width: 9em;
+}
+
+.quote-lines td.nowrap {
   white-space: nowrap;
 }
 
@@ -2333,6 +2355,10 @@ fieldset.events > label {
 
 .price-procedure .step-header h2 {
   flex: 1;
+}
+
+.price-procedure .step-header .form-actions {
+  margin: 0 0 10px;
 }
 
 .price-rows td input {

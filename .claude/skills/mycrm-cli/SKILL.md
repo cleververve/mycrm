@@ -93,6 +93,22 @@ mycrm api POST /api/price-rules/try --body @try.json          # {"id", "rule", "
 - Изменить правило — `PUT /api/price-rules/<id>` целиком: взять его из `list`, лишние ключи (`id`, `position`, `locked`,
   `row_count`, `last_modified_*`) убрать. Без `rows` таблица прежняя.
 
+## Процедуры расчёта и подписки
+
+Контракты — `docs/price-procedures.md` и `docs/subscriptions.md`.
+
+```
+mycrm api GET /api/price-procedures                           # Standard — последняя, её шаги — образец для копии
+mycrm api POST /api/price-procedures --body @procedure.json   # {"label", "active": false, "condition", "steps"}
+mycrm api POST /api/price-procedures/try --body @try.json     # {"id", "procedure", "quotes": [Id]}: было → стало
+mycrm api POST /api/subscriptions/quote --body '{"subscriptions": ["<Id>"], "kind": "renew"}'   # или change, cancel
+mycrm api GET /api/subscriptions/<id>/changes                 # история
+```
+
+- Standard не правят: своя логика заказчика — копия с условием на квоту. Включать, как и правила, после примерки и «да».
+- Подписку вручную не создать и не поправить: только основной квотой в «принятом» статусе. Принять квоту
+  (`status`) — необратимо, спросить пользователя.
+
 ## Остальное — `mycrm api`
 
 `mycrm api <МЕТОД> /api/… [--body '…' | @файл | -]`. Маршруты — `server/src/lib.rs`, контракты — `docs/`.
