@@ -771,6 +771,8 @@ async fn standard_objects_are_described(db: PgPool) {
             "pricebook",
             "pricebook_entry",
             "product",
+            "quote",
+            "quote_line",
             "role",
             "app_user"
         ],
@@ -3642,7 +3644,7 @@ async fn object_manager(db: PgPool) {
     let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
     assert_eq!(described["fields"].as_array().unwrap().len(), 16);
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 13);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 15);
 }
 
 /// Представление списка одной строкой: «поля условий | сортировка | колонки».
@@ -3980,7 +3982,7 @@ async fn malformed_bodies_get_json_errors(db: PgPool) {
         assert_eq!(error_code(&response), "invalid_body");
     }
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 11);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 13);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -6463,7 +6465,10 @@ async fn fields_used_by_validation_rules_are_kept(db: PgPool) {
     // Объект уходит вместе со своими правилами.
     let (status, _) = u.call("root", "DELETE", "objects/gizmo", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.validation_rule").fetch_one(&db).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.validation_rule WHERE object_rel NOT IN ('crm.quote'::regclass, 'crm.quote_line'::regclass)")
+        .fetch_one(&db)
+        .await
+        .unwrap();
     assert_eq!(left, 0);
 }
 
@@ -14787,4 +14792,197 @@ async fn formulas_count_days_in_the_client_time_zone(db: PgPool) {
         let (_, _, record) = call_with(&u.app, "GET", &format!("/api/records/gizmo/{id}"), None, &headers).await;
         assert_eq!((&record["today"], &record["seen_day"]), (&json!(expected), &json!(seen_day)), "{zone}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Квоты (MC-30, docs/quotes.md)
+// ---------------------------------------------------------------------------
+
+struct Shop {
+    deal: String,
+    /// Цены прайс-листа: 50 разово и 1000 за место в год.
+    setup: String,
+    seat: String,
+}
+
+async fn shop(u: &Users) -> Shop {
+    let book = u.create("root", "pricebook", json!({ "name": "Retail", "currency": "EUR" })).await;
+    let setup = u.create("root", "product", json!({ "name": "Setup" })).await;
+    let seat = u.create("root", "product", json!({ "name": "Seat" })).await;
+    let entry = json!({ "pricebook_id": book, "product_id": setup, "unit_price": 50 });
+    let setup = u.create("root", "pricebook_entry", entry).await;
+    let entry = json!({ "pricebook_id": book, "product_id": seat, "unit_price": 1000,
+        "selling_model": "Term", "billing_period": "Year" });
+    let seat = u.create("root", "pricebook_entry", entry).await;
+    let deal = json!({ "name": "Deal", "close_date": "2027-01-31", "stage": "Prospecting", "pricebook_id": book });
+    Shop { deal: u.create("root", "opportunity", deal).await, setup, seat }
+}
+
+/// Поля строки одной записью: «количество × чистая цена = сумма».
+fn priced(line: &Value) -> String {
+    format!("{} x {} = {}", line["quantity"], line["unit_price"], line["total_price"])
+}
+
+async fn new_quote(u: &Users, deal: &str, primary: bool) -> String {
+    let quote = json!({ "opportunity_id": deal, "is_primary": primary });
+    u.create("root", "quote", quote).await
+}
+
+async fn deal_amount(u: &Users, deal: &str) -> f64 {
+    u.ok("root", "GET", &format!("records/opportunity/{deal}"), None).await["amount"].as_f64().unwrap()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_quote_is_calculated_and_drives_its_deal(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let lines = json!([
+        { "pricebook_entry_id": s.seat, "quantity": 5, "term": 3, "discount_percent": 12.5 },
+        { "pricebook_entry_id": s.setup, "quantity": 2, "discount_amount": 0.55 },
+    ]);
+    // Предпросмотр считает то же, но ничего не оставляет.
+    let shown = u.ok("root", "POST", &path, Some(json!({ "lines": lines, "preview": true }))).await;
+    assert_eq!(shown["lines"].as_array().unwrap().iter().map(priced).collect::<Vec<_>>(),
+        ["5.0 x 875.0 = 13125.0", "2.0 x 49.45 = 98.9"]);
+    assert_eq!((&shown["quote"]["total"], &shown["quote"]["currency"]), (&json!(13223.9), &json!("EUR")));
+    assert_eq!(u.listed("root", "quote_line").await.len(), 0);
+    assert_eq!(deal_amount(&u, &s.deal).await, 0.0);
+
+    let saved = u.ok("root", "POST", &path, Some(json!({ "lines": lines }))).await;
+    assert_eq!(saved["quote"]["total"], shown["quote"]["total"]);
+    let (seat, setup) = (saved["line_ids"][0].as_str().unwrap(), saved["line_ids"][1].as_str().unwrap());
+    assert_eq!(saved["pricing"][seat], json!([
+        { "label": "List price", "before": null, "after": "1000" },
+        { "label": "Manual discount", "before": "1000", "after": "875" },
+    ]));
+    assert_eq!(saved["lines"][1]["term"], Value::Null, "периодов у разовой продажи нет");
+    assert_eq!(deal_amount(&u, &s.deal).await, 13223.9);
+    // Продукты такой сделки вручную не правятся.
+    let own = json!({ "opportunity_id": s.deal, "pricebook_entry_id": s.setup, "quantity": 1 });
+    u.refused("root", "POST", "records/opportunity_product", Some(own), "rejected").await;
+
+    // Правка, удаление и шапка — одним запросом; ответ GET тот же.
+    let change = json!({ "lines": [{ "id": seat, "quantity": 6 }], "delete": [setup], "quote": { "status": "Sent" } });
+    let changed = u.ok("root", "POST", &path, Some(change)).await;
+    assert_eq!((priced(&changed["lines"][0]), &changed["quote"]["status"]), ("6.0 x 875.0 = 15750.0".into(), &json!("Sent")));
+    assert_eq!(deal_amount(&u, &s.deal).await, 15750.0);
+    let read = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    assert_eq!((&read["lines"], &read["pricing"]), (&changed["lines"], &changed["pricing"]));
+}
+
+/// Заморозка — обычные правила: они держат любой путь к строке, а выключенные не держат ничего.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_sent_quote_is_frozen_by_rules(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let line = json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 1 });
+    let id = u.create("root", "quote_line", line.clone()).await;
+    let path = format!("records/quote_line/{id}");
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Sent" }))).await;
+    u.refused("root", "POST", "records/quote_line", Some(line), "validation_failed").await;
+    u.refused("root", "PATCH", &path, Some(json!({ "quantity": 2 })), "validation_failed").await;
+    u.refused("root", "DELETE", &path, None, "validation_failed").await;
+    let reprice = Some(json!({ "reprice": true }));
+    u.refused("root", "POST", &format!("quotes/{quote}/calculate"), reprice, "validation_failed").await;
+
+    let rules = u.ok("root", "GET", "objects/quote_line/rules", None).await;
+    let mut rule = rules["rules"][0].clone();
+    let rule_path = format!("objects/quote_line/rules/{}", rule["id"].as_str().unwrap());
+    let body = rule.as_object_mut().unwrap();
+    for key in ["id", "last_modified_date", "last_modified_by"] {
+        body.remove(key);
+    }
+    body.insert("active".into(), json!(false));
+    u.ok("root", "PUT", &rule_path, Some(rule)).await;
+    u.ok("root", "PATCH", &path, Some(json!({ "quantity": 2 }))).await;
+    u.ok("root", "DELETE", &path, None).await;
+}
+
+/// Прайс меняет только строку, которую правят по существу, или пересчёт по просьбе.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn quote_prices_change_only_on_request(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let line = |quantity| json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": quantity });
+    let first = format!("records/quote_line/{}", u.create("root", "quote_line", line(1)).await);
+    u.create("root", "quote_line", line(2)).await;
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.seat), Some(json!({ "unit_price": 1100 }))).await;
+    let noted = u.ok("root", "PATCH", &first, Some(json!({ "description": "note" }))).await;
+    assert_eq!(noted["unit_price"], 1000.0);
+    let grown = u.ok("root", "PATCH", &first, Some(json!({ "quantity": 3 }))).await;
+    assert_eq!(priced(&grown), "3.0 x 1100.0 = 3300.0");
+    let path = format!("quotes/{quote}/calculate");
+    let answer = u.ok("root", "POST", &path, Some(json!({}))).await;
+    assert_eq!(answer["quote"]["total"], 5300.0);
+    let answer = u.ok("root", "POST", &path, Some(json!({ "reprice": true }))).await;
+    assert_eq!(answer["quote"]["total"], 5500.0);
+}
+
+/// Скидку, которую поставил триггер, цена учитывает, а правило проверки видит готовую сумму.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn triggers_and_rules_work_with_quote_prices(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    add_trigger(&u, "quote_line", "Volume", "before insert", "if (record.quantity >= 10) record.discount_percent = 20;").await;
+    add_rule(&u, "quote_line", "Small only", json!([{ "field": "total_price", "op": "gt", "value": 8000 }]), "too much", None).await;
+    let line = |quantity| json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": quantity });
+    let id = u.create("root", "quote_line", line(json!(10))).await;
+    assert_eq!(priced(&u.ok("root", "GET", &format!("records/quote_line/{id}"), None).await), "10.0 x 800.0 = 8000.0");
+    let batch = json!({ "records": [line(json!(11)), line(json!("many")), line(json!(1))] });
+    let results = u.ok("root", "POST", "records/quote_line/batch", Some(batch)).await["results"].clone();
+    assert_eq!(rule_errors(&results[0]), ["too much"]);
+    assert_eq!(results[1]["error"]["code"], "invalid_value", "{results}");
+    assert_eq!(results[2]["action"], "created");
+    let last = results[2]["id"].as_str().unwrap();
+    assert_eq!(u.ok("root", "GET", &format!("records/quote_line/{last}"), None).await["total_price"], 1000.0);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_wrong_quote_line_is_named(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let other = new_quote(&u, &s.deal, false).await;
+    let path = format!("quotes/{quote}/calculate");
+    let good = json!({ "pricebook_entry_id": s.setup, "quantity": 1 });
+    let bad = json!({ "pricebook_entry_id": s.setup, "quantity": 1, "discount_amount": 51 });
+    let (status, answer) = u.call("root", "POST", &path, Some(json!({ "lines": [good, bad] }))).await;
+    let error = &answer["error"];
+    assert_eq!((status, &error["code"], &error["field"], &error["line"]),
+        (StatusCode::BAD_REQUEST, &json!("negative_price"), &json!("discount_amount"), &json!(1)), "{answer}");
+    assert_eq!(u.listed("root", "quote_line").await.len(), 0);
+    let foreign = u.create("root", "quote_line", json!({ "quote_id": other, "pricebook_entry_id": s.setup, "quantity": 1 })).await;
+    let edit = json!({ "lines": [{ "id": foreign, "quantity": 2 }] });
+    u.refused("root", "POST", &path, Some(edit), "not_found").await;
+    u.refused("root", "POST", &path, Some(json!({ "delete": [foreign] })), "not_found").await;
+    // Цена другого прайс-листа и прайс-лист при строках.
+    let book = u.create("root", "pricebook", json!({ "name": "Other" })).await;
+    let header = Some(json!({ "quote": { "pricebook_id": book } }));
+    u.refused("root", "POST", &format!("quotes/{other}/calculate"), header.clone(), "rejected").await;
+    u.ok("root", "POST", &path, header).await;
+    u.refused("root", "POST", &path, Some(json!({ "lines": [{ "pricebook_entry_id": s.setup, "quantity": 1 }] })), "rejected").await;
+}
+
+/// Закрытые роли цены не видны ни в строках, ни в объяснении.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn quote_calculation_hides_closed_fields(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let all = json!({ "read": true, "create": true, "edit": true, "delete": true });
+    let rights = json!({ "opportunity": all, "quote": all, "quote_line": all,
+        "product": { "read": true }, "pricebook": { "read": true }, "pricebook_entry": { "read": true } });
+    let role = u.give_role("dana", "Clerk", rights).await;
+    let fields = json!({ "fields": { "quote_line": { "total_price": "read", "term": "edit", "discount_percent": "none",
+        "list_price": "none", "unit_price": "none" } } });
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(fields)).await;
+    let body = json!({ "lines": [{ "pricebook_entry_id": s.seat, "quantity": 2 }] });
+    let answer = u.ok("dana", "POST", &format!("quotes/{quote}/calculate"), Some(body)).await;
+    assert_eq!((&answer["lines"][0]["total_price"], &answer["pricing"]), (&json!(2000.0), &json!({})));
+    assert!(answer["lines"][0].get("list_price").is_none(), "{answer}");
 }

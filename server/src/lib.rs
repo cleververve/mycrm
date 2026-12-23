@@ -21,6 +21,7 @@ pub mod leads;
 pub mod meta;
 pub mod picklists;
 pub mod pricing;
+pub mod quotes;
 pub mod records;
 pub mod recycle_bin;
 pub mod role_assignments;
@@ -106,6 +107,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/recycle-bin", get(recycle_bin::list))
         .route("/api/recycle-bin/deleted-by", get(recycle_bin::deleted_by))
         .route("/api/leads/{id}/convert", post(leads::convert))
+        .route("/api/quotes/{id}/lines", get(quotes::lines))
+        .route("/api/quotes/{id}/calculate", post(quotes::calculate))
         .route("/api/names", post(records::names))
         .route("/api/search", get(search::search))
         .route("/api/me", get(auth::me))

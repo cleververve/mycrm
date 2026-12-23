@@ -43,7 +43,7 @@ use crate::records::{
 use crate::rules::{self, ClientTimeZone, Saved};
 use crate::source::FIELDS_PER_CALL;
 use crate::triggers::{Event, Run, Subject, Timing};
-use crate::{AppState, begin_as, formula};
+use crate::{AppState, begin_as, formula, quotes};
 
 /// Записей в одной пачке.
 pub const MAX_RECORDS: usize = 200;
@@ -320,6 +320,8 @@ struct Item {
     body: Value,
     /// Запись до правки или удаления.
     current: Option<Value>,
+    /// Из чего сложилась цена строки квоты ([`quotes::price_lines`]).
+    pricing: Option<Value>,
 }
 
 impl Item {
@@ -545,7 +547,7 @@ impl Attempt<'_, '_> {
             if let Some(picklists) = picklists {
                 picklists.add_defaults(&mut body);
             }
-            return Ok(Item { index, id: None, body, current: None });
+            return Ok(Item { index, id: None, body, current: None, pricing: None });
         };
         if self.options.deleting {
             access.require(&obj.name, Action::Delete)?;
@@ -555,7 +557,7 @@ impl Attempt<'_, '_> {
             require_record(conn, access, obj, id, Action::Delete, false).await?;
             check_role_unused(conn, obj, id).await?;
             let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
-            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current) });
+            return Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None });
         }
         if !self.options.conversion {
             access.require(&obj.name, Action::Edit)?;
@@ -572,7 +574,7 @@ impl Attempt<'_, '_> {
             check_owner_change(conn, access, obj, id, &body, &current).await?;
             check_references(conn, access, obj, &body, Some(&current)).await?;
         }
-        Ok(Item { index, id: Some(id.clone()), body, current: Some(current) })
+        Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None })
     }
 
     /// Этап 2: before-триггеры. То, что они поменяли в записи, добавляется к её значениям.
@@ -648,6 +650,9 @@ impl Attempt<'_, '_> {
         if event == Event::Delete {
             rows = self.deletable(conn, run, obj, rows).await?;
         }
+        if obj.name == quotes::LINE_OBJECT && matches!(event, Event::Insert | Event::Update) {
+            rows = self.price(conn, run, rows).await?;
+        }
         let ids: Vec<String> = rows.iter().filter_map(|item| item.id.clone()).collect();
         let olds = if unchecked || ids.is_empty() { None } else { rules::snapshots(conn, run, obj, &ids).await? };
         loop {
@@ -696,6 +701,9 @@ impl Attempt<'_, '_> {
                 if stop {
                     savepoint.rollback().await?;
                 } else {
+                    let steps: Vec<(&str, &Value)> =
+                        saved.iter().filter_map(|(item, id)| Some((id.as_str(), item.pricing.as_ref()?))).collect();
+                    quotes::save_steps(&mut savepoint, &steps).await?;
                     savepoint.commit().await?;
                 }
                 for (index, error) in refused {
@@ -719,6 +727,30 @@ impl Attempt<'_, '_> {
             }
             self.check(run)?;
         }
+    }
+
+    /// Ставит строкам квоты цену: после триггеров, которые могли изменить количество или скидку, и до
+    /// записи, чтобы правила проверки видели готовую.
+    async fn price(&mut self, conn: &mut PgConnection, run: &Run, items: Vec<Item>) -> Result<Vec<Item>, Halt> {
+        let drafts: Vec<quotes::Draft> =
+            items.iter().map(|item| quotes::Draft { id: item.id.as_deref(), values: &item.body }).collect();
+        let prices = quotes::price_lines(conn, &drafts).await?;
+        let mut kept = Vec::with_capacity(items.len());
+        for (mut item, price) in items.into_iter().zip(prices) {
+            match price {
+                Ok(None) => kept.push(item),
+                Ok(Some(price)) => {
+                    if let Some(body) = item.body.as_object_mut() {
+                        body.extend(price.columns);
+                    }
+                    item.pricing = Some(price.steps);
+                    kept.push(item);
+                }
+                Err(error) => self.fail(item.index, error, Stage::Early)?,
+            }
+        }
+        self.check(run)?;
+        Ok(kept)
     }
 
     /// Правила о самом удалении: возвращает записи, которые удалить можно. Проверяются до переноса

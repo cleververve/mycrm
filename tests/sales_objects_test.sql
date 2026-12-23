@@ -82,7 +82,7 @@ BEGIN
              WHERE object_rel = 'crm.lead'::regclass AND column_name = 'rating') = 'Hot,Warm,Cold', 'values keep their order';
     ASSERT (SELECT string_agg(rl.column_name || ':' || rl.type, ',' ORDER BY rl.column_name)
               FROM crm.relationship rl WHERE rl.child_rel = 'crm.opportunity_product'::regclass)
-           = 'opportunity_id:masterdetail,pricebook_entry_id:lookup,product_id:lookup', 'opportunity product relationships';
+           = 'opportunity_id:masterdetail,pricebook_entry_id:lookup,product_id:lookup,quote_line_id:lookup', 'opportunity product relationships';
     ASSERT (SELECT string_agg(rl.column_name || ':' || rl.type, ',' ORDER BY rl.column_name)
               FROM crm.relationship rl WHERE rl.child_rel = 'crm.pricebook_entry'::regclass)
            = 'pricebook_id:masterdetail,product_id:masterdetail', 'price book entry is a junction';
