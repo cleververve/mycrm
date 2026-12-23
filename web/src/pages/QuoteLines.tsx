@@ -32,6 +32,7 @@ import {
   rebase,
   ruleLines,
   seenLines,
+  derivedHint,
   surprising,
   unlistedParts,
   withoutLine,
@@ -368,8 +369,17 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const currency = answer.quote?.currency;
   const showStart = readable('start_date');
   const showTerm = readable('term') || readable('end_date');
+  // Пока себестоимости нет ни у одной строки, показывать нечего.
+  const showMargin = readable('margin') && answer.lines.some((line) => line.margin != null);
   const showDiscount = readable('discount_percent') || readable('discount_amount');
-  const columns = 4 + Number(showStart) + Number(showTerm) + Number(readable('list_price')) + Number(showDiscount) + Number(readable('unit_price'));
+  const columns = 4 + Number(showStart) + Number(showTerm) + Number(readable('list_price')) + Number(showDiscount) + Number(readable('unit_price')) + Number(showMargin);
+
+  const marginCell = (record: RecordData | null | undefined, className = 'number') => (
+    <td className={className}>
+      {record?.margin == null ? record && <span className="hint">Cost unknown</span> : money(record.margin)}
+      {record?.margin_percent != null && <div className="hint">{`${Number(record.margin_percent)}%`}</div>}
+    </td>
+  );
 
   /** Строка правила, которой в базе ещё нет: править её можно после сохранения. */
   const comingRow = (line: RecordData) => (
@@ -379,15 +389,17 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         {rules?.added[line.id] !== undefined && <div className="hint">Added by the rule “{rules.added[line.id]}” when you save</div>}
         {line.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
         {line.configuration_error != null && <div className="warning">{String(line.configuration_error)}</div>}
+        {line.price_error != null && <div className="warning">{String(line.price_error)}</div>}
         <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === line.id)} busy={saving || stale} onAdd={fulfil} />
       </td>
       <td>{String(Number(line.quantity))}</td>
       {showStart && <td>{String(line.start_date ?? '')}</td>}
       {showTerm && <td className="nowrap">{line.selling_model === 'Term' && (line.end_date ? `until ${String(line.end_date)}` : line.term != null && `${String(line.term)} × ${String(line.billing_period)}`)}</td>}
-      {readable('list_price') && <td className="number">{money(line.list_price)}</td>}
+      {readable('list_price') && <td className="number">{money(line.list_price)}{derivedHint(line) !== '' && <div className="hint">{derivedHint(line)}</div>}</td>}
       {showDiscount && <td />}
       {readable('unit_price') && <td className="number">{money(line.unit_price)}</td>}
       <td className="number">{money(line.total_price)}</td>
+      {showMargin && marginCell(line)}
       <td />
     </tr>
   );
@@ -459,6 +471,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               {showDiscount && <th>Discount</th>}
               {readable('unit_price') && <th className="number">Net price</th>}
               <th className="number">Total</th>
+              {showMargin && <th className="number">Margin</th>}
               <th aria-label="Actions" />
             </tr>
           </thead>
@@ -536,6 +549,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                         <div className="hint">Comes with {unlisted.get(line.id)} more, shown after saving</div>
                       )}
                       {line?.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
+                      {line?.price_error != null && <div className="warning">{String(line.price_error)}</div>}
                       {line && rules?.added[line.id] !== undefined && <div className="hint">Added by the rule “{rules.added[line.id]}”</div>}
                       {removed && (
                         <div className="warning">{draft.id === null ? 'A rule removes this line' : 'No longer in the quote: removed by a rule or by another user'}</div>
@@ -599,6 +613,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                     {readable('list_price') && (
                       <td className="number">
                         {money(line?.list_price)}
+                        {derivedHint(line) !== '' && <div className="hint">{derivedHint(line)}</div>}
                         {changedPrice && <div className="hint">was {money(old.list_price)}</div>}
                       </td>
                     )}
@@ -650,6 +665,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                       {money(line?.total_price)}
                       {surprising(line) && <div className="hint">The new price applies to every unit</div>}
                     </td>
+                    {showMargin && marginCell(line)}
                     <td className="row-actions">
                       {(canRemove || draft.id === null) && !required && !(parent && draft.amendment) && (
                         <button type="button" id={`remove-${draft.key}`} disabled={saving} aria-label={`Remove ${draft.entryName}`} onClick={() => remove(draft.key)}>
@@ -741,6 +757,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                             <li key={index}>
                               {step.label}: {step.before !== null && `${money(step.before)} → `}
                               {money(step.after)}
+                              {step.base != null && ` (${step.percent}% of ${money(step.base)})`}
                             </li>
                           ))}
                         </ol>
@@ -755,8 +772,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           </tbody>
           <tfoot>
             <tr className={stale ? 'stale' : undefined}>
-              <th colSpan={columns - 2}>Total</th>
+              <th colSpan={columns - 2 - Number(showMargin)}>Total</th>
               <td className="number total">{answer.quote?.total === undefined ? '' : money(answer.quote.total ?? 0, currency)}</td>
+              {showMargin && marginCell(answer.quote, 'number total')}
               <td />
             </tr>
           </tfoot>

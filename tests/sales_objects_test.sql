@@ -85,7 +85,7 @@ BEGIN
            = 'opportunity_id:masterdetail,pricebook_entry_id:lookup,product_id:lookup,quote_line_id:lookup', 'opportunity product relationships';
     ASSERT (SELECT string_agg(rl.column_name || ':' || rl.type, ',' ORDER BY rl.column_name)
               FROM crm.relationship rl WHERE rl.child_rel = 'crm.pricebook_entry'::regclass)
-           = 'pricebook_id:masterdetail,product_id:masterdetail', 'price book entry is a junction';
+           = 'derived_class_id:lookup,derived_product_id:lookup,pricebook_id:masterdetail,product_id:masterdetail', 'price book entry is a junction';
     ASSERT (SELECT string_agg(rl.column_name || ':' || rl.type, ',' ORDER BY rl.column_name)
               FROM crm.relationship rl WHERE rl.child_rel = 'crm.opportunity'::regclass)
            = 'account_id:lookup,owner_id:lookup,pricebook_id:lookup', 'opportunity relationships';
