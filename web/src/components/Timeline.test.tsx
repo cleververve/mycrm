@@ -180,6 +180,9 @@ describe('Timeline', () => {
     server = { ...server, upcoming: [] };
     mocks.deleteRecord.mockResolvedValue(undefined);
     click('Delete');
+    // Удаление — не выполнение: флажок занят, но не отмечен.
+    const box = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Complete Tidy' });
+    expect([box.disabled, box.checked]).toEqual([true, false]);
     await waitFor(() => expect(shown('upcoming')).toEqual([]));
     expect(mocks.deleteRecord).toHaveBeenCalledWith('task', 'T1');
   });
@@ -212,6 +215,8 @@ describe('Timeline', () => {
     click('Apply');
     await waitFor(() => expect(shown('past')).toEqual([]));
     expect(subject()).toBe('Tidy up');
+    // Фильтр применили с шестерёнки: переехавшая форма фокуса у неё не отнимает.
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Timeline filters' }));
     mocks.timeline.mockRejectedValue(new Error('No connection'));
     click('Refresh');
     expect((await screen.findByRole('alert')).textContent).toBe('No connection');
@@ -220,6 +225,18 @@ describe('Timeline', () => {
     mocks.updateRecord.mockResolvedValue({ id: 'T1', name: 'Tidy up' });
     fireEvent.submit(screen.getByRole('form'));
     await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('task', 'T1', { name: 'Tidy up' }));
+  });
+
+  it('does not let the edit of another row replace an open form', async () => {
+    await open();
+    click('New Task');
+    fireEvent.change(await screen.findByLabelText(/^Subject/), { target: { value: 'Call back' } });
+    click('Actions for Tidy');
+    const edit = screen.getByRole<HTMLButtonElement>('menuitem', { name: 'Edit' });
+    expect(edit.disabled).toBe(true);
+    fireEvent.click(edit);
+    expect(subject()).toBe('Call back');
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Delete' }));
   });
 
   it('does not drop what was typed on Escape', async () => {
@@ -243,7 +260,10 @@ describe('Timeline', () => {
     expect(screen.getByRole('status').className).toBe('visually-hidden');
 
     click('New Task');
-    fireEvent.change(await screen.findByLabelText(/^Subject/), { target: { value: 'Secret' } });
+    await screen.findByLabelText(/^Subject/);
+    // Введённое в прежнюю форму в новую не попадает.
+    expect(subject()).toBe('');
+    fireEvent.change(screen.getByLabelText(/^Subject/), { target: { value: 'Secret' } });
     mocks.createRecord.mockResolvedValue({ id: 'T8', name: 'Secret', _access: { read: false, edit: false, delete: false } });
     fireEvent.submit(screen.getByRole('form'));
     await waitFor(() => expect(screen.getByRole('status').textContent).toBe('“Secret” was saved. It is no longer available to you.'));
@@ -341,12 +361,14 @@ describe('Timeline', () => {
       return Promise.resolve({ rows: rows.slice(from, to), next: to < rows.length ? String(to) : null });
     });
     await open(null, { rows: 60 });
-    click('Show more history');
+    // По ролям среди сотни строк jsdom ищет секундами: кнопки берутся напрямую.
+    const button = (text: string) => [...document.querySelectorAll<HTMLButtonElement>('button.link')].find((b) => b.textContent === text)!;
+    fireEvent.click(button('Show more history'));
     await waitFor(() => expect(shown('past')).toHaveLength(120));
     mocks.timeline.mockClear();
-    click('Refresh');
+    fireEvent.click(button('Refresh'));
     await waitFor(() => expect(asked()).toHaveLength(3));
-    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh' }).disabled).toBe(false));
+    await waitFor(() => expect(button('Refresh').disabled).toBe(false));
     expect(asked().filter((q) => q.section === 'past').map((q) => q.limit)).toEqual([100, 20]);
     expect(shown('past')).toHaveLength(120);
   });

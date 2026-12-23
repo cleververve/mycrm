@@ -11146,6 +11146,14 @@ async fn a_day_of_the_timeline_is_a_day_of_the_client(db: PgPool) {
     assert_eq!(shown("Pacific/Kiritimati", "section=upcoming&range=next_7").await, [""; 0]);
     assert_eq!(shown("Pacific/Kiritimati", "section=upcoming").await, ["Tidy"]);
     assert_eq!(shown("Pacific/Kiritimati", "section=past").await, ["Feast"]);
+    // Начало первого дня нашей эры в восточном поясе остаётся моментом, который разберёт клиент.
+    u.create("root", "holiday", json!({ "name": "Dawn", "day": "0001-01-01", "account_id": acme })).await;
+    let headers = [("cookie", u.cookies["root"].as_str()), ("x-time-zone", "Asia/Tokyo")];
+    let uri = format!("/api/records/account/{acme}/timeline?section=past");
+    let (_, _, page) = call_with(&u.app, "GET", &uri, None, &headers).await;
+    let last = page["rows"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["record"]["name"], "Dawn");
+    assert!(last["at"].as_str().unwrap().starts_with("0001-01-01T") && !last["at"].as_str().unwrap().contains("BC"), "{last}");
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

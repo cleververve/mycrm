@@ -32,6 +32,8 @@ const mocks = vi.hoisted(() => ({
   createRecord: vi.fn(),
   updateRecord: vi.fn(),
   subscriptionChanges: vi.fn(),
+  timelineInfo: vi.fn(),
+  timeline: vi.fn(),
 }));
 
 // Только то, что карточка зовёт; вызов другого метода упадёт — сети в тесте нет.
@@ -57,6 +59,8 @@ vi.mock('../api', async (importOriginal) => ({
     createRecord: mocks.createRecord,
     updateRecord: mocks.updateRecord,
     subscriptionChanges: mocks.subscriptionChanges,
+    timelineInfo: mocks.timelineInfo,
+    timeline: mocks.timeline,
   },
 }));
 
@@ -177,6 +181,29 @@ describe('RecordPage: choices of a dependent picklist', () => {
     expect(choices('City')).toEqual(['kyiv', 'lviv']);
     fireEvent.change(screen.getByLabelText('Country'), { target: { value: 'pl' } });
     expect(choices('City')).toEqual(['krakow']);
+  });
+});
+
+describe('RecordPage: the activity timeline', () => {
+  it('has its own tab, and its filter outlives an edit of the card', async () => {
+    const kind = { key: 'task', label: 'Task', icon: 'task', object: 'task', date_field: 'd', end_field: null, done_field: null, done_date_field: null, link_field: null, create: false, defaults: {}, completion: null };
+    mocks.timelineInfo.mockResolvedValue({ kinds: [kind], rollup: [], default_rollup: [], filter: null });
+    mocks.timeline.mockResolvedValue({ rows: [], next: null });
+    mocks.describe.mockResolvedValue({ ...item(false), name: 'lead', activities: ['task'] });
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue(RECORD);
+    const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: ['/o/lead/R1'] });
+    render(<RouterProvider router={router} />);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Activity' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Timeline filters' }));
+    fireEvent.click(screen.getByLabelText('My activities'));
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(document.querySelector('[data-timeline]')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    if (!document.querySelector('[data-timeline]')) fireEvent.click(screen.getByRole('tab', { name: 'Activity' }));
+    expect(await screen.findByText('Filters: All time • My activities • All types')).toBeTruthy();
+    expect(mocks.timeline.mock.lastCall?.[2].filter.mine).toBe(true);
   });
 });
 

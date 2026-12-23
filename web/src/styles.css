@@ -2874,7 +2874,12 @@ fieldset.events > label {
   cursor: pointer;
 }
 
-.timeline-menu-items button:is(:hover, :focus-visible) {
+.timeline-menu-items button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.timeline-menu-items button:enabled:is(:hover, :focus-visible) {
   background: var(--bg);
 }
 

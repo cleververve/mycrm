@@ -53,10 +53,15 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
   const [error, setError] = useState<Error | null>(null);
   const form = useRef<HTMLFormElement>(null);
 
+  const mounted = useRef(false);
   useEffect(() => {
+    // Форма открыта — фокус в первое поле; переехала со своей строки — только если его больше нигде нет.
+    if (!mounted.current && (draft.current === null || document.activeElement === document.body)) {
+      form.current?.querySelector<HTMLElement>('input, select, textarea')?.focus();
+    }
+    mounted.current = true;
     draft.current = { values, names, more };
   }, [draft, values, names, more]);
-  useEffect(() => form.current?.querySelector<HTMLElement>('input, select, textarea')?.focus(), []);
 
   const fields = activityFields(kind, describe, record);
   const shown = more ? [...fields.main, ...fields.more] : fields.main;

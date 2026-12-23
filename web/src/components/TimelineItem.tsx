@@ -20,6 +20,8 @@ interface Props {
   busy: boolean;
   /** Идёт именно выполнение: флажок уже отмечен. */
   completing: boolean;
+  /** Открыта другая форма: новая правка стёрла бы введённое в неё. */
+  editingOther: boolean;
   onExpand: (open: boolean) => void;
   onComplete: () => void;
   onEdit: () => void;
@@ -27,7 +29,7 @@ interface Props {
 }
 
 /** Активность в ленте: кто и когда, другие её записи, по раскрытию — заполненные поля. */
-export function TimelineItem({ row, kind, describe, section, names, pageRecord, expanded, busy, completing, onExpand, onComplete, onEdit, onDelete }: Props) {
+export function TimelineItem({ row, kind, describe, section, names, pageRecord, expanded, busy, completing, editingOther, onExpand, onComplete, onEdit, onDelete }: Props) {
   const { me } = useObjects();
   const [confirming, setConfirming] = useState(false);
   const detailsId = useId();
@@ -71,7 +73,7 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
               name={record.name}
               disabled={busy}
               items={[
-                ...(access.edit ? [{ label: 'Edit', onSelect: onEdit }] : []),
+                ...(access.edit ? [{ label: 'Edit', onSelect: onEdit, disabled: editingOther }] : []),
                 ...(access.delete ? [{ label: 'Delete', onSelect: () => setConfirming(true) }] : []),
               ]}
             />
@@ -92,7 +94,7 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
             <button type="button" className="danger" autoFocus disabled={busy} onClick={onDelete} onKeyDown={ignoreKeyRepeat}>
               Delete
             </button>
-            <button type="button" disabled={busy} 
+            <button type="button" disabled={busy}
               onClick={() => {
                 setConfirming(false);
                 root.current?.querySelector<HTMLElement>('[aria-haspopup="menu"]')?.focus();
@@ -120,14 +122,14 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
 }
 
 /** Меню строки: стрелки ходят по пунктам, Escape закрывает и возвращает фокус на кнопку. */
-function RowMenu({ name, items, disabled }: { name: string; items: { label: string; onSelect: () => void }[]; disabled: boolean }) {
+function RowMenu({ name, items, disabled }: { name: string; items: { label: string; onSelect: () => void; disabled?: boolean }[]; disabled: boolean }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open) return;
-    root.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    root.current?.querySelector<HTMLElement>('[role="menuitem"]:enabled')?.focus();
     const outside = (event: PointerEvent) => {
       if (!(event.target instanceof Node && root.current?.contains(event.target))) setOpen(false);
     };
@@ -149,7 +151,7 @@ function RowMenu({ name, items, disabled }: { name: string; items: { label: stri
         }
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
           event.preventDefault();
-          const all = [...(root.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])];
+          const all = [...(root.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:enabled') ?? [])];
           const at = all.indexOf(document.activeElement as HTMLElement);
           all[(at + (event.key === 'ArrowDown' ? 1 : -1) + all.length) % all.length]?.focus();
         }
@@ -174,6 +176,8 @@ function RowMenu({ name, items, disabled }: { name: string; items: { label: stri
               type="button"
               role="menuitem"
               key={item.label}
+              disabled={item.disabled}
+              title={item.disabled ? 'Save or cancel the open form first' : undefined}
               onClick={() => {
                 setOpen(false);
                 item.onSelect();

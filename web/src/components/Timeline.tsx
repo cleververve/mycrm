@@ -283,6 +283,7 @@ function TimelineView({
         pageRecord={record.id}
         expanded={expanded.has(id)}
         busy={busy?.id === id}
+        editingOther={form !== null}
         completing={busy?.id === id && busy.completing}
         onExpand={(open) =>
           setExpanded((current) => {

@@ -438,14 +438,15 @@ pub struct TimelineParams {
 const ZONE: &str = "current_setting('crm.time_zone')";
 
 /// Момент по полю записи `x`: у даты — начало дня в поясе клиента. Дата вмещает годы, которых нет у
-/// `timestamp`: без границ одна такая запись, даже закрытая, отказала бы всей ленте.
+/// `timestamp`: без границ одна такая запись, даже закрытая, отказала бы всей ленте. Первый день первого
+/// года в восточном поясе — ещё до нашей эры: такого момента не разберёт клиент.
 fn moment(field: &str, field_type: &str) -> String {
     let column = format!("x.{}", quote_ident(field));
     if field_type != "date" {
         return column;
     }
     format!(
-        "(CASE WHEN {column} IS NOT NULL THEN least(greatest({column}, DATE '0001-01-01'), DATE '9999-12-31') END
+        "(CASE WHEN {column} IS NOT NULL THEN least(greatest({column}, DATE '0001-01-02'), DATE '9999-12-31') END
           ::timestamp AT TIME ZONE {ZONE})"
     )
 }
