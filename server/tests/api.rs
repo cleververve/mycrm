@@ -770,6 +770,7 @@ async fn standard_objects_are_described(db: PgPool) {
             "class_attribute",
             "contact",
             "contracted_price",
+            "event",
             "user_group",
             "lead",
             "opportunity",
@@ -782,6 +783,7 @@ async fn standard_objects_are_described(db: PgPool) {
             "quote_line",
             "role",
             "subscription",
+            "task",
             "app_user"
         ],
         "sorted by label"
@@ -3652,7 +3654,7 @@ async fn object_manager(db: PgPool) {
     let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
     assert_eq!(described["fields"].as_array().unwrap().len(), 16);
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 22);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 24);
 }
 
 /// Представление списка одной строкой: «поля условий | сортировка | колонки».
@@ -3990,7 +3992,7 @@ async fn malformed_bodies_get_json_errors(db: PgPool) {
         assert_eq!(error_code(&response), "invalid_body");
     }
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 20);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 22);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -10324,6 +10326,620 @@ async fn saving_a_role_keeps_the_level_of_a_field_that_is_required_for_now(db: P
     assert_eq!(field_level(&u, &role, "gizmo", "qty").await["access"], "read");
     assert_eq!(field_level(&u, &role, "gizmo", "price").await["access"], "edit");
     assert_eq!(field_level(&u, &role, "gizmo", "made").await["access"], "none");
+}
+
+// ---------------------------------------------------------------------------
+// Активности: доступ по связанной записи и область видимости (MC-41, docs/activities.md)
+// ---------------------------------------------------------------------------
+
+/// Видит ли пользователь запись. Список, карточка, поиск, названия, история и связанный
+/// список обязаны ответить одинаково: правило доступа одно, а форм условия две.
+async fn sees(u: &Users, who: &str, object: &str, id: &str) -> bool {
+    let path = format!("records/{object}/{id}");
+    let (status, card) = u.call(who, "GET", &path, None).await;
+    let seen = status == StatusCode::OK;
+    assert!(seen || status == StatusCode::NOT_FOUND, "{who} {path}: {status} {card}");
+    if seen {
+        assert_eq!(card["_access"]["read"], true, "{who} {path}: {card}");
+    }
+    let name = u.ok("root", "GET", &path, None).await["name"].as_str().unwrap().to_string();
+    assert_eq!(u.listed(who, object).await.contains(&name), seen, "list: {who} {name}");
+    let rows = u.ok(who, "GET", &format!("records/{object}?access=true"), None).await;
+    let row = rows["records"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned();
+    assert_eq!(row.map(|r| r["_access"].clone()), seen.then(|| card["_access"].clone()), "row access: {who} {name}");
+    let names = u.ok(who, "POST", "names", Some(json!({ "ids": [id] }))).await;
+    assert_eq!(names["names"].get(id).is_some(), seen, "names: {who} {name}");
+    assert_eq!(!found(u, who, &name).await.is_empty(), seen, "search: {who} {name}");
+    let (status, _) = u.call(who, "GET", &format!("{path}/history"), None).await;
+    assert_eq!(status == StatusCode::OK, seen, "history: {who} {name}");
+    seen
+}
+
+/// Кто из `who` видит запись.
+async fn viewers<'a>(u: &Users, who: &[&'a str], object: &str, id: &str) -> Vec<&'a str> {
+    let mut seen = Vec::new();
+    for name in who {
+        if sees(u, name, object, id).await {
+            seen.push(*name);
+        }
+    }
+    seen
+}
+
+/// Кому открывается карточка: `viewers` ищет ещё и по названию, а оно бывает у нескольких записей.
+async fn openers<'a>(u: &Users, who: &[&'a str], object: &str, id: &str) -> Vec<&'a str> {
+    let mut seen = Vec::new();
+    for name in who {
+        if u.call(name, "GET", &format!("records/{object}/{id}"), None).await.0 == StatusCode::OK {
+            seen.push(*name);
+        }
+    }
+    seen
+}
+
+fn meeting(name: &str, more: Value) -> Value {
+    let mut body = json!({ "name": name, "start_at": "2027-03-01T10:00:00Z", "end_at": "2027-03-01T11:00:00Z" });
+    body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    body
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn activities_are_seen_with_their_related_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve", "finn"]).await;
+    set_manager(&u, "dana", Some("boss")).await;
+    let all = ["root", "boss", "dana", "eve", "finn"];
+    assert_eq!(u.ok("dana", "GET", "objects/task", None).await["sharing"], "related");
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let deal = json!({ "name": "Deal", "stage": "Prospecting", "close_date": "2027-01-01", "account_id": acme });
+    let deal = u.create("dana", "opportunity", deal).await;
+    let lead = u.create("dana", "lead", json!({ "last_name": "Ray", "company": "Rays" })).await;
+    let book = u.create("root", "pricebook", json!({ "name": "Retail" })).await;
+    let quote = u.create("dana", "quote", json!({ "opportunity_id": deal, "pricebook_id": book })).await;
+    u.share("account", "private").await;
+    u.share("opportunity", "private").await;
+
+    let call = u.create("dana", "task", json!({ "name": "Ring Acme", "account_id": acme })).await;
+    let visit = u.create("dana", "event", meeting("Visit Acme", json!({ "account_id": acme }))).await;
+    let priced = u.create("dana", "task", json!({ "name": "Discuss quote", "quote_id": quote })).await;
+    let open = u.create("dana", "task", json!({ "name": "Greet Ray", "lead_id": lead })).await;
+    let both = u.create("dana", "task", json!({ "name": "Mixed", "lead_id": lead, "account_id": acme })).await;
+    let alone = u.create("dana", "task", json!({ "name": "Tidy desk" })).await;
+
+    for (object, id) in [("task", &call), ("event", &visit), ("task", &priced), ("task", &alone)] {
+        assert_eq!(viewers(&u, &all, object, id).await, ["root", "boss", "dana"], "{object} {id}");
+    }
+    // Лид открыт всем: одной видимой записи довольно.
+    assert_eq!(viewers(&u, &all, "task", &open).await, all);
+    assert_eq!(viewers(&u, &all, "task", &both).await, all);
+
+    // Клиента открыли — видны и его активности, но не правятся; сделки это не касается.
+    share_record(&u, "dana", "account", &acme, "eve", "edit").await;
+    assert_eq!(viewers(&u, &all, "task", &call).await, ["root", "boss", "dana", "eve"]);
+    assert_eq!(viewers(&u, &all, "event", &visit).await, ["root", "boss", "dana", "eve"]);
+    assert!(!sees(&u, "eve", "task", &priced).await);
+    let path = format!("records/task/{call}");
+    assert_eq!(
+        u.ok("eve", "GET", &path, None).await["_access"],
+        json!({ "read": true, "edit": false, "delete": false, "share": false })
+    );
+    u.refused("eve", "PATCH", &path, Some(json!({ "priority": "High" })), "forbidden").await;
+    u.refused("eve", "DELETE", &path, None, "forbidden").await;
+    // Связь дочернего объекта: квота видна вместе со сделкой.
+    share_record(&u, "dana", "opportunity", &deal, "finn", "read").await;
+    assert_eq!(viewers(&u, &all, "task", &priced).await, ["root", "boss", "dana", "finn"]);
+    // Связанный список клиента отбирается другой формой условия.
+    let of_acme = filter_param(json!([{ "field": "account_id", "op": "eq", "value": acme }]));
+    for (who, total) in [("dana", 2), ("eve", 2), ("finn", 1)] {
+        assert_eq!(u.ok(who, "GET", &format!("records/task?{of_acme}"), None).await["total"], total, "{who}");
+    }
+
+    // Саму активность тоже можно открыть, и тогда её можно править.
+    share_record(&u, "dana", "task", &alone, "finn", "edit").await;
+    assert_eq!(viewers(&u, &all, "task", &alone).await, ["root", "boss", "dana", "finn"]);
+    u.ok("finn", "PATCH", &format!("records/task/{alone}"), Some(json!({ "priority": "High" }))).await;
+    u.refused("finn", "PATCH", &format!("records/task/{alone}"), Some(json!({ "owner_id": u.ids["finn"] })), "forbidden").await;
+
+    // Роль, которая не читает клиентов, через них ничего не видит.
+    u.give_role("eve", "Tasks only", json!({ "task": full() })).await;
+    assert!(!sees(&u, "eve", "task", &call).await);
+    assert!(!sees(&u, "eve", "task", &open).await);
+    // Корзина показывает то, что пользователь вправе удалить.
+    u.ok("dana", "DELETE", &path, None).await;
+    assert_eq!(binned(&u, "boss", "?object=task").await, ["Ring Acme"]);
+    assert!(binned(&u, "finn", "?object=task").await.is_empty());
+    u.refused("finn", "POST", &format!("{path}/undelete"), None, "not_found").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_closed_activity_is_not_seen_by_managers(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve", "eva", "audit", "chief"]).await;
+    set_manager(&u, "dana", Some("boss")).await;
+    set_manager(&u, "eve", Some("eva")).await;
+    let every = |all: bool| {
+        json!({ "read": true, "create": true, "edit": true, "delete": true, "view_all": true, "modify_all": all })
+    };
+    u.give_role("audit", "Auditor", json!({ "account": every(false), "event": every(false) })).await;
+    u.give_role("chief", "Chief", json!({ "account": every(true), "event": every(true) })).await;
+    let all = ["root", "boss", "dana", "eve", "eva", "audit", "chief"];
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let visit = u.create("dana", "event", meeting("Quiet talk", json!({ "account_id": acme }))).await;
+    let path = format!("records/event/{visit}");
+    let set = |level: &str| Some(json!({ "visibility": level }));
+    assert_eq!(u.ok("dana", "GET", &path, None).await["visibility"], "Related");
+    assert_eq!(viewers(&u, &all, "event", &visit).await, all);
+
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    assert_eq!(viewers(&u, &all, "event", &visit).await, ["root", "boss", "dana", "audit", "chief"]);
+    // Правит руководитель, но не область видимости: иначе он открыл бы закрытое владельцем.
+    u.ok("boss", "PATCH", &path, Some(json!({ "location": "Office", "visibility": "Managers" }))).await;
+    for who in ["boss", "chief"] {
+        assert_eq!(u.refused(who, "PATCH", &path, set("Related"), "forbidden").await, "visibility", "{who}");
+    }
+
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert_eq!(viewers(&u, &all, "event", &visit).await, ["root", "dana"]);
+    for who in ["boss", "chief", "audit", "eve"] {
+        u.refused(who, "PATCH", &path, Some(json!({ "location": "Bar" })), "not_found").await;
+        u.refused(who, "DELETE", &path, None, "not_found").await;
+        u.refused(who, "GET", &format!("{path}/shares"), None, "not_found").await;
+    }
+
+    // Открыта вручную: получателю, но не его руководителю и не руководителю владельца.
+    share_record(&u, "dana", "event", &visit, "eve", "read").await;
+    assert_eq!(viewers(&u, &all, "event", &visit).await, ["root", "dana", "eve"]);
+    let role = role_with(&u, "Readers", json!({ "event": { "read": true } })).await;
+    add_role(&u, "audit", &role).await;
+    let shares = format!("{path}/shares/{role}");
+    u.ok("dana", "PUT", &shares, Some(json!({ "access": "edit" }))).await;
+    assert_eq!(viewers(&u, &all, "event", &visit).await, ["root", "dana", "eve", "audit"]);
+    u.refused("audit", "PATCH", &path, set("Related"), "forbidden").await;
+    u.ok("dana", "DELETE", &shares, None).await;
+    // С областью «руководители» доступ получателя получает и его руководитель.
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    assert_eq!(viewers(&u, &all, "event", &visit).await, ["root", "boss", "dana", "eve", "eva", "audit", "chief"]);
+
+    // Закрытая запись в корзине тоже видна только владельцу и администратору.
+    u.ok("root", "PATCH", &path, set("Owner")).await;
+    u.ok("dana", "DELETE", &path, None).await;
+    for (who, names) in [("dana", 1), ("root", 1), ("boss", 0), ("chief", 0), ("eve", 0)] {
+        assert_eq!(binned(&u, who, "?object=event").await.len(), names, "{who}");
+    }
+    u.refused("boss", "POST", &format!("{path}/undelete"), None, "not_found").await;
+    // Новая запись закрыта сразу; негодной области нет.
+    let secret = u.create("dana", "event", meeting("Secret", json!({ "account_id": acme, "visibility": "Owner" }))).await;
+    assert_eq!(viewers(&u, &all, "event", &secret).await, ["root", "dana"]);
+    let (status, _) = u.call("dana", "POST", "records/event", Some(meeting("X", json!({ "visibility": "Nobody" })))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// То же, когда закрыты и связанные записи: список отбирает активности набором Id, а не
+/// построчно, и область видимости обязана действовать в каждой его части.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_closed_activity_of_private_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve", "eva"]).await;
+    set_manager(&u, "dana", Some("boss")).await;
+    set_manager(&u, "eve", Some("eva")).await;
+    let all = ["root", "boss", "dana", "eve", "eva"];
+    for object in ["account", "contact", "lead", "opportunity"] {
+        u.share(object, "private").await;
+    }
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    let task = u.create("dana", "task", json!({ "name": "Ring", "account_id": acme })).await;
+    let path = format!("records/task/{task}");
+    let set = |level: &str| Some(json!({ "visibility": level }));
+    assert_eq!(viewers(&u, &all, "task", &task).await, all);
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "boss", "dana"]);
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "dana"]);
+
+    // Получатель — сам, по роли, по группе; его руководитель — только пока запись не `Owner`.
+    let role = role_with(&u, "Readers", json!({ "task": { "read": true } })).await;
+    add_role(&u, "eve", &role).await;
+    let group = u.create("root", "user_group", json!({ "name": "Desk" })).await;
+    u.ok("root", "PUT", &format!("groups/{group}/members/{}", u.ids["eve"]), None).await;
+    for recipient in [&u.ids["eve"], &role, &group] {
+        let share = format!("{path}/shares/{recipient}");
+        u.ok("dana", "PATCH", &path, set("Owner")).await;
+        u.ok("dana", "PUT", &share, Some(json!({ "access": "read" }))).await;
+        assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "dana", "eve"], "{recipient}");
+        u.ok("dana", "PATCH", &path, set("Managers")).await;
+        assert_eq!(viewers(&u, &all, "task", &task).await, all, "{recipient}");
+        u.ok("dana", "DELETE", &share, None).await;
+    }
+
+    // Руководитель, которому владелец открыл свою запись, видит её, но дальше не раздаёт.
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    share_record(&u, "dana", "task", &task, "boss", "edit").await;
+    assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "boss", "dana"]);
+    assert_eq!(
+        u.ok("boss", "GET", &path, None).await["_access"],
+        json!({ "read": true, "edit": true, "delete": false, "share": false })
+    );
+    u.refused("boss", "GET", &format!("{path}/shares"), None, "forbidden").await;
+    u.refused("boss", "PATCH", &path, Some(json!({ "owner_id": u.ids["boss"] })), "forbidden").await;
+}
+
+/// Объект, где руководителям не открыто ничего, и область видимости у объекта, открытого всем.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_object_may_leave_managers_out(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve", "eva"]).await;
+    set_manager(&u, "dana", Some("boss")).await;
+    set_manager(&u, "eve", Some("eva")).await;
+    let all = ["root", "boss", "dana", "eve", "eva"];
+    u.ok("root", "POST", "objects", Some(json!({ "name": "call_report", "label": "Call Report", "owner": true }))).await;
+    let role = role_with(&u, "Reports", json!({ "call_report": full() })).await;
+    for who in ["boss", "dana", "eve", "eva"] {
+        add_role(&u, who, &role).await;
+    }
+    let settings = "objects/call_report/sharing";
+    let described = u.ok("root", "PUT", settings, Some(json!({ "sharing": "private", "manager_access": false }))).await;
+    assert_eq!((&described["sharing"], &described["manager_access"], &described["record_visibility"]),
+               (&json!("private"), &json!(false), &json!(false)));
+    let report = u.create("dana", "call_report", json!({ "name": "Notes" })).await;
+    assert_eq!(viewers(&u, &all, "call_report", &report).await, ["root", "dana"]);
+    share_record(&u, "dana", "call_report", &report, "eve", "read").await;
+    assert_eq!(viewers(&u, &all, "call_report", &report).await, ["root", "dana", "eve"]);
+    u.ok("root", "PUT", settings, Some(json!({ "manager_access": true }))).await;
+    assert_eq!(viewers(&u, &all, "call_report", &report).await, all);
+
+    // Объект открыт всем, но отдельная запись закрыта; вести перечень можно только у закрытой.
+    u.ok("root", "PUT", settings, Some(json!({ "sharing": "read_write", "record_visibility": true }))).await;
+    let path = format!("records/call_report/{report}");
+    assert_eq!(u.ok("dana", "GET", &path, None).await["_access"]["share"], false);
+    assert_eq!(viewers(&u, &all, "call_report", &report).await, all);
+    u.ok("eva", "PATCH", &path, Some(json!({ "name": "Notes 2" }))).await;
+    u.ok("dana", "PATCH", &path, Some(json!({ "visibility": "Owner" }))).await;
+    assert_eq!(viewers(&u, &all, "call_report", &report).await, ["root", "dana", "eve"]);
+    assert_eq!(u.ok("dana", "GET", &path, None).await["_access"]["share"], true);
+    u.ok("dana", "PATCH", &path, Some(json!({ "visibility": "Managers" }))).await;
+    assert_eq!(viewers(&u, &all, "call_report", &report).await, all, "eva manages eve, who has the record");
+    u.ok("dana", "DELETE", &format!("{path}/shares/{}", u.ids["eve"]), None).await;
+    assert_eq!(viewers(&u, &all, "call_report", &report).await, ["root", "boss", "dana"]);
+}
+
+/// Настройку, на которой держится закрытая запись, нельзя снять молча.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn access_settings_do_not_open_closed_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let settings = |object: &str| format!("objects/{object}/sharing");
+    u.ok("root", "POST", "objects", Some(json!({ "name": "note", "label": "Note" }))).await;
+    // Без владельца закрывать нечего.
+    for body in [json!({ "sharing": "related" }), json!({ "manager_access": false }), json!({ "record_visibility": true })] {
+        u.refused("root", "PUT", &settings("note"), Some(body), "rejected").await;
+    }
+    u.refused("root", "PUT", &settings("note"), Some(json!({})), "validation_failed").await;
+    u.refused("dana", "PUT", &settings("task"), Some(json!({ "record_visibility": false })), "forbidden").await;
+    for body in [json!({ "record_visibility": true }), json!({ "manager_access": false }), json!({ "sharing": "related" })] {
+        u.refused("root", "PUT", &settings("quote_line"), Some(body), "rejected").await;
+        u.refused("root", "PUT", &settings("app_user"), Some(json!({ "manager_access": false })), "rejected").await;
+    }
+
+    u.ok("root", "POST", "objects/note/owner", None).await;
+    let note = u.create("root", "note", json!({ "name": "Old" })).await;
+    let changed = u.ok("root", "GET", &format!("records/note/{note}"), None).await["last_modified_date"].clone();
+    u.ok("root", "PUT", &settings("note"), Some(json!({ "record_visibility": true, "manager_access": false }))).await;
+    let old = u.ok("root", "GET", &format!("records/note/{note}"), None).await;
+    assert_eq!((&old["visibility"], &old["last_modified_date"]), (&json!("Related"), &changed));
+    // Поля, на которых держится доступ, и главная запись, которая его отменила бы.
+    for name in ["owner_id", "visibility"] {
+        u.refused("root", "DELETE", &format!("objects/note/fields/{name}"), None, "rejected").await;
+    }
+    let master = json!({ "name": "account_id", "type": "masterdetail", "label": "Account", "references": "account" });
+    let empty = json!({ "name": "memo", "label": "Memo", "owner": true });
+    u.ok("root", "POST", "objects", Some(empty)).await;
+    for limit in [json!({ "record_visibility": true }), json!({ "manager_access": false })] {
+        u.ok("root", "PUT", &settings("memo"), Some(json!({ "record_visibility": false, "manager_access": true }))).await;
+        u.ok("root", "PUT", &settings("memo"), Some(limit.clone())).await;
+        let (status, answer) = u.call("root", "POST", "objects/memo/fields", Some(master.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{limit}: {answer}");
+        assert!(answer["error"]["message"].as_str().unwrap().contains("record by record"), "{answer}");
+    }
+
+    // Запись без видимости — не открытая: обязательность поля не снять.
+    let loose = Some(json!({ "required": false }));
+    let (status, answer) = u.call("root", "PATCH", "objects/note/fields/visibility", loose).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap().contains("always has a visibility"), "{answer}");
+
+    // Пока закрыта хоть одна запись — и в корзине, — выключить видимость нельзя.
+    let off = || Some(json!({ "record_visibility": false }));
+    u.ok("root", "PATCH", &format!("records/note/{note}"), Some(json!({ "visibility": "Owner" }))).await;
+    u.refused("root", "PUT", &settings("note"), off(), "visibility_in_use").await;
+    u.ok("root", "DELETE", &format!("records/note/{note}"), None).await;
+    u.refused("root", "PUT", &settings("note"), off(), "visibility_in_use").await;
+    u.ok("root", "POST", &format!("records/note/{note}/undelete"), None).await;
+    u.ok("root", "PATCH", &format!("records/note/{note}"), Some(json!({ "visibility": "Related" }))).await;
+    let described = u.ok("root", "PUT", &settings("note"), off()).await;
+    assert_eq!(described["record_visibility"], false);
+    assert!(described["fields"].as_array().unwrap().iter().all(|f| f["name"] != "visibility"));
+}
+
+/// Объекты с доступом «по связанной записи», которые ссылаются друг на друга, и дочерняя
+/// запись активности: условие не замыкается, а доступ не идёт дальше одной ссылки.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn related_access_does_not_go_round_in_circles(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    u.share("account", "private").await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "memo", "label": "Memo", "owner": true }))).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "step", "label": "Step" }))).await;
+    let link = |name: &str, kind: &str, to: &str| Some(json!({ "name": name, "type": kind, "label": name, "references": to }));
+    u.ok("root", "POST", "objects/memo/fields", link("task_id", "lookup", "task")).await;
+    u.ok("root", "POST", "objects/step/fields", link("task_id", "masterdetail", "task")).await;
+    u.ok("root", "POST", "objects/task/fields", link("memo_id", "lookup", "memo")).await;
+    u.ok("root", "POST", "objects/task/fields", link("step_id", "lookup", "step")).await;
+    u.share("memo", "related").await;
+    let role = role_with(&u, "All", json!({ "memo": full(), "step": full(), "task": full(), "account": full() })).await;
+    for who in ["dana", "eve"] {
+        add_role(&u, who, &role).await;
+    }
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let task = u.create("dana", "task", json!({ "name": "Ring", "account_id": acme })).await;
+    let step = u.create("dana", "step", json!({ "name": "Dial", "task_id": task })).await;
+    let memo = u.create("dana", "memo", json!({ "name": "Said yes", "task_id": task })).await;
+    let next = u.create("dana", "task", json!({ "name": "Follow up", "memo_id": memo, "step_id": step })).await;
+    let all = ["dana", "eve"];
+    for (object, id) in [("task", &task), ("step", &step), ("memo", &memo), ("task", &next)] {
+        assert_eq!(viewers(&u, &all, object, id).await, ["dana"], "{object}");
+    }
+    share_record(&u, "dana", "account", &acme, "eve", "read").await;
+    assert!(sees(&u, "eve", "task", &task).await && sees(&u, "eve", "step", &step).await);
+    // Заметка открыта через задачу, только если сама задача открыта не через свои ссылки.
+    assert!(!sees(&u, "eve", "memo", &memo).await && !sees(&u, "eve", "task", &next).await);
+    share_record(&u, "dana", "task", &task, "eve", "read").await;
+    assert!(sees(&u, "eve", "memo", &memo).await && sees(&u, "eve", "task", &next).await);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn tasks_and_events_keep_their_dates(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let task = u.ok("dana", "POST", "records/task", Some(json!({ "name": "Ring" }))).await;
+    assert_eq!(
+        (&task["type"], &task["status"], &task["priority"], &task["is_closed"], &task["completed_at"], &task["owner_id"]),
+        (&json!("Task"), &json!("Not Started"), &json!("Normal"), &json!(false), &Value::Null, &json!(u.ids["dana"]))
+    );
+    let path = format!("records/task/{}", task["id"].as_str().unwrap());
+    let done = u.ok("dana", "PATCH", &path, Some(json!({ "status": "Completed" }))).await;
+    assert_eq!(done["is_closed"], true);
+    assert!(done["completed_at"].is_string(), "{done}");
+    // Правка выполненной не сдвигает время; своё время можно указать.
+    let edited = u.ok("dana", "PATCH", &path, Some(json!({ "priority": "Low" }))).await;
+    assert_eq!(edited["completed_at"], done["completed_at"]);
+    let earlier = u.ok("dana", "PATCH", &path, Some(json!({ "completed_at": "2026-01-02T03:04:05Z" }))).await;
+    assert!(earlier["completed_at"].as_str().unwrap().starts_with("2026-01-02T03:04:05"), "{earlier}");
+    let reopened = u.ok("dana", "PATCH", &path, Some(json!({ "status": "In Progress" }))).await;
+    assert_eq!((&reopened["is_closed"], &reopened["completed_at"]), (&json!(false), &Value::Null));
+
+    let event = u.create("dana", "event", meeting("Visit", json!({}))).await;
+    let wrong = Some(json!({ "end_at": "2027-03-01T09:00:00Z" }));
+    let field = u.refused("dana", "PATCH", &format!("records/event/{event}"), wrong, "validation_failed").await;
+    assert_eq!(field, "end_at");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_converted_lead_takes_its_activities_along(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let lead = u.create("dana", "lead", json!({ "last_name": "Ray", "company": "Rays" })).await;
+    let other = u.create("dana", "account", json!({ "name": "Other" })).await;
+    let ring = u.create("dana", "task", json!({ "name": "Ring", "lead_id": lead })).await;
+    let kept = u.create("dana", "task", json!({ "name": "Kept", "lead_id": lead, "account_id": other })).await;
+    let visit = u.create("dana", "event", meeting("Visit", json!({ "lead_id": lead, "visibility": "Owner" }))).await;
+    let gone = u.create("dana", "task", json!({ "name": "Gone", "lead_id": lead })).await;
+    u.ok("dana", "DELETE", &format!("records/task/{gone}"), None).await;
+    let alien = u.create("dana", "task", json!({ "name": "Alien" })).await;
+    let before = u.ok("dana", "GET", &format!("records/task/{ring}"), None).await;
+
+    let made = u.ok("dana", "POST", &format!("leads/{lead}/convert"), Some(json!({}))).await;
+    u.ok("dana", "POST", &format!("records/task/{gone}/undelete"), None).await;
+    for (object, id, account) in
+        [("task", &ring, &made["account_id"]), ("task", &kept, &json!(other)), ("task", &gone, &made["account_id"]),
+         ("event", &visit, &made["account_id"])]
+    {
+        let record = u.ok("dana", "GET", &format!("records/{object}/{id}"), None).await;
+        assert_eq!(
+            (&record["lead_id"], &record["account_id"], &record["contact_id"], &record["opportunity_id"]),
+            (&json!(lead), account, &made["contact_id"], &made["opportunity_id"]),
+            "{record}"
+        );
+    }
+    let after = u.ok("dana", "GET", &format!("records/task/{ring}"), None).await;
+    assert_eq!(after["last_modified_date"], before["last_modified_date"]);
+    assert_eq!(u.ok("dana", "GET", &format!("records/event/{visit}"), None).await["visibility"], "Owner");
+    assert_eq!(u.ok("dana", "GET", &format!("records/task/{alien}"), None).await["account_id"], Value::Null);
+}
+
+/// Лид, закрытый владельцем, конвертирует только он, и новые записи остаются закрытыми там, где
+/// у объекта есть видимость записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_closed_lead_is_converted_by_its_owner(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve"]).await;
+    set_manager(&u, "dana", Some("boss")).await;
+    let all = ["root", "boss", "dana", "eve"];
+    for object in ["lead", "account", "contact"] {
+        u.ok("root", "PUT", &format!("objects/{object}/sharing"), Some(json!({ "record_visibility": true }))).await;
+    }
+    for (level, refused, seen) in [("Owner", "eve", &["root", "dana"][..]), ("Managers", "boss", &["root", "boss", "dana"])] {
+        let lead = u.create("dana", "lead", json!({ "last_name": level, "company": level, "visibility": level })).await;
+        share_record(&u, "dana", "lead", &lead, "eve", "edit").await;
+        let path = format!("leads/{lead}/convert");
+        u.refused(refused, "POST", &path, Some(json!({})), "forbidden").await;
+        let made = u.ok("dana", "POST", &path, Some(json!({}))).await;
+        for object in ["account", "contact"] {
+            let id = made[format!("{object}_id")].as_str().unwrap();
+            assert_eq!(openers(&u, &all, object, id).await, seen, "{level} {object}");
+        }
+        // У сделок видимости записи нет: владелец раскрыл их сам.
+        assert_eq!(openers(&u, &all, "opportunity", made["opportunity_id"].as_str().unwrap()).await, all);
+    }
+
+    // Активности закрытого лида: видимая по связям остаётся при нём, закрытая сама — переходит.
+    // Объект без видимости записи (звонок телефонии) — как видимая по связям.
+    u.ok("root", "POST", "objects", Some(json!({ "name": "phone_call", "label": "Phone Call", "owner": true }))).await;
+    for parent in ["lead", "account"] {
+        let field = json!({ "name": format!("{parent}_id"), "label": parent, "type": "lookup", "references": parent });
+        u.ok("root", "POST", "objects/phone_call/fields", Some(field)).await;
+    }
+    let caller = role_with(&u, "Caller", json!({ "phone_call": full() })).await;
+    add_role(&u, "dana", &caller).await;
+    let kind = json!({ "label": "Phone", "object": "phone_call", "date_field": "created_date" });
+    u.ok("root", "PUT", "activity-kinds/phone", Some(kind)).await;
+    let lead = u.create("dana", "lead", json!({ "last_name": "Shy", "company": "Shy", "visibility": "Owner" })).await;
+    let shop = u.create("dana", "account", json!({ "name": "Shop" })).await;
+    let ring = u.create("dana", "task", json!({ "name": "Ring", "lead_id": lead })).await;
+    let note = u.create("dana", "task", json!({ "name": "Secret", "lead_id": lead, "visibility": "Managers" })).await;
+    let call = u.create("dana", "phone_call", json!({ "name": "Talk", "lead_id": lead })).await;
+    u.ok("dana", "POST", &format!("leads/{lead}/convert"), Some(json!({ "account_id": shop }))).await;
+    for (object, id, account) in [("task", &ring, Value::Null), ("task", &note, json!(shop)), ("phone_call", &call, Value::Null)] {
+        assert_eq!(u.ok("dana", "GET", &format!("records/{object}/{id}"), None).await["account_id"], account, "{object}");
+    }
+    assert_eq!(openers(&u, &all, "task", &ring).await, ["root", "boss", "dana"]);
+
+    let open = u.create("dana", "lead", json!({ "last_name": "Ray", "company": "Rays" })).await;
+    let made = u.ok("eve", "POST", &format!("leads/{open}/convert"), Some(json!({}))).await;
+    assert_eq!(openers(&u, &all, "account", made["account_id"].as_str().unwrap()).await, all);
+}
+
+/// Своё поле `visibility` у лида, когда видимости записи нет, конвертации не касается.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_field_named_visibility_does_not_close_a_lead(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    let field = json!({ "name": "visibility", "label": "Shop front", "type": "text" });
+    u.ok("root", "POST", "objects/lead/fields", Some(field)).await;
+    u.open_fields(&u.role_of("dana").await).await;
+    u.ok("root", "PUT", "objects/account/sharing", Some(json!({ "record_visibility": true }))).await;
+    for value in ["Street side", "Owner"] {
+        let lead = u.create("dana", "lead", json!({ "last_name": "Ray", "company": "Rays", "visibility": value })).await;
+        let ring = u.create("dana", "task", json!({ "name": "Ring", "lead_id": lead })).await;
+        let made = u.ok("eve", "POST", &format!("leads/{lead}/convert"), Some(json!({}))).await;
+        let account = made["account_id"].as_str().unwrap();
+        assert_eq!(u.ok("eve", "GET", &format!("records/account/{account}"), None).await["visibility"], "Related");
+        assert_eq!(u.ok("eve", "GET", &format!("records/task/{ring}"), None).await["account_id"], account);
+    }
+}
+
+/// Доступ, который открыл не владелец, не переживает закрытия записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn closing_a_record_drops_access_given_by_others(db: PgPool) {
+    let u = Users::new(&db, &["root", "boss", "dana", "eve"]).await;
+    set_manager(&u, "dana", Some("boss")).await;
+    let all = ["root", "boss", "dana", "eve"];
+    let task = u.create("dana", "task", json!({ "name": "Ring" })).await;
+    let path = format!("records/task/{task}");
+    let set = |level: &str| Some(json!({ "visibility": level }));
+    share_record(&u, "boss", "task", &task, "boss", "edit").await;
+    share_record(&u, "dana", "task", &task, "eve", "read").await;
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    assert_eq!(shares_of(&u, "dana", "task", &task).await.len(), 2);
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert_eq!(shares_of(&u, "dana", "task", &task).await, ["eve:read"]);
+    assert_eq!(viewers(&u, &all, "task", &task).await, ["root", "dana", "eve"]);
+    // Доступ — того, кто поставил нынешний уровень; тот же уровень ещё раз ничего не меняет.
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    share_record(&u, "boss", "task", &task, "eve", "read").await;
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert_eq!(shares_of(&u, "dana", "task", &task).await, ["eve:read"]);
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    share_record(&u, "boss", "task", &task, "eve", "edit").await;
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert!(shares_of(&u, "dana", "task", &task).await.is_empty());
+    share_record(&u, "dana", "task", &task, "eve", "read").await;
+    // Открыл руководитель, но уровень поставила сама владелица — доступ остаётся.
+    u.ok("dana", "PATCH", &path, set("Managers")).await;
+    u.ok("dana", "DELETE", &format!("{path}/shares/{}", u.ids["eve"]), None).await;
+    share_record(&u, "boss", "task", &task, "eve", "edit").await;
+    share_record(&u, "dana", "task", &task, "eve", "read").await;
+    u.ok("dana", "PATCH", &path, set("Owner")).await;
+    assert_eq!(shares_of(&u, "dana", "task", &task).await, ["eve:read"]);
+    // Уже закрытую запись открывает и администратор: следующая правка этого не стирает.
+    share_record(&u, "root", "task", &task, "boss", "read").await;
+    u.ok("dana", "PATCH", &path, Some(json!({ "name": "Ring back", "visibility": "Owner" }))).await;
+    assert_eq!(viewers(&u, &all, "task", &task).await, all);
+}
+
+/// Значения пиклистов, на которых держатся видимость, выполнение задачи и виды, не убрать.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn values_that_activities_rely_on_stay(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let values = |list: &[&str]| Some(json!(list.iter().map(|v| json!({ "value": v, "label": format!("{v}!") })).collect::<Vec<_>>()));
+    for (field, bad, good) in [
+        ("type", &["Task"][..], &["Call", "Task", "Letter"][..]),
+        ("status", &["Not Started", "Done"], &["Not Started", "Completed"]),
+        ("visibility", &["Related", "Managers", "Owner", "Team"], &["Owner", "Managers", "Related"]),
+        ("visibility", &["Related", "Managers"], &["Related", "Managers", "Owner"]),
+    ] {
+        let path = format!("objects/task/fields/{field}/picklist-values");
+        assert_eq!(u.refused("root", "PUT", &path, values(bad), "validation_failed").await, field, "{bad:?}");
+        u.ok("root", "PUT", &path, values(good)).await;
+    }
+    let hidden = json!([{ "value": "Related" }, { "value": "Managers" }, { "value": "Owner", "active": false }]);
+    u.refused("root", "PUT", "objects/task/fields/visibility/picklist-values", Some(hidden), "validation_failed").await;
+    let off = json!([{ "value": "Not Started" }, { "value": "Completed", "active": false }]);
+    u.refused("root", "PUT", "objects/task/fields/status/picklist-values", Some(off), "validation_failed").await;
+    // Задачу закрывает само значение, даже когда виды, которые его называют, убраны.
+    for key in ["task", "call"] {
+        u.ok("root", "DELETE", &format!("activity-kinds/{key}"), None).await;
+    }
+    u.refused("root", "PUT", "objects/task/fields/status/picklist-values", values(&["Done"]), "validation_failed").await;
+    u.ok("root", "PUT", "objects/task/fields/type/picklist-values", values(&["Task"])).await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn activity_types_are_data(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let kinds = u.ok("root", "GET", "activity-kinds", None).await;
+    let keys: Vec<&str> = kinds["kinds"].as_array().unwrap().iter().map(|k| k["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["event", "call", "task"]);
+    for (method, path) in [("GET", "activity-kinds"), ("DELETE", "activity-kinds/task")] {
+        u.refused("dana", method, path, None, "forbidden").await;
+    }
+
+    // Новый вид — свой объект и строка.
+    u.ok("root", "POST", "objects", Some(json!({ "name": "voice_call", "label": "Voice Call", "owner": true }))).await;
+    for (name, kind) in [("started_at", "datetime"), ("ended_at", "datetime"), ("notes", "text"), ("channel", "picklist")] {
+        u.ok("root", "POST", "objects/voice_call/fields", Some(json!({ "name": name, "type": kind, "label": name }))).await;
+    }
+    let body = json!({ "label": "Phone call", "object": "voice_call", "date_field": "started_at", "end_field": "ended_at" });
+    let path = "activity-kinds/voice_call";
+    u.refused("dana", "PUT", path, Some(body.clone()), "forbidden").await;
+    let saved = u.ok("root", "PUT", path, Some(body.clone())).await;
+    assert_eq!((&saved["icon"], &saved["is_active"], &saved["defaults"]), (&json!("activity"), &json!(true), &json!({})));
+    let with = |more: Value| {
+        let mut changed = body.clone();
+        changed.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        Some(changed)
+    };
+    u.ok("root", "PUT", path, with(json!({ "label": "CTI", "sort_order": 9 }))).await;
+    let last = u.ok("root", "GET", "activity-kinds", None).await["kinds"][3].clone();
+    assert_eq!((&last["label"], &last["object"]), (&json!("CTI"), &json!("voice_call")));
+
+    // Поле, которого нет или не того типа, и две строки об одних записях.
+    for (more, code, field) in [
+        (json!({ "date_field": "notes" }), "validation_failed", json!("date_field")),
+        (json!({ "end_field": "nothing" }), "validation_failed", json!("end_field")),
+        (json!({ "done_field": "notes" }), "validation_failed", json!("done_field")),
+        (json!({ "subtype_field": "channel", "subtype_value": "None" }), "validation_failed", json!("subtype_value")),
+        (json!({ "defaults": { "nothing": 1 } }), "validation_failed", Value::Null),
+        (json!({ "completion": { "notes": "x" } }), "validation_failed", Value::Null),
+        (json!({ "object": "product", "date_field": "created_date" }), "validation_failed", Value::Null),
+        (json!({ "object": "nothing" }), "not_found", Value::Null),
+        (json!({ "icon": "Big Phone" }), "validation_failed", json!("icon")),
+        (json!({ "label": " " }), "validation_failed", json!("label")),
+        (json!({ "defaults": { "channel": "None" } }), "validation_failed", json!("defaults")),
+    ] {
+        assert_eq!(u.refused("root", "PUT", path, with(more.clone()), code).await, field, "{more}");
+    }
+    assert_eq!(u.refused("root", "PUT", "activity-kinds/Voice%20Call", with(json!({})), "validation_failed").await, "key");
+    assert_eq!(u.refused("root", "PUT", "activity-kinds/again", with(json!({})), "duplicate_value").await, "subtype_value");
+    let other = with(json!({ "object": "task", "date_field": "due_date", "end_field": null, "subtype_field": "status", "subtype_value": "Deferred" }));
+    assert_eq!(u.refused("root", "PUT", "activity-kinds/deferred", other, "validation_failed").await, "subtype_field");
+
+    // Поле, по которому вид ставит дату, удалить нельзя; убрали вид — можно.
+    let (_, answer) = u.call("root", "DELETE", "objects/voice_call/fields/started_at", None).await;
+    assert!(answer["error"]["message"].as_str().unwrap().contains("activity type \"CTI\""), "{answer}");
+    u.ok("root", "DELETE", path, None).await;
+    u.refused("root", "DELETE", path, None, "not_found").await;
+    u.ok("root", "DELETE", "objects/voice_call/fields/started_at", None).await;
 }
 
 // ---------------------------------------------------------------------------

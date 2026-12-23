@@ -6,7 +6,6 @@ import {
   type FieldMeta,
   type ObjectDescribe,
   type SavedLayout,
-  type Sharing,
   type Trigger,
   type ValidationRule,
 } from '../api';
@@ -24,7 +23,7 @@ import { pageHistory, pageLayout, pageLists, pageSections, pageTabs, templateLab
 import { NEW_RULE, ruleLocation } from '../lib/rules';
 import { fieldTags, fieldTypeLabel } from '../lib/setup';
 import { fieldPath, isOwnerField } from '../lib/schema';
-import { hasObjectShares } from '../lib/sharing';
+import { effectiveSharing, hasObjectShares } from '../lib/sharing';
 import { NEW_TRIGGER, triggerMoment } from '../lib/triggers';
 
 /** Настройка объекта: он сам, список полей, форма записи, триггеры, правила и доступ. Поле — своя страница. */
@@ -83,7 +82,7 @@ export function SetupObject() {
           panel="object"
           object={data.name}
           objectLabel={data.label}
-          sharing={data.sharing}
+          sharing={effectiveSharing(data)}
         />
       )}
     </div>
@@ -355,6 +354,7 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const hasOwner = describe.fields.some(isOwnerField);
+  const managerAccess = describe.manager_access !== false;
 
   const apply = async (request: Promise<ObjectDescribe>) => {
     setSaving(true);
@@ -387,8 +387,8 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
                 name="sharing"
                 id={`sharing-${option.value}`}
                 checked={describe.sharing === option.value}
-                disabled={option.value === 'private' && !hasOwner}
-                onChange={() => apply(api.setSharing(describe.name, option.value as Sharing))}
+                disabled={(option.value === 'private' || option.value === 'related') && !hasOwner}
+                onChange={() => apply(api.setSharing(describe.name, { sharing: option.value }))}
               />
               <span>
                 {option.label} <span className="hint">— {option.hint}</span>
@@ -397,9 +397,37 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
           ))}
         </fieldset>
       )}
+      {describe.sharing !== 'master' && hasOwner && (
+        <fieldset className="choices" aria-label="Limits on access" disabled={saving}>
+          <label className="choice">
+            <input
+              type="checkbox"
+              checked={managerAccess}
+              onChange={(e) => apply(api.setSharing(describe.name, { manager_access: e.target.checked }))}
+            />
+            <span>
+              Managers <span className="hint">— have the owner's access to records of their subordinates.</span>
+            </span>
+          </label>
+          <label className="choice">
+            <input
+              type="checkbox"
+              checked={describe.record_visibility === true}
+              onChange={(e) => apply(api.setSharing(describe.name, { record_visibility: e.target.checked }))}
+            />
+            <span>
+              Visibility of each record{' '}
+              <span className="hint">
+                — adds the Visibility field: the owner can leave a record to themselves or to themselves and their managers,
+                whatever is chosen above.
+              </span>
+            </span>
+          </label>
+        </fieldset>
+      )}
       {describe.sharing !== 'master' && !hasOwner && (
         <p className="hint">
-          {describe.label} records have no owner, so they cannot be private.{' '}
+          {describe.label} records have no owner, so they cannot be private or follow related records.{' '}
           <button type="button" className="link" disabled={saving} onClick={() => apply(api.addOwner(describe.name))}>
             Add an owner field
           </button>{' '}
@@ -409,9 +437,9 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
       <p className="hint">
         What a user can do with {describe.label} records at all is set in their <Link to="/o/role">role</Link>.
         {describe.sharing !== 'master' &&
-          ' “View all” and “Modify all” in a role open the records of other users regardless of this setting.'}
-        {' '}
-        Managers have the owner's access to records of their subordinates.
+          ` “View all” and “Modify all” in a role open the records of other users regardless of this setting${
+            describe.record_visibility ? ', except those visible to the owner only' : ''
+          }.`}
       </p>
     </section>
   );

@@ -2389,7 +2389,7 @@ fieldset.events > label {
   margin-top: 16px;
 }
 
-:is(.quote-lines, .price-rule) .leave-question {
+:is(.quote-lines, .price-rule, .report-page) .leave-question {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -2584,6 +2584,10 @@ fieldset.events > label {
 
 .report-output .hint {
   margin: 8px 0 0;
+}
+
+.report-settings {
+  display: contents;
 }
 
 .report-number {

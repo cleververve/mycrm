@@ -473,3 +473,31 @@ async fn a_report_that_makes_no_sense_is_refused(db: PgPool) {
     let body = json!({ "label": "x", "definition": bad });
     assert_eq!(u.refused("root", "POST", "reports", Some(body)).await, ("invalid_filter".into(), json!("qty")));
 }
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_record_number_is_a_group_too(db: PgPool) {
+    let u = Crm::new(&db, &["root"]).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "part", "label": "Part", "name_format": "P-{00}" }))).await;
+    for _ in 0..2 {
+        u.create("root", "part", json!({})).await;
+    }
+    let result = u.run("root", json!({ "object": "part", "chart": "bar", "group": { "field": "name" }, "measure": count() })).await;
+    assert_eq!(groups(&result), [(Some("p-01"), Some("P-01"), Some("1")), (Some("p-02"), Some("P-02"), Some("1"))]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_shared_report_waits_for_the_deletion_of_its_field(db: PgPool) {
+    let u = Crm::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let mut deletion = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', crm.system_user_id(), true)").execute(&mut *deletion).await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('crm.formula'))").execute(&mut *deletion).await.unwrap();
+    let body = json!({ "label": "x", "shared": true, "definition": report(json!({ "field": "code" }), count()) });
+    let delete = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sqlx::query("SELECT crm.drop_field('crm.gizmo'::regclass, 'code')").execute(&mut *deletion).await.unwrap();
+        deletion.commit().await.unwrap();
+    };
+    let (refusal, ()) = tokio::join!(u.refused("root", "POST", "reports", Some(body)), delete);
+    assert_eq!(refusal, ("unknown_field".into(), json!("code")));
+}

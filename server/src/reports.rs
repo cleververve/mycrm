@@ -8,12 +8,15 @@
 //! Общий отчёт, который называет закрытое для пользователя поле, ему не показывается по частям: без одного из условий
 //! числа были бы другими. В перечне у такого отчёта `available: false` и нет определения.
 
+use std::time::Duration;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
+use tokio::sync::Semaphore;
 
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
@@ -23,7 +26,7 @@ use crate::meta::{FieldMeta, ObjectMeta, load_object, view_name};
 use crate::records::Selection;
 use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
-use crate::{AppState, begin_as};
+use crate::{AppState, begin_as, formula};
 
 /// Групп в ответе: сколько по умолчанию и сколько можно попросить.
 const DEFAULT_GROUPS: i64 = 50;
@@ -34,6 +37,11 @@ const MAX_SLICES: i64 = 8;
 const MAX_SERIES: i64 = 8;
 /// Дольше отчёт не считается: он не должен занимать соединение, пока его ждут другие запросы.
 const TIMEOUT: &str = "20s";
+/// Сколько отчётов считается сразу. Соединений у сервера десять: отчёты не должны занять их все, а отменённый клиентом
+/// расчёт держит своё, пока база его не закончит.
+static CALCULATIONS: Semaphore = Semaphore::const_new(3);
+/// Сколько отчёт ждёт своей очереди.
+const QUEUE: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -250,7 +258,7 @@ async fn dimension(
     let none = "NULL::text".to_string();
     let text = format!("coalesce({column}::text, '')");
     Ok(match kind {
-        "text" => Dimension { key: format!("coalesce(lower({column}), '')"), label: column, kind: Kind::Text },
+        "text" | "autonumber" => Dimension { key: format!("coalesce(lower({column}), '')"), label: column, kind: Kind::Text },
         "checkbox" => Dimension { key: text, label: none, kind: Kind::Checkbox },
         // У атрибута продукта значения списком в реестре не лежат: порядок — по самому значению.
         "picklist" => match owner {
@@ -460,14 +468,24 @@ pub async fn run(
     ClientTimeZone(zone): ClientTimeZone,
     ApiJson(definition): ApiJson<Definition>,
 ) -> Result<Json<Value>, ApiError> {
+    // Очередь — до соединения: ожидающий его не занимает.
+    let place = tokio::time::timeout(QUEUE, CALCULATIONS.acquire()).await.ok().and_then(Result::ok).ok_or_else(|| {
+        ApiError::bad_request("reports_busy", "too many reports are being calculated: try again in a minute")
+    })?;
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &definition.object).await?;
     let access = Access::load(&mut tx, &user).await?;
     access.require(&obj.name, Action::Read)?;
     let zone = rules::known_zone(&mut tx, &zone).await?.to_string();
     let plan = plan(&mut tx, &access, &obj, &definition, &zone).await?;
-    let result = calculate(&mut tx, &access, &definition, plan).await?;
-    tx.commit().await?;
+    // Отдельной задачей: клиент, который ушёл, расчёта в базе не прерывает, и место в очереди занято, пока он идёт.
+    let calculation = tokio::spawn(async move {
+        let _place = place;
+        let result = calculate(&mut tx, &access, &definition, plan).await?;
+        tx.commit().await?;
+        Ok::<_, ApiError>(result)
+    });
+    let result = calculation.await.map_err(|e| ApiError::from(sqlx::Error::Protocol(format!("report task: {e}"))))??;
     Ok(Json(result))
 }
 
@@ -581,6 +599,12 @@ async fn checked(
     Ok((label, obj))
 }
 
+/// Общий отчёт сохраняют и поля удаляют по очереди ([`crate::meta::delete_field`]): иначе поле ушло бы между проверкой
+/// отчёта и его записью.
+async fn hold_fields(conn: &mut PgConnection, body: &ReportBody) -> Result<(), ApiError> {
+    if body.shared { formula::lock(conn).await } else { Ok(()) }
+}
+
 fn save_error(err: sqlx::Error, label: &str) -> ApiError {
     if err.as_database_error().and_then(|e| e.constraint()) == Some("report_label_key") {
         return ApiError::conflict("duplicate_value", format!("a report named \"{label}\" already exists")).with_field("label");
@@ -594,6 +618,7 @@ pub async fn create(
     ApiJson(body): ApiJson<ReportBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
+    hold_fields(&mut tx, &body).await?;
     let access = Access::load(&mut tx, &user).await?;
     let (label, obj) = checked(&mut tx, &user, &access, &body).await?;
     let id: String = sqlx::query_scalar(
@@ -640,6 +665,7 @@ pub async fn replace(
     ApiJson(body): ApiJson<ReportBody>,
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
+    hold_fields(&mut tx, &body).await?;
     let access = Access::load(&mut tx, &user).await?;
     require_editable(&mut tx, &user, &access, &id).await?;
     let (label, obj) = checked(&mut tx, &user, &access, &body).await?;

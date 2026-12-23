@@ -40,7 +40,7 @@ export function Reports() {
               {reports.map((report) => (
                 <tr key={report.id}>
                   <td>
-                    {report.available ? <Link to={`${REPORTS_PATH}/${report.id}`}>{report.label}</Link> : report.label}
+                    {report.available || report.editable ? <Link to={`${REPORTS_PATH}/${report.id}`}>{report.label}</Link> : report.label}
                     {!report.available && <div className="hint">Uses data you do not have access to</div>}
                   </td>
                   <td>{objects.find((o) => o.name === report.object)?.label ?? report.object}</td>

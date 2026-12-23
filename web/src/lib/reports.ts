@@ -318,7 +318,8 @@ function groupConditions(grouping: ReportGrouping, key: string | null, fields: F
   const field = fields.find((f) => f.name === name);
   // Списку это поле не предложить: отбор по нему не показать.
   if (!field) return null;
-  if (key === null) return [{ field: name, op: 'empty' }];
+  // «Пусто» у флажка список не ищет: он всегда «да» или «нет», пустой бывает только запись, которой нет.
+  if (key === null) return field.type === 'checkbox' ? null : [{ field: name, op: 'empty' }];
   if (by) {
     return [
       { field: name, op: 'gte', value: key },

@@ -188,6 +188,8 @@ describe('the records behind a bar', () => {
       ],
     });
     expect(recordsFilter(report(), group(null, '1'), null, FIELDS)).toEqual({ conditions: [{ field: 'stage', op: 'empty' }] });
+    // Флажок записи за ссылкой, которой нет: «пусто» у флажка список не ищет.
+    expect(recordsFilter(report({ group: { field: 'won' } }), group(null, '1'), null, FIELDS)).toBeNull();
   });
 
   it('are not offered when the list cannot show the same ones', () => {

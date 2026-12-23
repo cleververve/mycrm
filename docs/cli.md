@@ -37,6 +37,7 @@
 ```
 mycrm api GET /api/objects
 mycrm api PATCH /api/records/app_user/005… --body '{"role_id": "00e…"}'
+mycrm api GET /api/activity-kinds   # виды активностей, docs/activities.md
 ```
 
 ## Роли

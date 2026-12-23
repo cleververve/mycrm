@@ -199,12 +199,17 @@ pub async fn put(
                 .with_field("user_id"));
         }
     }
+    // Кто открыл, остаётся прежним; сменившего уровень помнит `level_by_id`: закрытие записи снимает
+    // доступ, нынешний уровень которого дал не владелец (0060).
     let share_json = share_json();
     let sql = format!(
         "WITH s AS (
              INSERT INTO crm.record_share (record_id, object_rel, user_id, role_id, group_id, can_edit, created_by_id)
              VALUES ($1, $2::regclass, $3, $4, $5, $6, $7)
-             ON CONFLICT (record_id, (coalesce(user_id, role_id, group_id))) DO UPDATE SET can_edit = EXCLUDED.can_edit
+             ON CONFLICT (record_id, (coalesce(user_id, role_id, group_id))) DO UPDATE
+                SET can_edit = EXCLUDED.can_edit,
+                    level_by_id = CASE WHEN record_share.can_edit = EXCLUDED.can_edit
+                                       THEN record_share.level_by_id ELSE EXCLUDED.created_by_id END
              RETURNING *)
          SELECT {share_json} FROM s {SHARE_JOINS}"
     );

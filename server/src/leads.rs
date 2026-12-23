@@ -91,14 +91,25 @@ pub async fn convert(
     if create_opportunity {
         access.require("opportunity", Action::Create)?;
     }
-    let converted: Option<bool> = sqlx::query_scalar("SELECT is_converted FROM crm.v_lead WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let current: Option<(bool, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT t.is_converted, t.owner_id::text, to_jsonb(t)->>'visibility' FROM crm.lead t WHERE t.id = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((converted, owner, visibility)) = current else {
+        return Err(ApiError::not_found(format!("record \"{id}\" not found")));
+    };
+    // Данные закрытого лида переходят в новые записи, а те видны по своим правилам: раскрыть их
+    // вправе тот же, кто вправе открыть сам лид.
+    // Без включённой видимости записи `visibility` — чьё-то своё поле с тем же именем.
+    let visibility = visibility.filter(|v| access.record_visibility("lead") && v != "Related");
+    if visibility.is_some() && !access.may_change_visibility("lead", owner.as_deref()) {
+        return Err(ApiError::forbidden("only the owner of this lead can convert it: the lead is not visible to everyone"));
+    }
     match converted {
-        None => return Err(ApiError::not_found(format!("record \"{id}\" not found"))),
-        Some(true) => return Err(ApiError::conflict("already_converted", "this lead is already converted")),
-        Some(false) => {}
+        true => return Err(ApiError::conflict("already_converted", "this lead is already converted")),
+        false => {}
     }
     let status = given(&body.status).unwrap_or("Closed - Converted");
 
@@ -110,6 +121,13 @@ pub async fn convert(
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
+    if let Some(visibility) = visibility {
+        for object in ["account", "contact", "opportunity"] {
+            if access.record_visibility(object) {
+                values[object]["visibility"] = visibility.clone().into();
+            }
+        }
+    }
 
     let contact_account = match contact_id {
         Some(contact) => {

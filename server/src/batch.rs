@@ -677,6 +677,7 @@ impl Attempt<'_, '_> {
         let cleared = if line { attributes::leave_behind(conn, &current, &mut body).await? } else { None };
         if !self.options.conversion {
             check_owner_change(conn, access, obj, id, &body, &current).await?;
+            check_visibility_change(access, obj, &body, &current)?;
             check_references(conn, access, obj, &body, Some(&current)).await?;
         }
         Ok(Item { index, id: Some(id.clone()), body, current: Some(current), pricing: None, family: Family::new(), sent_attributes, sent_quantity, cleared })
@@ -1274,6 +1275,21 @@ async fn check_owner_change(
         return Ok(());
     }
     Err(ApiError::forbidden("only the owner of this record, their managers or users with Modify all can change its owner").with_field("owner_id"))
+}
+
+/// Область видимости записи меняет только её владелец (и администратор), в том числе когда
+/// этим же запросом меняется владелец (`docs/activities.md`). Руководитель, забравший запись
+/// `Managers` себе, — уже владелец; запись `Owner` ему не видна, и забрать её он не может.
+fn check_visibility_change(access: &Access, obj: &ObjectMeta, body: &Value, current: &Value) -> Result<(), ApiError> {
+    const FIELD: &str = "visibility";
+    match body.get(FIELD) {
+        Some(value) if current.get(FIELD) != Some(value) => {}
+        _ => return Ok(()),
+    }
+    if access.may_change_visibility(&obj.name, current.get("owner_id").and_then(Value::as_str)) {
+        return Ok(());
+    }
+    Err(ApiError::forbidden("only the owner of this record can change who sees it").with_field(FIELD))
 }
 
 /// Записи по Id, как их видят триггеры: без `_access` и без проверки прав.

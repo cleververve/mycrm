@@ -22,6 +22,7 @@ import {
   noObjectShares,
   objectShareKey,
   ownerOf,
+  effectiveSharing,
   readAllHint,
   readWriteHint,
   recipientLabel,
@@ -168,6 +169,15 @@ describe('sharing', () => {
     expect(readAllHint('private', 'Account')).toBeNull();
     expect(readAllHint('read_write', 'Account')).toBeNull();
     expect(readAllHint('master', 'Account')).toBeNull();
+  });
+
+  it('treats a record closed by its own visibility as private', () => {
+    expect(effectiveSharing({ sharing: 'read' }, 'Owner')).toBe('read');
+    const closed = { sharing: 'read', record_visibility: true } as const;
+    expect(effectiveSharing(closed, 'Related')).toBe('read');
+    expect(effectiveSharing(closed, 'Managers')).toBe('private');
+    expect(effectiveSharing(closed)).toBe('private');
+    expect(effectiveSharing({ ...closed, sharing: 'read_write' }, 'Owner')).toBe('private');
   });
 
   it('lets manage the list only when the server says so', () => {

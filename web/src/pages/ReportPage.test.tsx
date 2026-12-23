@@ -183,7 +183,7 @@ describe('ReportPage', () => {
     click('Add condition');
     const row = within(screen.getByRole('group', { name: 'Condition 2' }));
     fireEvent.change(row.getByLabelText('Field'), { target: { value: 'amount' } });
-    choose('Name', 'Other');
+    expect(closingWarns()).toBe(true);
     click('Save');
     await screen.findByText(/Condition 2 has no usable value/);
     expect(mocks.replaceReport).not.toHaveBeenCalled();
@@ -232,6 +232,75 @@ describe('ReportPage', () => {
     click('Delete…');
     expect(mocks.deleteReport).not.toHaveBeenCalled();
     click('Delete');
+    await waitFor(() => expect(router.state.location.pathname).toBe('/reports'));
+    expect(mocks.deleteReport).toHaveBeenCalledWith('R1');
+  });
+
+  it('keeps what was saved when the object is changed and changed back', async () => {
+    mocks.replaceReport.mockImplementation(async (_: string, body: object) => saved(body));
+    open('/reports/R1');
+    await screen.findByRole('table');
+    choose('Name', 'Renamed');
+    choose('By', 'paid');
+    click('Save');
+    await waitFor(() => expect(closingWarns()).toBe(false));
+    expect(screen.getByRole('heading', { name: 'Renamed' })).toBeTruthy();
+    choose('Records', 'visit');
+    await waitFor(() => expect(lastRun().object).toBe('visit'));
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Renamed');
+    choose('Records', 'invoice');
+    await waitFor(() => expect(lastRun().object).toBe('invoice'));
+    expect(lastRun().group).toEqual({ field: 'paid' });
+  });
+
+  it('does not take the object chosen in one report to another', async () => {
+    mocks.report.mockImplementation(async (id: string) => saved({ id, label: id }));
+    const router = open('/reports/R2');
+    await screen.findByRole('table');
+    choose('Records', 'visit');
+    await waitFor(() => expect(lastRun().object).toBe('visit'));
+    void router.navigate('/reports/R1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Discard them' }));
+    await screen.findByRole('heading', { name: 'R1' });
+    await waitFor(() => expect(lastRun()).toEqual(DEFINITION));
+    expect(closingWarns()).toBe(false);
+    // Новый отчёт не начинается с прежнего.
+    void router.navigate('/reports/new');
+    await screen.findByRole('heading', { name: 'New report' });
+    await waitFor(() => expect(lastRun().filter).toEqual({ conditions: [] }));
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('');
+  });
+
+  it('asks before it leaves unsaved changes, and only then', async () => {
+    const router = open('/reports/R1');
+    fireEvent.click(within(await screen.findByRole('table')).getByRole('link', { name: 'New' }));
+    await screen.findByText('The list');
+    await router.navigate(-1);
+    await screen.findByRole('table');
+    choose('Name', 'Changed');
+    fireEvent.click(screen.getByRole('link', { name: 'New' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Stay' }));
+    expect(router.state.location.pathname).toBe('/reports/R1');
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Changed');
+  });
+
+  it('does not take changes while it is saving', async () => {
+    mocks.replaceReport.mockReturnValue(new Promise(() => {}));
+    open('/reports/R1');
+    await screen.findByRole('table');
+    choose('Name', 'Changed');
+    click('Save');
+    await screen.findByRole('button', { name: 'Saving…' });
+    expect(screen.getByLabelText('Name').matches(':disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Remove condition 1' }).matches(':disabled')).toBe(true);
+  });
+
+  it('lets the owner delete a report on hidden data', async () => {
+    mocks.report.mockResolvedValue(saved({ available: false, definition: null }));
+    mocks.reports.mockResolvedValue([]);
+    mocks.deleteReport.mockResolvedValue(undefined);
+    const router = open('/reports/R1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete this report' }));
     await waitFor(() => expect(router.state.location.pathname).toBe('/reports'));
     expect(mocks.deleteReport).toHaveBeenCalledWith('R1');
   });

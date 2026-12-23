@@ -257,6 +257,9 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
 fn add_access(object: &mut Value, access: &Access) {
     let name = object["name"].as_str().unwrap_or_default().to_string();
     object["sharing"] = access.sharing(&name).into();
+    let (manager_access, record_visibility) = access.limits(&name);
+    object["manager_access"] = manager_access.into();
+    object["record_visibility"] = record_visibility.into();
     object["permissions"] =
         serde_json::to_value(access.permissions(&name)).expect("permissions serialize to JSON");
 }
@@ -976,7 +979,8 @@ async fn save_picklist_values(
     .bind(&rel)
     .bind(field)
     .bind(&payload)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    sqlx::query("SELECT crm.check_picklist_values($1::regclass, $2)").bind(&rel).bind(field).execute(conn).await?;
     Ok(())
 }

@@ -19,6 +19,14 @@
 //! вправе ([`Access::share_condition`]). Что открыто пользователю, читается один раз
 //! на запрос вместе с правами ролей ([`Access::load`]).
 //!
+//! Доступ «по связанной записи» (`sharing = related`, миграция 0060, `docs/activities.md`)
+//! открывает запись на чтение тому, кто видит хотя бы одну запись, на которую она
+//! ссылается; правят её владелец и его руководители. Объект может не давать доступа
+//! руководителям (`manager_access`), а запись — иметь свою область видимости
+//! (`record_visibility`, поле `visibility`): `Related` — по правилу объекта, `Managers` —
+//! владелец и его руководители, `Owner` — только владелец. `Owner` не открывают ни View all,
+//! ни Modify all; ручной доступ открывает любую.
+//!
 //! Записи дочернего объекта master-detail доступны так же, как главная: строку
 //! видит тот, кто видит главную запись, а меняет тот, кто может менять главную.
 //! Администратору доступно всё. Пользователей, роли и группы видят все, меняет их
@@ -157,6 +165,13 @@ struct ObjectAccess {
     has_owner: bool,
     /// Поля master-detail: (поле, главный объект).
     masters: Vec<(String, String)>,
+    /// Поля-ссылки, открывающие запись при `sharing = related`: (поле, объект). У других
+    /// настроек пусто; ссылки на пользователей, роли и группы не в счёт — их видят все.
+    links: Vec<(String, String)>,
+    /// Получают ли руководители доступ к записям подчинённых и к открытому подчинённым.
+    manager_access: bool,
+    /// Есть ли у записей поле `visibility`.
+    record_visibility: bool,
     permissions: Permissions,
     /// Поля, закрытые для пользователя хотя бы в чём-то. Остальные он видит и задаёт
     /// при любом сохранении. У администратора пусто.
@@ -172,7 +187,7 @@ struct ObjectAccess {
 /// Чьи записи и чьи перечни ручного доступа открыты пользователю (`crm.share_recipients`,
 /// 0036) — литералами массивов Id для текста условия: константу планировщик видит, а размер
 /// массива из подзапроса ему неизвестен.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Scope {
     /// Сам пользователь и его подчинённые всех уровней.
     users: String,
@@ -211,6 +226,34 @@ enum Form {
     Row,
 }
 
+/// Что проверяет условие доступа на всём пути по главным и связанным записям.
+#[derive(Debug, Clone, Copy)]
+struct Rule {
+    action: Action,
+    form: Form,
+    /// Учитывать ли ручной доступ.
+    sharing: bool,
+    /// Сколько записей пройдено: псевдоним записи — `t`, следующих — `m1`, `m2`, …
+    depth: usize,
+    /// Пришли ли сюда по ссылке активности: дальше по ссылкам не идём, иначе два объекта с
+    /// доступом «по связанной записи» замкнули бы условие в кольцо.
+    linked: bool,
+}
+
+impl Rule {
+    fn new(action: Action, form: Form, sharing: bool) -> Self {
+        Rule { action, form, sharing, depth: 0, linked: false }
+    }
+
+    fn alias(self) -> String {
+        if self.depth == 0 { "t".to_string() } else { format!("m{}", self.depth) }
+    }
+
+    fn next(self, action: Action) -> Self {
+        Rule { action, depth: self.depth + 1, ..self }
+    }
+}
+
 /// Права одного пользователя на все объекты; загружаются на каждый запрос,
 /// поэтому смена ролей, их прав, руководителя или ручного доступа действует со
 /// следующего запроса. Внутри запроса зафиксированы права ролей, круг «пользователь, его
@@ -222,6 +265,10 @@ pub struct Access {
     /// Чьи записи и перечни открыты пользователю; у администратора и системного доступа
     /// триггеров пусто — им и так доступно всё.
     scope: Scope,
+    /// То же без подчинённых: сам пользователь, его роли и группы.
+    own: Scope,
+    /// Id пользователя.
+    user_id: String,
     /// Права администратора: описание объекта показывает ему и текст формул.
     admin: bool,
 }
@@ -235,6 +282,10 @@ struct AccessRow {
     has_owner: bool,
     master_columns: Vec<String>,
     master_objects: Vec<String>,
+    link_columns: Vec<String>,
+    link_objects: Vec<String>,
+    manager_access: bool,
+    record_visibility: bool,
     can_read: bool,
     can_create: bool,
     can_edit: bool,
@@ -252,6 +303,26 @@ struct ClosedFieldRow {
     on_edit: bool,
 }
 
+/// Запись `alias` принадлежит кому-то из круга.
+fn owned(alias: &str, scope: &Scope) -> String {
+    format!("{alias}.owner_id = ANY ({})", scope.users)
+}
+
+/// Записи `alias`, у которых запись `parent` по ссылке `column` подходит под `condition` —
+/// условие над псевдонимом `rule`.
+fn through(alias: &str, column: &str, parent: &str, condition: &str, rule: Rule) -> String {
+    let (m, column, parent) = (rule.alias(), quote_ident(column), quote_ident(parent));
+    match rule.form {
+        Form::Set => format!("{alias}.{column} IN (SELECT {m}.id FROM crm.{parent} {m} WHERE {condition})"),
+        Form::Row => format!("EXISTS (SELECT 1 FROM crm.{parent} {m} WHERE {m}.id = {alias}.{column} AND {condition})"),
+    }
+}
+
+/// Хотя бы одно из условий.
+fn any(mut parts: Vec<String>) -> String {
+    if parts.len() == 1 { parts.remove(0) } else { format!("({})", parts.join(" OR ")) }
+}
+
 impl Access {
     /// Смотрит ли администратор.
     pub fn is_admin(&self) -> bool {
@@ -263,6 +334,8 @@ impl Access {
             "SELECT c.relname::text AS name, o.label, o.key_prefix, o.sharing,
                     crm.has_owner(o.rel) AS has_owner,
                     coalesce(m.columns, '{}') AS master_columns, coalesce(m.objects, '{}') AS master_objects,
+                    coalesce(l.columns, '{}') AS link_columns, coalesce(l.objects, '{}') AS link_objects,
+                    o.manager_access, o.record_visibility,
                     coalesce(p.can_read, false) AS can_read, coalesce(p.can_create, false) AS can_create,
                     coalesce(p.can_edit, false) AS can_edit, coalesce(p.can_delete, false) AS can_delete,
                     coalesce(p.view_all, false) AS view_all, coalesce(p.modify_all, false) AS modify_all
@@ -275,6 +348,15 @@ impl Access {
                       FROM crm.relationship rl
                       JOIN pg_class pc ON pc.oid = rl.parent_rel
                      WHERE rl.child_rel = o.rel AND rl.type = 'masterdetail') m ON true
+               LEFT JOIN LATERAL (
+                    SELECT array_agg(rl.column_name ORDER BY rl.column_name) AS columns,
+                           array_agg(pc.relname::text ORDER BY rl.column_name) AS objects
+                      FROM crm.relationship rl
+                      JOIN pg_class pc ON pc.oid = rl.parent_rel
+                     WHERE o.sharing = 'related' AND rl.child_rel = o.rel AND rl.type = 'lookup'
+                       AND rl.parent_rel <> o.rel
+                       AND rl.parent_rel NOT IN ('crm.app_user'::regclass, 'crm.role'::regclass, 'crm.user_group'::regclass)
+                    ) l ON true
                LEFT JOIN (
                     -- Права всех ролей пользователя складываются: право есть, если оно
                     -- есть хотя бы у одной роли (docs/user-roles.md).
@@ -311,6 +393,9 @@ impl Access {
                     sharing: row.sharing,
                     has_owner: row.has_owner,
                     masters: row.master_columns.into_iter().zip(row.master_objects).collect(),
+                    links: row.link_columns.into_iter().zip(row.link_objects).collect(),
+                    manager_access: row.manager_access,
+                    record_visibility: row.record_visibility,
                     permissions,
                     closed: BTreeMap::new(),
                     shared: false,
@@ -319,7 +404,13 @@ impl Access {
                 (row.name, access)
             })
             .collect();
-        let mut access = Access { objects, scope: Scope::default(), admin: user.is_admin };
+        let mut access = Access {
+            objects,
+            scope: Scope::default(),
+            own: Scope::default(),
+            user_id: user.id.clone(),
+            admin: user.is_admin,
+        };
         if !user.is_admin {
             access.load_closed_fields(&mut *conn, user).await?;
             access.load_scope(conn, &user.id).await?;
@@ -338,6 +429,18 @@ impl Access {
                 .bind(user_id)
                 .fetch_one(&mut *conn)
                 .await?;
+        // Без подчинённых круг — сам пользователь: второй раз его не считаем.
+        let own_roles_and_groups: Option<(Vec<String>, Vec<String>)> = if users.len() > 1 {
+            sqlx::query_as(
+                "SELECT r.ids, ARRAY(SELECT g::text FROM crm.groups_of(ARRAY[$1::text], r.ids) g)
+                   FROM (SELECT ARRAY(SELECT x::text FROM crm.user_role_ids($1) x)) AS r (ids)",
+            )
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?
+        } else {
+            None
+        };
         let shared: Vec<String> = sqlx::query_scalar(
             "SELECT c.relname::text
                FROM (SELECT s.object_rel FROM crm.record_share s WHERE s.user_id = ANY ($1::text[]) GROUP BY 1
@@ -371,6 +474,10 @@ impl Access {
             }
         }
         self.scope = Scope::new(&users, &roles, &groups);
+        self.own = match own_roles_and_groups {
+            Some((roles, groups)) => Scope::new(&[user_id.to_string()], &roles, &groups),
+            None => Scope::new(&users, &roles, &groups),
+        };
         Ok(())
     }
 
@@ -556,35 +663,59 @@ impl Access {
     /// [`Access::row_condition`]. Текст условия у каждого пользователя свой: оператор с
     /// ним — только `.persistent(false)`.
     pub fn condition(&self, object: &str, action: Action) -> String {
-        self.record_condition(object, action, Form::Set, true, 0)
+        self.record_condition(object, Rule::new(action, Form::Set, true))
     }
 
     /// То же правило, что [`Access::condition`], для уже найденной строки `t`: по Id, в
     /// признаке списка выбора, под блокировкой, — и для списка с отбором по ссылке.
     pub fn row_condition(&self, object: &str, action: Action) -> String {
-        self.record_condition(object, action, Form::Row, true, 0)
+        self.record_condition(object, Rule::new(action, Form::Row, true))
     }
 
     /// То же, что [`Access::row_condition`], но без ручного доступа: так пользователь
     /// допущен к записи как владелец, его руководитель или по правам роли. Сменить
     /// владельца записи может только тот, кто меняет её и так.
     pub fn own_condition(&self, object: &str, action: Action) -> String {
-        self.record_condition(object, action, Form::Row, false, 0)
+        self.record_condition(object, Rule::new(action, Form::Row, false))
     }
 
     /// Выражение SQL над строкой `t`: вправе ли пользователь вести перечень ручного
     /// доступа к записи (то же отдаётся в `_access.share`). Ведут его владелец, его
     /// руководители, роль с Modify all и администратор — у объекта с владельцем, не
-    /// дочернего master-detail и не открытого всем (`read_write`), и если роль
-    /// читает объект.
+    /// дочернего master-detail, если запись не открыта всем (`read_write`) и роль читает
+    /// объект. Перечень записи с областью видимости `Owner` ведут только владелец и администратор.
     pub fn share_condition(&self, object: &str) -> String {
         let Some(o) = self.objects.get(object) else { return "false".to_string() };
-        if !o.permissions.read || !o.has_owner || !o.masters.is_empty() || o.sharing == "read_write" {
+        let open = o.sharing == "read_write";
+        if !o.permissions.read || !o.has_owner || !o.masters.is_empty() || (open && !o.record_visibility) {
             return "false".to_string();
         }
         // Modify all включает View all: такой пользователь видит все записи.
         // Делиться можно только записью, у которой есть владелец.
-        if o.permissions.modify_all { "t.owner_id IS NOT NULL".to_string() } else { self.owned("t") }
+        let everyone = "t.owner_id IS NOT NULL".to_string();
+        let circle = if o.permissions.modify_all { everyone.clone() } else { owned("t", self.circle(o)) };
+        if !o.record_visibility {
+            return circle;
+        }
+        let allowed = if self.admin {
+            everyone
+        } else {
+            format!("({} OR (t.visibility <> 'Owner' AND {circle}))", owned("t", &self.own))
+        };
+        if open { format!("(t.visibility <> 'Related' AND {allowed})") } else { allowed }
+    }
+
+    /// Вправе ли пользователь сменить область видимости записи с этим владельцем: только сам
+    /// владелец и администратор (`docs/activities.md`).
+    pub fn may_change_visibility(&self, object: &str, owner: Option<&str>) -> bool {
+        self.admin
+            || !self.record_visibility(object)
+            || owner == Some(self.user_id.as_str())
+    }
+
+    /// Есть ли у записей объекта своя область видимости.
+    pub fn record_visibility(&self, object: &str) -> bool {
+        self.objects.get(object).is_some_and(|o| o.record_visibility)
     }
 
     /// Условие доступа как значение в списке выбора: у записи без владельца сравнение
@@ -594,97 +725,180 @@ impl Access {
         format!("coalesce(({condition}), false)")
     }
 
-    /// Запись `alias` принадлежит пользователю или его подчинённому.
-    fn owned(&self, alias: &str) -> String {
-        format!("{alias}.owner_id = ANY ({})", self.scope.users)
+    /// Чьё владение и чей ручной доступ открывают записи объекта.
+    fn circle(&self, o: &ObjectAccess) -> &Scope {
+        if o.manager_access { &self.scope } else { &self.own }
     }
 
-    /// Условие доступа к записи объекта; `sharing` — учитывать ли ручной доступ. `depth` —
-    /// сколько главных записей пройдено: псевдоним записи — `t`, у главных — `m1`, `m2`, …
-    fn record_condition(&self, object: &str, action: Action, form: Form, sharing: bool, depth: usize) -> String {
-        let condition = self.granted_condition(object, action, form, sharing, depth);
+    /// Условие доступа к записи объекта. Записи, которые ждут решения пользователя, он читает
+    /// при любой настройке.
+    fn record_condition(&self, object: &str, rule: Rule) -> String {
+        let condition = self.granted_condition(object, rule);
         let approving = self.objects.get(object).and_then(|o| o.approving.as_ref());
-        match approving.filter(|_| sharing && action == Action::Read && condition != "true" && self.can(object, action)) {
-            Some(ids) => {
-                let alias = if depth == 0 { "t".to_string() } else { format!("m{depth}") };
-                format!("({condition} OR {alias}.id = ANY ({ids}))")
-            }
+        match approving.filter(|_| {
+            rule.sharing && rule.action == Action::Read && condition != "true" && self.can(object, rule.action)
+        }) {
+            Some(ids) => format!("({condition} OR {}.id = ANY ({ids}))", rule.alias()),
             None => condition,
         }
     }
 
     /// То же без записей, которые ждут решения пользователя.
-    fn granted_condition(&self, object: &str, action: Action, form: Form, sharing: bool, depth: usize) -> String {
+    fn granted_condition(&self, object: &str, rule: Rule) -> String {
+        let Rule { action, form, sharing, .. } = rule;
         let Some(o) = self.objects.get(object).filter(|_| self.can(object, action)) else {
             return "false".to_string();
         };
-        let alias = if depth == 0 { "t".to_string() } else { format!("m{depth}") };
+        let alias = rule.alias();
         let table = format!("crm.{}", quote_ident(object));
         if !o.masters.is_empty() {
-            let master_action = if action == Action::Read { Action::Read } else { Action::Edit };
-            let m = format!("m{}", depth + 1);
+            let master = rule.next(if action == Action::Read { Action::Read } else { Action::Edit });
             let parts: Vec<String> = o
                 .masters
                 .iter()
-                .map(|(column, master)| {
-                    (column, master, self.record_condition(master, master_action, form, sharing, depth + 1))
-                })
+                .map(|(column, parent)| (column, parent, self.record_condition(parent, master)))
                 // Доступны все главные записи — незачем их и перебирать.
                 .filter(|(_, _, condition)| condition != "true")
-                .map(|(column, master, condition)| {
-                    let (column, master) = (quote_ident(column), quote_ident(master));
-                    match form {
-                        Form::Set => format!("{alias}.{column} IN (SELECT {m}.id FROM crm.{master} {m} WHERE {condition})"),
-                        Form::Row => {
-                            format!("EXISTS (SELECT 1 FROM crm.{master} {m} WHERE {m}.id = {alias}.{column} AND {condition})")
-                        }
-                    }
-                })
+                .map(|(column, parent, condition)| through(&alias, column, parent, &condition, master))
                 .collect();
             return if parts.is_empty() { "true".to_string() } else { format!("({})", parts.join(" AND ")) };
         }
-        let open = if action == Action::Read {
-            o.permissions.view_all || o.sharing != "private"
-        } else {
-            o.permissions.modify_all || o.sharing == "read_write"
+        if self.admin {
+            return "true".to_string();
+        }
+        // Право роли на чужие записи и настройка, открывающая записи всем.
+        let (all, everyone) = match action {
+            Action::Read => (o.permissions.view_all, matches!(o.sharing.as_str(), "read" | "read_write")),
+            _ => (o.permissions.modify_all, o.sharing == "read_write"),
         };
-        if open {
+        if (all || everyone) && !o.record_visibility {
             return "true".to_string();
         }
         if !o.has_owner {
             return "false".to_string();
         }
-        if !sharing || !o.shared || action == Action::Delete {
-            return self.owned(&alias);
-        }
-        let Scope { users, roles, groups } = &self.scope;
+        // Связанные записи: (поле, объект, условие); `true` — видны все.
+        let linked = rule.next(Action::Read);
+        let links: Vec<(&String, &String, String)> = if action == Action::Read && !rule.linked && !all && !everyone {
+            o.links
+                .iter()
+                .map(|(column, parent)| {
+                    (column, parent, self.record_condition(parent, Rule { linked: true, ..linked }))
+                })
+                .filter(|(_, _, condition)| condition != "false")
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let circle = self.circle(o);
+        let shares = sharing && o.shared && action != Action::Delete;
         let edit = if action == Action::Edit { " AND s.can_edit" } else { "" };
-        match form {
-            Form::Set => {
-                let rel = table.replace('\'', "''");
-                let shared = |recipient: &str| {
-                    format!(
-                        "SELECT s.record_id FROM crm.record_share s \
-                         WHERE s.object_rel = '{rel}'::regclass AND s.{recipient}{edit}"
-                    )
-                };
+
+        // Почти все записи открыты: отбирать их Id набором дороже, чем проверять строки по порядку.
+        let wide = all || everyone || links.iter().any(|(_, _, condition)| condition == "true");
+        if form == Form::Row || wide {
+            let personal = |scope: &Scope| {
+                let own = owned(&alias, scope);
+                if !shares {
+                    return own;
+                }
+                let Scope { users, roles, groups } = scope;
                 format!(
-                    "{alias}.id IN (SELECT o.id FROM {table} o WHERE {} UNION ALL {} UNION ALL {} UNION ALL {})",
-                    self.owned("o"),
-                    shared(&format!("user_id = ANY ({users})")),
-                    shared(&format!("role_id = ANY ({roles})")),
-                    shared(&format!("group_id = ANY ({groups})"))
+                    "({own} OR EXISTS (SELECT 1 FROM crm.record_share s WHERE s.record_id = {alias}.id \
+                     AND (s.user_id = ANY ({users}) OR s.role_id = ANY ({roles}) OR s.group_id = ANY ({groups})){edit}))"
                 )
+            };
+            let mut related: Vec<String> = links
+                .iter()
+                .map(|(column, parent, condition)| {
+                    if condition == "true" {
+                        format!("{alias}.{} IS NOT NULL", quote_ident(column))
+                    } else {
+                        let row = Rule { form: Form::Row, linked: true, ..linked };
+                        let condition = if form == Form::Row { condition.clone() } else { self.record_condition(parent, row) };
+                        through(&alias, column, parent, &condition, row)
+                    }
+                })
+                .collect();
+            // Дешёвые проверки (ссылка заполнена) — раньше подзапросов.
+            related.sort_by_key(|part| part.starts_with("EXISTS"));
+            if !o.record_visibility {
+                let parts: Vec<String> = std::iter::once(personal(circle)).chain(related).collect();
+                return any(parts);
             }
-            Form::Row => format!(
-                "({} OR EXISTS (SELECT 1 FROM crm.record_share s WHERE s.record_id = {alias}.id \
-                 AND (s.user_id = ANY ({users}) OR s.role_id = ANY ({roles}) OR s.group_id = ANY ({groups})){edit}))",
-                self.owned(&alias)
-            ),
+            let mut parts = vec![personal(&self.own)];
+            if all {
+                parts.push(format!("{alias}.visibility <> 'Owner'"));
+                return any(parts);
+            }
+            if everyone {
+                parts.push(format!("{alias}.visibility = 'Related'"));
+            }
+            if *circle != self.own {
+                parts.push(format!("({alias}.visibility <> 'Owner' AND {})", personal(circle)));
+            }
+            if !related.is_empty() {
+                parts.push(format!("({alias}.visibility = 'Related' AND {})", any(related)));
+            }
+            return any(parts);
         }
+
+        let rel = table.replace('\'', "''");
+        // Записи круга и открытые ему вручную; `limit` — условие на саму запись `o`.
+        let personal = |scope: &Scope, limit: &str| -> Vec<String> {
+            let mut parts = vec![format!("SELECT o.id FROM {table} o WHERE {}{limit}", owned("o", scope))];
+            if shares {
+                let Scope { users, roles, groups } = scope;
+                for recipient in [
+                    format!("user_id = ANY ({users})"),
+                    format!("role_id = ANY ({roles})"),
+                    format!("group_id = ANY ({groups})"),
+                ] {
+                    parts.push(if limit.is_empty() {
+                        format!(
+                            "SELECT s.record_id FROM crm.record_share s \
+                             WHERE s.object_rel = '{rel}'::regclass AND s.{recipient}{edit}"
+                        )
+                    } else {
+                        format!(
+                            "SELECT o.id FROM crm.record_share s JOIN {table} o ON o.id = s.record_id \
+                             WHERE s.object_rel = '{rel}'::regclass AND s.{recipient}{edit}{limit}"
+                        )
+                    });
+                }
+            }
+            parts
+        };
+        let mut parts = Vec::new();
+        if o.record_visibility {
+            parts.extend(personal(&self.own, ""));
+            if *circle != self.own {
+                parts.extend(personal(circle, " AND o.visibility <> 'Owner'"));
+            }
+        } else {
+            parts.extend(personal(circle, ""));
+        }
+        let limit = if o.record_visibility { " AND o.visibility = 'Related'" } else { "" };
+        for (column, parent, condition) in &links {
+            parts.push(format!(
+                "SELECT o.id FROM {table} o WHERE {}{limit}",
+                through("o", column, parent, condition, Rule { linked: true, ..linked })
+            ));
+        }
+        // Только свои записи — сравнение по индексу владельца, без набора Id.
+        if parts.len() == 1 {
+            return owned(&alias, circle);
+        }
+        format!("{alias}.id IN ({})", parts.join(" UNION ALL "))
     }
 
-    /// Доступ к записям объекта для клиента: `private`, `read`, `read_write`
+    /// Получают ли руководители доступ к записям подчинённых и есть ли у записей своя
+    /// область видимости — для описания объекта.
+    pub fn limits(&self, object: &str) -> (bool, bool) {
+        self.objects.get(object).map_or((true, false), |o| (o.manager_access, o.record_visibility))
+    }
+
+    /// Доступ к записям объекта для клиента: `private`, `related`, `read`, `read_write`
     /// либо `master` — как у главной записи.
     pub fn sharing(&self, object: &str) -> &str {
         match self.objects.get(object) {
@@ -725,6 +939,9 @@ impl Access {
                     sharing: "read_write".to_string(),
                     has_owner: false,
                     masters: Vec::new(),
+                    links: Vec::new(),
+                    manager_access: true,
+                    record_visibility: false,
                     permissions: Permissions::ALL,
                     closed: BTreeMap::new(),
                     shared: false,
@@ -743,7 +960,7 @@ impl Access {
                 },
             );
         }
-        Access { objects, scope: Scope::default(), admin: false }
+        Access { objects, scope: Scope::default(), own: Scope::default(), user_id: String::new(), admin: false }
     }
 }
 
@@ -882,6 +1099,9 @@ mod tests {
                 sharing: sharing.to_string(),
                 has_owner,
                 masters,
+                links: Vec::new(),
+                manager_access: true,
+                record_visibility: false,
                 permissions,
                 closed: BTreeMap::new(),
                 shared: true,
@@ -898,7 +1118,7 @@ mod tests {
             ("line".to_string(), object("private", true, master, read)),
             ("all".to_string(), object("read", true, Vec::new(), Permissions::ALL)),
         ]);
-        let access = Access { objects, scope: scope(), admin: false };
+        let access = Access { objects, scope: scope(), own: own(), user_id: ME.to_string(), admin: false };
         for name in ["hidden", "open", "ownerless", "line", "missing"] {
             assert_eq!(access.share_condition(name), "false", "{name}");
         }
@@ -918,6 +1138,12 @@ mod tests {
         )
     }
 
+    const ME: &str = "005000000000001AAA";
+
+    fn own() -> Scope {
+        Scope::new(&[ME.into()], &["00e000000000001AAA".into()], &[])
+    }
+
     fn owned(alias: &str) -> String {
         format!("{alias}.owner_id = ANY ({USERS})")
     }
@@ -933,6 +1159,9 @@ mod tests {
             sharing: "private".to_string(),
             has_owner: true,
             masters: master.into_iter().map(|(column, object)| (column.to_string(), object.to_string())).collect(),
+            links: Vec::new(),
+            manager_access: true,
+            record_visibility: false,
             permissions: rights,
             closed: BTreeMap::new(),
             shared,
@@ -944,7 +1173,7 @@ mod tests {
             ("line".to_string(), object(Some(("deal_id", "deal")), false)),
             ("part".to_string(), object(Some(("line_id", "line")), false)),
         ]);
-        Access { objects, scope: scope(), admin: false }
+        Access { objects, scope: scope(), own: own(), user_id: ME.to_string(), admin: false }
     }
 
     fn set(alias: &str, edit: &str) -> String {
@@ -1444,11 +1673,16 @@ pub async fn change_field_access(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharingBody {
-    /// `private`, `read` или `read_write`.
-    sharing: String,
+    /// `private`, `related`, `read` или `read_write`.
+    sharing: Option<String>,
+    /// Дают ли записи подчинённых доступ руководителям.
+    manager_access: Option<bool>,
+    /// Есть ли у записи своя область видимости (поле `visibility`).
+    record_visibility: Option<bool>,
 }
 
-/// `PUT /api/objects/{object}/sharing` — доступ к чужим записям объекта.
+/// `PUT /api/objects/{object}/sharing` — доступ к чужим записям объекта; меняются только
+/// названные настройки.
 pub async fn set_sharing(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -1458,18 +1692,33 @@ pub async fn set_sharing(
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
-    if !matches!(body.sharing.as_str(), "private" | "read" | "read_write") {
-        return Err(ApiError::bad_request(
-            "invalid_value",
-            "sharing must be \"private\", \"read\" or \"read_write\"",
-        )
-        .with_field("sharing"));
+    if body.sharing.is_none() && body.manager_access.is_none() && body.record_visibility.is_none() {
+        return Err(ApiError::bad_request("validation_failed", "name at least one access setting to change"));
     }
-    sqlx::query("SELECT crm.set_sharing($1::regclass, $2)")
-        .bind(obj.table())
-        .bind(&body.sharing)
-        .execute(&mut *tx)
-        .await?;
+    if let Some(sharing) = &body.sharing {
+        if !matches!(sharing.as_str(), "private" | "related" | "read" | "read_write") {
+            return Err(ApiError::bad_request(
+                "invalid_value",
+                "sharing must be \"private\", \"related\", \"read\" or \"read_write\"",
+            )
+            .with_field("sharing"));
+        }
+        sqlx::query("SELECT crm.set_sharing($1::regclass, $2)")
+            .bind(obj.table())
+            .bind(sharing)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(on) = body.manager_access {
+        sqlx::query("SELECT crm.set_manager_access($1::regclass, $2)").bind(obj.table()).bind(on).execute(&mut *tx).await?;
+    }
+    if let Some(on) = body.record_visibility {
+        sqlx::query("SELECT crm.set_record_visibility($1::regclass, $2)")
+            .bind(obj.table())
+            .bind(on)
+            .execute(&mut *tx)
+            .await?;
+    }
     let described = meta::describe(&mut tx, &user, &obj.name).await?;
     tx.commit().await?;
     Ok(Json(described))

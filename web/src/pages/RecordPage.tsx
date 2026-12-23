@@ -55,7 +55,7 @@ import {
 import { listKey } from '../lib/relatedLists';
 import { mainRoleOf } from '../lib/roles';
 import { formErrors, withoutFieldError } from '../lib/rules';
-import { canShareRecord, ownerOf } from '../lib/sharing';
+import { canShareRecord, effectiveSharing, ownerOf } from '../lib/sharing';
 
 /** Параметр адреса с открытыми вкладками: `?tab=details,billing`. */
 const TAB_PARAM = 'tab';
@@ -663,7 +663,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 object={object}
                 recordId={record.id}
                 owner={ownerOf(record, names)}
-                sharing={describe.sharing}
+                sharing={effectiveSharing(describe, record.visibility)}
                 objectLabel={describe.label}
                 onClose={() => {
                   setSharing(false);
