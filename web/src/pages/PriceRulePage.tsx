@@ -15,8 +15,10 @@ import {
 } from '../api';
 import { useObjects } from '../App';
 import { ConditionsEditor } from '../components/ConditionsEditor';
+import { CountsEditor } from '../components/CountsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FormulaEditor } from '../components/FormulaEditor';
+import { KeyColumns } from '../components/KeyColumns';
 import { PriceRows } from '../components/PriceRows';
 import { PriceTrial } from '../components/PriceTrial';
 import { useAsync, useUnloadWarning } from '../hooks';
@@ -24,13 +26,12 @@ import { filterRecordIds } from '../lib/filters';
 import {
   EFFECTS,
   LINE_OBJECT,
-  MAX_KEYS,
   MEASURES,
   NEW_PRICE_RULE,
   QUOTE_OBJECT,
   SCOPES,
+  countRecordIds,
   isPriceRuleChanged,
-  keyFields,
   newPriceRule,
   newTable,
   priceFields,
@@ -60,7 +61,7 @@ export function PriceRulePage() {
       const rule = rules.find((r) => r.id === id) ?? null;
       const open = rule !== null && !rule.locked;
       const [names, table] = await Promise.all([
-        open && rule.condition ? api.names(filterRecordIds(rule.condition, fields), signal) : {},
+        open && rule.condition ? api.names([...filterRecordIds(rule.condition, fields), ...countRecordIds(rule.counts ?? [], fields)], signal) : {},
         open && rule.value?.kind === 'table' ? api.priceRows(rule.id, signal) : { rows: [], names: {}, by_id: [] },
       ]);
       const groups = [...new Set(rules.flatMap((r) => (r.best_of ? [r.best_of] : [])))];
@@ -109,6 +110,7 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
   const kept = useRef<Partial<Record<PriceValue['kind'], PriceValue>>>({});
   /** Номер недописанного условия: без него правило действовало бы шире, чем хотели. */
   const [unfinished, setUnfinished] = useState<number | null>(null);
+  const [unfinishedCount, setUnfinishedCount] = useState(false);
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -116,7 +118,7 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
   /** Уход после сохранения или удаления не переспрашивает. */
   const leaving = useRef(false);
   const rowsChanged = draft.value.kind === 'table' && (saved?.value?.kind !== 'table' || rows !== stored.rows);
-  const changed = isPriceRuleChanged(draft, saved ? toDraft(saved) : newPriceRule()) || rowsChanged || unfinished !== null;
+  const changed = isPriceRuleChanged(draft, saved ? toDraft(saved) : newPriceRule()) || rowsChanged || unfinished !== null || unfinishedCount;
   const field = error instanceof ApiError ? error.field : null;
   const several = error instanceof ApiError && error.errors.length > 0;
 
@@ -145,6 +147,7 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
   /** Правило к отправке. Нетронутые строки таблицы не уходят: их тем временем мог сменить кто-то ещё. */
   const body = (): PriceRuleInput => {
     if (unfinished !== null) throw new Error(`Condition ${unfinished} has no usable value: finish it or remove it.`);
+    if (unfinishedCount) throw new Error('A condition about the lines of the quote has no usable value: finish it or remove it.');
     return {
       ...draft,
       label: draft.label.trim(),
@@ -198,7 +201,7 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
       navigate('/price-rules');
     });
 
-  const version = useMemo(() => ({ draft, rows, unfinished }), [draft, rows, unfinished]);
+  const version = useMemo(() => ({ draft, rows, unfinished, unfinishedCount }), [draft, rows, unfinished, unfinishedCount]);
   const unit = EFFECTS.find((e) => e.value === draft.effect)?.label ?? '';
   const { value } = draft;
 
@@ -312,6 +315,19 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
             }}
             emptyHint="No conditions: applies to every line."
             unfinishedHint="Without conditions the rule applies to every line. A condition with a field needs a value."
+          />
+          <CountsEditor
+            id="price-counts"
+            fields={fields}
+            ownFields={fields}
+            places
+            value={draft.counts}
+            names={names}
+            onNames={(more) => setNames((current) => ({ ...current, ...more }))}
+            onChange={(counts, open) => {
+              setUnfinishedCount(open);
+              patch({ counts });
+            }}
           />
         </section>
 
@@ -478,55 +494,10 @@ interface TableProps {
 
 /** Колонки таблицы и её порог. */
 function TableSettings({ table, fields, onChange, onKeys }: TableProps) {
-  const candidates = keyFields(fields);
-  const free = candidates.filter((f) => !table.keys.includes(f.name));
   return (
     <>
       <div className="fields">
-        {table.keys.map((key, index) => (
-          <div className="field" key={key}>
-            <label htmlFor={`price-key-${index}`}>Column {index + 1}</label>
-            <span className="with-unit">
-              <select
-                id={`price-key-${index}`}
-                value={key}
-                onChange={(e) => onKeys(table.keys.map((k, i) => (i === index ? e.target.value : k)))}
-              >
-                {/* Путь длиннее, чем предлагает экран, — у правила, созданного через API. */}
-                {!candidates.some((f) => f.name === key) && <option value={key}>{key}</option>}
-                {candidates
-                  .filter((f) => f.name === key || !table.keys.includes(f.name))
-                  .map((f) => (
-                    <option key={f.name} value={f.name}>
-                      {f.label}
-                    </option>
-                  ))}
-              </select>
-              <button
-                type="button"
-                aria-label={`Remove column ${index + 1}`}
-                onClick={() => onKeys(table.keys.filter((_, i) => i !== index))}
-              >
-                ×
-              </button>
-            </span>
-          </div>
-        ))}
-        {table.keys.length < MAX_KEYS && (
-          <div className="field">
-            <label htmlFor="price-key-new">Add a column</label>
-            <select id="price-key-new" value="" onChange={(e) => onKeys([...table.keys, e.target.value])}>
-              <option value="" disabled>
-                — Field —
-              </option>
-              {free.map((f) => (
-                <option key={f.name} value={f.name}>
-                  {f.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+        <KeyColumns fields={fields} keys={table.keys} onChange={onKeys} />
       </div>
       <div className="fields">
         <div className="field">

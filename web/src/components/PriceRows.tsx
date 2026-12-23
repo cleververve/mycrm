@@ -3,7 +3,7 @@ import { useRef, useState } from 'react';
 import type { FieldMeta, PriceRow } from '../api';
 import { decodeCsv, downloadCsv } from '../lib/csv';
 import { isReference } from '../lib/fields';
-import { keyText, rowsFromCsv, rowsToCsv } from '../lib/priceRules';
+import { keyText, rowsFromCsv, rowsToCsv, type RowColumn } from '../lib/priceRules';
 
 /** Строк на экране: таблица бывает на тысячи строк, их правят файлом. */
 const PAGE = 100;
@@ -18,16 +18,22 @@ interface Props {
   names: Record<string, string>;
   /** Записи, которых по имени не найти. */
   byId: string[];
-  /** Над порогом: «Quantity from». */
-  fromLabel: string;
-  valueLabel: string;
+  /** Над порогом: «Quantity from»; `null` — порога у таблицы нет. */
+  fromLabel: string | null;
+  /** `null` — таблица из одних ключей. */
+  valueLabel: string | null;
+  /** Поле, которое ставит значение: список выбирают, а не набирают. */
+  valueField?: FieldMeta | undefined;
+  /** Как таблица читается; по умолчанию — как у правила цены. */
+  hint?: string;
   fileName: string;
   disabled: boolean;
   onChange: (rows: PriceRow[]) => void;
 }
 
-/** Строки таблицы правила цены: правка на месте, загрузка и выгрузка CSV. */
-export function PriceRows({ fields, known, keys, rows, names, byId, fromLabel, valueLabel, fileName, disabled, onChange }: Props) {
+/** Строки таблицы правила: правка на месте, загрузка и выгрузка CSV. */
+export function PriceRows({ fields, known, keys, rows, names, byId, fromLabel, valueLabel, valueField, hint, fileName, disabled, onChange }: Props) {
+  const columns: RowColumn[] = [...(fromLabel === null ? [] : ['from' as const]), ...(valueLabel === null ? [] : ['value' as const])];
   const [page, setPage] = useState(0);
   const [failed, setFailed] = useState<string | null>(null);
   const [status, setStatus] = useState('');
@@ -46,7 +52,7 @@ export function PriceRows({ fields, known, keys, rows, names, byId, fromLabel, v
     if (!chosen) return;
     setFailed(null);
     try {
-      const next = rowsFromCsv(decodeCsv(await chosen.arrayBuffer(), 'auto').text, keys, known);
+      const next = rowsFromCsv(decodeCsv(await chosen.arrayBuffer(), 'auto').text, keys, known, columns);
       onChange(next);
       setPage(0);
       setStatus(`${next.length} rows read from ${chosen.name}. Save the rule to keep them.`);
@@ -67,15 +73,15 @@ export function PriceRows({ fields, known, keys, rows, names, byId, fromLabel, v
             {keys.map((key, i) => (
               <th key={key}>{fields[i]?.label ?? key}</th>
             ))}
-            <th>{fromLabel}</th>
-            <th>{valueLabel}</th>
+            {fromLabel !== null && <th>{fromLabel}</th>}
+            {valueLabel !== null && <th>{valueLabel}</th>}
             <th aria-label="Actions" />
           </tr>
         </thead>
         <tbody>
           {rows.length === 0 && (
             <tr>
-              <td colSpan={keys.length + 4} className="hint">
+              <td colSpan={keys.length + columns.length + 2} className="hint">
                 No rows: the rule does nothing yet.
               </td>
             </tr>
@@ -96,27 +102,42 @@ export function PriceRows({ fields, known, keys, rows, names, byId, fromLabel, v
                     />
                   </td>
                 ))}
-                <td>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    aria-label={`${fromLabel}, row ${index + 1}`}
-                    placeholder="0"
-                    disabled={disabled}
-                    value={row.from}
-                    onChange={(e) => patch(index, { from: e.target.value })}
-                  />
-                </td>
-                <td>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    aria-label={`${valueLabel}, row ${index + 1}`}
-                    disabled={disabled}
-                    value={row.value}
-                    onChange={(e) => patch(index, { value: e.target.value })}
-                  />
-                </td>
+                {fromLabel !== null && (
+                  <td>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      aria-label={`${fromLabel}, row ${index + 1}`}
+                      placeholder="0"
+                      disabled={disabled}
+                      value={row.from}
+                      onChange={(e) => patch(index, { from: e.target.value })}
+                    />
+                  </td>
+                )}
+                {valueLabel !== null && (
+                  <td>
+                    {valueField ? (
+                      <KeyInput
+                        field={valueField}
+                        label={`${valueLabel}, row ${index + 1}`}
+                        empty=""
+                        value={row.value}
+                        disabled={disabled}
+                        onChange={(value) => patch(index, { value })}
+                      />
+                    ) : (
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        aria-label={`${valueLabel}, row ${index + 1}`}
+                        disabled={disabled}
+                        value={row.value}
+                        onChange={(e) => patch(index, { value: e.target.value })}
+                      />
+                    )}
+                  </td>
+                )}
                 <td className="row-actions">
                   <button
                     type="button"
@@ -147,7 +168,7 @@ export function PriceRows({ fields, known, keys, rows, names, byId, fromLabel, v
             onChange={(e) => void load(e.target.files?.[0])}
           />
         </label>
-        <button type="button" onClick={() => downloadCsv(fileName, rowsToCsv(keys, rows, names, byId))}>
+        <button type="button" onClick={() => downloadCsv(fileName, rowsToCsv(keys, rows, names, byId, columns))}>
           Download CSV
         </button>
         {pages > 1 && (
@@ -173,8 +194,9 @@ export function PriceRows({ fields, known, keys, rows, names, byId, fromLabel, v
         {status}
       </p>
       <p className="hint">
-        An empty cell means any value. The row with the most matching cells wins, then the highest “from” that is
-        reached. A file has the columns {[...keys, 'from', 'value'].join(', ')} and replaces all rows.
+        An empty cell means any value.{' '}
+        {hint ?? 'The row with the most matching cells wins, then the highest “from” that is reached.'} A file has the
+        columns {[...keys, ...columns].join(', ')} and replaces all rows.
       </p>
     </div>
   );
@@ -185,10 +207,12 @@ interface KeyProps {
   label: string;
   value: string;
   disabled: boolean;
+  /** Что значит пустое. */
+  empty?: string;
   onChange: (text: string) => void;
 }
 
-function KeyInput({ field, label, value, disabled, onChange }: KeyProps) {
+export function KeyInput({ field, label, value, disabled, empty = 'Any', onChange }: KeyProps) {
   const options =
     field?.type === 'picklist'
       ? (field.picklist_values ?? []).map((v) => v.value)
@@ -198,7 +222,7 @@ function KeyInput({ field, label, value, disabled, onChange }: KeyProps) {
   if (options) {
     return (
       <select aria-label={label} disabled={disabled} value={value} onChange={(e) => onChange(e.target.value)}>
-        <option value="">Any</option>
+        <option value="">{empty}</option>
         {/* Значение из файла, которого в списке нет, видно: сохранить его не даст сервер. */}
         {value !== '' && !options.includes(value) && <option value={value}>{value}</option>}
         {options.map((option) => (
@@ -213,7 +237,7 @@ function KeyInput({ field, label, value, disabled, onChange }: KeyProps) {
     <input
       type="text"
       aria-label={label}
-      placeholder={field && isReference(field) ? 'Any (name or id)' : 'Any'}
+      placeholder={empty !== '' && field && isReference(field) ? `${empty} (name or id)` : empty}
       disabled={disabled}
       value={value}
       onChange={(e) => onChange(e.target.value)}

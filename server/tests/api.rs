@@ -18951,3 +18951,36 @@ async fn a_wrong_configuration_rule_is_refused(db: PgPool) {
     let labels: Vec<&str> = list["rules"].as_array().unwrap().iter().map(|r| r["label"].as_str().unwrap()).collect();
     assert_eq!((labels, &list["rules"][0]["names"]), (vec!["Need", "Pairs"], &json!({ &s.products["Dock"]: "Dock" })));
 }
+
+/// Правила работают и у того, кому их строк не создать; чего он не видит, то ему и не предложат. Импорт приводит квоту один
+/// раз, после всех строк пачки.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn rules_work_for_everyone_who_saves(db: PgPool) {
+    let u = Users::new(&db, &["root", "clerk"]).await;
+    let s = station(&u).await;
+    let sum = json!([{ "within": "quote", "condition": { "conditions": [{ "field": "product_id", "op": "eq", "value": s.products["M24"] }] }, "sum": "quantity", "op": "gte", "value": 4 }]);
+    let need = |add: bool| json!({ "kind": "require", "product_id": s.products["Dock"], "add": add });
+    add_config_rule(&u, "Dock for four", "quote", need(true), json!({ "counts": sum })).await;
+    let need = json!({ "kind": "require", "product_id": s.products["Support"], "add": false });
+    add_config_rule(&u, "Support", "quote", need, json!({ "message": "Offer support" })).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let row = |name: &str, quantity: i32| json!({ "quote_id": quote, "pricebook_entry_id": s.entries[name], "quantity": quantity.to_string() });
+    // По одной строке порог не взят, вместе — взят, и строка одна.
+    let made = import(&u, "root", "quote_line", "insert", json!([row("M24", 2), row("M24", 2)])).await;
+    assert!(made.iter().all(|r| r["error"].is_null()), "{made:?}");
+    let read = read_lines(&u, &quote).await;
+    assert_eq!(tree(&u, &read).await, ["M24 2.0 x 200.0 = 400.0", "M24 2.0 x 200.0 = 400.0", "Dock 1.0 x 80.0 = 80.0"]);
+    assert_eq!((said(&read), read["rules"]["messages"][0]["add"].is_object()), (vec!["info Offer support".to_string()], true));
+
+    // Менять строки может, создавать и удалять — нет; цен прайс-листа не видит.
+    let edit = json!({ "read": true, "edit": true });
+    u.give_role("clerk", "Clerk", json!({ "opportunity": edit, "quote": edit, "quote_line": edit, "product": { "read": true } })).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "owner_id": u.ids["clerk"] }))).await;
+    let id = &read["lines"][0]["id"];
+    let path = format!("quotes/{quote}/calculate");
+    let less = u.ok("clerk", "POST", &path, Some(json!({ "lines": [{ "id": id, "quantity": 1 }] }))).await;
+    assert_eq!(less["lines"].as_array().unwrap().len(), 2, "{less}");
+    assert_eq!((said(&less), &less["rules"]["messages"][0]["add"]), (vec!["info Offer support".to_string()], &Value::Null));
+    let more = u.ok("clerk", "POST", &path, Some(json!({ "lines": [{ "id": id, "quantity": 3 }] }))).await;
+    assert_eq!(more["lines"].as_array().unwrap().len(), 3, "{more}");
+}

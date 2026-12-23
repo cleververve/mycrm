@@ -757,6 +757,8 @@ impl Engine<'_> {
                             plan.complain(line, rule, rule.says(|| format!("{} has a value that is not available here", attribute.label)));
                         }
                     }
+                    // Пустая таблица ничего не говорит: иначе только что заведённое правило запретило бы всё.
+                    Action::Allow { .. } if rule.rows.is_empty() => {}
                     Action::Allow { keys } => {
                         let own: Vec<Option<&Attribute>> = keys.iter().map(|path| known(path)).collect();
                         if keys.iter().zip(&own).any(|(path, found)| own_attribute(path).is_some() && found.is_none()) {

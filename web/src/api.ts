@@ -531,6 +531,29 @@ export interface BundleOffer {
   components: OfferedComponent[];
 }
 
+/** Что говорят о квоте правила состава (docs/config-rules.md). */
+export interface QuoteRules {
+  messages: RuleMessage[];
+  /** Доступные значения списков: Id строки → код атрибута → значения. */
+  choices: Record<string, Record<string, string[]>>;
+  /** Скрытые атрибуты: Id строки → коды. */
+  hidden: Record<string, string[]>;
+  /** Чего в этой квоте не продать, что бы в ней ни стояло. */
+  unavailable: { products: string[]; classes: string[] };
+  /** Строки, которые поставило правило: Id строки → имя правила. */
+  added: Record<string, string>;
+}
+
+export interface RuleMessage {
+  /** `null` — о квоте целиком. */
+  line_id: string | null;
+  level: 'info' | 'warning' | 'error';
+  text: string;
+  rule: string | null;
+  /** Чем исполнить: какую строку добавить. */
+  add?: { product_id: string; pricebook_entry_id: string; quantity: string; parent: string | null; bundle_component_id: string | null } | null;
+}
+
 export interface QuoteCalculation {
   quote: RecordData | null;
   lines: RecordData[];
@@ -545,6 +568,8 @@ export interface QuoteCalculation {
   classes?: Record<string, LineAttribute[]>;
   /** Состав бандлов квоты по Id продукта (docs/bundles.md). */
   bundles?: Record<string, BundleOffer>;
+  /** Сервер до MC-36 ключа не отдаёт. */
+  rules?: QuoteRules;
   /** Id строк в порядке `lines` запроса; только в ответе расчёта. */
   line_ids?: string[];
 }
@@ -1139,6 +1164,8 @@ export interface PriceRuleInput {
   valid_to: string | null;
   /** Без условий правило действует на все строки. */
   condition: ListFilter;
+  /** Условия о составе квоты: нужны все. */
+  counts: CountCondition[];
   effect: PriceEffect;
   /** От чего считается процент: от прайсовой цены или от цены после предыдущих правил. */
   base: 'list' | 'current';
@@ -1151,16 +1178,83 @@ export interface PriceRuleInput {
   rows?: PriceRow[];
 }
 
-export interface PriceRule extends Omit<PriceRuleInput, 'condition' | 'value' | 'rows'> {
+export interface PriceRule extends Omit<PriceRuleInput, 'condition' | 'counts' | 'value' | 'rows'> {
   id: string;
   position: number;
   /** Правило читает поле, скрытое от пользователя: условия и значения сервер не отдаёт. */
   locked: boolean;
   condition: ListFilter | null;
+  /** Сервер до MC-36 ключа не отдаёт. */
+  counts?: CountCondition[] | null;
   value: PriceValue | null;
   row_count: number;
   last_modified_by: string | null;
   last_modified_date: string;
+}
+
+// --- Правила состава (docs/config-rules.md) -----------------------------------
+
+/** «Среди таких строк квоты — не меньше N»: условие о составе. */
+export interface CountCondition {
+  within: 'quote' | 'bundle' | 'parts';
+  condition: ListFilter;
+  /** Что складывается; пусто — число строк. */
+  sum: string | null;
+  op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte';
+  value: string | number | { field: string };
+}
+
+export type ConfigSetValue =
+  | { kind: 'value'; value: string }
+  | { kind: 'path'; path: string }
+  | { kind: 'formula'; expression: string }
+  | { kind: 'table'; keys: string[] }
+  | { kind: 'sum'; within: CountCondition['within']; condition: ListFilter; field: string | null };
+
+export type ConfigAction =
+  | { kind: 'require'; product_id: string; quantity: string; per: 'quote' | 'line' | 'unit'; place: 'quote' | 'bundle'; add: boolean; must: boolean }
+  | { kind: 'forbid'; products: string[]; classes: string[]; remove: boolean }
+  | { kind: 'limit'; attribute: string; values: string[]; except: boolean }
+  | { kind: 'hide'; attribute: string }
+  | { kind: 'allow'; keys: string[] }
+  | { kind: 'set'; field: string; value: ConfigSetValue; suggest: boolean }
+  | { kind: 'message'; level: RuleMessage['level'] };
+
+/** Строка таблицы: пустой ключ — «любое»; значение — только у правила, которое его ставит. */
+export interface ConfigRow {
+  keys: string[];
+  value: string | null;
+}
+
+export interface ConfigRuleInput {
+  label: string;
+  active: boolean;
+  valid_from: string | null;
+  valid_to: string | null;
+  /** О чём правило: о каждой строке или о квоте целиком. */
+  scope: 'line' | 'quote';
+  condition: ListFilter;
+  counts: CountCondition[];
+  action: ConfigAction;
+  message: string | null;
+  /** Строки таблицы целиком; нет — прежние. */
+  rows?: ConfigRow[];
+}
+
+export interface ConfigRule extends Omit<ConfigRuleInput, 'rows'> {
+  id: string;
+  position: number;
+  row_count: number;
+  /** Имена продуктов и классов, которые называет действие. */
+  names: Record<string, string>;
+  last_modified_by: string | null;
+  last_modified_date: string;
+}
+
+export interface ConfigRowsAnswer {
+  rows: ConfigRow[];
+  names: Record<string, string>;
+  by_id: string[];
 }
 
 /** Откуда процедура берёт исходную цену. */
@@ -1560,6 +1654,21 @@ export const api = {
   /** Чем стали бы цены квот с этим правилом; ничего не сохраняет. */
   tryPriceRule: (id: string | null, rule: PriceRuleInput, quotes: string[]) =>
     request<{ quotes: TriedQuote[] }>('POST', '/price-rules/try', { id, rule, quotes }).then((r) => r.quotes),
+
+  listConfigRules: (signal?: AbortSignal) =>
+    request<{ rules: ConfigRule[] }>('GET', '/config-rules', undefined, signal).then((r) => r.rules),
+
+  createConfigRule: (body: ConfigRuleInput) => request<ConfigRule>('POST', '/config-rules', body),
+
+  replaceConfigRule: (id: string, body: ConfigRuleInput) => request<ConfigRule>('PUT', `/config-rules/${enc(id)}`, body),
+
+  deleteConfigRule: (id: string) => request<void>('DELETE', `/config-rules/${enc(id)}`),
+
+  orderConfigRules: (ids: string[]) =>
+    request<{ rules: ConfigRule[] }>('PUT', '/config-rules/order', { ids }).then((r) => r.rules),
+
+  configRows: (id: string, signal?: AbortSignal) =>
+    request<ConfigRowsAnswer>('GET', `/config-rules/${enc(id)}/rows`, undefined, signal),
 
   listPriceProcedures: (signal?: AbortSignal) =>
     request<{ procedures: PriceProcedure[] }>('GET', '/price-procedures', undefined, signal).then((r) => r.procedures),

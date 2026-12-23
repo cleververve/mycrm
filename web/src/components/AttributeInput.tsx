@@ -18,8 +18,8 @@ export function AttributeInput({ id, label, type, values, value, disabled = fals
   const common = { id, 'aria-label': label, 'aria-invalid': invalid, 'aria-describedby': describedBy, disabled, value };
   if (type === 'List' || type === 'Checkbox') {
     const options = type === 'Checkbox' ? [['true', 'Yes'], ['false', 'No']] : (values ?? []).map((v) => [v, v]);
-    // Значение, которое из класса уже убрали, строка сохраняет.
-    if (value !== '' && !options.some(([v]) => v === value)) options.push([value, `${value} (no longer offered)`]);
+    // Значение, которое из класса уже убрали или запретило правило, строка сохраняет.
+    if (value !== '' && !options.some(([v]) => v === value)) options.push([value, `${value} (not available)`]);
     return (
       <select {...common} onChange={(e) => onChange(e.target.value)}>
         <option value="">—</option>

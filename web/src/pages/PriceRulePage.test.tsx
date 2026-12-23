@@ -112,6 +112,7 @@ describe('PriceRulePage', () => {
       valid_from: null,
       valid_to: null,
       condition: { conditions: [] },
+      counts: [],
       effect: 'discount_percent',
       base: 'current',
       value: { kind: 'number', value: '10' },
@@ -119,6 +120,27 @@ describe('PriceRulePage', () => {
       last: false,
       set: 'Indexation',
     });
+  });
+
+  it('counts the lines of the quote: a finished condition goes as it is, an unfinished one stops the save', async () => {
+    mocks.listPriceRules.mockResolvedValue([rule({ value: { kind: 'number', value: '5' }, counts: [{ within: 'bundle', condition: { conditions: [] }, sum: null, op: 'gte', value: 2 }] })]);
+    mocks.replacePriceRule.mockResolvedValue(rule({ value: { kind: 'number', value: '5' } }));
+    open('/price-rules/R1');
+    expect(((await screen.findByLabelText('In')) as HTMLSelectElement).value).toBe('bundle');
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    type('of', 'quantity');
+    click('Use a field');
+    const group = within(screen.getByRole('group', { name: 'Lines condition 1' }));
+    fireEvent.change(group.getByLabelText('Field'), { target: { value: 'product_id.family' } });
+    click('Save');
+    await screen.findByText(/no usable value/);
+    expect(mocks.replacePriceRule).not.toHaveBeenCalled();
+    fireEvent.change(group.getByLabelText('Value'), { target: { value: 'Cables' } });
+    click('Save');
+    await screen.findByText('Saved');
+    const [count] = mocks.replacePriceRule.mock.calls[0]![1].counts;
+    expect(count).toMatchObject({ within: 'bundle', sum: 'quantity', op: 'gte', value: { field: 'quantity' } });
+    expect(count.condition.conditions).toMatchObject([{ field: 'product_id.family', value: 'Cables' }]);
   });
 
   it('edits the rows of a table: untouched keys go as ids, typed ones as text', async () => {

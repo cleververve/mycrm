@@ -118,6 +118,7 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
             {binObjects(objects).length > 0 && <NavLink to="/recycle-bin">Recycle Bin</NavLink>}
             {me.manages_pricing && <NavLink to="/price-rules">Price Rules</NavLink>}
             {me.manages_pricing && <NavLink to="/price-procedures">Price Procedures</NavLink>}
+            {me.is_admin && <NavLink to="/config-rules">Configuration Rules</NavLink>}
             {me.is_admin && <NavLink to="/setup">Object Manager</NavLink>}
             <div className="whoami">
               Signed in as {me.name}

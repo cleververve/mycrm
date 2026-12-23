@@ -2,6 +2,7 @@
 // таблица в CSV и описание правила словами.
 
 import type {
+  CountCondition,
   FieldMeta,
   FieldType,
   ObjectDescribe,
@@ -15,7 +16,7 @@ import type {
 } from '../api';
 import { detectDelimiter, escapeFormula, parseCsv, toCsv } from './csv';
 import { availableListFields } from './fields';
-import { conditionsKey, filterOperators, type OperatorsOf } from './filters';
+import { conditionsKey, filterOperators, filterRecordIds, type OperatorsOf } from './filters';
 import { relatedFields, relatedObjects } from './relatedFields';
 
 export const LINE_OBJECT = 'quote_line';
@@ -103,6 +104,7 @@ export function newPriceRule(): PriceRuleInput {
     valid_from: null,
     valid_to: null,
     condition: { conditions: [] },
+    counts: [],
     effect: 'discount_percent',
     base: 'current',
     value: { kind: 'number', value: '' },
@@ -120,6 +122,7 @@ export function toDraft(rule: PriceRule): PriceRuleInput {
     valid_from: rule.valid_from,
     valid_to: rule.valid_to,
     condition: rule.condition ?? { conditions: [] },
+    counts: rule.counts ?? [],
     effect: rule.effect,
     base: rule.base,
     value: rule.value ?? { kind: 'number', value: '' },
@@ -172,8 +175,21 @@ export function isPriceRuleChanged(draft: PriceRuleInput, saved: PriceRuleInput)
     text(draft.set) !== text(saved.set) ||
     draft.last !== saved.last ||
     valueKey(draft.value) !== valueKey(saved.value) ||
-    conditionsKey(draft.condition) !== conditionsKey(saved.condition)
+    conditionsKey(draft.condition) !== conditionsKey(saved.condition) ||
+    countsKey(draft.counts) !== countsKey(saved.counts)
   );
+}
+
+/** Условия о составе одной строкой: по ней видно, что их поменяли. */
+export function countsKey(counts: readonly CountCondition[]): string {
+  return JSON.stringify(
+    counts.map((c) => [c.within, conditionsKey(c.condition), c.sum || null, c.op, typeof c.value === 'object' ? [c.value.field] : String(c.value).trim()]),
+  );
+}
+
+/** Записи, выбранные в условиях о составе: их имена покажет редактор. */
+export function countRecordIds(counts: readonly CountCondition[], fields: FieldMeta[]): string[] {
+  return counts.flatMap((count) => filterRecordIds(count.condition, fields));
 }
 
 /** Что делает правило, одной фразой: «10% off», «table: % off». */
@@ -218,27 +234,38 @@ export function keyText(key: string, names: Record<string, string>): string {
   return names[key] ?? key;
 }
 
+/** Колонки таблицы после ключей; у таблицы совместимости их нет. */
+export type RowColumn = 'from' | 'value';
+const PRICE_COLUMNS: readonly RowColumn[] = ['from', 'value'];
+
 /** Таблица файлом. У записей `byId` вместо имени стоит Id: по имени обратно нашлась бы другая. */
-export function rowsToCsv(keys: string[], rows: PriceRow[], names: Record<string, string>, byId: string[]): string {
+export function rowsToCsv(
+  keys: string[], rows: PriceRow[], names: Record<string, string>, byId: string[], columns: readonly RowColumn[] = PRICE_COLUMNS,
+): string {
   const ambiguous = new Set(byId);
   const cell = (key: string) => escapeFormula(ambiguous.has(key) ? key : keyText(key, names));
-  return toCsv([[...keys, 'from', 'value'], ...rows.map((row) => [...row.keys.map(cell), row.from, row.value])]);
+  return toCsv([
+    [...keys, ...columns],
+    ...rows.map((row) => [...row.keys.map(cell), ...columns.map((column) => escapeFormula(row[column]))]),
+  ]);
 }
 
 /**
  * Таблица из файла: колонки — по имени поля или его подписи, `from` и `value`; порядок любой, `from` можно не
  * давать. Ошибка — исключением с текстом для пользователя.
  */
-export function rowsFromCsv(text: string, keys: string[], fields: FieldMeta[]): PriceRow[] {
+export function rowsFromCsv(
+  text: string, keys: string[], fields: FieldMeta[], extras: readonly RowColumn[] = PRICE_COLUMNS,
+): PriceRow[] {
   const delimiter = detectDelimiter(text);
   const [header = [], ...records] = parseCsv(text, delimiter);
   const plain = (cell: string) => cell.trim().toLowerCase();
   const find = (...names: string[]) => header.findIndex((cell) => names.some((name) => plain(cell) === plain(name)));
   const labelOf = (key: string) => fields.find((f) => f.name === key)?.label ?? key;
   const columns = keys.map((key) => find(key, labelOf(key)));
-  const from = find('from');
-  const value = find('value');
-  const missing = [...keys.filter((_, i) => columns[i] === -1), ...(value === -1 ? ['value'] : [])];
+  const from = extras.includes('from') ? find('from') : -1;
+  const value = extras.includes('value') ? find('value') : -1;
+  const missing = [...keys.filter((_, i) => columns[i] === -1), ...(extras.includes('value') && value === -1 ? ['value'] : [])];
   if (missing.length > 0) throw new Error(`The file has no column ${missing.map((name) => `"${name}"`).join(', ')}.`);
   const known = new Set([...columns, from, value]);
   const extra = header.filter((cell, i) => !known.has(i) && cell.trim() !== '');

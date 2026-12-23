@@ -1,7 +1,7 @@
 // Строки квоты в редакторе: чистая логика, без React и без сети (docs/quotes.md).
 
 import { ApiError } from '../api';
-import type { CalculateRequest, NameMap, OfferedComponent, OfferedEntry, OfferedProduct, QuoteCalculation, RecordData } from '../api';
+import type { CalculateRequest, ListFilter, NameMap, OfferedComponent, OfferedEntry, OfferedProduct, QuoteCalculation, RecordData, RuleMessage } from '../api';
 import { attributeChanges, attributeDraft, rebaseAttributes, sameAttribute, type AttributeDraft } from './attributes';
 
 export const QUOTE_OBJECT = 'quote';
@@ -82,7 +82,8 @@ export function lineDrafts(answer: QuoteCalculation, names: NameMap): LineDraft[
   });
 }
 
-function productNames(answer: QuoteCalculation): Map<string, string> {
+/** Имена продуктов, которые можно выбрать в бандлах квоты. */
+export function productNames(answer: QuoteCalculation): Map<string, string> {
   const names = new Map<string, string>();
   for (const offer of Object.values(answer.bundles ?? {})) {
     for (const component of offer.components) for (const product of component.products) names.set(product.id, product.name);
@@ -343,6 +344,8 @@ export function adoptComponents(
   const parts = new Map<string, RecordData[]>();
   for (const line of answer.lines) {
     const parent = text(line.parent_line_id);
+    // Строку правила поставит оно само.
+    if (answer.rules?.added[line.id] !== undefined) continue;
     if (parent !== '' && !known.has(line.id)) parts.set(parent, [...(parts.get(parent) ?? []), line]);
   }
   const added: LineDraft[] = [];
@@ -423,9 +426,71 @@ export function unlistedParts(answer: QuoteCalculation, keys: readonly string[],
   const counts = new Map<string, number>();
   for (const line of answer.lines) {
     const parent = text(line.parent_line_id);
-    if (!known.has(line.id) && fresh.has(known.get(parent) ?? '')) counts.set(parent, (counts.get(parent) ?? 0) + 1);
+    if (!known.has(line.id) && answer.rules?.added[line.id] === undefined && fresh.has(known.get(parent) ?? '')) counts.set(parent, (counts.get(parent) ?? 0) + 1);
   }
   return counts;
+}
+
+// --- Правила состава (docs/config-rules.md) -----------------------------------
+
+/**
+ * Строки, которые правило добавит при сохранении: на экране их ещё нет. Ключ — строка, за которой такая встанет: последняя в
+ * своём бандле; у самостоятельных — `null`, то есть в конце.
+ */
+export function ruleLines(answer: QuoteCalculation, keys: readonly string[], drafts: readonly LineDraft[]): Map<string | null, RecordData[]> {
+  const known = new Map((answer.line_ids ?? []).map((id, index) => [id, keys[index]]));
+  const mine = new Map(drafts.map((draft) => [draft.key, draft]));
+  /** Последняя строка каждого бандла. */
+  const last = new Map<string, string>();
+  for (const draft of drafts) {
+    for (let up: LineDraft | undefined = draft; up; up = up.parentKey === null ? undefined : mine.get(up.parentKey)) last.set(up.key, draft.key);
+  }
+  const found = new Map<string | null, RecordData[]>();
+  /** Правило ставит и бандл со своим составом: компоненты идут за ним. */
+  const places = new Map<string, string | null>();
+  for (const line of answer.lines) {
+    const parent = text(line.parent_line_id);
+    const inside = places.has(parent);
+    if (mine.has(line.id) || known.has(line.id) || (answer.rules?.added[line.id] === undefined && !inside)) continue;
+    const under = known.get(parent) ?? parent;
+    const place = inside ? (places.get(parent) ?? null) : (last.get(under) ?? null);
+    places.set(line.id, place);
+    found.set(place, [...(found.get(place) ?? []), line]);
+  }
+  return found;
+}
+
+/** Строка, которую просит правило; `null` — её место в бандле с экрана пропало или роль ставить туда не вправе. */
+export function askedLine(
+  add: NonNullable<RuleMessage['add']>, name: string, key: string, parentKey: string | undefined, rights: PartRights,
+): LineDraft | null {
+  const line = { ...newLine(key, add.pricebook_entry_id, name), productId: add.product_id };
+  if (add.parent === null) return { ...line, quantity: add.quantity };
+  if (parentKey === undefined || !rights.place) return null;
+  return { ...line, parentKey, componentId: add.bundle_component_id, componentQuantity: rights.quantity ? add.quantity : '' };
+}
+
+/** Условий в адресе запроса не больше: остальное отклонит расчёт. */
+const MAX_BANNED = 50;
+
+/** Действующие цены прайс-листа квоты, кроме того, что в ней продавать нельзя: чужую сервер отклонил бы. */
+export function entryFilter(pricebook: string, unavailable: { products: string[]; classes: string[] } | undefined): ListFilter {
+  const banned = [
+    ...(unavailable?.classes ?? []).map((value) => ({ field: 'product_id.product_class_id', op: 'ne' as const, value })),
+    ...(unavailable?.products ?? []).map((value) => ({ field: 'product_id', op: 'ne' as const, value })),
+  ];
+  return {
+    conditions: [
+      { field: 'pricebook_id', op: 'eq', value: pricebook },
+      { field: 'on_sale', op: 'eq', value: true },
+      ...banned.slice(0, MAX_BANNED),
+    ],
+  };
+}
+
+/** Значение, которое строка получит вместо набранного: его поставило правило или триггер. Пусто — всё как набрано. */
+export function correction(typed: string, calculated: unknown): string {
+  return calculated === null || calculated === undefined || typed.trim() === '' || equal(typed, text(calculated)) ? '' : String(Number(calculated));
 }
 
 /** Чем строка меняет подписку: «Increase, was 9 × 900.00»; у новой продажи — пусто. */

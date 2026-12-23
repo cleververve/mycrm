@@ -2330,6 +2330,17 @@ fieldset.events > label {
   opacity: 0.5;
 }
 
+.quote-lines .rule-messages {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.quote-lines .rule-messages button {
+  margin-left: 8px;
+  padding: 2px 8px;
+}
+
 .quote-lines .explanation ol {
   margin: 0;
   padding-left: 20px;
@@ -2385,6 +2396,37 @@ fieldset.events > label {
 }
 
 /* --- Правила цены --------------------------------------------------------- */
+
+/* Условие о составе: где и сколько, под ним — какие строки считать. */
+.price-rule .count {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.price-rule .counts > button {
+  margin-top: 12px;
+}
+
+.price-rule .named {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.price-rule .choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
 
 /* Карточки внутри — с теми же промежутками, что у страницы. */
 :is(.price-rule > .plain-fieldset, .account-subscriptions > form) {

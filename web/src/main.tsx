@@ -17,6 +17,8 @@ import { NewFieldPage } from './pages/NewFieldPage';
 import { AccountSubscriptions } from './pages/AccountSubscriptions';
 import { PriceProcedurePage } from './pages/PriceProcedurePage';
 import { PriceProcedures } from './pages/PriceProcedures';
+import { ConfigRulePage } from './pages/ConfigRulePage';
+import { ConfigRules } from './pages/ConfigRules';
 import { PriceRulePage } from './pages/PriceRulePage';
 import { PriceRules } from './pages/PriceRules';
 import { QuoteLines } from './pages/QuoteLines';
@@ -65,6 +67,8 @@ const router = createBrowserRouter(
       </Route>
       <Route element={<AdminOnly />}>
         <Route path="setup" element={<Setup />} />
+        <Route path="config-rules" element={<ConfigRules />} />
+        <Route path="config-rules/:id" element={<ConfigRulePage />} />
         <Route path="setup/:object" element={<SetupObject />} />
         <Route path="setup/:object/form" element={<LayoutPage />} />
         <Route

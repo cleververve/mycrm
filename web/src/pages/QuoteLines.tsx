@@ -1,21 +1,24 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useBlocker, useParams } from 'react-router-dom';
 
-import { api, ApiError, type ObjectDescribe, type PriceStep, type QuoteCalculation, type RecordData } from '../api';
+import { api, ApiError, type ObjectDescribe, type PriceStep, type QuoteCalculation, type RecordData, type RuleMessage } from '../api';
 import { AttributeInput } from '../components/AttributeInput';
 import { BundleOptions } from '../components/BundleOptions';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
-import { attributeText } from '../lib/attributes';
+import { attributeText, sameAttribute } from '../lib/attributes';
 import { describeFor } from '../lib/fields';
 import {
   QUOTE_LINE_OBJECT,
   QUOTE_OBJECT,
   adoptComponents,
+  askedLine,
   calculatedLines,
+  correction,
   describeChange,
   draftError,
+  entryFilter,
   isEdited,
   isTemporary,
   isUncertain,
@@ -25,7 +28,9 @@ import {
   money,
   newComponent,
   newLine,
+  productNames,
   rebase,
+  ruleLines,
   seenLines,
   surprising,
   unlistedParts,
@@ -67,6 +72,30 @@ export function QuoteLines() {
   }
   if (!loaded.data) return <p className="empty">Loading…</p>;
   return <Editor key={id} id={id} loaded={loaded.data} onSaved={loaded.setData} />;
+}
+
+const LEVELS = { error: 'field-error', warning: 'warning', info: 'hint' } as const;
+
+/** Сообщения правил состава; `onAdd` — исполнить подсказку. */
+function RuleMessages({ messages, busy, onAdd }: { messages: RuleMessage[]; busy: boolean; onAdd: (message: RuleMessage) => (() => void) | null }) {
+  if (messages.length === 0) return null;
+  return (
+    <ul className="rule-messages">
+      {messages.map((message, index) => {
+        const add = onAdd(message);
+        return (
+          <li key={index} className={LEVELS[message.level]}>
+            {message.text}
+            {add && (
+              <button type="button" disabled={busy} aria-label={`Add: ${message.text}`} onClick={add}>
+                Add
+              </button>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
 /** Ответ сервера на правки: посчитанные строки либо отказ. */
@@ -171,6 +200,33 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const stale = dirty && current?.answer == null;
   const calculated = useMemo(() => calculatedLines(answer, preview?.shown?.keys ?? []), [answer, preview]);
   const unlisted = useMemo(() => (dirty ? unlistedParts(answer, preview?.shown?.keys ?? [], drafts) : new Map<string, number>()), [dirty, answer, preview, drafts]);
+  const rules = answer.rules;
+  /** Что правила добавят при сохранении: на экране этих строк ещё нет. */
+  const coming = useMemo(() => (dirty ? ruleLines(answer, preview?.shown?.keys ?? [], drafts) : new Map<string | null, RecordData[]>()), [dirty, answer, preview, drafts]);
+  /** Имена продуктов, которых среди загруженных строк не было. */
+  const [entryNames, setEntryNames] = useState<ReadonlyMap<string, string>>(new Map());
+  /** Компонент назван продуктом, как и строки на экране. */
+  const offered = useMemo(() => productNames(answer), [answer]);
+  const unnamed = JSON.stringify(
+    [...new Set([
+      ...[...coming.values()].flat().map((line) => String(line.pricebook_entry_id)),
+      ...(rules?.messages ?? []).flatMap((m) => (m.add ? [m.add.pricebook_entry_id] : [])),
+    ])].filter((entry) => !entryNames.has(entry)).sort(),
+  );
+  useEffect(() => {
+    if (unnamed === '[]') return;
+    const controller = new AbortController();
+    const asked = JSON.parse(unnamed) as string[];
+    api.names(asked, controller.signal).then(
+      (names) => {
+        if (controller.signal.aborted) return;
+        // Чего пользователь не видит, остаётся без имени: иначе за ним ходили бы без конца.
+        setEntryNames((now) => new Map([...now, ...asked.map((entry) => [entry, names[entry]?.name ?? 'Hidden product'] as const)]));
+      },
+      () => {},
+    );
+    return () => controller.abort();
+  }, [unnamed]);
   const before = useMemo(() => new Map(loaded.answer.lines.map((line) => [line.id, line])), [loaded.answer]);
   const refused = dirty ? (current?.error ?? null) : null;
   const error = wrong ? new Error(wrong.message ?? '') : refused;
@@ -195,6 +251,23 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     setStatus('');
     const line = newLine(nextKey(), entryId, name);
     setDrafts((list) => [...list, line]);
+  };
+  /** Ключ строки на экране по её Id в ответе. */
+  const keyOf = (line: string | null): string | undefined => {
+    if (line === null || drafts.some((draft) => draft.key === line)) return line ?? undefined;
+    return preview?.shown?.keys[(answer.line_ids ?? []).indexOf(line)];
+  };
+  const fulfil = ({ add: asked }: RuleMessage): (() => void) | null => {
+    const name = asked && ((asked.parent !== null && offered.get(asked.product_id)) || entryNames.get(asked.pricebook_entry_id));
+    // Пока ответ не о том, что на экране, просьба могла и устареть.
+    if (!asked || !name || !canAdd || stale) return null;
+    if (askedLine(asked, name, '', keyOf(asked.parent), rights) === null) return null;
+    return () => {
+      const line = askedLine(asked, name, nextKey(), keyOf(asked.parent), rights);
+      if (!line) return;
+      setStatus('');
+      setDrafts((list) => inTreeOrder([...list, line]));
+    };
   };
   /** Убрать компоненты: купленный — нулём, иначе подписка осталась бы как есть. */
   const drop = (list: LineDraft[], parts: readonly LineDraft[]) =>
@@ -293,6 +366,26 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const showDiscount = readable('discount_percent') || readable('discount_amount');
   const columns = 4 + Number(showStart) + Number(showTerm) + Number(readable('list_price')) + Number(showDiscount) + Number(readable('unit_price'));
 
+  /** Строка правила, которой в базе ещё нет: править её можно после сохранения. */
+  const comingRow = (line: RecordData) => (
+    <tr key={line.id} className={stale ? 'stale' : undefined}>
+      <td style={line.parent_line_id == null ? undefined : { paddingLeft: 28 }}>
+        {(line.parent_line_id != null && offered.get(String(line.product_id))) || (entryNames.get(String(line.pricebook_entry_id)) ?? '…')}
+        {rules?.added[line.id] !== undefined && <div className="hint">Added by the rule “{rules.added[line.id]}” when you save</div>}
+        {line.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
+        {line.configuration_error != null && <div className="warning">{String(line.configuration_error)}</div>}
+      </td>
+      <td>{String(Number(line.quantity))}</td>
+      {showStart && <td>{String(line.start_date ?? '')}</td>}
+      {showTerm && <td className="nowrap">{line.selling_model === 'Term' && line.term != null && `${String(line.term)} × ${String(line.billing_period)}`}</td>}
+      {readable('list_price') && <td className="number">{money(line.list_price)}</td>}
+      {showDiscount && <td />}
+      {readable('unit_price') && <td className="number">{money(line.unit_price)}</td>}
+      <td className="number">{money(line.total_price)}</td>
+      <td />
+    </tr>
+  );
+
   return (
     <div className="page quote-lines">
       <header className="page-header">
@@ -346,6 +439,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           (accepted ? 'This quote is accepted: its lines cannot change. Make a new quote instead.' : '')}
       </p>
 
+      <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === null)} busy={saving} onAdd={fulfil} />
+
       <section className="card">
         <table className="plain">
           <thead>
@@ -376,7 +471,11 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               const changedPrice = old !== undefined && line !== undefined && old.list_price !== line.list_price;
               const invalid = errorKey === draft.key;
               const own = `${String(line?.product_id)}:${String(line?.bundle_component_id)}`;
-              const attributes = (line && (answer.classes?.[own] ?? answer.classes?.[String(line.product_id)])) ?? [];
+              const attributes = ((line && (answer.classes?.[own] ?? answer.classes?.[String(line.product_id)])) ?? []).filter(
+                (a) => !(line && rules?.hidden[line.id]?.includes(a.code)),
+              );
+              const choices = (line && rules?.choices[line.id]) ?? {};
+              const removed = !stale && dirty && line === undefined;
               const parent = draft.parentKey === null ? undefined : byKey.get(draft.parentKey);
               const bundle = parent && calculated.get(parent.key);
               const component = parent && offerOf(parent.key)?.components.find((c) => c.id === draft.componentId);
@@ -431,6 +530,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                         <div className="hint">Comes with {unlisted.get(line.id)} more, shown after saving</div>
                       )}
                       {line?.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
+                      {line && rules?.added[line.id] !== undefined && <div className="hint">Added by the rule “{rules.added[line.id]}”</div>}
+                      {removed && <div className="warning">A rule removes this line</div>}
+                      {line && <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === line.id)} busy={saving} onAdd={fulfil} />}
                       {describeChange(line) !== '' && <div className="hint">{describeChange(line)}</div>}
                       {line && answer.withdrawn.includes(line.id) && <div className="hint">No longer sold at this price</div>}
                       {invalid && (
@@ -441,13 +543,19 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                     </td>
                     <td>
                       {parent === undefined ? (
-                        input('quantity', 'Quantity')
+                        <>
+                          {input('quantity', 'Quantity')}
+                          {!stale && correction(draft.quantity, line?.quantity) && <div className="hint">will be {correction(draft.quantity, line?.quantity)}</div>}
+                        </>
                       ) : (
                         <>
                           {/* Отказаться можно и от купленного компонента с твёрдым количеством. */}
                           {draft.amendment || component?.is_quantity_editable === true
                             ? input('componentQuantity', 'Quantity', 'component_quantity')
                             : (draft.componentQuantity || line?.component_quantity) != null && String(Number(draft.componentQuantity || line?.component_quantity))}
+                          {!stale && correction(draft.componentQuantity, line?.component_quantity) && (
+                            <div className="hint">will be {correction(draft.componentQuantity, line?.component_quantity)}</div>
+                          )}
                           <div className="hint">
                             {line?.quantity_rule === 'Per order' ? 'per order' : line && `× ${String(Number(bundle?.quantity ?? 0))} = ${String(Number(line.quantity))}`}
                           </div>
@@ -593,13 +701,17 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                                   id={`${draft.key}-${a.code}`}
                                   label={`${a.label}, ${draft.entryName}`}
                                   type={a.type}
-                                  values={a.values}
+                                  values={choices[a.code] ?? a.values}
                                   value={value}
                                   disabled={a.read_only || !writable('attributes', draft) || saving}
                                   invalid={wrongValue}
                                   describedBy={wrongValue ? errorId : line?.configuration_error ? `missing-${draft.key}` : undefined}
                                   onChange={(next) => change(draft.key, { attributes: { ...draft.attributes, [a.code]: next } })}
                                 />
+                                {/* Своё значение ставит правило. */}
+                                {!stale && line && !sameAttribute(draft.attributes[a.code] ?? saved[a.code], saved[a.code]) && (
+                                  <div className="hint">will be {attributeText(saved[a.code]) || 'empty'}</div>
+                                )}
                               </div>
                             );
                           })}
@@ -627,9 +739,11 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                       </td>
                     </tr>
                   )}
+                  {(coming.get(draft.key) ?? []).map(comingRow)}
                 </Fragment>
               );
             })}
+            {(coming.get(null) ?? []).map(comingRow)}
           </tbody>
           <tfoot>
             <tr className={stale ? 'stale' : undefined}>
@@ -648,7 +762,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               value=""
               displayName={undefined}
               invalid={false}
-              filter={entryFilter(String(quote.pricebook_id))}
+              filter={entryFilter(String(quote.pricebook_id), rules?.unavailable)}
               onChange={add}
             />
           </fieldset>
@@ -657,11 +771,3 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     </div>
   );
 }
-
-/** Действующие цены прайс-листа квоты: чужую сервер отклонил бы. */
-const entryFilter = (pricebook: string) => ({
-  conditions: [
-    { field: 'pricebook_id', op: 'eq' as const, value: pricebook },
-    { field: 'on_sale', op: 'eq' as const, value: true },
-  ],
-});

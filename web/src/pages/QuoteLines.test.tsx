@@ -5,7 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ApiError, type CalculateRequest, type FieldMeta, type QuoteCalculation, type RecordData } from '../api';
+import { ApiError, type CalculateRequest, type FieldMeta, type LineAttribute, type QuoteCalculation, type QuoteRules, type RecordData } from '../api';
 import { QuoteLines } from './QuoteLines';
 
 const mocks = vi.hoisted(() => ({
@@ -472,5 +472,76 @@ describe('bundles', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await screen.findByText('Saved');
     expect(bodies()[1]!.lines).toEqual([{ pricebook_entry_id: 'E2', quantity: '1' }]);
+  });
+});
+
+describe('configuration rules', () => {
+  const FULL = [...FIELDS, 'parent_line_id', 'bundle_component_id', 'component_quantity', 'attributes'];
+  const withRules = (lines: RecordData[], rules: Partial<QuoteRules>, ids: string[] = []): QuoteCalculation => ({
+    ...answer(lines, ids),
+    classes: { P1: [attribute('color', 'Color', ['Red', 'Blue']), attribute('size', 'Size', ['S', 'M'])] },
+    rules: { messages: [], choices: {}, hidden: {}, unavailable: { products: [], classes: [] }, added: {}, ...rules },
+  });
+  const attribute = (code: string, label: string, values: string[]): LineAttribute => ({ code, label, type: 'List', values, required: false, read_only: false }) as LineAttribute;
+  const chair = (more: Partial<RecordData> = {}) => line('L1', 2, { product_id: 'P1', attributes: { color: 'Red' }, ...more });
+
+  it('shows what the rules say, narrows the values and hides what is not needed', async () => {
+    mocks.quoteLines.mockResolvedValue(withRules([chair()], {
+      messages: [{ line_id: null, level: 'info', text: 'Read the manual', rule: 'A' }, { line_id: 'L1', level: 'error', text: 'No red here', rule: 'B' }],
+      choices: { L1: { color: ['Blue'] } }, hidden: { L1: ['size'] }, unavailable: { products: ['P9'], classes: ['C9'] },
+    }));
+    open(true, RIGHTS, {}, FULL);
+    expect((await screen.findByText('No red here')).closest('tr')!.textContent).toContain('Seat');
+    expect(screen.getByText('Read the manual').closest('table')).toBeNull();
+    const options = [...(screen.getByLabelText('Color, Seat') as HTMLSelectElement).options].map((o) => o.textContent);
+    expect(options).toEqual(['—', 'Blue', 'Red (not available)']);
+    expect(screen.queryByLabelText('Size, Seat')).toBeNull();
+    fireEvent.focus(screen.getByLabelText('Add a product'));
+    await waitFor(() => expect(mocks.listRecords).toHaveBeenCalled());
+    expect(mocks.listRecords.mock.calls[0]![1].filter.conditions.slice(2)).toEqual([
+      { field: 'product_id.product_class_id', op: 'ne', value: 'C9' }, { field: 'product_id', op: 'ne', value: 'P9' },
+    ]);
+  });
+
+  it('shows the lines a rule will add, and what it will change, before they are saved', async () => {
+    mocks.names.mockImplementation(async (ids: string[]) => Object.fromEntries(ids.map((id) => [id, { object: 'pricebook_entry', name: id === 'E2' ? 'Dock' : 'Seat' }])));
+    mocks.quoteLines.mockResolvedValue(withRules([chair()], {}));
+    const dock = line('X9', 4, { pricebook_entry_id: 'E2', product_id: 'P2', unit_price: 80, total_price: 320 });
+    mocks.calculateQuote.mockResolvedValue(withRules([chair({ quantity: 4, attributes: { color: 'Blue' } }), dock], { added: { X9: 'Dock for a seat' } }, ['L1']));
+    open(true, RIGHTS, {}, FULL);
+    fireEvent.change(await screen.findByLabelText('Quantity, Seat'), { target: { value: '3' } });
+    expect((await screen.findByText('Dock')).closest('tr')!.textContent).toContain('Added by the rule “Dock for a seat” when you save');
+    expect(screen.queryByLabelText('Quantity, Dock')).toBeNull();
+    expect(screen.getByText('will be 4')).toBeTruthy();
+    expect(screen.getByText('will be Blue')).toBeTruthy();
+    // Добавляет её правило, а не запрос.
+    mocks.quoteLines.mockResolvedValue(withRules([chair({ quantity: 4 }), { ...dock, id: 'L2' }], { added: { L2: 'Dock for a seat' } }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('Added by the rule “Dock for a seat”');
+    expect(bodies().at(-1)!.lines).toEqual([{ id: 'L1', quantity: '3' }]);
+    expect(screen.getByLabelText('Quantity, Dock')).toBeTruthy();
+  });
+
+  it('adds what a rule asks for, at the place it names', async () => {
+    mocks.names.mockResolvedValue({ E1: { object: 'pricebook_entry', name: 'Seat' }, E2: { object: 'pricebook_entry', name: 'Dock' } });
+    const add = { product_id: 'P2', pricebook_entry_id: 'E2', quantity: '2', parent: 'L1', bundle_component_id: 'C1' };
+    const asked = withRules([chair()], { messages: [{ line_id: 'L1', level: 'warning', text: '"Dock" is recommended', rule: 'A', add }] });
+    mocks.quoteLines.mockResolvedValue(asked);
+    mocks.calculateQuote.mockResolvedValue(withRules([chair(), line('X1', 4, { parent_line_id: 'L1' })], {}, ['X1']));
+    open(true, RIGHTS, {}, FULL);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add: "Dock" is recommended' }));
+    await waitFor(() => expect(bodies()).toHaveLength(1));
+    expect(bodies()[0]!.lines).toEqual([{ parent: 'L1', bundle_component_id: 'C1', pricebook_entry_id: 'E2', component_quantity: '2' }]);
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^Add:/ })).toBeNull());
+  });
+
+  it('says when a rule takes a new line away', async () => {
+    const text = '"Setup" was removed: not in this country';
+    mocks.calculateQuote.mockResolvedValue(withRules([line('L1', 2)], { messages: [{ line_id: null, level: 'warning', text, rule: 'A' }] }, ['X1']));
+    open();
+    fireEvent.focus(await screen.findByLabelText('Add a product'));
+    fireEvent.mouseDown(await screen.findByRole('option', { name: 'Setup' }));
+    await screen.findByText(text);
+    expect(screen.getByText('A rule removes this line').closest('tr')!.textContent).toContain('Setup');
   });
 });
