@@ -103,6 +103,7 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
           </ul>
           <div className="sidebar-footer">
             {binObjects(objects).length > 0 && <NavLink to="/recycle-bin">Recycle Bin</NavLink>}
+            {me.manages_pricing && <NavLink to="/price-rules">Price Rules</NavLink>}
             {me.is_admin && <NavLink to="/setup">Object Manager</NavLink>}
             <div className="whoami">
               Signed in as {me.name}
@@ -136,6 +137,12 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
 export function AdminOnly() {
   const { me } = useObjects();
   return me?.is_admin ? <Outlet /> : <p className="empty">Only an administrator can open this page.</p>;
+}
+
+/** Страницы для тех, кто ведёт правила цены. */
+export function PricingOnly() {
+  const { me } = useObjects();
+  return me?.manages_pricing ? <Outlet /> : <p className="empty">Your roles do not allow you to manage price rules.</p>;
 }
 
 /** Стартовая страница: список первого объекта. */

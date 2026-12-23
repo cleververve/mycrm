@@ -394,6 +394,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                         ) : (
                           money(line?.unit_price)
                         )}
+                        {/* Правило цены меняет и строки, которых не правили. */}
+                        {old && line && old.unit_price !== line.unit_price && <div className="hint">was {money(old.unit_price)}</div>}
                       </td>
                     )}
                     <td className="number">{money(line?.total_price)}</td>
@@ -454,6 +456,6 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
 const entryFilter = (pricebook: string) => ({
   conditions: [
     { field: 'pricebook_id', op: 'eq' as const, value: pricebook },
-    { field: 'is_active', op: 'eq' as const, value: true },
+    { field: 'on_sale', op: 'eq' as const, value: true },
   ],
 });

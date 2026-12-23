@@ -157,8 +157,12 @@ fn is_formula(text: &str) -> bool {
     text.starts_with(['=', '+', '-', '@', '\t', '\r'])
 }
 
-fn unescape(cell: &str) -> &str {
+pub fn unescape(cell: &str) -> &str {
     cell.strip_prefix('\'').filter(|rest| is_formula(rest)).unwrap_or(cell)
+}
+
+pub fn escape(text: &str) -> String {
+    if is_formula(text) { format!("'{text}") } else { text.to_string() }
 }
 
 /// CSV из строк ответа: колонка и ключ строки. `null` — пустая ячейка.
@@ -169,8 +173,7 @@ pub fn to_csv(columns: &[(&str, &str)], rows: &[Value]) -> Result<String, Failur
     for row in rows {
         let cells = columns.iter().map(|(_, key)| match &row[*key] {
             Value::Null => String::new(),
-            Value::String(text) if is_formula(text) => format!("'{text}"),
-            Value::String(text) => text.clone(),
+            Value::String(text) => escape(text),
             other => other.to_string(),
         });
         writer.write_record(cells).map_err(bad)?;

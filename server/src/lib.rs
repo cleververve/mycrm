@@ -37,6 +37,7 @@ pub mod values;
 pub mod views;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, patch, post, put};
 use sqlx::migrate::Migrator;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -111,10 +112,10 @@ pub fn app(state: AppState) -> Router {
         .route("/api/quotes/{id}/lines", get(quotes::lines))
         .route("/api/quotes/{id}/calculate", post(quotes::calculate))
         .route("/api/quotes/{id}/copy", post(quotes::copy))
-        .route("/api/price-rules", get(price_rules::list).post(price_rules::create))
+        .route("/api/price-rules", get(price_rules::list).post(price_rules::create).layer(price_table()))
         .route("/api/price-rules/order", put(price_rules::reorder))
-        .route("/api/price-rules/try", post(price_rules::try_out))
-        .route("/api/price-rules/{id}", put(price_rules::replace).delete(price_rules::delete))
+        .route("/api/price-rules/try", post(price_rules::try_out).layer(price_table()))
+        .route("/api/price-rules/{id}", put(price_rules::replace).delete(price_rules::delete).layer(price_table()))
         .route("/api/price-rules/{id}/rows", get(price_rules::rows))
         .route("/api/names", post(records::names))
         .route("/api/search", get(search::search))
@@ -140,6 +141,11 @@ pub fn app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(rules::with_time_zone))
         .layer(axum::middleware::from_fn(auth::reject_cross_site))
         .with_state(state)
+}
+
+/// Правило цены приходит со всей своей таблицей: двадцать тысяч строк не влезают в обычные 2 МБ.
+fn price_table() -> DefaultBodyLimit {
+    DefaultBodyLimit::max(16 << 20)
 }
 
 /// Открывает транзакцию от имени пользователя: триггеры схемы `crm` берут из

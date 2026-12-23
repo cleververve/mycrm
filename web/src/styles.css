@@ -2244,12 +2244,11 @@ fieldset.events > label {
 
 /* --- Строки квоты -------------------------------------------------------- */
 
-.quote-lines .card {
+:is(.quote-lines, .price-rules, .price-rule) .card {
   overflow-x: auto;
 }
 
-.quote-lines td.number,
-.quote-lines th.number {
+:is(.quote-lines, .price-rule) :is(td, th).number {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
@@ -2258,7 +2257,7 @@ fieldset.events > label {
   width: 6em;
 }
 
-.quote-lines .with-unit {
+:is(.quote-lines, .price-rule) .with-unit {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -2287,8 +2286,54 @@ fieldset.events > label {
   margin-top: 16px;
 }
 
-.quote-lines .leave-question {
+:is(.quote-lines, .price-rule) .leave-question {
   display: flex;
   align-items: center;
   gap: 12px;
+}
+
+/* --- Правила цены --------------------------------------------------------- */
+
+.price-rules .rule-order {
+  white-space: nowrap;
+}
+
+.price-rules .rule-order button {
+  padding: 2px 8px;
+}
+
+.price-rules button[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.price-rule .fields + :is(.fields, .price-rows, .formula) {
+  margin-top: 16px;
+}
+
+.price-rows td input {
+  min-width: 7em;
+}
+
+/* Файл выбирают подписью-кнопкой: фокус виден на ней. */
+.price-rows label.button {
+  position: relative;
+}
+
+.price-rows label.button:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.price-trial .tried-quotes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.price-trial .field {
+  max-width: 420px;
 }

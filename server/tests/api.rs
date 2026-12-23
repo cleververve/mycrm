@@ -15667,3 +15667,49 @@ async fn an_expired_price_is_replaced_on_request(db: PgPool) {
     assert_eq!(answer["lines"][0]["pricebook_entry_id"], fresh["id"]);
     u.refused("root", "PATCH", &old, Some(json!({ "valid_to": "2020-01-01" })), "rejected").await;
 }
+
+/// Самая большая таблица больше обычного предела тела запроса.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_full_price_table_is_saved(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let rows = |count: usize| -> Vec<Value> {
+        (0..count).map(|n| json!({ "keys": [format!("{n:0>120}")], "from": 0, "value": 1 })).collect()
+    };
+    let rule = |count| price_rule("Big", json!({ "value": { "kind": "table", "keys": ["quote_id.name"] }, "rows": rows(count) }));
+    let saved = u.ok("root", "POST", "price-rules", Some(rule(20_000))).await;
+    assert_eq!(saved["row_count"], 20_000);
+    let (status, body) = u.call("root", "POST", "price-rules", Some(rule(20_001))).await;
+    assert_eq!((status, &body["error"]["field"]), (StatusCode::BAD_REQUEST, &json!("rows")));
+}
+
+/// Замер, не проверка: правка одной строки из тысячи при ста правилах.
+#[ignore = "a measurement"]
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_large_quote_is_repriced_fast(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    for n in 0..100 {
+        let extra = match n % 4 {
+            0 => json!({ "value": { "kind": "table", "scope": "matching", "keys": ["product_id"] }, "rows": [{ "from": 1, "value": 0.1 }] }),
+            1 => json!({ "condition": when("quote_id.account_id.industry", "Energy") }),
+            2 => json!({ "value": { "kind": "formula", "expression": "IF(quantity > 5, 0.1, NULL)" } }),
+            _ => json!({ "value": { "kind": "number", "value": 0.1 } }),
+        };
+        add_price_rule(&u, &format!("R{n}"), extra).await;
+    }
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let lines: Vec<Value> = (0..1000).map(|n| json!({ "pricebook_entry_id": s.seat, "quantity": n % 9 + 1 })).collect();
+    let start = std::time::Instant::now();
+    let answer = u.ok("root", "POST", &path, Some(json!({ "lines": lines }))).await;
+    println!("create 1000: {:?}", start.elapsed());
+    for (what, body) in [
+        ("one line", json!({ "lines": [{ "id": answer["lines"][0]["id"], "quantity": 50 }] })),
+        ("preview", json!({ "lines": [{ "id": answer["lines"][0]["id"], "quantity": 60 }], "preview": true })),
+        ("reprice", json!({ "reprice": true })),
+    ] {
+        let start = std::time::Instant::now();
+        u.ok("root", "POST", &path, Some(body)).await;
+        println!("{what}: {:?}", start.elapsed());
+    }
+}

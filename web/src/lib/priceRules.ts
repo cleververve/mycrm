@@ -1,0 +1,254 @@
+// Правила цены (MC-31, docs/price-rules.md): поля для условий и колонок таблицы, черновик правила,
+// таблица в CSV и описание правила словами.
+
+import type {
+  FieldMeta,
+  FieldType,
+  ObjectDescribe,
+  ObjectInfo,
+  PriceEffect,
+  PriceRow,
+  PriceRule,
+  PriceRuleInput,
+  PriceTable,
+  PriceValue,
+} from '../api';
+import { detectDelimiter, escapeFormula, parseCsv, toCsv } from './csv';
+import { availableListFields } from './fields';
+import { conditionsKey } from './filters';
+import { relatedFields, relatedObjects } from './relatedFields';
+
+export const LINE_OBJECT = 'quote_line';
+export const QUOTE_OBJECT = 'quote';
+/** Колонок в таблице не больше. */
+export const MAX_KEYS = 4;
+/** Квот в одной примерке. */
+export const MAX_TRIED = 20;
+export const NEW_PRICE_RULE = 'new';
+
+export const EFFECTS: { value: PriceEffect; label: string; unit: string }[] = [
+  { value: 'discount_percent', label: 'Discount, %', unit: '% off' },
+  { value: 'discount_amount', label: 'Discount per unit', unit: 'off per unit' },
+  { value: 'markup_percent', label: 'Markup, %', unit: '% on top' },
+  { value: 'markup_amount', label: 'Markup per unit', unit: 'on top per unit' },
+  { value: 'price', label: 'Set the price', unit: 'per unit' },
+];
+
+export const MEASURES: { value: PriceTable['measure']; label: string }[] = [
+  { value: 'quantity', label: 'Quantity' },
+  { value: 'amount', label: 'Amount at list price' },
+  { value: 'months', label: 'Term in months' },
+];
+
+export const SCOPES: { value: PriceTable['scope']; label: string }[] = [
+  { value: 'line', label: 'of the line' },
+  { value: 'product', label: 'of the product in the whole quote' },
+  { value: 'matching', label: 'of all lines that meet the conditions' },
+];
+
+/** Цена, которую ставит сам расчёт: читать её правило не может. */
+const OUTCOME = new Set([
+  'unit_price',
+  'total_price',
+  'quote_id.total',
+  'quote_id.opportunity_id.amount',
+]);
+
+/** Объекты, чьи поля доступны правилу: за ссылками строки и за ссылками её квоты. */
+export function pricedObjects(line: ObjectDescribe, quote: ObjectDescribe | null, objects: ObjectInfo[]): string[] {
+  return [...new Set([...relatedObjects(line, objects), ...(quote ? relatedObjects(quote, objects) : [])])];
+}
+
+/** Поля для условий: строка, записи за её ссылками и за ссылками квоты — «Quote › Account › Industry». */
+export function priceFields(line: ObjectDescribe, objects: ObjectInfo[], describes: ObjectDescribe[]): FieldMeta[] {
+  const quote = describes.find((d) => d.name === QUOTE_OBJECT);
+  const link = line.fields.find((f) => f.references === QUOTE_OBJECT);
+  const far =
+    quote && link
+      ? relatedFields(quote, objects, describes).map((f) => ({
+          ...f,
+          name: `${link.name}.${f.name}`,
+          label: `${link.label} › ${f.label}`,
+        }))
+      : [];
+  return [...availableListFields(line), ...relatedFields(line, objects, describes), ...far].filter(
+    (f) => !OUTCOME.has(f.name),
+  );
+}
+
+const KEY_TYPES = new Set<FieldType>([
+  'text',
+  'picklist',
+  'checkbox',
+  'integer',
+  'decimal',
+  'date',
+  'autonumber',
+  'lookup',
+  'masterdetail',
+]);
+
+/** Поля, которые могут быть колонкой таблицы. */
+export function keyFields(fields: FieldMeta[]): FieldMeta[] {
+  return fields.filter((f) => KEY_TYPES.has(f.type));
+}
+
+export function newPriceRule(): PriceRuleInput {
+  return {
+    label: '',
+    active: false,
+    valid_from: null,
+    valid_to: null,
+    condition: { conditions: [] },
+    effect: 'discount_percent',
+    base: 'current',
+    value: { kind: 'number', value: '' },
+    best_of: null,
+    last: false,
+  };
+}
+
+/** Черновик по сохранённому правилу; закрытое (`locked`) не правят. */
+export function toDraft(rule: PriceRule): PriceRuleInput {
+  return {
+    label: rule.label,
+    active: rule.active,
+    valid_from: rule.valid_from,
+    valid_to: rule.valid_to,
+    condition: rule.condition ?? { conditions: [] },
+    effect: rule.effect,
+    base: rule.base,
+    value: rule.value ?? { kind: 'number', value: '' },
+    best_of: rule.best_of,
+    last: rule.last,
+  };
+}
+
+export function newTable(): PriceTable {
+  return { kind: 'table', keys: [], measure: 'quantity', scope: 'line', tiers: 'whole' };
+}
+
+/** Настройки таблицы, которые сервер примет вместе: срок — у каждой строки свой, делится только количество. */
+export function withTable(table: PriceTable, change: Partial<PriceTable>): PriceTable {
+  const next = { ...table, ...change };
+  return {
+    ...next,
+    scope: next.measure === 'months' ? 'line' : next.scope,
+    tiers: next.measure === 'quantity' ? next.tiers : 'whole',
+  };
+}
+
+/** Процент считают от цены, а суммы и готовая цена от неё не зависят. */
+export function usesBase(effect: PriceEffect): boolean {
+  return effect === 'discount_percent' || effect === 'markup_percent';
+}
+
+export function valueKey(value: PriceValue): string {
+  switch (value.kind) {
+    case 'number':
+      return JSON.stringify(['number', String(value.value).trim()]);
+    case 'formula':
+      return JSON.stringify(['formula', value.expression]);
+    case 'table':
+      return JSON.stringify(['table', value.keys, value.measure, value.scope, value.tiers]);
+  }
+}
+
+export function isPriceRuleChanged(draft: PriceRuleInput, saved: PriceRuleInput): boolean {
+  const text = (value: string | null) => value?.trim() ?? '';
+  return (
+    text(draft.label) !== text(saved.label) ||
+    draft.active !== saved.active ||
+    text(draft.valid_from) !== text(saved.valid_from) ||
+    text(draft.valid_to) !== text(saved.valid_to) ||
+    draft.effect !== saved.effect ||
+    draft.base !== saved.base ||
+    text(draft.best_of) !== text(saved.best_of) ||
+    draft.last !== saved.last ||
+    valueKey(draft.value) !== valueKey(saved.value) ||
+    conditionsKey(draft.condition) !== conditionsKey(saved.condition)
+  );
+}
+
+/** Что делает правило, одной фразой: «10% off», «table: % off». */
+export function describePrice(rule: Pick<PriceRule, 'effect' | 'value' | 'row_count'>): string {
+  const unit = EFFECTS.find((e) => e.value === rule.effect)?.unit ?? rule.effect;
+  const { value } = rule;
+  if (value === null) return unit;
+  if (value.kind === 'number') return `${value.value}${unit.startsWith('%') ? '' : ' '}${unit}`;
+  if (value.kind === 'formula') return `Formula: ${unit}`;
+  return `Table of ${rule.row_count} ${rule.row_count === 1 ? 'row' : 'rows'}: ${unit}`;
+}
+
+/** Когда правило действует: «from 2027-01-01 to 2027-03-31»; без сроков — пусто. */
+export function describeDates(rule: Pick<PriceRule, 'valid_from' | 'valid_to'>): string {
+  return [rule.valid_from && `from ${rule.valid_from}`, rule.valid_to && `to ${rule.valid_to}`].filter(Boolean).join(' ');
+}
+
+/** Список, в котором элемент `index` сдвинут на `delta`. */
+export function moved<T>(list: readonly T[], index: number, delta: number): T[] {
+  const next = [...list];
+  const [item] = next.splice(index, 1);
+  if (item !== undefined) next.splice(index + delta, 0, item);
+  return next;
+}
+
+/** Строки таблицы под другой набор колонок: знакомая колонка сохраняет значения, новая — «любое». */
+export function withKeys(rows: PriceRow[], from: string[], to: string[]): PriceRow[] {
+  return rows.map((row) => ({ ...row, keys: to.map((key) => row.keys[from.indexOf(key)] ?? '') }));
+}
+
+export function isBlankRow(row: PriceRow): boolean {
+  return [...row.keys, row.from, row.value].every((cell) => cell.trim() === '');
+}
+
+/** Строки к отправке: незаполненные не считаются. */
+export function sentRows(rows: PriceRow[]): PriceRow[] {
+  return rows.filter((row) => !isBlankRow(row));
+}
+
+/** Ключ, как его видит человек: имя записи вместо Id, если под этим именем она одна. */
+export function keyText(key: string, names: Record<string, string>): string {
+  return names[key] ?? key;
+}
+
+/** Таблица файлом. Имя, которое носят две записи, заменяет Id: обратно оно не прочлось бы. */
+export function rowsToCsv(keys: string[], rows: PriceRow[], names: Record<string, string>): string {
+  const owners = new Map<string, number>();
+  for (const name of Object.values(names)) owners.set(name.toLowerCase(), (owners.get(name.toLowerCase()) ?? 0) + 1);
+  const cell = (key: string) => {
+    const name = names[key];
+    return escapeFormula(name !== undefined && owners.get(name.toLowerCase()) === 1 ? name : key);
+  };
+  return toCsv([[...keys, 'from', 'value'], ...rows.map((row) => [...row.keys.map(cell), row.from, row.value])]);
+}
+
+/**
+ * Таблица из файла: колонки — по имени поля или его подписи, `from` и `value`; порядок любой, `from` можно не
+ * давать. Ошибка — исключением с текстом для пользователя.
+ */
+export function rowsFromCsv(text: string, keys: string[], fields: FieldMeta[]): PriceRow[] {
+  const delimiter = detectDelimiter(text);
+  const [header = [], ...records] = parseCsv(text, delimiter);
+  const plain = (cell: string) => cell.trim().toLowerCase();
+  const find = (...names: string[]) => header.findIndex((cell) => names.some((name) => plain(cell) === plain(name)));
+  const labelOf = (key: string) => fields.find((f) => f.name === key)?.label ?? key;
+  const columns = keys.map((key) => find(key, labelOf(key)));
+  const from = find('from');
+  const value = find('value');
+  const missing = [...keys.filter((_, i) => columns[i] === -1), ...(value === -1 ? ['value'] : [])];
+  if (missing.length > 0) throw new Error(`The file has no column ${missing.map((name) => `"${name}"`).join(', ')}.`);
+  const known = new Set([...columns, from, value]);
+  const extra = header.filter((cell, i) => !known.has(i) && cell.trim() !== '');
+  // Лишняя колонка — скорее всего ключ, которого у правила нет: без него строки значили бы другое.
+  if (extra.length > 0) throw new Error(`The table has no column ${extra.map((name) => `"${name.trim()}"`).join(', ')}.`);
+  const number = (cell: string) => (delimiter === ',' ? cell : cell.replace(/^(\d+),(\d+)$/, '$1.$2'));
+  const read = (record: string[], index: number) => (index === -1 ? '' : (record[index] ?? '').trim().replace(/^'(?=[=+\-@])/, ''));
+  return records
+    .map((record) => ({
+      keys: columns.map((index) => read(record, index)),
+      from: number(read(record, from)),
+      value: number(read(record, value)),
+    }))
+    .filter((row) => !isBlankRow(row));
+}

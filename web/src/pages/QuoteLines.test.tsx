@@ -113,7 +113,8 @@ describe('quote lines', () => {
     mocks.calculateQuote.mockResolvedValue(answer([line('L1', 2, { list_price: 1100, unit_price: 1100, total_price: 2200 })]));
     open();
     fireEvent.click(await screen.findByRole('button', { name: 'Update prices' }));
-    await screen.findByText('was 1,000.00');
+    // И прайсовая, и чистая цена.
+    expect(await screen.findAllByText('was 1,000.00')).toHaveLength(2);
     expect(bodies()).toEqual([{ lines: [], delete: [], reprice: true, preview: true }]);
   });
 

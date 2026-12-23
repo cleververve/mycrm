@@ -4,6 +4,7 @@
 mod bulk;
 mod client;
 mod groups;
+mod prices;
 mod roles;
 
 use std::fs;
@@ -52,6 +53,35 @@ enum Command {
     /// the user_group object: use `mycrm api`
     #[command(subcommand)]
     Group(GroupCommand),
+    /// Price rules: list, and their tables as CSV files. To create, change, reorder or try a
+    /// rule use `mycrm api`
+    #[command(subcommand)]
+    PriceRule(PriceRuleCommand),
+}
+
+#[derive(Subcommand)]
+enum PriceRuleCommand {
+    /// All rules in the order they are applied
+    List,
+    /// Table of a rule
+    Rows {
+        /// Rule: Id or name
+        #[arg(long)]
+        rule: String,
+        /// CSV instead of JSON; `price-rule load --file` reads it back
+        #[arg(long)]
+        csv: bool,
+    },
+    /// Replace all rows of the table of a rule; one bad row and nothing changes
+    Load {
+        /// Rule: Id or name
+        #[arg(long)]
+        rule: String,
+        /// CSV file (- for stdin): the columns of the table, from and value. Records are
+        /// named by Id or name, an empty cell means any value
+        #[arg(long)]
+        file: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -215,6 +245,7 @@ fn run(command: Command) -> Result<ExitCode, Failure> {
         }
         Command::Role(command) => return role(command),
         Command::Group(command) => return group(command),
+        Command::PriceRule(command) => price_rule(command)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -278,6 +309,29 @@ fn group(command: GroupCommand) -> Result<ExitCode, Failure> {
         }
     };
     send_rows("/api/group-members", "members", action, done, &rows)
+}
+
+fn price_rule(command: PriceRuleCommand) -> Result<(), Failure> {
+    const PATH: &str = "/api/price-rules";
+    match command {
+        PriceRuleCommand::List => print(&pretty(&Client::saved()?.get(PATH, &[])?["rules"])),
+        PriceRuleCommand::Rows { rule, csv } => {
+            let client = Client::saved()?;
+            let rule = prices::find(&client.get(PATH, &[])?, &rule)?;
+            let keys = prices::keys(&rule)?;
+            let answer = client.get(&format!("{PATH}/{}/rows", rule["id"].as_str().unwrap_or_default()), &[])?;
+            print(&if csv { prices::to_csv(&keys, &answer)? } else { pretty(&answer) })
+        }
+        PriceRuleCommand::Load { rule, file } => {
+            let text = read_text(&file)?;
+            let client = Client::saved()?;
+            let rule = prices::find(&client.get(PATH, &[])?, &rule)?;
+            let body = prices::with_rows(&rule, prices::read_rows(&text, &prices::keys(&rule)?)?);
+            let path = format!("{PATH}/{}", rule["id"].as_str().unwrap_or_default());
+            let saved = client.send("PUT", &path, Some(&body))?;
+            print(&pretty(&json!({ "rule": saved["label"], "rows": saved["row_count"], "replaced": rule["row_count"] })))
+        }
+    }
 }
 
 /// Выгрузка: CSV с этими колонками либо JSON.
@@ -360,6 +414,8 @@ mod tests {
         assert!(!parse("mycrm group add --user dana"));
         assert!(!parse("mycrm group add --file a.csv --role Sales"));
         assert!(!parse("mycrm group users"));
+        assert!(parse("mycrm price-rule load --rule Volume --file -"));
+        assert!(!parse("mycrm price-rule load --rule Volume"));
     }
 
     #[test]

@@ -1008,6 +1008,84 @@ export interface CurrentUser {
   is_admin: boolean;
   /** Id служебного пользователя (System). Сервер до MC-18 ключа не отдаёт. */
   system_user_id?: string;
+  /** Ведёт правила цены: администратор или роль с этим правом. Сервер до MC-31 ключа не отдаёт. */
+  manages_pricing?: boolean;
+}
+
+// --- Правила цены (docs/price-rules.md) ---------------------------------------
+
+export type PriceEffect = 'discount_percent' | 'discount_amount' | 'markup_percent' | 'markup_amount' | 'price';
+
+export interface PriceTable {
+  kind: 'table';
+  /** Поля строки квоты, с которыми сравниваются колонки: `product_id`, `quote_id.account_id.industry`. */
+  keys: string[];
+  /** Что сравнивается с порогом «от». */
+  measure: 'quantity' | 'amount' | 'months';
+  /** По каким строкам квоты оно складывается. */
+  scope: 'line' | 'product' | 'matching';
+  /** Ступень — на всё количество или каждая единица по своей. */
+  tiers: 'whole' | 'steps';
+}
+
+export type PriceValue = { kind: 'number'; value: string } | { kind: 'formula'; expression: string } | PriceTable;
+
+/** Строка таблицы: ключ — Id либо имя записи или значение поля; пустой — «любое». Числа — текстом. */
+export interface PriceRow {
+  keys: string[];
+  from: string;
+  value: string;
+}
+
+export interface PriceRuleInput {
+  label: string;
+  active: boolean;
+  valid_from: string | null;
+  valid_to: string | null;
+  /** Без условий правило действует на все строки. */
+  condition: ListFilter;
+  effect: PriceEffect;
+  /** От чего считается процент: от прайсовой цены или от цены после предыдущих правил. */
+  base: 'list' | 'current';
+  value: PriceValue;
+  best_of: string | null;
+  last: boolean;
+  /** Строки таблицы целиком; нет — прежние. */
+  rows?: PriceRow[];
+}
+
+export interface PriceRule extends Omit<PriceRuleInput, 'condition' | 'value' | 'rows'> {
+  id: string;
+  position: number;
+  /** Правило читает поле, скрытое от пользователя: условия и значения сервер не отдаёт. */
+  locked: boolean;
+  condition: ListFilter | null;
+  value: PriceValue | null;
+  row_count: number;
+  last_modified_by: string | null;
+  last_modified_date: string;
+}
+
+export type TriedPrice = { unit_price: string; total_price: string; steps: PriceStep[] } | { error: string } | null;
+
+/** Квота в примерке правила: суммы без него и с ним; `null` — одну из цен не посчитать. */
+export interface TriedQuote {
+  id: string;
+  name: string;
+  status: string;
+  currency: string | null;
+  before: string | null;
+  after: string | null;
+  lines: {
+    id: string;
+    name: string;
+    product: string | null;
+    quantity: string;
+    term: number | null;
+    list_price: string | null;
+    before: TriedPrice;
+    after: TriedPrice;
+  }[];
 }
 
 const enc = encodeURIComponent;
@@ -1171,6 +1249,26 @@ export const api = {
     request<ValidationRule>('PUT', `/objects/${enc(object)}/rules/${enc(id)}`, body),
 
   deleteRule: (object: string, id: string) => request<void>('DELETE', `/objects/${enc(object)}/rules/${enc(id)}`),
+
+  listPriceRules: (signal?: AbortSignal) =>
+    request<{ rules: PriceRule[] }>('GET', '/price-rules', undefined, signal).then((r) => r.rules),
+
+  createPriceRule: (body: PriceRuleInput) => request<PriceRule>('POST', '/price-rules', body),
+
+  replacePriceRule: (id: string, body: PriceRuleInput) => request<PriceRule>('PUT', `/price-rules/${enc(id)}`, body),
+
+  deletePriceRule: (id: string) => request<void>('DELETE', `/price-rules/${enc(id)}`),
+
+  orderPriceRules: (ids: string[]) =>
+    request<{ rules: PriceRule[] }>('PUT', '/price-rules/order', { ids }).then((r) => r.rules),
+
+  /** Строки таблицы и имена записей, на которые ссылаются ключи. */
+  priceRows: (id: string, signal?: AbortSignal) =>
+    request<{ rows: PriceRow[]; names: Record<string, string> }>('GET', `/price-rules/${enc(id)}/rows`, undefined, signal),
+
+  /** Чем стали бы цены квот с этим правилом; ничего не сохраняет. */
+  tryPriceRule: (id: string | null, rule: PriceRuleInput, quotes: string[]) =>
+    request<{ quotes: TriedQuote[] }>('POST', '/price-rules/try', { id, rule, quotes }).then((r) => r.quotes),
 
   testTrigger: (object: string, body: TriggerTest) =>
     request<TriggerTestResult>('POST', `/objects/${enc(object)}/triggers/test`, body),

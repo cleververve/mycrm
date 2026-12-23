@@ -5,13 +5,15 @@ import { Route, RouterProvider, createBrowserRouter, createRoutesFromElements } 
 import '@cleververve/datagrid/style.css';
 import './styles.css';
 
-import { AdminOnly, App, Home } from './App';
+import { AdminOnly, App, Home, PricingOnly } from './App';
 import { ChangePassword } from './pages/ChangePassword';
 import { ConvertLead } from './pages/ConvertLead';
 import { FieldPage } from './pages/FieldPage';
 import { ImportPage } from './pages/ImportPage';
 import { LayoutPage } from './pages/LayoutPage';
 import { NewFieldPage } from './pages/NewFieldPage';
+import { PriceRulePage } from './pages/PriceRulePage';
+import { PriceRules } from './pages/PriceRules';
 import { QuoteLines } from './pages/QuoteLines';
 import { RecordList } from './pages/RecordList';
 import { RecordPage } from './pages/RecordPage';
@@ -49,6 +51,10 @@ const router = createBrowserRouter(
       <Route path="o/:object/:id" element={<RecordPage />} />
       <Route path="o/lead/:id/convert" element={<ConvertLead />} />
       <Route path="o/quote/:id/lines" element={<QuoteLines />} />
+      <Route element={<PricingOnly />}>
+        <Route path="price-rules" element={<PriceRules />} />
+        <Route path="price-rules/:id" element={<PriceRulePage />} />
+      </Route>
       <Route element={<AdminOnly />}>
         <Route path="setup" element={<Setup />} />
         <Route path="setup/:object" element={<SetupObject />} />
