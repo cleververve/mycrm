@@ -39,8 +39,11 @@ interface Props {
   /** Названия записей, выбранных в условиях по ссылкам. */
   names: NameMap;
   onNames: (names: NameMap) => void;
-  /** Готовые условия после каждой правки; `null` — их нет. */
-  onChange: (filter: ListFilter | null) => void;
+  /**
+   * Готовые условия после каждой правки; `null` — их нет. `unfinished` — номер первой строки, где поле выбрано, а
+   * годного значения нет: в готовые условия она не вошла.
+   */
+  onChange: (filter: ListFilter | null, unfinished: number | null) => void;
   /** Операции поля; по умолчанию — те же, что в фильтре списка. */
   operators?: OperatorsOf;
   /** Что значит отсутствие условий. */
@@ -88,8 +91,10 @@ export function ConditionsEditor({
   const change = (next: FilterModel) => {
     setModel(next);
     // Условия здесь никто не выполняет при сохранении, так что негодное число не всплыло бы никогда.
-    const filter = toFilter(withNumbers(next, fields), fields);
-    onChange(filter.conditions.length > 0 ? filter : null);
+    const numbered = withNumbers(next, fields);
+    const filter = toFilter(numbered, fields);
+    const draft = numbered.items.findIndex((item) => item.field !== '' && toCondition(item) === null);
+    onChange(filter.conditions.length > 0 ? filter : null, draft === -1 ? null : draft + 1);
   };
   const replace = (item: FilterItem, next: FilterItem) =>
     change({ ...model, items: model.items.map((i) => (i === item ? next : i)) });

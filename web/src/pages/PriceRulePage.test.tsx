@@ -198,6 +198,20 @@ describe('PriceRulePage', () => {
     expect(screen.queryByText('Same')).toBeNull();
   });
 
+  it('is not saved with a condition that has no value: it would apply to every line', async () => {
+    mocks.listPriceRules.mockResolvedValue([rule({ value: { kind: 'number', value: '5' } })]);
+    open('/price-rules/R1');
+    fireEvent.change(await screen.findByLabelText('Field'), { target: { value: 'quantity' } });
+    click('Save');
+    expect((await screen.findByText(/^Condition 1 has no usable value/)).textContent).toBeTruthy();
+    expect(mocks.replacePriceRule).not.toHaveBeenCalled();
+    mocks.replacePriceRule.mockResolvedValue(rule());
+    fireEvent.change(document.querySelector('.condition-row input')!, { target: { value: '3' } });
+    click('Save');
+    await waitFor(() => expect(mocks.replacePriceRule).toHaveBeenCalledTimes(1));
+    expect(mocks.replacePriceRule.mock.calls[0]?.[1].condition.conditions).toHaveLength(1);
+  });
+
   it('does not open a rule with hidden fields', async () => {
     mocks.listPriceRules.mockResolvedValue([rule({ locked: true, condition: null, value: null })]);
     open('/price-rules/R1');

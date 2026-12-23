@@ -104,6 +104,8 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
   const [savedRows, setSavedRows] = useState(table.rows);
   /** Значения других видов: переключение туда и обратно их не теряет. */
   const kept = useRef<Partial<Record<PriceValue['kind'], PriceValue>>>({});
+  /** Номер недописанного условия: без него правило действовало бы шире, чем хотели. */
+  const [unfinished, setUnfinished] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -111,7 +113,7 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
   /** Уход после сохранения или удаления не переспрашивает. */
   const leaving = useRef(false);
   const rowsChanged = draft.value.kind === 'table' && rows !== savedRows;
-  const changed = isPriceRuleChanged(draft, saved ? toDraft(saved) : newPriceRule()) || rowsChanged;
+  const changed = isPriceRuleChanged(draft, saved ? toDraft(saved) : newPriceRule()) || rowsChanged || unfinished !== null;
   const field = error instanceof ApiError ? error.field : null;
   const several = error instanceof ApiError && error.errors.length > 0;
 
@@ -138,15 +140,18 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
   };
 
   /** Правило к отправке: строки таблицы — всегда целиком. */
-  const body = (): PriceRuleInput => ({
-    ...draft,
-    label: draft.label.trim(),
-    valid_from: draft.valid_from || null,
-    valid_to: draft.valid_to || null,
-    best_of: draft.best_of?.trim() || null,
-    base: usesBase(draft.effect) ? draft.base : 'current',
-    ...(draft.value.kind === 'table' ? { rows: sentRows(rows) } : {}),
-  });
+  const body = (): PriceRuleInput => {
+    if (unfinished !== null) throw new Error(`Condition ${unfinished} has no usable value: finish it or remove it.`);
+    return {
+      ...draft,
+      label: draft.label.trim(),
+      valid_from: draft.valid_from || null,
+      valid_to: draft.valid_to || null,
+      best_of: draft.best_of?.trim() || null,
+      base: usesBase(draft.effect) ? draft.base : 'current',
+      ...(draft.value.kind === 'table' ? { rows: sentRows(rows) } : {}),
+    };
+  };
 
   const run = async (action: () => Promise<void>) => {
     if (busy) return;
@@ -260,11 +265,6 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
           />
         </div>
         <div className="field">
-          <label>
-            <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> Active
-          </label>
-        </div>
-        <div className="field">
           <label htmlFor="price-from">First day</label>
           <input
             id="price-from"
@@ -284,6 +284,11 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
             onChange={(e) => patch({ valid_to: e.target.value || null })}
           />
         </div>
+        <div className="field">
+          <label>
+            <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> Active
+          </label>
+        </div>
       </section>
 
       <section className="card">
@@ -294,7 +299,10 @@ function RuleForm({ line, fields, groups, saved: loadedRule, names: loadedNames,
           value={draft.condition.conditions.length > 0 ? draft.condition : null}
           names={names}
           onNames={(more) => setNames((current) => ({ ...current, ...more }))}
-          onChange={(condition) => patch({ condition: condition ?? { conditions: [] } })}
+          onChange={(condition, draftRow) => {
+            setUnfinished(draftRow);
+            patch({ condition: condition ?? { conditions: [] } });
+          }}
           emptyHint="No conditions: applies to every line."
         />
       </section>
@@ -450,6 +458,8 @@ function TableSettings({ table, fields, onChange, onKeys }: TableProps) {
                 value={key}
                 onChange={(e) => onKeys(table.keys.map((k, i) => (i === index ? e.target.value : k)))}
               >
+                {/* Путь длиннее, чем предлагает экран, — у правила, созданного через API. */}
+                {!candidates.some((f) => f.name === key) && <option value={key}>{key}</option>}
                 {candidates
                   .filter((f) => f.name === key || !table.keys.includes(f.name))
                   .map((f) => (
