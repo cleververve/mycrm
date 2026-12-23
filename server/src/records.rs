@@ -574,6 +574,13 @@ impl<'a> Selection<'a> {
         Ok(self)
     }
 
+    /// Отбор без самого списка — для итогов по тем же записям ([`crate::reports`]): источник, к которому можно подключать
+    /// поля, условие `WHERE` и его параметры.
+    pub(crate) fn into_parts(self) -> (Source<'a>, String, Vec<String>) {
+        let matches = self.matches();
+        (self.source, matches, self.binds)
+    }
+
     /// Порядок записей: имя поля, с минусом впереди — по убыванию. Одинаковые по
     /// этому полю идут по Id, чтобы страницы не пересекались.
     pub async fn sort(mut self, conn: &mut PgConnection, sort: &str) -> Result<Self, ApiError> {

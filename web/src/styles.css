@@ -2570,3 +2570,66 @@ fieldset.events > label {
   white-space: pre-line;
   overflow-wrap: anywhere;
 }
+
+/* --- Отчёты --------------------------------------------------------------- */
+
+.report-chart {
+  --ch-bg: var(--surface);
+  --report-other: #8b919c;
+}
+
+.report-output[aria-busy='true'] {
+  opacity: 0.6;
+}
+
+.report-output .hint {
+  margin: 8px 0 0;
+}
+
+.report-number {
+  display: flex;
+  flex-direction: column;
+  margin: 12px 0;
+}
+
+.report-number strong {
+  font-size: 44px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.report-table {
+  margin-top: 14px;
+  overflow-x: auto;
+}
+
+.report-table .number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Заголовок строки — такая же ячейка, а не шапка колонки. */
+.report-table tbody th {
+  color: inherit;
+  font: inherit;
+}
+
+.report-table tbody tr:last-child th {
+  border-bottom: 0;
+}
+
+.report-table tfoot :is(th, td) {
+  border-top: 1px solid var(--border);
+  border-bottom: 0;
+  font-weight: 600;
+}
+
+.report-grouping {
+  display: flex;
+  gap: 8px;
+}
+
+.report-grouping select:first-child {
+  flex: 1;
+  min-width: 0;
+}

@@ -1,0 +1,352 @@
+// Отчёты (MC-43, docs/reports.md): какие поля куда годятся, готов ли отчёт к расчёту, данные графика из ответа сервера и
+// отбор списка для записей за столбиком. Без React и без сети.
+
+import type {
+  FieldMeta,
+  FilterCondition,
+  ListFilter,
+  ReportChart,
+  ReportDefinition,
+  ReportFunction,
+  ReportGroup,
+  ReportGrouping,
+  ReportInput,
+  ReportOrder,
+  ReportPeriod,
+  ReportResult,
+  ReportSeries,
+} from '../api';
+import { isReference, picklistLabel } from './fields';
+import { conditionsKey } from './filters';
+import { localDay } from './periods';
+
+export const NEW_REPORT = 'new';
+export const REPORTS_PATH = '/reports';
+/** Групп в отчёте не больше; долей круга — столько, сколько у графиков различимых цветов. */
+export const MAX_GROUPS = 400;
+export const MAX_SLICES = 8;
+/** Пустые отрезки времени добавляет страница; больше стольких столбиков не различить и без них. */
+const MAX_PERIODS = 1000;
+
+export const CHARTS: { value: ReportChart; label: string }[] = [
+  { value: 'bar', label: 'Bars' },
+  { value: 'horizontal_bar', label: 'Horizontal bars' },
+  { value: 'line', label: 'Line' },
+  { value: 'pie', label: 'Donut' },
+  { value: 'funnel', label: 'Funnel' },
+  { value: 'number', label: 'Single number' },
+];
+
+export const FUNCTIONS: { value: ReportFunction; label: string }[] = [
+  { value: 'count', label: 'Number of records' },
+  { value: 'sum', label: 'Sum' },
+  { value: 'avg', label: 'Average' },
+  { value: 'min', label: 'Smallest' },
+  { value: 'max', label: 'Largest' },
+];
+
+export const PERIODS: { value: ReportPeriod; label: string }[] = [
+  { value: 'day', label: 'day' },
+  { value: 'week', label: 'week' },
+  { value: 'month', label: 'month' },
+  { value: 'quarter', label: 'quarter' },
+  { value: 'year', label: 'year' },
+];
+
+export const ORDERS: { value: ReportOrder; label: string }[] = [
+  { value: 'natural', label: 'As in the field' },
+  { value: 'desc', label: 'Largest first' },
+  { value: 'asc', label: 'Smallest first' },
+];
+
+export const isDate = (field: FieldMeta | undefined) => field?.type === 'date' || field?.type === 'datetime';
+const isNumber = (field: FieldMeta) => field.type === 'integer' || field.type === 'decimal';
+/** График показывает части целого: среднее по частям в целое не складывается. */
+export const isWhole = (chart: ReportChart) => chart === 'pie' || chart === 'funnel';
+export const canSplit = (chart: ReportChart) => chart === 'bar' || chart === 'horizontal_bar' || chart === 'line';
+/** Складываются ли итоги рядов в итог группы. */
+const addsUp = (definition: ReportDefinition) => ['count', 'sum'].includes(definition.measure.function);
+
+export function measureFields(fields: FieldMeta[]): FieldMeta[] {
+  return fields.filter(isNumber);
+}
+
+export function groupFields(fields: FieldMeta[], chart: ReportChart): FieldMeta[] {
+  return fields.filter(
+    (f) => isDate(f) || (chart !== 'line' && (isReference(f) || ['text', 'autonumber', 'checkbox', 'picklist'].includes(f.type))),
+  );
+}
+
+export function functionsOf(chart: ReportChart) {
+  return isWhole(chart) ? FUNCTIONS.filter((f) => f.value === 'count' || f.value === 'sum') : FUNCTIONS;
+}
+
+/** Деление по полю: у даты отрезок остаётся прежним, а без него — месяц. */
+export function groupingBy(name: string, fields: FieldMeta[], before: ReportGrouping | null): ReportGrouping | null {
+  if (name === '') return null;
+  return isDate(fields.find((f) => f.name === name)) ? { field: name, by: before?.by ?? 'month' } : { field: name };
+}
+
+/** Новый отчёт по объекту: сколько записей в каждом значении первого пиклиста, а без него — по месяцам создания. */
+export function newReport(object: string, fields: FieldMeta[]): ReportDefinition {
+  const field =
+    fields.find((f) => f.type === 'picklist' && !f.name.includes('.')) ??
+    fields.find((f) => f.name === 'created_date') ??
+    groupFields(fields, 'bar')[0];
+  return {
+    object,
+    chart: 'bar',
+    measure: { function: 'count' },
+    group: groupingBy(field?.name ?? '', fields, null),
+    split: null,
+    filter: { conditions: [] },
+    order: 'natural',
+  };
+}
+
+/** Другой график; чего он не показывает, из отчёта уходит. */
+export function withChart(definition: ReportDefinition, chart: ReportChart, fields: FieldMeta[]): ReportDefinition {
+  const { limit, ...rest } = definition;
+  const next: ReportDefinition = { ...rest, chart };
+  if (chart === 'number') return { ...next, group: null, split: null, order: 'natural' };
+  if (isWhole(chart) && !addsUp(next)) next.measure = { function: 'count' };
+  if (!canSplit(chart)) next.split = null;
+  if (limit !== undefined && chart !== 'pie') next.limit = limit;
+  // У круга первые — самые большие доли; у воронки, наоборот, порядок стадий.
+  if (chart === 'pie' && definition.chart !== 'pie') next.order = 'desc';
+  if (chart === 'funnel' || (chart === 'line' && next.order !== 'natural')) next.order = 'natural';
+  if (!groupFields(fields, chart).some((f) => f.name === next.group?.field)) {
+    const [first] = newReportGroups(fields, chart);
+    next.group = groupingBy(first ?? '', fields, null);
+  }
+  if (next.split && next.split.field === next.group?.field) next.split = null;
+  return next;
+}
+
+/** Поля для начала: дата создания у линии, первый пиклист у прочих. */
+function newReportGroups(fields: FieldMeta[], chart: ReportChart): string[] {
+  const fit = groupFields(fields, chart);
+  const wanted = chart === 'line' ? fit.filter((f) => f.name === 'created_date') : fit.filter((f) => f.type === 'picklist');
+  return [...wanted, ...fit].map((f) => f.name);
+}
+
+/** Чего отчёту не хватает для расчёта; `null` — готов. */
+export function missingPart(definition: ReportDefinition): string | null {
+  if (definition.measure.function !== 'count' && !definition.measure.field) return 'Choose the field to calculate.';
+  if (definition.chart !== 'number' && !definition.group) return 'Choose what to group the records by.';
+  return null;
+}
+
+/** Определение, каким его ждёт сервер: без ключей, которых в нём нет. */
+export function normalized({ limit, measure, ...rest }: ReportDefinition): ReportDefinition {
+  const grouping = (g: ReportGrouping | null) => g && { field: g.field, ...(g.by ? { by: g.by } : {}) };
+  return {
+    object: rest.object,
+    chart: rest.chart,
+    measure: { function: measure.function, ...(measure.field && measure.function !== 'count' ? { field: measure.field } : {}) },
+    group: grouping(rest.group),
+    split: grouping(rest.split),
+    filter: rest.filter,
+    order: rest.order,
+    ...(limit === undefined ? {} : { limit }),
+  };
+}
+
+/** Строка для сравнения отчётов: порядок ключей в JSON базы свой. */
+export function reportKey({ label, shared, definition }: ReportInput): string {
+  const { filter, ...rest } = normalized(definition);
+  return JSON.stringify([label.trim(), shared, rest, conditionsKey(filter)]);
+}
+
+const labelOf = (name: string, fields: FieldMeta[]) => fields.find((f) => f.name === name)?.label ?? name;
+
+/** Что считается: «Sum of Amount». */
+export function measureLabel({ measure }: ReportDefinition, fields: FieldMeta[]): string {
+  const name = FUNCTIONS.find((f) => f.value === measure.function)!.label;
+  return measure.field ? `${name} of ${labelOf(measure.field, fields)}` : name;
+}
+
+export function groupingLabel(grouping: ReportGrouping, fields: FieldMeta[]): string {
+  const label = labelOf(grouping.field, fields);
+  return grouping.by ? `${label} (${grouping.by})` : label;
+}
+
+/** Отчёт словами: «Sum of Amount by Stage and Owner». */
+export function describeReport(definition: ReportDefinition, fields: FieldMeta[]): string {
+  const parts = [definition.group, definition.split].filter((g) => g !== null).map((g) => groupingLabel(g, fields));
+  return [measureLabel(definition, fields), ...(parts.length > 0 ? ['by', parts.join(' and ')] : [])].join(' ');
+}
+
+// --- Числа ---------------------------------------------------------------------
+
+/** Итог для показа: строка базы форматируется без перехода к числу, и длинные суммы не теряют последних цифр. */
+export function formatTotal(value: string | null, digits: number | null = null, locale?: string): string {
+  if (value === null) return '–';
+  const scale = /\.(\d+)$/.exec(value)?.[1]?.length ?? 0;
+  const format = new Intl.NumberFormat(locale, {
+    minimumFractionDigits: digits ?? Math.min(scale, 2),
+    maximumFractionDigits: digits ?? Math.max(scale, 2),
+  });
+  return format.format(value as unknown as number);
+}
+
+/** Знаков после запятой у итогов отчёта: как у поля, у среднего — не меньше двух; `null` — сколько пришло. */
+export function totalDigits({ measure }: ReportDefinition, fields: FieldMeta[]): number | null {
+  if (measure.function === 'count') return 0;
+  const field = fields.find((f) => f.name === measure.field);
+  const own = field?.type === 'integer' ? 0 : (field?.scale ?? null);
+  return measure.function === 'avg' ? Math.max(own ?? 2, 2) : own;
+}
+
+// --- Отрезки времени -----------------------------------------------------------
+
+const localDate = (day: string) => {
+  const [y = 1970, m = 1, d = 1] = day.split('-').map(Number);
+  const date = new Date(y, m - 1, d);
+  // Конструктор считает годы 0–99 двадцатым веком.
+  date.setFullYear(y);
+  return date;
+};
+
+/** Первый день следующего отрезка. */
+export function nextPeriod(day: string, by: ReportPeriod): string {
+  const date = localDate(day);
+  if (by === 'day') date.setDate(date.getDate() + 1);
+  else if (by === 'week') date.setDate(date.getDate() + 7);
+  else if (by === 'year') date.setFullYear(date.getFullYear() + 1);
+  else date.setMonth(date.getMonth() + (by === 'quarter' ? 3 : 1));
+  // Год в базе — всегда четыре цифры: опечатка «0026» тоже дата.
+  return localDay(date).padStart(10, '0');
+}
+
+export function periodLabel(day: string, by: ReportPeriod, locale?: string): string {
+  const date = localDate(day);
+  switch (by) {
+    case 'year':
+      return String(date.getFullYear());
+    case 'quarter':
+      return `Q${Math.floor(date.getMonth() / 3) + 1} ${date.getFullYear()}`;
+    case 'month':
+      return date.toLocaleDateString(locale, { month: 'short', year: 'numeric' });
+    default:
+      return date.toLocaleDateString(locale, { day: 'numeric', month: 'short', year: 'numeric' });
+  }
+}
+
+/** Группы вместе с отрезками, за которые записей нет; `null` — их слишком много, чтобы показать все. */
+function withEmptyPeriods(definition: ReportDefinition, groups: ReportGroup[]): ReportGroup[] | null {
+  const by = definition.group?.by;
+  const dated = groups.filter((g) => g.key !== null);
+  if (!by || definition.order !== 'natural' || dated.length < 2) return groups;
+  const last = dated[dated.length - 1]!.key!;
+  const byKey = new Map(dated.map((g) => [g.key, g]));
+  const filled: ReportGroup[] = [];
+  const value = addsUp(definition) ? '0' : null;
+  for (let day = dated[0]!.key!; day <= last; day = nextPeriod(day, by)) {
+    if (filled.length === MAX_PERIODS) return null;
+    filled.push(byKey.get(day) ?? { key: day, label: null, value, count: 0, cells: {} });
+  }
+  return [...filled, ...groups.filter((g) => g.key === null)];
+}
+
+// --- График и таблица ----------------------------------------------------------
+
+/** Подпись значения деления. */
+export function keyLabel(
+  { key, label }: Pick<ReportGroup, 'key' | 'label'>,
+  grouping: ReportGrouping,
+  fields: FieldMeta[],
+  locale?: string,
+): string {
+  if (key === null) return '(empty)';
+  if (grouping.by) return periodLabel(key, grouping.by, locale);
+  const field = fields.find((f) => f.name === grouping.field);
+  if (field?.type === 'checkbox') return key === 'true' ? 'Yes' : 'No';
+  if (label !== null) return field?.type === 'picklist' ? picklistLabel(field, label) : label;
+  // Запись в корзине или закрыта для пользователя: названия сервер не дал.
+  return field && isReference(field) ? 'Unavailable record' : key;
+}
+
+export interface ReportRow {
+  /** Подпись группы. */
+  name: string;
+  /** Группа; у строки «остальные» её нет. */
+  group: ReportGroup | null;
+  value: string | null;
+  count: number;
+  /** По рядам, в порядке `ReportView.series`. */
+  cells: (string | null)[];
+}
+
+export interface ReportView {
+  rows: ReportRow[];
+  series: { id: string; name: string; series: ReportSeries }[];
+  /** Группы, которым не хватило места, — одной строкой. */
+  rest: ReportRow | null;
+  /** Отрезков без записей слишком много: на графике их нет. */
+  gaps: boolean;
+}
+
+export function reportView(definition: ReportDefinition, result: ReportResult, fields: FieldMeta[], locale?: string): ReportView {
+  const { group, split } = definition;
+  const zero = addsUp(definition) ? '0' : null;
+  const series = !split
+    ? []
+    : result.series.map((s) => ({ id: s.id, name: s.other ? 'Other' : keyLabel(s, split, fields, locale), series: s }));
+  const filled = withEmptyPeriods(definition, result.groups);
+  const rows = (filled ?? result.groups).map((g) => ({
+    name: group ? keyLabel(g, group, fields, locale) : '',
+    group: g,
+    value: g.value,
+    count: g.count,
+    cells: series.map(({ id }) => (id in g.cells ? g.cells[id]!.value : zero)),
+  }));
+  const hidden = result.group_count - result.groups.length;
+  const rest = result.rest && {
+    name: `Other (${hidden} ${hidden === 1 ? 'group' : 'groups'})`,
+    group: null,
+    ...result.rest,
+    cells: series.map(() => null),
+  };
+  return { rows, series, rest, gaps: filled === null };
+}
+
+// --- Записи за столбиком -------------------------------------------------------
+
+function groupConditions(grouping: ReportGrouping, key: string | null, fields: FieldMeta[]): FilterCondition[] | null {
+  const { field: name, by } = grouping;
+  const field = fields.find((f) => f.name === name);
+  // Списку это поле не предложить: отбор по нему не показать.
+  if (!field) return null;
+  if (key === null) return [{ field: name, op: 'empty' }];
+  if (by) {
+    return [
+      { field: name, op: 'gte', value: key },
+      { field: name, op: 'lt', value: nextPeriod(key, by) },
+    ];
+  }
+  return [{ field: name, op: 'eq', value: field.type === 'checkbox' ? key === 'true' : key }];
+}
+
+/**
+ * Отбор списка с теми же записями, что в группе (и в ряду); `null` — списком их не показать: условия отчёта соединены
+ * через «или» либо выражением, а у списка связка одна.
+ */
+export function recordsFilter(
+  definition: ReportDefinition,
+  group: ReportGroup,
+  series: ReportSeries | null,
+  fields: FieldMeta[],
+): ListFilter | null {
+  const { filter, split } = definition;
+  if (!definition.group || filter.expression !== undefined || (filter.logic === 'or' && filter.conditions.length > 1)) return null;
+  if (series?.other) return null;
+  const own = groupConditions(definition.group, group.key, fields);
+  const further = series && split ? groupConditions(split, series.key, fields) : [];
+  return own && further && { conditions: [...filter.conditions, ...own, ...further] };
+}
+
+export function recordsPath(object: string, filter: ListFilter): string {
+  const params = new URLSearchParams({ view: 'all', filters: 'panel', filter: JSON.stringify(filter) });
+  return `/o/${object}?${params}`;
+}

@@ -1,0 +1,581 @@
+import { useMemo, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+
+import {
+  api,
+  ApiError,
+  type FieldMeta,
+  type NameMap,
+  type Report,
+  type ReportDefinition,
+  type ReportGroup,
+  type ReportGrouping,
+  type ReportInput,
+  type ReportResult,
+  type ReportSeries,
+} from '../api';
+import { useObjects } from '../App';
+import { ConditionsEditor } from '../components/ConditionsEditor';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { ReportChart } from '../components/ReportChart';
+import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
+import { isAdminObject } from '../lib/access';
+import { filterRecordIds } from '../lib/filters';
+import { allListFields, relatedObjects } from '../lib/relatedFields';
+import {
+  CHARTS,
+  MAX_GROUPS,
+  MAX_SLICES,
+  NEW_REPORT,
+  ORDERS,
+  PERIODS,
+  REPORTS_PATH,
+  canSplit,
+  describeReport,
+  formatTotal,
+  functionsOf,
+  groupFields,
+  groupingBy,
+  groupingLabel,
+  isDate,
+  measureFields,
+  measureLabel,
+  missingPart,
+  newReport,
+  normalized,
+  recordsFilter,
+  recordsPath,
+  reportKey,
+  reportView,
+  totalDigits,
+  withChart,
+} from '../lib/reports';
+
+const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
+
+/** Отчёт: график, таблица чисел под ним и настройка. */
+export function ReportPage() {
+  const { id = NEW_REPORT } = useParams();
+  const { objects } = useObjects();
+  const { data: saved, error } = useAsync((signal) => (id === NEW_REPORT ? Promise.resolve(null) : api.report(id, signal)), [id]);
+  const [chosen, setChosen] = useState<string | null>(null);
+
+  if (error) return <ErrorBanner error={error} />;
+  if (id !== NEW_REPORT && saved?.id !== id) return <p className="empty">Loading…</p>;
+  if (saved && !saved.definition) {
+    return <p className="empty">“{saved.label}” uses data you do not have access to. Ask an administrator.</p>;
+  }
+  const object = chosen ?? saved?.object ?? (objects.find((o) => !isAdminObject(o.name)) ?? objects[0])?.name;
+  if (!object) return <p className="empty">You do not have access to any records yet.</p>;
+  return (
+    // Другой отчёт или другой объект — другие поля и другое состояние формы.
+    <ReportFields key={`${id} ${object}`} object={object} saved={saved} onObject={setChosen} onLeft={() => setChosen(null)} />
+  );
+}
+
+interface FieldsProps {
+  object: string;
+  saved: Report | null;
+  onObject: (object: string) => void;
+  /** Страница перешла к другому отчёту. */
+  onLeft: () => void;
+}
+
+/** Загружает поля объекта и связанных с ним. */
+function ReportFields({ object, saved, onObject, onLeft }: FieldsProps) {
+  const { objects } = useObjects();
+  const { data, error } = useAsync(
+    async (signal) => {
+      const describe = await api.describe(object, signal);
+      const related = await Promise.all(relatedObjects(describe, objects).map((name) => api.describe(name, signal)));
+      const fields = allListFields(describe, objects, related).available;
+      const filter = saved?.object === object ? saved.definition?.filter : undefined;
+      const names = filter ? await api.names(filterRecordIds(filter, fields), signal) : {};
+      return { fields, names };
+    },
+    [object, objects],
+  );
+  if (error) return <ErrorBanner error={error} />;
+  if (!data) return <p className="empty">Loading…</p>;
+  return <ReportForm object={object} saved={saved} fields={data.fields} names={data.names} onObject={onObject} onLeft={onLeft} />;
+}
+
+interface FormProps extends FieldsProps {
+  fields: FieldMeta[];
+  names: NameMap;
+}
+
+function ReportForm({ object, saved: opened, fields, names: loadedNames, onObject, onLeft }: FormProps) {
+  const navigate = useNavigate();
+  const { objects, me } = useObjects();
+  const [saved, setSaved] = useState(opened);
+  const [draft, setDraft] = useState<ReportInput>(() => ({
+    label: opened?.label ?? '',
+    shared: opened?.shared ?? false,
+    definition: opened?.definition && opened.object === object ? opened.definition : newReport(object, fields),
+  }));
+  const [names, setNames] = useState(loadedNames);
+  const [unfinished, setUnfinished] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const { definition } = draft;
+  const changed = !saved?.definition || reportKey(draft) !== reportKey({ ...saved, definition: saved.definition });
+  const missing = missingPart(definition);
+  const fieldError = error instanceof ApiError ? error.field : null;
+  // Чужой общий отчёт меняют у себя: сохраняется свой.
+  const editable = saved !== null && saved.editable;
+
+  useUnloadWarning(changed && (saved !== null || draft.label.trim() !== ''));
+
+  const patch = (change: Partial<ReportDefinition>) =>
+    setDraft((current) => ({ ...current, definition: { ...current.definition, ...change } }));
+
+  const run = async (action: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+    } catch (e) {
+      setError(asError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const save = (copy: boolean) =>
+    run(async () => {
+      if (unfinished !== null) throw new Error(`Condition ${unfinished} has no usable value: finish it or remove it.`);
+      if (missing) throw new Error(missing);
+      const label = draft.label.trim();
+      const body: ReportInput = {
+        label: copy && label === saved?.label && saved.editable ? `${label} (copy)` : label,
+        shared: me?.is_admin === true && draft.shared,
+        definition: normalized(definition),
+      };
+      const next = saved && !copy ? await api.replaceReport(saved.id, body) : await api.createReport(body);
+      setSaved(next);
+      setDraft({ label: next.label, shared: next.shared, definition: next.definition ?? definition });
+      if (next.id !== saved?.id) {
+        onLeft();
+        navigate(`${REPORTS_PATH}/${next.id}`, { replace: saved === null });
+      }
+    });
+
+  const remove = () =>
+    run(async () => {
+      if (!saved) return;
+      await api.deleteReport(saved.id);
+      navigate(REPORTS_PATH);
+    });
+
+  const grouped = groupFields(fields, definition.chart);
+  const numbers = measureFields(fields);
+
+  return (
+    <div className="page report-page">
+      <header className="page-header">
+        <div className="titles">
+          <Link className="crumb" to={REPORTS_PATH}>
+            Reports
+          </Link>
+          <h1>{saved ? saved.label : 'New report'}</h1>
+        </div>
+        {editable && !confirmingDelete && (
+          <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
+            Delete…
+          </button>
+        )}
+        {confirmingDelete && (
+          <>
+            <span className="hint">{saved?.shared ? 'Delete this report for everyone?' : 'Delete this report?'}</span>
+            <button type="button" className="danger" disabled={busy} onClick={remove}>
+              Delete
+            </button>
+            <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
+              Cancel
+            </button>
+          </>
+        )}
+        {editable && (
+          <button type="button" disabled={busy} onClick={() => save(true)}>
+            Save a copy
+          </button>
+        )}
+        <button type="button" className="primary" disabled={busy || (editable && !changed)} onClick={() => save(!editable)}>
+          {busy ? 'Saving…' : saved && !editable ? 'Save as my report' : 'Save'}
+        </button>
+      </header>
+      <ErrorBanner error={error} />
+
+      <ReportOutput definition={definition} fields={fields} missing={missing} />
+
+      <section className="card fields" aria-label="Settings">
+        <div className="field">
+          <label htmlFor="report-label">Name</label>
+          <input
+            id="report-label"
+            value={draft.label}
+            maxLength={80}
+            aria-invalid={fieldError === 'label'}
+            onChange={(e) => setDraft((current) => ({ ...current, label: e.target.value }))}
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="report-object">Records</label>
+          <select id="report-object" value={object} onChange={(e) => onObject(e.target.value)}>
+            {objects.map((o) => (
+              <option key={o.name} value={o.name}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="report-chart">Chart</label>
+          <select
+            id="report-chart"
+            value={definition.chart}
+            onChange={(e) => {
+              const chart = CHARTS.find((c) => c.value === e.target.value)!.value;
+              setDraft((current) => ({ ...current, definition: withChart(current.definition, chart, fields) }));
+            }}
+          >
+            {CHARTS.map((c) => (
+              <option key={c.value} value={c.value}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="report-function">Show</label>
+          <select
+            id="report-function"
+            value={definition.measure.function}
+            onChange={(e) => {
+              const { value } = functionsOf(definition.chart).find((f) => f.value === e.target.value)!;
+              const field = definition.measure.field ?? numbers[0]?.name;
+              patch({ measure: value === 'count' || !field ? { function: value } : { function: value, field } });
+            }}
+          >
+            {functionsOf(definition.chart).map((f) => (
+              <option key={f.value} value={f.value} disabled={f.value !== 'count' && numbers.length === 0}>
+                {f.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        {definition.measure.function !== 'count' && (
+          <div className="field">
+            <label htmlFor="report-measure">Of</label>
+            <FieldSelect
+              id="report-measure"
+              value={definition.measure.field ?? ''}
+              fields={numbers}
+              onChange={(field) => patch({ measure: { ...definition.measure, field } })}
+            />
+          </div>
+        )}
+        {definition.chart !== 'number' && (
+          <GroupingInput
+            id="report-group"
+            label="By"
+            value={definition.group}
+            fields={grouped}
+            onChange={(group) =>
+              patch({ group, ...(definition.split && definition.split.field === group?.field ? { split: null } : {}) })
+            }
+          />
+        )}
+        {canSplit(definition.chart) && (
+          <GroupingInput
+            id="report-split"
+            label="Split into series by"
+            none="— Do not split —"
+            value={definition.split}
+            fields={groupFields(fields, 'bar').filter((f) => f.name !== definition.group?.field)}
+            onChange={(split) => patch({ split })}
+          />
+        )}
+        {definition.chart !== 'number' && definition.chart !== 'line' && (
+          <div className="field">
+            <label htmlFor="report-order">Order</label>
+            <select
+              id="report-order"
+              value={definition.order}
+              onChange={(e) => patch({ order: ORDERS.find((o) => o.value === e.target.value)!.value })}
+            >
+              {ORDERS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+        {definition.chart !== 'number' && (
+          <div className="field">
+            <label htmlFor="report-limit">At most, groups</label>
+            <LimitInput
+              value={definition.limit}
+              max={definition.chart === 'pie' ? MAX_SLICES : MAX_GROUPS}
+              onChange={(limit) =>
+                setDraft((current) => {
+                  const { limit: _, ...rest } = current.definition;
+                  return { ...current, definition: limit === undefined ? rest : { ...rest, limit } };
+                })
+              }
+            />
+          </div>
+        )}
+        {me?.is_admin && (
+          <div className="field">
+            <label htmlFor="report-shared">
+              <input
+                id="report-shared"
+                type="checkbox"
+                checked={draft.shared}
+                onChange={(e) => setDraft((current) => ({ ...current, shared: e.target.checked }))}
+              />{' '}
+              Everyone sees this report
+            </label>
+            <p className="hint">Each person’s numbers cover only the records that person can see.</p>
+          </div>
+        )}
+      </section>
+
+      <section className="card">
+        <h2>Only records where</h2>
+        <ConditionsEditor
+          id="report-filter"
+          fields={fields}
+          value={definition.filter.conditions.length > 0 ? definition.filter : null}
+          names={names}
+          onNames={(more) => setNames((current) => ({ ...current, ...more }))}
+          onChange={(filter, draftRow) => {
+            patch({ filter: filter ?? { conditions: [] } });
+            setUnfinished(draftRow);
+          }}
+          emptyHint="No conditions: all the records you can see."
+          unfinishedHint="A condition without a field or a usable value is not applied yet."
+        />
+      </section>
+    </div>
+  );
+}
+
+function FieldSelect({ id, value, fields, none, onChange }: {
+  id: string;
+  value: string;
+  fields: FieldMeta[];
+  /** Что выбрать, чтобы поля не было. */
+  none?: string;
+  onChange: (name: string) => void;
+}) {
+  return (
+    <select id={id} value={value} onChange={(e) => onChange(e.target.value)}>
+      {none !== undefined ? (
+        <option value="">{none}</option>
+      ) : (
+        <option value="" disabled>
+          — Field —
+        </option>
+      )}
+      {/* Поле, выбранное через API: среди предложенных его нет, но оно действует. */}
+      {value !== '' && !fields.some((f) => f.name === value) && <option value={value}>{value}</option>}
+      {fields.map((f) => (
+        <option key={f.name} value={f.name}>
+          {f.label}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+function GroupingInput({ id, label, none, value, fields, onChange }: {
+  id: string;
+  label: string;
+  none?: string;
+  value: ReportGrouping | null;
+  fields: FieldMeta[];
+  onChange: (value: ReportGrouping | null) => void;
+}) {
+  const field = fields.find((f) => f.name === value?.field);
+  return (
+    <div className="field">
+      <label htmlFor={id}>{label}</label>
+      <div className="report-grouping">
+        <FieldSelect
+          id={id}
+          value={value?.field ?? ''}
+          fields={fields}
+          {...(none === undefined ? {} : { none })}
+          onChange={(name) => onChange(groupingBy(name, fields, value))}
+        />
+        {value && (isDate(field) || value.by) && (
+          <select
+            aria-label={`${label}: period`}
+            value={value.by ?? ''}
+            onChange={(e) => onChange({ field: value.field, by: PERIODS.find((p) => p.value === e.target.value)!.value })}
+          >
+            {PERIODS.map((p) => (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function LimitInput({ value, max, onChange }: { value: number | undefined; max: number; onChange: (value: number | undefined) => void }) {
+  const [text, setText] = useState(value === undefined ? '' : String(value));
+  const [seen, setSeen] = useState(value);
+  // Другой график мог убрать предел; пока набранное не годится, поле остаётся каким его набрали.
+  if (seen !== value) {
+    setSeen(value);
+    if (Number(text) !== value) setText(value === undefined ? '' : String(value));
+  }
+  const usable = (n: number) => Number.isInteger(n) && n >= 1 && n <= max;
+  const invalid = text.trim() !== '' && !usable(Number(text));
+  return (
+    <>
+      <input
+        id="report-limit"
+        inputMode="numeric"
+        placeholder="Automatic"
+        value={text}
+        aria-invalid={invalid}
+        aria-describedby={invalid ? 'report-limit-hint' : undefined}
+        onChange={(e) => {
+          setText(e.target.value);
+          const n = Number(e.target.value);
+          const next = e.target.value.trim() === '' ? undefined : usable(n) ? n : value;
+          setSeen(next);
+          if (next !== value) onChange(next);
+        }}
+      />
+      {invalid && (
+        <p className="hint warning" id="report-limit-hint">
+          A whole number from 1 to {max}.
+        </p>
+      )}
+    </>
+  );
+}
+
+interface OutputProps {
+  definition: ReportDefinition;
+  fields: FieldMeta[];
+  missing: string | null;
+}
+
+/** Расчёт отчёта, каким он сейчас настроен: график и таблица. */
+function ReportOutput({ definition, fields, missing }: OutputProps) {
+  const key = JSON.stringify(normalized(definition));
+  // Настройку меняют подряд: считается последняя.
+  const wanted = useDebounced(key, 300);
+  const { data, error, loading } = useAsync(async (signal) => {
+    if (missing) return null;
+    const asked = JSON.parse(wanted) as ReportDefinition;
+    // Ответ показывается вместе с настройкой, по которой посчитан: новая настройка его числам не подходит.
+    return { definition: asked, result: await api.runReport(asked, signal) };
+  }, [wanted]);
+
+  if (missing) {
+    return (
+      <section className="card">
+        <p className="empty">{missing}</p>
+      </section>
+    );
+  }
+  return (
+    <section className="card report-output" aria-label="Report" aria-busy={loading || wanted !== key}>
+      <ErrorBanner error={error} />
+      {!data && !error && <p className="empty">Loading…</p>}
+      {data && <ReportResultView definition={data.definition} result={data.result} fields={fields} />}
+    </section>
+  );
+}
+
+function ReportResultView({ definition, result, fields }: { definition: ReportDefinition; result: ReportResult; fields: FieldMeta[] }) {
+  const navigate = useNavigate();
+  const view = useMemo(() => reportView(definition, result, fields), [definition, result, fields]);
+  const pathOf = (group: ReportGroup, series: ReportSeries | null) => {
+    const filter = recordsFilter(definition, group, series, fields);
+    return filter && recordsPath(definition.object, filter);
+  };
+  if (result.total.count === 0) return <p className="empty">No records match this report.</p>;
+  const measure = measureLabel(definition, fields);
+  const digits = totalDigits(definition, fields);
+  const counts = definition.measure.function === 'count';
+  const hidden = result.group_count - result.groups.length;
+  return (
+    <>
+      <h2>{describeReport(definition, fields)}</h2>
+      <ReportChart
+        definition={definition}
+        result={result}
+        view={view}
+        fields={fields}
+        onOpen={(group, series) => {
+          const path = pathOf(group, series);
+          if (path) navigate(path);
+        }}
+      />
+      {view.gaps && <p className="hint">Periods without records are left out: there are too many of them.</p>}
+      {hidden > 0 && (
+        <p className="hint">
+          Shown: {result.groups.length} of {result.group_count} groups. The table counts the others in one row.
+        </p>
+      )}
+      {definition.group && (
+        <div className="report-table">
+          <table className="plain">
+            <thead>
+              <tr>
+                <th>{groupingLabel(definition.group, fields)}</th>
+                {view.series.map((s) => (
+                  <th key={s.id} className="number">
+                    {s.name}
+                  </th>
+                ))}
+                <th className="number">{view.series.length > 0 ? `All: ${measure}` : measure}</th>
+                {!counts && <th className="number">Records</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {[...view.rows, ...(view.rest ? [view.rest] : [])].map((row, index) => {
+                const path = row.group && row.count > 0 ? pathOf(row.group, null) : null;
+                return (
+                  <tr key={index}>
+                    <th scope="row">{path ? <Link to={path}>{row.name}</Link> : row.name}</th>
+                    {row.cells.map((cell, i) => (
+                      <td key={view.series[i]!.id} className="number">
+                        {formatTotal(cell, digits)}
+                      </td>
+                    ))}
+                    <td className="number">{formatTotal(row.value, digits)}</td>
+                    {!counts && <td className="number">{formatTotal(String(row.count))}</td>}
+                  </tr>
+                );
+              })}
+            </tbody>
+            <tfoot>
+              <tr>
+                <th scope="row">All records</th>
+                {view.series.length > 0 && <td colSpan={view.series.length} />}
+                <td className="number">{formatTotal(result.total.value, digits)}</td>
+                {!counts && <td className="number">{formatTotal(String(result.total.count))}</td>}
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      )}
+    </>
+  );
+}

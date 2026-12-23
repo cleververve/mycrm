@@ -713,6 +713,82 @@ export interface ListView extends ListViewInput {
   warnings?: ViewWarning[];
 }
 
+export type ReportChart = 'bar' | 'horizontal_bar' | 'line' | 'pie' | 'funnel' | 'number';
+export type ReportFunction = 'count' | 'sum' | 'avg' | 'min' | 'max';
+export type ReportPeriod = 'day' | 'week' | 'month' | 'quarter' | 'year';
+export type ReportOrder = 'natural' | 'desc' | 'asc';
+
+/** По чему делить записи; `by` — у дат и только у них. */
+export interface ReportGrouping {
+  field: string;
+  by?: ReportPeriod;
+}
+
+/** Что считает отчёт и чем показан (docs/reports.md). */
+export interface ReportDefinition {
+  object: string;
+  chart: ReportChart;
+  /** `field` нет только у `count`. */
+  measure: { function: ReportFunction; field?: string };
+  group: ReportGrouping | null;
+  split: ReportGrouping | null;
+  filter: ListFilter;
+  order: ReportOrder;
+  limit?: number;
+}
+
+/** Итог по группе: число текстом, чтобы дробное не потеряло точности, и сколько в ней записей. */
+export interface ReportValue {
+  value: string | null;
+  count: number;
+}
+
+export interface ReportGroup extends ReportValue {
+  /** Значение поля, Id записи или первый день отрезка; `null` — поле пустое. */
+  key: string | null;
+  /** `null` — подписи нет: дата, флажок, недоступная запись. */
+  label: string | null;
+  /** Итоги по рядам: `ReportSeries.id` → итог. */
+  cells: Record<string, ReportValue>;
+}
+
+export interface ReportSeries {
+  id: string;
+  key: string | null;
+  label: string | null;
+  /** Ряд «остальные»: все значения, которым не хватило своего. */
+  other: boolean;
+}
+
+export interface ReportResult {
+  total: ReportValue;
+  /** Итог групп, которые не показаны; `null` — показаны все. */
+  rest: ReportValue | null;
+  group_count: number;
+  groups: ReportGroup[];
+  /** Пусто, если отчёт не разбит на ряды. */
+  series: ReportSeries[];
+}
+
+export interface ReportInput {
+  label: string;
+  /** Общий: видят все, меняет администратор. */
+  shared: boolean;
+  definition: ReportDefinition;
+}
+
+export interface Report {
+  id: string;
+  label: string;
+  shared: boolean;
+  editable: boolean;
+  object: string;
+  /** `false` — отчёт использует поля, закрытые для пользователя: определения в ответе нет. */
+  available: boolean;
+  definition: ReportDefinition | null;
+  last_modified_date: string;
+}
+
 /** Объект за ссылкой, который нужен представлению, и роли, которые его не читают. */
 export interface ViewWarning {
   object: string;
@@ -1564,6 +1640,19 @@ export const api = {
     request<ListView>('PUT', `/objects/${enc(object)}/views/${enc(id)}`, body),
 
   deleteView: (object: string, id: string) => request<void>('DELETE', `/objects/${enc(object)}/views/${enc(id)}`),
+
+  reports: (signal?: AbortSignal) => request<{ reports: Report[] }>('GET', '/reports', undefined, signal).then((r) => r.reports),
+
+  report: (id: string, signal?: AbortSignal) => request<Report>('GET', `/reports/${enc(id)}`, undefined, signal),
+
+  runReport: (definition: ReportDefinition, signal?: AbortSignal) =>
+    request<ReportResult>('POST', '/reports/run', definition, signal),
+
+  createReport: (body: ReportInput) => request<Report>('POST', '/reports', body),
+
+  replaceReport: (id: string, body: ReportInput) => request<Report>('PUT', `/reports/${enc(id)}`, body),
+
+  deleteReport: (id: string) => request<void>('DELETE', `/reports/${enc(id)}`),
 
   /** Настроенная форма записи; `null` — форма стандартная (см. `standardPage` в `lib/page.ts`). */
   getLayout: (object: string, signal?: AbortSignal) =>

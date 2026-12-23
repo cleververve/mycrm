@@ -33,6 +33,7 @@ pub mod pricing;
 pub mod quotes;
 pub mod records;
 pub mod recycle_bin;
+pub mod reports;
 pub mod role_assignments;
 pub mod rules;
 pub mod script;
@@ -154,6 +155,9 @@ pub fn app(state: AppState) -> Router {
         .route("/api/price-procedures/order", put(price_procedures::reorder))
         .route("/api/price-procedures/try", post(price_procedures::try_out))
         .route("/api/price-procedures/{id}", put(price_procedures::replace).delete(price_procedures::delete))
+        .route("/api/reports", get(reports::list).post(reports::create))
+        .route("/api/reports/run", post(reports::run))
+        .route("/api/reports/{id}", get(reports::get).put(reports::replace).delete(reports::delete))
         .route("/api/names", post(records::names))
         .route("/api/search", get(search::search))
         .route("/api/me", get(auth::me))

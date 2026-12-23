@@ -13,7 +13,7 @@ use sqlx::postgres::PgDatabaseError;
 use crate::access::{Access, Action, FieldAccess, Saving, add_owner_field, lock_roles, set_field_access};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::{AppState, attributes, begin_as, formula};
+use crate::{AppState, attributes, begin_as, formula, reports};
 
 /// Поле объекта в объёме, нужном для работы с записями.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -841,11 +841,14 @@ pub async fn field_usage(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
     let name = &field_of(&obj, &field)?.name;
-    let usage: Value = sqlx::query_scalar("SELECT crm.field_usage($1::regclass, $2)")
+    let mut usage: Value = sqlx::query_scalar("SELECT crm.field_usage($1::regclass, $2)")
         .bind(obj.table())
         .bind(name)
         .fetch_one(&mut *tx)
         .await?;
+    if let Some(blockers) = usage["blockers"].as_array_mut() {
+        blockers.extend(reports::users_of(&mut tx, &obj.table(), name).await?.into_iter().map(Value::String));
+    }
     tx.commit().await?;
     Ok(Json(usage))
 }
@@ -863,6 +866,11 @@ pub async fn delete_field(
     let name = &field_of(&obj, &field)?.name;
     // Правка формул идёт по реестру: поле или объект не должны исчезнуть посреди неё.
     formula::lock(&mut tx).await?;
+    let reports = reports::users_of(&mut tx, &obj.table(), name).await?;
+    if !reports.is_empty() {
+        let label = &field_of(&obj, &field)?.label;
+        return Err(ApiError::bad_request("rejected", format!("field \"{label}\" cannot be deleted: {}", reports.join("; "))));
+    }
     sqlx::query("SELECT crm.drop_field($1::regclass, $2)")
         .bind(obj.table())
         .bind(name)

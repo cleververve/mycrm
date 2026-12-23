@@ -2,6 +2,7 @@ import { StrictMode, Suspense, lazy } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Route, RouterProvider, createBrowserRouter, createRoutesFromElements } from 'react-router-dom';
 
+import '@cleververve/charts/style.css';
 import '@cleververve/datagrid/style.css';
 import './styles.css';
 
@@ -25,6 +26,8 @@ import { QuoteLines } from './pages/QuoteLines';
 import { RecordList } from './pages/RecordList';
 import { RecordPage } from './pages/RecordPage';
 import { RecycleBin } from './pages/RecycleBin';
+import { ReportPage } from './pages/ReportPage';
+import { Reports } from './pages/Reports';
 import { RulePage } from './pages/RulePage';
 import { SearchPage } from './pages/SearchPage';
 import { Setup } from './pages/Setup';
@@ -86,6 +89,8 @@ const router = createBrowserRouter(
         <Route path="o/app_user/:id/password" element={<SetUserPassword />} />
       </Route>
       <Route path="search" element={<SearchPage />} />
+      <Route path="reports" element={<Reports />} />
+      <Route path="reports/:id" element={<ReportPage />} />
       <Route path="approvals" element={<Approvals />} />
       <Route path="recycle-bin" element={<RecycleBin />} />
       <Route path="password" element={<ChangePassword />} />
