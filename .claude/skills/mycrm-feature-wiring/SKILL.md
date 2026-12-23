@@ -132,7 +132,7 @@ description: Куда и как встраивать новую функцию m
   Сервер сам кладёт блок только на СОХРАНЁННУЮ форму; стандартную (`layout: null`) строит `standardPage`.
 - Новая таблица, которая упоминает поля (условия, место показа), — блокировать удаление поля:
   `CREATE OR REPLACE FUNCTION crm.field_blockers` в новой миграции, тело — копия ПОСЛЕДНЕЙ версии
-  (`grep -n "FUNCTION crm.field_blockers" migrations/*.sql`, сейчас 0039) плюс своё условие через
+  (`grep -n "FUNCTION crm.field_blockers" migrations/*.sql`, сейчас 0043) плюс своё условие через
   `crm.field_paths` / `crm.path_matches` (они покрывают своё поле, путь через ссылку и поле чужого объекта).
 - Таблица с `object_rel … REFERENCES crm.object_type (rel) ON DELETE CASCADE` уходит вместе с объектом.
 

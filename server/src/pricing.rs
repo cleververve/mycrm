@@ -435,7 +435,17 @@ fn specificity(keys: usize) -> Vec<Vec<bool>> {
 
 /// Цена строки после правил, действующих на неё ([`applicable`]), начиная с прайсовой `list`.
 pub fn price(list: Decimal, rules: &[Rule], applied: &[Applied]) -> Result<Priced, ApiError> {
-    let mut current = list;
+    price_from(list, list, rules, applied)
+}
+
+/// То же, начиная с цены `current`, которую дали предыдущие шаги расчёта; от прайсовой `list` считаются проценты
+/// с основой [`Base::List`].
+pub fn price_from(
+    list: Decimal,
+    mut current: Decimal,
+    rules: &[Rule],
+    applied: &[Applied],
+) -> Result<Priced, ApiError> {
     let mut steps = Vec::new();
     let mut used: Vec<&str> = Vec::new();
     // Правило вне группы, дойдя до своей очереди, действует всегда: всё после останавливающего отпадает

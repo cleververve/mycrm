@@ -20,6 +20,7 @@ pub mod layouts;
 pub mod leads;
 pub mod meta;
 pub mod picklists;
+pub mod price_procedures;
 pub mod price_rules;
 pub mod pricing;
 pub mod quotes;
@@ -117,6 +118,10 @@ pub fn app(state: AppState) -> Router {
         .route("/api/price-rules/try", post(price_rules::try_out).layer(price_table()))
         .route("/api/price-rules/{id}", put(price_rules::replace).delete(price_rules::delete).layer(price_table()))
         .route("/api/price-rules/{id}/rows", get(price_rules::rows))
+        .route("/api/price-procedures", get(price_procedures::list).post(price_procedures::create))
+        .route("/api/price-procedures/order", put(price_procedures::reorder))
+        .route("/api/price-procedures/try", post(price_procedures::try_out))
+        .route("/api/price-procedures/{id}", put(price_procedures::replace).delete(price_procedures::delete))
         .route("/api/names", post(records::names))
         .route("/api/search", get(search::search))
         .route("/api/me", get(auth::me))

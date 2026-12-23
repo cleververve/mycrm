@@ -1031,7 +1031,7 @@ pub async fn save(conn: &mut PgConnection, object: &str, name: &str, expression:
         objects.insert(object.clone());
     }
     if let Some(rule) = crate::price_rules::circular(conn).await? {
-        return Err(invalid(format!("price rule \"{rule}\" uses this field, so it cannot depend on the price that rules set")));
+        return Err(invalid(format!("{rule} uses this field, so it cannot depend on the price that rules set")));
     }
     for object in objects {
         sqlx::query("SELECT crm.refresh_object_view(('crm.' || quote_ident($1))::regclass)")

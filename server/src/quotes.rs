@@ -23,6 +23,7 @@ use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
 use crate::filter::{Filter, Moment};
 use crate::meta::{ObjectMeta, load_object, quote_ident};
+use crate::price_procedures::{self, Action as StepAction, PriceSource, Procedure};
 use crate::price_rules;
 use crate::pricing::{self, Amount, Applied, Base, Effect, LineFields, Rule, RuleValue};
 use crate::records::{raw_record, require_record};
@@ -294,7 +295,15 @@ async fn calculate_lines(
             applied
         }
     };
-    Ok(lines.iter().zip(applied).map(|(line, applied)| line.price(&rules.rules, &applied?)).collect())
+    let mut quotes: Vec<&str> = lines.iter().filter_map(|l| l.quote_id.as_deref()).collect();
+    quotes.sort_unstable();
+    quotes.dedup();
+    let chosen = price_procedures::choose(conn, run, rules, &quotes).await?;
+    let procedure = |line: &Line| {
+        let index = line.quote_id.as_ref().and_then(|quote| chosen.get(quote));
+        &rules.procedures[index.copied().unwrap_or(rules.procedures.len() - 1)]
+    };
+    Ok(lines.iter().zip(applied).map(|(line, applied)| line.price(&rules.rules, &applied?, procedure(line))).collect())
 }
 
 /// Правила, действующие на строки. Внутренняя ошибка — о значениях этих строк или о самом правиле.
@@ -339,48 +348,49 @@ impl Line {
         ApiError { message: format!("line {name}: {}", error.message), ..error }.without_fields()
     }
 
-    /// Цена строки: прайсовая, затем правила, затем ручная скидка.
-    fn price(&self, rules: &[Rule], applied: &[Applied]) -> Result<Option<LinePrice>, ApiError> {
+    /// Цена строки по шагам процедуры.
+    fn price(&self, rules: &[Rule], applied: &[Applied], procedure: &Procedure) -> Result<Option<LinePrice>, ApiError> {
         let (Some(list), Some(quantity)) = (number(&self.list_price)?, number(&self.quantity)?) else { return Ok(None) };
-        let ruled = pricing::price(list, rules, applied)?;
         let step = |label: &str, before: Option<Decimal>, after: Decimal| {
             json!({ "label": label, "before": before.map(|n| n.normalize().to_string()), "after": after.normalize().to_string() })
         };
-        let mut steps = vec![step("List price", None, list)];
-        steps.extend(ruled.steps.iter().map(|s| step(&rules[s.rule].label, Some(s.before), s.after)));
-        let mut price = ruled.unit_price;
-        // Обе скидки сразу не примет база.
-        let manual = match (number(&self.discount_percent)?, number(&self.discount_amount)?) {
-            (Some(percent), _) => Some((Effect::DiscountPercent, percent, "discount_percent")),
-            (None, Some(amount)) => Some((Effect::DiscountAmount, amount, "discount_amount")),
-            (None, None) => None,
-        }
-        .filter(|(_, value, _)| !value.is_zero());
-        if let Some((effect, value, field)) = manual {
-            let rule = Rule {
-                id: String::new(),
-                label: "Manual discount".to_string(),
-                condition: Filter::default(),
-                effect,
-                base: Base::Current,
-                value: RuleValue::Constant(value),
-                group: None,
-                last: false,
-            };
-            let applied = [Applied { rule: 0, amount: Amount::Single(value) }];
-            let discounted = pricing::price(price, &[rule], &applied).map_err(|error| match error.code.as_ref() {
-                "negative_price" => {
-                    ApiError::bad_request("negative_price", "the discount is larger than the price").with_field(field)
+        let mut steps: Vec<Value> = Vec::new();
+        let mut price = list;
+        let mut periods = Decimal::ONE;
+        for part in &procedure.steps {
+            if part.gate.is_some_and(|gate| !applied.iter().any(|a| a.rule == gate)) {
+                continue;
+            }
+            match &part.action {
+                StepAction::Price(sources) => {
+                    if let Some((label, found)) = sources.iter().find_map(|source| self.starting(*source, list)) {
+                        steps.push(step(label, (!steps.is_empty()).then_some(price), found));
+                        price = found;
+                    }
                 }
-                _ => error,
-            })?;
-            steps.push(step("Manual discount", Some(price), discounted.unit_price));
-            price = discounted.unit_price;
+                StepAction::Rules(members) => {
+                    let own: Vec<Applied> = applied.iter().filter(|a| members.contains(&a.rule)).cloned().collect();
+                    let ruled = pricing::price_from(list, price, rules, &own)?;
+                    steps.extend(ruled.steps.iter().map(|s| step(&rules[s.rule].label, Some(s.before), s.after)));
+                    price = ruled.unit_price;
+                }
+                StepAction::ManualDiscount => {
+                    if let Some(discounted) = self.discounted(price)? {
+                        steps.push(step("Manual discount", Some(price), discounted));
+                        price = discounted;
+                    }
+                }
+                StepAction::Term => {
+                    if self.selling_model.as_deref() == Some("Term") {
+                        periods = number(&self.term)?.unwrap_or(Decimal::ONE);
+                    }
+                }
+            }
         }
-        let periods = match self.selling_model.as_deref() {
-            Some("Term") => number(&self.term)?.unwrap_or(Decimal::ONE),
-            _ => Decimal::ONE,
-        };
+        // Стандартную не называем: про неё и так все знают.
+        if !procedure.standard && let Some(first) = steps.first_mut() {
+            first["procedure"] = json!(procedure.label);
+        }
         let total = quantity
             .checked_mul(periods)
             .and_then(|units| pricing::total(price, units, 2))
@@ -394,6 +404,44 @@ impl Line {
         });
         let Value::Object(columns) = columns else { return Ok(None) };
         Ok(Some(LinePrice { columns, steps: Value::Array(steps), touched: None }))
+    }
+
+    /// Исходная цена и её название в объяснении; `None` — в этом источнике цены для строки нет.
+    fn starting(&self, source: PriceSource, list: Decimal) -> Option<(&'static str, Decimal)> {
+        match source {
+            PriceSource::List => Some(("List price", list)),
+        }
+    }
+
+    /// Цена после ручной скидки; `None` — скидки нет.
+    fn discounted(&self, price: Decimal) -> Result<Option<Decimal>, ApiError> {
+        // Обе скидки сразу не примет база.
+        let (effect, value, field) = match (number(&self.discount_percent)?, number(&self.discount_amount)?) {
+            (Some(percent), _) => (Effect::DiscountPercent, percent, "discount_percent"),
+            (None, Some(amount)) => (Effect::DiscountAmount, amount, "discount_amount"),
+            (None, None) => return Ok(None),
+        };
+        if value.is_zero() {
+            return Ok(None);
+        }
+        let rule = Rule {
+            id: String::new(),
+            label: "Manual discount".to_string(),
+            condition: Filter::default(),
+            effect,
+            base: Base::Current,
+            value: RuleValue::Constant(value),
+            group: None,
+            last: false,
+        };
+        let applied = [Applied { rule: 0, amount: Amount::Single(value) }];
+        let priced = pricing::price(price, &[rule], &applied).map_err(|error| match error.code.as_ref() {
+            "negative_price" => {
+                ApiError::bad_request("negative_price", "the discount is larger than the price").with_field(field)
+            }
+            _ => error,
+        })?;
+        Ok(Some(priced.unit_price))
     }
 
     /// Отличается ли посчитанная цена от той, что в базе.

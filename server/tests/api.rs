@@ -15623,6 +15623,219 @@ async fn a_role_may_manage_price_rules(db: PgPool) {
     u.refused("eve", "PATCH", &format!("records/pricebook_entry/{}", s.setup), Some(json!({ "unit_price": 1 })), "forbidden").await;
 }
 
+// ---------------------------------------------------------------------------
+// Процедуры расчёта (MC-32, docs/price-procedures.md)
+// ---------------------------------------------------------------------------
+
+/// Процедура в запросе: как стандартная, поверх — `extra`.
+fn procedure(label: &str, extra: Value) -> Value {
+    let mut body = json!({ "label": label, "active": true, "steps": [
+        { "kind": "price", "from": ["list"] }, { "kind": "rules" }, { "kind": "manual_discount" }, { "kind": "term" }] });
+    body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    body
+}
+
+async fn add_procedure(u: &Users, label: &str, extra: Value) -> String {
+    let made = u.ok("root", "POST", "price-procedures", Some(procedure(label, extra))).await;
+    made["id"].as_str().unwrap().to_string()
+}
+
+fn procedure_labels(answer: &Value) -> Vec<&str> {
+    answer["procedures"].as_array().unwrap().iter().map(|p| p["label"].as_str().unwrap()).collect()
+}
+
+/// Порядок шагов, наборы правил, условие шага и условие на квоту; правка шапки меняет процедуру.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_procedure_sets_the_order_of_pricing(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    add_price_rule(&u, "Half", json!({ "value": { "kind": "number", "value": 50 } })).await;
+    add_price_rule(&u, "Fee", json!({ "set": " Fees ", "effect": "markup_amount", "value": { "kind": "number", "value": 10 } })).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    let lines = json!([
+        { "pricebook_entry_id": s.setup, "quantity": 1, "discount_amount": 5 },
+        { "pricebook_entry_id": s.seat, "quantity": 1, "term": 2 },
+    ]);
+    // Стандартная берёт все правила, и с набором, и без.
+    let standard = u.ok("root", "POST", &path, Some(json!({ "lines": lines }))).await;
+    assert_eq!(prices(&standard), ["1.0 x 30.0 = 30.0", "1.0 x 510.0 = 1020.0"]);
+    assert_eq!(step_labels(&standard, 0), ["List price", "Half", "Fee", "Manual discount"]);
+
+    let steps = json!([
+        { "kind": "price", "from": ["list"] },
+        { "kind": "rules", "set": "Fees" },
+        { "kind": "manual_discount" },
+        { "kind": "rules", "condition": when("product_id.name", "Seat") },
+    ]);
+    let own = add_procedure(&u, "Own", json!({ "condition": when("description", "own"), "steps": steps })).await;
+    // Подходящая под условие квота считается по-своему: срок не умножается, шаг с условием — только у Seat.
+    let own_prices = ["1.0 x 55.0 = 55.0", "1.0 x 505.0 = 505.0"];
+    let change = json!({ "quote": { "description": "own" } });
+    let answer = u.ok("root", "POST", &path, Some(change)).await;
+    assert_eq!(prices(&answer), own_prices);
+    assert_eq!(step_labels(&answer, 0), ["List price", "Fee", "Manual discount"]);
+    assert_eq!(step_labels(&answer, 1), ["List price", "Fee", "Half"]);
+    let first = |answer: &Value| answer["pricing"][answer["lines"][0]["id"].as_str().unwrap()][0]["procedure"].clone();
+    assert_eq!((first(&answer), first(&standard)), (json!("Own"), Value::Null));
+    assert_eq!(deal_amount(&u, &s.deal).await, 560.0);
+    // Повтор ничего не меняет, правка строки идёт по той же процедуре.
+    let again = u.ok("root", "POST", &path, Some(json!({ "reprice": true }))).await;
+    assert_eq!((prices(&again), &again["pricing"]), (own_prices.map(String::from).to_vec(), &answer["pricing"]));
+    // В одной пачке — строки квот с разными процедурами.
+    let other = new_quote(&u, &s.deal, false).await;
+    let line = |quote: &str| json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 1, "term": 2 });
+    u.ok("root", "POST", "records/quote_line/batch", Some(json!({ "records": [line(&quote), line(&other)] }))).await;
+    let read = u.ok("root", "GET", &format!("quotes/{other}/lines"), None).await;
+    assert_eq!(prices(&read), ["1.0 x 510.0 = 1020.0"]);
+    let read = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    assert_eq!(prices(&read)[2], "1.0 x 505.0 = 505.0");
+
+    // Первая по порядку подошедшая; выключенная не действует.
+    let list_only = json!({ "steps": [{ "kind": "price", "from": ["list"] }] });
+    let all = add_procedure(&u, "Everyone", list_only.clone()).await;
+    let edit = json!({ "lines": [{ "id": read["lines"][2]["id"], "quantity": 2 }], "preview": true });
+    assert_eq!(prices(&u.ok("root", "POST", &path, Some(edit.clone())).await)[2], "2.0 x 505.0 = 1010.0");
+    let listed = u.ok("root", "PUT", "price-procedures/order", Some(json!({ "ids": [all, own] }))).await;
+    assert_eq!(procedure_labels(&listed), ["Everyone", "Own", "Standard"]);
+    assert_eq!(prices(&u.ok("root", "POST", &path, Some(edit.clone())).await)[2], "2.0 x 1000.0 = 2000.0");
+    let mut off = procedure("Everyone", list_only);
+    off["active"] = json!(false);
+    u.ok("root", "PUT", &format!("price-procedures/{all}"), Some(off)).await;
+    u.ok("root", "DELETE", &format!("price-procedures/{own}"), None).await;
+    assert_eq!(prices(&u.ok("root", "POST", &path, Some(edit)).await), ["1.0 x 30.0 = 30.0", "1.0 x 510.0 = 1020.0", "2.0 x 510.0 = 2040.0"]);
+}
+
+/// «Остановить» останавливает правила своего шага, а не следующих.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_last_rule_stops_only_its_step(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let off = |value: i32, extra: Value| {
+        let mut rule = json!({ "effect": "discount_amount", "value": { "kind": "number", "value": value } });
+        rule.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        rule
+    };
+    add_price_rule(&u, "One", off(1, json!({ "last": true }))).await;
+    add_price_rule(&u, "Two", off(2, json!({}))).await;
+    add_price_rule(&u, "Four", off(4, json!({ "set": "Late" }))).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let line = json!({ "quote_id": quote, "pricebook_entry_id": s.setup, "quantity": 1 });
+    let id = u.create("root", "quote_line", line).await;
+    let path = format!("quotes/{quote}/calculate");
+    let edit = |quantity: i32| Some(json!({ "lines": [{ "id": id, "quantity": quantity }] }));
+    assert_eq!(prices(&u.ok("root", "POST", &path, edit(2)).await), ["2.0 x 49.0 = 98.0"]);
+    add_procedure(&u, "Two waves", json!({ "steps": [
+        { "kind": "price", "from": ["list"] }, { "kind": "rules" }, { "kind": "rules", "set": "Late" }] })).await;
+    assert_eq!(prices(&u.ok("root", "POST", &path, edit(1)).await), ["1.0 x 45.0 = 45.0"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_wrong_procedure_is_refused(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    add_procedure(&u, "Taken", json!({})).await;
+    let price = json!({ "kind": "price", "from": ["list"] });
+    let steps = |rest: Value| {
+        let mut all = vec![price.clone()];
+        all.extend(rest.as_array().unwrap().iter().cloned());
+        json!({ "steps": all })
+    };
+    for (label, extra, code) in [
+        ("", json!({}), "validation_failed"),
+        ("taken", json!({}), "duplicate_value"),
+        ("Bad", json!({ "steps": [] }), "validation_failed"),
+        ("Bad", json!({ "steps": [{ "kind": "rules" }] }), "validation_failed"),
+        ("Bad", json!({ "steps": [{ "kind": "price" }] }), "validation_failed"),
+        ("Bad", json!({ "steps": [{ "kind": "price", "from": ["list", "list"] }] }), "validation_failed"),
+        ("Bad", json!({ "steps": [{ "kind": "price", "from": ["list"], "condition": when("product_id.name", "Seat") }] }), "validation_failed"),
+        ("Bad", json!({ "steps": [{ "kind": "price", "from": ["moon"] }] }), "invalid_body"),
+        ("Bad", steps(json!([{ "kind": "magic" }])), "invalid_body"),
+        ("Bad", steps(json!([{ "kind": "rules" }, { "kind": "rules", "set": " " }])), "validation_failed"),
+        ("Bad", steps(json!([{ "kind": "rules", "from": ["list"] }])), "validation_failed"),
+        ("Bad", steps(json!([{ "kind": "term", "set": "A" }])), "validation_failed"),
+        ("Bad", steps(json!([{ "kind": "manual_discount" }, { "kind": "manual_discount" }])), "validation_failed"),
+        ("Bad", steps(json!([{ "kind": "term" }, { "kind": "rules" }])), "validation_failed"),
+        ("Bad", steps(json!([{ "kind": "rules", "condition": when("nope", "x") }])), "unknown_field"),
+        ("Bad", steps(json!([{ "kind": "rules", "condition": { "conditions": [{ "field": "unit_price", "op": "gt", "value": 1 }] } }])), "circular_rule"),
+        ("Bad", json!({ "condition": when("nope", "x") }), "unknown_field"),
+        ("Bad", json!({ "condition": { "conditions": [{ "field": "total", "op": "gt", "value": 1 }] } }), "circular_rule"),
+        ("Bad", json!({ "condition": { "conditions": [{ "field": "created_by_id", "op": "me" }] } }), "invalid_filter"),
+    ] {
+        u.refused("root", "POST", "price-procedures", Some(procedure(label, extra)), code).await;
+    }
+    let listed = u.ok("root", "GET", "price-procedures", None).await;
+    assert_eq!(procedure_labels(&listed), ["Taken", "Standard"]);
+    // Стандартную не правят, не удаляют и не двигают.
+    let standard = listed["procedures"][1]["id"].as_str().unwrap();
+    let path = format!("price-procedures/{standard}");
+    u.refused("root", "PUT", &path, Some(procedure("Mine", json!({}))), "standard_procedure").await;
+    u.refused("root", "DELETE", &path, None, "standard_procedure").await;
+    u.refused("root", "PUT", "price-procedures/order", Some(json!({ "ids": [standard, listed["procedures"][0]["id"]] })), "procedures_changed").await;
+}
+
+/// Поле, названное процедурой, не удалить и не замкнуть на цену; ведёт её роль с правом на цены.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_procedure_holds_its_fields_and_rights(db: PgPool) {
+    let u = Users::new(&db, &["root", "eve"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let field = json!({ "name": "big", "label": "Big", "type": "formula", "formula": { "expression": "description = \"big\"", "result": "checkbox" } });
+    u.ok("root", "POST", "objects/quote/fields", Some(field)).await;
+    let condition = json!({ "conditions": [{ "field": "big", "op": "eq", "value": true }] });
+    let id = add_procedure(&u, "Big", json!({ "condition": condition, "steps": [{ "kind": "price", "from": ["list"] }] })).await;
+    let (_, refusal) = u.call("root", "DELETE", "objects/quote/fields/big", None).await;
+    assert!(refusal.to_string().contains("price procedure \\\"Big\\\""), "{refusal}");
+    let circle = json!({ "formula": "total > 5" });
+    let (_, refusal) = u.call("root", "PATCH", "objects/quote/fields/big", Some(circle)).await;
+    assert!(refusal.to_string().contains("price procedure"), "{refusal}");
+    // Процедура зависит от поля за формулой: его правка в шапке пересчитывает квоту.
+    let line = json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 1, "term": 2, "discount_percent": 10 });
+    u.create("root", "quote_line", line).await;
+    let read = || async { prices(&u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await) };
+    assert_eq!(read().await, ["1.0 x 900.0 = 1800.0"]);
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "description": "big" }))).await;
+    assert_eq!(read().await, ["1.0 x 1000.0 = 1000.0"]);
+
+    let trial = json!({ "procedure": procedure("Try", json!({})), "quotes": [quote] });
+    for (method, path, body) in [
+        ("GET", "price-procedures".to_string(), None),
+        ("POST", "price-procedures".into(), Some(procedure("Mine", json!({})))),
+        ("PUT", format!("price-procedures/{id}"), Some(procedure("Mine", json!({})))),
+        ("DELETE", format!("price-procedures/{id}"), None),
+        ("PUT", "price-procedures/order".into(), Some(json!({ "ids": [id] }))),
+        ("POST", "price-procedures/try".into(), Some(trial)),
+    ] {
+        u.refused("eve", method, &path, body, "forbidden").await;
+    }
+    let role = role_with(&u, "Pricing", json!({ "quote": { "read": true }, "quote_line": { "read": true } })).await;
+    u.ok("root", "PATCH", &format!("records/role/{role}"), Some(json!({ "manage_pricing": true }))).await;
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["eve"]), Some(json!({ "role_id": role }))).await;
+    u.ok("eve", "POST", "price-procedures", Some(procedure("Mine", json!({ "active": false })))).await;
+    set_fields(&u, &role, "quote", json!({ "big": "none" })).await;
+    let listed = u.ok("eve", "GET", "price-procedures", None).await;
+    let big = &listed["procedures"][0];
+    assert_eq!((&big["locked"], &big["condition"], &big["steps"]), (&json!(true), &Value::Null, &Value::Null));
+    u.refused("eve", "DELETE", &format!("price-procedures/{id}"), None, "forbidden").await;
+}
+
+/// Примерка процедуры: цены квоты до и после, в базе — ничего.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_procedure_is_tried_on_quotes(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let line = json!({ "quote_id": quote, "pricebook_entry_id": s.seat, "quantity": 1, "term": 3, "discount_percent": 10 });
+    u.create("root", "quote_line", line).await;
+    let steps = json!({ "active": false, "steps": [{ "kind": "price", "from": ["list"] }, { "kind": "term" }] });
+    let trial = json!({ "procedure": procedure("No discounts", steps), "quotes": [quote] });
+    let answer = u.ok("root", "POST", "price-procedures/try", Some(trial)).await;
+    let tried = &answer["quotes"][0];
+    assert_eq!((&tried["before"], &tried["after"]), (&json!("2700.00"), &json!("3000.00")));
+    assert_eq!(tried["lines"][0]["after"]["steps"][0]["procedure"], "No discounts");
+    assert_eq!(procedure_labels(&u.ok("root", "GET", "price-procedures", None).await), ["Standard"]);
+    assert_eq!(deal_amount(&u, &s.deal).await, 2700.0);
+}
+
 /// Примерка показывает разницу от одного правила и ничего не оставляет.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_price_rule_is_tried_on_quotes(db: PgPool) {
