@@ -1284,6 +1284,16 @@ fieldset.events > label {
   min-width: 0;
 }
 
+.condition-number {
+  min-width: 1.5em;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.condition-row > input[type='text'].condition-logic {
+  flex: 1 1 240px;
+}
+
 .condition-record {
   flex: 0 1 240px;
   min-width: 160px;

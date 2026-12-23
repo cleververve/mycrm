@@ -7,6 +7,7 @@
 // которых собрана стандартная страница, строит `defaultLayout`.
 
 import type { FieldMeta, LayoutSection, ListFilter, NameMap, ObjectDescribe, RecordLayout } from '../api';
+import { describeLogic, parseLogic } from './conditionLogic';
 import { detailFields, editableFields, fromFormValue, systemInfoFields, type FormValues } from './fields';
 import { describeCondition } from './filters';
 import { CONVERSION_FIELDS, LEAD_OBJECT } from './leads';
@@ -138,8 +139,12 @@ export function formRecord(
 /** Условия видимости одной фразой: «Industry is Banking and Converted is Yes». */
 export function describeVisibility(filter: ListFilter | null, fields: FieldMeta[], names: NameMap): string {
   if (!filter || filter.conditions.length === 0) return 'Always shown';
-  const glue = filter.logic === 'or' ? ' or ' : ' and ';
-  return `Shown when ${filter.conditions.map((c) => describeCondition(c, fields, names)).join(glue)}`;
+  const texts = filter.conditions.map((c) => describeCondition(c, fields, names));
+  if (filter.expression !== undefined) {
+    const { tree } = parseLogic(filter.expression, texts.length);
+    return tree ? `Shown when ${describeLogic(tree, (n) => texts[n - 1] ?? '')}` : 'The condition logic has an error';
+  }
+  return `Shown when ${texts.join(filter.logic === 'or' ? ' or ' : ' and ')}`;
 }
 
 // --- Правка формы ---------------------------------------------------------------

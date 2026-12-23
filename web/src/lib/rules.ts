@@ -3,7 +3,7 @@
 
 import { ApiError, type FieldMeta, type ObjectDescribe, type ObjectInfo, type ValidationRuleInput } from '../api';
 import { availableListFields, editableFields } from './fields';
-import { filterKey, filterOperators, type FilterOperator } from './filters';
+import { conditionsKey, filterOperators, type FilterOperator } from './filters';
 import { relatedFields } from './relatedFields';
 
 /** На месте id в адресе страницы правила, которого ещё нет. */
@@ -84,7 +84,7 @@ export function isRuleChanged(draft: ValidationRuleInput, saved: ValidationRuleI
     draft.message.trim() !== from.message ||
     draft.error_field !== from.error_field ||
     // Порядок ключей в JSON из базы другой, чем у нас.
-    filterKey(draft.condition) !== filterKey(from.condition)
+    conditionsKey(draft.condition) !== conditionsKey(from.condition)
   );
 }
 

@@ -52,6 +52,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
 
+use crate::condition_logic::Tree;
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
@@ -205,7 +206,7 @@ fn invalid(message: impl Into<String>) -> ApiError {
 /// Условия видимости в том виде, в каком они лягут в базу; без условий — `null`.
 fn check_visibility(source: &Source, visibility: Option<&Value>) -> Result<Value, ApiError> {
     let Some(value) = visibility else { return Ok(Value::Null) };
-    let filter = Filter::from_json(value.clone())?;
+    let filter = Filter::conditions_from_json(value.clone())?;
     if filter.is_empty() {
         return Ok(Value::Null);
     }
@@ -490,14 +491,34 @@ impl<'a> PageCheck<'a> {
 /// Условия видимости элемента глазами читающего; `hidden` — скрыто ли от него поле
 /// записи. Условие по скрытому полю для него не выполнено: при логике `and` элемент
 /// не показывается никогда (`false`), при `or` убирается само условие, а если других
-/// не осталось — тоже `false`. Без условий — `true`.
+/// не осталось — тоже `false`. В выражении по номерам скрытое условие неизвестно: элемент
+/// показывается, только когда показался бы при любом его исходе, — и под `NOT` тоже
+/// ([`Tree::without_unknown`]). Без условий — `true`.
 fn visible(visibility: Option<&mut Value>, hidden: &impl Fn(&str) -> bool) -> bool {
     let Some(visibility) = visibility else { return true };
     let or = visibility["logic"] == "or";
+    let expression = visibility["expression"].as_str().map(str::to_string);
     let Some(conditions) = visibility.get_mut("conditions").and_then(Value::as_array_mut) else { return true };
     let before = conditions.len();
+    let unknown: Vec<bool> = conditions.iter().map(|c| c["field"].as_str().is_some_and(hidden)).collect();
+    if !unknown.contains(&true) {
+        return true;
+    }
+    if let Some(expression) = expression {
+        let known = Tree::parse(&expression, before).ok().and_then(|t| t.without_unknown(&|n| unknown[n - 1]));
+        let Some(tree) = known else { return false };
+        // Уходят и условия, от которых исход больше не зависит.
+        let numbers = tree.numbers();
+        let mut number = 0;
+        conditions.retain(|_| {
+            number += 1;
+            numbers.contains(&number)
+        });
+        visibility["expression"] = json!(tree.renumbered(&numbers).to_string());
+        return true;
+    }
     conditions.retain(|condition| !condition["field"].as_str().is_some_and(hidden));
-    conditions.len() == before || (or && !conditions.is_empty())
+    or && !conditions.is_empty()
 }
 
 /// Секция, список или история глазами читающего; `false` — блок убрать. Списка нет,

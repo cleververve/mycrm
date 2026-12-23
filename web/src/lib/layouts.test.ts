@@ -305,6 +305,11 @@ describe('conditions in words', () => {
     expect(describeVisibility(null, fields, {})).toBe('Always shown');
     expect(describeVisibility({ conditions: [] }, fields, {})).toBe('Always shown');
     expect(describeVisibility(LOST, fields, {})).toBe('Shown when Stage is Lost');
+    const twice = [...LOST.conditions, ...LOST.conditions];
+    expect(describeVisibility({ conditions: twice, expression: '1 OR NOT 2' }, fields, {})).toBe(
+      'Shown when Stage is Lost or not (Stage is Lost)',
+    );
+    expect(describeVisibility({ conditions: twice, expression: '1 OR' }, fields, {})).toBe('The condition logic has an error');
     const both: ListFilter = { conditions: [...LOST.conditions, ...BIG.conditions] };
     expect(describeVisibility(both, fields, {})).toBe('Shown when Stage is Lost and Amount ≥ 1000');
     expect(describeVisibility({ ...both, logic: 'or' }, fields, {})).toBe('Shown when Stage is Lost or Amount ≥ 1000');

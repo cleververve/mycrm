@@ -903,6 +903,10 @@ describe('saving and comparing', () => {
     expect(samePage(PAGE, setTabVisibility(PAGE, 'main', 0, 1, fromServer))).toBe(true);
     // Условий нет — всё равно, пустым списком это записано или никак.
     expect(samePage(setTabVisibility(PAGE, 'main', 0, 0, { conditions: [] }), PAGE)).toBe(true);
+    const two: ListFilter = { conditions: [{ field: 'a', op: 'empty' }, { field: 'b', op: 'empty' }] };
+    const on = (filter: ListFilter) => setTabVisibility(PAGE, 'main', 0, 0, filter);
+    expect(samePage(on(two), on({ conditions: [...two.conditions].reverse() }))).toBe(false);
+    expect(samePage(on({ ...two, expression: '1 AND 2' }), on({ ...two, expression: '1 AND NOT 2' }))).toBe(false);
     // Пустая область и её отсутствие — одно и то же.
     expect(
       samePage(

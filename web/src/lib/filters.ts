@@ -6,6 +6,7 @@
 
 import type { FieldMeta, FieldType, FilterCondition, FilterOp, ListFilter, NameMap } from '../api';
 import { USER_OBJECT } from './access';
+import { keepInLogic } from './conditionLogic';
 import { formatValue, isReference, picklistLabel } from './fields';
 import { describePeriod } from './periods';
 
@@ -29,6 +30,8 @@ export interface FilterItem {
 export interface FilterModel {
   items: FilterItem[];
   logicOperator?: 'and' | 'or';
+  /** Логика по номерам строк, как её набрали; номера считают и недописанные строки. */
+  expression?: string;
 }
 
 const EMPTY: FilterOperator[] = [
@@ -134,13 +137,20 @@ export function toCondition(item: FilterItem): FilterCondition | null {
 /** Фильтр для сервера из модели панели: только готовые условия. */
 export function toFilter(model: FilterModel, fields: FieldMeta[]): ListFilter {
   const checkboxes = new Set(fields.filter((f) => f.type === 'checkbox').map((f) => f.name));
-  const conditions = model.items.flatMap((item) => {
+  const ready = new Set<number>();
+  const conditions = model.items.flatMap((item, index) => {
     const condition = toCondition(item);
     if (!condition) return [];
+    ready.add(index + 1);
     // Список «да / нет» отдаёт строку; у операций без значения («изменилось») значения нет и у флажка.
     if (!checkboxes.has(item.field) || WITHOUT_VALUE.has(condition.op)) return [condition];
     return [{ ...condition, value: String(condition.value) === 'true' }];
   });
+  if (model.expression !== undefined && conditions.length > 0) {
+    const expression = keepInLogic(model.expression, model.items.length, ready);
+    // Одно условие без NOT — обычный отбор.
+    return expression.trim() === '1' && conditions.length === 1 ? { conditions } : { conditions, expression };
+  }
   // Связка имеет смысл только между условиями.
   return model.logicOperator === 'or' && conditions.length > 1 ? { logic: 'or', conditions } : { conditions };
 }
@@ -150,6 +160,7 @@ export function toModel(filter: ListFilter): FilterModel {
   return {
     items: filter.conditions.map((c, index) => ({ id: index + 1, field: c.field, operator: c.op, value: c.value })),
     logicOperator: filter.logic ?? 'and',
+    ...(filter.expression === undefined ? {} : { expression: filter.expression }),
   };
 }
 
@@ -233,6 +244,15 @@ export function filterKey(filter: ListFilter): string {
   return JSON.stringify([
     filter.conditions.length > 1 ? (filter.logic ?? 'and') : 'and',
     ...filter.conditions.map((c) => JSON.stringify([c.field, c.op, c.value])).sort(),
+  ]);
+}
+
+/** То же для правил проверки и видимости: порядок условий и выражение по их номерам — тоже настройка. */
+export function conditionsKey(filter: ListFilter): string {
+  return JSON.stringify([
+    filter.conditions.length > 1 ? (filter.logic ?? 'and') : 'and',
+    filter.expression ?? null,
+    ...filter.conditions.map((c) => [c.field, c.op, c.value]),
   ]);
 }
 

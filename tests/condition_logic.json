@@ -1,0 +1,38 @@
+{
+  "valid": [
+    { "text": "1", "count": 1, "canonical": "1" },
+    { "text": "not 1", "count": 1, "canonical": "NOT 1" },
+    { "text": " 1 and( 2 OR 3 ) ", "count": 3, "canonical": "1 AND (2 OR 3)" },
+    { "text": "1 AND 2 AND 3", "count": 3, "canonical": "1 AND 2 AND 3" },
+    { "text": "NOT 1 AND 2", "count": 2, "canonical": "NOT 1 AND 2" },
+    { "text": "NOT (1 AND 2) OR 3", "count": 3, "canonical": "NOT (1 AND 2) OR 3" },
+    { "text": "((1)) OR (NOT (2))", "count": 2, "canonical": "1 OR NOT 2" },
+    { "text": "(1 AND 2) OR (1 AND 3)", "count": 3, "canonical": "(1 AND 2) OR (1 AND 3)" },
+    { "text": "1 AND (2 AND 3)", "count": 3, "canonical": "1 AND (2 AND 3)" },
+    { "text": "NOT NOT 1", "count": 1, "canonical": "NOT NOT 1" },
+    { "text": "1 OR 2 OR 3 OR 4 OR 5 OR 6 OR 7 OR 8 OR 9 OR 10", "count": 10, "canonical": "1 OR 2 OR 3 OR 4 OR 5 OR 6 OR 7 OR 8 OR 9 OR 10" }
+  ],
+  "invalid": [
+    { "text": "", "count": 1 },
+    { "text": "   ", "count": 1 },
+    { "text": "1 AND 2 OR 3", "count": 3 },
+    { "text": "1 OR 2 AND 3", "count": 3 },
+    { "text": "1 AND (2 OR 3", "count": 3 },
+    { "text": "1 AND 2)", "count": 2 },
+    { "text": "1 2", "count": 2 },
+    { "text": "1 AND", "count": 1 },
+    { "text": "AND 1", "count": 1 },
+    { "text": "()", "count": 1 },
+    { "text": "NOT", "count": 1 },
+    { "text": "1 AND 3", "count": 2 },
+    { "text": "0 AND 1", "count": 1 },
+    { "text": "1 AND 2", "count": 3 },
+    { "text": "1 XOR 2", "count": 2 },
+    { "text": "1 && 2", "count": 2 },
+    { "text": "1AND 2", "count": 2 },
+    { "text": "01", "count": 1 },
+    { "text": "99999999999999999999999", "count": 1 },
+    { "text": "1 АND 2", "count": 2 },
+    { "text": "(((((((((((((((((((((1)))))))))))))))))))))", "count": 1 }
+  ]
+}

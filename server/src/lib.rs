@@ -9,6 +9,7 @@
 pub mod access;
 pub mod auth;
 pub mod batch;
+pub mod condition_logic;
 pub mod error;
 pub mod groups;
 pub mod filter;

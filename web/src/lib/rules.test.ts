@@ -100,6 +100,12 @@ group('a validation rule', () => {
     expect(isRuleChanged(draft as never, saved as never)).toBe(false);
     expect(isRuleChanged({ ...draft, error_field: 'amount' } as never, saved as never)).toBe(true);
     expect(isRuleChanged(newRule(), null)).toBe(false);
+    // Порядок условий и выражение по их номерам — тоже правка.
+    const two = [{ field: 'a', op: 'empty' }, { field: 'b', op: 'empty' }];
+    const rule = (condition: object) => ({ ...newRule(), condition }) as never;
+    expect(isRuleChanged(rule({ conditions: two }), rule({ logic: 'and', conditions: two }))).toBe(false);
+    expect(isRuleChanged(rule({ conditions: [two[1], two[0]] }), rule({ conditions: two }))).toBe(true);
+    expect(isRuleChanged(rule({ conditions: two, expression: 'NOT 1 AND 2' }), rule({ conditions: two }))).toBe(true);
   });
 });
 

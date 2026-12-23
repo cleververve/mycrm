@@ -3,6 +3,10 @@
 //! Параметр `filter` — JSON:
 //! `{"logic": "and"|"or", "conditions": [{"field", "op", "value"}]}`.
 //!
+//! В условиях правил проверки и видимости на форме вместо `logic` бывает `expression` —
+//! выражение по номерам условий, `1 AND (2 OR 3)`: [`crate::condition_logic`]. Фильтр
+//! списка его не принимает.
+//!
 //! Имена полей берутся из реестра, значения уходят в базу только параметрами.
 //! `field` — поле объекта либо, через точку, поле записи, на которую он
 //! ссылается: `account_id.industry`, см. [`crate::source`].
@@ -34,6 +38,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::condition_logic::Tree;
 use crate::error::ApiError;
 use crate::meta::FieldMeta;
 use crate::source::Source;
@@ -59,19 +64,47 @@ struct Condition {
 #[serde(deny_unknown_fields)]
 pub struct Filter {
     #[serde(default)]
-    logic: Logic,
+    logic: Option<Logic>,
     conditions: Vec<Condition>,
+    #[serde(default)]
+    expression: Option<String>,
+    /// Разобранное `expression`.
+    #[serde(skip)]
+    tree: Option<Tree>,
+}
+
+fn invalid_filter(message: impl std::fmt::Display) -> ApiError {
+    ApiError::bad_request("invalid_filter", format!("invalid filter: {message}"))
 }
 
 impl Filter {
     pub fn parse(json: &str) -> Result<Self, ApiError> {
-        serde_json::from_str(json)
-            .map_err(|e| ApiError::bad_request("invalid_filter", format!("invalid filter: {e}")))
+        serde_json::from_str::<Self>(json).map_err(invalid_filter)?.without_expression()
     }
 
     pub fn from_json(value: Value) -> Result<Self, ApiError> {
-        serde_json::from_value(value)
-            .map_err(|e| ApiError::bad_request("invalid_filter", format!("invalid filter: {e}")))
+        serde_json::from_value::<Self>(value).map_err(invalid_filter)?.without_expression()
+    }
+
+    fn without_expression(self) -> Result<Self, ApiError> {
+        match self.expression {
+            Some(_) => Err(invalid_filter("\"expression\" is only for validation rules and form visibility")),
+            None => Ok(self),
+        }
+    }
+
+    /// Условия правила проверки или видимости: у них бывает и `expression`.
+    pub fn conditions_from_json(value: Value) -> Result<Self, ApiError> {
+        let mut filter: Self = serde_json::from_value(value).map_err(invalid_filter)?;
+        if let Some(expression) = &filter.expression {
+            if filter.logic.is_some() {
+                return Err(invalid_filter("use either \"logic\" or \"expression\", not both"));
+            }
+            let tree = Tree::parse(expression, filter.conditions.len())
+                .map_err(|e| ApiError::bad_request("invalid_filter", format!("condition logic: {e}")))?;
+            filter.tree = Some(tree);
+        }
+        Ok(filter)
     }
 
     /// Условий нет: такой фильтр подходит любой записи.
@@ -160,19 +193,26 @@ impl Filter {
             })?;
             parts.push(format!("({})", condition.to_sql(&column, field, time_zone, binds)?));
         }
-        Ok(format!("({})", parts.join(self.glue())))
+        Ok(match &self.tree {
+            Some(tree) => tree.to_sql(&parts),
+            None => format!("({})", parts.join(self.glue())),
+        })
     }
 
     /// Отбирает ли фильтр записи с одной ссылкой (связанный список: `account_id eq …`) среди
     /// обязательных условий: `is_reference` — поле объекта, хранящее Id другой записи.
     pub fn by_reference(&self, is_reference: impl Fn(&str) -> bool) -> bool {
-        matches!(self.logic, Logic::And)
+        matches!(self.logic(), Logic::And)
             && self.conditions.iter().any(|c| c.op == "eq" && is_reference(&c.field))
     }
 
-    /// Чем соединены условия в SQL: ` AND ` или ` OR `.
+    fn logic(&self) -> Logic {
+        self.logic.unwrap_or_default()
+    }
+
+    /// Чем соединены условия в SQL: ` AND ` или ` OR ` (у фильтра без `expression`).
     pub fn glue(&self) -> &'static str {
-        match self.logic {
+        match self.logic() {
             Logic::And => " AND ",
             Logic::Or => " OR ",
         }

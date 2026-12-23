@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 
 import type { FieldMeta, ListFilter, NameMap } from '../api';
+import { addToLogic, keepInLogic, parseLogic, swapInLogic } from '../lib/conditionLogic';
 import {
   NO_FILTER,
   filterOperators,
@@ -51,6 +52,10 @@ const BLANK: Omit<FilterItem, 'id'> = { field: '', operator: '' };
 /**
  * Условия по полям записи: те же операции, что в фильтре списка. Условие,
  * которое ещё не дописано, наружу не уходит.
+ *
+ * Условия соединяются все сразу («и», «или») либо выражением по номерам строк; строки
+ * можно переставлять — номера в выражении меняются вместе с ними. Выражение с ошибкой
+ * уходит как есть: сохранить его не даст сервер.
  */
 export function ConditionsEditor({
   id,
@@ -67,6 +72,16 @@ export function ConditionsEditor({
     // Открытый без условий редактор сразу предлагает первое.
     return saved.items.length > 0 ? saved : { ...saved, items: [{ ...BLANK, id: 1 }] };
   });
+  const root = useRef<HTMLDivElement>(null);
+  /** Кнопка, которой после перестановки вернуть фокус: строку браузер вынимает и вставляет заново. */
+  const [moved, setMoved] = useState<{ id: FilterItem['id']; delta: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!moved) return;
+    const buttons = [...(root.current?.querySelectorAll<HTMLButtonElement>(`[data-move="${moved.id}"]`) ?? [])];
+    const [up, down] = buttons;
+    const [same, other] = moved.delta < 0 ? [up, down] : [down, up];
+    (same?.disabled ? other : same)?.focus();
+  }, [moved]);
   const [nextId, setNextId] = useState(model.items.length + 1);
   const candidates = fields.filter((f) => operatorsOf(f).length > 0);
 
@@ -78,16 +93,55 @@ export function ConditionsEditor({
   };
   const replace = (item: FilterItem, next: FilterItem) =>
     change({ ...model, items: model.items.map((i) => (i === item ? next : i)) });
+  const count = model.items.length;
+  const logicError = model.expression === undefined ? null : parseLogic(model.expression, count).error;
+  const move = (index: number, delta: number) => {
+    const items = [...model.items];
+    const [item] = items.splice(index, 1);
+    if (!item) return;
+    items.splice(index + delta, 0, item);
+    const { expression } = model;
+    change({
+      ...model,
+      items,
+      ...(expression === undefined ? {} : { expression: swapInLogic(expression, index + 1, index + 1 + delta) }),
+    });
+    setMoved({ id: item.id, delta });
+  };
+  const remove = (index: number) => {
+    const { expression, ...rest } = model;
+    const items = model.items.filter((_, i) => i !== index);
+    const kept = new Set(model.items.flatMap((_, i) => (i === index ? [] : [i + 1])));
+    // Без условий соединять нечего: следующее начнётся с обычного «все».
+    if (expression === undefined || items.length === 0) change({ ...rest, items });
+    else change({ ...rest, items, expression: keepInLogic(expression, count, kept) });
+  };
+  const add = () => {
+    const { expression } = model;
+    change({
+      ...model,
+      items: [...model.items, { ...BLANK, id: nextId }],
+      ...(expression === undefined ? {} : { expression: addToLogic(expression, count + 1) }),
+    });
+    setNextId((n) => n + 1);
+  };
+  const combine = (choice: string) => {
+    const { expression: _, ...rest } = model;
+    if (choice !== 'custom') return change({ ...rest, logicOperator: choice === 'or' ? 'or' : 'and' });
+    const glue = model.logicOperator === 'or' ? ' OR ' : ' AND ';
+    change({ ...rest, expression: model.items.map((_item, i) => i + 1).join(glue) });
+  };
   const unfinished = withNumbers(model, fields).items.some((item) => item.field === '' || toCondition(item) === null);
 
   return (
-    <div className="conditions">
+    <div className="conditions" ref={root}>
       {model.items.map((item, index) => {
         const field = candidates.find((f) => f.name === item.field);
         const operators = field ? operatorsOf(field) : [];
         const operator = operators.find((o) => o.op === item.operator);
         return (
-          <div className="condition-row" key={item.id}>
+          <div className="condition-row" key={item.id} role="group" aria-label={`Condition ${index + 1}`}>
+            <span className="condition-number">{index + 1}</span>
             <select
               aria-label="Field"
               value={field ? item.field : ''}
@@ -130,37 +184,68 @@ export function ConditionsEditor({
                 onChange={(next) => replace(item, { ...item, value: next })}
               />
             )}
-            <button
-              type="button"
-              aria-label={`Remove condition ${index + 1}`}
-              onClick={() => change({ ...model, items: model.items.filter((i) => i !== item) })}
-            >
+            {count > 1 && (
+              <>
+                <button
+                  type="button"
+                  data-move={item.id}
+                  aria-label={`Move condition ${index + 1} up`}
+                  disabled={index === 0}
+                  onClick={() => move(index, -1)}
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  data-move={item.id}
+                  aria-label={`Move condition ${index + 1} down`}
+                  disabled={index === count - 1}
+                  onClick={() => move(index, 1)}
+                >
+                  ↓
+                </button>
+              </>
+            )}
+            <button type="button" aria-label={`Remove condition ${index + 1}`} onClick={() => remove(index)}>
               ×
             </button>
           </div>
         );
       })}
       <div className="condition-row">
-        <button
-          type="button"
-          onClick={() => {
-            change({ ...model, items: [...model.items, { ...BLANK, id: nextId }] });
-            setNextId((n) => n + 1);
-          }}
-        >
+        <button type="button" onClick={add}>
           Add condition
         </button>
-        {model.items.length > 1 && (
+        {(count > 1 || model.expression !== undefined) && (
           <select
             aria-label="How the conditions combine"
-            value={model.logicOperator ?? 'and'}
-            onChange={(e) => change({ ...model, logicOperator: e.target.value === 'or' ? 'or' : 'and' })}
+            value={model.expression === undefined ? (model.logicOperator ?? 'and') : 'custom'}
+            onChange={(e) => combine(e.target.value)}
           >
             <option value="and">All conditions must be met</option>
             <option value="or">Any condition is enough</option>
+            <option value="custom">Custom logic</option>
           </select>
         )}
+        {model.expression !== undefined && (
+          <input
+            type="text"
+            className="condition-logic"
+            aria-label="Condition logic"
+            aria-invalid={logicError !== null}
+            aria-describedby={`${id}-logic-hint`}
+            value={model.expression}
+            onChange={(e) => change({ ...model, expression: e.target.value })}
+          />
+        )}
       </div>
+      {model.expression !== undefined && (
+        <p id={`${id}-logic-hint`} className={logicError === null ? 'hint' : 'hint warning'}>
+          {logicError === null
+            ? 'Numbers are the conditions above, joined with AND, OR, NOT and parentheses: 1 AND (2 OR 3).'
+            : `Condition logic: ${logicError}.`}
+        </p>
+      )}
       {model.items.length === 0 ? (
         <p className="hint">{emptyHint}</p>
       ) : (

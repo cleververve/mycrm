@@ -265,4 +265,24 @@ describe('visibility filters', () => {
       expect(matchesFilter({ logic: 'or', conditions: [condition, no] }, record, visible, CONTEXT)).toBe(false);
     }
   });
+
+  it('combines conditions by number', () => {
+    const conditions: FilterCondition[] = [
+      { field: 'note', op: 'eq', value: 'a' },
+      { field: 'count', op: 'gt', value: 1 },
+      { field: 'active', op: 'eq', value: true },
+    ];
+    const shown = (expression: string, record: Record<string, unknown>) =>
+      matchesFilter({ conditions, expression }, record, FIELDS, CONTEXT);
+    expect(shown('1 AND (2 OR 3)', { note: 'a', count: 0, active: true })).toBe(true);
+    expect(shown('1 AND (2 OR 3)', { note: 'b', count: 5, active: true })).toBe(false);
+    expect(shown('1 AND (2 OR 3)', { note: 'a' })).toBe(false);
+    // Пустое поле условию не удовлетворяет — NOT от него истинно, как на сервере.
+    expect(shown('NOT 2 AND 1 AND NOT 3', { note: 'a', count: null })).toBe(true);
+    // Непонятное выражение ничего не показывает.
+    expect(shown('1 AND 2 OR 3', { note: 'a', count: 5, active: true })).toBe(false);
+    // Поля нет: NOT его условия не выполнено тоже.
+    const gone: FilterCondition[] = [{ field: 'gone', op: 'empty' }];
+    expect(matchesFilter({ conditions: gone, expression: 'NOT 1' }, {}, FIELDS, CONTEXT)).toBe(false);
+  });
 });

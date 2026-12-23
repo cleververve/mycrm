@@ -188,6 +188,12 @@ description: Куда и как встраивать новую функцию m
 - Числа и даты уходят в SQL текстом и приводятся (`$n::text::numeric`, `::date`) только при выполнении.
   Сохраняемое условие, которое потом выполняется при каждой записи, проверять `Filter::check_values` при
   сохранении — иначе одно негодное значение ломает все сохранения объекта (найдено ревью MC-6).
+- Логика по номерам `expression` (MC-27, `docs/validation-rules.md`) — только у правил и видимости:
+  `Filter::conditions_from_json`; `from_json`/`parse` (списки, представления, `db.query`) её отвергают. Разбор —
+  `condition_logic.rs` и `web/src/lib/conditionLogic.ts`, примеры общие — `tests/condition_logic.json`: менять
+  все три вместе. Убираешь условие из `conditions` — убери его номер и из `expression` (SQL —
+  `crm.filter_without`, 0040; клиент — `keepInLogic`; скрытое от роли — `Tree::without_unknown`).
+  Сравнивать такие условия — `conditionsKey` (порядок важен), а не `filterKey`.
 - Особые условия правил — `Filter::to_rule_sql` + `Saving` (`changed`/`unchanged`, `$record` new/existing).
 - Поля связанной записи — `Source::connect` + `from_sql()`; системный доступ — `run.system_access(conn)`.
 - Часовой пояс: клиент шлёт `X-Time-Zone` с каждым запросом (`web/src/api.ts`), сервер — экстрактор
@@ -291,7 +297,7 @@ description: Куда и как встраивать новую функцию m
   одного Postgres дают ложные падения (имя тестовой базы sqlx зависит только от имени теста). Второму
   прогону (ревьюер с мутациями рядом с исполнителем) — свой Postgres: `docker run -d --name <имя> -e
   POSTGRES_USER=mycrm -e POSTGRES_PASSWORD=mycrm -e POSTGRES_DB=mycrm -p 127.0.0.1:5433:5432
-  postgres:16-alpine`, `DATABASE_URL=postgres://mycrm:mycrm@127.0.0.1:5433/mycrm`, в конце `docker rm -f <имя>`.
+  postgres:16-alpine -c fsync=off -c jit=off` (с JIT `related_lists_test` идёт 61 с вместо 1,6 — MC-28), `DATABASE_URL=postgres://mycrm:mycrm@127.0.0.1:5433/mycrm`, в конце `docker rm -f <имя>`.
 - Копия дерева для мутантов и зондов (ревьюер, фиксер): брать вместе с корневым `.cargo/config.toml`
   (`RUST_MIN_STACK` — без него тесты глубины триггеров падают переполнением стека в debug) и со СВОИМ
   `CARGO_TARGET_DIR` (почему — `sdd-model-economy/toolchain-gotchas.md`, «Один `CARGO_TARGET_DIR` на два пути»;

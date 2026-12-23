@@ -6231,6 +6231,103 @@ async fn validation_rules_count_days_in_the_client_time_zone(db: PgPool) {
     assert_eq!(row_error(&answer["results"][0]), ("validation_failed", "made"));
 }
 
+/// Логика по номерам (MC-27): скобки, `NOT`, условия о сохраняемой записи, отказы.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn validation_rules_combine_conditions_by_number(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let rules = "objects/gizmo/rules";
+    let conditions = json!([{ "field": "name", "op": "eq", "value": "Bad" },
+                            { "field": "qty", "op": "gt", "value": 10 },
+                            { "field": "price", "op": "gt", "value": 5 }]);
+    let body = |condition: Value| Some(json!({ "label": "R", "message": "No", "condition": condition }));
+    let condition = json!({ "conditions": conditions, "expression": "1 AND (2 OR 3)" });
+    let created = u.ok("root", "POST", rules, body(condition.clone())).await;
+    assert_eq!(created["condition"], condition);
+    let path = format!("{rules}/{}", created["id"].as_str().unwrap());
+    let saves = async |values: Value| {
+        let (status, answer) = u.call("root", "POST", "records/gizmo", Some(values)).await;
+        if status != StatusCode::CREATED && status != StatusCode::OK {
+            assert_eq!(rule_errors(&answer), ["No"]);
+            return false;
+        }
+        true
+    };
+    assert!(!saves(json!({ "name": "Bad", "qty": 11 })).await);
+    assert!(!saves(json!({ "name": "Bad", "price": 6 })).await);
+    assert!(saves(json!({ "name": "Bad", "qty": 1 })).await);
+    assert!(saves(json!({ "name": "Good", "qty": 11, "price": 6 })).await);
+
+    // NOT от условия по пустому полю истинно: условие не выполнено.
+    u.ok("root", "PUT", &path, body(json!({ "conditions": conditions, "expression": "not (2 or 3) and 1" }))).await;
+    assert!(!saves(json!({ "name": "Bad" })).await);
+    assert!(saves(json!({ "name": "Bad", "qty": 11 })).await);
+    assert!(saves(json!({ "name": "Good" })).await);
+
+    // Условия о самой записи: «создаётся или меняется количество».
+    let saving = json!([{ "field": "$record", "op": "new" }, { "field": "qty", "op": "changed" },
+                        { "field": "name", "op": "eq", "value": "Bad" }]);
+    u.ok("root", "PUT", &path, body(json!({ "conditions": saving, "expression": "(1 OR 2) AND 3" }))).await;
+    assert!(!saves(json!({ "name": "Bad" })).await);
+    let good = u.create("root", "gizmo", json!({ "name": "Good" })).await;
+    let record = format!("records/gizmo/{good}");
+    u.ok("root", "PATCH", &record, Some(json!({ "name": "Bad" }))).await;
+    let (_, answer) = u.call("root", "PATCH", &record, Some(json!({ "qty": 2 }))).await;
+    assert_eq!(rule_errors(&answer), ["No"]);
+
+    for (condition, text) in [
+        (json!({ "conditions": conditions, "expression": "1 AND 2 OR 3" }), "parentheses"),
+        (json!({ "conditions": conditions, "expression": "1 AND 2" }), "condition 3 is not used"),
+        (json!({ "conditions": conditions, "expression": "1 AND 2 AND 3 AND 4" }), "no condition 4"),
+        (json!({ "conditions": conditions, "expression": "1 AND 2 AND 3", "logic": "or" }), "not both"),
+        (json!({ "conditions": [], "expression": "1" }), "no condition 1"),
+    ] {
+        let (_, answer) = u.call("root", "PUT", &path, body(condition)).await;
+        assert_eq!(error_code(&answer), "invalid_filter", "{answer}");
+        assert!(answer["error"]["message"].as_str().unwrap().contains(text), "{answer}");
+    }
+
+    // Фильтр списка, сохранённое представление и db.query выражения не принимают.
+    let filter = json!({ "conditions": conditions, "expression": "1 AND (2 OR 3)" });
+    let view = json!({ "label": "V", "filter": filter });
+    u.refused("root", "POST", "objects/gizmo/views", Some(view), "invalid_filter").await;
+    let param = format!("filter={}", percent_encode(&filter.to_string()));
+    u.refused("root", "GET", &format!("records/gizmo?{param}"), None, "invalid_filter").await;
+}
+
+/// Логика по номерам в видимости на форме: проверка при сохранении и форма того, от кого
+/// скрыто поле условия.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn visibility_by_expression_hides_unknown_conditions(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
+    let industry = json!({ "field": "industry", "op": "eq", "value": "Banking" });
+    let phone = json!({ "field": "phone", "op": "not_empty" });
+    let name = json!({ "field": "name", "op": "eq", "value": "Acme" });
+    let conditions = json!([industry, phone, name]);
+    let path = "objects/account/layout";
+    let form = |expressions: &[&str]| {
+        let sections: Vec<Value> = expressions.iter().map(|e| json!({ "type": "section", "label": e, "fields": [],
+            "visibility": { "conditions": conditions, "expression": e } })).collect();
+        one_column(json!(sections))
+    };
+    u.refused("root", "PUT", path, form(&["1 AND 2 OR 3"]), "invalid_filter").await;
+    let all = ["1 AND (2 OR 3)", "2 AND (1 OR 3)", "(1 AND 2) OR 3", "NOT 1 AND 2 AND 3", "NOT (1 AND 2) AND 3",
+               "NOT (1 OR 2) OR 3"];
+    let saved = u.ok("root", "PUT", path, form(&all)).await;
+    assert_eq!(u.ok("root", "GET", path, None).await["layout"]["page"], saved["layout"]["page"]);
+    let seen = u.ok("dana", "GET", path, None).await;
+    let left: Vec<(&str, &Value)> = seen["layout"]["page"]["regions"]["main"].as_array().unwrap().iter()
+        .map(|s| (s["label"].as_str().unwrap(), &s["visibility"])).collect();
+    assert_eq!(left, [
+        ("2 AND (1 OR 3)", &json!({ "conditions": [phone, name], "expression": "1 AND 2" })),
+        ("(1 AND 2) OR 3", &json!({ "conditions": [name], "expression": "1" })),
+        ("NOT (1 AND 2) AND 3", &json!({ "conditions": [phone, name], "expression": "NOT 1 AND 2" })),
+        ("NOT (1 OR 2) OR 3", &json!({ "conditions": [name], "expression": "1" })),
+    ]);
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn validation_rules_see_what_changed(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;

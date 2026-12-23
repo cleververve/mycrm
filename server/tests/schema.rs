@@ -39,6 +39,7 @@ sql_tests!(
     access_test,
     account_contact_test,
     fields_test,
+    condition_logic_test,
     formula_fields_test,
     lead_conversion_test,
     list_views_test,

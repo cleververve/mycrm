@@ -519,6 +519,11 @@ export interface ListFilter {
   /** По умолчанию `and`. */
   logic?: 'and' | 'or';
   conditions: FilterCondition[];
+  /**
+   * Вместо `logic` — выражение по номерам условий: `1 AND (2 OR 3)`. Бывает у правил
+   * проверки и условий видимости, у фильтра списка — нет (`lib/conditionLogic.ts`).
+   */
+  expression?: string;
 }
 
 /** Определение сохранённого представления списка. */

@@ -73,7 +73,7 @@ async fn active_rules(conn: &mut PgConnection, run: &mut Run, obj: &ObjectMeta) 
     .await?;
     let mut rules = Vec::with_capacity(rows.len());
     for (label, condition, message, error_field) in rows {
-        let condition = Filter::from_json(condition).map_err(|e| blame(&label, e))?;
+        let condition = Filter::conditions_from_json(condition).map_err(|e| blame(&label, e))?;
         rules.push(Rule { label, condition, message, error_field });
     }
     let rules = Arc::new(rules);
@@ -268,7 +268,7 @@ impl RuleBody {
             return Err(invalid("the error message must have 1 to 255 characters", "message"));
         }
         // Негодное условие обнаружится сейчас, а не при каждом сохранении записи.
-        let condition = Filter::from_json(self.condition.clone())?;
+        let condition = Filter::conditions_from_json(self.condition.clone())?;
         if condition.is_empty() {
             return Err(invalid("add at least one condition", "condition"));
         }

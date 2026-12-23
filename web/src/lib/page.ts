@@ -30,7 +30,7 @@ import type {
   TabContentBlock,
   TabsBlock,
 } from '../api';
-import { filterKey, filterRecordIds } from './filters';
+import { conditionsKey, filterRecordIds } from './filters';
 import { HISTORY_TITLE, newHistoryBlock, storedHistory, tracksHistory } from './history';
 import { defaultLayout, shownSection, type ShownSection } from './layouts';
 import { listKey, standardLists, storedList } from './relatedLists';
@@ -951,7 +951,7 @@ export function savedPage(page: RecordPageLayout): RecordPageLayout {
 function pageKey(page: RecordPageLayout): string {
   const saved = savedPage(page);
   return JSON.stringify(saved, (key, value: unknown) =>
-    key === 'visibility' && value !== null ? filterKey(value as ListFilter) : value,
+    key === 'visibility' && value !== null ? conditionsKey(value as ListFilter) : value,
   );
 }
 

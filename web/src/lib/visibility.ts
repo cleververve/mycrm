@@ -7,6 +7,7 @@
 // в часовом поясе пользователя.
 
 import type { FieldMeta, FilterCondition, ListFilter } from '../api';
+import { evaluateLogic, parseLogic } from './conditionLogic';
 import { localDay, periodBounds } from './periods';
 
 export interface VisibilityContext {
@@ -163,6 +164,18 @@ export function matchesFilter(
   context: VisibilityContext,
 ): boolean {
   if (!filter || filter.conditions.length === 0) return true;
+  if (filter.expression !== undefined) {
+    const { tree } = parseLogic(filter.expression, filter.conditions.length);
+    if (!tree) return false;
+    return (
+      evaluateLogic(tree, (number) => {
+        const condition = filter.conditions[number - 1];
+        const field = fields.find((f) => f.name === condition?.field);
+        // Поля нет — исход неизвестен: иначе NOT показал бы то, что показывать не решали.
+        return condition && field ? matchesCondition(condition, field, record[condition.field], context) : null;
+      }) === true
+    );
+  }
   const test = (condition: FilterCondition) => {
     const field = fields.find((f) => f.name === condition.field);
     return field !== undefined && matchesCondition(condition, field, record[condition.field], context);
