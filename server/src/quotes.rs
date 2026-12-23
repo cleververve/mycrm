@@ -39,6 +39,8 @@ pub const LINE_OBJECT: &str = "quote_line";
 const MAX_LINES: usize = 1000;
 /// Знаков у цены за единицу (`quote_line.unit_price`): округляется хранимая цена, но не сумма.
 const PRICE_PLACES: u32 = 6;
+/// Прайсовая цена в объяснении.
+const LIST_PRICE: &str = "List price";
 /// Поля строки, от которых цена зависит всегда; к ним — те, что читают правила цены
 /// ([`price_rules::Active::line_fields`]). Правка остальных цену не трогает.
 const PRICED_BY: [&str; 7] =
@@ -83,6 +85,7 @@ struct Line {
     /// Меняет ли черновик то, от чего зависят цены квоты.
     touched: bool,
     list_price: Option<String>,
+    contracted_price: Option<String>,
     quantity: Option<String>,
     /// Сколько периодов оплачивает строка: у срока датами — с долей.
     periods: Option<String>,
@@ -155,7 +158,7 @@ pub async fn price_lines(
     lines.retain(|l| l.quote_id.as_ref().is_none_or(|quote| touched.contains(quote)));
     let known: Vec<&str> = drafts.iter().filter_map(|d| d.id).collect();
     let quotes: Vec<String> = touched.into_iter().collect();
-    lines.extend(stored_lines(conn, &quotes, &known).await?);
+    lines.extend(stored_lines(conn, &quotes, &known, &[]).await?);
 
     let found = calculate_lines(conn, run, &rules, &lines).await?;
     // Ошибка соседней строки не даёт сохранить и ту, что её вызвала.
@@ -197,16 +200,16 @@ async fn draft_lines(
     let sql = format!(
         "SELECT (x.item ->> 'n')::int AS n, t.id::text, t.name, r.quote_id::text,
                 (s.id IS NULL AND ($2 OR c.fresh OR {} IS DISTINCT FROM {})) AS touched,
-                l.list_price::text, r.quantity::text,
+                l.list_price::text, l.contracted_price::text, r.quantity::text,
                 crm.line_periods(e.selling_model, e.billing_period, c.term, r.start_date, c.end_date)::text AS periods,
                 r.discount_percent::text, r.discount_amount::text,
                 CASE WHEN s.id IS NOT NULL THEN jsonb_build_object(
-                    'list_price', s.list_price::text, 'unit_price', s.unit_price::text,
+                    'list_price', s.list_price::text, 'contracted_price', s.contracted_price::text, 'unit_price', s.unit_price::text,
                     'total_price', s.total_price::text, 'steps', coalesce(p.steps, '[]')) END AS ready,
                 t.unit_price::text, t.total_price::text, NULL::jsonb AS steps,
                 (coalesce(to_jsonb(t), '{{}}') || (x.item -> 'values') || jsonb_build_object(
                     'product_id', e.product_id, 'selling_model', e.selling_model, 'billing_period', e.billing_period,
-                    'term', c.term, 'end_date', c.end_date, 'list_price', l.list_price))::text AS record
+                    'term', c.term, 'end_date', c.end_date, 'list_price', l.list_price, 'contracted_price', l.contracted_price))::text AS record
            FROM jsonb_array_elements($1::jsonb) AS x (item)
            LEFT JOIN crm.quote_line t ON t.id = x.item ->> 'id'
           CROSS JOIN LATERAL jsonb_populate_record(t, x.item -> 'values') r
@@ -226,12 +229,16 @@ async fn draft_lines(
                                               r.start_date, k.end_date)
            LEFT JOIN crm.quote_line_pricing p ON p.line_id = s.id
            LEFT JOIN crm.quote_line o ON o.id = x.item ->> 'copy_of' AND o.pricebook_entry_id = e.id
+           LEFT JOIN crm.quote q ON q.id = r.quote_id
           CROSS JOIN LATERAL (
                 SELECT coalesce(o.list_price,
                                 -- Снятую с продажи цену строка сохраняет, что бы в ней ни правили.
                                 CASE WHEN NOT c.fresh OR (t.pricebook_entry_id = e.id AND NOT crm.is_on_sale(e))
                                      THEN t.list_price END,
-                                e.unit_price)) AS l (list_price)
+                                e.unit_price),
+                       CASE WHEN o.id IS NOT NULL THEN o.contracted_price
+                            WHEN c.fresh THEN crm.contracted_price_of(q.account_id, q.currency, e.product_id, e.selling_model, e.billing_period)
+                            ELSE t.contracted_price END) AS l (list_price, contracted_price)
           ORDER BY 1",
         row("r"),
         row("t"),
@@ -253,19 +260,34 @@ async fn draft_lines(
 }
 
 /// Строки квот из базы, кроме названных.
-async fn stored_lines(conn: &mut PgConnection, quotes: &[String], except: &[&str]) -> Result<Vec<Line>, ApiError> {
+///
+/// `moved` — квоты, у которых сменился клиент: цена прежнего строкам уже не положена.
+async fn stored_lines(
+    conn: &mut PgConnection,
+    quotes: &[String],
+    except: &[&str],
+    moved: &[String],
+) -> Result<Vec<Line>, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT 0 AS n, t.id::text, t.name, t.quote_id::text, false AS touched, t.list_price::text,
+        "SELECT 0 AS n, t.id::text, t.name, t.quote_id::text, false AS touched, t.list_price::text, c.contracted_price::text,
                 t.quantity::text,
                 crm.line_periods(t.selling_model, t.billing_period, t.term, t.start_date, t.end_date)::text AS periods,
                 t.discount_percent::text, t.discount_amount::text, NULL::jsonb AS ready,
-                t.unit_price::text, t.total_price::text, p.steps, to_jsonb(t)::text AS record
-           FROM crm.quote_line t LEFT JOIN crm.quote_line_pricing p ON p.line_id = t.id
+                t.unit_price::text, t.total_price::text, p.steps,
+                (to_jsonb(t) || jsonb_build_object('contracted_price', c.contracted_price))::text AS record
+           FROM crm.quote_line t
+           JOIN crm.quote q ON q.id = t.quote_id
+           LEFT JOIN crm.quote_line_pricing p ON p.line_id = t.id
+          CROSS JOIN LATERAL (
+                SELECT CASE WHEN t.quote_id = ANY ($3)
+                            THEN crm.contracted_price_of(q.account_id, q.currency, t.product_id, t.selling_model, t.billing_period)
+                            ELSE t.contracted_price END) AS c (contracted_price)
           WHERE t.quote_id = ANY ($1) AND NOT t.is_deleted AND t.id <> ALL ($2)
           ORDER BY t.quote_id, t.sort_order, t.id",
     )
     .bind(quotes)
     .bind(except)
+    .bind(moved)
     .fetch_all(conn)
     .await?)
 }
@@ -370,7 +392,12 @@ impl Line {
             }
             match &part.action {
                 StepAction::Price(sources) => {
-                    if let Some((label, found)) = sources.iter().find_map(|source| self.starting(*source, list)) {
+                    let starting = sources.iter().find_map(|source| self.starting(*source, list).transpose()).transpose()?;
+                    if let Some((label, found)) = starting {
+                        // Прайс виден и тогда, когда считают не от него.
+                        if steps.is_empty() && label != LIST_PRICE {
+                            steps.push(step(LIST_PRICE, None, list));
+                        }
                         steps.push(step(label, (!steps.is_empty()).then_some(price), found));
                         price = found;
                     }
@@ -408,17 +435,18 @@ impl Line {
         let unit_price = price.round_dp_with_strategy(PRICE_PLACES, RoundingStrategy::MidpointAwayFromZero);
         // Числа — текстом: JSON-число потеряло бы знаки после пятнадцатого.
         let columns = json!({
-            "list_price": list.to_string(), "unit_price": unit_price.to_string(), "total_price": total.to_string(),
+            "list_price": list.to_string(), "contracted_price": self.contracted_price, "unit_price": unit_price.to_string(), "total_price": total.to_string(),
         });
         let Value::Object(columns) = columns else { return Ok(None) };
         Ok(Some(LinePrice { columns, steps: Value::Array(steps), touched: None }))
     }
 
     /// Исходная цена и её название в объяснении; `None` — в этом источнике цены для строки нет.
-    fn starting(&self, source: PriceSource, list: Decimal) -> Option<(&'static str, Decimal)> {
-        match source {
-            PriceSource::List => Some(("List price", list)),
-        }
+    fn starting(&self, source: PriceSource, list: Decimal) -> Result<Option<(&'static str, Decimal)>, ApiError> {
+        Ok(match source {
+            PriceSource::List => Some((LIST_PRICE, list)),
+            PriceSource::Contracted => number(&self.contracted_price)?.map(|price| ("Contracted price", price)),
+        })
     }
 
     /// Цена после ручной скидки; `None` — скидки нет.
@@ -452,6 +480,11 @@ impl Line {
         Ok(Some(priced.unit_price))
     }
 
+    /// Записано ли при той же цене другое её объяснение.
+    fn outdated(&self, price: &LinePrice) -> bool {
+        self.steps.as_ref() != Some(&price.steps)
+    }
+
     /// Отличается ли посчитанная цена от той, что в базе.
     fn differs(&self, price: &LinePrice) -> Result<bool, ApiError> {
         for (column, stored) in [("unit_price", &self.unit_price), ("total_price", &self.total_price)] {
@@ -472,11 +505,12 @@ impl Line {
 /// не спросили, поэтому их спрашивают здесь, и правку, от которой сменилась бы замороженная цена, отвергают.
 /// Другое объяснение той же цены — не повод для отказа: у замороженной строки оно просто остаётся прежним.
 ///
-/// Ответ — отказы по Id квоты.
+/// `moved` — те из квот, у которых сменился клиент. Ответ — отказы по Id квоты.
 pub async fn settle(
     conn: &mut PgConnection,
     run: &mut Run,
     quotes: &[String],
+    moved: &[String],
     frozen: bool,
 ) -> Result<HashMap<String, ApiError>, ApiError> {
     let mut refused = HashMap::new();
@@ -484,14 +518,14 @@ pub async fn settle(
         return Ok(refused);
     }
     let rules = price_rules::active(conn, run).await?;
-    let lines = stored_lines(conn, quotes, &[]).await?;
+    let lines = stored_lines(conn, quotes, &[], moved).await?;
     let found = calculate_lines(conn, run, &rules, &lines).await?;
     // Строка, её новая цена и отличается ли она от прежней или только объяснена иначе.
     let mut changed: Vec<(&Line, LinePrice, bool)> = Vec::new();
     for (line, price) in lines.iter().zip(found) {
         let differs = match price {
             Ok(Some(price)) => line.differs(&price).map(|differs| {
-                (differs || line.steps.as_ref() != Some(&price.steps)).then_some((price, differs))
+                (differs || line.outdated(&price)).then_some((price, differs))
             }),
             Ok(None) => Ok(None),
             Err(error) => Err(error),
@@ -545,25 +579,30 @@ pub async fn settle(
     Ok(refused)
 }
 
-/// Квоты, в шапке которых сменилось то, что читают правила цены: `olds` — записи до правки.
-pub async fn repriced_headers(conn: &mut PgConnection, run: &mut Run, olds: &[&Value]) -> Result<Vec<String>, ApiError> {
-    let rules = price_rules::active(conn, run).await?;
-    if rules.quote_fields.is_empty() || olds.is_empty() {
+/// Квоты, в шапке которых сменилось то, от чего зависят цены, — клиент или поля, которые читают правила; вторым —
+/// сменился ли клиент. `olds` — записи до правки.
+pub async fn repriced_headers(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    olds: &[&Value],
+) -> Result<Vec<(String, bool)>, ApiError> {
+    if olds.is_empty() {
         return Ok(Vec::new());
     }
+    let rules = price_rules::active(conn, run).await?;
     let row = |alias: &str| {
         let columns: Vec<String> = rules.quote_fields.iter().map(|f| format!("{alias}.{}", quote_ident(f))).collect();
         format!("ROW({})", columns.join(", "))
     };
     let sql = format!(
-        "SELECT t.id::text FROM jsonb_array_elements($1::jsonb) AS x (item)
+        "SELECT t.id::text, t.account_id IS DISTINCT FROM o.account_id FROM jsonb_array_elements($1::jsonb) AS x (item)
            JOIN crm.quote t ON t.id = x.item ->> 'id'
           CROSS JOIN LATERAL jsonb_populate_record(NULL::crm.quote, x.item) o
-          WHERE {} IS DISTINCT FROM {}",
+          WHERE t.account_id IS DISTINCT FROM o.account_id OR {} IS DISTINCT FROM {}",
         row("t"),
         row("o")
     );
-    Ok(sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(json!(olds)).fetch_all(conn).await?)
+    Ok(sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(json!(olds)).fetch_all(conn).await?)
 }
 
 /// Цена строки, как её посчитала бы правка квоты, — ничего не записывая.
@@ -576,7 +615,7 @@ pub struct Quoted {
 /// Цены всех строк этих квот по правилам, действующим в `run`.
 pub async fn quoted(conn: &mut PgConnection, run: &mut Run, quotes: &[String]) -> Result<Vec<Quoted>, ApiError> {
     let rules = price_rules::active(conn, run).await?;
-    let lines = stored_lines(conn, quotes, &[]).await?;
+    let lines = stored_lines(conn, quotes, &[], &[]).await?;
     let found = calculate_lines(conn, run, &rules, &lines).await?;
     let ids = lines.into_iter().map(|line| (line.quote_id.unwrap_or_default(), line.id.unwrap_or_default()));
     Ok(ids.zip(found).map(|((quote_id, line_id), price)| Quoted { quote_id, line_id, price }).collect())
@@ -833,7 +872,7 @@ async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta
     let header: Option<Value> =
         sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(&mut *conn).await?;
     // Шаги показывают прайсовую цену и скидку: кому закрыто хоть одно из этих полей, тому закрыты и они.
-    let open = !["list_price", "unit_price", "discount_percent", "discount_amount"]
+    let open = !["list_price", "contracted_price", "unit_price", "discount_percent", "discount_amount"]
         .iter()
         .any(|field| access.field_hidden(LINE_OBJECT, field));
     let sql = format!(

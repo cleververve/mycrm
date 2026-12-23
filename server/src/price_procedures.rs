@@ -61,6 +61,8 @@ pub enum Action {
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum PriceSource {
+    /// Цена клиента.
+    Contracted,
     /// Прайс-лист.
     List,
 }

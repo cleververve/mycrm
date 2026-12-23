@@ -377,7 +377,7 @@ pub async fn undelete_record(
         && let Some(quote) = record["quote_id"].as_str()
     {
         // Вернувшаяся строка снова в счёт порогов — и у неё, и у остальных.
-        let refused = quotes::settle(conn, run, &[quote.to_string()], false).await?;
+        let refused = quotes::settle(conn, run, &[quote.to_string()], &[], false).await?;
         if let Some(error) = refused.into_values().next() {
             return Err(access.without_hidden_fields(&obj.name, error));
         }

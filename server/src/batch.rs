@@ -767,10 +767,13 @@ impl Attempt<'_, '_> {
         saved: &[(Item, String)],
     ) -> Result<HashMap<String, ApiError>, ApiError> {
         let header = obj.name == quotes::QUOTE_OBJECT;
-        let mut touched = match event {
+        let mut moved = Vec::new();
+        let mut touched: Vec<String> = match event {
             Event::Update if header => {
                 let olds: Vec<&Value> = saved.iter().filter_map(|(item, _)| item.current.as_ref()).collect();
-                quotes::repriced_headers(conn, run, &olds).await?
+                let changed = quotes::repriced_headers(conn, run, &olds).await?;
+                moved.extend(changed.iter().filter(|(_, moved)| *moved).map(|(id, _)| id.clone()));
+                changed.into_iter().map(|(id, _)| id).collect()
             }
             Event::Delete if obj.name == quotes::LINE_OBJECT => {
                 saved.iter().filter_map(|(item, id)| quote_of(obj, item, id)).collect()
@@ -779,7 +782,7 @@ impl Attempt<'_, '_> {
         };
         touched.sort();
         touched.dedup();
-        quotes::settle(conn, run, &touched, header).await
+        quotes::settle(conn, run, &touched, &moved, header).await
     }
 
     /// Ставит строкам квоты цену: после триггеров, которые могли изменить количество или скидку, и до

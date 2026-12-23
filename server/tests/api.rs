@@ -15871,6 +15871,56 @@ async fn a_procedure_holds_its_fields_and_rights(db: PgPool) {
     u.refused("eve", "DELETE", &format!("price-procedures/{id}"), None, "forbidden").await;
 }
 
+/// Цена клиента идёт раньше прайса, пока действует, — его клиенту, модели и валюте; смена клиента в шапке её меняет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_contracted_price_goes_before_the_price_book(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let other = u.create("root", "account", json!({ "name": "Other" })).await;
+    let product = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.seat), None).await["product_id"].clone();
+    let contract = |extra: Value| {
+        let mut body = json!({ "account_id": acme, "product_id": product, "selling_model": "Term", "billing_period": "Year",
+            "currency": "EUR", "unit_price": 700 });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    };
+    u.create("root", "contracted_price", contract(json!({ "valid_to": "2020-12-31", "unit_price": 1 }))).await;
+    u.create("root", "contracted_price", contract(json!({ "billing_period": "Month", "unit_price": 2 }))).await;
+    u.create("root", "contracted_price", contract(json!({ "currency": "USD", "unit_price": 3 }))).await;
+    let price = u.create("root", "contracted_price", contract(json!({ "valid_from": "2021-01-01" }))).await;
+    u.refused("root", "POST", "records/contracted_price", Some(contract(json!({ "unit_price": 4 }))), "validation_failed").await;
+    let volume = json!({ "base": "list", "value": { "kind": "number", "value": 10 } });
+    add_price_rule(&u, "Of list", volume).await;
+
+    let quote = new_quote(&u, &s.deal, true).await;
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "account_id": acme }))).await;
+    let lines = json!([{ "pricebook_entry_id": s.seat, "quantity": 2 }, { "pricebook_entry_id": s.setup, "quantity": 1 }]);
+    let path = format!("quotes/{quote}/calculate");
+    let answer = u.ok("root", "POST", &path, Some(json!({ "lines": lines }))).await;
+    assert_eq!(prices(&answer), ["2.0 x 600.0 = 1200.0", "1.0 x 45.0 = 45.0"]);
+    assert_eq!(step_labels(&answer, 0), ["List price", "Contracted price", "Of list"]);
+    assert_eq!(step_labels(&answer, 1), ["List price", "Of list"]);
+    assert_eq!((&answer["lines"][0]["list_price"], &answer["lines"][0]["contracted_price"]), (&json!(1000.0), &json!(700.0)));
+    // Новая договорённость сама квоту не меняет, а смена клиента — меняет.
+    u.ok("root", "PATCH", &format!("records/contracted_price/{price}"), Some(json!({ "unit_price": 800 }))).await;
+    let line = answer["lines"][1]["id"].as_str().unwrap();
+    let edited = u.ok("root", "POST", &path, Some(json!({ "lines": [{ "id": line, "quantity": 2 }] }))).await;
+    assert_eq!(prices(&edited), ["2.0 x 600.0 = 1200.0", "2.0 x 45.0 = 90.0"]);
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let copied = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+    assert_eq!((prices(&copied), &copied["lines"][0]["contracted_price"]), (prices(&edited), &json!(700.0)));
+    let moved = u.ok("root", "POST", &path, Some(json!({ "quote": { "account_id": other } }))).await;
+    assert_eq!(prices(&moved), ["2.0 x 900.0 = 1800.0", "2.0 x 45.0 = 90.0"]);
+    assert_eq!(moved["lines"][0]["contracted_price"], Value::Null);
+    let back = u.ok("root", "POST", &path, Some(json!({ "quote": { "account_id": acme } }))).await;
+    assert_eq!(prices(&back), ["2.0 x 700.0 = 1400.0", "2.0 x 45.0 = 90.0"]);
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Sent" }))).await;
+    // Отправленной квоте клиента, а с ним и цену, не сменить.
+    let (_, refusal) = u.call("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "account_id": other }))).await;
+    assert_eq!(error_code(&refusal), "validation_failed", "{refusal}");
+}
+
 /// Примерка процедуры: цены квоты до и после, в базе — ничего.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_procedure_is_tried_on_quotes(db: PgPool) {
