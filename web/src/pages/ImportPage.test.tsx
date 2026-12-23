@@ -6,7 +6,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { FieldMeta, FieldType, ObjectDescribe } from '../api';
+import { ApiError, type FieldMeta, type FieldType, type ObjectDescribe } from '../api';
 import { ImportPage } from './ImportPage';
 
 const mocks = vi.hoisted(() => ({ describe: vi.fn(), importRecords: vi.fn() }));
@@ -166,6 +166,33 @@ describe('ImportPage: a key the role can only read, with a file', () => {
     await chooseCsv(CSV);
     expect(column('Ext Id').value).toBe('external_id');
   });
+});
+
+describe('ImportPage: a batch that collides with another save', () => {
+  const collision = () => new ApiError(409, 'conflict', 'the save collided with another one; try again', null);
+  /** Две пачки: в пачке 200 строк. */
+  const rows = Array.from({ length: 201 }, (_, n) => `N${n}`);
+  const saved = (body: { rows: unknown[] }) => Promise.resolve({ results: body.rows.map((_, n) => ({ id: `C${n}`, action: 'created' })) });
+
+  it('is sent again, and refused alone when it keeps colliding', async () => {
+    await openWizard();
+    await chooseCsv(`Name\n${rows.join('\n')}\n`);
+    // Первая столкнулась раз и прошла.
+    mocks.importRecords.mockReset().mockRejectedValueOnce(collision()).mockImplementation((_, body) => saved(body));
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    await waitFor(() => expect(mocks.importRecords).toHaveBeenCalledTimes(3), { timeout: 4000 });
+    expect(mocks.importRecords.mock.calls.map(([, body]) => body.rows.length)).toEqual([200, 200, 1]);
+    cleanup();
+
+    await openWizard();
+    await chooseCsv(`Name\n${rows.join('\n')}\n`);
+    mocks.importRecords.mockReset().mockImplementation((_, body) => (body.rows.length === 200 ? Promise.reject(collision()) : saved(body)));
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    expect((await screen.findAllByText(/^Not imported: the save collided/, {}, { timeout: 4000 })).length).toBeGreaterThan(1);
+    // Три попытки — и дальше по файлу; импорт не остановлен.
+    await waitFor(() => expect(mocks.importRecords.mock.calls.map(([, body]) => body.rows.length)).toEqual([200, 200, 200, 1]));
+    expect(screen.queryByText(/The import stopped/)).toBeNull();
+  }, 15_000);
 });
 
 describe('ImportPage: a field the roles open in existing records only', () => {
