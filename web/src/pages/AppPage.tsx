@@ -258,9 +258,11 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
                 </button>
               </div>
             ) : (
-              <button type="button" className="danger" onClick={() => setConfirmingDelete(true)}>
+              <div className="form-actions">
+              <button type="button" onClick={() => setConfirmingDelete(true)}>
                 Delete the app…
               </button>
+            </div>
             )}
         </section>
       )}

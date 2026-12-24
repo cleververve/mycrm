@@ -178,6 +178,11 @@ code {
   margin-bottom: 12px;
 }
 
+/* Список ролей раскрывается за край карточки. */
+.price-rules.app-page .card {
+  overflow: visible;
+}
+
 .app-page #app-add {
   max-width: 340px;
 }

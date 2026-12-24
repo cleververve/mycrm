@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { StrictMode } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -35,12 +36,12 @@ const setup = (app: AppInfo, extra: Partial<AppSetup> = {}): AppSetup => ({
 });
 const me = (extra = {}) => ({ id: 'U1', name: 'Ann', username: 'ann', is_admin: false, manages_pricing: false, ...extra });
 
-const open = (path = '/') => {
+const open = (path: string | { pathname: string; state: unknown } = '/') => {
   const router = createMemoryRouter(
     [{ element: <App />, children: [{ path: '/apps', element: <Apps /> }, { path: '/apps/:id', element: <AppPage /> }, { path: '*', element: <p>A page</p> }] }],
     { initialEntries: [path] },
   );
-  render(<RouterProvider router={router} />);
+  render(<StrictMode><RouterProvider router={router} /></StrictMode>);
   return router;
 };
 const menu = () => within(within(screen.getByRole('navigation')).getByRole('list')).queryAllByRole('link').map((a) => a.textContent);
@@ -119,6 +120,31 @@ describe('the menu', () => {
     expect(inApp()).toBe('Sales');
   });
 
+  it('goes back to the app of the page, and does not take that for a new choice', async () => {
+    const router = open();
+    await screen.findByText('A page');
+    openApp('Catalog');
+    await waitFor(() => expect(inApp()).toBe('Catalog'));
+    await act(() => router.navigate(-1));
+    expect([router.state.location.pathname, inApp()]).toEqual(['/', 'Sales']);
+    await act(() => router.navigate(1));
+    expect([router.state.location.pathname, inApp()]).toEqual(['/o/product', 'Catalog']);
+    // В другой вкладке браузера тем временем выбрали своё.
+    localStorage.setItem('mycrm.app.U1', 'A9');
+    await act(() => router.navigate(-1));
+    await act(() => router.navigate(1));
+    expect([localStorage.getItem('mycrm.app.U1'), sessionStorage.getItem('mycrm.app.U1')]).toEqual(['A9', 'A2']);
+  });
+
+  it('does not give the next user the app of the previous one', async () => {
+    localStorage.setItem('mycrm.app.U2', 'A1');
+    mocks.me.mockResolvedValue(me({ id: 'U2' }));
+    open({ pathname: '/o/product', state: { app: 'A2', user: 'U1' } });
+    await screen.findByText('A page');
+    expect(inApp()).toBe('Sales');
+    expect(localStorage.getItem('mycrm.app.U2')).toBe('A1');
+  });
+
   it('is full when there are no apps, with the pages of an administrator', async () => {
     mocks.apps.mockResolvedValue([]);
     mocks.me.mockResolvedValue(me({ is_admin: true, manages_pricing: true }));
@@ -167,12 +193,14 @@ describe('Apps', () => {
     await screen.findByText(/Choose a role/);
     expect(mocks.createApp).not.toHaveBeenCalled();
     change('Seen by', 'admins');
+    const read = mocks.apps.mock.calls.length;
     mocks.createApp.mockImplementation(async (body) => setup({ id: 'A9', label: 'Desk', tabs: body.tabs }, { audience: 'admins' }));
     mocks.app.mockResolvedValue(setup({ id: 'A9', label: 'Desk', tabs: tabs('/reports', 'lead') }, { audience: 'admins' }));
     click('Save');
     await waitFor(() => expect(router.state.location.pathname).toBe('/apps/A9'));
     expect(mocks.createApp).toHaveBeenCalledWith({ label: 'Desk', audience: 'admins', roles: [], tabs: tabs('/reports', 'lead') });
-    expect(mocks.apps).toHaveBeenCalledTimes(2);
+    // Меню перечитано.
+    expect(mocks.apps.mock.calls.length).toBeGreaterThan(read);
   });
 
   it('keeps the chosen roles, asks before leaving and deletes', async () => {

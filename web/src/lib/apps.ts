@@ -82,10 +82,11 @@ export function rememberedApp(user: string): string | null {
   }
 }
 
-export function rememberApp(user: string, id: string): void {
+/** `anew` — выбрали сейчас, а не вернулись к прежнему: с этого начнёт новая вкладка браузера. */
+export function rememberApp(user: string, id: string, anew: boolean): void {
   try {
     sessionStorage.setItem(storageKey(user), id);
-    localStorage.setItem(storageKey(user), id);
+    if (anew) localStorage.setItem(storageKey(user), id);
   } catch {
     // Не запомнится — откроется первое приложение.
   }

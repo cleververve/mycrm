@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { NavLink, Outlet, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
 
 import { api, ApiError, setUnauthorizedHandler, type AppInfo, type CurrentUser, type ObjectInfo } from './api';
 import { AppSwitch } from './components/AppSwitch';
@@ -87,18 +87,21 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
   const data = fresh ?? last.current;
   const objects = data?.objects ?? [];
   const { pathname, state, key } = useLocation();
-  const [chosen, setChosen] = useState(() => rememberedApp(me.id));
   // Приложение меняется вместе с переходом на его первую вкладку: страница с несохранённым может перехода и не отпустить.
+  // Оно помнится у каждой записи истории: «Назад» возвращает и страницу, и меню. Адрес мог остаться от другого
+  // пользователя — его выбор не в счёт.
+  const picked = state as { app?: string; user?: string } | null;
+  const asked = picked?.user === me.id ? picked.app : undefined;
+  const pushed = useNavigationType() === 'PUSH';
+  const [chosen, setChosen] = useState(() => rememberedApp(me.id));
+  const [visited, setVisited] = useState<Readonly<Record<string, string | null>>>({});
   // Во время отрисовки, а не эффектом: иначе новая страница успела бы увидеть прежнее меню.
-  const [seen, setSeen] = useState<string | null>(null);
-  const asked: unknown = (state as { app?: unknown } | null)?.app;
-  if (key !== seen) {
-    setSeen(key);
-    if (typeof asked === 'string') setChosen(asked);
-  }
+  const here = key in visited ? visited[key]! : (asked ?? chosen);
+  if (!(key in visited)) setVisited({ ...visited, [key]: here });
+  if (here !== chosen) setChosen(here);
   useEffect(() => {
-    if (typeof asked === 'string') rememberApp(me.id, asked);
-  }, [asked, key, me.id]);
+    if (here !== null) rememberApp(me.id, here, pushed && asked !== undefined);
+  }, [asked, here, key, pushed, me.id]);
   // Приложение, в котором пользователю нечего открыть, ему не предлагается.
   const apps = (data?.apps ?? []).map((app) => ({ app, menu: appMenu(app, objects, me) })).filter(({ menu }) => menu.length > 0);
   const full = fullMenu(objects, me);
@@ -116,7 +119,7 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
   }, [recount]);
 
   const openApp = (id: string) => {
-    navigate((apps.find(({ app }) => app.id === id)?.menu ?? full)[0]?.path ?? HOME_PATH, { state: { app: id } });
+    navigate((apps.find(({ app }) => app.id === id)?.menu ?? full)[0]?.path ?? HOME_PATH, { state: { app: id, user: me.id } });
   };
 
   const signOut = async () => {
