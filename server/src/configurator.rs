@@ -1152,7 +1152,8 @@ impl Engine<'_> {
         let parted = lines.iter().any(|line| line.period.is_some());
         let of_quote = |line: &Line| {
             let wide = |mark: &Mark| self.rules.iter().any(|rule| rule.id == mark.rule && is_quote_wide(rule));
-            parted && self.marks.iter().any(|mark| mark.anchor.is_empty() && !mark.touched && mark.line.as_ref() == Some(&line.id) && wide(mark))
+            let mut marks = self.marks.iter().filter(|mark| is_whole(&mark.anchor) && mark.line.as_ref() == Some(&line.id)).peekable();
+            parted && marks.peek().is_some() && marks.all(wide)
         };
         let held = |everywhere: bool, n: usize, line: &Line| {
             let quantity = || plan.expected.get(&n).copied().unwrap_or_else(|| line.quantity());

@@ -21670,6 +21670,21 @@ async fn rules_remember_their_period(db: PgPool) {
     assert_eq!((sold(&dated, support), said(&dated)), (vec![(10.0, "2027-01-01".into())], vec![]));
     assert_eq!((sold(&more, support), said(&more)), (vec![(3.0, String::new()), (12.0, "2027-01-01".into())], vec![]));
 
+    // Скидка на строке правила «на квоту» не делает её строкой периода: то, что поставлено периоду, остаётся.
+    let mut five = need("Support", "quote");
+    five["quantity"] = json!(5);
+    let five = add_config_rule(&u, "Five supports", "line", five, of_product(&s.products["M24"])).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let made = calculated(&u, &quote, json!({ "groups": [year("A", 2027)], "lines": [seats("A", 1)] })).await;
+    let amounts = |answer: &Value| sold(answer, support).iter().map(|line| line.0).collect::<Vec<_>>();
+    assert_eq!((amounts(&made), said(&made)), (vec![1.0, 4.0], vec![]), "{made}");
+    let four = made["lines"].as_array().unwrap().iter().find(|l| l["quantity"] == 4.0).unwrap()["id"].clone();
+    for discount in [10, 20] {
+        let cheaper = calculated(&u, &quote, json!({ "lines": [{ "id": four, "discount_percent": discount }] })).await;
+        assert_eq!((amounts(&cheaper), said(&cheaper)), (vec![1.0, 4.0], vec![]), "{cheaper}");
+    }
+    u.call("root", "DELETE", &format!("config-rules/{five}"), None).await;
+
     // Группа ушла со всеми строками — это не отказ от того, что поставило правило.
     let quote = new_quote(&u, &s.deal, true).await;
     let made = calculated(&u, &quote, json!({ "groups": [year("A", 2027), year("B", 2027)], "lines": [seats("A", 10), seats("B", 20)] })).await;
