@@ -26,6 +26,7 @@ pub mod groups;
 pub mod filter;
 pub mod formula;
 pub mod history;
+pub mod home;
 pub mod import;
 pub mod layouts;
 pub mod leads;
@@ -194,6 +195,8 @@ pub fn app(state: AppState) -> Router {
             "/api/dashboards/{id}",
             get(dashboards::get).put(dashboards::replace).delete(dashboards::delete),
         )
+        .route("/api/home", get(home::get))
+        .route("/api/home/setup", get(home::setup).put(home::replace).delete(home::delete))
         .route("/api/reports", get(reports::list).post(reports::create))
         .route("/api/reports/run", post(reports::run))
         .route("/api/reports/{id}", get(reports::get).put(reports::replace).delete(reports::delete))

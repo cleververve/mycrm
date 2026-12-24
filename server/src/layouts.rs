@@ -226,8 +226,77 @@ fn default_columns() -> u8 {
     2
 }
 
-fn invalid(message: impl Into<String>) -> ApiError {
+pub(crate) fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::bad_request("validation_failed", message)
+}
+
+/// Области шаблона в порядке обхода; `given` — области, названные в странице: лишних быть не должно.
+pub(crate) fn template_regions<'a>(
+    template: &str,
+    mut given: impl Iterator<Item = &'a String>,
+) -> Result<&'static [&'static str], ApiError> {
+    let Some((_, regions)) = TEMPLATES.iter().find(|(name, _)| *name == template) else {
+        let names: Vec<&str> = TEMPLATES.iter().map(|(name, _)| *name).collect();
+        return Err(invalid(format!("unknown template \"{template}\": use one of {}", names.join(", "))));
+    };
+    if let Some(region) = given.find(|region| !regions.contains(&region.as_str())) {
+        return Err(invalid(format!("template \"{template}\" has no region \"{region}\"")));
+    }
+    Ok(regions)
+}
+
+/// Имя секции без пробелов по краям; `number` — которая она на странице, с единицы.
+pub(crate) fn section_label(label: &str, columns: u8, number: usize) -> Result<&str, ApiError> {
+    if number > MAX_SECTIONS {
+        return Err(invalid(format!("a form has at most {MAX_SECTIONS} sections")));
+    }
+    let label = label.trim();
+    if !(1..=80).contains(&label.chars().count()) {
+        return Err(invalid(format!("section {number}: the name must have 1 to 80 characters")));
+    }
+    if !(1..=MAX_COLUMNS).contains(&columns) {
+        return Err(invalid(format!("section \"{label}\": the number of columns must be from 1 to {MAX_COLUMNS}")));
+    }
+    Ok(label)
+}
+
+/// Набор вкладок номер `number` на странице, в нём `tabs` вкладок.
+pub(crate) fn check_tab_set(number: usize, tabs: usize) -> Result<(), ApiError> {
+    if number > MAX_TAB_SETS {
+        return Err(invalid(format!("a form has at most {MAX_TAB_SETS} sets of tabs")));
+    }
+    if !(1..=MAX_TABS).contains(&tabs) {
+        return Err(invalid(format!("a set of tabs has 1 to {MAX_TABS} tabs")));
+    }
+    Ok(())
+}
+
+/// Вкладка, открытая по умолчанию, — одна из вкладок своего набора.
+pub(crate) fn check_default_tab<'a>(default: Option<&str>, mut ids: impl Iterator<Item = &'a String>) -> Result<(), ApiError> {
+    match default {
+        Some(default) if !ids.any(|id| id == default) => {
+            Err(invalid(format!("the default tab \"{default}\" is not in its set of tabs")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Имя вкладки без пробелов по краям; `taken` — id вкладок, встреченных на странице раньше.
+pub(crate) fn tab_label<'a>(id: &str, label: &'a str, taken: &mut HashSet<String>) -> Result<&'a str, ApiError> {
+    if !is_tab_id(id) {
+        return Err(invalid(format!(
+            "tab id \"{id}\" must have 1 to {MAX_TAB_ID} characters: lowercase letters, digits, \"_\" \
+             and \"-\", starting with a letter or a digit"
+        )));
+    }
+    if !taken.insert(id.to_string()) {
+        return Err(invalid(format!("tab id \"{id}\" is on the form twice")));
+    }
+    let label = label.trim();
+    if !(1..=80).contains(&label.chars().count()) {
+        return Err(invalid(format!("tab \"{id}\": the name must have 1 to 80 characters")));
+    }
+    Ok(label)
 }
 
 /// Условия видимости в том виде, в каком они лягут в базу; без условий — `null`.
@@ -306,30 +375,20 @@ impl<'a> PageCheck<'a> {
 
     /// Проверенная страница, готовая к записи в базу.
     async fn page(&mut self, conn: &mut PgConnection, page: &PageBody) -> Result<Value, ApiError> {
-        let Some((template, regions)) = TEMPLATES.iter().find(|(name, _)| *name == page.template) else {
-            let names: Vec<&str> = TEMPLATES.iter().map(|(name, _)| *name).collect();
-            return Err(invalid(format!(
-                "unknown template \"{}\": use one of {}",
-                page.template,
-                names.join(", ")
-            )));
-        };
-        if let Some(region) = page.regions.keys().find(|region| !regions.contains(&region.as_str())) {
-            return Err(invalid(format!("template \"{template}\" has no region \"{region}\"")));
-        }
+        let regions = template_regions(&page.template, page.regions.keys())?;
         if page.regions.values().all(Vec::is_empty) {
             return Err(invalid("a form has at least one block"));
         }
         let mut checked = Map::new();
         // Порядок обхода — порядок областей шаблона: так «дважды» говорится о втором по порядку.
-        for region in *regions {
+        for region in regions {
             let mut blocks = Vec::new();
             for block in page.regions.get(*region).into_iter().flatten() {
                 blocks.push(self.block(conn, block).await?);
             }
             checked.insert(region.to_string(), Value::Array(blocks));
         }
-        Ok(json!({ "template": template, "regions": checked }))
+        Ok(json!({ "template": page.template, "regions": checked }))
     }
 
     /// Блок области: секция, список или набор вкладок.
@@ -353,18 +412,7 @@ impl<'a> PageCheck<'a> {
 
     fn section(&mut self, section: &SectionBody) -> Result<Value, ApiError> {
         self.sections += 1;
-        if self.sections > MAX_SECTIONS {
-            return Err(invalid(format!("a form has at most {MAX_SECTIONS} sections")));
-        }
-        let label = section.label.trim();
-        if !(1..=80).contains(&label.chars().count()) {
-            return Err(invalid(format!("section {}: the name must have 1 to 80 characters", self.sections)));
-        }
-        if !(1..=MAX_COLUMNS).contains(&section.columns) {
-            return Err(invalid(format!(
-                "section \"{label}\": the number of columns must be from 1 to {MAX_COLUMNS}"
-            )));
-        }
+        let label = section_label(&section.label, section.columns, self.sections)?;
         let visibility = check_visibility(&self.source, section.visibility.as_ref())?;
         let mut fields = Vec::with_capacity(section.fields.len());
         for item in &section.fields {
@@ -508,28 +556,10 @@ impl<'a> PageCheck<'a> {
 
     async fn tabs(&mut self, conn: &mut PgConnection, set: &TabsBody) -> Result<Value, ApiError> {
         self.tab_sets += 1;
-        if self.tab_sets > MAX_TAB_SETS {
-            return Err(invalid(format!("a form has at most {MAX_TAB_SETS} sets of tabs")));
-        }
-        if !(1..=MAX_TABS).contains(&set.tabs.len()) {
-            return Err(invalid(format!("a set of tabs has 1 to {MAX_TABS} tabs")));
-        }
+        check_tab_set(self.tab_sets, set.tabs.len())?;
         let mut tabs = Vec::with_capacity(set.tabs.len());
         for tab in &set.tabs {
-            if !is_tab_id(&tab.id) {
-                return Err(invalid(format!(
-                    "tab id \"{}\" must have 1 to {MAX_TAB_ID} characters: lowercase letters, digits, \"_\" \
-                     and \"-\", starting with a letter or a digit",
-                    tab.id
-                )));
-            }
-            if !self.tab_ids.insert(tab.id.clone()) {
-                return Err(invalid(format!("tab id \"{}\" is on the form twice", tab.id)));
-            }
-            let label = tab.label.trim();
-            if !(1..=80).contains(&label.chars().count()) {
-                return Err(invalid(format!("tab \"{}\": the name must have 1 to 80 characters", tab.id)));
-            }
+            let label = tab_label(&tab.id, &tab.label, &mut self.tab_ids)?;
             let visibility = check_visibility(&self.source, tab.visibility.as_ref())?;
             if tab.blocks.is_empty() {
                 return Err(invalid(format!("tab \"{label}\" has no sections or related lists")));
@@ -540,11 +570,7 @@ impl<'a> PageCheck<'a> {
             }
             tabs.push(json!({ "id": tab.id, "label": label, "visibility": visibility, "blocks": blocks }));
         }
-        if let Some(default) = &set.default
-            && !set.tabs.iter().any(|tab| tab.id == *default)
-        {
-            return Err(invalid(format!("the default tab \"{default}\" is not in its set of tabs")));
-        }
+        check_default_tab(set.default.as_deref(), set.tabs.iter().map(|tab| &tab.id))?;
         Ok(json!({ "type": "tabs", "default": set.default, "tabs": tabs }))
     }
 }

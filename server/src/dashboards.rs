@@ -16,7 +16,8 @@ use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::{AppState, begin_as, reports};
 
-const MAX_ITEMS: usize = 20;
+/// Столько же графиков помещается и на домашнюю страницу ([`crate::home`]).
+pub(crate) const MAX_ITEMS: usize = 20;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +115,11 @@ pub async fn get(State(state): State<AppState>, user: CurrentUser, Path(id): Pat
     Ok(Json(dashboard))
 }
 
+/// Цель показателя: число больше нуля.
+pub(crate) fn parse_goal(text: &str) -> Option<Decimal> {
+    text.parse::<Decimal>().ok().filter(|goal| *goal > Decimal::ZERO)
+}
+
 /// Проверяет дашборд; возвращает имя и цели плиток. `id` — у того, который меняют.
 async fn checked(
     conn: &mut PgConnection,
@@ -153,9 +159,7 @@ async fn checked(
         let goal = match &item.goal {
             None => None,
             Some(text) => Some(
-                text.parse::<Decimal>()
-                    .ok()
-                    .filter(|goal| *goal > Decimal::ZERO)
+                parse_goal(text)
                     .ok_or_else(|| invalid("the goal must be a number greater than 0 with at most 28 digits", &place("goal")))?,
             ),
         };

@@ -1,10 +1,12 @@
 import { Gauge } from '@cleververve/charts';
-import { useMemo, type CSSProperties } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 
-import { api, type FieldMeta, type Report, type ReportDefinition, type ReportResult } from '../api';
+import { api, type DashboardItem, type FieldMeta, type Report, type ReportDefinition, type ReportResult } from '../api';
+import { useObjects } from '../App';
 import { useAsync } from '../hooks';
-import { parseGoal, patiently, type Tile } from '../lib/dashboards';
+import { AT_ONCE, parseGoal, patiently, queue } from '../lib/dashboards';
+import { loadReportFields } from '../lib/reportFields';
 import { REPORTS_PATH, describeReport, formatTotal, normalized, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
 import { ErrorBanner } from './ErrorBanner';
 import { ReportChart } from './ReportChart';
@@ -16,8 +18,28 @@ export interface TileSource {
   run: <T>(task: () => Promise<T>, signal: AbortSignal) => Promise<T>;
 }
 
+/** Источник плиток страницы; `version` растёт, когда просят пересчитать: тогда перечитываются и поля. */
+export function useTileSource(version: number): TileSource {
+  const { objects } = useObjects();
+  const [calculations] = useState(() => queue(AT_ONCE));
+  return useMemo<TileSource>(() => {
+    const fields = new Map<string, Promise<FieldMeta[]>>();
+    return {
+      run: calculations,
+      fields: (object) => {
+        const known = fields.get(object) ?? loadReportFields(object, objects);
+        fields.set(object, known);
+        // Неудача — не ответ на все следующие пересчёты.
+        known.catch(() => fields.delete(object));
+        return known;
+      },
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [objects, calculations, version]);
+}
+
 interface Props {
-  tile: Tile;
+  tile: DashboardItem;
   source: TileSource;
   /** Растёт, когда просят пересчитать. */
   version: number;

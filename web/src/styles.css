@@ -1149,7 +1149,7 @@ fieldset.events > label {
 
 /* --- Редактор формы записи ------------------------------------------------ */
 
-:is(.layout-region, .layout-palette, .layout-templates) :is(button, select, input[type='text'], input[type='date'], input[type='number']) {
+:is(.layout-region, .layout-palette, .layout-templates, .layout-editor .leave-question) :is(button, select, input[type='text'], input[type='date'], input[type='number']) {
   padding: 4px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1158,15 +1158,15 @@ fieldset.events > label {
   font: inherit;
 }
 
-:is(.layout-region, .layout-palette, .layout-templates) button {
+:is(.layout-region, .layout-palette, .layout-templates, .layout-editor .leave-question) button {
   cursor: pointer;
 }
 
-:is(.layout-region, .layout-palette, .layout-templates) button:hover:not(:disabled) {
+:is(.layout-region, .layout-palette, .layout-templates, .layout-editor .leave-question) button:hover:not(:disabled) {
   border-color: var(--accent);
 }
 
-:is(.layout-region, .layout-palette, .layout-templates) button:disabled {
+:is(.layout-region, .layout-palette, .layout-templates, .layout-editor .leave-question) button:disabled {
   opacity: 0.55;
   cursor: default;
 }
@@ -2429,7 +2429,7 @@ fieldset.events > label {
   margin-top: 16px;
 }
 
-:is(.quote-lines, .price-rule, .report-page, .dashboard-page, .quote-template) .leave-question {
+:is(.quote-lines, .price-rule, .report-page, .dashboard-page, .layout-editor, .quote-template) .leave-question {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -2972,6 +2972,30 @@ fieldset.events > label {
 
 .dashboard .empty {
   padding: 28px 0;
+}
+
+/* Домашняя страница: колонок в секции не больше заданного в редакторе, и ни одна не уже 260 px — в боковой области их меньше. */
+.home-section {
+  min-width: 0;
+}
+
+.home-section > h2 {
+  margin: 0 0 10px;
+}
+
+.home-section > .dashboard {
+  --column: calc((100% - 14px * (var(--columns) - 1)) / var(--columns));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(260px, var(--column))), 1fr));
+}
+
+.home-section > .dashboard > .card {
+  grid-column: auto;
+}
+
+.home-goal input[type='text'] {
+  width: 130px;
+  padding: 2px 6px;
+  font-size: 13px;
 }
 
 .dashboard-goal {

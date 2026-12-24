@@ -836,11 +836,19 @@ export function changeTemplate(
 
 const labelLength = (label: string) => [...label.trim()].length;
 
+/** Как называется страница в сообщениях и бывают ли на ней списки. */
+export interface PageWords {
+  page: string;
+  lists: boolean;
+}
+
+export const FORM_WORDS: PageWords = { page: 'form', lists: true };
+
 /**
  * Что мешает сохранить страницу: сообщение либо `null`. Проверки те же, что
  * делает сервер, кроме условий видимости — их разбирает сервер.
  */
-export function pageProblem(page: RecordPageLayout): string | null {
+export function pageProblem(page: RecordPageLayout, words: PageWords = FORM_WORDS): string | null {
   const regions = templateRegions(page.template);
   for (const region of Object.keys(page.regions) as PageRegion[]) {
     if (!regions.includes(region) && regionBlocks(page, region).length > 0) {
@@ -848,10 +856,11 @@ export function pageProblem(page: RecordPageLayout): string | null {
     }
   }
   const top = REGION_ORDER.flatMap((region) => regionBlocks(page, region));
-  if (top.length === 0) return 'The form needs at least one block: a section, a related list or a tab set';
+  if (top.length === 0) 
+    return `The ${words.page} needs at least one block: a section${words.lists ? ', a related list' : ''} or a tab set`;
 
   const sets = pageTabSets(page);
-  if (sets.length > MAX_TAB_SETS) return `A form has at most ${MAX_TAB_SETS} tab sets`;
+  if (sets.length > MAX_TAB_SETS) return `A ${words.page} has at most ${MAX_TAB_SETS} tab sets`;
   const ids = new Set<string>();
   let tabNumber = 0;
   for (const [s, set] of sets.entries()) {
@@ -868,7 +877,7 @@ export function pageProblem(page: RecordPageLayout): string | null {
       if ((tab.blocks as PageBlock[]).some((b) => b.type === 'tabs'))
         return `Tab “${label}”: tabs cannot be put inside a tab`;
       if (tab.blocks.length === 0)
-        return `Tab “${label}” is empty: add a section or a related list to it, or remove it`;
+        return `Tab “${label}” is empty: add a section${words.lists ? ' or a related list' : ''} to it, or remove it`;
     }
     if (set.default !== null && !set.tabs.some((t) => t.id === set.default)) {
       return `Tab set ${s + 1}: the default tab “${set.default}” is not in it`;
@@ -876,7 +885,7 @@ export function pageProblem(page: RecordPageLayout): string | null {
   }
 
   const sections = pageSections(page);
-  if (sections.length > MAX_SECTIONS) return `A form has at most ${MAX_SECTIONS} sections`;
+  if (sections.length > MAX_SECTIONS) return `A ${words.page} has at most ${MAX_SECTIONS} sections`;
   const fields = new Set<string>();
   for (const [index, section] of sections.entries()) {
     const label = section.label.trim();

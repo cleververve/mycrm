@@ -614,3 +614,129 @@ async fn a_dashboard_waits_for_the_deletion_of_its_report(db: PgPool) {
     let (refusal, ()) = tokio::join!(u.refused("root", "PUT", &path, Some(body)), delete);
     assert_eq!(refusal, ("invalid_dashboard".into(), json!("items.0.report_id")));
 }
+
+fn section(label: &str, charts: Value) -> Value {
+    json!({ "type": "section", "label": label, "columns": 2, "charts": charts })
+}
+
+fn tab(id: &str, blocks: Value) -> Value {
+    json!({ "id": id, "label": id, "blocks": blocks })
+}
+
+fn home(main: Value) -> Option<Value> {
+    Some(json!({ "page": { "template": "one_column", "regions": { "main": main } } }))
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_home_page_shows_each_viewer_the_charts_open_to_them(db: PgPool) {
+    let u = Crm::new(&db, &["root", "dana", "eve"]).await;
+    gizmo(&u).await;
+    u.role("dana", json!({ "gizmo": { "read": true } }), json!({ "gizmo": { "kind": "read" } })).await;
+    let by_kind = report(json!({ "field": "kind" }), count());
+    let price = json!({ "object": "gizmo", "chart": "number", "measure": { "function": "sum", "field": "price" } });
+    let save = |label: &str, shared: bool, definition: &Value| Some(json!({ "label": label, "shared": shared, "definition": definition }));
+    let id = |saved: Value| saved["id"].as_str().unwrap().to_string();
+    let open = id(u.ok("root", "POST", "reports", save("Kinds", true, &by_kind)).await);
+    let money = id(u.ok("root", "POST", "reports", save("Money", true, &price)).await);
+    let own = id(u.ok("root", "POST", "reports", save("Secret plan", false, &by_kind)).await);
+    let chart = |report: &str| json!({ "report_id": report });
+    let shown = |answer: &Value| answer["page"]["regions"]["main"].clone();
+
+    assert_eq!(u.ok("dana", "GET", "home", None).await, json!({ "page": null }), "nothing is set up yet");
+    assert_eq!(u.ok("root", "GET", "home/setup", None).await, json!({ "home": null }));
+
+    let main = json!([
+        section(" Numbers ", json!([{ "report_id": money, "goal": "9007199254740993.10" }])),
+        { "type": "tabs", "default": "money", "tabs": [
+            tab("money", json!([section("Money", json!([]))])),
+            tab("kinds", json!([section("Kinds", json!([chart(&open)]))])),
+        ] },
+    ]);
+    let saved = u.ok("root", "PUT", "home/setup", home(main)).await["home"].clone();
+    assert_eq!(saved["last_modified_by"], "root");
+    assert_eq!(shown(&saved)[0]["label"], "Numbers");
+    assert_eq!(shown(&saved)[0]["charts"][0]["report"]["label"], "Money");
+    assert_eq!(shown(&saved)[0]["charts"][0]["goal"], "9007199254740993.10");
+    assert_eq!(shown(&saved)[1]["tabs"].as_array().unwrap().len(), 2, "the administrator sees an empty tab");
+    let stored: Value = sqlx::query_scalar("SELECT page FROM crm.home_page").fetch_one(&db).await.unwrap();
+    assert!(!stored.to_string().contains("Kinds\",\"report\"") && !stored.to_string().contains("available"), "{stored}");
+
+    // Dana не видит цены: ни графика, ни его секции, ни вкладки, оставшейся пустой, ни цели.
+    let hers = u.ok("dana", "GET", "home", None).await;
+    assert_eq!(shown(&hers).as_array().unwrap().len(), 1);
+    assert_eq!(shown(&hers)[0]["default"], Value::Null);
+    assert_eq!(shown(&hers)[0]["tabs"].as_array().unwrap().len(), 1);
+    assert_eq!(shown(&hers)[0]["tabs"][0]["blocks"][0]["charts"][0]["report"]["label"], "Kinds");
+    assert!(!hers.to_string().contains("Money") && !hers.to_string().contains("9007199254740993"), "{hers}");
+    // Eve не читает и объекта: страницы для неё нет.
+    assert_eq!(u.ok("eve", "GET", "home", None).await, json!({ "page": null }));
+
+    // Настраивает администратор, и только из общих отчётов.
+    for (method, body) in [("GET", None), ("PUT", home(json!([section("x", json!([]))]))), ("DELETE", None)] {
+        assert_eq!(u.refused("dana", method, "home/setup", body).await.0, "forbidden");
+    }
+    for unknown in [own.as_str(), "nonsense"] {
+        let body = home(json!([section("x", json!([chart(unknown)]))]));
+        assert_eq!(u.refused("root", "PUT", "home/setup", body).await, ("validation_failed".into(), json!(unknown)));
+    }
+
+    // Отчёт стал личным: не виден никому, владельцу тоже, но правке страницы не мешает.
+    u.ok("root", "PUT", &format!("reports/{open}"), save("Kinds of mine", false, &by_kind)).await;
+    assert_eq!(u.ok("dana", "GET", "home", None).await, json!({ "page": null }));
+    assert!(!u.ok("root", "GET", "home", None).await.to_string().contains("of mine"));
+    let kept = home(json!([section("Rest", json!([chart(&open), chart(&money)]))]));
+    let saved = u.ok("root", "PUT", "home/setup", kept).await["home"].clone();
+    assert_eq!(shown(&saved)[0]["charts"][0]["report"]["shared"], false);
+
+    // Удалённый отчёт уходит со страницы.
+    u.ok("root", "DELETE", &format!("reports/{open}"), None).await;
+    let left = u.ok("root", "GET", "home/setup", None).await["home"].clone();
+    assert_eq!(shown(&left)[0]["charts"].as_array().unwrap().len(), 1);
+    u.ok("root", "DELETE", "home/setup", None).await;
+    assert_eq!(u.ok("root", "GET", "home", None).await, json!({ "page": null }));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_home_page_that_makes_no_sense_is_refused(db: PgPool) {
+    let u = Crm::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let mut ids = Vec::new();
+    for n in 0..21 {
+        let body = json!({ "label": format!("r{n}"), "shared": true, "definition": report(json!({ "field": "kind" }), count()) });
+        ids.push(u.ok("root", "POST", "reports", Some(body)).await["id"].clone());
+    }
+    let goal = |goal: &str| json!([section("s", json!([{ "report_id": ids[0], "goal": goal }]))]);
+    let all = |ids: &[Value]| json!([section("s", ids.iter().map(|id| json!({ "report_id": id })).collect())]);
+    let tabs = |tabs: Value| json!([{ "type": "tabs", "default": null, "tabs": tabs }]);
+    let plain = json!([section("s", json!([]))]);
+    let nested = tabs(json!([tab("a", tabs(json!([tab("b", plain.clone())])))]));
+    for (main, says, field) in [
+        (json!([]), "at least one block", Value::Null),
+        (json!([section(" ", json!([]))]), "section 1: the name", Value::Null),
+        (json!([{ "type": "section", "label": "s", "columns": 4, "charts": [] }]), "from 1 to 3", Value::Null),
+        (goal("0"), "goal", ids[0].clone()),
+        (goal("many"), "goal", ids[0].clone()),
+        (all(&[ids[0].clone(), ids[0].clone()]), "twice", ids[0].clone()),
+        (all(&ids), "at most 20", Value::Null),
+        (tabs(json!([])), "1 to 20 tabs", Value::Null),
+        (tabs(json!([tab("a", json!([]))])), "no sections", Value::Null),
+        (tabs(json!([tab("a", plain.clone()), tab("a", plain.clone())])), "twice", Value::Null),
+        (tabs(json!([tab("Not an id", plain.clone())])), "tab id", Value::Null),
+        (nested, "cannot be placed on a tab", Value::Null),
+        (vec![section("s", json!([])); 51].into(), "at most 50 sections", Value::Null),
+        ((0..11).map(|n| tabs(json!([tab(&format!("t{n}"), plain.clone())]))[0].clone()).collect(), "at most 10 sets", Value::Null),
+        (json!([{ "type": "tabs", "default": "b", "tabs": [tab("a", plain.clone())] }]), "default tab", Value::Null),
+    ] {
+        let (status, answer) = u.call_in("UTC", "root", "PUT", "home/setup", home(main.clone())).await;
+        assert_eq!((status, &answer["error"]["code"]), (StatusCode::BAD_REQUEST, &json!("validation_failed")), "{main} {answer}");
+        assert!(answer["error"]["message"].as_str().unwrap().contains(says), "{says}: {answer}");
+        assert_eq!(answer["error"]["field"], field, "{answer}");
+    }
+    for (template, region) in [("one_column", "side"), ("three_columns", "main")] {
+        let body = json!({ "page": { "template": template, "regions": { region: plain } } });
+        assert_eq!(u.refused("root", "PUT", "home/setup", Some(body)).await.0, "validation_failed");
+    }
+    assert_eq!(u.ok("root", "GET", "home/setup", None).await, json!({ "home": null }));
+    let full = u.ok("root", "PUT", "home/setup", home(all(&ids[..20]))).await;
+    assert_eq!(full["home"]["page"]["regions"]["main"][0]["charts"].as_array().unwrap().len(), 20);
+}
