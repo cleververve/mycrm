@@ -450,6 +450,24 @@ class ReleaseTest(unittest.TestCase):
         self.assertIsNone(self.listening())
         self.assertRegex(out, r'настоящая база — crm_before_\d{8}_\d{6}')
 
+    def test_ctrl_c_in_a_terminal_does_not_reach_docker(self):
+        # Ctrl-C получает вся группа. Настоящий docker на это выходит с кодом 0 и пустым ответом — подставной здесь тоже.
+        docker = self.dir / 'bin/docker'
+        docker.write_text(docker.read_text().replace('def info(c)', 'import signal; signal.signal(signal.SIGINT, lambda *_: os._exit(0))\ndef info(c)', 1))
+        copy = self.dir / 'copy.dump'
+        copy.write_text('crm.account 2\nmig 60\n')
+        (self.fake / 'hang-renamed').touch()
+        ours = subprocess.Popen(self.command('restore', copy, '--swap'), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        self.addCleanup(ours.kill)
+        self.wait((self.fake / 'hanging').exists)
+        os.killpg(ours.pid, signal.SIGINT)
+        time.sleep(0.5)
+        self.assertIsNone(ours.poll())  # обмен ещё идёт, и его конца ждут
+        out = self.finish(ours, 'renamed', 2)
+        self.assertIn('crm.account 3', self.base())
+        self.assertEqual(self.bases(), ['crm'])
+        self.assertIn(f'CRM: работает прежняя сборка, pid {self.listening()}', out)
+
     # --- Отказы: ничего не изменено ---------------------------------------------
 
     def test_refuses_before_any_change(self):

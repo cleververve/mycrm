@@ -3,6 +3,7 @@ import { Link, useLocation, useSearchParams } from 'react-router-dom';
 
 import { api } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { useAsync } from '../hooks';
 import {
   MIN_QUERY_CHARS,
   PAGE_LIMIT,
@@ -39,36 +40,26 @@ export function SearchPage() {
   );
 }
 
-type Loaded = { groups: ShownGroup[]; error: null } | { groups: null; error: Error };
-
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
 function Results({ q }: { q: string }) {
-  const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const loaded = useAsync(async (signal) => firstResults(await api.search(q, { limit: PAGE_LIMIT }, signal)), [q]);
+  const shown = useRef<ShownGroup[]>([]);
+  shown.current = loaded.data ?? [];
   const [more, setMore] = useState<Record<string, { busy: boolean; error: Error | null }>>({});
   const pending = useRef(new Map<string, AbortController>());
 
   useEffect(() => {
-    const controller = new AbortController();
-    api.search(q, { limit: PAGE_LIMIT }, controller.signal).then(
-      (results) => {
-        if (!controller.signal.aborted) setLoaded({ groups: firstResults(results), error: null });
-      },
-      (e: unknown) => {
-        if (!controller.signal.aborted) setLoaded({ groups: null, error: asError(e) });
-      },
-    );
     const loads = pending.current;
     return () => {
-      controller.abort();
       for (const load of loads.values()) load.abort();
       loads.clear();
     };
   }, [q]);
 
-  if (!loaded) return <p className="hint">Searching…</p>;
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (loaded.groups.length === 0) return <p className="hint">No records match “{q}”.</p>;
+  if (!loaded.data) return <p className="hint">Searching…</p>;
+  if (loaded.data.length === 0) return <p className="hint">No records match “{q}”.</p>;
 
   const showMore = async (group: ShownGroup) => {
     const object = group.object;
@@ -79,9 +70,9 @@ function Results({ q }: { q: string }) {
     try {
       const page = await api.search(q, { limit: PAGE_LIMIT, object, offset: group.next }, controller.signal);
       if (controller.signal.aborted) return;
-      setLoaded((l) =>
-        l?.groups ? { ...l, groups: l.groups.map((g) => (g.object === object ? withMoreResults(g, page) : g)) } : l,
-      );
+      // Догрузки разных объектов идут одновременно: дополняется то, что показано сейчас.
+      shown.current = shown.current.map((g) => (g.object === object ? withMoreResults(g, page) : g));
+      loaded.setData(shown.current);
       setMore((m) => ({ ...m, [object]: { busy: false, error: null } }));
     } catch (e) {
       if (controller.signal.aborted) return;
@@ -94,7 +85,7 @@ function Results({ q }: { q: string }) {
   return (
     <>
       <p className="hint">Records matching “{q}”.</p>
-      {loaded.groups.map((group) => {
+      {loaded.data.map((group) => {
         const state = more[group.object];
         return (
           <section key={group.object} className="card related-list search-results" data-search-group={group.object}>

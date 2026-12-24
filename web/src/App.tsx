@@ -138,6 +138,7 @@ function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; 
   }, [recount, asleep]);
 
   const openApp = (id: string) => {
+    setMenuAt(null);
     navigate((apps.find(({ app }) => app.id === id)?.menu ?? full)[0]?.path ?? HOME_PATH, { state: { app: id, user: me.id } });
   };
 
@@ -145,6 +146,7 @@ function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; 
   // войдёт, начинает не с чужой. Отметка этого выхода — у перехода: остались на странице — она ни на что не влияет.
   const leaving = useRef<number | null>(null);
   const signOut = () => {
+    setMenuAt(null);
     setSignOutError(null);
     leaving.current = Math.random();
     navigate('/', { replace: true, state: { signOut: leaving.current } });
@@ -197,11 +199,6 @@ function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; 
             <button type="button" onClick={signOut}>
               Sign out
             </button>
-            {signOutError && (
-              <div className="whoami field-error" role="alert">
-                {signOutError}
-              </div>
-            )}
           </div>
         </nav>
         <main className="content">
@@ -209,6 +206,8 @@ function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; 
             <GlobalSearch />
           </header>
           <div className="content-body">
+            {/* Не в меню: на узком экране оно уже закрыто. */}
+            <ErrorBanner error={signOutError} />
             <ApprovalsChanged.Provider value={recount}>
               {error && (
                 <>

@@ -62,7 +62,9 @@ def say(text):
 
 
 def run(*args, cwd=None, stdin=None, stdout=subprocess.PIPE, env=None, what=None):
-    done = subprocess.run([str(a) for a in args], cwd=cwd, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, env=env)
+    # Ctrl-C приходит всей группе терминала, а docker от него выходит с кодом 0 и пустым ответом, хотя команда в контейнере
+    # идёт дальше. Своя сессия: сигнал получает только скрипт.
+    done = subprocess.run([str(a) for a in args], cwd=cwd, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, env=env, start_new_session=args[0] == 'docker')
     if done.returncode:
         tail = done.stderr.decode(errors='replace').strip().splitlines()[-15:]
         raise Refused(f'{what or " ".join(str(a) for a in args[:4])}: код {done.returncode}\n' + '\n'.join(tail))
@@ -338,7 +340,7 @@ class Release:
         return lost(diff), versions
 
     def copy_into(self, copy):
-        dump = subprocess.Popen(['docker', 'exec', self.args.container, 'pg_dump', '--lock-wait-timeout=30s', '-U', self.db.user, self.db.name], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        dump = subprocess.Popen(['docker', 'exec', self.args.container, 'pg_dump', '--lock-wait-timeout=30s', '-U', self.db.user, self.db.name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
             run('docker', 'exec', '-i', copy.container, 'psql', '-q', '-U', copy.user, '-d', copy.name, '-v', 'ON_ERROR_STOP=1',
                 stdin=dump.stdout, stdout=subprocess.DEVNULL, what='восстановление копии')
@@ -555,8 +557,11 @@ class Release:
         if self.aside:
             raise Refused('под рабочим именем осталась база из копии: CRM не запускается, пока имена не возвращены')
         port, seconds = self.args.port, self.args.wait * PATIENCE
+        versions = self.db.versions()
+        if not versions:  # по пустому ответу не решить, какая сборка подходит, а новая ещё и поставила бы миграции
+            raise Refused('база не ответила, какие миграции в ней стоят')
         if self.new and self.new.poll() is None:
-            if self.db.versions() == self.kept_versions:
+            if versions == self.kept_versions:
                 self.new.terminate()
                 self.new.wait(self.args.wait)
             else:
