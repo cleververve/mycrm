@@ -26,7 +26,7 @@ use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
-use crate::{AppState, approvals, begin_as, bundles, configurator, quotes, views};
+use crate::{AppState, action_plans, approvals, begin_as, bundles, configurator, quotes, views};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
@@ -404,6 +404,9 @@ pub async fn undelete_record(
         record = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
     }
     approvals::withdraw(conn, run, family.iter().flatten(), None).await?;
+    if obj.name == action_plans::TASK {
+        action_plans::tasks_changed(conn, run, &[id]).await?;
+    }
     let saved = [rules::Saved { id, old: None, approving: false }];
     let errors = rules::failures(conn, run, obj, &saved, Moment::Restore).await?.concat();
     if !errors.is_empty() {

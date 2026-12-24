@@ -160,6 +160,8 @@ pub struct Run {
     pub(crate) approval_processes: HashMap<String, Arc<Vec<crate::approvals::Process>>>,
     /// Согласуют ли записи объекта или главные над ними.
     pub(crate) approved_objects: HashMap<String, bool>,
+    /// Планы действий, которые сейчас создают задачи, см. [`crate::action_plans`].
+    pub(crate) advancing: Vec<String>,
 }
 
 tokio::task_local! {
@@ -204,6 +206,7 @@ impl Run {
             unruled: Default::default(),
             approval_processes: HashMap::new(),
             approved_objects: HashMap::new(),
+            advancing: Vec::new(),
         }
     }
 

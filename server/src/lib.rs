@@ -7,6 +7,8 @@
 //! объекты и записи — модуль [`access`]; база их не проверяет.
 
 pub mod access;
+pub mod action_plan_templates;
+pub mod action_plans;
 pub mod activities;
 pub mod approval_processes;
 pub mod approvals;
@@ -139,6 +141,19 @@ pub fn app(state: AppState) -> Router {
         .route("/api/approvals/{id}/decision", post(approvals::decide))
         .route("/api/approvals/{id}/recall", post(approvals::recall))
         .route("/api/approvals/{id}/reassign", post(approvals::reassign))
+        .route(
+            "/api/objects/{object}/action-plan-templates",
+            get(action_plan_templates::list).post(action_plan_templates::create),
+        )
+        .route("/api/objects/{object}/action-plan-templates/preview", post(action_plan_templates::preview))
+        .route(
+            "/api/objects/{object}/action-plan-templates/{id}",
+            put(action_plan_templates::replace).delete(action_plan_templates::delete),
+        )
+        .route("/api/records/{object}/{id}/action-plans", get(action_plans::of_record).post(action_plans::start))
+        .route("/api/records/{object}/{id}/action-plans/preview", get(action_plans::preview))
+        .route("/api/action-plans/{id}/stop", post(action_plans::stop))
+        .route("/api/action-plans/{id}/retry", post(action_plans::retry))
         .route("/api/activity-kinds", get(activities::list))
         .route("/api/activity-kinds/{key}", put(activities::put).delete(activities::delete))
         .route("/api/recycle-bin", get(recycle_bin::list))

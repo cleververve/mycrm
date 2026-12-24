@@ -1,0 +1,653 @@
+//! Планы действий (MC-45, контракт — `docs/action-plans.md`): начало, ход и остановка плана у записи.
+//!
+//! Что и на какой день создавать, решает база (`crm.plan_ready`), создаёт задачи обычный путь сохранения
+//! ([`crate::batch`]) с системным доступом. Ход плана двигают три события: задачу сохранили, удалили или вернули
+//! ([`tasks_changed`]) и наступил срок повторения ([`tick`]).
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+
+use crate::access::{Access, Action};
+use crate::action_plan_templates::{Assignee, DaysFrom, TaskBody, TemplateBody};
+use crate::auth::CurrentUser;
+use crate::batch::{self, Entry, Options};
+use crate::error::{ApiError, ApiJson};
+use crate::meta::{ObjectMeta, load_object};
+use crate::records::{record_not_found, require_record};
+use crate::rules::ClientTimeZone;
+use crate::triggers::Run;
+use crate::{AppState, begin_as};
+
+pub const TASK: &str = "task";
+/// Как часто сервер ищет планы, у которых подошёл срок повторения.
+const TICK: Duration = Duration::from_secs(300);
+/// Начатых и законченных планов в ответе.
+const SHOWN: i64 = 50;
+
+/// Поле задачи, которым она ссылается на записи объекта: `<объект>_id`, иначе первое.
+pub async fn link_field(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<Option<String>, ApiError> {
+    if crate::access::is_admin_object(&obj.name) {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT r.column_name::text FROM crm.relationship r
+           JOIN crm.field f ON f.object_rel = r.child_rel AND f.column_name = r.column_name AND NOT f.is_read_only
+          WHERE r.child_rel = 'crm.task'::regclass AND r.parent_rel = $1::regclass
+          ORDER BY r.column_name <> $2, r.column_name LIMIT 1",
+    )
+    .bind(obj.table())
+    .bind(format!("{}_id", obj.name))
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Есть ли у объекта действующий шаблон или начатый план: показывать ли планы на карточке.
+pub async fn is_planned(conn: &mut PgConnection, access: &Access, table: &str) -> Result<bool, ApiError> {
+    if !access.can(TASK, Action::Read) {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM crm.action_plan_template WHERE object_rel = $1::regclass AND is_active)
+             OR EXISTS (SELECT 1 FROM crm.action_plan WHERE object_rel = $1::regclass)",
+    )
+    .bind(table)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// День начала: сегодня в поясе клиента или позже.
+pub async fn start_date(conn: &mut PgConnection, given: Option<&str>) -> Result<String, ApiError> {
+    let bad = |text: &str| ApiError::bad_request("validation_failed", text).with_field("start_date");
+    if let Some(day) = given {
+        let shape = day.len() == 10 && day.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+        let valid: bool = shape
+            && sqlx::query_scalar("SELECT pg_input_is_valid($1, 'date')").bind(day).fetch_one(&mut *conn).await?;
+        if !valid {
+            return Err(bad("start_date must be a date like 2026-12-31"));
+        }
+    }
+    let (day, past, far): (String, bool, bool) = sqlx::query_as(
+        "SELECT d.day::text, d.day < d.today, d.day > d.today + 3650
+           FROM (SELECT coalesce($1::date, t.today) AS day, t.today
+                   FROM (SELECT (now() AT TIME ZONE current_setting('crm.time_zone'))::date AS today) t) d",
+    )
+    .bind(given)
+    .fetch_one(conn)
+    .await?;
+    if past {
+        return Err(bad("a plan cannot start in the past"));
+    }
+    if far {
+        return Err(bad("a plan can start at most 10 years ahead"));
+    }
+    Ok(day)
+}
+
+/// Даты, известные заранее. Задача, срок которой считается от выполнения других, до него дат не имеет.
+pub async fn dates(conn: &mut PgConnection, template: &mut TemplateBody, start: &str) -> Result<Value, ApiError> {
+    let order = template.order()?;
+    let mut known: HashMap<&str, Vec<String>> = HashMap::new();
+    for n in order {
+        let task = &template.tasks[n];
+        // Внутри повторения отсчёт — от его срока; первый раз — от первой даты.
+        let base = match (&task.series, task.days_from) {
+            (_, DaysFrom::Previous) => None,
+            (Some(series), _) if *series != task.id => known[series.as_str()].first().cloned(),
+            _ => Some(start.to_string()),
+        };
+        let days: Vec<String> = match base {
+            None => Vec::new(),
+            Some(base) => {
+                sqlx::query_scalar(
+                    "SELECT d::text FROM unnest(crm.plan_dates($1, $2::date, $3, $4,
+                            (now() AT TIME ZONE current_setting('crm.time_zone'))::date)) d",
+                )
+                .bind(json!(task.repeat))
+                .bind(base)
+                .bind(task.days)
+                .bind(template.skip_weekends)
+                .fetch_all(&mut *conn)
+                .await?
+            }
+        };
+        known.insert(&task.id, days);
+    }
+    let steps: Vec<Value> = template.tasks.iter().map(|t| json!({ "task": t.id, "dates": known[t.id.as_str()] })).collect();
+    Ok(json!({ "steps": steps }))
+}
+
+// ---------------------------------------------------------------------------
+// Ход плана
+// ---------------------------------------------------------------------------
+
+/// Чему быть, если задачу создать не удалось.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// Отказать всему: план начинает пользователь, и он ещё у экрана.
+    Refuse,
+    /// Записать причину в шаг: выполненная задача из-за следующей не отменяется.
+    Remember,
+}
+
+#[derive(sqlx::FromRow)]
+struct Plan {
+    object: String,
+    record_id: String,
+    owner_id: Option<String>,
+    tasks: Value,
+}
+
+#[derive(sqlx::FromRow)]
+struct Ready {
+    task: String,
+    number: i32,
+    occurs_on: String,
+    due_date: String,
+}
+
+/// Двигает план. Его же задачу мог изменить триггер задачи, которую план как раз создаёт: такую правку увидит уже идущий
+/// обход, а второй создал бы ту же задачу ещё раз.
+async fn advance(conn: &mut PgConnection, run: &mut Run, id: &str, failure: Failure) -> Result<(), ApiError> {
+    if run.advancing.iter().any(|plan| plan == id) {
+        return Ok(());
+    }
+    run.advancing.push(id.to_string());
+    let result = create_ready(conn, run, id, failure).await;
+    run.advancing.pop();
+    result
+}
+
+/// Создаёт всё, что пора создать, и обновляет состояние плана. План остановлен или его запись в корзине — ничего.
+async fn create_ready(conn: &mut PgConnection, run: &mut Run, id: &str, failure: Failure) -> Result<(), ApiError> {
+    let plan: Option<Plan> = sqlx::query_as(
+        "SELECT c.relname::text AS object, p.record_id::text, p.owner_id::text, p.tasks
+           FROM crm.action_plan p JOIN pg_class c ON c.oid = p.object_rel
+          WHERE p.id = $1::uuid AND p.status <> 'stopped' FOR NO KEY UPDATE OF p",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(plan) = plan else { return Ok(()) };
+    let obj = load_object(conn, &plan.object).await?;
+    // Отдельный оператор после блокировки: предшественника мог только что выполнить другой запрос.
+    let owner = if obj.field("owner_id").is_some() { "t.owner_id::text" } else { "NULL::text" };
+    let sql = format!("SELECT {owner} FROM {} t WHERE t.id = $1 AND NOT t.is_deleted", obj.table());
+    let record: Option<Option<String>> =
+        sqlx::query_scalar(AssertSqlSafe(sql)).bind(&plan.record_id).fetch_optional(&mut *conn).await?;
+    let Some(record_owner) = record else { return Ok(()) };
+    let broken = |e: String| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("action plan {id}: {e}"));
+    let tasks: Vec<TaskBody> = serde_json::from_value(plan.tasks.clone()).map_err(|e| broken(e.to_string()))?;
+    let mut repeated: HashSet<String> = HashSet::new();
+    loop {
+        sqlx::query("SELECT crm.sync_plan(p) FROM crm.action_plan p WHERE p.id = $1::uuid").bind(id).execute(&mut *conn).await?;
+        let ready: Vec<Ready> = sqlx::query_as(
+            "SELECT r.task, r.number, r.occurs_on::text, r.due_date::text
+               FROM crm.action_plan p CROSS JOIN LATERAL crm.plan_ready(p) r WHERE p.id = $1::uuid",
+        )
+        .bind(id)
+        .fetch_all(&mut *conn)
+        .await?;
+        if ready.is_empty() {
+            break;
+        }
+        for step in ready {
+            let task = tasks.iter().find(|t| t.id == step.task).ok_or_else(|| broken(format!("no task {}", step.task)))?;
+            let created = if task.repeat.is_some() && !repeated.insert(step.task.clone()) {
+                let text = "the task is closed as soon as it is created, so it would repeat without end";
+                Err(ApiError::bad_request("validation_failed", text))
+            } else {
+                create_task(conn, run, &obj, &plan, record_owner.as_deref(), task, &step.due_date).await
+            };
+            let (record, error) = match created {
+                Ok(record) => (Some(record), None),
+                Err(error)
+                    if failure == Failure::Refuse
+                        || error.status.is_server_error()
+                        || matches!(error.code.as_ref(), "conflict" | "trigger_limit") =>
+                {
+                    return Err(error);
+                }
+                Err(error) => (None, Some(run.generic_for_user(conn, TASK.to_string(), error).await?.message)),
+            };
+            sqlx::query(
+                "INSERT INTO crm.action_plan_step (plan_id, task, number, record_id, occurs_on, due_date, state, error)
+                 VALUES ($1::uuid, $2, $3, $4, $5::date, $6::date, CASE WHEN $4 IS NULL THEN 'failed' ELSE 'open' END, $7)",
+            )
+            .bind(id)
+            .bind(&step.task)
+            .bind(step.number)
+            .bind(record)
+            .bind(&step.occurs_on)
+            .bind(&step.due_date)
+            .bind(error)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    sqlx::query("SELECT crm.settle_plan($1::uuid)").bind(id).execute(conn).await?;
+    Ok(())
+}
+
+type Saving<'x> = std::pin::Pin<Box<dyn Future<Output = Result<Vec<Result<batch::Done, ApiError>>, ApiError>> + Send + 'x>>;
+
+/// Сохранение задач зовёт планы, а планы — сохранение: будущее вложенного — в куче и с названным типом.
+fn save<'x>(conn: &'x mut PgConnection, run: &'x mut Run, obj: &'x ObjectMeta, options: &'x Options<'x>, entries: &'x [Entry]) -> Saving<'x> {
+    Box::pin(batch::save(conn, run, obj, options, entries))
+}
+
+/// Создаёт задачу шага; ответ — её Id.
+async fn create_task(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    plan: &Plan,
+    record_owner: Option<&str>,
+    task: &TaskBody,
+    due: &str,
+) -> Result<String, ApiError> {
+    let link = link_field(conn, obj).await?.ok_or_else(|| {
+        ApiError::bad_request("no_task_lookup", format!("a task can no longer refer to \"{}\"", obj.name))
+    })?;
+    let chosen = match &task.assignee {
+        Assignee::RecordOwner => record_owner,
+        Assignee::PlanOwner => None,
+        Assignee::User { id } => Some(id.as_str()),
+    };
+    // Исполнитель, который не может войти, задачи не увидит: она — тому, кто начал план.
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT u.id::text FROM unnest(ARRAY[$1, $2, $3]) WITH ORDINALITY AS c (id, n)
+           JOIN crm.app_user u ON u.id = c.id AND u.is_active AND NOT u.is_deleted ORDER BY c.n LIMIT 1",
+    )
+    .bind(chosen)
+    .bind(plan.owner_id.as_deref())
+    .bind(run.user_id().to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let mut body = Map::from_iter([
+        ("name".to_string(), json!(task.subject)),
+        ("due_date".to_string(), json!(due)),
+        (link, json!(plan.record_id)),
+    ]);
+    let given = [("description", task.description.as_ref()), ("priority", task.priority.as_ref()), ("owner_id", owner.as_ref())];
+    for (field, value) in given {
+        if let Some(value) = value {
+            body.insert(field.to_string(), json!(value));
+        }
+    }
+    if obj.name == "lead" {
+        // Активности конвертированного лида идут дальше с клиентом и сделкой — и новые тоже.
+        let links: Value = sqlx::query_scalar(
+            "SELECT coalesce(jsonb_object_agg(l.col, l.id) FILTER (WHERE l.col IS NOT NULL AND l.id IS NOT NULL), '{}')
+               FROM crm.lead t CROSS JOIN LATERAL (VALUES
+                    (crm.link_column('crm.task', 'crm.account'),     t.converted_account_id),
+                    (crm.link_column('crm.task', 'crm.contact'),     t.converted_contact_id),
+                    (crm.link_column('crm.task', 'crm.opportunity'), t.converted_opportunity_id)) AS l (col, id)
+              WHERE t.id = $1 AND t.is_converted",
+        )
+        .bind(&plan.record_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        body.extend(links.as_object().cloned().unwrap_or_default());
+    }
+    let system = run.system_access(conn).await?;
+    let tasks = load_object(conn, TASK).await?;
+    let entry = Entry { id: None, body: Value::Object(body) };
+    let mut results = save(conn, run, &tasks, &Options::all_or_none(&system), std::slice::from_ref(&entry)).await?;
+    Ok(results.pop().expect("one record, one result")?.id)
+}
+
+/// Задачи сохранили, удалили или вернули из корзины: двигает планы, в которых они стоят. Планы — по порядку Id, чтобы
+/// встречные запросы не ждали друг друга.
+pub async fn tasks_changed(conn: &mut PgConnection, run: &mut Run, ids: &[&str]) -> Result<(), ApiError> {
+    let plans: Vec<String> = sqlx::query_scalar(
+        "SELECT p.id::text FROM crm.action_plan p
+          WHERE p.status <> 'stopped' AND p.id IN (SELECT plan_id FROM crm.action_plan_step WHERE record_id = ANY ($1))
+          ORDER BY p.id",
+    )
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    for plan in plans {
+        advance(conn, run, &plan, Failure::Remember).await?;
+    }
+    Ok(())
+}
+
+/// Планы, до которых дошла очередь: подошёл срок повторения либо задачу закрыли или удалили мимо пути записи.
+/// Каждый — своей транзакцией: ошибка одного не задерживает остальных. Ответ — сколько обработано.
+pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
+    let plans: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT p.id::text, coalesce(u.id, crm.system_user_id())::text, p.time_zone
+           FROM crm.action_plan p LEFT JOIN crm.app_user u ON u.id = p.owner_id AND u.is_active AND NOT u.is_deleted
+          WHERE p.status = 'active'
+            AND (p.next_check <= crm.plan_today(p)
+                 OR p.id IN (SELECT s.plan_id FROM crm.action_plan_step s LEFT JOIN crm.task t ON t.id = s.record_id
+                              WHERE s.state = 'open' AND (t.id IS NULL OR t.is_deleted OR t.is_closed)))
+          ORDER BY p.id",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut done = 0;
+    for (plan, user, zone) in plans {
+        match tick_one(db, &plan, &user, &zone).await {
+            Ok(()) => done += 1,
+            Err(error) => tracing::error!("action plan {plan}: {} ({})", error.message, error.code),
+        }
+    }
+    Ok(done)
+}
+
+async fn tick_one(db: &PgPool, plan: &str, user: &str, zone: &str) -> Result<(), ApiError> {
+    let mut tx = begin_as(db, user).await?;
+    sqlx::query("SELECT set_config('crm.time_zone', $1, true)").bind(zone).execute(&mut *tx).await?;
+    // План, занятый запросом пользователя, дождётся следующего раза.
+    let free: Option<i32> = sqlx::query_scalar("SELECT 1 FROM crm.action_plan WHERE id = $1::uuid FOR NO KEY UPDATE SKIP LOCKED")
+        .bind(plan)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if free.is_some() {
+        let user = CurrentUser { id: user.to_string(), is_admin: false };
+        advance(&mut tx, &mut Run::new(&user).in_time_zone(zone), plan, Failure::Remember).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// Проверяет планы, пока работает сервер; первый раз — сразу после запуска.
+pub async fn keep_going(db: PgPool) {
+    let mut timer = tokio::time::interval(TICK);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        timer.tick().await;
+        if let Err(error) = tick(&db).await {
+            tracing::error!("action plans: {} ({})", error.message, error.code);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+/// Вправе ли пользователь менять запись; не видит её — 404.
+async fn editable(conn: &mut PgConnection, access: &Access, obj: &ObjectMeta, id: &str) -> Result<bool, ApiError> {
+    access.require(&obj.name, Action::Read)?;
+    let sql = format!(
+        "SELECT {} FROM {} t WHERE t.id = $1 AND {}",
+        Access::flag(&access.row_condition(&obj.name, Action::Edit)),
+        obj.view(),
+        access.row_condition(&obj.name, Action::Read)
+    );
+    let found: Option<bool> = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(conn).await?;
+    found.ok_or_else(|| record_not_found(id))
+}
+
+/// Планы записи (или один) глазами пользователя. У повторяющейся задачи — последнее повторение; задача, которой он не
+/// видит, — без ссылки и срока.
+async fn plans(
+    conn: &mut PgConnection,
+    access: &Access,
+    user: &CurrentUser,
+    editable: bool,
+    record: &str,
+    plan: Option<&str>,
+) -> Result<Value, ApiError> {
+    let due = if access.field_hidden(TASK, "due_date") { "NULL::date" } else { "CASE WHEN v.id IS NOT NULL OR s.record_id IS NULL THEN coalesce(v.due_date, s.due_date) END" };
+    let sql = format!(
+        "SELECT coalesce(jsonb_agg(x.plan ORDER BY x.status <> 'active', x.created_date DESC), '[]') FROM (
+            SELECT p.status, p.created_date, jsonb_build_object(
+                'id', p.id, 'label', p.label, 'status', p.status, 'start_date', p.start_date, 'finished_date', p.finished_date,
+                'owner', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = p.owner_id),
+                'can_stop', p.status = 'active' AND ($3 OR p.owner_id = $4),
+                'steps', (SELECT jsonb_agg(jsonb_build_object(
+                        'task', t.id, 'subject', t.body ->> 'subject', 'after', t.after, 'repeat', t.repeat, 'required', t.required,
+                        'state', coalesce(s.state, 'waiting'), 'number', s.number, 'record_id', v.id, 'due_date', {due},
+                        'error', s.error) ORDER BY t.place)
+                    FROM crm.plan_tasks(p.tasks) t
+                    LEFT JOIN LATERAL (
+                        SELECT o.* FROM crm.action_plan_step o
+                         WHERE o.plan_id = p.id AND o.task = t.id
+                           -- Повторяющаяся ушла вперёд, а зависимая её ещё ждёт.
+                           AND (o.done_on IS NULL OR t.series IS NULL OR o.number = (
+                                    SELECT max(l.number) FROM crm.action_plan_step l WHERE l.plan_id = p.id AND l.task = t.series))
+                         ORDER BY o.number DESC LIMIT 1) s ON true
+                    LEFT JOIN (SELECT t.id, t.due_date FROM crm.task t WHERE NOT t.is_deleted AND {visible}) v ON v.id = s.record_id)
+                ) AS plan
+              FROM crm.action_plan p
+             WHERE p.record_id = $1 AND ($2::text IS NULL OR p.id::text = $2)
+             ORDER BY p.status <> 'active', p.created_date DESC LIMIT {SHOWN}) x",
+        visible = access.row_condition(TASK, Action::Read)
+    );
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql))
+        .persistent(false)
+        .bind(record)
+        .bind(plan)
+        .bind(editable || user.is_admin)
+        .bind(&user.id)
+        .fetch_one(conn)
+        .await?)
+}
+
+/// `GET /api/records/{object}/{id}/action-plans`.
+pub async fn of_record(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let editable = editable(&mut tx, &access, &obj, &id).await?;
+    if !access.can(TASK, Action::Read) {
+        return Ok(Json(json!({ "can_start": false, "templates": [], "plans": [] })));
+    }
+    let can_start = editable && access.can(TASK, Action::Create) && link_field(&mut tx, &obj).await?.is_some();
+    let templates: Value = if can_start {
+        sqlx::query_scalar(
+            "SELECT coalesce(jsonb_agg(jsonb_build_object('id', x.id, 'label', x.label, 'description', x.description,
+                        'tasks', (SELECT jsonb_agg(jsonb_build_object('id', t.id, 'subject', t.body ->> 'subject', 'after', t.after,
+                                                                      'repeat', t.repeat, 'required', t.required) ORDER BY t.place)
+                                    FROM crm.plan_tasks(x.tasks) t)) ORDER BY lower(x.label)), '[]')
+               FROM crm.action_plan_template x WHERE x.object_rel = $1::regclass AND x.is_active",
+        )
+        .bind(obj.table())
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        json!([])
+    };
+    Ok(Json(json!({
+        "can_start": can_start && templates.as_array().is_some_and(|t| !t.is_empty()),
+        "templates": templates,
+        "plans": plans(&mut tx, &access, &user, editable, &id, None).await?,
+    })))
+}
+
+/// Действующий шаблон объекта.
+async fn template(conn: &mut PgConnection, obj: &ObjectMeta, id: &str) -> Result<TemplateBody, ApiError> {
+    let found: Option<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('label', x.label, 'skip_weekends', x.skip_weekends, 'tasks', x.tasks)
+           FROM crm.action_plan_template x WHERE x.object_rel = $1::regclass AND x.id::text = $2 AND x.is_active",
+    )
+    .bind(obj.table())
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    let found = found.ok_or_else(|| {
+        ApiError::bad_request("template_unavailable", "this action plan template is no longer available: choose another one").with_field("template_id")
+    })?;
+    serde_json::from_value(found).map_err(|e| ApiError::bad_request("template_unavailable", e.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartBody {
+    template_id: String,
+    start_date: Option<String>,
+}
+
+/// `GET /api/records/{object}/{id}/action-plans/preview?template_id&start_date`.
+pub async fn preview(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, id)): Path<(String, String)>,
+    Query(query): Query<StartBody>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    access.require(TASK, Action::Create)?;
+    if !editable(&mut tx, &access, &obj, &id).await? {
+        return Err(ApiError::forbidden("you cannot change this record"));
+    }
+    let mut template = template(&mut tx, &obj, &query.template_id).await?;
+    let start = start_date(&mut tx, query.start_date.as_deref()).await?;
+    Ok(Json(dates(&mut tx, &mut template, &start).await?))
+}
+
+/// `POST /api/records/{object}/{id}/action-plans` — начинает план: права — менять запись и создавать задачи.
+pub async fn start(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
+    Path((object, id)): Path<(String, String)>,
+    ApiJson(body): ApiJson<StartBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    require_record(&mut tx, &access, &obj, &id, Action::Edit, false).await?;
+    access.require(TASK, Action::Create)?;
+    let template = template(&mut tx, &obj, &body.template_id).await?;
+    let start = start_date(&mut tx, body.start_date.as_deref()).await?;
+    let plan: String = sqlx::query_scalar(
+        "INSERT INTO crm.action_plan (object_rel, record_id, template_id, label, skip_weekends, tasks, start_date, owner_id, time_zone)
+         SELECT x.object_rel, $2, x.id, x.label, x.skip_weekends, x.tasks, $3::date, $4, current_setting('crm.time_zone')
+           FROM crm.action_plan_template x WHERE x.id::text = $1 RETURNING id::text",
+    )
+    .bind(&body.template_id)
+    .bind(&id)
+    .bind(&start)
+    .bind(&user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut run = Run::new(&user).in_time_zone(&zone);
+    advance(&mut tx, &mut run, &plan, Failure::Refuse).await.map_err(|mut e| {
+        // Поле ошибки — задачи, а не формы, где выбирают шаблон.
+        e = access.without_hidden_fields(TASK, e).without_fields();
+        e.message = format!("the plan \"{}\" was not started: {}", template.label(), e.message);
+        e
+    })?;
+    let mut plans = plans(&mut tx, &access, &user, true, &id, Some(&plan)).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(plans[0].take())))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopBody {
+    #[serde(default)]
+    delete_open_tasks: bool,
+}
+
+/// План, который пользователь вправе вести: начал его, меняет запись или администратор. Ответ — объект и Id записи.
+async fn managed(conn: &mut PgConnection, access: &Access, user: &CurrentUser, plan: &str) -> Result<(ObjectMeta, String, bool), ApiError> {
+    let missing = || ApiError::not_found(format!("action plan \"{plan}\" not found"));
+    let found: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT c.relname::text, p.record_id::text, p.owner_id::text
+           FROM crm.action_plan p JOIN pg_class c ON c.oid = p.object_rel WHERE p.id::text = $1",
+    )
+    .bind(plan)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (object, record, owner) = found.ok_or_else(missing)?;
+    let obj = load_object(conn, &object).await?;
+    if !access.can(&obj.name, Action::Read) || !access.can(TASK, Action::Read) {
+        return Err(missing());
+    }
+    let editable = editable(conn, access, &obj, &record).await.map_err(|e| if e.status == StatusCode::NOT_FOUND { missing() } else { e })?;
+    if !editable && !user.is_admin && owner.as_deref() != Some(&user.id) {
+        return Err(ApiError::forbidden("only the person who started the plan or someone who can edit the record can do this"));
+    }
+    Ok((obj, record, editable))
+}
+
+fn finished() -> ApiError {
+    ApiError::conflict("plan_finished", "this plan is no longer running: reload the page")
+}
+
+/// `POST /api/action-plans/{id}/stop`.
+pub async fn stop(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
+    Path(plan): Path<String>,
+    ApiJson(body): ApiJson<StopBody>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let (_, record, editable) = managed(&mut tx, &access, &user, &plan).await?;
+    // Задачи — раньше плана, как у сохранения задачи.
+    let open: Vec<String> = sqlx::query_scalar(
+        "SELECT t.id::text FROM crm.task t
+          WHERE t.id IN (SELECT s.record_id FROM crm.action_plan_step s WHERE s.plan_id::text = $1 AND s.state = 'open')
+            AND NOT t.is_deleted AND NOT t.is_closed ORDER BY t.id FOR UPDATE",
+    )
+    .bind(&plan)
+    .fetch_all(&mut *tx)
+    .await?;
+    let stopped = sqlx::query(
+        "UPDATE crm.action_plan SET status = 'stopped', finished_date = now(), next_check = NULL WHERE id::text = $1 AND status = 'active'",
+    )
+    .bind(&plan)
+    .execute(&mut *tx)
+    .await?;
+    if stopped.rows_affected() == 0 {
+        return Err(finished());
+    }
+    if body.delete_open_tasks && !open.is_empty() {
+        // Задачу мог создать план между чтением и остановкой — её покажет лента; список же заблокирован и неизменен.
+        let mut run = Run::new(&user).in_time_zone(&zone);
+        let system = run.system_access(&mut tx).await?;
+        let tasks = load_object(&mut tx, TASK).await?;
+        let results = batch::delete(&mut tx, &mut run, &tasks, &Options::all_or_none(&system), open).await?;
+        if let Some(error) = results.into_iter().find_map(Result::err) {
+            return Err(access.without_hidden_fields(TASK, error).without_fields());
+        }
+    }
+    let mut plans = plans(&mut tx, &access, &user, editable, &record, Some(&plan)).await?;
+    tx.commit().await?;
+    Ok(Json(plans[0].take()))
+}
+
+/// `POST /api/action-plans/{id}/retry` — ещё раз создать то, что не удалось.
+pub async fn retry(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
+    Path(plan): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let (_, record, editable) = managed(&mut tx, &access, &user, &plan).await?;
+    let active: Option<String> =
+        sqlx::query_scalar("SELECT id::text FROM crm.action_plan WHERE id::text = $1 AND status = 'active' FOR NO KEY UPDATE")
+            .bind(&plan)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if active.is_none() {
+        return Err(finished());
+    }
+    sqlx::query("DELETE FROM crm.action_plan_step WHERE plan_id::text = $1 AND state = 'failed'").bind(&plan).execute(&mut *tx).await?;
+    advance(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &plan, Failure::Remember).await?;
+    let mut plans = plans(&mut tx, &access, &user, editable, &record, Some(&plan)).await?;
+    tx.commit().await?;
+    Ok(Json(plans[0].take()))
+}

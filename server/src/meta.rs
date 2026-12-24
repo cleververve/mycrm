@@ -14,7 +14,7 @@ use crate::access::{Access, Action, FieldAccess, Saving, add_owner_field, lock_r
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::timeline::Timeline;
-use crate::{AppState, attributes, begin_as, formula, reports};
+use crate::{AppState, action_plans, attributes, begin_as, formula, reports};
 
 /// Поле объекта в объёме, нужном для работы с записями.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -108,7 +108,7 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 /// поиске (`docs/global-search.md`), у Name — всегда; `external_id` — поле —
 /// свой ключ записи (`docs/import-by-key.md`). `approvals` — записи согласуют
 /// (`docs/approvals.md`). `activities` — объекты, записи которых показывает лента записи
-/// (`docs/activities.md`). `attributes` — поля `attr.*` (`docs/attributes.md`). `permissions` — права того, кто спрашивает;
+/// (`docs/activities.md`). `action_plans` — у записей бывают планы действий (`docs/action-plans.md`). `attributes` — поля `attr.*` (`docs/attributes.md`). `permissions` — права того, кто спрашивает;
 /// связи с объектами, которые ему не видны, в описание не попадают. Описание —
 /// глазами спрашивающего (`docs/field-permissions.md`): скрытых от него полей нет,
 /// текст формулы (`formula`, `docs/formula-fields.md`) — только у администратора,
@@ -218,6 +218,7 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
         });
     }
     described["activities"] = json!(Timeline::load(conn, access, name).await?.objects());
+    described["action_plans"] = json!(action_plans::is_planned(conn, access, &format!("crm.{}", quote_ident(name))).await?);
     if let Some(fields) = described["fields"].as_array_mut() {
         fields.retain(|f| !access.field_hidden(name, f["name"].as_str().unwrap_or_default()));
         for field in fields.iter_mut() {

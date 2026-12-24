@@ -27,6 +27,7 @@ import {
   withMoreRows,
   type TimelineSection,
 } from '../lib/timeline';
+import { ActionPlans } from './ActionPlans';
 import { ActivityForm, type ActivityDraft } from './ActivityForm';
 import { ActivityIcon } from './ActivityIcon';
 import { ErrorBanner } from './ErrorBanner';
@@ -94,6 +95,8 @@ function TimelineView({
   const [error, setError] = useState<Error | null>(null);
   /** Что произошло: вслух — всегда, на виду — только если по ленте этого не понять. */
   const [notice, setNotice] = useState<{ text: string; visible: boolean } | null>(null);
+  /** Сколько раз ленту перечитали: вместе с ней перечитываются планы. */
+  const [version, setVersion] = useState(0);
   /** Сколько строк раздела уже показано: перечитанная лента не сворачивается к первой странице. */
   const counts = useRef({ upcoming: step, past: step });
   const pending = useRef<AbortController | null>(null);
@@ -149,6 +152,7 @@ function TimelineView({
     pending.current = null;
     setMore(null);
     loaded.reload();
+    setVersion((v) => v + 1);
   };
   const apply = (next: TimelineFilter) => {
     counts.current = { upcoming: step, past: step };
@@ -324,6 +328,7 @@ function TimelineView({
         </div>
       )}
       {form && formOnTop && formView(form)}
+      {describe.action_plans && <ActionPlans object={object} record={record} version={version} onChanged={refresh} />}
       <TimelineFilterPanel
         filter={filter}
         kinds={info.kinds}
