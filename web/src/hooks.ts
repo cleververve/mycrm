@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { api, ApiError, type FormulaInput, type RevealedField } from './api';
 
@@ -56,7 +56,8 @@ export function useDebounced<T>(value: T, delayMs: number): T {
 
 /** Пока есть несохранённое, закрытие вкладки переспрашивает. */
 export function useUnloadWarning(active: boolean): void {
-  useEffect(() => {
+  // Вместе с экраном, а не после него: увидев «Saved», вкладку закрывают без вопроса.
+  useLayoutEffect(() => {
     if (!active) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener('beforeunload', warn);
