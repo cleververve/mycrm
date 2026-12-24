@@ -12,6 +12,7 @@ use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use http_body_util::BodyExt;
+use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::{AppState, app, auth};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -4970,7 +4971,7 @@ async fn triggers_are_limited(db: PgPool) {
 /// Срок у работающего сервера обещают `docs/bulk-save.md` и подсказка на странице триггера.
 #[test]
 fn triggers_have_ten_seconds() {
-    assert_eq!(mycrm_server::triggers::TIME_LIMIT, Duration::from_secs(10));
+    assert_eq!(TIME_LIMIT, Duration::from_secs(10));
 }
 
 /// Ждёт, пока выйдет время на триггеры, поэтому отдельно от остальных.
@@ -4979,12 +4980,19 @@ async fn endless_triggers_are_stopped(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
     add_trigger(&u, "account", "Endless", "before insert", "for (;;) { try { db.count('account'); } catch {} }").await;
     let u = u.hurried(&db);
-    let started = std::time::Instant::now();
-    let message =
-        refusal(&u, "root", "POST", "records/account", Some(json!({ "name": "Acme" })), "trigger_failed").await;
-    assert!(message.contains("at most 3 seconds"), "{message}");
-    // Раньше срока не останавливает; верхняя граница — с запасом на загруженную машину.
-    assert!((3..60).contains(&started.elapsed().as_secs()), "{:?}", started.elapsed());
+    // Срок — три секунды, а не обычные десять; на загруженной машине ответ может задержаться, поэтому попыток несколько.
+    let mut quickest = Duration::MAX;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let message =
+            refusal(&u, "root", "POST", "records/account", Some(json!({ "name": "Acme" })), "trigger_failed").await;
+        assert!(message.contains("at most 3 seconds"), "{message}");
+        quickest = quickest.min(started.elapsed());
+        if quickest < TIME_LIMIT {
+            break;
+        }
+    }
+    assert!((Duration::from_secs(3)..TIME_LIMIT).contains(&quickest), "{quickest:?}");
     // Соединение возвращается в пул без ограничения времени.
     let timeout: String = sqlx::query_scalar("SHOW statement_timeout").fetch_one(&db).await.unwrap();
     assert_eq!(timeout, "0");
