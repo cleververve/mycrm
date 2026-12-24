@@ -59,6 +59,7 @@ pub mod usage;
 pub mod user_roles;
 pub mod values;
 pub mod views;
+pub mod web;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;

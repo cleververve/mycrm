@@ -1,7 +1,7 @@
 // Помощники смоука mycrm для сценариев cdp.cjs: const h = require(__dirname_скилла + '/scripts/smoke-lib.cjs')(b);
 // Проверено 2026-12-14 (вкладки формы записи; drag — перетаскивание в редакторе формы), 2026-12-16 (json, ok, relogin, role, user, actions, holdKey).
 const fs = require('fs');
-const BASE = process.env.MYCRM_WEB || 'http://127.0.0.1:5173';
+const BASE = process.env.MYCRM_WEB || 'http://127.0.0.1:5174';
 
 module.exports = (b) => {
   const js = JSON.stringify;

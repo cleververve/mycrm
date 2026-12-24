@@ -1,9 +1,11 @@
 use std::env;
 use std::io::{self, BufRead, IsTerminal};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use mycrm_server::triggers::TIME_LIMIT;
+use mycrm_server::web::{Client, Peer, Tls, over_https, with_client};
 use mycrm_server::{AppState, MIGRATOR, app, auth, print};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -21,6 +23,9 @@ The password is asked on the terminal, or read from the first line of stdin.";
 /// Настройки из переменных окружения:
 ///   DATABASE_URL       — строка подключения к PostgreSQL (обязательна);
 ///   CRM_BIND           — адрес сервера, по умолчанию 127.0.0.1:8080;
+///   CRM_WEB            — папка собранного клиента (`web/dist`); без неё сервер отдаёт только API;
+///   CRM_HTTPS          — адрес HTTPS, например 0.0.0.0:5173; CRM_HTTPS_CERT и CRM_HTTPS_KEY — его
+///                        сертификат и ключ (docs/https.md);
 ///   CRM_COOKIE_SECURE  — `false` разрешает cookie сессии по обычному HTTP
 ///                        (для разработки); по умолчанию cookie только для HTTPS;
 ///   CRM_FONTS          — каталог своих шрифтов для документов, в дополнение к встроенным;
@@ -147,15 +152,32 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     auth::prepare().await.map_err(|e| e.message)?;
+    let client = env::var_os("CRM_WEB").map(|dir| Client::load(dir.as_ref())).transpose().map_err(|e| format!("CRM_WEB: {e}"))?;
+    let https = match env::var("CRM_HTTPS") {
+        Ok(address) => {
+            let file = |name: &str| env::var_os(name).map(PathBuf::from).ok_or(format!("CRM_HTTPS needs {name}"));
+            Some(Tls::bind(&address, &file("CRM_HTTPS_CERT")?, &file("CRM_HTTPS_KEY")?).await.map_err(|e| format!("CRM_HTTPS: {e}"))?)
+        }
+        Err(_) => None,
+    };
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tracing::info!("listening on http://{}", listener.local_addr()?);
     tokio::spawn(mycrm_server::action_plans::keep_going(db.clone()));
     let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()? });
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    let app = match client {
+        Some(client) => with_client(app, client),
+        None => app,
+    };
+    let stop = async || {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    // Порт HTTP открывается последним: по его ответу выкатка судит, что сервер поднялся.
+    tracing::info!("listening on http://{}", listener.local_addr()?);
+    let plain = axum::serve(listener, app.clone().into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop());
+    let Some(https) = https else { return Ok(plain.await?) };
+    tracing::info!("listening on https://{}", https.address());
+    let app = app.layer(axum::middleware::from_fn(over_https));
+    let secure = axum::serve(https, app.into_make_service_with_connect_info::<Peer>()).with_graceful_shutdown(stop());
+    tokio::try_join!(plain.into_future(), secure.into_future())?;
     Ok(())
 }
 

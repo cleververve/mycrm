@@ -6,14 +6,16 @@ description: Слить готовую ветку mycrm в локальный ma
 # Выкатка в работающую CRM
 
 Порядок проверен на MC-25…MC-27 и MC-41…MC-43 (2026-12-24). CRM пользователя работает из ОСНОВНОГО дерева
-(`/home/serhii/Projects/mycrm`): сервер на 8080 (`server/target/debug/mycrm-server`), Vite на 5173, база — контейнер
-`mycrm-db-1`, журналы — `~/.local/state/mycrm/{server,vite}.log`.
+(`~/Projects/mycrm`): сервер (`server/target/debug/mycrm-server`) отдаёт и страницу — на 8080 этому компьютеру, по HTTPS на
+5173 всей сети (`docs/https.md`); настройки — `~/.config/mycrm/server.env`, база — контейнер `mycrm-db-1`, журнал —
+`~/.local/state/mycrm/server.log`.
 
 **Когда выкатывать → `python3 .claude/skills/mycrm-local-release/scripts/release.py check [ветка]`, после «да» — `deploy [ветка]`** (из
 любого дерева; без ветки — перезапуск на нынешнем `main`). Он сам делает пробу на копии базы, копию, перемотку, сборку, перезапуск и
 сверку строк; коды: 0 — готово, 1 — отказ, 2 — сбой после начала; последняя строка говорит, какая сборка работает. На GitHub не
 отправляет, память не пишет. На загруженной машине `check` идёт до 10 минут: запускать в фоне.
-`check` и `deploy` собирают и клиент ветки (`npm ci --dry-run`, `npm run build` во временную папку): в её `web/` нужны `node_modules`.
+`check` и `deploy` собирают и клиент ветки (`npm run build`, готовое — в `~/.local/state/mycrm/web/`): в её `web/` нужны `node_modules`.
+Сервер читает страницу при запуске: изменился только клиент — CRM всё равно перезапускается.
 **Копия и возврат базы → `release.py backup`, `release.py restore <файл>` (проба), `… --swap` (после отдельного «да»)**; таймер, второе
 место и новый компьютер — `docs/backup.md`.
 Ручной порядок ниже — запасной, если скрипт не подошёл.
@@ -29,10 +31,10 @@ description: Слить готовую ветку mycrm в локальный ma
   перезапускать, только проверить. После выкатки написать остальным агентам: sha, версия базы, отправлено ли на GitHub.
 - `set -e` прямо в команде Bash не действует: проверка не прошла, а команда идёт дальше. Проверки — `… || exit 1` либо весь порядок
   в файле скрипта (`bash файл.sh`), там `set -e` работает.
-- Пока ветка не слита, основное дерево не переключать и не править в нём код: Vite сразу отдаёт это пользователю.
+- Пока ветка не слита, основное дерево не переключать и не править в нём код: из него собирается и запускается CRM.
   Работать в отдельном worktree (`git worktree add ../mycrm-<задача> -b mc-<N>-<slug> main`).
-- Перемотка `main` сразу перезагружает открытую страницу CRM (Vite), несохранённые правки в ней пропадут: сказать об
-  этом в вопросе. До перезапуска новый клиент говорит со старым сервером, поэтому сборка и перезапуск — сразу следом.
+- Открытая страница CRM остаётся прежней сборки, пока её не обновят: сама она не перезагружается. После выкатки сказать пользователю
+  обновить её, сохранив начатое.
 
 ## До вопроса: миграция на копии базы
 
@@ -70,12 +72,12 @@ docker exec <c> psql -qU mycrm -c 'DROP DATABASE copy'
    table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_type = 'BASE TABLE'
    AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1`.
 5. `DATABASE_URL` взять из `/proc/<pid>/environ` прежнего сервера (не печатая), `CRM_COOKIE_SECURE=false`, `CRM_MIGRATE=true` (без неё сборка с новой миграцией откажется); `kill <pid>`,
-   дождаться выхода, из `server/`: `setsid nohup ./target/debug/mycrm-server >> ~/.local/state/mycrm/server.log 2>&1 < /dev/null &`.
-6. Проверить: `/api/me` отвечает 401 на 8080 и через 5173, новая версия в списке `select version from _sqlx_migrations where version >= 60 order by 1` (не `max(version)`), хвост журнала, число строк.
+   дождаться выхода, добавить переменные `CRM_*` из `server.env`, из `server/`: `setsid nohup ./target/debug/mycrm-server >> ~/.local/state/mycrm/server.log 2>&1 < /dev/null &`.
+6. Проверить: `/api/me` отвечает 401 на 8080 и по `https://127.0.0.1:5173` (`curl -k`), новая версия в списке `select version from _sqlx_migrations where version >= 60 order by 1` (не `max(version)`), хвост журнала, число строк.
 7. Записать в память (`mycrm-task-registry`): ветка слита, отправлена ли на GitHub, версия миграций, путь копии.
 
-После включения компьютера базу, сервер и клиент поднимают службы `mycrm-db`, `mycrm-server`, `mycrm-web` (`docs/autostart.md`); упавшую
+После включения компьютера базу и сервер поднимают службы `mycrm-db`, `mycrm-server` (`docs/autostart.md`); упавшую
 CRM — `systemctl --user start mycrm-server`. Выкатка с ними не спорит.
 
-Vite перезапускать не нужно. Откат: прежняя сборка на базе с новой миграцией не стартует — возвращать и код, и базу из копии
+Откат: прежняя сборка на базе с новой миграцией не стартует — возвращать и код, и базу из копии
 (восстановление базы — только после отдельного «да»; `release.py restore`, `docs/backup.md`).

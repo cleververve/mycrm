@@ -39,7 +39,7 @@ CRM во время копии работает; остановленная CRM 
 
 **На новом компьютере**: исходники и соседние `datagrid`, `charts`; `docker compose up -d` — пустая база; сборка (`cargo build` в `server/`,
 `npm ci` в `web/`); затем `DATABASE_URL=postgres://mycrm:…@127.0.0.1:5432/mycrm CRM_COOKIE_SECURE=false python3 $R restore <файл> --swap`
-и клиент (`npx vite` в `web/`). Чтобы всё запускалось само — [autostart.md](autostart.md).
+потом `python3 $R deploy` — он соберёт и страницу. HTTPS — [https.md](https.md), автозапуск — [autostart.md](autostart.md).
 
 ## Кто меняет схему базы
 

@@ -18,8 +18,9 @@ description: Живая проверка интерфейса mycrm без бр�
 1. Только временная база — своя, не `mycrm` контейнера `mycrm-db-1`: это рабочая CRM пользователя. `CREATE DATABASE smoke` в своём
    тестовом контейнере, `cd server && cargo build`, затем в фоне `DATABASE_URL=…/smoke CRM_BIND=127.0.0.1:8081 CRM_COOKIE_SECURE=false
    CRM_MIGRATE=true ./target/debug/mycrm-server`. Без `CRM_MIGRATE=true` сервер новых миграций не применяет и не запускается (MC-53).
-2. Vite в фоне: `cd web && npx vite --host 127.0.0.1 --port 5173`.
-3. Готовность: `until curl -s -o /dev/null 127.0.0.1:8080/api/me && curl -s -o /dev/null 127.0.0.1:5173; do sleep 1; done`.
+2. Vite в фоне: `cd web && CRM_API=http://127.0.0.1:8081 npx vite --host 127.0.0.1 --port 5174 --strictPort`. Порты 8080 и 5173 — у CRM
+   пользователя. Проверить саму сборку (CSP, HTTPS) — `npm run build` и серверу `CRM_WEB=…/web/dist`: страница на 8081 (`docs/https.md`).
+3. Готовность: `until curl -s -o /dev/null 127.0.0.1:8081/api/me && curl -s -o /dev/null 127.0.0.1:5174; do sleep 1; done`.
 4. Учётка: пароля пользователя `admin` у агента нет. Свой администратор — пароль первой строкой stdin:
    `echo "$PW" | DATABASE_URL=… ./target/debug/mycrm-server create-admin <логин> "<Имя>"` (пароль хранить в
    scratchpad, логин и пароль назвать пользователю; удалить его агент не может — сказать пользователю).

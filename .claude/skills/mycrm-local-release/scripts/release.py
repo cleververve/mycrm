@@ -17,6 +17,7 @@
 import argparse
 import datetime
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ import select
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -89,9 +91,11 @@ def listener(port):
     return pids.pop() if pids else None
 
 
-def status(port):
+def status(port, path='/api/me', scheme='http'):
+    # Сертификат выписан своим центром, а соединение — с этим же компьютером.
+    trusting = ssl._create_unverified_context() if scheme == 'https' else None
     try:
-        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/me', timeout=3) as r:
+        with urllib.request.urlopen(f'{scheme}://127.0.0.1:{port}{path}', timeout=3, context=trusting) as r:
             return r.status
     except urllib.error.HTTPError as e:
         return e.code
@@ -174,6 +178,8 @@ class Release:
         self.npm_due = self.state / 'release-npm'
         self.log = self.state / 'server.log'
         self.db = self.new = self.title = self.pid = self.pidfd = self.backup = None
+        self.pages = self.state / 'web'  # собранные клиенты: папка названа по содержимому, `current` — у работающей CRM
+        self.next = None  # окружение новой сборки; прежняя возвращается со своим
         self.kept_versions = None  # миграции базы, с которыми работала прежняя сборка
         self.started = False  # начались ли изменения
         self.swapped = False  # рабочее имя — у базы из копии
@@ -238,7 +244,10 @@ class Release:
             raise Refused(f'порт {self.args.port} занимает не CRM из {self.repo}: pid {pid}, {exe}, папка {cwd}')
         self.kept_env.unlink(missing_ok=True)  # CRM работает: запасное окружение прежнего сбоя устарело
         raw = Path(f'/proc/{pid}/environ').read_bytes().decode().split('\0')
-        return pid, self.chosen(dict(line.split('=', 1) for line in raw if '=' in line))
+        env = self.chosen(dict(line.split('=', 1) for line in raw if '=' in line))
+        if 'CRM_WEB' in env:  # `current` сдвинется, а прежняя сборка должна вернуться со своей страницей
+            env['CRM_WEB'] = os.path.realpath(env['CRM_WEB'])
+        return pid, env
 
     @staticmethod
     def chosen(env):
@@ -254,16 +263,32 @@ class Release:
             raise Refused(f'сервер работает с {db.url.hostname}:{db.url.port}, а это не контейнер {self.args.container}')
         return db
 
-    def allowed(self, **more):
+    def allowed(self, env=None, **more):
         """Окружение сборки, которой можно применить свои миграции."""
-        return {**self.env, 'CRM_MIGRATE': 'true', **more}
+        return {**(env or self.next or self.env), 'CRM_MIGRATE': 'true', **more}
+
+    def aloof(self, url, port):
+        """Окружение пробы: своя база, свой порт; HTTPS — на случайном, чтобы проверить сертификат, не мешая работающей CRM."""
+        env = self.allowed(DATABASE_URL=url, CRM_BIND=f'127.0.0.1:{port}')
+        return {**env, 'CRM_HTTPS': '127.0.0.1:0'} if 'CRM_HTTPS' in env else env
+
+    def settings(self):
+        """Настройки сервера из файла служб (docs/autostart.md): новая сборка получает их, даже если прежняя запущена без них."""
+        path = Path(self.args.settings).expanduser()
+        lines = path.read_text().splitlines() if path.exists() else []
+        given = dict(line.split('=', 1) for line in lines if '=' in line and not line.startswith('#'))
+        return {k: v for k, v in given.items() if k.startswith('CRM_') and k not in ('CRM_MIGRATE', 'CRM_WEB')}
+
+    def https_port(self):
+        return int(self.next['CRM_HTTPS'].rsplit(':', 1)[1]) if 'CRM_HTTPS' in self.next else None
 
     # --- Сборка и проба --------------------------------------------------------
 
-    def check_client(self, tree, sha):
-        """Клиент ветки собирается: иначе ошибку увидел бы пользователь — Vite отдаёт main сразу после перемотки."""
-        if not git(self.repo, 'diff', '--name-only', self.main, sha, '--', 'web'):
-            return
+    def build_client(self, tree, sha):
+        """Страница новой сборки: папка в `self.pages`. Клиент не менялся — прежняя."""
+        served = self.env.get('CRM_WEB')
+        if served and Path(served).is_dir() and sha != self.main and not git(self.repo, 'diff', '--name-only', self.main, sha, '--', 'web'):
+            return served
         web = tree / 'web'
         if not (web / 'node_modules').is_dir():
             raise Refused(f'{web}: зависимости клиента не установлены (npm ci)')
@@ -282,7 +307,35 @@ class Release:
             run('npm', 'ci', '--dry-run', '--no-audit', '--no-fund', cwd=aside, what='package-lock.json клиента')
         with tempfile.TemporaryDirectory(dir=self.state, prefix='release-web-') as out:
             run('nice', '-n', '10', 'npm', 'run', 'build', '--', '--outDir', out, '--emptyOutDir', cwd=web, what='сборка клиента')
-        say('Клиент собирается')
+            if not (Path(out) / 'index.html').is_file():
+                raise Refused('сборка клиента не дала index.html')
+            files = sorted(p for p in Path(out).rglob('*') if p.is_file())
+            # Браузеру уходят сжатые: разошлись с обычными — страница сломана, а по обычным этого не увидеть.
+            if stale := [p.name for p in files if p.suffix == '.gz' and gzip.decompress(p.read_bytes()) != p.with_suffix('').read_bytes()]:
+                raise Refused(f'сжатые файлы клиента не совпадают с обычными: {", ".join(stale)}')
+            name = hashlib.sha256('\n'.join(f'{p.relative_to(out)} {digest(p)}' for p in files).encode()).hexdigest()[:16]
+            page = self.pages / name
+            if not page.is_dir():
+                self.pages.mkdir(exist_ok=True)
+                partial = self.pages / f'{name}.partial'
+                shutil.rmtree(partial, ignore_errors=True)
+                shutil.copytree(out, partial)
+                partial.rename(page)
+        say(f'Клиент собран: {page.name}')
+        return str(page)
+
+    def keep_page(self):
+        """CRM работает с новой страницей: на неё указывает `current` — для запуска службой. Остаются она и прежняя."""
+        page = (self.next or self.env).get('CRM_WEB')
+        if not page or Path(page).parent != self.pages:
+            return
+        link = self.pages / '.current'
+        link.unlink(missing_ok=True)
+        link.symlink_to(Path(page).name)
+        os.replace(link, self.pages / 'current')
+        for old in self.pages.iterdir():
+            if re.fullmatch(r'[0-9a-f]{16}', old.name) and str(old) not in (page, self.env.get('CRM_WEB')):
+                shutil.rmtree(old)
 
     def build(self, tree):
         env = {**os.environ, 'CARGO_BUILD_JOBS': str(self.args.jobs)}
@@ -320,11 +373,12 @@ class Release:
                 s.bind(('127.0.0.1', 0))
                 free = s.getsockname()[1]
             log = self.state / 'release-trial.log'
-            env = self.allowed(DATABASE_URL=copy.url.geturl(), CRM_BIND=f'127.0.0.1:{free}')
             with open(log, 'w') as out:
-                process = subprocess.Popen([binary], cwd=self.server, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, preexec_fn=with_parent)
+                process = subprocess.Popen([binary], cwd=self.server, env=self.aloof(copy.url.geturl(), free), stdin=subprocess.DEVNULL, stdout=out, stderr=out, preexec_fn=with_parent)
             if not answers(free, process, self.args.wait):
                 raise Refused(f'на копии базы новая сборка не запустилась; конец {log}:\n' + '\n'.join(log.read_text().splitlines()[-8:]))
+            if status(free, '/') != 200:
+                raise Refused('новая сборка не отдаёт страницу CRM')
             versions = copy.versions()
             added = sorted(set(versions) - set(self.db.versions()))
             diff = changes(before, copy.counts())
@@ -388,7 +442,8 @@ class Release:
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
         try:
             with open(self.log, 'ab') as out:
-                self.new, self.title = subprocess.Popen([binary], cwd=self.server, env=self.allowed(), stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                env = self.allowed(self.env if binary == self.kept else None)
+                self.new, self.title = subprocess.Popen([binary], cwd=self.server, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                                                         start_new_session=True, preexec_fn=plain_signals), title
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -416,8 +471,8 @@ class Release:
         diff, versions = changes(before, self.db.counts()), self.db.versions()
         say(f'CRM запущена: pid {self.new.pid}, миграции базы — до {max(versions, default=0):04}. Число строк:')
         show(diff)
-        if status(self.args.web_port) != 401:
-            say(f'Внимание: клиент на порту {self.args.web_port} не отвечает')
+        if (port := self.https_port()) and status(port, scheme='https') != 401:
+            say(f'Внимание: HTTPS на порту {port} не отвечает')
         if unexpected := set(lost(diff)) - set(expected_loss):
             raise Refused(f'строк стало меньше, чем на пробе: {", ".join(sorted(unexpected))}; копия — {self.backup}')
         if versions != expected_versions:
@@ -432,6 +487,20 @@ class Release:
         self.down = False
         self.kept_env.unlink(missing_ok=True)
         self.kept.unlink(missing_ok=True)
+        self.keep_page()
+
+    def check_https(self):
+        port = self.https_port()
+        if port is None:
+            return
+        cert = self.next.get('CRM_HTTPS_CERT', '')
+        if subprocess.run(['openssl', 'x509', '-checkend', str(60 * 86400), '-noout', '-in', cert], capture_output=True).returncode:
+            say(f'Внимание: сертификат HTTPS кончается меньше чем через 60 дней — deploy/https/make-cert.sh ({cert})')
+        if (other := listener(port)) not in (None, self.pid):
+            text = f'порт HTTPS {port} занял другой процесс: pid {other}'
+            if self.args.command == 'deploy':
+                raise Refused(text)
+            say(f'Внимание: {text}; до выкатки его надо освободить')
 
     # --- Ежедневная копия --------------------------------------------------------
 
@@ -513,7 +582,7 @@ class Release:
             free = s.getsockname()[1]
         log = self.state / 'release-trial.log'
         with open(log, 'w') as out:
-            process = subprocess.Popen([self.binary], cwd=self.server, env=self.allowed(DATABASE_URL=copy.url.geturl(), CRM_BIND=f'127.0.0.1:{free}'),
+            process = subprocess.Popen([self.binary], cwd=self.server, env=self.aloof(copy.url.geturl(), free),
                                        stdin=subprocess.DEVNULL, stdout=out, stderr=out, preexec_fn=with_parent)
         try:
             if not answers(free, process, self.args.wait * PATIENCE):
@@ -616,13 +685,16 @@ class Release:
         built = self.build(tree)
         if git(tree, 'rev-parse', 'HEAD') != sha or git(tree, 'status', '--porcelain'):
             raise Refused(f'{tree} изменили во время сборки: собрано не то, что выкатывается')
-        self.check_client(tree, sha)
-        if sha == self.main and self.pid and digest(built) == digest(f'/proc/{self.pid}/exe'):
+        self.next = {**self.env, **self.settings()}
+        self.next['CRM_WEB'] = self.build_client(tree, sha)
+        same = self.next == self.env
+        if same and sha == self.main and self.pid and digest(built) == digest(f'/proc/{self.pid}/exe'):
             if self.args.command == 'deploy':
                 self.started = True
                 self.client()
             return say('CRM уже работает на этой сборке: перезапуск не нужен')
         expected = self.trial(built)
+        self.check_https()
         if self.args.command == 'check':
             return say('Проба прошла. CRM и main не менялись')
         self.unchanged(self.main)
@@ -636,7 +708,7 @@ class Release:
         if sha != self.main:
             self.build(self.repo)
         self.unchanged(sha)
-        if self.pid and digest(self.binary) == digest(f'/proc/{self.pid}/exe'):
+        if same and self.pid and digest(self.binary) == digest(f'/proc/{self.pid}/exe'):
             return say(f'Сервер в {sha[:7]} не изменился: CRM не перезапускалась')
         self.restart(*expected)
         ahead = subprocess.run(['git', '-C', self.repo, 'rev-list', '--count', 'origin/main..main'], capture_output=True, text=True).stdout.strip()
@@ -663,7 +735,7 @@ def main():
     p.add_argument('--repo', default='/home/serhii/Projects/mycrm', help='основное дерево, из которого работает CRM')
     p.add_argument('--container', default='mycrm-db-1', help='контейнер рабочей базы')
     p.add_argument('--port', type=int, default=8080, help='порт сервера CRM')
-    p.add_argument('--web-port', type=int, default=5173, help='порт клиента (Vite)')
+    p.add_argument('--settings', default='~/.config/mycrm/server.env', help='настройки сервера: переменные CRM_*')
     p.add_argument('--state', default='~/.local/state/mycrm', help='папка журналов и блокировки')
     p.add_argument('--backups', default='~', help='папка копий базы')
     args = p.parse_args()

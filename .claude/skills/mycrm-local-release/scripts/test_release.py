@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 import warnings
 from pathlib import Path
 
@@ -74,7 +75,8 @@ elif a[0] == 'exec':
 CARGO = '#!/bin/sh\n[ -e "$CRM_FAKE_DIR/fail-build" ] && { echo "error: does not compile" >&2; exit 101; }\nmkdir -p target/debug\nexec rustc -C debuginfo=0 -C strip=symbols --remap-path-prefix "$PWD"=/s src/main.rs -o target/debug/mycrm-server\n'
 NPM = '''#!/bin/sh
 case "$1 $2" in
-  'run build') [ -e "$CRM_FAKE_DIR/fail-client" ] && { echo 'TS2322: a type error' >&2; exit 2; }; echo "$PWD $*" >> "$CRM_FAKE_DIR/npm-build";;
+  'run build') [ -e "$CRM_FAKE_DIR/fail-client" ] && { echo 'TS2322: a type error' >&2; exit 2; }; echo "$PWD $*" >> "$CRM_FAKE_DIR/npm-build"; [ -e "$CRM_FAKE_DIR/no-page" ] || cat package.json page > "$5/index.html" 2> /dev/null || true
+  [ ! -e "$CRM_FAKE_DIR/stale-gz" ] || echo old | gzip > "$5/index.html.gz";;
   'ci --dry-run') [ ! -e "$CRM_FAKE_DIR/fail-lock" ] || { echo 'lock file is not in sync' >&2; exit 1; };;
   'install --no-save') touch "$CRM_FAKE_DIR/npm";;
   *) exit 9;;
@@ -118,6 +120,11 @@ fn main() {
     let listener = std::net::TcpListener::bind(std::env::var("CRM_BIND").unwrap()).unwrap();
     for s in listener.incoming() {
         let mut s = s.unwrap(); let mut b = [0u8; 2048]; let _ = s.read(&mut b);
+        // Страница — из CRM_WEB, как у настоящего.
+        if b.starts_with(b"GET / ") {
+            let page = std::env::var("CRM_WEB").ok().and_then(|d| std::fs::read(format!("{d}/index.html")).ok());
+            if let Some(page) = page { let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", page.len()).as_bytes()); let _ = s.write_all(&page); continue; }
+        }
         let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
 }
@@ -158,7 +165,8 @@ class ReleaseTest(unittest.TestCase):
         self.commit(self.repo, OLD)
         subprocess.run(['cargo'], cwd=self.repo / 'server', env=self.env, check=True)
         self.git(self.repo, 'worktree', 'add', '-q', '-b', 'mc-1', self.tree)
-        (self.tree / 'web/node_modules').mkdir()
+        for tree in (self.repo, self.tree):
+            (tree / 'web/node_modules').mkdir()
         self.old = self.serve()
 
     def tearDown(self):
@@ -200,7 +208,7 @@ class ReleaseTest(unittest.TestCase):
         self.fail('не дождались')
 
     def command(self, *args):
-        return [sys.executable, HERE / 'release.py', '--repo', self.repo, '--container', 'db', '--port', str(self.port), '--web-port', '1',
+        return [sys.executable, HERE / 'release.py', '--repo', self.repo, '--container', 'db', '--port', str(self.port), '--settings', self.dir / 'server.env',
                 '--state', self.dir / 'state', '--backups', self.dir / 'home', '--wait', '5', *args]
 
     def release(self, *args, code):
@@ -294,10 +302,15 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('mig 61', self.base())
 
     def test_merges_without_a_restart_when_the_server_is_the_same(self):
-        (self.tree / 'web/page').write_text('x')
         self.commit(self.tree, OLD)
+        self.release('deploy', 'mc-1', code=0)
+        pid, copies = self.listening(), self.backups()
+        (self.tree / 'notes').write_text('x')
+        self.commit(self.tree, OLD)
+        (self.fake / 'npm-build').unlink()
         self.assertIn('CRM не перезапускалась', self.release('deploy', 'mc-1', code=0))
-        self.assertEqual((self.listening(), self.backups()), (self.old.pid, []))
+        self.assertEqual((self.listening(), self.backups()), (pid, copies))
+        self.assertFalse((self.fake / 'npm-build').exists())
         self.assertEqual(self.head(), self.git(self.tree, 'rev-parse', 'HEAD'))
 
     def test_installs_the_dependencies_of_the_client(self):
@@ -330,11 +343,76 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('не установлены', self.release('check', 'mc-1', code=1))
         (self.tree / 'web/node_modules').mkdir()
         self.untouched(head)
-        self.assertIn('Клиент собирается', self.release('check', 'mc-1', code=0))
+        self.assertIn('Клиент собран', self.release('check', 'mc-1', code=0))
         # Собрано из ветки и не в её папку.
         built = (self.fake / 'npm-build').read_text()
         self.assertRegex(built, rf'^{self.tree}/web run build -- --outDir {self.dir}/state/release-web-\S+ --emptyOutDir\n$')
         self.assertEqual(list((self.dir / 'state').glob('release-web-*')), [])
+
+    def page(self):
+        with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/') as r:
+            return r.read().decode()
+
+    def pages(self):
+        return sorted(p.name for p in (self.dir / 'state/web').iterdir() if p.name != 'current')
+
+    def test_the_page_changes_together_with_the_server(self):
+        def change(text):
+            (self.tree / 'web/page').write_text(text)
+            self.commit(self.tree, OLD)
+        change('one')
+        self.release('check', 'mc-1', code=0)
+        self.assertEqual(self.listening(), self.old.pid)
+        # Сервер прежний, а страница новая — он перезапускается, чтобы её прочитать.
+        self.release('deploy', 'mc-1', code=0)
+        self.assertEqual(self.page(), '{}one')
+        first = os.path.realpath(self.dir / 'state/web/current')
+        for text in ('two', 'three'):
+            change(text)
+            self.release('deploy', 'mc-1', code=0)
+        self.assertEqual(self.page(), '{}three')
+        # Остаются нынешняя и предыдущая.
+        self.assertEqual(len(self.pages()), 2)
+        self.assertNotIn(Path(first).name, self.pages())
+        now = os.path.realpath(self.dir / 'state/web/current')
+        self.assertIn(Path(now).name, self.pages())
+        # Новая сборка не поднялась — возвращается прежняя, со своей страницей.
+        (self.tree / 'web/page').write_text('four')
+        self.commit(self.tree, OLD + [(62, 'fail-live')])
+        self.release('deploy', 'mc-1', code=2)
+        self.assertEqual(self.page(), '{}three')
+        self.assertEqual(os.path.realpath(self.dir / 'state/web/current'), now)
+
+    def test_a_build_without_a_page_is_refused(self):
+        (self.tree / 'web/page').write_text('x')
+        self.commit(self.tree, NEW)
+        head = self.head()
+        (self.fake / 'no-page').touch()
+        self.assertIn('не дала index.html', self.release('deploy', 'mc-1', code=1))
+        (self.fake / 'no-page').unlink()
+        (self.fake / 'stale-gz').touch()
+        self.assertIn('не совпадают с обычными: index.html.gz', self.release('deploy', 'mc-1', code=1))
+        self.untouched(head)
+
+    def test_the_new_server_takes_its_settings_from_the_file(self):
+        with socket.socket() as busy:
+            busy.bind(('127.0.0.1', 0))
+            busy.listen()
+            port = busy.getsockname()[1]
+            (self.dir / 'server.env').write_text(f'# настройки\nDATABASE_URL=postgres://other\nCRM_MIGRATE=false\nCRM_HTTPS=0.0.0.0:{port}\nCRM_HTTPS_CERT=/nowhere\n')
+            head = self.head()
+            # Порт HTTPS занят — узнать об этом надо до остановки CRM.
+            self.assertIn('его надо освободить', self.release('check', 'mc-1', code=0))
+            self.assertIn(f'порт HTTPS {port} занял другой процесс', self.release('deploy', 'mc-1', code=1))
+            self.untouched(head)
+        out = self.release('deploy', 'mc-1', code=0)
+        self.assertIn('кончается меньше чем через 60 дней', out)
+        self.assertIn(f'HTTPS на порту {port} не отвечает', out)  # подставной сервер его не открывает
+        env = Path(f'/proc/{self.listening()}/environ').read_text().split('\0')
+        self.assertIn(f'CRM_HTTPS=0.0.0.0:{port}', env)
+        self.assertIn('DATABASE_URL=postgres://mycrm:pw@127.0.0.1:5432/crm', env)
+        self.assertIn('CRM_MIGRATE=true', env)
+        self.assertIn('перезапуск не нужен', self.release('deploy', code=0))
 
     # --- Ежедневная копия и восстановление ----------------------------------------
 
@@ -616,7 +694,8 @@ http.server.HTTPServer(('127.0.0.1', {self.port}), H).serve_forever()"""])
         # pid сменился уже после пробы: подменный npm (идёт после слияния) перезапускает CRM, как это сделал бы другой агент.
         (self.tree / 'web/package.json').write_text('{"a":1}')
         self.commit(self.tree, NEW)
-        (self.dir / 'bin/npm').write_text(f'#!/bin/sh\n[ "$1" = install ] || exit 0\nkill {self.old.pid}; sleep 0.3; cd {self.repo}/server\n'
+        shutil.copy(self.dir / 'bin/npm', self.dir / 'bin/npm-before')
+        (self.dir / 'bin/npm').write_text(f'#!/bin/sh\n[ "$1" = install ] || exec npm-before "$@"\nkill {self.old.pid}; sleep 0.3; cd {self.repo}/server\n'
                                           f'DATABASE_URL=postgres://mycrm:pw@127.0.0.1:5432/crm CRM_BIND=127.0.0.1:{self.port} setsid ./target/debug/mycrm-server >/dev/null 2>&1 &\nsleep 1\n')
         out = self.release('deploy', 'mc-1', code=2)
         self.assertIn('перезапустил другой процесс', out)

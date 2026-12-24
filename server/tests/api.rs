@@ -24296,3 +24296,18 @@ async fn a_wrong_app_is_refused(db: PgPool) {
     let names: Vec<&str> = pages.iter().map(String::as_str).collect();
     u.ok("root", "POST", "apps", Some(json!({ "label": "Pages", "audience": "everyone", "tabs": tabs(&names) }))).await;
 }
+
+/// По HTTPS cookie сессии — `Secure`, даже когда рядом есть обычный порт для этого же компьютера.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_session_over_https_stays_there(db: PgPool) {
+    user_with_password(&db, "dana", "correct horse").await;
+    let plain = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into() });
+    let https = plain.clone().layer(axum::middleware::from_fn(mycrm_server::web::over_https));
+    for (app, secure) in [(plain, false), (https, true)] {
+        let body = json!({ "username": "dana", "password": "correct horse" });
+        for (path, body) in [("/api/auth/login", Some(body)), ("/api/auth/logout", None)] {
+            let (_, headers, _) = call_with(&app, "POST", path, body, &[]).await;
+            assert_eq!(headers[SET_COOKIE].to_str().unwrap().contains("; Secure"), secure, "{path}");
+        }
+    }
+}

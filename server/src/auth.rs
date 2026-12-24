@@ -26,6 +26,7 @@ use tokio::sync::Semaphore;
 use crate::AppState;
 use crate::attempts::{Address, Attempts, Key};
 use crate::error::{ApiError, ApiJson};
+use crate::web::Encrypted;
 
 pub const SESSION_COOKIE: &str = "mycrm_session";
 
@@ -309,6 +310,7 @@ pub async fn login(
     State(state): State<AppState>,
     Extension(attempts): Extension<Attempts>,
     Address(address): Address,
+    encrypted: Option<Extension<Encrypted>>,
     ApiJson(body): ApiJson<Login>,
 ) -> Result<Response, ApiError> {
     let username = body.username.trim();
@@ -328,19 +330,23 @@ pub async fn login(
 
     let token = create_session(&state.db, &user_id).await?;
     let user = user_json(&state.db, &user_id).await?;
-    let cookie = session_cookie(&token, SESSION_MAX_AGE_SECS, state.secure_cookies);
+    let cookie = session_cookie(&token, SESSION_MAX_AGE_SECS, state.secure_cookies || encrypted.is_some());
     Ok(([(SET_COOKIE, cookie)], Json(user)).into_response())
 }
 
 /// `POST /api/auth/logout` — закрывает сессию из cookie, если она есть.
-pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+pub async fn logout(
+    State(state): State<AppState>,
+    encrypted: Option<Extension<Encrypted>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     if let Some(token) = session_token(&headers) {
         sqlx::query("DELETE FROM crm.session WHERE token_hash = $1")
             .bind(token_hash(token))
             .execute(&state.db)
             .await?;
     }
-    let cookie = session_cookie("", 0, state.secure_cookies);
+    let cookie = session_cookie("", 0, state.secure_cookies || encrypted.is_some());
     Ok((StatusCode::NO_CONTENT, [(SET_COOKIE, cookie)]).into_response())
 }
 
