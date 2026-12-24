@@ -156,8 +156,8 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
   }
 
   const adds = definition.measure.function === 'count' || definition.measure.function === 'sum';
-  const color = ({ other, key }: ReportSeries): string | undefined =>
-    other ? OTHER_COLOR : definition.object === 'opportunity' && definition.split?.field === 'forecast_category' ? CATEGORY_COLORS[key ?? ''] : undefined;
+  const byCategory = definition.object === 'opportunity' && definition.split?.field === 'forecast_category';
+  const color = ({ other, key }: ReportSeries): string | undefined => (other ? OTHER_COLOR : byCategory ? CATEGORY_COLORS[key ?? ''] : undefined);
   const lines =
     series.length === 0
       ? [
@@ -174,6 +174,12 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
   const plan = definition.plan
     ? [{ id: 'plan', dataKey: 'plan', label: 'Plan', valueFormatter: exact((row) => row.plan), color: PLAN_COLOR, curve: 'linear' as const, showMark: true }]
     : [];
+  if (byCategory) {
+    // Столбик складывается от верного к возможному, как на странице прогноза.
+    const order = Object.keys(CATEGORY_COLORS);
+    const place = (id: string) => (order.indexOf(series.find((s) => s.id === id)?.series.key ?? '') + order.length + 1) % (order.length + 1);
+    lines.sort((a, b) => place(a.id) - place(b.id));
+  }
   if (definition.chart === 'line') {
     return (
       <LineChart

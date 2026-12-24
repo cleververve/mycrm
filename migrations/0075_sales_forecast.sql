@@ -68,14 +68,13 @@ BEGIN
       FROM crm.picklist_value v
      WHERE v.object_rel = TG_RELID AND v.column_name = 'stage' AND v.value = NEW.stage;
     IF NOT FOUND THEN
-        -- Значения уже нет в пиклисте: сделка, которая в нём стоит, остаётся какой была.
-        IF TG_OP = 'UPDATE' AND NEW.stage IS NOT DISTINCT FROM OLD.stage THEN
-            NEW.expected_revenue := round(NEW.amount * coalesce(NEW.probability, 0) / 100, 2);
-            RETURN NEW;
-        END IF;
+        -- Значения уже нет в пиклисте: сделка, которая в нём закрыта, закрытой и остаётся.
         v_type := 'open';
-        v_probability := 0;
-        v_category := 'Pipeline';
+        IF TG_OP = 'UPDATE' AND NEW.stage IS NOT DISTINCT FROM OLD.stage AND OLD.is_closed THEN
+            v_type := CASE WHEN OLD.is_won THEN 'won' ELSE 'lost' END;
+        END IF;
+        v_probability := CASE v_type WHEN 'won' THEN 100 ELSE 0 END;
+        v_category := CASE v_type WHEN 'won' THEN 'Closed' WHEN 'lost' THEN 'Omitted' ELSE 'Pipeline' END;
     END IF;
 
     NEW.is_closed := v_type <> 'open';
@@ -111,10 +110,14 @@ CREATE TRIGGER stage_outcome BEFORE INSERT OR UPDATE ON crm.opportunity
 
 -- Администратор сменил тип стадий: сделки, которые в них стоят, закрываются или открываются заново. Удалённую сделку
 -- приведёт в порядок возврат из корзины. Перед правкой пиклиста вызывающий берёт crm.lock_deals_for_stages().
-CREATE FUNCTION crm.apply_stage_types() RETURNS void
+-- p_first — стадии, которые настроили впервые: до этого взять вероятность их сделкам было неоткуда, и нетронутый ноль
+-- заменяется настройкой стадии.
+CREATE FUNCTION crm.apply_stage_types(p_first text[] DEFAULT '{}') RETURNS void
 LANGUAGE sql
 SET crm.system_update = 'on'
 AS $$
+    UPDATE crm.opportunity SET probability = NULL, forecast_category = NULL
+     WHERE stage = ANY (p_first) AND NOT is_closed AND NOT is_deleted AND probability = 0 AND forecast_category = 'Pipeline';
     UPDATE crm.opportunity o SET stage = o.stage
       FROM crm.picklist_value v
      WHERE v.object_rel = 'crm.opportunity'::regclass AND v.column_name = 'stage' AND v.value = o.stage

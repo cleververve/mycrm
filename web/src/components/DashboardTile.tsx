@@ -6,7 +6,7 @@ import { useObjects } from '../App';
 import { useAsync } from '../hooks';
 import { AT_ONCE, parseGoal, patiently, queue } from '../lib/dashboards';
 import { loadReportFields } from '../lib/reportFields';
-import { REPORTS_PATH, describeReport, normalized, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
+import { REPORTS_PATH, describeReport, isEmptyResult, normalized, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
 import { ErrorBanner } from './ErrorBanner';
 import { GoalGauge } from './GoalGauge';
 import { ReportChart } from './ReportChart';
@@ -111,7 +111,7 @@ function TileResult({ definition, goal, fields, result }: {
       return <GoalGauge value={result.total.value} target={result.plan} name="the plan" digits={digits} />;
     }
   }
-  if (result.total.count === 0 && definition.chart !== 'number') return <p className="empty">No records match this report.</p>;
+  if (isEmptyResult(result) && definition.chart !== 'number') return <p className="empty">No records match this report.</p>;
   const hidden = result.group_count - result.groups.length;
   return (
     <>

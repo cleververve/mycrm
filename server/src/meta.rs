@@ -1030,18 +1030,32 @@ async fn save_picklist_values(
     .await?;
     sqlx::query("SELECT crm.check_picklist_values($1::regclass, $2)").bind(&rel).bind(field).execute(&mut *conn).await?;
     if stages {
-        sqlx::query(
-            "UPDATE crm.picklist_value v
-                SET stage_type = x.s->>'type',
-                    probability = CASE x.s->>'type' WHEN 'won' THEN 100 WHEN 'lost' THEN 0 ELSE (x.s->>'probability')::numeric END,
-                    forecast_category = CASE x.s->>'type' WHEN 'won' THEN 'Closed' WHEN 'lost' THEN 'Omitted' ELSE x.s->>'category' END
-               FROM (SELECT e->>'value' AS value, e->'stage' AS s FROM jsonb_array_elements($1) AS e WHERE e ? 'stage') AS x
-              WHERE v.object_rel = 'crm.opportunity'::regclass AND v.column_name = 'stage' AND v.value = x.value",
+        // Открытая стадия с нулём и Pipeline — та, которую не настраивали: так её и хранят, без настройки.
+        let first: Vec<String> = sqlx::query_scalar(
+            "WITH sent AS (
+                 SELECT e->>'value' AS value, e->'stage'->>'type' AS type, (e->'stage'->>'probability')::numeric AS probability, e->'stage'->>'category' AS category
+                   FROM jsonb_array_elements($1) AS e WHERE e ? 'stage'
+             ), changed AS (
+                 SELECT v.value, v.stage_type IS NULL AND s.type = 'open' AND (s.probability, s.category) <> (0, 'Pipeline') AS first,
+                        s.type, s.probability, s.category
+                   FROM sent s JOIN crm.picklist_value v
+                     ON v.object_rel = 'crm.opportunity'::regclass AND v.column_name = 'stage' AND v.value = s.value
+             ), saved AS (
+                 UPDATE crm.picklist_value v
+                    SET (stage_type, probability, forecast_category) = (
+                            SELECT CASE WHEN set THEN c.type END,
+                                   CASE c.type WHEN 'won' THEN 100 WHEN 'lost' THEN 0 ELSE CASE WHEN set THEN c.probability END END,
+                                   CASE c.type WHEN 'won' THEN 'Closed' WHEN 'lost' THEN 'Omitted' ELSE CASE WHEN set THEN c.category END END
+                              FROM (SELECT c.type <> 'open' OR (c.probability, c.category) <> (0, 'Pipeline')) AS x (set))
+                   FROM changed c
+                  WHERE v.object_rel = 'crm.opportunity'::regclass AND v.column_name = 'stage' AND v.value = c.value
+             )
+             SELECT value FROM changed WHERE first",
         )
         .bind(&payload)
-        .execute(&mut *conn)
+        .fetch_all(&mut *conn)
         .await?;
-        sqlx::query("SELECT crm.apply_stage_types()").execute(conn).await?;
+        sqlx::query("SELECT crm.apply_stage_types($1)").bind(&first).execute(conn).await?;
     }
     Ok(())
 }

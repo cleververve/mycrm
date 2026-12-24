@@ -41,6 +41,7 @@ import {
   groupingBy,
   groupingLabel,
   isDate,
+  isEmptyResult,
   measureFields,
   measureLabel,
   missingPart,
@@ -643,7 +644,7 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
     const filter = recordsFilter(definition, group, series, fields);
     return filter && recordsPath(definition.object, filter);
   };
-  if (result.total.count === 0) return <p className="empty">No records match this report.</p>;
+  if (isEmptyResult(result)) return <p className="empty">No records match this report.</p>;
   const measure = measureLabel(definition, fields);
   const { compare } = definition;
   const digits = totalDigits(definition, fields);

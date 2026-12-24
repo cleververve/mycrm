@@ -115,7 +115,7 @@ BEGIN
             v_close := (date_trunc('quarter', v_close::timestamp) + interval '3 months')::date - 1 - (random() * 12)::int;
         END IF;
         v_ahead := v_close - v_today;
-        v_open := least(v_close - 25 - (random() * 120)::int, v_today - 1);
+        v_open := least(v_close - 25 - (random() * 120)::int, v_today - 1 - (random() ^ 1.5 * 150)::int);
         v_r := random();
         v_stage := CASE
             WHEN v_ahead BETWEEN -60 AND -1 AND v_r < 0.12 THEN 'Negotiation/Review'  -- просроченные: дату не передвинули
@@ -141,7 +141,9 @@ BEGIN
             v_n := 1 + floor(random() * 8)::int;
             INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity, discount)
             VALUES (v_deal, v_entries[v_n], CASE WHEN v_prices[v_n] > 900 THEN 1 + floor(random() * 5) ELSE 10 + floor(90 * random() ^ 1.6) END,
-                    (ARRAY[0, 0, 5, 10, 15])[1 + floor(random() * 5)::int]);
+                    (ARRAY[0, 0, 5, 10, 15])[1 + floor(random() * 5)::int])
+            RETURNING id INTO v_id;
+            INSERT INTO demo.record VALUES (v_id, 'opportunity_product');
         END LOOP;
         -- Пятая часть открытых сделок: менеджер оценил их сам, не по стадии.
         IF v_stage NOT LIKE 'Closed%' AND random() < 0.2 THEN

@@ -2746,6 +2746,10 @@ fieldset.events > label {
   opacity: 0.6;
 }
 
+.forecast-page .page-header {
+  flex-wrap: wrap;
+}
+
 .forecast-year {
   display: flex;
   align-items: center;

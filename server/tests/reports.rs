@@ -877,6 +877,14 @@ async fn plans_are_set_by_an_administrator(db: PgPool) {
     assert_eq!(months(&next)[1], expected[1], "the plans that are not named stay");
     assert_eq!(months(&u.ok("root", "GET", "sales-plans?year=2028", None).await)[1].1, json!({}));
 
+    // Отключённый руководитель посередине остаётся в ответе: без него планы сложились бы иначе, чем в прогнозе.
+    manager(&u, "ann", "bob").await;
+    manager(&u, "bob", "root").await;
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["bob"]), Some(json!({ "is_active": false }))).await;
+    let answer = u.ok("root", "GET", "sales-plans?year=2028", None).await;
+    let shown: Vec<_> = answer["people"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p["active"].as_bool().unwrap())).collect();
+    assert_eq!(shown, [("ann", true), ("bob", false), ("root", true)]);
+
     let one = |month: &str, amount: &str| Some(json!({ "year": 2027, "changes": [{ "user_id": u.ids["ann"], "month": month, "amount": amount }] }));
     for (body, field) in [
         (one("2027-01-02", "1"), "month"),
@@ -993,6 +1001,28 @@ async fn a_stage_says_what_it_means_for_the_forecast(db: PgPool) {
         open(35, "Best Case"), open(10, "Pipeline"), open(0, "Pipeline"),
         json!({ "type": "won", "probability": 100, "category": "Closed" }), json!({ "type": "lost", "probability": 0, "category": "Omitted" }),
     ], "settings that are not sent stay");
+
+    // Стадию настроили впервые: её сделкам взять вероятность было неоткуда, своё значение остаётся.
+    let fresh = deal(&u, &prices, "ann", "2027-01-11", "New one", 10).await;
+    let own = deal(&u, &prices, "ann", "2027-01-12", "New one", 10).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{own}"), Some(json!({ "probability": 25 }))).await;
+    let probabilities = async || {
+        let mut found = Vec::new();
+        for id in [&fresh, &own] {
+            found.push(u.ok("root", "GET", &format!("records/opportunity/{id}"), None).await["probability"].clone());
+        }
+        found
+    };
+    assert_eq!(probabilities().await, [json!(0), json!(25)]);
+    let mut values_now: Vec<Value> = values(&saved).as_array().unwrap().iter().map(|v| stage(v["value"].as_str().unwrap(), match v["stage"]["type"].as_str() {
+        Some("open") => v["stage"].clone(),
+        kind => json!({ "type": kind }),
+    })).collect();
+    for (setting, expected) in [(open(0, "Pipeline"), 0), (open(80, "Commit"), 80), (open(60, "Commit"), 80)] {
+        values_now[2] = stage("New one", setting);
+        u.ok("root", "PUT", path, Some(json!(values_now))).await;
+        assert_eq!(probabilities().await, [json!(expected), json!(25)]);
+    }
 
     let record = format!("records/opportunity/{id}");
     let state = |r: &Value| (r["probability"].clone(), r["forecast_category"].clone(), r["is_won"].clone(), r["expected_revenue"].clone());

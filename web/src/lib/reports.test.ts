@@ -8,6 +8,7 @@ import {
   formatTotal,
   groupFields,
   groupingBy,
+  isEmptyResult,
   missingPart,
   newReport,
   nextPeriod,
@@ -260,6 +261,15 @@ describe('a second number and the sales plan', () => {
       ['Feb 2027', '5', '2', null],
       ['Mar 2027', '0', '0', null],
       ['Apr 2027', '0', '0', '30.00'],
+    ]);
+    // Старые отрезки ушли в «остальные»: их план с нулём продаж рядом был бы неправдой.
+    const cut = { ...answer, group_count: 3, rest: { value: '45', compare: '1', count: 9 } };
+    expect(reportView(definition, cut, FIELDS, 'en-US').rows.map((r) => r.name)).toEqual(['Feb 2027', 'Mar 2027', 'Apr 2027']);
+    // Сделок ещё нет вовсе, а план уже есть.
+    const none = result([], { total: { value: null, count: 0 }, plan: answer.plan! });
+    expect(reportView(definition, none, FIELDS, 'en-US').rows).toHaveLength(4);
+    expect([none, { ...none, plan: '5.00' }, { ...none, plan: {} }, { ...none, plan: null }, result([], { total: { value: null, count: 0 } }), answer].map(isEmptyResult)).toEqual([
+      false, false, true, true, true, false,
     ]);
     // Порядок по величине пустых отрезков не добавляет.
     expect(reportView({ ...definition, order: 'desc' }, answer, FIELDS).rows).toHaveLength(1);

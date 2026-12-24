@@ -239,6 +239,10 @@ export function totalDigits({ measure }: Pick<ReportDefinition, 'measure'>, fiel
   return measure.function === 'avg' ? Math.max(own ?? 2, 2) : own;
 }
 
+/** Показывать нечего: ни записей, ни плана. */
+export const isEmptyResult = ({ total, plan }: ReportResult): boolean =>
+  total.count === 0 && (typeof plan === 'object' && plan !== null ? Object.keys(plan).length === 0 : typeof plan !== 'string');
+
 /** Сколько процентов плана или цели; `null` — сравнить не с чем. */
 export function shareOf(value: string | null, target: string | null): number | null {
   return value === null || target === null || Number(target) === 0 ? null : Math.round((Number(value) / Number(target)) * 100);
@@ -283,7 +287,7 @@ export function periodLabel(day: string, by: ReportPeriod, locale?: string): str
 function withEmptyPeriods(definition: ReportDefinition, groups: ReportGroup[], planned: string[]): ReportGroup[] | null {
   const by = definition.group?.by;
   const dated = groups.filter((g) => g.key !== null);
-  if (!by || definition.order !== 'natural' || dated.length === 0) return groups;
+  if (!by || definition.order !== 'natural' || dated.length + planned.length === 0) return groups;
   // План бывает и там, где сделок ещё нет. Даты одной длины: порядок строк — порядок дат.
   const days = [...dated.map((g) => g.key!), ...planned].sort();
   const last = days[days.length - 1]!;
@@ -347,7 +351,10 @@ export function reportView(definition: ReportDefinition, result: ReportResult, f
     ? []
     : result.series.map((s) => ({ id: s.id, name: s.other ? 'Other' : keyLabel(s, split, fields, locale), series: s }));
   const plans = typeof result.plan === 'object' && result.plan !== null ? result.plan : {};
-  const filled = withEmptyPeriods(definition, result.groups, Object.keys(plans));
+  // Самые старые отрезки могли не влезть: их продажи — в «остальных», и ноль рядом с их планом был бы неправдой.
+  const oldest = result.groups.reduce<string | null>((min, { key }) => (key !== null && (min === null || key < min) ? key : min), null);
+  const planned = Object.keys(plans).filter((day) => !result.rest || (oldest !== null && day >= oldest));
+  const filled = withEmptyPeriods(definition, result.groups, planned);
   const rows = (filled ?? result.groups).map((g) => ({
     name: group ? keyLabel(g, group, fields, locale) : '',
     group: g,

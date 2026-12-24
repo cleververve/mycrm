@@ -509,7 +509,7 @@ async fn migration_0075_fills_the_deals_that_are_there(db: PgPool) {
         INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price) SELECT b.id, p.id, 100 FROM crm.pricebook b, crm.product p;
         INSERT INTO crm.opportunity (name, close_date, stage, probability)
         VALUES ('Own', '2027-01-01', 'Prospecting', 33), ('Empty', '2027-01-01', 'Perception Analysis', NULL),
-               ('Won', '2027-01-01', 'Closed Won', 40), ('Lost', '2027-01-01', 'Closed Lost', NULL), ('Bin', '2027-01-01', 'Closed Won', NULL);
+               ('Won', '2027-01-01', 'Closed Won', 40), ('Lost', '2027-01-01', 'Closed Lost', NULL), ('Odd', '2027-01-01', 'Removed', 60), ('Bin', '2027-01-01', 'Closed Won', NULL);
         INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) SELECT o.id, e.id, 1 FROM crm.opportunity o, crm.pricebook_entry e;
         SELECT crm.delete_record(id) FROM crm.opportunity WHERE name = 'Bin';
         INSERT INTO crm.role (name) VALUES ('All'), ('No amount'), ('No probability');
@@ -527,7 +527,7 @@ async fn migration_0075_fills_the_deals_that_are_there(db: PgPool) {
     ).fetch_all(&db).await.unwrap();
     let deals: Vec<(&str, &str)> = deals.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     assert_eq!(deals, [
-        ("Bin", "f f"), ("Empty", "70 Best Case f f 70.00"), ("Lost", "0 Omitted t f 0.00"), ("Own", "33 Pipeline f f 33.00"), ("Won", "100 Closed t t 100.00"),
+        ("Bin", "f f"), ("Empty", "70 Best Case f f 70.00"), ("Lost", "0 Omitted t f 0.00"), ("Odd", "60 Pipeline f f 60.00"), ("Own", "33 Pipeline f f 33.00"), ("Won", "100 Closed t t 100.00"),
     ]);
     let changed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM before b JOIN crm.opportunity o ON o.id::text = b.id
@@ -546,32 +546,80 @@ async fn migration_0075_fills_the_deals_that_are_there(db: PgPool) {
     ]);
 }
 
-/// Тестовые данные (`docs/demo-data.md`) заливаются на нынешнюю схему и убираются без следа; чужого уборка не трогает.
+/// Тестовые данные (`docs/demo-data.md`) заливаются на нынешнюю схему и убираются без следа; чужое уборку останавливает.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn demo_data_comes_and_goes(db: PgPool) {
     const COUNTS: &str = "SELECT concat_ws(' ', (SELECT count(*) FROM crm.app_user), (SELECT count(*) FROM crm.opportunity), (SELECT count(*) FROM crm.opportunity_product),
-        (SELECT count(*) FROM crm.account), (SELECT count(*) FROM crm.contact), (SELECT count(*) FROM crm.product), (SELECT count(*) FROM crm.pricebook),
+        (SELECT count(*) FROM crm.account), (SELECT count(*) FROM crm.contact), (SELECT count(*) FROM crm.product), (SELECT count(*) FROM crm.pricebook), (SELECT count(*) FROM crm.task),
         (SELECT count(*) FROM crm.pricebook_entry), (SELECT count(*) FROM crm.sales_plan), (SELECT count(*) FROM crm.report), (SELECT count(*) FROM crm.dashboard))";
-    let counts = async || sqlx::query_scalar::<_, String>(COUNTS).fetch_one(&db).await.unwrap();
-    let before = counts().await;
-    run(&db, include_str!("../../demo/sales.sql")).await;
-    let sales: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE is_won), count(*) FILTER (WHERE NOT is_closed), count(*) FILTER (WHERE amount IS NULL OR amount <= 0) FROM crm.opportunity",
-    ).fetch_one(&db).await.unwrap();
-    assert!(sales.0 == 520 && sales.1 > 100 && sales.2 > 100 && sales.3 == 0, "{sales:?}");
+    const REMOVE: &str = include_str!("../../demo/sales_remove.sql");
+    // Всё — на одном соединении: отказ скрипта оставляет в нём незакрытую транзакцию.
+    let mut conn = db.acquire().await.unwrap();
+    let mut before = String::new();
+    // Своя запись, привязанная к тестовой; что о ней сказано; уходит ли с `demo.everything`; что после уборки остаётся.
+    let user = |name: &str| format!("(SELECT id FROM crm.app_user WHERE username = 'demo.{name}')");
+    let account = "(SELECT min(id) FROM crm.account WHERE name <> 'Mine')";
+    let cases = [
+        (String::new(), "", true),
+        (format!("INSERT INTO crm.contact (last_name, account_id) VALUES ('Mine', {account})"), "crm.contact Mine: its account_id is test data", true),
+        (format!("UPDATE crm.app_user SET manager_id = {} WHERE username = 'me'", user("martin")), "crm.app_user Me: its manager_id is test data", true),
+        (format!("INSERT INTO crm.task (name, account_id, owner_id) VALUES ('Mine', {account}, (SELECT id FROM crm.app_user WHERE username = 'me'))"), "crm.task Mine: goes with", true),
+        (format!("SELECT set_config('crm.user_id', (SELECT id FROM crm.app_user WHERE username = 'me'), true); UPDATE crm.account SET phone = '1' WHERE id = {account}"), "changed since", true),
+        ("INSERT INTO crm.dashboard (label) VALUES ('Mine'); INSERT INTO crm.dashboard_item (dashboard_id, position, report_id, width)
+          SELECT d.id, 1, r.id, 1 FROM crm.dashboard d, crm.report r WHERE d.label = 'Mine' AND r.label LIKE '%by industry'".to_string(), "dashboard Mine: shows a test report", true),
+        (format!("INSERT INTO crm.account (name, owner_id) VALUES ('Mine', {})", user("ivy")), "crm.account Mine: its owner_id is test data", false),
+        ("INSERT INTO crm.opportunity (name, stage, close_date, pricebook_id) SELECT 'Mine', 'Prospecting', current_date, id FROM crm.pricebook WHERE name = 'Demo Price Book';
+          INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) SELECT o.id, min(e.id), 1 FROM crm.opportunity o, crm.pricebook_entry e WHERE o.name = 'Mine' GROUP BY o.id"
+            .to_string(), "its pricebook_entry_id is test data", false),
+    ];
+    for (mine, said, goes) in cases {
+        let mut sql = async |text: &str| sqlx::raw_sql(sqlx::AssertSqlSafe(text.to_string())).execute(&mut *conn).await.map(|_| ()).map_err(|e| e.to_string());
+        if before.is_empty() {
+            sql("BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true);
+                 INSERT INTO crm.app_user (name, username, role_id) SELECT 'Me', 'me', id FROM crm.role WHERE name = 'Standard User'; COMMIT").await.unwrap();
+            before = sqlx::query_scalar(COUNTS).fetch_one(&db).await.unwrap();
+        }
+        sql(include_str!("../../demo/sales.sql")).await.unwrap();
+        let sales: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE is_won), count(*) FILTER (WHERE NOT is_closed), count(*) FILTER (WHERE amount IS NULL OR amount <= 0) FROM crm.opportunity",
+        ).fetch_one(&db).await.unwrap();
+        assert!(sales.0 == 520 && sales.1 > 100 && sales.2 > 100 && sales.3 == 0, "{sales:?}");
+        if !mine.is_empty() {
+            sql(&format!("BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true); {mine}; COMMIT")).await.unwrap();
+            let loaded: String = sqlx::query_scalar(COUNTS).fetch_one(&db).await.unwrap();
+            let refused = sql(REMOVE).await.unwrap_err();
+            assert!(refused.contains(said), "{mine}: {refused}");
+            sql("ROLLBACK; SET demo.everything = 'on'").await.unwrap();
+            if !goes {
+                let refused = sql(REMOVE).await.unwrap_err();
+                assert!(refused.contains("change or delete them first") && refused.contains(said), "{mine}: {refused}");
+                sql("ROLLBACK").await.unwrap();
+                assert_eq!(sqlx::query_scalar::<_, String>(COUNTS).fetch_one(&db).await.unwrap(), loaded, "a refusal changes nothing");
+                sql("BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true);
+                     UPDATE crm.account SET owner_id = crm.system_user_id() WHERE name = 'Mine';
+                     SELECT crm.delete_record(id) FROM crm.opportunity WHERE name = 'Mine'; SELECT crm.purge_record(id) FROM crm.opportunity WHERE name = 'Mine'; COMMIT").await.unwrap();
+            }
+        }
+        sql(REMOVE).await.unwrap();
+        // Своё осталось — без ссылки на то, чего больше нет.
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM crm.contact WHERE last_name = 'Mine' AND account_id IS NULL) + (SELECT count(*) FROM crm.account WHERE name = 'Mine')
+                  + (SELECT count(*) FROM crm.dashboard WHERE label = 'Mine')",
+        ).fetch_one(&db).await.unwrap();
+        assert_eq!(left, i64::from(["contact Mine", "account Mine", "dashboard Mine"].iter().any(|own| said.contains(own) && !said.contains("changed"))), "{mine}");
+        sql("RESET demo.everything; BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true); DELETE FROM crm.dashboard;
+             SELECT crm.delete_record(id) FROM crm.contact; SELECT crm.purge_record(id) FROM crm.contact;
+             SELECT crm.delete_record(id) FROM crm.account; SELECT crm.purge_record(id) FROM crm.account; COMMIT").await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, String>(COUNTS).fetch_one(&db).await.unwrap(), before, "{mine}");
+    }
 
-    // На тестовом человеке — своя запись: уборка отказывает и ничего не меняет.
-    let loaded = counts().await;
-    run(&db, "BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true);
-        INSERT INTO crm.account (name, owner_id) SELECT 'Mine', id FROM crm.app_user WHERE username = 'demo.ivy'; COMMIT;").await;
-    let refused = sqlx::raw_sql(include_str!("../../demo/sales_remove.sql")).execute(&db).await.unwrap_err().to_string();
-    assert!(refused.contains("the test users own 1 other records of crm.account"), "{refused}");
-    run(&db, "ROLLBACK").await;
-    assert_ne!(counts().await, loaded);
-    run(&db, "BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true);
-        UPDATE crm.account SET owner_id = crm.system_user_id() WHERE name = 'Mine'; COMMIT;").await;
-    run(&db, include_str!("../../demo/sales_remove.sql")).await;
-    run(&db, "BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true);
-        SELECT crm.delete_record(id) FROM crm.account; SELECT crm.purge_record(id) FROM crm.account; COMMIT;").await;
-    assert_eq!(counts().await, before);
+    // Тестовый человек правил своё для пользователя: удалить его нельзя, он отключается, и данные заливаются снова.
+    let mut sql = async |text: &str| sqlx::raw_sql(sqlx::AssertSqlSafe(text.to_string())).execute(&mut *conn).await.unwrap();
+    sql("BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true); INSERT INTO crm.account (name) VALUES ('Mine'); COMMIT").await;
+    sql(include_str!("../../demo/sales.sql")).await;
+    sql(&format!("BEGIN; SELECT set_config('crm.user_id', {}, true); UPDATE crm.account SET phone = '1' WHERE name = 'Mine'; COMMIT", user("ivy"))).await;
+    sql(REMOVE).await;
+    let ivy: Vec<(bool, bool)> = sqlx::query_as("SELECT is_active, username LIKE 'demo.ivy.%' FROM crm.app_user WHERE name = 'Ivy Chen'").fetch_all(&db).await.unwrap();
+    assert_eq!(ivy, [(false, true)]);
+    sql(include_str!("../../demo/sales.sql")).await;
 }

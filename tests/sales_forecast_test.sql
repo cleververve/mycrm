@@ -65,6 +65,12 @@ BEGIN
     DELETE FROM crm.picklist_value WHERE object_rel = 'crm.opportunity'::regclass AND column_name = 'stage' AND value = 'Closed Won';
     UPDATE crm.opportunity SET next_step = 'x' WHERE id = v_other;
     PERFORM pg_temp.is_deal(v_other, '100 Closed t t 0.00', 'a deal in a removed stage stays won');
+    UPDATE crm.opportunity SET probability = 5, forecast_category = 'Pipeline' WHERE id = v_other;
+    PERFORM pg_temp.is_deal(v_other, '100 Closed t t 0.00', 'and certain');
+    UPDATE crm.opportunity SET stage = 'Unheard of' WHERE id = v_other;
+    UPDATE crm.opportunity SET probability = NULL, forecast_category = NULL WHERE id = v_other;
+    PERFORM pg_temp.is_deal(v_other, '0 Pipeline f f 0.00', 'an open one is never without a category');
+    PERFORM pg_temp.expect_error(format('UPDATE crm.opportunity SET forecast_category = ''Closed'' WHERE id = %L', v_other), 'only a won deal');
 
     -- Тип стадии сменился: открытая сделка закрывается, удалённую приводит в порядок возврат из корзины.
     PERFORM crm.delete_record(v_deal);

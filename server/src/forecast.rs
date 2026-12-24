@@ -450,17 +450,25 @@ fn known_year(year: i32) -> Result<i32, ApiError> {
     if (2000..=2100).contains(&year) { Ok(year) } else { Err(invalid("the year must be between 2000 and 2100", "year")) }
 }
 
-/// Планы на год: все действующие пользователи и те, у кого план уже есть.
+/// Планы на год: действующие пользователи, те, у кого план уже есть, и все их руководители — без отключённого посередине
+/// дерево распалось бы, и планы сложились бы иначе, чем в прогнозе.
 async fn plans_of(conn: &mut PgConnection, year: i32) -> Result<Value, ApiError> {
     let people: Value = sqlx::query_scalar(
-        "SELECT coalesce(jsonb_agg(jsonb_build_object(
+        "WITH RECURSIVE shown AS (
+             SELECT u.id, u.manager_id FROM crm.app_user u
+              WHERE (u.is_active AND NOT u.is_deleted)
+                 OR EXISTS (SELECT 1 FROM crm.sales_plan s
+                             WHERE s.user_id = u.id AND s.month >= make_date($1, 1, 1) AND s.month < make_date($1 + 1, 1, 1))
+             UNION SELECT u.id, u.manager_id FROM crm.app_user u JOIN shown ON shown.manager_id = u.id
+         )
+         SELECT coalesce(jsonb_agg(jsonb_build_object(
                     'id', u.id, 'name', u.name, 'manager_id', u.manager_id, 'active', u.is_active AND NOT u.is_deleted,
                     'months', coalesce(p.months, '{}'::jsonb)) ORDER BY lower(u.name), u.id), '[]'::jsonb)
            FROM crm.app_user u
            LEFT JOIN LATERAL (SELECT jsonb_object_agg(to_char(s.month, 'YYYY-MM-DD'), s.amount::text) AS months
                                 FROM crm.sales_plan s
                                WHERE s.user_id = u.id AND s.month >= make_date($1, 1, 1) AND s.month < make_date($1 + 1, 1, 1)) p ON true
-          WHERE u.id <> crm.system_user_id() AND (p.months IS NOT NULL OR (u.is_active AND NOT u.is_deleted))",
+          WHERE u.id <> crm.system_user_id() AND u.id IN (SELECT id FROM shown)",
     )
     .bind(year)
     .fetch_one(conn)
@@ -531,10 +539,9 @@ pub async fn change_plans(
         }
     }
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let mut changes: Vec<&PlanChange> = body.changes.iter().collect();
-    // Один порядок у всех: встречные сохранения ждут друг друга, а не блокируют.
-    changes.sort_by(|a, b| (&a.user_id, &a.month).cmp(&(&b.user_id, &b.month)));
-    let ids: Vec<&str> = changes.iter().map(|c| c.user_id.as_str()).collect();
+    // Встречные сохранения идут по одному, а не блокируют друг друга; читать планы можно.
+    sqlx::query("LOCK TABLE crm.sales_plan IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
+    let ids: Vec<&str> = body.changes.iter().map(|c| c.user_id.as_str()).collect();
     let unknown: Option<String> = sqlx::query_scalar(
         "SELECT x.id FROM unnest($1::text[]) AS x (id)
           WHERE NOT EXISTS (SELECT 1 FROM crm.app_user u WHERE u.id::text = x.id AND u.id <> crm.system_user_id()) LIMIT 1",
@@ -545,11 +552,11 @@ pub async fn change_plans(
     if let Some(id) = unknown {
         return Err(invalid(format!("user \"{id}\" not found"), "user_id"));
     }
-    let (set, cleared): (Vec<&PlanChange>, Vec<&PlanChange>) = changes.into_iter().partition(|c| c.amount.is_some());
+    let (set, cleared): (Vec<&PlanChange>, Vec<&PlanChange>) = body.changes.iter().partition(|c| c.amount.is_some());
     sqlx::query(
         "INSERT INTO crm.sales_plan AS p (user_id, month, amount, last_modified_by_id)
          SELECT x.id, x.month::date, x.amount::numeric, crm.current_user_id()
-           FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS x (id, month, amount, n) ORDER BY x.n
+           FROM unnest($1::text[], $2::text[], $3::text[]) AS x (id, month, amount)
          ON CONFLICT (user_id, month) DO UPDATE
             SET amount = excluded.amount, last_modified_by_id = excluded.last_modified_by_id, last_modified_date = now()
           WHERE p.amount <> excluded.amount",
