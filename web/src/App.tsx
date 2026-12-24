@@ -5,7 +5,7 @@ import { api, ApiError, setUnauthorizedHandler, type AppInfo, type CurrentUser, 
 import { AppSwitch } from './components/AppSwitch';
 import { ErrorBanner } from './components/ErrorBanner';
 import { GlobalSearch } from './components/GlobalSearch';
-import { useAsync } from './hooks';
+import { retryAfterSignIn, useAsync } from './hooks';
 import { APPROVALS_PATH, ApprovalsChanged } from './lib/approvals';
 import { ALL_ITEMS, appMenu, fullMenu, HOME_PATH, rememberApp, rememberedApp, type MenuItem } from './lib/apps';
 import { binObjects } from './lib/recycleBin';
@@ -76,7 +76,13 @@ export function App() {
           <Shell key={session.me.id} me={session.me} asleep={session.expired === true} onSignedOut={() => setSession({ status: 'anonymous' })} />
           {session.expired && (
             <div className="session-ended">
-              <Login expired={session.me} onSignedIn={(me) => setSession({ status: 'user', me })} />
+              <Login
+                expired={session.me}
+                onSignedIn={(me) => {
+                  setSession({ status: 'user', me });
+                  if (me.id === session.me.id) retryAfterSignIn();
+                }}
+              />
             </div>
           )}
         </>
@@ -135,23 +141,29 @@ function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; 
     navigate((apps.find(({ app }) => app.id === id)?.menu ?? full)[0]?.path ?? HOME_PATH, { state: { app: id, user: me.id } });
   };
 
-  const signOut = async () => {
+  // Сначала переход на стартовую страницу, потом выход: страница с несохранённым успевает спросить, а следующий, кто
+  // войдёт, начинает не с чужой. Отметка этого выхода — у перехода: остались на странице — она ни на что не влияет.
+  const leaving = useRef<number | null>(null);
+  const signOut = () => {
     setSignOutError(null);
-    try {
-      await api.logout();
-      // Следующий, кто войдёт, начинает со стартовой страницы, а не с чужой.
-      navigate('/', { replace: true });
-      onSignedOut();
-    } catch {
-      // Сессия на сервере осталась: делать вид, что выход удался, нельзя.
-      setSignOutError('Could not sign out. Try again.');
-    }
+    leaving.current = Math.random();
+    navigate('/', { replace: true, state: { signOut: leaving.current } });
   };
+  const arrived = (state as { signOut?: number } | null)?.signOut;
+  useEffect(() => {
+    if (arrived === undefined || arrived !== leaving.current) return;
+    leaving.current = null;
+    // Сессия на сервере осталась: делать вид, что выход удался, нельзя.
+    api.logout().then(onSignedOut, () => setSignOutError('Could not sign out. Try again.'));
+  }, [arrived, onSignedOut]);
 
   return (
     <ObjectsContext.Provider value={{ objects, me, app: current?.app ?? null, menu, reload }}>
       <div className="shell" inert={asleep}>
-        <nav className="sidebar" aria-label="Objects" data-open={menuOpen || undefined}>
+        <nav className="sidebar" aria-label="Objects" data-open={menuOpen || undefined}
+          // И когда страница с несохранённым не отпустила: её вопрос под открытым меню не виден.
+          onClick={(e) => e.target instanceof Element && e.target.closest('a') && setMenuAt(null)}
+        >
           <div className="sidebar-top">
             <div className="brand">mycrm</div>
             <button type="button" className="menu-toggle" aria-expanded={menuOpen} onClick={() => setMenuAt(menuOpen ? null : key)}>

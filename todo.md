@@ -757,7 +757,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-05] Check the web client before a release
-- Status: done, MC-53: `npm install --no-save` вместо `npm ci`: тот стёр бы `node_modules` под работающим Vite
+- Status: done, MC-53: сборка клиента и сверка `package-lock.json` до слияния; `npm install --no-save` вместо `npm ci`: тот стёр бы `node_modules` под работающим Vite
 - Severity: P2
 - Area: devops
 - Location: .claude/skills/mycrm-local-release/scripts/release.py:248-252, 387-388, 430-469

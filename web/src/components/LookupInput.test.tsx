@@ -53,6 +53,31 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+describe('LookupInput: text without a record', () => {
+  const text = 'Choose a record from the list, or clear this field';
+  it('says so, but not in the middle of a click', async () => {
+    mocks.listRecords.mockResolvedValue(list([]));
+    render(<LookupInput id="search" object="app_user" value="" displayName={undefined} invalid={false} onChange={() => {}} />);
+    const input = screen.getByRole('combobox');
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'Bob' } });
+    // Уходят щелчком: сообщение сдвинуло бы кнопку, на которую нажали.
+    fireEvent.pointerDown(document.body);
+    fireEvent.blur(input);
+    expect(screen.queryByText(text)).toBeNull();
+    fireEvent.pointerUp(document.body);
+    expect(await screen.findByText(text)).toBeTruthy();
+    // Уходят клавишей — сразу.
+    fireEvent.change(input, { target: { value: 'Bo' } });
+    expect(screen.queryByText(text)).toBeNull();
+    fireEvent.blur(input);
+    expect(screen.getByText(text)).toBeTruthy();
+    fireEvent.change(input, { target: { value: ' ' } });
+    fireEvent.blur(input);
+    expect(screen.queryByText(text)).toBeNull();
+  });
+});
+
 describe('LookupInput: excluded records', () => {
   it('asks for the usual number of rows without exclude', async () => {
     mocks.listRecords.mockResolvedValue(list([1, 2, 3].map(user)));

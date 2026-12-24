@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 're
 
 import { api, ApiError, type ListFilter, type RecordData } from '../api';
 import { useDebounced } from '../hooks';
-import { emptyText, fetchLimit, suggestions } from '../lib/lookup';
+import { emptyText, fetchLimit, suggestions, UNCHOSEN } from '../lib/lookup';
 
 interface Props {
   id: string;
@@ -22,6 +22,9 @@ interface Props {
   exclude?: readonly string[];
   /** Условия, которым должны отвечать предлагаемые записи. */
   filter?: ListFilter;
+  /** Набранное раньше, если поле появилось заново, и сообщение о каждой перемене набранного. */
+  typed?: string;
+  onTyped?: (text: string) => void;
 }
 
 /** Сколько места списку нужно, пока он не упёрся в край окна; то же число — в `.lookup-list`. */
@@ -61,8 +64,8 @@ function useListPlace(input: RefObject<HTMLInputElement | null>, list: RefObject
 }
 
 /** Выбор записи для lookup-поля: поиск по названию с выпадающим списком. */
-export function LookupInput({ id, object, value, displayName, invalid, onChange, label, describedBy, exclude, filter }: Props) {
-  const [query, setQuery] = useState('');
+export function LookupInput({ id, object, value, displayName, invalid, onChange, label, describedBy, exclude, filter, typed: before = '', onTyped }: Props) {
+  const [query, setQuery] = useState(before);
   const [open, setOpen] = useState(false);
   const [results, setResults] = useState<RecordData[]>([]);
   /** Объект и запрос, на которые отвечают `results`: ответ другого объекта не свежий. */
@@ -73,7 +76,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   const [failed, setFailed] = useState<string | null>(null);
   const debounced = useDebounced(query, 200);
   /** Из поля ушли, набрав текст и не выбрав записи: в форму он не попал, и об этом надо сказать. */
-  const [unchosen, setUnchosen] = useState(false);
+  const [unchosen, setUnchosen] = useState(before.trim() !== '');
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
   useListPlace(inputRef, listRef, open);
@@ -115,6 +118,35 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
     return () => controller.abort();
   }, [open, object, debounced, limit, conditions]);
 
+  const type = (text: string) => {
+    setQuery(text);
+    onTyped?.(text);
+  };
+  const typed = query.trim() !== '';
+
+  // Сообщение сдвигает то, что ниже поля: пока кнопка мыши нажата, щелчок ушёл бы мимо цели.
+  const pressed = useRef(false);
+  const left = useRef(false);
+  useEffect(() => {
+    if (!typed) return;
+    const press = () => (pressed.current = true);
+    const release = () => {
+      pressed.current = false;
+      // Щелчок приходит сразу за отпусканием.
+      if (left.current) setTimeout(() => left.current && setUnchosen(true), 0);
+    };
+    document.addEventListener('pointerdown', press, true);
+    document.addEventListener('pointerup', release, true);
+    document.addEventListener('pointercancel', release, true);
+    return () => {
+      pressed.current = false;
+      left.current = false;
+      document.removeEventListener('pointerdown', press, true);
+      document.removeEventListener('pointerup', release, true);
+      document.removeEventListener('pointercancel', release, true);
+    };
+  }, [typed]);
+
   if (value !== '') {
     return (
       <div
@@ -129,7 +161,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
           aria-label="Clear"
           onClick={() => {
             onChange('', '');
-            setQuery('');
+            type('');
             // Поле поиска появится после перерисовки.
             setTimeout(() => inputRef.current?.focus(), 0);
           }}
@@ -150,10 +182,9 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
     onChange(record.id, record.name);
     setOpen(false);
     setUnchosen(false);
-    setQuery('');
+    type('');
   };
-  const typed = query.trim() !== '';
-  const complaint = unchosen && label === undefined ? `${id}-unchosen` : undefined;
+  const complaint = unchosen && !invalid && label === undefined ? `${id}-unchosen` : undefined;
 
   return (
     <div className="lookup">
@@ -168,20 +199,22 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
         aria-controls={`${id}-list`}
         aria-autocomplete="list"
         aria-invalid={invalid || unchosen}
-        // По этой отметке форма не даёт сохранить набранное, но не выбранное (`stoppedByLookup`).
-        data-unchosen={typed || undefined}
         autoComplete="off"
         placeholder="Search…"
         value={query}
         onChange={(e) => {
-          setQuery(e.target.value);
+          type(e.target.value);
           setUnchosen(false);
           setOpen(true);
         }}
-        onFocus={() => setOpen(true)}
+        onFocus={() => {
+          left.current = false;
+          setOpen(true);
+        }}
         onBlur={() => {
           setOpen(false);
-          setUnchosen(typed);
+          left.current = typed;
+          if (!pressed.current) setUnchosen(typed);
         }}
         onKeyDown={(e) => {
           if (e.key === 'ArrowDown') {
@@ -231,7 +264,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
       )}
       {complaint && (
         <div className="field-error" id={complaint}>
-          Choose a record from the list, or clear this field
+          {UNCHOSEN}
         </div>
       )}
     </div>

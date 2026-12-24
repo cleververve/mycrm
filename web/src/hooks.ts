@@ -12,6 +12,14 @@ export interface AsyncState<T> {
   setData: (data: T) => void;
 }
 
+/** Загрузки, на которые сервер ответил «сессии нет»: ждут, пока пользователь войдёт снова. */
+const waiting = new Set<() => void>();
+
+/** Тот же пользователь вошёл снова: страница, не загрузившаяся без сеанса, загружается. */
+export function retryAfterSignIn(): void {
+  for (const retry of [...waiting]) retry();
+}
+
 /** Загружает данные при изменении `deps`; устаревший запрос отменяется. */
 export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: readonly unknown[]): AsyncState<T> {
   const [state, setState] = useState<{ data: T | null; error: Error | null; loading: boolean }>({
@@ -25,6 +33,7 @@ export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: rea
 
   useEffect(() => {
     const controller = new AbortController();
+    const retry = () => setVersion((v) => v + 1);
     setState((s) => ({ ...s, loading: true }));
     loadRef.current(controller.signal).then(
       (data) => {
@@ -32,10 +41,15 @@ export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: rea
       },
       (error: unknown) => {
         if (controller.signal.aborted) return;
+        // Вход уже показан поверх страницы (`App`): она остаётся как была.
+        if (error instanceof ApiError && error.code === 'unauthorized') return void waiting.add(retry);
         setState({ data: null, error: error instanceof Error ? error : new Error(String(error)), loading: false });
       },
     );
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      waiting.delete(retry);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, version]);
 

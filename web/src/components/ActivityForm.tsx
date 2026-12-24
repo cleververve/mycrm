@@ -4,7 +4,8 @@ import { api, ApiError, type ActivityKind, type NameMap, type ObjectDescribe, ty
 import { useObjects } from '../App';
 import { newRecordPreset } from '../lib/access';
 import { applyChange, buildPayload, describeFor, initialFormValues, validateValues, withFixedControlling, type FormValues } from '../lib/fields';
-import { attentionText, showFailure, stoppedByLookup } from '../lib/formFocus';
+import { attentionText, showFailure } from '../lib/formFocus';
+import { UNCHOSEN } from '../lib/lookup';
 import { formErrors, withoutFieldError } from '../lib/rules';
 import { activityFields, createLabel, newActivityValues } from '../lib/timeline';
 import { ErrorBanner } from './ErrorBanner';
@@ -16,6 +17,8 @@ export interface ActivityDraft {
   values: FormValues;
   names: NameMap;
   more: boolean;
+  /** Набранное в полях lookup, но не выбранное. */
+  typed: Record<string, string>;
 }
 
 interface Props {
@@ -31,7 +34,7 @@ interface Props {
   draft: RefObject<ActivityDraft | null>;
   onSaved: (saved: RecordData) => void;
   onCancel: () => void;
-  /** Есть ли несохранённое: карточка не должна от него уходить. */
+  /** Есть ли несохранённое. Кто слушает, тот сам и переспрашивает об уходе. */
   onDirty?: (dirty: boolean) => void;
 }
 
@@ -53,11 +56,13 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
     [about.id]: { name: about.name, object: about.object },
   });
   const [more, setMore] = useState(draft.current?.more ?? false);
+  const [typed, setTyped] = useState<Record<string, string>>(draft.current?.typed ?? {});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const form = useRef<HTMLFormElement>(null);
 
-  const changed = Object.keys(buildPayload(describe, values, initial)).length > 0;
+  const leftover = describe.fields.find((f) => typed[f.name]?.trim());
+  const changed = leftover !== undefined || Object.keys(buildPayload(describe, values, initial)).length > 0;
   useEffect(() => {
     onDirty?.(changed);
     return () => onDirty?.(false);
@@ -76,8 +81,8 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
       form.current?.querySelector<HTMLElement>('input, select, textarea')?.focus();
     }
     mounted.current = true;
-    draft.current = { values, names, more };
-  }, [draft, values, names, more]);
+    draft.current = { values, names, more, typed };
+  }, [draft, values, names, more, typed]);
 
   const fields = activityFields(kind, describe, record);
   const shown = more ? [...fields.main, ...fields.more] : fields.main;
@@ -99,7 +104,8 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (saving || stoppedByLookup(form.current)) return;
+    if (saving) return;
+    if (leftover) return fail(new ApiError(400, 'invalid_value', UNCHOSEN, leftover.name));
     const invalid = validateValues(describe, values);
     if (invalid) return fail(new ApiError(400, 'invalid_value', invalid.message, invalid.field));
     const payload = buildPayload(describe, values, record ? initial : null);
@@ -127,11 +133,12 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
       onSubmit={(event) => void save(event)}
       onKeyDown={(event) => {
         // Введённое по Escape не пропадает: закрывает Cancel.
-        const untouched = JSON.stringify(values) === JSON.stringify(initial);
+        const untouched = leftover === undefined && JSON.stringify(values) === JSON.stringify(initial);
         if (event.key === 'Escape' && !event.defaultPrevented && !saving && untouched) onCancel();
       }}
     >
-      {changed && <LeaveGuard question={`Leave without saving the ${kind.label.toLowerCase()}?`} />}
+      {/* На карточке спрашивает она сама: лента может стоять на закрытой вкладке. */}
+      {changed && !onDirty && <LeaveGuard question={`Leave without saving the ${kind.label.toLowerCase()}?`} />}
       <h3>{title}</h3>
       <ErrorBanner error={errors.banner} />
       <div className="fields columns">
@@ -143,6 +150,11 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
             fields={describe.fields}
             names={names}
             error={errors.byField.get(field.name)}
+            typed={typed[field.name]}
+            onTyped={(text) => {
+              setTyped((current) => ({ ...current, [field.name]: text }));
+              setError((current) => withoutFieldError(current, field.name));
+            }}
             onChange={(value, lookupName) => {
               setValues((current) => applyChange(describe, current, field.name, value));
               setError((current) => withoutFieldError(current, field.name));

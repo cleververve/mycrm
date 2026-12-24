@@ -29,3 +29,6 @@ export function suggestions(records: readonly RecordData[], exclude: readonly st
   const excluded = new Set(exclude);
   return records.filter((r) => !excluded.has(r.id)).slice(0, RESULT_LIMIT);
 }
+
+/** Текст набран, а запись не выбрана: в форму он не попал. */
+export const UNCHOSEN = 'Choose a record from the list, or clear this field';

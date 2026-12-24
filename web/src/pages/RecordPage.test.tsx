@@ -318,8 +318,15 @@ describe('RecordPage: what is typed is not lost', () => {
     fireEvent.change(document.querySelector('.activity-form input')!, { target: { value: 'Call' } });
     expect([warns(), edit()]).toEqual([true, true]);
     await act(() => router.navigate('/o/lead'));
-    expect(question()!.textContent).toContain('Leave without saving the task?');
+    expect(question()!.textContent).toContain('Leave without saving the activity?');
     fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+    // Лента на закрытой вкладке: вопрос всё равно виден.
+    fireEvent.click(screen.getByRole('tab', { name: 'Details' }));
+    expect(document.querySelector('.activity-form')!.closest('[hidden]')).not.toBeNull();
+    await act(() => router.navigate('/o/lead'));
+    expect(question()!.closest('[hidden]')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Activity' }));
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect([warns(), edit()]).toEqual([false, false]);
   });
@@ -711,9 +718,9 @@ describe('RecordPage: tabs', () => {
   };
   const selected = () => screen.getAllByRole('tab', { selected: true }).map((t) => t.textContent);
 
-  async function open(search = '') {
-    mocks.describe.mockResolvedValue(item(false));
-    mocks.getLayout.mockResolvedValue(LAYOUT);
+  async function open(search = '', first = 'country') {
+    mocks.describe.mockResolvedValue({ ...item(false), fields: [...item(false).fields, field('account_id', 'lookup', { label: 'Account', references: 'account' })] });
+    mocks.getLayout.mockResolvedValue({ ...LAYOUT, page: { ...LAYOUT.page, regions: { ...LAYOUT.page.regions, main: [{ type: 'tabs', default: null, tabs: [tab('a', first), tab('b', 'name')] }] } } });
     mocks.getRecord.mockResolvedValue(RECORD);
     mocks.names.mockResolvedValue({});
     const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: [`/o/item/R1${search}`] });
@@ -746,5 +753,27 @@ describe('RecordPage: tabs', () => {
     mocks.updateRecord.mockRejectedValue(new ApiError(400, 'required', 'Name is required', 'name'));
     fireEvent.submit(document.querySelector('form')!);
     await waitFor(() => expect(screen.getByRole('tab', { name: /^B/ }).textContent).toContain('1 error'));
+  });
+
+  it('does not forget the text of a lookup on a closed tab', async () => {
+    mocks.listRecords.mockResolvedValue({ records: [{ id: 'A1', name: 'Acme' }], total: 1 });
+    await open('', 'account_id');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByLabelText('Account'), { target: { value: 'Acme' } });
+    fireEvent.click(screen.getByRole('tab', { name: 'B' }));
+    expect(screen.queryByLabelText('Account')).toBeNull();
+    fireEvent.submit(document.querySelector('form')!);
+    const text = 'Choose a record from the list, or clear this field';
+    expect(screen.getByRole('alert').textContent).toBe(`Account: ${text}`);
+    expect(mocks.updateRecord).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('tab', { name: /^A/ }));
+    expect(screen.getByLabelText<HTMLInputElement>('Account').value).toBe('Acme');
+    expect(screen.getAllByText(new RegExp(text))).toHaveLength(1);
+    fireEvent.focus(screen.getByLabelText('Account'));
+    fireEvent.mouseDown(await screen.findByRole('option', { name: 'Acme' }));
+    expect(screen.queryByText(new RegExp(text))).toBeNull();
+    mocks.updateRecord.mockResolvedValue({ ...RECORD, account_id: 'A1' });
+    fireEvent.submit(document.querySelector('form')!);
+    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('item', 'R1', { account_id: 'A1' }));
   });
 });

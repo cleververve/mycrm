@@ -56,7 +56,9 @@ elif a[0] == 'exec':
         if sql.startswith('CREATE'): base(c, names[0]).touch()
         elif sql.startswith('DROP'): base(c, names[0]).unlink(missing_ok=True)
         else:
+            if (D / 'fail-back').exists() and '_before_' in names[2]: sys.exit('database is being accessed by other users')
             for old, new in zip(names[::2], names[1::2]): base(c, old).rename(base(c, new))
+            hang('renamed')
     else:
         f = base(c, a[a.index('-d') + 1]); sql = a[-1]; lines = f.read_text().splitlines()
         if 'query_to_xml' in sql:
@@ -427,6 +429,26 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('новый сервер не ответил', out)
         self.assertEqual(self.bases(), ['crm'])
         self.assertIn('crm.account 3', self.base())
+
+    def test_a_signal_during_the_swap_brings_the_real_base_back(self):
+        copy = self.dir / 'copy.dump'
+        copy.write_text('crm.account 2\nmig 60\n')
+        for back in (True, False):
+            (self.fake / 'hang-renamed').touch()
+            ours = subprocess.Popen(self.command('restore', copy, '--swap'), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(ours.kill)
+            self.wait((self.fake / 'hanging').exists)
+            ours.send_signal(signal.SIGTERM)
+            if not back:
+                (self.fake / 'fail-back').touch()
+            out = self.finish(ours, 'renamed', 2)
+            if back:
+                self.assertIn('crm.account 3', self.base())
+                self.assertEqual(self.bases(), ['crm'])
+                self.assertIn(f'CRM: работает прежняя сборка, pid {self.listening()}', out)
+        # Имена не вернулись: CRM на чужих данных не поднимается, а настоящая база названа.
+        self.assertIsNone(self.listening())
+        self.assertRegex(out, r'настоящая база — crm_before_\d{8}_\d{6}')
 
     # --- Отказы: ничего не изменено ---------------------------------------------
 

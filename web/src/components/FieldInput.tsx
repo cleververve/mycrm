@@ -11,10 +11,13 @@ interface Props {
   names: NameMap;
   error: string | undefined;
   onChange: (value: FormValue, lookupName?: string) => void;
+  /** Набранное в поле lookup, но не выбранное: форма хранит его, пока поле на другой вкладке. */
+  typed?: string;
+  onTyped?: (text: string) => void;
 }
 
 /** Поле ввода под тип поля объекта. */
-export function FieldInput({ field, values, fields, names, error, onChange }: Props) {
+export function FieldInput({ field, values, fields, names, error, onChange, typed, onTyped }: Props) {
   const id = `field-${field.name}`;
   return (
     <div className={`field${field.type === 'textarea' ? ' wide' : ''}`}>
@@ -36,6 +39,8 @@ export function FieldInput({ field, values, fields, names, error, onChange }: Pr
         invalid={error !== undefined}
         describedBy={error === undefined ? undefined : `${id}-error`}
         onChange={onChange}
+        typed={typed}
+        onTyped={onTyped}
       />
       {error && (
         <div className="field-error" id={`${id}-error`}>
@@ -62,10 +67,12 @@ interface ControlProps {
   label?: string;
   /** Id элемента с сообщением об ошибке. */
   describedBy?: string;
+  typed?: string;
+  onTyped?: (text: string) => void;
 }
 
 /** Сам элемент ввода под тип поля: на форме записи и в ячейке списка. */
-export function FieldControl({ id, field, values, fields, names, invalid, onChange, label, describedBy }: ControlProps) {
+export function FieldControl({ id, field, values, fields, names, invalid, onChange, label, describedBy, typed, onTyped }: ControlProps) {
   const value = values[field.name];
   const text = typeof value === 'string' ? value : '';
   const a11y = { 'aria-label': label, 'aria-describedby': describedBy };
@@ -187,6 +194,8 @@ export function FieldControl({ id, field, values, fields, names, invalid, onChan
           label={label}
           describedBy={describedBy}
           onChange={(recordId, name) => onChange(recordId, name)}
+          typed={typed}
+          onTyped={onTyped}
         />
       );
       break;

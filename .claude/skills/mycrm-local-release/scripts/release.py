@@ -175,6 +175,7 @@ class Release:
         self.kept_versions = None  # миграции базы, с которыми работала прежняя сборка
         self.started = False  # начались ли изменения
         self.swapped = False  # рабочее имя — у базы из копии
+        self.aside = None  # имя настоящей базы, если вернуть его не удалось
         self.down = False  # CRM остановлена выкаткой — этой или прерванной
 
     # --- Условия ---------------------------------------------------------------
@@ -264,7 +265,19 @@ class Release:
         web = tree / 'web'
         if not (web / 'node_modules').is_dir():
             raise Refused(f'{web}: зависимости клиента не установлены (npm ci)')
-        run('npm', 'ci', '--dry-run', '--no-audit', '--no-fund', cwd=web, what='package-lock.json клиента')
+        with tempfile.TemporaryDirectory(dir=self.state, prefix='release-web-') as out:
+            # Сверка package.json с package-lock.json — в стороне: даже пробная установка переписывает node_modules дерева.
+            aside = Path(out) / '1/2/3/web'
+            aside.mkdir(parents=True)
+            for name in ('package.json', 'package-lock.json'):
+                if (web / name).exists():
+                    shutil.copy(web / name, aside)
+            for path in json.loads((web / 'package.json').read_text()).get('dependencies', {}).values():
+                if path.startswith('file:'):
+                    link = Path(os.path.normpath(aside / path[5:]))
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    link.symlink_to((web / path[5:]).resolve())
+            run('npm', 'ci', '--dry-run', '--no-audit', '--no-fund', cwd=aside, what='package-lock.json клиента')
         with tempfile.TemporaryDirectory(dir=self.state, prefix='release-web-') as out:
             run('nice', '-n', '10', 'npm', 'run', 'build', '--', '--outDir', out, '--emptyOutDir', cwd=web, what='сборка клиента')
         say('Клиент собирается')
@@ -517,25 +530,30 @@ class Release:
         self.stop(versions)
         # Одной транзакцией: база с рабочим именем есть всегда. Прежняя остаётся целой — отдельная её копия не нужна.
         rename = 'ALTER DATABASE "{}" RENAME TO "{}"; ALTER DATABASE "{}" RENAME TO "{}"'
-        # Сигнал посреди обмена ждёт: иначе не узнать, чья база теперь рабочая.
+        # Сигнал посреди обмена ждёт: иначе не узнать, чья база теперь рабочая. Приходит он уже внутри try — и обмен откатится.
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
         try:
-            self.db.psql(rename.format(name, before, fresh, name), 'postgres')
-            self.swapped = True
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        try:
+            try:
+                self.db.psql(rename.format(name, before, fresh, name), 'postgres')
+                self.swapped = True
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
             self.launch('сервер на базе из копии')
         except BaseException:
+            on_signals(signal.SIG_IGN)  # второй сигнал не должен прервать возврат; дальше их не слушает и main
             if self.new and self.new.poll() is None:
                 self.new.kill()
                 self.new.wait()
-            self.db.psql(rename.format(name, fresh, before, name), 'postgres')
-            self.swapped = False
+            if self.swapped:
+                self.aside = before
+                self.db.psql(rename.format(name, fresh, before, name), 'postgres')
+                self.swapped, self.aside = False, None
             raise
 
     def recover(self):
         """CRM лежит: оставить работать ту сборку, которая подходит базе. Прежняя на базе с новой миграцией не запустится."""
+        if self.aside:
+            raise Refused('под рабочим именем осталась база из копии: CRM не запускается, пока имена не возвращены')
         port, seconds = self.args.port, self.args.wait * PATIENCE
         if self.new and self.new.poll() is None:
             if self.db.versions() == self.kept_versions:
@@ -566,6 +584,8 @@ class Release:
             crm = f'работает {self.title}, pid {pid}'
         else:
             crm = f'на порту {self.args.port} pid {pid}' + (', не из этой выкатки' if self.db else '')
+        if self.aside:
+            say(f'ВНИМАНИЕ: настоящая база — {self.aside}, а {self.db.name} — база из копии. Переименовать их обратно, потом release.py deploy')
         base = f'миграции базы — до {max(self.db.versions(), default=0):04}' if self.db else 'база не проверена'
         head = git(self.repo, 'rev-parse', '--short', 'HEAD')
         say(f'CRM: {crm}; {base}; main на {head}; копия базы: {self.backup or "не снята"}')

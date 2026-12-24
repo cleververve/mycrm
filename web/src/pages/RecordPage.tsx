@@ -65,7 +65,8 @@ import {
   type ShownContent,
   type ShownTabs,
 } from '../lib/page';
-import { attentionText, showFailure, stoppedByLookup } from '../lib/formFocus';
+import { attentionText, showFailure } from '../lib/formFocus';
+import { UNCHOSEN } from '../lib/lookup';
 import { listKey } from '../lib/relatedLists';
 import { mainRoleOf } from '../lib/roles';
 import { formErrors, withoutFieldError } from '../lib/rules';
@@ -203,7 +204,11 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   /** То же — в форме активности. */
   const [activityDirty, setActivityDirty] = useState(false);
   const unsaved = linesDirty || activityDirty;
-  const changed = editing && Object.keys(buildPayload(describe, values, initial)).length > 0;
+  const unsavedHint = linesDirty ? 'Save or cancel the lines first' : activityDirty ? 'Save or cancel the activity first' : undefined;
+  /** Набранное в полях lookup, но не выбранное: у формы, а не у полей — закрытая вкладка их убирает. */
+  const [typed, setTyped] = useState<Record<string, string>>({});
+  const changed =
+    editing && (Object.values(typed).some((text) => text.trim() !== '') || Object.keys(buildPayload(describe, values, initial)).length > 0);
   /** Уход после сохранения и по Cancel не переспрашивает. */
   const leaving = useRef(false);
   const root = useRef<HTMLDivElement>(null);
@@ -276,6 +281,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     const fresh = initialFormValues(describe, record);
     setInitial(fresh);
     setValues(fresh);
+    setTyped({});
     setError(null);
     // Правка размонтирует списки: после неё (Cancel, Save) грузится только открытая вкладка.
     setVisitedTabs(new Set());
@@ -296,8 +302,9 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (stoppedByLookup(form.current)) return;
-    const invalid = validateValues(describe, values);
+    // Поле, которого форма сейчас не показывает ни на одной вкладке, исправить нельзя: оно и не мешает.
+    const leftover = [...sectionFields.values()].flat().find((name) => typed[name]?.trim());
+    const invalid = leftover === undefined ? validateValues(describe, values) : { field: leftover, message: UNCHOSEN };
     if (invalid) {
       // Ошибка поля, которого сейчас не видно, покажется над формой: без названия поля её не понять.
       const label = describe.fields.find((f) => f.name === invalid.field)?.label ?? invalid.field;
@@ -443,6 +450,11 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               fields={describe.fields}
               names={names}
               error={shownErrors.byField.get(field.name)}
+              typed={typed[field.name]}
+              onTyped={(text) => {
+                setTyped((current) => ({ ...current, [field.name]: text }));
+                setError((current) => withoutFieldError(current, field.name));
+              }}
               onChange={(value, lookupName) => {
                 setValues((current) => applyChange(describe, current, field.name, value));
                 // Поле исправляют — его ошибка больше не актуальна.
@@ -529,6 +541,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   return (
     <div className="page" ref={root}>
       {changed && <LeaveGuard leaving={leaving} />}
+      {activityDirty && <LeaveGuard question="Leave without saving the activity?" />}
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/o/${object}`}>
@@ -555,7 +568,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
             ) : (
               <>
                 {canEdit && (
-                  <button type="button" className="primary" disabled={unsaved} onClick={startEdit}>
+                  <button type="button" className="primary" disabled={unsaved} title={unsavedHint} onClick={startEdit}>
                     Edit
                   </button>
                 )}
@@ -604,6 +617,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                   <button
                     type="button"
                     disabled={unsaved}
+                    title={unsavedHint}
                     onClick={() => {
                       setConfirmingDelete(true);
                       // Кнопка Sharing на время подтверждения уходит, и закрытой панели

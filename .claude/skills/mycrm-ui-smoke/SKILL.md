@@ -112,10 +112,10 @@ description: Живая проверка интерфейса mycrm без бр�
 - Агент-сборщик со своим стендом может перезаписать файлы контроллера в общем scratchpad (2026-12-16: `smoke_pw`
   затёрт паролем временной базы, вход `smoke` → 401). В бриф сборщика/фиксера: «в scratchpad контроллера ничего не
   перезаписывать, свои файлы — в подпапку». Подбирать пароль к `smoke` в `mycrm` или заводить там нового
-  администратора auto mode запрещает — смоук тогда на временной базе: `CREATE DATABASE <имя>` в контейнере, сервер
-  на 8081 с этой базой (миграции применятся сами), `create-admin` в неё, Vite на 5174, в конце `DROP DATABASE`.
-- Стенд на временной базе — порядок (2026-12-16, MC-14/MC-15): (1) `docker compose exec -T db psql -U mycrm -d mycrm
-  -q -c "CREATE DATABASE <имя>"`; (2) фоном `cd server && DATABASE_URL=…/<имя> CRM_COOKIE_SECURE=false
+  администратора auto mode запрещает — смоук только на временной базе: `CREATE DATABASE <имя>` в своём контейнере, сервер
+  на 8081 с этой базой и `CRM_MIGRATE=true`, `create-admin` в неё, Vite на 5174, в конце `DROP DATABASE`.
+- Стенд на временной базе — порядок (2026-12-16, MC-14/MC-15): (1) `docker exec <свой контейнер> psql -U mycrm -d postgres
+  -q -c "CREATE DATABASE <имя>"`; (2) фоном `cd server && DATABASE_URL=…/<имя> CRM_COOKIE_SECURE=false CRM_MIGRATE=true
   CRM_BIND=127.0.0.1:8081 ./target/debug/mycrm-server`; (3) фоном Vite на 5174 (команда — в «Запуске»); (4) дождаться
   обоих портов, затем `create-admin`; (5) сценарий. Фоновые команды с `cd` — по одной на сообщение: вторая в том же
   сообщении получает от auto mode «no verdict» (повторить тем же вводом отдельным вызовом). После правки `server/`:

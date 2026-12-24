@@ -4,8 +4,10 @@ import { StrictMode } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { AppInfo, AppSetup, AppTab } from './api';
+import { ApiError, type AppInfo, type AppSetup, type AppTab } from './api';
 import { App } from './App';
+import { LeaveGuard } from './components/LeaveGuard';
+import { useAsync } from './hooks';
 import { AppPage } from './pages/AppPage';
 import { Apps } from './pages/Apps';
 
@@ -22,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   orderApps: vi.fn(),
   listRecords: vi.fn(),
   login: vi.fn(),
+  logout: vi.fn(),
 }));
 vi.mock('./api', async (importOriginal) => ({ ...(await importOriginal<typeof import('./api')>()), api: mocks }));
 
@@ -159,6 +162,12 @@ describe('the menu', () => {
     fireEvent.click(toggle);
     fireEvent.click(toggle);
     expect(isOpen()).toEqual(['false', false]);
+    // Переход мог и не состояться: его вопрос под открытым меню не увидеть.
+    fireEvent.click(toggle);
+    const account = screen.getByRole('link', { name: 'Account' });
+    account.addEventListener('click', (e) => e.preventDefault());
+    fireEvent.click(account);
+    expect([isOpen(), router.state.location.pathname]).toEqual([['false', false], '/o/lead']);
   });
 
   it('is full when there are no apps, with the pages of an administrator', async () => {
@@ -204,11 +213,72 @@ describe('the session that has ended', () => {
     expect(screen.getByLabelText<HTMLInputElement>('Draft').value).toBe('typed');
   });
 
+  it('loads a page that could not load without a session', async () => {
+    const load = vi.fn().mockRejectedValueOnce(new ApiError(401, 'unauthorized', 'No session', null)).mockResolvedValue('The list');
+    const List = () => {
+      const { data, error } = useAsync(load, []);
+      return <p>{error ? 'An error' : (data as string | null) ?? 'Loading…'}</p>;
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: { code: 'unauthorized' } }), { status: 401 })));
+    const { api: real } = await vi.importActual<typeof import('./api')>('./api');
+    render(<RouterProvider router={createMemoryRouter([{ element: <App />, children: [{ path: '*', element: <List /> }] }])} />);
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+    await act(async () => void (await real.approvalCount().catch(() => {})));
+    expect(screen.queryByText('An error')).toBeNull();
+    signIn('U1');
+    expect(await screen.findByText('The list')).toBeTruthy();
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   it('leaves nothing of it to another user', async () => {
     await start();
     signIn('U2');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect((await screen.findByLabelText<HTMLInputElement>('Draft')).value).toBe('');
+  });
+});
+
+describe('Sign out', () => {
+  const Form = () => (
+    <>
+      <LeaveGuard />
+      <p>A form</p>
+    </>
+  );
+  const start = async (at: string) => {
+    mocks.logout.mockResolvedValue(undefined);
+    const router = createMemoryRouter([{ element: <App />, children: [{ path: '/form', element: <Form /> }, { path: '*', element: <p>A page</p> }] }], { initialEntries: [at] });
+    render(<StrictMode><RouterProvider router={router} /></StrictMode>);
+    await screen.findByText(at === '/form' ? 'A form' : 'A page');
+    // Сторож встаёт следом за страницей.
+    await act(async () => {});
+    click('Sign out');
+    return router;
+  };
+
+  it('goes to the first page, and then out', async () => {
+    const router = await start('/o/lead');
+    await screen.findByRole('heading', { name: 'mycrm' });
+    expect([mocks.logout.mock.calls.length, router.state.location.pathname]).toEqual([1, '/']);
+  });
+
+  it('asks about what is not saved first', async () => {
+    const router = await start('/form');
+    fireEvent.click(await screen.findByRole('button', { name: 'Keep editing' }));
+    expect([mocks.logout.mock.calls.length, router.state.location.pathname]).toEqual([0, '/form']);
+    click('Sign out');
+    fireEvent.click(await screen.findByRole('button', { name: 'Leave' }));
+    await screen.findByRole('heading', { name: 'mycrm' });
+    expect([mocks.logout.mock.calls.length, router.state.location.pathname]).toEqual([1, '/']);
+  });
+
+  it('leaves the user in when the server did not answer', async () => {
+    mocks.logout.mockRejectedValue(new Error('no network'));
+    open();
+    await screen.findByText('A page');
+    click('Sign out');
+    expect(await screen.findByText('Could not sign out. Try again.')).toBeTruthy();
+    expect(screen.getByText('A page')).toBeTruthy();
   });
 });
 
