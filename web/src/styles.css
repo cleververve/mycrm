@@ -1149,7 +1149,7 @@ fieldset.events > label {
 
 /* --- Редактор формы записи ------------------------------------------------ */
 
-:is(.layout-region, .layout-palette, .layout-templates) :is(button, select, input[type='text'], input[type='date'], input[type='number']) {
+:is(.layout-region, .layout-palette, .layout-templates, .layout-editor .leave-question) :is(button, select, input[type='text'], input[type='date'], input[type='number']) {
   padding: 4px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1158,15 +1158,15 @@ fieldset.events > label {
   font: inherit;
 }
 
-:is(.layout-region, .layout-palette, .layout-templates) button {
+:is(.layout-region, .layout-palette, .layout-templates, .layout-editor .leave-question) button {
   cursor: pointer;
 }
 
-:is(.layout-region, .layout-palette, .layout-templates) button:hover:not(:disabled) {
+:is(.layout-region, .layout-palette, .layout-templates, .layout-editor .leave-question) button:hover:not(:disabled) {
   border-color: var(--accent);
 }
 
-:is(.layout-region, .layout-palette, .layout-templates) button:disabled {
+:is(.layout-region, .layout-palette, .layout-templates, .layout-editor .leave-question) button:disabled {
   opacity: 0.55;
   cursor: default;
 }
