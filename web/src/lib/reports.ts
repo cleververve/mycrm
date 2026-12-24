@@ -11,6 +11,7 @@ import type {
   ReportGroup,
   ReportGrouping,
   ReportInput,
+  ReportMeasure,
   ReportOrder,
   ReportPeriod,
   ReportResult,
@@ -65,7 +66,7 @@ const isNumber = (field: FieldMeta) => field.type === 'integer' || field.type ==
 export const isWhole = (chart: ReportChart) => chart === 'pie' || chart === 'funnel';
 export const canSplit = (chart: ReportChart) => chart === 'bar' || chart === 'horizontal_bar' || chart === 'line';
 /** Складываются ли итоги рядов в итог группы. */
-const addsUp = (definition: ReportDefinition) => ['count', 'sum'].includes(definition.measure.function);
+const addsUp = (definition: Pick<ReportDefinition, 'measure'>) => ['count', 'sum'].includes(definition.measure.function);
 
 export function measureFields(fields: FieldMeta[]): FieldMeta[] {
   return fields.filter(isNumber);
@@ -137,13 +138,50 @@ export function missingPart(definition: ReportDefinition): string | null {
   return null;
 }
 
-/** Определение, каким его ждёт сервер: без ключей, которых в нём нет. */
-export function normalized({ limit, measure, ...rest }: ReportDefinition): ReportDefinition {
+/** Есть ли у графика место для второго числа. */
+export const canCompare = ({ chart, split }: ReportDefinition) => chart === 'funnel' || (canSplit(chart) && !split);
+
+/** Объект и дата, по которым задан план продаж. */
+const PLANNED = { object: 'opportunity', date: 'close_date' };
+
+/** Подходит ли отчёту план продаж; отрезки и условия — те же, что требует сервер. */
+export function canPlan({ object, chart, measure, group, filter }: ReportDefinition): boolean {
+  if (object !== PLANNED.object || measure.function !== 'sum') return false;
+  if (chart === 'number') {
+    const all = filter.expression === undefined && (filter.logic !== 'or' || filter.conditions.length < 2);
+    return (
+      all &&
+      filter.conditions.some(
+        (c) => c.field === PLANNED.date && c.op === 'eq' && typeof c.value === 'string' && /^(this|last|next)_(month|quarter|year)$/.test(c.value),
+      )
+    );
+  }
+  return (chart === 'bar' || chart === 'line') && group?.field === PLANNED.date && ['month', 'quarter', 'year'].includes(group.by ?? '');
+}
+
+const plainMeasure = ({ function: name, field }: ReportMeasure): ReportMeasure => ({
+  function: name,
+  ...(field && name !== 'count' ? { field } : {}),
+});
+
+/** Второе число, которое отчёт покажет. */
+function comparison(definition: ReportDefinition): ReportMeasure | null {
+  const { compare, chart } = definition;
+  if (!compare || !canCompare(definition) || (isWhole(chart) && !['count', 'sum'].includes(compare.function))) return null;
+  return plainMeasure(compare);
+}
+
+/** Определение, каким его ждёт сервер: без ключей, которых в нём нет, и без того, чему на графике нет места. */
+export function normalized(definition: ReportDefinition): ReportDefinition {
+  const { limit, measure, ...rest } = definition;
+  const compare = comparison(definition);
   const grouping = (g: ReportGrouping | null) => g && { field: g.field, ...(g.by ? { by: g.by } : {}) };
   return {
     object: rest.object,
     chart: rest.chart,
-    measure: { function: measure.function, ...(measure.field && measure.function !== 'count' ? { field: measure.field } : {}) },
+    measure: plainMeasure(measure),
+    ...(compare ? { compare } : {}),
+    ...(definition.plan && canPlan(definition) ? { plan: true } : {}),
     group: grouping(rest.group),
     split: grouping(rest.split),
     filter: rest.filter,
@@ -161,7 +199,7 @@ export function reportKey({ label, shared, definition }: ReportInput): string {
 const labelOf = (name: string, fields: FieldMeta[]) => fields.find((f) => f.name === name)?.label ?? name;
 
 /** Что считается: «Sum of Amount». */
-export function measureLabel({ measure }: ReportDefinition, fields: FieldMeta[]): string {
+export function measureLabel({ measure }: Pick<ReportDefinition, 'measure'>, fields: FieldMeta[]): string {
   const name = FUNCTIONS.find((f) => f.value === measure.function)!.label;
   return measure.field ? `${name} of ${labelOf(measure.field, fields)}` : name;
 }
@@ -174,7 +212,10 @@ export function groupingLabel(grouping: ReportGrouping, fields: FieldMeta[]): st
 /** Отчёт словами: «Sum of Amount by Stage and Owner». */
 export function describeReport(definition: ReportDefinition, fields: FieldMeta[]): string {
   const parts = [definition.group, definition.split].filter((g) => g !== null).map((g) => groupingLabel(g, fields));
-  return [measureLabel(definition, fields), ...(parts.length > 0 ? ['by', parts.join(' and ')] : [])].join(' ');
+  const measures = [definition.measure, ...(definition.compare ? [definition.compare] : [])].map((measure) => measureLabel({ measure }, fields));
+  if (definition.plan) measures.push('the plan');
+  const what = measures.length < 3 ? measures.join(' and ') : `${measures.slice(0, -1).join(', ')} and ${measures[measures.length - 1]!}`;
+  return [what, ...(parts.length > 0 ? ['by', parts.join(' and ')] : [])].join(' ');
 }
 
 // --- Числа ---------------------------------------------------------------------
@@ -191,11 +232,16 @@ export function formatTotal(value: string | null, digits: number | null = null, 
 }
 
 /** Знаков после запятой у итогов отчёта: как у поля, у среднего — не меньше двух; `null` — сколько пришло. */
-export function totalDigits({ measure }: ReportDefinition, fields: FieldMeta[]): number | null {
+export function totalDigits({ measure }: Pick<ReportDefinition, 'measure'>, fields: FieldMeta[]): number | null {
   if (measure.function === 'count') return 0;
   const field = fields.find((f) => f.name === measure.field);
   const own = field?.type === 'integer' ? 0 : (field?.scale ?? null);
   return measure.function === 'avg' ? Math.max(own ?? 2, 2) : own;
+}
+
+/** Сколько процентов плана или цели; `null` — сравнить не с чем. */
+export function shareOf(value: string | null, target: string | null): number | null {
+  return value === null || target === null || Number(target) === 0 ? null : Math.round((Number(value) / Number(target)) * 100);
 }
 
 // --- Отрезки времени -----------------------------------------------------------
@@ -234,17 +280,20 @@ export function periodLabel(day: string, by: ReportPeriod, locale?: string): str
 }
 
 /** Группы вместе с отрезками, за которые записей нет; `null` — их слишком много, чтобы показать все. */
-function withEmptyPeriods(definition: ReportDefinition, groups: ReportGroup[]): ReportGroup[] | null {
+function withEmptyPeriods(definition: ReportDefinition, groups: ReportGroup[], planned: string[]): ReportGroup[] | null {
   const by = definition.group?.by;
   const dated = groups.filter((g) => g.key !== null);
-  if (!by || definition.order !== 'natural' || dated.length < 2) return groups;
-  const last = dated[dated.length - 1]!.key!;
+  if (!by || definition.order !== 'natural' || dated.length === 0) return groups;
+  // План бывает и там, где сделок ещё нет. Даты одной длины: порядок строк — порядок дат.
+  const days = [...dated.map((g) => g.key!), ...planned].sort();
+  const last = days[days.length - 1]!;
   const byKey = new Map(dated.map((g) => [g.key, g]));
   const filled: ReportGroup[] = [];
   const value = addsUp(definition) ? '0' : null;
-  for (let day = dated[0]!.key!; day <= last; day = nextPeriod(day, by)) {
+  const compared = definition.compare && addsUp({ measure: definition.compare }) ? '0' : null;
+  for (let day = days[0]!; day <= last; day = nextPeriod(day, by)) {
     if (filled.length === MAX_PERIODS) return null;
-    filled.push(byKey.get(day) ?? { key: day, label: null, value, count: 0, cells: {} });
+    filled.push(byKey.get(day) ?? { key: day, label: null, value, compare: compared, count: 0, cells: {} });
   }
   return [...filled, ...groups.filter((g) => g.key === null)];
 }
@@ -273,6 +322,10 @@ export interface ReportRow {
   /** Группа; у строки «остальные» её нет. */
   group: ReportGroup | null;
   value: string | null;
+  /** Второе число отчёта. */
+  compare: string | null;
+  /** План продаж за отрезок. */
+  plan: string | null;
   count: number;
   /** По рядам, в порядке `ReportView.series`. */
   cells: (string | null)[];
@@ -293,11 +346,14 @@ export function reportView(definition: ReportDefinition, result: ReportResult, f
   const series = !split
     ? []
     : result.series.map((s) => ({ id: s.id, name: s.other ? 'Other' : keyLabel(s, split, fields, locale), series: s }));
-  const filled = withEmptyPeriods(definition, result.groups);
+  const plans = typeof result.plan === 'object' && result.plan !== null ? result.plan : {};
+  const filled = withEmptyPeriods(definition, result.groups, Object.keys(plans));
   const rows = (filled ?? result.groups).map((g) => ({
     name: group ? keyLabel(g, group, fields, locale) : '',
     group: g,
     value: g.value,
+    compare: g.compare ?? null,
+    plan: (g.key !== null && plans[g.key]) || null,
     count: g.count,
     cells: series.map(({ id }) => (id in g.cells ? g.cells[id]!.value : zero)),
   }));
@@ -305,7 +361,9 @@ export function reportView(definition: ReportDefinition, result: ReportResult, f
   const rest = result.rest && {
     name: `Other (${hidden} ${hidden === 1 ? 'group' : 'groups'})`,
     group: null,
+    plan: null,
     ...result.rest,
+    compare: result.rest.compare ?? null,
     cells: series.map(() => null),
   };
   return { rows, series, rest, gaps: filled === null };

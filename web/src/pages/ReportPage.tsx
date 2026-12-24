@@ -11,6 +11,7 @@ import {
   type ReportGroup,
   type ReportGrouping,
   type ReportInput,
+  type ReportMeasure,
   type ReportResult,
   type ReportSeries,
 } from '../api';
@@ -30,6 +31,8 @@ import {
   ORDERS,
   PERIODS,
   REPORTS_PATH,
+  canCompare,
+  canPlan,
   canSplit,
   describeReport,
   formatTotal,
@@ -47,6 +50,7 @@ import {
   recordsPath,
   reportKey,
   reportView,
+  shareOf,
   totalDigits,
   withChart,
 } from '../lib/reports';
@@ -367,6 +371,27 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
               onChange={(split) => patch({ split })}
             />
           )}
+          {canCompare(definition) && (
+            <CompareInput
+              definition={definition}
+              fields={numbers}
+              onChange={(compare) =>
+                setDraft((current) => {
+                  const { compare: _, ...rest } = current.definition;
+                  return { ...current, definition: compare ? { ...rest, compare } : rest };
+                })
+              }
+            />
+          )}
+          {canPlan(definition) && (
+            <div className="field">
+              <label htmlFor="report-plan">
+                <input id="report-plan" type="checkbox" checked={definition.plan ?? false} onChange={(e) => patch({ plan: e.target.checked })} />{' '}
+                Show the sales plan
+              </label>
+              <p className="hint">Each person sees their own plan together with the plans of their team.</p>
+            </div>
+          )}
           {definition.chart !== 'number' && definition.chart !== 'line' && (
             <div className="field">
               <label htmlFor="report-order">Order</label>
@@ -460,6 +485,36 @@ function FieldSelect({ id, value, fields, none, onChange }: {
         </option>
       ))}
     </select>
+  );
+}
+
+/** Второе число: сколько записей либо то же действие над другим полем. */
+function CompareInput({ definition, fields, onChange }: {
+  definition: ReportDefinition;
+  fields: FieldMeta[];
+  onChange: (value: ReportMeasure | null) => void;
+}) {
+  const { measure, compare } = definition;
+  const same = (a: ReportMeasure | undefined, b: ReportMeasure) => a?.function === b.function && a.field === b.field;
+  const choices: ReportMeasure[] = [
+    { function: 'count' as const },
+    ...fields.map((f) => ({ function: measure.function === 'count' ? ('sum' as const) : measure.function, field: f.name })),
+  ].filter((choice) => !same(measure, choice));
+  // Выбранное раньше остаётся в списке и после смены первого числа.
+  if (compare && !choices.some((choice) => same(compare, choice))) choices.push(compare);
+  const index = compare ? choices.findIndex((choice) => same(compare, choice)) : -1;
+  return (
+    <div className="field">
+      <label htmlFor="report-compare">Compare with</label>
+      <select id="report-compare" value={index} onChange={(e) => onChange(choices[Number(e.target.value)] ?? null)}>
+        <option value={-1}>— Nothing —</option>
+        {choices.map((choice, i) => (
+          <option key={`${choice.function} ${choice.field ?? ''}`} value={i}>
+            {measureLabel({ measure: choice }, fields)}
+          </option>
+        ))}
+      </select>
+    </div>
   );
 }
 
@@ -571,6 +626,16 @@ function ReportOutput({ definition, fields, missing }: OutputProps) {
   );
 }
 
+function PlanCells({ value, plan, digits }: { value: string | null; plan: string | null; digits: number | null }) {
+  const share = shareOf(value, plan);
+  return (
+    <>
+      <td className="number">{formatTotal(plan, digits)}</td>
+      <td className="number">{share === null ? '–' : `${share}%`}</td>
+    </>
+  );
+}
+
 function ReportResultView({ definition, result, fields }: { definition: ReportDefinition; result: ReportResult; fields: FieldMeta[] }) {
   const navigate = useNavigate();
   const view = useMemo(() => reportView(definition, result, fields), [definition, result, fields]);
@@ -580,6 +645,7 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
   };
   if (result.total.count === 0) return <p className="empty">No records match this report.</p>;
   const measure = measureLabel(definition, fields);
+  const { compare } = definition;
   const digits = totalDigits(definition, fields);
   const counts = definition.measure.function === 'count';
   const hidden = result.group_count - result.groups.length;
@@ -614,6 +680,9 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
                   </th>
                 ))}
                 <th className="number">{view.series.length > 0 ? `All: ${measure}` : measure}</th>
+                {compare && <th className="number">{measureLabel({ measure: compare }, fields)}</th>}
+                {definition.plan && <th className="number">Plan</th>}
+                {definition.plan && <th className="number">% of plan</th>}
                 {!counts && <th className="number">Records</th>}
               </tr>
             </thead>
@@ -629,6 +698,8 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
                       </td>
                     ))}
                     <td className="number">{formatTotal(row.value, digits)}</td>
+                    {compare && <td className="number">{formatTotal(row.compare, totalDigits({ measure: compare }, fields))}</td>}
+                    {definition.plan && <PlanCells value={row.value} plan={row.plan} digits={digits} />}
                     {!counts && <td className="number">{formatTotal(String(row.count))}</td>}
                   </tr>
                 );
@@ -639,6 +710,9 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
                 <th scope="row">All records</th>
                 {view.series.length > 0 && <td colSpan={view.series.length} />}
                 <td className="number">{formatTotal(result.total.value, digits)}</td>
+                {compare && <td className="number">{formatTotal(result.total.compare ?? null, totalDigits({ measure: compare }, fields))}</td>}
+                {/* Итог — по всем сделкам отчёта, а план — только по показанным отрезкам: рядом они не сравнимы. */}
+                {definition.plan && <td colSpan={2} />}
                 {!counts && <td className="number">{formatTotal(String(result.total.count))}</td>}
               </tr>
             </tfoot>

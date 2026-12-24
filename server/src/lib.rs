@@ -24,6 +24,7 @@ pub mod dashboards;
 pub mod error;
 pub mod groups;
 pub mod filter;
+pub mod forecast;
 pub mod formula;
 pub mod history;
 pub mod home;
@@ -199,6 +200,8 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/api/home", get(home::get))
         .route("/api/home/setup", get(home::setup).put(home::replace).delete(home::delete))
+        .route("/api/forecast", get(forecast::get))
+        .route("/api/sales-plans", get(forecast::plans).put(forecast::change_plans))
         .route("/api/reports", get(reports::list).post(reports::create))
         .route("/api/reports/run", post(reports::run))
         .route("/api/reports/{id}", get(reports::get).put(reports::replace).delete(reports::delete))

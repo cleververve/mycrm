@@ -1,4 +1,3 @@
-import { Gauge } from '@cleververve/charts';
 import { useMemo, useState, type CSSProperties } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 
@@ -7,8 +6,9 @@ import { useObjects } from '../App';
 import { useAsync } from '../hooks';
 import { AT_ONCE, parseGoal, patiently, queue } from '../lib/dashboards';
 import { loadReportFields } from '../lib/reportFields';
-import { REPORTS_PATH, describeReport, formatTotal, normalized, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
+import { REPORTS_PATH, describeReport, normalized, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
 import { ErrorBanner } from './ErrorBanner';
+import { GoalGauge } from './GoalGauge';
 import { ReportChart } from './ReportChart';
 
 export interface TileSource {
@@ -103,30 +103,13 @@ function TileResult({ definition, goal, fields, result }: {
   const navigate = useNavigate();
   const view = useMemo(() => reportView(definition, result, fields), [definition, result, fields]);
   const target = goal === null ? null : (parseGoal(goal) ?? null);
-  if (definition.chart === 'number' && target !== null) {
-    const { value } = result.total;
-    const text = formatTotal(value, totalDigits(definition, fields));
-    const share = value === null ? null : Math.round((Number(value) / Number(target)) * 100);
-    return (
-      <div className="dashboard-goal">
-        <Gauge
-          className="report-chart"
-          colorScheme="auto"
-          height={170}
-          startAngle={-110}
-          endAngle={110}
-          innerRadius="78%"
-          cornerRadius="50%"
-          value={value}
-          valueMax={Number(target)}
-          text={text}
-          title={`${text} of ${formatTotal(target)}`}
-        />
-        <p className="hint">
-          {share === null ? '' : `${share}% `}of the goal {formatTotal(target)}
-        </p>
-      </div>
-    );
+  if (definition.chart === 'number') {
+    const digits = totalDigits(definition, fields);
+    // Цель плитки важнее плана: её задали именно здесь.
+    if (target !== null) return <GoalGauge value={result.total.value} target={target} name="the goal" digits={digits} />;
+    if (typeof result.plan === 'string' && Number(result.plan) > 0) {
+      return <GoalGauge value={result.total.value} target={result.plan} name="the plan" digits={digits} />;
+    }
   }
   if (result.total.count === 0 && definition.chart !== 'number') return <p className="empty">No records match this report.</p>;
   const hidden = result.group_count - result.groups.length;

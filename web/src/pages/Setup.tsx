@@ -6,6 +6,7 @@ import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
 import { sharingLabel } from '../lib/access';
+import { SALES_PLANS_PATH } from '../lib/forecast';
 import { HOME_SETUP_PATH } from '../lib/home';
 import { suggestApiName } from '../lib/fields';
 import { objectNameKind } from '../lib/setup';
@@ -104,6 +105,14 @@ export function Setup() {
         <h2>Home page</h2>
         <p className="hint">
           <Link to={HOME_SETUP_PATH}>Set up the home page</Link>: charts of shared reports everyone starts with.
+        </p>
+      </section>
+
+      <section className="card">
+        <h2>Sales forecast</h2>
+        <p className="hint">
+          <Link to={SALES_PLANS_PATH}>Set sales plans</Link> by person and month. What a stage means for the forecast is set in{' '}
+          <Link to="/setup/opportunity/fields/stage">the values of the field Stage</Link>.
         </p>
       </section>
 

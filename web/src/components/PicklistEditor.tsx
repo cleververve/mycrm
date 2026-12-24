@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 
-import { api, type FieldMeta, type ObjectDescribe, type PicklistValueInput } from '../api';
+import { api, type FieldMeta, type ObjectDescribe, type PicklistValueInput, type StageOutcome } from '../api';
+import { OPEN_CATEGORIES, STAGE_TYPES, stageInput, stageOfType, unusableProbability } from '../lib/forecast';
 import { useUnloadWarning } from '../hooks';
 import { ErrorBanner } from './ErrorBanner';
 
@@ -17,6 +18,7 @@ interface ValueRow {
   active: boolean;
   default: boolean;
   accepted?: boolean;
+  stage?: StageOutcome;
 }
 
 /** Значения пиклиста: порядок, подписи, действующие и по умолчанию. */
@@ -33,6 +35,8 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
   const multi = field.type === 'multipicklist';
   // Отметку «принята» сервер отдаёт только у статуса квоты.
   const accepting = (field.picklist_values ?? []).some((v) => v.accepted !== undefined);
+  // Вероятность — только у стадии сделки.
+  const staged = (field.picklist_values ?? []).some((v) => v.stage !== undefined);
   useUnloadWarning(rows !== stored);
 
   const patch = (key: number, change: Partial<ValueRow>) =>
@@ -52,11 +56,16 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
+    const wrong = rows.find((r) => r.value.trim() !== '' && r.stage && unusableProbability(r.stage));
+    if (wrong) {
+      setError(new Error(`The probability of “${wrong.label || wrong.value}” must be a whole number from 0 to 100.`));
+      return;
+    }
     setSaving(true);
     setError(null);
     const values: PicklistValueInput[] = rows
       .filter((r) => r.value.trim() !== '')
-      .map((r) => ({ value: r.value.trim(), label: r.label.trim() || r.value.trim(), active: r.active, default: r.default, ...(accepting ? { accepted: r.accepted ?? false } : {}) }));
+      .map((r) => ({ value: r.value.trim(), label: r.label.trim() || r.value.trim(), active: r.active, default: r.default, ...(accepting ? { accepted: r.accepted ?? false } : {}), ...(staged && r.stage ? { stage: stageInput(r.stage) } : {}) }));
     try {
       onSaved(await api.replacePicklistValues(object, field.name, values));
       setStored(rows);
@@ -81,6 +90,12 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
           lines are closed for good.
         </p>
       )}
+      {staged && (
+        <p className="hint">
+          A deal takes the probability and the forecast category of its stage when it enters the stage; deals that are
+          already there keep theirs. Changing the type of a stage closes or opens the deals in it.
+        </p>
+      )}
       <ErrorBanner error={error} />
       <form onSubmit={save}>
         <table className="plain">
@@ -91,6 +106,9 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
               <th>Active</th>
               <th>Default</th>
               {accepting && <th>Accepted</th>}
+              {staged && <th>Type</th>}
+              {staged && <th>Probability, %</th>}
+              {staged && <th>Forecast category</th>}
               <th></th>
             </tr>
           </thead>
@@ -149,6 +167,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                     />
                   </td>
                 )}
+                {row.stage && <StageCells stage={row.stage} onChange={(stage) => patch(row.key, { stage })} />}
                 <td className="row-actions">
                   <button type="button" aria-label="Move up" disabled={index === 0} onClick={() => move(index, -1)}>
                     ↑
@@ -177,7 +196,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
           <button
             type="button"
             onClick={() => {
-              setRows((current) => [...current, { key: nextKey, value: '', label: '', active: true, default: false }]);
+              setRows((current) => [...current, { key: nextKey, value: '', label: '', active: true, default: false, ...(staged ? { stage: stageOfType('open') } : {}) }]);
               setNextKey((k) => k + 1);
             }}
           >
@@ -194,5 +213,48 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
         </div>
       </form>
     </section>
+  );
+}
+
+/** Что стадия значит для прогноза; у закрытой вероятность и категория — следствие типа. */
+function StageCells({ stage, onChange }: { stage: StageOutcome; onChange: (stage: StageOutcome) => void }) {
+  const open = stage.type === 'open';
+  return (
+    <>
+      <td>
+        <select
+          aria-label="Type"
+          value={stage.type}
+          onChange={(e) => onChange(stageOfType(STAGE_TYPES.find((t) => t.value === e.target.value)!.value))}
+        >
+          {STAGE_TYPES.map((t) => (
+            <option key={t.value} value={t.value}>
+              {t.label}
+            </option>
+          ))}
+        </select>
+      </td>
+      <td>
+        <input
+          type="number"
+          aria-label="Probability"
+          min={0}
+          max={100}
+          step={1}
+          disabled={!open}
+          value={Number.isNaN(stage.probability) ? '' : stage.probability}
+          onChange={(e) => onChange({ ...stage, probability: e.target.value === '' ? NaN : Number(e.target.value) })}
+        />
+      </td>
+      <td>
+        <select aria-label="Forecast category" disabled={!open} value={stage.category} onChange={(e) => onChange({ ...stage, category: e.target.value })}>
+          {(open ? OPEN_CATEGORIES : [stage.category]).map((category) => (
+            <option key={category} value={category}>
+              {category}
+            </option>
+          ))}
+        </select>
+      </td>
+    </>
   );
 }

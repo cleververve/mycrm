@@ -740,3 +740,282 @@ async fn a_home_page_that_makes_no_sense_is_refused(db: PgPool) {
     let full = u.ok("root", "PUT", "home/setup", home(all(&ids[..20]))).await;
     assert_eq!(full["home"]["page"]["regions"]["main"][0]["charts"].as_array().unwrap().len(), 20);
 }
+
+// ---------------------------------------------------------------------------
+// Прогноз продаж (MC-49, `docs/sales-forecast.md`)
+// ---------------------------------------------------------------------------
+
+/// Прайс-лист с ценой 1: сумма сделки — её количество.
+async fn price_of_one(u: &Crm) -> (String, String) {
+    let book = u.create("root", "pricebook", json!({ "name": "Ones" })).await;
+    let product = u.create("root", "product", json!({ "name": "Unit" })).await;
+    let entry = u
+        .create("root", "pricebook_entry", json!({ "pricebook_id": book, "product_id": product, "unit_price": "1" }))
+        .await;
+    (book, entry)
+}
+
+async fn deal(u: &Crm, prices: &(String, String), owner: &str, date: &str, stage: &str, amount: i64) -> String {
+    let body = json!({ "name": format!("{owner} {date} {stage}"), "owner_id": u.ids[owner], "close_date": date, "stage": stage, "pricebook_id": prices.0 });
+    let id = u.create("root", "opportunity", body).await;
+    u.create("root", "opportunity_product", json!({ "opportunity_id": id, "pricebook_entry_id": prices.1, "quantity": amount })).await;
+    id
+}
+
+async fn plans(u: &Crm, year: i32, changes: &[(&str, &str, Option<&str>)]) -> Value {
+    let changes: Vec<Value> =
+        changes.iter().map(|(who, month, amount)| json!({ "user_id": u.ids[*who], "month": month, "amount": amount })).collect();
+    u.ok("root", "PUT", "sales-plans", Some(json!({ "year": year, "changes": changes }))).await
+}
+
+async fn manager(u: &Crm, who: &str, manager: &str) {
+    let user = format!("records/app_user/{}", u.ids[who]);
+    u.ok("root", "PATCH", &user, Some(json!({ "manager_id": u.ids[manager] }))).await;
+}
+
+/// План, выиграно, commit, best case, pipeline, ожидается.
+fn cell(cell: &Value) -> String {
+    ["plan", "closed", "commit", "best_case", "pipeline", "expected"]
+        .map(|key| cell[key].as_str().map_or("-", |text| text.trim_end_matches(".00")).to_string())
+        .join(" ")
+}
+
+/// Люди ответа: «имя и глубина: итоги первого отрезка».
+fn people(answer: &Value) -> Vec<String> {
+    answer["people"].as_array().unwrap().iter()
+        .map(|p| format!("{}{}: {}", p["name"].as_str().unwrap(), p["depth"], cell(&p["cells"][0])))
+        .collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_forecast_adds_up_teams_and_their_plans(db: PgPool) {
+    let u = Crm::new(&db, &["root", "max", "ann", "bob", "zoe"]).await;
+    manager(&u, "ann", "max").await;
+    manager(&u, "bob", "ann").await;
+    let prices = price_of_one(&u).await;
+    for (owner, date, stage, amount) in [
+        ("ann", "2027-01-01", "Closed Won", 100),
+        ("ann", "2027-03-31", "Prospecting", 50),
+        ("bob", "2027-02-10", "Negotiation/Review", 200),
+        ("bob", "2027-02-11", "Proposal/Price Quote", 40),
+        ("bob", "2027-02-12", "Closed Lost", 999),
+        ("max", "2027-01-05", "Closed Won", 7),
+        ("zoe", "2027-01-06", "Closed Won", 1000),
+        // Мимо квартала — с обеих сторон.
+        ("ann", "2026-12-31", "Closed Won", 5000),
+        ("ann", "2027-04-01", "Closed Won", 3000),
+    ] {
+        deal(&u, &prices, owner, date, stage, amount).await;
+    }
+    let omitted = deal(&u, &prices, "bob", "2027-02-13", "Prospecting", 777).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{omitted}"), Some(json!({ "forecast_category": "Omitted" }))).await;
+    // У Ann план свой только на январь: февраль складывается из плана Bob.
+    plans(&u, 2027, &[
+        ("ann", "2027-01-01", Some("300")),
+        ("bob", "2027-01-01", Some("120")),
+        ("bob", "2027-02-01", Some("80.50")),
+        ("bob", "2027-04-01", Some("9")),
+        ("zoe", "2027-03-01", Some("1000")),
+    ]).await;
+
+    let quarter = "forecast?by=quarter&from=2027-02-15&count=2";
+    let all = u.ok("root", "GET", quarter, None).await;
+    assert_eq!(all["periods"], json!([{ "start": "2027-01-01", "end": "2027-04-01" }, { "start": "2027-04-01", "end": "2027-07-01" }]));
+    assert_eq!(people(&all), [
+        "max0: 380.50 107 200 40 50 322",
+        "ann1: 380.50 100 200 40 50 315",
+        "bob2: 200.50 0 200 40 0 210",
+        "zoe0: 1000 1000 0 0 0 1000",
+    ]);
+    assert_eq!(cell(&all["total"][0]), "1380.50 1107 200 40 50 1322");
+    assert_eq!(cell(&all["total"][1]), "9 3000 0 0 0 3000");
+    let own = |who: usize| cell(&all["people"][who]["own"][0]);
+    assert_eq!((own(0), own(1)), ("- 7 0 0 0 7".to_string(), "- 100 0 0 50 105".to_string()));
+    assert_eq!(all["people"][2].get("own"), None, "Bob has no team");
+    let stages: Vec<String> = all["stages"].as_array().unwrap().iter()
+        .map(|s| format!("{} {} {} {} {}", s["period"], s["stage"].as_str().unwrap(), s["type"].as_str().unwrap(), s["amount"].as_str().unwrap(), s["expected"].as_str().unwrap()))
+        .collect();
+    assert_eq!(stages, [
+        "0 Prospecting open 50.00 5.00",
+        "0 Proposal/Price Quote open 40.00 30.00",
+        "0 Negotiation/Review open 200.00 180.00",
+        "0 Closed Won won 1107.00 1107.00",
+        "1 Closed Won won 3000.00 3000.00",
+    ]);
+
+    // Руководитель видит себя и свою команду, хотя сделки у всех открыты всем; чужого человека для него нет.
+    let team = u.ok("ann", "GET", quarter, None).await;
+    assert_eq!(people(&team), ["ann0: 380.50 100 200 40 50 315", "bob1: 200.50 0 200 40 0 210"]);
+    assert_eq!(cell(&team["total"][0]), "380.50 100 200 40 50 315");
+    let of = |who: &str| format!("{quarter}&user={}", u.ids[who]);
+    assert_eq!(people(&u.ok("ann", "GET", &of("bob"), None).await), ["bob0: 200.50 0 200 40 0 210"]);
+    assert_eq!(u.refused("ann", "GET", &of("max"), None).await.0, "not_found");
+    assert_eq!(people(&u.ok("bob", "GET", "forecast?by=month&from=2027-02-01&count=1", None).await), ["bob0: 80.50 0 200 40 0 210"]);
+    assert_eq!(people(&u.ok("root", "GET", "forecast?by=year&from=2027-07-07&count=1", None).await)[1], "ann1: 389.50 3100 200 40 50 3315");
+
+    // Закрытую для него сделку подчинённого руководитель не считает и здесь: доступ тот же, что у списка.
+    u.role("ann", json!({ "opportunity": { "read": true } }), json!({ "opportunity": { "probability": "read" } })).await;
+    let answer = u.call_in("UTC", "ann", "GET", quarter, None).await;
+    assert_eq!(answer.0, StatusCode::FORBIDDEN, "the amounts are hidden from the role: {}", answer.1);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn plans_are_set_by_an_administrator(db: PgPool) {
+    let u = Crm::new(&db, &["root", "ann", "bob"]).await;
+    let saved = plans(&u, 2027, &[("ann", "2027-01-01", Some("10.5")), ("ann", "2027-02-01", Some("0")), ("bob", "2027-12-01", Some("7"))]).await;
+    let months = |answer: &Value| -> Vec<(String, Value)> {
+        answer["people"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap().to_string(), p["months"].clone())).collect()
+    };
+    let expected = vec![
+        ("ann".to_string(), json!({ "2027-01-01": "10.50", "2027-02-01": "0.00" })),
+        ("bob".to_string(), json!({ "2027-12-01": "7.00" })),
+        ("root".to_string(), json!({})),
+    ];
+    assert_eq!(months(&saved), expected);
+    let next = plans(&u, 2027, &[("ann", "2027-02-01", None), ("ann", "2027-01-01", Some("11"))]).await;
+    assert_eq!(months(&next)[0].1, json!({ "2027-01-01": "11.00" }));
+    assert_eq!(months(&next)[1], expected[1], "the plans that are not named stay");
+    assert_eq!(months(&u.ok("root", "GET", "sales-plans?year=2028", None).await)[1].1, json!({}));
+
+    let one = |month: &str, amount: &str| Some(json!({ "year": 2027, "changes": [{ "user_id": u.ids["ann"], "month": month, "amount": amount }] }));
+    for (body, field) in [
+        (one("2027-01-02", "1"), "month"),
+        (one("2028-01-01", "1"), "month"),
+        (one("2027-01-01", "-1"), "amount"),
+        (one("2027-01-01", "1.001"), "amount"),
+        (one("2027-01-01", "10000000000000000"), "amount"),
+        (one("2027-01-01", "much"), "amount"),
+        (Some(json!({ "year": 1999, "changes": [] })), "year"),
+        (Some(json!({ "year": 2027, "changes": [{ "user_id": "nobody", "month": "2027-01-01", "amount": "1" }] })), "user_id"),
+        (Some(json!({ "year": 2027, "changes": [{ "user_id": u.ids["ann"], "month": "2027-01-01", "amount": "1" }, { "user_id": u.ids["ann"], "month": "2027-01-01", "amount": null }] })), "changes"),
+    ] {
+        assert_eq!(u.refused("root", "PUT", "sales-plans", body.clone()).await, ("validation_failed".into(), json!(field)), "{body:?}");
+    }
+    for query in ["by=month&from=2027-02-30&count=1", "by=month&from=2027-01-01&count=25", "by=month&from=2027-01-01&count=0"] {
+        let (status, _) = u.call_in("UTC", "root", "GET", &format!("forecast?{query}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    assert_eq!(u.refused("ann", "GET", "sales-plans?year=2027", None).await.0, "forbidden");
+    assert_eq!(u.refused("ann", "PUT", "sales-plans", one("2027-01-01", "1")).await.0, "forbidden");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_report_shows_the_forecast_and_the_plan(db: PgPool) {
+    let u = Crm::new(&db, &["root", "ann", "zoe"]).await;
+    let prices = price_of_one(&u).await;
+    deal(&u, &prices, "ann", "2027-01-10", "Prospecting", 100).await;
+    deal(&u, &prices, "ann", "2027-05-10", "Value Proposition", 30).await;
+    deal(&u, &prices, "zoe", "2027-05-11", "Closed Won", 8).await;
+    plans(&u, 2027, &[("ann", "2027-01-01", Some("50")), ("ann", "2027-03-01", Some("5")), ("zoe", "2027-05-01", Some("20"))]).await;
+
+    let funnel = json!({
+        "object": "opportunity", "chart": "funnel", "measure": { "function": "sum", "field": "amount" },
+        "compare": { "function": "sum", "field": "expected_revenue" }, "group": { "field": "stage" }, "limit": 2,
+    });
+    let result = u.run("ann", funnel.clone()).await;
+    let pair = |v: &Value| (v["value"].as_str().unwrap().to_string(), v["compare"].as_str().unwrap().to_string());
+    assert_eq!(result["groups"].as_array().unwrap().iter().map(pair).collect::<Vec<_>>(), [("100.00".into(), "10.00".into()), ("30.00".into(), "15.00".into())]);
+    assert_eq!((pair(&result["total"]), pair(&result["rest"])), (("138.00".into(), "33.00".into()), ("8.00".into(), "8.00".into())));
+    assert_eq!(result.get("plan"), None);
+
+    let bars = |more: Value| with(json!({
+        "object": "opportunity", "chart": "bar", "measure": { "function": "sum", "field": "amount" },
+        "group": { "field": "close_date", "by": "quarter" }, "plan": true,
+    }), more);
+    // План — смотрящего и его команды, у администратора — всех.
+    assert_eq!(u.run("root", bars(json!({}))).await["plan"], json!({ "2027-01-01": "55.00", "2027-04-01": "20.00" }));
+    let split = u.run("ann", bars(json!({ "split": { "field": "forecast_category" } }))).await;
+    assert_eq!((&split["plan"], split["series"].as_array().unwrap().len()), (&json!({ "2027-01-01": "55.00" }), 2));
+
+    // Одно число — за период из условия.
+    let year = |delta: i32| {
+        let period = ["last_year", "this_year", "next_year"][(delta + 1) as usize];
+        json!({ "chart": "number", "group": null, "filter": { "conditions": [{ "field": "close_date", "op": "eq", "value": period }, { "field": "is_won", "op": "eq", "value": true }] } })
+    };
+    let now: i32 = sqlx::query_scalar("SELECT extract(year FROM now() AT TIME ZONE 'UTC')::int").fetch_one(&db).await.unwrap();
+    plans(&u, now, &[("ann", &format!("{now}-01-01"), Some("1")), ("ann", &format!("{now}-12-01"), Some("2"))]).await;
+    plans(&u, now - 1, &[("ann", &format!("{}-12-01", now - 1), Some("4"))]).await;
+    assert_eq!(u.run("ann", bars(year(0))).await["plan"], json!(if now == 2027 { "58.00" } else { "3.00" }));
+    assert_eq!(u.run("ann", bars(year(-1))).await["plan"], json!("4.00"));
+    assert_eq!(u.run("zoe", bars(year(-1))).await["plan"], Value::Null);
+
+    // Период назван — план за весь него, и за месяцы без сделок; не назван — между первой и последней сделкой.
+    let this_year = json!({ "group": { "field": "close_date", "by": "year" }, "filter": { "conditions": [{ "field": "close_date", "op": "eq", "value": "last_year" }] } });
+    assert_eq!(u.run("ann", bars(this_year)).await["plan"], json!({ format!("{}-01-01", now - 1): "4.00" }));
+    plans(&u, 2030, &[("ann", "2030-01-01", Some("9"))]).await;
+    assert_eq!(u.run("ann", bars(json!({}))).await["plan"], json!({ "2027-01-01": "55.00" }));
+
+    // Второе число и план хранятся в отчёте; поле второго числа закрывает отчёт, как и поле первого.
+    let body = json!({ "label": "Funnel", "shared": true, "definition": funnel });
+    let id = u.ok("root", "POST", "reports", Some(body)).await["id"].as_str().unwrap().to_string();
+    assert_eq!(u.ok("ann", "GET", &format!("reports/{id}"), None).await["definition"]["compare"]["field"], "expected_revenue");
+    u.role("ann", json!({ "opportunity": { "read": true } }), json!({ "opportunity": { "amount": "read" } })).await;
+    assert_eq!(u.ok("ann", "GET", &format!("reports/{id}"), None).await["available"], false);
+
+    let period = |by: &str| json!({ "group": { "field": "close_date", "by": by } });
+    for (definition, field) in [
+        (with(funnel.clone(), json!({ "compare": { "function": "avg", "field": "amount" } })), "compare"),
+        (with(funnel.clone(), json!({ "compare": { "function": "sum" } })), "compare"),
+        (with(funnel.clone(), json!({ "chart": "pie" })), "compare"),
+        (with(funnel.clone(), json!({ "chart": "bar", "split": { "field": "type" } })), "compare"),
+        (with(funnel.clone(), json!({ "plan": true })), "plan"),
+        (bars(period("week")), "plan"),
+        (bars(json!({ "group": { "field": "created_date", "by": "month" } })), "plan"),
+        (bars(json!({ "measure": { "function": "avg", "field": "amount" } })), "plan"),
+        (bars(json!({ "chart": "number", "group": null })), "plan"),
+        (bars(json!({ "chart": "number", "group": null, "filter": { "conditions": [{ "field": "close_date", "op": "eq", "value": "this_week" }] } })), "plan"),
+        (bars(json!({ "chart": "number", "group": null, "filter": { "logic": "or", "conditions": [{ "field": "close_date", "op": "eq", "value": "this_year" }, { "field": "is_won", "op": "eq", "value": true }] } })), "plan"),
+        (bars(json!({ "object": "quote" })), "plan"),
+    ] {
+        assert_eq!(u.refused("root", "POST", "reports/run", Some(definition.clone())).await, ("invalid_report".into(), json!(field)), "{definition}");
+    }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_stage_says_what_it_means_for_the_forecast(db: PgPool) {
+    let u = Crm::new(&db, &["root", "ann"]).await;
+    let prices = price_of_one(&u).await;
+    let id = deal(&u, &prices, "ann", "2027-01-10", "Prospecting", 100).await;
+    let path = "objects/opportunity/fields/stage/picklist-values";
+    let values = |describe: &Value| describe["fields"].as_array().unwrap().iter().find(|f| f["name"] == "stage").unwrap()["picklist_values"].clone();
+    let before = values(&u.ok("root", "GET", "objects/opportunity", None).await);
+    assert_eq!(before[0]["stage"], json!({ "type": "open", "probability": 10, "category": "Pipeline" }));
+    assert_eq!(before[8]["stage"], json!({ "type": "won", "probability": 100, "category": "Closed" }));
+
+    let stage = |value: &str, stage: Value| json!({ "value": value, "label": value, "stage": stage });
+    let open = |probability: i32, category: &str| json!({ "type": "open", "probability": probability, "category": category });
+    let saved = u.ok("root", "PUT", path, Some(json!([
+        stage("Prospecting", open(35, "Best Case")), { "value": "Qualification" }, { "value": "New one" },
+        stage("Agreed", json!({ "type": "won" })), stage("Closed Lost", json!({ "type": "lost" })),
+    ]))).await;
+    let settings: Vec<Value> = values(&saved).as_array().unwrap().iter().map(|v| v["stage"].clone()).collect();
+    assert_eq!(settings, [
+        open(35, "Best Case"), open(10, "Pipeline"), open(0, "Pipeline"),
+        json!({ "type": "won", "probability": 100, "category": "Closed" }), json!({ "type": "lost", "probability": 0, "category": "Omitted" }),
+    ], "settings that are not sent stay");
+
+    let record = format!("records/opportunity/{id}");
+    let state = |r: &Value| (r["probability"].clone(), r["forecast_category"].clone(), r["is_won"].clone(), r["expected_revenue"].clone());
+    let same = u.ok("root", "GET", &record, None).await;
+    assert_eq!(state(&same), (json!(10), json!("Pipeline"), json!(false), json!(10.0)), "an open deal keeps its probability");
+    let modified = same["last_modified_date"].clone();
+    // Стадия стала выигранной — стоящие в ней сделки закрываются; автором правки администратор не становится.
+    u.ok("root", "PUT", path, Some(json!([stage("Prospecting", json!({ "type": "won" }))]))).await;
+    let won = u.ok("root", "GET", &record, None).await;
+    assert_eq!(state(&won), (json!(100), json!("Closed"), json!(true), json!(100.0)));
+    assert_eq!(won["last_modified_date"], modified);
+
+    for body in [
+        json!([stage("Prospecting", open(101, "Pipeline"))]),
+        json!([stage("Prospecting", open(10, "Closed"))]),
+    ] {
+        assert_eq!(u.refused("root", "PUT", path, Some(body)).await.0, "validation_failed");
+    }
+    let (status, _) = u.call_in("UTC", "root", "PUT", path, Some(json!([stage("Prospecting", json!({ "type": "won", "probability": 5 }))]))).await;
+    assert!(status.is_client_error(), "a won stage has no probability of its own");
+    let other = "objects/opportunity/fields/type/picklist-values";
+    assert_eq!(u.refused("root", "PUT", other, Some(json!([stage("New", json!({ "type": "won" }))]))).await.0, "validation_failed");
+    let categories = "objects/opportunity/fields/forecast_category/picklist-values";
+    assert_eq!(u.refused("root", "PUT", categories, Some(json!([{ "value": "Pipeline" }]))).await, ("validation_failed".into(), json!("forecast_category")));
+    assert_eq!(u.refused("root", "PATCH", &record, Some(json!({ "expected_revenue": 5 }))).await.0, "read_only_field");
+}

@@ -99,6 +99,24 @@ afterEach(() => {
 });
 
 describe('DashboardPage', () => {
+  it('shows a single number against the sales plan unless the tile has a goal', async () => {
+    const planned: Report = { ...PLAN, definition: { ...PLAN.definition!, plan: true } };
+    const items = (goal: string | null) => saved({ items: [{ report_id: 'R2', report: planned, width: 1, goal }] });
+    mocks.dashboard.mockResolvedValue(items(null));
+    mocks.runReport.mockResolvedValue({ ...RESULT, plan: '100.00' });
+    open('/dashboards/D1');
+    await screen.findByText('50% of the plan 100.00');
+    cleanup();
+    mocks.dashboard.mockResolvedValue(items('200'));
+    open('/dashboards/D1');
+    await screen.findByText('25% of the goal 200');
+    cleanup();
+    mocks.dashboard.mockResolvedValue(items(null));
+    mocks.runReport.mockResolvedValue({ ...RESULT, plan: null });
+    open('/dashboards/D1');
+    await screen.findByText('No sales plan is set for this period.');
+  });
+
   it('shows every report, a single number against its goal, and calculates again on demand', async () => {
     open('/dashboards/D1');
     await screen.findByText('Sum of Amount by Stage');
@@ -112,7 +130,8 @@ describe('DashboardPage', () => {
     mocks.runReport.mockClear();
     click('Refresh');
     await screen.findByText('Number of records by Stage');
-    expect(mocks.runReport).toHaveBeenCalledOnce();
+    // Подпись — по новому определению сразу, расчёт встаёт в очередь следом.
+    await waitFor(() => expect(mocks.runReport).toHaveBeenCalledOnce());
     expect(mocks.runReport.mock.calls[0]![0].measure).toEqual({ function: 'count' });
     expect(mocks.describe).toHaveBeenCalledTimes(2);
     expect(screen.queryByText('25% of the goal 200')).toBeNull();

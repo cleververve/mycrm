@@ -179,6 +179,10 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
                                    'active', v.is_active, 'default', v.is_default)
                                    || CASE WHEN c.relname = 'quote' AND f.column_name = 'status'
                                            THEN jsonb_build_object('accepted', v.is_accepted) ELSE '{{}}' END
+                                   || CASE WHEN c.relname = 'opportunity' AND f.column_name = 'stage'
+                                           THEN jsonb_build_object('stage', jsonb_build_object(
+                                                    'type', coalesce(v.stage_type, 'open'), 'probability', coalesce(v.probability, 0),
+                                                    'category', coalesce(v.forecast_category, 'Pipeline'))) ELSE '{{}}' END
                                    ORDER BY v.sort_order, v.value), '[]'::jsonb)
                           FROM crm.picklist_value v
                          WHERE v.object_rel = f.object_rel AND v.column_name = f.column_name) END,
@@ -899,6 +903,35 @@ pub struct PicklistValue {
     /// Только у статуса квоты: «клиент согласился» (`docs/subscriptions.md`). Не прислано — остаётся прежним.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     accepted: Option<bool>,
+    /// Только у стадии сделки (`docs/sales-forecast.md`). Не прислано — остаётся прежним.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stage: Option<StageOutcome>,
+}
+
+/// Что стадия значит для прогноза. У закрытой вероятность и категория следуют из типа, прислать их нельзя.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum StageOutcome {
+    Open { probability: u8, category: String },
+    Won {},
+    Lost {},
+}
+
+/// Категории, которые бывают у открытой сделки.
+const OPEN_CATEGORIES: [&str; 4] = ["Pipeline", "Best Case", "Commit", "Omitted"];
+
+impl PicklistValue {
+    fn check_stage(&self) -> Result<(), ApiError> {
+        let Some(StageOutcome::Open { probability, category }) = &self.stage else { return Ok(()) };
+        if *probability > 100 {
+            return Err(ApiError::bad_request("validation_failed", format!("the probability of \"{}\" must be between 0 and 100", self.value)));
+        }
+        if !OPEN_CATEGORIES.contains(&category.as_str()) {
+            let message = format!("\"{category}\" is not a forecast category of an open stage: use {}", OPEN_CATEGORIES.join(", "));
+            return Err(ApiError::bad_request("validation_failed", message));
+        }
+        Ok(())
+    }
 }
 
 /// Заменяет весь список значений пиклиста; порядок в запросе — порядок показа.
@@ -951,6 +984,16 @@ async fn save_picklist_values(
         return Err(ApiError::bad_request("validation_failed", "only a quote status can mean that the quote is accepted"));
     }
 
+    let stages = (obj.name.as_str(), field) == (crate::forecast::DEAL, "stage");
+    if !stages && values.iter().any(|v| v.stage.is_some()) {
+        return Err(ApiError::bad_request("validation_failed", "only a stage of a deal has a probability"));
+    }
+    if stages {
+        values.iter().try_for_each(PicklistValue::check_stage)?;
+        // До правки: сделка, которая сохраняется сейчас, не должна остаться с прежним типом стадии.
+        sqlx::query("SELECT crm.lock_deals_for_stages()").execute(&mut *conn).await?;
+    }
+
     let rel = regclass_text(&obj.name);
     let payload = serde_json::to_value(values).expect("picklist values serialize to JSON");
     sqlx::query(
@@ -985,6 +1028,20 @@ async fn save_picklist_values(
     .bind(&payload)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("SELECT crm.check_picklist_values($1::regclass, $2)").bind(&rel).bind(field).execute(conn).await?;
+    sqlx::query("SELECT crm.check_picklist_values($1::regclass, $2)").bind(&rel).bind(field).execute(&mut *conn).await?;
+    if stages {
+        sqlx::query(
+            "UPDATE crm.picklist_value v
+                SET stage_type = x.s->>'type',
+                    probability = CASE x.s->>'type' WHEN 'won' THEN 100 WHEN 'lost' THEN 0 ELSE (x.s->>'probability')::numeric END,
+                    forecast_category = CASE x.s->>'type' WHEN 'won' THEN 'Closed' WHEN 'lost' THEN 'Omitted' ELSE x.s->>'category' END
+               FROM (SELECT e->>'value' AS value, e->'stage' AS s FROM jsonb_array_elements($1) AS e WHERE e ? 'stage') AS x
+              WHERE v.object_rel = 'crm.opportunity'::regclass AND v.column_name = 'stage' AND v.value = x.value",
+        )
+        .bind(&payload)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("SELECT crm.apply_stage_types()").execute(conn).await?;
+    }
     Ok(())
 }
