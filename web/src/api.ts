@@ -16,6 +16,12 @@ export type FieldType =
   | 'masterdetail'
   | 'attributes';
 
+/** Ежедневные копии базы (`GET /api/backups`): `last` — секунды с 1970 года. */
+export interface BackupState {
+  problem: 'failed' | 'late' | null;
+  last: number | null;
+}
+
 export interface PicklistValue {
   value: string;
   label: string;
@@ -2313,6 +2319,9 @@ export const api = {
   /** Что ждёт решения пользователя, старое сверху. */
   waitingApprovals: (signal?: AbortSignal) =>
     request<{ approvals: WaitingApproval[] }>('GET', '/approvals', undefined, signal).then((r) => r.approvals),
+
+  /** Снимаются ли ежедневные копии базы: только администратору. */
+  backups: (signal?: AbortSignal) => request<BackupState>('GET', '/backups', undefined, signal),
 
   approvalCount: (signal?: AbortSignal) =>
     request<{ count: number }>('GET', '/approvals/count', undefined, signal).then((r) => r.count),

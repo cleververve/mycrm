@@ -743,6 +743,15 @@ Assigned To) сразу или позже.
 - [x] По сети — HTTPS со своим центром сертификации (`deploy/https/make-cert.sh`); `http://` переводит на `https://`.
 - [x] Выкатка собирает страницу и меняет её вместе с сервером; откат возвращает обе. Служба одна — `mycrm-server`.
 
+## MC-57 — срочное из второго прохода ревью
+
+- [x] Два теста сервера больше не зависят от того, какой сейчас год (`-66`).
+- [x] Перед сохранением, которое примет квоту, форма и список спрашивают; статус «принята» без принятия виден на карточке (`-68`, `docs/subscriptions.md`).
+- [x] Строки заказа, счёта и использование: не удалось перечитать — набранное и таблица остаются, рядом «Try again» (`-69`).
+- [x] База поднимается сама после перезапуска Docker (`-77`, `docs/autostart.md`).
+- [x] Ежедневные копии остановились — об этом говорят CRM (администратору) и `release.py check`/`deploy` (`-79`, `docs/backup.md`).
+- [ ] Срок сертификата по-прежнему проверяет только выкатка (остаток `-79`).
+
 ## Review 2026-12-24 — all — deep
 
 Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (`server/`, axum + sqlx, PostgreSQL 16) exposes `/api/*`; metadata, DDL and much domain logic (quotes, subscriptions, orders, billing, usage) live in PL/pgSQL migrations 0001-0077 that run at server start. Record writes made through the API go through `batch.rs`, rights are enforced by the server only (`access.rs`), administrator-written JS/TS triggers run in QuickJS, PDFs are printed by Typst in a child process, and one background worker drives action plans and invoice drafts. The client (`web/`) is a React 19 + Vite SPA linked to the sibling repositories `datagrid` and `charts`; `cli/` is a small Rust client. There is no CI; releases are made by `.claude/skills/mycrm-local-release`, which runs a debug build next to a Vite dev server.
@@ -1369,7 +1378,8 @@ Self-hosted CRM modelled on crmsf, reviewed at `main` @ 414682a, after MC-53…M
 
 Method: seven read-only area passes over new or thinly covered parts, then merged and spot-checked; the server and the tests were not run. PLAUSIBLE marks what is not fully confirmed. No P1 findings. Security: no P1 or P2; five smaller findings are kept outside this public registry, as before. Checked and found sound: the TLS listener, file serving and sign-in throttling, rights on endpoints outside the generic record path, billing and usage arithmetic, lock order, re-login over the page, `release.py` interruption and rollback.
 
-### [R20261224-66] Fix two server tests that start failing on 2027-01-01
+### [R20261224-66] Fix two server tests that start failing on 2027-01-01 [RESOLVED as of 2026-12-25]
+- Status: done, MC-57: подписка начинается через 30 дней от сегодня; закреплённые сделки и планы — в 2040 году
 - Severity: P2
 - Area: devops
 - Location: server/tests/api.rs:23296-23312 (`the_sums_of_an_account_leave_out_hidden_records`); server/tests/reports.rs:988-1005 (`a_report_shows_the_forecast_and_the_plan`)
@@ -1387,7 +1397,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Move the first half of `records::list` into `Selection::of_list`, add a separate column parameter (field and value, "empty" included) that is always joined with AND outside the view filter, then a grouped count over the same selection.
 - Effort: M
 
-### [R20261224-68] Ask before a quote is accepted, and say when acceptance did nothing
+### [R20261224-68] Ask before a quote is accepted, and say when acceptance did nothing [RESOLVED as of 2026-12-25]
+- Status: done, MC-57: вопрос перед принятием в форме и в списке, заметка на карточке и итог под списком
 - Severity: P2
 - Area: ui-ux
 - Location: web/src/pages/RecordPage.tsx:303-360; web/src/pages/RecordList.tsx:695-754; web/src/components/InlineCells.tsx:221-233; migrations/0046_subscriptions.sql:408-415
@@ -1396,7 +1407,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Show a notice on the quote card when the status means accepted but `accepted_date` is empty; then ask for confirmation, naming the consequences, when a save would accept a quote.
 - Effort: M
 
-### [R20261224-69] Keep unsaved order-line edits on screen when a reload fails
+### [R20261224-69] Keep unsaved order-line edits on screen when a reload fails [RESOLVED as of 2026-12-25]
+- Status: done, MC-57: `useAsync(…, { keep: true })` и `LoadError` в трёх панелях
 - Severity: P3
 - Area: reliability
 - Location: web/src/hooks.ts:42-47; web/src/components/OrderLines.tsx:53, 70-93, 105; web/src/components/Usage.tsx:86, 93-107; web/src/components/InvoiceLines.tsx
@@ -1468,7 +1480,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Add `[profile.dev.package."*"] opt-level = 2` and repeat the 1,000-line print.
 - Effort: S
 
-### [R20261224-77] Bring the database back when only Docker restarts
+### [R20261224-77] Bring the database back when only Docker restarts [RESOLVED as of 2026-12-25]
+- Status: done, MC-57: `restart: unless-stopped`; существующему контейнеру — `docker update` (`docs/autostart.md`)
 - Severity: P3
 - Area: devops
 - Location: deploy/systemd/mycrm-db.service; compose.yaml:3-13; docs/autostart.md:26-36
@@ -1486,7 +1499,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Take the default from the location of the script, treat a missing journal as "no migrations", and walk through the documented commands in a copy under another path.
 - Effort: S
 
-### [R20261224-79] Tell someone when the nightly backup fails
+### [R20261224-79] Tell someone when the nightly backup fails [RESOLVED as of 2026-12-25]
+- Status: done, MC-57: отметка `mycrm-daily.failed`, `GET /api/backups`, предупреждение администратору и в выкатке; старые `.partial` убираются. Срок сертификата ночью не проверяется — пункт в MC-57
 - Severity: P3
 - Area: devops
 - Location: deploy/systemd/mycrm-backup.service; docs/backup.md:20-27; .claude/skills/mycrm-local-release/scripts/release.py:497-549, 686-710

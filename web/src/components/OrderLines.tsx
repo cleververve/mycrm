@@ -7,6 +7,7 @@ import { formatValue, lookupIds } from '../lib/fields';
 import { ORDER_LINE_OBJECT, editedLine, isOpen, orderTree, shownLine, type LineDraft } from '../lib/orders';
 import { ErrorBanner } from './ErrorBanner';
 import { LeaveGuard } from './LeaveGuard';
+import { LoadError } from './LoadError';
 
 /** Строк за запрос и в одном сохранении: предел сервера. */
 const PAGE = 200;
@@ -41,6 +42,7 @@ export function OrderLines({ id, version, onChanged, onDirty }: Props) {
       return { describe, lines, names: ids.length > 0 ? await api.names(ids, signal) : {} };
     },
     [id, version],
+    { keep: true },
   );
   const [drafts, setDrafts] = useState<Record<string, LineDraft>>({});
   const [saving, setSaving] = useState(false);
@@ -50,8 +52,8 @@ export function OrderLines({ id, version, onChanged, onDirty }: Props) {
   const dirty = Object.keys(drafts).length > 0;
   useEffect(() => onDirty(dirty), [dirty, onDirty]);
 
-  if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data) return null;
+  const failed = <LoadError error={loaded.error} loading={loaded.loading} onRetry={loaded.reload} stale={loaded.data !== null} />;
+  if (!loaded.data) return failed;
   const { describe, lines, names } = loaded.data;
   const field = (name: string) => describe.fields.find((f) => f.name === name);
   const statusField = field('status');
@@ -104,6 +106,7 @@ export function OrderLines({ id, version, onChanged, onDirty }: Props) {
       </div>
       {dirty && <LeaveGuard question="Leave without saving the lines?" />}
       <ErrorBanner error={error} />
+      {failed}
       <p className="visually-hidden" role="status">
         {status}
       </p>

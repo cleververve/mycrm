@@ -7,6 +7,7 @@ import { equal, money, type UsageDraft, type UsageField } from '../lib/quoteLine
 import { SUBSCRIPTION_OBJECT } from '../lib/subscriptions';
 import { amountOf, termFields, USAGE_RECORD_OBJECT } from '../lib/usage';
 import { ErrorBanner } from './ErrorBanner';
+import { LoadError } from './LoadError';
 
 interface TermsProps {
   id: string;
@@ -77,14 +78,14 @@ const EMPTY = { used_on: '', quantity: '' };
 
 /** Подписка: расход по периодам и форма, которой его заносят вручную. */
 export function SubscriptionUsage({ id, account, currency, version }: { id: string; account: unknown; currency: unknown; version: unknown }) {
-  const { data, error, reload } = useAsync((signal) => api.subscriptionUsage(id, signal).catch(unlessClosed), [id, version]);
+  const { data, error, loading, reload } = useAsync((signal) => api.subscriptionUsage(id, signal).catch(unlessClosed), [id, version], { keep: true });
   const rights = useAsync((signal) => (data ? api.describe(USAGE_RECORD_OBJECT, signal) : Promise.resolve(null)), [data !== null]);
   const [adding, setAdding] = useState(EMPTY);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<Error | null>(null);
   const [said, setSaid] = useState('');
-  if (error) return <ErrorBanner error={error} />;
-  if (!data) return null;
+  const stale = <LoadError error={error} loading={loading} onRetry={reload} stale={data !== null} />;
+  if (!data) return stale;
   const { periods, name, unit } = data;
   const carries = periods.some((p) => Number(p.carried) > 0);
   const packs = periods.some((p) => Number(p.from_packs) > 0);
@@ -108,6 +109,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
   return (
     <section className="card usage" aria-label="Usage">
       <h2>Usage: {name}</h2>
+      {stale}
       {periods.length === 0 ? (
         <p className="hint">The first period has not started yet.</p>
       ) : (

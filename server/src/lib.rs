@@ -16,6 +16,7 @@ pub mod apps;
 mod attempts;
 pub mod attributes;
 pub mod auth;
+pub mod backups;
 pub mod batch;
 pub mod billing;
 pub mod bundles;
@@ -82,6 +83,8 @@ pub struct AppState {
     pub trigger_time: std::time::Duration,
     /// Исполняемый файл сервера: им же печатают документы ([`print`]).
     pub printer: std::path::PathBuf,
+    /// Папка ежедневных копий базы; `None` — за ними не следят ([`backups`]).
+    pub backups: Option<std::path::PathBuf>,
 }
 
 pub fn app(state: AppState) -> Router {
@@ -211,6 +214,7 @@ pub fn app(state: AppState) -> Router {
             "/api/dashboards/{id}",
             get(dashboards::get).put(dashboards::replace).delete(dashboards::delete),
         )
+        .route("/api/backups", get(backups::state))
         .route("/api/apps", get(apps::list).post(apps::create))
         .route("/api/apps/setup", get(apps::setup))
         .route("/api/apps/order", put(apps::reorder))

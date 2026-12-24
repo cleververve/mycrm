@@ -5,9 +5,11 @@ import { api, ApiError, setUnauthorizedHandler, type AppInfo, type CurrentUser, 
 import { AppSwitch } from './components/AppSwitch';
 import { ErrorBanner } from './components/ErrorBanner';
 import { GlobalSearch } from './components/GlobalSearch';
+import { LoadError } from './components/LoadError';
 import { retryAfterSignIn, useAsync } from './hooks';
 import { APPROVALS_PATH, ApprovalsChanged } from './lib/approvals';
 import { ALL_ITEMS, appMenu, fullMenu, HOME_PATH, rememberApp, rememberedApp, type MenuItem } from './lib/apps';
+import { backupWarning } from './lib/backups';
 import { binObjects } from './lib/recycleBin';
 import { Login } from './pages/Login';
 
@@ -130,6 +132,9 @@ function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; 
   // Счётчик свежий на каждой странице и после возвращения в окно. По таймеру не спрашивается:
   // забытая вкладка держала бы сеанс открытым.
   const { data: waiting, reload: recount } = useAsync((signal) => api.approvalCount(signal), [pathname]);
+  // Копии базы остановились — об этом говорится на каждой странице, пока их не починят.
+  const { data: backups } = useAsync((signal) => (me.is_admin ? api.backups(signal) : Promise.resolve(null)), [me.is_admin, pathname]);
+  const warning = backups && backupWarning(backups);
   // Пока вход не повторён, спрашивать сервер не о чем.
   useEffect(() => {
     if (asleep) return;
@@ -208,15 +213,13 @@ function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; 
           <div className="content-body">
             {/* Не в меню: на узком экране оно уже закрыто. */}
             <ErrorBanner error={signOutError} />
+            {warning && (
+              <div className="error-banner" role="status">
+                {warning}
+              </div>
+            )}
             <ApprovalsChanged.Provider value={recount}>
-              {error && (
-                <>
-                  <ErrorBanner error={error} />
-                  <button type="button" className="button" disabled={loading} onClick={reload}>
-                    Try again
-                  </button>
-                </>
-              )}
+              <LoadError error={error} loading={loading} onRetry={reload} />
               {data ? <Outlet /> : !error && <p className="empty">Loading…</p>}
             </ApprovalsChanged.Provider>
           </div>

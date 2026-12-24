@@ -209,7 +209,7 @@ class ReleaseTest(unittest.TestCase):
 
     def command(self, *args):
         return [sys.executable, HERE / 'release.py', '--repo', self.repo, '--container', 'db', '--port', str(self.port), '--settings', self.dir / 'server.env',
-                '--state', self.dir / 'state', '--backups', self.dir / 'home', '--wait', '5', *args]
+                '--state', self.dir / 'state', '--backups', self.dir / 'home', '--daily', self.dir / 'daily', '--wait', '5', *args]
 
     def release(self, *args, code):
         done = subprocess.run(self.command(*args), env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -498,7 +498,10 @@ class ReleaseTest(unittest.TestCase):
         out = self.release(*args, '--also', self.dir / 'disk', code=2)
         self.assertIn('второго места нет', out)
         self.assertFalse((self.dir / 'disk').exists())
-        self.assertEqual(len(self.copies()), 2)
+        self.assertEqual(len(self.copies()), 3)
+        # О неудаче остаётся отметка: её видит CRM. Удачная копия отметку убирает.
+        failed = self.dir / 'daily/mycrm-daily.failed'
+        self.assertIn('второго места нет', failed.read_text())
         time.sleep(1.1)
         # Лишние убираются в обоих местах, но только свои.
         (self.dir / 'disk').mkdir()
@@ -507,7 +510,14 @@ class ReleaseTest(unittest.TestCase):
         for name in old + theirs:
             (self.dir / 'daily' / name).write_text('x')
             (self.dir / 'disk' / name).write_text('x')
+        for name, age in (('mycrm-daily-2026-01-03-000000-v0050.dump.partial', 2 * 86400), ('mycrm-daily-2026-01-04-000000-v0050.dump.partial', 0)):
+            (self.dir / 'disk' / name).touch()
+            os.utime(self.dir / 'disk' / name, (time.time() - age,) * 2)
         self.release(*args, '--also', self.dir / 'disk', code=0)
+        self.assertFalse(failed.exists())
+        [part] = (self.dir / 'disk').glob('*.partial')
+        self.assertIn('2026-01-04', part.name)
+        part.unlink()
         here, there = self.copies(), self.copies('disk')
         self.assertEqual([n for n in here if n in old + theirs], theirs)
         self.assertEqual(len(here), 4)
@@ -515,7 +525,25 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('\n'.join(self.base()), (self.dir / 'disk' / there[2]).read_text())
         (self.fake / 'fail-backup').touch()
         self.release(*args, code=1)
+        self.assertTrue(failed.exists())
+        failed.unlink()
         self.assertEqual(self.copies(), here)
+
+    def test_stopped_daily_copies_are_noticed(self):
+        said = lambda: [line for line in self.release('check', code=0).splitlines() if 'опи' in line and line.startswith('Внимание')]
+        late, unset = said()
+        self.assertIn('свежей ежедневной копии базы нет', late)
+        self.assertIn('CRM_BACKUPS', unset)
+        (self.dir / 'server.env').write_text(f'CRM_FAKE_DIR={self.fake}\nCRM_BACKUPS={self.dir}/daily\n')
+        (self.dir / 'daily').mkdir()
+        copy = self.dir / 'daily/mycrm-daily-2026-01-01-030000-v0060.dump'
+        copy.touch()
+        self.assertEqual(said(), [])
+        os.utime(copy, (time.time() - 3 * 86400,) * 2)
+        self.assertEqual(said(), [late])
+        copy.with_name('mycrm-daily.failed').touch()
+        [failed] = said()
+        self.assertIn('не удалась', failed)
 
     def test_the_daily_copy_waits_for_a_release(self):
         self.commit(self.tree, NEW)

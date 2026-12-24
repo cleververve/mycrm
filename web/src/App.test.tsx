@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   me: vi.fn(),
   listObjects: vi.fn(),
   approvalCount: vi.fn(),
+  backups: vi.fn(),
   apps: vi.fn(),
   appsSetup: vi.fn(),
   app: vi.fn(),
@@ -65,12 +66,38 @@ beforeEach(() => {
   mocks.me.mockResolvedValue(me());
   mocks.listObjects.mockResolvedValue(OBJECTS);
   mocks.approvalCount.mockResolvedValue(2);
+  mocks.backups.mockResolvedValue({ problem: null, last: null });
   mocks.apps.mockResolvedValue([SALES, CATALOG, SETUP]);
   mocks.listRecords.mockResolvedValue({ records: [], total: 0 });
 });
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
+});
+
+it('tells only an administrator that the backups stopped', async () => {
+  const last = new Date(2026, 11, 20, 12).getTime() / 1000;
+  mocks.backups.mockResolvedValue({ problem: 'late', last });
+  open();
+  await screen.findByText('A page');
+  expect([mocks.backups.mock.calls.length, screen.queryByText(/backup/i)]).toEqual([0, null]);
+  cleanup();
+
+  mocks.me.mockResolvedValue(me({ is_admin: true }));
+  open();
+  expect((await screen.findByText(/backups of the database/)).textContent).toMatch(/not being made\. The newest copy was made on 2026-12-20\./);
+  cleanup();
+
+  mocks.backups.mockResolvedValue({ problem: 'failed', last: null });
+  open();
+  expect((await screen.findByText(/backup of the database failed/)).textContent).toContain('There are no copies yet.');
+  cleanup();
+
+  mocks.backups.mockResolvedValue({ problem: null, last });
+  open();
+  await screen.findByText('A page');
+  await waitFor(() => expect(mocks.backups).toHaveBeenCalled());
+  expect(screen.queryByText(/backup/i)).toBeNull();
 });
 
 describe('the menu', () => {

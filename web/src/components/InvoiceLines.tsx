@@ -6,6 +6,7 @@ import { useAsync } from '../hooks';
 import { INVOICE_LINE_OBJECT, isDraft } from '../lib/invoices';
 import { money } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
+import { LoadError } from './LoadError';
 
 const PAGE = 200;
 const EMPTY = { description: '', quantity: '1', unit_price: '' };
@@ -35,13 +36,14 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
       return { describe, lines };
     },
     [invoice],
+    { keep: true },
   );
   const [adding, setAdding] = useState<typeof EMPTY | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 
-  if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data) return null;
+  const failed = <LoadError error={loaded.error} loading={loaded.loading} onRetry={loaded.reload} stale={loaded.data !== null} />;
+  if (!loaded.data) return failed;
   const { describe, lines } = loaded.data;
   const mine = canEdit && isDraft(invoice);
   const canAdd = mine && describe.permissions.create;
@@ -71,6 +73,7 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
         )}
       </div>
       <ErrorBanner error={error} />
+      {failed}
       {lines.length === 0 ? (
         <p className="hint">No lines.</p>
       ) : (

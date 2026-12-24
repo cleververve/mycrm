@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::web::{Client, Https, with_client};
-use mycrm_server::{AppState, MIGRATOR, app, auth, print};
+use mycrm_server::{AppState, MIGRATOR, app, auth, backups, print};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
@@ -29,6 +29,7 @@ The password is asked on the terminal, or read from the first line of stdin.";
 ///   CRM_COOKIE_SECURE  — `false` разрешает cookie сессии по обычному HTTP
 ///                        (для разработки); по умолчанию cookie только для HTTPS;
 ///   CRM_FONTS          — каталог своих шрифтов для документов, в дополнение к встроенным;
+///   CRM_BACKUPS        — папка ежедневных копий базы: перестали сниматься — скажет администратору (docs/backup.md);
 ///   CRM_MIGRATE        — `true` разрешает применить к базе новые миграции; без него сборка,
 ///                        которой они нужны, отказывается работать с базой.
 fn main() -> ExitCode {
@@ -162,7 +163,7 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tokio::spawn(mycrm_server::action_plans::keep_going(db.clone()));
-    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()? });
+    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder() });
     let app = match client {
         Some(client) => with_client(app, client),
         None => app,

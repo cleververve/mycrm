@@ -19,7 +19,10 @@ CRM_WEB=/home/<пользователь>/.local/state/mycrm/web/current
 CRM_HTTPS=0.0.0.0:5173
 CRM_HTTPS_CERT=/home/<пользователь>/.config/mycrm/https/server.crt
 CRM_HTTPS_KEY=/home/<пользователь>/.config/mycrm/https/server.key
+CRM_BACKUPS=/home/<пользователь>/.local/state/mycrm/backups
 ```
+
+`CRM_BACKUPS` — папка ежедневных копий: перестали сниматься — сервер скажет администратору ([backup.md](backup.md)).
 
 По HTTPS cookie сессии — всегда `Secure`; `CRM_COOKIE_SECURE=false` относится к порту 8080, который снаружи не виден.
 

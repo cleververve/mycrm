@@ -36,6 +36,7 @@ import { CellEditor, CellView, InlineEditContext, RowMarker, type InlineEditValu
 import { ListSettings } from '../components/ListSettings';
 import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
+import { acceptQuestion, leftUnaccepted, looksAccepted, wouldAccept } from '../lib/acceptance';
 import { downloadCsv } from '../lib/csv';
 import { EXPORT_LIMIT, exportFileName, exportList } from '../lib/csvExport';
 import { describeFor, lookupIds } from '../lib/fields';
@@ -370,6 +371,10 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [saveError, setSaveError] = useState<Error | null>(null);
+  /** Правки, о которых спросили «принять квоты?»: поправили ещё что-нибудь — вопрос снят. */
+  const [asked, setAsked] = useState<Edits | null>(null);
+  const acceptedBy = (all: Edits) => [...all.values()].filter(({ base, values }) => wouldAccept(describe, base, values)).length;
+  const accepting = asked === edits ? acceptedBy(edits) : 0;
   /** Живая область под списком: итог сохранения или «Apply to N». */
   const [status, setStatus] = useState('');
   /** Названия записей, выбранных в ячейках-ссылках: их ещё нет среди названий страницы. */
@@ -692,11 +697,17 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     }
   };
 
-  const save = async () => {
+  /** `confirmed` — правки, о которых уже ответили «принять»: завершённый сейчас редактор мог добавить и другую квоту. */
+  const save = async (confirmed: Edits | null = null) => {
     if (savingRef.current) return;
     finishOpenEditor();
     const start = editsRef.current;
     if (start.size === 0) return;
+    if (start !== confirmed && acceptedBy(start) > 0) {
+      setAsked(start);
+      return;
+    }
+    setAsked(null);
     const panelHadFocus = (document.activeElement?.closest('.edit-panel') ?? null) !== null;
     const epoch = editsEpoch.current;
     savingRef.current = true;
@@ -709,6 +720,8 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     let savedCount = 0;
     let failedCount = invalid.length;
     let failure: Error | null = null;
+    const savedIds = new Set<string>();
+    let unaccepted = 0;
     try {
       for (const batch of batches) {
         const results = await api.saveRecords(object, { all_or_none: false, records: batch });
@@ -716,6 +729,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         nextEdits = applied.edits;
         nextErrors = applied.errors;
         savedCount += applied.saved.length;
+        for (const id of applied.saved) savedIds.add(id);
         failedCount += applied.failed.length;
       }
     } catch (error) {
@@ -727,6 +741,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
       const askedFor = loadKey;
       try {
         const fresh = await loadPage();
+        unaccepted = fresh.list.records.filter((r) => savedIds.has(r.id) && 'status' in (start.get(r.id)?.values ?? {}) && looksAccepted(describe, r)).length;
         if (loadKeyRef.current === askedFor) {
           const rebased = rebaseEdits(ctx, nextEdits, nextErrors, fresh.list.records);
           nextEdits = rebased.edits;
@@ -749,7 +764,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     setEdits(nextEdits);
     setErrors(nextErrors);
     setSaveError(failure);
-    if (failure === null || savedCount > 0) setStatus(savedText(savedCount, failedCount));
+    if (failure === null || savedCount > 0) setStatus([savedText(savedCount, failedCount), ...(unaccepted > 0 ? [leftUnaccepted(unaccepted)] : [])].join('. '));
     if (nextEdits.size === 0 && panelHadFocus) focusGrid(gridBoxRef.current);
   };
 
@@ -1058,13 +1073,27 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
               {errorsText(errorCount)}
             </button>
           )}
+          {accepting > 0 && <span role="alert">{acceptQuestion(accepting)}</span>}
           <span className="edit-panel-actions">
-            <button type="button" aria-disabled={saving || undefined} onClick={cancelEdits}>
-              Cancel
-            </button>
-            <button type="button" className="primary" aria-disabled={saving || undefined} onClick={() => void save()}>
-              {saving ? 'Saving…' : 'Save'}
-            </button>
+            {accepting > 0 ? (
+              <>
+                <button type="button" autoFocus onClick={() => setAsked(null)}>
+                  Keep editing
+                </button>
+                <button type="button" className="primary" onClick={() => void save(edits)}>
+                  Accept
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" aria-disabled={saving || undefined} onClick={cancelEdits}>
+                  Cancel
+                </button>
+                <button type="button" className="primary" aria-disabled={saving || undefined} onClick={() => void save()}>
+                  {saving ? 'Saving…' : 'Save'}
+                </button>
+              </>
+            )}
           </span>
         </div>
       )}

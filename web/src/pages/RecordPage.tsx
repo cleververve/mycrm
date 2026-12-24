@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import { api, ApiError, type NameMap, type ObjectDescribe, type RecordData, type RecordPageLayout, type TimelineFilter } from '../api';
@@ -65,6 +65,7 @@ import {
   type ShownContent,
   type ShownTabs,
 } from '../lib/page';
+import { acceptQuestion, looksAccepted, notAcceptedText, wouldAccept } from '../lib/acceptance';
 import { attentionText, showFailure } from '../lib/formFocus';
 import { UNCHOSEN } from '../lib/lookup';
 import { listKey } from '../lib/relatedLists';
@@ -188,6 +189,9 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<ApiError | Error | null>(null);
+  /** Введённое, о котором спросили «принять квоту?»: поправили что-нибудь — вопрос снят. */
+  const [asked, setAsked] = useState<FormValues | null>(null);
+  const accepting = asked === values;
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   // Панель «Sharing». Другая запись — новый `RecordView` (ключ), и панель закрыта.
   const [sharing, setSharing] = useState(false);
@@ -281,6 +285,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     const fresh = initialFormValues(describe, record);
     setInitial(fresh);
     setValues(fresh);
+    setAsked(null);
     setTyped({});
     setError(null);
     // Правка размонтирует списки: после неё (Cancel, Save) грузится только открытая вкладка.
@@ -300,8 +305,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     setEditing(false);
   };
 
-  const save = async (event: FormEvent) => {
-    event.preventDefault();
+  const save = async (accept = false) => {
     // Поле, которого форма сейчас не показывает ни на одной вкладке, исправить нельзя: оно и не мешает.
     const leftover = [...sectionFields.values()].flat().find((name) => typed[name]?.trim());
     const invalid = leftover === undefined ? validateValues(describe, values) : { field: leftover, message: UNCHOSEN };
@@ -321,6 +325,11 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
         setEditing(false);
         return;
       }
+      if (record && !accept && wouldAccept(describe, record, payload)) {
+        setAsked(values);
+        return;
+      }
+      setAsked(null);
       const saved = record
         ? await api.updateRecord(object, record.id, payload)
         : await api.createRecord(object, payload);
@@ -637,19 +646,36 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
       <ErrorBanner error={shownErrors.banner} />
 
       {editing ? (
-        <form ref={form} className="record-form" onSubmit={save} noValidate>
+        <form ref={form} className="record-form" onSubmit={(event) => {
+          event.preventDefault();
+          void save();
+        }} noValidate>
           {sectionFields.size === 0 ? (
             <p className="empty">The form of this object has no fields to fill in.</p>
           ) : (
             layoutView
           )}
           <div className="form-actions">
-            <button type="submit" className="primary" disabled={saving}>
-              {saving ? 'Saving…' : 'Save'}
-            </button>
-            <button type="button" disabled={saving} onClick={cancel}>
-              Cancel
-            </button>
+            {accepting ? (
+              <>
+                <span role="alert">{acceptQuestion(1)}</span>
+                <button type="button" className="primary" disabled={saving} onClick={() => void save(true)}>
+                  Accept the quote
+                </button>
+                <button type="button" autoFocus onClick={() => setAsked(null)}>
+                  Keep editing
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="submit" className="primary" disabled={saving}>
+                  {saving ? 'Saving…' : 'Save'}
+                </button>
+                <button type="button" disabled={saving} onClick={cancel}>
+                  Cancel
+                </button>
+              </>
+            )}
             {shownErrors.byField.size > 0 && (
               <span className="attention" role="alert">
                 {attentionText(shownErrors.byField.size)}
@@ -663,6 +689,11 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
             {converted && (
               <p className="notice" role="status">
                 This lead has been converted and can no longer be edited.
+              </p>
+            )}
+            {looksAccepted(describe, record) && (
+              <p className="notice" role="status">
+                {notAcceptedText(record)}
               </p>
             )}
             {sharing && canShare && (

@@ -20,8 +20,11 @@ export function retryAfterSignIn(): void {
   for (const retry of [...waiting]) retry();
 }
 
-/** Загружает данные при изменении `deps`; устаревший запрос отменяется. */
-export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: readonly unknown[]): AsyncState<T> {
+/**
+ * Загружает данные при изменении `deps`; устаревший запрос отменяется. `keep` — не удалось перечитать, а прежние данные
+ * остаются вместе с ошибкой: для блока с несохранённым вводом, чьи `deps` всегда об одной и той же записи.
+ */
+export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: readonly unknown[], { keep = false } = {}): AsyncState<T> {
   const [state, setState] = useState<{ data: T | null; error: Error | null; loading: boolean }>({
     data: null,
     error: null,
@@ -43,7 +46,8 @@ export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: rea
         if (controller.signal.aborted) return;
         // Вход уже показан поверх страницы (`App`): она остаётся как была.
         if (error instanceof ApiError && error.code === 'unauthorized') return void waiting.add(retry);
-        setState({ data: null, error: error instanceof Error ? error : new Error(String(error)), loading: false });
+        const failure = error instanceof Error ? error : new Error(String(error));
+        setState((s) => ({ data: keep ? s.data : null, error: failure, loading: false }));
       },
     );
     return () => {

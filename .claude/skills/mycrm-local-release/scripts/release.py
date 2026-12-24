@@ -46,6 +46,8 @@ SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # PostgreSQL бросит оборванную миграцию.
 PATIENCE = 10
 DAILY = 'mycrm-daily'
+FAILED = 'mycrm-daily.failed'  # отметка о неудачной копии: её видит и сервер (server/src/backups.rs)
+LATE = 2 * 86400  # с какого возраста последней ежедневной копии о ней пора говорить, с
 
 
 class Refused(Exception):
@@ -543,9 +545,39 @@ class Release:
 
     def prune(self, folder):
         """Старше последних --keep убираются только ежедневные копии: снятые выкаткой и чужие файлы не трогаются."""
-        mine = sorted(p for p in folder.iterdir() if re.fullmatch(DAILY + r'-\d{4}-\d\d-\d\d-\d{6}-v\d{4,}\.dump', p.name))
-        for old in mine[:-self.args.keep]:
+        for old in self.copies(folder)[:-self.args.keep]:
             old.unlink()
+        # Оборванные вместе с компьютером: сама копия своё недописанное убирает.
+        for part in self.copies(folder, '.partial'):
+            if time.time() - part.stat().st_mtime > 86400:
+                part.unlink()
+
+    @staticmethod
+    def copies(folder, end=''):
+        names = re.compile(DAILY + r'-\d{4}-\d\d-\d\d-\d{6}-v\d{4,}\.dump' + re.escape(end))
+        return sorted(p for p in folder.iterdir() if names.fullmatch(p.name)) if folder.is_dir() else []
+
+    def mark(self, failure):
+        """Отметка о неудачной копии (None — удалась): по ней CRM скажет администратору."""
+        mark = Path(self.args.daily).expanduser() / FAILED
+        try:
+            if failure is None:
+                return mark.unlink(missing_ok=True)
+            mark.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            mark.touch(mode=0o600)
+            mark.write_text(f'{datetime.datetime.now():%Y-%m-%d %H:%M} {failure}\n')
+        except OSError as e:  # диск полон: о копии скажет её возраст
+            say(f'Отметка о копии: {e}')
+
+    def check_copies(self):
+        folder = Path(self.args.daily).expanduser()
+        newest = max((p.stat().st_mtime for p in self.copies(folder)), default=0)
+        if (folder / FAILED).exists():
+            say(f'Внимание: последняя ежедневная копия базы не удалась — systemctl --user status mycrm-backup, {folder / FAILED}')
+        elif time.time() - newest > LATE:
+            say(f'Внимание: свежей ежедневной копии базы нет ({folder}) — systemctl --user list-timers mycrm-backup.timer')
+        if 'CRM_BACKUPS' not in self.next:
+            say(f'Внимание: в настройках нет CRM_BACKUPS={folder} — остановятся ежедневные копии, и CRM об этом не скажет')
 
     # --- Восстановление ----------------------------------------------------------
 
@@ -686,7 +718,8 @@ class Release:
     def go(self):
         self.lock()
         if self.args.command == 'backup':
-            return self.daily()
+            self.daily()
+            return self.mark(None)
         if self.args.command == 'restore':
             return self.restore()
         tree, sha = self.branch_tree()
@@ -698,6 +731,7 @@ class Release:
             raise Refused(f'{tree} изменили во время сборки: собрано не то, что выкатывается')
         self.next = self.settings()
         self.check_https()
+        self.check_copies()
         if self.args.command == 'deploy' and sha == self.main and self.npm_due.exists():
             self.started = True
             self.client()
@@ -766,6 +800,8 @@ def main():
         release.go()
     except (Exception, Interrupted) as e:  # любая причина обязана дать код и состояние, а не трассировку
         on_signals(signal.SIG_IGN)
+        if args.command == 'backup':
+            release.mark(e)
         say(f'{"СБОЙ" if release.started else "ОТКАЗ, main и база не изменены"}: {e}')
         for step in ([release.recover] if release.down else []) + [release.report]:
             try:

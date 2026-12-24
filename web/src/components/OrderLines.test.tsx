@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
 import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
@@ -51,6 +52,39 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
+});
+
+it('keeps what is typed when the lines cannot be read again', async () => {
+  function Host() {
+    const [version, setVersion] = useState(0);
+    return (
+      <>
+        <button type="button" onClick={() => setVersion((v) => v + 1)}>
+          Changed elsewhere
+        </button>
+        <OrderLines id="O1" version={version} onChanged={onChanged} onDirty={onDirty} />
+      </>
+    );
+  }
+  const read = mocks.listRecords.getMockImplementation()!;
+  mocks.listRecords.mockRejectedValue(new Error('no network'));
+  render(<RouterProvider router={createMemoryRouter([{ path: '*', element: <Host /> }])} />);
+  // Не загрузилось с первого раза: показывать нечего, но повторить можно.
+  expect(await screen.findByText('no network')).toBeTruthy();
+  expect(screen.queryByText(/out of date/)).toBeNull();
+  mocks.listRecords.mockImplementation(read);
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  const typed = () => (screen.getByLabelText('Fulfilled: Seat') as HTMLInputElement).value;
+  fireEvent.change(await screen.findByLabelText('Fulfilled: Seat'), { target: { value: '6' } });
+
+  mocks.listRecords.mockRejectedValue(new Error('no network'));
+  fireEvent.click(screen.getByText('Changed elsewhere'));
+  expect(await screen.findByText(/out of date/)).toBeTruthy();
+  expect([typed(), onDirty.mock.lastCall]).toEqual(['6', [true]]);
+  mocks.listRecords.mockImplementation(read);
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  await waitFor(() => expect(screen.queryByText('no network')).toBeNull());
+  expect(typed()).toBe('6');
 });
 
 it('saves how much of a line is fulfilled', async () => {

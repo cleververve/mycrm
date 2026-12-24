@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   names: vi.fn(),
   downloadCsv: vi.fn(),
   replaceView: vi.fn(),
+  saveRecords: vi.fn(),
 }));
 
 // Только то, что страница списка зовёт; вызов другого метода упадёт — сети в тесте нет.
@@ -38,6 +39,7 @@ vi.mock('../api', async (importOriginal) => ({
     listRecords: mocks.listRecords,
     names: mocks.names,
     replaceView: mocks.replaceView,
+    saveRecords: mocks.saveRecords,
   },
 }));
 
@@ -311,5 +313,41 @@ describe('RecordList: cells of fields the roles open in new or in existing recor
     await listShown();
     expect(screen.getByRole('button', { name: 'Edit Account' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Edit phone' })).toBeNull();
+  });
+});
+
+describe('RecordList: accepting quotes', () => {
+  it('asks how many quotes the changes accept, and tells which were not accepted', async () => {
+    const status = (value: string, accepted: boolean) => ({ value, label: value, active: true, default: false, accepted });
+    const fields = [
+      field('id', 'id', { system: true, read_only: true }),
+      field('name', 'text', { required: true }),
+      field('status', 'picklist', { label: 'Status', picklist_values: [status('Draft', false), status('Accepted', true)] }),
+      field('is_primary', 'checkbox'),
+      field('accepted_date', 'date', { read_only: true }),
+    ];
+    const record = (extra = {}) => ({ id: 'Q1', name: 'Bob', status: 'Draft', is_primary: true, accepted_date: null, _access: { read: true, edit: true, delete: true }, ...extra });
+    mocks.describe.mockResolvedValue({ ...CONTACT, name: 'quote', fields });
+    mocks.listViews.mockResolvedValue([]);
+    mocks.listRecords.mockResolvedValue({ ...RECORDS, records: [record()] });
+    const router = createMemoryRouter([{ path: '/o/:object', element: <RecordList /> }], { initialEntries: ['/o/quote'] });
+    render(<RouterProvider router={router} />);
+    await listShown();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Status' }));
+    fireEvent.change(await screen.findByRole('combobox', { name: /Status/ }), { target: { value: 'Accepted' } });
+    fireEvent.keyDown(screen.getByRole('combobox', { name: /Status/ }), { key: 'Enter' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+    expect(await screen.findByText(/^Accept this quote\?/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+    expect(mocks.saveRecords).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    // У квоты не было строк: статус сохранён, а принятия не случилось.
+    mocks.saveRecords.mockResolvedValue([{ id: 'Q1', action: 'updated' }]);
+    mocks.listRecords.mockResolvedValue({ ...RECORDS, records: [record({ status: 'Accepted' })] });
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept' }));
+    expect(await screen.findByText('Saved 1 record. 1 quote is not accepted: it is not primary or has no lines')).toBeTruthy();
+    expect(mocks.saveRecords.mock.calls).toEqual([['quote', { all_or_none: false, records: [{ id: 'Q1', status: 'Accepted' }] }]]);
   });
 });

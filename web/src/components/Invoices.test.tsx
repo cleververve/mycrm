@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
@@ -130,6 +130,28 @@ it('adds lines to a draft and deletes only own ones', async () => {
   show(<InvoiceLines invoice={invoice()} canEdit onChanged={onChanged} />);
   await screen.findByText('Travel');
   expect(screen.queryByRole('button')).toBeNull();
+});
+
+it('keeps a line being added when the lines cannot be read again', async () => {
+  mocks.listRecords.mockResolvedValue({ records: [line('Seat')], total: 1 });
+  function Host() {
+    const [draft, setDraft] = useState(() => invoice({ status: 'Draft' }));
+    return (
+      <>
+        <button type="button" onClick={() => setDraft({ ...draft })}>
+          Changed elsewhere
+        </button>
+        <InvoiceLines invoice={draft} canEdit onChanged={onChanged} />
+      </>
+    );
+  }
+  show(<Host />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Add a line' }));
+  type('Description', 'Discount');
+  mocks.listRecords.mockRejectedValue(new Error('no network'));
+  click('Changed elsewhere');
+  expect(await screen.findByText(/out of date/)).toBeTruthy();
+  expect([screen.getByText('Seat').tagName, screen.getByLabelText<HTMLInputElement>('Description').value]).toEqual(['A', 'Discount']);
 });
 
 it('says what the account owes, and nothing when invoices are closed', async () => {

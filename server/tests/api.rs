@@ -27,7 +27,7 @@ const PATIENT: Duration = Duration::from_secs(120);
 
 /// Приложение без сессии: так его видит тот, кто ещё не вошёл.
 fn anonymous_app(db: &PgPool) -> Router {
-    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into() })
+    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None })
 }
 
 /// Выполняет команду с параметром-id пользователя от имени системного пользователя.
@@ -276,7 +276,7 @@ async fn sign_in_and_out(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn plain_http_cookie_is_opt_in(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
-    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into() });
+    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None });
     let body = json!({ "username": "dana", "password": "correct horse" });
     let (_, headers, _) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
     let set_cookie = headers[SET_COOKIE].to_str().unwrap();
@@ -4139,7 +4139,7 @@ impl Users {
 
     /// Те же пользователи у сервера, который даёт триггерам пачки всего 3 секунды.
     fn hurried(mut self, db: &PgPool) -> Self {
-        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3), printer: env!("CARGO_BIN_EXE_mycrm-server").into() });
+        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3), printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None });
         self
     }
 
@@ -23300,7 +23300,10 @@ async fn the_sums_of_an_account_leave_out_hidden_records(db: PgPool) {
     let (s, account) = subscriber(&u).await;
     u.ok("root", "PATCH", &format!("records/product/{}", product_of(&u, &s.setup).await), Some(json!({ "invoice_on": "Fulfilment" }))).await;
     let quote = new_quote(&u, &s.deal, true).await;
-    accept_with(&u, &quote, json!([year(&s.seat, 1), { "pricebook_entry_id": s.setup, "quantity": 3 }])).await;
+    // Впереди должен быть хотя бы один период, в какой бы день ни шёл тест.
+    let start = sql_text(&db, "SELECT (current_date + 30)::text").await;
+    let seat = json!({ "pricebook_entry_id": s.seat, "quantity": 1, "start_date": start, "term": 1 });
+    accept_with(&u, &quote, json!([seat, { "pricebook_entry_id": s.setup, "quantity": 3 }])).await;
     let seen = async |who: &str| {
         let answer = u.ok(who, "GET", &format!("accounts/{account}/billing"), None).await;
         ["awaiting", "upcoming"].map(|part| !answer[part].as_array().unwrap().is_empty())
@@ -24301,7 +24304,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_session_over_https_stays_there(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
-    let plain = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into() });
+    let plain = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None });
     let https = plain.clone().layer(axum::Extension(mycrm_server::web::Encrypted));
     for (app, secure) in [(plain, false), (https, true)] {
         let body = json!({ "username": "dana", "password": "correct horse" });
@@ -24310,4 +24313,33 @@ async fn a_session_over_https_stays_there(db: PgPool) {
             assert_eq!(headers[SET_COOKIE].to_str().unwrap().contains("; Secure"), secure, "{path}");
         }
     }
+}
+
+/// Ежедневные копии: администратор узнаёт, что они не удались или давно не снимались; за чужими файлами сервер не следит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_administrator_is_told_when_the_backups_stop(db: PgPool) {
+    let mut u = Users::new(&db, &["root", "dana"]).await;
+    assert_eq!(u.ok("root", "GET", "backups", None).await, json!({ "problem": null, "last": null }));
+    u.refused("dana", "GET", "backups", None, "forbidden").await;
+
+    let folder = std::env::temp_dir().join(format!("mycrm-backups-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    u.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: Some(folder.clone()) });
+    let state = async || u.ok("root", "GET", "backups", None).await;
+    assert_eq!(state().await, json!({ "problem": "late", "last": null }), "no folder");
+    std::fs::create_dir(&folder).unwrap();
+    let copy = |name: &str, days: u64| {
+        let made = std::time::SystemTime::now() - Duration::from_secs(days * 24 * 3600 + 60);
+        std::fs::File::create(folder.join(name)).unwrap().set_modified(made).unwrap();
+        made.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    };
+    copy("mycrm-daily-2026-12-24-030000-v0078.dump.partial", 0);
+    copy("mycrm-backup-2026-12-24-030000-v0078.dump", 0);
+    let old = copy("mycrm-daily-2026-12-20-030000-v0078.dump", 2);
+    assert_eq!(state().await, json!({ "problem": "late", "last": old }));
+    let new = copy("mycrm-daily-2026-12-22-030000-v0078.dump", 1);
+    assert_eq!(state().await, json!({ "problem": null, "last": new }));
+    copy("mycrm-daily.failed", 0);
+    assert_eq!(state().await, json!({ "problem": "failed", "last": new }));
+    std::fs::remove_dir_all(&folder).unwrap();
 }

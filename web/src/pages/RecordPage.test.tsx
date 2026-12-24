@@ -35,6 +35,7 @@ const mocks = vi.hoisted(() => ({
   subscriptionChanges: vi.fn(),
   timelineInfo: vi.fn(),
   timeline: vi.fn(),
+  listQuoteTemplates: vi.fn(),
 }));
 
 // Только то, что карточка зовёт; вызов другого метода упадёт — сети в тесте нет.
@@ -62,6 +63,7 @@ vi.mock('../api', async (importOriginal) => ({
     subscriptionChanges: mocks.subscriptionChanges,
     timelineInfo: mocks.timelineInfo,
     timeline: mocks.timeline,
+    listQuoteTemplates: mocks.listQuoteTemplates,
   },
 }));
 
@@ -158,6 +160,7 @@ function choices(label: string): string[] {
 
 beforeEach(() => {
   mocks.names.mockResolvedValue({});
+  mocks.listQuoteTemplates.mockResolvedValue([]);
   mocks.userRights.mockResolvedValue({ is_admin: false, roles: [], objects: {} });
 });
 
@@ -775,5 +778,51 @@ describe('RecordPage: tabs', () => {
     mocks.updateRecord.mockResolvedValue({ ...RECORD, account_id: 'A1' });
     fireEvent.submit(document.querySelector('form')!);
     await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('item', 'R1', { account_id: 'A1' }));
+  });
+});
+
+describe('RecordPage: accepting a quote', () => {
+  const status = (value: string, accepted: boolean) => ({ value, label: value, active: true, default: false, accepted });
+  const QUOTE: ObjectDescribe = {
+    ...item(false),
+    name: 'quote',
+    fields: [
+      field('name', 'text', { label: 'Name', required: true }),
+      field('status', 'picklist', { label: 'Status', picklist_values: [status('Draft', false), status('Accepted', true)] }),
+      field('is_primary', 'checkbox', { label: 'Primary' }),
+      field('accepted_date', 'date', { label: 'Accepted Date', read_only: true }),
+    ],
+  };
+  const quote = (extra = {}): RecordData => ({ id: 'R1', name: 'Q-1', status: 'Draft', is_primary: true, accepted_date: null, _access: { read: true, edit: true, delete: false }, ...extra });
+  const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const pick = (value: string) => fireEvent.change(screen.getByLabelText(/^Status/), { target: { value } });
+  const asked = () => screen.queryByText(/^Accept this quote\?/);
+
+  it('asks first, and forgets the question when something is changed', async () => {
+    await editRecord(QUOTE, quote());
+    pick('Accepted');
+    press('Save');
+    expect(asked()).not.toBeNull();
+    expect(document.activeElement?.textContent).toBe('Keep editing');
+    press('Keep editing');
+    expect([asked(), mocks.updateRecord.mock.calls.length]).toEqual([null, 0]);
+    press('Save');
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Q-2' } });
+    expect(asked()).toBeNull();
+    press('Save');
+    mocks.updateRecord.mockResolvedValue(quote({ name: 'Q-2', status: 'Accepted', accepted_date: '2026-12-24' }));
+    press('Accept the quote');
+    await screen.findByRole('heading', { name: 'Q-2' });
+    expect(mocks.updateRecord.mock.calls).toEqual([['quote', 'R1', { name: 'Q-2', status: 'Accepted' }]]);
+    expect(screen.queryByText(/not accepted yet/)).toBeNull();
+  });
+
+  it('says when the status is set and nothing was created', async () => {
+    await editRecord(QUOTE, quote({ is_primary: false }));
+    pick('Accepted');
+    mocks.updateRecord.mockResolvedValue(quote({ is_primary: false, status: 'Accepted' }));
+    press('Save');
+    expect(await screen.findByText(/not the primary quote of its opportunity/)).toBeTruthy();
+    expect(mocks.updateRecord).toHaveBeenCalledTimes(1);
   });
 });

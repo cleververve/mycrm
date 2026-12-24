@@ -79,6 +79,13 @@ it('shows what a subscription has used and records more', async () => {
   expect(await screen.findByText('The usage is recorded.')).toBeTruthy();
   expect(mocks.createRecord).toHaveBeenLastCalledWith('usage_record', { account_id: 'A1', subscription_id: 'S1', used_on: null, quantity: 40 });
   await waitFor(() => expect(mocks.subscriptionUsage).toHaveBeenCalledTimes(2));
+  // Записано, а перечитать не вышло: таблица и «записано» остаются — второй раз заносить не надо.
+  mocks.subscriptionUsage.mockRejectedValue(new Error('no network'));
+  fireEvent.change(screen.getByLabelText('Quantity, calls'), { target: { value: '7' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Record usage' }));
+  expect(await screen.findByText(/out of date/)).toBeTruthy();
+  expect(screen.getByText('The usage is recorded.')).toBeTruthy();
+  expect(screen.getByRole('columnheader', { name: 'Used' })).toBeTruthy();
 });
 
 it('sums up the account and is silent without rights', async () => {
