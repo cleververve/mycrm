@@ -687,3 +687,607 @@ master-detail, сводные поля, стандартные объекты п
 - [x] Расход на карточке подписки и клиента, условия в редакторе строк и в PDF квоты.
 
 Нет: нескольких видов использования у продукта, предупреждений о расходе, предоплаты деньгами. Миграция 0077.
+
+## Review 2026-12-24 — all — deep
+
+Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (`server/`, axum + sqlx, PostgreSQL 16) exposes `/api/*`; metadata, DDL and much domain logic (quotes, subscriptions, orders, billing, usage) live in PL/pgSQL migrations 0001-0077 that run at server start. Record writes made through the API go through `batch.rs`, rights are enforced by the server only (`access.rs`), administrator-written JS/TS triggers run in QuickJS, PDFs are printed by Typst in a child process, and one background worker drives action plans and invoice drafts. The client (`web/`) is a React 19 + Vite SPA linked to the sibling repositories `datagrid` and `charts`; `cli/` is a small Rust client. There is no CI; releases are made by `.claude/skills/mycrm-local-release`, which runs a debug build next to a Vite dev server.
+
+Method: seven read-only area passes over a fixed snapshot, then merged; the server and tests were not run. PLAUSIBLE marks what is not fully confirmed. No P1 findings. Every area has findings; the transactional core (batch saves, quote acceptance, billing locks), route authentication, SQL construction and the script sandbox were checked and found sound.
+
+### [R20261224-01] Return `trigger_failed` instead of panicking when a trigger result is not valid JSON
+- Severity: P2
+- Area: reliability
+- Location: server/src/triggers.rs:651; server/src/prelude.js:205-212
+- Problem: `settle` parses the script result with `.expect("the prelude returns JSON")`. A trigger such as `record.name = record.name.slice(0, 80)` that cuts an emoji in half returns a lone surrogate, which serde_json rejects, so the request panics: the client gets a dropped connection, and a whole batch or import chunk fails with it. The transaction rolls back, so no data is corrupted.
+- Evidence: Found independently by the security and reliability passes. Running the real `prelude.js` in Node returned `{"name":"Acme \ud83d"}`; there is no catch-panic layer in `lib.rs:239-241`. The `db.*` call path maps the same parse error properly. Not reproduced on a running server.
+- Suggested fix: Map the parse error to the existing `trigger_failed` error naming the trigger, and add a test with `"😀".slice(0, 1)`. Capture `JSON.stringify` in the prelude before user code runs.
+- Effort: S
+
+### [R20261224-02] Supervise the background worker so one panic does not stop action plans and billing
+- Severity: P2
+- Area: reliability
+- Location: server/src/main.rs:108; server/src/action_plans.rs:396-418, 459-478
+- Problem: `keep_going` is a bare `tokio::spawn` with the handle dropped. Any panic in a tick (the previous item is a concrete way in, because plan tasks run user triggers) ends recurring tasks and invoice drafting until restart, while the site looks healthy. `retry_after` is set only for `Err`, so the same plan can panic again right after the restart, and `billing::tick` never runs.
+- Evidence: `tick` awaits each plan directly and `billing::tick` follows in the same loop; ordinary errors are handled well, only panics escape.
+- Suggested fix: Run each plan and each billing tick in its own task, treat a `JoinError` like an error (log, set `retry_after`, continue).
+- Effort: S
+
+### [R20261224-03] Stop unmerged builds from migrating the live database
+- Severity: P2
+- Area: devops
+- Location: server/src/main.rs:59-71; compose.yaml:1-13; .claude/skills/mycrm-ui-smoke/SKILL.md:18-21
+- Problem: `MIGRATOR.run` executes before the subcommand is examined, so even `set-password` applies every migration compiled into that binary, and the "development" database of `compose.yaml` is the live CRM database. Following smoke step 1 from a feature worktree puts an unreviewed migration into live data with only a dump of selected tables. `main` then cannot start, because the database holds a version it does not know.
+- Evidence: `main.rs:61` precedes the `match` at line 63; the smoke skill starts the server against `…:5432/mycrm` and notes that it applies new migrations itself. sqlx refuses unknown applied versions by default. The only protection is prose.
+- Suggested fix: Do not migrate in user-management subcommands; let `serve` migrate only with an explicit flag set by `release.py`, otherwise fail with "pending migrations: …". Make smoke step 1 always use a temporary database.
+- Effort: S
+
+### [R20261224-04] Give the server worker threads a larger stack
+- Severity: P2
+- Area: reliability
+- Location: server/src/main.rs:34; .cargo/config.toml:1-4; server/src/triggers.rs:50, 466-480
+- Problem: The project records that trigger recursion to its limit of 10 needs about 2 MiB of stack in a debug build and sets `RUST_MIN_STACK` to 8 MiB, but only through cargo `[env]`. The live CRM runs the debug binary directly, so its workers have the 2 MiB default. A runaway trigger (insert into the same object) may abort the whole process instead of returning the "more than 10 levels deep" error.
+- Evidence: Checked on 2026-12-24: the process on 8080 runs `server/target/debug/mycrm-server` without `RUST_MIN_STACK`. PLAUSIBLE: the overflow itself was not reproduced.
+- Suggested fix: Build the runtime explicitly with `.thread_stack_size(8 << 20)`, then run the runaway trigger against a separately started binary on a scratch database.
+- Effort: S
+
+### [R20261224-05] Check the web client before a release
+- Severity: P2
+- Area: devops
+- Location: .claude/skills/mycrm-local-release/scripts/release.py:248-252, 387-388, 430-469
+- Problem: `check` and `deploy` build and try only the Rust server. The one client probe requests `/api/me` through port 5173, which Vite proxies to the server, so it answers 401 even if the React app does not compile. A branch with a broken import ends with "Готово" and exit code 0 while the user sees an error overlay.
+- Evidence: No `tsc`, `vite build` or `npm test` call exists in the script; `npm` appears only as `npm install` at line 433, which may also rewrite the lock file after `main` has already moved.
+- Suggested fix: Run `npm run build` (to a temporary output directory) in the branch worktree before the trial, and replace `npm install` with `npm ci`.
+- Effort: S
+
+### [R20261224-06] Guard the record form against losing typed input
+- Severity: P2
+- Area: ui-ux
+- Location: web/src/pages/RecordPage.tsx:260-326, 603-617; web/src/components/ActivityForm.tsx
+- Problem: On New or Edit of any record, a sidebar link, browser Back or closing the tab discards everything typed without a question. This is the most used form in the CRM; the activity form in the timeline behaves the same way.
+- Evidence: Found by three passes. Neither file uses `useBlocker` or `useUnloadWarning`, while 13 other pages and editors use `useBlocker`. `docs/field-wizard.md:53` accepts a weaker guard only for fields, triggers and rules; the record form is not mentioned.
+- Suggested fix: Add one `useLeaveGuard(changed)` to `web/src/hooks.ts` that does both checks and use it in `RecordPage` first (dirty = non-empty `buildPayload`), then in the activity form and in the editors that only warn on tab close.
+- Effort: S
+
+### [R20261224-07] Stop clipping the "Add a product" dropdown on the quote lines page
+- Severity: P2
+- Area: ui-ux
+- Location: web/src/styles.css:2259-2264, 766-784; web/src/pages/QuoteLines.tsx:1053-1077
+- Problem: `.quote-lines .card { overflow-x: auto }` also makes the vertical overflow `auto`. The product search is the last item of that card, so its absolutely positioned list is cut off at the card edge and users see only a sliver of the first option.
+- Evidence: Measured on a static copy of the markup with the real stylesheet: 15 px of the 260 px list is visible with 8 results. The same rule covers `.price-rule`, `.account-subscriptions` and `.quote-template` cards (not measured).
+- Suggested fix: Move `overflow-x: auto` to a wrapper around the table only, or render the lookup list in a portal as `EnumFilterInput` does.
+- Effort: S
+
+### [R20261224-08] Schedule backups, keep a copy off the machine and document the restore
+- Severity: P2
+- Area: devops
+- Location: .claude/skills/mycrm-local-release/scripts/release.py:327-345, 465-466; .claude/skills/mycrm-local-release/SKILL.md:59-75
+- Problem: The only full backup is the one taken inside a release that changes the server. A month without a release is a month of data at risk; copies stay in `~` on the same machine, are never rotated and contain password hashes. No restore commands are written anywhere, which matters most when the second of several migrations fails on live data and neither build can start.
+- Evidence: On 2026-12-24 no cron entry or user timer mentions mycrm, and the five latest dumps in `~` are all from that same day. A search for `pg_restore` finds only `-l`, which reads the table of contents.
+- Suggested fix: Add `release.py backup` (reusing `make_backup`) on a daily timer with retention and a second destination, and `release.py restore <file>` that restores into a new database and swaps names; test it on the trial container.
+- Effort: M
+
+### [R20261224-09] Give evergreen subscriptions sold before MC-50 a way to start being invoiced
+- Severity: P2
+- Area: functional
+- Location: migrations/0076_billing.sql:790-805; migrations/0046_subscriptions.sql:202-220; migrations/0077_usage.sql:636-670; docs/billing.md:106; docs/usage.md:22-23
+- Problem: The docs say a subscription sold before MC-50 starts being invoiced from its renewal, but an Evergreen subscription cannot be renewed, so it is never invoiced. An upsell accepted today on any pre-MC-50 subscription also adds money that never reaches an invoice, and nothing on screen says so.
+- Evidence: `start_billing` is the only writer of `subscription.invoice_frequency` and only for `s.version = 1`; `invoice_due` skips NULL; `subscription_refusal` rejects renewal when `end_date IS NULL`. Worse than recorded in todo.md (MC-50) and the docs, which describe a delay.
+- Suggested fix: Add an administrator action "start invoicing from date X" that sets the frequency and treats earlier periods as invoiced. Until then show "not invoiced by CRM" on such subscriptions and correct both docs.
+- Effort: M
+
+### [R20261224-10] Make the page content reachable on phones and at browser zoom
+- Severity: P2
+- Area: ui-ux
+- Location: web/src/styles.css:90-102, 1011-1026; web/src/App.tsx:107-146
+- Problem: Below 720 px the sidebar stacks above the content at full height while `.shell` keeps `height: 100%`, so the content gets only what is left, which can be nothing. A 1280×800 laptop at 200% zoom is in this range too.
+- Evidence: Measured on a static copy with 13 menu objects: 105 px of content at 390×844 and 0 px at 375×667 for an administrator; 0 px at 640×400 for a regular user. There is no menu toggle.
+- Suggested fix: Collapse the navigation behind a "Menu" button with `aria-expanded` below 720 px; as a stopgap use `.shell { height: auto; min-height: 100% }`.
+- Effort: M
+
+### [R20261224-11] Pin `datagrid` and `charts` so that a commit can be rebuilt
+- Severity: P2
+- Area: devops
+- Location: web/package.json:14-15; web/package-lock.json:40-41, 71-73, 466-473; web/vite.config.ts:6-7, 21
+- Problem: The client links to the working directories `../../datagrid` and `../../charts`. A fresh clone cannot build without both repositories checked out alongside and `dist` built by hand, an old commit does not reproduce its client, and rebuilding a sibling changes the running CRM without a release.
+- Evidence: The lock file records only `link: true` and version labels. Checked: `dist` is ignored by git in both repositories; `datagrid` has version tags, `charts` has none.
+- Suggested fix: Commit a file with both SHAs, checked by `release.py` and used by CI for checkout; later switch to `npm pack` tarballs or a private registry.
+- Effort: M
+
+### [R20261224-12] Add a first CI pipeline
+- Severity: P2
+- Area: devops
+- Location: architectural: whole repository (no CI configuration is tracked)
+- Problem: Every check depends on an agent remembering to run it, while several branches merge into `main` per day. The release script does not require tests either, so a branch with failing tests deploys cleanly.
+- Evidence: `git log --all -- .github` is empty. Server, SQL, CLI and client tests, `tsc`, clippy, `test_release.py` and `tests/rollup_concurrency_test.sh` all run by hand only.
+- Suggested fix: Start with jobs that need nothing else: server tests on `postgres:16-alpine` from the repo tree (so `.cargo/config.toml` applies), CLI tests, `test_release.py`, and a check that no migration already on `main` is modified. Add the client job once the sibling packages are pinned.
+- Effort: M
+
+### [R20261224-15] Set default statement and lock timeouts, and answer 503 when the database is unavailable
+- Severity: P3
+- Area: reliability
+- Location: server/src/main.rs:60; server/src/lib.rs:253-266; server/src/records.rs:699-742; server/src/error.rs:191, 215-216
+- Problem: The pool has 10 connections and only triggers and reports set `statement_timeout`. Ten slow lists, searches or lock waits hold every connection; everyone else, including sign-in, waits 30 s and gets a 500. Aborted type-ahead searches keep running in PostgreSQL. A database outage is also reported as a generic 500.
+- Evidence: Found by three passes: no `lock_timeout`, `acquire_timeout` or `idle_in_transaction_session_timeout` anywhere. The comment at `reports.rs:40-45` describes this risk, but only reports were covered. The outage scale is reasoned, not measured.
+- Suggested fix: Add default timeouts next to `without_jit` (exempt migrations and long admin DDL), shorten `acquire_timeout`, map `PoolTimedOut` / `Io` / `PoolClosed` to 503, and give 57014 its own message for reads.
+- Effort: S
+
+### [R20261224-16] Add an index for the case-insensitive name lookup used by import
+- Severity: P3
+- Area: performance
+- Location: server/src/import.rs:895-903; migrations/0024_global_search.sql:101-104
+- Problem: Import resolves a lookup by name with `lower(t.name) = lower($1)`, which no index matches, so each distinct name scans the target table. A 200-row request with an "Account" column does up to 200 full scans in one transaction, and the name cache lives for one request only. It starts to hurt at roughly 100k+ target records.
+- Evidence: Every object gets a btree on `(name)` and a trigram index; neither serves equality on `lower(name)`, and no migration adds one. Timing is reasoned, not measured.
+- Suggested fix: In `register_object` plus a backfill migration, create an index on `(lower(name), name, id) WHERE NOT is_deleted`; confirm with `EXPLAIN` on a large copy.
+- Effort: S
+
+### [R20261224-17] Stop read-only endpoints from locking the record they show
+- Severity: P3
+- Area: performance
+- Location: server/src/records.rs:129-147; callers billing.rs:205, usage.rs:66, subscriptions.rs:275, quotes.rs:2130, orders.rs:47, bundles.rs:581, attributes.rs:298
+- Problem: `require_record` always adds `FOR NO KEY UPDATE`, also for GET requests. The account page therefore runs its billing and usage requests one after the other, and everyone who opens a record waits, holding a pool connection, while it is being saved with a slow trigger.
+- Evidence: The function comment describes it as a check before changing or deleting. `RecordPage.tsx:661-662` renders both account panels at once.
+- Suggested fix: Add a `require_visible` variant without the lock clause and use it in the GET handlers; keep the lock in write paths and `quotes::copy`.
+- Effort: S
+
+### [R20261224-18] Compile each trigger once per save instead of once per record
+- Severity: P3
+- Area: performance
+- Location: server/src/triggers.rs:443-457, 706; server/src/script.rs:70-175
+- Problem: A record-scoped trigger is parsed, transformed and generated again for every record, on the async worker thread, while the transaction holds its connection and row locks. A 200-row import with 3 triggers does 600 compilations per attempt, and they count towards the 10 s trigger budget.
+- Evidence: `Run` caches only the source (`triggers.rs:349-377`); only `script::execute` is inside `spawn_blocking`. The cost per compilation is assumed, not measured.
+- Suggested fix: Store the compiled script beside each trigger in `Run`, or in a process cache keyed by source hash. Keep a fresh runtime per record.
+- Effort: S
+
+### [R20261224-19] Split the client bundle by route and compress API responses
+- Severity: P3
+- Area: performance
+- Location: web/src/main.tsx:10-61; server/Cargo.toml; server/src/lib.rs:239-241
+- Problem: Every page except `TriggerPage` is imported statically, so a first load includes all setup pages, reports, charts and the quote editor. API responses are not compressed, and list rows carry all readable columns.
+- Evidence: No `lazy()` other than for the trigger page and no compression layer. Bundle size was not measured.
+- Suggested fix: Wrap setup, report, dashboard, import and quote pages in `lazy()`, and add gzip or brotli for JSON.
+- Effort: S
+
+### [R20261224-20] Avoid full scans for two-character global searches
+- Severity: P3
+- Area: performance
+- Location: server/src/search.rs:22, 192-213; web/src/lib/search.ts:9-12
+- Problem: Suggestions start at two characters, but a `%ab%` pattern contains no full trigram, so the index cannot narrow it. The server then scans every readable object in turn after a 250 ms pause in typing. Noticeable from about 100k records (reasoned).
+- Evidence: `docs/global-search.md` names the trigram indexes as the acceleration and does not say that two-character queries miss them.
+- Suggested fix: Require three characters for suggestions, or match two-character queries by name prefix only; keep the full search for Enter.
+- Effort: S
+
+### [R20261224-21] Export CSV without recounting the selection for every page
+- Severity: P3
+- Area: performance
+- Location: web/src/lib/csvExport.ts:8-9, 77-82; server/src/records.rs:732-738
+- Problem: An export of 50,000 records makes 100 list requests with a growing OFFSET, and each one counts and sorts the whole selection again. At the measured ~0.4 s per list request on 400k contacts, one export costs about 40 s of database work.
+- Evidence: `docs/csv-import-export.md:13-15` records the page size and limit, not the repeated count and sort.
+- Suggested fix: Add a parameter that skips the total after the first page; later page by the last sort key and Id.
+- Effort: S
+
+### [R20261224-22] Navigate right after a record is created, before loading lookup names
+- Severity: P3
+- Area: reliability
+- Location: web/src/pages/RecordPage.tsx:299-326
+- Problem: `save` awaits `createRecord` and then `api.names(...)` in the same `try`. If the second request fails, the New form stays open with an error although the record exists, and pressing Save again creates a duplicate.
+- Evidence: For a new record the loaded names are never used: that branch only navigates.
+- Suggested fix: Move the `names` call into the `if (record)` branch.
+- Effort: S
+
+### [R20261224-23] Stop order deletion from silently changing past billing
+- Severity: P3
+- Area: functional
+- Location: migrations/0077_usage.sql:432-439, 642-647; migrations/0076_billing.sql:765-775
+- Problem: When an administrator deletes an order, its prepaid usage packs disappear from closed periods, so usage the customer already prepaid becomes payable in the next draft. One-time amounts already invoiced for that order are not credited.
+- Evidence: `usage_packs` and `invoice_due` both require `NOT o.is_deleted`, and usage is recomputed from scratch. `docs/orders.md:28,55` allows the deletion without mentioning this. Limits: roles have no delete right by default, a person still issues the draft, and restoring reverses it.
+- Suggested fix: Refuse to delete an order that has invoiced lines or a used pack ("cancel its lines instead").
+- Effort: S
+
+### [R20261224-24] Refuse "Invoice it again" when a source of the invoice is deleted
+- Severity: P3
+- Area: functional
+- Location: migrations/0077_usage.sql:747-826; web/src/components/InvoiceActions.tsx
+- Problem: If the invoice has lines for a subscription or order that is now in the recycle bin, the credit note is issued for the full sum but those lines never return in a new draft. The user chose to invoice again and gets no warning, so the amount is lost from billing.
+- Evidence: `credit_invoice` copies only lines without a subscription and order line and leaves the rest to `invoice_due`, which skips deleted ones.
+- Suggested fix: With `p_again`, refuse if any line refers to a deleted subscription or order, and name it.
+- Effort: S
+
+### [R20261224-25] List everything that is deleted together with a custom object
+- Severity: P3
+- Area: functional
+- Location: migrations/0017_alter_and_drop.sql:876; web/src/lib/schema.ts:308-328; migrations/0047_approvals.sql:382; migrations/0070_reports.sql:9; migrations/0022_validation_rules.sql:8
+- Problem: The confirmation lists records, fields, form, views, triggers and roles, but shared reports, validation rules and approval processes are also deleted for good without being mentioned.
+- Evidence: `object_usage` was never redefined after 0017; `report` and `validation_rule` cascade, and `drop_object` deletes approval processes.
+- Suggested fix: Add counts of reports, validation rules, approval processes and action plan templates to `object_usage` and `objectRemovalEffects`.
+- Effort: S
+
+### [R20261224-26] Show and announce a failed Save on the record form
+- Severity: P3
+- Area: ui-ux
+- Location: web/src/pages/RecordPage.tsx:281-290, 600-610; web/src/lib/rules.ts:116-130; web/src/components/FieldInput.tsx:30-39
+- Problem: When the error belongs to one visible field, the banner is empty and the message appears only under that field. Save is at the bottom of the form, so if the field is scrolled off, Save appears to do nothing; screen-reader users get no signal at all.
+- Evidence: `formErrors` returns `banner: null` in this case, focus is never moved, and `.field-error` has no role or id.
+- Suggested fix: After a failed save focus the first invalid field, link the message through `describedBy`, and show a short "N fields need attention" alert next to Save.
+- Effort: S
+
+### [R20261224-27] Do not drop text typed into a lookup without choosing a record
+- Severity: P3
+- Area: ui-ux
+- Location: web/src/components/LookupInput.tsx:29, 131-135
+- Problem: A user types "Acme" in Account, tabs away and saves: the text stays visible, but the form value is empty and an optional lookup is saved blank without a message.
+- Evidence: `query` is local state and `onBlur` only closes the list; the parent hears only from `choose` or Clear.
+- Suggested fix: On blur with leftover text, clear it or mark the field invalid with "Choose a record from the list", and let Save stop on it.
+- Effort: S
+
+### [R20261224-28] Make the lookup field usable with a screen reader
+- Severity: P3
+- Area: ui-ux
+- Location: web/src/components/LookupInput.tsx:77-101, 116-180
+- Problem: Arrow keys move a highlight that is never exposed, so a screen-reader user cannot tell which record Enter will pick. Once a value is chosen, the label points to an id that no longer exists and every lookup offers a button named just "Clear". The component serves forms, filters, sharing, roles, approvals and quotes.
+- Evidence: No `aria-activedescendant`, option ids, live status or scroll-into-view. `GlobalSearch.tsx` has all of them.
+- Suggested fix: Port those parts from `GlobalSearch`, keep the `id` on the chip, and name the button "Clear <field label>".
+- Effort: S
+
+### [R20261224-29] Refuse to save a validation rule with an unfinished condition
+- Severity: P3
+- Area: ui-ux
+- Location: web/src/pages/RulePage.tsx:182-191; web/src/components/PageEditor.tsx:291; HistoryEditor.tsx:76; RelatedListEditor.tsx:179
+- Problem: A rule "A AND B" where B has a field but no value is saved as "A" alone, so it blocks more records than intended. The unfinished row stays on screen until reload, so the rule looks complete.
+- Evidence: `ConditionsEditor` reports the unfinished row as the second `onChange` argument and `RulePage` ignores it. The approval, price and configuration rule editors stop the save.
+- Suggested fix: Keep `unfinished` in the form state and throw the same error in `save`, as `ApprovalProcessPage.tsx:138` does; apply it to the visibility editors too.
+- Effort: S
+
+### [R20261224-30] Set page titles and move focus on navigation
+- Severity: P3
+- Area: ui-ux
+- Location: web/index.html:6; web/src/App.tsx:148-157; otherwise architectural: router and all pages
+- Problem: Every tab, bookmark and history entry is called "mycrm", so open records cannot be told apart. After following a link, nothing announces the new page and focus does not move to it.
+- Evidence: No `document.title` or route-bound focus handling in `web/src`.
+- Suggested fix: Add a `usePageTitle(text)` hook where each page renders its `h1`, and focus `main` when the pathname changes.
+- Effort: S
+
+### [R20261224-31] Restore the list search and page after Back
+- Severity: P3
+- Area: ui-ux
+- Location: web/src/pages/RecordList.tsx:342-343
+- Problem: Search "Acme" or go to page 4, open a record, press Back: the list is on page 1 with an empty search. Filter, sort and columns do survive, so the loss looks random.
+- Evidence: `pagination` and `search` are plain `useState`; the other settings live in the URL. The comment at lines 151-152 says Back returns the same list.
+- Suggested fix: Store the search text, page and page size in the URL with `replace: true`, next to the existing parameters.
+- Effort: S
+
+### [R20261224-32] Ask before changing who sees all records of an object
+- Severity: P3
+- Area: ui-ux
+- Location: web/src/pages/SetupObject.tsx:354-398
+- Problem: "Records of other users" is saved on every radio change. Arrow keys select radios, so a keyboard administrator passes through wider settings on the way, and one misclick can open every record to everyone.
+- Evidence: `onChange` calls `api.setSharing` directly. A code comment notes the immediate save, but no document records it as a decision; the Object card on the same page has a Save button.
+- Suggested fix: Keep the choice as a draft with a Save button, and state the effect when access gets wider.
+- Effort: S
+
+### [R20261224-33] Make the CRM start again after a reboot or crash
+- Severity: P3
+- Area: devops
+- Location: compose.yaml:3-13; .claude/skills/mycrm-local-release/scripts/release.py:220-224, 347-355, 382
+- Problem: The database has no restart policy, the server is a detached process without a supervisor and Vite is started by hand, so after a reboot all three stay down. The start commands exist only inside agent skills.
+- Evidence: Checked on 2026-12-24: the restart policy of the `mycrm-db-1` container is `no`. The repository has no unit file, start script or README.
+- Suggested fix: Add `restart: unless-stopped` and systemd user units with an environment file (mode 0600), and let `release.py` restart the unit.
+- Effort: S
+
+### [R20261224-35] Make the default list order and quick search use an index
+- Severity: P3
+- Area: performance
+- Location: server/src/records.rs:516-523, 613-639, 706-732; server/src/source.rs:273-277; server/src/filter.rs:507-511
+- Problem: The default order `lower(name), name, id` has no index, so opening a list sorts every visible record, and each page also runs an exact count. Quick search uses `position(...)`, which cannot use the existing trigram index. Noticeable from about 100k records per object.
+- Evidence: todo.md:453-454 records 395 / 368 ms for a list of 400k contacts sorted by name. Global search already uses an escaped `ILIKE`, which the index supports.
+- Suggested fix: Reuse the index proposed for import and switch quick search and "contains" to the escaped `ILIKE` from `search.rs`.
+- Effort: M
+
+### [R20261224-36] Load the record page in parallel and cache object descriptions
+- Severity: P3
+- Area: performance
+- Location: web/src/pages/RecordPage.tsx:95-112; web/src/components/RelatedLists.tsx:25-42; server/src/meta.rs:119-262
+- Problem: The page waits for the description and layout, then the record, then names; each related list repeats the same sequence, and descriptions are never cached. A page with 10 related lists makes 30+ requests against 10 connections.
+- Evidence: The record request needs only the object and Id from the URL. `api.describe` is a plain request with no client cache. Timing is reasoned.
+- Suggested fix: Start `getRecord` together with `describe` and `getLayout`, then keep a per-session cache of descriptions cleared on setup changes.
+- Effort: M
+
+### [R20261224-37] Keep unsaved work when the session ends
+- Severity: P3
+- Area: reliability
+- Location: web/src/api.ts:489; web/src/App.tsx:41, 65-87
+- Problem: Any 401 replaces the whole app with the login page and unmounts every open form, quote lines and import report included. Returning to the window is enough, because it triggers the approval-count request.
+- Evidence: Found by two passes. The leave guards do not fire, because this is an unmount and not navigation. Sessions end after 7 idle days, 30 days in total, or on a password reset.
+- Suggested fix: On 401 with a known user keep the shell mounted and show a modal sign-in over it; drop the tree only if a different user signs in.
+- Effort: M
+
+### [R20261224-38] Detect that a record changed since the user opened it
+- Severity: P3
+- Area: reliability
+- Location: server/src/records.rs:801-817; web/src/pages/RecordPage.tsx:260-270
+- Problem: `startEdit` uses the record loaded with the page, possibly hours earlier, and `update` checks no version. If two people edit the same field, the later save silently replaces the earlier one (different fields do not collide).
+- Evidence: The row lock serializes writes but does not compare them. Quote lines already have such protection (`docs/quotes.md:69-76`). No document records last-writer-wins as a decision.
+- Suggested fix: Accept an optional `last_modified_date` in PATCH and return 409 `record_changed`. As a first step re-read the record in `startEdit`.
+- Effort: M
+
+### [R20261224-39] Add a request log, a request id and a health endpoint
+- Severity: P3
+- Area: reliability
+- Location: server/src/lib.rs:84-241; server/src/main.rs:36
+- Problem: A 500 leaves one line, "database error", without path, user or id to match a complaint. Nothing outside can tell whether the server, its database or the background worker is alive.
+- Evidence: No trace layer, request id or health route exists; sqlx only warns about statements over 1 s.
+- Suggested fix: Add a middleware that opens a span with method, path, user and id and returns the id in a header; add `/api/health` with `SELECT 1` and the time of the last worker tick.
+- Effort: M
+
+### [R20261224-40] Respect a pending approval when the CRM recalculates a draft invoice
+- Severity: P3
+- Area: functional
+- Location: migrations/0077_usage.sql:676-745; migrations/0076_billing.sql:569-575
+- Problem: `docs/approvals.md` promises that nobody changes a Pending record or its children. If an approval process is set up on Invoice, the billing worker still rewrites the lines of a Pending draft, and purges the draft with its approval request when nothing is due.
+- Evidence: Neither migration nor `billing.rs` mentions approvals, while `quotes.rs` calls `approvals::guard`. A changed watched value makes the decision fail, so an unapproved sum should not get issued.
+- Suggested fix: Skip accounts whose draft is Pending and requeue them after the decision, or withdraw the approval explicitly and record why.
+- Effort: M
+
+### [R20261224-41] Run validation rules and triggers when a credit note is issued
+- Severity: P3
+- Area: functional
+- Location: server/src/billing.rs (`credit`, `apply_credit`); migrations/0077_usage.sql:798; docs/billing.md:51
+- Problem: The contract says issuing is an ordinary edit with user rules. That holds for invoices, but credit notes are issued by a direct UPDATE in SQL, and payments from an applied credit are inserted directly. A rule "a reason is required" or an export trigger is skipped silently.
+- Evidence: `issue` goes through `update_record`; `credit` only calls `crm.credit_invoice`, which runs under `system_update`.
+- Suggested fix: Let `credit_invoice` leave a draft and issue it through `update_record` in the same transaction; at minimum state the exception in `docs/billing.md`.
+- Effort: M
+
+### [R20261224-42] Connect an accepted quote with the stage of its opportunity
+- Severity: P3
+- Area: functional
+- Location: server/src/quotes.rs (`accept`, `accept_one`); docs/sales-forecast.md
+- Problem: Acceptance creates subscriptions, an order and invoices, but the opportunity stays in its open stage. Until someone closes it by hand, the forecast counts a completed sale as open pipeline, and nothing on the page hints at it.
+- Evidence: PLAUSIBLE: nothing in the server, migrations or client sets the stage on acceptance, but this may be a deliberate choice; no document records it.
+- Suggested fix: Decide the rule first. The smallest step is a notice on the quote and the opportunity with a "Close as won" button.
+- Effort: M
+
+### [R20261224-43] Stop adding deal amounts of different currencies together
+- Severity: P3
+- Area: architecture
+- Location: server/src/forecast.rs:337-349, 369-382; migrations/0041_quotes.sql:13-20, 315-375; migrations/0010_sales_objects.sql:234-240
+- Problem: Price books support six currencies, but the opportunity amount has none, and the forecast sums it across deals: 10,000 EUR plus 10,000 USD shows as 20,000 without any sign of a mix. This becomes P2 as soon as a second currency is used.
+- Evidence: "currency" does not occur in `forecast.rs`, `reports.rs` or `dashboards.rs`. todo.md (MC-49) and `docs/sales-forecast.md:43` record the missing currency, not that mixed totals are added silently.
+- Suggested fix: Add a read-only currency to the opportunity from its price book or primary quote, then group totals by it or at least flag a mixed total.
+- Effort: M
+
+### [R20261224-44] Turn `crm.field_blockers` and `crm.tg_before_delete` into registries
+- Severity: P3
+- Area: architecture
+- Location: migrations: `field_blockers` in 0017, 0022, 0039, 0042, 0043, 0047, 0052, 0060; `tg_before_delete` in 0001 … 0072; server/src/meta.rs:869-893
+- Problem: Each feature copies the previous full body and adds its lines, so two parallel branches overwrite each other without a git conflict. 0052 had to be merged into 0060 by hand, and the reports check was put in Rust only to avoid the function, so `crm.drop_field` called directly ignores reports.
+- Evidence: 8 definitions of `field_blockers`, 11 of `tg_before_delete`. Nothing has been lost so far. Because sqlx applies late lower-numbered migrations, a reserved number (0048-0049) could give an upgraded and a fresh database different bodies.
+- Suggested fix: Create a table of blocker sources (one function per feature) that `field_blockers` loops over, do the same for `tg_before_delete`, and move the reports check there.
+- Effort: M
+
+### [R20261224-45] Add a record-change outbox before building email or integrations
+- Severity: P3
+- Area: architecture
+- Location: architectural: server/src/batch.rs, the SQL functions `accept_and_bill`, `prepare_invoices`, `credit_invoice`, `apply_credit`, `sync_deal_products`
+- Problem: `batch.rs` is described as the only write path, but these functions create orders, subscriptions, invoices and credit notes directly. Notifications or webhooks built on the after-save stage would miss exactly the events people want. This blocks the open email and reminders task (MC-33).
+- Evidence: Skipping user triggers there is documented as deliberate; the consequence for notifications is not. The only existing signals are two narrow NOTIFY channels.
+- Suggested fix: Add an outbox table filled by a database trigger attached when an object is registered, and one worker that reads it with `SKIP LOCKED`.
+- Effort: M
+
+### [R20261224-46] Check API response shapes across server and client
+- Severity: P3
+- Area: architecture
+- Location: web/src/api.ts:500; server answers built with `json!` / `jsonb_build_object`
+- Problem: The client casts every answer (`return payload as T`) and its test mocks are written by hand. Renaming a key on the server leaves `tsc` and vitest green while the page shows blanks at run time.
+- Evidence: All field names in the `api.ts` types were compared with the server: no mismatch today, so this is a missing safeguard and not a current bug.
+- Suggested fix: Have server tests check a few sample JSON files that client tests also load and type-check, as `tests/condition_logic.json` already does. Start with quote calculation, describe and billing.
+- Effort: M
+
+### [R20261224-47] Add one automated end-to-end path and cover the untested critical pages
+- Severity: P3
+- Area: devops
+- Location: web/src/pages/{Login,ConvertLead,TriggerPage,RulePage,ChangePassword,SetUserPassword,Setup,SearchPage,Approvals}.tsx; .claude/skills/mycrm-ui-smoke/scripts/
+- Problem: No test imports any of these nine pages, which include sign-in, password forms, lead conversion and the trigger editor. No automated check runs a real client against a real server, and the smoke scenarios are manual and depend on a driver outside the repository.
+- Evidence: Searched test imports of each page: zero matches. Page tests replace `../api` with mocks.
+- Suggested fix: Add one browser scenario on a temporary database (sign in, create a lead, convert, edit the opportunity, sign out), then component tests for `Login` and `ConvertLead`.
+- Effort: M
+
+### [R20261224-48] Stop replaying all migrations for every server test
+- Severity: P3
+- Area: devops
+- Location: server/tests/api.rs; server/tests/{schema,reports,pricing}.rs
+- Problem: Almost every test creates a database and replays all migrations (about 1 MB of SQL), so the cost grows with every migration and every test. The project records 6-9 minutes for a full run, which encourages partial runs.
+- Evidence: `#[sqlx::test(migrator = …)]` migrates each new database. PLAUSIBLE: the share of time spent on migrations was not measured.
+- Suggested fix: Measure one empty test first. If migrations dominate, migrate one template database per run and use `CREATE DATABASE … TEMPLATE`.
+- Effort: M
+
+### [R20261224-52] Handle SIGTERM like Ctrl-C
+- Severity: P4
+- Area: reliability
+- Location: server/src/main.rs:110-112; .claude/skills/mycrm-local-release/scripts/release.py:366
+- Problem: Graceful shutdown waits only for `ctrl_c()`, but the release script sends SIGTERM, so every deploy cuts off saves and PDF jobs in progress. The database stays consistent, but a client may not learn that its save was committed.
+- Evidence: Found by two passes; the graceful path also has no upper time limit.
+- Suggested fix: `select!` over `ctrl_c()` and `SignalKind::terminate()`, with a drain limit below the 30 s wait of the script.
+- Effort: S
+
+### [R20261224-53] Log printer crashes instead of blaming the template
+- Severity: P4
+- Area: reliability
+- Location: server/src/print.rs:67, 94
+- Problem: Any unexpected exit of the print child becomes 400 "the document needs too much time or memory: make the template simpler", including a panic. The stderr of the child goes to `/dev/null` and nothing is logged.
+- Evidence: The final `_ =>` branch of the exit-code match covers every other code and signal.
+- Suggested fix: Capture a bounded stderr, log it with the exit status, keep the current message for signals and limits only, and return 500 otherwise.
+- Effort: S
+
+### [R20261224-54] Do not show an error after a payment was recorded
+- Severity: P4
+- Area: reliability
+- Location: web/src/components/InvoiceActions.tsx:85-100
+- Problem: `run` awaits `onChanged()` in the same `try` as the action. If only the refresh fails, the user sees an error and the old balance and may record a partial payment twice.
+- Evidence: The overpayment check stops a repeat only when the sum exceeds the balance.
+- Suggested fix: Catch refresh failures separately: "Recorded, but the page could not be refreshed".
+- Effort: S
+
+### [R20261224-55] Use the user date in lead conversion
+- Severity: P4
+- Area: functional
+- Location: server/src/leads.rs:172; migrations/0014_triggers.sql:46
+- Problem: `converted_date` and the default close date use `current_date` in the time zone of the database session, not the user. Near midnight the converted deal can get a close date that is already past.
+- Evidence: `begin_as` sets only `crm.time_zone`; newer code uses `crm.local_date(now())`.
+- Suggested fix: Replace `current_date` with `crm.local_date(now())` in both places.
+- Effort: S
+
+### [R20261224-56] Do something with the quote "Valid Until" date
+- Severity: P4
+- Area: functional
+- Location: migrations/0041_quotes.sql:79; server/src/print/quote.typ:63
+- Problem: The date is printed in the customer PDF, but an expired quote can be accepted at its old prices without a warning.
+- Evidence: PLAUSIBLE as a defect: the only uses of `valid_until` are the field and the PDF; an administrator can write a rule for it.
+- Suggested fix: Ship a rule "An expired quote cannot be accepted", switched off by default, and mark expired quotes on the page.
+- Effort: S
+
+### [R20261224-57] Correct two statements in the docs that deny existing features
+- Severity: P4
+- Area: functional
+- Location: docs/reports.md:5-6; docs/bundles.md:120
+- Problem: `reports.md` says a dashboard of several reports does not exist yet (MC-44), and `bundles.md` lists conditions between items under "Чего нет" (MC-36). Both exist, so an agent administering the CRM from these docs would be misled.
+- Evidence: `docs/dashboards.md` and `docs/config-rules.md` describe both as working.
+- Suggested fix: Replace both with links to the current documents.
+- Effort: S
+
+### [R20261224-58] Use one format for money and dates
+- Severity: P4
+- Area: ui-ux
+- Location: web/src/lib/quoteLines.ts:627-631; web/src/lib/fields.ts:366-396; QuoteLines.tsx:509; OrderLines.tsx:182-183; InvoiceLines.tsx:95-96; Usage.tsx:131-133
+- Problem: Quotes, invoices and billing always format money as `en-US`, while record pages, lists and reports use the browser locale. Dates are raw `2026-12-24` in these tables and localized elsewhere.
+- Evidence: Compared `money` with `formatValue`.
+- Suggested fix: Pass the browser locale in `money` and export the date branch of `formatValue` as `formatDate`.
+- Effort: S
+
+### [R20261224-59] Fix the contrast of the approvals counter in dark mode
+- Severity: P4
+- Area: ui-ux
+- Location: web/src/styles.css:2624-2631
+- Problem: White on `--accent` is 2.49:1 in the dark theme at 12 px; the minimum is 4.5:1.
+- Evidence: Computed from the stylesheet colours; the light theme gives 5.52:1.
+- Suggested fix: Use `color: var(--accent-text)`, which gives 7.42:1 in dark mode.
+- Effort: S
+
+### [R20261224-60] Decide price-step visibility by a code, not the English label
+- Severity: P4
+- Area: architecture
+- Location: server/src/quotes.rs:48-58 and `shown_steps`
+- Problem: The function matches `step["label"]` against English constants and ends with `_ => true`. Renaming or translating a label would show stored floor, prior and discount steps to roles for which those fields are hidden.
+- Evidence: Latent: no leak today.
+- Suggested fix: Store a `kind` in each step, hide unknown kinds, and fill `kind` for stored steps from the current labels.
+- Effort: S
+
+### [R20261224-61] Extend the shared condition fixture to operators and periods
+- Severity: P4
+- Area: architecture
+- Location: web/src/lib/visibility.ts; web/src/lib/periods.ts; server/src/filter.rs; tests/condition_logic.json
+- Problem: Operators and period bounds are implemented twice, but only the numbered logic has a shared fixture. One copy already differs: for a null checkbox "equals false" matches on the client and not on the server.
+- Evidence: The difference is confirmed by reading; how often null checkboxes occur is not verified.
+- Suggested fix: Add operator and period cases, including nulls, to a shared JSON file that both sides run.
+- Effort: S
+
+### [R20261224-62] Pin the toolchain and enable the linter the client already assumes
+- Severity: P4
+- Area: devops
+- Location: architectural: repository root and web/package.json; web/src/hooks.ts:39
+- Problem: There is no `rust-toolchain.toml`, `engines` or README, and the Node 20 constraint is recorded only in a skill. The client has `eslint-disable … exhaustive-deps` comments, but ESLint is not installed, so missing hook dependencies go unreported.
+- Evidence: Checked the manifests and the root directory.
+- Suggested fix: Add `rust-toolchain.toml`, `engines`, ESLint with the hooks plugin, and a short README covering prerequisites, siblings, database, first administrator and tests.
+- Effort: S
+
+### [R20261224-63] Move the rollup concurrency check into `cargo test`
+- Severity: P4
+- Area: devops
+- Location: tests/rollup_concurrency_test.sh:33-36; migrations/0009_rollup_summary.sql:52-75
+- Problem: Nothing runs this script, so a regression in the parent-row lock would silently produce wrong totals. It also relies on fixed delays.
+- Evidence: `mycrm-feature-wiring/tests.md:42-43` acknowledges it; no equivalent was found in `api.rs`.
+- Suggested fix: Port it using the existing `lock_record` and `wait_for_lock` helpers.
+- Effort: S
+
+### [R20261224-64] Check import and batch rows in sets rather than one query at a time
+- Severity: P4
+- Area: performance
+- Location: server/src/batch.rs:474-503, 563-684; server/src/import.rs:215-243, 463-558; server/src/records.rs:168-195
+- Problem: Each row runs its own access check, record read and one query per changed reference, about 8 round trips per row or 1,600+ per 200-row request. That is tolerable with a local database and costly if it moves to another host.
+- Evidence: `Attempt::lock` has just locked the same rows in one query. The cost is reasoned.
+- Suggested fix: Return the raw record and rights flag from the lock query, then check references grouped by target object with `= ANY($1)`.
+- Effort: M
+
+### [R20261224-65] Give save and undelete one shared hook sequence
+- Severity: P4
+- Area: architecture
+- Location: server/src/batch.rs:931-1042, 810-838; server/src/records.rs:365-420
+- Problem: The save path runs post-save hooks for tasks, quotes, lines and groups in a fixed order; undelete repeats a hand-made subset in a different order. A new hook must be added in both places, and nothing reports a missed one.
+- Evidence: No wrong result found today; two suspected cases were ruled out.
+- Suggested fix: Move the hooks into one module keyed by object and call it from both paths with the event as a parameter.
+- Effort: M
+
+### Summary
+
+| ID | Title | Severity | Area | Effort |
+|----|-------|----------|------|--------|
+| R20261224-01 | Return `trigger_failed` instead of panicking when a trigger result is not valid JSON | P2 | reliability | S |
+| R20261224-02 | Supervise the background worker so one panic does not stop action plans and billing | P2 | reliability | S |
+| R20261224-03 | Stop unmerged builds from migrating the live database | P2 | devops | S |
+| R20261224-04 | Give the server worker threads a larger stack | P2 | reliability | S |
+| R20261224-05 | Check the web client before a release | P2 | devops | S |
+| R20261224-06 | Guard the record form against losing typed input | P2 | ui-ux | S |
+| R20261224-07 | Stop clipping the "Add a product" dropdown on the quote lines page | P2 | ui-ux | S |
+| R20261224-08 | Schedule backups, keep a copy off the machine and document the restore | P2 | devops | M |
+| R20261224-09 | Give evergreen subscriptions sold before MC-50 a way to start being invoiced | P2 | functional | M |
+| R20261224-10 | Make the page content reachable on phones and at browser zoom | P2 | ui-ux | M |
+| R20261224-11 | Pin `datagrid` and `charts` so that a commit can be rebuilt | P2 | devops | M |
+| R20261224-12 | Add a first CI pipeline | P2 | devops | M |
+| R20261224-15 | Set default statement and lock timeouts, and answer 503 when the database is unavailable | P3 | reliability | S |
+| R20261224-16 | Add an index for the case-insensitive name lookup used by import | P3 | performance | S |
+| R20261224-17 | Stop read-only endpoints from locking the record they show | P3 | performance | S |
+| R20261224-18 | Compile each trigger once per save instead of once per record | P3 | performance | S |
+| R20261224-19 | Split the client bundle by route and compress API responses | P3 | performance | S |
+| R20261224-20 | Avoid full scans for two-character global searches | P3 | performance | S |
+| R20261224-21 | Export CSV without recounting the selection for every page | P3 | performance | S |
+| R20261224-22 | Navigate right after a record is created, before loading lookup names | P3 | reliability | S |
+| R20261224-23 | Stop order deletion from silently changing past billing | P3 | functional | S |
+| R20261224-24 | Refuse "Invoice it again" when a source of the invoice is deleted | P3 | functional | S |
+| R20261224-25 | List everything that is deleted together with a custom object | P3 | functional | S |
+| R20261224-26 | Show and announce a failed Save on the record form | P3 | ui-ux | S |
+| R20261224-27 | Do not drop text typed into a lookup without choosing a record | P3 | ui-ux | S |
+| R20261224-28 | Make the lookup field usable with a screen reader | P3 | ui-ux | S |
+| R20261224-29 | Refuse to save a validation rule with an unfinished condition | P3 | ui-ux | S |
+| R20261224-30 | Set page titles and move focus on navigation | P3 | ui-ux | S |
+| R20261224-31 | Restore the list search and page after Back | P3 | ui-ux | S |
+| R20261224-32 | Ask before changing who sees all records of an object | P3 | ui-ux | S |
+| R20261224-33 | Make the CRM start again after a reboot or crash | P3 | devops | S |
+| R20261224-35 | Make the default list order and quick search use an index | P3 | performance | M |
+| R20261224-36 | Load the record page in parallel and cache object descriptions | P3 | performance | M |
+| R20261224-37 | Keep unsaved work when the session ends | P3 | reliability | M |
+| R20261224-38 | Detect that a record changed since the user opened it | P3 | reliability | M |
+| R20261224-39 | Add a request log, a request id and a health endpoint | P3 | reliability | M |
+| R20261224-40 | Respect a pending approval when the CRM recalculates a draft invoice | P3 | functional | M |
+| R20261224-41 | Run validation rules and triggers when a credit note is issued | P3 | functional | M |
+| R20261224-42 | Connect an accepted quote with the stage of its opportunity | P3 | functional | M |
+| R20261224-43 | Stop adding deal amounts of different currencies together | P3 | architecture | M |
+| R20261224-44 | Turn `crm.field_blockers` and `crm.tg_before_delete` into registries | P3 | architecture | M |
+| R20261224-45 | Add a record-change outbox before building email or integrations | P3 | architecture | M |
+| R20261224-46 | Check API response shapes across server and client | P3 | architecture | M |
+| R20261224-47 | Add one automated end-to-end path and cover the untested critical pages | P3 | devops | M |
+| R20261224-48 | Stop replaying all migrations for every server test | P3 | devops | M |
+| R20261224-52 | Handle SIGTERM like Ctrl-C | P4 | reliability | S |
+| R20261224-53 | Log printer crashes instead of blaming the template | P4 | reliability | S |
+| R20261224-54 | Do not show an error after a payment was recorded | P4 | reliability | S |
+| R20261224-55 | Use the user date in lead conversion | P4 | functional | S |
+| R20261224-56 | Do something with the quote "Valid Until" date | P4 | functional | S |
+| R20261224-57 | Correct two statements in the docs that deny existing features | P4 | functional | S |
+| R20261224-58 | Use one format for money and dates | P4 | ui-ux | S |
+| R20261224-59 | Fix the contrast of the approvals counter in dark mode | P4 | ui-ux | S |
+| R20261224-60 | Decide price-step visibility by a code, not the English label | P4 | architecture | S |
+| R20261224-61 | Extend the shared condition fixture to operators and periods | P4 | architecture | S |
+| R20261224-62 | Pin the toolchain and enable the linter the client already assumes | P4 | devops | S |
+| R20261224-63 | Move the rollup concurrency check into `cargo test` | P4 | devops | S |
+| R20261224-64 | Check import and batch rows in sets rather than one query at a time | P4 | performance | M |
+| R20261224-65 | Give save and undelete one shared hook sequence | P4 | architecture | M |
+
+Duplicates skipped: none
+Existing items now resolved: none
