@@ -37,10 +37,13 @@ const QUANTITY_PLACES: u32 = 2;
 /// Знаков после точки у числа из формулы.
 const FORMULA_PLACES: i32 = 6;
 /// Правка этих полей строку, добавленную правилом, своей для человека не делает: место в квоте, а не условия.
-const PLACE_FIELDS: [&str; 7] =
-    ["quote_id", PARENT, COMPONENT, "subscription_id", "is_renewal", "sort_order", "pricebook_entry_id"];
+const PLACE_FIELDS: [&str; 8] =
+    ["quote_id", "quote_group_id", PARENT, COMPONENT, "subscription_id", "is_renewal", "sort_order", "pricebook_entry_id"];
 /// Поля компонента, которые следуют за бандлом.
 const FROM_BUNDLE: [&str; 4] = ["quantity", "term", "start_date", "end_date"];
+
+/// Чьи строки складывает правило о строке `t` ([`crate::quotes`] считает так же).
+const PERIOD: &str = "crm.line_period(t.quote_group_id::text, t.quote_id::text)";
 
 /// Строка квоты, какой её видят правила. Числа — текстом.
 #[derive(sqlx::FromRow)]
@@ -51,6 +54,7 @@ struct Line {
     class_id: Option<String>,
     parent_id: Option<String>,
     component_id: Option<String>,
+    group_id: Option<String>,
     /// Обязательный компонент: отдельно от бандла его не удалить.
     required: bool,
     is_bundle: bool,
@@ -435,7 +439,7 @@ impl Engine<'_> {
         Ok(sqlx::query_as(
             "SELECT l.id::text, l.product_id::text, p.name AS product, p.product_class_id::text AS class_id,
                     l.parent_line_id::text AS parent_id, l.bundle_component_id::text AS component_id,
-                    l.parent_line_id IS NOT NULL AND coalesce(c.is_required AND NOT c.is_deleted, false) AS required,
+                    l.quote_group_id::text AS group_id, l.parent_line_id IS NOT NULL AND coalesce(c.is_required AND NOT c.is_deleted, false) AS required,
                     EXISTS (SELECT 1 FROM crm.bundle_component b WHERE b.product_id = l.product_id AND NOT b.is_deleted) AS is_bundle,
                     l.subscription_id IS NOT NULL AS sold, l.quantity::text, l.component_quantity::text, l.attributes,
                     l.selling_model::text, l.billing_period::text
@@ -519,7 +523,7 @@ impl Engine<'_> {
         rules: &[usize],
     ) -> Result<Vec<(Option<String>, Vec<Option<String>>)>, ApiError> {
         let (owner, document) = match scope {
-            Scope::Line => (&self.line, "t.quote_id"),
+            Scope::Line => (&self.line, PERIOD),
             Scope::Quote => (&self.header, "t.id"),
         };
         let mut lines = Source::new(&self.line, &self.system).deep();
@@ -543,7 +547,8 @@ impl Engine<'_> {
             }
         }
         let mut binds = vec![self.quote.to_string()];
-        let mut tallies = Tallies::new("t.quote_id", "t.quote_id = $1");
+        // Правило о строке складывает строки её периода, правило о квоте — все.
+        let mut tallies = Tallies::new(if matches!(scope, Scope::Line) { PERIOD } else { "t.quote_id" }, "t.quote_id = $1");
         let mut parts = Vec::with_capacity(rules.len());
         for &index in rules {
             let rule = &self.rules[index];
@@ -1127,6 +1132,7 @@ impl Engine<'_> {
             let mut body = json!({ "quote_id": self.quote, "pricebook_entry_id": offer.entry });
             if anchor.is_empty() {
                 body["quantity"] = json!(amount.to_string());
+                body["quote_group_id"] = json!(first.and_then(|line| line.group_id.as_ref()));
                 for (field, value) in [("term", json!(offer.term)), ("start_date", json!(offer.start_date)), ("end_date", json!(offer.end_date))] {
                     if !value.is_null() {
                         body[field] = value;
@@ -1154,6 +1160,7 @@ impl Engine<'_> {
             add: Some(json!({
                 "product_id": product, "pricebook_entry_id": offer.entry, "quantity": (loudest.amount - if stuck.is_some() { have } else { present }).to_string(),
                 "parent": (!anchor.is_empty()).then_some(&anchor), COMPONENT: component,
+                "group": first.filter(|_| anchor.is_empty()).and_then(|line| line.group_id.as_ref()),
                 "term": offer.term, "start_date": offer.start_date, "end_date": offer.end_date,
             })),
             about: rule.names(About::Product(product)),

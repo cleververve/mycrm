@@ -50,7 +50,7 @@ description: Куда и как встраивать новую функцию m
   даты после любой правки выравнивает `crm.settle_bundles` (мимо триггеров) — оба из `Attempt::settle`, до `quotes::settle`.
   Место в бандле проверяет `crm.settle_component`, полноту состава — `crm.bundle_problem`. Копию или квоту из готовых строк
   пишут `bundles::save_tree` с `Expand::Nothing`: иначе состав добавится второй раз. Последняя версия `crm.tg_quote_line`,
-  `crm.product_attributes`, `crm.tg_before_delete` — в 0051, `crm.accept_quote` — в 0061. Удаление и возврат дерева ведёт корзина базы (`tg_quote_line_bin`).
+  `crm.product_attributes`, `crm.tg_before_delete` — в 0051, `crm.accept_quote` — в 0063. Удаление и возврат дерева ведёт корзина базы (`tg_quote_line_bin`).
 
 ## Права: обязательный минимум (подробно — `access.md` рядом)
 
@@ -198,7 +198,8 @@ description: Куда и как встраивать новую функцию m
 - Соседние строки квоты пересчитывает `Attempt::settle` после записи (`docs/price-rules.md`) — мимо триггеров, через
   `crm.save_line_prices`. Новое поле, от которого зависит цена, добавить в `Line` и `LINE_FIELDS` (`quotes.rs`); новый путь
   записи строк, минующий `Attempt`, обязан вызвать `quotes::settle` сам (так делает возврат из корзины).
-- Последние версии `save_line_prices`, `save_line_steps`, `settle_bundles`, `accept_quote`, `tg_quote_line_net`, `tg_quote_discount`,
+- Последние версии `save_line_prices`, `settle_bundles`, `accept_quote`, `tg_quote_line`, `tg_quote_accepted`, `tg_pricebook_entry_derived` —
+  миграция 0063; `save_line_steps`, `tg_quote_line_net`, `tg_quote_discount`,
   `tg_quote_line_problems`, `tg_pricebook_entry_model`, `contracted_price_of` — миграция 0061. Поле, которое считает сама цена, добавить в
   `OUTCOME` (`price_rules.rs`) и в такой же список клиента (`web/src/lib/priceRules.ts`): правило не читает свой результат.
 - Миграция, которая заполняет колонку объекта, — между `SET LOCAL crm.system_update = 'on'` и `'off'`: иначе на базе с записями

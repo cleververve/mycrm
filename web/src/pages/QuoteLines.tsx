@@ -4,11 +4,29 @@ import { Link, useBlocker, useParams } from 'react-router-dom';
 import { api, ApiError, type ObjectDescribe, type PriceStep, type QuoteCalculation, type RecordData, type RuleMessage } from '../api';
 import { AttributeInput } from '../components/AttributeInput';
 import { BundleOptions } from '../components/BundleOptions';
+import { CutInput } from '../components/CutInput';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
 import { attributeText, sameAttribute } from '../lib/attributes';
 import { describeFor } from '../lib/fields';
+import {
+  QUOTE_GROUP_OBJECT,
+  continued,
+  cutChanges,
+  cutDraft,
+  cutError,
+  groupChanges,
+  groupDrafts,
+  groupError,
+  isGroupEdited,
+  newGroup,
+  rebaseCut,
+  rebaseGroups,
+  withoutGroup,
+  type CutDraft,
+  type GroupDraft,
+} from '../lib/quoteGroups';
 import {
   QUOTE_LINE_OBJECT,
   QUOTE_OBJECT,
@@ -19,6 +37,7 @@ import {
   describeChange,
   draftError,
   entryFilter,
+  groupKeyOf,
   isEdited,
   isTemporary,
   isUncertain,
@@ -46,17 +65,27 @@ interface Loaded {
   answer: QuoteCalculation;
   drafts: LineDraft[];
   describe: ObjectDescribe;
+  groups: GroupDraft[];
+  cut: CutDraft;
+  quoteDescribe: ObjectDescribe;
+  /** `null` — группы роли закрыты. */
+  groupDescribe: ObjectDescribe | null;
 }
 
 async function load(id: string, signal?: AbortSignal): Promise<Loaded> {
-  const [quote, answer, describe] = await Promise.all([
+  const [quote, answer, describe, quoteDescribe, groupDescribe] = await Promise.all([
     api.getRecord(QUOTE_OBJECT, id, signal),
     api.quoteLines(id, signal),
     api.describe(QUOTE_LINE_OBJECT, signal),
+    api.describe(QUOTE_OBJECT, signal),
+    api.describe(QUOTE_GROUP_OBJECT, signal).catch((error: unknown) => {
+      if (error instanceof ApiError && error.status === 403) return null;
+      throw error;
+    }),
   ]);
   const entries = [...new Set(answer.lines.map((line) => String(line.pricebook_entry_id)))];
   const names = entries.length > 0 ? await api.names(entries, signal) : {};
-  return { quote, answer, describe, drafts: lineDrafts(answer, names) };
+  return { quote, answer, describe, quoteDescribe, groupDescribe, drafts: lineDrafts(answer, names), groups: groupDrafts(answer), cut: cutDraft(quote) };
 }
 
 /** Строки квоты: правка таблицей с мгновенной ценой (маршрут `/o/quote/:id/lines`). */
@@ -105,16 +134,21 @@ interface Preview {
   request: string;
   answer: QuoteCalculation | null;
   keys: string[];
+  groupKeys: string[];
   error: Error | null;
   /** Последний удачный ответ: при отказе на экране остаётся он — с полями строк, которых в базе ещё нет. */
-  shown: { answer: QuoteCalculation; keys: string[] } | null;
+  shown: { answer: QuoteCalculation; keys: string[]; groupKeys: string[] } | null;
 }
 
 const failure = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
 
 function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: (loaded: Loaded) => void }) {
-  const { quote, describe } = loaded;
+  const { quote, describe, quoteDescribe, groupDescribe } = loaded;
   const [drafts, setDrafts] = useState(loaded.drafts);
+  const [groups, setGroups] = useState(loaded.groups);
+  const [cut, setCut] = useState(loaded.cut);
+  /** Группа, в которую встанет добавляемый продукт. */
+  const [target, setTarget] = useState('');
   const [reprice, setReprice] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [explained, setExplained] = useState<string | null>(null);
@@ -144,21 +178,40 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const settable = (name: string) => fields.some((f) => f.name === name && !f.read_only);
   const rights = { place: canAdd && settable('parent_line_id') && settable('bundle_component_id'), quantity: settable('component_quantity') };
 
-  const request = useMemo(() => linesRequest(drafts, loaded.drafts, reprice), [drafts, loaded.drafts, reprice]);
+  const canGroup = open && canEdit && settable('quote_group_id');
+  const groupRights = groupDescribe?.permissions;
+  const groupSettable = (name: string) => groupDescribe?.fields.some((f) => f.name === name && !f.read_only) === true;
+  const canCut = open && quoteDescribe.permissions.edit && !waiting;
+  const cutFields = new Set(quoteDescribe.fields.filter((f) => canCut && !f.read_only).map((f) => f.name));
+  const groupCutFields = (group: GroupDraft) =>
+    new Set((groupDescribe?.fields ?? []).filter((f) => open && (group.id === null || groupRights?.edit === true) && !f.read_only).map((f) => f.name));
+
+  /** Запрос с этими строками: остальное — как на экране. */
+  const requestFor = (lines: LineDraft[]) =>
+    linesRequest(lines, loaded.drafts, reprice, {
+      quote: cutChanges(cut, loaded.cut),
+      groups: groups.filter((g) => isGroupEdited(g, loaded.groups)).map((g) => ({ key: g.key, id: g.id, values: groupChanges(g, loaded.groups.find((l) => l.key === g.key)) })),
+      removedGroups: loaded.groups.filter((l) => !groups.some((g) => g.key === l.key)).map((l) => l.key),
+    });
+  const request = useMemo(() => requestFor(drafts), [drafts, groups, cut, loaded, reprice]);
   const dirty = request !== null;
+  const wrongCut = Object.keys(cutChanges(cut, loaded.cut)).length > 0 ? cutError(cut) : null;
+  const wrongGroup = groups
+    .filter((group) => isGroupEdited(group, loaded.groups))
+    .map((group) => ({ key: group.key, message: groupError(group) })).find((g) => g.message !== null);
   const wrong = drafts
     .filter((draft) => isEdited(draft, loaded.drafts))
     .map((draft) => ({ key: draft.key, message: draftError(draft, readable('start_date'), readable('component_quantity')) })).find((d) => d.message !== null);
   // Негодную строку не посылаем: сервер отказал бы всей квоте словами базы.
-  const requestText = wrong ? 'null' : JSON.stringify(request);
+  const requestText = wrong || wrongGroup || wrongCut !== null ? 'null' : JSON.stringify(request);
   const settled = useDebounced(requestText, 300);
   // Отменённую правку могут тут же повторить слово в слово: тогда предпросмотр нужен заново.
   const due = settled === requestText ? settled : 'null';
 
   /** Что на экране к приходу ответа: пока он шёл, могли править дальше. */
-  const latest = useRef({ drafts, requestText, rights });
+  const latest = useRef({ drafts, requestText, rights, requestFor });
   useEffect(() => {
-    latest.current = { drafts, requestText, rights };
+    latest.current = { drafts, requestText, rights, requestFor };
   });
   const nextKey = () => {
     created.current += 1;
@@ -168,7 +221,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   // Каждая правка считается на сервере тем же кодом, что и сохранение.
   useEffect(() => {
     if (due === 'null') return;
-    const { body, keys } = JSON.parse(due) as NonNullable<typeof request>;
+    const { body, keys, groupKeys } = JSON.parse(due) as NonNullable<typeof request>;
     const controller = new AbortController();
     api.calculateQuote(id, { ...body, preview: true }, controller.signal).then(
       (answer) => {
@@ -176,17 +229,17 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         const now = latest.current;
         const adopted = adoptComponents(now.drafts, answer, keys, now.rights, nextKey);
         if (!adopted) {
-          setPreview({ request: due, answer, keys, error: null, shown: { answer, keys } });
+          setPreview({ request: due, answer, keys, groupKeys, error: null, shown: { answer, keys, groupKeys } });
           return;
         }
         // Тот же состав, только названный построчно: посчитанное верно и для него.
-        const same = now.requestText === due ? JSON.stringify(linesRequest(adopted.drafts, loaded.drafts, reprice)) : due;
+        const same = now.requestText === due ? JSON.stringify(now.requestFor(adopted.drafts)) : due;
         setDrafts(adopted.drafts);
-        setPreview({ request: same, answer: adopted.answer, keys: adopted.keys, error: null, shown: adopted });
+        setPreview({ request: same, answer: adopted.answer, keys: adopted.keys, groupKeys, error: null, shown: { ...adopted, groupKeys } });
       },
       (error: unknown) => {
         if (controller.signal.aborted) return;
-        setPreview((last) => ({ request: due, answer: null, keys, error: failure(error), shown: last?.shown ?? null }));
+        setPreview((last) => ({ request: due, answer: null, keys, groupKeys, error: failure(error), shown: last?.shown ?? null }));
       },
     );
     return () => controller.abort();
@@ -234,9 +287,14 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   }, [unnamed, answer]);
   const before = useMemo(() => new Map(loaded.answer.lines.map((line) => [line.id, line])), [loaded.answer]);
   const refused = dirty ? (current?.error ?? null) : null;
-  const error = wrong ? new Error(wrong.message ?? '') : refused;
+  const error = wrong || wrongGroup || wrongCut !== null ? new Error(wrong?.message ?? wrongGroup?.message ?? wrongCut ?? '') : refused;
   const temporary = refused !== null && isTemporary(refused);
   const errorKey = wrong ? wrong.key : error instanceof ApiError && error.line !== null ? current?.keys[error.line] : undefined;
+  const errorGroup = wrong ? undefined : wrongGroup ? wrongGroup.key : error instanceof ApiError && error.group !== null ? current?.groupKeys[error.group] : undefined;
+  const shownGroupKeys = dirty ? (preview?.shown?.groupKeys ?? []) : [];
+  const groupKeyIn = (id: unknown) => groupKeyOf(answer, shownGroupKeys, id);
+  /** Посчитанные группы по ключам экрана. */
+  const calculatedGroups = new Map((answer.groups ?? []).map((group) => [groupKeyIn(group.id), group]));
 
   const change = (key: string, patch: Partial<LineDraft>) => {
     setStatus('');
@@ -254,8 +312,35 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const add = (entryId: string, name: string) => {
     if (entryId === '' || saving) return;
     setStatus('');
-    const line = newLine(nextKey(), entryId, name);
+    const line = { ...newLine(nextKey(), entryId, name), groupKey: groups.some((g) => g.key === target) ? target : null };
     setDrafts((list) => [...list, line]);
+  };
+  const changeGroup = (key: string, patch: Partial<GroupDraft>) => {
+    setStatus('');
+    setGroups((list) => list.map((group) => (group.key === key ? { ...group, ...patch } : group)));
+  };
+  const addGroup = () => {
+    setStatus('');
+    const group = newGroup(nextKey(), groups);
+    nextFocus.current = `group-${group.key}-name`;
+    setGroups([...groups, group]);
+    setTarget(group.key);
+  };
+  const removeGroup = (group: GroupDraft) => {
+    setStatus('');
+    nextFocus.current = 'add-group';
+    setDrafts(withoutGroup(drafts, group.key));
+    setGroups(groups.filter((g) => g.key !== group.key));
+  };
+  const continueGroup = (group: GroupDraft) => {
+    setStatus('');
+    const next = continued(group, drafts, nextKey, (key) => calculated.get(key), (draft) => {
+      if (calculated.get(draft.key)?.selling_model !== 'One-time') return false;
+      return draft.parentKey === null || offerOf(draft.parentKey)?.components.find((c) => c.id === draft.componentId)?.is_required !== true;
+    });
+    nextFocus.current = `group-${next.group.key}-name`;
+    setDrafts([...drafts, ...next.lines]);
+    setGroups([...groups, next.group]);
   };
   /** Ключ строки на экране по её Id в ответе. */
   const keyOf = (line: string | null): string | undefined => {
@@ -267,8 +352,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     if (!asked || !name || !canAdd) return null;
     if (askedLine(asked, name, '', keyOf(asked.parent), rights) === null) return null;
     return () => {
-      const line = askedLine(asked, name, nextKey(), keyOf(asked.parent), rights);
-      if (!line) return;
+      const made = askedLine(asked, name, nextKey(), keyOf(asked.parent), rights);
+      if (!made) return;
+      const line = { ...made, groupKey: asked.group == null ? null : groupKeyIn(asked.group) };
       setStatus('');
       // Кнопки сейчас не станет.
       nextFocus.current = `remove-${line.key}`;
@@ -282,14 +368,22 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     if (nextFocus.current === null) return;
     document.getElementById(nextFocus.current)?.focus();
     nextFocus.current = null;
-  }, [drafts]);
+  }, [drafts, groups]);
   const adopt = (fresh: Loaded, message: string) => {
     setUncertain(false);
     onSaved(fresh);
     setDrafts(fresh.drafts);
+    setGroups(fresh.groups);
+    setCut(fresh.cut);
     setReprice(false);
     setPreview(null);
     setStatus(message);
+  };
+  const revert = () => {
+    setDrafts(loaded.drafts);
+    setGroups(loaded.groups);
+    setCut(loaded.cut);
+    setReprice(false);
   };
   const reset = async () => {
     if (uncertain) {
@@ -304,8 +398,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       }
       return;
     }
-    setDrafts(loaded.drafts);
-    setReprice(false);
+    revert();
     setPreview(null);
   };
 
@@ -321,15 +414,28 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       if (error instanceof ApiError && error.code === 'lines_changed') {
         try {
           const fresh = await load(id);
-          const next = rebase(drafts, loaded.drafts, fresh.drafts, uncertain, calculated);
-          const done = linesRequest(next.drafts, fresh.drafts, reprice) === null;
+          const grouped = rebaseGroups(groups, loaded.groups, fresh.groups, uncertain);
+          const alive = new Set(grouped.groups.map((group) => group.key));
+          /** Группа строки теперь: своя новая могла и сохраниться, чужую могли удалить. */
+          const regroup = (line: LineDraft): LineDraft => {
+            const groupKey = line.groupKey === null ? null : (grouped.saved.get(line.groupKey) ?? line.groupKey);
+            return { ...line, groupKey: groupKey !== null && alive.has(groupKey) ? groupKey : null };
+          };
+          const next = rebase(drafts.map(regroup), loaded.drafts, fresh.drafts, uncertain, calculated);
+          const nextCut = rebaseCut(cut, loaded.cut, fresh.cut);
+          const lost = [...next.lost, ...grouped.lost];
+          const done =
+            linesRequest(next.drafts, fresh.drafts, reprice) === null && Object.keys(cutChanges(nextCut, fresh.cut)).length === 0 &&
+            grouped.groups.length === fresh.groups.length && !grouped.groups.some((group) => isGroupEdited(group, fresh.groups));
           setUncertain(false);
           onSaved(fresh);
           setDrafts(next.drafts);
+          setGroups(grouped.groups);
+          setCut(nextCut);
           setPreview(null);
           setStatus(
-            next.lost.length > 0
-              ? `Deleted on the server together with your changes: ${next.lost.join(', ')}. Check the lines${done ? '' : ' and save the rest'}.`
+            lost.length > 0
+              ? `Deleted on the server together with your changes: ${lost.join(', ')}. Check the lines${done ? '' : ' and save the rest'}.`
               : !done
                 ? 'The lines have changed on the server. Your changes are still here: check them and save again.'
                 : uncertain
@@ -342,7 +448,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           error = failure(failed);
         }
       }
-      setPreview({ request: requestText, answer: current?.answer ?? null, keys: request.keys, error, shown: preview?.shown ?? null });
+      setPreview({ request: requestText, answer: current?.answer ?? null, keys: request.keys, groupKeys: request.groupKeys, error, shown: preview?.shown ?? null });
       setSaving(false);
       return;
     }
@@ -350,8 +456,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       adopt(await load(id), 'Saved');
     } catch (e) {
       // Сохранено, но не перечиталось: повторный Save добавил бы строки ещё раз.
-      setDrafts(loaded.drafts);
-      setReprice(false);
+      revert();
       setStatus(`Saved, but the page could not be refreshed: ${failure(e).message}. Reload it.`);
     } finally {
       setSaving(false);
@@ -405,6 +510,91 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     </tr>
   );
 
+  /** Почему скидка вышла не вся; о группах уже сказано у них. */
+  const groupTroubles = new Set((answer.groups ?? []).map((group) => group.discount_error));
+  const cutTroubles = String(answer.quote?.discount_error ?? '').split('\n').filter((trouble) => trouble !== '' && !groupTroubles.has(trouble));
+
+  /** Сколько дала скидка: «−100.00». */
+  const given = (record: RecordData | null | undefined) => (Number(record?.discount_given ?? 0) > 0 ? `−${money(record?.discount_given)}` : '');
+
+  /** Строки по группам: сначала те, что вне групп. */
+  const sections = [null, ...groups].map((group) => ({
+    group,
+    lines: drafts.filter((draft) => (group === null ? !groups.some((g) => g.key === draft.groupKey) : draft.groupKey === group.key)),
+    coming: (coming.get(null) ?? []).filter((line) => {
+      const key = groupKeyIn(line.quote_group_id);
+      return group === null ? !groups.some((g) => g.key === key) : key === group.key;
+    }),
+  }));
+
+  const groupRow = (group: GroupDraft, lines: LineDraft[]) => {
+    const shown = calculatedGroups.get(group.key);
+    const editable = groupCutFields(group);
+    const invalid = errorGroup === group.key;
+    const errorId = `error-group-${group.key}`;
+    const day = (name: 'start' | 'end', field: string, label: string) => (
+      <label>
+        {label}{' '}
+        <input
+          type="date"
+          aria-label={`${label}, ${group.name}`}
+          aria-invalid={invalid && error instanceof ApiError && error.field === field}
+          aria-describedby={invalid ? errorId : undefined}
+          disabled={!editable.has(field) || saving}
+          value={group[name]}
+          onChange={(e) => changeGroup(group.key, { [name]: e.target.value })}
+        />
+      </label>
+    );
+    // Удаляется вместе со строками: на них нужно своё право.
+    const removable = open && (group.id === null || groupRights?.delete === true) && (canRemove || lines.every((line) => line.id === null));
+    return (
+      <tr className={stale ? 'line-group stale' : 'line-group'}>
+        <th colSpan={columns - 2 - Number(showMargin)} scope="rowgroup">
+          <div className="group-fields">
+            <input
+              id={`group-${group.key}-name`}
+              type="text"
+              aria-label={`Name of the group ${group.name}`}
+              aria-invalid={invalid && (error instanceof ApiError ? error.field === 'name' : group.name.trim() === '')}
+              aria-describedby={invalid ? errorId : undefined}
+              maxLength={80}
+              disabled={!editable.has('name') || saving}
+              value={group.name}
+              onChange={(e) => changeGroup(group.key, { name: e.target.value })}
+            />
+            {groupDescribe?.fields.some((f) => f.name === 'start_date') && day('start', 'start_date', 'From')}
+            {groupDescribe?.fields.some((f) => f.name === 'end_date') && day('end', 'end_date', 'to')}
+            {groupDescribe?.fields.some((f) => f.name === 'discount_percent') && (
+              <CutInput title="Discount" label={`Discount of ${group.name}`} cut={group.cut} fields={editable} disabled={saving} onChange={(next) => changeGroup(group.key, { cut: next })} />
+            )}
+          </div>
+          {given(shown) !== '' && <div className="hint">Discount: {given(shown)}</div>}
+          {shown?.discount_error != null && <div className="warning">{String(shown.discount_error)}</div>}
+          {invalid && (
+            <div className="field-error" id={errorId} role="alert">
+              {error?.message}
+            </div>
+          )}
+          {group.start !== '' && group.end !== '' && canAdd && canGroup && groupRights?.create === true && groupSettable('start_date') && lines.length > 0 && (
+            <button type="button" className="link" disabled={saving || stale} aria-label={`Add the next period after ${group.name}`} onClick={() => continueGroup(group)}>
+              Add the next period
+            </button>
+          )}
+        </th>
+        <td className="number total">{shown?.total === undefined ? '' : money(shown.total ?? 0)}</td>
+        {showMargin && <td />}
+        <td className="row-actions">
+          {removable && (
+            <button type="button" disabled={saving} aria-label={lines.length > 0 ? `Remove ${group.name} with its lines` : `Remove ${group.name}`} onClick={() => removeGroup(group)}>
+              ×
+            </button>
+          )}
+        </td>
+      </tr>
+    );
+  };
+
   return (
     <div className="page quote-lines">
       <header className="page-header">
@@ -442,7 +632,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           </button>
         </div>
       )}
-      {errorKey === undefined && <ErrorBanner error={error} />}
+      {errorKey === undefined && errorGroup === undefined && <ErrorBanner error={error} />}
       {temporary && (
         <div>
           <button type="button" className="button" disabled={saving} onClick={() => setAttempt((n) => n + 1)}>
@@ -484,7 +674,14 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                 </td>
               </tr>
             )}
-            {drafts.map((draft) => {
+            {sections.map(({ group, lines, coming: comingHere }) => (
+              <Fragment key={group?.key ?? 'none'}>
+                {group ? groupRow(group, lines) : groups.length > 0 && lines.length + comingHere.length > 0 && (
+                  <tr className="line-group">
+                    <th colSpan={columns} scope="rowgroup">Not in a group</th>
+                  </tr>
+                )}
+                {lines.map((draft) => {
               const line = calculated.get(draft.key);
               const old = before.get(draft.key);
               const steps: PriceStep[] | undefined = line && answer.pricing[line.id];
@@ -499,8 +696,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               const parent = draft.parentKey === null ? undefined : byKey.get(draft.parentKey);
               const bundle = parent && calculated.get(parent.key);
               const component = parent && offerOf(parent.key)?.components.find((c) => c.id === draft.componentId);
-              // Даты компонента той же модели продажи — от бандла.
-              const follows = parent !== undefined && (line === undefined || line.selling_model === bundle?.selling_model);
+              // Даты компонента той же модели продажи — от бандла, строки периода — от него самого.
+              const dated = !draft.amendment && draft.groupKey !== null && Boolean(groups.find((g) => g.key === draft.groupKey)?.start);
+              const follows = dated || (parent !== undefined && (line === undefined || line.selling_model === bundle?.selling_model));
               const offer = offerOf(draft.key);
               let level = 0;
               for (let up = parent; up; up = up.parentKey === null ? undefined : byKey.get(up.parentKey)) level += 1;
@@ -556,6 +754,27 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                         <div className="warning">{draft.id === null ? 'A rule removes this line' : 'No longer in the quote: removed by a rule or by another user'}</div>
                       )}
                       {line && <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === line.id)} busy={saving || stale} onAdd={fulfil} />}
+                      {parent === undefined && groups.length > 0 && canGroup && (
+                        <div>
+                          <select
+                            aria-label={`Group, ${draft.entryName}`}
+                            disabled={saving || (draft.id === null ? !canAdd : !canEdit)}
+                            value={draft.groupKey ?? ''}
+                            onChange={(e) => {
+                              setStatus('');
+                              const groupKey = e.target.value || null;
+                              setDrafts((list) => inTreeOrder(list.map((l) => (l.key === draft.key ? { ...l, groupKey } : l))));
+                            }}
+                          >
+                            <option value="">Not in a group</option>
+                            {groups.map((g) => (
+                              <option key={g.key} value={g.key}>
+                                {g.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
                       {describeChange(line) !== '' && <div className="hint">{describeChange(line)}</div>}
                       {line && answer.withdrawn.includes(line.id) && <div className="hint">No longer sold at this price</div>}
                       {invalid && (
@@ -768,10 +987,29 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                   {(coming.get(draft.key) ?? []).map(comingRow)}
                 </Fragment>
               );
-            })}
-            {(coming.get(null) ?? []).map(comingRow)}
+                })}
+                {comingHere.map(comingRow)}
+              </Fragment>
+            ))}
           </tbody>
           <tfoot>
+            {quoteDescribe.fields.some((f) => f.name === 'discount_percent') && drafts.length + groups.length > 0 && (
+              <tr className={stale ? 'stale' : undefined}>
+                <th colSpan={columns - 2 - Number(showMargin)}>
+                  <div className="quote-cut">
+                    <CutInput title="Quote discount" label="Quote discount" cut={cut} fields={cutFields} disabled={saving} onChange={(next) => { setStatus(''); setCut(next); }} />
+                  </div>
+                  {cutTroubles.map((trouble) => (
+                    <div key={trouble} className="warning">
+                      {trouble}
+                    </div>
+                  ))}
+                </th>
+                <td className="number">{given(answer.quote)}</td>
+                {showMargin && <td />}
+                <td />
+              </tr>
+            )}
             <tr className={stale ? 'stale' : undefined}>
               <th colSpan={columns - 2 - Number(showMargin)}>Total</th>
               <td className="number total">{answer.quote?.total === undefined ? '' : money(answer.quote.total ?? 0, currency)}</td>
@@ -780,8 +1018,28 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
             </tr>
           </tfoot>
         </table>
+        {open && groupRights?.create === true && canGroup && (
+          <div>
+            <button type="button" id="add-group" disabled={saving} onClick={addGroup}>
+              Add a group
+            </button>
+          </div>
+        )}
         {canAdd && (
           <fieldset className="field add-line" disabled={saving}>
+            {groups.length > 0 && settable('quote_group_id') && (
+              <>
+                <label htmlFor="add-line-group">Add to the group</label>
+                <select id="add-line-group" value={groups.some((g) => g.key === target) ? target : ''} onChange={(e) => setTarget(e.target.value)}>
+                  <option value="">Not in a group</option>
+                  {groups.map((g) => (
+                    <option key={g.key} value={g.key}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
             <label htmlFor="add-line">Add a product</label>
             <LookupInput
               id="add-line"

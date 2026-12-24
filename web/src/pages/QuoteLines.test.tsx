@@ -47,13 +47,16 @@ const FIELDS = ['quantity', 'term', 'list_price', 'discount_percent', 'discount_
 
 const RIGHTS = { read: true, create: true, edit: true, delete: true };
 
+const CUT_FIELDS = ['discount_percent', 'discount_amount', 'target_total', 'discount_split'];
+
 function open(edit = true, rights = RIGHTS, quote: Partial<RecordData> = {}, fields = FIELDS) {
-  mocks.describe.mockResolvedValue({
-    name: 'quote_line',
-    label: 'Quote Line',
+  const own: Record<string, string[]> = { quote: CUT_FIELDS, quote_group: ['name', 'start_date', 'end_date', ...CUT_FIELDS] };
+  mocks.describe.mockImplementation(async (name: string) => ({
+    name,
+    label: name,
     permissions: rights,
-    fields: fields.map((name) => ({ name, read_only: false }) as FieldMeta),
-  });
+    fields: (own[name] ?? fields).map((field) => ({ name: field, read_only: false }) as FieldMeta),
+  }));
   mocks.getRecord.mockResolvedValue({ id: 'Q1', name: 'Q-1', pricebook_id: 'B1', _access: { read: true, edit, delete: edit, share: false }, ...quote });
   const router = createMemoryRouter(
     [
@@ -134,6 +137,53 @@ describe('quote lines', () => {
     open(true, RIGHTS, {}, [...FIELDS, 'margin']);
     await screen.findByLabelText('Quantity, Seat');
     expect(screen.queryByText('Margin')).toBeNull();
+  });
+
+  it('discounts the whole quote and tells what came of it', async () => {
+    const cut = answer([line('L1', 2, { unit_price: 900, total_price: 1800 })]);
+    cut.quote = { ...cut.quote!, discount_given: 200, discount_error: 'Only 200.00 of 300.00 could be given.' };
+    mocks.calculateQuote.mockResolvedValue(cut);
+    open();
+    fireEvent.change(await screen.findByLabelText('Quote discount: type'), { target: { value: 'discount_amount' } });
+    fireEvent.change(screen.getByLabelText('Quote discount'), { target: { value: '300' } });
+    expect(await screen.findByText('Only 200.00 of 300.00 could be given.')).toBeTruthy();
+    expect(screen.getByText('−200.00')).toBeTruthy();
+    expect(bodies()).toEqual([{ lines: [], delete: [], reprice: false, quote: { discount_amount: '300' }, preview: true }]);
+    fireEvent.change(screen.getByLabelText('Quote discount: how it is split'), { target: { value: 'Equally' } });
+    await waitFor(() => expect(bodies()[1]?.quote).toEqual({ discount_amount: '300', discount_split: 'Equally' }));
+    // Негодную скидку не посылают.
+    fireEvent.change(screen.getByLabelText('Quote discount'), { target: { value: 'x' } });
+    expect(await screen.findByText(/must be a number, zero or greater/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('groups lines and adds the next period', async () => {
+    const group = { id: 'G1', name: 'Year 1', start_date: '2027-01-01', end_date: '2027-12-31', total: 2000, last_modified_date: 'before' } as RecordData;
+    const first = line('L1', 2, { quote_group_id: 'G1', start_date: '2027-01-01', end_date: '2027-12-31', term: null });
+    const fee = line('L2', 1, { quote_group_id: 'G1', selling_model: 'One-time', billing_period: null });
+    mocks.quoteLines.mockResolvedValue({ ...answer([first, fee]), groups: [group] });
+    mocks.calculateQuote.mockResolvedValue({
+      ...answer([first, fee, line('L3', 2, { quote_group_id: 'G2' })], ['L3']), groups: [group, { ...group, id: 'G2', name: 'Year 2', total: 777, discount_error: 'Year 2: too much.' }], group_ids: ['G2'],
+    });
+    open(true, RIGHTS, {}, [...FIELDS, 'start_date', 'end_date', 'quote_group_id']);
+    // Даты строки задаёт группа.
+    await screen.findByLabelText('Name of the group Year 1');
+    expect(screen.queryByLabelText('First day, Seat')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Add the next period after Year 1' }));
+    expect((await screen.findByText('Year 2: too much.')).closest('tr')!.textContent).toContain('777.00');
+    // Разовое второй раз не продают.
+    expect(bodies()[0]!.groups).toEqual([{ key: 'new-1', name: 'Year 2', start_date: '2028-01-01', end_date: '2028-12-31' }]);
+    expect(bodies()[0]!.lines).toEqual([expect.objectContaining({ continues: 'L1', group: 'new-1', quantity: '2' })]);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Year 2 with its lines' }));
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Year 1 with its lines' }));
+    await waitFor(() => expect(bodies().at(-1)).toEqual({ lines: [], delete: ['L1', 'L2'], reprice: false, delete_groups: ['G1'], preview: true }));
+    // Отказ о группе — у неё.
+    cleanup();
+    mocks.calculateQuote.mockRejectedValue(new ApiError(400, 'validation_failed', 'no such name', 'name', [], null, 0));
+    open(true, RIGHTS, {}, [...FIELDS, 'quote_group_id']);
+    fireEvent.change(await screen.findByLabelText('Name of the group Year 1'), { target: { value: 'Berlin' } });
+    expect((await screen.findByText('no such name')).closest('tr')!.className).toContain('line-group');
   });
 
   it('asks before leaving with changes and is read-only without the right to edit', async () => {

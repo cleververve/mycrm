@@ -32,7 +32,7 @@ use crate::{AppState, begin_as};
 /// Процедур всего: условие каждой проверяется при расчёте.
 const MAX_PROCEDURES: i64 = 50;
 /// Шагов в процедуре.
-const MAX_STEPS: usize = 20;
+const MAX_STEPS: usize = 24;
 
 /// Процедура, готовая к расчёту.
 pub struct Procedure {
@@ -54,6 +54,10 @@ pub enum Action {
     /// Правила цены: номера в [`Active::rules`].
     Rules(HashSet<usize>),
     ManualDiscount,
+    /// Доля строки в скидке её группы и квоты.
+    QuoteDiscount,
+    /// Нижняя граница прайс-листа: цена не ниже неё, а кому и начальная цена ниже — не ниже начальной.
+    Floor,
     /// Изменение подписки: `added_only` — купленное остаётся по своей цене, по новой — только добавленное. Без шага и
     /// без отметки купленное отменяется, а новое количество считается заново.
     Amendment { added_only: bool },
@@ -80,6 +84,8 @@ enum Kind {
     Price,
     Rules,
     ManualDiscount,
+    QuoteDiscount,
+    Floor,
     Amendment,
     Term,
 }
@@ -161,6 +167,8 @@ pub(crate) async fn load(conn: &mut PgConnection, active: &mut Active, sets: &[O
                         .collect(),
                 ),
                 Kind::ManualDiscount => Action::ManualDiscount,
+                Kind::QuoteDiscount => Action::QuoteDiscount,
+                Kind::Floor => Action::Floor,
                 Kind::Amendment => Action::Amendment { added_only: step.mode == Some(AmendmentMode::AddedOnly) },
                 Kind::Term => Action::Term { whole: step.whole_periods.unwrap_or(false) },
             };
@@ -251,6 +259,8 @@ impl ProcedureBody {
         let count = self.steps.len();
         let mut sets = HashSet::new();
         let mut discounted = false;
+        let mut shared = false;
+        let mut floored = false;
         let mut amended = false;
         for (index, step) in self.steps.iter_mut().enumerate() {
             let wrong = |message: &str| Err(invalid(format!("step {}: {message}", index + 1), "steps"));
@@ -277,6 +287,10 @@ impl ProcedureBody {
             if amended && step.kind != Kind::Term {
                 return wrong("only the term may follow the amendment");
             }
+            // Скидку квоты делят по готовым ценам всех строк: после неё строка сама по себе цену уже не меняет.
+            if shared && matches!(step.kind, Kind::Price | Kind::Rules | Kind::ManualDiscount) {
+                return wrong("only the lowest price, the amendment and the term may follow the discount of the quote");
+            }
             match step.kind {
                 Kind::Price => {
                     let from = step.from.as_deref().unwrap_or_default();
@@ -296,6 +310,16 @@ impl ProcedureBody {
                 Kind::ManualDiscount => {
                     if std::mem::replace(&mut discounted, true) {
                         return wrong("the manual discount is already applied by another step");
+                    }
+                }
+                Kind::QuoteDiscount => {
+                    if std::mem::replace(&mut shared, true) {
+                        return wrong("the discount of the quote is already applied by another step");
+                    }
+                }
+                Kind::Floor => {
+                    if std::mem::replace(&mut floored, true) {
+                        return wrong("the lowest price is already applied by another step");
                     }
                 }
                 Kind::Amendment => amended = true,

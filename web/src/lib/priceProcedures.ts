@@ -5,12 +5,14 @@ import { conditionsKey } from './filters';
 
 export const NEW_PRICE_PROCEDURE = 'new';
 /** Шагов в процедуре не больше. */
-export const MAX_STEPS = 20;
+export const MAX_STEPS = 24;
 
 export const STEP_KINDS: { value: ProcedureStepKind; label: string }[] = [
   { value: 'price', label: 'Take the price' },
   { value: 'rules', label: 'Apply price rules' },
   { value: 'manual_discount', label: 'Apply the discount typed in the line' },
+  { value: 'quote_discount', label: 'Apply the discount of the quote and its groups' },
+  { value: 'floor', label: 'Stop at the lowest price' },
   { value: 'amendment', label: 'Settle a subscription change' },
   { value: 'term', label: 'Multiply by the term' },
 ];
@@ -127,6 +129,10 @@ export function describeStep(step: ProcedureStep): string {
         return step.set ? `Price rules of the set “${step.set}”` : 'Price rules';
       case 'manual_discount':
         return 'Manual discount';
+      case 'quote_discount':
+        return 'Discount of the quote and its groups';
+      case 'floor':
+        return 'Not below the lowest price';
       case 'amendment':
         return step.mode === 'added_only' ? 'Subscription change: new price for added units only' : 'Subscription change';
       case 'term':

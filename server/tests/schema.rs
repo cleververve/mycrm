@@ -368,6 +368,26 @@ async fn migration_0061_fills_tiers_and_keeps_records(db: PgPool) {
     assert!(filled);
 }
 
+/// 0063 ставит скидку квоты и нижнюю границу в каждую процедуру: перед изменением подписки и сроком, где они есть.
+#[sqlx::test(migrations = false)]
+async fn migration_0063_adds_steps_to_procedures(db: PgPool) {
+    migrate(&db, 1..=62).await;
+    run(&db, r#"INSERT INTO crm.price_procedure (label, position, steps) VALUES
+        ('Short', 1, '[{"kind": "price", "from": ["list"]}, {"kind": "manual_discount"}]'),
+        ('Full', 2, '[{"kind": "price", "from": ["list"]}, {"kind": "rules", "set": "A"}, {"kind": "amendment", "mode": "added_only"}, {"kind": "term"}]')"#).await;
+    migrate(&db, 63..=63).await;
+    let steps: Vec<(String, String)> = sqlx::query_as(
+        "SELECT label, (SELECT string_agg(s ->> 'kind', ' ' ORDER BY n) FROM jsonb_array_elements(steps) WITH ORDINALITY u (s, n))
+           FROM crm.price_procedure ORDER BY label",
+    ).fetch_all(&db).await.unwrap();
+    let steps: Vec<(&str, &str)> = steps.iter().map(|(label, steps)| (label.as_str(), steps.as_str())).collect();
+    assert_eq!(steps, [
+        ("Full", "price rules quote_discount floor amendment term"),
+        ("Short", "price manual_discount quote_discount floor"),
+        ("Standard", "price rules manual_discount quote_discount floor amendment term"),
+    ]);
+}
+
 /// Формула «On Sale» заведена миграцией (0042): её SQL — тот же, что собрал бы сервер.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn the_on_sale_formula_is_what_the_server_compiles(db: PgPool) {

@@ -410,6 +410,8 @@ export class ApiError extends Error {
     readonly errors: FieldError[] = [],
     /** Номер строки квоты в запросе расчёта, на которой он остановился. */
     readonly line: number | null = null,
+    /** То же у группы строк. */
+    readonly group: number | null = null,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -448,7 +450,7 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
   if (!response.ok) {
     const error = (
       payload as {
-        error?: { code?: string; message?: string; field?: string | null; errors?: FieldError[]; line?: number | null };
+        error?: { code?: string; message?: string; field?: string | null; errors?: FieldError[]; line?: number | null; group?: number | null };
       } | null
     )?.error;
     // 401 с этим кодом — сессии нет или она кончилась; неверный пароль приходит с другим кодом.
@@ -460,6 +462,7 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
       error?.field ?? null,
       Array.isArray(error?.errors) ? error.errors : [],
       error?.line ?? null,
+      error?.group ?? null,
     );
   }
   return payload as T;
@@ -574,6 +577,8 @@ export interface RuleMessage {
     pricebook_entry_id: string;
     quantity: string;
     parent: string | null;
+    /** Группа, в которую встанет строка. */
+    group?: string | null;
     bundle_component_id: string | null;
     /** Срок, с которым строку поставило бы само правило. */
     start_date?: string | null;
@@ -584,6 +589,10 @@ export interface RuleMessage {
 
 export interface QuoteCalculation {
   quote: RecordData | null;
+  /** Группы строк по порядку; нет поля или пусто — групп нет либо они закрыты. */
+  groups?: RecordData[];
+  /** Id групп в порядке `groups` запроса; только в ответе расчёта. */
+  group_ids?: string[];
   lines: RecordData[];
   /** Шаги цены по Id строки; пусто, если часть цен пользователю закрыта. */
   pricing: Record<string, PriceStep[]>;
@@ -607,10 +616,13 @@ export interface CalculateRequest {
   /** С `id` — правка строки, без него — новая. */
   lines?: Record<string, unknown>[];
   delete?: string[];
+  /** Группы строк: с `id` — правка, без него — новая, которую строки называют по `key`. */
+  groups?: Record<string, unknown>[];
+  delete_groups?: string[];
   /** Взять свежие цены прайс-листа для всех строк. */
   reprice?: boolean;
   preview?: boolean;
-  /** Строки, которые видел пользователь (`{Id: last_modified_date}`): изменились — отказ `lines_changed`. */
+  /** Строки и группы, которые видел пользователь (`{Id: last_modified_date}`): изменились — отказ `lines_changed`. */
   seen?: Record<string, string>;
 }
 
@@ -1444,7 +1456,7 @@ export interface ConfigRowsAnswer {
 
 /** Откуда процедура берёт исходную цену. */
 export type PriceSource = 'contracted' | 'list' | 'subscription' | 'first_purchase';
-export type ProcedureStepKind = 'price' | 'rules' | 'manual_discount' | 'amendment' | 'term';
+export type ProcedureStepKind = 'price' | 'rules' | 'manual_discount' | 'quote_discount' | 'floor' | 'amendment' | 'term';
 
 /** Шаг процедуры расчёта; настройка — только своего вида. */
 export interface ProcedureStep {

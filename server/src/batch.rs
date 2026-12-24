@@ -938,6 +938,8 @@ impl Attempt<'_, '_> {
     ) -> Result<HashMap<String, ApiError>, ApiError> {
         let header = obj.name == quotes::QUOTE_OBJECT;
         let line = obj.name == quotes::LINE_OBJECT;
+        // У новой группы строк ещё нет, у удалённой — уже.
+        let group = obj.name == quotes::GROUP_OBJECT && event == Event::Update;
         let mut bundled = bundles::Settled::default();
         if line {
             if event != Event::Delete {
@@ -973,7 +975,21 @@ impl Attempt<'_, '_> {
             }
         }
         let mut moved = Vec::new();
+        let mut regrouped: Vec<String> = Vec::new();
+        if group {
+            regrouped.extend(saved.iter().filter_map(|(item, id)| quote_of(obj, item, id)));
+            regrouped.sort();
+            regrouped.dedup();
+            // Даты строк периода — от группы.
+            bundled = bundles::settle(conn, &regrouped, &[]).await?;
+            regrouped.retain(|quote| !bundled.failed.contains(quote));
+            let refused = self.rule(conn, run, &regrouped, true, &[]).await?;
+            if !refused.is_empty() {
+                return Ok(refused.into_iter().chain(bundled.refused).collect());
+            }
+        }
         let mut touched: Vec<String> = match event {
+            _ if group => regrouped,
             Event::Update if header => {
                 let olds: Vec<&Value> = saved.iter().filter_map(|(item, _)| item.current.as_ref()).collect();
                 let changed = quotes::repriced_headers(conn, run, &olds).await?;
@@ -989,7 +1005,7 @@ impl Attempt<'_, '_> {
         touched.sort();
         touched.dedup();
         touched.retain(|quote| !bundled.failed.contains(quote));
-        let mut refused = quotes::settle(conn, run, &touched, &moved, header).await?;
+        let mut refused = quotes::settle(conn, run, &touched, &moved, header || group).await?;
         refused.extend(bundled.refused);
         if header && event != Event::Delete {
             let accepted: Vec<(&str, Option<&Value>)> = saved
@@ -1244,7 +1260,7 @@ impl Attempt<'_, '_> {
 fn quote_of(obj: &ObjectMeta, item: &Item, id: &str) -> Option<String> {
     match obj.name.as_str() {
         quotes::QUOTE_OBJECT => Some(id.to_string()),
-        quotes::LINE_OBJECT => {
+        quotes::LINE_OBJECT | quotes::GROUP_OBJECT => {
             let quote = item.current.as_ref().or(Some(&item.body))?.get("quote_id")?;
             quote.as_str().map(str::to_string)
         }

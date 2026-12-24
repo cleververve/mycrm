@@ -42,7 +42,7 @@ pub(crate) const MAX_ROW_ERRORS: usize = 20;
 /// Ссылок в пути к полю: `quote_id.account_id.region` — две.
 const MAX_LINKS: usize = 5;
 /// То, что расчёт сам и ставит: читай правило эти поля, каждый пересчёт давал бы новую цену.
-const OUTCOME: [(&str, &str); 16] = [
+const OUTCOME: [(&str, &str); 20] = [
     (LINE_OBJECT, "unit_price"),
     (LINE_OBJECT, "total_price"),
     // Их ставит база при записи строки: до неё там прошлый расчёт.
@@ -58,6 +58,10 @@ const OUTCOME: [(&str, &str); 16] = [
     ("quote", "average_discount"),
     ("quote", "margin"),
     ("quote", "margin_percent"),
+    ("quote", "discount_given"),
+    ("quote", "discount_error"),
+    ("quote_group", "discount_given"),
+    ("quote_group", "discount_error"),
     ("opportunity_product", "unit_price"),
     ("opportunity_product", "total_price"),
 ];

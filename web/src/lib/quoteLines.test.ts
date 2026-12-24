@@ -30,6 +30,7 @@ describe('quote lines', () => {
         reprice: false,
       },
       keys: ['L1', 'new-1'],
+      groupKeys: [],
     });
   });
 

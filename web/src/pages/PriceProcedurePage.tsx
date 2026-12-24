@@ -142,8 +142,8 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
   const add = () => {
     const step = stepDraft(nextKey.current, { kind: 'rules' });
     nextKey.current += 1;
-    // После изменения подписки может идти только срок: новый шаг встаёт перед ними.
-    const end = draft.steps.findIndex((item) => item.step.kind === 'amendment' || item.step.kind === 'term');
+    // После скидки квоты цену больше не меняют: новый шаг встаёт перед ней, а без неё — перед изменением подписки и сроком.
+    const end = draft.steps.findIndex((item) => ['quote_discount', 'amendment', 'term'].includes(item.step.kind));
     const at = end === -1 ? draft.steps.length : end;
     patch({ steps: [...draft.steps.slice(0, at), step, ...draft.steps.slice(at)] });
   };

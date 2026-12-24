@@ -39,12 +39,16 @@ export interface LineDraft {
   componentQuantity: string;
   /** Компоненты новой строки уже перечислены на экране: своих сервер не добавит. */
   listed: boolean;
+  /** Группа строки; компонент — всегда в группе своего бандла. */
+  groupKey: string | null;
+  /** Ключ строки прошлого периода, которую продолжает эта, новая. */
+  continues: string | null;
 }
 
 /** Виды строки, которая меняет купленную подписку; продление — уже новая. */
 const AMENDMENTS = new Set<unknown>(['No change', 'Increase', 'Decrease', 'New terms', 'Cancellation']);
 
-const text = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
+export const text = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
 
 export function lineDraft(line: RecordData, names: NameMap): LineDraft {
   const amount = text(line.discount_amount);
@@ -70,6 +74,8 @@ export function lineDraft(line: RecordData, names: NameMap): LineDraft {
     productId: text(line.product_id),
     componentQuantity: text(line.component_quantity),
     listed: false,
+    groupKey: text(line.quote_group_id) || null,
+    continues: null,
   };
 }
 
@@ -111,14 +117,16 @@ export function newLine(key: string, entryId: string, entryName: string): LineDr
     productId: '',
     componentQuantity: '',
     listed: false,
+    groupKey: null,
+    continues: null,
   };
 }
 
 /** Число, как его поймёт сервер: дробную часть вводят и через запятую. Пусто — значения нет. */
-const number = (value: string): string | null => value.trim().replace(',', '.') || null;
+export const number = (value: string): string | null => value.trim().replace(',', '.') || null;
 
 /** Больше двух знаков база округлила бы молча. */
-const DECIMAL = /^(\d+(\.\d{0,2})?|\.\d{1,2})$/;
+export const DECIMAL = /^(\d+(\.\d{0,2})?|\.\d{1,2})$/;
 
 /**
  * Что не так с набранным: такую строку серверу не посылают. `null` — всё в порядке. `startShown` — открыт ли
@@ -162,6 +170,7 @@ function values(draft: LineDraft): Values {
     end_date: draft.amendment || !byEnd ? null : draft.end || null,
     discount_percent: draft.discountKind === 'percent' ? discount : null,
     discount_amount: draft.discountKind === 'amount' ? discount : null,
+    ...(draft.parentKey === null ? { group: draft.groupKey } : {}),
   };
 }
 
@@ -192,12 +201,12 @@ export function isUncertain(error: Error): boolean {
   return !(error instanceof ApiError) || error.status >= 500;
 }
 
-/** Какие строки видел пользователь: по ним сервер узнаёт, что они с тех пор изменились. */
+/** Какие строки и группы видел пользователь: по ним сервер узнаёт, что они с тех пор изменились. */
 export function seenLines(answer: QuoteCalculation): Record<string, string> {
-  return Object.fromEntries(answer.lines.map((line) => [line.id, String(line.last_modified_date)]));
+  return Object.fromEntries([...answer.lines, ...(answer.groups ?? [])].map((line) => [line.id, String(line.last_modified_date)]));
 }
 
-const equal = (a: string, b: string): boolean => {
+export const equal = (a: string, b: string): boolean => {
   const [x, y] = [number(a), number(b)];
   return x === null || y === null ? x === y : Number(x) === Number(y);
 };
@@ -213,6 +222,7 @@ const sameTerm = (a: LineDraft, b: LineDraft): boolean =>
  */
 const sameLine = (added: LineDraft, saved: LineDraft): boolean =>
   added.entryId === saved.entryId &&
+  added.groupKey === saved.groupKey &&
   (added.parentKey === null
     ? saved.parentKey === null && equal(added.quantity, saved.quantity) && sameDates(added, saved)
     : added.componentId === saved.componentId && equal(added.componentQuantity, saved.componentQuantity)) &&
@@ -266,7 +276,7 @@ export function rebase(
     const attributes = rebaseAttributes(draft.attributes, old.attributes, line.attributes);
     return [
       {
-        ...line, entryId, entryName, quantity: mineOr('quantity'), componentQuantity: mineOr('componentQuantity'), start, term, end, termKind,
+        ...line, entryId, entryName, groupKey: draft.groupKey === old.groupKey ? line.groupKey : draft.groupKey, quantity: mineOr('quantity'), componentQuantity: mineOr('componentQuantity'), start, term, end, termKind,
         discount: discount.discount, discountKind: discount.discountKind, attributes,
       },
     ];
@@ -280,7 +290,8 @@ export function rebase(
     const at = appeared.findIndex((line) => line.parentKey === parentKey && (sameLine(draft, line) || sameLine(corrected(draft, calculated.get(draft.key)), line)));
     const [same] = at >= 0 ? appeared.splice(at, 1) : [];
     if (same) found.set(draft.key, same.key);
-    return same ? [] : [{ ...draft, parentKey }];
+    const continues = draft.continues === null ? null : (found.get(draft.continues) ?? draft.continues);
+    return same ? [] : [{ ...draft, parentKey, continues }];
   });
   const next = inTreeOrder([...kept, ...added]);
   const placed = new Set(next.map((line) => line.key));
@@ -290,12 +301,13 @@ export function rebase(
 
 // --- Бандлы (docs/bundles.md) ------------------------------------------------
 
-/** За бандлом — его компоненты, в прежнем порядке; компонент без бандла пропадает вместе с ним. */
+/** За бандлом — его компоненты, в прежнем порядке и в его группе; компонент без бандла пропадает вместе с ним. */
 export function inTreeOrder(drafts: readonly LineDraft[]): LineDraft[] {
   const children = new Map<string | null, LineDraft[]>();
   for (const draft of drafts) children.set(draft.parentKey, [...(children.get(draft.parentKey) ?? []), draft]);
-  const under = (key: string | null): LineDraft[] => (children.get(key) ?? []).flatMap((draft) => [draft, ...under(draft.key)]);
-  return under(null);
+  const under = (key: string, groupKey: string | null): LineDraft[] =>
+    (children.get(key) ?? []).flatMap((draft) => [draft.groupKey === groupKey ? draft : { ...draft, groupKey }, ...under(draft.key, groupKey)]);
+  return (children.get(null) ?? []).flatMap((draft) => [draft, ...under(draft.key, draft.groupKey)]);
 }
 
 /** Без строки и всего, что под ней. */
@@ -404,16 +416,31 @@ export interface LinesRequest {
   body: CalculateRequest;
   /** Ключи строк в порядке `body.lines`: по ним ответ и ошибка находят свою строку. */
   keys: string[];
+  /** То же у групп. */
+  groupKeys: string[];
 }
 
+/** Что ещё, кроме строк, посылают в том же запросе. */
+export interface Wider {
+  quote: Record<string, unknown>;
+  /** Изменённые и новые группы. */
+  groups: { key: string; id: string | null; values: Record<string, unknown> }[];
+  removedGroups: string[];
+}
+
+const NOTHING: Wider = { quote: {}, groups: [], removedGroups: [] };
+
 /** Запрос расчёта по правкам; `null` — менять нечего. */
-export function linesRequest(drafts: readonly LineDraft[], loaded: readonly LineDraft[], reprice: boolean): LinesRequest | null {
+export function linesRequest(drafts: readonly LineDraft[], loaded: readonly LineDraft[], reprice: boolean, wider: Wider = NOTHING): LinesRequest | null {
   const lines: Values[] = [];
   const keys: string[] = [];
   const before = new Map(loaded.map((line) => [line.key, line]));
   const parents = new Set(drafts.map((draft) => draft.parentKey));
+  const shown = new Set(drafts.map((draft) => draft.key));
+  const named = new Set([...parents, ...drafts.map((draft) => draft.continues)]);
   const place = (draft: LineDraft): Values => ({
-    ...(parents.has(draft.key) ? { key: draft.key } : {}),
+    ...(named.has(draft.key) ? { key: draft.key } : {}),
+    ...(draft.continues !== null && shown.has(draft.continues) ? { continues: draft.continues } : {}),
     // Обычный состав, который на экран не попал, сервер добавит к выбранному здесь.
     ...(draft.listed ? { defaults: false } : parents.has(draft.key) ? { defaults: true } : {}),
     ...(draft.parentKey === null ? {} : { parent: draft.parentKey, bundle_component_id: draft.componentId }),
@@ -425,8 +452,14 @@ export function linesRequest(drafts: readonly LineDraft[], loaded: readonly Line
     keys.push(draft.key);
   }
   const removed = loaded.filter((l) => !drafts.some((d) => d.key === l.key)).map((l) => l.key);
-  if (lines.length === 0 && removed.length === 0 && !reprice) return null;
-  return { body: { lines, delete: removed, reprice }, keys };
+  const { quote, groups, removedGroups } = wider;
+  const header = Object.keys(quote).length > 0;
+  if (lines.length === 0 && removed.length === 0 && !reprice && !header && groups.length === 0 && removedGroups.length === 0) return null;
+  const body: CalculateRequest = { lines, delete: removed, reprice };
+  if (header) body.quote = quote;
+  if (groups.length > 0) body.groups = groups.map(({ key, id, values }) => ({ ...(id === null ? { key } : { id }), ...values }));
+  if (removedGroups.length > 0) body.delete_groups = removedGroups;
+  return { body, keys, groupKeys: groups.map((group) => group.key) };
 }
 
 /** Сколько компонентов новых бандлов посчитано, но строками на экране не стало: по Id строки бандла. */
@@ -471,6 +504,12 @@ export function ruleLines(
     found.set(place, [...(found.get(place) ?? []), line]);
   }
   return found;
+}
+
+/** Ключ группы на экране по её Id в ответе: новую называет место в запросе. */
+export function groupKeyOf(answer: QuoteCalculation, groupKeys: readonly string[], id: unknown): string | null {
+  const at = (answer.group_ids ?? []).indexOf(text(id));
+  return groupKeys[at] ?? (text(id) || null);
 }
 
 /** Строка, которую просит правило; `null` — её место в бандле с экрана пропало или роль ставить туда не вправе. */

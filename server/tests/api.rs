@@ -21228,3 +21228,279 @@ async fn a_renewal_covers_software_bought_apart(db: PgPool) {
     sqlx::query("UPDATE crm.subscription_base SET sources = sources || $2 WHERE subscription_id = $1").bind(&base[0].0).bind(&ids[..1]).execute(&db).await.unwrap();
     assert_eq!(read(&[&base[0].0], "renew").await.0, "Renewal: 1.0 x 4000.0 = 4000.0");
 }
+
+// ---------------------------------------------------------------------------
+// Скидка квоты, нижняя граница, группы (MC-38, docs/quote-discounts.md, docs/quote-groups.md)
+// ---------------------------------------------------------------------------
+
+/// Итог квоты, сколько вышло скидки и что с ней не так.
+fn outcome(answer: &Value) -> (f64, Option<f64>, String) {
+    let quote = &answer["quote"];
+    (quote["total"].as_f64().unwrap(), quote["discount_given"].as_f64(), quote["discount_error"].as_str().unwrap_or_default().to_string())
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_quote_discount_is_split_between_lines(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let header = |quote: Value| json!({ "quote": quote });
+    // Скидка на пустую квоту — не ошибка: строки ещё добавят.
+    let empty = calculated(&u, &quote, header(json!({ "discount_amount": 100 }))).await;
+    assert_eq!(outcome(&empty), (0.0, None, String::new()));
+    let lines = json!([{ "pricebook_entry_id": s.seat, "quantity": 3, "term": 1 }, { "pricebook_entry_id": s.setup, "quantity": 1 }, { "pricebook_entry_id": s.setup, "quantity": 7 }]);
+    let made = calculated(&u, &quote, json!({ "lines": lines })).await;
+    assert_eq!(outcome(&made), (3300.0, Some(100.0), String::new()));
+    // Сумма делится по ценам строк, копейка от деления — у самой большой.
+    let totals = |answer: &Value| answer["lines"].as_array().unwrap().iter().map(|l| l["total_price"].as_f64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(totals(&made), [2911.76, 48.53, 339.71]);
+    let first = made["lines"][0]["id"].as_str().unwrap().to_string();
+    let steps = made["pricing"][&first].as_array().unwrap();
+    assert_eq!((steps.len(), &steps[1]["label"]), (2, &json!("Quote discount")));
+    assert_eq!(deal_amount(&u, &s.deal).await, 3300.0);
+
+    // Процент, итог, поровну; предпросмотр считает то же.
+    let percent = calculated(&u, &quote, header(json!({ "discount_amount": null, "discount_percent": 10 }))).await;
+    assert_eq!((outcome(&percent), totals(&percent)), ((3060.0, Some(340.0), String::new()), vec![2700.0, 45.0, 315.0]));
+    let target = json!({ "discount_percent": null, "target_total": 3000.01 });
+    let shown = calculated(&u, &quote, json!({ "quote": target, "preview": true })).await;
+    let target = calculated(&u, &quote, header(target)).await;
+    assert_eq!(outcome(&target), (3000.01, Some(399.99), String::new()));
+    assert_eq!(totals(&shown), totals(&target));
+    // Поровну: дешёвая строка отдаёт всё, что может, остальное — другие.
+    let equal = calculated(&u, &quote, header(json!({ "target_total": null, "discount_amount": 300, "discount_split": "Equally" }))).await;
+    assert_eq!((outcome(&equal), totals(&equal)), ((3100.0, Some(300.0), String::new()), vec![2875.0, 0.0, 225.0]));
+    // Правка строки — скидка та же, доли другие.
+    let edited = calculated(&u, &quote, json!({ "lines": [{ "id": first, "quantity": 1, "discount_percent": 50 }] })).await;
+    assert_eq!(outcome(&edited), (600.0, Some(300.0), String::new()));
+
+    // Больше, чем стоит квота; итог больше нынешнего: цен скидка не поднимает.
+    let (total, given, error) = outcome(&calculated(&u, &quote, header(json!({ "discount_amount": 5000 }))).await);
+    assert_eq!((total, given), (0.0, Some(900.0)));
+    assert!(error.contains("only 900.00 of 5000.00"), "{error}");
+    u.refused("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Sent" })), "validation_failed").await;
+    let (total, given, error) = outcome(&calculated(&u, &quote, header(json!({ "discount_amount": null, "target_total": 1000 }))).await);
+    assert_eq!((total, given), (900.0, Some(0.0)));
+    assert!(error.contains("less than the target of 1000.00"), "{error}");
+
+    // Две сразу, отрицательная; с отправленной квотой скидку не меняют.
+    let record = format!("records/quote/{quote}");
+    u.refused("root", "PATCH", &record, Some(json!({ "discount_percent": 5 })), "validation_failed").await;
+    u.refused("root", "PATCH", &record, Some(json!({ "target_total": -1 })), "validation_failed").await;
+    u.ok("root", "PATCH", &record, Some(json!({ "target_total": 500 }))).await;
+    u.ok("root", "PATCH", &record, Some(json!({ "status": "Sent" }))).await;
+    u.refused("root", "PATCH", &record, Some(json!({ "target_total": 400 })), "validation_failed").await;
+    // Копия — с той же скидкой и ценами.
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let copied = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+    assert_eq!(outcome(&copied), (500.0, Some(400.0), String::new()));
+    assert_eq!(outcome(&calculated(&u, &copy, header(json!({ "target_total": null }))).await), (900.0, None, String::new()));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_price_stops_at_its_floor(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let entry = format!("records/pricebook_entry/{}", s.seat);
+    u.refused("root", "PATCH", &entry, Some(json!({ "floor_price": 1001 })), "validation_failed").await;
+    u.ok("root", "PATCH", &entry, Some(json!({ "floor_price": 900 }))).await;
+    let wrong = json!({ "derived_percent": 10, "unit_price": 0, "floor_price": 1, "pricebook_id": u.ok("root", "GET", &entry, None).await["pricebook_id"], "product_id": product_of(&u, &s.setup).await });
+    u.refused("root", "POST", "records/pricebook_entry", Some(wrong), "validation_failed").await;
+
+    let quote = new_quote(&u, &s.deal, true).await;
+    let made = calculated(&u, &quote, json!({ "lines": [{ "pricebook_entry_id": s.seat, "quantity": 2, "term": 1, "discount_percent": 50 }, { "pricebook_entry_id": s.setup, "quantity": 10 }] })).await;
+    assert_eq!(prices(&made), ["2.0 x 900.0 = 1800.0", "10.0 x 50.0 = 500.0"]);
+    let seat = made["lines"][0]["id"].as_str().unwrap();
+    assert_eq!(made["pricing"][seat].as_array().unwrap().last().unwrap(), &json!({ "label": "Lowest price", "before": "500", "after": "900" }));
+    // Скидку квоты берут те, кому есть куда опускаться.
+    let cut = calculated(&u, &quote, json!({ "quote": { "discount_amount": 200 } })).await;
+    assert_eq!((prices(&cut), outcome(&cut)), (vec!["2.0 x 900.0 = 1800.0".to_string(), "10.0 x 30.0 = 300.0".to_string()], (2100.0, Some(200.0), String::new())));
+    let (total, given, error) = outcome(&calculated(&u, &quote, json!({ "quote": { "discount_amount": 600 } })).await);
+    assert_eq!((total, given), (1800.0, Some(500.0)));
+    assert!(error.contains("lowest prices"), "{error}");
+    // Граница прайс-листа сменилась — у строки прежняя, пока не обновят цены.
+    u.ok("root", "PATCH", &entry, Some(json!({ "floor_price": 100 }))).await;
+    let kept = calculated(&u, &quote, json!({ "quote": { "discount_amount": null }, "lines": [{ "id": seat, "description": "x" }] })).await;
+    assert_eq!(priced(&kept["lines"][0]), "2.0 x 900.0 = 1800.0");
+    assert_eq!(priced(&calculated(&u, &quote, json!({ "reprice": true })).await["lines"][0]), "2.0 x 500.0 = 1000.0");
+
+    // С клиентом договорились ниже границы: это его цена, но не ниже неё.
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.ok("root", "PATCH", &entry, Some(json!({ "floor_price": 900 }))).await;
+    let agreed = json!({ "account_id": account, "product_id": product_of(&u, &s.seat).await, "selling_model": "Term", "billing_period": "Year", "currency": "EUR", "unit_price": 700 });
+    u.create("root", "contracted_price", agreed).await;
+    let own = u.create("root", "quote", json!({ "opportunity_id": s.deal, "account_id": account })).await;
+    let made = calculated(&u, &own, json!({ "lines": [{ "pricebook_entry_id": s.seat, "quantity": 1, "term": 1, "discount_percent": 10 }], "quote": { "discount_percent": 10 } })).await;
+    assert_eq!(prices(&made), ["1.0 x 700.0 = 700.0"]);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn quote_lines_are_grouped(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let seats = |group: &str, quantity: i32| json!({ "pricebook_entry_id": s.seat, "quantity": quantity, "term": 1, "group": group });
+    let made = calculated(&u, &quote, json!({
+        "groups": [{ "key": "hq", "name": "Berlin", "discount_percent": 10 }, { "key": "y1", "name": "Year 1", "start_date": "2027-01-01", "end_date": "2028-12-31" }],
+        "lines": [seats("hq", 1), seats("y1", 2), { "pricebook_entry_id": s.setup, "quantity": 1, "group": "y1" }, { "pricebook_entry_id": s.setup, "quantity": 2 }],
+        "quote": { "discount_percent": 50 },
+    })).await;
+    // Скидка группы, затем — квоты; даты строк на срок — от группы, у разовой их нет.
+    assert_eq!(prices(&made), ["1.0 x 450.0 = 450.0", "2.0 x 500.0 = 2000.0", "1.0 x 25.0 = 25.0", "2.0 x 25.0 = 50.0"]);
+    let groups = made["groups"].as_array().unwrap();
+    assert_eq!(groups.iter().map(|g| (g["name"].as_str().unwrap(), g["total"].as_f64().unwrap(), g["discount_given"].as_f64())).collect::<Vec<_>>(),
+        [("Berlin", 450.0, Some(100.0)), ("Year 1", 2025.0, None)]);
+    assert_eq!((&made["group_ids"][0], &made["keys"]["y1"]), (&groups[0]["id"], &groups[1]["id"]));
+    let dates = |line: &Value| [line["start_date"].clone(), line["end_date"].clone(), line["term"].clone()];
+    assert_eq!(dates(&made["lines"][1]), [json!("2027-01-01"), json!("2028-12-31"), Value::Null]);
+    assert_eq!((dates(&made["lines"][0])[2].clone(), dates(&made["lines"][2])), (json!(1), [Value::Null, Value::Null, Value::Null]));
+
+    // Сменились даты группы — сменились суммы её строк, и мимо редактора тоже.
+    let (hq, y1) = (format!("records/quote_group/{}", groups[0]["id"].as_str().unwrap()), groups[1]["id"].as_str().unwrap().to_string());
+    u.ok("root", "PATCH", &format!("records/quote_group/{y1}"), Some(json!({ "end_date": "2027-12-31", "discount_amount": 41 }))).await;
+    let read = u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await;
+    assert_eq!((&read["groups"][1]["total"], &read["groups"][1]["discount_given"], &read["quote"]["total"]), (&json!(1004.5), &json!(41.0), &json!(1504.5)));
+    u.refused("root", "PATCH", &format!("records/quote_group/{y1}"), Some(json!({ "end_date": "2026-12-31" })), "validation_failed").await;
+    u.refused("root", "DELETE", &hq, None, "validation_failed").await;
+    // Чего не дала группа, видно и по квоте: отправить её нельзя.
+    let short = calculated(&u, &quote, json!({ "groups": [{ "id": y1, "discount_amount": null, "target_total": 99999 }] })).await;
+    let trouble = short["groups"][1]["discount_error"].as_str().unwrap();
+    assert!(trouble.starts_with("Year 1: ") && short["quote"]["discount_error"] == json!(trouble), "{trouble}");
+    u.refused("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Sent" })), "validation_failed").await;
+    calculated(&u, &quote, json!({ "groups": [{ "id": y1, "target_total": null }] })).await;
+    // Строка вышла из группы: её скидки больше нет.
+    let line = made["lines"][0]["id"].clone();
+    let moved = calculated(&u, &quote, json!({ "lines": [{ "id": line, "group": null }], "delete_groups": [groups[0]["id"]] })).await;
+    assert_eq!((priced(&moved["lines"][0]), moved["groups"].as_array().unwrap().len()), ("1.0 x 500.0 = 500.0".to_string(), 1));
+    let back = calculated(&u, &quote, json!({ "lines": [{ "id": line, "group": y1 }] })).await;
+    assert_eq!(dates(&back["lines"][0])[..2], [json!("2027-01-01"), json!("2027-12-31")]);
+
+    // Чужая группа, неизвестное имя, строки и группы успели измениться.
+    let other = new_quote(&u, &s.deal, false).await;
+    let path = format!("quotes/{other}/calculate");
+    u.refused("root", "POST", &path, Some(json!({ "lines": [seats(&y1, 1)] })), "validation_failed").await;
+    u.refused("root", "POST", &path, Some(json!({ "groups": [{ "id": y1, "name": "X" }] })), "not_found").await;
+    let wrong = json!({ "groups": [{ "name": "A" }, { "name": "B", "start_date": "2027-02-01", "end_date": "2027-01-01" }] });
+    let (_, body) = u.call("root", "POST", &path, Some(wrong)).await;
+    assert_eq!((&body["error"]["group"], &body["error"]["field"]), (&json!(1), &json!("end_date")));
+    calculated(&u, &other, json!({ "groups": [{ "name": "A" }], "seen": {} })).await;
+    u.refused("root", "POST", &path, Some(json!({ "groups": [{ "name": "A" }], "seen": {} })), "lines_changed").await;
+
+    // Копия — с группами; корзина уносит и возвращает квоту вместе с ними.
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let copied = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+    assert_eq!((prices(&copied), &copied["quote"]["total"]), (prices(&back), &back["quote"]["total"]));
+    assert_eq!((&copied["groups"][0]["total"], copied["groups"][0]["id"] == json!(y1)), (&back["groups"][0]["total"], false));
+    assert_eq!(copied["lines"][0]["quote_group_id"], copied["groups"][0]["id"]);
+    u.ok("root", "DELETE", &format!("records/quote/{copy}"), None).await;
+    u.ok("root", "POST", &format!("records/quote/{copy}/undelete"), None).await;
+    let restored = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+    assert_eq!((prices(&restored), &restored["groups"]), (prices(&copied), &copied["groups"]));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_ramp_makes_a_chain_of_subscriptions(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let class = software(&u, &s).await;
+    let support = priced_as(&u, &s, "Support", support(&class)).await;
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    // Скидка за количество смотрит на один период, а не на все сразу.
+    add_price_rule(&u, "Volume", json!({
+        "value": { "kind": "table", "scope": "matching" }, "rows": [{ "from": 0, "value": 0 }, { "from": 25, "value": "50" }],
+    })).await;
+    let quote = u.create("root", "quote", json!({ "opportunity_id": s.deal, "account_id": account, "is_primary": true })).await;
+    let line = |entry: &str, key: &str, group: &str, quantity: i32, continues: Option<&str>| {
+        json!({ "pricebook_entry_id": entry, "key": key, "group": group, "quantity": quantity, "continues": continues })
+    };
+    let made = calculated(&u, &quote, json!({
+        "groups": [{ "key": "1", "name": "Year 1", "start_date": "2027-01-01", "end_date": "2027-12-31" },
+                   { "key": "2", "name": "Year 2", "start_date": "2028-01-01", "end_date": "2028-12-31", "discount_percent": 10 }],
+        "lines": [line(&s.seat, "b", "2", 20, Some("a")), line(&s.seat, "a", "1", 10, None), line(&support, "c", "1", 1, None), line(&support, "d", "2", 1, Some("c"))],
+    })).await;
+    // Поддержка — от мест своего года.
+    assert_eq!(prices(&made), ["20.0 x 900.0 = 18000.0", "10.0 x 1000.0 = 10000.0", "1.0 x 2000.0 = 2000.0", "1.0 x 3600.0 = 3600.0"]);
+    let done = accept_with(&u, &quote, json!([])).await;
+    let ids = bought_as(&u, &done).await;
+    let chain: Vec<(String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT id::text, renewed_from_id::text, start_date::text, unit_price::text FROM crm.subscription ORDER BY quote_line_id",
+    ).fetch_all(&db).await.unwrap();
+    let of = |n: usize| chain.iter().find(|row| row.0 == ids[n]).unwrap().clone();
+    assert_eq!((of(0).1, of(1).1, of(3).1), (Some(ids[1].clone()), None, Some(ids[2].clone())));
+    assert_eq!((of(0).2.as_str(), of(1).2.as_str()), ("2028-01-01", "2027-01-01"));
+
+    // Второй год — уже со скидкой, и поддержка помнит его таким: докупать нечего.
+    let (change, lines) = quote_from(&u, &s.deal, &[&ids[0], &ids[3]], "change", "2028-01-01").await;
+    let read = u.ok("root", "GET", &format!("quotes/{change}/lines"), None).await;
+    assert_eq!(told(&read, &lines[1]), "No change: 1.0 x 3600.0 = 0.0");
+    // Первый год продлевать незачем: он продолжен.
+    let (renewal, _) = quote_from(&u, &s.deal, &[&ids[1]], "renew", "").await;
+    u.refused("root", "POST", &format!("quotes/{renewal}/calculate"), Some(json!({ "quote": { "status": "Accepted" } })), "subscription_changed").await;
+    // С принятой квотой ни скидку, ни группу не меняют.
+    let group = made["groups"][0]["id"].as_str().unwrap();
+    u.refused("root", "PATCH", &format!("records/quote_group/{group}"), Some(json!({ "discount_percent": 5 })), "quote_accepted").await;
+    u.refused("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "discount_percent": 5 })), "quote_accepted").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_procedure_places_the_quote_discount(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let standard = u.ok("root", "GET", "price-procedures", None).await["procedures"][0]["steps"].clone();
+    let kinds: Vec<&str> = standard.as_array().unwrap().iter().map(|s| s["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["price", "rules", "manual_discount", "quote_discount", "floor", "amendment", "term"]);
+    let procedure = |steps: Value| json!({ "label": "Own", "active": true, "steps": steps });
+    let price = json!({ "kind": "price", "from": ["list"] });
+    for wrong in [json!([price, { "kind": "quote_discount" }, { "kind": "rules" }]), json!([price, { "kind": "floor" }, { "kind": "floor" }]), json!([price, { "kind": "quote_discount" }, { "kind": "quote_discount" }])] {
+        u.refused("root", "POST", "price-procedures", Some(procedure(wrong)), "validation_failed").await;
+    }
+    // Разовое в скидке не участвует.
+    let only = json!({ "conditions": [{ "field": "selling_model", "op": "eq", "value": "Term" }] });
+    u.ok("root", "POST", "price-procedures", Some(procedure(json!([price, { "kind": "quote_discount", "condition": only }, { "kind": "term" }])))).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let lines = json!([{ "pricebook_entry_id": s.seat, "quantity": 1, "term": 2 }, { "pricebook_entry_id": s.setup, "quantity": 1 }]);
+    let made = calculated(&u, &quote, json!({ "lines": lines, "quote": { "target_total": 1050 } })).await;
+    assert_eq!((prices(&made), outcome(&made)), (vec!["1.0 x 500.0 = 1000.0".to_string(), "1.0 x 50.0 = 50.0".to_string()], (1050.0, Some(1000.0), String::new())));
+    let (total, _, error) = outcome(&calculated(&u, &quote, json!({ "delete": [made["lines"][0]["id"]], "quote": { "target_total": 10 } })).await);
+    assert!(total == 50.0 && error.contains("no line here takes a discount"), "{error}");
+}
+
+/// Группы и скидки закрыты — квота считается с ними так же, а в ответе их нет; отправленной квоте групп не перекроить.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn quote_groups_follow_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let s = shop(&u).await;
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.setup), Some(json!({ "floor_price": 45 }))).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let made = calculated(&u, &quote, json!({
+        "groups": [{ "key": "a", "name": "Berlin", "discount_percent": 10 }], "quote": { "discount_amount": 100 },
+        "lines": [{ "pricebook_entry_id": s.seat, "quantity": 1, "group": "a" }, { "pricebook_entry_id": s.setup, "quantity": 2, "discount_percent": 50 }],
+    })).await;
+    assert_eq!((&made["quote"]["total"], &made["quote"]["discount_given"]), (&json!(890.0), &json!(100.0)));
+    let all = json!({ "read": true, "create": true, "edit": true, "delete": true, "view_all": true });
+    let rights = json!({ "opportunity": all, "quote": all, "quote_line": all, "product": { "read": true }, "pricebook": { "read": true, "view_all": true }, "pricebook_entry": { "read": true } });
+    let role = u.give_role("dana", "Clerk", rights).await;
+    let path = format!("quotes/{quote}/lines");
+    set_fields(&u, &role, "quote", json!({ "discount_amount": "none", "discount_given": "none", "discount_error": "none" })).await;
+    set_fields(&u, &role, "quote_line", json!({ "floor_price": "none" })).await;
+    let seen = u.ok("dana", "GET", &path, None).await;
+    assert_eq!(seen["groups"], json!([]));
+    assert!(seen["quote"].get("discount_amount").is_none() && seen["quote"].get("discount_given").is_none(), "{}", seen["quote"]);
+    // Шаг границы виден только вместе с самой границей.
+    let floored = made["lines"][1]["id"].as_str().unwrap();
+    assert!(made["pricing"][floored].is_array() && seen["pricing"].get(floored).is_none(), "{}", seen["pricing"]);
+    u.refused("dana", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "groups": [{ "name": "X" }] })), "forbidden").await;
+    // Чего не видно, то в `seen` и не требуется, а в цене остаётся.
+    let known: serde_json::Map<String, Value> =
+        seen["lines"].as_array().unwrap().iter().map(|l| (l["id"].as_str().unwrap().to_string(), l["last_modified_date"].clone())).collect();
+    let edit = json!({ "lines": [{ "id": made["lines"][0]["id"], "quantity": 2 }], "seen": known });
+    assert_eq!(u.ok("dana", "POST", &format!("quotes/{quote}/calculate"), Some(edit)).await["quote"]["total"], json!(1790.0));
+    // Копию составляет сервер, и группы в ней есть.
+    let copy = u.ok("dana", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    let copied = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+    assert_eq!((&copied["quote"]["total"], &copied["groups"][0]["discount_percent"]), (&json!(1790.0), &json!(10.0)));
+
+    calculated(&u, &quote, json!({ "quote": { "status": "Sent" } })).await;
+    let group = format!("records/quote_group/{}", made["groups"][0]["id"].as_str().unwrap());
+    u.refused("root", "PATCH", &group, Some(json!({ "discount_percent": 20 })), "validation_failed").await;
+}

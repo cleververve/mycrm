@@ -2321,6 +2321,33 @@ fieldset.events > label {
   margin-left: auto;
 }
 
+.quote-lines .line-group th {
+  text-align: left;
+  font-weight: 600;
+  padding-top: 16px;
+}
+
+.quote-lines :is(.group-fields, .cut) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  font-weight: 400;
+}
+
+.quote-lines .cut {
+  gap: 6px;
+}
+
+.quote-lines .cut input {
+  width: 7em;
+}
+
+.quote-lines .group-fields > input {
+  width: 14em;
+  font-weight: 600;
+}
+
 .quote-lines td .bundle-options input:is([type='checkbox'], [type='radio']) {
   width: auto;
 }

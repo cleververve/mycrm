@@ -37,9 +37,12 @@ use crate::{AppState, attributes, begin_as, configurator};
 
 pub const QUOTE_OBJECT: &str = "quote";
 pub const LINE_OBJECT: &str = "quote_line";
+pub const GROUP_OBJECT: &str = "quote_group";
 
 /// Строк в одной квоте; столько же принимает один расчёт.
 pub const MAX_LINES: usize = 1000;
+/// Групп строк в одной квоте.
+const MAX_GROUPS: usize = 100;
 /// Знаков у цены за единицу (`quote_line.unit_price`): округляется хранимая цена, но не сумма.
 const PRICE_PLACES: u32 = 6;
 /// Цена компонента, который входит в цену бандла, в объяснении.
@@ -49,16 +52,19 @@ const LIST_PRICE: &str = "List price";
 const CONTRACTED_PRICE: &str = "Contracted price";
 const SUBSCRIPTION_PRICE: &str = "Subscription price";
 const FIRST_PRICE: &str = "First purchase price";
+const FLOOR_PRICE: &str = "Lowest price";
+/// Скидки шапки и группы: действует одна из первых трёх.
+const DISCOUNT_FIELDS: [&str; 4] = ["discount_percent", "discount_amount", "target_total", "discount_split"];
 /// Поля строки, от которых цена зависит всегда; к ним — те, что читают правила цены
 /// ([`price_rules::Active::line_fields`]). Правка остальных цену не трогает.
-pub const PRICED_BY: [&str; 11] = [
+pub const PRICED_BY: [&str; 12] = [
     "pricebook_entry_id", "quantity", "term", "start_date", "end_date", "discount_percent", "discount_amount", "subscription_id",
-    "is_renewal", "attributes", bundles::QUANTITY,
+    "is_renewal", "attributes", bundles::QUANTITY, "quote_group_id",
 ];
 
 /// Что ядру нужно знать о строке квоты. Порог по сроку считается в месяцах.
 const LINE_FIELDS: LineFields = LineFields {
-    document: "g.quote_id",
+    document: "crm.line_period(g.quote_group_id::text, g.quote_id::text)",
     product: "g.product_id",
     quantity: "g.quantity",
     amount: "g.quantity * g.list_price * crm.line_whole_periods(g.selling_model, g.billing_period, g.term, g.start_date,
@@ -75,9 +81,38 @@ pub struct LinePrice {
     pub period_total: String,
     /// Из чего сложена база производной цены (`crm.quote_line_pricing.sources`).
     pub sources: Option<Value>,
+    /// Место для скидки квоты; нет — строка в ней не участвует.
+    pub room: Option<Room>,
     /// Квота, которую эта строка заставила пересчитать целиком ([`settle`]). Нет — цена взята готовой (копия
     /// квоты) или посчитана вместе с другими правками.
     pub touched: Option<String>,
+}
+
+/// Сколько строка может уступить: [`crate::price_procedures::Action::QuoteDiscount`].
+#[derive(Clone, Copy)]
+pub struct Room {
+    /// Цена, от которой уступают.
+    price: Decimal,
+    /// Ниже неё цена не опустится.
+    floor: Decimal,
+    /// На сколько меняется сумма строки, когда цена меняется на единицу: количество × сроки.
+    units: Decimal,
+}
+
+/// Доля строки в скидке группы или квоты.
+#[derive(Clone, Copy)]
+struct Cut {
+    label: &'static str,
+    /// С единицы: процент либо сумма.
+    percent: bool,
+    value: Decimal,
+}
+
+/// Доли строки по порядку и сумма, которая от них получилась: у доли от общей суммы она известна до копейки.
+#[derive(Clone, Default)]
+struct Cuts {
+    list: Vec<Cut>,
+    total: Option<Decimal>,
 }
 
 /// Строка перед записью: значения запроса и триггеров, у правки — и Id.
@@ -163,6 +198,8 @@ struct Line {
     unit_cost: Option<String>,
     cost_period: Option<String>,
     cost_months: Option<i32>,
+    floor_price: Option<String>,
+    group_id: Option<String>,
     /// Запись строки, какой её увидят правила: JSON текстом, чтобы числа не потеряли знаков.
     record: String,
 }
@@ -221,7 +258,7 @@ pub async fn price_lines(
             let steps = columns.remove("steps").unwrap_or_default();
             let period_total = columns.remove("period_total").and_then(|n| n.as_str().map(str::to_string)).unwrap_or_default();
             let sources = columns.remove("sources").filter(|sources| !sources.is_null());
-            prices[line.n as usize - 1] = Ok(Some(LinePrice { columns, steps, period_total, sources, touched: None }));
+            prices[line.n as usize - 1] = Ok(Some(LinePrice { columns, steps, period_total, sources, room: None, touched: None }));
         }
     }
     lines.retain(|l| l.quote_id.as_ref().is_none_or(|quote| touched.contains(quote)));
@@ -229,7 +266,7 @@ pub async fn price_lines(
     let quotes: Vec<String> = touched.into_iter().collect();
     lines.extend(stored_lines(conn, &quotes, &known, &[]).await?);
 
-    let found = calculate_lines(conn, run, &rules, &lines).await?;
+    let found = calculate_lines(conn, run, &rules, &lines, &quotes).await?.prices;
     // Ошибка соседней строки не даёт сохранить и ту, что её вызвала.
     let mut spoiled: HashMap<&str, ApiError> = HashMap::new();
     for (line, price) in lines.iter().zip(&found).filter(|(line, _)| line.n == 0) {
@@ -268,7 +305,8 @@ async fn draft_lines(
     };
     let sql = format!(
         "SELECT (x.item ->> 'n')::int AS n, t.id::text, t.name, r.quote_id::text,
-                ((s.id IS NULL AND ($2 OR c.fresh OR {} IS DISTINCT FROM {})) OR (t.id IS NULL AND w.message IS NOT NULL)) AS touched,
+                ((s.id IS NULL AND ($2 OR c.fresh OR {} IS DISTINCT FROM {})) OR (t.id IS NULL AND w.message IS NOT NULL)
+                    OR (s.id IS NULL AND r.quote_group_id IS DISTINCT FROM t.quote_group_id)) AS touched,
                 q.accepted_date IS NOT NULL AS closed,
                 l.list_price::text, l.contracted_price::text, coalesce(r.is_included, false) AS included, r.quantity::text,
                 crm.line_periods(e.selling_model, e.billing_period, c.term, c.start_date, c.end_date, b.id, r.is_renewal)::text AS periods,
@@ -284,7 +322,7 @@ async fn draft_lines(
                     'prior_quantity', s.prior_quantity::text, 'prior_price', s.prior_price::text,
                     'prior_version', s.prior_version, 'derived_percent', s.derived_percent::text, 'derived_base', s.derived_base::text,
                     'contracted_discount', s.contracted_discount::text, 'price_error', s.price_error, 'sources', p.sources, 'unit_cost', s.unit_cost::text,
-                    'cost_period', s.cost_period, 'total_cost', s.total_cost::text) END AS ready,
+                    'cost_period', s.cost_period, 'total_cost', s.total_cost::text, 'floor_price', s.floor_price::text) END AS ready,
                 t.unit_price::text, t.total_price::text, NULL::jsonb AS steps, NULL::jsonb AS stored,
                 h.derived, l.derived_percent::text, e.derived_scope, e.derived_product_id::text AS derived_product,
                 e.derived_class_id::text AS derived_class, b.derived_base::text AS prior_base, b.id::text AS subscription_id,
@@ -292,19 +330,24 @@ async fn draft_lines(
                 NULL::jsonb AS sources, e.product_id::text, u.product_class_id::text AS class_id,
                 coalesce((SELECT coalesce(root_line_id, id) FROM crm.quote_line WHERE id = r.parent_line_id), t.id)::text AS root_id,
                 crm.period_months(e.billing_period) AS months, l.contracted_discount::text,
-                l.unit_cost::text, l.cost_period, crm.period_months(l.cost_period) AS cost_months,
+                l.unit_cost::text, l.cost_period, crm.period_months(l.cost_period) AS cost_months, l.floor_price::text,
+                r.quote_group_id::text AS group_id,
                 (coalesce(to_jsonb(t), '{{}}') || (x.item -> 'values') || jsonb_build_object(
                     'product_id', e.product_id, 'selling_model', e.selling_model, 'billing_period', e.billing_period,
                     'term', c.term, 'start_date', c.start_date, 'end_date', c.end_date, 'list_price', l.list_price,
                     'contracted_price', l.contracted_price, 'change_type', g.change_type, 'prior_quantity', b.quantity,
                     'prior_price', b.unit_price, 'prior_version', b.version, 'derived_percent', l.derived_percent, 'derived_base', NULL,
-                    'contracted_discount', l.contracted_discount, 'unit_cost', l.unit_cost, 'cost_period', l.cost_period))::text AS record
+                    'contracted_discount', l.contracted_discount, 'unit_cost', l.unit_cost, 'cost_period', l.cost_period,
+                    'floor_price', l.floor_price))::text AS record
            FROM jsonb_array_elements($1::jsonb) AS x (item)
            LEFT JOIN crm.quote_line t ON t.id = x.item ->> 'id'
           CROSS JOIN LATERAL jsonb_populate_record(t, x.item -> 'values') r
            LEFT JOIN crm.pricebook_entry e ON e.id = r.pricebook_entry_id
            LEFT JOIN crm.subscription b ON b.id = r.subscription_id
-          CROSS JOIN LATERAL crm.line_dates(e.selling_model, r.term, r.start_date, r.end_date, t.term, t.end_date,
+           LEFT JOIN crm.quote_group y1 ON y1.id = r.quote_group_id
+          CROSS JOIN LATERAL crm.group_dates(y1, e.selling_model, b.id IS NOT NULL AND NOT coalesce(r.is_renewal, false), r.term,
+                                             r.start_date, r.end_date, t.term, t.end_date) d
+          CROSS JOIN LATERAL crm.line_dates(e.selling_model, d.term, d.start_date, d.end_date, d.old_term, d.old_end,
                                             b, coalesce(r.is_renewal, false)) k
           CROSS JOIN LATERAL (
                 SELECT crm.line_change(b, coalesce(r.is_renewal, false), r.quantity, r.discount_percent, r.discount_amount, r.attributes)) AS g (change_type)
@@ -348,8 +391,10 @@ async fn draft_lines(
                        CASE WHEN r.is_included THEN NULL WHEN o.id IS NOT NULL THEN o.contracted_price
                             WHEN c.fresh THEN a.unit_price ELSE t.contracted_price END,
                        CASE WHEN o.id IS NOT NULL THEN o.unit_cost WHEN h.keeps THEN t.unit_cost ELSE kc.unit_cost END,
-                       CASE WHEN o.id IS NOT NULL THEN o.cost_period WHEN h.keeps THEN t.cost_period ELSE kc.cost_period END
-                ) AS x1 (list_price, derived_percent, contracted_discount, agreed, unit_cost, cost_period)
+                       CASE WHEN o.id IS NOT NULL THEN o.cost_period WHEN h.keeps THEN t.cost_period ELSE kc.cost_period END,
+                       CASE WHEN r.is_included OR h.derived THEN NULL WHEN o.id IS NOT NULL THEN o.floor_price
+                            WHEN h.keeps THEN t.floor_price ELSE e.floor_price END
+                ) AS x1 (list_price, derived_percent, contracted_discount, agreed, unit_cost, cost_period, floor_price)
           CROSS JOIN LATERAL (
                 -- Скидка клиента действует от прайсовой цены; у производной её ещё нет.
                 SELECT x1.*, CASE WHEN x1.contracted_discount IS NULL THEN x1.agreed
@@ -401,12 +446,13 @@ async fn stored_lines(
                     'change_type', t.change_type, 'prior_quantity', t.prior_quantity::text, 'prior_price', t.prior_price::text,
                     'prior_version', t.prior_version, 'derived_percent', t.derived_percent::text, 'derived_base', t.derived_base::text,
                     'contracted_discount', t.contracted_discount::text, 'price_error', t.price_error, 'unit_cost', t.unit_cost::text,
-                    'cost_period', t.cost_period, 'total_cost', t.total_cost::text) AS stored,
+                    'cost_period', t.cost_period, 'total_cost', t.total_cost::text, 'floor_price', t.floor_price::text) AS stored,
                 z.derived, t.derived_percent::text, e.derived_scope, e.derived_product_id::text AS derived_product,
                 e.derived_class_id::text AS derived_class, b.derived_base::text AS prior_base, b.id::text AS subscription_id,
                 CASE WHEN z.derived THEN crm.subscription_sources(b.id::text, t.is_renewal, t.start_date) END AS prior_sources, p.sources, t.product_id::text, u.product_class_id::text AS class_id,
                 coalesce(t.root_line_id, t.id)::text AS root_id, crm.period_months(t.billing_period) AS months, c.contracted_discount::text,
-                t.unit_cost::text, t.cost_period, crm.period_months(t.cost_period) AS cost_months,
+                t.unit_cost::text, t.cost_period, crm.period_months(t.cost_period) AS cost_months, t.floor_price::text,
+                t.quote_group_id::text AS group_id,
                 (to_jsonb(t) || jsonb_build_object('contracted_price', c.contracted_price, 'contracted_discount', c.contracted_discount,
                     'change_type', g.change_type, 'prior_quantity', b.quantity, 'prior_price', b.unit_price, 'prior_version', b.version)
                     -- Свой прошлый результат расчёт не читает.
@@ -447,18 +493,244 @@ pub fn is_everyones(error: &ApiError) -> bool {
     error.status.is_server_error() || matches!(error.code.as_ref(), "trigger_limit" | "conflict")
 }
 
-/// Цены строк по правилам и ручным скидкам, в том же порядке. Производные считаются второй волной, когда готовы
-/// чистые цены строк, от которых они берут процент; друг от друга они не зависят.
+/// Посчитанные строки и что вышло со скидками их квот и групп.
+struct Calculated {
+    prices: Vec<Result<Option<LinePrice>, ApiError>>,
+    /// Квота и запись для `crm.save_discounts`.
+    discounts: Vec<(String, Value)>,
+}
+
+/// Чем считали строку: по этому её пересчитывают со скидкой квоты.
+struct Basis {
+    line: Line,
+    applied: Vec<Applied>,
+    /// Номер в [`price_rules::Active::procedures`].
+    procedure: usize,
+    cuts: Cuts,
+}
+
+/// Цены строк по правилам и ручным скидкам, в том же порядке; следом — скидки групп и самих квот `quotes`.
 async fn calculate_lines(
     conn: &mut PgConnection,
     run: &mut Run,
     rules: &price_rules::Active,
     lines: &[Line],
-) -> Result<Vec<Result<Option<LinePrice>, ApiError>>, ApiError> {
-    let mut found = calculate_wave(conn, run, rules, lines, false).await?;
+    quotes: &[String],
+) -> Result<Calculated, ApiError> {
+    let (mut prices, mut bases) = calculate_waves(conn, run, rules, lines).await?;
+    let mut discounts = Vec::new();
+    let mut cut = HashSet::new();
+    // Беда группы — беда и квоты: по одному её полю видно, можно ли отправлять.
+    let mut troubles: HashMap<String, Vec<String>> = HashMap::new();
+    for discount in discounts_of(conn, quotes).await? {
+        let of_scope = |line: &Line| {
+            line.quote_id.as_ref() == Some(&discount.quote_id) && (discount.group_id.is_none() || line.group_id == discount.group_id)
+        };
+        let places: Vec<usize> = (0..lines.len()).filter(|&i| of_scope(&lines[i])).collect();
+        // Ошибку строки назовут и без скидки.
+        let given = if places.iter().any(|&i| prices[i].is_err()) { None } else { discount.give(rules, lines, &places, &mut prices, &mut bases)? };
+        if given.is_some() {
+            cut.insert(discount.quote_id.clone());
+        }
+        let (given, error) = given.unzip();
+        let id = discount.group_id.as_ref().unwrap_or(&discount.quote_id);
+        let mut error = error.flatten();
+        if discount.group_id.is_some() {
+            troubles.entry(discount.quote_id.clone()).or_default().extend(error.clone());
+        } else if let Some(mut all) = troubles.remove(&discount.quote_id).filter(|all| !all.is_empty()) {
+            all.extend(error);
+            error = Some(all.join("\n"));
+        }
+        let record = json!({ "id": id, "given": given.map(|given| given.to_string()), "error": error });
+        discounts.push((discount.quote_id.clone(), record));
+    }
+    // Подписка запомнит источники такими, какими их продали, — уже со скидкой квоты.
+    for i in 0..lines.len() {
+        if !lines[i].derived || !lines[i].quote_id.as_ref().is_some_and(|quote| cut.contains(quote)) || !matches!(prices[i], Ok(Some(_))) {
+            continue;
+        }
+        let mut line = lines[i].clone();
+        let sources: Vec<(&Line, Option<&LinePrice>)> = lines
+            .iter()
+            .zip(&prices)
+            .filter(|(other, _)| other.quote_id == line.quote_id)
+            .map(|(other, price)| (other, price.as_ref().ok().and_then(Option::as_ref)))
+            .collect();
+        line.derive(&sources)?;
+        if let (Ok(Some(price)), Some(mut sources)) = (&mut prices[i], line.sources) {
+            sources["base"] = json!(line.derived_base);
+            price.sources = Some(sources);
+        }
+    }
+    Ok(Calculated { prices, discounts })
+}
+
+/// Скидка квоты или её группы.
+#[derive(sqlx::FromRow)]
+struct Discount {
+    quote_id: String,
+    group_id: Option<String>,
+    name: Option<String>,
+    percent: Option<String>,
+    amount: Option<String>,
+    target: Option<String>,
+    equally: bool,
+}
+
+/// Скидки квот: сначала групп, затем самой квоты — она делится по тому, что осталось.
+async fn discounts_of(conn: &mut PgConnection, quotes: &[String]) -> Result<Vec<Discount>, ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT q.id::text AS quote_id, NULL::text AS group_id, NULL::text AS name, q.discount_percent::text AS percent,
+                q.discount_amount::text AS amount, q.target_total::text AS target, q.discount_split IS NOT DISTINCT FROM 'Equally' AS equally
+           FROM crm.quote q WHERE q.id = ANY ($1)
+         UNION ALL
+         SELECT g.quote_id::text, g.id::text, g.name, g.discount_percent::text, g.discount_amount::text, g.target_total::text,
+                g.discount_split IS NOT DISTINCT FROM 'Equally'
+           FROM crm.quote_group g WHERE g.quote_id = ANY ($1) AND NOT g.is_deleted
+          ORDER BY quote_id, group_id NULLS LAST",
+    )
+    .bind(quotes)
+    .fetch_all(conn)
+    .await?)
+}
+
+impl Discount {
+    /// Снимает скидку с цен строк `places`. Ответ — сколько вышло и почему не столько, сколько просили; `None` — скидки нет.
+    #[allow(clippy::type_complexity)]
+    fn give(
+        &self,
+        rules: &price_rules::Active,
+        lines: &[Line],
+        places: &[usize],
+        prices: &mut [Result<Option<LinePrice>, ApiError>],
+        bases: &mut [Option<Basis>],
+    ) -> Result<Option<(Decimal, Option<String>)>, ApiError> {
+        let sum = |prices: &[Result<Option<LinePrice>, ApiError>]| -> Result<Decimal, ApiError> {
+            places.iter().try_fold(Decimal::ZERO, |sum, &i| {
+                let total = match &prices[i] {
+                    Ok(Some(price)) => price.total()?,
+                    _ => number(&lines[i].total_price)?.unwrap_or_default(),
+                };
+                sum.checked_add(total).ok_or_else(|| ApiError::bad_request("price_overflow", "the total price is too large"))
+            })
+        };
+        let percent = number(&self.percent)?.filter(|percent| !percent.is_zero());
+        let amount = number(&self.amount)?.filter(|amount| !amount.is_zero());
+        let target = number(&self.target)?;
+        if places.is_empty() || (percent.is_none() && amount.is_none() && target.is_none()) {
+            return Ok(None);
+        }
+        let before = sum(prices)?;
+        let rooms: Vec<(usize, Room)> = places
+            .iter()
+            .filter_map(|&i| Some((i, prices[i].as_ref().ok()?.as_ref()?.room?)))
+            .collect();
+        let wanted = match (percent, target) {
+            (Some(_), _) => None,
+            (None, Some(target)) => Some(before - target),
+            (None, None) => amount,
+        };
+        let label = if self.group_id.is_some() { "Group discount" } else { "Quote discount" };
+        let cuts: Vec<(usize, Cut, Option<Decimal>)> = match (percent, wanted) {
+            (Some(value), _) => rooms.iter().map(|(i, _)| (*i, Cut { label, percent: true, value }, None)).collect(),
+            (None, Some(wanted)) if wanted > Decimal::ZERO => {
+                let shares: Vec<(Decimal, Decimal)> = rooms.iter().map(|(_, room)| room.share(self.equally)).collect::<Option<_>>().ok_or_else(
+                    || ApiError::bad_request("price_overflow", "the total price is too large"),
+                )?;
+                let mut cuts = Vec::new();
+                for ((i, room), share) in rooms.iter().zip(split(wanted, &shares)) {
+                    if let (false, Ok(Some(price))) = (share.is_zero(), &prices[*i]) {
+                        cuts.push((*i, Cut { label, percent: false, value: share / room.units }, Some(price.total()? - share)));
+                    }
+                }
+                cuts
+            }
+            _ => Vec::new(),
+        };
+        for (i, cut, total) in cuts {
+            let Some(basis) = &mut bases[i] else { continue };
+            basis.cuts.list.push(cut);
+            basis.cuts.total = total;
+            prices[i] = basis.line.price(&rules.rules, &basis.applied, &rules.procedures[basis.procedure], &basis.cuts);
+        }
+        if places.iter().any(|&i| prices[i].is_err()) {
+            return Ok(Some((Decimal::ZERO, None)));
+        }
+        let given = before - sum(prices)?;
+        let of = self.name.as_ref().map(|name| format!("{name}: ")).unwrap_or_default();
+        let error = wanted.filter(|wanted| *wanted != given).map(|wanted| {
+            if wanted < Decimal::ZERO {
+                format!("{of}the lines cost {before:.2} together, less than the target of {:.2}: a target only lowers prices.", before - wanted)
+            } else if rooms.is_empty() {
+                format!("{of}no line here takes a discount, so {wanted:.2} could not be given.")
+            } else {
+                format!("{of}only {given:.2} of {wanted:.2} could be given: the lines are at their lowest prices.")
+            }
+        });
+        Ok(Some((given, error)))
+    }
+}
+
+impl Room {
+    /// Вес строки в скидке и сколько она может отдать, до копейки.
+    fn share(&self, equally: bool) -> Option<(Decimal, Decimal)> {
+        let whole = self.price.checked_mul(self.units)?;
+        let most = to_places(whole, 2) - to_places(self.floor.checked_mul(self.units)?, 2);
+        Some((if equally { Decimal::ONE } else { whole }, most.max(Decimal::ZERO)))
+    }
+}
+
+/// Делит `wanted` по весам, никому не давая больше его предела: `shares` — вес и предел. Чего не взял один, берут остальные;
+/// копейки, оставшиеся от деления, — у самой весомой строки, где для них есть место.
+fn split(wanted: Decimal, shares: &[(Decimal, Decimal)]) -> Vec<Decimal> {
+    let mut given = vec![Decimal::ZERO; shares.len()];
+    let mut left = wanted;
+    let mut open: Vec<usize> = (0..shares.len()).filter(|&i| !shares[i].0.is_zero() && !shares[i].1.is_zero()).collect();
+    loop {
+        let weight: Decimal = open.iter().map(|&i| shares[i].0).sum();
+        if weight.is_zero() {
+            break;
+        }
+        // Сначала деление: произведение двух больших сумм не влезло бы в число.
+        let portion = |i: usize| left * (shares[i].0 / weight);
+        let (full, rest): (Vec<usize>, Vec<usize>) = open.iter().partition(|&&i| portion(i) >= shares[i].1);
+        if full.is_empty() {
+            for &i in &rest {
+                // Ровная доля после деления — это 0,99999…: хвост убирают до усечения.
+                given[i] = portion(i).round_dp(8).round_dp_with_strategy(2, RoundingStrategy::ToZero);
+            }
+            break;
+        }
+        for &i in &full {
+            given[i] = shares[i].1;
+        }
+        left -= full.iter().map(|&i| shares[i].1).sum::<Decimal>();
+        open = rest;
+    }
+    let mut rest = wanted - given.iter().copied().sum::<Decimal>();
+    let mut order: Vec<usize> = (0..shares.len()).filter(|&i| !shares[i].0.is_zero()).collect();
+    order.sort_by(|&a, &b| shares[b].0.cmp(&shares[a].0).then(a.cmp(&b)));
+    for i in order {
+        let more = rest.min(shares[i].1 - given[i]);
+        given[i] += more;
+        rest -= more;
+    }
+    given
+}
+
+/// Цены без скидок квоты. Производные считаются второй волной, когда готовы чистые цены строк, от которых они берут процент;
+/// друг от друга они не зависят.
+#[allow(clippy::type_complexity)]
+async fn calculate_waves(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    rules: &price_rules::Active,
+    lines: &[Line],
+) -> Result<(Vec<Result<Option<LinePrice>, ApiError>>, Vec<Option<Basis>>), ApiError> {
+    let (mut found, mut bases) = calculate_wave(conn, run, rules, lines, false).await?;
     let quotes: HashSet<&String> = lines.iter().filter(|l| l.derived).filter_map(|l| l.quote_id.as_ref()).collect();
     if quotes.is_empty() {
-        return Ok(found);
+        return Ok((found, bases));
     }
     // Правилам, которые складывают строки, нужны все строки квоты.
     let places: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].quote_id.as_ref().is_some_and(|q| quotes.contains(q))).collect();
@@ -478,24 +750,26 @@ async fn calculate_lines(
         }
         second.push(line);
     }
-    let prices = calculate_wave(conn, run, rules, &second, true).await?;
-    for ((i, line), price) in places.into_iter().zip(&second).zip(prices) {
+    let (prices, second_bases) = calculate_wave(conn, run, rules, &second, true).await?;
+    for (((i, line), price), basis) in places.into_iter().zip(&second).zip(prices).zip(second_bases) {
         if line.derived && found[i].is_ok() {
             found[i] = price;
+            bases[i] = basis;
         }
     }
-    Ok(found)
+    Ok((found, bases))
 }
 
 /// Цены строк, прайсовая цена которых известна; у остальных — `None`. Отказ, который дала база, достаётся
 /// строкам своей квоты. `derived` — правила нужны только производным строкам: остальные лишь складываются в пороги.
+#[allow(clippy::type_complexity)]
 async fn calculate_wave(
     conn: &mut PgConnection,
     run: &mut Run,
     rules: &price_rules::Active,
     lines: &[Line],
     derived: bool,
-) -> Result<Vec<Result<Option<LinePrice>, ApiError>>, ApiError> {
+) -> Result<(Vec<Result<Option<LinePrice>, ApiError>>, Vec<Option<Basis>>), ApiError> {
     let every: Vec<&Line> = lines.iter().collect();
     let applied = match applied_to(conn, run, rules, &every, derived).await? {
         Ok(applied) => applied.into_iter().map(Ok).collect(),
@@ -521,9 +795,24 @@ async fn calculate_wave(
     let chosen = price_procedures::choose(conn, run, rules, &quotes).await?;
     let procedure = |line: &Line| {
         let index = line.quote_id.as_ref().and_then(|quote| chosen.get(quote));
-        &rules.procedures[index.copied().unwrap_or(rules.procedures.len() - 1)]
+        index.copied().unwrap_or(rules.procedures.len() - 1)
     };
-    Ok(lines.iter().zip(applied).map(|(line, applied)| line.price(&rules.rules, &applied?, procedure(line))).collect())
+    let mut prices = Vec::with_capacity(lines.len());
+    let mut bases = Vec::with_capacity(lines.len());
+    for (line, applied) in lines.iter().zip(applied) {
+        let procedure = procedure(line);
+        let (price, basis) = match applied {
+            Ok(applied) => {
+                let cuts = Cuts::default();
+                let price = line.price(&rules.rules, &applied, &rules.procedures[procedure], &cuts);
+                (price, Some(Basis { line: line.clone(), applied, procedure, cuts }))
+            }
+            Err(error) => (Err(error), None),
+        };
+        prices.push(price);
+        bases.push(basis);
+    }
+    Ok((prices, bases))
 }
 
 /// Правила, действующие на строки. Внутренняя ошибка — о значениях этих строк или о самом правиле.
@@ -559,6 +848,12 @@ async fn applied_to(
 
 fn to_places(number: Decimal, places: u32) -> Decimal {
     number.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero)
+}
+
+impl LinePrice {
+    fn total(&self) -> Result<Decimal, ApiError> {
+        Ok(number(&self.columns["total_price"].as_str().map(str::to_string))?.unwrap_or_default())
+    }
 }
 
 fn number(text: &Option<String>) -> Result<Option<Decimal>, ApiError> {
@@ -615,6 +910,8 @@ impl Line {
         for (line, price) in sources {
             let own = |wanted: &Option<String>, has: &Option<String>| wanted.is_none() || wanted == has;
             if line.derived
+                // Строка группы берёт процент от своей группы, строка вне групп — от всей квоты.
+                || (self.group_id.is_some() && self.group_id != line.group_id)
                 || (self.prior_sources.is_some() && line.subscription_id.is_some() && !(renews(self) && renews(line) && !lines.contains(&line.id)))
                 || !own(&self.derived_product, &line.product_id)
                 || !own(&self.derived_class, &line.class_id)
@@ -710,7 +1007,7 @@ impl Line {
     }
 
     /// Цена строки по шагам процедуры.
-    fn price(&self, rules: &[Rule], applied: &[Applied], procedure: &Procedure) -> Result<Option<LinePrice>, ApiError> {
+    fn price(&self, rules: &[Rule], applied: &[Applied], procedure: &Procedure, cuts: &Cuts) -> Result<Option<LinePrice>, ApiError> {
         if let Some(message) = &self.refusal {
             // Соседям такая строка править квоту не мешает: у неё остаётся прежняя цена, а принять её не дадут.
             return if self.touched {
@@ -739,6 +1036,10 @@ impl Line {
         let whole = number(&self.whole)?.filter(|n| !n.is_zero()).unwrap_or(Decimal::ONE);
         let mut charged = Decimal::ONE;
         let mut added_only = false;
+        // Начальная цена, цена перед скидкой квоты и граница, до которой её можно опустить.
+        let mut starting_price = list;
+        let mut open: Option<Decimal> = None;
+        let mut floor = Decimal::ZERO;
         // О подписке: её количество, цена и сумма за период. У новой строки и у продления их нет.
         let kept = match self.change_type.as_deref() {
             Some("Increase" | "Decrease" | "New terms" | "No change" | "Cancellation") => {
@@ -763,7 +1064,8 @@ impl Line {
                 continue;
             }
             match &part.action {
-                StepAction::Price(_) | StepAction::Rules(_) | StepAction::ManualDiscount if untouched => {}
+                StepAction::Price(_) | StepAction::Rules(_) | StepAction::ManualDiscount | StepAction::QuoteDiscount | StepAction::Floor
+                    if untouched => {}
                 StepAction::Price(sources) => {
                     let starting = sources.iter().find_map(|source| self.starting(*source, list).transpose()).transpose()?;
                     if let Some((label, found)) = starting {
@@ -775,6 +1077,7 @@ impl Line {
                         steps.push(if label == LIST_PRICE { listed(before) } else { step(label, before, found) });
                         price = found;
                     }
+                    starting_price = price;
                 }
                 StepAction::Rules(members) => {
                     let own: Vec<Applied> = applied.iter().filter(|a| members.contains(&a.rule)).cloned().collect();
@@ -786,6 +1089,31 @@ impl Line {
                     if let Some(discounted) = self.discounted(price)? {
                         steps.push(step("Manual discount", Some(price), discounted));
                         price = discounted;
+                    }
+                }
+                StepAction::QuoteDiscount => {
+                    for cut in &cuts.list {
+                        let after = if cut.percent {
+                            price.checked_mul(Decimal::ONE_HUNDRED - cut.value).and_then(|n| n.checked_div(Decimal::ONE_HUNDRED))
+                        } else {
+                            // Доля посчитана с запасом знаков: цена, снятая до нуля, не уходит за него.
+                            price.checked_sub(cut.value).map(|rest| rest.max(Decimal::ZERO))
+                        };
+                        let after = after.ok_or_else(|| ApiError::bad_request("price_overflow", "the number is too large to price"))?;
+                        steps.push(step(cut.label, Some(price), after));
+                        price = after;
+                    }
+                    open = Some(price);
+                }
+                StepAction::Floor => {
+                    // О цене ниже границы договорились с клиентом заранее: ниже неё — уже нет.
+                    let lowest = number(&self.floor_price)?.unwrap_or_default().min(starting_price);
+                    if price < lowest {
+                        steps.push(step(FLOOR_PRICE, Some(price), lowest));
+                        price = lowest;
+                    }
+                    if open.is_some() {
+                        floor = lowest;
                     }
                 }
                 StepAction::Amendment { added_only: mode } => added_only = *mode,
@@ -833,6 +1161,18 @@ impl Line {
             price = average;
         }
         let period_total = exact.or_else(|| quantity.checked_mul(price)).ok_or_else(too_large)?;
+        // Сколько единиц стоят по этой цене: при «только добавленное» — лишь они.
+        let repriced = match kept {
+            Some((prior_quantity, ..)) if exact.is_some() => (quantity - prior_quantity).max(Decimal::ZERO),
+            _ => quantity,
+        };
+        let room = match open {
+            Some(price) if !self.included => repriced
+                .checked_mul(periods)
+                .filter(|units| *units > Decimal::ZERO)
+                .map(|units| Room { price: price.max(floor), floor, units }),
+            _ => None,
+        };
         let total = match (self.change_type.as_deref(), kept) {
             (Some("No change"), _) => Some(Decimal::ZERO),
             (Some("Cancellation"), Some(_)) => number(&self.refund)?,
@@ -842,7 +1182,7 @@ impl Line {
             }
             (_, None) => quantity.checked_mul(periods).and_then(|units| pricing::total(price, units, 2)),
         };
-        let total = total
+        let total = cuts.total.or(total)
             // Дальше сумма не помещается в колонку.
             .filter(|total| total.abs() < Decimal::from(10_000_000_000_000_000_i64))
             .ok_or_else(too_large)?;
@@ -865,10 +1205,10 @@ impl Line {
             "prior_quantity": self.prior_quantity, "prior_price": self.prior_price, "prior_version": self.prior_version,
             "derived_percent": self.derived_percent, "derived_base": self.derived_base, "contracted_discount": self.contracted_discount,
             "price_error": self.price_error, "unit_cost": self.unit_cost, "cost_period": self.cost_period,
-            "total_cost": cost.map(|cost| cost.to_string()),
+            "total_cost": cost.map(|cost| cost.to_string()), "floor_price": self.floor_price,
         });
         let Value::Object(columns) = columns else { return Ok(None) };
-        Ok(Some(LinePrice { columns, steps: Value::Array(steps), period_total: period_total.to_string(), sources: self.sources.clone(), touched: None }))
+        Ok(Some(LinePrice { columns, steps: Value::Array(steps), period_total: period_total.to_string(), sources: self.sources.clone(), room, touched: None }))
     }
 
     /// Исходная цена и её название в объяснении; `None` — в этом источнике цены для строки нет.
@@ -967,7 +1307,7 @@ pub async fn settle(
         .await?;
     let rules = price_rules::active(conn, run).await?;
     let lines = stored_lines(conn, &quotes, &[], moved).await?;
-    let found = calculate_lines(conn, run, &rules, &lines).await?;
+    let Calculated { prices: found, discounts } = calculate_lines(conn, run, &rules, &lines, &quotes).await?;
     // Строка, её новая цена и отличается ли она от прежней или только объяснена иначе.
     let mut changed: Vec<(&Line, LinePrice, bool)> = Vec::new();
     for (line, price) in lines.iter().zip(found) {
@@ -987,6 +1327,8 @@ pub async fn settle(
         }
     }
     changed.retain(|(line, ..)| !line.quote_id.as_ref().is_some_and(|quote| refused.contains_key(quote)));
+    let saved: Vec<&Value> = discounts.iter().filter(|(quote, _)| !refused.contains_key(quote)).map(|(_, record)| record).collect();
+    sqlx::query("SELECT crm.save_discounts($1)").bind(json!(saved)).execute(&mut *conn).await?;
     if changed.is_empty() {
         return Ok(refused);
     }
@@ -1036,7 +1378,7 @@ pub async fn settle(
     Ok(refused)
 }
 
-/// Квоты, в шапке которых сменилось то, от чего зависят цены, — клиент или поля, которые читают правила; вторым —
+/// Квоты, в шапке которых сменилось то, от чего зависят цены, — клиент, скидка или поля, которые читают правила; вторым —
 /// сменился ли клиент. `olds` — записи до правки.
 pub async fn repriced_headers(
     conn: &mut PgConnection,
@@ -1048,7 +1390,8 @@ pub async fn repriced_headers(
     }
     let rules = price_rules::active(conn, run).await?;
     let row = |alias: &str| {
-        let columns: Vec<String> = rules.quote_fields.iter().map(|f| format!("{alias}.{}", quote_ident(f))).collect();
+        let names = DISCOUNT_FIELDS.into_iter().chain(rules.quote_fields.iter().map(String::as_str));
+        let columns: Vec<String> = names.map(|f| format!("{alias}.{}", quote_ident(f))).collect();
         format!("ROW({})", columns.join(", "))
     };
     let sql = format!(
@@ -1073,7 +1416,7 @@ pub struct Quoted {
 pub async fn quoted(conn: &mut PgConnection, run: &mut Run, quotes: &[String]) -> Result<Vec<Quoted>, ApiError> {
     let rules = price_rules::active(conn, run).await?;
     let lines = stored_lines(conn, quotes, &[], &[]).await?;
-    let mut found = calculate_lines(conn, run, &rules, &lines).await?;
+    let mut found = calculate_lines(conn, run, &rules, &lines, quotes).await?.prices;
     for (line, price) in lines.iter().zip(&mut found) {
         if let Some(message) = &line.refusal {
             *price = Err(ApiError::bad_request("validation_failed", message.clone()));
@@ -1218,20 +1561,26 @@ pub struct CalculateRequest {
     /// Id удаляемых строк.
     #[serde(default)]
     delete: Vec<String>,
+    /// Группы: с `id` — правка, без него — новая, которую строки запроса называют по `key`.
+    #[serde(default)]
+    groups: Vec<Map<String, Value>>,
+    /// Id удаляемых групп.
+    #[serde(default)]
+    delete_groups: Vec<String>,
     /// Взять свежие цены из прайс-листа и для строк, которых запрос не меняет.
     #[serde(default)]
     reprice: bool,
     /// Посчитать и ничего не сохранять.
     #[serde(default)]
     preview: bool,
-    /// Строки, которые видел пользователь: `{Id: last_modified_date}`. Теперь они другие — отказ
+    /// Строки и группы, которые видел пользователь: `{Id: last_modified_date}`. Теперь они другие — отказ
     /// `lines_changed`: так повтор запроса, ответ на который потерялся, не добавит строки дважды.
     seen: Option<BTreeMap<String, String>>,
 }
 
 /// `POST /api/quotes/{id}/calculate` — правит шапку и строки квоты и считает её; всё или ничего.
 ///
-/// Порядок: удаления, строки, шапка. Шапка последняя, чтобы «дописать строку и отправить» было
+/// Порядок: группы, удаления строк, строки, удаления групп, шапка. Шапка последняя, чтобы «дописать строку и отправить» было
 /// одним запросом: правило заморозки смотрит на статус, который квота имеет к моменту записи строки.
 pub async fn calculate(
     State(state): State<AppState>,
@@ -1242,6 +1591,31 @@ pub async fn calculate(
 ) -> Result<Response, ApiError> {
     if body.lines.len() > MAX_LINES || body.delete.len() > MAX_LINES {
         return Err(too_many_lines());
+    }
+    if body.groups.len() > MAX_GROUPS || body.delete_groups.len() > MAX_GROUPS {
+        return Err(too_many_groups());
+    }
+    let mut groups = Vec::with_capacity(body.groups.len());
+    let mut group_keys: HashMap<String, usize> = HashMap::new();
+    for (index, mut values) in body.groups.into_iter().enumerate() {
+        let mut text = |name: &str| match values.remove(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(ApiError::bad_request("invalid_body", format!("the {name} of group {index} must be text"))),
+        };
+        let (id, key) = (text("id")?, text("key")?);
+        if values.contains_key("quote_id") {
+            return Err(ApiError::bad_request("invalid_body", "the quote of a group is the one being calculated"));
+        }
+        if let Some(key) = key
+            && group_keys.insert(key.clone(), index).is_some()
+        {
+            return Err(ApiError::bad_request("invalid_body", format!("two groups have the key \"{key}\"")));
+        }
+        groups.push(Entry { id, body: Value::Object(values) });
+    }
+    if let Some((first, second)) = batch::repeated_id(&groups) {
+        return Err(batch::duplicate_id(first, second));
     }
     let mut lines = Vec::with_capacity(body.lines.len());
     let mut places = Vec::with_capacity(body.lines.len());
@@ -1262,7 +1636,18 @@ pub async fn calculate(
     }
 
     link_parents(&mut lines, &mut places)?;
-    let changes = Changes { quote: body.quote, lines, places, delete: body.delete, reprice: body.reprice, preview: body.preview, seen: body.seen };
+    let changes = Changes {
+        quote: body.quote,
+        lines,
+        places,
+        delete: body.delete,
+        groups,
+        group_keys,
+        delete_groups: body.delete_groups,
+        reprice: body.reprice,
+        preview: body.preview,
+        seen: body.seen,
+    };
     let mut result = run_changes(&state, &user, &zone, &id, &changes).await;
     // Столкновение с другим запросом откатило всё: второй раз соперник обычно уже закончил.
     if matches!(&result, Err(refusal) if refusal.error.code == "conflict") {
@@ -1271,11 +1656,16 @@ pub async fn calculate(
     }
     match result {
         Ok(answer) => Ok(Json(answer).into_response()),
-        Err(Refusal { error, line: None }) => Err(error),
-        Err(Refusal { error, line: Some((number, line)) }) => {
+        Err(Refusal { error, line: None, group: None }) => Err(error),
+        Err(Refusal { error, line, group }) => {
             let mut answer = error.body();
-            answer["line"] = json!(number);
-            answer["line_id"] = json!(line);
+            if let Some((number, line)) = line {
+                answer["line"] = json!(number);
+                answer["line_id"] = json!(line);
+            }
+            if let Some(group) = group {
+                answer["group"] = json!(group);
+            }
             Ok((error.status, Json(json!({ "error": answer }))).into_response())
         }
     }
@@ -1291,6 +1681,10 @@ struct Spot {
     above: Option<usize>,
     /// Состав, который перечислил запрос; нет — добавить обычный.
     listed: Option<bundles::Listed>,
+    /// Имя или Id группы.
+    group: Option<String>,
+    /// Имя или Id строки прошлого периода.
+    continues: Option<String>,
 }
 
 impl Spot {
@@ -1300,13 +1694,23 @@ impl Spot {
             Some(Value::String(text)) => Ok(Some(text)),
             Some(_) => Err(ApiError::bad_request("invalid_body", format!("the {name} of line {index} must be text"))),
         };
-        let (key, parent) = (text("key")?, text("parent")?);
+        let (key, parent, continues) = (text("key")?, text("parent")?, text("continues")?);
+        let ungrouped = values.get("group").is_some_and(Value::is_null);
+        let mut text = |name: &str| match values.remove(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(ApiError::bad_request("invalid_body", format!("the {name} of line {index} must be text"))),
+        };
+        let group = text("group")?;
+        if ungrouped {
+            values.insert("quote_group_id".to_string(), Value::Null);
+        }
         let listed = match values.remove("defaults") {
             None | Some(Value::Null) => None,
             Some(Value::Bool(defaults)) => Some(bundles::Listed { defaults, ..Default::default() }),
             Some(_) => return Err(ApiError::bad_request("invalid_body", format!("defaults of line {index} must be true or false"))),
         };
-        Ok(Spot { key, parent, above: None, listed })
+        Ok(Spot { key, parent, above: None, listed, group, continues })
     }
 }
 
@@ -1345,6 +1749,10 @@ struct Changes {
     /// По одному на строку.
     places: Vec<Spot>,
     delete: Vec<String>,
+    groups: Vec<Entry>,
+    /// Имена групп запроса — их номера.
+    group_keys: HashMap<String, usize>,
+    delete_groups: Vec<String>,
     reprice: bool,
     preview: bool,
     seen: Option<BTreeMap<String, String>>,
@@ -1355,11 +1763,13 @@ struct Changes {
 struct Refusal {
     error: ApiError,
     line: Option<(Option<usize>, Option<String>)>,
+    /// Номер группы в запросе.
+    group: Option<usize>,
 }
 
 impl<E: Into<ApiError>> From<E> for Refusal {
     fn from(error: E) -> Self {
-        Refusal { error: error.into(), line: None }
+        Refusal { error: error.into(), line: None, group: None }
     }
 }
 
@@ -1377,6 +1787,7 @@ async fn run_changes(
     let access = Access::load(&mut tx, user).await?;
     let quote = load_object(&mut tx, QUOTE_OBJECT).await?;
     let line = load_object(&mut tx, LINE_OBJECT).await?;
+    let group = load_object(&mut tx, GROUP_OBJECT).await?;
     access.require(LINE_OBJECT, Action::Read)?;
     // Держит сделку и квоту: два расчёта одной квоты идут по очереди.
     let this = Entry { id: Some(id.to_string()), body: json!({}) };
@@ -1390,9 +1801,14 @@ async fn run_changes(
     if let Some(seen) = &changes.seen {
         // Время — тем же текстом, каким его отдаёт API.
         let now: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id::text, to_jsonb(last_modified_date) #>> '{}' FROM crm.quote_line WHERE quote_id = $1 AND NOT is_deleted",
+            "SELECT id::text, to_jsonb(last_modified_date) #>> '{}' FROM crm.quote_line WHERE quote_id = $1 AND NOT is_deleted
+             UNION ALL
+             SELECT id::text, to_jsonb(last_modified_date) #>> '{}' FROM crm.quote_group
+              WHERE quote_id = $1 AND NOT is_deleted AND $2",
         )
         .bind(id)
+        // Кому группы закрыты, тот их и не видел.
+        .bind(access.can(GROUP_OBJECT, Action::Read))
         .fetch_all(&mut *tx)
         .await?;
         if now.into_iter().collect::<BTreeMap<_, _>>() != *seen {
@@ -1405,6 +1821,17 @@ async fn run_changes(
     }
     if let Some(both) = lines.iter().filter_map(|l| l.id.as_ref()).find(|line| delete.contains(line)) {
         return Err(ApiError::bad_request("invalid_body", format!("line \"{both}\" is both changed and deleted")).into());
+    }
+    let grouped: Vec<String> = sqlx::query_scalar("SELECT id::text FROM crm.quote_group WHERE quote_id = $1 AND NOT is_deleted")
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+    let named = changes.groups.iter().filter_map(|group| group.id.as_ref()).chain(&changes.delete_groups);
+    if let Some(stranger) = named.into_iter().find(|group| !grouped.contains(group)) {
+        return Err(ApiError::not_found(format!("group \"{stranger}\" not found in this quote")).into());
+    }
+    if grouped.len() + changes.groups.iter().filter(|group| group.id.is_none()).count() > MAX_GROUPS + changes.delete_groups.len() {
+        return Err(too_many_groups().into());
     }
     let created = lines.iter().filter(|l| l.id.is_none()).count();
     if created > 0 && existing.len() + created > MAX_LINES + delete.len() {
@@ -1448,9 +1875,29 @@ async fn run_changes(
     let options = Options { user: Some(user), reprice: changes.reprice, ..Options::all_or_none(&access) };
     // Правила состава — один раз, после всех правок строк; шапку, если правят и её, они учтут следом.
     run.held_rules += 1;
+    // Группы — первыми: новым строкам нужен их Id.
+    let mut group_ids = Vec::new();
+    if !changes.groups.is_empty() {
+        let mut entries = Vec::with_capacity(changes.groups.len());
+        for entry in &changes.groups {
+            let mut body = entry.body.clone();
+            if entry.id.is_none() {
+                body["quote_id"] = json!(id);
+            }
+            entries.push(Entry { id: entry.id.clone(), body });
+        }
+        let results = batch::save(&mut tx, &mut run, &group, &options, &entries).await?;
+        group_ids = first_error(results).map_err(|(index, error)| Refusal { error, line: None, group: Some(index) })?;
+    }
+    for (entry, place) in lines.iter_mut().zip(&changes.places) {
+        if let Some(name) = &place.group {
+            let known = changes.group_keys.get(name).and_then(|&index| group_ids.get(index));
+            entry.body["quote_group_id"] = json!(known.unwrap_or(name));
+        }
+    }
     if !delete.is_empty() {
         let results = batch::delete(&mut tx, &mut run, &line, &options, delete.clone()).await?;
-        first_error(results).map_err(|(index, error)| Refusal { error, line: Some((None, delete.get(index).cloned())) })?;
+        first_error(results).map_err(|(index, error)| Refusal { error, line: Some((None, delete.get(index).cloned())), group: None })?;
     }
     let mut ids = Vec::new();
     if !lines.is_empty() {
@@ -1466,8 +1913,26 @@ async fn run_changes(
         let saved = bundles::save_tree(&mut tx, &mut run, &line, &options, nodes).await.map_err(|(index, error)| Refusal {
             error,
             line: index.map(|index| ((index < sent).then_some(index), known[index].clone())),
+            group: None,
         })?;
         ids = saved.into_iter().take(sent).collect();
+    }
+    let mut links = Map::new();
+    for (place, line) in changes.places.iter().zip(&ids) {
+        let Some(name) = &place.continues else { continue };
+        let known = changes.places.iter().zip(&ids).find(|(other, _)| other.key.as_ref() == Some(name)).map(|(_, id)| id);
+        let previous = known.unwrap_or(name);
+        if known.is_none() && !existing.contains(name) {
+            return Err(ApiError::not_found(format!("line \"{name}\" not found in this quote")).into());
+        }
+        links.insert(line.clone(), json!(previous));
+    }
+    if !links.is_empty() {
+        sqlx::query("SELECT crm.link_periods($1)").bind(Value::Object(links)).execute(&mut *tx).await?;
+    }
+    if !changes.delete_groups.is_empty() {
+        let results = batch::delete(&mut tx, &mut run, &group, &options, changes.delete_groups.clone()).await?;
+        first_error(results).map_err(|(_, error)| error)?;
     }
     run.held_rules -= 1;
     rule(&mut tx, &mut run).await?;
@@ -1478,8 +1943,13 @@ async fn run_changes(
     }
     let mut answer = read_quote(&mut tx, &access, &quote, id).await?;
     let keys = changes.places.iter().zip(&ids).filter_map(|(place, id)| Some((place.key.clone()?, json!(id))));
-    answer["keys"] = Value::Object(keys.collect());
+    let mut keys: Map<String, Value> = keys.collect();
+    for (key, &index) in &changes.group_keys {
+        keys.entry(key.clone()).or_insert_with(|| json!(group_ids[index]));
+    }
+    answer["keys"] = Value::Object(keys);
     answer["line_ids"] = json!(ids);
+    answer["group_ids"] = json!(group_ids);
     if changes.preview {
         tx.rollback().await?;
     } else {
@@ -1497,6 +1967,10 @@ pub async fn rule(conn: &mut PgConnection, run: &mut Run) -> Result<(), ApiError
     }
     let refused = configurator::settle(conn, run, &quotes, false, &[]).await?;
     refused.into_values().next().map_or(Ok(()), Err)
+}
+
+fn too_many_groups() -> ApiError {
+    ApiError::bad_request("too_many_groups", format!("a quote can have at most {MAX_GROUPS} groups"))
 }
 
 fn too_many_lines() -> ApiError {
@@ -1524,6 +1998,7 @@ pub fn shown_steps(access: &Access, steps: &Value) -> bool {
     let derived = ["derived_percent", "derived_base"].iter().any(|field| access.field_hidden(LINE_OBJECT, field));
     steps.as_array().into_iter().flatten().all(|step| match step["label"].as_str() {
         _ if derived && step.get("base").is_some() => false,
+        Some(FLOOR_PRICE) => !access.field_hidden(LINE_OBJECT, "floor_price"),
         Some(CONTRACTED_PRICE) => !access.field_hidden(LINE_OBJECT, "contracted_price"),
         Some(SUBSCRIPTION_PRICE) => !access.field_hidden(LINE_OBJECT, "prior_price"),
         Some(FIRST_PRICE) => {
@@ -1579,7 +2054,16 @@ async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta
         sqlx::query_scalar("SELECT pricebook_id::text FROM crm.quote WHERE id = $1").bind(id).fetch_optional(&mut *conn).await?;
     let offers = bundles::offers(conn, access, &sold, pricebook.as_deref()).await?;
     let rules = configurator::shown(conn, access, id).await?;
-    Ok(json!({ "quote": header, "lines": lines, "pricing": pricing, "withdrawn": withdrawn, "classes": classes, "bundles": offers, "rules": rules }))
+    let groups: Vec<Value> = if access.can(GROUP_OBJECT, Action::Read) {
+        let sql = format!(
+            "SELECT {} FROM crm.v_quote_group t WHERE t.quote_id = $1 ORDER BY t.sort_order, t.id",
+            access.record_json(GROUP_OBJECT)
+        );
+        sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_all(&mut *conn).await?
+    } else {
+        Vec::new()
+    };
+    Ok(json!({ "quote": header, "groups": groups, "lines": lines, "pricing": pricing, "withdrawn": withdrawn, "classes": classes, "bundles": offers, "rules": rules }))
 }
 
 /// `GET /api/quotes/{id}/lines` — квота, её строки и объяснение цен, как в ответе расчёта.
@@ -1610,6 +2094,11 @@ pub async fn lock_deals<'e>(
         QUOTE_OBJECT => ("SELECT opportunity_id FROM crm.quote WHERE id = ANY ($1)", "opportunity_id", "SELECT unnest($2::text[])"),
         LINE_OBJECT => (
             "SELECT q.opportunity_id FROM crm.quote_line l JOIN crm.quote q ON q.id = l.quote_id WHERE l.id = ANY ($1)",
+            "quote_id",
+            "SELECT opportunity_id FROM crm.quote WHERE id = ANY ($2)",
+        ),
+        GROUP_OBJECT => (
+            "SELECT q.opportunity_id FROM crm.quote_group g JOIN crm.quote q ON q.id = g.quote_id WHERE g.id = ANY ($1)",
             "quote_id",
             "SELECT opportunity_id FROM crm.quote WHERE id = ANY ($2)",
         ),
@@ -1732,6 +2221,7 @@ pub async fn copy(
     // Клиент и прайс-лист — от исходной квоты, даже если их записи пользователю не видны.
     let rules = price_rules::active(&mut tx, &mut run).await?;
     let mut from_quote = vec!["account_id", "pricebook_id"];
+    from_quote.extend(DISCOUNT_FIELDS);
     from_quote.extend(rules.quote_fields.iter().map(String::as_str));
     let mut from_line = PRICED_BY.to_vec();
     from_line.push(bundles::COMPONENT);
@@ -1740,17 +2230,46 @@ pub async fn copy(
     let header = Value::Object(copied(&quote, &source, &["status", "is_primary", "name"], &from_quote));
     let results = batch::save(&mut tx, &mut run, &quote, &options, &[Entry { id: None, body: header }]).await?;
     let made = first_error(results).map_err(|(_, error)| error)?.swap_remove(0);
+    let group = load_object(&mut tx, GROUP_OBJECT).await?;
+    let old_groups: Vec<Value> =
+        sqlx::query_scalar("SELECT to_jsonb(t) FROM crm.v_quote_group t WHERE t.quote_id = $1 ORDER BY t.sort_order, t.id")
+            .bind(&id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut groups = Map::new();
+    if !old_groups.is_empty() {
+        let mut from_group = vec!["name", "sort_order", "start_date", "end_date", "quote_id"];
+        from_group.extend(DISCOUNT_FIELDS);
+        let entries: Vec<Entry> = old_groups
+            .iter()
+            .map(|record| {
+                let mut body = copied(&group, record, &["quote_id"], &from_group);
+                body.insert("quote_id".to_string(), json!(made));
+                Entry { id: None, body: Value::Object(body) }
+            })
+            .collect();
+        // Копию составляет сервер, поэтому права на сами группы не спрашивает: без них сумма стала бы другой.
+        let system = run.system_access(&mut tx).await?;
+        let options = Options { user: Some(&user), given: &from_group, ..Options::all_or_none(&system) };
+        let results = batch::save(&mut tx, &mut run, &group, &options, &entries).await?;
+        let ids = first_error(results).map_err(|(_, error)| error)?;
+        groups = old_groups.iter().zip(ids).filter_map(|(old, new)| Some((old["id"].as_str()?.to_string(), json!(new)))).collect();
+    }
     let origins: Vec<String> = old.iter().filter_map(|l| l["id"].as_str()).map(str::to_string).collect();
     let nodes: Vec<Node> = old
         .iter()
         .map(|record| {
             let mut body = copied(&line, record, &["name", "quote_id", bundles::PARENT], &from_line);
             body.insert("quote_id".to_string(), json!(made));
+            if let Some(group) = record["quote_group_id"].as_str().and_then(|group| groups.get(group)) {
+                body.insert("quote_group_id".to_string(), group.clone());
+            }
             let parent = record[bundles::PARENT].as_str().and_then(|id| origins.iter().position(|origin| origin == id));
             Node { entry: Entry { id: None, body: Value::Object(body) }, parent, listed: None }
         })
         .collect();
     from_line.push(bundles::PARENT);
+    let mut copies = Map::new();
     if !nodes.is_empty() {
         let options = Options { copy_of: &origins, given: &from_line, expand: Expand::Nothing, ..options };
         // Копия дословна: правила её не меняют, но помнит она то же, что исходная.
@@ -1758,9 +2277,44 @@ pub async fn copy(
         let made_lines = bundles::save_tree(&mut tx, &mut run, &line, &options, nodes).await.map_err(|(_, error)| error)?;
         let lines: Vec<(&str, &str)> = origins.iter().map(String::as_str).zip(made_lines.iter().map(String::as_str)).collect();
         configurator::carry(&mut tx, &id, &made, &lines).await?;
-        let lines: Map<String, Value> = lines.iter().map(|(old, new)| (old.to_string(), json!(new))).collect();
-        sqlx::query("SELECT crm.carry_sources($1)").bind(Value::Object(lines)).execute(&mut *tx).await?;
+        copies = lines.iter().map(|(old, new)| (old.to_string(), json!(new))).collect();
+        sqlx::query("SELECT crm.carry_sources($1)").bind(Value::Object(copies.clone())).execute(&mut *tx).await?;
     }
+    sqlx::query("SELECT crm.carry_groups($1, $2, $3, $4)")
+        .bind(&id)
+        .bind(&made)
+        .bind(Value::Object(groups))
+        .bind(Value::Object(copies))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(Json(json!({ "id": made })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shares(wanted: &str, lines: &[(&str, &str)]) -> Vec<String> {
+        let number = |text: &str| text.parse::<Decimal>().unwrap();
+        let lines: Vec<(Decimal, Decimal)> = lines.iter().map(|(weight, most)| (number(weight), number(most))).collect();
+        split(number(wanted), &lines).iter().map(|share| format!("{share:.2}")).collect()
+    }
+
+    #[test]
+    fn a_discount_is_split_to_the_cent() {
+        assert_eq!(shares("100", &[("1", "100"), ("1", "100"), ("1", "100")]), ["33.34", "33.33", "33.33"]);
+        assert_eq!(shares("41", &[("2000", "2000"), ("50", "50")]), ["40.00", "1.00"]);
+        assert_eq!(shares("0.01", &[("10", "10"), ("30", "30")]), ["0.00", "0.01"]);
+        // Чего не взяла дешёвая строка, берут остальные; больше всех вместе не взять.
+        assert_eq!(shares("100", &[("1", "10"), ("1", "100"), ("1", "50")]), ["10.00", "45.00", "45.00"]);
+        assert_eq!(shares("100", &[("1", "10"), ("5", "20")]), ["10.00", "20.00"]);
+        // Копейке не место у строки, которая уже на границе.
+        assert_eq!(shares("20.01", &[("100", "10"), ("50", "10.01")]), ["10.00", "10.01"]);
+        assert_eq!(shares("5", &[("0", "10"), ("1", "0")]), ["0.00", "0.00"]);
+        assert_eq!(shares("5", &[]), Vec::<String>::new());
+        // Суммы у предела колонки.
+        let huge = "9999999999999999.99";
+        assert_eq!(shares(huge, &[(huge, huge), (huge, huge)]), ["5000000000000000.00", "4999999999999999.99"]);
+    }
 }
