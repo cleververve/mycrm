@@ -32,6 +32,8 @@ pub mod picklists;
 pub mod price_procedures;
 pub mod price_rules;
 pub mod pricing;
+pub mod print;
+pub mod quote_templates;
 pub mod quotes;
 pub mod records;
 pub mod recycle_bin;
@@ -68,6 +70,8 @@ pub struct AppState {
     pub secure_cookies: bool,
     /// Сколько времени есть у триггеров одной пачки; у работающего сервера — [`triggers::TIME_LIMIT`].
     pub trigger_time: std::time::Duration,
+    /// Исполняемый файл сервера: им же печатают документы ([`print`]).
+    pub printer: std::path::PathBuf,
 }
 
 pub fn app(state: AppState) -> Router {
@@ -147,6 +151,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/quotes/{id}/lines", get(quotes::lines))
         .route("/api/quotes/{id}/calculate", post(quotes::calculate))
         .route("/api/quotes/{id}/copy", post(quotes::copy))
+        .route("/api/quotes/{id}/pdf", get(quote_templates::pdf))
+        .route("/api/quote-templates", get(quote_templates::list).post(quote_templates::create))
+        .route("/api/quote-templates/preview", post(quote_templates::preview))
+        .route("/api/quote-templates/{id}", put(quote_templates::replace).delete(quote_templates::delete))
+        .route("/api/quote-templates/{id}/logo", put(quote_templates::put_logo))
         .route("/api/products/{id}/attributes", get(attributes::of_product))
         .route("/api/products/{id}/bundle", get(bundles::of_product))
         .route("/api/bundle-components/{id}/attributes", get(attributes::of_component))

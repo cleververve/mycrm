@@ -131,7 +131,11 @@ export function escapeFormula(text: string): string {
 
 /** Отдаёт браузеру файл на скачивание. */
 export function downloadCsv(fileName: string, content: string): void {
-  const url = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }));
+  download(fileName, new Blob([content], { type: 'text/csv;charset=utf-8' }));
+}
+
+export function download(fileName: string, content: Blob): void {
+  const url = URL.createObjectURL(content);
   const link = document.createElement('a');
   link.href = url;
   link.download = fileName;

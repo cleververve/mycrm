@@ -1,0 +1,200 @@
+//! Печать документов: шаблон typst и данные превращаются в PDF (контракт — `docs/quote-pdf.md`).
+//!
+//! Шаблон пишет администратор, а остановить вёрстку на полпути движок не умеет, поэтому печатает отдельный процесс — этот же
+//! сервер с командой [`COMMAND`]: ему ограничены время и память, и настроек сервера он не видит. Файлы и сеть шаблону закрыты.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::{ExitCode, Stdio};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use rustix::process::{Resource, Rlimit, setrlimit};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use typst::diag::{FileError, FileResult};
+use typst::foundations::{Bytes, Datetime, Dict};
+use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
+use typst::text::{Font, FontBook};
+use typst::utils::LazyHash;
+use typst::{Library, LibraryExt, World, WorldExt};
+use typst_layout::PagedDocument;
+
+use crate::error::ApiError;
+
+/// Команда сервера, которая печатает: задание — на stdin, PDF — на stdout.
+pub const COMMAND: &str = "render-pdf";
+/// Каталог своих шрифтов, в дополнение к встроенным.
+const FONTS: &str = "CRM_FONTS";
+/// Стандартный вид квоты.
+pub const QUOTE: &str = include_str!("print/quote.typ");
+/// Помощники шаблонов.
+const HELPERS: &str = include_str!("print/crm.typ");
+
+const TIME_LIMIT: Duration = Duration::from_secs(20);
+const MEMORY_LIMIT: u64 = 2 << 30;
+/// Код выхода печати, когда не удался сам шаблон: на stdout — [`Fault`].
+const TEMPLATE_FAILED: u8 = 3;
+
+/// Печатать сразу больше двух документов — отнять машину у остальных запросов.
+static PRINTERS: Semaphore = Semaphore::const_new(2);
+
+/// Ошибка шаблона.
+#[derive(Serialize, Deserialize)]
+struct Fault {
+    message: String,
+    line: Option<usize>,
+}
+
+/// Печатает шаблон `text` с данными `data`; `logo` — картинка `/logo`.
+pub async fn print(server: &Path, text: &str, data: &Value, logo: Option<&[u8]>) -> Result<Vec<u8>, ApiError> {
+    let broken = |message: String| ApiError::bad_request("template_failed", message);
+    let _printer = PRINTERS.acquire().await.map_err(internal)?;
+    let mut job = serde_json::to_vec(&serde_json::json!({ "text": text, "data": data })).map_err(internal)?;
+    job.push(b'\n');
+    job.extend_from_slice(logo.unwrap_or_default());
+    let mut command = Command::new(server);
+    command.arg(COMMAND).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    if let Some(fonts) = std::env::var_os(FONTS) {
+        command.env(FONTS, fonts);
+    }
+    let mut child = command.spawn().map_err(internal)?;
+    let mut input = child.stdin.take().expect("stdin is piped");
+    let work = async {
+        // Печать, которая упала, не дочитает задание: ответ скажет код выхода.
+        let send = async {
+            let _ = input.write_all(&job).await;
+            drop(input);
+        };
+        tokio::join!(send, child.wait_with_output()).1
+    };
+    let Ok(done) = tokio::time::timeout(TIME_LIMIT, work).await else {
+        return Err(broken(format!("the document was not ready in {} seconds: make the template simpler", TIME_LIMIT.as_secs())));
+    };
+    let done = done.map_err(internal)?;
+    match done.status.code() {
+        Some(0) => Ok(done.stdout),
+        Some(code) if code == i32::from(TEMPLATE_FAILED) => {
+            let fault: Fault = serde_json::from_slice(&done.stdout).map_err(internal)?;
+            Err(broken(match fault.line {
+                Some(line) => format!("line {line}: {}", fault.message),
+                None => fault.message,
+            }))
+        }
+        _ => Err(broken("the document needs too much time or memory: make the template simpler".to_string())),
+    }
+}
+
+fn internal(error: impl std::fmt::Display) -> ApiError {
+    tracing::error!("printing failed: {error}");
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "internal server error")
+}
+
+#[derive(Deserialize)]
+struct Job {
+    text: String,
+    data: typst::foundations::Value,
+}
+
+/// Процесс печати.
+pub fn run() -> ExitCode {
+    let limit = |most: u64| Rlimit { current: Some(most), maximum: Some(most) };
+    // Предел времени держит и сам процесс: сервер мог уже остановиться.
+    let limited = setrlimit(Resource::As, limit(MEMORY_LIMIT)).and(setrlimit(Resource::Cpu, limit(TIME_LIMIT.as_secs())));
+    if limited.is_err() {
+        return ExitCode::FAILURE;
+    }
+    let mut input = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() {
+        return ExitCode::FAILURE;
+    }
+    let end = input.iter().position(|&byte| byte == b'\n').unwrap_or(input.len());
+    let Ok(job) = serde_json::from_slice::<Job>(&input[..end]) else { return ExitCode::FAILURE };
+    let logo = input.get(end + 1..).unwrap_or_default().to_vec();
+    let (output, code) = match typeset(job, logo) {
+        Ok(pdf) => (pdf, ExitCode::SUCCESS),
+        Err(fault) => (serde_json::to_vec(&fault).unwrap_or_default(), ExitCode::from(TEMPLATE_FAILED)),
+    };
+    if io::stdout().write_all(&output).is_err() { ExitCode::FAILURE } else { code }
+}
+
+fn typeset(job: Job, logo: Vec<u8>) -> Result<Vec<u8>, Fault> {
+    let mut inputs = Dict::new();
+    inputs.insert("data".into(), job.data);
+    let fonts = fonts();
+    let desk = Desk {
+        library: LazyHash::new(Library::builder().with_inputs(inputs).build()),
+        book: LazyHash::new(FontBook::from_fonts(&fonts)),
+        fonts,
+        main: Source::new(file("/quote.typ"), job.text),
+        helpers: Source::new(file("/crm.typ"), HELPERS.to_string()),
+        logo: (file("/logo"), Bytes::new(logo)),
+    };
+    let fault = |errors: &[typst::diag::SourceDiagnostic]| {
+        let Some(error) = errors.first() else { return Fault { message: "the template failed".to_string(), line: None } };
+        let hints = error.hints.iter().map(|hint| format!(" ({})", hint.v));
+        // Ошибка внутри помощника — это ошибка места, откуда его позвали.
+        let spans = std::iter::once(error.span).chain(error.trace.iter().map(|point| point.span.into()));
+        let line = spans.filter(|span| span.id() == Some(desk.main.id())).find_map(|span| {
+            let range = desk.range(span)?;
+            Some(desk.main.text()[..range.start].matches('\n').count() + 1)
+        });
+        Fault { message: format!("{}{}", error.message, hints.collect::<String>()), line }
+    };
+    let document = typst::compile::<PagedDocument>(&desk).output.map_err(|errors| fault(&errors))?;
+    typst_pdf::pdf(&document, &Default::default()).map_err(|errors| fault(&errors))
+}
+
+fn file(path: &str) -> FileId {
+    RootedPath::new(VirtualRoot::Project, VirtualPath::new(path).expect("the path is valid")).intern()
+}
+
+fn fonts() -> Vec<Font> {
+    let own = std::env::var_os(FONTS).and_then(|folder| std::fs::read_dir(folder).ok());
+    let own = own.into_iter().flatten().flatten().filter_map(|entry| std::fs::read(entry.path()).ok()).map(Bytes::new);
+    typst_assets::fonts().map(Bytes::new).chain(own).flat_map(Font::iter).collect()
+}
+
+/// Всё, что видит шаблон.
+struct Desk {
+    library: LazyHash<Library>,
+    book: LazyHash<FontBook>,
+    fonts: Vec<Font>,
+    main: Source,
+    helpers: Source,
+    logo: (FileId, Bytes),
+}
+
+impl World for Desk {
+    fn library(&self) -> &LazyHash<Library> {
+        &self.library
+    }
+
+    fn book(&self) -> &LazyHash<FontBook> {
+        &self.book
+    }
+
+    fn main(&self) -> FileId {
+        self.main.id()
+    }
+
+    fn source(&self, id: FileId) -> FileResult<Source> {
+        [&self.main, &self.helpers].into_iter().find(|source| source.id() == id).cloned().ok_or(FileError::AccessDenied)
+    }
+
+    fn file(&self, id: FileId) -> FileResult<Bytes> {
+        if id == self.logo.0 && !self.logo.1.is_empty() { Ok(self.logo.1.clone()) } else { Err(FileError::AccessDenied) }
+    }
+
+    fn font(&self, index: usize) -> Option<Font> {
+        self.fonts.get(index).cloned()
+    }
+
+    /// День документа — в данных: у сервера и у пользователя он может быть разный.
+    fn today(&self, _: Option<typst::foundations::Duration>) -> Option<Datetime> {
+        None
+    }
+}

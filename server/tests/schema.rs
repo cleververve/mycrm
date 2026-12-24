@@ -439,3 +439,21 @@ async fn periods_are_counted_from_the_start_date(db: PgPool) {
     .unwrap();
     assert_eq!(broken, 0);
 }
+
+/// 0064: обычный шаблон один, а «Hide in Documents» видят и меняют те же роли, что «Included in Price».
+#[sqlx::test(migrations = false)]
+async fn migration_0064_adds_the_standard_template(db: PgPool) {
+    migrate(&db, 1..=63).await;
+    run(&db, "INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
+              SELECT id, 'crm.bundle_component'::regclass, 'is_included', false FROM crm.role WHERE name = 'Standard User'
+              ON CONFLICT (role_id, object_rel, column_name) DO UPDATE SET can_edit = false").await;
+    migrate(&db, 64..=64).await;
+    let templates: Vec<(String, bool)> =
+        sqlx::query_as("SELECT label, is_default AND body IS NULL FROM crm.quote_template").fetch_all(&db).await.unwrap();
+    assert_eq!(templates, [("Standard".to_string(), true)]);
+    let rights: Vec<bool> = sqlx::query_scalar(
+        "SELECT p.can_edit FROM crm.field_permission p JOIN crm.role r ON r.id = p.role_id
+          WHERE r.name = 'Standard User' AND p.object_rel = 'crm.bundle_component'::regclass AND p.column_name = 'is_hidden_in_documents'",
+    ).fetch_all(&db).await.unwrap();
+    assert_eq!(rights, [false]);
+}

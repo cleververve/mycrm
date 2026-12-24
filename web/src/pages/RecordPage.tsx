@@ -9,6 +9,7 @@ import { FieldInput } from '../components/FieldInput';
 import { FieldValue } from '../components/FieldValue';
 import { HistoryList } from '../components/HistoryList';
 import { ProductAttributes } from '../components/ProductAttributes';
+import { QuotePdf } from '../components/QuotePdf';
 import { RecordApproval } from '../components/RecordApproval';
 import { RecordSharing } from '../components/RecordSharing';
 import { RelatedList } from '../components/RelatedLists';
@@ -599,6 +600,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                     {canEdit ? 'Edit lines' : 'Lines'}
                   </Link>
                 )}
+                {object === QUOTE_OBJECT && <QuotePdf quote={record.id} onError={setError} />}
                 {object === QUOTE_OBJECT && canEdit && describe.permissions.create && (
                   <button type="button" disabled={saving} onClick={copyQuote}>
                     Copy

@@ -3,7 +3,7 @@ use std::io::{self, BufRead, IsTerminal};
 use std::process::ExitCode;
 
 use mycrm_server::triggers::TIME_LIMIT;
-use mycrm_server::{AppState, MIGRATOR, app, auth};
+use mycrm_server::{AppState, MIGRATOR, app, auth, print};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
@@ -21,9 +21,18 @@ The password is asked on the terminal, or read from the first line of stdin.";
 ///   DATABASE_URL       — строка подключения к PostgreSQL (обязательна);
 ///   CRM_BIND           — адрес сервера, по умолчанию 127.0.0.1:8080;
 ///   CRM_COOKIE_SECURE  — `false` разрешает cookie сессии по обычному HTTP
-///                        (для разработки); по умолчанию cookie только для HTTPS.
+///                        (для разработки); по умолчанию cookie только для HTTPS;
+///   CRM_FONTS          — каталог своих шрифтов для документов, в дополнение к встроенным.
+fn main() -> ExitCode {
+    // Печать документа — свой процесс: ни базы, ни настроек ему не нужно.
+    if env::args().nth(1).as_deref() == Some(print::COMMAND) {
+        return print::run();
+    }
+    start()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn start() -> ExitCode {
     tracing_subscriber::fmt::init();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
@@ -96,7 +105,7 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT }))
+    axum::serve(listener, app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()? }))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

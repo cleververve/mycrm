@@ -24,6 +24,8 @@ import { ConfigRulePage } from './pages/ConfigRulePage';
 import { ConfigRules } from './pages/ConfigRules';
 import { PriceRulePage } from './pages/PriceRulePage';
 import { PriceRules } from './pages/PriceRules';
+import { QuoteTemplatePage } from './pages/QuoteTemplatePage';
+import { QuoteTemplates } from './pages/QuoteTemplates';
 import { QuoteLines } from './pages/QuoteLines';
 import { RecordList } from './pages/RecordList';
 import { RecordPage } from './pages/RecordPage';
@@ -75,6 +77,8 @@ const router = createBrowserRouter(
       <Route element={<AdminOnly />}>
         <Route path="setup" element={<Setup />} />
         <Route path="config-rules" element={<ConfigRules />} />
+        <Route path="quote-templates" element={<QuoteTemplates />} />
+        <Route path="quote-templates/:id" element={<QuoteTemplatePage />} />
         <Route path="config-rules/:id" element={<ConfigRulePage />} />
         <Route path="setup/:object" element={<SetupObject />} />
         <Route path="setup/:object/form" element={<LayoutPage />} />

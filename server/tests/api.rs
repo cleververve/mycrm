@@ -27,7 +27,7 @@ const PATIENT: Duration = Duration::from_secs(120);
 
 /// Приложение без сессии: так его видит тот, кто ещё не вошёл.
 fn anonymous_app(db: &PgPool) -> Router {
-    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT })
+    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into() })
 }
 
 /// Выполняет команду с параметром-id пользователя от имени системного пользователя.
@@ -276,7 +276,7 @@ async fn sign_in_and_out(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn plain_http_cookie_is_opt_in(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
-    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT });
+    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into() });
     let body = json!({ "username": "dana", "password": "correct horse" });
     let (_, headers, _) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
     let set_cookie = headers[SET_COOKIE].to_str().unwrap();
@@ -4101,7 +4101,7 @@ impl Users {
 
     /// Те же пользователи у сервера, который даёт триггерам пачки всего 3 секунды.
     fn hurried(mut self, db: &PgPool) -> Self {
-        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3) });
+        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3), printer: env!("CARGO_BIN_EXE_mycrm-server").into() });
         self
     }
 
@@ -21765,4 +21765,140 @@ async fn periods_have_their_own_needs_and_bundles(db: PgPool) {
     assert_eq!([&support["start_date"], &support["end_date"], &support["quote_group_id"]], [&json!("2027-10-20"), &json!("2027-12-31"), &grown["groups"][0]["id"]]);
     // 73 дня из 366: год новой строки идёт от её первого дня и захватывает 29 февраля.
     assert_eq!(support["total_price"], json!(39.89));
+}
+
+/// Данные, которые получил бы документ: шаблон отдаёт их ошибкой.
+const SPILL: &str = "#import \"/crm.typ\": *\n#panic(json.encode(data))";
+
+fn spilled(answer: &Value) -> Value {
+    let message = answer["error"]["message"].as_str().unwrap_or_else(|| panic!("{answer}"));
+    let (_, text) = message.split_once("panicked with: ").unwrap_or_else(|| panic!("{message}"));
+    serde_json::from_str(text).unwrap()
+}
+
+async fn sent(u: &Users, who: &str, path: &str, body: Vec<u8>) -> (StatusCode, Value) {
+    let request = Request::builder().method("PUT").uri(format!("/api/{path}")).header("cookie", &u.cookies[who]).body(Body::from(body)).unwrap();
+    let response = u.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    (status, serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap())
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_quote_prints_as_a_document(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let s = station(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    // Клавиатура входит в цену, Support продан за 100: клиенту о нём не пишут.
+    u.ok("root", "PATCH", &format!("records/bundle_component/{}", s.parts["Support"]), Some(json!({ "is_hidden_in_documents": true }))).await;
+    let mut whole = s.line("Station", 2);
+    whole["group"] = json!("g");
+    let made = calculated(&u, &quote, json!({ "groups": [{ "key": "g", "name": "Head office" }], "lines": [whole, s.line("Dock", 1)] })).await;
+    let total = made["quote"]["total"].as_f64().unwrap();
+
+    let path = format!("quotes/{quote}/pdf");
+    let (status, headers, body) = call_with(&u.app, "GET", &format!("/api/{path}"), None, &[("cookie", &u.cookies["root"])]).await;
+    assert_eq!((status, headers["content-type"].to_str().unwrap()), (StatusCode::OK, "application/pdf"), "{body}");
+    assert!(headers["content-disposition"].to_str().unwrap().ends_with(".pdf\"") && body.as_str().unwrap().starts_with("%PDF"));
+
+    let spill = u.ok("root", "POST", "quote-templates", Some(json!({ "label": "Spill", "seller": "Us", "terms": "Net 30", "body": SPILL }))).await;
+    let spill = format!("{path}?template={}", spill["id"].as_str().unwrap());
+    let read = async |who: &str| spilled(&u.call(who, "GET", &spill, None).await.1);
+    let data = read("root").await;
+    let printed = |data: &Value| -> Vec<(String, u64, f64, f64)> {
+        let number = |value: &Value| value.as_str().unwrap().parse().unwrap();
+        data["lines"].as_array().unwrap().iter()
+            .map(|l| (l["product"]["name"].as_str().unwrap().into(), l["depth"].as_u64().unwrap(), number(&l["unit_price"]), number(&l["total_price"])))
+            .collect()
+    };
+    let expected = [("Dock".to_string(), 0, 80.0, 80.0), ("Station".into(), 0, 1100.0, 2200.0), ("Keyboard".into(), 1, 0.0, 0.0)];
+    let mut lines = printed(&data);
+    lines.sort_by_key(|line| expected.iter().position(|e| e.0 == line.0));
+    assert_eq!((lines, total), (expected.to_vec(), 2280.0), "{data}");
+    assert_eq!(data["quote"]["total"].as_str().unwrap().parse::<f64>().unwrap(), total);
+    assert_eq!([&data["account"], &data["quote"]["account"]["name"]], [&Value::Null, &json!("Acme")]);
+    assert_eq!(data["template"], json!({ "seller": "Us", "terms": "Net 30", "logo": false }));
+
+    // В документе только то, что видит тот, кто печатает; скрытый компонент не всплывает и у того, кому поле закрыто.
+    let view = json!({ "read": true });
+    let all = json!({ "quote": view, "quote_line": view, "opportunity": view, "product": view, "bundle_component": view, "account": { "read": false } });
+    let role = u.give_role("dana", "Reader", all).await;
+    for object in ["opportunity", "quote"] {
+        let _ = u.call("root", "PUT", &format!("objects/{object}/sharing"), Some(json!({ "sharing": "public_read" }))).await;
+    }
+    set_fields(&u, &role, "bundle_component", json!({ "is_hidden_in_documents": "none" })).await;
+    set_fields(&u, &role, "quote_line", json!({ "total_price": "none", "discount_percent": "none" })).await;
+    let seen = read("dana").await;
+    assert_eq!((&seen["quote"]["account"], seen["lines"].as_array().unwrap().len()), (&Value::Null, 3), "{seen}");
+    assert!(seen["lines"].as_array().unwrap().iter().all(|l| l.get("total_price").is_none() && l["product"]["name"] != "Support"));
+    // Стандартный вид обходится без закрытого.
+    let (status, _) = u.call("dana", "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    set_rights(&u, &role, json!({ "quote": view, "opportunity": view })).await;
+    let (status, _) = u.call("dana", "GET", &path, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(u.call("root", "GET", "quotes/0Q0000000000000AAA/pdf", None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn quote_templates_are_kept_by_administrators(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let s = station(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    calculated(&u, &quote, json!({ "lines": [s.line("Dock", 1)] })).await;
+    let list = u.ok("root", "GET", "quote-templates", None).await;
+    let standard = list["templates"][0].clone();
+    assert_eq!((&standard["label"], &standard["is_default"], &standard["body"]), (&json!("Standard"), &json!(true), &Value::Null));
+    assert!(list["standard"].as_str().unwrap().contains("crm.typ"));
+    let path = format!("quote-templates/{}", standard["id"].as_str().unwrap());
+
+    // Обычный шаблон всегда один: его не удалить и не разжаловать, можно только назначить другой.
+    let own = u.ok("root", "POST", "quote-templates", Some(json!({ "label": " Own ", "body": "= Own" }))).await;
+    let own_path = format!("quote-templates/{}", own["id"].as_str().unwrap());
+    assert_eq!((&own["label"], &own["last_modified_by"]), (&json!("Own"), &json!("root")));
+    u.refused("root", "DELETE", &path, None, "default_template").await;
+    assert_eq!(u.refused("root", "PUT", &path, Some(json!({ "label": "Standard" })), "default_template").await, "is_default");
+    assert_eq!(u.refused("root", "POST", "quote-templates", Some(json!({ "label": "own" })), "duplicate_label").await, "label");
+    assert_eq!(u.refused("root", "POST", "quote-templates", Some(json!({ "label": "  " })), "invalid_body").await, "label");
+    assert_eq!(u.refused("root", "PUT", &own_path, Some(json!({ "label": "Own", "seller": "x".repeat(2001) })), "invalid_body").await, "seller");
+    u.ok("root", "PUT", &own_path, Some(json!({ "label": "Own", "is_default": true, "body": "= Own" }))).await;
+    let labels: Vec<Value> = u.ok("dana", "GET", "quote-templates", None).await["templates"].as_array().unwrap().clone();
+    assert_eq!(labels, [json!({ "id": own["id"], "label": "Own", "is_default": true }), json!({ "id": standard["id"], "label": "Standard", "is_default": false })]);
+    u.ok("root", "DELETE", &path, None).await;
+    u.refused("root", "GET", &format!("quotes/{quote}/pdf?template={}", standard["id"].as_str().unwrap()), None, "not_found").await;
+    for (method, path, body) in [("POST", "quote-templates", json!({ "label": "Mine" })), ("PUT", &own_path, json!({ "label": "Mine" })), ("DELETE", &own_path, Value::Null), ("POST", "quote-templates/preview", json!({ "quote_id": quote }))] {
+        let (status, _) = u.call("dana", method, path, Some(body).filter(|b| !b.is_null())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+
+    // Логотип: только картинка; виден и в предпросмотре.
+    let logo = format!("{own_path}/logo");
+    let png = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90\x77\x53\xde\x00\x00\x00\x0c\x49\x44\x41\x54\x78\x9c\x63\x90\xf7\xab\x04\x00\x01\x76\x00\xe7\xb6\x8f\x53\x56\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82".to_vec();
+    for bad in [b"<svg/>".to_vec(), [&png[..8], &vec![0; 1 << 20][..]].concat()] {
+        assert_eq!(error_code(&sent(&u, "root", &logo, bad).await.1), "invalid_logo");
+    }
+    assert_eq!(sent(&u, "dana", &logo, png.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(sent(&u, "root", &logo, png).await.1["has_logo"], true);
+    let preview = async |body: Value| {
+        let mut body = body;
+        body["quote_id"] = json!(quote);
+        u.call("root", "POST", "quote-templates/preview", Some(body)).await
+    };
+    let (status, answer) = preview(json!({ "id": own["id"], "seller": "Us" })).await;
+    assert!(status == StatusCode::OK && answer.as_str().unwrap().starts_with("%PDF"), "{answer}");
+    assert_eq!(spilled(&preview(json!({ "id": own["id"], "body": SPILL })).await.1)["template"]["logo"], true);
+    assert_eq!(spilled(&preview(json!({ "body": SPILL })).await.1)["template"]["logo"], false);
+    assert_eq!(sent(&u, "root", &logo, vec![]).await.1["has_logo"], false);
+
+    // Ошибка называет строку шаблона; файлы сервера и чужие пакеты закрыты.
+    for (body, said) in [
+        ("= Hi\n#foo", "line 2: unknown variable: foo"),
+        ("#read(\"/etc/passwd\")", "access denied"),
+        ("#image(\"/logo\")", "access denied"),
+        ("#import \"@preview/cetz:0.3.0\"", "access denied"),
+        ("#import \"/crm.typ\": *\n\n#day(\"abc\")", "line 3: "),
+    ] {
+        let (status, answer) = preview(json!({ "body": body })).await;
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        assert!(status == StatusCode::BAD_REQUEST && error_code(&answer) == "template_failed" && message.contains(said), "{body}: {answer}");
+    }
 }

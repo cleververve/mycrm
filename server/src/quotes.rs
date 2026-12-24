@@ -2051,7 +2051,7 @@ pub fn shown_steps(access: &Access, steps: &Value) -> bool {
 }
 
 /// Квота глазами пользователя: шапка, строки по порядку, шаги цен по Id строки.
-async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta, id: &str) -> Result<Value, ApiError> {
+pub(crate) async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta, id: &str) -> Result<Value, ApiError> {
     let sql = format!("SELECT {} FROM {} t WHERE t.id = $1", access.record_json(QUOTE_OBJECT), quote.view());
     let header: Option<Value> =
         sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(&mut *conn).await?;

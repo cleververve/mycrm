@@ -437,6 +437,25 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  return answer<T>(response);
+}
+
+/** Файл, который составил сервер. */
+export interface ServerFile {
+  name: string;
+  content: Blob;
+}
+
+async function requestFile(method: string, path: string, body?: unknown): Promise<ServerFile> {
+  const headers: Record<string, string> = { 'x-time-zone': timeZone() };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const response = await fetch(`/api${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (!response.ok) return answer<ServerFile>(response);
+  const name = /filename="([^"]+)"/.exec(response.headers.get('content-disposition') ?? '')?.[1];
+  return { name: name ?? 'quote.pdf', content: await response.blob() };
+}
+
+async function answer<T>(response: Response): Promise<T> {
   if (response.status === 204) {
     return undefined as T;
   }
@@ -1504,6 +1523,23 @@ export interface ProcedureStep {
   whole_periods?: boolean;
 }
 
+export interface QuoteTemplateInput {
+  label: string;
+  is_default: boolean;
+  /** Кто продаёт: имя, адрес, реквизиты. */
+  seller: string;
+  terms: string;
+  /** Текст Typst; `null` — стандартный вид. */
+  body: string | null;
+}
+
+export interface QuoteTemplate extends QuoteTemplateInput {
+  id: string;
+  has_logo: boolean;
+  last_modified_date: string;
+  last_modified_by: string | null;
+}
+
 export interface PriceProcedureInput {
   label: string;
   active: boolean;
@@ -2109,6 +2145,33 @@ export const api = {
 
   /** Новая квота той же сделки с теми же строками и прежними ценами. */
   copyQuote: (id: string) => request<{ id: string }>('POST', `/quotes/${enc(id)}/copy`),
+
+  /** Документ квоты; `template` не назван — обычный шаблон (`docs/quote-pdf.md`). */
+  quotePdf: (id: string, template: string | null) =>
+    requestFile('GET', `/quotes/${enc(id)}/pdf${template === null ? '' : `?template=${enc(template)}`}`),
+
+  /** Шаблоны документа квоты, первым — обычный. Не администратору — только имена. */
+  listQuoteTemplates: (signal?: AbortSignal) =>
+    request<{ templates: QuoteTemplate[]; standard?: string }>('GET', '/quote-templates', undefined, signal),
+
+  createQuoteTemplate: (body: QuoteTemplateInput) => request<QuoteTemplate>('POST', '/quote-templates', body),
+
+  replaceQuoteTemplate: (id: string, body: QuoteTemplateInput) =>
+    request<QuoteTemplate>('PUT', `/quote-templates/${enc(id)}`, body),
+
+  deleteQuoteTemplate: (id: string) => request<void>('DELETE', `/quote-templates/${enc(id)}`),
+
+  /** PNG или JPEG; `null` убирает логотип. */
+  setQuoteTemplateLogo: (id: string, image: Blob | null) =>
+    fetch(`/api/quote-templates/${enc(id)}/logo`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: image ?? '',
+    }).then((response) => answer<QuoteTemplate>(response)),
+
+  /** Документ по шаблону, который ещё правят. */
+  previewQuoteTemplate: (body: Omit<QuoteTemplateInput, 'label' | 'is_default'> & { id: string | null; quote_id: string }) =>
+    requestFile('POST', '/quote-templates/preview', body),
 
   /** Квота на изменение, отмену или продление подписок. */
   quoteSubscriptions: (body: SubscriptionQuoteRequest) =>
