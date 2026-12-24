@@ -91,10 +91,11 @@ it('shows what a subscription has used and records more', async () => {
 it('sums up the account and is silent without rights', async () => {
   mocks.accountUsage.mockResolvedValueOnce({
     subscriptions: [{ ...period({ is_closed: false, from_packs: '500' }), subscription_id: 'S1', subscription: 'Platform', name: 'API calls', unit: 'calls', currency: 'EUR' }],
-    packs: [{ order_line_id: 'O1', name: 'API calls', unit: 'calls', quantity: '1000', left: '500.0000', valid_until: '2026-12-31' }],
+    packs: [{ order_line_id: 'O1', name: 'API calls', unit: 'calls', quantity: '1000', left: '500.0000', valid_until: '2026-12-31', starts_on: null }, { order_line_id: 'O2', name: 'API calls', unit: 'calls', quantity: '900', left: '900', valid_until: '2028-12-31', starts_on: '2028-01-01' }],
   });
   render(<AccountUsage id="A1" version="1" />, { wrapper: MemoryRouter });
   expect(await screen.findByText(/500 of 1,000 calls left, until 2026-12-31/)).toBeTruthy();
+  expect(screen.getByText(/900 calls left, from 2028-01-01, until 2028-12-31/)).toBeTruthy();
   expect(screen.getAllByRole('listitem')[0]!.textContent).toBe('Platform: 12,500 of 10,500 calls by 2026-01-31, 250.00 EUR to pay so far');
   cleanup();
   // Объёмы закрыты: видно только израсходованное.

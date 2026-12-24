@@ -425,7 +425,7 @@ pub async fn create_field(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
     if body.required || body.field_type == "masterdetail" {
-        can_require(&obj)?;
+        can_require(&obj, if body.field_type == "masterdetail" { "use a lookup field instead of master-detail" } else { "leave it optional and add a validation rule" })?;
     }
     if body.field_type == "formula" || body.formula.is_some() {
         // Своей колонки у формулы нет: значение считается при чтении.
@@ -641,11 +641,11 @@ const MADE_BY_CRM: [&str; 6] = ["sales_order", "order_line", "subscription", "in
 
 /// Обязательное поле, о котором CRM не знает, остановило бы принятие квот и счета. Правило проверки действует только на
 /// сохранение людьми.
-fn can_require(obj: &ObjectMeta) -> Result<(), ApiError> {
+fn can_require(obj: &ObjectMeta, instead: &str) -> Result<(), ApiError> {
     if !MADE_BY_CRM.contains(&obj.name.as_str()) {
         return Ok(());
     }
-    let message = format!("CRM creates records of {} itself and could not fill this field in: leave it optional and add a validation rule", obj.name);
+    let message = format!("CRM creates records of {} itself and could not fill a required field in: {instead}", obj.name);
     Err(ApiError::bad_request("validation_failed", message).with_field("required"))
 }
 
@@ -682,7 +682,7 @@ pub async fn update_field(
             .fetch_one(&mut *tx)
             .await?;
         if !already {
-            can_require(&obj)?;
+            can_require(&obj, "leave it optional and add a validation rule")?;
         }
     }
     let is_formula: bool = sqlx::query_scalar("SELECT crm.is_formula($1::regclass, $2)")

@@ -167,6 +167,17 @@ describe('sales plans', () => {
     expect(closingWarns()).toBe(false);
   });
 
+  it('saves a year that is typed and not left yet', async () => {
+    mocks.changeSalesPlans.mockResolvedValue(PLANS);
+    open('/sales-plans?year=2027');
+    await screen.findByLabelText('Max: year');
+    type('Max: year', '1200');
+    click('Save plans');
+    await screen.findByText('Saved.');
+    const sent = mocks.changeSalesPlans.mock.lastCall![1];
+    expect([sent.length, sent[0]]).toEqual([12, { user_id: 'max', month: '2027-01-01', amount: '100' }]);
+  });
+
   it('does not save a wrong amount and asks before leaving', async () => {
     const router = open('/sales-plans?year=2027');
     await screen.findByLabelText('Ann: year');

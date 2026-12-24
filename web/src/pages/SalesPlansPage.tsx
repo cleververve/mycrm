@@ -4,7 +4,7 @@ import { Link, useBlocker, useSearchParams } from 'react-router-dom';
 import { api, type SalesPlans } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync, useUnloadWarning } from '../hooks';
-import { FORECAST_PATH, monthsOf, parsePlan, planChanges, planProblem, planRows, planText, planTexts, spread, sumOf, yearParam, type PlanRow } from '../lib/forecast';
+import { FORECAST_PATH, monthsOf, parsePlan, planChanges, planProblem, planRows, planText, planTexts, sumOf, yearParam, yearToMonths, type PlanRow } from '../lib/forecast';
 import { localDay } from '../lib/periods';
 import { formatTotal, periodLabel } from '../lib/reports';
 
@@ -52,8 +52,8 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
   const [saved, setSaved] = useState(false);
   const months = monthsOf(plans.year);
   const rows = useMemo(() => planRows(plans, texts), [plans, texts]);
-  const changes = useMemo(() => planChanges(plans, texts), [plans, texts]);
-  const changed = changes === null || changes.length > 0 || Object.keys(years).length > 0;
+  const edited = useMemo(() => planChanges(plans, texts), [plans, texts]);
+  const changed = edited === null || edited.length > 0 || Object.keys(years).length > 0;
   useUnloadWarning(changed);
   const blocker = useBlocker(changed);
 
@@ -69,6 +69,10 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
 
   const save = async () => {
     const problem = planProblem(plans, texts, years);
+    // Сумму года могли набрать и не уйти с поля: её месяцы ещё прежние.
+    const whole = { ...texts };
+    for (const [id, year] of Object.entries(years)) whole[id] = { ...texts[id], ...yearToMonths(year, texts[id] ?? {}, months) };
+    const changes = planChanges(plans, whole);
     if (problem || changes === null) {
       const where = problem && `${problem.name}, ${problem.month === null ? `the year ${plans.year}` : periodLabel(problem.month, 'month')}`;
       setError(new Error(`${where}: “${problem?.text}” is not an amount. Type it without separators, like 240000.`));
@@ -183,9 +187,9 @@ function PlanInputs({ idBase, row, months, texts, year, onYear, onChange }: Inpu
   const total = year === null ? null : parsePlan(year);
   const applyYear = () => {
     if (total === undefined || year === null) return;
-    const parts = total === null ? null : spread(total);
     // Ничего не изменили — месяцы остаются какими были, а не выравниваются.
-    if (total !== own) onChange(Object.fromEntries(months.map((month, i) => [month, parts ? planText(parts[i]!) : ''])));
+    const spreadOut = yearToMonths(year, texts, months);
+    if (spreadOut) onChange(spreadOut);
     onYear(null);
   };
   const team = sumOf(row.team);

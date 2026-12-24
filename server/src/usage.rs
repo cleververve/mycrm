@@ -115,7 +115,8 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
                 LEFT JOIN crm.product p ON p.id = t.product_id
                WHERE $2 AND NOT u.is_closed AND {}),
             'packs', (SELECT coalesce(jsonb_agg(jsonb_build_object('order_line_id', k.order_line_id, 'name', y.name, 'unit', y.unit,
-                    'quantity', k.quantity::text, 'valid_until', k.valid_until, 'left', (k.quantity - n.taken)::text)
+                    'quantity', k.quantity::text, 'valid_until', k.valid_until,
+                    'starts_on', CASE WHEN $6 AND k.valid_from > crm.local_date(now()) THEN k.valid_from END, 'left', (k.quantity - n.taken)::text)
                     ORDER BY k.valid_until, k.valid_from, k.order_line_id), '[]')
                 FROM crm.usage_packs($1) k JOIN crm.usage_type y ON y.id = k.usage_type_id
                 JOIN crm.order_line l ON l.id = k.order_line_id JOIN crm.sales_order t ON t.id = l.sales_order_id
@@ -134,6 +135,7 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
         .bind(volumes)
         .bind(sums)
         .bind(packs)
+        .bind(!access.field_hidden(line, "usage_from"))
         .fetch_one(&mut *tx)
         .await?;
     Ok(Json(answer))

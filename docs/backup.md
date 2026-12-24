@@ -49,6 +49,7 @@ CRM во время копии работает; остановленная CRM 
 
 ```
 docker compose up -d                      # пустая база
+for d in ../datagrid ../charts; do (cd $d && npm ci && npm run build); done
 (cd web && npm ci) && (cd server && cargo build)
 export DATABASE_URL=postgres://mycrm:mycrm@127.0.0.1:5432/mycrm CRM_COOKIE_SECURE=false
 python3 $R restore <файл> --swap          # CRM запускается на базе из копии
@@ -57,7 +58,9 @@ python3 $R deploy                         # собирает страницу и
 
 Контейнер базы называется не `mycrm-db-1` (папка названа иначе) — добавить `--container <имя>`. Копии нет, CRM ставят впервые —
 вместо `restore` сразу `deploy`: он заведёт схему, — а затем первый администратор: `server/target/debug/mycrm-server create-admin <имя>`.
-HTTPS — [https.md](https.md), автозапуск — [autostart.md](autostart.md): в его файлах папка `~/Projects/mycrm`, другую вписать.
+HTTPS — [https.md](https.md), автозапуск — [autostart.md](autostart.md): в его файлах папка `~/Projects/mycrm` и контейнер
+`mycrm-db-1`; другие вписать: папку — в `mycrm-server.service` и `mycrm-backup.service`, контейнер — в `mycrm-db.service` и ключом
+`--container` в `mycrm-backup.service`.
 
 ## Кто меняет схему базы
 

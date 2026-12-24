@@ -5,6 +5,7 @@ import { useAsync } from '../hooks';
 import { LEVEL_STATUS, REQUEST_STATUS, currentLevel, peopleNames, useApprovalsChanged } from '../lib/approvals';
 import { formatDateTime } from '../lib/fields';
 import { ErrorBanner } from './ErrorBanner';
+import { useUnsaved } from './LeaveGuard';
 import { LookupInput } from './LookupInput';
 
 interface Props {
@@ -134,6 +135,7 @@ function ActionForm({ action, busy, onDone, onCancel }: { action: Action; busy: 
   const [name, setName] = useState<string | undefined>(undefined);
   const { confirm, comment } = ACTIONS[action];
   const required = action === 'reject' || action === 'reassign';
+  useUnsaved(action === 'reassign' ? 'the new approver' : 'the comment', text.trim() !== '');
   const form = useRef<HTMLFormElement>(null);
   useEffect(() => form.current?.querySelector<HTMLElement>('textarea, input')?.focus(), []);
   const submit = (event: FormEvent) => {

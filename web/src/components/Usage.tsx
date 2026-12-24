@@ -177,6 +177,11 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
           <button type="submit" disabled={saving}>
             Record usage
           </button>
+          {adding.quantity !== '' && (
+            <button type="button" disabled={saving} onClick={() => setAdding(EMPTY)}>
+              Cancel
+            </button>
+          )}
           <p className="hint">No date means today.</p>
         </form>
       )}
@@ -209,7 +214,8 @@ export function AccountUsage({ id, version }: { id: string; version: unknown }) 
         })}
         {data.packs.map((p) => (
           <li key={p.order_line_id}>
-            Prepaid {p.name}: {amountOf(p.left)} of {amountOf(p.quantity)} {p.unit} left{p.valid_until && `, until ${p.valid_until}`}
+            Prepaid {p.name}: {amountOf(p.left)} of {amountOf(p.quantity)} {p.unit} left{p.starts_on && `, from ${p.starts_on}`}
+            {p.valid_until && `, until ${p.valid_until}`}
           </li>
         ))}
       </ul>

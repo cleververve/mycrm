@@ -153,6 +153,8 @@ describe('a record typed but not chosen', () => {
     expect(saveBatches(ctx, edits)).toEqual({ batches: [], invalid: ['1'] });
     // Свежая страница его не снимает.
     expect(rebaseEdits(ctx, edits, NO_ERRORS, rows).edits.get('1')?.unchosen).toEqual({ account_id: 'Acme' });
+    // Коллега поставил клиента: «пусто» поверх него не остаётся.
+    expect(rebaseEdits(ctx, edits, NO_ERRORS, [row('1', { account_id: 'a9' })]).edits.size).toBe(0);
     // Правка соседней ячейки — тоже.
     expect(cellError(ctx, commit(rows, '1', 'name', 'New', { edits }).edits, NO_ERRORS, '1', 'account_id')).toBe(UNCHOSEN);
     expect(typed(rows, '1', ' ', edits).size).toBe(0);

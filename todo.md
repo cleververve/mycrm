@@ -1442,7 +1442,7 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Effort: S
 
 ### [R20261224-71] Guard the editable panels on record pages against losing changes [RESOLVED as of 2026-12-25]
-- Status: done, MC-58: о несохранённом карточке говорят все её панели (`useUnsaved`), в том числе новая строка счёта и запись об использовании
+- Status: done, MC-58: о несохранённом карточке говорят её панели (`useUnsaved`), в том числе новая строка счёта, запись об использовании и комментарий согласования
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/components/RolePermissions.tsx:42, 252-270; ProductAttributes.tsx:56-60; ProductPlans.tsx:35-38; InvoiceActions.tsx:180-197; web/src/pages/RecordPage.tsx:202-207, 571

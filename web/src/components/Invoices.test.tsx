@@ -10,6 +10,7 @@ import { BillingSettingsPage } from '../pages/BillingSettingsPage';
 import { AccountBilling } from './AccountBilling';
 import { InvoiceActions } from './InvoiceActions';
 import { InvoiceLines } from './InvoiceLines';
+import { useUnsaved } from './LeaveGuard';
 import { UnsavedPage } from './UnsavedPage.testing';
 
 const mocks = vi.hoisted(() => ({
@@ -84,7 +85,7 @@ it('records a payment of what is left', async () => {
   type('Amount', '20.5');
   click('Record');
   await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
-  expect(unsaved()).toBe('');
+  await waitFor(() => expect(unsaved()).toBe(''));
   expect(mocks.createRecord).toHaveBeenLastCalledWith('payment', { invoice_id: 'I1', amount: 20.5, paid_on: localToday(), method: 'Card', reference: null });
 });
 
@@ -195,4 +196,18 @@ it('saves the settings and shows which one is wrong', async () => {
   click('Save');
   expect(await screen.findByText('Saved')).toBeTruthy();
   expect(mocks.saveBillingSettings).toHaveBeenLastCalledWith({ ...settings, next_invoice: 9 });
+});
+
+it('still asks about the other panels when a credit note is issued', async () => {
+  mocks.creditInvoice.mockResolvedValue({ id: 'C1' });
+  const Other = () => {
+    useUnsaved('the activity', true);
+    return null;
+  };
+  const router = show(<><Other /><InvoiceActions invoice={invoice({ balance: 0, status: 'Paid' })} canCreate onChanged={onChanged} /></>);
+  fireEvent.click(await screen.findByRole('button', { name: 'Credit this invoice…' }));
+  fireEvent.click(screen.getByLabelText(/Do not invoice it again/));
+  click('Issue the credit note');
+  await screen.findByText('Keep editing');
+  expect([router.state.location.pathname, screen.getByTestId('unsaved').textContent]).toEqual(['/', 'the activity']);
 });

@@ -84,7 +84,7 @@ def main_worktree():
     here = Path(__file__).resolve().parent
     try:
         return git(here, 'worktree', 'list', '--porcelain').splitlines()[0].removeprefix('worktree ')
-    except Refused:  # ежедневной копии git не нужен
+    except (Refused, OSError):  # ежедневной копии git не нужен
         return here.parents[3]
 
 

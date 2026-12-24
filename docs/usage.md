@@ -94,7 +94,8 @@
 - `GET /api/subscriptions/{id}/usage` → `{"name", "unit", "measure", "periods": [{"period_start", "period_end", "is_closed", "used",
   "included", "carried", "from_carried", "from_packs", "billed", "amount", "by_minimum"}]}`, последний — первым; не измеряют — `null`.
 - `GET /api/accounts/{id}/usage` → `{"subscriptions": [нынешний период + "subscription_id", "subscription", "name", "unit",
-  "currency"], "packs": [{"order_line_id", "name", "unit", "quantity", "left", "valid_until"}]}`.
+  "currency"], "packs": [{"order_line_id", "name", "unit", "quantity", "left", "valid_until",
+  "starts_on"}]}`; `starts_on` — день начала пакета, который ещё не действует.
 - В ответе квоты — `usage`: `{Id строки: {"name", "unit", "terms", "offered"}}`.
 
 **Доступ.** Виды и ступени — как продукты и цены. Закрыто любое условие подписки — нет сумм, закрыт `included_usage` — нет и объёмов

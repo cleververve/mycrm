@@ -242,7 +242,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
             if (again === null) return;
             void run(async () => {
               const made = await api.creditInvoice(invoice.id, { again, reason: reason.trim() || null });
-              if (page) page.leaving.current = true;
+              page?.leave('the credit note');
               navigate(`/o/${INVOICE_OBJECT}/${made.id}`);
             });
           }}

@@ -104,6 +104,14 @@ export function spread(total: bigint): bigint[] {
   return Array.from({ length: 12 }, (_, i) => (i < 11 ? each : total - each * 11n));
 }
 
+/** Месяцы, когда набрана сумма года: поровну; пусто — планов нет. Сумма та же или непонятна — `null`: месяцы не трогаются. */
+export function yearToMonths(year: string, texts: Record<string, string>, months: string[]): Record<string, string> | null {
+  const total = parsePlan(year);
+  if (total === undefined || total === sumOf(months.map((month) => parsePlan(texts[month] ?? '') ?? null))) return null;
+  const parts = total === null ? null : spread(total);
+  return Object.fromEntries(months.map((month, i) => [month, parts ? planText(parts[i]!) : '']));
+}
+
 /** Набранное: пользователь → месяц → текст поля. */
 export type PlanTexts = Record<string, Record<string, string>>;
 

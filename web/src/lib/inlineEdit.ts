@@ -433,12 +433,19 @@ export function rebaseEdits(ctx: EditContext, edits: Edits, errors: SaveErrors, 
       continue;
     }
     const values: Record<string, unknown> = {};
+    const unchosen: Record<string, string> = {};
     for (const field of cellFields(ctx.describe)) {
-      if (field.name in edit.values && (edit.unchosen?.[field.name] !== undefined || !sameFieldValue(field, edit.values[field.name], fresh[field.name]))) {
-        values[field.name] = edit.values[field.name];
-      }
+      const name = field.name;
+      if (!(name in edit.values)) continue;
+      const typed = edit.unchosen?.[name];
+      if (typed !== undefined) {
+        // Значения не меняли, только искали, а его тем временем поставил другой: поверх чужого осталась бы правка «пусто».
+        if (sameFieldValue(field, edit.values[name], edit.base[name]) && !sameFieldValue(field, fresh[name], edit.base[name])) continue;
+        unchosen[name] = typed;
+      } else if (sameFieldValue(field, edit.values[name], fresh[name])) continue;
+      values[name] = edit.values[name];
     }
-    if (Object.keys(values).length > 0) nextEdits.set(id, { ...edit, base: fresh, values });
+    if (Object.keys(values).length > 0) nextEdits.set(id, { base: fresh, values, ...(Object.keys(unchosen).length > 0 && { unchosen }) });
     else nextErrors.delete(id);
   }
   return { edits: nextEdits, errors: nextErrors };

@@ -23883,7 +23883,7 @@ async fn usage_terms_of_every_kind(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_prepaid_pack_of_a_period_starts_with_it(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
-    let (s, _) = subscriber(&u).await;
+    let (s, account) = subscriber(&u).await;
     let calls = usage_type(&u, "API calls", json!({ "unit": "calls" })).await;
     let pack = measured(&u, &s, "Pack", &calls, json!({ "unit_price": 300, "included_usage": 500, "usage_months": 12 })).await;
     let quote = new_quote(&u, &s.deal, true).await;
@@ -23898,6 +23898,9 @@ async fn a_prepaid_pack_of_a_period_starts_with_it(db: PgPool) {
     let from: Vec<&str> = lines.iter().map(|l| l["usage_from"].as_str().unwrap()).collect();
     assert_eq!(from, [&today, "2099-01-01", &today, &today]);
     assert_eq!(lines[1]["usage_until"], "2099-12-31");
+    let shown = u.ok("root", "GET", &format!("accounts/{account}/usage"), None).await;
+    let starts: Vec<&Value> = shown["packs"].as_array().unwrap().iter().map(|p| &p["starts_on"]).collect();
+    assert_eq!(starts, [&Value::Null, &Value::Null, &Value::Null, &json!("2099-01-01")]);
 }
 
 /// Пакеты — на клиента: первым тратится тот, что раньше сгорит; отменённый не даёт ничего.

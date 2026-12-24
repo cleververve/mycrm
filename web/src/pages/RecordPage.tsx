@@ -564,7 +564,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                     ? `Move to the recycle bin together with its detail records (${details.join(', ')})?`
                     : 'Move to the recycle bin?'}
                 </span>
-                <button type="button" className="danger" disabled={saving} onClick={remove}>
+                <button type="button" className="danger" disabled={saving || unsaved.length > 0} title={unsavedHint} onClick={remove}>
                   Delete
                 </button>
                 <button type="button" disabled={saving} onClick={() => setConfirmingDelete(false)}>

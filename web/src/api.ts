@@ -696,7 +696,7 @@ export interface SubscriptionUsage {
 
 export interface AccountUsage {
   subscriptions: (UsagePeriod & { subscription_id: string; subscription: string; name: string; unit: string | null; currency: string })[];
-  packs: { order_line_id: string; name: string; unit: string | null; quantity: string; left: string; valid_until: string | null }[];
+  packs: { order_line_id: string; name: string; unit: string | null; quantity: string; left: string; valid_until: string | null; /** Ещё не начался. */ starts_on: string | null }[];
 }
 
 export interface QuoteCalculation {

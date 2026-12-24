@@ -13,18 +13,28 @@ function pageOf({ pathname, search }: Location): string {
 /** Карточка записи: ей панели говорят о своём несохранённом, а она о нём переспрашивает и держит Edit и Delete. */
 export interface UnsavedPanels {
   report: (what: string, dirty: boolean) => void;
-  /** Свой переход панели — к записи, которую она создала, — не переспрашивает. */
-  leaving: RefObject<boolean>;
+  /** Перед своим переходом — к записи, которую панель создала: её набранное сохранено, а о чужом спросят. */
+  leave: (what: string) => void;
 }
 export const UnsavedContext = createContext<UnsavedPanels | null>(null);
 
 /** Для карточки: чьё несохранённое на ней есть и что дать панелям. */
 export function useUnsavedPanels(leaving: RefObject<boolean>): { unsaved: readonly string[]; panels: UnsavedPanels } {
   const [unsaved, setUnsaved] = useState<readonly string[]>([]);
-  const panels = useMemo<UnsavedPanels>(
-    () => ({ report: (what, dirty) => setUnsaved((all) => (dirty ? [...all, what] : all.filter((one) => one !== what))), leaving }),
-    [leaving],
-  );
+  const panels = useMemo<UnsavedPanels>(() => {
+    let now: readonly string[] = [];
+    const report = (what: string, dirty: boolean) => {
+      now = dirty ? [...now, what] : now.filter((one) => one !== what);
+      setUnsaved(now);
+    };
+    return {
+      report,
+      leave: (what) => {
+        report(what, false);
+        leaving.current = now.length === 0;
+      },
+    };
+  }, [leaving]);
   return { unsaved, panels };
 }
 
