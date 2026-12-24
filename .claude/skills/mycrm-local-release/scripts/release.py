@@ -482,9 +482,12 @@ class Release:
     def restart(self, expected_loss, expected_versions):
         versions = self.db.versions()
         self.stop(versions)
-        self.make_backup(versions)
-        say(f'Копия базы: {self.backup}')
         before = self.db.counts()
+        if versions or before:
+            self.make_backup(versions)
+            say(f'Копия базы: {self.backup}')
+        else:
+            say('База пустая: первая установка, копировать нечего')
         self.launch('новая сборка')
         diff, versions = changes(before, self.db.counts()), self.db.versions()
         say(f'CRM запущена: pid {self.new.pid}, миграции базы — до {max(versions, default=0):04}. Число строк:')
@@ -771,7 +774,7 @@ class Release:
             return say(f'Сервер и страница в {sha[:7]} не изменились: CRM не перезапускалась')
         self.restart(*expected)
         ahead = subprocess.run(['git', '-C', self.repo, 'rev-list', '--count', 'origin/main..main'], capture_output=True, text=True).stdout.strip()
-        say(f'Готово. На GitHub не отправлено коммитов: {ahead or "неизвестно"}. Записать в память: {sha[:7]}, копия {self.backup}')
+        say(f'Готово. На GitHub не отправлено коммитов: {ahead or "неизвестно"}. Записать в память: {sha[:7]}, копия {self.backup or "не нужна"}')
 
 
 class Parser(argparse.ArgumentParser):

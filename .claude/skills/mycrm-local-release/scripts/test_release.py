@@ -602,6 +602,16 @@ class ReleaseTest(unittest.TestCase):
         self.assertIsNotNone(self.listening())
         self.assertIn('crm.account 2', self.base())
 
+    def test_the_first_installation(self):
+        """База пустая, копии нет: выкатка заводит схему сама и копировать ничего не требует."""
+        self.kill_servers()
+        self.old.wait()
+        (self.fake / '5432/crm').write_text('')
+        self.env |= {'DATABASE_URL': 'postgres://mycrm:pw@127.0.0.1:5432/crm', 'CRM_COOKIE_SECURE': 'false', 'CRM_BIND': f'127.0.0.1:{self.port}'}
+        self.assertIn('первая установка', self.release('deploy', code=0))
+        self.assertIsNotNone(self.listening())
+        self.assertEqual((self.backups(), 'mig 60' in self.base()), ([], True))
+
     def test_the_script_knows_its_main_tree(self):
         place = Path('.claude/skills/mycrm-local-release/scripts')
         (self.repo / place).mkdir(parents=True)
