@@ -63,7 +63,7 @@ CRM_HTTPS_KEY=/home/<пользователь>/.config/mycrm/https/server.key
 3. `release.py deploy <ветка>` — скриптом из дерева этой ветки: прежний о странице и `server.env` не знает.
 4. Всё работает — удалить `~/.config/systemd/user/mycrm-web.service`, `systemctl --user daemon-reload`. Не вышло — вернётся прежняя
    сборка без страницы: снова запустить Vite и `systemctl --user enable mycrm-web`.
-5. Войти заново: прежние cookie остались у `http://`.
+5. Каждому один раз выйти и войти снова: прежний cookie действует, но без `Secure` — браузер отправил бы его и по `http://`.
 
 ## Сборка
 
