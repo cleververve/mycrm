@@ -1,16 +1,17 @@
 -- 0074_orders.sql
 -- Заказы (MC-48, docs/orders.md): что надо исполнить по принятой квоте. Заказ и его строки создаёт само принятие
--- (crm.accept_order), подписки — по-прежнему оно же (crm.accept_quote).
+-- (crm.accept_with_order), подписки — по-прежнему crm.accept_quote.
 
 DO $$
 DECLARE
     v_taken text;
 BEGIN
     SELECT string_agg(n, ', ') INTO v_taken
-      FROM unnest(ARRAY['sales_order', 'order_line']) n WHERE to_regclass('crm.' || n) IS NOT NULL;
+      FROM unnest(ARRAY['sales_order', 'order_line', 'product_plan']) n WHERE to_regclass('crm.' || n) IS NOT NULL;
     SELECT concat_ws(', ', v_taken, string_agg(format('%s.%s', c.relname, a.attname), ', ')) INTO v_taken
       FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
-     WHERE a.attrelid IN ('crm.task'::regclass, 'crm.event'::regclass) AND a.attname IN ('sales_order_id', 'order_line_id') AND NOT a.attisdropped;
+     WHERE a.attrelid IN ('crm.task'::regclass, 'crm.event'::regclass) AND a.attname IN ('sales_order_id', 'order_line_id') AND NOT a.attisdropped
+       AND NOT (a.attrelid = 'crm.event'::regclass AND a.attname = 'order_line_id');
     IF v_taken <> '' THEN
         RAISE EXCEPTION 'orders need names that are already taken: %; delete or recreate them under other names, then update', v_taken;
     END IF;
@@ -192,6 +193,19 @@ $$;
 CREATE TRIGGER order_line_settle AFTER UPDATE ON crm.order_line
     REFERENCING OLD TABLE AS previous NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION crm.tg_order_line_settle();
 
+-- Окончательно строка удаляется только вместе с заказом. Имя — раньше `_recycle_bin`.
+CREATE FUNCTION crm.tg_order_line_purge() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.sales_order_id::text <> ALL (string_to_array(coalesce(current_setting('crm.purging', true), ''), ',')) THEN
+        RAISE EXCEPTION 'an order line is not deleted alone: restore the order and cancel the line instead' USING HINT = 'validation_failed';
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER _order_line_purge BEFORE DELETE ON crm.order_line FOR EACH ROW EXECUTE FUNCTION crm.tg_order_line_purge();
+
 CREATE FUNCTION crm.tg_sales_order() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -275,15 +289,26 @@ CREATE TRIGGER order_plan_step AFTER UPDATE ON crm.action_plan_step
 -- Принятие квоты
 -- ---------------------------------------------------------------------------
 
--- Заказ по квоте, которую принимают; NULL — исполнять и записывать нечего. Подписки ещё прежние: по ним видно, что меняется.
-CREATE FUNCTION crm.make_order(p_quote text) RETURNS text
+-- Принимает квоту: подписки, потом заказ. Ответ — его Id; NULL — исполнять и записывать нечего.
+CREATE FUNCTION crm.accept_with_order(p_quote text) RETURNS text
 LANGUAGE plpgsql
 SET crm.system_update = 'on'
 AS $$
 DECLARE
-    v_order crm.record_id;
-    l       record;
+    v_before jsonb;
+    v_order  crm.record_id;
+    v_level  integer;
 BEGIN
+    -- Квота, потом подписки — в том же порядке, что в crm.accept_quote: две приёмки идут по очереди.
+    PERFORM 1 FROM crm.quote WHERE id = p_quote FOR NO KEY UPDATE;
+    PERFORM 1 FROM crm.subscription
+      WHERE id IN (SELECT subscription_id FROM crm.quote_line WHERE quote_id = p_quote AND NOT is_deleted)
+      ORDER BY id FOR NO KEY UPDATE;
+    -- Что у клиента было: принятие это изменит.
+    SELECT coalesce(jsonb_object_agg(s.id, jsonb_build_object('quantity', s.quantity, 'attributes', s.attributes)), '{}') INTO v_before
+      FROM crm.subscription s WHERE s.id IN (SELECT subscription_id FROM crm.quote_line WHERE quote_id = p_quote AND NOT is_deleted);
+    PERFORM crm.accept_quote(p_quote);
+
     INSERT INTO crm.sales_order (owner_id, account_id, opportunity_id, quote_id, status, order_date, currency)
     SELECT coalesce((SELECT u.id FROM crm.opportunity o JOIN crm.app_user u ON u.id = o.owner_id AND u.is_active AND NOT u.is_deleted
                       WHERE o.id = q.opportunity_id), crm.current_user_id(true)),
@@ -295,56 +320,38 @@ BEGIN
     IF v_order IS NULL THEN
         RETURN NULL;
     END IF;
-    FOR l IN
-        SELECT x.*, b.prior, b.differs
-          FROM crm.quote_line x
-          LEFT JOIN crm.subscription s ON s.id = x.subscription_id
-          -- Та же позиция в прошлом периоде квоты: клиенту добавляют разницу.
-          LEFT JOIN crm.quote_line p ON p.id = x.previous_line_id AND NOT p.is_deleted AND x.subscription_id IS NULL
-                AND x.selling_model = 'Term' AND p.selling_model = 'Term' AND p.product_id = x.product_id AND p.end_date < x.start_date
-         CROSS JOIN LATERAL (
-            SELECT coalesce(s.quantity, p.quantity, 0),
-                   coalesce(s.attributes, p.attributes, '{}') IS DISTINCT FROM coalesce(x.attributes, '{}')
-         ) AS b (prior, differs)
-         WHERE x.quote_id = p_quote AND NOT x.is_deleted AND x.change_type IS DISTINCT FROM 'No change'
-           -- Компонент отменённого бандла, которого у клиента не было.
-           AND (x.quantity > 0 OR b.prior > 0)
-         ORDER BY crm.line_level(x), x.sort_order, x.id
-    LOOP
+    -- Бандл — раньше своих частей: они на него ссылаются.
+    FOR v_level IN SELECT DISTINCT crm.line_level(x) FROM crm.quote_line x WHERE x.quote_id = p_quote AND NOT x.is_deleted ORDER BY 1 LOOP
         INSERT INTO crm.order_line
                (sales_order_id, product_id, action, quantity, sold_quantity, prior_quantity, total_price, start_date, end_date,
-                quote_line_id, quote_group_id, parent_line_id, sort_order)
-        SELECT v_order, l.product_id, w.action,
-               CASE w.action WHEN 'None' THEN 0 WHEN 'Change' THEN l.quantity ELSE abs(l.quantity - l.prior) END,
-               l.quantity, l.prior, l.total_price, l.start_date, l.end_date, l.id, l.quote_group_id,
-               (SELECT o.id FROM crm.order_line o WHERE o.quote_line_id = l.parent_line_id), l.sort_order
-          FROM (SELECT CASE WHEN l.quantity > 0 AND l.prior > 0 AND l.differs THEN 'Change'
-                            WHEN l.quantity > l.prior THEN 'Add'
-                            WHEN l.quantity < l.prior THEN 'Remove'
-                            ELSE 'None' END) AS w (action);
+                quote_line_id, quote_group_id, subscription_id, parent_line_id, sort_order)
+        SELECT v_order, x.product_id, w.action,
+               CASE w.action WHEN 'None' THEN 0 WHEN 'Change' THEN x.quantity ELSE abs(x.quantity - b.prior) END,
+               x.quantity, b.prior, x.total_price,
+               -- Срок, заданный числом периодов, днями знает подписка.
+               coalesce(x.start_date, n.start_date), coalesce(x.end_date, n.end_date),
+               x.id, x.quote_group_id, n.id, (SELECT o.id FROM crm.order_line o WHERE o.quote_line_id = x.parent_line_id), x.sort_order
+          FROM crm.quote_line x
+          LEFT JOIN crm.subscription n ON x.selling_model <> 'One-time' AND n.id = crm.line_subscription(x)
+          -- Следующий период продолжает подписку прошлого, только если так решило принятие: иначе это ещё одна подписка.
+          LEFT JOIN crm.subscription p ON x.subscription_id IS NULL AND p.id = n.renewed_from_id
+         CROSS JOIN LATERAL (
+            SELECT coalesce((v_before -> x.subscription_id::text ->> 'quantity')::numeric, p.quantity, 0),
+                   coalesce(nullif(v_before -> x.subscription_id::text -> 'attributes', 'null'), p.attributes, '{}')
+                       IS DISTINCT FROM coalesce(x.attributes, '{}')
+         ) AS b (prior, differs)
+         CROSS JOIN LATERAL (
+            SELECT CASE WHEN x.quantity > 0 AND b.prior > 0 AND b.differs THEN 'Change'
+                        WHEN x.quantity > b.prior THEN 'Add'
+                        WHEN x.quantity < b.prior THEN 'Remove'
+                        ELSE 'None' END
+         ) AS w (action)
+         WHERE x.quote_id = p_quote AND NOT x.is_deleted AND x.change_type IS DISTINCT FROM 'No change' AND crm.line_level(x) = v_level
+           -- Компонент отменённого бандла, которого у клиента не было.
+           AND (x.quantity > 0 OR b.prior > 0)
+         ORDER BY x.sort_order, x.id;
     END LOOP;
     PERFORM crm.settle_order(v_order);
-    RETURN v_order;
-END;
-$$;
-
--- Принимает квоту: заказ, подписки, ссылки между ними.
-CREATE FUNCTION crm.accept_with_order(p_quote text) RETURNS text
-LANGUAGE plpgsql
-SET crm.system_update = 'on'
-AS $$
-DECLARE
-    v_order text;
-BEGIN
-    -- Квота — первой, как в crm.accept_quote: две приёмки идут по очереди.
-    PERFORM 1 FROM crm.quote WHERE id = p_quote FOR NO KEY UPDATE;
-    v_order := crm.make_order(p_quote);
-    PERFORM crm.accept_quote(p_quote);
-    -- Срок, заданный числом периодов, днями знает подписка.
-    UPDATE crm.order_line o
-       SET subscription_id = s.id, start_date = coalesce(o.start_date, s.start_date), end_date = coalesce(o.end_date, s.end_date)
-      FROM crm.quote_line l CROSS JOIN LATERAL (SELECT crm.line_subscription(l)) AS w (id) JOIN crm.subscription s ON s.id = w.id
-     WHERE o.sales_order_id = v_order AND l.id = o.quote_line_id AND l.selling_model <> 'One-time';
     -- Задачи по ним создаст сервер сразу после принятия: отказ одной из них принять квоту не мешает.
     INSERT INTO crm.action_plan (object_rel, record_id, template_id, label, skip_weekends, tasks, start_date, owner_id, time_zone, next_check, for_order)
     SELECT t.object_rel, o.id, t.id, t.label, t.skip_weekends, t.tasks, d.today, crm.current_user_id(true), current_setting('crm.time_zone'), d.today, true
@@ -404,13 +411,13 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------------
--- Права: заказ видит и ведёт тот, кто видит и ведёт квоты; создаёт его только принятая квота.
+-- Права: заказ видит и ведёт тот, кто видит и ведёт квоты, строки — кто строки квот; создаёт его только принятая квота.
 -- ---------------------------------------------------------------------------
 
 INSERT INTO crm.object_permission (role_id, object_rel, can_read, can_create, can_edit, can_delete, view_all, modify_all)
 SELECT p.role_id, o.rel, p.can_read, false, p.can_edit, false, p.view_all, false
-  FROM crm.object_permission p CROSS JOIN (VALUES ('crm.sales_order'::regclass), ('crm.order_line'::regclass)) AS o (rel)
- WHERE p.object_rel = 'crm.quote'::regclass
+  FROM crm.object_permission p
+  JOIN (VALUES ('crm.sales_order'::regclass, 'crm.quote'::regclass), ('crm.order_line', 'crm.quote_line')) AS o (rel, like_rel) ON o.like_rel = p.object_rel
 ON CONFLICT DO NOTHING;
 
 -- Суммы — тому, кто видит их в строке квоты.
@@ -422,5 +429,7 @@ SELECT r.id, f.object_rel, f.column_name, NOT f.is_read_only
         OR (f.object_rel IN ('crm.task'::regclass, 'crm.event'::regclass) AND f.column_name IN ('sales_order_id', 'order_line_id')))
    AND (f.column_name NOT IN ('total', 'total_price')
         OR EXISTS (SELECT 1 FROM crm.field_permission p
+                      -- Право на поле остаётся в настройках и у роли, которой сам объект закрыли.
+                      JOIN crm.object_permission q ON q.role_id = p.role_id AND q.object_rel = p.object_rel AND q.can_read
                     WHERE p.role_id = r.id AND p.object_rel = 'crm.quote_line'::regclass AND p.column_name = 'total_price'))
 ON CONFLICT DO NOTHING;

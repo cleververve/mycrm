@@ -478,3 +478,21 @@ async fn migration_0074_follows_the_rights_on_quotes(db: PgPool) {
     ).fetch_all(&db).await.unwrap();
     assert_eq!(shown, ["fulfilled_quantity"]);
 }
+
+/// Роль, которой закрыли строки квот, не получает ни строк заказа, ни его суммы — хотя право на поле у неё осталось.
+#[sqlx::test(migrations = false)]
+async fn migration_0074_does_not_open_hidden_lines(db: PgPool) {
+    migrate(&db, 1..=73).await;
+    run(&db, "DELETE FROM crm.object_permission p USING crm.role r
+               WHERE r.id = p.role_id AND r.name = 'Standard User' AND p.object_rel = 'crm.quote_line'::regclass").await;
+    migrate(&db, 74..=74).await;
+    let opened: Vec<String> = sqlx::query_scalar(
+        "SELECT object_rel::regclass::text FROM crm.object_permission p JOIN crm.role r ON r.id = p.role_id
+          WHERE r.name = 'Standard User' AND object_rel IN ('crm.sales_order'::regclass, 'crm.order_line'::regclass)
+         UNION ALL
+         SELECT column_name FROM crm.field_permission p JOIN crm.role r ON r.id = p.role_id
+          WHERE r.name = 'Standard User' AND object_rel IN ('crm.sales_order'::regclass, 'crm.order_line'::regclass)
+            AND column_name IN ('total', 'total_price')",
+    ).fetch_all(&db).await.unwrap();
+    assert_eq!(opened, ["crm.sales_order"]);
+}

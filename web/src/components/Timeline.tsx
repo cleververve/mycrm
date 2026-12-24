@@ -46,6 +46,8 @@ interface Props {
   /** Фильтр по «Apply»: действует, пока пользователь не ушёл со страницы, и после правки карточки. */
   applied?: TimelineFilter | null;
   onApplied?: (filter: TimelineFilter) => void;
+  /** Активности изменились: от задач может зависеть и сама запись. */
+  onChanged?: () => void;
 }
 
 /** Лента активностей записи: предстоящие и просроченные, ниже — история по месяцам. */
@@ -81,6 +83,7 @@ function TimelineView({
   rows: step = TIMELINE_ROWS,
   applied = null,
   onApplied,
+  onChanged,
   info,
   objects,
 }: Props & { info: TimelineInfo; objects: Map<string, ObjectDescribe> }) {
@@ -148,6 +151,7 @@ function TimelineView({
   );
 
   const refresh = () => {
+    onChanged?.();
     pending.current?.abort();
     pending.current = null;
     setMore(null);

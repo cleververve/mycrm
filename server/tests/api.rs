@@ -22848,12 +22848,15 @@ async fn an_accepted_quote_makes_an_order(db: PgPool) {
     let path = format!("records/sales_order/{}", order["id"].as_str().unwrap());
     u.ok("root", "DELETE", &path, None).await;
     assert!(u.listed("root", "order_line").await.is_empty());
+    u.refused("root", "DELETE", &format!("{seats}?permanent=true"), None, "validation_failed").await;
     u.ok("root", "POST", &format!("{path}/undelete"), None).await;
     assert_eq!(order_lines(&u, &order).await.len(), 2);
     // Без квоты заказ живёт дальше.
     u.ok("root", "DELETE", &format!("records/quote/{quote}"), None).await;
     u.ok("root", "DELETE", &format!("records/quote/{quote}?permanent=true"), None).await;
     assert_eq!(u.ok("root", "GET", &path, None).await["quote_id"], Value::Null);
+    // Роль со строками квот видит заказ, пока видит сделку или клиента.
+    assert_eq!(u.ok("dana", "GET", &path, None).await["id"], order["id"]);
 
     // Состояния держат ход заказа: переименовать можно, убрать — нет, своё добавить можно только строке.
     let values = |own: &str| json!([{ "value": "Not started", "label": "New" }, { "value": "In progress" }, { "value": "Completed" }, { "value": "Cancelled" }, { "value": own }]);
@@ -22891,6 +22894,18 @@ async fn an_order_holds_only_the_difference(db: PgPool) {
         "Add 0.0/1.0 Not started (7.0 -> 8.0) | Not started",
         "Remove 0.0/7.0 Not started (7.0 -> 0.0) | Not started",
     ]);
+    // Один год продолжают два: второй — ещё одна подписка, и ставить её целиком.
+    let quote = new_quote(&u, &s.deal, true).await;
+    let period = |key: &str, from: &str, to: &str| json!({ "key": key, "name": key, "start_date": from, "end_date": to });
+    let seats = |key: &str, group: &str, from: Option<&str>| json!({ "pricebook_entry_id": s.seat, "key": key, "group": group, "quantity": 4, "continues": from });
+    u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({
+        "groups": [period("1", "2027-01-01", "2027-12-31"), period("2", "2028-01-01", "2028-12-31"), period("3", "2028-01-01", "2028-12-31")],
+        "lines": [seats("a", "1", None), seats("b", "2", Some("a")), seats("c", "3", Some("a"))],
+        "quote": { "status": "Accepted" },
+    }))).await;
+    let works: Vec<String> = order_lines(&u, &order_of(&u, &quote).await).await.iter().map(work).collect();
+    assert_eq!(works, ["Add 0.0/4.0 Not started (0.0 -> 4.0)", "None 0.0/0.0 Completed (4.0 -> 4.0)", "Add 0.0/4.0 Not started (0.0 -> 4.0)"]);
+
     let other = sell(&u, &s.deal, year(&s.seat, 2)).await;
     let (quote, _) = about(&u, &other, "change", json!("2027-03-01")).await;
     let before = u.listed("root", "sales_order").await.len();

@@ -378,12 +378,17 @@ pub async fn tasks_changed(conn: &mut PgConnection, run: &mut Run, ids: &[&str])
 /// Каждый — своей транзакцией: ошибка одного не задерживает остальных. Ответ — сколько обработано.
 pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
     // Строку заказа отменили: дальше её план не нужен. Начатые задачи закроет или удалит тот, кому они достались.
-    sqlx::query(
-        "UPDATE crm.action_plan p SET status = 'stopped', finished_date = now(), next_check = NULL
-           FROM crm.order_line l WHERE p.for_order AND p.status = 'active' AND l.id = p.record_id AND l.status = 'Cancelled'",
+    let stopped = sqlx::query(
+        "UPDATE crm.action_plan SET status = 'stopped', finished_date = now(), next_check = NULL
+          WHERE id IN (SELECT p.id FROM crm.action_plan p JOIN crm.order_line l ON l.id = p.record_id AND l.status = 'Cancelled'
+                        WHERE p.for_order AND p.status = 'active' ORDER BY p.id FOR NO KEY UPDATE OF p SKIP LOCKED)",
     )
     .execute(db)
-    .await?;
+    .await;
+    // Остальные планы из-за этого не ждут.
+    if let Err(error) = stopped {
+        tracing::error!("action plans of cancelled order lines: {error}");
+    }
     let plans: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT p.id::text, coalesce(u.id, crm.system_user_id())::text, p.time_zone
            FROM crm.action_plan p LEFT JOIN crm.app_user u ON u.id = p.owner_id AND u.is_active AND NOT u.is_deleted

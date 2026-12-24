@@ -188,6 +188,10 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const [timelineFilter, setTimelineFilter] = useState<TimelineFilter | null>(null);
   /** Сколько раз на этой карточке меняли дополнительные роли: обзор прав перечитывается. */
   const [rolesVersion, setRolesVersion] = useState(0);
+  /** Сколько раз на этой карточке меняли активности: строки заказа ведут и задачи. */
+  const [activityVersion, setActivityVersion] = useState(0);
+  /** В строках заказа есть несохранённое: Edit и Delete его бы потеряли. */
+  const [linesDirty, setLinesDirty] = useState(false);
   // Вкладки, которые уже открывали на этой странице записи: их панели остаются
   // смонтированными (скрытыми), и списки на них не грузятся заново при каждом
   // переключении. Другая запись — новый `RecordView` (ключ) и пустой набор.
@@ -458,6 +462,14 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
           record={record}
           applied={timelineFilter}
           onApplied={setTimelineFilter}
+          onChanged={
+            object === ORDER_OBJECT
+              ? () => {
+                  setActivityVersion((v) => v + 1);
+                  reread().catch(() => {});
+                }
+              : undefined
+          }
         />
       );
     }
@@ -514,7 +526,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
             ) : (
               <>
                 {canEdit && (
-                  <button type="button" className="primary" onClick={startEdit}>
+                  <button type="button" className="primary" disabled={linesDirty} onClick={startEdit}>
                     Edit
                   </button>
                 )}
@@ -561,6 +573,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 {canDelete && (
                   <button
                     type="button"
+                    disabled={linesDirty}
                     onClick={() => {
                       setConfirmingDelete(true);
                       // Кнопка Sharing на время подтверждения уходит, и закрытой панели
@@ -635,7 +648,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 <SharedRecords panel="user" userId={record.id} />
               </>
             )}
-            {object === ORDER_OBJECT && objects.some((o) => o.name === ORDER_LINE_OBJECT) && <OrderLines id={record.id} onChanged={reread} />}
+            {object === ORDER_OBJECT && objects.some((o) => o.name === ORDER_LINE_OBJECT) && <OrderLines id={record.id} version={activityVersion} onChanged={reread} onDirty={setLinesDirty} />}
             {layoutView}
             {object === 'product' && record.product_class_id && describe.fields.some((f) => f.name === 'attribute_overrides') && (
               <ProductAttributes

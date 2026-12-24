@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import type { ListQuery } from '../api';
@@ -28,12 +28,11 @@ const fields = (readOnly: boolean) => [
 const row = (id: string, extra = {}) => ({ id, name: id, product_id: `P${id}`, action: 'Add', quantity: 10, fulfilled_quantity: 0, status: 'Not started', _access: { read: true, edit: true, delete: false, share: false }, ...extra });
 const onChanged = vi.fn(async () => {});
 
+const onDirty = vi.fn();
 const show = async () => {
-  render(
-    <MemoryRouter>
-      <OrderLines id="O1" onChanged={onChanged} />
-    </MemoryRouter>,
-  );
+  const element = <OrderLines id="O1" version={0} onChanged={onChanged} onDirty={onDirty} />;
+  const router = createMemoryRouter([{ path: '/o/sales_order/O1', element }, { path: '*', element: <p>elsewhere</p> }], { initialEntries: ['/o/sales_order/O1'] });
+  render(<RouterProvider router={router} />);
   await screen.findByText('Seat');
 };
 // Права на запись сервер присылает, только если их попросили.
@@ -46,6 +45,7 @@ const lines = (records: { _access: unknown }[]) =>
 beforeEach(() => {
   mocks.describe.mockResolvedValue({ name: 'order_line', fields: fields(false) });
   lines([row('1'), row('2', { quantity: 0, action: 'None', status: 'Completed' }), row('3', { quantity: 1 })]);
+  onChanged.mockResolvedValue(undefined);
   mocks.names.mockResolvedValue({ P1: { object: 'product', name: 'Seat' }, P2: { object: 'product', name: 'Support' }, P3: { object: 'product', name: 'Setup' } });
 });
 afterEach(() => {
@@ -64,6 +64,12 @@ it('saves how much of a line is fulfilled', async () => {
   fireEvent.click(screen.getByText('Save'));
   expect(await screen.findByText('Seat: too much')).toBeTruthy();
   expect(input.value).toBe('6');
+  onChanged.mockClear();
+  // Уйти с несохранённым — только подтвердив.
+  expect(onDirty).toHaveBeenLastCalledWith(true);
+  fireEvent.click(screen.getByText('Seat'));
+  fireEvent.click(await screen.findByText('Keep editing'));
+  await waitFor(() => expect((screen.getByText('Save') as HTMLButtonElement).disabled).toBe(false));
   mocks.saveRecords.mockResolvedValueOnce([{ id: '1', action: 'updated' }]);
   fireEvent.click(screen.getByText('Save'));
   await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));

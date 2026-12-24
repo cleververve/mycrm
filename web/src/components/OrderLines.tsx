@@ -1,8 +1,8 @@
-import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, useBlocker } from 'react-router-dom';
 
 import { api, type RecordData } from '../api';
-import { useAsync } from '../hooks';
+import { useAsync, useUnloadWarning } from '../hooks';
 import { formatValue, lookupIds } from '../lib/fields';
 import { ORDER_LINE_OBJECT, editedLine, isOpen, orderTree, shownLine, type LineDraft } from '../lib/orders';
 import { ErrorBanner } from './ErrorBanner';
@@ -10,8 +10,18 @@ import { ErrorBanner } from './ErrorBanner';
 /** Строк за запрос и в одном сохранении: предел сервера. */
 const PAGE = 200;
 
+interface Props {
+  id: string;
+  /** Меняется, когда строки мог изменить кто-то кроме этой таблицы: задачи плана. */
+  version: number;
+  /** Строки сохранены: у заказа может быть другое состояние. */
+  onChanged: () => Promise<void>;
+  /** Есть ли несохранённые правки: уходить от них карточка не должна. */
+  onDirty: (dirty: boolean) => void;
+}
+
 /** Строки заказа: что сделать по каждой и сколько сделано. */
-export function OrderLines({ id, onChanged }: { id: string; onChanged: () => Promise<void> }) {
+export function OrderLines({ id, version, onChanged, onDirty }: Props) {
   const loaded = useAsync(
     async (signal) => {
       const describe = await api.describe(ORDER_LINE_OBJECT, signal);
@@ -29,12 +39,18 @@ export function OrderLines({ id, onChanged }: { id: string; onChanged: () => Pro
       const ids = lookupIds(shown, lines);
       return { describe, lines, names: ids.length > 0 ? await api.names(ids, signal) : {} };
     },
-    [id],
+    [id, version],
   );
   const [drafts, setDrafts] = useState<Record<string, LineDraft>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [status, setStatus] = useState('');
+
+  const dirty = Object.keys(drafts).length > 0;
+  useEffect(() => onDirty(dirty), [dirty, onDirty]);
+  useUnloadWarning(dirty);
+  // Вкладка карточки — та же страница.
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => dirty && currentLocation.pathname !== nextLocation.pathname);
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
   if (!loaded.data) return null;
@@ -45,7 +61,6 @@ export function OrderLines({ id, onChanged }: { id: string; onChanged: () => Pro
   const actionField = field('action');
   const editable = (line: RecordData, name: string) => line._access?.edit === true && field(name)?.read_only === false;
   const open = lines.filter((line) => isOpen(line) && editable(line, 'status'));
-  const dirty = Object.keys(drafts).length > 0;
 
   const edit = (line: RecordData, change: LineDraft) => {
     setStatus('');
@@ -70,13 +85,13 @@ export function OrderLines({ id, onChanged }: { id: string; onChanged: () => Pro
       }
       setDrafts({});
       setStatus(said);
-      loaded.reload();
-      await onChanged();
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
-    } finally {
-      setSaving(false);
     }
+    // И после отказа: большой заказ сохраняется порциями, и первые могли пройти.
+    loaded.reload();
+    await onChanged().catch(() => {});
+    setSaving(false);
   };
 
   return (
@@ -89,6 +104,17 @@ export function OrderLines({ id, onChanged }: { id: string; onChanged: () => Pro
           </button>
         )}
       </div>
+      {blocker.state === 'blocked' && (
+        <div className="leave-question" role="alertdialog" aria-label="Unsaved changes">
+          <span>Leave without saving the lines?</span>
+          <button type="button" className="danger" onClick={() => blocker.proceed()}>
+            Leave
+          </button>
+          <button type="button" autoFocus onClick={() => blocker.reset()}>
+            Keep editing
+          </button>
+        </div>
+      )}
       <ErrorBanner error={error} />
       <p className="visually-hidden" role="status">
         {status}
