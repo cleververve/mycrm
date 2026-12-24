@@ -158,6 +158,7 @@ struct Demand {
 #[derive(sqlx::FromRow, Default)]
 struct Offer {
     entry: Option<String>,
+    model: Option<String>,
     term: Option<i64>,
     start_date: Option<String>,
     end_date: Option<String>,
@@ -173,6 +174,8 @@ struct Addition {
     body: Value,
     rules: Vec<usize>,
     anchor: String,
+    /// Бессрочная строка периода — его первый день: она пойдёт и в следующих.
+    lasts_from: Option<String>,
 }
 
 /// Удаление строки.
@@ -201,6 +204,8 @@ struct Plan {
     removals: Vec<Removal>,
     changes: BTreeMap<usize, Change>,
     additions: Vec<Addition>,
+    /// Какими станут количества своих строк правил.
+    expected: HashMap<usize, Decimal>,
     messages: Vec<Message>,
     choices: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     hidden: BTreeMap<String, BTreeSet<String>>,
@@ -983,9 +988,17 @@ impl Engine<'_> {
                 plan.remove(n, mark.label.clone(), vec![mark]);
             }
         }
-        // Сама квота — последней: нужное ей могут закрыть строки, которые встанут в периоды.
-        let mut demands: Vec<_> = demands.into_iter().collect();
-        demands.sort_by_key(|((_, anchor), _)| anchor.is_empty());
+        // Периоды — по порядку: бессрочное из прошлого идёт и в следующем. Сама квота — последней: нужное ей могут закрыть
+        // строки, которые встанут в периоды.
+        let starts: HashMap<&str, &str> = lines.iter().filter_map(|line| Some((line.period.as_deref()?, line.starts.as_deref()?))).collect();
+        let mut ordered: Vec<((String, String), Vec<Demand>)> = Vec::with_capacity(demands.len());
+        for (place, list) in demands {
+            // У квоты с периодами нужное вне их и нужное всей квоте — разные строки.
+            let (whole, outside): (Vec<_>, Vec<_>) = list.into_iter().partition(|d| !starts.is_empty() && place.1.is_empty() && d.everywhere);
+            ordered.extend([outside, whole].into_iter().filter(|list| !list.is_empty()).map(|list| (place.clone(), list)));
+        }
+        ordered.sort_by_key(|((_, anchor), list)| (anchor.is_empty(), list[0].everywhere, starts.get(anchor.as_str()).copied()));
+        let demands = ordered;
         for ((product, anchor), demands) in demands {
             self.plan_need(conn, lines, &places, (product, anchor), demands, plan, claimed).await?;
         }
@@ -1012,6 +1025,14 @@ impl Engine<'_> {
             if !taken && asked.contains_key(&(mark.rule.clone(), here.clone())) {
                 self.marks[index].anchor = here;
             }
+        }
+        // Строка, общая для правил периода и всей квоты, остаётся первому: второе увидит её как уже стоящую.
+        if lines.iter().any(|line| line.period.is_some()) {
+            let quote_wide: HashSet<&str> = self.rules.iter().filter(|rule| is_quote_wide(rule)).map(|rule| rule.id.as_str()).collect();
+            let is_wide = |mark: &Mark| quote_wide.contains(mark.rule.as_str());
+            let own: HashSet<String> =
+                self.marks.iter().filter(|mark| is_whole(&mark.anchor) && !is_wide(mark)).filter_map(|mark| mark.line.clone()).collect();
+            self.marks.retain(|mark| mark.touched || !is_wide(mark) || mark.line.as_ref().is_none_or(|line| !own.contains(line)));
         }
     }
 
@@ -1127,25 +1148,31 @@ impl Engine<'_> {
         // Место — сама квота или её период, а не бандл.
         let whole = is_whole(&anchor);
         let starts = lines.iter().find(|line| line.period.as_deref() == Some(&anchor)).and_then(|line| line.starts.as_deref());
-        // Поставленное для всей квоты периоду не в счёт: иначе оба правила уступали бы место друг другу.
+        // Поставленное для всей квоты другим не в счёт: иначе правила уступали бы место друг другу.
+        let parted = lines.iter().any(|line| line.period.is_some());
         let of_quote = |line: &Line| {
-            self.marks.iter().any(|mark| mark.anchor.is_empty() && !mark.touched && mark.line.as_ref() == Some(&line.id))
+            let wide = |mark: &Mark| self.rules.iter().any(|rule| rule.id == mark.rule && is_quote_wide(rule));
+            parted && self.marks.iter().any(|mark| mark.anchor.is_empty() && !mark.touched && mark.line.as_ref() == Some(&line.id) && wide(mark))
         };
-        let held = |everywhere: bool, line: &Line| match whole {
-            true if everywhere => line.quantity(),
-            true if anchor.is_empty() && line.period.is_none() => line.quantity(),
-            true if anchor.is_empty() || of_quote(line) => Decimal::ZERO,
-            true if line.period.as_deref() == Some(&anchor) => line.quantity(),
-            // Бессрочное из прошлого периода идёт и в этом.
-            true if line.period.is_some() && line.selling_model.as_deref() == Some("Evergreen") && line.starts.as_deref() < starts => line.quantity(),
-            false if line.parent_id.as_deref() == Some(&anchor) => line.own_quantity().1,
-            _ => Decimal::ZERO,
+        let held = |everywhere: bool, n: usize, line: &Line| {
+            let quantity = || plan.expected.get(&n).copied().unwrap_or_else(|| line.quantity());
+            match whole {
+                true if everywhere => quantity(),
+                true if of_quote(line) => Decimal::ZERO,
+                true if line.period.as_deref().unwrap_or_default() == anchor => quantity(),
+                // Бессрочное из прошлого периода идёт и в этом.
+                true if line.period.is_some() && line.selling_model.as_deref() == Some("Evergreen") && line.starts.as_deref() < starts => quantity(),
+                false if line.parent_id.as_deref() == Some(&anchor) => line.own_quantity().1,
+                _ => Decimal::ZERO,
+            }
         };
         let present = |everywhere: bool| -> Decimal {
             let here = lines.iter().enumerate().filter(|(n, line)| line.product_id == product && Some(*n) != own);
-            let planned = plan.additions.iter().filter(|a| everywhere && a.product == product && is_whole(&a.anchor));
-            here.map(|(_, line)| held(everywhere, line)).sum::<Decimal>()
-                + planned.map(|a| number(a.body["quantity"].as_str().unwrap_or("0"))).sum::<Decimal>()
+            let counts = |a: &&Addition| {
+                a.product == product && is_whole(&a.anchor) && (everywhere || (a.lasts_from.is_some() && a.lasts_from.as_deref() < starts))
+            };
+            here.map(|(n, line)| held(everywhere, n, line)).sum::<Decimal>()
+                + plan.additions.iter().filter(counts).map(|a| number(a.body["quantity"].as_str().unwrap_or("0"))).sum::<Decimal>()
         };
         let (everything, outside) = (present(true), present(false));
         let present = |demand: &Demand| if demand.everywhere { everything } else { outside };
@@ -1173,11 +1200,15 @@ impl Engine<'_> {
                 let (marks, kept) =
                     std::mem::take(&mut self.marks).into_iter().partition(|mark: &Mark| mark.line.as_ref() == Some(&line.id));
                 self.marks = kept;
+                plan.expected.insert(n, Decimal::ZERO);
                 plan.remove(n, self.rules[demands[0].rule].label.clone(), marks);
                 return Ok(());
             }
             let (field, now) = lines[n].own_quantity();
             own_amount = now;
+            if whole && !self.blocked.contains_key(&lines[n].id) {
+                plan.expected.insert(n, wanted);
+            }
             if now != wanted && claimed.insert((n, field.to_string())) {
                 self.change(plan, lines, n, short[0], field, json!(wanted.to_string()), false);
             }
@@ -1238,7 +1269,8 @@ impl Engine<'_> {
                 body[COMPONENT] = json!(component);
                 body[bundles::QUANTITY] = json!(amount.to_string());
             }
-            plan.additions.push(Addition { key, product, body, rules: short, anchor });
+            let lasts_from = starts.filter(|_| offer.model.as_deref() == Some("Evergreen")).map(str::to_string);
+            plan.additions.push(Addition { key, product, body, rules: short, anchor, lasts_from });
             return Ok(());
         }
         let text = || {
@@ -1295,7 +1327,7 @@ impl Engine<'_> {
             return Ok(Offer { entry, ..Offer::default() });
         }
         let found: Option<Offer> = sqlx::query_as(
-            "SELECT e.id::text AS entry, d.term, d.start_date::text, d.end_date::text,
+            "SELECT e.id::text AS entry, e.selling_model::text AS model, d.term, d.start_date::text, d.end_date::text,
                     CASE WHEN d.message IS NOT NULL
                          THEN format('its price is per %s, and the term of \"%s\" is not a whole number of them: set the start date of that line',
                                      lower(e.billing_period::text), (SELECT name FROM crm.product WHERE id = l.product_id)) END AS refusal
@@ -1498,7 +1530,11 @@ impl Engine<'_> {
         let rows: Vec<(String, String, String, Option<String>, Option<Value>)> = sqlx::query_as(
             "SELECT s.rule_id::text, r.label, s.anchor, s.line_id::text, s.made
                FROM crm.quote_rule_state s JOIN crm.config_rule r ON r.id = s.rule_id
-              WHERE s.quote_id = $1 ORDER BY r.position, r.label, s.anchor",
+              WHERE s.quote_id = $1
+                -- Строка ушла вместе со своей группой: от неё самой никто не отказывался.
+                AND NOT EXISTS (SELECT 1 FROM crm.quote_line l JOIN crm.quote_group g ON g.id = l.quote_group_id
+                                 WHERE l.id = s.line_id AND l.is_deleted AND g.is_deleted)
+              ORDER BY r.position, r.label, s.anchor",
         )
         .bind(self.quote)
         .fetch_all(&mut *conn)
@@ -1807,9 +1843,12 @@ pub async fn carry(conn: &mut PgConnection, from: &str, to: &str, lines: &[(&str
         "INSERT INTO crm.quote_rule_state (quote_id, rule_id, anchor, line_id, made)
          SELECT $2, s.rule_id, coalesce(a.new, p.place, s.anchor), l.new, s.made
            FROM crm.quote_rule_state s
-          CROSS JOIN LATERAL (SELECT crm.period_place($5::jsonb ->> substr(s.anchor, 2))) AS p (place)
            LEFT JOIN unnest($3::text[], $4::text[]) AS a (old, new) ON a.old = s.anchor
            LEFT JOIN unnest($3::text[], $4::text[]) AS l (old, new) ON l.old = s.line_id
+          CROSS JOIN LATERAL (
+                -- Группы, давшей периоду имя, могло уже не быть: тогда период говорит сама строка.
+                SELECT coalesce(crm.period_place($5::jsonb ->> substr(s.anchor, 2)),
+                                (SELECT crm.period_place(n.quote_group_id::text) FROM crm.quote_line n WHERE n.id = l.new AND s.anchor LIKE ':%'))) AS p (place)
           WHERE s.quote_id = $1 AND (s.anchor = '' OR p.place IS NOT NULL OR a.new IS NOT NULL)",
     )
     .bind(from)

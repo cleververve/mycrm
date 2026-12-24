@@ -21659,6 +21659,30 @@ async fn rules_remember_their_period(db: PgPool) {
     let quote = new_quote(&u, &s.deal, true).await;
     let both = calculated(&u, &quote, json!({ "groups": [year("A", 2027)], "lines": [seats("A", 1)] })).await;
     assert_eq!((sold(&both, support), &both["quote"]["rule_error"]), (vec![(1.0, "2027-01-01".into())], &Value::Null));
+    // И тогда, когда строка у них была общая, а группа получила даты уже потом.
+    let quote = new_quote(&u, &s.deal, true).await;
+    let made = calculated(&u, &quote, json!({ "groups": [{ "key": "A", "name": "A" }], "lines": [seats("A", 10)] })).await;
+    assert_eq!(sold(&made, support), [(10.0, String::new())]);
+    let screen = made["lines"][0]["id"].clone();
+    let dated = json!({ "groups": [{ "id": made["groups"][0]["id"], "start_date": "2027-01-01", "end_date": "2027-12-31" }] });
+    let dated = calculated(&u, &quote, dated).await;
+    let more = calculated(&u, &quote, json!({ "lines": [{ "id": screen, "quantity": 12 }, s.line("M24", 3)] })).await;
+    assert_eq!((sold(&dated, support), said(&dated)), (vec![(10.0, "2027-01-01".into())], vec![]));
+    assert_eq!((sold(&more, support), said(&more)), (vec![(3.0, String::new()), (12.0, "2027-01-01".into())], vec![]));
+
+    // Группа ушла со всеми строками — это не отказ от того, что поставило правило.
+    let quote = new_quote(&u, &s.deal, true).await;
+    let made = calculated(&u, &quote, json!({ "groups": [year("A", 2027), year("B", 2027)], "lines": [seats("A", 10), seats("B", 20)] })).await;
+    let shared = line_of(&made, support);
+    let (gone, rest): (Vec<&Value>, Vec<&Value>) = made["groups"].as_array().unwrap().iter().partition(|g| g["id"] == shared["quote_group_id"]);
+    let inside = |group: &Value| made["lines"].as_array().unwrap().iter().filter(|l| l["quote_group_id"] == group["id"]).map(|l| l["id"].clone()).collect::<Vec<_>>();
+    let left = calculated(&u, &quote, json!({ "delete": inside(gone[0]), "delete_groups": [gone[0]["id"]] })).await;
+    let seats_left = line_of(&left, &s.entries["M24"])["quantity"].as_f64().unwrap();
+    assert_eq!((sold(&left, support), rest.len()), (vec![(seats_left, "2027-01-01".into())], 1));
+    // Год заменили одним Save.
+    let all: Vec<Value> = left["lines"].as_array().unwrap().iter().map(|l| l["id"].clone()).collect();
+    let swapped = json!({ "delete": all, "delete_groups": [rest[0]["id"]], "groups": [year("C", 2029)], "lines": [seats("C", 7)] });
+    assert_eq!(sold(&calculated(&u, &quote, swapped).await, support), [(7.0, "2029-01-01".to_string())]);
     for rule in [whole, per_unit] {
         u.call("root", "DELETE", &format!("config-rules/{rule}"), None).await;
     }
@@ -21668,6 +21692,16 @@ async fn rules_remember_their_period(db: PgPool) {
     let quote = new_quote(&u, &s.deal, true).await;
     let made = calculated(&u, &quote, json!({ "groups": [year("A", 2027), year("B", 2028)], "lines": [seats("A", 10), seats("B", 25)] })).await;
     assert_eq!((sold(&made, &forever), said(&made)), (vec![(10.0, "2027-01-01".into()), (15.0, "2028-01-01".into())], vec![]));
+    // Сколько бы ни было периодов: правки первого доходят до последнего сразу.
+    let quote = new_quote(&u, &s.deal, true).await;
+    let keys: Vec<String> = (0..14).map(|n| format!("Y{n}")).collect();
+    let groups: Vec<Value> = keys.iter().zip(2030..).map(|(key, n)| year(key, n)).collect();
+    let lines: Vec<Value> = keys.iter().zip(1..).map(|(key, n)| seats(key, n * 10)).collect();
+    let made = calculated(&u, &quote, json!({ "groups": groups, "lines": lines })).await;
+    assert_eq!((sold(&made, &forever).iter().map(|s| s.0).collect::<Vec<_>>(), said(&made)), (vec![10.0; 14], vec![]));
+    let first = made["lines"].as_array().unwrap().iter().find(|l| l["quantity"] == 10.0 && l["pricebook_entry_id"] == json!(s.entries["M24"])).unwrap();
+    let moved = calculated(&u, &quote, json!({ "lines": [{ "id": first["id"], "quantity": 15 }] })).await;
+    assert_eq!((sold(&moved, &forever).iter().map(|s| s.0).sum::<f64>(), said(&moved)), (140.0, vec![]));
 }
 
 /// Требуемое на каждое место правило считает в каждом периоде отдельно; компонент купленного бандла живёт по датам подписки, а не группы.
