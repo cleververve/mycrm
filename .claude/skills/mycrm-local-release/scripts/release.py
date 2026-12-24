@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""Выкатка mycrm: слить готовую ветку в локальный main и перезапустить работающую CRM.
+
+  release.py check  [ветка]   собрать и запустить новую сборку на копии рабочей базы; CRM и main не меняются
+  release.py deploy [ветка]   то же, затем перемотка main, сборка, копия базы, перезапуск, сверка числа строк
+
+Без ветки — нынешний main (только перезапуск). На GitHub скрипт ничего не отправляет. Разрешение пользователя на слияние
+и перезапуск должно быть получено до deploy: скрипт не спрашивает.
+
+Код возврата: 0 — готово (или CRM уже на этой сборке); 1 — отказ, main и база не изменены; 2 — сбой после начала изменений.
+При 1 и 2 последняя строка говорит, какая сборка сейчас работает. CRM, которую оставила лежать прерванная выкатка,
+следующий deploy поднимает, даже если сам кончился отказом.
+"""
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+LABEL = 'mycrm-release-trial'
+COUNTS = """SELECT table_schema||'.'||table_name||' '||(xpath('/row/c/text()', query_to_xml(format('select count(*) c from only %I.%I',
+table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_type = 'BASE TABLE'
+AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"""
+VERSIONS = 'SELECT version FROM _sqlx_migrations WHERE success ORDER BY 1'
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# Во сколько раз дольше --wait ждать живой процесс: рабочая база медленнее пробной, а прежняя сборка может ждать, пока
+# PostgreSQL бросит оборванную миграцию.
+PATIENCE = 10
+
+
+class Refused(Exception):
+    """Условие не выполнено."""
+
+
+class Interrupted(BaseException):
+    """Сигнал. Не Exception: ожидание, которое перехватывает отказы, не должно его проглотить."""
+
+
+def say(text):
+    try:
+        print(text, flush=True)
+    except BrokenPipeError:  # читатель ушёл (`| head`), а выкатка идёт дальше
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+
+
+def run(*args, cwd=None, stdin=None, stdout=subprocess.PIPE, env=None, what=None):
+    done = subprocess.run([str(a) for a in args], cwd=cwd, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, env=env)
+    if done.returncode:
+        tail = done.stderr.decode(errors='replace').strip().splitlines()[-15:]
+        raise Refused(f'{what or " ".join(str(a) for a in args[:4])}: код {done.returncode}\n' + '\n'.join(tail))
+    return (done.stdout or b'').decode().strip()
+
+
+def git(tree, *args):
+    return run('git', '-C', tree, *args)
+
+
+def digest(path):
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest() if hasattr(hashlib, 'file_digest') else hashlib.sha256(f.read()).hexdigest()
+
+
+def listener(port):
+    """pid процесса, который слушает порт; None — порт свободен."""
+    lines = run('ss', '-Hltnp', f'sport = :{port}').splitlines()
+    pids = {int(p) for line in lines for p in re.findall(r'pid=(\d+)', line)}
+    if lines and len(pids) != 1:
+        raise Refused(f'порт {port} занят, но процесс не определить однозначно: {sorted(pids) or "чужой пользователь"}')
+    return pids.pop() if pids else None
+
+
+def status(port):
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/me', timeout=3) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except OSError:
+        return None
+
+
+def answers(port, process, seconds):
+    """Ответил 401 именно этот процесс: порт сервер занимает после миграций, и до того ответить может чужой."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if process.poll() is not None:
+            return False
+        if status(port) == 401 and listener(port) == process.pid:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def with_parent():
+    """Пробный сервер не переживает скрипт, даже убитый SIGKILL."""
+    import ctypes
+    ctypes.CDLL(None).prctl(1, signal.SIGKILL)
+
+
+def on_signals(handler):
+    for s in SIGNALS:
+        signal.signal(s, handler)
+
+
+def plain_signals():
+    """Сервер иначе унаследовал бы SIG_IGN и блокировку сигналов, и его не остановил бы никто."""
+    on_signals(signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+
+
+class Database:
+    def __init__(self, container, url):
+        self.container, self.url = container, urlsplit(url)
+        self.user, self.name = self.url.username, self.url.path.lstrip('/')
+        try:
+            port = self.url.port
+        except ValueError:  # текст ошибки содержит кусок пароля
+            port = None
+        if not (port and self.user and self.name):
+            raise Refused('DATABASE_URL сервера: не разобрать порт, пользователя или базу')
+
+    def psql(self, sql, name=None):
+        return run('docker', 'exec', '-e', 'PGOPTIONS=-clock_timeout=30s', self.container, 'psql', '-h', '127.0.0.1', '-U', self.user, '-d', name or self.name, '-v', 'ON_ERROR_STOP=1', '-Atc', sql, what='psql')
+
+    def counts(self):
+        return {t: int(n) for t, n in (line.rsplit(' ', 1) for line in self.psql(COUNTS).splitlines())}
+
+    def versions(self):
+        return [int(v) for v in self.psql(VERSIONS).split()]
+
+
+def changes(before, after):
+    return {t: (before.get(t), after.get(t)) for t in sorted({*before, *after}) if before.get(t) != after.get(t)}
+
+
+def lost(diff):
+    return sorted(t for t, (a, b) in diff.items() if (b or 0) < (a or 0) or b is None)
+
+
+def show(diff):
+    rows = [f'  {t}: {"нет" if a is None else a} → {"нет" if b is None else b}' for t, (a, b) in diff.items()]
+    say('\n'.join(rows[:40] + ([f'  … и ещё {len(rows) - 40}'] if len(rows) > 40 else [])) or '  без изменений')
+
+
+class Release:
+    def __init__(self, args):
+        self.args = args
+        self.repo = Path(args.repo).resolve()
+        self.server = self.repo / 'server'
+        self.binary = self.server / 'target/debug/mycrm-server'
+        self.state = Path(args.state).expanduser()
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.kept, self.kept_env = self.state / 'release-old-server', self.state / 'release-env'
+        self.npm_due = self.state / 'release-npm'
+        self.log = self.state / 'server.log'
+        self.db = self.new = self.title = self.pid = self.pidfd = self.backup = None
+        self.kept_versions = None  # миграции базы, с которыми работала прежняя сборка
+        self.started = False  # начались ли изменения
+        self.down = False  # CRM остановлена выкаткой — этой или прерванной
+
+    # --- Условия ---------------------------------------------------------------
+
+    def lock(self):
+        self.lock_file = open(self.state / 'release.lock', 'w')
+        try:
+            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused('выкатку уже ведёт другой процесс (release.lock)')
+
+    def main_tree(self):
+        if git(self.repo, 'branch', '--show-current') != 'main':
+            raise Refused(f'{self.repo}: открыта не ветка main')
+        if dirty := git(self.repo, 'status', '--porcelain'):
+            raise Refused(f'{self.repo}: есть незакоммиченное\n{dirty[:600]}')
+        return git(self.repo, 'rev-parse', 'HEAD')
+
+    def branch_tree(self):
+        """Дерево, где собирается новая сборка, и её коммит."""
+        branch = self.args.branch
+        self.main = self.main_tree()
+        if branch in (None, 'main'):
+            return self.repo, self.main
+        sha = git(self.repo, 'rev-parse', '--verify', f'refs/heads/{branch}^{{commit}}')
+        if subprocess.run(['git', '-C', self.repo, 'merge-base', '--is-ancestor', self.main, sha]).returncode:
+            raise Refused(f'{branch} не продолжает main: сначала перенести ветку (git rebase main) и повторить проверки')
+        if sha == self.main:
+            return self.repo, sha
+        tree = None
+        for block in git(self.repo, 'worktree', 'list', '--porcelain').split('\n\n'):
+            if f'branch refs/heads/{branch}' in block.splitlines():
+                tree = Path(block.splitlines()[0].removeprefix('worktree '))
+        if tree is None:
+            raise Refused(f'у ветки {branch} нет своего worktree: собрать её негде')
+        if dirty := git(tree, 'status', '--porcelain'):
+            raise Refused(f'{tree}: есть незакоммиченное\n{dirty[:600]}')
+        return tree, sha
+
+    def running(self):
+        """pid и окружение работающей CRM; остановлена — окружение прерванной выкатки или DATABASE_URL вызова."""
+        pid = listener(self.args.port)
+        if pid is None:
+            if self.kept.exists() and self.kept_env.exists():
+                say('CRM не запущена: окружение взято у прерванной выкатки')
+                kept = json.loads(self.kept_env.read_text())
+                self.kept_versions, self.down = kept['versions'], self.args.command == 'deploy'
+                return None, kept['env']
+            if os.environ.get('DATABASE_URL'):
+                if 'CRM_COOKIE_SECURE' not in os.environ:
+                    raise Refused('CRM не запущена, а в окружении вызова нет CRM_COOKIE_SECURE (на этой машине — false): без него не войти')
+                return None, self.chosen(os.environ)
+            raise Refused(f'на порту {self.args.port} сервера нет, и DATABASE_URL не задан')
+        self.pidfd = os.pidfd_open(pid)  # номер мог бы достаться другому процессу, дескриптор — нет
+        cwd, exe = os.readlink(f'/proc/{pid}/cwd'), os.readlink(f'/proc/{pid}/exe').removesuffix(' (deleted)')
+        if Path(cwd) != self.server or Path(exe) not in (self.binary, self.kept):
+            raise Refused(f'порт {self.args.port} занимает не CRM из {self.repo}: pid {pid}, {exe}, папка {cwd}')
+        self.kept_env.unlink(missing_ok=True)  # CRM работает: запасное окружение прежнего сбоя устарело
+        raw = Path(f'/proc/{pid}/environ').read_bytes().decode().split('\0')
+        return pid, self.chosen(dict(line.split('=', 1) for line in raw if '=' in line))
+
+    @staticmethod
+    def chosen(env):
+        return {k: v for k, v in env.items() if k in ('DATABASE_URL', 'PATH', 'HOME', 'LANG', 'TZ') or k.startswith(('CRM_', 'RUST_'))}
+
+    def database(self, env):
+        if 'DATABASE_URL' not in env:
+            raise Refused('у работающего сервера нет DATABASE_URL')
+        db = Database(self.args.container, env['DATABASE_URL'])
+        ports = {line.rsplit(':', 1)[1] for line in run('docker', 'port', self.args.container, '5432').splitlines()}
+        if db.url.hostname not in ('127.0.0.1', 'localhost') or str(db.url.port) not in ports:
+            raise Refused(f'сервер работает с {db.url.hostname}:{db.url.port}, а это не контейнер {self.args.container}')
+        return db
+
+    # --- Сборка и проба --------------------------------------------------------
+
+    def build(self, tree):
+        env = {**os.environ, 'CARGO_BUILD_JOBS': str(self.args.jobs)}
+        env.pop('CARGO_TARGET_DIR', None)
+        run('nice', '-n', '10', 'cargo', 'build', cwd=tree / 'server', env=env, what='cargo build')
+        return tree / 'server/target/debug/mycrm-server'
+
+    def drop_trials(self):
+        # Метка названа по папке блокировки: под блокировкой такие контейнеры могли остаться только от убитого запуска.
+        for c in run('docker', 'ps', '-aq', '--filter', f'label={self.label}').split():
+            run('docker', 'rm', '-fv', c)
+
+    def trial(self, binary):
+        say('Проба новой сборки на копии базы')
+        image = run('docker', 'inspect', '-f', '{{.Config.Image}}', self.args.container)
+        name, process = f'{LABEL}-{os.getpid()}', None
+        self.label = f'{LABEL}={self.state.resolve()}'
+        self.drop_trials()
+        try:
+            run('docker', 'run', '-d', '--name', name, '--label', self.label, '-e', f'POSTGRES_USER={self.db.user}', '-e', 'POSTGRES_PASSWORD=trial',
+                '-e', 'POSTGRES_DB=trial', '-p', '127.0.0.1::5432', image, '-c', 'fsync=off')
+            port = run('docker', 'port', name, '5432').splitlines()[0].rsplit(':', 1)[1]
+            copy = Database(name, f'postgres://{self.db.user}:trial@127.0.0.1:{port}/trial')
+            for left in range(120, -1, -1):
+                try:
+                    copy.psql('SELECT 1')
+                    break
+                except Refused:
+                    if not left:
+                        raise
+                    time.sleep(0.25)
+            self.copy_into(copy)
+            before = copy.counts()
+            with socket.socket() as s:
+                s.bind(('127.0.0.1', 0))
+                free = s.getsockname()[1]
+            log = self.state / 'release-trial.log'
+            env = {**self.env, 'DATABASE_URL': copy.url.geturl(), 'CRM_BIND': f'127.0.0.1:{free}'}
+            with open(log, 'w') as out:
+                process = subprocess.Popen([binary], cwd=self.server, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, preexec_fn=with_parent)
+            if not answers(free, process, self.args.wait):
+                raise Refused(f'на копии базы новая сборка не запустилась; конец {log}:\n' + '\n'.join(log.read_text().splitlines()[-8:]))
+            versions = copy.versions()
+            added = sorted(set(versions) - set(self.db.versions()))
+            diff = changes(before, copy.counts())
+        finally:
+            if process and process.poll() is None:
+                process.kill()
+                process.wait()
+            subprocess.run(['docker', 'rm', '-fv', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        say(f'Новые миграции: {", ".join(f"{v:04}" for v in added) or "нет"}. Число строк на копии:')
+        show(diff)
+        if lost(diff) and not self.args.allow_loss:
+            raise Refused(f'миграция убавляет строки: {", ".join(lost(diff))}. Так задумано — повторить с --allow-loss')
+        return lost(diff), versions
+
+    def copy_into(self, copy):
+        dump = subprocess.Popen(['docker', 'exec', self.args.container, 'pg_dump', '--lock-wait-timeout=30s', '-U', self.db.user, self.db.name], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            run('docker', 'exec', '-i', copy.container, 'psql', '-q', '-U', copy.user, '-d', copy.name, '-v', 'ON_ERROR_STOP=1',
+                stdin=dump.stdout, stdout=subprocess.DEVNULL, what='восстановление копии')
+        except BaseException:
+            dump.kill()
+            raise
+        finally:
+            dump.stdout.close()
+            error = dump.stderr.read().decode(errors='replace')
+            code = dump.wait()
+        if code:
+            raise Refused(f'pg_dump: {error[-600:]}')
+
+    # --- Выкатка ---------------------------------------------------------------
+
+    def unchanged(self, main):
+        """Никто не вмешался с начала: другой агент мог перезапустить CRM или сдвинуть main."""
+        if (now := listener(self.args.port)) != self.pid:
+            raise Refused(f'CRM тем временем перезапустил другой процесс: pid был {self.pid}, стал {now}')
+        if (head := self.main_tree()) != main:
+            raise Refused(f'main тем временем сдвинулся: {main[:7]} → {head[:7]}')
+
+    def make_backup(self, versions):
+        stamp = datetime.datetime.now().strftime('%Y-%m-%d-%H%M%S')
+        path = Path(self.args.backups).expanduser() / f'mycrm-backup-{stamp}-v{max(versions, default=0):04}.dump'
+        partial = path.with_name(path.name + '.partial')
+        # Своё имя копия получает целой: оборванную под именем .dump приняли бы за годную. O_EXCL и link не
+        # перезаписывают ничего, в том числе чужого.
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with open(fd, 'wb') as out:
+                run('docker', 'exec', self.args.container, 'pg_dump', '--lock-wait-timeout=30s', '-U', self.db.user, '-Fc', self.db.name, stdout=out, what='pg_dump')
+                os.fsync(out.fileno())
+            with open(partial, 'rb') as f:
+                listing = run('docker', 'exec', '-i', self.args.container, 'pg_restore', '-l', stdin=f, what='pg_restore -l')
+            if 'TABLE DATA' not in listing:
+                raise Refused('в копии базы нет данных')
+            os.link(partial, path)
+        finally:
+            partial.unlink()
+        self.backup = path
+
+    def start(self, binary, title):
+        """Запускает сборку. Сигнал посреди запуска ждёт, пока процесс записан: иначе о нём никто бы не узнал."""
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        try:
+            with open(self.log, 'ab') as out:
+                self.new, self.title = subprocess.Popen([binary], cwd=self.server, env=self.env, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                                        start_new_session=True, preexec_fn=plain_signals), title
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    def stop(self, versions):
+        if self.pid is None:
+            return
+        # Прежняя сборка, окружение и версии базы — до остановки: по ним CRM поднимет и следующий запуск, если этот убьют.
+        shutil.copy2(f'/proc/{self.pid}/exe', self.kept.with_suffix('.new'))
+        os.replace(self.kept.with_suffix('.new'), self.kept)
+        with open(os.open(self.kept_env, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+            json.dump({'versions': versions, 'env': self.env}, f)
+        self.kept_versions, self.down = versions, True
+        signal.pidfd_send_signal(self.pidfd, signal.SIGTERM)
+        if not select.select([self.pidfd], [], [], self.args.wait)[0]:
+            raise Refused(f'прежний сервер (pid {self.pid}) не остановился за {self.args.wait} с')
+
+    def restart(self, expected_loss, expected_versions):
+        versions = self.db.versions()
+        self.stop(versions)
+        self.make_backup(versions)
+        say(f'Копия базы: {self.backup}')
+        before = self.db.counts()
+        if (other := listener(self.args.port)) is not None:
+            raise Refused(f'порт {self.args.port} занял другой процесс: pid {other}')
+        self.start(self.binary, 'новая сборка')
+        if not answers(self.args.port, self.new, self.args.wait * PATIENCE):
+            raise Refused('новый сервер не ответил; конец журнала:\n' + '\n'.join(self.log.read_text(errors='replace').splitlines()[-8:]))
+        self.down = False
+        self.kept_env.unlink(missing_ok=True)
+        self.kept.unlink(missing_ok=True)
+        diff, versions = changes(before, self.db.counts()), self.db.versions()
+        say(f'CRM запущена: pid {self.new.pid}, миграции базы — до {max(versions, default=0):04}. Число строк:')
+        show(diff)
+        if status(self.args.web_port) != 401:
+            say(f'Внимание: клиент на порту {self.args.web_port} не отвечает')
+        if unexpected := set(lost(diff)) - set(expected_loss):
+            raise Refused(f'строк стало меньше, чем на пробе: {", ".join(sorted(unexpected))}; копия — {self.backup}')
+        if versions != expected_versions:
+            raise Refused(f'миграции базы не те, что после пробы: {sorted(set(versions) ^ set(expected_versions))}')
+
+    def recover(self):
+        """CRM лежит: оставить работать ту сборку, которая подходит базе. Прежняя на базе с новой миграцией не запустится."""
+        port, seconds = self.args.port, self.args.wait * PATIENCE
+        if self.new and self.new.poll() is None:
+            if self.db.versions() == self.kept_versions:
+                self.new.terminate()
+                self.new.wait(self.args.wait)
+            else:
+                say('База уже изменена миграцией: новый сервер не остановлен, ждём его ответа')
+                return answers(port, self.new, seconds)
+        if listener(port) is not None or self.kept_versions is None:
+            return None
+        if self.db.versions() == self.kept_versions:
+            self.start(self.kept, 'прежняя сборка')
+        else:
+            say('База уже изменена миграцией: прежняя сборка на ней не запустится, ещё раз запускаем новую')
+            self.start(self.binary, 'новая сборка')
+        if answers(port, self.new, seconds):
+            self.kept_env.unlink(missing_ok=True)
+
+    def report(self):
+        """Что сейчас с CRM — по порту и процессам, а не по тому, что скрипт собирался сделать."""
+        pid = listener(self.args.port)
+        if pid is None:
+            alive = self.new and self.new.poll() is None
+            crm = f'ЕЩЁ ЗАПУСКАЕТСЯ, {self.title}, pid {self.new.pid}; журнал — {self.log}' if alive else 'ОСТАНОВЛЕНА'
+        elif pid == self.pid:
+            crm = f'работает прежний сервер, pid {pid}'
+        elif self.new and pid == self.new.pid:
+            crm = f'работает {self.title}, pid {pid}'
+        else:
+            crm = f'на порту {self.args.port} pid {pid}' + (', не из этой выкатки' if self.db else '')
+        base = f'миграции базы — до {max(self.db.versions(), default=0):04}' if self.db else 'база не проверена'
+        head = git(self.repo, 'rev-parse', '--short', 'HEAD')
+        say(f'CRM: {crm}; {base}; main на {head}; копия базы: {self.backup or "не снята"}')
+
+    def client(self):
+        """Зависимости клиента: отметка переживает сбой, и следующий запуск установит их, хотя main уже сдвинут."""
+        if self.npm_due.exists():
+            run('npm', 'install', '--no-audit', '--no-fund', cwd=self.repo / 'web', what='npm install')
+            self.npm_due.unlink()
+            say('Зависимости клиента обновлены')
+
+    def go(self):
+        self.lock()
+        tree, sha = self.branch_tree()
+        self.pid, self.env = self.running()
+        self.db = self.database(self.env)
+        say(f'main {self.main[:7]} → {sha[:7]}, CRM: {f"pid {self.pid}" if self.pid else "остановлена"}, база {self.db.name} на {max(self.db.versions(), default=0):04}')
+        built = self.build(tree)
+        if git(tree, 'rev-parse', 'HEAD') != sha or git(tree, 'status', '--porcelain'):
+            raise Refused(f'{tree} изменили во время сборки: собрано не то, что выкатывается')
+        if sha == self.main and self.pid and digest(built) == digest(f'/proc/{self.pid}/exe'):
+            if self.args.command == 'deploy':
+                self.started = True
+                self.client()
+            return say('CRM уже работает на этой сборке: перезапуск не нужен')
+        expected = self.trial(built)
+        if self.args.command == 'check':
+            return say('Проба прошла. CRM и main не менялись')
+        self.unchanged(self.main)
+        self.started = True
+        if sha != self.main:
+            if git(self.repo, 'diff', '--name-only', self.main, sha, '--', 'web/package.json', 'web/package-lock.json'):
+                self.npm_due.touch()
+            git(self.repo, 'merge', '--ff-only', sha)
+            say(f'main переведён на {sha[:7]}')
+        self.client()
+        if sha != self.main:
+            self.build(self.repo)
+        self.unchanged(sha)
+        if self.pid and digest(self.binary) == digest(f'/proc/{self.pid}/exe'):
+            return say(f'Сервер в {sha[:7]} не изменился: CRM не перезапускалась')
+        self.restart(*expected)
+        ahead = subprocess.run(['git', '-C', self.repo, 'rev-list', '--count', 'origin/main..main'], capture_output=True, text=True).stdout.strip()
+        say(f'Готово. На GitHub не отправлено коммитов: {ahead or "неизвестно"}. Записать в память: {sha[:7]}, копия {self.backup}')
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(1, f'{message}\n')
+
+
+def main():
+    p = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('command', choices=['check', 'deploy'], help='check — только проба на копии; deploy — выкатить')
+    p.add_argument('branch', nargs='?', help='ветка со своим worktree; без неё — нынешний main')
+    p.add_argument('--allow-loss', action='store_true', help='миграция вправе убавить строки (по умолчанию — отказ)')
+    p.add_argument('--jobs', type=int, default=4, help='сколько ядер отдать cargo (4)')
+    p.add_argument('--wait', type=int, default=30, help='сколько секунд ждать остановки и запуска сервера (30)')
+    p.add_argument('--repo', default='/home/serhii/Projects/mycrm', help='основное дерево, из которого работает CRM')
+    p.add_argument('--container', default='mycrm-db-1', help='контейнер рабочей базы')
+    p.add_argument('--port', type=int, default=8080, help='порт сервера CRM')
+    p.add_argument('--web-port', type=int, default=5173, help='порт клиента (Vite)')
+    p.add_argument('--state', default='~/.local/state/mycrm', help='папка журналов и блокировки')
+    p.add_argument('--backups', default='~', help='папка копий базы')
+    release = Release(p.parse_args())
+
+    def interrupted(number, _):
+        raise Interrupted(f'прервано сигналом {signal.Signals(number).name}')
+    on_signals(interrupted)
+    try:
+        release.go()
+    except (Exception, Interrupted) as e:  # любая причина обязана дать код и состояние, а не трассировку
+        on_signals(signal.SIG_IGN)
+        say(f'{"СБОЙ" if release.started else "ОТКАЗ, main и база не изменены"}: {e}')
+        for step in ([release.recover] if release.down else []) + [release.report]:
+            try:
+                step()
+            except Exception as error:  # noqa: BLE001 — следующий шаг всё равно нужен
+                say(f'{"Восстановление CRM" if step == release.recover else "Состояние"}: не удалось, {error}')
+        sys.exit(2 if release.started else 1)
+
+
+if __name__ == '__main__':
+    main()

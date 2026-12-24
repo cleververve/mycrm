@@ -373,7 +373,7 @@ async fn post(db: &PgPool, token: &str, uri: &str, body: Value) -> (StatusCode, 
         .header("cookie", format!("{}={token}", auth::SESSION_COOKIE))
         .body(Body::from(body.to_string()))
         .unwrap();
-    let response = app(AppState { db: db.clone(), secure_cookies: true }).oneshot(request).await.unwrap();
+    let response = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: mycrm_server::triggers::TIME_LIMIT }).oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
