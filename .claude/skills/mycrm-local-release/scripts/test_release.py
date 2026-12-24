@@ -396,6 +396,41 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.page(), '{}new')
         self.assertEqual((self.dir / 'state/web/current/index.html').read_text(), '{}new')
 
+    def current(self):
+        return (self.dir / 'state/web/current/index.html').read_text()
+
+    def test_current_survives_a_deploy_refused_after_a_killed_one(self):
+        self.settings(f'CRM_WEB={self.dir}/state/web/current\n')
+        (self.tree / 'web/page').write_text('one')
+        self.commit(self.tree, OLD)
+        self.release('deploy', 'mc-1', code=0)
+        (self.tree / 'web/page').write_text('two')
+        self.commit(self.tree, OLD + [(61, 'add')])
+        p = self.begin('bind')
+        p.kill()
+        p.wait()
+        for pid in self.servers():
+            os.kill(pid, signal.SIGKILL)
+        (self.fake / 'hang-bind').unlink()
+        (self.fake / 'fail-client').touch()
+        # Собрать страницу не вышло, но CRM поднята — и страница для службы на месте.
+        self.release('deploy', code=1)
+        self.assertEqual((self.page(), self.current()), ('{}one', '{}one'))
+        (self.fake / 'fail-client').unlink()
+        self.release('deploy', code=0)
+        self.assertEqual((self.page(), self.current()), ('{}two', '{}two'))
+
+    def test_current_survives_a_restore_with_the_settings_of_the_service(self):
+        (self.tree / 'web/page').write_text('one')
+        self.commit(self.tree, OLD)
+        self.release('deploy', 'mc-1', code=0)
+        os.kill(self.listening(), signal.SIGKILL)
+        self.wait(lambda: self.listening() is None)
+        (self.dir / 'copy.dump').write_text('crm.account 3\nmig 60\n')
+        self.env.update(DATABASE_URL='postgres://mycrm:pw@127.0.0.1:5432/crm', CRM_COOKIE_SECURE='false', CRM_WEB=f'{self.dir}/state/web/current', CRM_BIND=f'127.0.0.1:{self.port}')
+        self.release('restore', self.dir / 'copy.dump', '--swap', code=0)
+        self.assertEqual((self.page(), self.current()), ('{}one', '{}one'))
+
     def test_a_new_certificate_restarts_the_server(self):
         for name in ('crt', 'key'):
             (self.dir / name).write_text('x')

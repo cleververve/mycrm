@@ -14,8 +14,9 @@ quiet() { "$@" 2> "$work/log" || { cat "$work/log" >&2; exit 1; }; }
 
 names=(DNS:"$host" DNS:"$host.local" DNS:localhost IP:127.0.0.1)
 # Адрес, с которым этот компьютер виден в сети; у контейнеров адреса свои и сюда не попадают.
-address=$(ip -4 -o route get 1.1.1.1 2> /dev/null | grep -oP 'src \K[0-9.]+' || true)
-if [ -n "$address" ]; then names+=("IP:$address"); else echo "Внимание: адрес этого компьютера в сети не найден — назвать его: make-cert.sh $dir <адрес>" >&2; fi
+addresses=$( (ip -4 -o route get 1.1.1.1; ip -4 -o route show default) 2> /dev/null | grep -oP 'src \K[0-9.]+' | sort -u || true)
+for address in $addresses; do names+=("IP:$address"); done
+[ -n "$addresses" ] || echo "Внимание: адрес этого компьютера в сети не найден — назвать его: make-cert.sh $dir <адрес>" >&2
 # Названные раньше остаются: их список — в файле names.
 [ ! -e names ] || cp names "$work/names"
 for name in "$@"; do

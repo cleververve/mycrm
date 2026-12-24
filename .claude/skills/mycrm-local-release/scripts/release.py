@@ -244,14 +244,13 @@ class Release:
             raise Refused(f'порт {self.args.port} занимает не CRM из {self.repo}: pid {pid}, {exe}, папка {cwd}')
         self.kept_env.unlink(missing_ok=True)  # CRM работает: запасное окружение прежнего сбоя устарело
         raw = Path(f'/proc/{pid}/environ').read_bytes().decode().split('\0')
-        env = self.chosen(dict(line.split('=', 1) for line in raw if '=' in line))
-        if 'CRM_WEB' in env:  # `current` сдвинется, а прежняя сборка должна вернуться со своей страницей
-            env['CRM_WEB'] = os.path.realpath(env['CRM_WEB'])
-        return pid, env
+        return pid, self.chosen(dict(line.split('=', 1) for line in raw if '=' in line))
 
     @staticmethod
     def chosen(env):
         # Миграции разрешает сама выкатка (`allowed`): сервер, запущенный этим окружением руками, базу не меняет.
+        # `current` сдвинется, а сборка должна вернуться со своей страницей: ссылка разбирается сразу.
+        env = {k: os.path.realpath(v) if k == 'CRM_WEB' else v for k, v in env.items()}
         return {k: v for k, v in env.items() if k in ('DATABASE_URL', 'PATH', 'HOME', 'LANG', 'TZ') or k != 'CRM_MIGRATE' and k.startswith(('CRM_', 'RUST_'))}
 
     def database(self, env):
@@ -278,8 +277,8 @@ class Release:
         if not path.exists():
             return dict(self.env)
         given = dict(line.split('=', 1) for line in path.read_text().splitlines() if '=' in line and not line.startswith('#'))
-        return {**{k: v for k, v in self.env.items() if not k.startswith('CRM_') or k == 'CRM_BIND'},
-                **{k: v.strip('"\'') for k, v in given.items() if k.startswith('CRM_') and k != 'CRM_MIGRATE'}}
+        return self.chosen({**{k: v for k, v in self.env.items() if not k.startswith('CRM_') or k == 'CRM_BIND'},
+                            **{k: v.strip('"\'') for k, v in given.items() if k.startswith('CRM_')}})
 
     def certificate_changed(self):
         """Сервер читает сертификат при запуске: перевыпущенный начнёт действовать только после перезапуска."""
@@ -332,15 +331,15 @@ class Release:
 
     def keep_page(self):
         """CRM работает с новой страницей: на неё указывает `current` — для запуска службой. Остаются она и прежняя."""
-        page = (self.next or self.env).get('CRM_WEB')
-        if not page or Path(page).parent != self.pages:
+        page = Path((self.next or self.env).get('CRM_WEB', ''))
+        if page.parent != self.pages or not re.fullmatch(r'[0-9a-f]{16}', page.name) or not page.is_dir():
             return
         link = self.pages / '.current'
         link.unlink(missing_ok=True)
-        link.symlink_to(Path(page).name)
+        link.symlink_to(page.name)
         os.replace(link, self.pages / 'current')
         for old in self.pages.iterdir():
-            if re.fullmatch(r'[0-9a-f]{16}', old.name) and str(old) not in (page, self.env.get('CRM_WEB')):
+            if re.fullmatch(r'[0-9a-f]{16}', old.name) and str(old) not in (str(page), self.env.get('CRM_WEB')):
                 shutil.rmtree(old)
 
     def build(self, tree):
