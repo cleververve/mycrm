@@ -351,6 +351,12 @@ export function applyChange(
       next[field.name] = '';
     }
   }
+  // Другая стадия приносит свои вероятность и категорию прогноза; то же при сохранении сделал бы сервер.
+  const stage = describe.fields.find((f) => f.name === name)?.picklist_values?.find((v) => v.value === value)?.stage;
+  if (stage && value !== values[name]) {
+    if ('probability' in next) next.probability = String(stage.probability);
+    if ('forecast_category' in next) next.forecast_category = stage.category;
+  }
   return next;
 }
 

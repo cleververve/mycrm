@@ -3,10 +3,12 @@ import { describe, expect, it } from 'vitest';
 import type { ReportDefinition, ReportGroup, ReportResult } from '../api';
 import { testField } from '../test/describe';
 import {
+  canPlan,
   describeReport,
   formatTotal,
   groupFields,
   groupingBy,
+  isEmptyResult,
   missingPart,
   newReport,
   nextPeriod,
@@ -16,6 +18,7 @@ import {
   recordsPath,
   reportKey,
   reportView,
+  shareOf,
   totalDigits,
   withChart,
 } from './reports';
@@ -204,5 +207,76 @@ describe('the records behind a bar', () => {
   it('open in the list of all the records', () => {
     const url = new URL(recordsPath('deal', { conditions: [won] }), 'http://x');
     expect([url.pathname, url.searchParams.get('view'), JSON.parse(url.searchParams.get('filter')!)]).toEqual(['/o/deal', 'all', { conditions: [won] }]);
+  });
+});
+
+describe('a second number and the sales plan', () => {
+  const deals = (extra: Partial<ReportDefinition> = {}): ReportDefinition => ({
+    ...report({ object: 'opportunity', measure: { function: 'sum', field: 'amount' }, group: months }),
+    ...extra,
+  });
+  const period = (value: string, logic?: 'and' | 'or') => ({
+    ...(logic ? { logic } : {}),
+    conditions: [{ field: 'close_date', op: 'eq' as const, value }, { field: 'won', op: 'eq' as const, value: true }],
+  });
+
+  it('knows what a sales plan can be compared with', () => {
+    expect(canPlan(deals())).toBe(true);
+    expect(canPlan(deals({ chart: 'line' }))).toBe(true);
+    for (const wrong of [
+      { object: 'quote' },
+      { chart: 'horizontal_bar' as const },
+      { measure: { function: 'avg' as const, field: 'amount' } },
+      { group: { field: 'close_date', by: 'week' as const } },
+      { group: { field: 'created_date', by: 'month' as const } },
+      { chart: 'number' as const, group: null },
+      { chart: 'number' as const, group: null, filter: period('this_week') },
+      { chart: 'number' as const, group: null, filter: period('this_year', 'or') },
+    ]) {
+      expect(canPlan(deals(wrong)), JSON.stringify(wrong)).toBe(false);
+    }
+    expect(canPlan(deals({ chart: 'number', group: null, filter: period('next_quarter') }))).toBe(true);
+  });
+
+  it('sends only what the chart shows', () => {
+    const compare = { function: 'sum' as const, field: 'expected' };
+    const asked = deals({ compare, plan: true });
+    expect(normalized(asked)).toMatchObject({ compare, plan: true });
+    expect(normalized({ ...asked, split: { field: 'stage' } })).not.toHaveProperty('compare');
+    expect(normalized({ ...asked, chart: 'pie' })).not.toHaveProperty('compare');
+    expect(normalized({ ...asked, chart: 'funnel' })).not.toHaveProperty('plan');
+    expect(normalized({ ...asked, chart: 'funnel', compare: { function: 'avg', field: 'amount' } })).not.toHaveProperty('compare');
+    expect(normalized({ ...asked, plan: false })).not.toHaveProperty('plan');
+    expect(normalized({ ...asked, compare: { function: 'count', field: 'amount' } }).compare).toEqual({ function: 'count' });
+    expect(describeReport(normalized(asked), FIELDS)).toBe('Sum of Amount, Sum of expected and the plan by Close date (month)');
+    expect(describeReport(deals({ plan: true }), FIELDS)).toBe('Sum of Amount and the plan by Close date (month)');
+  });
+
+  it('shows the plan of the periods that have no deals yet', () => {
+    const definition = deals({ plan: true, compare: { function: 'sum', field: 'expected' } });
+    const answer = result([group('2027-02-01', '5', { compare: '2' })], { plan: { '2027-01-01': '10.00', '2027-04-01': '30.00' } });
+    const { rows } = reportView(definition, answer, FIELDS, 'en-US');
+    expect(rows.map((r) => [r.name, r.value, r.compare, r.plan])).toEqual([
+      ['Jan 2027', '0', '0', '10.00'],
+      ['Feb 2027', '5', '2', null],
+      ['Mar 2027', '0', '0', null],
+      ['Apr 2027', '0', '0', '30.00'],
+    ]);
+    // Старые отрезки ушли в «остальные»: их план с нулём продаж рядом был бы неправдой.
+    const cut = { ...answer, group_count: 3, rest: { value: '45', compare: '1', count: 9 } };
+    expect(reportView(definition, cut, FIELDS, 'en-US').rows.map((r) => r.name)).toEqual(['Feb 2027', 'Mar 2027', 'Apr 2027']);
+    // Сделок ещё нет вовсе, а план уже есть.
+    const none = result([], { total: { value: null, count: 0 }, plan: answer.plan! });
+    expect(reportView(definition, none, FIELDS, 'en-US').rows).toHaveLength(4);
+    expect(reportView({ ...definition, order: 'desc' }, none, FIELDS, 'en-US').rows).toHaveLength(4);
+    expect([none, { ...none, plan: '5.00' }, { ...none, plan: {} }, { ...none, plan: null }, result([], { total: { value: null, count: 0 } }), answer].map(isEmptyResult)).toEqual([
+      false, false, true, true, true, false,
+    ]);
+    // Порядок по величине пустых отрезков не добавляет.
+    expect(reportView({ ...definition, order: 'desc' }, answer, FIELDS).rows).toHaveLength(1);
+  });
+
+  it('counts the share only of a plan there is', () => {
+    expect([shareOf('50', '200'), shareOf(null, '200'), shareOf('50', null), shareOf('50', '0.00')]).toEqual([25, null, null, null]);
   });
 });

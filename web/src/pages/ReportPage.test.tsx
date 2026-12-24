@@ -25,6 +25,7 @@ vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof i
 const OBJECTS = [
   { name: 'invoice', label: 'Invoice' },
   { name: 'visit', label: 'Visit' },
+  { name: 'opportunity', label: 'Opportunity' },
 ];
 vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: user, reload: () => {} }) }));
 
@@ -115,6 +116,41 @@ describe('ReportPage', () => {
       { field: 'paid', op: 'eq', value: true },
       { field: 'stage', op: 'eq', value: 'new' },
     ]);
+  });
+
+  it('shows a second number and the sales plan next to the first', async () => {
+    const deals: ReportDefinition = { ...DEFINITION, object: 'opportunity', group: { field: 'close_date', by: 'quarter' }, filter: { conditions: [] } };
+    const fields = [...FIELDS, testField('expected', 'decimal', { label: 'Expected' }), testField('close_date', 'date', { label: 'Close Date' })];
+    mocks.describe.mockResolvedValue({ ...testInvoice(fields), name: 'opportunity' });
+    mocks.report.mockResolvedValue(saved({ object: 'opportunity', definition: deals }));
+    const quarter = (key: string, value: string, compare: string) => ({ key, label: null, value, compare, count: 1, cells: {} });
+    mocks.runReport.mockImplementation(async (d: ReportDefinition) => ({
+      ...RESULT,
+      total: { value: '15.50', compare: '7.00', count: 2 },
+      groups: [quarter('2027-01-01', '10.50', '4.00'), quarter('2027-04-01', '5.00', '3.00')],
+      ...(d.plan ? { plan: { '2027-01-01': '21.00', '2027-07-01': '9.00' } } : {}),
+    }));
+    open('/reports/R1');
+    await screen.findByRole('table');
+    fireEvent.click(screen.getByLabelText('Show the sales plan'));
+    const compare = screen.getByLabelText<HTMLSelectElement>('Compare with');
+    expect([...compare.options].map((o) => o.text)).toEqual(['— Nothing —', 'Number of records', 'Sum of Expected']);
+    fireEvent.change(compare, { target: { value: '1' } });
+    await screen.findByRole('columnheader', { name: '% of plan' });
+    expect(lastRun()).toEqual({ ...deals, plan: true, compare: { function: 'sum', field: 'expected' } });
+    expect(screen.getAllByRole('row').map((row) => [...row.children].map((c) => c.textContent).join('|'))).toEqual([
+      'Close Date (quarter)|Sum of Amount|Sum of Expected|Plan|% of plan|Records',
+      'Q1 2027|10.50|4.00|21.00|50%|1',
+      'Q2 2027|5.00|3.00|–|–|1',
+      'Q3 2027|0|0|9.00|0%|0',
+      'All records|15.50|7.00||2',
+    ]);
+    // Разбитому на ряды второе число некуда поставить, а план остаётся.
+    choose('Split into series by', 'stage');
+    expect(screen.queryByLabelText('Compare with')).toBeNull();
+    await waitFor(() => expect(lastRun()).toEqual({ ...deals, plan: true, split: { field: 'stage' } }));
+    choose('Records', 'invoice');
+    await waitFor(() => expect(screen.queryByLabelText('Show the sales plan')).toBeNull());
   });
 
   it('calculates again after a change and saves it', async () => {

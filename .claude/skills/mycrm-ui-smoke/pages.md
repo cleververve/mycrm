@@ -44,6 +44,9 @@
   Id отчёта), `[aria-label="Goal of <отчёт>"]`, `[aria-label="Width of <отчёт>"]`; плитка — `.dashboard > .card[aria-label="<отчёт>"]`,
   вопрос об уходе — `.leave-question`. Щелчок по графику — `Input.dispatchMouseEvent` по координатам внутри `svg`.
   Суммы проверять на своём поле (`POST /objects/opportunity/fields`): `opportunity.amount` вычисляемое, записать его нельзя.
+- Прогноз (MC-49): `/forecast?by=quarter&year=2027&period=2027-01-01&user=<id>`, планы — `/sales-plans?year=2027`
+  (`[aria-label="<Имя>: year"]`, `[aria-label="<Имя>: Jan 2027"]`). Массив сделок с планами, отчётами и дашбордом на
+  временную базу — `demo/sales.sql` через `psql` (3 с): `docs/demo-data.md`.
 - Панель Sharing карточки (MC-15): кнопка «Sharing» в `.actions` (есть при `_access.share`), панель
   `.record-sharing`; строки получателей — `.record-sharing tbody tr`, уровень — `select[aria-label="Access for <Имя>"]`
   (`h.selectValue(…, 'edit')`), снятие — `button[aria-label="Remove <Имя>"]`; добавление —

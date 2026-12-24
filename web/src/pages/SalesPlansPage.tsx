@@ -1,0 +1,203 @@
+import { useMemo, useState } from 'react';
+import { Link, useBlocker, useSearchParams } from 'react-router-dom';
+
+import { api, type SalesPlans } from '../api';
+import { ErrorBanner } from '../components/ErrorBanner';
+import { useAsync, useUnloadWarning } from '../hooks';
+import { FORECAST_PATH, monthsOf, parsePlan, planChanges, planRows, planText, planTexts, spread, sumOf, yearParam, type PlanRow } from '../lib/forecast';
+import { localDay } from '../lib/periods';
+import { formatTotal, periodLabel } from '../lib/reports';
+
+const shown = (cents: bigint | null) => (cents === null ? '–' : formatTotal(planText(cents)));
+
+/** Планы продаж: люди × месяцы года (docs/sales-forecast.md). Только для администратора. */
+export function SalesPlansPage() {
+  const [params, setParams] = useSearchParams();
+  const year = yearParam(params.get('year'), localDay(new Date()));
+  const { data, error, setData } = useAsync((signal) => api.salesPlans(year, signal), [year]);
+  const plans = data?.year === year ? data : null;
+  return (
+    <div className="page sales-plans">
+      <header className="page-header">
+        <div className="titles">
+          <Link className="crumb" to={FORECAST_PATH}>
+            Forecast
+          </Link>
+          <h1>Sales plans</h1>
+        </div>
+        <div className="forecast-year" role="group" aria-label="Year">
+          <button type="button" aria-label="Previous year" onClick={() => setParams({ year: String(year - 1) })}>
+            ‹
+          </button>
+          <strong>{year}</strong>
+          <button type="button" aria-label="Next year" onClick={() => setParams({ year: String(year + 1) })}>
+            ›
+          </button>
+        </div>
+      </header>
+      <ErrorBanner error={error} />
+      {!plans && !error && <p className="empty">Loading…</p>}
+      {plans && <PlansForm key={year} plans={plans} onSaved={setData} />}
+    </div>
+  );
+}
+
+function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: SalesPlans) => void }) {
+  const [texts, setTexts] = useState(() => planTexts(plans));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const [saved, setSaved] = useState(false);
+  const months = monthsOf(plans.year);
+  const rows = useMemo(() => planRows(plans, texts), [plans, texts]);
+  const changes = useMemo(() => planChanges(plans, texts), [plans, texts]);
+  const changed = changes === null || changes.length > 0;
+  useUnloadWarning(changed);
+  const blocker = useBlocker(changed);
+
+  const patch = (id: string, change: Record<string, string>) => {
+    setSaved(false);
+    setTexts((current) => ({ ...current, [id]: { ...current[id], ...change } }));
+  };
+
+  const save = async () => {
+    if (changes === null) {
+      setError(new Error('Some plans are not amounts: correct them first.'));
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await api.changeSalesPlans(plans.year, changes);
+      onSaved(next);
+      setTexts(planTexts(next));
+      setSaved(true);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      {blocker.state === 'blocked' && (
+        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
+          <span>The plans have unsaved changes.</span>
+          <button type="button" autoFocus onClick={() => blocker.reset()}>
+            Stay
+          </button>
+          <button type="button" className="danger" onClick={() => blocker.proceed()}>
+            Discard them
+          </button>
+        </div>
+      )}
+      <ErrorBanner error={error} />
+      <section className="card" aria-label="Plans">
+        <p className="hint">
+          How much each person is to close in a month. The plan of a manager covers the whole team: leave it empty, and it is the sum of the
+          plans of the team, shown in grey. An amount typed for the year is spread evenly over the months.
+        </p>
+        <fieldset disabled={busy} className="report-settings">
+          <div className="report-table">
+            <table className="plain">
+              <thead>
+                <tr>
+                  <th>Person</th>
+                  <th className="number">Year</th>
+                  {months.map((month) => (
+                    <th key={month} className="number">
+                      {periodLabel(month, 'month').replace(/\s*\d{4}.*$/, '')}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => (
+                  <PlanInputs key={row.id} row={row} months={months} texts={texts[row.id] ?? {}} onChange={(change) => patch(row.id, change)} />
+                ))}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <th scope="row">Company</th>
+                  {[sumOf(rows.filter((r) => r.depth === 0).flatMap((r) => r.effective)), ...months.map((_, i) => sumOf(rows.filter((r) => r.depth === 0).map((r) => r.effective[i]!)))].map(
+                    (value, i) => (
+                      <td key={i} className="number">
+                        {shown(value)}
+                      </td>
+                    ),
+                  )}
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </fieldset>
+        <div className="form-actions">
+          <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
+            {busy ? 'Saving…' : 'Save plans'}
+          </button>
+          {saved && !changed && (
+            <span className="hint" role="status">
+              Saved.
+            </span>
+          )}
+        </div>
+      </section>
+    </>
+  );
+}
+
+interface InputsProps {
+  row: PlanRow;
+  months: string[];
+  texts: Record<string, string>;
+  onChange: (change: Record<string, string>) => void;
+}
+
+function PlanInputs({ row, months, texts, onChange }: InputsProps) {
+  /** Набираемая сумма года; `null` — её не правят, показана сумма месяцев. */
+  const [year, setYear] = useState<string | null>(null);
+  const own = sumOf(months.map((month) => parsePlan(texts[month] ?? '') ?? null));
+  const total = year === null ? null : parsePlan(year);
+  const applyYear = () => {
+    if (total === undefined || year === null) return;
+    const parts = total === null ? null : spread(total);
+    // Ничего не изменили — месяцы остаются какими были, а не выравниваются.
+    if (total !== own) onChange(Object.fromEntries(months.map((month, i) => [month, parts ? planText(parts[i]!) : ''])));
+    setYear(null);
+  };
+  const team = sumOf(row.team);
+  return (
+    <tr>
+      <th scope="row" style={{ paddingLeft: `${10 + row.depth * 20}px` }}>
+        {row.name}
+        {!row.active && <span className="tag">Inactive</span>}
+      </th>
+      <td>
+        <input
+          inputMode="decimal"
+          aria-label={`${row.name}: year`}
+          aria-invalid={total === undefined}
+          value={year ?? (own === null ? '' : planText(own))}
+          placeholder={team === null ? '' : planText(team)}
+          onChange={(e) => setYear(e.target.value)}
+          onBlur={applyYear}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') applyYear();
+          }}
+        />
+      </td>
+      {months.map((month, i) => (
+        <td key={month}>
+          <input
+            inputMode="decimal"
+            aria-label={`${row.name}: ${periodLabel(month, 'month')}`}
+            aria-invalid={parsePlan(texts[month] ?? '') === undefined}
+            value={texts[month] ?? ''}
+            placeholder={row.team[i] === null ? '' : planText(row.team[i]!)}
+            onChange={(e) => onChange({ [month]: e.target.value })}
+          />
+        </td>
+      ))}
+    </tr>
+  );
+}

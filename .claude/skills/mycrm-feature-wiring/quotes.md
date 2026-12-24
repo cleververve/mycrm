@@ -43,7 +43,7 @@
   `crm.queue_billing(клиент)`; черновики строит `billing::tick`, в тесте его зовут сами. Выставленный счёт и его строки база
   менять не даёт: новое поле, которое меняют и после, — в список `tg_invoice`.
 - Работа после фиксации, которой не место в самом сохранении, — строка в базе и `pg_notify('crm_action_plans', '')` (счета —
-  `crm_billing`): сервер просыпается и зовёт `action_plans::tick` и `billing::tick`. Последняя версия `check_picklist_values` — 0074.
+  `crm_billing`): сервер просыпается и зовёт `action_plans::tick` и `billing::tick`. Последняя версия `check_picklist_values` — 0075.
 - Что читают правила цены — `price_rules::active`, поля формул раскрывает `crm.fields_behind`. Право вести правила —
   `crm.manages_pricing`, а не `is_admin`.
 - Пока квоты считаются, правила заняты общей advisory-блокировкой (`price_rules::active`), правка правил берёт

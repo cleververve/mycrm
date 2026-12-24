@@ -319,6 +319,18 @@ describe('picklists', () => {
     expect(applyChange(item, start, 'is_active', false).tags).toEqual(['cold']);
     expect(applyChange(item, start, 'name', 'y')).toEqual({ ...start, name: 'y' });
   });
+
+  it('brings the probability and the forecast category of another stage', () => {
+    const stage = (value: string, probability: number, category: string) => ({
+      value, label: value, active: true, default: false, stage: { type: 'open' as const, probability, category },
+    });
+    const deal = { ...item, fields: [field('stage', 'picklist', { picklist_values: [stage('New', 10, 'Pipeline'), stage('Agreed', 90, 'Commit')] })] };
+    const start = { stage: 'New', probability: '35', forecast_category: 'Best Case' };
+    expect(applyChange(deal, start, 'stage', 'Agreed')).toEqual({ stage: 'Agreed', probability: '90', forecast_category: 'Commit' });
+    expect(applyChange(deal, start, 'stage', 'New')).toEqual(start);
+    // Полей, которых в форме нет, стадия не добавляет.
+    expect(applyChange(deal, { stage: 'New' }, 'stage', 'Agreed')).toEqual({ stage: 'Agreed' });
+  });
 });
 
 describe('display', () => {

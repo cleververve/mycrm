@@ -15,6 +15,7 @@ import { ConvertLead } from './pages/ConvertLead';
 import { DashboardPage } from './pages/DashboardPage';
 import { Dashboards } from './pages/Dashboards';
 import { FieldPage } from './pages/FieldPage';
+import { ForecastPage } from './pages/ForecastPage';
 import { HomePage } from './pages/HomePage';
 import { HomeSetup } from './pages/HomeSetup';
 import { ImportPage } from './pages/ImportPage';
@@ -39,6 +40,7 @@ import { Reports } from './pages/Reports';
 import { RulePage } from './pages/RulePage';
 import { SearchPage } from './pages/SearchPage';
 import { TimelinePage } from './pages/TimelinePage';
+import { SalesPlansPage } from './pages/SalesPlansPage';
 import { Setup } from './pages/Setup';
 import { SetupObject } from './pages/SetupObject';
 import { SetUserPassword } from './pages/SetUserPassword';
@@ -80,6 +82,7 @@ const router = createBrowserRouter(
       </Route>
       <Route element={<AdminOnly />}>
         <Route path="setup" element={<Setup />} />
+        <Route path="sales-plans" element={<SalesPlansPage />} />
         <Route path="home/setup" element={<HomeSetup />} />
         <Route path="config-rules" element={<ConfigRules />} />
         <Route path="billing-settings" element={<BillingSettingsPage />} />
@@ -104,6 +107,7 @@ const router = createBrowserRouter(
         <Route path="o/app_user/:id/password" element={<SetUserPassword />} />
       </Route>
       <Route path="search" element={<SearchPage />} />
+      <Route path="forecast" element={<ForecastPage />} />
       <Route path="dashboards" element={<Dashboards />} />
       <Route path="dashboards/:id" element={<DashboardPage />} />
       <Route path="reports" element={<Reports />} />

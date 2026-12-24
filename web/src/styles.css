@@ -11,6 +11,12 @@
   --danger: #c0291f;
   --danger-soft: #fdecea;
   --radius: 6px;
+  /* План продаж и шаги «выиграно → возможно»: один тон, соседние различимы и без цвета. */
+  --sales-plan: #e0611f;
+  --forecast-1: #0d366b;
+  --forecast-2: #1f5fb0;
+  --forecast-3: #4a8fe0;
+  --forecast-4: #86b6ef;
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   font-size: 14px;
   line-height: 1.45;
@@ -18,6 +24,11 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
+    --sales-plan: #e76624;
+    --forecast-1: #cde2fb;
+    --forecast-2: #86b6ef;
+    --forecast-3: #4a8fe0;
+    --forecast-4: #1f5fb0;
     --bg: #15171b;
     --surface: #1e2127;
     --text: #e6e8ec;
@@ -352,7 +363,7 @@ code {
 /* --- Элементы управления ------------------------------------------------- */
 
 /* Стили привязаны к своим контейнерам, чтобы не задевать кнопки и поля таблицы datagrid. */
-:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip) button,
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods) button,
 .button {
   display: inline-flex;
   align-items: center;
@@ -369,12 +380,12 @@ code {
   text-decoration: none;
 }
 
-:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip) button:hover:not(:disabled),
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods) button:hover:not(:disabled),
 .button:hover {
   border-color: var(--accent);
 }
 
-:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip) button:disabled {
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods) button:disabled {
   opacity: 0.55;
   cursor: default;
 }
@@ -2478,7 +2489,7 @@ fieldset.events > label {
   margin-top: 16px;
 }
 
-:is(.quote-lines, .price-rule, .report-page, .dashboard-page, .layout-editor, .quote-template, .billing-settings) .leave-question {
+:is(.quote-lines, .price-rule, .report-page, .dashboard-page, .layout-editor, .quote-template, .billing-settings, .sales-plans) .leave-question {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -2725,6 +2736,124 @@ fieldset.events > label {
 .report-grouping select:first-child {
   flex: 1;
   min-width: 0;
+}
+
+/* Второе число в стадии воронки: полоса под подписью, в масштабе ширины стадии. */
+.funnel-inner rect {
+  fill: var(--forecast-1);
+  stroke: var(--surface);
+}
+
+.funnel-key span {
+  display: inline-block;
+  width: 22px;
+  height: 5px;
+  margin-right: 4px;
+  border-radius: 2px;
+  background: var(--forecast-1);
+  vertical-align: middle;
+}
+
+/* --- Прогноз продаж ------------------------------------------------------- */
+
+.forecast-page {
+  max-width: 1500px;
+}
+
+.forecast-page button.crumb {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: 13px;
+}
+
+.forecast {
+  display: grid;
+  gap: 14px;
+}
+
+.forecast > *,
+.forecast .card {
+  min-width: 0;
+  margin: 0;
+}
+
+.forecast[aria-busy='true'] {
+  opacity: 0.6;
+}
+
+.forecast-page .page-header {
+  flex-wrap: wrap;
+}
+
+.forecast-year {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.forecast-periods {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.forecast-periods [aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.forecast-pair {
+  display: grid;
+  grid-template-columns: minmax(280px, 1fr) minmax(0, 2fr);
+  gap: 14px;
+}
+
+.forecast-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  margin: 14px 0 8px;
+}
+
+.forecast-facts dt {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.forecast-facts dd {
+  margin: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.sales-plans {
+  max-width: none;
+}
+
+/* Имя остаётся на виду, пока месяцы прокручивают. */
+.sales-plans tbody th,
+.sales-plans tfoot th {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--surface);
+  white-space: nowrap;
+}
+
+.sales-plans td input {
+  width: 100%;
+  min-width: 84px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 900px) {
+  .forecast-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* --- Activity Timeline (docs/activities.md) --------------------------------- */

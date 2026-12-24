@@ -118,6 +118,13 @@ impl Filter {
         self.conditions.is_empty()
     }
 
+    /// Период, в который попадает поле у всех подошедших записей («этот квартал»); `None` — такого условия нет.
+    pub(crate) fn period_of(&self, field: &str) -> Option<&str> {
+        let all = self.tree.is_none() && (self.conditions.len() < 2 || matches!(self.logic(), Logic::And));
+        let condition = self.conditions.iter().find(|c| all && c.field == field && c.op == "eq")?;
+        condition.value.as_str().filter(|value| value.starts_with(|c: char| c.is_alphabetic()))
+    }
+
     /// Проверяет значения, которые база приводит к типу поля только при выполнении
     /// запроса: числа и даты. Фильтр списка узнаёт о негодном значении от базы, а
     /// правило проверки — при сохранении, иначе оно ломало бы каждую запись объекта.

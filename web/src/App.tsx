@@ -4,6 +4,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { api, ApiError, setUnauthorizedHandler, type CurrentUser, type ObjectInfo } from './api';
 import { ErrorBanner } from './components/ErrorBanner';
 import { GlobalSearch } from './components/GlobalSearch';
+import { FORECAST_PATH } from './lib/forecast';
 import { useAsync } from './hooks';
 import { menuObjects } from './lib/access';
 import { APPROVALS_PATH, ApprovalsChanged } from './lib/approvals';
@@ -120,6 +121,7 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
               My Approvals
               {waiting !== null && waiting > 0 && <span className="menu-count">{waiting}</span>}
             </NavLink>
+            {objects.some((o) => o.name === 'opportunity') && <NavLink to={FORECAST_PATH}>Forecast</NavLink>}
             <NavLink to="/dashboards">Dashboards</NavLink>
             <NavLink to="/reports">Reports</NavLink>
             {binObjects(objects).length > 0 && <NavLink to="/recycle-bin">Recycle Bin</NavLink>}

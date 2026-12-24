@@ -21,12 +21,13 @@ use tokio::sync::Semaphore;
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::filter::Filter;
+use crate::filter::{Filter, period_bounds};
+use crate::forecast::{DEAL, Span};
 use crate::meta::{FieldMeta, ObjectMeta, load_object, view_name};
 use crate::records::Selection;
 use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
-use crate::{AppState, begin_as, formula};
+use crate::{AppState, begin_as, forecast, formula};
 
 /// Групп в ответе: сколько по умолчанию и сколько можно попросить.
 const DEFAULT_GROUPS: i64 = 50;
@@ -141,6 +142,20 @@ pub struct Definition {
     /// Сколько групп показать; без него — [`DEFAULT_GROUPS`], у дат — [`MAX_GROUPS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     limit: Option<i64>,
+    /// Второе число рядом с первым: у воронки — сколько из суммы стадии ожидается.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compare: Option<Measure>,
+    /// Рядом с итогом — план продаж смотрящего и его команды ([`crate::forecast`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    plan: bool,
+}
+
+/// С каким планом сравнивают отчёт.
+struct PlanScope {
+    /// `None` — одно число за весь период.
+    by: Option<Span>,
+    /// Период даты закрытия, который назван в условиях; без него план — за те отрезки, что в отчёте.
+    period: Option<String>,
 }
 
 fn invalid(message: impl Into<String>, field: &str) -> ApiError {
@@ -152,6 +167,7 @@ impl Definition {
     fn paths(&self) -> Vec<String> {
         let mut paths: Vec<String> = [&self.group, &self.split].into_iter().flatten().map(|g| g.field.clone()).collect();
         paths.extend(self.measure.field.clone());
+        paths.extend(self.compare.as_ref().and_then(|m| m.field.clone()));
         if let Ok(filter) = Filter::conditions_from_json(self.filter.clone()) {
             paths.extend(filter.fields().map(str::to_string));
         }
@@ -182,13 +198,19 @@ impl Definition {
         {
             return Err(invalid("split by another field than the one the records are grouped by", "split"));
         }
-        match (self.measure.function, &self.measure.field) {
-            (Function::Count, Some(_)) => return Err(invalid("the number of records needs no field", "measure")),
-            (Function::Count, None) | (_, Some(_)) => {}
-            (_, None) => return Err(invalid("choose the field to calculate", "measure")),
+        for (measure, place) in [(Some(&self.measure), "measure"), (self.compare.as_ref(), "compare")] {
+            let Some(measure) = measure else { continue };
+            match (measure.function, &measure.field) {
+                (Function::Count, Some(_)) => return Err(invalid("the number of records needs no field", place)),
+                (Function::Count, None) | (_, Some(_)) => {}
+                (_, None) => return Err(invalid("choose the field to calculate", place)),
+            }
+            if matches!(self.chart, Chart::Pie | Chart::Funnel) && !matches!(measure.function, Function::Count | Function::Sum) {
+                return Err(invalid("this chart shows parts of a whole: a number of records or a sum", place));
+            }
         }
-        if matches!(self.chart, Chart::Pie | Chart::Funnel) && !matches!(self.measure.function, Function::Count | Function::Sum) {
-            return Err(invalid("this chart shows parts of a whole: a number of records or a sum", "measure"));
+        if self.compare.is_some() && (self.split.is_some() || matches!(self.chart, Chart::Pie | Chart::Number)) {
+            return Err(invalid("this chart has no place for a second number", "compare"));
         }
         let most = if self.chart == Chart::Pie { MAX_SLICES } else { MAX_GROUPS };
         if self.limit.is_some_and(|limit| !(1..=most).contains(&limit)) {
@@ -196,7 +218,42 @@ impl Definition {
         }
         Ok(())
     }
+
+    /// План есть у суммы сделок: по отрезкам даты закрытия либо за период, который назван в условиях.
+    fn plan_scope(&self, filter: &Filter) -> Result<Option<PlanScope>, ApiError> {
+        if !self.plan {
+            return Ok(None);
+        }
+        if self.object != DEAL || self.measure.function != Function::Sum {
+            return Err(invalid("a sales plan is compared with a sum of opportunities", "plan"));
+        }
+        // Короче месяца план не бывает.
+        let period = filter
+            .period_of(CLOSE_DATE)
+            .filter(|period| ["month", "quarter", "year"].iter().any(|unit| period.ends_with(unit)))
+            .map(str::to_string);
+        let by = match (self.chart, &self.group) {
+            (Chart::Bar | Chart::Line, Some(Grouping { field, by })) if field == CLOSE_DATE => match by {
+                Some(Period::Month) => Some(Some(Span::Month)),
+                Some(Period::Quarter) => Some(Some(Span::Quarter)),
+                Some(Period::Year) => Some(Some(Span::Year)),
+                _ => None,
+            },
+            (Chart::Number, _) if period.is_some() => Some(None),
+            _ => None,
+        };
+        by.map(|by| Some(PlanScope { by, period })).ok_or_else(|| {
+            invalid(
+                "a sales plan needs bars or a line by the close date (month, quarter or year), or a single number for this, \
+                 last or next month, quarter or year of it",
+                "plan",
+            )
+        })
+    }
 }
+
+/// Дата, по которой сделка попадает в план.
+const CLOSE_DATE: &str = "close_date";
 
 /// Деление записей в запросе.
 struct Dimension {
@@ -218,12 +275,38 @@ enum Kind {
 
 /// Расчёт, разобранный под права пользователя.
 struct Plan {
-    /// `SELECT` с колонками `g`, `gl`, `s`, `sl` (группа, ряд и их подписи) и `v` — значение.
+    /// `SELECT` с колонками `g`, `gl`, `s`, `sl` (группа, ряд и их подписи), `v` и `w` — значение и второе число.
     rows: String,
     binds: Vec<String>,
     value: String,
+    /// Итог второго числа.
+    compare: Option<String>,
     group: Option<Dimension>,
     split: Option<Dimension>,
+    scope: Option<PlanScope>,
+}
+
+/// Итог по колонке `r.<column>` и значение для неё у одной записи.
+async fn measured(
+    conn: &mut PgConnection,
+    source: &mut Source<'_>,
+    measure: &Measure,
+    place: &str,
+    column: &str,
+) -> Result<(String, String), ApiError> {
+    let Some(path) = &measure.field else { return Ok(("count(*)::numeric".to_string(), "NULL::numeric".to_string())) };
+    let (number, field) = known_field(conn, source, path).await?;
+    if !matches!(field.field_type.as_str(), "integer" | "decimal") {
+        return Err(invalid(format!("\"{}\" is not a number", field.label), place));
+    }
+    let value = match measure.function {
+        Function::Sum => format!("sum(r.{column})"),
+        Function::Avg => format!("trim_scale(round(avg(r.{column}), 6))"),
+        Function::Min => format!("min(r.{column})"),
+        Function::Max => format!("max(r.{column})"),
+        Function::Count => unreachable!("checked by check_shape"),
+    };
+    Ok((value, format!("{number}::numeric")))
 }
 
 async fn known_field<'s>(conn: &mut PgConnection, source: &'s mut Source<'_>, path: &str) -> Result<(String, &'s FieldMeta), ApiError> {
@@ -297,22 +380,14 @@ async fn plan(
     let (mut source, matches, mut binds) = selection.into_parts();
     filter.check_values(&source)?;
 
-    let (value, number) = match &definition.measure.field {
-        None => ("count(*)::numeric".to_string(), "NULL::numeric".to_string()),
-        Some(path) => {
-            let (column, field) = known_field(conn, &mut source, path).await?;
-            if !matches!(field.field_type.as_str(), "integer" | "decimal") {
-                return Err(invalid(format!("\"{}\" is not a number", field.label), "measure"));
-            }
-            let value = match definition.measure.function {
-                Function::Sum => "sum(r.v)",
-                Function::Avg => "trim_scale(round(avg(r.v), 6))",
-                Function::Min => "min(r.v)",
-                Function::Max => "max(r.v)",
-                Function::Count => unreachable!("checked by check_shape"),
-            };
-            (value.to_string(), format!("{column}::numeric"))
+    let scope = definition.plan_scope(&filter)?;
+    let (value, number) = measured(conn, &mut source, &definition.measure, "measure", "v").await?;
+    let (compare, second) = match &definition.compare {
+        Some(measure) => {
+            let (value, number) = measured(conn, &mut source, measure, "compare", "w").await?;
+            (Some(value), number)
         }
+        None => (None, "NULL::numeric".to_string()),
     };
     let mut dimensions = [None, None];
     for (index, (grouping, place)) in [(&definition.group, "group"), (&definition.split, "split")].into_iter().enumerate() {
@@ -329,11 +404,11 @@ async fn plan(
     };
     let ((g, gl), (s, sl)) = (columns(&dimensions[0]), columns(&dimensions[1]));
     let rows = format!(
-        "SELECT {g} AS g, {gl} AS gl, {s} AS s, {sl} AS sl, {number} AS v FROM {} WHERE {matches}",
+        "SELECT {g} AS g, {gl} AS gl, {s} AS s, {sl} AS sl, {number} AS v, {second} AS w FROM {} WHERE {matches}",
         source.from_sql()
     );
     let [group, split] = dimensions;
-    Ok(Plan { rows, binds, value, group, split })
+    Ok(Plan { rows, binds, value, compare, group, split, scope })
 }
 
 impl Dimension {
@@ -375,8 +450,12 @@ impl Dimension {
 
 /// Итоги отчёта. Числа — текстом: дробные не теряют точности.
 async fn calculate(conn: &mut PgConnection, access: &Access, definition: &Definition, plan: Plan) -> Result<Value, ApiError> {
-    let Plan { rows, mut binds, value, group, split } = plan;
-    let total = format!("(SELECT jsonb_build_object('value', ({value})::text, 'count', count(*)) FROM rows r)");
+    let Plan { rows, mut binds, value, compare, group, split, .. } = plan;
+    // Второе число — только у отчёта, который его просит.
+    let second = compare.as_ref().map(|c| format!(", 'compare', ({c})::text")).unwrap_or_default();
+    let group_second = if compare.is_some() { ", 'compare', p.compare::text" } else { "" };
+    let compare = compare.unwrap_or_else(|| "NULL::numeric".to_string());
+    let total = format!("(SELECT jsonb_build_object('value', ({value})::text, 'count', count(*){second}) FROM rows r)");
     let sql = match &group {
         None => format!(
             "WITH rows AS MATERIALIZED ({rows})
@@ -404,9 +483,9 @@ async fn calculate(conn: &mut PgConnection, access: &Access, definition: &Defini
             format!(
                 "WITH rows AS MATERIALIZED ({rows}),
                  grouped AS (
-                     SELECT r.g AS k, min(r.gl) AS label, {value} AS value, count(*) AS n FROM rows r GROUP BY r.g),
+                     SELECT r.g AS k, min(r.gl) AS label, {value} AS value, {compare} AS compare, count(*) AS n FROM rows r GROUP BY r.g),
                  picked AS (
-                     SELECT x.k, {label} AS label, x.value, x.n,
+                     SELECT x.k, {label} AS label, x.value, x.compare, x.n,
                             row_number() OVER (ORDER BY {picked}) AS place, row_number() OVER (ORDER BY {shown}) AS i
                        FROM grouped x{join}),
                  shown AS (SELECT * FROM picked WHERE place <= {limit}),
@@ -429,12 +508,12 @@ async fn calculate(conn: &mut PgConnection, access: &Access, definition: &Defini
                  SELECT jsonb_build_object(
                      'total', {total},
                      -- Группы, которые не показаны, — одним итогом по их записям.
-                     'rest', (SELECT jsonb_build_object('value', ({value})::text, 'count', count(*))
+                     'rest', (SELECT jsonb_build_object('value', ({value})::text, 'count', count(*){second})
                                 FROM rows r JOIN picked p ON p.k = r.g AND p.place > {limit} HAVING count(*) > 0),
                      'group_count', (SELECT count(*) FROM grouped),
                      'groups', (SELECT coalesce(jsonb_agg(jsonb_build_object(
                                            'key', nullif(p.k, ''), 'label', p.label, 'value', p.value::text, 'count', p.n,
-                                           'cells', l.cells) ORDER BY p.i), '[]'::jsonb)
+                                           'cells', l.cells{group_second}) ORDER BY p.i), '[]'::jsonb)
                                   FROM shown p JOIN lines l ON l.k = p.k),
                      'series', (SELECT coalesce(jsonb_agg(jsonb_build_object(
                                            'id', q.j::text, 'key', q.k, 'label', q.label, 'other', q.j = 0)
@@ -478,6 +557,25 @@ pub async fn run(
     access.require(&obj.name, Action::Read)?;
     let zone = rules::known_zone(&mut tx, &zone).await?.to_string();
     let plan = plan(&mut tx, &access, &obj, &definition, &zone).await?;
+    let sales_plan = match &plan.scope {
+        None => None,
+        Some(scope) => {
+            let bounds: Option<(String, String)> = match &scope.period {
+                None => None,
+                Some(period) => {
+                    let (from, to) = period_bounds(period, "(now() AT TIME ZONE $1::text)::date").expect("checked by the filter");
+                    let sql = format!("SELECT to_char({from}, 'YYYY-MM-DD'), to_char({to}, 'YYYY-MM-DD')");
+                    Some(sqlx::query_as(AssertSqlSafe(sql)).bind(&zone).fetch_one(&mut *tx).await?)
+                }
+            };
+            let within = bounds.as_ref().map(|(from, to)| (from.as_str(), to.as_str()));
+            Some(match (scope.by, within) {
+                (Some(span), _) => (forecast::plan_by(&mut tx, &user, span, within).await?.into(), within.is_none()),
+                (None, Some((from, to))) => (forecast::plan_within(&mut tx, &user, from, to).await?, false),
+                (None, None) => unreachable!("checked by plan_scope"),
+            })
+        }
+    };
     // Отдельной задачей: клиент, который ушёл, расчёта в базе не прерывает, и место в очереди занято, пока он идёт.
     let calculation = tokio::spawn(async move {
         let _place = place;
@@ -485,7 +583,16 @@ pub async fn run(
         tx.commit().await?;
         Ok::<_, ApiError>(result)
     });
-    let result = calculation.await.map_err(|e| ApiError::from(sqlx::Error::Protocol(format!("report task: {e}"))))??;
+    let mut result = calculation.await.map_err(|e| ApiError::from(sqlx::Error::Protocol(format!("report task: {e}"))))??;
+    if let Some((mut sales_plan, open)) = sales_plan {
+        // Период не назван: планы дальше первой и последней сделки растянули бы график на годы.
+        if let (true, Some(plans)) = (open, sales_plan.as_object_mut()) {
+            let keys = || result["groups"].as_array().into_iter().flatten().filter_map(|g| g["key"].as_str());
+            let range = keys().min().zip(keys().max());
+            plans.retain(|start, _| range.is_some_and(|(first, last)| (first..=last).contains(&start.as_str())));
+        }
+        result["plan"] = sales_plan;
+    }
     Ok(Json(result))
 }
 

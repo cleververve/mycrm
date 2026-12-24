@@ -23,6 +23,17 @@ export interface PicklistValue {
   default: boolean;
   /** Только у статуса квоты: с ним квота считается принятой. */
   accepted?: boolean;
+  /** Только у стадии сделки (docs/sales-forecast.md). */
+  stage?: StageOutcome;
+}
+
+export type StageType = 'open' | 'won' | 'lost';
+
+/** Что стадия значит для прогноза. У закрытой вероятность и категория следуют из типа. */
+export interface StageOutcome {
+  type: StageType;
+  probability: number;
+  category: string;
 }
 
 export type RollupFunction = 'count' | 'sum' | 'min' | 'max';
@@ -800,12 +811,21 @@ export interface ReportGrouping {
   by?: ReportPeriod;
 }
 
+export interface ReportMeasure {
+  function: ReportFunction;
+  field?: string;
+}
+
 /** Что считает отчёт и чем показан (docs/reports.md). */
 export interface ReportDefinition {
   object: string;
   chart: ReportChart;
   /** `field` нет только у `count`. */
-  measure: { function: ReportFunction; field?: string };
+  measure: ReportMeasure;
+  /** Второе число рядом с первым. */
+  compare?: ReportMeasure;
+  /** Рядом с итогом — план продаж смотрящего и его команды (docs/sales-forecast.md). */
+  plan?: boolean;
   group: ReportGrouping | null;
   split: ReportGrouping | null;
   filter: ListFilter;
@@ -816,6 +836,8 @@ export interface ReportDefinition {
 /** Итог по группе: число текстом, чтобы дробное не потеряло точности, и сколько в ней записей. */
 export interface ReportValue {
   value: string | null;
+  /** Второе число; есть, если отчёт его просит. */
+  compare?: string | null;
   count: number;
 }
 
@@ -844,6 +866,56 @@ export interface ReportResult {
   groups: ReportGroup[];
   /** Пусто, если отчёт не разбит на ряды. */
   series: ReportSeries[];
+  /** План продаж, если отчёт его просит: первый день отрезка → сумма, а у одного числа — сама сумма (`null` — не задан). */
+  plan?: Record<string, string> | string | null;
+}
+
+export type ForecastSpan = 'month' | 'quarter' | 'year';
+
+/** Итог прогноза за отрезок; суммы текстом. */
+export interface ForecastCell {
+  /** `null` — плана нет. */
+  plan: string | null;
+  closed: string;
+  commit: string;
+  best_case: string;
+  pipeline: string;
+  /** Выигранное и ожидаемые суммы открытых сделок. */
+  expected: string;
+  count: number;
+}
+
+export interface ForecastPerson {
+  id: string;
+  name: string;
+  /** Глубина в дереве подчинения. */
+  depth: number;
+  /** По отрезкам, вместе с командой. */
+  cells: ForecastCell[];
+  /** Свои сделки; есть только у того, у кого есть команда. */
+  own?: ForecastCell[];
+}
+
+/** Прогноз продаж (docs/sales-forecast.md). */
+export interface Forecast {
+  /** `end` не входит. */
+  periods: { start: string; end: string }[];
+  total: ForecastCell[];
+  people: ForecastPerson[];
+  stages: { period: number; stage: string; label: string; type: StageType; amount: string; expected: string; count: number }[];
+}
+
+export interface SalesPlans {
+  year: number;
+  /** `months`: первый день месяца → сумма. */
+  people: { id: string; name: string; manager_id: string | null; active: boolean; months: Record<string, string> }[];
+}
+
+export interface SalesPlanChange {
+  user_id: string;
+  month: string;
+  /** `null` — плана нет. */
+  amount: string | null;
 }
 
 export interface ReportInput {
@@ -1350,6 +1422,8 @@ export interface PicklistValueInput {
   active?: boolean;
   default?: boolean;
   accepted?: boolean;
+  /** Только у стадии сделки; у закрытой вероятность и категорию ставит сервер. */
+  stage?: { type: 'open'; probability: number; category: string } | { type: 'won' | 'lost' };
 }
 
 /** Параметры конвертации лида; без `account_id` и `contact_id` записи создаются. */
@@ -1977,6 +2051,18 @@ export const api = {
 
   runReport: (definition: ReportDefinition, signal?: AbortSignal) =>
     request<ReportResult>('POST', '/reports/run', definition, signal),
+
+  forecast: (query: { by: ForecastSpan; from: string; count: number; user?: string }, signal?: AbortSignal) =>
+    request<Forecast>(
+      'GET',
+      `/forecast?${new URLSearchParams({ by: query.by, from: query.from, count: String(query.count), ...(query.user ? { user: query.user } : {}) })}`,
+      undefined,
+      signal,
+    ),
+
+  salesPlans: (year: number, signal?: AbortSignal) => request<SalesPlans>('GET', `/sales-plans?year=${year}`, undefined, signal),
+
+  changeSalesPlans: (year: number, changes: SalesPlanChange[]) => request<SalesPlans>('PUT', '/sales-plans', { year, changes }),
 
   createReport: (body: ReportInput) => request<Report>('POST', '/reports', body),
 

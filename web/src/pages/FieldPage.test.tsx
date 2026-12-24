@@ -92,6 +92,36 @@ describe('FieldPage', () => {
     expect(screen.queryByLabelText('Accepted')).toBeNull();
   });
 
+  it('sends what every stage of a deal means for the forecast', async () => {
+    const value = (name: string, stage?: object) => ({ value: name, label: name, active: true, default: false, ...(stage ? { stage } : {}) });
+    const stage = testField('stage', 'picklist', {
+      picklist_values: [value('New', { type: 'open', probability: 10, category: 'Pipeline' }), value('Won', { type: 'won', probability: 100, category: 'Closed' })] as FieldMeta['picklist_values'],
+    });
+    mocks.replacePicklistValues.mockResolvedValue(testInvoice([stage]));
+    await open(stage);
+    const inputs = (label: string) => screen.getAllByLabelText<HTMLInputElement>(label);
+    expect(inputs('Probability').map((i) => [i.value, i.disabled])).toEqual([['10', false], ['100', true]]);
+    fireEvent.change(inputs('Probability')[0]!, { target: { value: '' } });
+    fireEvent.submit(inputs('Probability')[0]!.closest('form')!);
+    await screen.findByText(/The probability of “New” must be/);
+    expect(mocks.replacePicklistValues).not.toHaveBeenCalled();
+    fireEvent.change(inputs('Probability')[0]!, { target: { value: '35' } });
+    fireEvent.change(inputs('Forecast category')[0]!, { target: { value: 'Commit' } });
+    fireEvent.click(button('Add value'));
+    fireEvent.change(inputs('Value')[2]!, { target: { value: 'Lost' } });
+    fireEvent.change(inputs('Type')[2]!, { target: { value: 'lost' } });
+    fireEvent.submit(inputs('Probability')[0]!.closest('form')!);
+    await waitFor(() => expect(mocks.replacePicklistValues).toHaveBeenCalledOnce());
+    expect(mocks.replacePicklistValues.mock.calls[0]![2]).toEqual([
+      value('New', { type: 'open', probability: 35, category: 'Commit' }),
+      value('Won', { type: 'won' }),
+      value('Lost', { type: 'lost' }),
+    ]);
+    cleanup();
+    await open(testField('kind', 'picklist', { picklist_values: [value('A')] as FieldMeta['picklist_values'] }));
+    expect(screen.queryByLabelText('Probability')).toBeNull();
+  });
+
   it('changes only the named roles', async () => {
     await open(testField('due', 'date'));
     const level = (name: string) => screen.getByRole<HTMLInputElement>('radio', { name });

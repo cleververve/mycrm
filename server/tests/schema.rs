@@ -52,6 +52,7 @@ sql_tests!(
     recycle_bin_test,
     related_lists_test,
     rollup_summary_test,
+    sales_forecast_test,
     sales_objects_test,
     schema_changes_test,
     system_fields_test,
@@ -528,4 +529,136 @@ async fn migration_0076_keeps_what_was_sold_before(db: PgPool) {
           WHERE r.name = 'Standard User' AND p.object_rel IN ('crm.invoice'::regclass, 'crm.payment'::regclass)",
     ).fetch_all(&db).await.unwrap();
     assert_eq!(rights, [(true, false, false, false); 2]);
+}
+
+/// 0075 на базе со сделками: закрытые закрываются, своя вероятность остаётся, ожидаемую сумму видит роль, которой открыты
+/// сумма и вероятность; автор и время последней правки прежние.
+#[sqlx::test(migrations = false)]
+async fn migration_0075_fills_the_deals_that_are_there(db: PgPool) {
+    migrate(&db, 1..=74).await;
+    run(&db, "BEGIN;
+        SELECT set_config('crm.user_id', crm.system_user_id(), true);
+        INSERT INTO crm.product (name) VALUES ('Seat');
+        INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price) SELECT b.id, p.id, 100 FROM crm.pricebook b, crm.product p;
+        INSERT INTO crm.opportunity (name, close_date, stage, probability)
+        VALUES ('Own', '2027-01-01', 'Prospecting', 33), ('Empty', '2027-01-01', 'Perception Analysis', NULL),
+               ('Won', '2027-01-01', 'Closed Won', 40), ('Lost', '2027-01-01', 'Closed Lost', NULL), ('Odd', '2027-01-01', 'Removed', 60), ('Bin', '2027-01-01', 'Closed Won', NULL);
+        INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) SELECT o.id, e.id, 1 FROM crm.opportunity o, crm.pricebook_entry e;
+        SELECT crm.delete_record(id) FROM crm.opportunity WHERE name = 'Bin';
+        INSERT INTO crm.role (name) VALUES ('All'), ('No amount'), ('No probability');
+        INSERT INTO crm.field_permission (role_id, object_rel, column_name, can_edit)
+        SELECT r.id, 'crm.opportunity', c.name, c.name = 'probability' FROM crm.role r, (VALUES ('amount'), ('probability')) AS c (name)
+         WHERE r.name = 'All' OR (r.name = 'No amount' AND c.name = 'probability') OR (r.name = 'No probability' AND c.name = 'amount')
+            ON CONFLICT DO NOTHING;
+        DELETE FROM crm.field_permission p USING crm.role r
+         WHERE r.id = p.role_id AND p.object_rel = 'crm.opportunity'::regclass AND (r.name, p.column_name) IN (('No amount', 'amount'), ('No probability', 'probability'));
+        CREATE TABLE before AS SELECT id::text, last_modified_date, last_modified_by_id::text FROM crm.opportunity;
+        COMMIT;").await;
+    migrate(&db, 75..=75).await;
+    let deals: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, concat_ws(' ', probability, forecast_category, is_closed, is_won, expected_revenue::numeric(18, 2)) FROM crm.opportunity ORDER BY name",
+    ).fetch_all(&db).await.unwrap();
+    let deals: Vec<(&str, &str)> = deals.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    assert_eq!(deals, [
+        ("Bin", "f f"), ("Empty", "70 Best Case f f 70.00"), ("Lost", "0 Omitted t f 0.00"), ("Odd", "60 Pipeline f f 60.00"), ("Own", "33 Pipeline f f 33.00"), ("Won", "100 Closed t t 100.00"),
+    ]);
+    let changed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM before b JOIN crm.opportunity o ON o.id::text = b.id
+          WHERE (o.last_modified_date, o.last_modified_by_id::text) IS DISTINCT FROM (b.last_modified_date, b.last_modified_by_id)",
+    ).fetch_one(&db).await.unwrap();
+    assert_eq!(changed, 0);
+    let open: Vec<(String, String)> = sqlx::query_as(
+        "SELECT r.name, string_agg(p.column_name || CASE WHEN p.can_edit THEN '+' ELSE '' END, ' ' ORDER BY p.column_name)
+           FROM crm.role r JOIN crm.field_permission p ON p.role_id = r.id AND p.object_rel = 'crm.opportunity'::regclass
+          WHERE r.name IN ('All', 'No amount', 'No probability') AND p.column_name IN ('expected_revenue', 'forecast_category', 'is_closed', 'is_won')
+          GROUP BY r.name ORDER BY r.name",
+    ).fetch_all(&db).await.unwrap();
+    let open: Vec<(&str, &str)> = open.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    assert_eq!(open, [
+        ("All", "expected_revenue forecast_category+ is_closed is_won"), ("No amount", "forecast_category+ is_closed is_won"), ("No probability", "is_closed is_won"),
+    ]);
+}
+
+/// Тестовые данные (`docs/demo-data.md`) заливаются на нынешнюю схему и убираются без следа; чужое уборку останавливает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn demo_data_comes_and_goes(db: PgPool) {
+    const COUNTS: &str = "SELECT concat_ws(' ', (SELECT count(*) FROM crm.app_user), (SELECT count(*) FROM crm.opportunity), (SELECT count(*) FROM crm.opportunity_product),
+        (SELECT count(*) FROM crm.account), (SELECT count(*) FROM crm.contact), (SELECT count(*) FROM crm.product), (SELECT count(*) FROM crm.pricebook), (SELECT count(*) FROM crm.task),
+        (SELECT count(*) FROM crm.pricebook_entry), (SELECT count(*) FROM crm.sales_plan), (SELECT count(*) FROM crm.report), (SELECT count(*) FROM crm.dashboard))";
+    const REMOVE: &str = include_str!("../../demo/sales_remove.sql");
+    // Всё — на одном соединении: отказ скрипта оставляет в нём незакрытую транзакцию.
+    let mut conn = db.acquire().await.unwrap();
+    let mut sql = async |text: &str| sqlx::raw_sql(sqlx::AssertSqlSafe(text.to_string())).execute(&mut *conn).await.map(|_| ()).map_err(|e| e.to_string());
+    let by = |who: &str, text: &str| format!("BEGIN; SELECT set_config('crm.user_id', (SELECT id::text FROM crm.app_user WHERE username = '{who}'), true); {text}; COMMIT");
+    let one = async |text: &str| sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(text.to_string())).fetch_one(&db).await.unwrap();
+    let load = include_str!("../../demo/sales.sql");
+    sql("BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true);
+         INSERT INTO crm.app_user (name, username, role_id) SELECT 'Me', 'me', id FROM crm.role WHERE name = 'Standard User'; COMMIT").await.unwrap();
+    let before = one(COUNTS).await;
+
+    sql(load).await.unwrap();
+    let sales = one("SELECT concat_ws(' ', count(*), count(*) FILTER (WHERE is_won) > 100, count(*) FILTER (WHERE NOT is_closed) > 100, bool_and(amount > 0)) FROM crm.opportunity").await;
+    assert_eq!(sales, "520 t t t");
+    sql(REMOVE).await.unwrap();
+    assert_eq!(one(COUNTS).await, before);
+
+    // Своё, привязанное к тестовому, и переделанное тестовое: названо всё, сколько бы его ни было.
+    let me = "(SELECT id FROM crm.app_user WHERE username = 'me')";
+    let demo = |name: &str| format!("(SELECT id FROM crm.app_user WHERE username = 'demo.{name}')");
+    let account = "(SELECT min(id) FROM crm.account WHERE name <> 'Mine')";
+    sql(load).await.unwrap();
+    sql(&by("me", &format!(
+        "UPDATE crm.account SET phone = '1'; INSERT INTO crm.contact (last_name, account_id) VALUES ('Mine', {account});
+         INSERT INTO crm.task (name, account_id, owner_id) VALUES ('Mine', {account}, {me});
+         UPDATE crm.app_user SET manager_id = {} WHERE username = 'me';
+         INSERT INTO crm.dashboard (label) VALUES ('Mine'); INSERT INTO crm.dashboard_item (dashboard_id, position, report_id, width)
+         SELECT d.id, 1, r.id, 1 FROM crm.dashboard d, crm.report r WHERE d.label = 'Mine' AND r.label LIKE '%by industry';
+         UPDATE crm.report SET label = 'My funnel', last_modified_date = now() WHERE label LIKE '%sales funnel%';
+         UPDATE crm.dashboard SET label = 'My board', last_modified_date = now() WHERE label LIKE 'Demo:%';
+         INSERT INTO crm.report (label, object_rel, definition, owner_id) SELECT 'Private', object_rel, definition, {martin} FROM crm.report WHERE label = 'My funnel';
+         UPDATE crm.sales_plan SET amount = 1, last_modified_by_id = {me} WHERE user_id = {ivy}", demo("martin"), martin = demo("martin"), ivy = demo("ivy")))).await.unwrap();
+    const ME: &str = "SELECT concat_ws(' ', last_modified_by_id, last_modified_date) FROM crm.app_user WHERE username = 'me'";
+    let (loaded, edited) = (one(COUNTS).await, one(ME).await);
+    let refused = sql(REMOVE).await.unwrap_err();
+    for said in [
+        "crm.contact Mine: its account_id is test data", "crm.app_user Me: its manager_id is test data", "crm.task Mine: goes with the test data", "crm.account: 72 changed",
+        "dashboard Mine: shows a test report", "report My funnel: changed", "dashboard My board: changed", "report Private: belongs to a test user", "sales plan of Ivy Chen: 36 months",
+    ] {
+        assert!(refused.contains(said), "{said}: {refused}");
+    }
+    sql("ROLLBACK").await.unwrap();
+    assert_eq!(one(COUNTS).await, loaded, "a refusal changes nothing");
+    sql(&format!("SET demo.everything = 'on'; {REMOVE}")).await.unwrap();
+    assert_eq!(one("SELECT concat_ws(' ', (SELECT count(*) FROM crm.contact WHERE last_name = 'Mine' AND account_id IS NULL), (SELECT count(*) FROM crm.dashboard WHERE label = 'Mine'),
+        (SELECT count(*) FROM crm.task), (SELECT count(*) FROM crm.report), (SELECT count(*) FROM crm.sales_plan), (SELECT count(*) FROM crm.app_user))").await,
+        format!("1 1 0 0 0 {}", before.split(' ').next().unwrap()));
+    assert_eq!(one(ME).await, edited, "a manager that is gone is not an edit");
+
+    // Без владельца, товара строки и товара договорной цены вашей записи не обойтись: держат в любом режиме.
+    sql(load).await.unwrap();
+    let ivy = demo("ivy");
+    sql(&by("me", &format!(
+        "INSERT INTO crm.account (name, owner_id) VALUES ('Mine', {ivy});
+         INSERT INTO crm.contracted_price (account_id, product_id, unit_price) SELECT a.id, min(p.id), 5 FROM crm.account a, crm.product p WHERE a.name = 'Mine' GROUP BY a.id;
+         INSERT INTO crm.opportunity (name, stage, close_date, pricebook_id) SELECT 'Mine', 'Prospecting', current_date, id FROM crm.pricebook WHERE name = 'Demo Price Book';
+         INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) SELECT o.id, min(e.id), 1 FROM crm.opportunity o, crm.pricebook_entry e WHERE o.name = 'Mine' GROUP BY o.id"
+    ))).await.unwrap();
+    let refused = sql(REMOVE).await.unwrap_err();
+    for said in ["change or delete them first", "crm.account Mine: its owner_id", ": its pricebook_entry_id", ": its product_id"] {
+        assert!(refused.contains(said), "{said}: {refused}");
+    }
+    sql("ROLLBACK; RESET demo.everything").await.unwrap();
+    sql(&by("me", &format!(
+        "UPDATE crm.account SET owner_id = {me} WHERE name = 'Mine'; SELECT crm.delete_record(id) FROM crm.contracted_price; SELECT crm.purge_record(id) FROM crm.contracted_price;
+         SELECT crm.delete_record(id) FROM crm.opportunity WHERE name = 'Mine'; SELECT crm.purge_record(id) FROM crm.opportunity WHERE name = 'Mine'"
+    ))).await.unwrap();
+
+    // Тестовые люди работали с вашим: оно остаётся, а они отключаются. Данные после этого заливаются снова.
+    sql(&by("demo.ivy", "UPDATE crm.account SET phone = '2' WHERE name = 'Mine'")).await.unwrap();
+    sql(&by("demo.martin", &format!("INSERT INTO crm.contact (last_name, owner_id) VALUES ('Theirs', {me})"))).await.unwrap();
+    sql(REMOVE).await.unwrap();
+    assert_eq!(one("SELECT concat_ws(' ', (SELECT count(*) FROM crm.account), (SELECT count(*) FROM crm.contact WHERE last_name = 'Theirs'),
+        (SELECT string_agg(name || is_active || (username LIKE 'demo.%.%'), ' ' ORDER BY name) FROM crm.app_user WHERE username LIKE 'demo.%'))").await,
+        "1 1 Ivy Chenfalsetrue Martin Halefalsetrue");
+    sql(load).await.unwrap();
 }
