@@ -23851,3 +23851,185 @@ async fn usage_is_imported_and_can_be_forgiven(db: PgPool) {
     let lines = invoice_text(&u, &draft_of(&u).await).await;
     assert!(lines.len() == 2 && lines[1].ends_with("= 15.0 2020-01-01–2020-01-31"), "{lines:?} {sub}");
 }
+
+/// Отмена задним числом возвращает и выставленное использование; запись у границы дня не теряется; черновик не хранит старого.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn billed_usage_follows_later_changes(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    let calls = usage_type(&u, "API calls", json!({ "unit": "calls" })).await;
+    let entry = measured(&u, &s, "Metered", &calls, json!({ "selling_model": "Term", "billing_period": "Month", "unit_price": 10, "usage_price": 1, "usage_minimum": 50 })).await;
+    let sub = sold(&u, &s, json!({ "pricebook_entry_id": entry, "quantity": 1, "start_date": "2020-01-01", "term": 4 })).await;
+    used(&u, &sub, "2020-02-10", 80.0).await;
+    bill(&db).await;
+    let first = draft_of(&u).await;
+    assert_eq!(invoice_text(&u, &first).await[5..], ["API calls — minimum charge null = 50.0 2020-01-01–2020-01-31", "API calls 80.0 = 80.0 2020-02-01–2020-02-29",
+        "API calls — minimum charge null = 50.0 2020-03-01–2020-03-31", "API calls — minimum charge null = 50.0 2020-04-01–2020-04-30"]);
+    // Минимум кончился, а количество в строку не помещается: подпись всё равно верная.
+    let huge = used(&u, &sub, "2020-04-10", 50_000_000_000.0).await;
+    bill(&db).await;
+    assert_eq!(invoice_text(&u, &first).await[8], "API calls null = 50000000000.0 2020-04-01–2020-04-30");
+    u.ok("root", "DELETE", &format!("records/usage_record/{huge}"), None).await;
+    bill(&db).await;
+    issue(&u, &first).await;
+    let (quote, _) = about(&u, &sub, "cancel", json!("2020-02-01")).await;
+    accept_with(&u, &quote, json!([])).await;
+    bill(&db).await;
+    assert_eq!(invoice_text(&u, &draft_of(&u).await).await[4..], ["API calls — change null = -80.0 2020-02-01–2020-02-29",
+        "API calls — change null = -50.0 2020-03-01–2020-03-31", "API calls — change null = -50.0 2020-04-01–2020-04-30"]);
+
+    // Отменили посреди периода, а сумма та же: конец периода в черновике новый.
+    let sub = sold(&u, &s, json!({ "pricebook_entry_id": entry, "quantity": 1, "start_date": "2021-01-01", "term": 1 })).await;
+    let sub = if sub.is_empty() { panic!("not sold") } else { u.ok("root", "GET", "records/subscription?limit=9", None).await["records"].as_array().unwrap().iter()
+        .find(|x| x["start_date"] == "2021-01-01").unwrap()["id"].as_str().unwrap().to_string() };
+    used(&u, &sub, "2021-01-02", 90.0).await;
+    bill(&db).await;
+    let (quote, _) = about(&u, &sub, "cancel", json!("2021-01-20")).await;
+    accept_with(&u, &quote, json!([])).await;
+    bill(&db).await;
+    assert!(invoice_text(&u, &draft_of(&u).await).await.contains(&"API calls 90.0 = 90.0 2021-01-01–2021-01-19".to_string()));
+
+    // Последний день подписки — сегодня: в поясе биллинга он мог уже кончиться, поэтому клиента считают заново.
+    let live = measured(&u, &s, "Live", &calls, json!({ "selling_model": "Evergreen", "billing_period": "Month", "unit_price": 10, "usage_price": 1 })).await;
+    let days = |n: i32| { let db = &db; async move { sql_text(db, &format!("SELECT (current_date + {n})::text")).await } };
+    let live = sold(&u, &s, json!({ "pricebook_entry_id": live, "quantity": 1, "start_date": days(-5).await })).await;
+    let (quote, _) = about(&u, &live, "cancel", json!(days(1).await)).await;
+    accept_with(&u, &quote, json!([])).await;
+    bill(&db).await;
+    let waiting = "SELECT count(*)::text FROM crm.billing_queue";
+    assert_eq!(sql_text(&db, waiting).await, "0");
+    let record = used(&u, &live, &days(0).await, 7.0).await;
+    assert_eq!(sql_text(&db, waiting).await, "1");
+    bill(&db).await;
+
+    // День исправляют и тогда, когда подходящих подписок несколько: запись остаётся у своей.
+    let twin = sold(&u, &s, json!({ "pricebook_entry_id": entry, "quantity": 1, "start_date": days(-9).await, "term": 1 })).await;
+    assert!(!twin.is_empty());
+    let moved = u.ok("root", "PATCH", &format!("records/usage_record/{record}"), Some(json!({ "used_on": days(-2).await }))).await;
+    assert_eq!([&moved["subscription_id"], &moved["account_id"]], [&json!(live), &json!(account)]);
+}
+
+/// Условия согласуют, копируют и обновляют так же, как цены.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn usage_terms_are_approved_copied_and_refreshed(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "max"]).await;
+    let (s, _) = subscriber(&u).await;
+    let calls = usage_type(&u, "API calls", json!({})).await;
+    let storage = usage_type(&u, "Storage", json!({})).await;
+    let terms = json!({ "selling_model": "Term", "billing_period": "Month", "unit_price": 10, "included_usage": 1000, "usage_price": 0.5 });
+    let entry = measured(&u, &s, "Platform", &calls, terms).await;
+    let disk = measured(&u, &s, "Disk", &storage, json!({ "selling_model": "Term", "billing_period": "Month", "unit_price": 10, "included_usage": 5, "usage_price": 3 })).await;
+    let line = |quantity: i32| json!({ "pricebook_entry_id": entry, "quantity": quantity, "start_date": "2027-01-01", "term": 1 });
+    let price = format!("records/pricebook_entry/{entry}");
+    let of = |line: &Value| format!("{} {}", line["included_usage"], line["usage_price"]);
+
+    // Копия помнит и условия, и что из них — правка менеджера; права на правку для этого не нужны.
+    let quote = new_quote(&u, &s.deal, false).await;
+    let mut own = line(2);
+    own["usage_price"] = json!(0.1);
+    u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": [line(1), own] }))).await;
+    u.ok("root", "PATCH", &price, Some(json!({ "included_usage": 2000, "usage_price": 0.9 }))).await;
+    u.create("root", "usage_tier", json!({ "pricebook_entry_id": entry, "above_quantity": 9000, "unit_price": 0.4 })).await;
+    sqlx::raw_sql("UPDATE crm.field_permission SET can_edit = false WHERE column_name IN ('included_usage', 'usage_price')").execute(&db).await.unwrap();
+    for who in ["root", "dana"] {
+        let copy = u.ok(who, "POST", &format!("quotes/{quote}/copy"), Some(json!({}))).await["id"].as_str().unwrap().to_string();
+        let read = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
+        assert_eq!([of(&read["lines"][0]), of(&read["lines"][1])], ["1000.0 0.5", "1000.0 0.1"], "{who}");
+        let fresh = u.ok("root", "POST", &format!("quotes/{copy}/calculate"), Some(json!({ "reprice": true }))).await;
+        // Цена теперь ступенями: своей она осталась только там, где её задал менеджер.
+        assert_eq!([of(&fresh["lines"][0]), of(&fresh["lines"][1])], ["2000.0 null", "2000.0 0.1"], "{who}");
+    }
+
+    // Другой продукт — другие единицы: правки прежнего к нему не относятся.
+    let quote = new_quote(&u, &s.deal, true).await;
+    let path = format!("quotes/{quote}/calculate");
+    own = line(1);
+    own["included_usage"] = json!(50000);
+    let made = u.ok("root", "POST", &path, Some(json!({ "lines": [own] }))).await["lines"][0]["id"].clone();
+    let changed = u.ok("root", "POST", &path, Some(json!({ "lines": [{ "id": made, "pricebook_entry_id": disk }] }))).await;
+    assert_eq!(of(&changed["lines"][0]), "5.0 3.0");
+    // «Update prices» меняет условия согласованной квоты — и согласование, которое на них смотрит, слетает.
+    let rollup = json!({ "name": "most_included", "type": "rollup", "label": "Most Included", "rollup": { "object": "quote_line", "function": "max", "field": "included_usage" } });
+    u.ok("root", "POST", "objects/quote/fields", Some(rollup)).await;
+    add_process(&u, "quote", "Deals", json!({ "levels": [level("Max", json!([{ "field": "total", "op": "gt", "value": 0 }]), &["most_included"], user(&u, "max"))] })).await;
+    submit(&u, "root", "quote", &quote).await;
+    decide(&u, "max", true).await;
+    let same = u.ok("root", "POST", &path, Some(json!({ "reprice": true }))).await;
+    assert_eq!(same["quote"]["approval_status"], "Approved");
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{disk}"), Some(json!({ "included_usage": 6 }))).await;
+    let fresh = u.ok("root", "POST", &path, Some(json!({ "reprice": true }))).await;
+    assert_eq!([&fresh["lines"][0]["included_usage"], &fresh["quote"]["approval_status"]], [&json!(6.0), &Value::Null]);
+}
+
+/// Подписка: правка одних условий ждёт её согласования, соседям условий не навязывают, а удалённый вид никому не мешает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn usage_terms_of_a_subscription_are_guarded(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "max"]).await;
+    let (s, account) = subscriber(&u).await;
+    let entry = priced_as(&u, &s, "Old", json!({ "selling_model": "Term", "billing_period": "Month", "unit_price": 10 })).await;
+    let line = |entry: &str, start: &str| json!({ "pricebook_entry_id": entry, "quantity": 1, "start_date": start, "term": 12 });
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([line(&entry, "2027-01-01"), line(&entry, "2027-01-01")])).await;
+    let list = u.ok("root", "GET", "records/subscription?sort=name", None).await;
+    let ids: Vec<String> = list["records"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect();
+    // Измерять начали после покупки: у купленного условий нет, пока его не продлят.
+    let calls = usage_type(&u, "API calls", json!({ "unit": "calls" })).await;
+    let product = u.ok("root", "GET", &format!("records/pricebook_entry/{entry}"), None).await["product_id"].as_str().unwrap().to_string();
+    u.ok("root", "PATCH", &format!("records/product/{product}"), Some(json!({ "usage_type_id": calls }))).await;
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{entry}"), Some(json!({ "usage_minimum": 50, "included_usage": 10 }))).await;
+    let (quote, read) = about_all(&u, &s.deal, &ids, "change").await;
+    assert_eq!(read["usage"], json!({}));
+    accept_with(&u, &quote, json!([{ "id": read["lines"][0]["id"], "quantity": 2 }])).await;
+    for (id, version) in ids.iter().zip([2, 1]) {
+        let now = u.ok("root", "GET", &format!("records/subscription/{id}"), None).await;
+        assert_eq!([&now["usage_type_id"], &now["version"]], [&Value::Null, &json!(version)]);
+    }
+    let (_, line_of) = about(&u, &ids[1], "renew", Value::Null).await;
+    assert_eq!(line_of["usage_minimum"], 50.0);
+
+    let metered = measured(&u, &s, "Metered", &calls, json!({ "selling_model": "Term", "billing_period": "Month", "unit_price": 10, "included_usage": 100, "usage_price": 1, "usage_minimum": 30 })).await;
+    let sub = sold(&u, &s, line(&metered, "2020-01-01")).await;
+    add_process(&u, "subscription", "Terms", json!({ "levels": [level("Max", json!([{ "field": "quantity", "op": "gt", "value": 0 }]), &["included_usage"], user(&u, "max"))] })).await;
+    let (quote, row) = about(&u, &sub, "change", json!("2020-02-01")).await;
+    submit(&u, "root", "subscription", &sub).await;
+    let path = format!("quotes/{quote}/calculate");
+    let body = json!({ "lines": [{ "id": row["id"], "included_usage": 999 }], "quote": { "status": "Accepted" } });
+    u.refused("root", "POST", &path, Some(body.clone()), "approval_pending").await;
+    decide(&u, "max", true).await;
+    u.ok("root", "POST", &path, Some(body)).await;
+    let now = u.ok("root", "GET", &format!("records/subscription/{sub}"), None).await;
+    assert_eq!([&now["included_usage"], &now["approval_status"]], [&json!(999.0), &Value::Null]);
+
+    // Чего не видно в самих записях, того нет и в расходе.
+    let pack = measured(&u, &s, "Pack", &calls, json!({ "unit_price": 5, "included_usage": 500 })).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": pack, "quantity": 1 }])).await;
+    let whole = format!("accounts/{account}/usage");
+    let one = format!("subscriptions/{sub}/usage");
+    assert_eq!(u.ok("dana", "GET", &whole, None).await["packs"][0]["left"].as_str().unwrap().parse::<f64>().unwrap(), 500.0);
+    let hide = |what: &'static str| { let db = &db; async move { sqlx::raw_sql(what).execute(db).await.unwrap(); } };
+    u.share("sales_order", "private").await;
+    assert_eq!(u.ok("dana", "GET", &whole, None).await["packs"], json!([]));
+    assert_eq!(u.ok("dana", "GET", &one, None).await["periods"][0]["amount"], "30.00");
+    hide("DELETE FROM crm.field_permission WHERE object_rel = 'crm.subscription'::regclass AND column_name = 'usage_minimum'").await;
+    let period = u.ok("dana", "GET", &one, None).await["periods"][0].clone();
+    assert_eq!([&period["amount"], &period["by_minimum"], &period["included"]], [&Value::Null, &json!(false), &json!("999.0000")]);
+    hide("DELETE FROM crm.field_permission WHERE object_rel = 'crm.subscription'::regclass AND column_name = 'included_usage'").await;
+    let period = u.ok("dana", "GET", &one, None).await["periods"][0].clone();
+    assert_eq!([&period["included"], &period["billed"], &period["used"]], [&Value::Null, &Value::Null, &json!("0")]);
+    hide("DELETE FROM crm.object_permission WHERE object_rel = 'crm.usage_type'::regclass").await;
+    assert_eq!(u.ok("dana", "GET", &one, None).await, Value::Null);
+    assert_eq!(u.ok("dana", "GET", &whole, None).await["subscriptions"], json!([]));
+
+    // Вид использования удалили совсем: подписку по-прежнему меняют и отменяют.
+    let gone = format!("records/usage_type/{calls}");
+    u.ok("root", "DELETE", &gone, None).await;
+    u.ok("root", "DELETE", &format!("{gone}?permanent=true"), None).await;
+    for kind in ["change", "cancel"] {
+        let (quote, _) = about(&u, &sub, kind, json!("2020-04-01")).await;
+        if kind == "cancel" {
+            accept_with(&u, &quote, json!([])).await;
+        }
+    }
+    assert_eq!(u.ok("root", "GET", &format!("records/subscription/{sub}"), None).await["status"], "Cancelled");
+}

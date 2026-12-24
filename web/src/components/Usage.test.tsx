@@ -90,6 +90,12 @@ it('sums up the account and is silent without rights', async () => {
   expect(await screen.findByText(/500 of 1,000 calls left, until 2026-12-31/)).toBeTruthy();
   expect(screen.getAllByRole('listitem')[0]!.textContent).toBe('Platform: 12,500 of 10,500 calls by 2026-01-31, 250.00 EUR to pay so far');
   cleanup();
+  // Объёмы закрыты: видно только израсходованное.
+  const closed = { included: null, carried: null, from_carried: null, from_packs: null, billed: null, amount: null };
+  mocks.subscriptionUsage.mockResolvedValue({ name: 'API calls', unit: null, measure: 'Sum', periods: [period(closed)] });
+  render(<SubscriptionUsage id="S1" account="A1" currency="EUR" version="1" />);
+  expect((await screen.findAllByRole('columnheader')).map((e) => e.textContent)).toEqual(['From', 'To', 'Used']);
+  cleanup();
   mocks.accountUsage.mockRejectedValueOnce(new ApiError(403, 'forbidden', 'no', null));
   const { container } = render(<AccountUsage id="A1" version="1" />, { wrapper: MemoryRouter });
   await waitFor(() => expect(mocks.accountUsage).toHaveBeenCalledTimes(2));

@@ -45,7 +45,7 @@ BEGIN
 END;
 $$;
 CREATE TRIGGER usage_type_measure BEFORE UPDATE ON crm.usage_type
-    FOR EACH ROW WHEN (NEW.measure IS DISTINCT FROM OLD.measure) EXECUTE FUNCTION crm.tg_usage_type();
+    FOR EACH ROW WHEN (coalesce(NEW.measure, 'Sum') <> coalesce(OLD.measure, 'Sum')) EXECUTE FUNCTION crm.tg_usage_type();
 
 -- Условия: у цены — для всех, в строке квоты — для этого клиента.
 SELECT crm.add_field('crm.pricebook_entry', 'usage_period',   'picklist', 'Usage Period');
@@ -148,23 +148,26 @@ CREATE TABLE crm.quote_line_usage (
 );
 
 -- С какими условиями строку продают, если в квоте ничего не менять. Изменение подписки начинает с её условий.
+-- Условия, с которыми строка начинается. Изменение подписки берёт её нынешние условия: не измеряли до сих пор — не измеряют и
+-- дальше, до продления. Вид использования удалили — условий больше нет.
 CREATE FUNCTION crm.usage_offered(l crm.quote_line) RETURNS jsonb
 LANGUAGE sql STABLE AS $$
-    SELECT coalesce(
-        CASE WHEN l.subscription_id IS NOT NULL AND l.is_renewal IS NOT TRUE THEN
-            (SELECT terms FROM crm.subscription_terms WHERE subscription_id = l.subscription_id ORDER BY version DESC LIMIT 1) END,
-        (SELECT jsonb_strip_nulls(jsonb_build_object(
-                    'type', p.usage_type_id, 'included', e.included_usage)
-                || CASE WHEN e.selling_model = 'One-time' THEN jsonb_build_object('months', e.usage_months)
-                        ELSE jsonb_build_object('period', coalesce(e.usage_period, e.billing_period), 'minimum', e.usage_minimum, 'rollover', e.usage_rollover)
-                             || CASE WHEN t.tiers IS NULL THEN jsonb_build_object('price', e.usage_price)
-                                     ELSE jsonb_build_object('tiering', coalesce(e.usage_tiering, 'Graduated'),
-                                                             'tiers', jsonb_build_object('above', 0, 'price', coalesce(e.usage_price, 0)) || t.tiers) END END)
-           FROM crm.pricebook_entry e
-           JOIN crm.product p ON p.id = e.product_id AND p.usage_type_id IS NOT NULL
-          CROSS JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('above', x.above_quantity, 'price', x.unit_price) ORDER BY x.above_quantity)
-                                FROM crm.usage_tier x WHERE x.pricebook_entry_id = e.id AND NOT x.is_deleted) AS t (tiers)
-          WHERE e.id = l.pricebook_entry_id))
+    SELECT o.terms FROM (
+        SELECT CASE WHEN l.subscription_id IS NOT NULL AND l.is_renewal IS NOT TRUE THEN
+            (SELECT terms FROM crm.subscription_terms WHERE subscription_id = l.subscription_id ORDER BY version DESC LIMIT 1)
+        ELSE
+            (SELECT jsonb_strip_nulls(jsonb_build_object('type', p.usage_type_id, 'included', e.included_usage)
+                    || CASE WHEN e.selling_model = 'One-time' THEN jsonb_build_object('months', e.usage_months)
+                            ELSE jsonb_build_object('period', coalesce(e.usage_period, e.billing_period), 'minimum', e.usage_minimum, 'rollover', e.usage_rollover)
+                                 || CASE WHEN t.tiers IS NULL THEN jsonb_build_object('price', e.usage_price)
+                                         ELSE jsonb_build_object('tiering', coalesce(e.usage_tiering, 'Graduated'),
+                                                                 'tiers', jsonb_build_object('above', 0, 'price', coalesce(e.usage_price, 0)) || t.tiers) END END)
+               FROM crm.pricebook_entry e
+               JOIN crm.product p ON p.id = e.product_id AND p.usage_type_id IS NOT NULL
+              CROSS JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('above', x.above_quantity, 'price', x.unit_price) ORDER BY x.above_quantity)
+                                    FROM crm.usage_tier x WHERE x.pricebook_entry_id = e.id AND NOT x.is_deleted) AS t (tiers)
+              WHERE e.id = l.pricebook_entry_id) END) AS o (terms)
+     WHERE EXISTS (SELECT 1 FROM crm.usage_type WHERE id = o.terms ->> 'type')
 $$;
 
 -- Что строка продаёт: предложенное и правки менеджера. Своя цена заменяет ступени.
@@ -177,7 +180,7 @@ LANGUAGE sql STABLE AS $$
       FROM (SELECT coalesce((SELECT offered FROM crm.quote_line_usage WHERE line_id = l.id), crm.usage_offered(l), '{}')) AS x (offered)
 $$;
 
--- Пора ли строке взять свежие условия: другая цена, другое состояние подписки или «Update prices».
+-- Пора ли строке взять свежие условия: другая цена, другое состояние подписки или «Update prices» (crm.refresh_usage ставит сервер).
 CREATE FUNCTION crm.usage_is_stale(p_new crm.quote_line, p_old crm.quote_line) RETURNS boolean
 LANGUAGE sql STABLE AS $$
     SELECT p_old.id IS NULL OR current_setting('crm.refresh_usage', true) = 'on'
@@ -217,7 +220,14 @@ BEGIN
     NEW.usage_type_id := v_now ->> 'type';
     NEW.usage_period := v_now ->> 'period';
     -- Чего менеджер не менял, то приходит заново; пустое — значит как в прайс-листе.
-    IF TG_OP = 'UPDATE' AND v_stale THEN
+    IF TG_OP = 'UPDATE' AND v_now ->> 'type' <> v_was ->> 'type' THEN
+        -- Другой продукт измеряют в других единицах: прежние правки к нему не относятся.
+        IF NEW.included_usage = OLD.included_usage THEN NEW.included_usage := NULL; END IF;
+        IF NEW.usage_price = OLD.usage_price THEN NEW.usage_price := NULL; END IF;
+        IF NEW.usage_minimum = OLD.usage_minimum THEN NEW.usage_minimum := NULL; END IF;
+        IF NEW.usage_rollover = OLD.usage_rollover THEN NEW.usage_rollover := NULL; END IF;
+        IF NEW.usage_months = OLD.usage_months THEN NEW.usage_months := NULL; END IF;
+    ELSIF TG_OP = 'UPDATE' AND v_stale THEN
         IF NEW.included_usage = (v_was ->> 'included')::numeric AND NEW.included_usage = OLD.included_usage THEN NEW.included_usage := NULL; END IF;
         IF NEW.usage_price = (v_was ->> 'price')::numeric AND NEW.usage_price = OLD.usage_price THEN NEW.usage_price := NULL; END IF;
         IF NEW.usage_minimum = (v_was ->> 'minimum')::numeric AND NEW.usage_minimum = OLD.usage_minimum THEN NEW.usage_minimum := NULL; END IF;
@@ -256,15 +266,38 @@ END;
 $$;
 CREATE TRIGGER quote_line_offered AFTER INSERT OR UPDATE ON crm.quote_line FOR EACH ROW EXECUTE FUNCTION crm.tg_quote_line_offered();
 
--- «Update prices»: условия, которых менеджер не менял, — нынешние.
-CREATE FUNCTION crm.refresh_usage(p_quote text) RETURNS void
-LANGUAGE sql
+-- Копия квоты: строки ({"прежний Id": "новый"}) помнят и условия, и что им предлагали. У подписки, которую с тех пор изменили, предложение
+-- новое, а своими остаются только правки менеджера.
+CREATE FUNCTION crm.carry_usage(p_lines jsonb) RETURNS void
+LANGUAGE plpgsql
 SET crm.system_update = 'on'
-SET crm.refresh_usage = 'on'
 AS $$
-    UPDATE crm.quote_line l SET usage_price = usage_price
-     WHERE l.quote_id = p_quote AND NOT l.is_deleted
-       AND (SELECT offered FROM crm.quote_line_usage WHERE line_id = l.id) IS DISTINCT FROM crm.usage_offered(l)
+BEGIN
+    DELETE FROM crm.quote_line_usage x USING jsonb_each_text(p_lines) k, crm.quote_line o, crm.quote_line n
+     WHERE x.line_id = n.id AND o.id = k.key AND n.id = k.value AND n.prior_version IS NOT DISTINCT FROM o.prior_version
+       AND NOT EXISTS (SELECT 1 FROM crm.quote_line_usage u WHERE u.line_id = o.id);
+    INSERT INTO crm.quote_line_usage (line_id, offered)
+    SELECT n.id, u.offered
+      FROM jsonb_each_text(p_lines) k JOIN crm.quote_line o ON o.id = k.key JOIN crm.quote_line n ON n.id = k.value
+      JOIN crm.quote_line_usage u ON u.line_id = o.id
+     WHERE n.prior_version IS NOT DISTINCT FROM o.prior_version AND EXISTS (SELECT 1 FROM crm.usage_type WHERE id = u.offered ->> 'type')
+        ON CONFLICT (line_id) DO UPDATE SET offered = excluded.offered;
+    UPDATE crm.quote_line n
+       SET included_usage = CASE WHEN n.prior_version IS NOT DISTINCT FROM o.prior_version OR o.included_usage IS DISTINCT FROM (u.offered ->> 'included')::numeric THEN o.included_usage END,
+           usage_price = CASE WHEN n.prior_version IS NOT DISTINCT FROM o.prior_version OR o.usage_price IS DISTINCT FROM (u.offered ->> 'price')::numeric THEN o.usage_price END,
+           usage_minimum = CASE WHEN n.prior_version IS NOT DISTINCT FROM o.prior_version OR o.usage_minimum IS DISTINCT FROM (u.offered ->> 'minimum')::numeric THEN o.usage_minimum END,
+           usage_rollover = CASE WHEN n.prior_version IS NOT DISTINCT FROM o.prior_version OR o.usage_rollover IS DISTINCT FROM (u.offered ->> 'rollover')::numeric THEN o.usage_rollover END,
+           usage_months = CASE WHEN n.prior_version IS NOT DISTINCT FROM o.prior_version OR o.usage_months IS DISTINCT FROM (u.offered ->> 'months')::numeric THEN o.usage_months END
+      FROM jsonb_each_text(p_lines) k JOIN crm.quote_line o ON o.id = k.key LEFT JOIN crm.quote_line_usage u ON u.line_id = o.id
+     WHERE n.id = k.value AND (n.usage_type_id IS NOT NULL OR u.line_id IS NOT NULL);
+END;
+$$;
+
+-- Меняет ли строка об изменении подписки её условия использования.
+CREATE FUNCTION crm.line_changes_usage(l crm.quote_line) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT l.usage_type_id IS NOT NULL
+           AND crm.usage_terms(l) IS DISTINCT FROM (SELECT terms FROM crm.subscription_terms WHERE subscription_id = l.subscription_id ORDER BY version DESC LIMIT 1)
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -486,9 +519,12 @@ BEGIN
         RETURN NEW;
     END IF;
     NEW.used_on := coalesce(NEW.used_on, crm.local_date(now()));
-    -- День перенесли в срок другой подписки, а её саму не называли: найдём заново.
+    -- Прежняя подписка к новому дню или клиенту не подходит, а другую не назвали: найдём заново.
     IF TG_OP = 'UPDATE' AND NEW.subscription_id IS NOT DISTINCT FROM OLD.subscription_id
-       AND ROW(NEW.account_id, NEW.usage_type_id, NEW.used_on) IS DISTINCT FROM ROW(OLD.account_id, OLD.usage_type_id, OLD.used_on) THEN
+       AND ROW(NEW.account_id, NEW.usage_type_id, NEW.used_on) IS DISTINCT FROM ROW(OLD.account_id, OLD.usage_type_id, OLD.used_on)
+       AND NOT EXISTS (SELECT 1 FROM crm.subscription x
+                        WHERE x.id = NEW.subscription_id AND x.account_id = NEW.account_id AND x.usage_type_id = NEW.usage_type_id
+                          AND NEW.used_on >= x.start_date AND coalesce(NEW.used_on <= x.end_date, true) AND coalesce(NEW.used_on < x.cancelled_on, true)) THEN
         NEW.subscription_id := NULL;
     END IF;
     IF NEW.subscription_id IS NOT NULL THEN
@@ -528,29 +564,37 @@ END;
 $$;
 CREATE TRIGGER usage_record BEFORE INSERT OR UPDATE ON crm.usage_record FOR EACH ROW EXECUTE FUNCTION crm.tg_usage_record();
 
--- Запись о законченном периоде меняет то, что причитается; нынешний период посчитают в его конце.
+-- Запись о законченном периоде меняет то, что причитается; нынешний период посчитают в его конце. Закончился ли он, решает пояс
+-- биллинга, а здесь пояс запроса: они расходятся не больше чем на двое суток, а лишний пересчёт безвреден.
+CREATE FUNCTION crm.queue_usage(p_records jsonb) RETURNS void
+LANGUAGE sql AS $$
+    SELECT crm.queue_billing(x.account_id)
+      FROM (SELECT r.account_id
+              FROM (SELECT DISTINCT account_id, subscription_id, used_on FROM jsonb_to_recordset(p_records) AS y (account_id text, subscription_id text, used_on date)) r
+              JOIN crm.subscription s ON s.id = r.subscription_id
+             WHERE crm.usage_next_invoice(s, r.used_on) <= crm.local_date(now()) + 2
+             GROUP BY 1 ORDER BY 1) x
+$$;
 CREATE FUNCTION crm.tg_usage_record_billing() RETURNS trigger
 LANGUAGE plpgsql AS $$
-DECLARE
-    r record;
 BEGIN
-    FOR r IN SELECT x.account_id FROM (SELECT NEW.account_id, NEW.subscription_id, NEW.used_on
-                                       UNION SELECT OLD.account_id, OLD.subscription_id, OLD.used_on WHERE TG_OP = 'UPDATE') x
-               JOIN crm.subscription s ON s.id = x.subscription_id
-              WHERE x.account_id::text IS DISTINCT FROM current_setting('crm.usage_queued', true)
-                AND crm.usage_next_invoice(s, x.used_on) <= crm.local_date(now()) LOOP
-        PERFORM crm.queue_billing(r.account_id);
-        -- Пачка — обычно об одном клиенте: одной заявки на неё довольно.
-        PERFORM set_config('crm.usage_queued', r.account_id, true);
-    END LOOP;
+    -- По клиентам по порядку: иначе две пачки ждали бы друг друга.
+    IF TG_OP = 'INSERT' THEN
+        PERFORM crm.queue_usage((SELECT jsonb_agg(DISTINCT jsonb_build_object('account_id', n.account_id, 'subscription_id', n.subscription_id, 'used_on', n.used_on)) FROM new_rows n));
+    ELSE
+        PERFORM crm.queue_usage((SELECT jsonb_agg(DISTINCT jsonb_build_object('account_id', y.account_id, 'subscription_id', y.subscription_id, 'used_on', y.used_on))
+                                   FROM new_rows n JOIN old_rows o ON o.id = n.id
+                                  CROSS JOIN LATERAL (VALUES (n.account_id, n.subscription_id, n.used_on), (o.account_id, o.subscription_id, o.used_on)) AS y (account_id, subscription_id, used_on)
+                                  WHERE (n.account_id, n.subscription_id, n.used_on, n.quantity, n.is_deleted)
+                                        IS DISTINCT FROM (o.account_id, o.subscription_id, o.used_on, o.quantity, o.is_deleted)));
+    END IF;
     RETURN NULL;
 END;
 $$;
-CREATE TRIGGER usage_record_billing_ins AFTER INSERT ON crm.usage_record FOR EACH ROW EXECUTE FUNCTION crm.tg_usage_record_billing();
-CREATE TRIGGER usage_record_billing_upd AFTER UPDATE ON crm.usage_record
-    FOR EACH ROW WHEN ((NEW.account_id, NEW.subscription_id, NEW.used_on, NEW.quantity, NEW.is_deleted)
-                       IS DISTINCT FROM (OLD.account_id, OLD.subscription_id, OLD.used_on, OLD.quantity, OLD.is_deleted))
-    EXECUTE FUNCTION crm.tg_usage_record_billing();
+CREATE TRIGGER usage_record_billing_ins AFTER INSERT ON crm.usage_record REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION crm.tg_usage_record_billing();
+CREATE TRIGGER usage_record_billing_upd AFTER UPDATE ON crm.usage_record REFERENCING NEW TABLE AS new_rows OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION crm.tg_usage_record_billing();
 
 -- ---------------------------------------------------------------------------
 -- Счета (0076 + использование)
@@ -616,6 +660,15 @@ LANGUAGE sql STABLE AS $$
       LEFT JOIN done d ON d.subscription_id = s.id AND d.period_start = u.period_start AND d.is_usage
      CROSS JOIN LATERAL (SELECT crm.left_to_invoice(u.amount, d.amount, d.forgiven), coalesce(d.amount, 0) = 0) AS x (amount, fresh)
      WHERE u.is_closed AND x.amount <> 0
+    UNION ALL
+    -- Отменили задним числом: за периоды после отмены не причитается ничего, а выставленное возвращают.
+    SELECT s.currency, s.id, NULL, s.product_id, left(coalesce(y.name, 'Usage of ' || s.name) || ' — change', 255),
+           d.period_start, least(crm.add_periods(d.period_start, 1, s.usage_period) - 1, s.end_date), NULL, x.amount, s.name, true
+      FROM done d
+      JOIN crm.subscription s ON s.id = d.subscription_id AND NOT s.is_deleted AND s.invoice_frequency IS NOT NULL
+      LEFT JOIN crm.usage_type y ON y.id = s.usage_type_id
+     CROSS JOIN LATERAL (SELECT crm.left_to_invoice(0, d.amount, d.forgiven)) AS x (amount)
+     WHERE d.is_usage AND d.period_start >= s.cancelled_on AND x.amount <> 0
 $$;
 
 CREATE OR REPLACE FUNCTION crm.prepare_invoices(p_account text) RETURNS void
@@ -654,11 +707,14 @@ BEGIN
         END IF;
         UPDATE crm.invoice_line l
            SET amount = d.amount, quantity = d.quantity, unit_price = round(d.amount / nullif(d.quantity, 0), 6), period_end = d.period_end,
-               description = CASE WHEN (l.quantity IS NULL) = (d.quantity IS NULL) THEN l.description ELSE d.description END
+               description = CASE WHEN (l.quantity IS NULL) <> (d.quantity IS NULL) THEN d.description
+                                  -- Сам CRM и назвал: минимум это или нет, могло измениться.
+                                  WHEN d.is_usage AND replace(l.description, ' — minimum charge', '') = replace(d.description, ' — minimum charge', '') THEN d.description
+                                  ELSE l.description END
           FROM pg_temp.billing_due d
          WHERE l.invoice_id = v_draft AND l.is_generated AND NOT l.is_deleted AND d.currency = r.currency
            AND ROW(d.subscription_id, d.order_line_id, d.period_start, d.is_usage) IS NOT DISTINCT FROM ROW(l.subscription_id::text, l.order_line_id::text, l.period_start, l.is_usage IS TRUE)
-           AND ROW(l.amount, l.quantity) IS DISTINCT FROM ROW(d.amount, d.quantity::numeric(12, 2));
+           AND ROW(l.amount, l.quantity, l.period_end) IS DISTINCT FROM ROW(d.amount, d.quantity::numeric(12, 2), d.period_end);
         INSERT INTO crm.invoice_line (invoice_id, description, product_id, quantity, unit_price, amount, period_start, period_end,
                                       subscription_id, order_line_id, is_usage, is_generated, sort_order)
         SELECT v_draft, d.description, d.product_id, d.quantity, round(d.amount / nullif(d.quantity, 0), 6), d.amount, d.period_start, d.period_end,

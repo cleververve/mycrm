@@ -18,9 +18,10 @@ const TYPE_OBJECT: &str = "usage_type";
 const RECORD_OBJECT: &str = "usage_record";
 const ACCOUNT_OBJECT: &str = "account";
 const SUBSCRIPTION_OBJECT: &str = "subscription";
+const ORDER_OBJECT: &str = "sales_order";
 
 /// Условия использования и поля, которые их открывают.
-const TERMS: [(&str, &[&str]); 5] = [
+pub const TERMS: [(&str, &[&str]); 5] = [
     ("included_usage", &["included"]),
     ("usage_price", &["price", "tiers", "tiering"]),
     ("usage_minimum", &["minimum"]),
@@ -68,10 +69,18 @@ async fn open(state: &AppState, user: &CurrentUser, object: &str, id: &str) -> R
     Ok((tx, access))
 }
 
-/// Период использования; `$2` — видны ли суммы.
+/// Что из расхода открыто: `$2` — виды использования вообще, `$3` — объёмы, `$4` — суммы. Сумму закрывает любое закрытое
+/// условие: по ней его легко узнать.
+fn shown(access: &Access) -> [bool; 3] {
+    let open = |field: &str| !access.field_hidden(SUBSCRIPTION_OBJECT, field);
+    let volumes = open("included_usage");
+    [access.can(TYPE_OBJECT, Action::Read) && open("usage_type_id"), volumes, volumes && open("usage_price") && open("usage_minimum")]
+}
+
 const PERIOD_JSON: &str = "jsonb_build_object('period_start', u.period_start, 'period_end', u.period_end, 'is_closed', u.is_closed,
-    'used', u.used::text, 'included', u.included::text, 'carried', u.carried::text, 'from_carried', u.from_carried::text,
-    'from_packs', u.from_packs::text, 'billed', u.billed::text, 'by_minimum', u.by_minimum, 'amount', CASE WHEN $2 THEN u.amount::text END)";
+    'used', u.used::text, 'included', CASE WHEN $3 THEN u.included::text END, 'carried', CASE WHEN $3 THEN u.carried::text END,
+    'from_carried', CASE WHEN $3 THEN u.from_carried::text END, 'from_packs', CASE WHEN $3 THEN u.from_packs::text END,
+    'billed', CASE WHEN $3 THEN u.billed::text END, 'by_minimum', $4 AND u.by_minimum, 'amount', CASE WHEN $4 THEN u.amount::text END)";
 
 /// `GET /api/subscriptions/{id}/usage` — периоды подписки, последний — первым; `null` — её использование не измеряют.
 pub async fn of_subscription(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
@@ -80,39 +89,51 @@ pub async fn of_subscription(State(state): State<AppState>, user: CurrentUser, P
         "SELECT jsonb_build_object('name', y.name, 'unit', y.unit, 'measure', y.measure, 'periods',
                     (SELECT coalesce(jsonb_agg({PERIOD_JSON} ORDER BY u.period_start DESC), '[]')
                        FROM crm.account_usage(s.account_id, crm.local_date(now())) u WHERE u.subscription_id = s.id))
-           FROM crm.subscription s JOIN crm.usage_type y ON y.id = s.usage_type_id WHERE s.id = $1"
+           FROM crm.subscription s JOIN crm.usage_type y ON y.id = s.usage_type_id WHERE s.id = $1 AND $2"
     );
+    let [types, volumes, sums] = shown(&access);
     let answer: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(&id)
-        .bind(!access.field_hidden(SUBSCRIPTION_OBJECT, "usage_price"))
+        .bind(types)
+        .bind(volumes)
+        .bind(sums)
         .fetch_optional(&mut *tx)
         .await?;
     Ok(Json(answer.unwrap_or_default()))
 }
 
-/// `GET /api/accounts/{id}/usage` — нынешние периоды подписок клиента и остатки предоплаченных пакетов.
+/// `GET /api/accounts/{id}/usage` — нынешние периоды подписок клиента и остатки предоплаченных пакетов: тех, чей заказ виден.
 pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let (mut tx, access) = open(&state, &user, ACCOUNT_OBJECT, &id).await?;
     let sql = format!(
         "WITH usage AS MATERIALIZED (SELECT * FROM crm.account_usage($1, crm.local_date(now())))
          SELECT jsonb_build_object(
             'subscriptions', (SELECT coalesce(jsonb_agg({PERIOD_JSON} || jsonb_build_object(
-                    'subscription_id', s.id, 'subscription', coalesce(p.name, s.name), 'name', y.name, 'unit', y.unit, 'currency', s.currency)
-                    ORDER BY u.period_end, s.name), '[]')
-                FROM usage u JOIN crm.subscription s ON s.id = u.subscription_id JOIN crm.usage_type y ON y.id = s.usage_type_id
-                LEFT JOIN crm.product p ON p.id = s.product_id
-               WHERE NOT u.is_closed),
+                    'subscription_id', t.id, 'subscription', coalesce(p.name, t.name), 'name', y.name, 'unit', y.unit, 'currency', t.currency)
+                    ORDER BY u.period_end, t.name), '[]')
+                FROM usage u JOIN crm.subscription t ON t.id = u.subscription_id JOIN crm.usage_type y ON y.id = t.usage_type_id
+                LEFT JOIN crm.product p ON p.id = t.product_id
+               WHERE $2 AND NOT u.is_closed AND {}),
             'packs', (SELECT coalesce(jsonb_agg(jsonb_build_object('order_line_id', k.order_line_id, 'name', y.name, 'unit', y.unit,
-                    'quantity', k.quantity::text, 'valid_until', k.valid_until, 'left', (k.quantity - t.taken)::text)
+                    'quantity', k.quantity::text, 'valid_until', k.valid_until, 'left', (k.quantity - n.taken)::text)
                     ORDER BY k.valid_until, k.valid_from, k.order_line_id), '[]')
                 FROM crm.usage_packs($1) k JOIN crm.usage_type y ON y.id = k.usage_type_id
-               CROSS JOIN LATERAL (SELECT coalesce(sum((u.packs ->> k.order_line_id)::numeric), 0) FROM usage u) AS t (taken)
-               WHERE $3 AND k.quantity > 0 AND coalesce(k.valid_until >= crm.local_date(now()), true)))"
+                JOIN crm.order_line l ON l.id = k.order_line_id JOIN crm.sales_order t ON t.id = l.sales_order_id
+               CROSS JOIN LATERAL (SELECT coalesce(sum((u.packs ->> k.order_line_id)::numeric), 0) FROM usage u) AS n (taken)
+               WHERE $2 AND $5 AND {} AND k.quantity > 0 AND coalesce(k.valid_until >= crm.local_date(now()), true)))",
+        access.row_condition(SUBSCRIPTION_OBJECT, Action::Read),
+        access.row_condition(ORDER_OBJECT, Action::Read)
     );
+    let line = crate::orders::LINE_OBJECT;
+    let packs = access.can(line, Action::Read) && !["included_usage", "usage_type_id", "usage_until"].iter().any(|f| access.field_hidden(line, f));
+    let [types, volumes, sums] = shown(&access);
     let answer: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .persistent(false)
         .bind(&id)
-        .bind(!access.field_hidden(SUBSCRIPTION_OBJECT, "usage_price"))
-        .bind(access.can(crate::orders::LINE_OBJECT, Action::Read) && !access.field_hidden(crate::orders::LINE_OBJECT, "included_usage"))
+        .bind(types)
+        .bind(volumes)
+        .bind(sums)
+        .bind(packs)
         .fetch_one(&mut *tx)
         .await?;
     Ok(Json(answer))

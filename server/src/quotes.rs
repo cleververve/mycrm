@@ -1513,7 +1513,7 @@ async fn accept_one(conn: &mut PgConnection, run: &mut Run, quote: &str) -> Resu
                 min(q.account_id::text) FILTER (WHERE l.subscription_id IS NULL OR l.is_renewal)
            FROM crm.quote_line l JOIN crm.quote q ON q.id = l.quote_id
           WHERE l.quote_id = $1 AND NOT l.is_deleted AND l.selling_model <> 'One-time'
-            AND l.change_type IS DISTINCT FROM 'No change'",
+            AND (l.change_type IS DISTINCT FROM 'No change' OR crm.line_changes_usage(l))",
     )
     .bind(quote)
     .fetch_one(&mut *conn)
@@ -1943,15 +1943,20 @@ async fn run_changes(
                 Node { entry, parent: place.and_then(|p| p.above), listed: place.and_then(|p| p.listed.clone()) }
             })
             .collect();
+        // Вместе с ценами обновляются и условия использования, которых менеджер не менял (`crm.usage_is_stale`).
+        let refresh = "SELECT set_config('crm.refresh_usage', $1, true)";
+        if changes.reprice {
+            sqlx::query(refresh).bind("on").execute(&mut *tx).await?;
+        }
         let saved = bundles::save_tree(&mut tx, &mut run, &line, &options, nodes).await.map_err(|(index, error)| Refusal {
             error,
             line: index.map(|index| ((index < sent).then_some(index), known[index].clone())),
             group: None,
         })?;
         ids = saved.into_iter().take(sent).collect();
-    }
-    if changes.reprice {
-        sqlx::query("SELECT crm.refresh_usage($1)").bind(id).execute(&mut *tx).await?;
+        if changes.reprice {
+            sqlx::query(refresh).bind("off").execute(&mut *tx).await?;
+        }
     }
     let mut links = Map::new();
     for (place, line) in changes.places.iter().zip(&ids) {
@@ -2271,6 +2276,7 @@ pub async fn copy(
     from_quote.extend(rules.quote_fields.iter().map(String::as_str));
     let mut from_line = PRICED_BY.to_vec();
     from_line.push(bundles::COMPONENT);
+    from_line.extend(crate::usage::TERMS.map(|(field, _)| field));
     from_line.extend(rules.line_fields.iter().map(String::as_str));
     let options = Options { user: Some(&user), given: &from_quote, ..Options::all_or_none(&access) };
     let header = Value::Object(copied(&quote, &source, &["status", "is_primary", "name"], &from_quote));
@@ -2325,6 +2331,7 @@ pub async fn copy(
         configurator::carry(&mut tx, &id, &made, &lines, &groups).await?;
         copies = lines.iter().map(|(old, new)| (old.to_string(), json!(new))).collect();
         sqlx::query("SELECT crm.carry_sources($1)").bind(Value::Object(copies.clone())).execute(&mut *tx).await?;
+        sqlx::query("SELECT crm.carry_usage($1)").bind(Value::Object(copies.clone())).execute(&mut *tx).await?;
     }
     sqlx::query("SELECT crm.carry_groups($1, $2, $3, $4)")
         .bind(&id)

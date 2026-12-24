@@ -88,6 +88,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
   const { periods, name, unit } = data;
   const carries = periods.some((p) => Number(p.carried) > 0);
   const packs = periods.some((p) => Number(p.from_packs) > 0);
+  const volumes = periods.some((p) => p.included !== null);
   const costs = periods.some((p) => p.amount !== null);
   const add = async () => {
     setSaving(true);
@@ -117,10 +118,10 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
                 <th>From</th>
                 <th>To</th>
                 <th className="number">Used</th>
-                <th className="number">Included</th>
+                {volumes && <th className="number">Included</th>}
                 {carries && <th className="number">Kept from before</th>}
                 {packs && <th className="number">From prepaid</th>}
-                <th className="number">Above</th>
+                {volumes && <th className="number">Above</th>}
                 {costs && <th className="number">Charge</th>}
               </tr>
             </thead>
@@ -133,10 +134,10 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
                     {!p.is_closed && <span className="hint"> so far</span>}
                   </td>
                   <td className="number">{amountOf(p.used)}</td>
-                  <td className="number">{amountOf(p.included)}</td>
+                  {volumes && <td className="number">{amountOf(p.included)}</td>}
                   {carries && <td className="number">{amountOf(p.carried)}</td>}
                   {packs && <td className="number">{amountOf(p.from_packs)}</td>}
-                  <td className="number">{amountOf(p.billed)}</td>
+                  {volumes && <td className="number">{amountOf(p.billed)}</td>}
                   {costs && (
                     <td className="number">
                       {p.amount !== null && money(p.amount, currency)}

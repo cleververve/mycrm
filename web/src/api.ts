@@ -670,14 +670,14 @@ export interface UsagePeriod {
   period_end: string;
   is_closed: boolean;
   used: string;
-  included: string;
+  /** Объёмы и суммы: `null` — пользователю закрыты. */
+  included: string | null;
   /** Остаток прошлых периодов к началу этого. */
-  carried: string;
-  from_carried: string;
-  from_packs: string;
-  billed: string;
+  carried: string | null;
+  from_carried: string | null;
+  from_packs: string | null;
+  billed: string | null;
   by_minimum: boolean;
-  /** `null` — суммы пользователю закрыты. */
   amount: string | null;
 }
 
