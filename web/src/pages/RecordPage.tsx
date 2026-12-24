@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import { api, ApiError, type NameMap, type ObjectDescribe, type RecordData, type RecordPageLayout, type TimelineFilter } from '../api';
@@ -8,6 +8,7 @@ import { GroupMembers } from '../components/GroupMembers';
 import { FieldInput } from '../components/FieldInput';
 import { FieldValue } from '../components/FieldValue';
 import { HistoryList } from '../components/HistoryList';
+import { PageLayout } from '../components/PageLayout';
 import { ProductAttributes } from '../components/ProductAttributes';
 import { RecordApproval } from '../components/RecordApproval';
 import { RecordSharing } from '../components/RecordSharing';
@@ -45,7 +46,6 @@ import {
   shownPage,
   standardPage,
   tabErrors,
-  tabForKey,
   selectedTabParam,
   withOpenedTabs,
   withoutUnknown,
@@ -151,10 +151,6 @@ interface ViewProps {
   preset: Record<string, string>;
   onSaved: (record: RecordData, names: NameMap) => void;
 }
-
-/** Id вкладки и её панели в DOM: id вкладок уникальны на всей странице. */
-const tabElementId = (id: string) => `record-tab-${id}`;
-const panelElementId = (id: string) => `record-tabpanel-${id}`;
 
 /** Сетка полей секции: не больше стольких колонок, сколько задано в форме. */
 const columnsStyle = (columns: number) => ({ '--columns': columns }) as CSSProperties;
@@ -386,30 +382,15 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
       ? tabErrors(page, shownErrors.fields, (_, i) => sectionFields.get(i) ?? [])
       : new Map<string, number>();
 
-  const selectTab = (set: ShownTabs, id: string) =>
+  const selectTab = (index: number, id: string) =>
     setSearchParams(
       (current) => {
         const next = new URLSearchParams(current);
-        next.set(TAB_PARAM, selectedTabParam(page, set.index, parseTabParam(current.get(TAB_PARAM)), id));
+        next.set(TAB_PARAM, selectedTabParam(page, index, parseTabParam(current.get(TAB_PARAM)), id));
         return next;
       },
       { replace: true },
     );
-
-  /** Клавиатура полосы вкладок: стрелки и Home/End открывают вкладку и переводят на неё фокус. */
-  const tabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, set: ShownTabs, id: string) => {
-    // Alt+← — «назад» браузера, с модификаторами клавиши не наши.
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const next = tabForKey(
-      set.tabs.map((t) => t.id),
-      id,
-      event.key,
-    );
-    if (next === null) return;
-    event.preventDefault();
-    if (next !== id) selectTab(set, next);
-    document.getElementById(tabElementId(next))?.focus();
-  };
 
   // Варианты зависимых пиклистов: управляющее поле, которого пользователь не меняет, — из записи.
   const choiceValues = withFixedControlling(describe.fields, values, record);
@@ -482,79 +463,22 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     );
   };
 
-  const tabsView = (set: ShownTabs) => {
-    const current = opened(set);
-    // Панели открытой вкладки и тех, что открывали раньше; остальные не рисуются и не грузятся.
-    const panels = set.tabs.filter((t) => t.id === current || keptTabs.has(t.id));
-    return (
-      <div className="record-tabs" key={`t${set.index}`}>
-        <div className="tab-strip" role="tablist">
-          {set.tabs.map((t) => {
-            const selected = t.id === current;
-            const errors = selected ? 0 : (errorsByTab.get(t.id) ?? 0);
-            return (
-              <button
-                type="button"
-                role="tab"
-                key={t.id}
-                id={tabElementId(t.id)}
-                aria-selected={selected}
-                aria-controls={panels.includes(t) ? panelElementId(t.id) : undefined}
-                // Фокус в полосе — только у открытой вкладки, по остальным ходят стрелками.
-                tabIndex={selected ? 0 : -1}
-                className={selected ? 'selected' : undefined}
-                onClick={() => selectTab(set, t.id)}
-                onKeyDown={(event) => tabKeyDown(event, set, t.id)}
-              >
-                {t.label}
-                {errors > 0 && (
-                  <span
-                    className="tab-error"
-                    title={errors === 1 ? 'A field here has an error' : `${errors} fields here have errors`}
-                  >
-                    <span aria-hidden="true">!</span> {errors}
-                    <span className="visually-hidden">{errors === 1 ? ' error' : ' errors'}</span>
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-        {panels.map((tab) => (
-          <div
-            className="tab-panel"
-            role="tabpanel"
-            key={tab.id}
-            id={panelElementId(tab.id)}
-            aria-labelledby={tabElementId(tab.id)}
-            hidden={tab.id !== current}
-            // Tab с полосы ведёт в содержимое, даже если в панели нечего фокусировать.
-            tabIndex={0}
-          >
-            {tab.blocks.length === 0 ? (
-              <p className="hint">{editing ? 'Nothing to fill in on this tab.' : 'Nothing to show on this tab.'}</p>
-            ) : (
-              tab.blocks.map(contentView)
-            )}
-          </div>
-        ))}
-      </div>
-    );
-  };
-
-  // Основная и боковая области встают рядом, только когда обе есть; на узком экране — друг под другом.
-  const shownRegions = new Set(regions.map((r) => r.region));
-  const split = shownRegions.has('main') && shownRegions.has('side');
+  const tabSets = regions.flatMap((r) => r.blocks).filter((b): b is ShownTabs => b.type === 'tabs');
   const layoutView = (
-    <div
-      className={`record-layout${split ? (page.template === 'header_two_columns' ? ' split-even' : ' split-wide') : ''}`}
+    <PageLayout
+      template={page.template}
+      regions={regions}
+      opened={(index) => {
+        const set = tabSets.find((s) => s.index === index);
+        return set ? opened(set) : null;
+      }}
+      kept={keptTabs}
+      onSelect={selectTab}
+      errors={errorsByTab}
+      emptyTab={editing ? 'Nothing to fill in on this tab.' : 'Nothing to show on this tab.'}
     >
-      {regions.map((r) => (
-        <div className={`record-region record-region-${r.region}`} key={r.region}>
-          {r.blocks.map((block) => (block.type === 'tabs' ? tabsView(block) : contentView(block)))}
-        </div>
-      ))}
-    </div>
+      {contentView}
+    </PageLayout>
   );
 
   return (

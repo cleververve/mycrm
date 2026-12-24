@@ -1,13 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useBlocker, useNavigate, useParams } from 'react-router-dom';
 
-import { api, type Dashboard, type FieldMeta, type Report } from '../api';
+import { api, type Dashboard, type Report } from '../api';
 import { useObjects } from '../App';
-import { DashboardTile, type TileSource } from '../components/DashboardTile';
+import { DashboardTile, useTileSource } from '../components/DashboardTile';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync, useUnloadWarning } from '../hooks';
 import {
-  AT_ONCE,
   DASHBOARDS_PATH,
   MAX_ITEMS,
   NEW_DASHBOARD,
@@ -17,13 +16,11 @@ import {
   isChanged,
   movedTile,
   parseGoal,
-  queue,
   tileOf,
   toInput,
   type DashboardDraft,
   type Tile,
 } from '../lib/dashboards';
-import { loadReportFields } from '../lib/reportFields';
 import { REPORTS_PATH } from '../lib/reports';
 
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
@@ -42,7 +39,6 @@ export function DashboardPage() {
 
 function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (dashboard: Dashboard) => void }) {
   const navigate = useNavigate();
-  const { objects } = useObjects();
   const [draft, setDraft] = useState<DashboardDraft>(() => draftOf(saved));
   const [editing, setEditing] = useState(saved === null);
   const [version, setVersion] = useState(0);
@@ -69,22 +65,7 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
     };
   }, []);
 
-  const [calculations] = useState(() => queue(AT_ONCE));
-  const source = useMemo<TileSource>(() => {
-    const fields = new Map<string, Promise<FieldMeta[]>>();
-    return {
-      run: calculations,
-      fields: (object) => {
-        const known = fields.get(object) ?? loadReportFields(object, objects);
-        fields.set(object, known);
-        // Неудача — не ответ на все следующие пересчёты.
-        known.catch(() => fields.delete(object));
-        return known;
-      },
-    };
-    // Пересчёт перечитывает и поля.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [objects, calculations, version]);
+  const source = useTileSource(version);
 
   const run = async (action: () => Promise<void>) => {
     if (busy) return;

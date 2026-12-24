@@ -1049,6 +1049,44 @@ export interface SavedLayout extends LayoutInput {
   last_modified_date: string;
 }
 
+/** График домашней страницы (docs/home-page.md): сохранённый отчёт и цель, если он — одно число. */
+export interface HomeChartInput {
+  report_id: string;
+  goal: string | null;
+}
+
+export interface HomeChart extends HomeChartInput {
+  /** Отчёт глазами пользователя; `null` — такого для него нет (бывает только в редакторе). */
+  report: Report | null;
+}
+
+export interface HomeSection<C = HomeChart> {
+  type: 'section';
+  label: string;
+  /** Во сколько колонок стоят графики на широком экране. */
+  columns: number;
+  charts: C[];
+}
+
+export interface HomeTabs<C = HomeChart> {
+  type: 'tabs';
+  default: string | null;
+  tabs: { id: string; label: string; blocks: HomeSection<C>[] }[];
+}
+
+/** Домашняя страница: шаблон и области — как у формы записи, в секциях — графики. */
+export interface HomeLayout<C = HomeChart> {
+  template: PageTemplate;
+  regions: Partial<Record<PageRegion, (HomeSection<C> | HomeTabs<C>)[]>>;
+}
+
+/** Домашняя страница, настроенная администратором. */
+export interface SavedHome {
+  page: HomeLayout;
+  last_modified_by: string | null;
+  last_modified_date: string;
+}
+
 export interface NewObject {
   name: string;
   label: string;
@@ -1798,6 +1836,18 @@ export const api = {
   replaceDashboard: (id: string, body: DashboardInput) => request<Dashboard>('PUT', `/dashboards/${enc(id)}`, body),
 
   deleteDashboard: (id: string) => request<void>('DELETE', `/dashboards/${enc(id)}`),
+
+  /** Домашняя страница глазами пользователя; `null` — не настроена или ничего на ней ему не доступно. */
+  home: (signal?: AbortSignal) => request<{ page: HomeLayout | null }>('GET', '/home', undefined, signal).then((r) => r.page),
+
+  /** Домашняя страница для редактора; `null` — не настроена. */
+  homeSetup: (signal?: AbortSignal) =>
+    request<{ home: SavedHome | null }>('GET', '/home/setup', undefined, signal).then((r) => r.home),
+
+  replaceHome: (page: HomeLayout<HomeChartInput>) =>
+    request<{ home: SavedHome }>('PUT', '/home/setup', { page }).then((r) => r.home),
+
+  deleteHome: () => request<void>('DELETE', '/home/setup'),
 
   /** Настроенная форма записи; `null` — форма стандартная (см. `standardPage` в `lib/page.ts`). */
   getLayout: (object: string, signal?: AbortSignal) =>

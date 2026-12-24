@@ -2934,6 +2934,25 @@ fieldset.events > label {
   padding: 28px 0;
 }
 
+/* Домашняя страница: колонок в секции столько, сколько задано в редакторе; на узком экране — одна, как у дашборда. */
+.home-section {
+  min-width: 0;
+}
+
+.home-section > h2 {
+  margin: 0 0 10px;
+}
+
+.home-section > .dashboard {
+  grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+}
+
+.home-goal input[type='text'] {
+  width: 130px;
+  padding: 2px 6px;
+  font-size: 13px;
+}
+
 .dashboard-goal {
   display: flex;
   flex-direction: column;

@@ -1,0 +1,118 @@
+// Домашняя страница (MC-47, docs/home-page.md): перевод между страницей сервера, где в секциях графики, и страницей
+// общего редактора (`components/PageEditor.tsx`), где в секциях поля. Поле здесь — id отчёта. Без React.
+
+import type {
+  HomeChart,
+  HomeChartInput,
+  HomeLayout,
+  HomeSection,
+  HomeTabs,
+  PageBlock,
+  PageRegion,
+  RecordPageLayout,
+  SectionBlock,
+} from '../api';
+import { MAX_ITEMS, parseGoal } from './dashboards';
+import { pageSections, type PageWords } from './page';
+
+export const HOME_SETUP_PATH = '/home/setup';
+export const HOME_WORDS: PageWords = { page: 'page', lists: false };
+
+/** Цели показателей, как набраны, по id отчёта. */
+export type Goals = Readonly<Record<string, string>>;
+
+/** Страница, с которой начинает редактор, пока ничего не настроено. */
+export const EMPTY_HOME: RecordPageLayout = {
+  template: 'one_column',
+  regions: { main: [{ type: 'section', label: 'Overview', columns: 2, visibility: null, fields: [] }] },
+};
+
+const mapRegions = <A, B>(regions: Partial<Record<PageRegion, A[]>>, change: (block: A) => B) =>
+  Object.fromEntries(Object.entries(regions).map(([region, blocks]) => [region, blocks.map(change)])) as Partial<
+    Record<PageRegion, B[]>
+  >;
+
+export function editorPage(home: HomeLayout): RecordPageLayout {
+  const section = ({ label, columns, charts }: HomeSection): SectionBlock => ({
+    type: 'section',
+    label,
+    columns,
+    visibility: null,
+    fields: charts.map((chart) => ({ field: chart.report_id, visibility: null })),
+  });
+  return {
+    template: home.template,
+    regions: mapRegions(home.regions, (block): PageBlock =>
+      block.type === 'section'
+        ? section(block)
+        : {
+            ...block,
+            tabs: block.tabs.map((tab) => ({ ...tab, visibility: null, blocks: tab.blocks.map(section) })),
+          },
+    ),
+  };
+}
+
+/** Страница редактора в том виде, в каком её ждёт сервер. */
+export function homeInput(page: RecordPageLayout, goals: Goals): HomeLayout<HomeChartInput> {
+  const sections = (blocks: PageBlock[]): HomeSection<HomeChartInput>[] =>
+    blocks.flatMap((block) =>
+      block.type === 'section'
+        ? [
+            {
+              type: 'section',
+              label: block.label,
+              columns: block.columns,
+              charts: block.fields.map(({ field }) => ({ report_id: field, goal: parseGoal(goals[field] ?? '') ?? null })),
+            },
+          ]
+        : [],
+    );
+  const regions: HomeLayout<HomeChartInput>['regions'] = {};
+  for (const [region, blocks] of Object.entries(page.regions) as [PageRegion, PageBlock[]][]) {
+    regions[region] = blocks.flatMap((block): (HomeSection<HomeChartInput> | HomeTabs<HomeChartInput>)[] =>
+      block.type === 'tabs'
+        ? [
+            {
+              type: 'tabs',
+              default: block.default,
+              tabs: block.tabs.map(({ id, label, blocks: inner }) => ({ id, label, blocks: sections(inner) })),
+            },
+          ]
+        : sections([block]),
+    );
+  }
+  return { template: page.template, regions };
+}
+
+/** Все графики страницы по порядку. */
+export function homeCharts(home: HomeLayout): HomeChart[] {
+  return Object.values(home.regions)
+    .flat()
+    .flatMap((block) => (block.type === 'section' ? [block] : block.tabs.flatMap((tab) => tab.blocks)))
+    .flatMap((section) => section.charts);
+}
+
+export const homeGoals = (home: HomeLayout | null): Goals =>
+  Object.fromEntries((home ? homeCharts(home) : []).flatMap((c) => (c.goal === null ? [] : [[c.report_id, c.goal]])));
+
+const placed = (page: RecordPageLayout) => pageSections(page).flatMap((s) => s.fields.map((f) => f.field));
+
+/** Что, кроме общих проверок страницы, мешает её сохранить. */
+export function homeProblem(page: RecordPageLayout, goals: Goals, labelOf: (id: string) => string): string | null {
+  const charts = placed(page);
+  if (charts.length > MAX_ITEMS) return `The page has at most ${MAX_ITEMS} charts`;
+  const wrong = charts.find((id) => parseGoal(goals[id] ?? '') === undefined);
+  return wrong === undefined
+    ? null
+    : `The goal of “${labelOf(wrong)}” must be a number greater than 0, such as 50000 or 0.5, without commas between thousands`;
+}
+
+/** Изменились ли цели; `50000` и `50 000` — одна и та же. */
+export function goalsChanged(goals: Goals, saved: Goals): boolean {
+  const value = (text: string | undefined) => {
+    const parsed = parseGoal(text ?? '');
+    return parsed === undefined ? text : parsed;
+  };
+  return [...new Set([...Object.keys(goals), ...Object.keys(saved)])].some((id) => value(goals[id]) !== value(saved[id]));
+}

@@ -1,11 +1,11 @@
 import { createContext, useContext, useEffect, useState } from 'react';
-import { NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { api, ApiError, setUnauthorizedHandler, type CurrentUser, type ObjectInfo } from './api';
 import { ErrorBanner } from './components/ErrorBanner';
 import { GlobalSearch } from './components/GlobalSearch';
 import { useAsync } from './hooks';
-import { isAdminObject, menuObjects } from './lib/access';
+import { menuObjects } from './lib/access';
 import { APPROVALS_PATH, ApprovalsChanged } from './lib/approvals';
 import { binObjects } from './lib/recycleBin';
 import { Login } from './pages/Login';
@@ -104,6 +104,11 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
         <nav className="sidebar" aria-label="Objects">
           <div className="brand">mycrm</div>
           <ul>
+            <li>
+              <NavLink to="/" end>
+                Home
+              </NavLink>
+            </li>
             {menuObjects(objects, me).map((o) => (
               <li key={o.name}>
                 <NavLink to={`/o/${o.name}`}>{o.label}</NavLink>
@@ -162,16 +167,4 @@ export function AdminOnly() {
 export function PricingOnly() {
   const { me } = useObjects();
   return me?.manages_pricing ? <Outlet /> : <p className="empty">Your roles do not allow you to manage price rules.</p>;
-}
-
-/** Стартовая страница: список первого объекта. */
-export function Home() {
-  const { objects } = useObjects();
-  const first = objects.find((o) => !isAdminObject(o.name));
-  if (first) return <Navigate to={`/o/${first.name}`} replace />;
-  return (
-    <p className="empty">
-      You do not have access to any records yet. Ask an administrator to give you a role, then reload the page.
-    </p>
-  );
 }

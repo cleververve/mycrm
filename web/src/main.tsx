@@ -6,7 +6,7 @@ import '@cleververve/charts/style.css';
 import '@cleververve/datagrid/style.css';
 import './styles.css';
 
-import { AdminOnly, App, Home, PricingOnly } from './App';
+import { AdminOnly, App, PricingOnly } from './App';
 import { ApprovalProcessPage } from './pages/ApprovalProcessPage';
 import { Approvals } from './pages/Approvals';
 import { ChangePassword } from './pages/ChangePassword';
@@ -14,6 +14,8 @@ import { ConvertLead } from './pages/ConvertLead';
 import { DashboardPage } from './pages/DashboardPage';
 import { Dashboards } from './pages/Dashboards';
 import { FieldPage } from './pages/FieldPage';
+import { HomePage } from './pages/HomePage';
+import { HomeSetup } from './pages/HomeSetup';
 import { ImportPage } from './pages/ImportPage';
 import { LayoutPage } from './pages/LayoutPage';
 import { NewFieldPage } from './pages/NewFieldPage';
@@ -57,7 +59,7 @@ const TriggerPage = lazy(() => import('./pages/TriggerPage'));
 const router = createBrowserRouter(
   createRoutesFromElements(
     <Route element={<App />} errorElement={<RouteError />}>
-      <Route index element={<Home />} />
+      <Route index element={<HomePage />} />
       <Route path="o/:object" element={<RecordList />} />
       <Route path="o/:object/new" element={<RecordPage />} />
       <Route path="o/:object/import" element={<ImportPage />} />
@@ -74,6 +76,7 @@ const router = createBrowserRouter(
       </Route>
       <Route element={<AdminOnly />}>
         <Route path="setup" element={<Setup />} />
+        <Route path="home/setup" element={<HomeSetup />} />
         <Route path="config-rules" element={<ConfigRules />} />
         <Route path="config-rules/:id" element={<ConfigRulePage />} />
         <Route path="setup/:object" element={<SetupObject />} />

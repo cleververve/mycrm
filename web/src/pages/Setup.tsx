@@ -6,6 +6,7 @@ import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
 import { sharingLabel } from '../lib/access';
+import { HOME_SETUP_PATH } from '../lib/home';
 import { suggestApiName } from '../lib/fields';
 import { objectNameKind } from '../lib/setup';
 
@@ -97,6 +98,13 @@ export function Setup() {
           getRowId={objectId}
           noRowsLabel="No objects."
         />
+      </section>
+
+      <section className="card">
+        <h2>Home page</h2>
+        <p className="hint">
+          <Link to={HOME_SETUP_PATH}>Set up the home page</Link>: charts of shared reports everyone starts with.
+        </p>
       </section>
 
       <section className="card">
