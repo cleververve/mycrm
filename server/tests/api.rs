@@ -24343,3 +24343,70 @@ async fn an_administrator_is_told_when_the_backups_stop(db: PgPool) {
     assert_eq!(state().await, json!({ "problem": "failed", "last": new }));
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// Счёт по колонкам доски: «значение=число», пустое — `-`.
+async fn columns_of(u: &Users, who: &str, object: &str, query: &str) -> String {
+    let answer = u.ok(who, "GET", &format!("records/{object}/columns?{query}"), None).await;
+    let text = |c: &Value| format!("{}={}", c["value"].as_str().unwrap_or("-"), c["total"]);
+    answer["columns"].as_array().unwrap().iter().map(text).collect::<Vec<_>>().join(",")
+}
+
+fn column(value: Value) -> String {
+    let column = json!({ "field": "industry", "value": value }).to_string();
+    format!("column={}&sort=name", percent_encode(&column))
+}
+
+/// Доска (docs/board.md): колонка сужает отбор представления, а не расширяет его, и число у колонки — столько, сколько в ней карточек.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_board_loads_and_counts_its_columns(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    u.share("account", "private").await;
+    for (who, name, industry, phone) in [
+        ("root", "Hidden", json!("Banking"), "1"), ("dana", "A", json!("Banking"), "1"), ("dana", "B", json!("Banking"), "9"),
+        ("dana", "C", json!("Retail"), "1"), ("dana", "D", json!("Retail"), "5"), ("dana", "E", Value::Null, "1"),
+    ] {
+        u.create(who, "account", json!({ "name": name, "industry": industry, "phone": phone })).await;
+    }
+    let gone = u.create("dana", "account", json!({ "name": "Gone", "industry": "Banking", "phone": "1" })).await;
+    u.ok("dana", "DELETE", &format!("records/account/{gone}"), None).await;
+
+    assert_eq!(columns_of(&u, "dana", "account", "by=industry").await, "-=1,Banking=2,Retail=2");
+    assert_eq!(columns_of(&u, "root", "account", "by=industry").await, "-=1,Banking=3,Retail=2");
+    assert_eq!(columns_of(&u, "dana", "account", "by=industry&q=a").await, "Banking=1");
+    assert_eq!(shown(&u, "dana", "account", &column(json!("Banking"))).await, "A,B");
+    assert_eq!(shown(&u, "dana", "account", &column(Value::Null)).await, "E");
+    assert_eq!(shown(&u, "dana", "account", &column(json!("Energy"))).await, "");
+
+    // «Или» фильтра колонку не расширяет; число у списка — той же колонки.
+    let phone = |value: &str| json!({ "field": "phone", "op": "eq", "value": value });
+    let either = filter_with("or", json!([phone("1"), phone("9")]));
+    assert_eq!(shown(&u, "dana", "account", &format!("{}&{either}", column(json!("Retail")))).await, "C");
+    assert_eq!(columns_of(&u, "dana", "account", &format!("by=industry&{either}")).await, "-=1,Banking=2,Retail=1");
+    let page = u.ok("dana", "GET", &format!("records/account?{}&{either}&limit=1", column(json!("Banking"))), None).await;
+    assert_eq!((page["total"].as_i64(), page["records"].as_array().unwrap().len()), (Some(2), 1));
+
+    // То же — со скрытыми условиями представления, соединёнными через «или».
+    let view = u.ok("root", "POST", "objects/account/views", Some(json!({ "label": "Or", "shared": true,
+        "filter": { "logic": "or", "conditions": [phone("1"), phone("9")] } }))).await;
+    let view = view["id"].as_str().unwrap();
+    set_fields(&u, &role, "account", json!({ "phone": "none" })).await;
+    let own = filter_with("or", json!([{ "field": "name", "op": "eq", "value": "D" }]));
+    assert_eq!(shown(&u, "dana", "account", &format!("{}&view={view}", column(json!("Retail")))).await, "C");
+    assert_eq!(shown(&u, "dana", "account", &format!("{}&view={view}&{own}", column(json!("Retail")))).await, "C,D");
+    assert_eq!(columns_of(&u, "dana", "account", &format!("by=industry&view={view}")).await, "-=1,Banking=2,Retail=1");
+    assert_eq!(columns_of(&u, "dana", "account", &format!("by=industry&view={view}&{own}")).await, "-=1,Banking=2,Retail=2");
+
+    // Доска — только по своему открытому полю-списку.
+    for (query, code) in [("by=phone", "unknown_field"), ("by=nope", "unknown_field"), ("by=name", "invalid_parameter"), ("by=owner_id.name", "unknown_field")] {
+        u.refused("dana", "GET", &format!("records/account/columns?{query}"), None, code).await;
+    }
+    for column in [r#"{"field":"industry"}"#, r#"{"field":"name","value":"A"}"#, r#"{"field":"industry","value":"A","op":"ne"}"#, "industry"] {
+        u.refused("dana", "GET", &format!("records/account?column={}", percent_encode(column)), None, "invalid_parameter").await;
+    }
+    set_fields(&u, &role, "account", json!({ "industry": "none" })).await;
+    u.refused("dana", "GET", "records/account/columns?by=industry", None, "unknown_field").await;
+    u.refused("dana", "GET", &format!("records/account?{}", column(json!("Banking"))), None, "unknown_field").await;
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(json!({ "permissions": { "account": { "read": false, "create": false, "edit": false, "delete": false } } }))).await;
+    u.refused("dana", "GET", "records/account/columns?by=industry", None, "forbidden").await;
+}

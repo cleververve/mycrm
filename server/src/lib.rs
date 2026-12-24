@@ -138,6 +138,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/objects/{object}/views", get(views::list).post(views::create))
         .route("/api/objects/{object}/views/{id}", put(views::replace).delete(views::delete))
         .route("/api/records/{object}", get(records::list).post(records::create))
+        .route("/api/records/{object}/columns", get(records::columns))
         .route("/api/records/{object}/import", post(import::import))
         .route("/api/records/{object}/batch", post(batch::save_records))
         .route("/api/records/{object}/batch-delete", post(batch::delete_records))

@@ -578,6 +578,70 @@ impl<'a> Selection<'a> {
         Ok(self)
     }
 
+    /// Отбор списка: поиск, фильтр и представление, в котором он открыт.
+    async fn of_list(
+        conn: &mut PgConnection,
+        user: &CurrentUser,
+        access: &'a Access,
+        obj: &'a ObjectMeta,
+        params: &ListSelection,
+    ) -> Result<Self, ApiError> {
+        let given = |param: &'_ Option<String>| param.clone().filter(|text| !text.is_empty());
+        let mut selection = Selection::new(obj, access).search(params.q.as_deref().map(str::trim).unwrap_or(""));
+        let filter = given(&params.filter).as_deref().map(Filter::parse).transpose()?;
+        let hidden = match given(&params.view) {
+            Some(view) => {
+                // Отказ из-за объекта за ссылкой (фильтр, сортировка, колонки) объясняет, что делать.
+                selection.source.in_view();
+                Some(views::hidden_conditions(conn, user, access, obj, &view).await?)
+            }
+            None => None,
+        };
+        let time_zone = given(&params.tz).unwrap_or_else(|| "UTC".to_string());
+        match (&filter, hidden.filter(|h| !h.is_empty())) {
+            (_, Some(hidden)) => selection.filter_in_view(conn, filter.as_ref(), &hidden, &time_zone).await,
+            (Some(filter), None) => selection.filter(conn, filter, &time_zone).await,
+            (None, None) => Ok(selection),
+        }
+    }
+
+    /// Колонка поля, по которому раскладывают доску: своё поле-список, открытое пользователю.
+    fn board_column(&self, field: &str) -> Result<String, ApiError> {
+        let (column, meta) = self.source.column(field).ok_or_else(|| {
+            ApiError::bad_request("unknown_field", format!("unknown board field \"{field}\"")).with_field(field)
+        })?;
+        if meta.field_type != "picklist" {
+            let message = format!("a board needs a picklist field, and \"{field}\" is not one");
+            return Err(ApiError::bad_request("invalid_parameter", message).with_field(field));
+        }
+        Ok(column)
+    }
+
+    /// Записи одной колонки доски — среди уже отобранных.
+    async fn in_column(self, conn: &mut PgConnection, column: &str) -> Result<Self, ApiError> {
+        let column: BoardColumn = serde_json::from_str(column)
+            .map_err(|e| ApiError::bad_request("invalid_parameter", format!("invalid column: {e}")))?;
+        self.board_column(&column.field)?;
+        // Дат в условии нет, и пояс не важен.
+        self.filter(conn, &Filter::is(&column.field, column.value), "UTC").await
+    }
+
+    /// Сколько отобранных записей в каждой колонке доски; `value: null` — без значения. Пустых колонок в ответе нет.
+    async fn count_columns(&self, conn: &mut PgConnection, field: &str) -> Result<Vec<Value>, ApiError> {
+        let column = self.board_column(field)?;
+        let sql = format!(
+            "SELECT jsonb_build_object('value', value, 'total', count(*))
+               FROM (SELECT nullif({column}, '') AS value FROM {} WHERE {}) f GROUP BY value ORDER BY value NULLS FIRST",
+            self.source.from_sql(),
+            self.matches()
+        );
+        let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false);
+        for value in &self.binds {
+            query = query.bind(value);
+        }
+        Ok(query.fetch_all(conn).await?)
+    }
+
     /// Отбор без самого списка — для итогов по тем же записям ([`crate::reports`]): источник, к которому можно подключать
     /// поля, условие `WHERE` и его параметры.
     pub(crate) fn into_parts(self) -> (Source<'a>, String, Vec<String>) {
@@ -652,6 +716,18 @@ pub struct ListParams {
     sort: Option<String>,
     /// Поля связанных записей, которые нужны вместе с собственными, через запятую.
     include: Option<String>,
+    /// `true` — у каждой записи ключ `_access`: что пользователь может с ней делать.
+    access: Option<bool>,
+    /// Колонка доски: `{"field": "status", "value": "Open"}`, без значения — `"value": null`. Действует вместе с
+    /// отбором, а не внутри него: логика «или» фильтра и представления её не расширяет (docs/board.md).
+    column: Option<String>,
+    #[serde(flatten)]
+    selection: ListSelection,
+}
+
+/// Какие записи в списке — без порядка, страницы и колонок. Общее у списка и у счёта по колонкам доски.
+#[derive(Deserialize)]
+pub struct ListSelection {
     /// Поиск по вхождению в Name без учёта регистра.
     q: Option<String>,
     /// Условия отбора в JSON, см. [`crate::filter`]. Так же читаются связанные
@@ -660,14 +736,29 @@ pub struct ListParams {
     /// Часовой пояс, по которому даты со временем делятся на дни и определяется
     /// сегодняшний день; по умолчанию UTC.
     tz: Option<String>,
-    /// `true` — у каждой записи ключ `_access`: что пользователь может с ней делать.
-    access: Option<bool>,
     /// Id сохранённого представления, в котором открыт список: его условия по полям,
     /// скрытым от пользователя, отбирают записи вместе с `filter`
     /// (`docs/field-permissions.md`). Общее или своё личное представление объекта,
     /// иначе `not_found`. С ним отказ `forbidden` из-за объекта за ссылкой, который роль
     /// не читает, советует выбрать другое представление или обратиться к администратору.
     view: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ColumnsParams {
+    /// Поле-список, по значениям которого разложена доска.
+    by: String,
+    #[serde(flatten)]
+    selection: ListSelection,
+}
+
+/// Колонка доски в запросе списка. `value` назван всегда: забытый — ошибка, а не колонка без значения.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardColumn {
+    field: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    value: Option<String>,
 }
 
 /// Размер и начало страницы списка из параметров запроса.
@@ -709,24 +800,9 @@ pub async fn list(
     let obj = load_object(&mut tx, &object).await?;
     let access = Access::load(&mut tx, &user).await?;
     access.require(&obj.name, Action::Read)?;
-    let mut selection =
-        Selection::new(&obj, &access).search(params.q.as_deref().map(str::trim).unwrap_or(""));
-    let filter = params.filter.as_deref().filter(|f| !f.is_empty()).map(Filter::parse).transpose()?;
-    let hidden = match params.view.as_deref().filter(|v| !v.is_empty()) {
-        Some(view) => {
-            // Отказ из-за объекта за ссылкой (фильтр, сортировка, колонки) объясняет, что делать.
-            selection.source.in_view();
-            Some(views::hidden_conditions(&mut tx, &user, &access, &obj, view).await?)
-        }
-        None => None,
-    };
-    let time_zone = params.tz.as_deref().filter(|z| !z.is_empty()).unwrap_or("UTC");
-    match (&filter, hidden.filter(|h| !h.is_empty())) {
-        (_, Some(hidden)) => {
-            selection = selection.filter_in_view(&mut tx, filter.as_ref(), &hidden, time_zone).await?;
-        }
-        (Some(filter), None) => selection = selection.filter(&mut tx, filter, time_zone).await?,
-        (None, None) => {}
+    let mut selection = Selection::of_list(&mut tx, &user, &access, &obj, &params.selection).await?;
+    if let Some(column) = params.column.as_deref().filter(|c| !c.is_empty()) {
+        selection = selection.in_column(&mut tx, column).await?;
     }
     // Число записей от порядка и колонок не зависит: считается без них.
     let total = selection.count(&mut tx).await?;
@@ -739,6 +815,24 @@ pub async fn list(
     tx.commit().await?;
 
     Ok(Json(json!({ "records": records, "total": total, "limit": limit, "offset": offset })))
+}
+
+/// `GET /api/records/{object}/columns?by=status` — сколько записей в каждой колонке доски; отбор — параметры списка
+/// (docs/board.md).
+pub async fn columns(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(object): Path<String>,
+    Query(params): Query<ColumnsParams>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    access.require(&obj.name, Action::Read)?;
+    let selection = Selection::of_list(&mut tx, &user, &access, &obj, &params.selection).await?;
+    let columns = selection.count_columns(&mut tx, &params.by).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "columns": columns })))
 }
 
 pub async fn get_one(

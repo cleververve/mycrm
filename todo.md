@@ -572,7 +572,8 @@ master-detail, сводные поля, стандартные объекты п
   таблицы. Первым её получает Task, колонки — значения Status. Делать по полю-списку вообще, без частного случая для Task.
 - [ ] Перенос карточки между колонками меняет Status обычным сохранением записи: права, правила и триггеры те же, при отказе карточка
   возвращается с текстом сервера. Нет права править запись — карточка не берётся, нет права читать поле — доски по нему нет.
-- [ ] Счётчики колонок — настоящие числа по фильтру, а не число загруженных карточек: сервер сейчас отдаёт одно общее. Догрузка по колонкам.
+- [x] Сервер: карточки одной колонки (`column` в запросе списка) и настоящие числа по колонкам (`/columns?by=…`) — `docs/board.md`.
+- [ ] Счётчики и догрузка по колонкам на самой доске.
 - [ ] Перенос с клавиатуры и пункт «Move to…» в меню карточки.
 
 Решить до начала: что показывает карточка; как не копить выполненные задачи в последней колонке; нужны ли дорожки (например, по
@@ -1389,7 +1390,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Start the subscription at `current_date + n` in the first test; move the fixed part of the second to a far year and drop the `if now == 2027` branch.
 - Effort: S
 
-### [R20261224-67] Let a list request ask for one column of a view, and count records by column, before building the board
+### [R20261224-67] Let a list request ask for one column of a view, and count records by column, before building the board [RESOLVED as of 2026-12-25]
+- Status: done, MC-40: `Selection::of_list`, параметр `column` вне отбора и `GET …/columns?by=…` (`docs/board.md`)
 - Severity: P2
 - Area: architecture
 - Location: server/src/records.rs:547-580 (`filter_in_view`), 699-745 (`list`); server/src/filter.rs:88-99, 243-248

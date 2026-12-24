@@ -92,6 +92,13 @@ impl Filter {
         serde_json::from_value::<Self>(value).map_err(invalid_filter)?.without_expression()
     }
 
+    /// Одно условие: у поля-списка это значение; `None` — никакого.
+    pub fn is(field: &str, value: Option<String>) -> Self {
+        let op = if value.is_some() { "eq" } else { "empty" }.to_string();
+        let condition = Condition { field: field.to_string(), op, value: value.map_or(Value::Null, Value::String) };
+        Filter { conditions: vec![condition], ..Filter::default() }
+    }
+
     fn without_expression(self) -> Result<Self, ApiError> {
         match self.expression {
             Some(_) => Err(invalid_filter("\"expression\" is only for validation rules and form visibility")),
