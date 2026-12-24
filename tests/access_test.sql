@@ -38,7 +38,7 @@ BEGIN
     ASSERT (SELECT count(*) FROM crm.object_permission p JOIN crm.role r ON r.id = p.role_id
              WHERE r.name = 'Standard User' AND can_read AND can_create AND can_edit AND can_delete
                AND NOT view_all AND NOT modify_all)
-           = (SELECT count(*) - 4 FROM crm.object_type), 'the standard role covers everything but users, roles, groups and subscriptions';
+           = (SELECT count(*) - 6 FROM crm.object_type), 'the standard role covers everything but users, roles, groups, subscriptions and orders';
     ASSERT (SELECT can_read AND can_edit AND NOT can_create AND NOT can_delete
               FROM crm.object_permission p JOIN crm.role r ON r.id = p.role_id
              WHERE r.name = 'Standard User' AND object_rel = 'crm.subscription'::regclass), 'subscriptions are made by quotes only';

@@ -2257,6 +2257,11 @@ fieldset.events > label {
   font-variant-numeric: tabular-nums;
 }
 
+/* В узком окне таблица прокручивается, а состояние видно целиком. */
+.order-lines td select {
+  min-width: 9em;
+}
+
 /* Поле исполненного — по ширине числа. */
 .order-lines td.number input {
   width: 6em;

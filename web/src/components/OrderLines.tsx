@@ -19,7 +19,7 @@ export function OrderLines({ id, onChanged }: { id: string; onChanged: () => Pro
       for (;;) {
         const page = await api.listRecords(
           ORDER_LINE_OBJECT,
-          { filter: { conditions: [{ field: 'sales_order_id', op: 'eq', value: id }] }, sort: 'name', limit: PAGE, offset: lines.length },
+          { filter: { conditions: [{ field: 'sales_order_id', op: 'eq', value: id }] }, sort: 'name', limit: PAGE, offset: lines.length, access: true },
           signal,
         );
         lines.push(...page.records);

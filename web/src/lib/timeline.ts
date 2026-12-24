@@ -31,7 +31,7 @@ export const TIMELINE_PAGE_ROWS = 50;
 export const MAX_TIMELINE_ROWS = 100;
 
 /** Объекты, у которых лента стоит на стандартной странице. */
-const STANDARD_OBJECTS = ['lead', 'contact', 'account', 'opportunity'];
+const STANDARD_OBJECTS = ['lead', 'contact', 'account', 'opportunity', 'sales_order', 'order_line'];
 
 // --- Блок страницы ------------------------------------------------------------------
 

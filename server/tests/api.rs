@@ -781,6 +781,8 @@ async fn standard_objects_are_described(db: PgPool) {
             "lead",
             "opportunity",
             "opportunity_product",
+            "sales_order",
+            "order_line",
             "pricebook",
             "pricebook_entry",
             "product",
@@ -3661,7 +3663,7 @@ async fn object_manager(db: PgPool) {
     let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
     assert_eq!(described["fields"].as_array().unwrap().len(), 16);
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 25);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 27);
 }
 
 /// Представление списка одной строкой: «поля условий | сортировка | колонки».
@@ -3999,7 +4001,7 @@ async fn malformed_bodies_get_json_errors(db: PgPool) {
         assert_eq!(error_code(&response), "invalid_body");
     }
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 23);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 25);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -11344,7 +11346,7 @@ async fn the_timeline_says_what_one_may_do(db: PgPool) {
     let activities = async |who: &str, object: &str| u.ok(who, "GET", &format!("objects/{object}"), None).await["activities"].clone();
     assert_eq!(activities("dana", "contact").await, json!(["event", "task"]));
     assert_eq!(activities("dana", "app_user").await, json!([]));
-    assert_eq!(activities("dana", "product").await, json!([]));
+    assert_eq!(activities("dana", "product_class").await, json!([]));
 
     // Вид, который ссылается только на контакт, виден и в ленте клиента, но не создаётся в ней.
     u.ok("root", "POST", "objects", Some(json!({ "name": "voice_call", "label": "Voice Call", "owner": true }))).await;
@@ -22810,6 +22812,7 @@ async fn an_accepted_quote_makes_an_order(db: PgPool) {
     assert_eq!(made.iter().map(work).collect::<Vec<_>>(), ["Add 0.0/10.0 Not started (0.0 -> 10.0)", "Add 0.0/1.0 Not started (0.0 -> 1.0)"]);
     let bought = subscription_with(&u, "quote_line_id", &made[0]["quote_line_id"]).await;
     assert_eq!((&made[0]["subscription_id"], &made[1]["subscription_id"]), (&bought["id"], &Value::Null));
+    assert_eq!((&made[0]["start_date"], &made[0]["end_date"]), (&json!("2027-01-01"), &json!("2027-12-31")));
 
     // Часть, целое, назад, отмена.
     let [seats, setup] = [&made[0], &made[1]].map(|l| format!("records/order_line/{}", l["id"].as_str().unwrap()));

@@ -88,7 +88,7 @@ mycrm api PUT /api/activity-kinds/voice_call --body '{"label": "Phone call", "ob
 ## Лента
 
 - Блок страницы `{"type":"timeline","label","rollup":[{"object","field"}]|null,"visibility"}`, не больше одного на
-  странице, в области или на вкладке. На стандартной странице Lead, Contact, Account, Opportunity — вкладка Activity
+  странице, в области или на вкладке. На стандартной странице Lead, Contact, Account, Opportunity, Order, Order Line — вкладка Activity
   (списков тех же активностей в Related тогда нет); на сохранённую форму его ставит администратор: «+ Activity timeline».
 - `rollup`: `null` — стандартный набор, `[]` — не собирать. У Account стандартный набор — Contact, Opportunity, Quote; дочерних
   клиентов и лидов включают в редакторе. Удалили поле связи — она уходит и из блока.

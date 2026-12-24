@@ -340,8 +340,10 @@ BEGIN
     PERFORM 1 FROM crm.quote WHERE id = p_quote FOR NO KEY UPDATE;
     v_order := crm.make_order(p_quote);
     PERFORM crm.accept_quote(p_quote);
-    UPDATE crm.order_line o SET subscription_id = crm.line_subscription(l)
-      FROM crm.quote_line l
+    -- Срок, заданный числом периодов, днями знает подписка.
+    UPDATE crm.order_line o
+       SET subscription_id = s.id, start_date = coalesce(o.start_date, s.start_date), end_date = coalesce(o.end_date, s.end_date)
+      FROM crm.quote_line l CROSS JOIN LATERAL (SELECT crm.line_subscription(l)) AS w (id) JOIN crm.subscription s ON s.id = w.id
      WHERE o.sales_order_id = v_order AND l.id = o.quote_line_id AND l.selling_model <> 'One-time';
     -- Задачи по ним создаст сервер сразу после принятия: отказ одной из них принять квоту не мешает.
     INSERT INTO crm.action_plan (object_rel, record_id, template_id, label, skip_weekends, tasks, start_date, owner_id, time_zone, next_check, for_order)

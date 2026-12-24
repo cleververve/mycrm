@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
+import type { ListQuery } from '../api';
 import { OrderLines } from './OrderLines';
 import { ProductPlans } from './ProductPlans';
 
@@ -35,7 +36,12 @@ const show = async () => {
   );
   await screen.findByText('Seat');
 };
-const lines = (records: unknown[]) => mocks.listRecords.mockResolvedValue({ records, total: records.length });
+// Права на запись сервер присылает, только если их попросили.
+const lines = (records: { _access: unknown }[]) =>
+  mocks.listRecords.mockImplementation(async (_: string, query: ListQuery) => ({
+    records: query.access ? records : records.map(({ _access, ...rest }) => rest),
+    total: records.length,
+  }));
 
 beforeEach(() => {
   mocks.describe.mockResolvedValue({ name: 'order_line', fields: fields(false) });

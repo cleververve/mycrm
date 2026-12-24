@@ -12,6 +12,7 @@ import { OrderLines } from '../components/OrderLines';
 import { PageLayout } from '../components/PageLayout';
 import { ProductAttributes } from '../components/ProductAttributes';
 import { ProductPlans } from '../components/ProductPlans';
+import { QuoteOrder } from '../components/QuoteOrder';
 import { QuotePdf } from '../components/QuotePdf';
 import { RecordApproval } from '../components/RecordApproval';
 import { RecordSharing } from '../components/RecordSharing';
@@ -527,6 +528,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                     {canEdit ? 'Edit lines' : 'Lines'}
                   </Link>
                 )}
+                {object === QUOTE_OBJECT && record.accepted_date != null && objects.some((o) => o.name === ORDER_OBJECT) && <QuoteOrder quote={record.id} />}
                 {object === QUOTE_OBJECT && <QuotePdf quote={record.id} onError={setError} />}
                 {object === QUOTE_OBJECT && canEdit && describe.permissions.create && (
                   <button type="button" disabled={saving} onClick={copyQuote}>
