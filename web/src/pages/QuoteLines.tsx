@@ -54,7 +54,7 @@ import {
   derivedHint,
   surprising,
   unlistedParts,
-  withoutLine,
+  withoutBadTerm, withoutLine,
   type DiscountKind,
   type LineDraft,
   type TermKind,
@@ -186,15 +186,15 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const groupCutFields = (group: GroupDraft) =>
     new Set((groupDescribe?.fields ?? []).filter((f) => open && (group.id === null || groupRights?.edit === true) && !f.read_only).map((f) => f.name));
 
+  /** Даты строке даёт её группа. */
+  const isDated = (draft: LineDraft) => !draft.amendment && draft.groupKey !== null && Boolean(groups.find((g) => g.key === draft.groupKey)?.start);
   /** Запрос с этими строками: остальное — как на экране. */
   const requestFor = (lines: LineDraft[]) =>
-    linesRequest(lines, loaded.drafts, reprice, {
+    linesRequest(lines.map((l) => (isDated(l) ? withoutBadTerm(l, loaded.drafts.find((old) => old.key === l.key)) : l)), loaded.drafts, reprice, {
       quote: cutChanges(cut, loaded.cut),
       groups: groups.filter((g) => isGroupEdited(g, loaded.groups)).map((g) => ({ key: g.key, id: g.id, values: groupChanges(g, loaded.groups.find((l) => l.key === g.key)) })),
       removedGroups: loaded.groups.filter((l) => !groups.some((g) => g.key === l.key)).map((l) => l.key),
     });
-  /** Даты строке даёт её группа. */
-  const isDated = (draft: LineDraft) => !draft.amendment && draft.groupKey !== null && Boolean(groups.find((g) => g.key === draft.groupKey)?.start);
   const request = useMemo(() => requestFor(drafts), [drafts, groups, cut, loaded, reprice]);
   const dirty = request !== null;
   const wrongCut = Object.keys(cutChanges(cut, loaded.cut)).length > 0 ? cutError(cut) : null;
@@ -338,7 +338,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     setStatus('');
     const next = continued(group, drafts, nextKey, (key) => calculated.get(key), (draft) => {
       // Разовое второй раз не продают, а бессрочное идёт и дальше само.
-      if (calculated.get(draft.key)?.selling_model === 'Term') return false;
+      if (!['One-time', 'Evergreen'].includes(String(calculated.get(draft.key)?.selling_model))) return false;
       return draft.parentKey === null || offerOf(draft.parentKey)?.components.find((c) => c.id === draft.componentId)?.is_required !== true;
     });
     nextFocus.current = `group-${next.group.key}-name`;
@@ -427,7 +427,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
             const groupKey = line.groupKey === null ? null : (grouped.saved.get(line.groupKey) ?? line.groupKey);
             return { ...line, groupKey: groupKey !== null && alive.has(groupKey) ? groupKey : null };
           };
-          const next = rebase(drafts.map(regroup), loaded.drafts, fresh.drafts, uncertain, calculated);
+          const next = rebase(drafts.map(regroup), loaded.drafts, fresh.drafts, uncertain, calculated, new Map(fresh.groups.map((g) => [g.key, g.start])));
           const nextCut = rebaseCut(cut, loaded.cut, fresh.cut);
           const lost = [...next.lost, ...grouped.lost];
           const done =

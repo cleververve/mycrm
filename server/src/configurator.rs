@@ -42,6 +42,9 @@ const PLACE_FIELDS: [&str; 8] =
 /// Поля компонента, которые следуют за бандлом.
 const FROM_BUNDLE: [&str; 4] = ["quantity", "term", "start_date", "end_date"];
 
+/// Поля строки, которые даёт группа с датами.
+const DATES: [&str; 3] = ["term", "start_date", "end_date"];
+
 /// Чьи строки складывает правило о строке `t` ([`crate::quotes`] считает так же).
 const PERIOD: &str = "crm.line_period(t.quote_group_id::text, t.quote_id::text)";
 
@@ -55,8 +58,9 @@ struct Line {
     parent_id: Option<String>,
     component_id: Option<String>,
     group_id: Option<String>,
-    /// Период, к которому относится строка: [`period_of`].
-    period: String,
+    /// Период, к которому относится строка (`crm.period_place`), и его первый день.
+    period: Option<String>,
+    starts: Option<String>,
     /// Обязательный компонент: отдельно от бандла его не удалить.
     required: bool,
     is_bundle: bool,
@@ -113,7 +117,7 @@ struct Attribute {
 struct Mark {
     rule: String,
     label: String,
-    /// Бандл, в который встала строка; у предложенного значения — сама строка; пусто — квота.
+    /// Бандл, в который встала строка; `:` и Id группы — период; у предложенного значения — сама строка; пусто — квота.
     anchor: String,
     line: Option<String>,
     /// Добавленную строку с тех пор менял человек.
@@ -146,6 +150,8 @@ struct Demand {
     amount: Decimal,
     /// Первая строка, ради которой он нужен.
     first: Option<usize>,
+    /// Годится и то, что стоит в периодах, а не только вне их.
+    everywhere: bool,
 }
 
 /// Цена и срок требуемого продукта.
@@ -224,9 +230,9 @@ fn is_whole(anchor: &str) -> bool {
     anchor.is_empty() || anchor.starts_with(':')
 }
 
-/// Место, в котором строка `n` складывается с другими: период её группы. Пусто — периодов в квоте нет.
-fn period_of(lines: &[Line], n: usize) -> String {
-    if lines.iter().all(|line| line.period == ":") { String::new() } else { lines[n].period.clone() }
+/// Требует ли правило что-то одно на всю квоту, какие бы периоды в ней ни были.
+fn is_quote_wide(rule: &Rule) -> bool {
+    rule.scope == Scope::Quote || matches!(rule.action, Action::Require { per: Per::Quote, place: Place::Quote, .. })
 }
 
 /// Сработавшее правило: строка (у правила о квоте её нет) и значение, если правило его ставит или сверяет.
@@ -461,8 +467,8 @@ impl Engine<'_> {
             "SELECT l.id::text, l.product_id::text, p.name AS product, p.product_class_id::text AS class_id,
                     l.parent_line_id::text AS parent_id, l.bundle_component_id::text AS component_id,
                     l.quote_group_id::text AS group_id,
-                    coalesce((SELECT ':' || g.start_date || ':' || coalesce(g.end_date::text, '') FROM crm.quote_group g
-                               WHERE g.id = l.quote_group_id AND g.start_date IS NOT NULL), ':') AS period,
+                    crm.period_place(l.quote_group_id::text) AS period,
+                    (SELECT g.start_date::text FROM crm.quote_group g WHERE g.id = l.quote_group_id) AS starts,
                     l.parent_line_id IS NOT NULL AND coalesce(c.is_required AND NOT c.is_deleted, false) AS required,
                     EXISTS (SELECT 1 FROM crm.bundle_component b WHERE b.product_id = l.product_id AND NOT b.is_deleted) AS is_bundle,
                     l.subscription_id IS NOT NULL AS sold, l.quantity::text, l.component_quantity::text, l.attributes,
@@ -926,7 +932,9 @@ impl Engine<'_> {
                 demands.iter().map(|demand| ((self.rules[demand.rule].id.clone(), anchor.clone()), product.clone()))
             })
             .collect();
+        self.follow_lines(lines, &places, &asked);
         // Строки, которые ещё нужны хоть одному правилу.
+        let mut dismissed: Vec<Mark> = Vec::new();
         let mut kept: Vec<Mark> = Vec::with_capacity(self.marks.len());
         let mut spare: Vec<Mark> = Vec::new();
         for mut mark in std::mem::take(&mut self.marks) {
@@ -936,8 +944,8 @@ impl Engine<'_> {
                 _ if set => kept.push(mark),
                 Some(product) => {
                     let other = line.is_some_and(|line| lines[line].product_id != *product);
-                    if other && !mark.touched {
-                        // Правило теперь о другом продукте: прежнюю строку оно уберёт, а новую добавит.
+                    if !mark.touched && (other || line.is_some_and(|line| self.is_misplaced(&mark, &lines[line]))) {
+                        // Правило теперь о другом продукте или периоде: прежнюю строку оно уберёт, а новую добавит.
                         spare.push(mark);
                         continue;
                     }
@@ -947,10 +955,19 @@ impl Engine<'_> {
                     kept.push(mark);
                 }
                 None if line.is_some() => spare.push(mark),
+                None if is_whole(&mark.anchor) => dismissed.push(mark),
                 None => {}
             }
         }
         self.marks = kept;
+        // От предложенного отказались, а строки, ради которых оно было, перешли в другой период: отказ в силе и там.
+        for mark in dismissed {
+            for (rule, place) in asked.keys().filter(|(rule, place)| *rule == mark.rule && is_whole(place)) {
+                if !self.marks.iter().any(|known| known.rule == *rule && known.anchor == *place) {
+                    self.marks.push(Mark { anchor: place.clone(), line: None, ..mark.clone() });
+                }
+            }
+        }
         for mark in spare {
             let Some(n) = mark.line.as_deref().and_then(|id| places.get(id)).copied() else { continue };
             if self.marks.iter().any(|kept| kept.line == mark.line) {
@@ -966,6 +983,9 @@ impl Engine<'_> {
                 plan.remove(n, mark.label.clone(), vec![mark]);
             }
         }
+        // Сама квота — последней: нужное ей могут закрыть строки, которые встанут в периоды.
+        let mut demands: Vec<_> = demands.into_iter().collect();
+        demands.sort_by_key(|((_, anchor), _)| anchor.is_empty());
         for ((product, anchor), demands) in demands {
             self.plan_need(conn, lines, &places, (product, anchor), demands, plan, claimed).await?;
         }
@@ -977,7 +997,32 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// Сколько чего и где требуют правила: по продукту и месту — бандлу или, если пусто, самой квоте.
+    /// Метки идут за своими строками: группа получила даты, сдвинулась или разошлась с другой — период у строки теперь другой.
+    fn follow_lines(&mut self, lines: &[Line], places: &HashMap<&str, usize>, asked: &HashMap<(String, String), String>) {
+        for index in 0..self.marks.len() {
+            let mark = &self.marks[index];
+            let Some(&n) = mark.line.as_deref().and_then(|id| places.get(id)) else { continue };
+            // Строку, которую правили руками, правило помнит там, где она ему нужна.
+            let needed = mark.touched && asked.contains_key(&(mark.rule.clone(), mark.anchor.clone()));
+            if needed || !self.is_misplaced(mark, &lines[n]) {
+                continue;
+            }
+            let here = lines[n].period.clone().unwrap_or_default();
+            let taken = self.marks.iter().any(|other| other.rule == mark.rule && other.anchor == here);
+            if !taken && asked.contains_key(&(mark.rule.clone(), here.clone())) {
+                self.marks[index].anchor = here;
+            }
+        }
+    }
+
+    /// Стоит ли строка правила не в том периоде, для которого её добавили.
+    fn is_misplaced(&self, mark: &Mark, line: &Line) -> bool {
+        is_whole(&mark.anchor)
+            && line.period.as_deref().unwrap_or_default() != mark.anchor
+            && !self.rules.iter().any(|rule| rule.id == mark.rule && is_quote_wide(rule))
+    }
+
+    /// Сколько чего и где требуют правила: по продукту и месту — бандлу, периоду или, если пусто, самой квоте.
     async fn demands(
         &mut self,
         conn: &mut PgConnection,
@@ -992,7 +1037,7 @@ impl Engine<'_> {
             let mut demand = |anchor: String, amount: Decimal, first: Option<usize>| {
                 // Нужное не занижают.
                 let amount = stored(amount, RoundingStrategy::AwayFromZero);
-                demands.entry((product_id.clone(), anchor)).or_default().push(Demand { rule: index, amount, first });
+                demands.entry((product_id.clone(), anchor)).or_default().push(Demand { rule: index, amount, first, everywhere: is_quote_wide(rule) });
             };
             if rule.scope == Scope::Quote {
                 if !hits[index].is_empty() {
@@ -1016,7 +1061,7 @@ impl Engine<'_> {
             if *place == Place::Quote {
                 for n in needing {
                     let times = if *per == Per::Unit { lines[n].quantity() } else { Decimal::ONE };
-                    loose.entry(period_of(lines, n)).or_insert((Decimal::ZERO, n)).0 += times;
+                    loose.entry(lines[n].period.clone().unwrap_or_default()).or_insert((Decimal::ZERO, n)).0 += times;
                 }
                 for (period, (times, first)) in loose {
                     demand(period, quantity.saturating_mul(times), Some(first));
@@ -1042,7 +1087,7 @@ impl Engine<'_> {
                 if position.is_some() {
                     demand(lines[bundle].id.clone(), quantity, Some(n));
                 } else {
-                    loose.entry(period_of(lines, bundle)).or_insert((Decimal::ZERO, n)).0 += quantity.saturating_mul(lines[bundle].quantity());
+                    loose.entry(lines[bundle].period.clone().unwrap_or_default()).or_insert((Decimal::ZERO, n)).0 += quantity.saturating_mul(lines[bundle].quantity());
                 }
             }
             for (period, (amount, first)) in loose {
@@ -1081,26 +1126,44 @@ impl Engine<'_> {
         });
         // Место — сама квота или её период, а не бандл.
         let whole = is_whole(&anchor);
-        let held = |n: usize| match whole {
-            true if anchor.is_empty() || period_of(lines, n) == anchor => lines[n].quantity(),
-            false if lines[n].parent_id.as_deref() == Some(&anchor) => lines[n].own_quantity().1,
+        let starts = lines.iter().find(|line| line.period.as_deref() == Some(&anchor)).and_then(|line| line.starts.as_deref());
+        // Поставленное для всей квоты периоду не в счёт: иначе оба правила уступали бы место друг другу.
+        let of_quote = |line: &Line| {
+            self.marks.iter().any(|mark| mark.anchor.is_empty() && !mark.touched && mark.line.as_ref() == Some(&line.id))
+        };
+        let held = |everywhere: bool, line: &Line| match whole {
+            true if everywhere => line.quantity(),
+            true if anchor.is_empty() && line.period.is_none() => line.quantity(),
+            true if anchor.is_empty() || of_quote(line) => Decimal::ZERO,
+            true if line.period.as_deref() == Some(&anchor) => line.quantity(),
+            // Бессрочное из прошлого периода идёт и в этом.
+            true if line.period.is_some() && line.selling_model.as_deref() == Some("Evergreen") && line.starts.as_deref() < starts => line.quantity(),
+            false if line.parent_id.as_deref() == Some(&anchor) => line.own_quantity().1,
             _ => Decimal::ZERO,
         };
-        let present: Decimal = (0..lines.len()).filter(|&n| lines[n].product_id == product && Some(n) != own).map(held).sum();
-        let most = demands.iter().filter(|demand| options(demand).0).map(|demand| demand.amount).max().unwrap_or_default();
-        let wanted = (most - present).max(Decimal::ZERO);
+        let present = |everywhere: bool| -> Decimal {
+            let here = lines.iter().enumerate().filter(|(n, line)| line.product_id == product && Some(*n) != own);
+            let planned = plan.additions.iter().filter(|a| everywhere && a.product == product && is_whole(&a.anchor));
+            here.map(|(_, line)| held(everywhere, line)).sum::<Decimal>()
+                + planned.map(|a| number(a.body["quantity"].as_str().unwrap_or("0"))).sum::<Decimal>()
+        };
+        let (everything, outside) = (present(true), present(false));
+        let present = |demand: &Demand| if demand.everywhere { everything } else { outside };
+        let wanted = demands.iter().filter(|demand| options(demand).0).map(|demand| demand.amount - present(demand)).max();
+        let wanted = wanted.unwrap_or_default().max(Decimal::ZERO);
         let short: Vec<usize> =
-            demands.iter().filter(|demand| options(demand).0 && demand.amount > present).map(|demand| demand.rule).collect();
+            demands.iter().filter(|demand| options(demand).0 && demand.amount > present(demand)).map(|demand| demand.rule).collect();
         let class = self.product(conn, &product).await?.1;
         let key = format!("{product}@{anchor}");
         let banned = plan.banned.get(&product).or_else(|| plan.banned.get(class.as_ref()?)).or_else(|| self.forbidden.get(&key)).cloned();
-        let mut have = present;
+        // Сколько из нужного уже даёт своя строка.
+        let mut own_amount = Decimal::ZERO;
         let mut adding = false;
         // Своя строка, которой не дали уйти: она в счёте, и Add её не заменит.
         let stuck = own.filter(|&n| wanted.is_zero() && self.blocked.contains_key(&lines[n].id));
         if let Some(n) = stuck {
             let line = &lines[n];
-            have += line.own_quantity().1;
+            own_amount = line.own_quantity().1;
             for mark in self.marks.iter().filter(|mark| mark.line.as_ref() == Some(&line.id)) {
                 plan.stays(mark, &format!("it cannot be removed: {}", self.blocked[&line.id]));
             }
@@ -1114,7 +1177,7 @@ impl Engine<'_> {
                 return Ok(());
             }
             let (field, now) = lines[n].own_quantity();
-            have += now;
+            own_amount = now;
             if now != wanted && claimed.insert((n, field.to_string())) {
                 self.change(plan, lines, n, short[0], field, json!(wanted.to_string()), false);
             }
@@ -1126,8 +1189,9 @@ impl Engine<'_> {
         } else if banned.is_none() {
             adding = short.iter().any(|&rule| marked(&self.marks, rule).is_none());
         }
-        let missing = demands.iter().filter(|demand| demand.amount > have);
+        let missing = demands.iter().filter(|demand| demand.amount > present(demand) + own_amount);
         let Some(loudest) = missing.max_by_key(|demand| (options(demand).1, std::cmp::Reverse(demand.rule))) else { return Ok(()) };
+        let have = present(loudest) + own_amount;
         let first = loudest.first.map(|n| &lines[n]);
         let blamed = if whole { first.map(|line| line.id.clone()) } else { Some(anchor.clone()) };
         let name = self.product(conn, &product).await?.0;
@@ -1189,7 +1253,7 @@ impl Engine<'_> {
             rule: rule.label.clone(),
             // Когда нужное добавит человек, свою строку правило уберёт, поэтому Add берёт и её количество.
             add: Some(json!({
-                "product_id": product, "pricebook_entry_id": offer.entry, "quantity": (loudest.amount - if stuck.is_some() { have } else { present }).to_string(),
+                "product_id": product, "pricebook_entry_id": offer.entry, "quantity": (loudest.amount - if stuck.is_some() { have } else { present(loudest) }).to_string(),
                 "parent": (!whole).then_some(&anchor), COMPONENT: component,
                 "group": first.filter(|_| whole).and_then(|line| line.group_id.as_ref()),
                 "term": offer.term, "start_date": offer.start_date, "end_date": offer.end_date,
@@ -1496,7 +1560,7 @@ impl Engine<'_> {
             .filter(|f| !f.read_only && !f.system && !PLACE_FIELDS.contains(&f.name.as_str()))
             .map(|f| f.name.as_str())
             .collect();
-        // Свежая цена той же модели — не правка строки, а другая модель — правка.
+        // Свежая цена той же модели и даты, которые дала группа, — не правка строки, а другая модель — правка.
         fields.extend(["product_id", "selling_model", "billing_period"]);
         let rows: Vec<(String, Value)> = sqlx::query_as(
             "WITH RECURSIVE tree AS (
@@ -1505,9 +1569,11 @@ impl Engine<'_> {
                  SELECT t.top, l.id FROM tree t JOIN crm.quote_line l ON l.parent_line_id = t.id AND NOT l.is_deleted)
              SELECT t.top::text, jsonb_agg(
                         (SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(to_jsonb(l)) e
-                          WHERE e.key = ANY ($2) AND NOT (l.parent_line_id IS NOT NULL AND e.key = ANY ($3)))
+                          WHERE e.key = ANY ($2) AND NOT (l.parent_line_id IS NOT NULL AND e.key = ANY ($3))
+                            AND NOT (g.start_date IS NOT NULL AND e.key = 'start_date')
+                            AND NOT (g.end_date IS NOT NULL AND e.key IN ('term', 'end_date')))
                         ORDER BY (l.id <> t.top), l.bundle_component_id, l.id)
-               FROM tree t JOIN crm.quote_line l ON l.id = t.id GROUP BY t.top",
+               FROM tree t JOIN crm.quote_line l ON l.id = t.id LEFT JOIN crm.quote_group g ON g.id = l.quote_group_id GROUP BY t.top",
         )
         .bind(ids)
         .bind(fields)
@@ -1655,6 +1721,8 @@ fn alike(made: &Value, now: &Value, usual: &[(String, String)]) -> bool {
         && made.iter().zip(now).all(|(made, now)| match (made.as_object(), now.as_object()) {
             (Some(made), Some(now)) => now.iter().all(|(field, value)| match made.get(field) {
                 Some(made) => made == value,
+                // Прежде их давала группа.
+                None if DATES.contains(&field.as_str()) => true,
                 None => empty(field, value),
             }),
             _ => made == now,
@@ -1695,8 +1763,8 @@ async fn position(conn: &mut PgConnection, bundle: &str, product: &str) -> Resul
     .await?)
 }
 
-/// Копия квоты помнит то же, что исходная: `lines` — Id прежних строк и новых.
-pub async fn carry(conn: &mut PgConnection, from: &str, to: &str, lines: &[(&str, &str)]) -> Result<(), ApiError> {
+/// Копия квоты помнит то же, что исходная: `lines` — Id прежних строк и новых, `groups` — то же о группах.
+pub async fn carry(conn: &mut PgConnection, from: &str, to: &str, lines: &[(&str, &str)], groups: &Map<String, Value>) -> Result<(), ApiError> {
     let known: Option<(Value, Option<String>)> = sqlx::query_as(
         "SELECT c.result, q.rule_error FROM crm.quote_configuration c JOIN crm.quote q ON q.id = c.quote_id WHERE c.quote_id = $1",
     )
@@ -1737,16 +1805,18 @@ pub async fn carry(conn: &mut PgConnection, from: &str, to: &str, lines: &[(&str
     }
     sqlx::query(
         "INSERT INTO crm.quote_rule_state (quote_id, rule_id, anchor, line_id, made)
-         SELECT $2, s.rule_id, coalesce(a.new, s.anchor), l.new, s.made
+         SELECT $2, s.rule_id, coalesce(a.new, p.place, s.anchor), l.new, s.made
            FROM crm.quote_rule_state s
+          CROSS JOIN LATERAL (SELECT crm.period_place($5::jsonb ->> substr(s.anchor, 2))) AS p (place)
            LEFT JOIN unnest($3::text[], $4::text[]) AS a (old, new) ON a.old = s.anchor
            LEFT JOIN unnest($3::text[], $4::text[]) AS l (old, new) ON l.old = s.line_id
-          WHERE s.quote_id = $1 AND (s.anchor = '' OR s.anchor LIKE ':%' OR a.new IS NOT NULL)",
+          WHERE s.quote_id = $1 AND (s.anchor = '' OR p.place IS NOT NULL OR a.new IS NOT NULL)",
     )
     .bind(from)
     .bind(to)
     .bind(old)
     .bind(new)
+    .bind(json!(groups))
     .execute(conn)
     .await?;
     Ok(())

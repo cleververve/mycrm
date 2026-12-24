@@ -148,13 +148,21 @@ export function draftError(draft: LineDraft, startShown = true, partShown = true
     if (draft.end < draft.start) return 'The last day is before the first';
   }
   const term = !dated && draft.termKind === 'periods' ? number(draft.term) : null;
-  if (term !== null && !(/^\d+$/.test(term) && Number(term) >= 1 && Number(term) <= 1200)) {
+  if (term !== null && !isTerm(term)) {
     return 'The number of periods must be a whole number from 1 to 1200';
   }
   const discount = number(draft.discount);
   if (discount !== null && !DECIMAL.test(discount)) return 'The discount must be a number, zero or greater, with at most two decimals';
   if (discount !== null && draft.discountKind === 'percent' && Number(discount) > 100) return 'The discount cannot be more than 100%';
   return null;
+}
+
+const isTerm = (term: string): boolean => /^\d+$/.test(term) && Number(term) >= 1 && Number(term) <= 1200;
+
+/** Строка, которой даты даёт группа: негодный срок, набранный до того, на экране не виден — на сервер он не уходит. */
+export function withoutBadTerm(draft: LineDraft, loaded: LineDraft | undefined): LineDraft {
+  const term = number(draft.term);
+  return draft.termKind === 'end' || term === null || isTerm(term) ? draft : { ...draft, term: loaded?.term ?? '' };
 }
 
 type Values = Record<string, unknown>;
@@ -221,11 +229,11 @@ const sameTerm = (a: LineDraft, b: LineDraft): boolean =>
 /**
  * Та ли это строка, которую добавляли: пустое число периодов сервер заменяет единицей, а даты компонента — датами бандла.
  */
-const sameLine = (added: LineDraft, saved: LineDraft): boolean =>
+const sameLine = (added: LineDraft, saved: LineDraft, starts: ReadonlyMap<string, string>): boolean =>
   added.entryId === saved.entryId &&
   added.groupKey === saved.groupKey &&
   (added.parentKey === null
-    ? saved.parentKey === null && equal(added.quantity, saved.quantity) && sameDates(added, saved)
+    ? saved.parentKey === null && equal(added.quantity, saved.quantity) && sameDates(added, saved, starts)
     : added.componentId === saved.componentId && equal(added.componentQuantity, saved.componentQuantity)) &&
   sameDiscount(added, saved) &&
   Object.entries(added.attributes).every(([code, value]) => sameAttribute(value, saved.attributes[code]));
@@ -237,9 +245,9 @@ const corrected = (draft: LineDraft, line: RecordData | undefined): LineDraft =>
   return { ...draft, quantity, componentQuantity, attributes, ...(draft.groupKey === null ? {} : { start, term, end, termKind }) };
 };
 
-const sameDates = (added: LineDraft, saved: LineDraft): boolean =>
-  // Дат не вводили, а у сохранённой они есть — значит, их дала группа.
-  (added.groupKey !== null && added.start === '' && saved.start !== '') ||
+const sameDates = (added: LineDraft, saved: LineDraft, starts: ReadonlyMap<string, string>): boolean =>
+  // Дат не вводили: их дала группа.
+  (added.groupKey !== null && added.start === '' && saved.start !== '' && starts.get(added.groupKey) === saved.start) ||
   sameTyped(added, saved);
 
 const sameTyped = (added: LineDraft, saved: LineDraft): boolean =>
@@ -256,11 +264,11 @@ export interface Rebased {
  * Правки пользователя поверх строк, которые за это время изменились на сервере: чужие изменения видны, своё не
  * потеряно. `uncertain` — прошлый Save мог дойти: такая же новая строка тогда своя, и второй раз её не добавляют.
  * Иначе это чужая строка, и нужны обе. `calculated` — строки последнего предпросмотра: сохранить могли не набранное, а то, что
- * поставило правило.
+ * поставило правило. `starts` — первые дни сохранённых групп.
  */
 export function rebase(
   drafts: readonly LineDraft[], loaded: readonly LineDraft[], fresh: readonly LineDraft[], uncertain: boolean,
-  calculated: ReadonlyMap<string, RecordData> = new Map(),
+  calculated: ReadonlyMap<string, RecordData> = new Map(), starts: ReadonlyMap<string, string> = new Map(),
 ): Rebased {
   const before = new Map(loaded.map((line) => [line.key, line]));
   const mine = new Map(drafts.map((line) => [line.key, line]));
@@ -294,7 +302,7 @@ export function rebase(
   const added = drafts.flatMap((draft) => {
     if (draft.id !== null) return [];
     const parentKey = draft.parentKey === null ? null : (found.get(draft.parentKey) ?? draft.parentKey);
-    const at = appeared.findIndex((line) => line.parentKey === parentKey && (sameLine(draft, line) || sameLine(corrected(draft, calculated.get(draft.key)), line)));
+    const at = appeared.findIndex((line) => line.parentKey === parentKey && (sameLine(draft, line, starts) || sameLine(corrected(draft, calculated.get(draft.key)), line, starts)));
     const [same] = at >= 0 ? appeared.splice(at, 1) : [];
     if (same) found.set(draft.key, same.key);
     const continues = draft.continues === null ? null : (found.get(draft.continues) ?? draft.continues);

@@ -175,7 +175,9 @@ BEGIN
         RAISE EXCEPTION 'the group ends before it starts' USING COLUMN = 'end_date', HINT = 'validation_failed';
     END IF;
     IF TG_OP = 'INSERT' THEN
-        IF (SELECT count(*) FROM crm.quote_group WHERE quote_id = NEW.quote_id AND NOT is_deleted) >= 100 THEN
+        -- Расчёт удаляет группы последними: сколько их уйдёт, он говорит заранее.
+        IF (SELECT count(*) FROM crm.quote_group WHERE quote_id = NEW.quote_id AND NOT is_deleted)
+           >= 100 + coalesce(nullif(current_setting('crm.leaving_groups', true), ''), '0')::integer THEN
             RAISE EXCEPTION 'a quote can have at most 100 groups' USING HINT = 'validation_failed';
         END IF;
         NEW.sort_order := coalesce(NEW.sort_order,
@@ -208,12 +210,20 @@ LANGUAGE sql STABLE AS $$
                     WHERE p.id = p_parent AND m.subscription_id IS NOT NULL AND NOT m.is_renewal)
 $$;
 
+-- Период группы: самая ранняя из групп квоты с теми же датами. Пусто — у группы нет дат. Сдвиг дат его не меняет.
+CREATE FUNCTION crm.period_place(p_group text) RETURNS text
+LANGUAGE sql STABLE AS $$
+    SELECT ':' || min(o.id::text) FROM crm.quote_group g
+      JOIN crm.quote_group o ON o.quote_id = g.quote_id AND NOT o.is_deleted AND o.start_date = g.start_date
+                            AND o.end_date IS NOT DISTINCT FROM g.end_date
+     WHERE g.id = p_group
+$$;
+
 -- Что складывают пороги правил: строки одного периода — групп с одинаковыми датами, а вне периодов — остальные строки квоты. «За 300 мест» — это не по 100
 -- мест три года подряд.
 CREATE FUNCTION crm.line_period(p_group text, p_quote text) RETURNS text
 LANGUAGE sql STABLE AS $$
-    SELECT coalesce((SELECT concat_ws(':', p_quote, start_date, coalesce(end_date::text, '')) FROM crm.quote_group
-                      WHERE id = p_group AND start_date IS NOT NULL), p_quote)
+    SELECT coalesce(crm.period_place(p_group), p_quote)
 $$;
 
 -- 0051 + группа и её даты.

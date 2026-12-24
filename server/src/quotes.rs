@@ -576,7 +576,6 @@ async fn calculate_lines(
 struct Discount {
     quote_id: String,
     group_id: Option<String>,
-    name: Option<String>,
     percent: Option<String>,
     amount: Option<String>,
     target: Option<String>,
@@ -586,11 +585,11 @@ struct Discount {
 /// Скидки квот: сначала групп, затем самой квоты — она делится по тому, что осталось.
 async fn discounts_of(conn: &mut PgConnection, quotes: &[String]) -> Result<Vec<Discount>, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT q.id::text AS quote_id, NULL::text AS group_id, NULL::text AS name, q.discount_percent::text AS percent,
+        "SELECT q.id::text AS quote_id, NULL::text AS group_id, q.discount_percent::text AS percent,
                 q.discount_amount::text AS amount, q.target_total::text AS target, q.discount_split IS NOT DISTINCT FROM 'Equally' AS equally
            FROM crm.quote q WHERE q.id = ANY ($1)
          UNION ALL
-         SELECT g.quote_id::text, g.id::text, g.name, g.discount_percent::text, g.discount_amount::text, g.target_total::text,
+         SELECT g.quote_id::text, g.id::text, g.discount_percent::text, g.discount_amount::text, g.target_total::text,
                 g.discount_split IS NOT DISTINCT FROM 'Equally'
            FROM crm.quote_group g WHERE g.quote_id = ANY ($1) AND NOT g.is_deleted
           ORDER BY quote_id, group_id NULLS LAST",
@@ -664,16 +663,12 @@ impl Discount {
         }
         let given = before - sum(prices)?;
         let error = wanted.filter(|wanted| *wanted != given).map(|wanted| {
-            let text = if wanted < Decimal::ZERO {
+            if wanted < Decimal::ZERO {
                 format!("The lines cost {before:.2} together, less than the target of {:.2}: a target only lowers prices.", before - wanted)
             } else if rooms.is_empty() {
                 format!("No line here takes a discount, so {wanted:.2} could not be given.")
             } else {
                 format!("Only {given:.2} of {wanted:.2} could be given: the lines are at their lowest prices.")
-            };
-            match &self.name {
-                Some(name) => format!("{name}: {text}"),
-                None => text,
             }
         });
         Ok(Some((given, error)))
@@ -1916,6 +1911,10 @@ async fn run_changes(
     // Группы — до строк: новым строкам нужен их Id.
     let mut group_ids = Vec::new();
     if !changes.groups.is_empty() {
+        sqlx::query("SELECT set_config('crm.leaving_groups', $1, true)")
+            .bind(changes.delete_groups.len().to_string())
+            .execute(&mut *tx)
+            .await?;
         let mut entries = Vec::with_capacity(changes.groups.len());
         for entry in &changes.groups {
             let mut body = entry.body.clone();
@@ -1970,10 +1969,11 @@ async fn run_changes(
     }
     run.held_rules -= 1;
     rule(&mut tx, &mut run).await?;
-    // Скидка — раньше статуса: со статусом «отправлена» цены уже заморожены.
-    let (cut, rest): (Map<String, Value>, Map<String, Value>) =
-        header.clone().into_iter().partition(|(name, _)| header.contains_key("status") && DISCOUNT_FIELDS.contains(&name.as_str()));
-    for header in [cut, rest].into_iter().filter(|header| !header.is_empty()) {
+    // Скидка — раньше статуса «отправлена»: с ним цены уже заморожены. Возврат в черновик их, наоборот, открывает.
+    let sending = header.get("status").is_some_and(|status| status != "Draft") && DISCOUNT_FIELDS.iter().any(|f| header.contains_key(*f));
+    let (status, rest): (Map<String, Value>, Map<String, Value>) =
+        header.clone().into_iter().partition(|(name, _)| sending && name == "status");
+    for header in [rest, status].into_iter().filter(|header| !header.is_empty()) {
         let header = Entry { id: Some(id.to_string()), body: Value::Object(header) };
         let results = batch::save(&mut tx, &mut run, &quote, &options, &[header]).await?;
         first_error(results).map_err(|(_, error)| error)?;
@@ -2318,7 +2318,7 @@ pub async fn copy(
         run.held_rules += 1;
         let made_lines = bundles::save_tree(&mut tx, &mut run, &line, &options, nodes).await.map_err(|(_, error)| error)?;
         let lines: Vec<(&str, &str)> = origins.iter().map(String::as_str).zip(made_lines.iter().map(String::as_str)).collect();
-        configurator::carry(&mut tx, &id, &made, &lines).await?;
+        configurator::carry(&mut tx, &id, &made, &lines, &groups).await?;
         copies = lines.iter().map(|(old, new)| (old.to_string(), json!(new))).collect();
         sqlx::query("SELECT crm.carry_sources($1)").bind(Value::Object(copies.clone())).execute(&mut *tx).await?;
     }
