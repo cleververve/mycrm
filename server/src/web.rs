@@ -5,14 +5,14 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::connect_info::Connected;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Request};
 use axum::http::header::{
     ACCEPT_ENCODING, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, VARY, X_CONTENT_TYPE_OPTIONS,
@@ -20,16 +20,20 @@ use axum::http::header::{
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::serve::{IncomingStream, Listener};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::server::TlsStream;
+use tower::ServiceExt;
 
 // ---------------------------------------------------------------------------
 // Собранный клиент
@@ -129,17 +133,28 @@ pub fn with_client(api: Router, client: Client) -> Router {
 // HTTPS
 // ---------------------------------------------------------------------------
 
-/// Сколько ждать рукопожатия и сколько их идёт сразу: молчащие соединения не должны занять вход.
+/// Сколько ждать рукопожатия и сколько — следующего запроса: без срока копились бы соединения уснувших ноутбуков.
 const HANDSHAKE: Duration = Duration::from_secs(10);
-const HANDSHAKES: usize = 256;
+const SILENCE: Duration = Duration::from_secs(75);
+/// Соединений сразу — всего и с одного адреса: один компьютер не должен занять вход остальным. Всего — меньше, чем дескрипторов
+/// у процесса (обычно 1024): они нужны и базе, и порту 8080. Браузер открывает до шести.
+const CONNECTIONS: usize = 512;
+const PER_ADDRESS: usize = 64;
+
+/// Запрос пришёл по HTTPS: cookie сессии получает признак `Secure`.
+#[derive(Clone, Copy)]
+pub struct Encrypted;
 
 /// Порт HTTPS. Обычный HTTP на нём получает перевод на `https://`: старая закладка продолжает работать.
-pub struct Tls {
-    ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+pub struct Https {
+    listener: TcpListener,
+    tls: TlsAcceptor,
     address: SocketAddr,
+    /// Сколько соединение может молчать между запросами.
+    pub silence: Duration,
 }
 
-impl Tls {
+impl Https {
     /// `cert` — сертификат сервера и цепочка, `key` — его ключ; PEM.
     pub async fn bind(address: &str, cert: &Path, key: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let named = |path: &Path, e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
@@ -152,50 +167,97 @@ impl Tls {
             .map_err(|e| named(cert, &e))?;
         let listener = TcpListener::bind(address).await.map_err(|e| format!("{address}: {e}"))?;
         let address = listener.local_addr()?;
-        let (send, ready) = mpsc::channel(64);
-        tokio::spawn(accept(listener, TlsAcceptor::from(Arc::new(config)), send));
-        Ok(Self { ready, address })
+        Ok(Self { listener, tls: TlsAcceptor::from(Arc::new(config)), address, silence: SILENCE })
     }
 
     pub fn address(&self) -> SocketAddr {
         self.address
     }
+
+    /// Работает до `stop`; начатые запросы заканчивает.
+    pub async fn serve(self, app: Router, stop: impl Future<Output = ()>) {
+        let Self { listener, tls, silence, .. } = self;
+        let open = Arc::new(Mutex::new(HashMap::new()));
+        let (stopping, stopped) = watch::channel(false);
+        let mut stop = pin!(stop);
+        loop {
+            let (stream, from) = tokio::select! {
+                () = &mut stop => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        // Обычно кончились дескрипторы: подождать, пока закроются другие соединения.
+                        tracing::warn!(error = %e, "accept failed");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                },
+            };
+            // Лишнее закрывается сразу: очередь из них задержала бы остальных.
+            let Some(seat) = Seat::take(&open, from.ip()) else { continue };
+            let (tls, app, mut stopped) = (tls.clone(), app.clone(), stopped.clone());
+            tokio::spawn(async move {
+                let _seat = seat;
+                let shaken = tokio::select! {
+                    shaken = tokio::time::timeout(HANDSHAKE, shake(stream, &tls)) => shaken,
+                    _ = stopped.wait_for(|stopped| *stopped) => return,
+                };
+                let Ok(Ok(Some(stream))) = shaken else { return };
+                let service = service_fn(move |mut request: axum::http::Request<Incoming>| {
+                    request.extensions_mut().insert(ConnectInfo(from));
+                    request.extensions_mut().insert(Encrypted);
+                    app.clone().oneshot(request.map(Body::new))
+                });
+                let mut connection = pin!(http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(silence).serve_connection(TokioIo::new(stream), service));
+                tokio::select! {
+                    _ = connection.as_mut() => return,
+                    _ = stopped.wait_for(|stopped| *stopped) => {}
+                }
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            });
+        }
+        drop((listener, stopped));
+        stopping.send_replace(true);
+        stopping.closed().await;
+    }
 }
 
-async fn accept(listener: TcpListener, tls: TlsAcceptor, ready: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>) {
-    let turns = Arc::new(Semaphore::new(HANDSHAKES));
-    loop {
-        let turn = turns.clone().acquire_owned().await.expect("the semaphore is never closed");
-        let (stream, from) = tokio::select! {
-            () = ready.closed() => return,
-            accepted = listener.accept() => match accepted {
-                Ok(accepted) => accepted,
-                Err(e) => {
-                    // Обычно кончились дескрипторы: подождать, пока закроются другие соединения.
-                    tracing::warn!(error = %e, "accept failed");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                }
-            },
-        };
-        let (tls, ready) = (tls.clone(), ready.clone());
-        tokio::spawn(async move {
-            let shaken = tokio::time::timeout(HANDSHAKE, async {
-                let mut first = [0];
-                // 22 — рукопожатие TLS; с другого байта начинается обычный HTTP.
-                if stream.peek(&mut first).await? == 1 && first != [22] {
-                    redirect(stream).await?;
-                    return Ok(None);
-                }
-                tls.accept(stream).await.map(Some)
-            });
-            let shaken: Result<io::Result<Option<_>>, _> = shaken.await;
-            drop(turn);
-            if let Ok(Ok(Some(stream))) = shaken {
-                let _ = ready.send((stream, from)).await;
-            }
-        });
+/// Место соединения в общем счёте; освобождается вместе с соединением.
+struct Seat(Arc<Mutex<HashMap<IpAddr, usize>>>, IpAddr);
+
+impl Seat {
+    fn take(open: &Arc<Mutex<HashMap<IpAddr, usize>>>, from: IpAddr) -> Option<Self> {
+        let mut taken = open.lock().unwrap();
+        if taken.values().sum::<usize>() >= CONNECTIONS || taken.get(&from).is_some_and(|n| *n >= PER_ADDRESS) {
+            return None;
+        }
+        *taken.entry(from).or_insert(0) += 1;
+        Some(Self(open.clone(), from))
     }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut taken = self.0.lock().unwrap();
+        if let Some(n) = taken.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                taken.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Рукопожатие; `None` — пришёл обычный HTTP, и ему уже отвечено.
+async fn shake(stream: TcpStream, tls: &TlsAcceptor) -> io::Result<Option<TlsStream<TcpStream>>> {
+    let mut first = [0];
+    // 22 — рукопожатие TLS; с другого байта начинается обычный HTTP.
+    if stream.peek(&mut first).await? == 1 && first != [22] {
+        redirect(stream).await?;
+        return Ok(None);
+    }
+    tls.accept(stream).await.map(Some)
 }
 
 /// Отвечает на обычный HTTP переводом на `https://` того же адреса.
@@ -217,43 +279,4 @@ async fn redirect(mut stream: TcpStream) -> io::Result<()> {
     };
     stream.write_all(answer.as_bytes()).await?;
     stream.shutdown().await
-}
-
-impl Listener for Tls {
-    type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.ready.recv().await {
-            Some(ready) => ready,
-            None => std::future::pending().await,
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        Ok(self.address)
-    }
-}
-
-/// Кто на другом конце соединения HTTPS.
-#[derive(Clone)]
-pub struct Peer(SocketAddr);
-
-impl Connected<IncomingStream<'_, Tls>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, Tls>) -> Self {
-        Self(*stream.remote_addr())
-    }
-}
-
-/// Запрос пришёл по HTTPS: cookie сессии получает признак `Secure`.
-#[derive(Clone, Copy)]
-pub struct Encrypted;
-
-/// Отмечает запросы порта HTTPS; адрес отправителя — там же, где у обычного порта.
-pub async fn over_https(mut request: Request, next: Next) -> Response {
-    if let Some(ConnectInfo(Peer(address))) = request.extensions_mut().remove() {
-        request.extensions_mut().insert(ConnectInfo(address));
-    }
-    request.extensions_mut().insert(Encrypted);
-    next.run(request).await
 }

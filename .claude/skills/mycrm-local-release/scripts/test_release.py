@@ -307,10 +307,8 @@ class ReleaseTest(unittest.TestCase):
         pid, copies = self.listening(), self.backups()
         (self.tree / 'notes').write_text('x')
         self.commit(self.tree, OLD)
-        (self.fake / 'npm-build').unlink()
         self.assertIn('CRM не перезапускалась', self.release('deploy', 'mc-1', code=0))
         self.assertEqual((self.listening(), self.backups()), (pid, copies))
-        self.assertFalse((self.fake / 'npm-build').exists())
         self.assertEqual(self.head(), self.git(self.tree, 'rev-parse', 'HEAD'))
 
     def test_installs_the_dependencies_of_the_client(self):
@@ -325,7 +323,8 @@ class ReleaseTest(unittest.TestCase):
         self.release('deploy', 'mc-1', code=2)
         (self.dir / 'bin/npm').write_text(npm)
         self.release('deploy', code=0)
-        self.assertTrue((self.fake / 'npm').exists())
+        # Сначала зависимости, потом сборка: без новых она бы не прошла.
+        self.assertLess((self.fake / 'npm').stat().st_ctime, (self.fake / 'npm-build').stat().st_ctime)
         (self.fake / 'npm').unlink()
         (self.dir / 'state/release-npm').touch()
         self.assertIn('перезапуск не нужен', self.release('deploy', code=0))
@@ -348,6 +347,9 @@ class ReleaseTest(unittest.TestCase):
         built = (self.fake / 'npm-build').read_text()
         self.assertRegex(built, rf'^{self.tree}/web run build -- --outDir {self.dir}/state/release-web-\S+ --emptyOutDir\n$')
         self.assertEqual(list((self.dir / 'state').glob('release-web-*')), [])
+
+    def settings(self, text):
+        (self.dir / 'server.env').write_text(f'CRM_FAKE_DIR={self.fake}\n{text}')
 
     def page(self):
         with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/') as r:
@@ -382,6 +384,35 @@ class ReleaseTest(unittest.TestCase):
         self.release('deploy', 'mc-1', code=2)
         self.assertEqual(self.page(), '{}three')
         self.assertEqual(os.path.realpath(self.dir / 'state/web/current'), now)
+        # Исправили только сервер: страница main всё равно новая, а не та, с которой вернулась прежняя сборка.
+        self.commit(self.tree, OLD)
+        self.release('deploy', 'mc-1', code=0)
+        self.assertEqual(self.page(), '{}four')
+
+    def test_the_page_follows_the_build_that_recovered(self):
+        (self.tree / 'web/page').write_text('new')
+        self.commit(self.tree, OLD + [(62, 'die-once')])
+        self.release('deploy', 'mc-1', code=2)
+        self.assertEqual(self.page(), '{}new')
+        self.assertEqual((self.dir / 'state/web/current/index.html').read_text(), '{}new')
+
+    def test_a_new_certificate_restarts_the_server(self):
+        for name in ('crt', 'key'):
+            (self.dir / name).write_text('x')
+        self.settings(f'CRM_HTTPS=0.0.0.0:1\nCRM_HTTPS_CERT={self.dir}/crt\nCRM_HTTPS_KEY="{self.dir}/key"\nCRM_FONTS=/fonts\n')
+        self.release('deploy', 'mc-1', code=0)
+        pid = self.listening()
+        self.assertIn('перезапуск не нужен', self.release('deploy', code=0))
+        time.sleep(1)
+        (self.dir / 'key').write_text('y')
+        self.release('deploy', code=0)
+        self.assertNotEqual(self.listening(), pid)
+        # Убрана настройка — больше не действует.
+        self.settings('CRM_COOKIE_SECURE=false\n')
+        self.release('deploy', code=0)
+        env = Path(f'/proc/{self.listening()}/environ').read_text()
+        self.assertNotIn('CRM_FONTS', env)
+        self.assertNotIn('CRM_HTTPS', env)
 
     def test_a_build_without_a_page_is_refused(self):
         (self.tree / 'web/page').write_text('x')
@@ -399,7 +430,7 @@ class ReleaseTest(unittest.TestCase):
             busy.bind(('127.0.0.1', 0))
             busy.listen()
             port = busy.getsockname()[1]
-            (self.dir / 'server.env').write_text(f'# настройки\nDATABASE_URL=postgres://other\nCRM_MIGRATE=false\nCRM_HTTPS=0.0.0.0:{port}\nCRM_HTTPS_CERT=/nowhere\n')
+            self.settings(f'# настройки\nDATABASE_URL=postgres://other\nCRM_MIGRATE=false\nCRM_HTTPS=0.0.0.0:{port}\nCRM_HTTPS_CERT=/nowhere\n')
             head = self.head()
             # Порт HTTPS занят — узнать об этом надо до остановки CRM.
             self.assertIn('его надо освободить', self.release('check', 'mc-1', code=0))

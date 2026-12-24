@@ -71,7 +71,8 @@ docker exec <c> psql -qU mycrm -c 'DROP DATABASE copy'
    `SELECT table_schema||'.'||table_name||' '||(xpath('/row/c/text()', query_to_xml(format('select count(*) c from %I.%I',
    table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_type = 'BASE TABLE'
    AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1`.
-5. `DATABASE_URL` взять из `/proc/<pid>/environ` прежнего сервера (не печатая), `CRM_COOKIE_SECURE=false`, `CRM_MIGRATE=true` (без неё сборка с новой миграцией откажется); `kill <pid>`,
+5. Страница: `npm run build -- --outDir ~/.local/state/mycrm/web/<имя>` в `web/` и `ln -sfn <имя> ~/.local/state/mycrm/web/current`.
+   `DATABASE_URL` взять из `/proc/<pid>/environ` прежнего сервера (не печатая), `CRM_COOKIE_SECURE=false`, `CRM_MIGRATE=true` (без неё сборка с новой миграцией откажется); `kill <pid>`,
    дождаться выхода, добавить переменные `CRM_*` из `server.env`, из `server/`: `setsid nohup ./target/debug/mycrm-server >> ~/.local/state/mycrm/server.log 2>&1 < /dev/null &`.
 6. Проверить: `/api/me` отвечает 401 на 8080 и по `https://127.0.0.1:5173` (`curl -k`), новая версия в списке `select version from _sqlx_migrations where version >= 60 order by 1` (не `max(version)`), хвост журнала, число строк.
 7. Записать в память (`mycrm-task-registry`): ветка слита, отправлена ли на GitHub, версия миграций, путь копии.

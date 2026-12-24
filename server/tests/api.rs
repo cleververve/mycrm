@@ -24302,7 +24302,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
 async fn a_session_over_https_stays_there(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
     let plain = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into() });
-    let https = plain.clone().layer(axum::middleware::from_fn(mycrm_server::web::over_https));
+    let https = plain.clone().layer(axum::Extension(mycrm_server::web::Encrypted));
     for (app, secure) in [(plain, false), (https, true)] {
         let body = json!({ "username": "dana", "password": "correct horse" });
         for (path, body) in [("/api/auth/login", Some(body)), ("/api/auth/logout", None)] {

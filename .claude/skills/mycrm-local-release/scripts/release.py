@@ -178,7 +178,7 @@ class Release:
         self.npm_due = self.state / 'release-npm'
         self.log = self.state / 'server.log'
         self.db = self.new = self.title = self.pid = self.pidfd = self.backup = None
-        self.pages = self.state / 'web'  # собранные клиенты: папка названа по содержимому, `current` — у работающей CRM
+        self.pages = self.state.resolve() / 'web'  # собранные клиенты: папка названа по содержимому, `current` — у работающей CRM
         self.next = None  # окружение новой сборки; прежняя возвращается со своим
         self.kept_versions = None  # миграции базы, с которыми работала прежняя сборка
         self.started = False  # начались ли изменения
@@ -273,22 +273,28 @@ class Release:
         return {**env, 'CRM_HTTPS': '127.0.0.1:0'} if 'CRM_HTTPS' in env else env
 
     def settings(self):
-        """Настройки сервера из файла служб (docs/autostart.md): новая сборка получает их, даже если прежняя запущена без них."""
+        """Окружение новой сборки: переменные `CRM_*` — из файла служб (docs/autostart.md), и убранная из него больше не действует."""
         path = Path(self.args.settings).expanduser()
-        lines = path.read_text().splitlines() if path.exists() else []
-        given = dict(line.split('=', 1) for line in lines if '=' in line and not line.startswith('#'))
-        return {k: v for k, v in given.items() if k.startswith('CRM_') and k not in ('CRM_MIGRATE', 'CRM_WEB')}
+        if not path.exists():
+            return dict(self.env)
+        given = dict(line.split('=', 1) for line in path.read_text().splitlines() if '=' in line and not line.startswith('#'))
+        return {**{k: v for k, v in self.env.items() if not k.startswith('CRM_') or k == 'CRM_BIND'},
+                **{k: v.strip('"\'') for k, v in given.items() if k.startswith('CRM_') and k != 'CRM_MIGRATE'}}
+
+    def certificate_changed(self):
+        """Сервер читает сертификат при запуске: перевыпущенный начнёт действовать только после перезапуска."""
+        ticks = int(Path(f'/proc/{self.pid}/stat').read_text().rsplit(')', 1)[1].split()[19])
+        started = time.time() - float(Path('/proc/uptime').read_text().split()[0]) + ticks / os.sysconf('SC_CLK_TCK')
+        files = [Path(self.next[name]) for name in ('CRM_HTTPS_CERT', 'CRM_HTTPS_KEY') if 'CRM_HTTPS' in self.next and name in self.next]
+        return any(path.exists() and path.stat().st_ctime > started for path in files)
 
     def https_port(self):
         return int(self.next['CRM_HTTPS'].rsplit(':', 1)[1]) if 'CRM_HTTPS' in self.next else None
 
     # --- Сборка и проба --------------------------------------------------------
 
-    def build_client(self, tree, sha):
-        """Страница новой сборки: папка в `self.pages`. Клиент не менялся — прежняя."""
-        served = self.env.get('CRM_WEB')
-        if served and Path(served).is_dir() and sha != self.main and not git(self.repo, 'diff', '--name-only', self.main, sha, '--', 'web'):
-            return served
+    def build_client(self, tree):
+        """Страница новой сборки: папка в `self.pages`, названная по содержимому. Собирается всегда: CRM могла остаться на прежней."""
         web = tree / 'web'
         if not (web / 'node_modules').is_dir():
             raise Refused(f'{web}: зависимости клиента не установлены (npm ci)')
@@ -635,7 +641,9 @@ class Release:
                 self.new.wait(self.args.wait)
             else:
                 say('База уже изменена миграцией: новый сервер не остановлен, ждём его ответа')
-                return answers(port, self.new, seconds)
+                if answers(port, self.new, seconds):
+                    self.keep_page()
+                return
         if listener(port) is not None or self.kept_versions is None:
             return None
         if self.db.versions() == self.kept_versions:
@@ -645,6 +653,8 @@ class Release:
             self.start(self.binary, 'новая сборка')
         if answers(port, self.new, seconds):
             self.kept_env.unlink(missing_ok=True)
+            if self.title == 'новая сборка':
+                self.keep_page()
 
     def report(self):
         """Что сейчас с CRM — по порту и процессам, а не по тому, что скрипт собирался сделать."""
@@ -656,6 +666,8 @@ class Release:
             crm = f'работает прежний сервер, pid {pid}'
         elif self.new and pid == self.new.pid:
             crm = f'работает {self.title}, pid {pid}'
+            if self.title == 'прежняя сборка' and 'CRM_WEB' not in self.env:
+                say('Прежняя сборка страницу не отдаёт: если Vite был остановлен, запустить его снова')
         else:
             crm = f'на порту {self.args.port} pid {pid}' + (', не из этой выкатки' if self.db else '')
         if self.aside:
@@ -685,16 +697,18 @@ class Release:
         built = self.build(tree)
         if git(tree, 'rev-parse', 'HEAD') != sha or git(tree, 'status', '--porcelain'):
             raise Refused(f'{tree} изменили во время сборки: собрано не то, что выкатывается')
-        self.next = {**self.env, **self.settings()}
-        self.next['CRM_WEB'] = self.build_client(tree, sha)
-        same = self.next == self.env
+        self.next = self.settings()
+        self.check_https()
+        if self.args.command == 'deploy' and sha == self.main and self.npm_due.exists():
+            self.started = True
+            self.client()
+        self.next['CRM_WEB'] = self.build_client(tree)
+        same = self.next == self.env and not (self.pid and self.certificate_changed())
         if same and sha == self.main and self.pid and digest(built) == digest(f'/proc/{self.pid}/exe'):
             if self.args.command == 'deploy':
-                self.started = True
-                self.client()
+                self.keep_page()
             return say('CRM уже работает на этой сборке: перезапуск не нужен')
         expected = self.trial(built)
-        self.check_https()
         if self.args.command == 'check':
             return say('Проба прошла. CRM и main не менялись')
         self.unchanged(self.main)
@@ -709,7 +723,8 @@ class Release:
             self.build(self.repo)
         self.unchanged(sha)
         if same and self.pid and digest(self.binary) == digest(f'/proc/{self.pid}/exe'):
-            return say(f'Сервер в {sha[:7]} не изменился: CRM не перезапускалась')
+            self.keep_page()
+            return say(f'Сервер и страница в {sha[:7]} не изменились: CRM не перезапускалась')
         self.restart(*expected)
         ahead = subprocess.run(['git', '-C', self.repo, 'rev-list', '--count', 'origin/main..main'], capture_output=True, text=True).stdout.strip()
         say(f'Готово. На GitHub не отправлено коммитов: {ahead or "неизвестно"}. Записать в память: {sha[:7]}, копия {self.backup}')

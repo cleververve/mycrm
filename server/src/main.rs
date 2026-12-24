@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use mycrm_server::triggers::TIME_LIMIT;
-use mycrm_server::web::{Client, Peer, Tls, over_https, with_client};
+use mycrm_server::web::{Client, Https, with_client};
 use mycrm_server::{AppState, MIGRATOR, app, auth, print};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -156,7 +156,7 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let https = match env::var("CRM_HTTPS") {
         Ok(address) => {
             let file = |name: &str| env::var_os(name).map(PathBuf::from).ok_or(format!("CRM_HTTPS needs {name}"));
-            Some(Tls::bind(&address, &file("CRM_HTTPS_CERT")?, &file("CRM_HTTPS_KEY")?).await.map_err(|e| format!("CRM_HTTPS: {e}"))?)
+            Some(Https::bind(&address, &file("CRM_HTTPS_CERT")?, &file("CRM_HTTPS_KEY")?).await.map_err(|e| format!("CRM_HTTPS: {e}"))?)
         }
         Err(_) => None,
     };
@@ -175,10 +175,8 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let plain = axum::serve(listener, app.clone().into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop());
     let Some(https) = https else { return Ok(plain.await?) };
     tracing::info!("listening on https://{}", https.address());
-    let app = app.layer(axum::middleware::from_fn(over_https));
-    let secure = axum::serve(https, app.into_make_service_with_connect_info::<Peer>()).with_graceful_shutdown(stop());
-    tokio::try_join!(plain.into_future(), secure.into_future())?;
-    Ok(())
+    let (plain, ()) = tokio::join!(plain.into_future(), https.serve(app, stop()));
+    Ok(plain?)
 }
 
 /// Пароль с терминала (дважды, без показа на экране) либо первой строкой stdin.
