@@ -130,9 +130,10 @@ export const DECIMAL = /^(\d+(\.\d{0,2})?|\.\d{1,2})$/;
 
 /**
  * Что не так с набранным: такую строку серверу не посылают. `null` — всё в порядке. `startShown` — открыт ли
- * пользователю первый день, `partShown` — количество компонента: чего он не видит, того с него и не спрашивают.
+ * пользователю первый день, `partShown` — количество компонента: чего он не видит, того с него и не спрашивают. `dated` — даты
+ * строке даёт её группа.
  */
-export function draftError(draft: LineDraft, startShown = true, partShown = true): string | null {
+export function draftError(draft: LineDraft, startShown = true, partShown = true, dated = false): string | null {
   const quantity = number(draft.parentKey === null ? draft.quantity : draft.componentQuantity);
   // Новому компоненту количество поставит состав бандла.
   const optional = draft.parentKey !== null && (draft.id === null || !partShown);
@@ -142,11 +143,11 @@ export function draftError(draft: LineDraft, startShown = true, partShown = true
       ? 'The quantity must be a number, zero to cancel, with at most two decimals'
       : 'The quantity must be a number greater than zero with at most two decimals';
   }
-  if (!draft.amendment && draft.termKind === 'end') {
+  if (!draft.amendment && !dated && draft.termKind === 'end') {
     if (draft.end === '' || (startShown && draft.start === '')) return 'Enter the first and the last day';
     if (draft.end < draft.start) return 'The last day is before the first';
   }
-  const term = draft.termKind === 'periods' ? number(draft.term) : null;
+  const term = !dated && draft.termKind === 'periods' ? number(draft.term) : null;
   if (term !== null && !(/^\d+$/.test(term) && Number(term) >= 1 && Number(term) <= 1200)) {
     return 'The number of periods must be a whole number from 1 to 1200';
   }
@@ -229,13 +230,19 @@ const sameLine = (added: LineDraft, saved: LineDraft): boolean =>
   sameDiscount(added, saved) &&
   Object.entries(added.attributes).every(([code, value]) => sameAttribute(value, saved.attributes[code]));
 
-/** Строка с тем, что посчитал сервер, вместо набранного. */
-const corrected = (draft: LineDraft, line: RecordData | undefined): LineDraft =>
-  line
-    ? { ...draft, quantity: text(line.quantity), componentQuantity: text(line.component_quantity), attributes: attributeDraft(line.attributes) }
-    : draft;
+/** Строка с тем, что посчитал сервер, вместо набранного: количество, атрибуты и даты, которые дала группа. */
+const corrected = (draft: LineDraft, line: RecordData | undefined): LineDraft => {
+  if (!line) return draft;
+  const { quantity, componentQuantity, attributes, start, term, end, termKind } = lineDraft(line, {});
+  return { ...draft, quantity, componentQuantity, attributes, ...(draft.groupKey === null ? {} : { start, term, end, termKind }) };
+};
 
 const sameDates = (added: LineDraft, saved: LineDraft): boolean =>
+  // Дат не вводили, а у сохранённой они есть — значит, их дала группа.
+  (added.groupKey !== null && added.start === '' && saved.start !== '') ||
+  sameTyped(added, saved);
+
+const sameTyped = (added: LineDraft, saved: LineDraft): boolean =>
   added.start === saved.start &&
   (sameTerm(added, saved) || (added.termKind === 'periods' && number(added.term) === null && equal(saved.term, '1')));
 

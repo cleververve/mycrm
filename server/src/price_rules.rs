@@ -81,6 +81,8 @@ pub struct Active {
     pub line_fields: Vec<String>,
     /// То же у шапки.
     pub quote_fields: Vec<String>,
+    /// То же у группы строк.
+    pub group_fields: Vec<String>,
 }
 
 /// Прочитанные правила и отпечаток того, какими они тогда были.
@@ -128,7 +130,7 @@ pub async fn active(conn: &mut PgConnection, run: &mut Run) -> Result<Arc<Active
                                       ARRAY(SELECT used_column FROM named ORDER BY used_rel::oid, used_column)) b
                JOIN pg_class c ON c.oid = b.used_rel
                JOIN pg_attribute a ON a.attrelid = b.used_rel AND a.attname = b.used_column AND NOT a.attisdropped
-              WHERE c.relname IN ('quote', 'quote_line')
+              WHERE c.relname IN ('quote', 'quote_line', 'quote_group')
                 -- Отметки о правке меняются при каждом сохранении.
                 AND b.used_column NOT IN ('last_modified_date', 'last_modified_by_id', 'system_modstamp')
               ORDER BY 1, 2",
@@ -137,7 +139,11 @@ pub async fn active(conn: &mut PgConnection, run: &mut Run) -> Result<Arc<Active
         .fetch_all(conn)
         .await?;
         for (object, field) in fields {
-            if object == LINE_OBJECT { active.line_fields.push(field) } else { active.quote_fields.push(field) }
+            match object.as_str() {
+                LINE_OBJECT => active.line_fields.push(field),
+                "quote" => active.quote_fields.push(field),
+                _ => active.group_fields.push(field),
+            }
         }
     }
     let active = Arc::new(active);

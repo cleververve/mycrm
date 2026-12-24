@@ -193,6 +193,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       groups: groups.filter((g) => isGroupEdited(g, loaded.groups)).map((g) => ({ key: g.key, id: g.id, values: groupChanges(g, loaded.groups.find((l) => l.key === g.key)) })),
       removedGroups: loaded.groups.filter((l) => !groups.some((g) => g.key === l.key)).map((l) => l.key),
     });
+  /** Даты строке даёт её группа. */
+  const isDated = (draft: LineDraft) => !draft.amendment && draft.groupKey !== null && Boolean(groups.find((g) => g.key === draft.groupKey)?.start);
   const request = useMemo(() => requestFor(drafts), [drafts, groups, cut, loaded, reprice]);
   const dirty = request !== null;
   const wrongCut = Object.keys(cutChanges(cut, loaded.cut)).length > 0 ? cutError(cut) : null;
@@ -201,7 +203,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     .map((group) => ({ key: group.key, message: groupError(group) })).find((g) => g.message !== null);
   const wrong = drafts
     .filter((draft) => isEdited(draft, loaded.drafts))
-    .map((draft) => ({ key: draft.key, message: draftError(draft, readable('start_date'), readable('component_quantity')) })).find((d) => d.message !== null);
+    .map((draft) => ({ key: draft.key, message: draftError(draft, readable('start_date'), readable('component_quantity'), isDated(draft)) })).find((d) => d.message !== null);
   // Негодную строку не посылаем: сервер отказал бы всей квоте словами базы.
   const requestText = wrong || wrongGroup || wrongCut !== null ? 'null' : JSON.stringify(request);
   const settled = useDebounced(requestText, 300);
@@ -335,7 +337,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const continueGroup = (group: GroupDraft) => {
     setStatus('');
     const next = continued(group, drafts, nextKey, (key) => calculated.get(key), (draft) => {
-      if (calculated.get(draft.key)?.selling_model !== 'One-time') return false;
+      // Разовое второй раз не продают, а бессрочное идёт и дальше само.
+      if (calculated.get(draft.key)?.selling_model === 'Term') return false;
       return draft.parentKey === null || offerOf(draft.parentKey)?.components.find((c) => c.id === draft.componentId)?.is_required !== true;
     });
     nextFocus.current = `group-${next.group.key}-name`;
@@ -419,6 +422,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           const alive = new Set(grouped.groups.map((group) => group.key));
           /** Группа строки теперь: своя новая могла и сохраниться, чужую могли удалить. */
           const regroup = (line: LineDraft): LineDraft => {
+            // Группу, которой пользователь не касался, скажет сервер.
+            if (loaded.drafts.some((l) => l.key === line.key && l.groupKey === line.groupKey)) return line;
             const groupKey = line.groupKey === null ? null : (grouped.saved.get(line.groupKey) ?? line.groupKey);
             return { ...line, groupKey: groupKey !== null && alive.has(groupKey) ? groupKey : null };
           };
@@ -511,9 +516,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     </tr>
   );
 
-  /** Почему скидка вышла не вся; о группах уже сказано у них. */
-  const groupTroubles = new Set((answer.groups ?? []).map((group) => group.discount_error));
-  const cutTroubles = String(answer.quote?.discount_error ?? '').split('\n').filter((trouble) => trouble !== '' && !groupTroubles.has(trouble));
+  /** Почему скидка вышла не вся. */
+  const cutTroubles = String(answer.quote?.discount_error ?? '').split('\n').filter(Boolean);
 
   /** Сколько дала скидка: «−100.00». */
   const given = (record: RecordData | null | undefined) => (Number(record?.discount_given ?? 0) > 0 ? `−${money(record?.discount_given)}` : '');
@@ -698,8 +702,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               const bundle = parent && calculated.get(parent.key);
               const component = parent && offerOf(parent.key)?.components.find((c) => c.id === draft.componentId);
               // Даты компонента той же модели продажи — от бандла, строки периода — от него самого.
-              const dated = !draft.amendment && draft.groupKey !== null && Boolean(groups.find((g) => g.key === draft.groupKey)?.start);
-              const follows = dated || (parent !== undefined && (line === undefined || line.selling_model === bundle?.selling_model));
+              const follows = isDated(draft) || (parent !== undefined && (line === undefined || line.selling_model === bundle?.selling_model));
               const offer = offerOf(draft.key);
               let level = 0;
               for (let up = parent; up; up = up.parentKey === null ? undefined : byKey.get(up.parentKey)) level += 1;

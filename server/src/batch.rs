@@ -977,13 +977,14 @@ impl Attempt<'_, '_> {
         let mut moved = Vec::new();
         let mut regrouped: Vec<String> = Vec::new();
         if group {
-            regrouped.extend(saved.iter().filter_map(|(item, id)| quote_of(obj, item, id)));
-            regrouped.sort();
-            regrouped.dedup();
+            let olds: Vec<&Value> = saved.iter().filter_map(|(item, _)| item.current.as_ref()).collect();
+            regrouped = quotes::repriced_groups(conn, run, &olds).await?;
             // Даты строк периода — от группы.
             bundled = bundles::settle(conn, &regrouped, &[]).await?;
             regrouped.retain(|quote| !bundled.failed.contains(quote));
-            let refused = self.rule(conn, run, &regrouped, true, &[]).await?;
+            let mut ruled = configurator::ruled_groups(conn, run, &olds).await?;
+            ruled.retain(|quote| !bundled.failed.contains(quote));
+            let refused = self.rule(conn, run, &ruled, true, &[]).await?;
             if !refused.is_empty() {
                 return Ok(refused.into_iter().chain(bundled.refused).collect());
             }

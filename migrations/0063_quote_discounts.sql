@@ -175,6 +175,9 @@ BEGIN
         RAISE EXCEPTION 'the group ends before it starts' USING COLUMN = 'end_date', HINT = 'validation_failed';
     END IF;
     IF TG_OP = 'INSERT' THEN
+        IF (SELECT count(*) FROM crm.quote_group WHERE quote_id = NEW.quote_id AND NOT is_deleted) >= 100 THEN
+            RAISE EXCEPTION 'a quote can have at most 100 groups' USING HINT = 'validation_failed';
+        END IF;
         NEW.sort_order := coalesce(NEW.sort_order,
             (SELECT max(sort_order) FROM crm.quote_group WHERE quote_id = NEW.quote_id AND NOT is_deleted) + 1, 1);
     END IF;
@@ -184,7 +187,7 @@ $$;
 CREATE TRIGGER quote_group_check BEFORE INSERT OR UPDATE ON crm.quote_group FOR EACH ROW EXECUTE FUNCTION crm.tg_quote_group();
 
 -- Даты строки, какими их видит срок строки (crm.line_dates): у строки группы-периода — от группы. Изменение купленной подписки
--- (p_amends) живёт по её датам.
+-- (p_amends) живёт по её датам, и всё, что под ней, — тоже (crm.part_amends).
 CREATE FUNCTION crm.group_dates(g crm.quote_group, p_model text, p_amends boolean, p_term bigint, p_start date, p_end date,
                                 p_old_term bigint, p_old_end date,
                                 OUT term bigint, OUT start_date date, OUT end_date date, OUT old_term bigint, OUT old_end date)
@@ -198,11 +201,19 @@ LANGUAGE sql IMMUTABLE AS $$
               FROM (SELECT g.id IS NOT NULL AND NOT coalesce(p_amends, false) AND coalesce(p_model <> 'One-time', false)) AS f (follows)) x
 $$;
 
--- Что складывают пороги правил: строки одного периода, а вне периодов — остальные строки квоты. «За 300 мест» — это не по 100
+-- Стоит ли компонент под строкой p_parent в бандле, который меняет купленную подписку.
+CREATE FUNCTION crm.part_amends(p_parent text) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (SELECT 1 FROM crm.quote_line p JOIN crm.quote_line m ON m.id = coalesce(p.root_line_id, p.id)
+                    WHERE p.id = p_parent AND m.subscription_id IS NOT NULL AND NOT m.is_renewal)
+$$;
+
+-- Что складывают пороги правил: строки одного периода — групп с одинаковыми датами, а вне периодов — остальные строки квоты. «За 300 мест» — это не по 100
 -- мест три года подряд.
 CREATE FUNCTION crm.line_period(p_group text, p_quote text) RETURNS text
 LANGUAGE sql STABLE AS $$
-    SELECT coalesce((SELECT id::text FROM crm.quote_group WHERE id = p_group AND start_date IS NOT NULL), p_quote)
+    SELECT coalesce((SELECT concat_ws(':', p_quote, start_date, coalesce(end_date::text, '')) FROM crm.quote_group
+                      WHERE id = p_group AND start_date IS NOT NULL), p_quote)
 $$;
 
 -- 0051 + группа и её даты.
@@ -308,8 +319,8 @@ BEGIN
     -- Строка об удалённой подписке хранит даты, какие были.
     IF NEW.subscription_id IS NOT NULL OR NEW.prior_version IS NULL THEN
         SELECT t.term, t.start_date, t.end_date INTO NEW.term, NEW.start_date, NEW.end_date
-          FROM crm.group_dates(v_group, NEW.selling_model, v_sub.id IS NOT NULL AND NOT NEW.is_renewal, NEW.term, NEW.start_date,
-                               NEW.end_date, OLD.term, OLD.end_date) d
+          FROM crm.group_dates(v_group, NEW.selling_model, v_sub.id IS NOT NULL AND NOT NEW.is_renewal OR crm.part_amends(NEW.parent_line_id),
+                               NEW.term, NEW.start_date, NEW.end_date, OLD.term, OLD.end_date) d
          CROSS JOIN LATERAL crm.line_dates(NEW.selling_model, d.term, d.start_date, d.end_date, d.old_term, d.old_end,
                                            v_sub, NEW.is_renewal) t;
     END IF;
@@ -358,6 +369,7 @@ BEGIN
     UPDATE crm.quote_line l SET quote_group_id = l.quote_group_id
       FROM crm.quote_group g
      WHERE g.id = l.quote_group_id AND l.quote_id = p_quote AND NOT l.is_deleted AND (l.subscription_id IS NULL OR l.is_renewal)
+       AND NOT crm.part_amends(l.parent_line_id)
        AND ((l.selling_model <> 'One-time' AND l.start_date IS DISTINCT FROM g.start_date AND g.start_date IS NOT NULL)
             OR (l.selling_model = 'Term' AND l.end_date IS DISTINCT FROM g.end_date AND g.end_date IS NOT NULL));
     GET DIAGNOSTICS v_count = ROW_COUNT;
@@ -459,12 +471,22 @@ $$;
 
 -- Связи новых строк с прошлым периодом: {"Id строки": "Id строки, которую она продолжает"}.
 CREATE FUNCTION crm.link_periods(p_lines jsonb) RETURNS void
-LANGUAGE sql
+LANGUAGE plpgsql
 SET crm.system_update = 'on'
 AS $$
+DECLARE
+    v_name text;
+BEGIN
+    -- Бессрочная подписка идёт и дальше: вторая стала бы оплатой за то же ещё раз.
+    SELECT p.name INTO v_name FROM jsonb_each_text(p_lines) AS x (id, previous) JOIN crm.quote_line p ON p.id = x.previous
+     WHERE p.selling_model = 'Evergreen' LIMIT 1;
+    IF v_name IS NOT NULL THEN
+        RAISE EXCEPTION 'line % has no end, so no other line continues it: change its quantity instead', v_name USING HINT = 'validation_failed';
+    END IF;
     UPDATE crm.quote_line l SET previous_line_id = p.id
       FROM jsonb_each_text(p_lines) AS x (id, previous) JOIN crm.quote_line p ON p.id = x.previous
-     WHERE l.id = x.id AND p.quote_id = l.quote_id AND p.id <> l.id
+     WHERE l.id = x.id AND p.quote_id = l.quote_id AND p.id <> l.id;
+END;
 $$;
 
 -- Копия квоты: что дала скидка и какую строку продолжает эта. p_groups и p_lines — {"Id прежней": "Id новой"}.
@@ -627,7 +649,16 @@ UPDATE crm.price_procedure p
                       FROM jsonb_array_elements(p.steps) WITH ORDINALITY AS u (step, n)
                     UNION ALL VALUES ('{"kind": "quote_discount"}'::jsonb, 1, 1), ('{"kind": "floor"}', 2, 1)) s);
 
+-- Те же условия, что у строк (0041): даты группы — это даты её строк.
 INSERT INTO crm.validation_rule (object_rel, label, is_active, condition, message, error_field) VALUES
+    ('crm.quote_group', 'Only draft quotes can be changed', true,
+     '{"expression": "1 AND (2 OR 3 OR 4 OR 5)", "conditions": [
+         {"field": "quote_id.status", "op": "ne", "value": "Draft"},
+         {"field": "$record", "op": "new"},
+         {"field": "$record", "op": "existing"},
+         {"field": "$record", "op": "deleted"},
+         {"field": "$record", "op": "restored"}]}',
+     'This quote is no longer a draft: its groups are frozen.', NULL),
     ('crm.quote', 'A quote whose discount could not be given cannot be sent', true,
      '{"logic": "and", "conditions": [
          {"field": "status", "op": "changed"},

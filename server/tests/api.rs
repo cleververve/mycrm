@@ -21366,7 +21366,8 @@ async fn quote_lines_are_grouped(db: PgPool) {
     // Чего не дала группа, видно и по квоте: отправить её нельзя.
     let short = calculated(&u, &quote, json!({ "groups": [{ "id": y1, "discount_amount": null, "target_total": 99999 }] })).await;
     let trouble = short["groups"][1]["discount_error"].as_str().unwrap();
-    assert!(trouble.starts_with("Year 1: ") && short["quote"]["discount_error"] == json!(trouble), "{trouble}");
+    // Имени и сумм в поле квоты нет: группы видят не все.
+    assert!(trouble.starts_with("Year 1: ") && short["quote"]["discount_error"] == json!("The discount of a group could not be given in full."), "{trouble}");
     u.refused("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Sent" })), "validation_failed").await;
     calculated(&u, &quote, json!({ "groups": [{ "id": y1, "target_total": null }] })).await;
     // Строка вышла из группы: её скидки больше нет.
@@ -21491,6 +21492,8 @@ async fn quote_groups_follow_access(db: PgPool) {
     // Шаг границы виден только вместе с самой границей.
     let floored = made["lines"][1]["id"].as_str().unwrap();
     assert!(made["pricing"][floored].is_array() && seen["pricing"].get(floored).is_none(), "{}", seen["pricing"]);
+    // Как и шаг скидки — вместе с самой скидкой.
+    assert_eq!(seen["pricing"], json!({}));
     u.refused("dana", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "groups": [{ "name": "X" }] })), "forbidden").await;
     // Чего не видно, то в `seen` и не требуется, а в цене остаётся.
     let known: serde_json::Map<String, Value> =
@@ -21504,5 +21507,94 @@ async fn quote_groups_follow_access(db: PgPool) {
 
     calculated(&u, &quote, json!({ "quote": { "status": "Sent" } })).await;
     let group = format!("records/quote_group/{}", made["groups"][0]["id"].as_str().unwrap());
-    u.refused("root", "PATCH", &group, Some(json!({ "discount_percent": 20 })), "validation_failed").await;
+    for change in [json!({ "discount_percent": 20 }), json!({ "start_date": "2029-01-01" })] {
+        u.refused("root", "PATCH", &group, Some(change), "validation_failed").await;
+    }
+}
+
+/// Находки ревью: на стыке периодов с бандлом, правилами состава, прайсом и отправкой.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn periods_meet_the_rest_of_a_quote(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = shop(&u).await;
+    let month = priced_as(&u, &s, "Service", json!({ "unit_price": 10, "selling_model": "Evergreen", "billing_period": "Month" })).await;
+    let years = json!([{ "key": "1", "name": "Year 1", "start_date": "2027-01-01", "end_date": "2027-12-31" },
+        { "key": "2", "name": "Year 2", "start_date": "2028-01-01", "end_date": "2028-12-31" }]);
+    let line = |entry: &str, group: &str, quantity: i32| json!({ "pricebook_entry_id": entry, "group": group, "quantity": quantity });
+
+    // Бессрочную строку продолжать нечем: она и так идёт дальше.
+    let quote = new_quote(&u, &s.deal, false).await;
+    let mut lines = json!([line(&month, "1", 1), line(&month, "2", 2)]);
+    lines[0]["key"] = json!("a");
+    lines[1]["continues"] = json!("a");
+    let path = format!("quotes/{quote}/calculate");
+    u.refused("root", "POST", &path, Some(json!({ "groups": years, "lines": lines })), "validation_failed").await;
+
+    // Переименование группы цен не трогает, даже если прайс правил с тех пор другой.
+    let made = calculated(&u, &quote, json!({ "groups": years, "lines": [line(&s.seat, "1", 10), line(&s.seat, "2", 20)] })).await;
+    assert_eq!(made["quote"]["total"], json!(30000.0));
+    add_price_rule(&u, "Sale", json!({ "value": { "kind": "number", "value": 50 } })).await;
+    let group = format!("records/quote_group/{}", made["groups"][0]["id"].as_str().unwrap());
+    u.ok("root", "PATCH", &group, Some(json!({ "name": "First year" }))).await;
+    assert_eq!(u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await["quote"]["total"], json!(30000.0));
+    // Скидка и отправка — одним запросом.
+    let sent = calculated(&u, &quote, json!({ "quote": { "discount_percent": 10, "status": "Sent" } })).await;
+    assert_eq!((&sent["quote"]["total"], &sent["quote"]["status"]), (&json!(13500.0), &json!("Sent")));
+
+    // Две площадки одного года — один период: порог набирают вместе. Разные годы — порознь.
+    add_price_rule(&u, "Volume", json!({ "value": { "kind": "table", "scope": "matching" }, "rows": [{ "from": 0, "value": 0 }, { "from": 100, "value": "20" }] })).await;
+    let total = async |start: &str, end: &str| {
+        let quote = new_quote(&u, &s.deal, false).await;
+        let groups = json!([{ "key": "1", "name": "Berlin", "start_date": "2027-01-01", "end_date": "2027-12-31" }, { "key": "2", "name": "Paris", "start_date": start, "end_date": end }]);
+        calculated(&u, &quote, json!({ "groups": groups, "lines": [line(&s.seat, "1", 60), line(&s.seat, "2", 60)] })).await["quote"]["total"].clone()
+    };
+    assert_eq!((total("2027-01-01", "2027-12-31").await, total("2028-01-01", "2028-12-31").await), (json!(48000.0), json!(60000.0)));
+}
+
+/// Требуемое на каждое место правило считает в каждом периоде отдельно; компонент купленного бандла живёт по датам подписки, а не группы.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn periods_have_their_own_needs_and_bundles(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    let years = json!([{ "key": "1", "name": "Year 1", "start_date": "2027-01-01", "end_date": "2027-12-31" },
+        { "key": "2", "name": "Year 2", "start_date": "2028-01-01", "end_date": "2028-12-31" }]);
+    let need = json!({ "kind": "require", "product_id": s.products["Support"], "per": "unit", "must": true });
+    add_config_rule(&u, "Support for a screen", "line", need, of_product(&s.products["M24"])).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let mut lines = json!([s.line("M24", 1), s.line("M24", 2), s.line("M24", 4)]);
+    lines[0]["group"] = json!("1");
+    lines[1]["group"] = json!("2");
+    let made = calculated(&u, &quote, json!({ "groups": years, "lines": lines })).await;
+    let supports = |answer: &Value| -> Vec<(f64, String, String)> {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+        let mut found: Vec<_> = answer["lines"].as_array().unwrap().iter().filter(|l| l["pricebook_entry_id"] == json!(s.entries["Support"]))
+            .map(|l| (l["quantity"].as_f64().unwrap(), text(&l["start_date"]), text(&l["quote_group_id"]))).collect();
+        found.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        found
+    };
+    let groups: Vec<String> = made["groups"].as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap().to_string()).collect();
+    let expected = vec![(1.0, "2027-01-01".to_string(), groups[0].clone()), (2.0, "2028-01-01".to_string(), groups[1].clone()), (4.0, String::new(), String::new())];
+    assert_eq!(supports(&made), expected);
+    // Пересчёт и копия ничего не добавляют.
+    assert_eq!(supports(&calculated(&u, &quote, json!({})).await), expected);
+    let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    assert_eq!(supports(&calculated(&u, &copy, json!({})).await).len(), 3);
+    let fewer = calculated(&u, &quote, json!({ "delete": [made["lines"][1]["id"]] })).await;
+    assert_eq!(supports(&fewer).iter().map(|s| s.0).collect::<Vec<_>>(), [1.0, 4.0]);
+
+    let quote = new_quote(&u, &s.deal, true).await;
+    let mut line = s.line("Station", 2);
+    line.as_object_mut().unwrap().extend(json!({ "key": "a", "defaults": false, "start_date": "2027-01-01", "term": 1 }).as_object().unwrap().clone());
+    let mut screen = s.part("a", "Screen");
+    screen["pricebook_entry_id"] = json!(s.entries["M27"]);
+    calculated(&u, &quote, json!({ "lines": [line, screen, s.part("a", "Keyboard")] })).await;
+    accept_with(&u, &quote, json!([])).await;
+    let whole = subscription_with(&u, "product_id", &json!(s.products["Station"])).await["id"].as_str().unwrap().to_string();
+    let (more, line) = about(&u, &whole, "change", json!("2027-10-20")).await;
+    let id = line["id"].as_str().unwrap();
+    let grown = calculated(&u, &more, json!({ "groups": [years[1]], "lines": [{ "id": id, "group": "2" }, s.part(id, "Support")] })).await;
+    let support = line_of(&grown, &s.entries["Support"]);
+    assert_eq!([&support["start_date"], &support["end_date"], &support["quote_group_id"]], [&json!("2027-10-20"), &json!("2027-12-31"), &grown["groups"][0]["id"]]);
+    // 73 дня из 366: год новой строки идёт от её первого дня и захватывает 29 февраля.
+    assert_eq!(support["total_price"], json!(39.89));
 }

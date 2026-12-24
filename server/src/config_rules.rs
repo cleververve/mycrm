@@ -191,6 +191,8 @@ pub struct Active {
     pub rules: Vec<Rule>,
     /// Поля шапки, правка которых запускает правила.
     pub quote_fields: Vec<String>,
+    /// То же у группы строк.
+    pub group_fields: Vec<String>,
 }
 
 /// Прочитанные правила и отпечаток того, какими они тогда были.
@@ -224,20 +226,24 @@ pub async fn active(conn: &mut PgConnection, run: &mut Run) -> Result<Arc<Active
         .await?;
         active.rules = stored.into_iter().map(into_rule).collect::<Result<_, _>>()?;
         let ids: Vec<&str> = active.rules.iter().map(|r| r.id.as_str()).collect();
-        active.quote_fields = sqlx::query_scalar(
+        let fields: Vec<(String, String)> = sqlx::query_as(
             "WITH named AS (SELECT DISTINCT used_rel, used_column FROM crm.config_rule_field WHERE rule_id = ANY ($1::uuid[]))
-             SELECT DISTINCT b.used_column
+             SELECT DISTINCT c.relname::text, b.used_column
                FROM crm.fields_behind(ARRAY(SELECT used_rel FROM named ORDER BY used_rel::oid, used_column),
                                       ARRAY(SELECT used_column FROM named ORDER BY used_rel::oid, used_column)) b
+               JOIN pg_class c ON c.oid = b.used_rel
                JOIN pg_attribute a ON a.attrelid = b.used_rel AND a.attname = b.used_column AND NOT a.attisdropped
-              WHERE b.used_rel = 'crm.quote'::regclass
+              WHERE c.relname IN ('quote', 'quote_group')
                 -- Отметки о правке меняются при каждом сохранении.
                 AND b.used_column NOT IN ('last_modified_date', 'last_modified_by_id', 'system_modstamp')
-              ORDER BY 1",
+              ORDER BY 1, 2",
         )
         .bind(ids)
         .fetch_all(conn)
         .await?;
+        let (quote, group): (Vec<_>, Vec<_>) = fields.into_iter().partition(|(object, _)| object == "quote");
+        active.quote_fields = quote.into_iter().map(|(_, field)| field).collect();
+        active.group_fields = group.into_iter().map(|(_, field)| field).collect();
     }
     let active = Arc::new(active);
     run.config_rules = Some(Cached { stamp, active: active.clone() });

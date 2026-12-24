@@ -41,7 +41,7 @@ pub const GROUP_OBJECT: &str = "quote_group";
 
 /// Строк в одной квоте; столько же принимает один расчёт.
 pub const MAX_LINES: usize = 1000;
-/// Групп строк в одной квоте.
+/// Групп строк в одной квоте: то же число — в `crm.tg_quote_group`.
 const MAX_GROUPS: usize = 100;
 /// Знаков у цены за единицу (`quote_line.unit_price`): округляется хранимая цена, но не сумма.
 const PRICE_PLACES: u32 = 6;
@@ -53,6 +53,8 @@ const CONTRACTED_PRICE: &str = "Contracted price";
 const SUBSCRIPTION_PRICE: &str = "Subscription price";
 const FIRST_PRICE: &str = "First purchase price";
 const FLOOR_PRICE: &str = "Lowest price";
+const QUOTE_DISCOUNT: &str = "Quote discount";
+const GROUP_DISCOUNT: &str = "Group discount";
 /// Скидки шапки и группы: действует одна из первых трёх.
 const DISCOUNT_FIELDS: [&str; 4] = ["discount_percent", "discount_amount", "target_total", "discount_split"];
 /// Поля строки, от которых цена зависит всегда; к ним — те, что читают правила цены
@@ -345,8 +347,9 @@ async fn draft_lines(
            LEFT JOIN crm.pricebook_entry e ON e.id = r.pricebook_entry_id
            LEFT JOIN crm.subscription b ON b.id = r.subscription_id
            LEFT JOIN crm.quote_group y1 ON y1.id = r.quote_group_id
-          CROSS JOIN LATERAL crm.group_dates(y1, e.selling_model, b.id IS NOT NULL AND NOT coalesce(r.is_renewal, false), r.term,
-                                             r.start_date, r.end_date, t.term, t.end_date) d
+          CROSS JOIN LATERAL crm.group_dates(y1, e.selling_model, b.id IS NOT NULL AND NOT coalesce(r.is_renewal, false)
+                                                                  OR crm.part_amends(r.parent_line_id),
+                                             r.term, r.start_date, r.end_date, t.term, t.end_date) d
           CROSS JOIN LATERAL crm.line_dates(e.selling_model, d.term, d.start_date, d.end_date, d.old_term, d.old_end,
                                             b, coalesce(r.is_renewal, false)) k
           CROSS JOIN LATERAL (
@@ -521,7 +524,7 @@ async fn calculate_lines(
     let mut discounts = Vec::new();
     let mut cut = HashSet::new();
     // Беда группы — беда и квоты: по одному её полю видно, можно ли отправлять.
-    let mut troubles: HashMap<String, Vec<String>> = HashMap::new();
+    let mut troubles: HashSet<String> = HashSet::new();
     for discount in discounts_of(conn, quotes).await? {
         let of_scope = |line: &Line| {
             line.quote_id.as_ref() == Some(&discount.quote_id) && (discount.group_id.is_none() || line.group_id == discount.group_id)
@@ -536,10 +539,13 @@ async fn calculate_lines(
         let id = discount.group_id.as_ref().unwrap_or(&discount.quote_id);
         let mut error = error.flatten();
         if discount.group_id.is_some() {
-            troubles.entry(discount.quote_id.clone()).or_default().extend(error.clone());
-        } else if let Some(mut all) = troubles.remove(&discount.quote_id).filter(|all| !all.is_empty()) {
-            all.extend(error);
-            error = Some(all.join("\n"));
+            if error.is_some() {
+                troubles.insert(discount.quote_id.clone());
+            }
+        } else if troubles.contains(&discount.quote_id) {
+            // Без имени и сумм: группы видят не все, кто видит квоту.
+            let text = "The discount of a group could not be given in full.".to_string();
+            error = Some(error.map_or(text.clone(), |error| format!("{text}\n{error}")));
         }
         let record = json!({ "id": id, "given": given.map(|given| given.to_string()), "error": error });
         discounts.push((discount.quote_id.clone(), record));
@@ -630,7 +636,7 @@ impl Discount {
             (None, Some(target)) => Some(before - target),
             (None, None) => amount,
         };
-        let label = if self.group_id.is_some() { "Group discount" } else { "Quote discount" };
+        let label = if self.group_id.is_some() { GROUP_DISCOUNT } else { QUOTE_DISCOUNT };
         let cuts: Vec<(usize, Cut, Option<Decimal>)> = match (percent, wanted) {
             (Some(value), _) => rooms.iter().map(|(i, _)| (*i, Cut { label, percent: true, value }, None)).collect(),
             (None, Some(wanted)) if wanted > Decimal::ZERO => {
@@ -1408,6 +1414,30 @@ pub async fn repriced_headers(
     Ok(sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(json!(olds)).fetch_all(conn).await?)
 }
 
+/// Квоты, цены которых задела правка групп: сменились даты, скидка или то, что читают правила цены. `olds` — записи до правки.
+pub async fn repriced_groups(conn: &mut PgConnection, run: &mut Run, olds: &[&Value]) -> Result<Vec<String>, ApiError> {
+    let rules = price_rules::active(conn, run).await?;
+    changed_groups(conn, &rules.group_fields, &DISCOUNT_FIELDS, olds).await
+}
+
+/// Квоты групп, у которых сменились даты или поля `read` и `more`.
+pub(crate) async fn changed_groups(conn: &mut PgConnection, read: &[String], more: &[&str], olds: &[&Value]) -> Result<Vec<String>, ApiError> {
+    let row = |alias: &str| {
+        let names = ["start_date", "end_date"].into_iter().chain(more.iter().copied()).chain(read.iter().map(String::as_str));
+        let columns: Vec<String> = names.map(|f| format!("{alias}.{}", quote_ident(f))).collect();
+        format!("ROW({})", columns.join(", "))
+    };
+    let sql = format!(
+        "SELECT DISTINCT t.quote_id::text FROM jsonb_array_elements($1::jsonb) AS x (item)
+           JOIN crm.quote_group t ON t.id = x.item ->> 'id'
+          CROSS JOIN LATERAL jsonb_populate_record(NULL::crm.quote_group, x.item) o
+          WHERE {} IS DISTINCT FROM {} ORDER BY 1",
+        row("t"),
+        row("o")
+    );
+    Ok(sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(json!(olds)).fetch_all(conn).await?)
+}
+
 /// Цена строки, как её посчитала бы правка квоты, — ничего не записывая.
 pub struct Quoted {
     pub quote_id: String,
@@ -1583,7 +1613,7 @@ pub struct CalculateRequest {
 
 /// `POST /api/quotes/{id}/calculate` — правит шапку и строки квоты и считает её; всё или ничего.
 ///
-/// Порядок: группы, удаления строк, строки, удаления групп, шапка. Шапка последняя, чтобы «дописать строку и отправить» было
+/// Порядок: удаления строк, группы, строки, удаления групп, шапка. Шапка последняя, чтобы «дописать строку и отправить» было
 /// одним запросом: правило заморозки смотрит на статус, который квота имеет к моменту записи строки.
 pub async fn calculate(
     State(state): State<AppState>,
@@ -1833,7 +1863,8 @@ async fn run_changes(
     if let Some(stranger) = named.into_iter().find(|group| !grouped.contains(group)) {
         return Err(ApiError::not_found(format!("group \"{stranger}\" not found in this quote")).into());
     }
-    if grouped.len() + changes.groups.iter().filter(|group| group.id.is_none()).count() > MAX_GROUPS + changes.delete_groups.len() {
+    let new_groups = changes.groups.iter().filter(|group| group.id.is_none()).count();
+    if new_groups > 0 && grouped.len() + new_groups > MAX_GROUPS + changes.delete_groups.len() {
         return Err(too_many_groups().into());
     }
     let created = lines.iter().filter(|l| l.id.is_none()).count();
@@ -1878,7 +1909,11 @@ async fn run_changes(
     let options = Options { user: Some(user), reprice: changes.reprice, ..Options::all_or_none(&access) };
     // Правила состава — один раз, после всех правок строк; шапку, если правят и её, они учтут следом.
     run.held_rules += 1;
-    // Группы — первыми: новым строкам нужен их Id.
+    if !delete.is_empty() {
+        let results = batch::delete(&mut tx, &mut run, &line, &options, delete.clone()).await?;
+        first_error(results).map_err(|(index, error)| Refusal { error, line: Some((None, delete.get(index).cloned())), group: None })?;
+    }
+    // Группы — до строк: новым строкам нужен их Id.
     let mut group_ids = Vec::new();
     if !changes.groups.is_empty() {
         let mut entries = Vec::with_capacity(changes.groups.len());
@@ -1897,10 +1932,6 @@ async fn run_changes(
             let known = changes.group_keys.get(name).and_then(|&index| group_ids.get(index));
             entry.body["quote_group_id"] = json!(known.unwrap_or(name));
         }
-    }
-    if !delete.is_empty() {
-        let results = batch::delete(&mut tx, &mut run, &line, &options, delete.clone()).await?;
-        first_error(results).map_err(|(index, error)| Refusal { error, line: Some((None, delete.get(index).cloned())), group: None })?;
     }
     let mut ids = Vec::new();
     if !lines.is_empty() {
@@ -1939,8 +1970,11 @@ async fn run_changes(
     }
     run.held_rules -= 1;
     rule(&mut tx, &mut run).await?;
-    if !header.is_empty() {
-        let header = Entry { id: Some(id.to_string()), body: Value::Object(header.clone()) };
+    // Скидка — раньше статуса: со статусом «отправлена» цены уже заморожены.
+    let (cut, rest): (Map<String, Value>, Map<String, Value>) =
+        header.clone().into_iter().partition(|(name, _)| header.contains_key("status") && DISCOUNT_FIELDS.contains(&name.as_str()));
+    for header in [cut, rest].into_iter().filter(|header| !header.is_empty()) {
+        let header = Entry { id: Some(id.to_string()), body: Value::Object(header) };
         let results = batch::save(&mut tx, &mut run, &quote, &options, &[header]).await?;
         first_error(results).map_err(|(_, error)| error)?;
     }
@@ -1999,8 +2033,13 @@ pub fn first_error(results: Vec<Result<batch::Done, ApiError>>) -> Result<Vec<St
 /// вызывающий проверяет сам.
 pub fn shown_steps(access: &Access, steps: &Value) -> bool {
     let derived = ["derived_percent", "derived_base"].iter().any(|field| access.field_hidden(LINE_OBJECT, field));
+    let given = |object: &str| {
+        access.can(object, Action::Read) && !DISCOUNT_FIELDS.iter().chain(&["discount_given"]).any(|field| access.field_hidden(object, field))
+    };
     steps.as_array().into_iter().flatten().all(|step| match step["label"].as_str() {
         _ if derived && step.get("base").is_some() => false,
+        Some(QUOTE_DISCOUNT) => given(QUOTE_OBJECT),
+        Some(GROUP_DISCOUNT) => given(GROUP_OBJECT),
         Some(FLOOR_PRICE) => !access.field_hidden(LINE_OBJECT, "floor_price"),
         Some(CONTRACTED_PRICE) => !access.field_hidden(LINE_OBJECT, "contracted_price"),
         Some(SUBSCRIPTION_PRICE) => !access.field_hidden(LINE_OBJECT, "prior_price"),
