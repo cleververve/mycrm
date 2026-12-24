@@ -35,13 +35,17 @@
 - Миграция, которая заполняет колонку объекта, — между `SET LOCAL crm.system_update = 'on'` и `'off'`: иначе на базе с записями
   `current user is not set`, а на пустой тестовой всё проходит. Поэтому к такой миграции — тест в `schema.rs` на базе с записями.
 - Подписки меняет только
-  `crm.accept_quote`: его зовёт `quotes::accept` в конце `settle`, после строк и пересчёта, — через `crm.accept_and_bill` (0076):
+  `crm.accept_quote`: его зовёт `quotes::accept` в конце `settle`, после строк и пересчёта, — через `crm.accept_and_bill` (0077):
   `accept_with_order` (0074, `docs/orders.md`) запоминает, что у клиента было, принимает, по разнице заводит заказ, затем
-  `start_billing` ставит, как выставлять счета. Новое действие при принятии — туда же.
+  `start_billing` ставит, как выставлять счета, `accept_usage` закрепляет условия использования. Новое действие при принятии — туда же.
 - Счета (MC-50, `docs/billing.md`): начислений в базе нет, черновик — это `crm.invoice_due` = причитается по
   `subscription_schedule` и `order_line_due` минус выставлено (`invoiced`). Что меняет причитающееся, обязано позвать
   `crm.queue_billing(клиент)`; черновики строит `billing::tick`, в тесте его зовут сами. Выставленный счёт и его строки база
   менять не даёт: новое поле, которое меняют и после, — в список `tg_invoice`.
+- Использование (MC-51, `docs/usage.md`): остатков в базе нет, всё считает `crm.account_usage(клиент, день)`; условия строки — поля
+  `usage_*` и `quote_line_usage.offered` (что предлагал прайс-лист), у подписки — `subscription_terms` по версиям. Последние версии
+  `accept_and_bill`, `invoice_due`, `invoiced`, `prepare_invoices`, `credit_invoice`, `tg_invoice_line` — миграция 0077. Новая единица
+  расчёта в счёте — в ключ `invoiced`/`invoice_due`, как `is_usage`.
 - Работа после фиксации, которой не место в самом сохранении, — строка в базе и `pg_notify('crm_action_plans', '')` (счета —
   `crm_billing`): сервер просыпается и зовёт `action_plans::tick` и `billing::tick`. Последняя версия `check_picklist_values` — 0075.
 - Что читают правила цены — `price_rules::active`, поля формул раскрывает `crm.fields_behind`. Право вести правила —

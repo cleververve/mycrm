@@ -7,6 +7,11 @@ import { attributeChanges, attributeDraft, rebaseAttributes, sameAttribute, type
 export const QUOTE_OBJECT = 'quote';
 export const QUOTE_LINE_OBJECT = 'quote_line';
 
+/** Условия использования в строке: их менеджер может изменить (docs/usage.md). */
+export const USAGE_FIELDS = ['included_usage', 'usage_price', 'usage_minimum', 'usage_rollover', 'usage_months'] as const;
+export type UsageField = (typeof USAGE_FIELDS)[number];
+export type UsageDraft = Partial<Record<UsageField, string>>;
+
 export type DiscountKind = 'percent' | 'amount';
 /** Чем задан срок строки: числом периодов или последним днём. */
 export type TermKind = 'periods' | 'end';
@@ -30,6 +35,8 @@ export interface LineDraft {
   discountKind: DiscountKind;
   /** Значения атрибутов по коду; у новой строки — только те, которых коснулся пользователь. */
   attributes: AttributeDraft;
+  /** Условия использования; у новой строки — только те, которых коснулся пользователь. */
+  usage: UsageDraft;
   /** Ключ строки-бандла, если эта строка — её компонент. */
   parentKey: string | null;
   /** Позиция состава, которую занимает компонент. */
@@ -69,6 +76,7 @@ export function lineDraft(line: RecordData, names: NameMap): LineDraft {
     discount: amount === '' ? text(line.discount_percent) : amount,
     discountKind: amount === '' ? 'percent' : 'amount',
     attributes: attributeDraft(line.attributes),
+    usage: Object.fromEntries(USAGE_FIELDS.filter((f) => text(line[f]) !== '').map((f) => [f, text(line[f])])),
     parentKey: text(line.parent_line_id) || null,
     componentId: text(line.bundle_component_id) || null,
     productId: text(line.product_id),
@@ -112,6 +120,7 @@ export function newLine(key: string, entryId: string, entryName: string): LineDr
     discount: '',
     discountKind: 'percent',
     attributes: {},
+    usage: {},
     parentKey: null,
     componentId: null,
     productId: '',
@@ -154,6 +163,13 @@ export function draftError(draft: LineDraft, startShown = true, partShown = true
   const discount = number(draft.discount);
   if (discount !== null && !DECIMAL.test(discount)) return 'The discount must be a number, zero or greater, with at most two decimals';
   if (discount !== null && draft.discountKind === 'percent' && Number(discount) > 100) return 'The discount cannot be more than 100%';
+  for (const field of USAGE_FIELDS) {
+    const value = number(draft.usage[field] ?? '');
+    if (value === null) continue;
+    if (field === 'usage_rollover' || field === 'usage_months') {
+      if (!/^\d{1,4}$/.test(value)) return 'Enter a whole number of usage periods or months';
+    } else if (!/^(\d+(\.\d*)?|\.\d+)$/.test(value)) return 'Usage terms must be numbers, zero or greater';
+  }
   return null;
 }
 
@@ -187,7 +203,12 @@ function values(draft: LineDraft): Values {
 function changes(draft: LineDraft, loaded: LineDraft | undefined): Values {
   const now = values(draft);
   const chosen = attributeChanges(draft.attributes, loaded?.attributes);
-  const attributes = Object.keys(chosen).length > 0 ? { attributes: chosen } : {};
+  const terms = USAGE_FIELDS.filter((f) => !equal(draft.usage[f] ?? '', loaded?.usage[f] ?? ''));
+  const attributes = {
+    ...(Object.keys(chosen).length > 0 ? { attributes: chosen } : {}),
+    // Пусто — вернуть условие прайс-листа.
+    ...Object.fromEntries(terms.map((f) => [f, number(draft.usage[f] ?? '')])),
+  };
   if (!loaded) {
     return { ...Object.fromEntries(Object.entries(now).filter(([, value]) => value !== null)), ...attributes };
   }
@@ -236,13 +257,14 @@ const sameLine = (added: LineDraft, saved: LineDraft, starts: ReadonlyMap<string
     ? saved.parentKey === null && equal(added.quantity, saved.quantity) && sameDates(added, saved, starts)
     : added.componentId === saved.componentId && equal(added.componentQuantity, saved.componentQuantity)) &&
   sameDiscount(added, saved) &&
+  USAGE_FIELDS.every((f) => number(added.usage[f] ?? '') === null || equal(added.usage[f] ?? '', saved.usage[f] ?? '')) &&
   Object.entries(added.attributes).every(([code, value]) => sameAttribute(value, saved.attributes[code]));
 
 /** Строка с тем, что посчитал сервер, вместо набранного: количество, атрибуты и даты, которые дала группа. */
 const corrected = (draft: LineDraft, line: RecordData | undefined): LineDraft => {
   if (!line) return draft;
-  const { quantity, componentQuantity, attributes, start, term, end, termKind } = lineDraft(line, {});
-  return { ...draft, quantity, componentQuantity, attributes, ...(draft.groupKey === null ? {} : { start, term, end, termKind }) };
+  const { quantity, componentQuantity, attributes, usage, start, term, end, termKind } = lineDraft(line, {});
+  return { ...draft, quantity, componentQuantity, attributes, usage, ...(draft.groupKey === null ? {} : { start, term, end, termKind }) };
 };
 
 const sameDates = (added: LineDraft, saved: LineDraft, starts: ReadonlyMap<string, string>): boolean =>
@@ -289,10 +311,16 @@ export function rebase(
     const discount = sameDiscount(draft, old) || sameDiscount(draft, line) ? line : draft;
     const start = draft.start === old.start ? line.start : draft.start;
     const attributes = rebaseAttributes(draft.attributes, old.attributes, line.attributes);
+    const usage = Object.fromEntries(
+      USAGE_FIELDS.flatMap((f) => {
+        const mineTerm = !equal(draft.usage[f] ?? '', old.usage[f] ?? '') ? draft.usage[f] : line.usage[f];
+        return mineTerm === undefined ? [] : [[f, mineTerm]];
+      }),
+    );
     return [
       {
         ...line, entryId, entryName, groupKey: draft.groupKey === old.groupKey ? line.groupKey : draft.groupKey, quantity: mineOr('quantity'), componentQuantity: mineOr('componentQuantity'), start, term, end, termKind,
-        discount: discount.discount, discountKind: discount.discountKind, attributes,
+        discount: discount.discount, discountKind: discount.discountKind, attributes, usage,
       },
     ];
   });

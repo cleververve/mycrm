@@ -8,6 +8,7 @@ import { CutInput } from '../components/CutInput';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
+import { UsageTermsEditor } from '../components/Usage';
 import { attributeText, sameAttribute } from '../lib/attributes';
 import { describeFor } from '../lib/fields';
 import {
@@ -969,6 +970,25 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                             {String(line.configuration_error)}
                           </div>
                         )}
+                      </td>
+                    </tr>
+                  )}
+                  {line && answer.usage?.[line.id] && (
+                    <tr className="line-attributes">
+                      <td colSpan={columns} style={indent}>
+                        <UsageTermsEditor
+                          id={draft.key}
+                          name={draft.entryName}
+                          usage={answer.usage[line.id]!}
+                          model={line.selling_model}
+                          draft={draft.usage}
+                          saved={line}
+                          shown={readable}
+                          disabled={(field) => !writable(field, draft) || saving}
+                          invalid={invalid && error instanceof ApiError ? (error.field ?? null) : null}
+                          describedBy={errorId}
+                          onChange={(usage) => change(draft.key, { usage })}
+                        />
                       </td>
                     </tr>
                   )}

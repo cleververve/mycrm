@@ -24,6 +24,7 @@ import { RoleAssignments } from '../components/RoleAssignments';
 import { RolePermissions } from '../components/RolePermissions';
 import { Timeline } from '../components/Timeline';
 import { SubscriptionChanges } from '../components/SubscriptionChanges';
+import { AccountUsage, SubscriptionUsage } from '../components/Usage';
 import { SharedRecords } from '../components/SharedRecords';
 import { UserRights } from '../components/UserRights';
 import { useAsync } from '../hooks';
@@ -43,6 +44,7 @@ import {
   withFixedControlling,
   type FormValues,
 } from '../lib/fields';
+import { USAGE_RECORD_OBJECT } from '../lib/usage';
 import { INVOICE_LINE_OBJECT, INVOICE_OBJECT } from '../lib/invoices';
 import { formRecord, type ShownSection } from '../lib/layouts';
 import { LEAD_OBJECT, isConvertedLead } from '../lib/leads';
@@ -657,6 +659,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
             {object === INVOICE_OBJECT && canEdit && <InvoiceActions invoice={record} canCreate={describe.permissions.create} onChanged={reread} />}
             {object === INVOICE_OBJECT && objects.some((o) => o.name === INVOICE_LINE_OBJECT) && <InvoiceLines invoice={record} canEdit={canEdit} onChanged={reread} />}
             {object === ACCOUNT_OBJECT && objects.some((o) => o.name === INVOICE_OBJECT) && <AccountBilling id={record.id} version={record.last_modified_date} />}
+            {object === ACCOUNT_OBJECT && objects.some((o) => o.name === USAGE_RECORD_OBJECT) && <AccountUsage id={record.id} version={record.last_modified_date} />}
             {layoutView}
             {object === 'product' && record.product_class_id && describe.fields.some((f) => f.name === 'attribute_overrides') && (
               <ProductAttributes
@@ -675,6 +678,9 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 canEdit={canEdit && describe.fields.some((f) => f.name === 'attribute_overrides' && !f.read_only)}
                 onSaved={reread}
               />
+            )}
+            {object === SUBSCRIPTION_OBJECT && record.usage_type_id != null && objects.some((o) => o.name === USAGE_RECORD_OBJECT) && (
+              <SubscriptionUsage id={record.id} account={record.account_id} currency={record.currency} version={record.last_modified_date} />
             )}
             {object === SUBSCRIPTION_OBJECT && <SubscriptionChanges id={record.id} currency={record.currency} />}
             {object === ROLE_OBJECT && me?.is_admin && (

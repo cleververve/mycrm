@@ -531,6 +531,34 @@ async fn migration_0076_keeps_what_was_sold_before(db: PgPool) {
     assert_eq!(rights, [(true, false, false, false); 2]);
 }
 
+/// 0077 на базе с проданным: у прежних подписок использования нет, условия видит роль, которая видит цены.
+#[sqlx::test(migrations = false)]
+async fn migration_0077_keeps_what_was_sold_before(db: PgPool) {
+    migrate(&db, 1..=76).await;
+    run(&db, "DO $$ BEGIN PERFORM set_config('crm.user_id', crm.system_user_id(), true);
+              INSERT INTO crm.account (name) VALUES ('Acme');
+              INSERT INTO crm.product (name) VALUES ('Seat');
+              SET LOCAL crm.system_update = 'on';
+              INSERT INTO crm.subscription (account_id, product_id, currency, quantity, unit_price, period_total, start_date, billing_period, status)
+              SELECT a.id, p.id, 'EUR', 1, 10, 10, '2020-01-01', 'Month', 'Active' FROM crm.account a, crm.product p; END $$").await;
+    run(&db, "DELETE FROM crm.field_permission p USING crm.role r
+               WHERE r.id = p.role_id AND r.name = 'Standard User' AND p.object_rel = 'crm.quote_line'::regclass AND p.column_name = 'unit_price'").await;
+    migrate(&db, 77..=77).await;
+    let used: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.account a CROSS JOIN LATERAL crm.account_usage(a.id, '2030-01-01')").fetch_one(&db).await.unwrap();
+    assert_eq!(used, 0);
+    let shown: Vec<String> = sqlx::query_scalar(
+        "SELECT p.column_name::text FROM crm.field_permission p JOIN crm.role r ON r.id = p.role_id AND r.name = 'Standard User'
+          WHERE p.object_rel = 'crm.quote_line'::regclass AND p.column_name IN ('included_usage', 'usage_price', 'usage_minimum')")
+        .fetch_all(&db).await.unwrap();
+    assert_eq!(shown, ["included_usage"]);
+    // Продукт стал измеряться позже: у купленного раньше условий нет — и расхода тоже.
+    run(&db, "DO $$ BEGIN PERFORM set_config('crm.user_id', crm.system_user_id(), true);
+              INSERT INTO crm.usage_type (name) VALUES ('API calls');
+              UPDATE crm.product SET usage_type_id = (SELECT id FROM crm.usage_type); END $$").await;
+    let used: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.account a CROSS JOIN LATERAL crm.account_usage(a.id, '2030-01-01')").fetch_one(&db).await.unwrap();
+    assert_eq!(used, 0);
+}
+
 /// 0075 на базе со сделками: закрытые закрываются, своя вероятность остаётся, ожидаемую сумму видит роль, которой открыты
 /// сумма и вероятность; автор и время последней правки прежние.
 #[sqlx::test(migrations = false)]

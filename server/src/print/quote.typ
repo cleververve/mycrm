@@ -100,6 +100,8 @@
   pad(left: line.depth * 0.5cm, {
     if what != none { text(weight: if line.depth == 0 { "semibold" } else { "regular" }, what.at("name", default: "")) }
     if details.len() > 0 { linebreak(); text(8pt, fill: quiet, details.join(" · ")) }
+    let usage = usage-text(line)
+    if usage != none { linebreak(); text(8pt, fill: quiet, usage) }
   })
 }
 

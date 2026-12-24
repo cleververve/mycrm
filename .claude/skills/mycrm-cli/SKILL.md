@@ -120,6 +120,17 @@ mycrm api GET '/api/products/<Id>/bundle?pricebook_id=<Id>'      # состав 
 mycrm api GET /api/subscriptions/<id>/changes                 # история
 ```
 
+## Использование
+
+Контракт — `docs/usage.md`. Расход — записи `usage_record`; повтор с тем же `external_id` безопасен: сервер его отклонит, а импорт
+по этому ключу обновит. Записи за выставленные периоды тоже принимаются: разница придёт в следующий счёт — предупредить пользователя.
+
+```
+mycrm api POST /api/records/usage_record --body '{"account_id": "<Id>", "usage_type_id": "<Id>", "used_on": "2026-12-01", "quantity": 120, "external_id": "m-1"}'
+mycrm api GET /api/subscriptions/<id>/usage                   # расход по периодам
+mycrm api GET /api/accounts/<id>/usage                        # нынешние периоды и остатки пакетов
+```
+
 ## Классы и атрибуты продуктов
 
 - Обычные записи: `attribute` (`code`, `type`, `options` — по значению в строке), `product_class`, `class_attribute`; продукту —

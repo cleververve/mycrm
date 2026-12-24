@@ -53,6 +53,7 @@ pub mod source;
 pub mod subscriptions;
 pub mod timeline;
 pub mod triggers;
+pub mod usage;
 pub mod user_roles;
 pub mod values;
 pub mod views;
@@ -196,6 +197,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/products/{id}/order-plans", get(orders::plans).put(orders::set_plans))
         .route("/api/subscriptions/quote", post(subscriptions::quote))
         .route("/api/subscriptions/{id}/changes", get(subscriptions::changes))
+        .route("/api/subscriptions/{id}/usage", get(usage::of_subscription))
+        .route("/api/accounts/{id}/usage", get(usage::of_account))
         .route("/api/price-procedures", get(price_procedures::list).post(price_procedures::create))
         .route("/api/price-procedures/order", put(price_procedures::reorder))
         .route("/api/price-procedures/try", post(price_procedures::try_out))

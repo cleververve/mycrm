@@ -141,7 +141,7 @@ export function continued(
     const attributes = Object.fromEntries(Object.entries({ ...((line?.attributes ?? {}) as Values), ...draft.attributes }).filter(([, value]) => value !== null));
     lines.push({
       ...draft, key, id: null, parentKey, groupKey: copy.key, amendment: false, start: '', term: '', end: '', termKind: 'periods',
-      attributes: attributes as LineDraft['attributes'], listed: true, continues: line?.selling_model === 'Evergreen' ? null : draft.key,
+      attributes: attributes as LineDraft['attributes'], usage: draft.usage, listed: true, continues: line?.selling_model === 'Evergreen' ? null : draft.key,
     });
   }
   return { group: copy, lines };

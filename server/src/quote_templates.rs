@@ -359,6 +359,7 @@ async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> Resu
     let Value::Object(mut answer) = answer else { return Err(ApiError::not_found("record not found")) };
     let mut take = |name: &str| answer.remove(name).unwrap_or_default();
     let (mut quote, mut groups, mut lines, classes, rules) = (take("quote"), take("groups"), take("lines"), take("classes"), take("rules"));
+    let usage = take("usage");
     let mut lines: Vec<Value> = std::mem::take(lines.as_array_mut().unwrap_or(&mut Vec::new()));
 
     // Клиент, сделка, продукты — вместо их Id.
@@ -370,7 +371,9 @@ async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> Resu
     let ids: Vec<String> = lines.iter().filter_map(|line| text(line, "product_id")).collect();
     let products = visible(conn, &access, "product", &ids).await?;
     let shown: HashSet<String> = groups.as_array().into_iter().flatten().filter_map(|group| text(group, "id")).collect();
+    let included = crate::usage::included_totals(conn, id).await?;
     for line in &mut lines {
+        crate::usage::for_document(&usage, line, &included);
         let key = text(line, "product_id").unwrap_or_default();
         line["product"] = products.get(&key).cloned().unwrap_or_default();
         line["group"] = json!(text(line, "quote_group_id").filter(|group| shown.contains(group)));
@@ -507,7 +510,7 @@ fn plain(value: &Value) -> Option<String> {
 }
 
 /// Числа записи — текстом: у шаблона они десятичные, а не двоичные. `depth` — номер, а не данные.
-fn as_text(record: &mut Value) {
+pub fn as_text(record: &mut Value) {
     let Some(fields) = record.as_object_mut() else { return };
     let plain: Map<String, Value> =
         fields.iter().filter(|(name, _)| *name != "depth").filter_map(|(name, value)| Some((name.clone(), json!(plain(value)?)))).collect();

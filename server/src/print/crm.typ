@@ -40,3 +40,38 @@
 
 // Логотип шаблона или ничего.
 #let logo(..size) = if data.template.logo { image("/logo", ..size) }
+
+// Условия использования строки словами: «API calls: 10,000 included per month, then 0.10; minimum 50.00». Слова — в `words`.
+#let usage-words = (
+  included: "included per", then: "then", above: "above", minimum: "minimum", carries: "unused carries over for", period: "period", periods: "periods",
+  prepaid: "prepaid", valid: "valid for", month: "month", months: "months",
+)
+#let usage-text(line, words: usage-words) = {
+  let terms = line.at("usage", default: none)
+  let many(count, one, several) = count + " " + if count == "1" { one } else { several }
+  if terms != none {
+    let get(name) = terms.at(name, default: none)
+    let unit = if is-blank(get("unit")) { "" } else { " " + get("unit") }
+    let parts = if line.at("selling_model", default: none) == "One-time" {
+      (
+        if not is-blank(get("included")) { number(get("included")) + unit + " " + words.prepaid },
+        if not is-blank(get("months")) { words.valid + " " + many(get("months"), words.month, words.months) },
+      )
+    } else {
+      let tiers = get("tiers")
+      let price = if tiers != none {
+        tiers.map(t => (if t.above != "0" { words.above + " " + number(t.above) + " — " }) + unit-money(t.price)).join(", ")
+      } else if not is-blank(get("price")) { unit-money(get("price")) }
+      let included = if not is-blank(get("included")) and get("included") != "0" {
+        number(get("included")) + unit + " " + words.included + " " + lower(get("period"))
+      }
+      (
+        (included, if price != none { (if included != none { words.then + " " }) + price }).filter(x => x != none).join(", "),
+        if not is-blank(get("minimum")) and get("minimum") != "0" { words.minimum + " " + money(get("minimum")) },
+        if get("rollover") not in (none, "0") { words.carries + " " + many(get("rollover"), words.period, words.periods) },
+      )
+    }
+    let said = parts.filter(x => not is-blank(x)).join("; ")
+    if said != none { get("name") + ": " + said }
+  }
+}

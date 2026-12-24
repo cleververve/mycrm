@@ -2455,6 +2455,26 @@ fieldset.events > label {
   border-bottom: 0;
 }
 
+.quote-lines .usage-terms {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.quote-lines .line-attributes .usage-terms .field {
+  width: 170px;
+}
+
+.quote-lines .usage-terms legend {
+  padding: 0;
+  font-weight: 600;
+}
+
+.usage :is(td, th).number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .quote-lines .line-attributes .attributes {
   display: flex;
   flex-wrap: wrap;

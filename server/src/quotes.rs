@@ -1950,6 +1950,9 @@ async fn run_changes(
         })?;
         ids = saved.into_iter().take(sent).collect();
     }
+    if changes.reprice {
+        sqlx::query("SELECT crm.refresh_usage($1)").bind(id).execute(&mut *tx).await?;
+    }
     let mut links = Map::new();
     for (place, line) in changes.places.iter().zip(&ids) {
         let Some(name) = &place.continues else { continue };
@@ -2096,6 +2099,7 @@ pub(crate) async fn read_quote(conn: &mut PgConnection, access: &Access, quote: 
         sqlx::query_scalar("SELECT pricebook_id::text FROM crm.quote WHERE id = $1").bind(id).fetch_optional(&mut *conn).await?;
     let offers = bundles::offers(conn, access, &sold, pricebook.as_deref()).await?;
     let rules = configurator::shown(conn, access, id).await?;
+    let usage = crate::usage::of_quote(conn, access, id).await?;
     let groups: Vec<Value> = if access.can(GROUP_OBJECT, Action::Read) {
         let sql = format!(
             "SELECT {} FROM crm.v_quote_group t WHERE t.quote_id = $1 ORDER BY t.sort_order, t.id",
@@ -2105,7 +2109,7 @@ pub(crate) async fn read_quote(conn: &mut PgConnection, access: &Access, quote: 
     } else {
         Vec::new()
     };
-    Ok(json!({ "quote": header, "groups": groups, "lines": lines, "pricing": pricing, "withdrawn": withdrawn, "classes": classes, "bundles": offers, "rules": rules }))
+    Ok(json!({ "quote": header, "groups": groups, "lines": lines, "pricing": pricing, "withdrawn": withdrawn, "classes": classes, "bundles": offers, "rules": rules, "usage": usage }))
 }
 
 /// `GET /api/quotes/{id}/lines` — квота, её строки и объяснение цен, как в ответе расчёта.

@@ -644,6 +644,55 @@ export interface RuleMessage {
   } | null;
 }
 
+/** Условия использования. Чего в них нет, того нет и в цене — либо оно пользователю закрыто. */
+export interface UsageTerms {
+  period?: string;
+  /** На единицу количества строки за период. */
+  included?: number;
+  price?: number;
+  tiering?: 'Graduated' | 'Volume';
+  tiers?: { above: number; price: number }[];
+  minimum?: number;
+  rollover?: number;
+  months?: number;
+}
+
+export interface LineUsage {
+  name: string;
+  unit: string | null;
+  terms: UsageTerms;
+  offered: UsageTerms;
+}
+
+/** Использование за период. Числа — текстом. */
+export interface UsagePeriod {
+  period_start: string;
+  period_end: string;
+  is_closed: boolean;
+  used: string;
+  included: string;
+  /** Остаток прошлых периодов к началу этого. */
+  carried: string;
+  from_carried: string;
+  from_packs: string;
+  billed: string;
+  by_minimum: boolean;
+  /** `null` — суммы пользователю закрыты. */
+  amount: string | null;
+}
+
+export interface SubscriptionUsage {
+  name: string;
+  unit: string | null;
+  measure: string;
+  periods: UsagePeriod[];
+}
+
+export interface AccountUsage {
+  subscriptions: (UsagePeriod & { subscription_id: string; subscription: string; name: string; unit: string | null; currency: string })[];
+  packs: { order_line_id: string; name: string; unit: string | null; quantity: string; left: string; valid_until: string | null }[];
+}
+
 export interface QuoteCalculation {
   quote: RecordData | null;
   /** Группы строк по порядку; нет поля или пусто — групп нет либо они закрыты. */
@@ -664,6 +713,8 @@ export interface QuoteCalculation {
   bundles?: Record<string, BundleOffer>;
   /** Сервер до MC-36 ключа не отдаёт. */
   rules?: QuoteRules;
+  /** Условия использования по Id строки (docs/usage.md): нынешние и предложенные прайс-листом или подпиской. */
+  usage?: Record<string, LineUsage>;
   /** Id строк в порядке `lines` запроса; только в ответе расчёта. */
   line_ids?: string[];
 }
@@ -2468,6 +2519,11 @@ export const api = {
   applyCredit: (id: string, body: { credit_note_id: string; amount: number | null }) => request<void>('POST', `/invoices/${enc(id)}/apply-credit`, body),
 
   accountBilling: (id: string, signal?: AbortSignal) => request<AccountBilling>('GET', `/accounts/${enc(id)}/billing`, undefined, signal),
+
+  accountUsage: (id: string, signal?: AbortSignal) => request<AccountUsage>('GET', `/accounts/${enc(id)}/usage`, undefined, signal),
+
+  /** `null` — использование подписки не измеряют. */
+  subscriptionUsage: (id: string, signal?: AbortSignal) => request<SubscriptionUsage | null>('GET', `/subscriptions/${enc(id)}/usage`, undefined, signal),
 
   billingSettings: (signal?: AbortSignal) => request<BillingSettings>('GET', '/billing-settings', undefined, signal),
 
