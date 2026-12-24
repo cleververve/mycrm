@@ -66,6 +66,8 @@ pub struct AppState {
     /// Ставить cookie сессии с признаком `Secure` (только по HTTPS).
     /// Выключается лишь для работы по обычному HTTP, например при разработке.
     pub secure_cookies: bool,
+    /// Сколько времени есть у триггеров одной пачки; у работающего сервера — [`triggers::TIME_LIMIT`].
+    pub trigger_time: std::time::Duration,
 }
 
 pub fn app(state: AppState) -> Router {
@@ -193,6 +195,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/role-assignments", get(role_assignments::list).post(role_assignments::change))
         .route("/api/role-assignments/history", get(role_assignments::history))
         .layer(axum::middleware::from_fn(rules::with_time_zone))
+        .layer(axum::middleware::from_fn_with_state(state.trigger_time, triggers::with_time_limit))
         .layer(axum::middleware::from_fn(auth::reject_cross_site))
         .with_state(state)
 }

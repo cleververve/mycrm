@@ -39,8 +39,9 @@ use crate::rules::ClientTimeZone;
 use crate::script::{self, Outcome, ScriptError};
 use crate::{AppState, begin_as};
 
-/// Время на все триггеры одной пачки, вместе с их обращениями к базе.
-const TIME_LIMIT: Duration = Duration::from_secs(10);
+/// Время на все триггеры одной пачки, вместе с их обращениями к базе, у работающего сервера. Действует предел из
+/// [`AppState::trigger_time`]: тесты числа обращений не должны зависеть от загрузки машины.
+pub const TIME_LIMIT: Duration = Duration::from_secs(10);
 /// Обращений к базе из триггеров за одну пачку.
 const MAX_CALLS: usize = 1000;
 /// Отказ в обращении сверх [`MAX_CALLS`]; так его и узнают, когда он доходит до скрипта.
@@ -125,6 +126,8 @@ pub struct Run {
     is_admin: bool,
     objects: HashMap<String, Arc<ObjectMeta>>,
     triggers: HashMap<String, Arc<Vec<Trigger>>>,
+    /// Сколько времени есть у триггеров пачки.
+    time_limit: Duration,
     deadline: Option<Instant>,
     calls: usize,
     /// Сколько раз скрипты успешно изменили данные (`db.insert`/`update`/`delete`) за
@@ -159,9 +162,24 @@ pub struct Run {
     pub(crate) approved_objects: HashMap<String, bool>,
 }
 
+tokio::task_local! {
+    /// Предел времени триггеров на время обработки запроса ([`with_time_limit`]).
+    static REQUEST_TIME_LIMIT: Duration;
+}
+
+/// Помнит предел сервера, пока обрабатывается запрос: [`Run`] создают многие обработчики, и передавать его каждому незачем.
+pub(crate) async fn with_time_limit(
+    State(limit): State<Duration>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    REQUEST_TIME_LIMIT.scope(limit, next.run(request)).await
+}
+
 impl Run {
     pub fn new(user: &CurrentUser) -> Self {
         Run {
+            time_limit: REQUEST_TIME_LIMIT.try_with(|limit| *limit).unwrap_or(TIME_LIMIT),
             user_id: user.id.clone(),
             user: None,
             system: None,
@@ -213,7 +231,7 @@ impl Run {
     pub(crate) async fn rearm_timeout(&self, conn: &mut PgConnection) -> Result<(), ApiError> {
         if self.deadline.is_some() {
             sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-                .bind(TIME_LIMIT.as_millis().to_string())
+                .bind(self.time_limit.as_millis().to_string())
                 .execute(conn)
                 .await?;
         }
@@ -688,15 +706,16 @@ impl Run {
             None => {
                 // Запрос к базе из скрипта тоже не должен длиться дольше.
                 sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-                    .bind(TIME_LIMIT.as_millis().to_string())
+                    .bind(self.time_limit.as_millis().to_string())
                     .execute(&mut *conn)
                     .await?;
-                *self.deadline.insert(Instant::now() + TIME_LIMIT)
+                *self.deadline.insert(Instant::now() + self.time_limit)
             }
         };
+        let time_limit = self.time_limit;
         let (sender, mut requests) = mpsc::unbounded_channel::<(String, oneshot::Sender<String>)>();
         let running = tokio::task::spawn_blocking(move || {
-            script::execute(&compiled, &input.to_string(), deadline, TIME_LIMIT, move |request| {
+            script::execute(&compiled, &input.to_string(), deadline, time_limit, move |request| {
                 let (reply, answer) = oneshot::channel();
                 sender.send((request, reply)).ok()?;
                 answer.blocking_recv().ok()

@@ -3,6 +3,8 @@
 //! Запуск: `DATABASE_URL=postgres://... cargo test`. Каждый тест получает свою
 //! чистую базу с применёнными миграциями (её создаёт и удаляет `sqlx::test`).
 
+use std::time::Duration;
+
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request as AxumRequest;
@@ -19,9 +21,12 @@ async fn system_user(db: &PgPool) -> String {
     sqlx::query_scalar("SELECT crm.system_user_id()::text").fetch_one(db).await.unwrap()
 }
 
+/// Времени триггерам — с запасом: тесты числа обращений и глубины не должны зависеть от загрузки машины.
+const PATIENT: Duration = Duration::from_secs(120);
+
 /// Приложение без сессии: так его видит тот, кто ещё не вошёл.
 fn anonymous_app(db: &PgPool) -> Router {
-    app(AppState { db: db.clone(), secure_cookies: true })
+    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT })
 }
 
 /// Выполняет команду с параметром-id пользователя от имени системного пользователя.
@@ -270,7 +275,7 @@ async fn sign_in_and_out(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn plain_http_cookie_is_opt_in(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
-    let app = app(AppState { db, secure_cookies: false });
+    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT });
     let body = json!({ "username": "dana", "password": "correct horse" });
     let (_, headers, _) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
     let set_cookie = headers[SET_COOKIE].to_str().unwrap();
@@ -4092,6 +4097,12 @@ impl Users {
         Users { app, cookies, ids }
     }
 
+    /// Те же пользователи у сервера, который даёт триггерам пачки всего 3 секунды.
+    fn hurried(mut self, db: &PgPool) -> Self {
+        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3) });
+        self
+    }
+
     async fn call(&self, who: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         let uri = format!("/api/{path}");
         let (status, _, body) = call_with(&self.app, method, &uri, body, &[("cookie", &self.cookies[who])]).await;
@@ -4956,16 +4967,24 @@ async fn triggers_are_limited(db: PgPool) {
     }
 }
 
+/// Срок у работающего сервера обещают `docs/bulk-save.md` и подсказка на странице триггера.
+#[test]
+fn triggers_have_ten_seconds() {
+    assert_eq!(mycrm_server::triggers::TIME_LIMIT, Duration::from_secs(10));
+}
+
 /// Ждёт, пока выйдет время на триггеры, поэтому отдельно от остальных.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn endless_triggers_are_stopped(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
     add_trigger(&u, "account", "Endless", "before insert", "for (;;) { try { db.count('account'); } catch {} }").await;
+    let u = u.hurried(&db);
     let started = std::time::Instant::now();
     let message =
         refusal(&u, "root", "POST", "records/account", Some(json!({ "name": "Acme" })), "trigger_failed").await;
-    assert!(message.contains("at most 10 seconds"), "{message}");
-    assert!((9..15).contains(&started.elapsed().as_secs()), "{:?}", started.elapsed());
+    assert!(message.contains("at most 3 seconds"), "{message}");
+    // Раньше срока не останавливает; верхняя граница — с запасом на загруженную машину.
+    assert!((3..60).contains(&started.elapsed().as_secs()), "{:?}", started.elapsed());
     // Соединение возвращается в пул без ограничения времени.
     let timeout: String = sqlx::query_scalar("SHOW statement_timeout").fetch_one(&db).await.unwrap();
     assert_eq!(timeout, "0");
@@ -8837,7 +8856,7 @@ async fn import_goes_on_after_a_trigger_ran_out_of_time(db: PgPool) {
     // Строка 0 исчерпывает срок триггеров, строка 1 с тем же Id режет пачку, дальше — ссылки по названию.
     let mut rows = vec![json!({ "id": spin, "name": "Spin!" }), json!({ "id": spin, "qty": "1" })];
     rows.extend((0..100).map(|i| json!({ "id": "", "name": format!("G{i}"), "account_id": format!("acme {i}") })));
-    let results = import(&u, "root", "gizmo", "upsert", json!(rows)).await;
+    let results = import(&u.hurried(&db), "root", "gizmo", "upsert", json!(rows)).await;
     assert_eq!(results.len(), 102);
     assert_eq!(results[0]["error"]["code"], "trigger_failed", "{:?}", results[0]);
     // Срок пачки запроса вышел, и это отвечает `deadline`: строки следующей подпачки отклоняются
@@ -8845,7 +8864,7 @@ async fn import_goes_on_after_a_trigger_ran_out_of_time(db: PgPool) {
     // `statement_timeout` и не 500.
     for result in &results[1..] {
         assert_eq!(result["error"]["code"], "trigger_failed", "{result}");
-        assert!(result["error"]["message"].as_str().unwrap().contains("at most 10 seconds"), "{result}");
+        assert!(result["error"]["message"].as_str().unwrap().contains("at most 3 seconds"), "{result}");
     }
 }
 

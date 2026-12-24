@@ -2,6 +2,7 @@ use std::env;
 use std::io::{self, BufRead, IsTerminal};
 use std::process::ExitCode;
 
+use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::{AppState, MIGRATOR, app, auth};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -95,7 +96,7 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, app(AppState { db, secure_cookies }))
+    axum::serve(listener, app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT }))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
