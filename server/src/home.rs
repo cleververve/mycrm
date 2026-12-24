@@ -18,7 +18,7 @@ use crate::access::Access;
 use crate::auth::CurrentUser;
 use crate::dashboards::{MAX_ITEMS, parse_goal};
 use crate::error::{ApiError, ApiJson};
-use crate::layouts::{check_tab_set, invalid, section_label, tab_label, template_regions};
+use crate::layouts::{check_default_tab, check_tab_set, invalid, section_label, tab_label, template_regions};
 use crate::{AppState, begin_as, reports};
 
 #[derive(Deserialize)]
@@ -178,8 +178,7 @@ impl PageCheck {
 
     fn tabs(&mut self, set: &mut Tabs) -> Result<(), ApiError> {
         self.tab_sets += 1;
-        let ids: Vec<&str> = set.tabs.iter().map(|tab| tab.id.as_str()).collect();
-        check_tab_set(self.tab_sets, &ids, set.default.as_deref())?;
+        check_tab_set(self.tab_sets, set.tabs.len())?;
         for tab in &mut set.tabs {
             tab.label = tab_label(&tab.id, &tab.label, &mut self.tab_ids)?.to_string();
             if tab.blocks.is_empty() {
@@ -192,7 +191,7 @@ impl PageCheck {
                 }
             }
         }
-        Ok(())
+        check_default_tab(set.default.as_deref(), set.tabs.iter().map(|tab| &tab.id))
     }
 }
 

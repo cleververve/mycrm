@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 
-import { api, type Report, type SavedHome } from '../api';
+import { api, ApiError, type Report, type SavedHome } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { PageEditor, type PageItem } from '../components/PageEditor';
 import { useAsync } from '../hooks';
@@ -61,6 +61,7 @@ function HomeEditor({ saved: loaded, reports }: { saved: SavedHome | null; repor
         intro:
           'Everyone starts here. A chart is a shared report, calculated with the rights of the person who looks at it. Charts a person has no access to are left out for them, and so are sections and tabs left without charts. Whoever has nothing to see here starts with the first object of the menu.',
         reset: 'Remove the page',
+        resetConfirm: 'Remove',
         resetQuestion: 'Remove the home page? The application will open with the first object of the menu again.',
         resetDone: 'The home page is removed.',
       }}
@@ -68,7 +69,10 @@ function HomeEditor({ saved: loaded, reports }: { saved: SavedHome | null; repor
       saved={saved}
       items={items}
       onSave={async (page) => {
-        const next = await api.replaceHome(homeInput(page, goals));
+        const next = await api.replaceHome(homeInput(page, goals)).catch((e: unknown) => {
+          // Сервер называет отчёт по id, а на экране — имена.
+          throw e instanceof ApiError && e.field ? new Error(`${labelOf(e.field)}: ${e.message}`) : e;
+        });
         setSaved(next);
         setGoals(homeGoals(next.page));
         return editorPage(next.page);
@@ -80,11 +84,11 @@ function HomeEditor({ saved: loaded, reports }: { saved: SavedHome | null; repor
         return EMPTY_HOME;
       }}
       extra={{
-        changed: goalsChanged(goals, savedGoals),
+        changed: (page) => goalsChanged(page, goals, savedGoals),
         problem: (page) => homeProblem(page, goals, labelOf),
         onDiscard: () => setGoals(savedGoals),
       }}
-      itemFoot={(item) =>
+      itemFoot={(item, touched) =>
         charts.get(item.name) === 'number' && (
           <label className="home-goal">
             Goal{' '}
@@ -95,7 +99,10 @@ function HomeEditor({ saved: loaded, reports }: { saved: SavedHome | null; repor
               placeholder="No goal"
               value={goals[item.name] ?? ''}
               aria-invalid={parseGoal(goals[item.name] ?? '') === undefined}
-              onChange={(e) => setGoals((current) => ({ ...current, [item.name]: e.target.value }))}
+              onChange={(e) => {
+                setGoals((current) => ({ ...current, [item.name]: e.target.value }));
+                touched();
+              }}
             />
           </label>
         )

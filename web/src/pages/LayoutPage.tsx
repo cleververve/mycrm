@@ -190,6 +190,7 @@ missing.length > 0 && (
         intro:
           'The form decides which fields and related lists a record page shows, where, in which order and when. Conditions are checked against the record as it is being edited, so fields, sections and tabs appear and disappear as the user types. A hidden field keeps its value: visibility tidies the form up, it does not protect data.',
         reset: 'Reset to standard',
+        resetConfirm: 'Reset',
         resetQuestion:
           'Go back to the standard form? The layout, sections, tabs, related lists and conditions set up here will be lost.',
         resetDone: 'The object uses the standard form again.',

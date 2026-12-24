@@ -723,6 +723,8 @@ async fn a_home_page_that_makes_no_sense_is_refused(db: PgPool) {
         (tabs(json!([tab("a", plain.clone()), tab("a", plain.clone())])), "twice", Value::Null),
         (tabs(json!([tab("Not an id", plain.clone())])), "tab id", Value::Null),
         (nested, "cannot be placed on a tab", Value::Null),
+        (vec![section("s", json!([])); 51].into(), "at most 50 sections", Value::Null),
+        ((0..11).map(|n| tabs(json!([tab(&format!("t{n}"), plain.clone())]))[0].clone()).collect(), "at most 10 sets", Value::Null),
         (json!([{ "type": "tabs", "default": "b", "tabs": [tab("a", plain.clone())] }]), "default tab", Value::Null),
     ] {
         let (status, answer) = u.call_in("UTC", "root", "PUT", "home/setup", home(main.clone())).await;

@@ -260,16 +260,21 @@ pub(crate) fn section_label(label: &str, columns: u8, number: usize) -> Result<&
     Ok(label)
 }
 
-/// Набор вкладок номер `number`: сколько в нём вкладок и есть ли среди них открытая по умолчанию.
-pub(crate) fn check_tab_set(number: usize, ids: &[&str], default: Option<&str>) -> Result<(), ApiError> {
+/// Набор вкладок номер `number` на странице, в нём `tabs` вкладок.
+pub(crate) fn check_tab_set(number: usize, tabs: usize) -> Result<(), ApiError> {
     if number > MAX_TAB_SETS {
         return Err(invalid(format!("a form has at most {MAX_TAB_SETS} sets of tabs")));
     }
-    if !(1..=MAX_TABS).contains(&ids.len()) {
+    if !(1..=MAX_TABS).contains(&tabs) {
         return Err(invalid(format!("a set of tabs has 1 to {MAX_TABS} tabs")));
     }
+    Ok(())
+}
+
+/// Вкладка, открытая по умолчанию, — одна из вкладок своего набора.
+pub(crate) fn check_default_tab<'a>(default: Option<&str>, mut ids: impl Iterator<Item = &'a String>) -> Result<(), ApiError> {
     match default {
-        Some(default) if !ids.contains(&default) => {
+        Some(default) if !ids.any(|id| id == default) => {
             Err(invalid(format!("the default tab \"{default}\" is not in its set of tabs")))
         }
         _ => Ok(()),
@@ -551,8 +556,7 @@ impl<'a> PageCheck<'a> {
 
     async fn tabs(&mut self, conn: &mut PgConnection, set: &TabsBody) -> Result<Value, ApiError> {
         self.tab_sets += 1;
-        let ids: Vec<&str> = set.tabs.iter().map(|tab| tab.id.as_str()).collect();
-        check_tab_set(self.tab_sets, &ids, set.default.as_deref())?;
+        check_tab_set(self.tab_sets, set.tabs.len())?;
         let mut tabs = Vec::with_capacity(set.tabs.len());
         for tab in &set.tabs {
             let label = tab_label(&tab.id, &tab.label, &mut self.tab_ids)?;
@@ -566,6 +570,7 @@ impl<'a> PageCheck<'a> {
             }
             tabs.push(json!({ "id": tab.id, "label": label, "visibility": visibility, "blocks": blocks }));
         }
+        check_default_tab(set.default.as_deref(), set.tabs.iter().map(|tab| &tab.id))?;
         Ok(json!({ "type": "tabs", "default": set.default, "tabs": tabs }))
     }
 }

@@ -24,9 +24,24 @@ export function HomePage() {
     loads.current += 1;
     return { page, version: loads.current };
   }, []);
-  if (error) return <ErrorBanner error={error} />;
+  // Не удалось обновить — на экране остаётся то, что было.
+  const last = useRef(data);
+  if (data) last.current = data;
+  const shown = data ?? last.current;
+  if (shown?.page) {
+    return <HomeView page={shown.page} version={shown.version} error={error} loading={loading} onRefresh={reload} />;
+  }
+  if (error) {
+    return (
+      <div className="page">
+        <ErrorBanner error={error} />
+        <button type="button" className="button" disabled={loading} onClick={reload}>
+          Try again
+        </button>
+      </div>
+    );
+  }
   if (!data) return <p className="empty">Loading…</p>;
-  if (data.page) return <HomeView page={data.page} version={data.version} loading={loading} onRefresh={reload} />;
   const first = objects.find((o) => !isAdminObject(o.name));
   if (first) return <Navigate to={`/o/${first.name}`} replace />;
   return (
@@ -39,11 +54,13 @@ export function HomePage() {
 interface ViewProps {
   page: HomeLayout;
   version: number;
+  /** Почему страницу не удалось обновить. */
+  error: Error | null;
   loading: boolean;
   onRefresh: () => void;
 }
 
-function HomeView({ page, version, loading, onRefresh }: ViewProps) {
+function HomeView({ page, version, error, loading, onRefresh }: ViewProps) {
   const { me } = useObjects();
   const source = useTileSource(version);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -100,6 +117,7 @@ function HomeView({ page, version, loading, onRefresh }: ViewProps) {
           )}
         </div>
       </header>
+      <ErrorBanner error={error} />
       <PageLayout
         template={page.template}
         regions={regions}

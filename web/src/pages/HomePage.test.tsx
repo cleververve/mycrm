@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ApiError } from '../api';
 import type { HomeChartInput, HomeLayout, HomeSection, Report, ReportChart, SavedHome } from '../api';
 import { testField, testInvoice } from '../test/describe';
-import { installDomStubs, restoreDomStubs } from '../test/dom';
+import { closingWarns, installDomStubs, restoreDomStubs } from '../test/dom';
 import { HomePage } from './HomePage';
 import { HomeSetup } from './HomeSetup';
 
@@ -133,6 +134,38 @@ describe('HomePage', () => {
     expect(screen.queryByRole('tab', { name: 'Overdue' })).toBeNull();
   });
 
+  it('opens the tabs named in the address and keeps those of the other sets', async () => {
+    const tab = (id: string, r: Report) => ({ id, label: id, blocks: [{ ...section(`About ${id}`, [r]), columns: 3 }] });
+    mocks.home.mockResolvedValue({ template: 'header_two_columns', regions: { header: [], main: [
+      { type: 'tabs', default: null, tabs: [tab('a', STAGES), tab('b', LATE)] },
+    ], side: [{ type: 'tabs', default: null, tabs: [tab('c', PLAN), tab('d', { ...LATE, id: 'R5', label: 'Fifth' })] }] } });
+    const router = open('/?tab=b,d');
+    await screen.findByRole('region', { name: 'Fifth' });
+    expect(screen.getByRole('region', { name: 'Late' })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Stages' })).toBeNull();
+    const grid = screen.getByRole('region', { name: 'About b' }).querySelector<HTMLElement>('.dashboard')!;
+    expect(grid.style.getPropertyValue('--columns')).toBe('3');
+    expect(document.querySelector('.record-layout')!.className).toContain('split-even');
+    fireEvent.click(screen.getByRole('tab', { name: 'a' }));
+    expect(decodeURIComponent(router.state.location.search)).toBe('?tab=d,a');
+  });
+
+  it('stays on the screen when it cannot be read again', async () => {
+    open('/');
+    await screen.findByText('25% of the goal 200');
+    mocks.home.mockRejectedValueOnce(new Error('No connection'));
+    click('Refresh');
+    await screen.findByText('No connection');
+    expect(screen.getByText('25% of the goal 200')).toBeTruthy();
+    click('Refresh');
+    await waitFor(() => expect(screen.queryByText('No connection')).toBeNull());
+    cleanup();
+    mocks.home.mockRejectedValueOnce(new Error('No connection'));
+    open('/');
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+    await screen.findByText('25% of the goal 200');
+  });
+
   it('is the list of the first object while there is no page', async () => {
     mocks.home.mockResolvedValue(null);
     const router = open('/');
@@ -192,11 +225,13 @@ describe('HomeSetup', () => {
   it('keeps a report that is no longer shared, and brings a goal back with the other changes', async () => {
     mocks.homeSetup.mockResolvedValue(saved({ template: 'one_column', regions: { main: [
       { ...section('Now', [PLAN], '200') },
-      { type: 'section', label: 'Rest', columns: 1, charts: [{ report_id: 'R4', report: MINE, goal: null }, { report_id: 'R9', report: null, goal: null }] },
+      { type: 'section', label: 'Rest', columns: 1, charts: [{ report_id: 'R4', report: MINE, goal: null }, { report_id: 'R9', report: null, goal: null }, { report_id: 'R3', report: { ...LATE, available: false, definition: null }, goal: null }] },
     ] } }));
+    mocks.reports.mockResolvedValue([STAGES, PLAN, MINE]);
     open('/home/setup');
     await screen.findByText('Unavailable report');
     expect(screen.getAllByText('Personal: not shown')).toHaveLength(2);
+    expect(screen.getAllByText('Not available')).toHaveLength(1);
     const goal = () => screen.getByLabelText<HTMLInputElement>('Goal of Plan');
     fireEvent.change(goal(), { target: { value: '300' } });
     click('Discard changes');
@@ -206,12 +241,64 @@ describe('HomeSetup', () => {
     await screen.findByText('The page is saved.');
     const { main } = mocks.replaceHome.mock.calls[0]![0].regions;
     expect(main[0].charts).toEqual([{ report_id: 'R2', goal: '300' }]);
-    expect(main[1].charts).toEqual([{ report_id: 'R4', goal: null }, { report_id: 'R9', goal: null }]);
+    expect(main[1].charts).toEqual([{ report_id: 'R4', goal: null }, { report_id: 'R9', goal: null }, { report_id: 'R3', goal: null }]);
     click('Remove the page…');
-    click('Remove the page');
+    click('Remove');
     await screen.findByText('The home page is removed.');
     expect(mocks.deleteHome).toHaveBeenCalledOnce();
     expect(palette().getByText('Plan', { exact: false })).toBeTruthy();
+  });
+
+  it('says what is saved and what is not', async () => {
+    mocks.homeSetup.mockResolvedValue(saved({ template: 'one_column', regions: { main: [section('Now', [PLAN, STAGES], '200')] } }));
+    const router = open('/home/setup');
+    const goal = () => screen.getByLabelText<HTMLInputElement>('Goal of Plan');
+    await screen.findByText(/Customized page/);
+    const set = (value: string) => fireEvent.change(goal(), { target: { value } });
+    set('abc');
+    click('Save');
+    await waitFor(() => expect(document.querySelector('.error-banner')).toBeTruthy());
+    set('300');
+    expect(document.querySelector('.error-banner')).toBeNull();
+    // Пока ответа нет, менять нечего: он заменил бы правку.
+    let answer: (home: SavedHome) => void = () => {};
+    mocks.replaceHome.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    click('Save');
+    await waitFor(() => expect(goal().closest('fieldset')!.disabled).toBe(true));
+    answer(saved({ template: 'one_column', regions: { main: [section('Now', [PLAN, STAGES], '300')] } }));
+    await screen.findByText('The page is saved.');
+    set('400');
+    expect(screen.queryByText('The page is saved.')).toBeNull();
+    expect(screen.getByText('There are unsaved changes.')).toBeTruthy();
+
+    // Отказ называет отчёт по имени.
+    mocks.replaceHome.mockRejectedValueOnce(new ApiError(400, 'validation_failed', 'a report on the home page is not available', 'R1'));
+    click('Save');
+    await screen.findByText(/Stages: a report on the home page is not available/);
+
+    await act(() => router.navigate('/o/invoice'));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Stay' }));
+    expect(goal().value).toBe('400');
+    expect(closingWarns()).toBe(true);
+    // Цель графика, которого на странице уже нет, — не изменение.
+    click('Discard changes');
+    click('Add a section to Main');
+    click('Remove section New Section');
+    expect(screen.queryByText('There are unsaved changes.')).toBeNull();
+  });
+
+  it('does not count the goal of a chart taken off the page, nor more than 20 charts', async () => {
+    const many = Array.from({ length: 21 }, (_, n) => report(`M${n}`, `Chart ${n}`, 'number'));
+    mocks.reports.mockResolvedValue(many);
+    open('/home/setup');
+    await screen.findByText(/There is no home page yet/);
+    click('Add Chart 0 to the page');
+    fireEvent.change(screen.getByLabelText('Goal of Chart 0'), { target: { value: '5' } });
+    click('Remove Chart 0 from the page');
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save' }).disabled).toBe(true);
+    for (const r of many) click(`Add ${r.label} to the page`);
+    expect(screen.getByText(/The page has at most 20 charts/)).toBeTruthy();
+    expect(palette().getByText('Every chart is on the page.')).toBeTruthy();
   });
 
   it('says where charts come from when there are no shared reports', async () => {

@@ -9,6 +9,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { createMemoryRouter, RouterProvider, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ApiError } from '../api';
 import type { FieldMeta, FieldType, ObjectDescribe, ObjectInfo, RecordData, Sharing } from '../api';
 import { RecordPage } from './RecordPage';
 
@@ -547,5 +548,63 @@ describe('RecordPage: a held Enter on Close of the Sharing panel', () => {
     // `fireEvent` возвращает `false`, если обработчик отменил действие клавиши: повтор кнопку не нажмёт.
     expect(fireEvent.keyDown(open, { key: 'Enter', repeat: true })).toBe(false);
     expect(fireEvent.keyDown(open, { key: 'Enter', repeat: false })).toBe(true);
+  });
+});
+
+describe('RecordPage: tabs', () => {
+  const tab = (id: string, name: string) => ({
+    id,
+    label: id.toUpperCase(),
+    visibility: null,
+    blocks: [{ type: 'section', label: `Section ${id}`, columns: 1, visibility: null, fields: [{ field: name, visibility: null }] }],
+  });
+  const LAYOUT = {
+    page: {
+      template: 'main_side',
+      regions: {
+        main: [{ type: 'tabs', default: null, tabs: [tab('a', 'country'), tab('b', 'name')] }],
+        side: [{ type: 'tabs', default: null, tabs: [tab('c', 'city'), tab('d', 'id')] }],
+      },
+    },
+    last_modified_by: null,
+    last_modified_date: '2026-12-01T10:00:00Z',
+  };
+  const selected = () => screen.getAllByRole('tab', { selected: true }).map((t) => t.textContent);
+
+  async function open(search = '') {
+    mocks.describe.mockResolvedValue(item(false));
+    mocks.getLayout.mockResolvedValue(LAYOUT);
+    mocks.getRecord.mockResolvedValue(RECORD);
+    mocks.names.mockResolvedValue({});
+    const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: [`/o/item/R1${search}`] });
+    render(<RouterProvider router={router} />);
+    await screen.findAllByRole('tablist');
+    return router;
+  }
+
+  it('opens the tabs named in the address, by click and by keyboard, each set on its own', async () => {
+    const router = await open('?tab=b,d');
+    expect(selected()).toEqual(['B', 'D']);
+    expect(document.querySelector('.record-layout')!.className).toContain('split-wide');
+    fireEvent.click(screen.getByRole('tab', { name: 'C' }));
+    expect(selected()).toEqual(['B', 'C']);
+    expect(decodeURIComponent(router.state.location.search)).toBe('?tab=b,c');
+    fireEvent.keyDown(screen.getByRole('tab', { name: 'B' }), { key: 'ArrowLeft' });
+    expect(selected()).toEqual(['A', 'C']);
+    expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'A' }));
+    // Открытое раньше остаётся на странице, но скрытым; не открытого — нет.
+    const panel = (id: string) => document.getElementById(`record-tabpanel-${id}`);
+    expect([panel('a')?.hidden, panel('b')?.hidden, panel('c')?.hidden, panel('d')?.hidden]).toEqual([false, true, false, true]);
+  });
+
+  it('marks a closed tab with an error in it', async () => {
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'B' }));
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('tab', { name: 'A' }));
+    mocks.updateRecord.mockRejectedValue(new ApiError(400, 'required', 'Name is required', 'name'));
+    fireEvent.submit(document.querySelector('form')!);
+    await waitFor(() => expect(screen.getByRole('tab', { name: /^B/ }).textContent).toContain('1 error'));
   });
 });

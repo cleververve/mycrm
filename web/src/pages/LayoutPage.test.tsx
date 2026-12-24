@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Редактор формы записи: общий `PageEditor` вместе со своими для записи списками, историей и условиями.
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -20,6 +20,8 @@ vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof i
 const LINE: ObjectDescribe = { ...testInvoice([testField('name', 'text', { label: 'Name' })]), name: 'line', label: 'Line' };
 const INVOICE: ObjectDescribe = {
   ...testInvoice([
+    testField('id', 'id', { label: 'Record id', system: true, read_only: true }),
+    testField('notes', 'textarea', { label: 'Notes' }),
     testField('code', 'text', { label: 'Code', required: true }),
     testField('stage', 'text', { label: 'Stage' }),
     testField('total', 'decimal', { label: 'Total', read_only: true }),
@@ -49,8 +51,16 @@ afterEach(() => {
 });
 
 async function open() {
-  render(<RouterProvider router={createMemoryRouter([{ path: '/setup/:object/form', element: <LayoutPage /> }], { initialEntries: ['/setup/invoice/form'] })} />);
+  const router = createMemoryRouter(
+    [
+      { path: '/setup/:object/form', element: <LayoutPage /> },
+      { path: '/', element: <p>Elsewhere</p> },
+    ],
+    { initialEntries: ['/setup/invoice/form'] },
+  );
+  render(<RouterProvider router={router} />);
   await screen.findByRole('heading', { name: 'Record form' });
+  return router;
 }
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
 const choose = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
@@ -63,6 +73,10 @@ describe('LayoutPage', () => {
     expect(screen.getByText('Read only')).toBeTruthy();
     click('Remove Code from the form');
     expect(palette().getByRole('alert').textContent).toContain('Required and not on the form: Code');
+    expect(palette().queryByText('+ Record id')).toBeNull();
+    click('Add Notes to the form');
+    expect(document.querySelector('[data-drag-field=notes]')!.className).toContain('wide');
+    click('Remove Notes from the form');
     click('Add Stage to the form');
     choose('Section of Stage', '1');
     expect(palette().getByText(/Related lists not on the form/).textContent).toContain('History');
@@ -88,6 +102,15 @@ describe('LayoutPage', () => {
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save' }).disabled).toBe(true);
   });
 
+  it('asks before unsaved changes are lost', async () => {
+    const router = await open();
+    click('Remove Code from the form');
+    await act(() => router.navigate('/'));
+    expect(screen.getByRole('alertdialog').textContent).toContain('The form has unsaved changes.');
+    click('Discard them');
+    await screen.findByText('Elsewhere');
+  });
+
   it('keeps conditions, tabs and the standard form', async () => {
     await open();
     click('Visibility of Code: Always shown');
@@ -98,7 +121,7 @@ describe('LayoutPage', () => {
     click('Discard changes');
     expect(screen.queryByText(/Cannot be saved yet/)).toBeNull();
     click('Reset to standard…');
-    click('Reset to standard');
+    click('Reset');
     await screen.findByText('The object uses the standard form again.');
     expect(mocks.deleteLayout).toHaveBeenCalledWith('invoice');
     await waitFor(() => expect(screen.getByRole('group', { name: 'Tab Details' })).toBeTruthy());

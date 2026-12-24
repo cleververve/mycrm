@@ -1,8 +1,8 @@
 // Редактор настраиваемой страницы — формы записи и домашней (docs/layout-drag.md): шаблон, области, секции, вкладки,
 // перетаскивание и палитра того, чего на странице нет. Что стоит в секциях и какие ещё есть блоки, решает страница.
 
-import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { Link } from 'react-router-dom';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { Link, useBlocker } from 'react-router-dom';
 
 import type {
   FieldMeta,
@@ -16,6 +16,7 @@ import type {
   TabContentBlock,
   TabsBlock,
 } from '../api';
+import { useUnloadWarning } from '../hooks';
 import { formatDateTime } from '../lib/fields';
 import { keyOf, moveBlockByKey, moveTabBefore, withKeys } from '../lib/layoutDrag';
 import {
@@ -97,6 +98,7 @@ interface Props {
     standard: string;
     intro: string;
     reset: string;
+    resetConfirm: string;
     resetQuestion: string;
     resetDone: string;
   };
@@ -119,8 +121,9 @@ interface Props {
     add: (page: RecordPageLayout, place: string, insert: (block: OtherBlock) => void) => ReactNode;
   };
   /** Настройки, которые страница держит при содержимом секций сама. */
-  extra?: { changed: boolean; problem?: (page: RecordPageLayout) => string | null; onDiscard: () => void };
-  itemFoot?: (item: PageItem) => ReactNode;
+  extra?: { changed: (page: RecordPageLayout) => boolean; problem?: (page: RecordPageLayout) => string | null; onDiscard: () => void };
+  /** Настройка на плитке; о каждой правке в ней сообщает `touched`. */
+  itemFoot?: (item: PageItem, touched: () => void) => ReactNode;
   paletteWarning?: (page: RecordPageLayout) => ReactNode;
   paletteFooter?: (page: RecordPageLayout) => ReactNode;
   /** Что сказать, когда предложить нечего; без него — «всё на странице». */
@@ -168,7 +171,7 @@ export function PageEditor({
   const sections = pageSections(page);
   const layout = { sections };
   const sectionIndex = new Map(sections.map((s, i) => [keyOf(s), i]));
-  const dirty = !samePage(page, base) || extra?.changed === true;
+  const dirty = !samePage(page, base) || extra?.changed(page) === true;
   const problem = pageProblem(page, words) ?? extra?.problem?.(page) ?? null;
   const placed = placedNames(layout);
   const unplaced = items.filter((item) => item.offered && !placed.has(item.name));
@@ -191,11 +194,23 @@ export function PageEditor({
     });
   })();
 
-  const change = (next: RecordPageLayout) => {
-    if (next === page) return;
-    setPage(withKeys(next, fresh));
+  useUnloadWarning(dirty);
+  const blocker = useBlocker(dirty);
+  // Сохранили, не ответив на вопрос об уходе: терять больше нечего.
+  useEffect(() => {
+    if (!dirty && blocker.state === 'blocked') blocker.reset();
+  }, [dirty, blocker]);
+
+  /** Прежнее сообщение — уже не о том, что на экране. */
+  const touched = () => {
     setNotice(null);
     setError(null);
+  };
+  const change = (next: RecordPageLayout) => {
+    // Ответ на сохранение заменяет черновик: правка, сделанная за это время, пропала бы.
+    if (next === page || busy) return;
+    setPage(withKeys(next, fresh));
+    touched();
   };
   /** Заменяет страницу в редакторе целиком: после сохранения, сброса или отмены правок. */
   const restart = (next: RecordPageLayout) => {
@@ -351,7 +366,7 @@ export function PageEditor({
               ))}
             </select>
           )}
-          {itemFoot?.(field)}
+          {itemFoot?.(field, touched)}
           {visibility(id, field.label, filter, (next) =>
             change(editSections(page, (l) => setFieldVisibility(l, field.name, next))),
           )}
@@ -655,7 +670,7 @@ export function PageEditor({
               {texts.resetQuestion}
             </span>
             <button type="button" className="danger" disabled={busy} onClick={reset}>
-              {texts.reset}
+              {texts.resetConfirm}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingReset(false)}>
               Keep
@@ -690,111 +705,124 @@ export function PageEditor({
                 }.`
               : texts.standard)}
       </p>
+      {dirty && blocker.state === 'blocked' && (
+        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
+          <span>The {words.page} has unsaved changes.</span>
+          <button type="button" autoFocus onClick={() => blocker.reset()}>
+            Stay
+          </button>
+          <button type="button" className="danger" onClick={() => blocker.proceed()}>
+            Discard them
+          </button>
+        </div>
+      )}
       <ErrorBanner error={error} />
       {dirty && problem && <p className="hint warning">Cannot be saved yet: {problem}.</p>}
       <p className="hint">{texts.intro}</p>
 
-      <section className="card layout-templates" aria-label="Layout">
-        <h2>Layout</h2>
-        <div className="layout-template-list" role="radiogroup" aria-label="Layout">
-          {TEMPLATES.map((template) => (
-            <label
-              className={`layout-template${page.template === template.value ? ' selected' : ''}`}
-              key={template.value}
-            >
-              <input
-                type="radio"
-                name="layout-template"
-                value={template.value}
-                checked={page.template === template.value}
-                onChange={() => chooseTemplate(template.value)}
-              />
-              <span className={`layout-scheme scheme-${template.value}`} aria-hidden="true">
-                {template.regions.map((region) => (
-                  <span key={region} className={`scheme-region-${region}`} />
-                ))}
-              </span>
-              <span>{template.label}</span>
-            </label>
-          ))}
-        </div>
-        <p className="hint">
-          On a narrow screen the regions stand one under another: header, main, side. An empty region is not shown.
-        </p>
-      </section>
-
-      <LayoutDrag onDrop={applyDrop}>
-        {templateRegions(page.template).map((region) => {
-          const container = { region };
-          const placedBlocks = regionBlocks(page, region);
-          return (
-            <section
-              className="card layout-region"
-              key={region}
-              aria-label={`${REGION_LABELS[region]} region`}
-              data-drop-region={region}
-            >
-              <h2>{REGION_LABELS[region]}</h2>
-              {placedBlocks.length === 0 && (
-                <p className="hint" data-drop-empty>
-                  Nothing here yet: the region is not shown.
-                </p>
-              )}
-              {placedBlocks.map((block, index) => blockEditor(container, block, index, placedBlocks.length))}
-              {addBar(container)}
-            </section>
-          );
-        })}
-
-        <section className="card layout-palette" aria-label={`Not on the ${words.page}`} data-drop-palette>
-          <h2>Not on the {words.page}</h2>
-          {paletteWarning?.(page)}
-          {unplaced.length === 0 ? (
-            <p className="hint">{noItems ?? `Every ${words.item} is on the ${words.page}.`}</p>
-          ) : sections.length === 0 ? (
-            <p className="hint">
-              Not on the {words.page}: {unplaced.map((f) => f.label).join(', ')}. Add a section to put them on the{' '}
-              {words.page}.
-            </p>
-          ) : (
-            <>
-              {sections.length > 1 && (
-                <p className="hint">
-                  <label>
-                    Add to section{' '}
-                    <select value={target} onChange={(e) => setTargetKey(keyOf(sections[Number(e.target.value)] ?? {}))}>
-                      {sections.map((s, i) => (
-                        <option key={keyOf(s)} value={i}>
-                          {sectionNames[i]}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </p>
-              )}
-              <ul className="layout-palette-list">
-                {unplaced.map((field) => {
-                  const drag: DragItem = { kind: 'field', name: field.name, label: field.label, placed: false };
-                  return (
-                    <li key={field.name} {...dragMark(drag)}>
-                      <DragHandle item={drag} />
-                      <button
-                        type="button"
-                        aria-label={`Add ${field.label} to the ${words.page}`}
-                        onClick={() => change(editSections(page, (l) => placeField(l, field.name, target)))}
-                      >
-                        + {field.label}
-                        {field.required && <span className="required"> *</span>}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </>
-          )}
-          {paletteFooter?.(page)}
+      <fieldset className="report-settings" disabled={busy}>
+        <section className="card layout-templates" aria-label="Layout">
+          <h2>Layout</h2>
+          <div className="layout-template-list" role="radiogroup" aria-label="Layout">
+            {TEMPLATES.map((template) => (
+              <label
+                className={`layout-template${page.template === template.value ? ' selected' : ''}`}
+                key={template.value}
+              >
+                <input
+                  type="radio"
+                  name="layout-template"
+                  value={template.value}
+                  checked={page.template === template.value}
+                  onChange={() => chooseTemplate(template.value)}
+                />
+                <span className={`layout-scheme scheme-${template.value}`} aria-hidden="true">
+                  {template.regions.map((region) => (
+                    <span key={region} className={`scheme-region-${region}`} />
+                  ))}
+                </span>
+                <span>{template.label}</span>
+              </label>
+            ))}
+          </div>
+          <p className="hint">
+            On a narrow screen the regions stand one under another: header, main, side. An empty region is not shown.
+          </p>
         </section>
-      </LayoutDrag>
+
+        <LayoutDrag onDrop={applyDrop}>
+          {templateRegions(page.template).map((region) => {
+            const container = { region };
+            const placedBlocks = regionBlocks(page, region);
+            return (
+              <section
+                className="card layout-region"
+                key={region}
+                aria-label={`${REGION_LABELS[region]} region`}
+                data-drop-region={region}
+              >
+                <h2>{REGION_LABELS[region]}</h2>
+                {placedBlocks.length === 0 && (
+                  <p className="hint" data-drop-empty>
+                    Nothing here yet: the region is not shown.
+                  </p>
+                )}
+                {placedBlocks.map((block, index) => blockEditor(container, block, index, placedBlocks.length))}
+                {addBar(container)}
+              </section>
+            );
+          })}
+
+          <section className="card layout-palette" aria-label={`Not on the ${words.page}`} data-drop-palette>
+            <h2>Not on the {words.page}</h2>
+            {paletteWarning?.(page)}
+            {unplaced.length === 0 ? (
+              <p className="hint">{noItems ?? `Every ${words.item} is on the ${words.page}.`}</p>
+            ) : sections.length === 0 ? (
+              <p className="hint">
+                {words.item.charAt(0).toUpperCase() + words.item.slice(1)}s not on the {words.page}: {unplaced.map((f) => f.label).join(', ')}. Add a section to put them on the{' '}
+                {words.page}.
+              </p>
+            ) : (
+              <>
+                {sections.length > 1 && (
+                  <p className="hint">
+                    <label>
+                      Add to section{' '}
+                      <select value={target} onChange={(e) => setTargetKey(keyOf(sections[Number(e.target.value)] ?? {}))}>
+                        {sections.map((s, i) => (
+                          <option key={keyOf(s)} value={i}>
+                            {sectionNames[i]}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </p>
+                )}
+                <ul className="layout-palette-list">
+                  {unplaced.map((field) => {
+                    const drag: DragItem = { kind: 'field', name: field.name, label: field.label, placed: false };
+                    return (
+                      <li key={field.name} {...dragMark(drag)}>
+                        <DragHandle item={drag} />
+                        <button
+                          type="button"
+                          aria-label={`Add ${field.label} to the ${words.page}`}
+                          onClick={() => change(editSections(page, (l) => placeField(l, field.name, target)))}
+                        >
+                          + {field.label}
+                          {field.required && <span className="required"> *</span>}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
+            )}
+            {paletteFooter?.(page)}
+          </section>
+        </LayoutDrag>
+      </fieldset>
     </div>
   );
 }

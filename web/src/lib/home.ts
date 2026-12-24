@@ -108,11 +108,11 @@ export function homeProblem(page: RecordPageLayout, goals: Goals, labelOf: (id: 
     : `The goal of “${labelOf(wrong)}” must be a number greater than 0, such as 50000 or 0.5, without commas between thousands`;
 }
 
-/** Изменились ли цели; `50000` и `50 000` — одна и та же. */
-export function goalsChanged(goals: Goals, saved: Goals): boolean {
+/** Изменились ли цели графиков страницы; `50000` и `50 000` — одна и та же. */
+export function goalsChanged(page: RecordPageLayout, goals: Goals, saved: Goals): boolean {
   const value = (text: string | undefined) => {
     const parsed = parseGoal(text ?? '');
     return parsed === undefined ? text : parsed;
   };
-  return [...new Set([...Object.keys(goals), ...Object.keys(saved)])].some((id) => value(goals[id]) !== value(saved[id]));
+  return placed(page).some((id) => value(goals[id]) !== value(saved[id]));
 }
