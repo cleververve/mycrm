@@ -24,6 +24,7 @@ pub const INVOICE_LINE_OBJECT: &str = "invoice_line";
 const PAYMENT_OBJECT: &str = "payment";
 const ACCOUNT_OBJECT: &str = "account";
 const SUBSCRIPTION_OBJECT: &str = "subscription";
+const ORDER_OBJECT: &str = "sales_order";
 
 // ---------------------------------------------------------------------------
 // Черновики
@@ -201,7 +202,7 @@ pub async fn apply_credit(
 // ---------------------------------------------------------------------------
 
 /// `GET /api/accounts/{id}/billing` → `{"on_hold", "balances", "upcoming", "awaiting"}`: долг по валютам, счета на год вперёд и
-/// разовое, которое выставят по исполнении. Чего роль не видит в самих записях, того нет.
+/// разовое, которое выставят по исполнении. Чего пользователь не видит в самих записях, того нет.
 pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
@@ -220,23 +221,25 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
                  GROUP BY t.currency) x),
             'upcoming', (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.date, x.currency), '[]') FROM (
                 SELECT y.date, y.currency, sum(y.amount)::text AS amount
-                  FROM (SELECT s.currency, p.amount - coalesce(n.amount, 0) AS amount,
+                  FROM (SELECT t.currency, p.amount - coalesce(n.amount, 0) AS amount,
                                -- Изменение начатого периода выставят, когда оно вступит.
                                CASE WHEN n.period_start IS NULL THEN p.period_start
-                                    ELSE (SELECT min(c.changed_on) FROM crm.subscription_change c WHERE c.subscription_id = s.id AND c.changed_on > d.today) END AS date
+                                    ELSE (SELECT min(c.changed_on) FROM crm.subscription_change c WHERE c.subscription_id = t.id AND c.changed_on > d.today) END AS date
                           FROM (SELECT crm.local_date(now()) AS today) d
-                         CROSS JOIN crm.subscription s
-                         CROSS JOIN LATERAL crm.subscription_schedule(s, (d.today + interval '1 year')::date) p
-                          LEFT JOIN LATERAL crm.subscription_schedule(s, d.today) n ON n.period_start = p.period_start
-                         WHERE $4 AND s.account_id = $1 AND NOT s.is_deleted AND s.invoice_frequency IS NOT NULL) y
+                         CROSS JOIN crm.subscription t
+                         CROSS JOIN LATERAL crm.subscription_schedule(t, (d.today + interval '1 year')::date) p
+                          LEFT JOIN LATERAL crm.subscription_schedule(t, d.today) n ON n.period_start = p.period_start
+                         WHERE $4 AND t.account_id = $1 AND NOT t.is_deleted AND t.invoice_frequency IS NOT NULL AND {}) y
                  WHERE y.amount <> 0 GROUP BY y.date, y.currency) x),
             'awaiting', (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.currency), '[]') FROM (
-                SELECT o.currency, sum(l.total_price - crm.order_line_due(l))::text AS amount
-                  FROM crm.sales_order o JOIN crm.order_line l ON l.sales_order_id = o.id AND NOT l.is_deleted
-                 WHERE $5 AND o.account_id = $1 AND NOT o.is_deleted AND l.invoice_on = 'Fulfilment' AND l.status <> 'Cancelled'
+                SELECT t.currency, sum(l.total_price - crm.order_line_due(l))::text AS amount
+                  FROM crm.sales_order t JOIN crm.order_line l ON l.sales_order_id = t.id AND NOT l.is_deleted
+                 WHERE $5 AND t.account_id = $1 AND NOT t.is_deleted AND {} AND l.invoice_on = 'Fulfilment' AND l.status <> 'Cancelled'
                    AND l.total_price <> crm.order_line_due(l)
-                 GROUP BY o.currency) x))",
-        access.row_condition(INVOICE_OBJECT, Action::Read)
+                 GROUP BY t.currency) x))",
+        access.row_condition(INVOICE_OBJECT, Action::Read),
+        access.row_condition(SUBSCRIPTION_OBJECT, Action::Read),
+        access.row_condition(ORDER_OBJECT, Action::Read)
     );
     let answer: Value = sqlx::query_scalar(AssertSqlSafe(sql))
         .persistent(false)

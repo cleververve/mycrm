@@ -6,12 +6,13 @@
 //! чужой задаёт администратор либо командная строка сервера (`set-password`).
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
-use axum::Json;
+use axum::{Extension, Json};
 use axum::extract::{FromRequestParts, Path, Request, State};
-use axum::http::header::{COOKIE, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, SET_COOKIE, X_CONTENT_TYPE_OPTIONS};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -20,8 +21,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 
 use crate::AppState;
+use crate::attempts::{Address, Attempts, Key};
 use crate::error::{ApiError, ApiJson};
 
 pub const SESSION_COOKIE: &str = "mycrm_session";
@@ -133,23 +136,34 @@ fn internal(what: &str, err: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "internal server error")
 }
 
-/// Хэширование намеренно дорогое (десятки миллисекунд и 19 МБ памяти),
-/// поэтому идёт в потоке для блокирующих задач.
-async fn hash_password(password: String) -> Result<String, ApiError> {
+/// Сколько паролей хэшировать сразу. Хэширование намеренно дорогое (десятки миллисекунд и 19 МБ памяти): без предела
+/// поток входов занял бы память и потоки, в которых работают и триггеры.
+static HASHERS: Semaphore = Semaphore::const_new(4);
+const QUEUE_LIMIT: Duration = Duration::from_secs(20);
+
+/// Выполняет `work` в потоке для блокирующих задач, когда подойдёт очередь.
+async fn hashing<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+    let Ok(turn) = tokio::time::timeout(QUEUE_LIMIT, HASHERS.acquire()).await else {
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many people are signing in: try again in a minute"));
+    };
+    let turn = turn.map_err(|e| internal("password hashing", e))?;
     tokio::task::spawn_blocking(move || {
-        Argon2::default().hash_password(password.as_bytes()).map(|hash| hash.to_string())
+        // Место занято, пока идёт работа, а не пока её ждут: браузер мог и отключиться.
+        let _turn = turn;
+        work()
     })
     .await
-    .map_err(|e| internal("password hashing", e))?
     .map_err(|e| internal("password hashing", e))
 }
 
+async fn hash_password(password: String) -> Result<String, ApiError> {
+    hashing(move || Argon2::default().hash_password(password.as_bytes()).map(|hash| hash.to_string()))
+        .await?
+        .map_err(|e| internal("password hashing", e))
+}
+
 async fn verify_password(password: String, hash: String) -> Result<bool, ApiError> {
-    tokio::task::spawn_blocking(move || {
-        Argon2::default().verify_password(password.as_bytes(), hash.as_str()).is_ok()
-    })
-    .await
-    .map_err(|e| internal("password check", e))
+    hashing(move || Argon2::default().verify_password(password.as_bytes(), hash.as_str()).is_ok()).await
 }
 
 pub fn validate_new_password(password: &str) -> Result<(), ApiError> {
@@ -178,8 +192,7 @@ pub async fn set_password(
     sqlx::query(
         "INSERT INTO crm.user_password (user_id, password_hash) VALUES ($1, $2)
          ON CONFLICT (user_id) DO UPDATE
-            SET password_hash = EXCLUDED.password_hash, changed_at = now(),
-                failed_attempts = 0, locked_until = NULL",
+            SET password_hash = EXCLUDED.password_hash, changed_at = now()",
     )
     .bind(user_id)
     .bind(hash)
@@ -194,79 +207,57 @@ pub async fn set_password(
     Ok(())
 }
 
+/// Проверяет пароль активного пользователя и возвращает его id; `None` — не подошёл. Во время паузы ([`Attempts`]) не
+/// подходит и верный пароль. Ни ответ, ни его время не говорят, есть ли пользователь с таким именем.
+async fn check_password(db: &PgPool, attempts: &Attempts, key: &Key, who: Who<'_>, password: String) -> Result<Option<String>, ApiError> {
+    if !attempts.begin(key) {
+        return Err(too_many_attempts());
+    }
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Ok(None);
+    }
+    let checked = async {
+        let (username, id) = match who {
+            Who::Username(username) => (Some(username), None),
+            Who::Id(id) => (None, Some(id)),
+        };
+        let known: Option<(String, String)> = sqlx::query_as(
+            "SELECT u.id::text, p.password_hash FROM crm.app_user u JOIN crm.user_password p ON p.user_id = u.id
+              WHERE u.is_active AND NOT u.is_deleted
+                AND ($1::text IS NULL OR lower(u.username) = lower($1)) AND ($2::text IS NULL OR u.id = $2)",
+        )
+        .bind(username)
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+        // Нет такого пользователя или пароля: хэш всё равно считается.
+        let (id, hash) = match known {
+            Some((id, hash)) => (Some(id), hash),
+            None => (None, dummy_hash().await?),
+        };
+        Ok::<_, ApiError>(verify_password(password, hash).await?.then_some(id).flatten())
+    };
+    match checked.await {
+        Ok(Some(id)) => {
+            attempts.succeeded(key);
+            Ok(Some(id))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => {
+            attempts.undo(key);
+            Err(e)
+        }
+    }
+}
+
 enum Who<'a> {
     Username(&'a str),
     Id(&'a str),
 }
 
-enum PasswordCheck {
-    /// Пароль верен; внутри — id пользователя.
-    Ok(String),
-    Wrong,
-    /// Слишком много неудачных попыток: до конца паузы не подходит и верный пароль.
-    Locked,
-}
-
-const WHO: &str = "u.id = p.user_id AND u.is_active AND NOT u.is_deleted
-                   AND ($1::text IS NULL OR lower(u.username) = lower($1))
-                   AND ($2::text IS NULL OR u.id = $2)";
-
-/// Проверяет пароль активного пользователя.
-///
-/// Попытка сначала записывается в счётчик и только потом проверяется, так что
-/// параллельные запросы не обходят паузу: между паузами не больше пяти попыток.
-async fn check_password(db: &PgPool, who: Who<'_>, password: String) -> Result<PasswordCheck, ApiError> {
-    let (username, id) = match who {
-        Who::Username(username) => (Some(username), None),
-        Who::Id(id) => (None, Some(id)),
-    };
-    let too_long = password.len() > MAX_PASSWORD_BYTES;
-    let reserved: Option<(String, String)> = if too_long {
-        None
-    } else {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "UPDATE crm.user_password p
-                SET failed_attempts = p.failed_attempts + 1,
-                    locked_until = CASE WHEN (p.failed_attempts + 1) % 5 = 0
-                                        THEN now() + interval '5 minutes' END
-               FROM crm.app_user u
-              WHERE {WHO} AND (p.locked_until IS NULL OR p.locked_until <= now())
-          RETURNING p.user_id::text, p.password_hash"
-        )))
-        .bind(username)
-        .bind(id)
-        .fetch_optional(db)
-        .await?
-    };
-
-    let Some((user_id, hash)) = reserved else {
-        let locked: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT 1 FROM crm.user_password p, crm.app_user u
-                             WHERE {WHO} AND p.locked_until > now())"
-        )))
-        .bind(username)
-        .bind(id)
-        .fetch_one(db)
-        .await?;
-        if locked {
-            return Ok(PasswordCheck::Locked);
-        }
-        // Нет пользователя или пароля: считаем хэш всё равно, чтобы по времени
-        // ответа нельзя было узнать, существует ли такое имя.
-        if !too_long {
-            verify_password(password, dummy_hash().await?).await?;
-        }
-        return Ok(PasswordCheck::Wrong);
-    };
-
-    if !verify_password(password, hash).await? {
-        return Ok(PasswordCheck::Wrong);
-    }
-    sqlx::query("UPDATE crm.user_password SET failed_attempts = 0, locked_until = NULL WHERE user_id = $1")
-        .bind(&user_id)
-        .execute(db)
-        .await?;
-    Ok(PasswordCheck::Ok(user_id))
+/// Имя для счёта попыток: регистр при входе не важен.
+fn name_key(username: &str) -> [u8; 32] {
+    Sha256::digest(username.to_lowercase().as_bytes()).into()
 }
 
 async fn dummy_hash() -> Result<String, ApiError> {
@@ -308,18 +299,14 @@ pub struct Login {
 /// `POST /api/auth/login` — открывает сессию и ставит её cookie.
 pub async fn login(
     State(state): State<AppState>,
+    Extension(attempts): Extension<Attempts>,
+    Address(address): Address,
     ApiJson(body): ApiJson<Login>,
 ) -> Result<Response, ApiError> {
-    let user_id = match check_password(&state.db, Who::Username(body.username.trim()), body.password).await? {
-        PasswordCheck::Ok(user_id) => user_id,
-        PasswordCheck::Locked => return Err(too_many_attempts()),
-        PasswordCheck::Wrong => {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "invalid_credentials",
-                "wrong username or password",
-            ));
-        }
+    let username = body.username.trim();
+    let key = Key::SignIn(address, name_key(username));
+    let Some(user_id) = check_password(&state.db, &attempts, &key, Who::Username(username), body.password).await? else {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_credentials", "wrong username or password"));
     };
 
     // Заодно убираем сессии, которые уже никому не подойдут.
@@ -359,18 +346,15 @@ pub struct ChangePassword {
 /// пользователя закрываются, текущая остаётся.
 pub async fn change_password(
     State(state): State<AppState>,
+    Extension(attempts): Extension<Attempts>,
     user: CurrentUser,
     headers: HeaderMap,
     ApiJson(body): ApiJson<ChangePassword>,
 ) -> Result<StatusCode, ApiError> {
     validate_new_password(&body.new_password).map_err(|e| e.with_field("new_password"))?;
-    match check_password(&state.db, Who::Id(&user.id), body.current_password).await? {
-        PasswordCheck::Ok(_) => {}
-        PasswordCheck::Locked => return Err(too_many_attempts()),
-        PasswordCheck::Wrong => {
-            return Err(ApiError::bad_request("wrong_password", "the current password is wrong")
-                .with_field("current_password"));
-        }
+    let key = Key::Change(user.id.clone());
+    if check_password(&state.db, &attempts, &key, Who::Id(&user.id), body.current_password).await?.is_none() {
+        return Err(ApiError::bad_request("wrong_password", "the current password is wrong").with_field("current_password"));
     }
     set_password(&state.db, &user.id, &body.new_password, session_token(&headers)).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -382,9 +366,10 @@ pub struct SetPassword {
 }
 
 /// `PUT /api/users/{id}/password` — администратор задаёт пароль пользователю.
-/// Сессии этого пользователя закрываются, блокировка после неудачных входов снимается.
+/// Сессии этого пользователя закрываются, пауза после неудачных входов снимается.
 pub async fn set_user_password(
     State(state): State<AppState>,
+    Extension(attempts): Extension<Attempts>,
     user: CurrentUser,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -392,16 +377,16 @@ pub async fn set_user_password(
 ) -> Result<StatusCode, ApiError> {
     user.require_admin()?;
     validate_new_password(&body.password).map_err(|e| e.with_field("password"))?;
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.app_user WHERE id = $1 AND NOT is_deleted)")
-            .bind(&id)
-            .fetch_one(&state.db)
-            .await?;
-    if !exists {
+    let username: Option<Option<String>> = sqlx::query_scalar("SELECT username FROM crm.app_user WHERE id = $1 AND NOT is_deleted")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some(username) = username else {
         return Err(ApiError::not_found(format!("user \"{id}\" not found")));
-    }
+    };
     // Сессия администратора остаётся, даже если пароль он задаёт самому себе.
     set_password(&state.db, &id, &body.password, session_token(&headers)).await?;
+    attempts.forget(&id, username.as_deref().map(name_key));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -428,4 +413,15 @@ pub async fn reject_cross_site(request: Request, next: Next) -> Response {
         return (StatusCode::FORBIDDEN, Json(body)).into_response();
     }
     next.run(request).await
+}
+
+/// Заголовки безопасности каждого ответа API: данные клиентов не остаются в кэше браузера, а ответ не откроют страницей или во
+/// фрейме чужого сайта.
+pub async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"));
+    response
 }

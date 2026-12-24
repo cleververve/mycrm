@@ -2237,19 +2237,22 @@ pub async fn copy(
         return Err(ApiError::conflict("price_deleted", text));
     }
     // Продление сверяют с докупленным по дате строки, а у копии она новая.
-    let bought: Option<(String, String)> = sqlx::query_as(
-        "SELECT l.name, x.name FROM crm.quote_line l
-           JOIN crm.subscription x ON x.parent_subscription_id = l.subscription_id AND NOT x.is_deleted AND x.status = 'Active'
-                AND x.created_date > l.created_date
+    let bought: Option<(String, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT l.name, CASE WHEN {} THEN t.name END FROM crm.quote_line l
+           JOIN crm.subscription t ON t.parent_subscription_id = l.subscription_id AND NOT t.is_deleted AND t.status = 'Active'
+                AND t.created_date > l.created_date
           WHERE l.quote_id = $1 AND NOT l.is_deleted AND l.is_renewal
-            AND NOT EXISTS (SELECT 1 FROM crm.quote_line WHERE quote_id = $1 AND subscription_id = x.id AND NOT is_deleted)
-          ORDER BY l.sort_order, x.name LIMIT 1",
-    )
+            AND NOT EXISTS (SELECT 1 FROM crm.quote_line WHERE quote_id = $1 AND subscription_id = t.id AND NOT is_deleted)
+          ORDER BY l.sort_order, t.name LIMIT 1",
+        access.row_condition(SUBSCRIPTION_OBJECT, Action::Read)
+    )))
+    .persistent(false)
     .bind(&id)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some((line, component)) = bought {
-        let text = format!("line {line}: component {component} was bought after this quote was made: renew the subscription again");
+        let component = component.map(|name| format!("component {name}")).unwrap_or_else(|| "a component".to_string());
+        let text = format!("line {line}: {component} was bought after this quote was made: renew the subscription again");
         return Err(ApiError::conflict("subscription_changed", text));
     }
     let mut visible = visible_links(&mut tx, &access, &quote, std::slice::from_ref(&source)).await?;

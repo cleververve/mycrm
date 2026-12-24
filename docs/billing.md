@@ -89,7 +89,7 @@ Payment. Суммы сначала видит роль, которая види�
 - `POST /api/invoices/{id}/apply-credit` `{"credit_note_id", "amount"}`; без `amount` — сколько можно.
 - `GET /api/invoices/{id}/pdf?template={id}`.
 - `GET /api/accounts/{id}/billing` → `{"on_hold", "balances": [{"currency", "due", "overdue", "credit"}], "upcoming":
-  [{"date", "currency", "amount"}], "awaiting": [{"currency", "amount"}]}`. Чего роль не видит — нет и здесь.
+  [{"date", "currency", "amount"}], "awaiting": [{"currency", "amount"}]}`. Чего пользователь не видит — нет и здесь, в том числе сумм по чужим заказам.
 - `GET`, `PUT /api/billing-settings` — администратор: `invoice_format`, `credit_format` (`INV-{000000}`), `next_invoice`,
   `next_credit` (только вперёд), `payment_days`, `time_zone`.
 

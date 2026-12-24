@@ -79,7 +79,8 @@
 
 Заказы и строки — обычные записи (`/api/records/sales_order`, `/api/records/order_line`, пакетом тоже).
 
-- `GET /api/products/{id}/order-plans` → `{"templates": [{"id", "label", "active"}], "plans": {"add", "change", "remove"}}`.
+- `GET /api/products/{id}/order-plans` → `{"templates": [{"id", "label", "active"}], "plans": {"add", "change", "remove"}}`. Все шаблоны видит тот, кто вправе менять
+  продукт, остальные — только выбранные.
 - `PUT` туда же `{"add", "change", "remove"}` — Id шаблона или `null`; заменяет все три.
 
 ## Чего пока нет

@@ -284,55 +284,77 @@ async fn plain_http_cookie_is_opt_in(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
-async fn failed_sign_ins_lock_the_account(db: PgPool) {
-    let app = anonymous_app(&db);
-    let id = user_with_password(&db, "dana", "correct horse").await;
-    let attempt = |password: &'static str| {
-        let app = app.clone();
-        async move {
-            let body = json!({ "username": "dana", "password": password });
-            let (status, _, body) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
-            (status, body)
-        }
+async fn failed_sign_ins_pause_the_sender_and_not_the_user(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    // Vite дописывает настоящий адрес последним: начало заголовка мог прислать кто угодно.
+    let attempt = async |from: &str, username: &str, password: &str| {
+        let body = json!({ "username": username, "password": password });
+        let (status, _, body) = call_with(&u.app, "POST", "/api/auth/login", Some(body), &[("x-forwarded-for", from)]).await;
+        (status.as_u16(), body["error"]["code"].as_str().unwrap_or_default().to_string())
     };
+    let wrong = (401, "invalid_credentials".to_string());
+    let paused = (429, "too_many_attempts".to_string());
 
     // Четыре промаха, затем верный пароль: счётчик сбрасывается.
     for _ in 0..4 {
-        assert_eq!(attempt("wrong").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(attempt("10.0.0.7", "dana", "wrong").await, wrong);
     }
-    assert_eq!(attempt("correct horse").await.0, StatusCode::OK);
+    assert_eq!(attempt("10.0.0.7", "dana", "correct horse").await.0, 200);
 
+    // Есть такое имя или нет, ответы одни и те же; пауза не пускает и с верным паролем.
+    for name in ["dana", "ghost"] {
+        for n in 0..5 {
+            assert_eq!(attempt(&format!("10.0.0.{n}, 10.0.0.7"), name, "wrong").await, wrong, "{name}");
+        }
+        assert_eq!(attempt("10.0.0.7", &format!(" {} ", name.to_uppercase()), "correct horse").await, paused, "{name}");
+    }
+    // Пауза — у того, кто подбирал, и только для этого имени.
+    assert_eq!(attempt("10.0.0.8", "dana", "correct horse").await.0, 200);
+    assert_eq!(attempt("10.0.0.7", "root", "correct horse").await.0, 200);
+
+    // Администратор задал пароль — можно сразу войти.
+    u.ok("root", "PUT", &format!("users/{}/password", u.ids["dana"]), Some(json!({ "password": "battery staple" }))).await;
+    assert_eq!(attempt("10.0.0.7", "dana", "battery staple").await.0, 200);
+    assert_eq!(attempt("10.0.0.7", "ghost", "battery staple").await, paused);
+
+    // Нынешний пароль при смене тоже не подобрать, а входу это не мешает.
+    let cookie = sign_in(&u.app, "dana", "battery staple").await;
+    let change = async |current: &str| {
+        let body = json!({ "current_password": current, "new_password": "correct horse" });
+        call_with(&u.app, "POST", "/api/auth/password", Some(body), &[("cookie", &cookie)]).await.0.as_u16()
+    };
     for _ in 0..5 {
-        assert_eq!(attempt("wrong").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(change("wrong").await, 400);
     }
-    let (status, body) = attempt("correct horse").await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "even the right password waits");
-    assert_eq!(error_code(&body), "too_many_attempts");
+    assert_eq!(change("battery staple").await, 429);
+    assert_eq!(attempt("10.0.0.7", "dana", "battery staple").await.0, 200);
+}
 
-    // Чужое имя блокировку не задевает, а несуществующее не блокируется вовсе.
-    user_with_password(&db, "eve", "another pass").await;
-    assert_eq!(sign_in(&app, "eve", "another pass").await.len(), "mycrm_session=".len() + 64);
-    for _ in 0..6 {
-        let body = json!({ "username": "ghost", "password": "wrong" });
-        let (status, _, _) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+/// Входов сразу много: пароли хэшируются по очереди, и никому не отказано.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn many_sign_ins_at_once_wait_for_their_turn(db: PgPool) {
+    let app = anonymous_app(&db);
+    user_with_password(&db, "dana", "correct horse").await;
+    let mut all = tokio::task::JoinSet::new();
+    for n in 0..24 {
+        let app = app.clone();
+        all.spawn(async move {
+            let body = json!({ "username": "dana", "password": "correct horse" });
+            call_with(&app, "POST", "/api/auth/login", Some(body), &[("x-forwarded-for", &format!("10.0.0.{n}"))]).await.0
+        });
     }
+    assert!(all.join_all().await.iter().all(|status| *status == StatusCode::OK));
+}
 
-    // Пауза прошла — верный пароль снова подходит.
-    sqlx::query("UPDATE crm.user_password SET locked_until = now() - interval '1 second' WHERE user_id = $1")
-        .bind(&id)
-        .execute(&db)
-        .await
-        .unwrap();
-    assert_eq!(attempt("correct horse").await.0, StatusCode::OK);
-    let (failed, locked): (i32, bool) = sqlx::query_as(
-        "SELECT failed_attempts, locked_until IS NOT NULL FROM crm.user_password WHERE user_id = $1",
-    )
-    .bind(&id)
-    .fetch_one(&db)
-    .await
-    .unwrap();
-    assert_eq!((failed, locked), (0, false));
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn every_answer_carries_security_headers(db: PgPool) {
+    let app = anonymous_app(&db);
+    for (method, path, site, status) in [("GET", "/api/me", "none", 401), ("POST", "/api/auth/logout", "none", 204), ("POST", "/api/auth/logout", "cross-site", 403), ("GET", "/api/nothing", "none", 404)] {
+        let (answer, headers, _) = call_with(&app, method, path, None, &[("sec-fetch-site", site)]).await;
+        assert_eq!(answer.as_u16(), status, "{path}");
+        let sent = ["cache-control", "x-content-type-options", "content-security-policy"].map(|name| headers[name].to_str().unwrap());
+        assert_eq!(sent, ["no-store", "nosniff", "default-src 'none'; frame-ancestors 'none'"], "{path}");
+    }
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -19711,7 +19733,7 @@ async fn an_offer_shows_only_what_the_role_sees(db: PgPool) {
 /// Продление не теряет того, что докупили после него; убранное нарочно отмечено; бандл в корзине отпускает свои части.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_renewal_knows_the_parts_of_its_bundle(db: PgPool) {
-    let u = Users::new(&db, &["root"]).await;
+    let u = Users::new(&db, &["root", "dana"]).await;
     let s = station(&u).await;
     // Экран — тоже на срок: он становится подпиской.
     let book = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.entries["Dock"]), None).await["pricebook_id"].clone();
@@ -19739,7 +19761,11 @@ async fn a_renewal_knows_the_parts_of_its_bundle(db: PgPool) {
     let text = refusal(&u, "root", "PATCH", &format!("records/quote/{early}"), accept, "subscription_changed").await;
     assert!(text.contains("was bought after this quote"), "{text}");
     let text = refusal(&u, "root", "POST", &format!("quotes/{early}/copy"), None, "subscription_changed").await;
-    assert!(text.contains("was bought after this quote"), "{text}");
+    assert!(text.contains(": component ") && text.contains("was bought after this quote"), "{text}");
+    // Подписку клиента, которого не видно, отказ не называет.
+    u.share("account", "private").await;
+    let text = refusal(&u, "dana", "POST", &format!("quotes/{early}/copy"), None, "subscription_changed").await;
+    assert!(text.contains(": a component was bought after this quote"), "{text}");
     // Проданное — прежнее: в каталоге компонент стал включённым, а у подписки своя цена и скидка.
     let id = bought("Support").await;
     let mut tx = db.begin().await.unwrap();
@@ -23019,7 +23045,12 @@ async fn an_order_starts_the_plans_of_its_products(db: PgPool) {
     assert_eq!(u.refused("root", "PUT", &path, Some(json!({ "remove": elsewhere })), "template_unavailable").await, "remove");
     sqlx::query("UPDATE crm.object_permission SET can_edit = false, can_delete = false, modify_all = false WHERE object_rel = 'crm.product'::regclass").execute(&db).await.unwrap();
     u.refused("dana", "PUT", &path, Some(json!({ "add": install })), "forbidden").await;
+    // Кто план не выбирает, видит только выбранные.
+    assert_eq!(u.ok("dana", "GET", &path, None).await["templates"], json!([]));
+    plan_template(&u, "order_line", "Secret", json!([plan_task("Hide", json!({}))])).await;
     assert_eq!(u.ok("root", "PUT", &path, Some(json!({ "add": install }))).await["plans"], json!({ "add": install, "change": null, "remove": null }));
+    let names = async |who: &str| u.ok(who, "GET", &path, None).await["templates"].as_array().unwrap().iter().map(|t| t["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!([names("dana").await, names("root").await], [vec!["Install"], vec!["Install", "Secret"]]);
 
     let sold = || async {
         let quote = new_quote(&u, &s.deal, true).await;
@@ -23252,6 +23283,23 @@ async fn an_endless_subscription_is_invoiced_as_it_goes(db: PgPool) {
     let ahead = u.ok("root", "GET", &format!("accounts/{account}/billing"), None).await;
     let upcoming = ahead["upcoming"].as_array().unwrap();
     assert_eq!((upcoming.len(), &upcoming[0]["amount"], &upcoming[0]["currency"]), (12, &json!("60.00"), &json!("EUR")), "{ahead}");
+}
+
+/// Клиента видно, а его заказов — нет: нет и суммы по ним. Подписки видны вместе с клиентом.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_sums_of_an_account_leave_out_hidden_records(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let (s, account) = subscriber(&u).await;
+    u.ok("root", "PATCH", &format!("records/product/{}", product_of(&u, &s.setup).await), Some(json!({ "invoice_on": "Fulfilment" }))).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([year(&s.seat, 1), { "pricebook_entry_id": s.setup, "quantity": 3 }])).await;
+    let seen = async |who: &str| {
+        let answer = u.ok(who, "GET", &format!("accounts/{account}/billing"), None).await;
+        ["awaiting", "upcoming"].map(|part| !answer[part].as_array().unwrap().is_empty())
+    };
+    assert_eq!(seen("dana").await, [true, true]);
+    u.share("sales_order", "private").await;
+    assert_eq!([seen("dana").await, seen("root").await], [[false, true], [true, true]]);
 }
 
 /// Разовое по исполнению выставляют частями; отменённое — только за сделанное, а лишнее возвращают.

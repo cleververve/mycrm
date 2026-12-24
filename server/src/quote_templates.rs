@@ -343,8 +343,6 @@ pub async fn printed(state: &AppState, document: Document, template: &Template, 
     let headers = [
         (header::CONTENT_TYPE, "application/pdf".to_string()),
         (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.pdf\"")),
-        (header::CACHE_CONTROL, "no-store".to_string()),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
     ];
     Ok((headers, pdf).into_response())
 }

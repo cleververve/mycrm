@@ -714,6 +714,13 @@ master-detail, сводные поля, стандартные объекты п
 
 - [x] База, сервер и клиент — службами systemd пользователя (`deploy/systemd/`, `docs/autostart.md`); выкатка работает как прежде.
 
+## MC-55 — Вход и защита ответов
+
+- [x] Пауза после пяти неверных паролей — у адреса и имени, а не у пользователя; ответ не говорит, есть ли такое имя (`docs/security.md`).
+- [x] Пароли хэшируются по очереди: поток входов не занимает память и потоки сервера.
+- [x] Сводка по счетам клиента не считает заказы, которых пользователь не видит; имена чужих подписок и шаблонов не показываются.
+- [x] Заголовки безопасности у ответов API и страниц.
+
 ## Review 2026-12-24 — all — deep
 
 Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (`server/`, axum + sqlx, PostgreSQL 16) exposes `/api/*`; metadata, DDL and much domain logic (quotes, subscriptions, orders, billing, usage) live in PL/pgSQL migrations 0001-0077 that run at server start. Record writes made through the API go through `batch.rs`, rights are enforced by the server only (`access.rs`), administrator-written JS/TS triggers run in QuickJS, PDFs are printed by Typst in a child process, and one background worker drives action plans and invoice drafts. The client (`web/`) is a React 19 + Vite SPA linked to the sibling repositories `datagrid` and `charts`; `cli/` is a small Rust client. There is no CI; releases are made by `.claude/skills/mycrm-local-release`, which runs a debug build next to a Vite dev server.

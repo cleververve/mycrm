@@ -14,7 +14,14 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      '/api': process.env.CRM_API ?? 'http://127.0.0.1:8080',
+      // xfwd: сервер видит адрес того, кто вошёл, а не этого компьютера (docs/security.md).
+      '/api': { target: process.env.CRM_API ?? 'http://127.0.0.1:8080', xfwd: true },
+    },
+    // Страницу CRM не показать во фрейме чужого сайта: щелчки по ней можно было бы подставить.
+    headers: {
+      'Content-Security-Policy': "frame-ancestors 'none'",
+      'Referrer-Policy': 'same-origin',
+      'X-Content-Type-Options': 'nosniff',
     },
     fs: { allow: ['.', ...packages] },
   },

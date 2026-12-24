@@ -3,6 +3,7 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -26,15 +27,18 @@ pub struct PlansBody {
     remove: Option<String>,
 }
 
-async fn read(conn: &mut PgConnection, product: &str) -> Result<Value, ApiError> {
+/// `all` — со всеми шаблонами, из которых выбирают; иначе — только с теми, что у продукта уже стоят.
+async fn read(conn: &mut PgConnection, product: &str, all: bool) -> Result<Value, ApiError> {
     Ok(sqlx::query_scalar(
         "SELECT jsonb_build_object(
             'templates', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', id, 'label', label, 'active', is_active) ORDER BY lower(label)), '[]')
-                            FROM crm.action_plan_template WHERE object_rel = 'crm.order_line'::regclass),
+                            FROM crm.action_plan_template x WHERE object_rel = 'crm.order_line'::regclass
+                               AND ($2 OR EXISTS (SELECT 1 FROM crm.product_plan WHERE product_id = $1 AND template_id = x.id))),
             'plans', jsonb_build_object('add', NULL, 'change', NULL, 'remove', NULL)
                      || (SELECT coalesce(jsonb_object_agg(lower(action), template_id), '{}') FROM crm.product_plan WHERE product_id = $1))",
     )
     .bind(product)
+    .bind(all)
     .fetch_one(conn)
     .await?)
 }
@@ -45,7 +49,12 @@ pub async fn plans(State(state): State<AppState>, user: CurrentUser, Path(id): P
     let access = Access::load(&mut tx, &user).await?;
     let obj = load_object(&mut tx, PRODUCT_OBJECT).await?;
     require_record(&mut tx, &access, &obj, &id, Action::Read, false).await?;
-    Ok(Json(read(&mut tx, &id).await?))
+    let edits = match require_record(&mut tx, &access, &obj, &id, Action::Edit, false).await {
+        Ok(_) => true,
+        Err(e) if e.status == StatusCode::FORBIDDEN => false,
+        Err(e) => return Err(e),
+    };
+    Ok(Json(read(&mut tx, &id, edits).await?))
 }
 
 /// `PUT /api/products/{id}/order-plans` — заменяет все три; начатых планов не трогает. Право — менять продукт.
@@ -76,7 +85,7 @@ pub async fn set_plans(
             return Err(ApiError::bad_request("template_unavailable", text).with_field(field));
         }
     }
-    let saved = read(&mut tx, &id).await?;
+    let saved = read(&mut tx, &id, true).await?;
     tx.commit().await?;
     Ok(Json(saved))
 }

@@ -13,6 +13,7 @@ pub mod activities;
 pub mod approval_processes;
 pub mod approvals;
 pub mod apps;
+mod attempts;
 pub mod attributes;
 pub mod auth;
 pub mod batch;
@@ -244,6 +245,8 @@ pub fn app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(rules::with_time_zone))
         .layer(axum::middleware::from_fn_with_state(state.trigger_time, triggers::with_time_limit))
         .layer(axum::middleware::from_fn(auth::reject_cross_site))
+        .layer(axum::middleware::from_fn(auth::security_headers))
+        .layer(axum::Extension(attempts::Attempts::default()))
         .with_state(state)
 }
 
