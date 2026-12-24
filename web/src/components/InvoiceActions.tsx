@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 
-import { api, type RecordData } from '../api';
+import { api, ApiError, type RecordData } from '../api';
 import { useAsync } from '../hooks';
 import { INVOICE_OBJECT, PAYMENT_OBJECT, isCreditNote, isDraft, localToday, openBalance } from '../lib/invoices';
 import { money } from '../lib/quoteLines';
@@ -54,7 +54,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
       );
       return page.records;
     },
-    [invoice.id, invoice.last_modified_date],
+    [invoice],
   );
   const usable = notes.data ?? [];
   const credited = useAsync(
@@ -67,7 +67,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
       );
       return page.records[0] ?? null;
     },
-    [invoice.id, invoice.last_modified_date],
+    [invoice],
   );
 
   const open = (next: Step) => {
@@ -98,6 +98,16 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
       setSaving(false);
     }
   };
+  const issue = () =>
+    run(async () => {
+      try {
+        await api.issueInvoice(invoice.id, invoice.total == null ? null : Number(invoice.total));
+      } catch (e) {
+        // CRM пересчитала черновик: показать, каким он стал.
+        if (e instanceof ApiError && e.code === 'invoice_changed') await onChanged();
+        throw e;
+      }
+    }, `The ${word} is issued.`);
   const cancel = (
     <button type="button" disabled={saving} onClick={() => setStep(null)}>
       Cancel
@@ -151,13 +161,16 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
       )}
       {step === 'issue' && (
         <div className="form-actions">
-          <span>The {word} gets its number and can no longer be changed. Issue it?</span>
+          <span>
+            The {word}
+            {invoice.total != null && ` for ${money(invoice.total, invoice.currency)}`} gets its number and can no longer be changed. Issue it?
+          </span>
           <button
             type="button"
             className="primary"
             autoFocus
             disabled={saving}
-            onClick={() => run(() => api.updateRecord(INVOICE_OBJECT, invoice.id, { status: 'Issued' }), `The ${word} is issued.`)}
+            onClick={issue}
           >
             Issue
           </button>

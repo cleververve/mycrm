@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
   describe: vi.fn(),
   listRecords: vi.fn(),
   createRecord: vi.fn(),
-  updateRecord: vi.fn(),
+  issueInvoice: vi.fn(),
   deleteRecord: vi.fn(),
   creditInvoice: vi.fn(),
   applyCredit: vi.fn(),
@@ -51,14 +51,21 @@ afterEach(() => {
 });
 
 it('issues a draft only after a question', async () => {
+  mocks.issueInvoice.mockRejectedValueOnce(new ApiError(409, 'invoice_changed', 'recalculated since you opened it', null));
   actions({ status: 'Draft', name: 'DRAFT-1', balance: 0 });
   await screen.findByText(/owes nothing yet/);
   expect(screen.queryByRole('button', { name: /payment/ })).toBeNull();
   click('Issue…');
-  expect(mocks.updateRecord).not.toHaveBeenCalled();
+  expect(mocks.issueInvoice).not.toHaveBeenCalled();
+  expect(screen.getByText(/for 100.00 EUR/)).toBeTruthy();
   click('Issue');
-  await waitFor(() => expect(onChanged).toHaveBeenCalled());
-  expect(mocks.updateRecord).toHaveBeenCalledWith('invoice', 'I1', { status: 'Issued' });
+  // Пересчитан с тех пор: карточка показывает новый, а выставляют ещё раз.
+  expect(await screen.findByText(/recalculated since/)).toBeTruthy();
+  expect(onChanged).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Issue' })).toHaveProperty('disabled', false));
+  click('Issue');
+  await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(2));
+  expect(mocks.issueInvoice).toHaveBeenLastCalledWith('I1', 100);
 });
 
 it('records a payment of what is left', async () => {

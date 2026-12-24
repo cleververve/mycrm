@@ -34,7 +34,7 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
       }
       return { describe, lines };
     },
-    [invoice.id, invoice.last_modified_date],
+    [invoice],
   );
   const [adding, setAdding] = useState<typeof EMPTY | null>(null);
   const [saving, setSaving] = useState(false);
@@ -46,16 +46,17 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
   const mine = canEdit && isDraft(invoice);
   const canAdd = mine && describe.permissions.create;
 
+  /** Ответ — получилось ли. Строки перечитает карточка: у неё новый счёт. */
   const run = async (action: () => Promise<unknown>) => {
     setSaving(true);
     setError(null);
     try {
       await action();
-      setAdding(null);
-      loaded.reload();
       await onChanged();
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
+      return false;
     } finally {
       setSaving(false);
     }
@@ -131,7 +132,7 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
                 quantity: Number(adding.quantity),
                 unit_price: Number(adding.unit_price),
               }),
-            );
+            ).then((added) => added && setAdding(null));
           }}
         >
           <label>

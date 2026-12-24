@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react';
+import { useBlocker } from 'react-router-dom';
 
 import { api, ApiError, type BillingSettings } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -21,6 +22,7 @@ function SettingsForm({ loaded }: { loaded: BillingSettings }) {
   const changed = JSON.stringify(draft) !== JSON.stringify(saved);
   const wrong = error instanceof ApiError ? error.field : null;
   useUnloadWarning(changed);
+  const blocker = useBlocker(changed);
 
   const patch = (change: Partial<BillingSettings>) => {
     setStatus('');
@@ -47,6 +49,7 @@ function SettingsForm({ loaded }: { loaded: BillingSettings }) {
       <input
         id={`billing-${name}`}
         type={type}
+        disabled={busy}
         required={name !== 'time_zone'}
         value={draft[name] ?? ''}
         aria-invalid={wrong === name}
@@ -57,13 +60,24 @@ function SettingsForm({ loaded }: { loaded: BillingSettings }) {
   );
 
   return (
-    <form className="page" onSubmit={save}>
+    <form className="page billing-settings" onSubmit={save}>
       <header className="page-header">
         <h1>Billing settings</h1>
         <button type="submit" className="primary" disabled={busy || !changed}>
           Save
         </button>
       </header>
+      {blocker.state === 'blocked' && (
+        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
+          <span>The settings have unsaved changes.</span>
+          <button type="button" autoFocus onClick={() => blocker.reset()}>
+            Stay
+          </button>
+          <button type="button" className="danger" onClick={() => blocker.proceed()}>
+            Discard them
+          </button>
+        </div>
+      )}
       <ErrorBanner error={error} />
       <p className="hint" role="status">
         {status}

@@ -40,7 +40,8 @@ COMMENT ON TABLE crm.billing_settings IS 'Номера счетов, срок о
 -- Клиенты, чьи черновики пора пересчитать.
 CREATE TABLE crm.billing_queue (
     account_id  crm.record_id PRIMARY KEY REFERENCES crm.account (id) ON DELETE CASCADE,
-    retry_after timestamptz
+    retry_after timestamptz,
+    queued_at   timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
 -- Когда у подписки следующий счёт. Не поле: само по себе оно никого не извещает и не меняет подписку.
@@ -54,7 +55,7 @@ CREATE FUNCTION crm.queue_billing(p_account text) RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
     INSERT INTO crm.billing_queue (account_id) SELECT id FROM crm.account WHERE id = p_account
-        ON CONFLICT (account_id) DO UPDATE SET retry_after = NULL;
+        ON CONFLICT (account_id) DO UPDATE SET retry_after = NULL, queued_at = excluded.queued_at;
     PERFORM pg_notify('crm_billing', '');
 END;
 $$;
@@ -78,6 +79,7 @@ SELECT crm.add_field('crm.invoice', 'balance',             'decimal',  'Balance 
 SELECT crm.add_field('crm.invoice', 'reference',           'text',     'Customer Reference', p_length => 255);
 SELECT crm.add_field('crm.invoice', 'bill_to',             'textarea', 'Bill To');
 SELECT crm.add_field('crm.invoice', 'credited_invoice_id', 'lookup',   'Credit For', p_parent => 'crm.invoice');
+SELECT crm.add_field('crm.invoice', 'is_written_off',      'checkbox', 'Written Off');
 SELECT crm.add_field('crm.invoice', 'is_generated',        'checkbox', 'Prepared by CRM');
 SELECT crm.add_field('crm.invoice', 'description',         'textarea', 'Description');
 SELECT crm.set_picklist_values('crm.invoice', 'kind', ARRAY['Invoice', 'Credit note'], 'Invoice');
@@ -121,13 +123,13 @@ SELECT crm.add_rollup('crm.invoice', 'paid', 'Paid', 'crm.payment', 'sum', 'amou
 UPDATE crm.field SET is_read_only = true
  WHERE NOT is_system
    AND ((object_rel = 'crm.invoice'::regclass
-         AND column_name IN ('kind', 'issue_date', 'paid_on', 'balance', 'credited_invoice_id', 'is_generated'))
+         AND column_name IN ('kind', 'issue_date', 'paid_on', 'balance', 'credited_invoice_id', 'is_written_off', 'is_generated'))
      OR (object_rel = 'crm.invoice_line'::regclass AND column_name IN ('subscription_id', 'order_line_id', 'is_generated'))
      OR (object_rel = 'crm.payment'::regclass AND column_name = 'offset_payment_id'));
 
 SELECT crm.add_formula('crm.invoice', 'is_overdue', 'Overdue', 'checkbox', NULL);
 SELECT crm.set_formula('crm.invoice', 'is_overdue', 'balance > 0 && due_date < TODAY()',
-    $sql$(coalesce(t."balance" > 0, false) AND coalesce((CASE WHEN t."due_date" BETWEEN '0001-01-01' AND '9999-12-31' THEN t."due_date" END) < crm.local_date(now()), false))$sql$,
+    $sql$(coalesce(t."balance"::numeric > 0::numeric, false) AND coalesce((CASE WHEN t."due_date" BETWEEN '0001-01-01' AND '9999-12-31' THEN t."due_date" END) < crm.local_date(now()), false))$sql$,
     ARRAY['crm.invoice', 'crm.invoice']::regclass[], ARRAY['balance', 'due_date']);
 UPDATE crm.field SET is_custom = false WHERE object_rel = 'crm.invoice'::regclass AND column_name = 'is_overdue';
 SELECT crm.refresh_object_view('crm.invoice');
@@ -144,6 +146,9 @@ SELECT crm.set_picklist_values('crm.quote', 'invoice_frequency', ARRAY['Month', 
 UPDATE crm.field SET is_read_only = true
  WHERE (object_rel, column_name) IN (('crm.subscription'::regclass, 'invoice_frequency'), ('crm.order_line'::regclass, 'invoice_on'));
 ALTER TABLE crm.account ADD CONSTRAINT account_payment_days_check CHECK (payment_days BETWEEN 0 AND 365);
+-- Частоту считают периодами: другой база не знает.
+ALTER TABLE crm.quote ADD CONSTRAINT quote_invoice_frequency_check CHECK (invoice_frequency IN ('Month', 'Quarter', 'Year', 'Full term'));
+ALTER TABLE crm.subscription ADD CONSTRAINT subscription_invoice_frequency_check CHECK (invoice_frequency IN ('Month', 'Quarter', 'Year', 'Full term'));
 
 -- ---------------------------------------------------------------------------
 -- Сколько причитается
@@ -152,7 +157,9 @@ ALTER TABLE crm.account ADD CONSTRAINT account_payment_days_check CHECK (payment
 -- Периоды счёта подписки, начавшиеся не позже p_until, и сколько за каждый причитается по изменениям, вступившим к этому дню.
 -- Полный период стоит столько, сколько прежняя или новая плата; всё остальное от суммы изменения — доплата или возврат за
 -- начатый период и копейки округления — попадает в период, в котором изменение вступило. Поэтому сумма периодов всегда
--- равна сумме строк квот.
+-- равна сумме строк квот. Вес периода — в периодах цены, как её считала квота; короче периода цены — равными долями его.
+-- Квота считает возврат по дням, а доли равны, поэтому у годовой цены с помесячными счетами отмена с начала месяца
+-- оставляет в нём небольшую разницу.
 CREATE FUNCTION crm.subscription_schedule(s crm.subscription, p_until date)
 RETURNS TABLE (period_start date, period_end date, amount numeric)
 LANGUAGE plpgsql STABLE AS $$
@@ -161,9 +168,13 @@ DECLARE
     v_from   date[] := '{}';
     v_to     date[] := '{}';
     v_part   numeric[] := '{}';
+    v_months integer := crm.period_months(v_every);
+    v_priced integer := crm.period_months(s.billing_period);
+    v_split  numeric;
+    v_cover  numeric;
     v_sum    numeric[] := '{}';
     v_whole  numeric := 0;
-    v_ratio  numeric;
+    v_ratio  numeric := 1;
     v_next   date;
     v_rate   numeric := 0;
     v_prior  numeric := 0;
@@ -173,7 +184,7 @@ DECLARE
     q        integer;
     c        record;
 BEGIN
-    IF v_every IS NULL OR s.start_date > p_until THEN
+    IF v_every IS NULL OR s.start_date IS NULL OR s.start_date > p_until THEN
         RETURN;
     END IF;
     IF v_every = 'Full term' THEN
@@ -184,18 +195,30 @@ BEGIN
     -- Срочной нужны все периоды: остаток за начатый — это сумма минус остальные.
     LOOP
         v_next := crm.add_periods(s.start_date, n, v_every);
-        EXIT WHEN v_next > coalesce(s.end_date, p_until);
+        EXIT WHEN v_next IS NULL OR v_next > coalesce(s.end_date, p_until);
         n := n + 1;
         v_from[n] := v_next;
         v_to[n] := least(crm.add_periods(s.start_date, n, v_every) - 1, s.end_date);
-        v_part[n] := (v_to[n] - v_from[n] + 1)::numeric / (crm.add_periods(s.start_date, n, v_every) - v_from[n]);
+        IF v_months >= v_priced THEN
+            v_part[n] := crm.periods_between(s.start_date, v_to[n], s.billing_period) - crm.periods_between(s.start_date, v_from[n] - 1, s.billing_period);
+        ELSE
+            v_part[n] := (v_to[n] - v_from[n] + 1)::numeric / (crm.add_periods(s.start_date, n, v_every) - v_from[n]) * v_months / v_priced;
+        END IF;
         v_sum[n] := 0;
-        v_whole := v_whole + v_part[n];
     END LOOP;
-    v_ratio := crm.period_months(v_every)::numeric / crm.period_months(s.billing_period);
+    -- Неполный последний период цены: на его счета приходится ровно та доля, которую насчитала квота.
+    IF v_months < v_priced AND s.end_date IS NOT NULL THEN
+        q := (n - 1) / (v_priced / v_months);
+        SELECT sum(v_part[i]) INTO v_split FROM generate_series(q * (v_priced / v_months) + 1, n) i;
+        v_cover := crm.periods_between(s.start_date, s.end_date, s.billing_period) - q;
+        FOR i IN q * (v_priced / v_months) + 1 .. n LOOP
+            v_part[i] := v_part[i] * v_cover / v_split;
+        END LOOP;
+    END IF;
+    SELECT coalesce(sum(x), 0) INTO v_whole FROM unnest(v_part) x;
     FOR c IN SELECT x.* FROM crm.subscription_change x WHERE x.subscription_id = s.id AND x.changed_on <= p_until ORDER BY x.version LOOP
         -- Своя процедура могла взять за весь срок один период: доля — от того, что продано на самом деле.
-        IF c.version = 1 AND s.end_date IS NOT NULL AND c.period_total <> 0 THEN
+        IF c.version = 1 AND s.end_date IS NOT NULL AND c.period_total <> 0 AND v_whole <> 0 THEN
             v_ratio := c.amount / (c.period_total * v_whole);
         END IF;
         v_rate := c.period_total * v_ratio;
@@ -209,9 +232,9 @@ BEGIN
         IF s.end_date IS NOT NULL THEN
             v_sum[q] := v_sum[q] + round(c.amount, 2) - v_rest;
         ELSIF c.changed_on = v_from[q] THEN
-            v_sum[q] := round(v_rate, 2);
+            v_sum[q] := round(v_rate * v_part[q], 2);
         ELSE
-            v_sum[q] := v_sum[q] + round((v_rate - v_prior) * (v_to[q] - c.changed_on + 1) / (v_to[q] - v_from[q] + 1), 2);
+            v_sum[q] := v_sum[q] + round((v_rate - v_prior) * v_part[q] * (v_to[q] - c.changed_on + 1) / (v_to[q] - v_from[q] + 1), 2);
         END IF;
         v_prior := v_rate;
     END LOOP;
@@ -232,15 +255,26 @@ LANGUAGE sql STABLE AS $$
      WHERE s.invoice_frequency IS NOT NULL
 $$;
 
--- За что уже выставлено. Черновики не в счёт; кредит-нота с повторным выставлением возвращает сумму к причитающимся.
+-- За что уже выставлено. Черновики не в счёт; кредит-нота с повторным выставлением возвращает сумму к причитающимся, а
+-- без него — прощает: forgiven.
 CREATE FUNCTION crm.invoiced(p_account text)
-RETURNS TABLE (subscription_id text, order_line_id text, period_start date, amount numeric)
+RETURNS TABLE (subscription_id text, order_line_id text, period_start date, amount numeric, forgiven numeric)
 LANGUAGE sql STABLE AS $$
-    SELECT l.subscription_id::text, l.order_line_id::text, l.period_start, sum(l.amount)
+    SELECT l.subscription_id::text, l.order_line_id::text, l.period_start,
+           coalesce(sum(l.amount) FILTER (WHERE i.is_written_off IS NOT TRUE), 0),
+           greatest(-coalesce(sum(l.amount) FILTER (WHERE i.is_written_off), 0), 0)
       FROM crm.invoice i JOIN crm.invoice_line l ON l.invoice_id = i.id AND NOT l.is_deleted
      WHERE i.account_id = p_account AND NOT i.is_deleted AND i.status <> 'Draft'
        AND (l.subscription_id IS NOT NULL OR l.order_line_id IS NOT NULL)
      GROUP BY 1, 2, 3
+$$;
+
+-- Сколько выставить сейчас. Стало причитаться меньше — возвращают только то, за что клиенту и правда выставлено:
+-- прощённого он не платил.
+CREATE FUNCTION crm.left_to_invoice(p_due numeric, p_invoiced numeric, p_forgiven numeric) RETURNS numeric
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN p_due >= coalesce(p_invoiced, 0) THEN p_due - coalesce(p_invoiced, 0)
+                ELSE least(p_due + coalesce(p_forgiven, 0) - coalesce(p_invoiced, 0), 0) END
 $$;
 
 -- Сколько причитается за разовую строку заказа: сразу или по исполненному. Отменённая стоит столько, сколько сделано.
@@ -257,28 +291,29 @@ RETURNS TABLE (currency text, subscription_id text, order_line_id text, product_
                period_start date, period_end date, quantity numeric, amount numeric, place text)
 LANGUAGE sql STABLE AS $$
     WITH done AS MATERIALIZED (SELECT * FROM crm.invoiced(p_account))
-    SELECT s.currency, s.id, NULL, s.product_id, left(p.name || CASE WHEN d.amount IS NULL THEN '' ELSE ' — change' END, 255),
+    SELECT s.currency, s.id, NULL, s.product_id, left(coalesce(p.name, 'Subscription ' || s.name) || CASE WHEN x.fresh THEN '' ELSE ' — change' END, 255),
            t.period_start, t.period_end,
            -- Доплата за уже выставленный период — просто сумма.
-           CASE WHEN d.amount IS NULL THEN (SELECT c.quantity FROM crm.subscription_change c
+           CASE WHEN x.fresh THEN (SELECT c.quantity FROM crm.subscription_change c
                                              WHERE c.subscription_id = s.id AND c.changed_on <= p_until ORDER BY c.version DESC LIMIT 1) END,
-           t.amount - coalesce(d.amount, 0), s.name
+           x.amount, s.name
       FROM crm.subscription s
      CROSS JOIN LATERAL crm.subscription_schedule(s, p_until) t
       LEFT JOIN crm.product p ON p.id = s.product_id
       LEFT JOIN done d ON d.subscription_id = s.id AND d.period_start = t.period_start
-     WHERE s.account_id = p_account AND NOT s.is_deleted AND s.invoice_frequency IS NOT NULL AND t.amount <> coalesce(d.amount, 0)
+     CROSS JOIN LATERAL (SELECT crm.left_to_invoice(t.amount, d.amount, d.forgiven), coalesce(d.amount, 0) = 0) AS x (amount, fresh)
+     WHERE s.account_id = p_account AND NOT s.is_deleted AND s.invoice_frequency IS NOT NULL AND x.amount <> 0
     UNION ALL
-    SELECT o.currency, NULL, l.id, l.product_id, left(p.name || CASE WHEN x.amount < coalesce(d.amount, 0) THEN ' — change' ELSE '' END, 255),
+    SELECT o.currency, NULL, l.id, l.product_id, left(coalesce(p.name, 'Order line ' || l.name) || CASE WHEN x.amount < 0 THEN ' — change' ELSE '' END, 255),
            NULL, NULL,
-           CASE WHEN l.total_price <> 0 THEN nullif(round(l.quantity * (x.amount - coalesce(d.amount, 0)) / l.total_price, 2), 0) END,
-           x.amount - coalesce(d.amount, 0), l.name
+           CASE WHEN l.total_price <> 0 THEN nullif(round(l.quantity * x.amount / l.total_price, 2), 0) END,
+           x.amount, l.name
       FROM crm.sales_order o
       JOIN crm.order_line l ON l.sales_order_id = o.id AND NOT l.is_deleted AND l.invoice_on IS NOT NULL
-     CROSS JOIN LATERAL (SELECT crm.order_line_due(l)) AS x (amount)
       LEFT JOIN crm.product p ON p.id = l.product_id
       LEFT JOIN done d ON d.order_line_id = l.id
-     WHERE o.account_id = p_account AND NOT o.is_deleted AND x.amount <> coalesce(d.amount, 0)
+     CROSS JOIN LATERAL (SELECT crm.left_to_invoice(crm.order_line_due(l), d.amount, d.forgiven)) AS x (amount)
+     WHERE o.account_id = p_account AND NOT o.is_deleted AND x.amount <> 0
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -302,6 +337,7 @@ BEGIN
             END IF;
             NEW.is_generated := false;
             NEW.credited_invoice_id := NULL;
+            NEW.is_written_off := false;
         ELSE
             NEW.owner_id := coalesce((SELECT u.id FROM crm.account a JOIN crm.app_user u ON u.id = a.owner_id AND u.is_active AND NOT u.is_deleted
                                        WHERE a.id = NEW.account_id), NEW.owner_id, crm.current_user_id(true));
@@ -317,8 +353,8 @@ BEGIN
                 RAISE EXCEPTION 'an issued invoice is not deleted: credit it instead' USING HINT = 'invoice_issued';
             -- Клиента удалили окончательно: ссылку очищает сама база.
             ELSIF (NEW.account_id IS DISTINCT FROM OLD.account_id AND NOT (NEW.account_id IS NULL AND pg_trigger_depth() > 1))
-                  OR ROW(NEW.currency, NEW.total, NEW.issue_date, NEW.bill_to, NEW.kind)
-                     IS DISTINCT FROM ROW(OLD.currency, OLD.total, OLD.issue_date, OLD.bill_to, OLD.kind) THEN
+                  OR ROW(NEW.currency, NEW.total, NEW.issue_date, NEW.bill_to, NEW.kind, NEW.description, NEW.is_written_off)
+                     IS DISTINCT FROM ROW(OLD.currency, OLD.total, OLD.issue_date, OLD.bill_to, OLD.kind, OLD.description, OLD.is_written_off) THEN
                 RAISE EXCEPTION 'this invoice is issued and cannot change: credit it instead' USING HINT = 'invoice_issued';
             ELSIF NEW.due_date IS NULL THEN
                 RAISE EXCEPTION 'an issued invoice needs a due date' USING COLUMN = 'due_date', HINT = 'validation_failed';
@@ -333,6 +369,11 @@ BEGIN
                     USING COLUMN = 'account_id', HINT = 'validation_failed';
             ELSIF NEW.status IS NULL OR (NEW.status NOT IN ('Draft', 'Issued')) THEN
                 RAISE EXCEPTION 'issue the invoice first' USING COLUMN = 'status', HINT = 'validation_failed';
+            END IF;
+            IF OLD.is_deleted AND NOT NEW.is_deleted AND NEW.is_generated
+               AND EXISTS (SELECT 1 FROM crm.invoice WHERE account_id = NEW.account_id AND currency = NEW.currency AND id <> NEW.id
+                                                       AND is_generated AND status = 'Draft' AND NOT is_deleted) THEN
+                RAISE EXCEPTION 'CRM has already prepared another draft for this account: add your lines to it' USING HINT = 'validation_failed';
             END IF;
             NEW.kind := CASE WHEN NEW.total < 0 THEN 'Credit note' ELSE 'Invoice' END;
         END IF;
@@ -359,7 +400,8 @@ BEGIN
             UPDATE crm.billing_settings SET next_invoice = next_invoice + 1 RETURNING * INTO v_settings;
             NEW.name := crm.format_auto_number(v_settings.invoice_format, v_settings.next_invoice - 1);
         END IF;
-        NEW.issue_date := crm.local_date(now());
+        -- По дням биллинга, а не выставляющего: у следующего номера дата не раньше.
+        NEW.issue_date := (now() AT TIME ZONE coalesce(v_settings.time_zone, 'UTC'))::date;
         NEW.due_date := coalesce(NEW.due_date, CASE WHEN NEW.kind = 'Credit note' THEN NEW.issue_date END,
                                  NEW.issue_date + coalesce(v_account.payment_days, v_settings.payment_days)::integer);
         IF NEW.due_date < NEW.issue_date THEN
@@ -373,6 +415,10 @@ BEGIN
     END IF;
     IF NEW.status <> 'Draft' THEN
         NEW.balance := NEW.total - NEW.paid;
+        -- Оплаты одной пачки не видят друг друга, их сумму — видно только здесь.
+        IF NEW.balance * sign(NEW.total) < 0 OR (NEW.total = 0 AND NEW.paid <> 0) THEN
+            RAISE EXCEPTION 'these payments are more than what is left to pay' USING HINT = 'validation_failed';
+        END IF;
         NEW.status := CASE WHEN NEW.balance = 0 THEN 'Paid' ELSE 'Issued' END;
         NEW.paid_on := CASE WHEN NEW.balance = 0
                             THEN coalesce((SELECT max(paid_on) FROM crm.payment WHERE invoice_id = NEW.id AND NOT is_deleted), NEW.issue_date) END;
@@ -437,12 +483,13 @@ BEGIN
         ELSIF NEW.amount IS NULL THEN
             RAISE EXCEPTION 'enter the amount, or the quantity and the price' USING COLUMN = 'amount', HINT = 'validation_failed';
         END IF;
-        NEW.description := coalesce(nullif(btrim(NEW.description), ''), (SELECT left(name, 255) FROM crm.product WHERE id = NEW.product_id));
-        IF NEW.description IS NULL THEN
-            RAISE EXCEPTION 'say what this line is for' USING COLUMN = 'description', HINT = 'validation_failed';
-        ELSIF NEW.period_end < NEW.period_start THEN
+        IF NEW.period_end < NEW.period_start THEN
             RAISE EXCEPTION 'the line ends before it starts' USING COLUMN = 'period_end', HINT = 'validation_failed';
         END IF;
+    END IF;
+    NEW.description := coalesce(nullif(btrim(NEW.description), ''), (SELECT left(name, 255) FROM crm.product WHERE id = NEW.product_id));
+    IF NEW.description IS NULL THEN
+        RAISE EXCEPTION 'say what this line is for' USING COLUMN = 'description', HINT = 'validation_failed';
     END IF;
     IF TG_OP = 'INSERT' THEN
         NEW.sort_order := coalesce(NEW.sort_order, (SELECT max(sort_order) FROM crm.invoice_line WHERE invoice_id = NEW.invoice_id AND NOT is_deleted) + 1, 1);
@@ -474,9 +521,9 @@ BEGIN
         END IF;
     ELSIF NOT v_system THEN
         NEW.offset_payment_id := NULL;
-        IF NEW.method = 'Credit note' THEN
-            RAISE EXCEPTION 'to pay with a credit note, apply it on the page of the invoice' USING COLUMN = 'method', HINT = 'validation_failed';
-        END IF;
+    END IF;
+    IF NOT v_system AND NEW.method = 'Credit note' AND (TG_OP = 'INSERT' OR OLD.method IS DISTINCT FROM NEW.method) THEN
+        RAISE EXCEPTION 'to pay with a credit note, apply it on the page of the invoice' USING COLUMN = 'method', HINT = 'validation_failed';
     END IF;
     NEW.paid_on := coalesce(NEW.paid_on, crm.local_date(now()));
     IF NEW.is_deleted OR (TG_OP = 'UPDATE' AND NEW.amount IS NOT DISTINCT FROM OLD.amount AND NOT OLD.is_deleted) THEN
@@ -489,12 +536,13 @@ BEGIN
         RAISE EXCEPTION 'issue the invoice before recording its payment' USING COLUMN = 'invoice_id', HINT = 'validation_failed';
     END IF;
     v_open := v_invoice.balance + CASE WHEN TG_OP = 'UPDATE' AND NOT OLD.is_deleted THEN OLD.amount ELSE 0 END;
+    -- Сколько именно осталось, не называем: остаток видят не все, кто отмечает оплаты.
     IF v_open = 0 THEN
         RAISE EXCEPTION '% has nothing left to pay', v_invoice.name USING COLUMN = 'amount', HINT = 'validation_failed';
     ELSIF v_open > 0 AND (coalesce(NEW.amount, 0) <= 0 OR NEW.amount > v_open) THEN
-        RAISE EXCEPTION 'the payment must be more than 0 and at most %', v_open USING COLUMN = 'amount', HINT = 'validation_failed';
+        RAISE EXCEPTION 'the payment must be more than 0 and at most what is left to pay' USING COLUMN = 'amount', HINT = 'validation_failed';
     ELSIF v_open < 0 AND (coalesce(NEW.amount, 0) >= 0 OR NEW.amount < v_open) THEN
-        RAISE EXCEPTION 'this is a credit note: a refund is less than 0 and at least %', v_open USING COLUMN = 'amount', HINT = 'validation_failed';
+        RAISE EXCEPTION 'this is a credit note: enter the refund below 0, and no more than what is left' USING COLUMN = 'amount', HINT = 'validation_failed';
     END IF;
     RETURN NEW;
 END;
@@ -571,7 +619,7 @@ BEGIN
                                       subscription_id, order_line_id, is_generated, sort_order)
         SELECT v_draft, d.description, d.product_id, d.quantity, round(d.amount / nullif(d.quantity, 0), 6), d.amount, d.period_start, d.period_end,
                d.subscription_id, d.order_line_id, true,
-               coalesce((SELECT max(sort_order) FROM crm.invoice_line WHERE invoice_id = v_draft AND NOT is_deleted), 0)
+               coalesce((SELECT max(sort_order) FROM crm.invoice_line WHERE invoice_id = v_draft AND is_generated AND NOT is_deleted), 0)
                    + row_number() OVER (ORDER BY d.place, d.period_start)
           FROM pg_temp.billing_due d
          WHERE d.currency = r.currency
@@ -612,13 +660,13 @@ BEGIN
     IF i.account_id IS DISTINCT FROM k.account_id OR i.currency IS DISTINCT FROM k.currency THEN
         RAISE EXCEPTION '% belongs to another account or has another currency', k.name USING HINT = 'validation_failed';
     ELSIF i.balance <= 0 OR k.balance >= 0 THEN
-        RAISE EXCEPTION 'there is nothing to apply: % owes %, % has % left', i.name, i.balance, k.name, -k.balance USING HINT = 'validation_failed';
+        RAISE EXCEPTION 'there is nothing to apply: % is paid or % is used up', i.name, k.name USING HINT = 'validation_failed';
     END IF;
     v_most := least(i.balance, -k.balance);
     IF p_amount <> round(p_amount, 2) THEN
         RAISE EXCEPTION 'at most 2 decimal places' USING COLUMN = 'amount', HINT = 'validation_failed';
     ELSIF p_amount <= 0 OR p_amount > v_most THEN
-        RAISE EXCEPTION 'the amount must be more than 0 and at most %', v_most USING COLUMN = 'amount', HINT = 'validation_failed';
+        RAISE EXCEPTION 'the amount must be more than 0 and at most what is left on both' USING COLUMN = 'amount', HINT = 'validation_failed';
     END IF;
     v_most := coalesce(p_amount, v_most);
     INSERT INTO crm.payment (invoice_id, amount, method, reference) VALUES (i.id, v_most, 'Credit note', k.name) RETURNING id INTO v_first;
@@ -633,9 +681,12 @@ LANGUAGE plpgsql
 SET crm.system_update = 'on'
 AS $$
 DECLARE
-    i    crm.invoice;
-    v_id crm.record_id;
+    i       crm.invoice;
+    v_id    crm.record_id;
+    v_draft crm.record_id;
 BEGIN
+    -- Как и пересчёт черновиков: сначала клиент, потом его счета.
+    PERFORM pg_advisory_xact_lock(hashtextextended('crm.billing:' || (SELECT account_id FROM crm.invoice WHERE id = p_invoice), 0));
     PERFORM 1 FROM crm.invoice WHERE id = p_invoice FOR NO KEY UPDATE;
     SELECT * INTO i FROM crm.invoice WHERE id = p_invoice;
     IF i.status = 'Draft' THEN
@@ -645,18 +696,29 @@ BEGIN
     ELSIF EXISTS (SELECT 1 FROM crm.invoice WHERE credited_invoice_id = i.id AND NOT is_deleted) THEN
         RAISE EXCEPTION '% is already credited', i.name USING HINT = 'validation_failed';
     END IF;
-    INSERT INTO crm.invoice (account_id, currency, bill_to, reference, credited_invoice_id, description)
-    VALUES (i.account_id, i.currency, i.bill_to, i.reference, i.id, p_reason) RETURNING id INTO v_id;
+    INSERT INTO crm.invoice (account_id, currency, bill_to, reference, credited_invoice_id, is_written_off, description)
+    VALUES (i.account_id, i.currency, i.bill_to, i.reference, i.id, NOT p_again, p_reason) RETURNING id INTO v_id;
     INSERT INTO crm.invoice_line (invoice_id, description, product_id, quantity, unit_price, amount, period_start, period_end,
                                   subscription_id, order_line_id, is_generated, sort_order)
     SELECT v_id, description, product_id, -quantity, unit_price, -amount, period_start, period_end,
-           CASE WHEN p_again THEN subscription_id END, CASE WHEN p_again THEN order_line_id END, true, sort_order
+           subscription_id, order_line_id, true, sort_order
       FROM crm.invoice_line WHERE invoice_id = i.id AND NOT is_deleted ORDER BY sort_order, id;
     UPDATE crm.invoice SET status = 'Issued' WHERE id = v_id;
     IF i.balance > 0 THEN
         PERFORM crm.apply_credit(i.id, v_id, NULL);
     END IF;
-    IF p_again THEN
+    IF p_again AND i.account_id IS NOT NULL THEN
+        -- Строки, которых пересчёт не вернёт, — свои: их переносим сами.
+        IF EXISTS (SELECT 1 FROM crm.invoice_line WHERE invoice_id = i.id AND NOT is_deleted AND subscription_id IS NULL AND order_line_id IS NULL) THEN
+            SELECT id INTO v_draft FROM crm.invoice
+             WHERE account_id = i.account_id AND currency = i.currency AND is_generated AND status = 'Draft' AND NOT is_deleted FOR UPDATE;
+            IF NOT FOUND THEN
+                INSERT INTO crm.invoice (account_id, currency, reference, is_generated) VALUES (i.account_id, i.currency, i.reference, true) RETURNING id INTO v_draft;
+            END IF;
+            INSERT INTO crm.invoice_line (invoice_id, description, product_id, quantity, unit_price, amount, period_start, period_end, is_generated, sort_order)
+            SELECT v_draft, description, product_id, quantity, unit_price, amount, period_start, period_end, false, 1000 + sort_order
+              FROM crm.invoice_line WHERE invoice_id = i.id AND NOT is_deleted AND subscription_id IS NULL AND order_line_id IS NULL ORDER BY sort_order, id;
+        END IF;
         PERFORM crm.queue_billing(i.account_id);
     END IF;
     RETURN v_id;
@@ -741,6 +803,14 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_gone text;
 BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF (NEW.object_rel, NEW.column_name) IN (('crm.invoice'::regclass, 'status'), ('crm.invoice'::regclass, 'kind'), ('crm.product'::regclass, 'invoice_on'),
+                                                 ('crm.quote'::regclass, 'invoice_frequency'))
+           AND NEW.value NOT IN ('Draft', 'Issued', 'Paid', 'Invoice', 'Credit note', 'Acceptance', 'Fulfilment', 'Month', 'Quarter', 'Year', 'Full term') THEN
+            RAISE EXCEPTION 'billing does not know the value "%": this list cannot be extended', NEW.value USING HINT = 'validation_failed', COLUMN = NEW.column_name;
+        END IF;
+        RETURN NULL;
+    END IF;
     SELECT x.value INTO v_gone
       FROM (VALUES ('crm.invoice', 'status', 'Draft'), ('crm.invoice', 'status', 'Issued'), ('crm.invoice', 'status', 'Paid'),
                    ('crm.invoice', 'kind', 'Invoice'), ('crm.invoice', 'kind', 'Credit note'), ('crm.payment', 'method', 'Credit note'),
@@ -757,7 +827,7 @@ BEGIN
 END;
 $$;
 -- К концу транзакции: список значений заменяют целиком.
-CREATE CONSTRAINT TRIGGER billing_values AFTER UPDATE OR DELETE ON crm.picklist_value DEFERRABLE INITIALLY DEFERRED
+CREATE CONSTRAINT TRIGGER billing_values AFTER INSERT OR UPDATE OR DELETE ON crm.picklist_value DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION crm.tg_billing_values();
 
 -- ---------------------------------------------------------------------------

@@ -14,7 +14,9 @@ use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::meta::load_object;
 use crate::quote_templates::{self, Document, PdfParams};
-use crate::records::require_record;
+use crate::triggers::Run;
+use crate::rules::ClientTimeZone;
+use crate::records::{require_record, update_record};
 use crate::{AppState, begin_as};
 
 pub const INVOICE_OBJECT: &str = "invoice";
@@ -29,6 +31,7 @@ const SUBSCRIPTION_OBJECT: &str = "subscription";
 
 /// Клиенты, у которых что-то изменилось или подошёл срок счёта. Ответ — сколько пересчитано.
 pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
+    let since: String = sqlx::query_scalar("SELECT clock_timestamp()::text").fetch_one(db).await?;
     let accounts: Vec<(String, String)> = sqlx::query_as(
         "WITH today AS (SELECT coalesce(time_zone, 'UTC') AS zone, (now() AT TIME ZONE coalesce(time_zone, 'UTC'))::date AS day FROM crm.billing_settings)
          SELECT x.account_id::text, t.zone
@@ -45,16 +48,27 @@ pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
     .await?;
     let mut done = 0;
     for (account, zone) in accounts {
-        match prepare(db, &account, &zone).await {
+        let mut result = prepare(db, &account, &zone).await;
+        // Черновик в этот миг правили или удаляли.
+        for _ in 0..3 {
+            if !matches!(&result, Err(error) if error.code == "conflict") {
+                break;
+            }
+            result = prepare(db, &account, &zone).await;
+        }
+        match result {
             Ok(()) => done += 1,
+            // Всё ещё занят: заявка на месте, следующий проход повторит.
+            Err(error) if error.code == "conflict" => tracing::warn!("invoices of account {account} are being changed"),
             Err(error) => {
                 tracing::error!("invoices of account {account}: {} ({})", error.message, error.code);
-                // Клиент, чей счёт не собрать, остальных не задерживает.
+                // Клиент, чей счёт не собрать, остальных не задерживает. Заявку, которая пришла позже, не откладываем.
                 sqlx::query(
                     "INSERT INTO crm.billing_queue (account_id, retry_after) SELECT id, now() + interval '1 hour' FROM crm.account WHERE id = $1
-                         ON CONFLICT (account_id) DO UPDATE SET retry_after = excluded.retry_after",
+                         ON CONFLICT (account_id) DO UPDATE SET retry_after = excluded.retry_after WHERE billing_queue.queued_at <= $2::timestamptz",
                 )
                 .bind(&account)
+                .bind(&since)
                 .execute(db)
                 .await?;
             }
@@ -75,8 +89,43 @@ async fn prepare(db: &PgPool, account: &str, zone: &str) -> Result<(), ApiError>
 }
 
 // ---------------------------------------------------------------------------
-// Кредит-нота и зачёт
+// Выставление, кредит-нота и зачёт
 // ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueBody {
+    /// Итог, который видел выставляющий; нет — роли он закрыт.
+    #[serde(default)]
+    total: Option<serde_json::Number>,
+}
+
+/// `POST /api/invoices/{id}/issue` — выставить, если с тех пор, как счёт показали, CRM его не пересчитала.
+pub async fn issue(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<IssueBody>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    require_invoice(&mut tx, &access, &id, Action::Edit, false).await?;
+    let total = body.total.map(|total| total.to_string());
+    let same: bool = sqlx::query_scalar("SELECT coalesce(total = $2::numeric, true) FROM crm.invoice WHERE id = $1 FOR UPDATE")
+        .bind(&id)
+        .bind(total)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !same && !access.field_hidden(INVOICE_OBJECT, "total") {
+        return Err(ApiError::conflict("invoice_changed", "CRM has recalculated this invoice since you opened it: check it and issue it again"));
+    }
+    let obj = load_object(&mut tx, INVOICE_OBJECT).await?;
+    let mut run = Run::new(&user).in_time_zone(&zone);
+    let saved = update_record(&mut tx, &mut run, &access, &obj, &id, &json!({ "status": "Issued" })).await?;
+    tx.commit().await?;
+    Ok(Json(saved))
+}
 
 /// Права на счёт: `action` — его самого; `payments` — ещё и завести оплату.
 async fn require_invoice(conn: &mut PgConnection, access: &Access, id: &str, action: Action, payments: bool) -> Result<(), ApiError> {
@@ -259,6 +308,13 @@ pub struct SettingsBody {
     time_zone: Option<String>,
 }
 
+/// Образец номера: что до скобок, нули в них и что после.
+fn around(format: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = format.split_once('{')?;
+    let (zeros, after) = rest.split_once('}')?;
+    Some((before, zeros, after))
+}
+
 /// `PUT /api/billing-settings`. Номер назад не идёт: следующий уже выдан или пропущен намеренно.
 pub async fn save_settings(State(state): State<AppState>, user: CurrentUser, ApiJson(body): ApiJson<SettingsBody>) -> Result<Json<Value>, ApiError> {
     user.require_admin()?;
@@ -266,12 +322,13 @@ pub async fn save_settings(State(state): State<AppState>, user: CurrentUser, Api
     let mut tx = begin_as(&state.db, &user.id).await?;
     let old: (i64, i64) = sqlx::query_as("SELECT next_invoice, next_credit FROM crm.billing_settings FOR UPDATE").fetch_one(&mut *tx).await?;
     for (field, format) in [("invoice_format", &body.invoice_format), ("credit_format", &body.credit_format)] {
-        let zeros = format.split_once('{').and_then(|(_, rest)| rest.split_once('}')).map(|(zeros, _)| zeros);
+        let zeros = around(format).map(|(_, zeros, _)| zeros);
         if format.chars().count() > 40 || !zeros.is_some_and(|zeros| !zeros.is_empty() && zeros.chars().all(|c| c == '0')) {
             return Err(wrong(field, "enter a pattern like INV-{000000}, at most 40 characters".to_string()));
         }
     }
-    if body.invoice_format.trim() == body.credit_format.trim() {
+    let text = |format: &str| around(format.trim()).map(|(before, _, after)| (before.to_string(), after.to_string()));
+    if text(&body.invoice_format) == text(&body.credit_format) {
         return Err(wrong("credit_format", "credit notes need a pattern of their own: otherwise two documents would get one number".to_string()));
     }
     for (field, new, old) in [("next_invoice", body.next_invoice, old.0), ("next_credit", body.next_credit, old.1)] {

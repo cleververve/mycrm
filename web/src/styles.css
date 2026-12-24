@@ -2478,7 +2478,7 @@ fieldset.events > label {
   margin-top: 16px;
 }
 
-:is(.quote-lines, .price-rule, .report-page, .dashboard-page, .layout-editor, .quote-template) .leave-question {
+:is(.quote-lines, .price-rule, .report-page, .dashboard-page, .layout-editor, .quote-template, .billing-settings) .leave-question {
   display: flex;
   align-items: center;
   gap: 12px;

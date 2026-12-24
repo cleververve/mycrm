@@ -188,6 +188,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/price-rules/{id}/rows", get(price_rules::rows))
         .route("/api/accounts/{id}/billing", get(billing::of_account))
         .route("/api/invoices/{id}/pdf", get(billing::pdf))
+        .route("/api/invoices/{id}/issue", post(billing::issue))
         .route("/api/invoices/{id}/credit", post(billing::credit))
         .route("/api/invoices/{id}/apply-credit", post(billing::apply_credit))
         .route("/api/billing-settings", get(billing::settings).put(billing::save_settings))

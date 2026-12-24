@@ -83,7 +83,8 @@
   let dates = (day(of("period_start")), day(of("period_end"))).filter(x => x != none).join(" – ")
   (
     {
-      text(weight: "semibold", str(line.at("description", default: "")))
+      let what = of("description")
+      if what != none { text(weight: "semibold", str(what)) }
       if dates != none { linebreak(); text(8pt, fill: quiet, dates) }
     },
     number(of("quantity")),

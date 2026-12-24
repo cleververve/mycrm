@@ -23111,6 +23111,23 @@ async fn invoices_of_any_frequency_add_up(db: PgPool) {
         let (quote, _) = about(&u, &quarterly, kind, start).await;
         assert_eq!(u.ok("root", "GET", &format!("records/quote/{quote}"), None).await["invoice_frequency"], every, "{kind}");
     }
+    // Полный период стоит ровно плату, неполный — столько, сколько насчитала квота.
+    let plan = priced_as(&u, &s, "Plan", json!({ "selling_model": "Term", "billing_period": "Month", "unit_price": 100 })).await;
+    // Годовая цена помесячно: 12 равных месяцев полного года и 6 — его доли, 181 дня из 365.
+    let months = ["1341.63"].into_iter().chain([" 1341.67"; 11]).chain([" 1330.64"; 6]).collect::<String>();
+    for (entry, every, from, to, qty, parts) in [
+        (&plan, "Quarter", "2020-01-01", "2020-04-30", 21, "6300.00 2100.00"),
+        (&plan, "Year", "2020-01-31", "2021-07-30", 22, "26400.00 13200.00"),
+        (&s.seat, "Month", "2020-01-31", "2021-07-30", 23, months.as_str()),
+    ] {
+        let quote = new_quote(&u, &s.deal, true).await;
+        u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "invoice_frequency": every }))).await;
+        accept_with(&u, &quote, json!([{ "pricebook_entry_id": entry, "quantity": qty, "start_date": from, "end_date": to }])).await;
+        let sql = format!("SELECT string_agg(p.amount::text, ' ' ORDER BY p.period_start) FROM crm.subscription s
+                            CROSS JOIN LATERAL crm.subscription_schedule(s, '2030-01-01') p WHERE s.quantity = {qty} GROUP BY s.id");
+        let said = sql_text(&db, &sql).await;
+        assert_eq!(said, parts, "{every}");
+    }
     // Месяцы равны, хотя дней в них разное число; копейка округления — в первом.
     let quote = new_quote(&u, &s.deal, true).await;
     u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "invoice_frequency": "Month" }))).await;
@@ -23214,7 +23231,7 @@ async fn an_issued_invoice_does_not_change(db: PgPool) {
     u.refused("root", "PATCH", &paths[0], Some(json!({ "status": "Paid" })), "validation_failed").await;
     u.refused("root", "POST", "records/payment", Some(json!({ "invoice_id": again, "amount": 1 })), "validation_failed").await;
     issue(&u, &again).await;
-    for change in [json!({ "status": "Draft" }), json!({ "currency": "USD" }), json!({ "bill_to": "X" })] {
+    for change in [json!({ "status": "Draft" }), json!({ "currency": "USD" }), json!({ "bill_to": "X" }), json!({ "description": "Other terms" })] {
         u.refused("root", "PATCH", &paths[0], Some(change), "invoice_issued").await;
     }
     u.ok("root", "PATCH", &paths[0], Some(json!({ "reference": "PO 7", "due_date": "2020-01-01" }))).await;
@@ -23275,6 +23292,15 @@ async fn invoices_are_paid_and_credited(db: PgPool) {
     u.refused("root", "POST", "records/payment", Some(pay(&note, 40.0)), "validation_failed").await;
     u.create("root", "payment", pay(&note, -40.0)).await;
     assert_eq!(state(note).await, "CN-000001 Paid 0.0/-100.0");
+    // Пачка оплат вместе не больше остатка, исправление — тоже.
+    let half = json!([pay(&second, 60.0), pay(&second, 60.0)]);
+    let (_, both) = u.call("root", "POST", "records/payment/batch", Some(json!({ "all_or_none": true, "records": half }))).await;
+    assert_eq!(both["results"][1]["error"]["code"], "validation_failed", "{both}");
+    assert_eq!(state(second.clone()).await, "INV-000002 Issued 100.0/100.0");
+    // Обычную оплату зачётом не назвать.
+    let cash = u.create("root", "payment", pay(&second, 1.0)).await;
+    assert_eq!(u.refused("root", "PATCH", &format!("records/payment/{cash}"), Some(json!({ "method": "Credit note" })), "validation_failed").await, "method");
+    u.ok("root", "DELETE", &format!("records/payment/{cash}"), None).await;
     // Простили: второй раз не выставляется.
     u.ok("root", "POST", &format!("invoices/{second}/credit"), Some(json!({ "again": false }))).await;
     bill(&db).await;
@@ -23330,4 +23356,86 @@ async fn invoices_have_rights_settings_and_a_document(db: PgPool) {
     assert_eq!(spilled(&u.call("dana", "GET", &own, None).await.1)["invoice"].get("total"), None);
     sqlx::query("DELETE FROM crm.object_permission WHERE object_rel = 'crm.invoice'::regclass").execute(&db).await.unwrap();
     u.refused("dana", "GET", &format!("accounts/{account}/billing"), None, "forbidden").await;
+}
+
+/// Прощённое при отмене не возвращают: клиент за него не платил. Ошибочный счёт приходит снова таким же, со своими строками.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn what_was_written_off_is_not_refunded(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let sold = json!([{ "pricebook_entry_id": s.seat, "quantity": 1, "start_date": "2020-01-01", "term": 1 }, { "pricebook_entry_id": s.setup, "quantity": 2 }]);
+    accept_with(&u, &quote, sold).await;
+    bill(&db).await;
+    let first = draft_of(&u).await;
+    u.create("root", "invoice_line", json!({ "invoice_id": first, "description": "Discount", "amount": -20 })).await;
+    issue(&u, &first).await;
+    let credit = |id: String, again: bool| { let u = &u; async move { u.ok("root", "POST", &format!("invoices/{id}/credit"), Some(json!({ "again": again }))).await } };
+    credit(first, true).await;
+    bill(&db).await;
+    let second = draft_of(&u).await;
+    assert_eq!(invoice_text(&u, &second).await[1..], ["Setup 2.0 = 100.0", "Seat 1.0 = 1000.0 2020-01-01–2020-12-31", "Discount null = -20.0"]);
+    issue(&u, &second).await;
+    let note = credit(second, false).await["id"].as_str().unwrap().to_string();
+    assert_eq!(u.ok("root", "GET", &format!("records/invoice/{note}"), None).await["is_written_off"], true);
+    assert_eq!(bill(&db).await, 0);
+
+    // Подписку отменили, разовое — тоже: возвращать нечего.
+    let subscription = subscription_with(&u, "status", &json!("Active")).await["id"].as_str().unwrap().to_string();
+    let (cancel, _) = about(&u, &subscription, "cancel", json!("2020-07-01")).await;
+    accept_with(&u, &cancel, json!([])).await;
+    for line in order_lines(&u, &order_of(&u, &quote).await).await {
+        u.ok("root", "PATCH", &format!("records/order_line/{}", line["id"].as_str().unwrap()), Some(json!({ "status": "Cancelled" }))).await;
+    }
+    bill(&db).await;
+    let drafts = u.ok("root", "GET", "records/invoice?limit=200", None).await;
+    assert!(drafts["records"].as_array().unwrap().iter().all(|i| i["status"] != "Draft"), "{drafts}");
+    // А за выставленное сверх прощённого — возвращают.
+    let left = |due: i32, invoiced: i32, forgiven: i32| { let db = &db; async move { sql_text(db, &format!("SELECT crm.left_to_invoice({due}, {invoiced}, {forgiven})::text")).await } };
+    assert_eq!((left(100, 1200, 1000).await, left(500, 1200, 1000).await, left(1300, 1200, 1000).await, left(800, 1000, 0).await), ("-100".into(), "0".into(), "100".into(), "-200".into()));
+}
+
+/// Выставляют то, что видели: пересчитанный с тех пор счёт не уходит. Частоту, которой биллинг не знает, завести нельзя.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_invoice_is_issued_as_it_was_seen(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    let sell = |quantity: i32| { let (u, s) = (&u, &s); async move {
+        let quote = new_quote(u, &s.deal, true).await;
+        accept_with(u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": quantity }])).await;
+    } };
+    sell(2).await;
+    bill(&db).await;
+    let draft = draft_of(&u).await;
+    sell(3).await;
+    bill(&db).await;
+    let path = format!("invoices/{draft}/issue");
+    u.refused("root", "POST", &path, Some(json!({ "total": 100 })), "invoice_changed").await;
+    let issued = u.ok("root", "POST", &path, Some(json!({ "total": 250.0 }))).await;
+    assert_eq!([&issued["name"], &issued["status"]], ["INV-000001", "Issued"]);
+    for (object, field, value) in [("quote", "invoice_frequency", "Half-year"), ("invoice", "status", "Sent"), ("product", "invoice_on", "Later")] {
+        let known = u.ok("root", "GET", &format!("objects/{object}"), None).await;
+        let known = known["fields"].as_array().unwrap().iter().find(|f| f["name"] == field).unwrap()["picklist_values"].as_array().unwrap().clone();
+        let mut values: Vec<Value> = known.iter().map(|v| json!({ "value": v["value"], "label": v["label"] })).collect();
+        values.push(json!({ "value": value, "label": value }));
+        u.refused("root", "PUT", &format!("objects/{object}/fields/{field}/picklist-values"), Some(json!(values)), "validation_failed").await;
+    }
+    // Продукт удалили насовсем, описание очистили — строке есть что напечатать.
+    sell(4).await;
+    bill(&db).await;
+    let lines = u.ok("root", "GET", "records/invoice_line?limit=200", None).await;
+    let next = draft_of(&u).await;
+    let line = lines["records"].as_array().unwrap().iter().find(|l| l["invoice_id"] == json!(next)).unwrap()["id"].as_str().unwrap().to_string();
+    let cleared = u.ok("root", "PATCH", &format!("records/invoice_line/{line}"), Some(json!({ "description": null }))).await;
+    assert_eq!(cleared["description"], "Setup");
+    // Удалённый черновик, на смену которому пришёл новый, обратно не ставится.
+    u.create("root", "invoice_line", json!({ "invoice_id": next, "description": "Fee", "amount": 5 })).await;
+    u.ok("root", "DELETE", &format!("records/invoice/{next}"), None).await;
+    bill(&db).await;
+    u.refused("root", "POST", &format!("records/invoice/{next}/undelete"), None, "validation_failed").await;
+    // Номера счетов и кредит-нот различает текст, а не число нулей.
+    let mut settings = u.ok("root", "GET", "billing-settings", None).await;
+    settings["credit_format"] = json!("INV-{00}");
+    assert_eq!(u.refused("root", "PUT", "billing-settings", Some(settings), "validation_failed").await, "credit_format");
+    assert_eq!(u.ok("root", "GET", &format!("accounts/{account}/billing"), None).await["balances"][0]["due"], "250.00");
 }

@@ -2372,6 +2372,9 @@ export const api = {
   previewQuoteTemplate: (body: Pick<QuoteTemplateInput, 'seller' | 'terms' | 'body'> & { id: string | null; quote_id?: string; invoice_id?: string }) =>
     requestFile('POST', '/quote-templates/preview', body),
 
+  /** Выставить счёт с тем итогом, который видел пользователь; иначе `invoice_changed`. */
+  issueInvoice: (id: string, total: number | null) => request<RecordData>('POST', `/invoices/${enc(id)}/issue`, { total }),
+
   /** Кредит-нота на весь счёт; `again` — то же самое причитается снова. */
   creditInvoice: (id: string, body: { again: boolean; reason: string | null }) => request<{ id: string }>('POST', `/invoices/${enc(id)}/credit`, body),
 
