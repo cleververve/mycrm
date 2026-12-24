@@ -81,6 +81,8 @@ async fn prepare(db: &PgPool, account: &str, zone: &str) -> Result<(), ApiError>
     let system: String = sqlx::query_scalar("SELECT crm.system_user_id()::text").fetch_one(db).await?;
     let mut tx = begin_as(db, &system).await?;
     sqlx::query("SELECT set_config('crm.time_zone', $1, true)").bind(zone).execute(&mut *tx).await?;
+    // Клиент, потом очередь: в том же порядке их берёт кредит-нота.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('crm.billing:' || $1, 0))").bind(account).execute(&mut *tx).await?;
     // Сначала из очереди: изменение, которое придёт, пока считаем, встанет в неё снова.
     sqlx::query("DELETE FROM crm.billing_queue WHERE account_id = $1").bind(account).execute(&mut *tx).await?;
     sqlx::query("SELECT crm.prepare_invoices($1)").bind(account).execute(&mut *tx).await?;

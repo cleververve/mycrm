@@ -23378,7 +23378,7 @@ async fn what_was_written_off_is_not_refunded(db: PgPool) {
     issue(&u, &second).await;
     let note = credit(second, false).await["id"].as_str().unwrap().to_string();
     assert_eq!(u.ok("root", "GET", &format!("records/invoice/{note}"), None).await["is_written_off"], true);
-    assert_eq!(bill(&db).await, 0);
+    bill(&db).await;
 
     // Подписку отменили, разовое — тоже: возвращать нечего.
     let subscription = subscription_with(&u, "status", &json!("Active")).await["id"].as_str().unwrap().to_string();
@@ -23390,6 +23390,43 @@ async fn what_was_written_off_is_not_refunded(db: PgPool) {
     bill(&db).await;
     let drafts = u.ok("root", "GET", "records/invoice?limit=200", None).await;
     assert!(drafts["records"].as_array().unwrap().iter().all(|i| i["status"] != "Draft"), "{drafts}");
+    // Возвращённое раньше второй раз не прощают: сделанное отменили, кредит-нота есть, а на счёте — «не платит».
+    let sell_setup = |quantity: i32| { let (u, s) = (&u, &s); async move {
+        let quote = new_quote(u, &s.deal, true).await;
+        accept_with(u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": quantity }])).await;
+        format!("records/order_line/{}", order_lines(u, &order_of(u, &quote).await).await[0]["id"].as_str().unwrap())
+    } };
+    let work = sell_setup(10).await;
+    bill(&db).await;
+    let third = draft_of(&u).await;
+    issue(&u, &third).await;
+    u.ok("root", "PATCH", &work, Some(json!({ "fulfilled_quantity": 4 }))).await;
+    u.ok("root", "PATCH", &work, Some(json!({ "status": "Cancelled" }))).await;
+    bill(&db).await;
+    let returned = issue(&u, &draft_of(&u).await).await;
+    assert_eq!(returned["total"], -300.0);
+    let note = credit(third.clone(), false).await["id"].as_str().unwrap().to_string();
+    assert_eq!(u.ok("root", "GET", &format!("records/invoice/{note}"), None).await["total"], -200.0);
+    u.ok("root", "POST", &format!("invoices/{third}/apply-credit"), Some(json!({ "credit_note_id": returned["id"] }))).await;
+    assert_eq!(u.ok("root", "GET", &format!("records/invoice/{third}"), None).await["status"], "Paid");
+    bill(&db).await;
+    // Всё уже возвращено: прощать нечего, а возврат, который простили вместе со счётом, причитается снова.
+    let work = sell_setup(1).await;
+    bill(&db).await;
+    let fourth = draft_of(&u).await;
+    issue(&u, &fourth).await;
+    u.ok("root", "PATCH", &work, Some(json!({ "status": "Cancelled" }))).await;
+    let other = sell_setup(6).await;
+    bill(&db).await;
+    let fifth = draft_of(&u).await;
+    assert_eq!(issue(&u, &fifth).await["total"], 250.0);
+    u.refused("root", "POST", &format!("invoices/{fourth}/credit"), Some(json!({ "again": false })), "validation_failed").await;
+    credit(fifth, false).await;
+    bill(&db).await;
+    assert_eq!(invoice_text(&u, &draft_of(&u).await).await[1..], ["Setup — change -1.0 = -50.0"]);
+    u.ok("root", "PATCH", &other, Some(json!({ "status": "Cancelled" }))).await;
+    bill(&db).await;
+    assert_eq!(invoice_text(&u, &draft_of(&u).await).await.len(), 2);
     // А за выставленное сверх прощённого — возвращают.
     let left = |due: i32, invoiced: i32, forgiven: i32| { let db = &db; async move { sql_text(db, &format!("SELECT crm.left_to_invoice({due}, {invoiced}, {forgiven})::text")).await } };
     assert_eq!((left(100, 1200, 1000).await, left(500, 1200, 1000).await, left(1300, 1200, 1000).await, left(800, 1000, 0).await), ("-100".into(), "0".into(), "100".into(), "-200".into()));

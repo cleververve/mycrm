@@ -256,13 +256,13 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 -- За что уже выставлено. Черновики не в счёт; кредит-нота с повторным выставлением возвращает сумму к причитающимся, а
--- без него — прощает: forgiven.
+-- без него — прощает: forgiven. Плюс в такой ноте отменяет возврат: он причитается снова.
 CREATE FUNCTION crm.invoiced(p_account text)
 RETURNS TABLE (subscription_id text, order_line_id text, period_start date, amount numeric, forgiven numeric)
 LANGUAGE sql STABLE AS $$
     SELECT l.subscription_id::text, l.order_line_id::text, l.period_start,
-           coalesce(sum(l.amount) FILTER (WHERE i.is_written_off IS NOT TRUE), 0),
-           greatest(-coalesce(sum(l.amount) FILTER (WHERE i.is_written_off), 0), 0)
+           coalesce(sum(l.amount) FILTER (WHERE i.is_written_off IS NOT TRUE OR l.amount > 0), 0),
+           -coalesce(sum(l.amount) FILTER (WHERE i.is_written_off AND l.amount < 0), 0)
       FROM crm.invoice i JOIN crm.invoice_line l ON l.invoice_id = i.id AND NOT l.is_deleted
      WHERE i.account_id = p_account AND NOT i.is_deleted AND i.status <> 'Draft'
        AND (l.subscription_id IS NOT NULL OR l.order_line_id IS NOT NULL)
@@ -684,6 +684,7 @@ DECLARE
     i       crm.invoice;
     v_id    crm.record_id;
     v_draft crm.record_id;
+    v_own   boolean;
 BEGIN
     -- Как и пересчёт черновиков: сначала клиент, потом его счета.
     PERFORM pg_advisory_xact_lock(hashtextextended('crm.billing:' || (SELECT account_id FROM crm.invoice WHERE id = p_invoice), 0));
@@ -696,31 +697,44 @@ BEGIN
     ELSIF EXISTS (SELECT 1 FROM crm.invoice WHERE credited_invoice_id = i.id AND NOT is_deleted) THEN
         RAISE EXCEPTION '% is already credited', i.name USING HINT = 'validation_failed';
     END IF;
+    v_own := p_again AND i.account_id IS NOT NULL
+             AND EXISTS (SELECT 1 FROM crm.invoice_line WHERE invoice_id = i.id AND NOT is_deleted AND subscription_id IS NULL AND order_line_id IS NULL);
+    IF v_own AND (SELECT is_billing_on_hold FROM crm.account WHERE id = i.account_id) THEN
+        RAISE EXCEPTION 'this account is on hold: allow invoicing it first, so that the lines you have added move to a new draft' USING HINT = 'validation_failed';
+    END IF;
+    -- Черновик — раньше номера: так же их берёт выставление.
+    SELECT id INTO v_draft FROM crm.invoice
+     WHERE v_own AND account_id = i.account_id AND currency = i.currency AND is_generated AND status = 'Draft' AND NOT is_deleted FOR UPDATE;
     INSERT INTO crm.invoice (account_id, currency, bill_to, reference, credited_invoice_id, is_written_off, description)
     VALUES (i.account_id, i.currency, i.bill_to, i.reference, i.id, NOT p_again, p_reason) RETURNING id INTO v_id;
     INSERT INTO crm.invoice_line (invoice_id, description, product_id, quantity, unit_price, amount, period_start, period_end,
                                   subscription_id, order_line_id, is_generated, sort_order)
-    SELECT v_id, description, product_id, -quantity, unit_price, -amount, period_start, period_end,
-           subscription_id, order_line_id, true, sort_order
-      FROM crm.invoice_line WHERE invoice_id = i.id AND NOT is_deleted ORDER BY sort_order, id;
+    SELECT v_id, l.description, l.product_id, CASE WHEN x.amount = l.amount THEN -l.quantity END, CASE WHEN x.amount = l.amount THEN l.unit_price END,
+           -x.amount, l.period_start, l.period_end, l.subscription_id, l.order_line_id, true, l.sort_order
+      FROM crm.invoice_line l
+      LEFT JOIN crm.invoiced(i.account_id) d ON (d.subscription_id = l.subscription_id AND d.period_start = l.period_start) OR d.order_line_id = l.order_line_id
+      -- Прощают не больше, чем за клиентом ещё числится: часть могли вернуть раньше.
+     CROSS JOIN LATERAL (SELECT CASE WHEN p_again OR l.amount < 0 OR d.amount IS NULL THEN l.amount
+                                     ELSE least(l.amount, greatest(d.amount - d.forgiven, 0)) END) AS x (amount)
+     WHERE l.invoice_id = i.id AND NOT l.is_deleted ORDER BY l.sort_order, l.id;
+    IF (SELECT total FROM crm.invoice WHERE id = v_id) >= 0 THEN
+        RAISE EXCEPTION 'what this invoice is for is already credited: apply that credit note to it' USING HINT = 'validation_failed';
+    END IF;
     UPDATE crm.invoice SET status = 'Issued' WHERE id = v_id;
     IF i.balance > 0 THEN
         PERFORM crm.apply_credit(i.id, v_id, NULL);
     END IF;
-    IF p_again AND i.account_id IS NOT NULL THEN
-        -- Строки, которых пересчёт не вернёт, — свои: их переносим сами.
-        IF EXISTS (SELECT 1 FROM crm.invoice_line WHERE invoice_id = i.id AND NOT is_deleted AND subscription_id IS NULL AND order_line_id IS NULL) THEN
-            SELECT id INTO v_draft FROM crm.invoice
-             WHERE account_id = i.account_id AND currency = i.currency AND is_generated AND status = 'Draft' AND NOT is_deleted FOR UPDATE;
-            IF NOT FOUND THEN
-                INSERT INTO crm.invoice (account_id, currency, reference, is_generated) VALUES (i.account_id, i.currency, i.reference, true) RETURNING id INTO v_draft;
-            END IF;
-            INSERT INTO crm.invoice_line (invoice_id, description, product_id, quantity, unit_price, amount, period_start, period_end, is_generated, sort_order)
-            SELECT v_draft, description, product_id, quantity, unit_price, amount, period_start, period_end, false, 1000 + sort_order
-              FROM crm.invoice_line WHERE invoice_id = i.id AND NOT is_deleted AND subscription_id IS NULL AND order_line_id IS NULL ORDER BY sort_order, id;
+    -- Строки, которых пересчёт не вернёт, — свои: их переносим сами.
+    IF v_own THEN
+        IF v_draft IS NULL THEN
+            INSERT INTO crm.invoice (account_id, currency, reference, is_generated) VALUES (i.account_id, i.currency, i.reference, true) RETURNING id INTO v_draft;
         END IF;
-        PERFORM crm.queue_billing(i.account_id);
+        INSERT INTO crm.invoice_line (invoice_id, description, product_id, quantity, unit_price, amount, period_start, period_end, is_generated, sort_order)
+        SELECT v_draft, description, product_id, quantity, unit_price, amount, period_start, period_end, false, 1000 + sort_order
+          FROM crm.invoice_line WHERE invoice_id = i.id AND NOT is_deleted AND subscription_id IS NULL AND order_line_id IS NULL ORDER BY sort_order, id;
     END IF;
+    -- И после прощения: возврат, который был в этом счёте, причитается снова.
+    PERFORM crm.queue_billing(i.account_id);
     RETURN v_id;
 END;
 $$;

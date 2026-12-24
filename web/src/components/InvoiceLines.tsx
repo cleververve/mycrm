@@ -46,17 +46,15 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
   const mine = canEdit && isDraft(invoice);
   const canAdd = mine && describe.permissions.create;
 
-  /** Ответ — получилось ли. Строки перечитает карточка: у неё новый счёт. */
+  /** Строки перечитает карточка: у неё новый счёт. */
   const run = async (action: () => Promise<unknown>) => {
     setSaving(true);
     setError(null);
     try {
       await action();
       await onChanged();
-      return true;
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
-      return false;
     } finally {
       setSaving(false);
     }
@@ -125,14 +123,15 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
           aria-label="New line"
           onSubmit={(e) => {
             e.preventDefault();
+            // Форма закрывается, как только строка есть: сбой перечитывания не повод добавить её дважды.
             void run(() =>
               api.createRecord(INVOICE_LINE_OBJECT, {
                 invoice_id: invoice.id,
                 description: adding.description,
                 quantity: Number(adding.quantity),
                 unit_price: Number(adding.unit_price),
-              }),
-            ).then((added) => added && setAdding(null));
+              }).then(() => setAdding(null)),
+            );
           }}
         >
           <label>
