@@ -14648,6 +14648,31 @@ async fn a_batch_survives_a_deadlock(db: PgPool) {
     assert_eq!(emails().await, "two one two");
 }
 
+/// Импорт блокирует строки при разборе, в порядке файла: первую взаимоблокировку получает строка, вторую — весь запрос.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_import_gives_up_after_the_second_deadlock(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
+    let new: Vec<Value> = (0..4).map(|n| json!({ "name": format!("A{n}") })).collect();
+    let made = u.ok("root", "POST", "records/account/batch", Some(json!({ "records": new }))).await;
+    let ids: Vec<String> = made["results"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SET LOCAL deadlock_timeout = '20s'").execute(&mut *tx).await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.account WHERE id = ANY ($1) FOR NO KEY UPDATE").bind(&ids[1..]).execute(&mut *tx).await.unwrap();
+    let task = {
+        let (u, ids) = (u.clone(), ids.clone());
+        let rows: Vec<Value> = ids.iter().map(|id| json!({ "id": id, "phone": "1" })).collect();
+        tokio::spawn(async move { u.call("root", "POST", "records/account/import", Some(json!({ "mode": "upsert", "rows": rows }))).await })
+    };
+    wait_for_lock(&db, &task).await;
+    // Первую запись отдаст только отказ всего импорта.
+    sqlx::query("SELECT 1 FROM crm.account WHERE id = $1 FOR NO KEY UPDATE").bind(&ids[0]).execute(&mut *tx).await.unwrap();
+    let (status, answer) = task.await.unwrap();
+    assert_eq!((status, error_code(&answer)), (StatusCode::CONFLICT, "conflict"), "{answer}");
+    tx.commit().await.unwrap();
+    let phones: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.account WHERE phone IS NOT NULL").fetch_one(&db).await.unwrap();
+    assert_eq!(phones, 0);
+}
+
 /// Исходы записей пачки или импорта: действие либо код ошибки.
 fn outcomes(answer: &Value) -> Vec<String> {
     let results = answer["results"].as_array().unwrap_or_else(|| panic!("{answer}"));
@@ -14674,24 +14699,55 @@ async fn opposite_batches_take_turns(db: PgPool) {
     }
 }
 
-/// Удаление строк навстречу запросу, который держит их главную: вторая взаимоблокировка подряд — отказ
+/// Пачка строк навстречу запросу, который держит их главную: вторая взаимоблокировка подряд — отказ
 /// всей пачки, а не ожидание на каждой записи.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
-async fn a_deletion_gives_up_after_the_second_deadlock(db: PgPool) {
+async fn a_batch_gives_up_after_the_second_deadlock(db: PgPool) {
     let u = std::sync::Arc::new(Users::new(&db, &["root"]).await);
     let (bill, lines) = bill_with_lines(&u, &["x", "y", "z"]).await;
+    let amount = json!({ "name": "amount", "label": "Amount", "type": "integer" });
+    u.ok("root", "POST", "objects/bill_line/fields", Some(amount)).await;
+    let total = json!({ "name": "total", "label": "Total", "type": "rollup", "rollup": { "object": "bill_line", "function": "sum", "field": "amount" } });
+    u.ok("root", "POST", "objects/bill/fields", Some(total)).await;
+    let edits: Vec<Value> = lines.iter().map(|id| json!({ "id": id, "amount": 7 })).collect();
+    for (path, body) in [
+        ("batch-delete", json!({ "ids": lines })),
+        ("batch", json!({ "records": edits })),
+        ("batch", json!({ "records": edits, "all_or_none": true })),
+        ("import", json!({ "mode": "upsert", "rows": lines.iter().map(|id| json!({ "id": id, "amount": "7" })).collect::<Vec<_>>() })),
+        // Повтор Id режет импорт на пачки из одной записи: столкновения считаются на весь запрос.
+        ("import", json!({ "mode": "upsert", "rows": (0..6).map(|n| json!({ "id": lines[0], "amount": n.to_string() })).collect::<Vec<_>>() })),
+    ] {
+        let mut tx = lock_record(&db, &u, "root", "bill", &bill).await;
+        sqlx::query("SET LOCAL deadlock_timeout = '20s'").execute(&mut *tx).await.unwrap();
+        let task = {
+            let (u, body) = (u.clone(), body.clone());
+            tokio::spawn(async move { u.call("root", "POST", &format!("records/bill_line/{path}"), Some(body)).await.1 })
+        };
+        wait_for_lock(&db, &task).await;
+        // Строки освобождает только отказ всей пачки: их она держит с первого этапа.
+        sqlx::query("SELECT 1 FROM crm.bill_line FOR NO KEY UPDATE").execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(error_code(&task.await.unwrap()), "conflict", "{path}: {body}");
+        let kept = u.ok("root", "GET", &format!("records/bill/{bill}"), None).await;
+        assert_eq!((&kept["lines"], kept["total"].as_f64().unwrap_or(0.0)), (&json!(3), 0.0), "{path}: {kept}");
+    }
+    // Массив в `db.*` триггера: ошибку получает скрипт, один раз на всю вложенную пачку, и следов она не оставляет.
+    let source = format!("try {{ db.update('bill_line', {}); }} catch (e: any) {{ record.phone = e.code; }}", json!(edits));
+    add_trigger(&u, "account", "Edits lines", "before insert", &source).await;
     let mut tx = lock_record(&db, &u, "root", "bill", &bill).await;
     sqlx::query("SET LOCAL deadlock_timeout = '20s'").execute(&mut *tx).await.unwrap();
     let task = {
-        let (u, ids) = (u.clone(), lines.clone());
-        tokio::spawn(async move { u.call("root", "POST", "records/bill_line/batch-delete", Some(json!({ "ids": ids }))).await.1 })
+        let u = u.clone();
+        tokio::spawn(async move { u.call("root", "POST", "records/account", Some(json!({ "name": "Acme" }))).await })
     };
     wait_for_lock(&db, &task).await;
-    // Строки освобождает только отказ всей пачки: их она держит с первого этапа.
     sqlx::query("SELECT 1 FROM crm.bill_line FOR NO KEY UPDATE").execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(error_code(&task.await.unwrap()), "conflict");
-    assert_eq!(u.listed("root", "bill_line").await.len(), 3);
+    let (status, saved) = task.await.unwrap();
+    assert_eq!((status, &saved["phone"]), (StatusCode::CREATED, &json!("conflict")), "{saved}");
+    let kept = u.ok("root", "GET", &format!("records/bill/{bill}"), None).await;
+    assert_eq!(kept["total"].as_f64().unwrap_or(0.0), 0.0, "{kept}");
 }
 
 /// Встречные удаления и правка одних записей идут по очереди: запись удаляет ровно одна пачка.

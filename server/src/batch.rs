@@ -1540,10 +1540,9 @@ async fn write_rows(
             Err(error) => {
                 savepoint.rollback().await?;
                 let error = write_error(conn, obj, error, item).await?;
-                // Сервер или время, а не данные: остальные записи не пишутся, пачка падает. Удаление
-                // падает и от второй взаимоблокировки подряд: ждать её на каждой записи — по секунде.
-                let collided = event == Event::Delete && error.code == "conflict";
-                if collided || error.status.is_server_error() || error.code == "trigger_limit" {
+                // Сервер, время или другой запрос, а не данные: остальные записи не пишутся, пачка падает. Ждать
+                // взаимоблокировку на каждой записи — по секунде, а взятые блокировки держат остальных.
+                if error.code == "conflict" || error.status.is_server_error() || error.code == "trigger_limit" {
                     return Err(error);
                 }
                 results.push(Err(error));

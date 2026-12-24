@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 
-import { api, type ImportMode, type ObjectDescribe } from '../api';
+import { ApiError, api, type ImportMode, type ObjectDescribe } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync } from '../hooks';
 import {
@@ -62,6 +62,24 @@ function parse(source: Source, encoding: CsvEncoding, delimiter: CsvDelimiter | 
     return { file: readImportFile(parseCsv(decoded.text, used)), encoding: decoded.encoding, delimiter: used };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Сколько раз отправить пачку, которая столкнулась с другим сохранением, и пауза между попытками, мс. */
+const ATTEMPTS = 3;
+const PAUSE = 500;
+
+const collided = (error: unknown): error is ApiError => error instanceof ApiError && error.code === 'conflict';
+
+/** Столкнувшаяся пачка не оставляет следов, поэтому её можно отправить снова. */
+async function untilSettled<T>(send: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await send();
+    } catch (error) {
+      if (!collided(error) || attempt === ATTEMPTS) throw error;
+      await new Promise((resolve) => setTimeout(resolve, PAUSE));
+    }
   }
 }
 
@@ -181,17 +199,21 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
         stopped = 'You stopped the import.';
       } else {
         try {
-          const { results } = await api.importRecords(object, {
-            mode,
-            ...(key !== null && { key }),
-            time_zone: timeZone,
-            rows: batch.values,
-          });
+          const { results } = await untilSettled(() =>
+            api.importRecords(object, { mode, ...(key !== null && { key }), time_zone: timeZone, rows: batch.values }),
+          );
           outcomes.push(...batchOutcomes(batch.rows, results, describe));
           done += batch.rows.length;
           setRun({ done, total, outcomes: [...outcomes], finished: false, stopped });
           continue;
         } catch (error) {
+          if (collided(error)) {
+            // Известно, что не сохранено ничего: остальному файлу это не мешает.
+            outcomes.push(...batch.rows.map((row) => ({ row, error: { field: '', message: `Not imported: ${error.message}` } })));
+            done += batch.rows.length;
+            setRun({ done, total, outcomes: [...outcomes], finished: false, stopped });
+            continue;
+          }
           stopped = `The import stopped: ${error instanceof Error ? error.message : String(error)}.`;
           unanswered = batch.rows;
         }

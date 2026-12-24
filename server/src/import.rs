@@ -199,6 +199,7 @@ pub async fn import(
     sqlx::query("SELECT set_config('crm.time_zone', $1, true)").bind(zone).execute(&mut *tx).await?;
     let mut run = Run::new(&user).in_time_zone(&ctx.time_zone);
     let mut results = vec![Value::Null; rows.len()];
+    let mut collided = false;
     let mut start = 0;
     while start < rows.len() {
         // Повтор Id или ключа режет пачку: подпачки сохраняются по порядку, поэтому
@@ -233,6 +234,7 @@ pub async fn import(
                 }
                 Err(error) if error.status.is_server_error() => return Err(error),
                 Err(error) => {
+                    count_collision(&mut collided, &error)?;
                     sqlx::query("ROLLBACK TO SAVEPOINT import_row").execute(&mut *tx).await?;
                     sqlx::query("RELEASE SAVEPOINT import_row").execute(&mut *tx).await?;
                     results[i] = row_error(&error);
@@ -244,7 +246,10 @@ pub async fn import(
             for (i, result) in indices.into_iter().zip(saved) {
                 results[i] = match result {
                     Ok(done) => done.to_json(),
-                    Err(error) => row_error(&error),
+                    Err(error) => {
+                        count_collision(&mut collided, &error)?;
+                        row_error(&error)
+                    }
                 };
             }
             // Строки могли добавить записи с теми же названиями: найденное раньше стало бы неоднозначным.
@@ -254,6 +259,19 @@ pub async fn import(
     }
     tx.commit().await?;
     Ok(Json(json!({ "results": results })))
+}
+
+/// Столкновение с другим запросом: первое — отказ строки, второе — всего импорта. Каждое ждут по секунде, не отпуская
+/// уже взятых записей, а строк в запросе бывает двести.
+fn count_collision(collided: &mut bool, error: &ApiError) -> Result<(), ApiError> {
+    if error.code != "conflict" {
+        return Ok(());
+    }
+    if *collided {
+        return Err(error.clone());
+    }
+    *collided = true;
+    Ok(())
 }
 
 /// Отказ всем строкам импорта, если роли не дают нужных прав на объект: создавать — в
