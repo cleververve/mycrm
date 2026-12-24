@@ -1,6 +1,6 @@
 #import "/crm.typ": *
 
-// Подписи документа: чтобы перевести его, поменяйте их.
+// The words of the document: change them to translate it.
 #let label-quote = "Quote"
 #let label-draft = "Draft"
 #let label-to = "Prepared for"
@@ -68,7 +68,7 @@
 )
 #v(0.6cm)
 
-// Срок строки: даты, число периодов или «каждый месяц».
+// The time a line is sold for: dates, a number of periods or "every month".
 #let term(line) = {
   let (model, period) = (line.at("selling_model", default: none), line.at("billing_period", default: none))
   let (start, end) = (day(line.at("start_date", default: none)), day(line.at("end_date", default: none)))
@@ -84,7 +84,7 @@
 #let price(line) = {
   let (unit, period) = (line.at("unit_price", default: none), line.at("billing_period", default: none))
   if line.at("is_included", default: false) == true { label-included } else if not is-blank(unit) {
-    money(unit)
+    unit-money(unit)
     if period != none { text(8pt, fill: quiet, " / " + lower(period)) }
   }
 }

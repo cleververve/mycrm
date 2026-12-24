@@ -33,7 +33,7 @@ export function QuotePdf({ quote, onError }: Props) {
   return (
     <>
       {templates && templates.length > 1 && (
-        <select aria-label="PDF template" value={chosen ?? templates[0]?.id} disabled={busy} onChange={(e) => setChosen(e.target.value)}>
+        <select className="pdf-template" aria-label="PDF template" value={chosen ?? templates[0]?.id} disabled={busy} onChange={(e) => setChosen(e.target.value)}>
           {templates.map((template) => (
             <option key={template.id} value={template.id}>
               {template.label}

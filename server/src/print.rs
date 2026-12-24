@@ -35,6 +35,8 @@ pub const QUOTE: &str = include_str!("print/quote.typ");
 const HELPERS: &str = include_str!("print/crm.typ");
 
 const TIME_LIMIT: Duration = Duration::from_secs(20);
+/// Сколько ждать, пока допечатают другие.
+const QUEUE_LIMIT: Duration = Duration::from_secs(30);
 const MEMORY_LIMIT: u64 = 2 << 30;
 /// Код выхода печати, когда не удался сам шаблон: на stdout — [`Fault`].
 const TEMPLATE_FAILED: u8 = 3;
@@ -52,7 +54,10 @@ struct Fault {
 /// Печатает шаблон `text` с данными `data`; `logo` — картинка `/logo`.
 pub async fn print(server: &Path, text: &str, data: &Value, logo: Option<&[u8]>) -> Result<Vec<u8>, ApiError> {
     let broken = |message: String| ApiError::bad_request("template_failed", message);
-    let _printer = PRINTERS.acquire().await.map_err(internal)?;
+    let Ok(printer) = tokio::time::timeout(QUEUE_LIMIT, PRINTERS.acquire()).await else {
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "too many documents are being prepared: try again in a minute"));
+    };
+    let _printer = printer.map_err(internal)?;
     let mut job = serde_json::to_vec(&serde_json::json!({ "text": text, "data": data })).map_err(internal)?;
     job.push(b'\n');
     job.extend_from_slice(logo.unwrap_or_default());

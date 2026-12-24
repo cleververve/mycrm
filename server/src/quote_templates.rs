@@ -182,12 +182,20 @@ pub async fn put_logo(
     image: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     user.require_admin()?;
+    if image.len() > 1 << 20 {
+        return Err(ApiError::bad_request("invalid_logo", "the logo must be at most 1 MB"));
+    }
     let known = image.is_empty() || image.starts_with(b"\x89PNG\r\n\x1a\n") || image.starts_with(b"\xff\xd8\xff");
     if !known {
         return Err(ApiError::bad_request("invalid_logo", "the logo must be a PNG or JPEG image"));
     }
-    if image.len() > 1 << 20 {
-        return Err(ApiError::bad_request("invalid_logo", "the logo must be at most 1 MB"));
+    if !image.is_empty() {
+        // Битая картинка не дала бы напечатать ни одной квоты.
+        let trial = print::print(&state.printer, "#image(\"/logo\")", &json!({}), Some(&image)).await;
+        if trial.as_ref().is_err_and(|e| e.code == "template_failed") {
+            return Err(ApiError::bad_request("invalid_logo", "the logo cannot be read: save the image again"));
+        }
+        trial?;
     }
     let mut tx = begin_as(&state.db, &user.id).await?;
     lock(&mut tx).await?;
@@ -376,15 +384,15 @@ fn attributes(known: &Value, values: &Value, hidden: &Value) -> Value {
     known.as_array().into_iter().flatten().filter(|attribute| !is_hidden(&attribute["code"])).filter_map(shown).collect()
 }
 
-/// Дерево строк без компонентов, о которых клиенту не пишут: их сумма уходит в сумму ближайшей показанной строки над ними, и
-/// цена за единицу там становится другой. `depth` — глубина в показанном дереве.
+/// Дерево строк без компонентов, о которых клиенту не пишут: их сумма и цена входят в ближайшую показанную строку над ними.
+/// `depth` — глубина в показанном дереве.
 fn folded(lines: Vec<Value>, places: &[(String, Option<String>, bool)]) -> Vec<Value> {
     let places: HashMap<&str, (Option<&str>, bool)> =
         places.iter().map(|(id, parent, hidden)| (id.as_str(), (parent.as_deref(), *hidden))).collect();
     // Номер показанной строки, в которую вошла эта, и её глубина; у скрытой глубины нет.
     let mut at: HashMap<String, (Option<usize>, Option<usize>)> = HashMap::new();
     let mut shown: Vec<Value> = Vec::with_capacity(lines.len());
-    let mut more: HashMap<usize, Decimal> = HashMap::new();
+    let mut inside: HashMap<usize, Vec<Value>> = HashMap::new();
     for mut line in lines {
         let id = line["id"].as_str().unwrap_or_default().to_string();
         let (parent, hidden) = places.get(id.as_str()).copied().unwrap_or_default();
@@ -392,8 +400,8 @@ fn folded(lines: Vec<Value>, places: &[(String, Option<String>, bool)]) -> Vec<V
         // Под скрытой строкой не показывают ничего.
         if hidden || above.is_some_and(|(_, depth)| depth.is_none()) {
             let host = above.and_then(|(host, _)| host);
-            if let (Some(host), Some(total)) = (host, amount(&line["total_price"])) {
-                *more.entry(host).or_default() += total;
+            if let Some(host) = host {
+                inside.entry(host).or_default().push(line);
             }
             at.insert(id, (host, None));
             continue;
@@ -403,18 +411,42 @@ fn folded(lines: Vec<Value>, places: &[(String, Option<String>, bool)]) -> Vec<V
         at.insert(id, (Some(shown.len()), Some(depth)));
         shown.push(line);
     }
-    for (host, more) in more.into_iter().filter(|(_, more)| !more.is_zero()) {
-        let line = &mut shown[host];
-        let Some(total) = amount(&line["total_price"]) else { continue };
-        let units = amount(&line["unit_price"]).filter(|price| !price.is_zero()).and_then(|price| total.checked_div(price));
-        let units = units.filter(|units| !units.is_zero()).or_else(|| amount(&line["quantity"])).filter(|units| !units.is_zero());
-        line["total_price"] = json!((total + more).to_string());
-        line["is_included"] = json!(false);
-        if line.get("unit_price").is_some() {
-            line["unit_price"] = json!(units.and_then(|units| (total + more).checked_div(units)).map(|price| price.round_dp(2).to_string()));
-        }
+    for (host, inside) in inside {
+        absorb(&mut shown[host], &inside);
     }
     shown
+}
+
+/// Прибавляет к строке `line` скрытые компоненты. Чего не сложить — закрыто поле, нет количества, — того в документе нет:
+/// неполная цена обманула бы клиента.
+fn absorb(line: &mut Value, inside: &[Value]) {
+    let is_free = |part: &Value| ["unit_price", "total_price"].iter().all(|name| amount(&part[*name]).is_some_and(|x| x.is_zero()));
+    let inside: Vec<&Value> = inside.iter().filter(|part| !is_free(part)).collect();
+    if inside.is_empty() {
+        return;
+    }
+    let sum = |name: &str| inside.iter().map(|part| amount(&part[name])).try_fold(amount(&line[name])?, |sum, x| Some(sum + x?));
+    let total = sum("total_price");
+    // У отменённой строки количество — ноль: цена — за то, что было.
+    let count = |line: &Value| ["quantity", "prior_quantity"].iter().filter_map(|name| amount(&line[*name])).find(|x| !x.is_zero());
+    let same_term = |part: &&Value| ["selling_model", "billing_period"].iter().all(|name| part[*name] == line[*name]);
+    let price = if inside.iter().all(same_term) {
+        let share = |part: &Value| (amount(&part["unit_price"])? * count(part)?).checked_div(count(line)?);
+        inside.iter().try_fold(amount(&line["unit_price"]), |sum, part| Some(Some(sum? + share(part)?))).flatten()
+    } else {
+        // Разовое внутри годового: цена за год — доля всей суммы. Число лет видно по своей цене строки.
+        let own = amount(&line["unit_price"]).filter(|x| !x.is_zero()).zip(amount(&line["total_price"]));
+        let units = own.and_then(|(price, total)| total.checked_div(price)).filter(|x| !x.is_zero());
+        let units = units.or_else(|| count(line).filter(|_| line["selling_model"] != "Term"));
+        total.zip(units).and_then(|(total, units)| total.checked_div(units))
+    };
+    let text = |x: Option<Decimal>, digits| json!(x.map(|x| x.round_dp(digits).normalize().to_string()));
+    let (total, price) = (text(total, 2), text(price, 6));
+    for (name, value) in [("total_price", total), ("unit_price", price), ("is_included", json!(false))] {
+        if line.get(name).is_some() {
+            line[name] = value;
+        }
+    }
 }
 
 fn amount(value: &Value) -> Option<Decimal> {

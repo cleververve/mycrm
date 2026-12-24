@@ -21822,14 +21822,20 @@ async fn a_quote_prints_as_a_document(db: PgPool) {
     let view = json!({ "read": true });
     let all = json!({ "quote": view, "quote_line": view, "opportunity": view, "product": view, "bundle_component": view, "account": { "read": false } });
     let role = u.give_role("dana", "Reader", all).await;
-    for object in ["opportunity", "quote"] {
-        let _ = u.call("root", "PUT", &format!("objects/{object}/sharing"), Some(json!({ "sharing": "public_read" }))).await;
-    }
+    u.ok("root", "PUT", "objects/opportunity/sharing", Some(json!({ "sharing": "read" }))).await;
     set_fields(&u, &role, "bundle_component", json!({ "is_hidden_in_documents": "none" })).await;
     set_fields(&u, &role, "quote_line", json!({ "total_price": "none", "discount_percent": "none" })).await;
     let seen = read("dana").await;
     assert_eq!((&seen["quote"]["account"], seen["lines"].as_array().unwrap().len()), (&Value::Null, 3), "{seen}");
     assert!(seen["lines"].as_array().unwrap().iter().all(|l| l.get("total_price").is_none() && l["product"]["name"] != "Support"));
+    // Чего не сложить — того в документе нет: неполная цена обманула бы клиента.
+    let sums = |data: &Value| {
+        let line = data["lines"].as_array().unwrap().iter().find(|l| l["product"]["name"] == "Station").unwrap().clone();
+        [line["unit_price"].clone(), line["total_price"].clone()]
+    };
+    assert_eq!(sums(&seen), [json!("1100"), Value::Null]);
+    set_fields(&u, &role, "quote_line", json!({ "total_price": "read", "unit_price": "none" })).await;
+    assert_eq!(sums(&read("dana").await), [Value::Null, json!("2200")]);
     // Стандартный вид обходится без закрытого.
     let (status, _) = u.call("dana", "GET", &path, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -21837,6 +21843,57 @@ async fn a_quote_prints_as_a_document(db: PgPool) {
     let (status, _) = u.call("dana", "GET", &path, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(u.call("root", "GET", "quotes/0Q0000000000000AAA/pdf", None).await.0, StatusCode::NOT_FOUND);
+}
+
+/// Цена строки, в которую вошли скрытые компоненты: у бандла без своей цены, за несколько лет, при изменении и отмене подписки.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn hidden_components_price_their_bundle(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    for part in ["Keyboard", "Support"] {
+        u.ok("root", "PATCH", &format!("records/bundle_component/{}", s.parts[part]), Some(json!({ "is_hidden_in_documents": true }))).await;
+    }
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.entries["Station"]), Some(json!({ "unit_price": 0 }))).await;
+    let screens = u.ok("root", "GET", &format!("records/bundle_component/{}", s.parts["Screen"]), None).await["group_id"].clone();
+    u.ok("root", "PATCH", &format!("records/bundle_group/{}", screens.as_str().unwrap()), Some(json!({ "min_count": 0 }))).await;
+    let spill = u.ok("root", "POST", "quote-templates", Some(json!({ "label": "Spill", "body": SPILL }))).await["id"].as_str().unwrap().to_string();
+    let bundle = async |quote: &str| {
+        let data = spilled(&u.call("root", "GET", &format!("quotes/{quote}/pdf?template={spill}"), None).await.1);
+        let lines = data["lines"].as_array().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{data}");
+        assert_eq!(lines[0]["total_price"].as_str().unwrap().parse::<f64>().unwrap(), data["quote"]["total"].as_str().unwrap().parse::<f64>().unwrap());
+        [&lines[0]["quantity"], &lines[0]["unit_price"], &lines[0]["total_price"]].map(|x| x.as_str().unwrap_or("-").to_string())
+    };
+    // 12 штук на 3 года: 100 — за год, а не за весь срок.
+    let quote = new_quote(&u, &s.deal, true).await;
+    let mut line = s.line("Station", 12);
+    line["start_date"] = json!("2027-01-01");
+    line["term"] = json!(3);
+    calculated(&u, &quote, json!({ "lines": [line] })).await;
+    assert_eq!(bundle(&quote).await, ["12", "100", "3600"]);
+
+    // Изменение и отмена купленного.
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Accepted" }))).await;
+    let subscription = u.ok("root", "GET", "records/subscription", None).await["records"].as_array().unwrap().iter()
+        .find(|r| r["parent_subscription_id"].is_null()).unwrap()["id"].clone();
+    for (kind, price) in [("change", "100"), ("cancel", "100")] {
+        let body = json!({ "kind": kind, "subscriptions": [subscription], "start_date": "2028-07-01" });
+        let changed = u.ok("root", "POST", "subscriptions/quote", Some(body)).await["id"].as_str().unwrap().to_string();
+        assert_eq!(bundle(&changed).await[1], price, "{kind}");
+    }
+
+    // Разовое внутри годового: своей цены у бандла нет — нет и цены за год; есть — разовое раскладывается по годам.
+    u.ok("root", "PATCH", &format!("records/bundle_component/{}", s.parts["Dock"]), Some(json!({ "is_default": true, "is_hidden_in_documents": true }))).await;
+    let mut line = s.line("Station", 1);
+    line["start_date"] = json!("2027-01-01");
+    line["term"] = json!(2);
+    let quote = new_quote(&u, &s.deal, false).await;
+    calculated(&u, &quote, json!({ "lines": [line] })).await;
+    assert_eq!(bundle(&quote).await, ["1", "-", "280"]);
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.entries["Station"]), Some(json!({ "unit_price": 1000 }))).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    calculated(&u, &quote, json!({ "lines": [line] })).await;
+    assert_eq!(bundle(&quote).await, ["1", "1140", "2280"]);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -21873,7 +21930,7 @@ async fn quote_templates_are_kept_by_administrators(db: PgPool) {
     // Логотип: только картинка; виден и в предпросмотре.
     let logo = format!("{own_path}/logo");
     let png = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90\x77\x53\xde\x00\x00\x00\x0c\x49\x44\x41\x54\x78\x9c\x63\x90\xf7\xab\x04\x00\x01\x76\x00\xe7\xb6\x8f\x53\x56\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82".to_vec();
-    for bad in [b"<svg/>".to_vec(), [&png[..8], &vec![0; 1 << 20][..]].concat()] {
+    for bad in [b"<svg/>".to_vec(), png[..30].to_vec(), [&png[..8], &vec![0; 1 << 20][..]].concat()] {
         assert_eq!(error_code(&sent(&u, "root", &logo, bad).await.1), "invalid_logo");
     }
     assert_eq!(sent(&u, "dana", &logo, png.clone()).await.0, StatusCode::FORBIDDEN);
@@ -21888,6 +21945,11 @@ async fn quote_templates_are_kept_by_administrators(db: PgPool) {
     assert_eq!(spilled(&preview(json!({ "id": own["id"], "body": SPILL })).await.1)["template"]["logo"], true);
     assert_eq!(spilled(&preview(json!({ "body": SPILL })).await.1)["template"]["logo"], false);
     assert_eq!(sent(&u, "root", &logo, vec![]).await.1["has_logo"], false);
+    // Цена за единицу мельче копейки печатается целиком.
+    let shown = "#import \"/crm.typ\": *\n#panic(repr((unit-money(\"0.0045\"), unit-money(\"1100\"), money(\"-1234567.891\"))))";
+    let (_, answer) = preview(json!({ "body": shown })).await;
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(["0.0045", "1,100.00", "1,234,567.89"].iter().all(|text| message.contains(text)), "{message}");
 
     // Ошибка называет строку шаблона; файлы сервера и чужие пакеты закрыты.
     for (body, said) in [

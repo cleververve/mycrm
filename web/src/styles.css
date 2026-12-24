@@ -2245,7 +2245,7 @@ fieldset.events > label {
 
 /* --- Строки квоты -------------------------------------------------------- */
 
-:is(.quote-lines, .price-rules, .price-rule, .account-subscriptions) .card,
+:is(.quote-lines, .price-rules, .price-rule, .account-subscriptions, .quote-template) .card,
 .subscription-changes,
 .product-attributes {
   overflow-x: auto;
@@ -2429,7 +2429,7 @@ fieldset.events > label {
   margin-top: 16px;
 }
 
-:is(.quote-lines, .price-rule, .report-page, .dashboard-page) .leave-question {
+:is(.quote-lines, .price-rule, .report-page, .dashboard-page, .quote-template) .leave-question {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -2469,7 +2469,7 @@ fieldset.events > label {
 }
 
 /* Карточки внутри — с теми же промежутками, что у страницы. */
-:is(.price-rule > .plain-fieldset, .account-subscriptions > form) {
+:is(:is(.price-rule, .quote-template) > .plain-fieldset, .account-subscriptions > form) {
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -2992,7 +2992,7 @@ fieldset.events > label {
 
 /* --- Шаблоны документа квоты --------------------------------------------- */
 
-.quote-template .template-text {
+.quote-template .field textarea.template-text {
   font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
   font-size: 0.86rem;
   white-space: pre;
@@ -3010,6 +3010,16 @@ fieldset.events > label {
   margin-top: 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
+}
+
+.page-header .pdf-template {
+  max-width: 180px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
 }
 
 /* --- Планы действий (docs/action-plans.md) ----------------------------------- */

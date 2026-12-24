@@ -8,6 +8,7 @@ import { useAsync, useUnloadWarning } from '../hooks';
 import { QUOTE_OBJECT } from '../lib/quoteLines';
 
 const NEW = 'new';
+const MAX_LOGO = 1024 * 1024;
 const EMPTY: QuoteTemplateInput = { label: '', is_default: false, seller: '', terms: '', body: null };
 
 const inputOf = ({ label, is_default, seller, terms, body }: QuoteTemplate): QuoteTemplateInput => ({ label, is_default, seller, terms, body });
@@ -92,12 +93,15 @@ function TemplateForm({ loaded, standard }: FormProps) {
   const setLogo = (image: Blob | null) =>
     run(async () => {
       if (!saved) return;
+      if (image && image.size > MAX_LOGO) throw new Error('The logo must be at most 1 MB.');
       // Прочее на экране ещё не сохранено: меняется только логотип.
       setSaved({ ...saved, has_logo: (await api.setQuoteTemplateLogo(saved.id, image)).has_logo });
       setStatus(image ? 'The logo is saved' : 'The logo is removed');
     });
   const show = () =>
     run(async () => {
+      // Прежний документ — не ответ на новый вопрос.
+      setPreview(null);
       if (!quote) throw new Error('Choose a quote to see it with this template.');
       const { label: _, is_default: __, ...look } = draft;
       const { content } = await api.previewQuoteTemplate({ id: saved?.id ?? null, quote_id: quote.id, ...look });

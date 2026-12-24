@@ -95,6 +95,7 @@ describe('quote templates', () => {
     mocks.previewQuoteTemplate.mockRejectedValue(new ApiError(400, 'template_failed', 'line 3: unknown variable: foo', null));
     click('Show the PDF');
     expect(await screen.findByText(/line 3: unknown variable/)).toBeTruthy();
+    expect(screen.queryByTitle('Preview of the PDF')).toBeNull();
   });
 
   it('saves the logo at once and keeps the rest unsaved', async () => {

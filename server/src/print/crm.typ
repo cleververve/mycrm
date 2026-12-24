@@ -22,6 +22,11 @@
 
 #let money(x) = number(x, digits: 2)
 
+// Цена за единицу: копейки и всё, что мельче, — количество, умноженное на неё, даёт сумму.
+#let unit-money(x) = if not is-blank(x) {
+  if decimal(x) == calc.round(decimal(x), digits: 2) { money(x) } else { number(x) }
+}
+
 // 2027-01-31 → 31 Jan 2027.
 #let day(x) = if not is-blank(x) {
   let (y, m, d) = x.slice(0, 10).split("-").map(int)
