@@ -16570,6 +16570,62 @@ async fn quotes_of_different_deals_share_a_price(db: PgPool) {
     assert_eq!(deadlocks, 0);
 }
 
+/// Список валют один: его ведут у прайс-листа, а валюту, в которой есть записи, не убрать — только выключить.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn currencies_are_kept_in_one_list(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    shop(&u).await;
+    let path = |object: &str, field: &str| format!("objects/{object}/fields/{field}/picklist-values");
+    let books = path("pricebook", "currency");
+    let copies = [("contracted_price", "currency"), ("product", "cost_currency")];
+    let values = async |object: &str, field: &str| {
+        let described = u.ok("root", "GET", &format!("objects/{object}"), None).await;
+        described["fields"].as_array().unwrap().iter().find(|f| f["name"] == field).unwrap()["picklist_values"].clone()
+    };
+    // EUR — у прайс-листа, USD — у продуктов, хотя себестоимость не указана.
+    let left = json!([{ "value": "USD" }, { "value": "NOK", "label": "Krone" }]);
+    let (_, body) = u.call("root", "PUT", &books, Some(left)).await;
+    assert_eq!((&body["error"]["code"], &body["error"]["field"]), (&json!("validation_failed"), &json!("currency")));
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("\"EUR\" is used by records of"), "{message}");
+    let list = json!([{ "value": "USD" }, { "value": "NOK", "label": "Krone", "default": true }, { "value": "EUR", "active": false }]);
+    u.ok("root", "PUT", &books, Some(list.clone())).await;
+    let kept = values("pricebook", "currency").await;
+    assert_eq!(kept.as_array().unwrap().iter().map(|v| v["value"].as_str().unwrap()).collect::<Vec<_>>(), ["USD", "NOK", "EUR"]);
+    for (object, field) in copies {
+        assert_eq!(values(object, field).await, kept, "{object}");
+        assert_eq!(u.refused("root", "PUT", &path(object, field), Some(list.clone()), "validation_failed").await, field);
+    }
+}
+
+/// Записи, которые CRM заводит сама, она не смогла бы сохранить с чужим обязательным полем: квоты не принимались бы.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn records_that_the_crm_makes_get_no_required_fields(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let field = |name: &str, kind: &str, extra: Value| {
+        let mut body = json!({ "name": name, "label": name, "type": kind });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        Some(body)
+    };
+    for object in ["sales_order", "order_line", "subscription", "invoice", "invoice_line", "payment"] {
+        let path = format!("objects/{object}/fields");
+        assert_eq!(u.refused("root", "POST", &path, field("code", "text", json!({ "required": true })), "validation_failed").await, "required", "{object}");
+        let master = field("boss", "masterdetail", json!({ "references": "account" }));
+        assert_eq!(u.refused("root", "POST", &path, master, "validation_failed").await, "required", "{object}");
+        u.ok("root", "POST", &path, field("code", "text", json!({}))).await;
+        assert_eq!(u.refused("root", "PATCH", &format!("{path}/code"), Some(json!({ "required": true })), "validation_failed").await, "required", "{object}");
+        // Правило вместо обязательности не мешает CRM.
+        add_rule(&u, object, "Code", json!([{ "field": "code", "op": "empty" }]), "Enter the code", None).await;
+    }
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.seat, "quantity": 1, "term": 1, "start_date": "2020-01-01" }])).await;
+    bill(&db).await;
+    draft_of(&u).await;
+    let order = order_of(&u, &quote).await;
+    assert_eq!(u.refused("root", "PATCH", &format!("records/sales_order/{}", order["id"].as_str().unwrap()), Some(json!({ "description": "x" })), "validation_failed").await, Value::Null);
+}
+
 /// Квота, созданная, пока прайс-листу меняют валюту, ждёт и получает новую.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_new_quote_waits_for_the_new_currency(db: PgPool) {
@@ -23821,6 +23877,27 @@ async fn usage_terms_of_every_kind(db: PgPool) {
     bill(&db).await;
     let lines = invoice_text(&u, &draft_of(&u).await).await;
     assert!(lines.contains(&"Traffic null = 50000.0 2020-01-01–2020-01-31".to_string()), "{lines:?}");
+}
+
+/// Пакет, купленный на второй год, действует с его начала; из группы, которая уже идёт, и вне групп — со дня принятия.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_prepaid_pack_of_a_period_starts_with_it(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let calls = usage_type(&u, "API calls", json!({ "unit": "calls" })).await;
+    let pack = measured(&u, &s, "Pack", &calls, json!({ "unit_price": 300, "included_usage": 500, "usage_months": 12 })).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let line = |group: Value| json!({ "pricebook_entry_id": pack, "quantity": 1, "group": group });
+    calculated(&u, &quote, json!({
+        "groups": [{ "key": "now", "name": "Year 1", "start_date": "2020-01-01" }, { "key": "next", "name": "Year 2", "start_date": "2099-01-01" }, { "key": "hq", "name": "Berlin" }],
+        "lines": [line(json!("now")), line(json!("next")), line(json!("hq")), line(Value::Null)],
+        "quote": { "status": "Accepted" },
+    })).await;
+    let lines = order_lines(&u, &order_of(&u, &quote).await).await;
+    let today = sql_text(&db, "SELECT crm.local_date(now())::text").await;
+    let from: Vec<&str> = lines.iter().map(|l| l["usage_from"].as_str().unwrap()).collect();
+    assert_eq!(from, [&today, "2099-01-01", &today, &today]);
+    assert_eq!(lines[1]["usage_until"], "2099-12-31");
 }
 
 /// Пакеты — на клиента: первым тратится тот, что раньше сгорит; отменённый не даёт ничего.

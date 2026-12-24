@@ -679,6 +679,7 @@ textarea {
 }
 
 .field [aria-invalid='true'],
+.sales-plans [aria-invalid='true'],
 .lookup-chip.invalid {
   border-color: var(--danger);
 }

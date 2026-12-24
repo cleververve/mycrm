@@ -48,8 +48,6 @@ interface Props {
   onApplied?: (filter: TimelineFilter) => void;
   /** Активности изменились: от задач может зависеть и сама запись. */
   onChanged?: () => void;
-  /** Есть ли несохранённое в форме активности. */
-  onDirty?: (dirty: boolean) => void;
 }
 
 /** Лента активностей записи: предстоящие и просроченные, ниже — история по месяцам. */
@@ -86,7 +84,6 @@ function TimelineView({
   applied = null,
   onApplied,
   onChanged,
-  onDirty,
   info,
   objects,
 }: Props & { info: TimelineInfo; objects: Map<string, ObjectDescribe> }) {
@@ -272,7 +269,6 @@ function TimelineView({
             refresh();
           }}
           onCancel={closeForm}
-          onDirty={onDirty}
         />
       )
     );

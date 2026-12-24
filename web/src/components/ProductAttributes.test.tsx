@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 // Исключения продукта (MC-34): сохраняется только отличие от класса.
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ProductAttribute } from '../api';
 import { ProductAttributes } from './ProductAttributes';
+import { UnsavedPage } from './UnsavedPage.testing';
 
 const mocks = vi.hoisted(() => ({ productAttributes: vi.fn(), updateRecord: vi.fn() }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
@@ -51,6 +53,14 @@ describe('product attributes', () => {
     await screen.findByText('No connection');
     expect(mocks.updateRecord).toHaveBeenCalledWith('product', 'P1', { attribute_overrides: {} });
     expect(checked('Hidden: RAM')).toBe(false);
+  });
+
+  it('tells the card what is not saved', async () => {
+    render(<RouterProvider router={createMemoryRouter([{ path: '*', element: <UnsavedPage><ProductAttributes id="P1" canEdit onSaved={saved} /></UnsavedPage> }])} />);
+    fireEvent.click(await screen.findByLabelText('Hidden: RAM'));
+    expect(screen.getByTestId('unsaved').textContent).toBe('the attributes');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByTestId('unsaved').textContent).toBe('');
   });
 
   it('only shows to those who cannot edit', async () => {

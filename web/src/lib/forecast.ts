@@ -128,6 +128,27 @@ export function planChanges(saved: SalesPlans, texts: PlanTexts): SalesPlanChang
   return changes;
 }
 
+/** Поле, которое не разобрать: чьё и какого месяца; `month: null` — сумма года. */
+export interface PlanProblem {
+  id: string;
+  name: string;
+  month: string | null;
+  text: string;
+}
+
+/** Первое поле, где набрано не число. `years` — набираемые суммы года: по месяцам они ещё не разложены. */
+export function planProblem(saved: SalesPlans, texts: PlanTexts, years: Record<string, string>): PlanProblem | null {
+  for (const { id, name } of saved.people) {
+    const year = years[id] ?? '';
+    if (parsePlan(year) === undefined) return { id, name, month: null, text: year };
+    for (const month of monthsOf(saved.year)) {
+      const text = texts[id]?.[month] ?? '';
+      if (parsePlan(text) === undefined) return { id, name, month, text };
+    }
+  }
+  return null;
+}
+
 export interface PlanRow {
   id: string;
   name: string;

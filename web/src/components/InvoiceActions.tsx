@@ -6,6 +6,7 @@ import { useAsync } from '../hooks';
 import { INVOICE_OBJECT, PAYMENT_OBJECT, isCreditNote, isDraft, localToday, openBalance } from '../lib/invoices';
 import { money } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
+import { useUnsaved } from './LeaveGuard';
 
 type Step = 'issue' | 'payment' | 'credit' | 'apply';
 
@@ -19,6 +20,9 @@ interface Props {
 export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
   const navigate = useNavigate();
   const [step, setStep] = useState<Step | null>(null);
+  /** В открытой форме что-то набрали. */
+  const [touched, setTouched] = useState(false);
+  const page = useUnsaved(step === 'payment' ? 'the payment' : 'the credit note', step !== null && touched);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [status, setStatus] = useState('');
@@ -74,6 +78,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
     setError(null);
     setStatus('');
     setStep(next);
+    setTouched(false);
     if (next === 'payment') setPayment({ amount: String(balance), paid_on: localToday(), method: '', reference: '' });
     if (next === 'credit') {
       setAgain(null);
@@ -180,6 +185,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
       {step === 'payment' && (
         <form
           className="inline-form"
+          onChange={() => setTouched(true)}
           onSubmit={(e) => {
             e.preventDefault();
             void run(
@@ -230,11 +236,13 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
       {step === 'credit' && (
         <form
           className="inline-form"
+          onChange={() => setTouched(true)}
           onSubmit={(e) => {
             e.preventDefault();
             if (again === null) return;
             void run(async () => {
               const made = await api.creditInvoice(invoice.id, { again, reason: reason.trim() || null });
+              if (page) page.leaving.current = true;
               navigate(`/o/${INVOICE_OBJECT}/${made.id}`);
             });
           }}
@@ -261,6 +269,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
       {step === 'apply' && (
         <form
           className="inline-form"
+          onChange={() => setTouched(true)}
           onSubmit={(e) => {
             e.preventDefault();
             void run(

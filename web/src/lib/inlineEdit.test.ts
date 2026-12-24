@@ -35,6 +35,7 @@ import {
   type RowEdit,
   type SaveErrors,
 } from './inlineEdit';
+import { UNCHOSEN } from './lookup';
 
 function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): FieldMeta {
   return {
@@ -139,6 +140,30 @@ function commit(
     options.selected ?? [],
   );
 }
+
+describe('a record typed but not chosen', () => {
+  const typed = (rows: RecordData[], id: string, text: string, edits = NONE, apply = false) =>
+    commitCell(ctx, rows, edits, NO_ERRORS, { id, field: 'account_id', value: null, apply, typed: text }, ['1', '2']).edits;
+
+  it('is an edit that cannot be saved until it is chosen or erased', () => {
+    const rows = [row('1'), row('2', { account_id: 'a2' })];
+    // Значение было пустым и осталось пустым — но набранное не пропадает.
+    const edits = typed(rows, '1', 'Acme');
+    expect(cellError(ctx, edits, NO_ERRORS, '1', 'account_id')).toBe(UNCHOSEN);
+    expect(saveBatches(ctx, edits)).toEqual({ batches: [], invalid: ['1'] });
+    // Свежая страница его не снимает.
+    expect(rebaseEdits(ctx, edits, NO_ERRORS, rows).edits.get('1')?.unchosen).toEqual({ account_id: 'Acme' });
+    // Правка соседней ячейки — тоже.
+    expect(cellError(ctx, commit(rows, '1', 'name', 'New', { edits }).edits, NO_ERRORS, '1', 'account_id')).toBe(UNCHOSEN);
+    expect(typed(rows, '1', ' ', edits).size).toBe(0);
+    expect(commit(rows, '1', 'account_id', 'a7', { edits }).edits.get('1')).toEqual({ base: rows[0], values: { account_id: 'a7' } });
+  });
+
+  it('does not clear the other selected records', () => {
+    const rows = [row('1'), row('2', { account_id: 'a2' })];
+    expect([...typed(rows, '1', 'Acme', NONE, true).keys()]).toEqual(['1']);
+  });
+});
 
 describe('which cells are edited', () => {
   it('takes the fields of the edit form: no read-only, system, formula fields or the master', () => {

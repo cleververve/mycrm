@@ -19,6 +19,7 @@ import {
   type FieldColumn,
 } from '../lib/access';
 import { ErrorBanner } from './ErrorBanner';
+import { useUnsaved } from './LeaveGuard';
 
 const FIELD_COLUMNS: { key: FieldColumn; label: string }[] = [
   { key: 'read', label: 'Read' },
@@ -46,6 +47,8 @@ export function RolePermissions({ roleId }: { roleId: string }) {
   const [error, setError] = useState<Error | null>(null);
   const idBase = useId();
   const heading = useRef<HTMLHeadingElement>(null);
+  const changed = saved.data !== null && draft !== null && rightsChanged(saved.data, draft);
+  useUnsaved('the permissions', changed);
 
   if (saved.error) return <ErrorBanner error={saved.error} />;
   if (!saved.data) return null;
@@ -54,7 +57,6 @@ export function RolePermissions({ roleId }: { roleId: string }) {
   const fieldsOf = (object: string) => rights.fields?.[object] ?? [];
 
   const loaded = saved.data;
-  const changed = draft !== null && rightsChanged(loaded, draft);
   const save = async () => {
     setSaving(true);
     setError(null);

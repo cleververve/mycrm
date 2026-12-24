@@ -42,9 +42,22 @@ CRM во время копии работает; остановленная CRM 
 
 Прежнюю базу убирают руками, когда она точно не нужна: `docker exec mycrm-db-1 psql -U mycrm -d postgres -c 'DROP DATABASE "<имя>"'`.
 
-**На новом компьютере**: исходники и соседние `datagrid`, `charts`; `docker compose up -d` — пустая база; сборка (`cargo build` в `server/`,
-`npm ci` в `web/`); затем `DATABASE_URL=postgres://mycrm:…@127.0.0.1:5432/mycrm CRM_COOKIE_SECURE=false python3 $R restore <файл> --swap`
-потом `python3 $R deploy` — он соберёт и страницу. HTTPS — [https.md](https.md), автозапуск — [autostart.md](autostart.md).
+### На новом компьютере
+
+Папка и имя пользователя любые: скрипт сам находит основное дерево, которому принадлежит. Рядом с ним нужны папки `datagrid` и
+`charts`. Из основного дерева, открытого на `main`:
+
+```
+docker compose up -d                      # пустая база
+(cd web && npm ci) && (cd server && cargo build)
+export DATABASE_URL=postgres://mycrm:mycrm@127.0.0.1:5432/mycrm CRM_COOKIE_SECURE=false
+python3 $R restore <файл> --swap          # CRM запускается на базе из копии
+python3 $R deploy                         # собирает страницу и открывает её на 8080
+```
+
+Контейнер базы называется не `mycrm-db-1` (папка названа иначе) — добавить `--container <имя>`. Копии нет, CRM ставят впервые —
+вместо `restore` сразу `deploy`: он заведёт схему, — а затем первый администратор: `server/target/debug/mycrm-server create-admin <имя>`.
+HTTPS — [https.md](https.md), автозапуск — [autostart.md](autostart.md): в его файлах папка `~/Projects/mycrm`, другую вписать.
 
 ## Кто меняет схему базы
 

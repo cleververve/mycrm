@@ -5,6 +5,7 @@ import { api, type ListFilter } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync } from '../hooks';
+import { UNCHOSEN } from '../lib/lookup';
 import { QUOTE_OBJECT, money } from '../lib/quoteLines';
 import {
   ACCOUNT_OBJECT,
@@ -60,6 +61,8 @@ export function AccountSubscriptions() {
   const [kind, setKind] = useState<SubscriptionAction>('change');
   const [start, setStart] = useState('');
   const [deal, setDeal] = useState({ id: '', name: '' });
+  /** Набранное в поиске сделки, но не выбранное: с ним CRM завела бы вторую такую же. */
+  const [typedDeal, setTypedDeal] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 
@@ -79,6 +82,11 @@ export function AccountSubscriptions() {
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (busy || picked.length === 0) return;
+    if (typedDeal.trim() !== '') {
+      setError(new Error(`Opportunity: ${UNCHOSEN}`));
+      document.getElementById('subscription-deal')?.focus();
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -201,6 +209,7 @@ export function AccountSubscriptions() {
                   invalid={false}
                   filter={{ conditions: [{ field: 'account_id', op: 'eq', value: id }] }}
                   onChange={(chosenId, name) => setDeal({ id: chosenId, name })}
+                  onTyped={setTypedDeal}
                 />
                 <div className="hint">Empty: a new one is created.</div>
               </div>

@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
-import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import type { ListQuery } from '../api';
 import { OrderLines } from './OrderLines';
 import { ProductPlans } from './ProductPlans';
+import { UnsavedPage } from './UnsavedPage.testing';
 
 const mocks = vi.hoisted(() => ({
   describe: vi.fn(),
@@ -29,9 +30,9 @@ const fields = (readOnly: boolean) => [
 const row = (id: string, extra = {}) => ({ id, name: id, product_id: `P${id}`, action: 'Add', quantity: 10, fulfilled_quantity: 0, status: 'Not started', _access: { read: true, edit: true, delete: false, share: false }, ...extra });
 const onChanged = vi.fn(async () => {});
 
-const onDirty = vi.fn();
+const unsaved = () => screen.getByTestId('unsaved').textContent;
 const show = async () => {
-  const element = <OrderLines id="O1" version={0} onChanged={onChanged} onDirty={onDirty} />;
+  const element = <UnsavedPage><OrderLines id="O1" version={0} onChanged={onChanged} /></UnsavedPage>;
   const router = createMemoryRouter([{ path: '/o/sales_order/O1', element }, { path: '*', element: <p>elsewhere</p> }], { initialEntries: ['/o/sales_order/O1'] });
   render(<RouterProvider router={router} />);
   await screen.findByText('Seat');
@@ -62,7 +63,9 @@ it('keeps what is typed when the lines cannot be read again', async () => {
         <button type="button" onClick={() => setVersion((v) => v + 1)}>
           Changed elsewhere
         </button>
-        <OrderLines id="O1" version={version} onChanged={onChanged} onDirty={onDirty} />
+        <UnsavedPage>
+          <OrderLines id="O1" version={version} onChanged={onChanged} />
+        </UnsavedPage>
       </>
     );
   }
@@ -80,7 +83,7 @@ it('keeps what is typed when the lines cannot be read again', async () => {
   mocks.listRecords.mockRejectedValue(new Error('no network'));
   fireEvent.click(screen.getByText('Changed elsewhere'));
   expect(await screen.findByText(/out of date/)).toBeTruthy();
-  expect([typed(), onDirty.mock.lastCall]).toEqual(['6', [true]]);
+  expect([typed(), unsaved()]).toEqual(['6', 'the lines']);
   mocks.listRecords.mockImplementation(read);
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
   await waitFor(() => expect(screen.queryByText('no network')).toBeNull());
@@ -100,7 +103,7 @@ it('saves how much of a line is fulfilled', async () => {
   expect(input.value).toBe('6');
   onChanged.mockClear();
   // Уйти с несохранённым — только подтвердив.
-  expect(onDirty).toHaveBeenLastCalledWith(true);
+  expect(unsaved()).toBe('the lines');
   fireEvent.click(screen.getByText('Seat'));
   fireEvent.click(await screen.findByText('Keep editing'));
   await waitFor(() => expect((screen.getByText('Save') as HTMLButtonElement).disabled).toBe(false));
@@ -129,18 +132,20 @@ it('chooses the plans of a product', async () => {
   const templates = [{ id: 'T1', label: 'Install', active: true }, { id: 'T2', label: 'Old', active: false }];
   mocks.orderPlans.mockResolvedValue({ templates, plans: { add: null, change: null, remove: 'T2' } });
   render(
-    <MemoryRouter>
-      <ProductPlans id="P1" canEdit isAdmin={false} />
-    </MemoryRouter>,
+    <RouterProvider
+      router={createMemoryRouter([{ path: '*', element: <UnsavedPage><ProductPlans id="P1" canEdit isAdmin={false} /></UnsavedPage> }])}
+    />,
   );
   const add = (await screen.findByLabelText('When it is added')) as HTMLSelectElement;
   // Выключенный шаблон не выбрать, но выбранный прежде виден.
   expect([...add.options].map((o) => o.text)).toEqual(['No tasks', 'Install']);
   expect((screen.getByLabelText('When it is removed') as HTMLSelectElement).selectedOptions[0]!.text).toContain('Old (inactive');
   fireEvent.change(add, { target: { value: 'T1' } });
+  expect(unsaved()).toBe('the tasks of an order');
   const plans = { add: 'T1', change: null, remove: 'T2' };
   mocks.setOrderPlans.mockResolvedValue({ templates, plans });
   fireEvent.click(screen.getByText('Save tasks'));
   await waitFor(() => expect(screen.queryByText('Save tasks')).toBeNull());
   expect(mocks.setOrderPlans).toHaveBeenCalledWith('P1', plans);
+  await waitFor(() => expect(unsaved()).toBe(''));
 });

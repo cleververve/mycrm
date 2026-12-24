@@ -22,6 +22,9 @@ import { fieldTypeLabel } from '../lib/setup';
 
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
+/** Поля, чей список значений — копия списка валют прайс-листа. */
+const CURRENCY_COPIES = new Set(['contracted_price.currency', 'product.cost_currency']);
+
 /** Страница поля: свойства, значения пиклиста, права ролей, удаление (docs/field-wizard.md). */
 export function FieldPage() {
   const { object = '', field: name = '' } = useParams();
@@ -62,9 +65,17 @@ export function FieldPage() {
 
       {/* Другое поле — другое состояние форм. */}
       <PropertiesForm key={`properties-${name}`} describe={data} field={field} onSaved={describe.setData} />
-      {field.picklist_values && (
-        <PicklistEditor key={`values-${name}`} object={object} field={field} onSaved={describe.setData} />
-      )}
+      {field.picklist_values &&
+        (CURRENCY_COPIES.has(`${object}.${name}`) ? (
+          <section className="card">
+            <h2>Values</h2>
+            <p className="hint">
+              These are the currencies of price books: change them in <Link to="/setup/pricebook/fields/currency">Price Book › Currency</Link>.
+            </p>
+          </section>
+        ) : (
+          <PicklistEditor key={`values-${name}`} object={object} field={field} onSaved={describe.setData} />
+        ))}
       {/* Обязательность открывает поле всем: права перечитываются. */}
       <AccessForm key={`access-${name}-${field.required}`} describe={data} field={field} />
     </div>

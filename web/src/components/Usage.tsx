@@ -7,6 +7,7 @@ import { equal, money, type UsageDraft, type UsageField } from '../lib/quoteLine
 import { SUBSCRIPTION_OBJECT } from '../lib/subscriptions';
 import { amountOf, termFields, USAGE_RECORD_OBJECT } from '../lib/usage';
 import { ErrorBanner } from './ErrorBanner';
+import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
 
 interface TermsProps {
@@ -81,6 +82,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
   const { data, error, loading, reload } = useAsync((signal) => api.subscriptionUsage(id, signal).catch(unlessClosed), [id, version], { keep: true });
   const rights = useAsync((signal) => (data ? api.describe(USAGE_RECORD_OBJECT, signal) : Promise.resolve(null)), [data !== null]);
   const [adding, setAdding] = useState(EMPTY);
+  useUnsaved('the usage', adding.quantity !== '');
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<Error | null>(null);
   const [said, setSaid] = useState('');

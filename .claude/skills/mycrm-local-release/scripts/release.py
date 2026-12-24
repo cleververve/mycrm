@@ -79,6 +79,15 @@ def git(tree, *args):
     return run('git', '-C', tree, *args)
 
 
+def main_worktree():
+    """Основное дерево, где бы оно ни лежало: скрипт запускают и из дерева ветки."""
+    here = Path(__file__).resolve().parent
+    try:
+        return git(here, 'worktree', 'list', '--porcelain').splitlines()[0].removeprefix('worktree ')
+    except Refused:  # ежедневной копии git не нужен
+        return here.parents[3]
+
+
 def digest(path):
     with open(path, 'rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest() if hasattr(hashlib, 'file_digest') else hashlib.sha256(f.read()).hexdigest()
@@ -152,6 +161,8 @@ class Database:
         return {t: int(n) for t, n in (line.rsplit(' ', 1) for line in self.psql(COUNTS).splitlines())}
 
     def versions(self):
+        if not self.psql("SELECT to_regclass('_sqlx_migrations')"):
+            return []  # пустая база нового компьютера
         return [int(v) for v in self.psql(VERSIONS).split()]
 
 
@@ -780,7 +791,7 @@ def main():
     p.add_argument('--keep', type=int, default=30, help='backup: сколько ежедневных копий хранить в каждом месте (30)')
     p.add_argument('--jobs', type=int, default=4, help='сколько ядер отдать cargo (4)')
     p.add_argument('--wait', type=int, default=30, help='сколько секунд ждать остановки и запуска сервера (30)')
-    p.add_argument('--repo', default='/home/serhii/Projects/mycrm', help='основное дерево, из которого работает CRM')
+    p.add_argument('--repo', help='основное дерево, из которого работает CRM (то, которому принадлежит скрипт)')
     p.add_argument('--container', default='mycrm-db-1', help='контейнер рабочей базы')
     p.add_argument('--port', type=int, default=8080, help='порт сервера CRM')
     p.add_argument('--settings', default='~/.config/mycrm/server.env', help='настройки сервера: переменные CRM_*')
@@ -791,6 +802,7 @@ def main():
         p.error('restore: не назван файл копии')
     if args.keep < 1:
         p.error('--keep: хотя бы одна копия')
+    args.repo = args.repo or main_worktree()
     release = Release(args)
 
     def interrupted(number, _):

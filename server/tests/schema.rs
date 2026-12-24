@@ -531,6 +531,23 @@ async fn migration_0076_keeps_what_was_sold_before(db: PgPool) {
     assert_eq!(rights, [(true, false, false, false); 2]);
 }
 
+/// 0079: разошедшиеся списки валют снова один; валюта, которая из списка пропала, а в записях осталась, возвращается выключенной.
+#[sqlx::test(migrations = false)]
+async fn migration_0079_makes_one_list_of_currencies(db: PgPool) {
+    migrate(&db, 1..=78).await;
+    run(&db, "DO $$ BEGIN PERFORM set_config('crm.user_id', crm.system_user_id(), true);
+              INSERT INTO crm.pricebook (name, currency) VALUES ('Old', 'PLN');
+              DELETE FROM crm.picklist_value WHERE object_rel = 'crm.pricebook'::regclass AND value IN ('PLN', 'CHF');
+              UPDATE crm.picklist_value SET label = 'Euro' WHERE object_rel = 'crm.pricebook'::regclass AND value = 'EUR';
+              INSERT INTO crm.picklist_value (object_rel, column_name, value, label) VALUES ('crm.product', 'cost_currency', 'JPY', 'Yen'); END $$").await;
+    migrate(&db, 79..=79).await;
+    let lists: Vec<String> = sqlx::query_scalar(
+        "SELECT string_agg(value || CASE WHEN is_active THEN '' ELSE ' off' END || CASE WHEN label <> value THEN ' ' || label ELSE '' END, ', ' ORDER BY sort_order, value)
+           FROM crm.picklist_value WHERE column_name IN ('currency', 'cost_currency') GROUP BY object_rel, column_name")
+        .fetch_all(&db).await.unwrap();
+    assert_eq!(lists, ["USD, EUR Euro, GBP, UAH, PLN off"; 3]);
+}
+
 /// 0078 на базе с домашней страницей: она становится общей, вторая общая невозможна. Свои объекты остаются в меню.
 #[sqlx::test(migrations = false)]
 async fn migration_0078_keeps_the_home_page(db: PgPool) {

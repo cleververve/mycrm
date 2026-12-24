@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { api, type RecordData } from '../api';
@@ -6,7 +6,7 @@ import { useAsync } from '../hooks';
 import { formatValue, lookupIds } from '../lib/fields';
 import { ORDER_LINE_OBJECT, editedLine, isOpen, orderTree, shownLine, type LineDraft } from '../lib/orders';
 import { ErrorBanner } from './ErrorBanner';
-import { LeaveGuard } from './LeaveGuard';
+import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
 
 /** Строк за запрос и в одном сохранении: предел сервера. */
@@ -19,11 +19,10 @@ interface Props {
   /** Строки сохранены: у заказа может быть другое состояние. */
   onChanged: () => Promise<void>;
   /** Есть ли несохранённые правки: уходить от них карточка не должна. */
-  onDirty: (dirty: boolean) => void;
 }
 
 /** Строки заказа: что сделать по каждой и сколько сделано. */
-export function OrderLines({ id, version, onChanged, onDirty }: Props) {
+export function OrderLines({ id, version, onChanged }: Props) {
   const loaded = useAsync(
     async (signal) => {
       const describe = await api.describe(ORDER_LINE_OBJECT, signal);
@@ -50,7 +49,7 @@ export function OrderLines({ id, version, onChanged, onDirty }: Props) {
   const [status, setStatus] = useState('');
 
   const dirty = Object.keys(drafts).length > 0;
-  useEffect(() => onDirty(dirty), [dirty, onDirty]);
+  useUnsaved('the lines', dirty);
 
   const failed = <LoadError error={loaded.error} loading={loaded.loading} onRetry={loaded.reload} stale={loaded.data !== null} />;
   if (!loaded.data) return failed;
@@ -104,7 +103,6 @@ export function OrderLines({ id, version, onChanged, onDirty }: Props) {
           </button>
         )}
       </div>
-      {dirty && <LeaveGuard question="Leave without saving the lines?" />}
       <ErrorBanner error={error} />
       {failed}
       <p className="visually-hidden" role="status">

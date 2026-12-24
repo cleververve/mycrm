@@ -754,6 +754,17 @@ Assigned To) сразу или позже.
 - [ ] Импорт CSV и согласование, которое ставит статус «принята», принимают квоты без вопроса: нужно ли спрашивать и там — решить.
 - [ ] Срок сертификата по-прежнему проверяет только выкатка (остаток `-79`).
 
+## MC-58 — вторая группа находок ревью
+
+- [x] План продаж за год, который CRM не поняла, не теряется молча (`-70`).
+- [x] Уход с карточки и Edit не бросают изменённые права роли, исключения атрибутов, задачи продукта, начатую оплату (`-71`).
+- [x] Набранная, но не выбранная сделка не превращается во вторую; то же в ячейке списка (`-72`).
+- [x] Предоплаченный пакет второго года начинается со второго года (`-73`, миграция 0079).
+- [x] Валюты — одним списком (`-74`, миграция 0079).
+- [x] Обязательных своих полей у записей, которые CRM заводит сама, не бывает (`-75`).
+- [x] Рабочая сборка — с оптимизированными зависимостями: 1000 строк печатаются за 0,8 с (`-76`).
+- [x] Восстановление на новом компьютере в любой папке (`-78`).
+
 ## Review 2026-12-24 — all — deep
 
 Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (`server/`, axum + sqlx, PostgreSQL 16) exposes `/api/*`; metadata, DDL and much domain logic (quotes, subscriptions, orders, billing, usage) live in PL/pgSQL migrations 0001-0077 that run at server start. Record writes made through the API go through `batch.rs`, rights are enforced by the server only (`access.rs`), administrator-written JS/TS triggers run in QuickJS, PDFs are printed by Typst in a child process, and one background worker drives action plans and invoice drafts. The client (`web/`) is a React 19 + Vite SPA linked to the sibling repositories `datagrid` and `charts`; `cli/` is a small Rust client. There is no CI; releases are made by `.claude/skills/mycrm-local-release`, which runs a debug build next to a Vite dev server.
@@ -1420,7 +1431,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Keep the previous `data` when a `reload()` with the same inputs fails, and show the error above the table with "Try again" in the three panels; then check the other early returns on `error`.
 - Effort: S
 
-### [R20261224-70] Show that a yearly sales plan was not understood
+### [R20261224-70] Show that a yearly sales plan was not understood [RESOLVED as of 2026-12-25]
+- Status: done, MC-58: набираемый год — часть формы, Save называет человека и месяц (`docs/sales-forecast.md`)
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/pages/SalesPlansPage.tsx:51-55, 62-79, 134-187; web/src/lib/forecast.ts:86-93; web/src/styles.css:681
@@ -1429,7 +1441,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Lift the pending Year text into the form state so that it counts as a change and stops Save; name the person and month in the error and mark the input.
 - Effort: S
 
-### [R20261224-71] Guard the editable panels on record pages against losing changes
+### [R20261224-71] Guard the editable panels on record pages against losing changes [RESOLVED as of 2026-12-25]
+- Status: done, MC-58: о несохранённом карточке говорят все её панели (`useUnsaved`), в том числе новая строка счёта и запись об использовании
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/components/RolePermissions.tsx:42, 252-270; ProductAttributes.tsx:56-60; ProductPlans.tsx:35-38; InvoiceActions.tsx:180-197; web/src/pages/RecordPage.tsx:202-207, 571
@@ -1438,7 +1451,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Render `LeaveGuard` while a panel is changed, as `OrderLines.tsx:105` does, and replace the two flags with one "unsaved panel" callback. Start with `RolePermissions`.
 - Effort: S
 
-### [R20261224-72] Do not create a second opportunity when the typed one was not chosen
+### [R20261224-72] Do not create a second opportunity when the typed one was not chosen [RESOLVED as of 2026-12-25]
+- Status: done, MC-58: набранное, но не выбранное останавливает и квоту о подписках, и ячейку списка (`docs/inline-edit.md`)
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/pages/AccountSubscriptions.tsx:79-96, 194-206; web/src/components/LookupInput.tsx:187; web/src/components/InlineCells.tsx:140-152
@@ -1447,7 +1461,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Keep the typed text through `onTyped` and stop with the existing `UNCHOSEN` message; then do the same in the cell editor.
 - Effort: S
 
-### [R20261224-73] Start a prepaid usage pack with its period, not on the day the quote is accepted
+### [R20261224-73] Start a prepaid usage pack with its period, not on the day the quote is accepted [RESOLVED as of 2026-12-25]
+- Status: done, MC-58: пакет в группе-периоде начинается с ней, вне групп — со дня принятия (`docs/usage.md`)
 - Severity: P3
 - Area: functional
 - Location: migrations/0077_usage.sql:312-320 (`crm.accept_usage`); migrations/0063_quote_discounts.sql:196-204 (`crm.group_dates`)
@@ -1456,7 +1471,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Take `greatest(today, start_date of the group)` as the start and state the rule in `docs/usage.md`; decide separately about packs outside groups.
 - Effort: S
 
-### [R20261224-74] Keep one list of currencies, and do not let its editor stop invoicing
+### [R20261224-74] Keep one list of currencies, and do not let its editor stop invoicing [RESOLVED as of 2026-12-25]
+- Status: done, MC-58: список валют один, использованную валюту можно только выключить (`docs/quotes.md`, 0079)
 - Severity: P3
 - Area: architecture
 - Location: migrations/0076_billing.sql:382-387; migrations/0045_contracted_prices.sql:19, 34-36; migrations/0061_derived_prices.sql:221-226; migrations/0075_sales_forecast.sql:182; web/src/components/PicklistEditor.tsx:77-80
@@ -1465,7 +1481,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: In `check_picklist_values` refuse to remove a currency used by a price book, subscription, order or invoice; then make the two copies follow the Price Book list.
 - Effort: S
 
-### [R20261224-75] Handle a required custom field on objects that the CRM fills itself
+### [R20261224-75] Handle a required custom field on objects that the CRM fills itself [RESOLVED as of 2026-12-25]
+- Status: done, MC-58: обязательного своего поля у шести таких объектов не бывает, вместе с оплатой (`docs/billing.md`)
 - Severity: P3
 - Area: architecture
 - Location: migrations/0074_orders.sql:312-346; migrations/0063_quote_discounts.sql:616; migrations/0077_usage.sql:708-730, 777-787; migrations/0039_formula_fields.sql:387 (`alter_field`)
@@ -1474,7 +1491,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Mark these objects as filled by the system and let `add_field`/`alter_field` refuse `required` on them, suggesting a validation rule.
 - Effort: S
 
-### [R20261224-76] Run the live server on optimised dependencies
+### [R20261224-76] Run the live server on optimised dependencies [RESOLVED as of 2026-12-25]
+- Status: done, MC-58: зависимости собираются с `opt-level = 2`: печать 1000 строк — 0,8 с вместо 11 с и больше
 - Severity: P3
 - Area: devops
 - Location: server/Cargo.toml:36-42; .claude/skills/mycrm-local-release/scripts/release.py:174, 345-349; deploy/systemd/mycrm-server.service
@@ -1493,7 +1511,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Add `restart: unless-stopped` to `compose.yaml`, apply it to the existing container with `docker update`, and add the case to `docs/autostart.md`.
 - Effort: S
 
-### [R20261224-78] Make the documented recovery on a new computer work
+### [R20261224-78] Make the documented recovery on a new computer work [RESOLVED as of 2026-12-25]
+- Status: done, MC-58: папка — от самого скрипта, пустая база принимается, шаги пройдены (`docs/backup.md`)
 - Severity: P3
 - Area: devops
 - Location: .claude/skills/mycrm-local-release/scripts/release.py:749, 588-591, 695; docs/backup.md:39-41

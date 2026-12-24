@@ -424,6 +424,9 @@ pub async fn create_field(
     }
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
+    if body.required || body.field_type == "masterdetail" {
+        can_require(&obj)?;
+    }
     if body.field_type == "formula" || body.formula.is_some() {
         // Своей колонки у формулы нет: значение считается при чтении.
         let formula = match (&body.formula, body.field_type.as_str()) {
@@ -633,6 +636,19 @@ pub struct FieldChanges {
     formula: Option<String>,
 }
 
+/// Объекты, записи которых CRM заводит сама: при принятии квоты, выставлении счетов и зачёте кредит-нот.
+const MADE_BY_CRM: [&str; 6] = ["sales_order", "order_line", "subscription", "invoice", "invoice_line", "payment"];
+
+/// Обязательное поле, о котором CRM не знает, остановило бы принятие квот и счета. Правило проверки действует только на
+/// сохранение людьми.
+fn can_require(obj: &ObjectMeta) -> Result<(), ApiError> {
+    if !MADE_BY_CRM.contains(&obj.name.as_str()) {
+        return Ok(());
+    }
+    let message = format!("CRM creates records of {} itself and could not fill this field in: leave it optional and add a validation rule", obj.name);
+    Err(ApiError::bad_request("validation_failed", message).with_field("required"))
+}
+
 fn field_of<'a>(obj: &'a ObjectMeta, field: &str) -> Result<&'a FieldMeta, ApiError> {
     obj.field(field).ok_or_else(|| ApiError::not_found(format!("field \"{field}\" not found")))
 }
@@ -659,6 +675,16 @@ pub async fn update_field(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
     let name = &field_of(&obj, &field)?.name;
+    if body.required == Some(true) {
+        let already: bool = sqlx::query_scalar("SELECT is_required FROM crm.field WHERE object_rel = $1::regclass AND column_name = $2")
+            .bind(obj.table())
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !already {
+            can_require(&obj)?;
+        }
+    }
     let is_formula: bool = sqlx::query_scalar("SELECT crm.is_formula($1::regclass, $2)")
         .bind(obj.table())
         .bind(name)
@@ -978,6 +1004,12 @@ async fn save_picklist_values(
             format!("field \"{field}\" is not a picklist"),
         )
         .with_field(field));
+    }
+
+    if matches!((obj.name.as_str(), field), ("contracted_price", "currency") | ("product", "cost_currency")) {
+        // Копию списка ведёт база (0079).
+        let message = "these are the currencies of price books: change the values of Currency in the settings of Price Book";
+        return Err(ApiError::bad_request("validation_failed", message).with_field(field));
     }
 
     if (obj.name.as_str(), field) != ("quote", "status") && values.iter().any(|v| v.accepted == Some(true)) {

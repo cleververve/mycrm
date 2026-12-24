@@ -16,6 +16,7 @@ import {
   type FormValues,
 } from './fields';
 import { isConvertedLead } from './leads';
+import { UNCHOSEN } from './lookup';
 
 /** Сколько записей уходит в одном запросе пакетного API. */
 export const BATCH_SIZE = 200;
@@ -26,6 +27,8 @@ export interface RowEdit {
   base: RecordData;
   /** Поле → новое значение в виде для API; только те, что отличаются от `base`. */
   values: Record<string, unknown>;
+  /** Поле ссылки → набранное в поиске, но не выбранное: записи с ним не сохраняются. */
+  unchosen?: Readonly<Record<string, string>>;
 }
 
 /** Id записи → её правки; порядок — в каком записи начинали править. */
@@ -170,6 +173,8 @@ export interface CellCommit {
   value: unknown;
   /** Отмечен ли флажок «Apply to N selected records». */
   apply: boolean;
+  /** Набранное в поиске ссылки, если запись так и не выбрали: относится только к этой ячейке. */
+  typed?: string;
 }
 
 /**
@@ -207,7 +212,7 @@ export function applySummaryText(summary: ApplySummary): string {
 /**
  * Завершённая правка ячейки. Значение ставится каждой записи из `applyTargets`; ставшие недопустимыми
  * значения зависимых пиклистов очищаются, как на форме, и тоже становятся правками. Значение, равное
- * исходному, правкой быть перестаёт. Ошибка сохранения снимается с ячеек, значение которых поменялось.
+ * исходному, правкой быть перестаёт; набранное, но не выбранное остаётся правкой с ошибкой. Ошибка сохранения снимается с ячеек, значение которых поменялось.
  */
 export function commitCell(
   ctx: EditContext,
@@ -217,7 +222,8 @@ export function commitCell(
   commit: CellCommit,
   selected: string[],
 ): { edits: Edits; errors: SaveErrors; summary: ApplySummary | null } {
-  const { targets, summary } = applyTargets(ctx, rows, edits, commit, selected);
+  const typed = commit.typed?.trim() ? commit.typed : null;
+  const { targets, summary } = applyTargets(ctx, rows, edits, typed === null ? commit : { ...commit, apply: false }, selected);
   const nextEdits = new Map(edits);
   const nextErrors = new Map(errors);
   for (const row of targets) {
@@ -236,7 +242,7 @@ export function commitCell(
       const next = name === commit.field ? commit.value : fromFormValue(field, after[name] ?? '');
       const previous = name in values ? values[name] : base[name];
       if (!sameFieldValue(field, next, previous)) fixed.push(name);
-      if (sameFieldValue(field, next, base[name])) delete values[name];
+      if (sameFieldValue(field, next, base[name]) && !(typed !== null && name === commit.field)) delete values[name];
       else values[name] = next;
     }
     if (Object.keys(values).length === 0) {
@@ -244,7 +250,9 @@ export function commitCell(
       nextErrors.delete(row.id);
       continue;
     }
-    nextEdits.set(row.id, { base, values });
+    const { [commit.field]: _, ...others } = edit?.unchosen ?? {};
+    const unchosen = typed === null ? others : { ...others, [commit.field]: typed };
+    nextEdits.set(row.id, { base, values, ...(Object.keys(unchosen).length > 0 && { unchosen }) });
     const rowErrors = nextErrors.get(row.id);
     if (rowErrors && fixed.some((name) => name in rowErrors.cells)) {
       const cells = { ...rowErrors.cells };
@@ -263,6 +271,10 @@ export function clientErrors(ctx: EditContext, edit: RowEdit | undefined): Recor
   if (!edit) return found;
   for (const field of cellFields(ctx.describe)) {
     if (!(field.name in edit.values)) continue;
+    if (edit.unchosen?.[field.name] !== undefined) {
+      found[field.name] = UNCHOSEN;
+      continue;
+    }
     const problem = validateValues(ctx.describe, { [field.name]: toFormValue(field, edit.values[field.name]) });
     if (problem) found[field.name] = problem.message;
   }
@@ -422,11 +434,11 @@ export function rebaseEdits(ctx: EditContext, edits: Edits, errors: SaveErrors, 
     }
     const values: Record<string, unknown> = {};
     for (const field of cellFields(ctx.describe)) {
-      if (field.name in edit.values && !sameFieldValue(field, edit.values[field.name], fresh[field.name])) {
+      if (field.name in edit.values && (edit.unchosen?.[field.name] !== undefined || !sameFieldValue(field, edit.values[field.name], fresh[field.name]))) {
         values[field.name] = edit.values[field.name];
       }
     }
-    if (Object.keys(values).length > 0) nextEdits.set(id, { base: fresh, values });
+    if (Object.keys(values).length > 0) nextEdits.set(id, { ...edit, base: fresh, values });
     else nextErrors.delete(id);
   }
   return { edits: nextEdits, errors: nextErrors };

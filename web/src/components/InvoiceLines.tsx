@@ -6,6 +6,7 @@ import { useAsync } from '../hooks';
 import { INVOICE_LINE_OBJECT, isDraft } from '../lib/invoices';
 import { money } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
+import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
 
 const PAGE = 200;
@@ -39,6 +40,7 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
     { keep: true },
   );
   const [adding, setAdding] = useState<typeof EMPTY | null>(null);
+  useUnsaved('the new line', adding !== null && JSON.stringify(adding) !== JSON.stringify(EMPTY));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 

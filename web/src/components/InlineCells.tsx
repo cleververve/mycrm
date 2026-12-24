@@ -21,6 +21,7 @@ import {
   type Edits,
   type SaveErrors,
 } from '../lib/inlineEdit';
+import { UNCHOSEN } from '../lib/lookup';
 import { FieldControl } from './FieldInput';
 
 /** Открытый редактор ячейки: что нужно списку, когда грид завершит правку. */
@@ -31,6 +32,8 @@ export interface OpenEditor {
   apply: boolean;
   /** Запись, выбранная в поиске ссылки: её название показать в ячейке. */
   picked: { id: string; name: string; object: string } | null;
+  /** Набранное в поиске ссылки, но не выбранное. */
+  typed: string;
 }
 
 export interface InlineEditValue {
@@ -91,18 +94,21 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
   const errorId = useId();
   const offer = inline.applyOffer(id);
   const popup = LONG_TYPES.has(field.type) || offer !== null;
-  const problem = validateValues(inline.ctx.describe, { [field.name]: form })?.message ?? null;
+  /** Набранное прошлой правкой, с которым запись не сохранилась: поиск продолжается с него. */
+  const [before] = useState(() => inline.edits.get(id)?.unchosen?.[field.name] ?? '');
+  const [typed, setTyped] = useState(before);
+  const problem = typed !== '' && typed === before ? UNCHOSEN : (validateValues(inline.ctx.describe, { [field.name]: form })?.message ?? null);
   const value = fromFormValue(field, form);
-  const summary = offer !== null && apply ? inline.previewApply({ id, field: field.name, value, apply }) : null;
+  const summary = offer !== null && apply && typed.trim() === '' ? inline.previewApply({ id, field: field.name, value, apply }) : null;
   const { editor } = inline;
 
   // Список узнаёт, какая ячейка правится, до того, как грид завершит правку.
   useLayoutEffect(() => {
-    editor.current = { id, field: field.name, apply: false, picked: null };
+    editor.current = { id, field: field.name, apply: false, picked: null, typed: before };
     return () => {
       if (editor.current?.id === id && editor.current.field === field.name) editor.current = null;
     };
-  }, [editor, id, field.name]);
+  }, [editor, id, field.name, before]);
 
   // Редактор в ячейке фокусируется сам: грид оставляет фокус на ячейке, если он уже в ней.
   const inCellRef = useRef<HTMLDivElement | null>(null);
@@ -148,6 +154,11 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
       label={field.label}
       describedBy={problem === null ? undefined : errorId}
       onChange={change}
+      typed={before}
+      onTyped={(text) => {
+        setTyped(text);
+        if (editor.current) editor.current.typed = text;
+      }}
     />
   );
 
@@ -171,6 +182,8 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
       // У многострочного текста Enter — новая строка; кнопка (очистить ссылку) нажимается сама.
       if (target instanceof HTMLTextAreaElement || target instanceof HTMLButtonElement) return;
       event.preventDefault();
+      // Список ещё ищет или пуст: правка не кончается, пока запись не выбрали или не стёрли набранное.
+      if (editor.current?.typed.trim()) return;
       forwardToCell(api, rowId, field.name, event);
     } else if (event.key === 'Escape') {
       forwardToCell(api, rowId, field.name, event);

@@ -675,7 +675,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
       serverRowsRef.current,
       editsRef.current,
       errorsRef.current,
-      { id, field, value: newRow[field], apply: open?.apply ?? false },
+      { id, field, value: newRow[field], apply: open?.apply ?? false, typed: open?.typed },
       selectedRef.current,
     );
     editsRef.current = result.edits;

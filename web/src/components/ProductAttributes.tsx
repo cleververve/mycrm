@@ -5,6 +5,7 @@ import { useAsync } from '../hooks';
 import { attributeOverrides, attributeText, settingsOf } from '../lib/attributes';
 import { AttributeInput } from './AttributeInput';
 import { ErrorBanner } from './ErrorBanner';
+import { useUnsaved } from './LeaveGuard';
 
 const FLAGS = [
   ['required', 'Required'],
@@ -58,6 +59,7 @@ function Exceptions({ object, id, attributes, canEdit, onSaved }: Props) {
   const [saving, setSaving] = useState(false);
   const overrides = attributeOverrides(attributes, settings);
   const dirty = JSON.stringify(overrides) !== JSON.stringify(attributeOverrides(attributes, initial));
+  useUnsaved('the attributes', dirty);
   const change = (code: string, patch: Partial<AttributeSettings>) =>
     setSettings((all) => {
       const now = all[code];

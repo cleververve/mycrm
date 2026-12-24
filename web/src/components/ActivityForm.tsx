@@ -10,7 +10,7 @@ import { formErrors, withoutFieldError } from '../lib/rules';
 import { activityFields, createLabel, newActivityValues } from '../lib/timeline';
 import { ErrorBanner } from './ErrorBanner';
 import { FieldInput } from './FieldInput';
-import { LeaveGuard } from './LeaveGuard';
+import { LeaveGuard, useUnsaved } from './LeaveGuard';
 
 /** Введённое в форму: переживает её переезд, когда у ленты пропала правимая строка. */
 export interface ActivityDraft {
@@ -34,12 +34,10 @@ interface Props {
   draft: RefObject<ActivityDraft | null>;
   onSaved: (saved: RecordData) => void;
   onCancel: () => void;
-  /** Есть ли несохранённое. Кто слушает, тот сам и переспрашивает об уходе. */
-  onDirty?: (dirty: boolean) => void;
 }
 
 /** Краткая форма активности прямо в ленте; остальные поля — по «More fields». */
-export function ActivityForm({ kind, describe: described, record, about, names: loadedNames, draft, onSaved, onCancel, onDirty }: Props) {
+export function ActivityForm({ kind, describe: described, record, about, names: loadedNames, draft, onSaved, onCancel }: Props) {
   const { me } = useObjects();
   const describe = describeFor(described, record ? 'edit' : 'create');
   const [initial] = useState<FormValues>(() =>
@@ -63,10 +61,8 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
 
   const leftover = describe.fields.find((f) => typed[f.name]?.trim());
   const changed = leftover !== undefined || Object.keys(buildPayload(describe, values, initial)).length > 0;
-  useEffect(() => {
-    onDirty?.(changed);
-    return () => onDirty?.(false);
-  }, [changed, onDirty]);
+  /** На карточке записи об уходе переспрашивает она: форма может стоять на закрытой вкладке. */
+  const page = useUnsaved('the activity', changed);
 
   /** Сколько раз не удалось сохранить: после отрисовки фокус уходит к ошибке. */
   const [failures, setFailures] = useState(0);
@@ -138,7 +134,7 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
       }}
     >
       {/* На карточке спрашивает она сама: лента может стоять на закрытой вкладке. */}
-      {changed && !onDirty && <LeaveGuard question={`Leave without saving the ${kind.label.toLowerCase()}?`} />}
+      {changed && !page && <LeaveGuard question={`Leave without saving the ${kind.label.toLowerCase()}?`} />}
       <h3>{title}</h3>
       <ErrorBanner error={errors.banner} />
       <div className="fields columns">

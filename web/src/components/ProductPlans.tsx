@@ -5,6 +5,7 @@ import { api, type OrderPlans } from '../api';
 import { useAsync } from '../hooks';
 import { ORDER_LINE_OBJECT } from '../lib/orders';
 import { ErrorBanner } from './ErrorBanner';
+import { useUnsaved } from './LeaveGuard';
 
 const ACTIONS = [
   ['add', 'When it is added'],
@@ -36,6 +37,7 @@ function Choice({ id, data, canEdit, onSaved }: { id: string; data: OrderPlans; 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const dirty = ACTIONS.some(([key]) => plans[key] !== data.plans[key]);
+  useUnsaved('the tasks of an order', dirty);
   const save = async () => {
     setSaving(true);
     setError(null);

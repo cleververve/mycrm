@@ -81,8 +81,9 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
     <section className="card">
       <h2>Values</h2>
       <p className="hint">
-        The list only drives what the form offers: records keep whatever value they already have, and removing a value
-        here does not change them.
+        {object === 'pricebook' && field.name === 'currency'
+          ? 'These are the currencies of the whole CRM: of price books, contracted prices and product costs. A currency that records use can be made inactive, but not removed.'
+          : 'The list only drives what the form offers: records keep whatever value they already have, and removing a value here does not change them.'}
       </p>
       {accepting && (
         <p className="hint">

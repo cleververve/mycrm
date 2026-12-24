@@ -68,7 +68,9 @@ elif a[0] == 'exec':
             print('\n'.join(l for l in lines if not l.startswith('mig')))
         elif '_sqlx_migrations' in sql:
             if c != 'db': hang('versions')
-            print('\n'.join(l[4:] for l in lines if l.startswith('mig')))
+            stands = [l[4:] for l in lines if l.startswith('mig')]
+            if 'to_regclass' not in sql and not stands: sys.exit('relation "_sqlx_migrations" does not exist')
+            print('\n'.join(stands))
         elif sql == 'SELECT 1': hang('ready'); print(1)
         else: f.write_text(sys.stdin.read())
 '''
@@ -587,6 +589,30 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn(before, out)
         self.assertIn('crm.account 3', (self.fake / '5432' / before).read_text())
         self.assertFalse((self.dir / 'state/release-env').exists())
+
+    def test_restore_on_a_new_computer(self):
+        """База пустая, CRM ещё не запускали; скрипт сам знает, где лежит дерево."""
+        self.kill_servers()
+        self.old.wait()
+        (self.fake / '5432/crm').write_text('')
+        copy = self.dir / 'copy.dump'
+        copy.write_text('crm.account 2\nmig 60\n')
+        self.env |= {'DATABASE_URL': 'postgres://mycrm:pw@127.0.0.1:5432/crm', 'CRM_COOKIE_SECURE': 'false', 'CRM_BIND': f'127.0.0.1:{self.port}'}
+        self.release('restore', copy, '--swap', code=0)
+        self.assertIsNotNone(self.listening())
+        self.assertIn('crm.account 2', self.base())
+
+    def test_the_script_knows_its_main_tree(self):
+        place = Path('.claude/skills/mycrm-local-release/scripts')
+        (self.repo / place).mkdir(parents=True)
+        shutil.copy(HERE / 'release.py', self.repo / place)
+        self.commit(self.repo, OLD)
+        self.git(self.repo, 'worktree', 'add', '-q', '-b', 'mc-2', self.dir / 'other')
+        shutil.copytree(self.repo / '.claude', self.dir / 'plain/.claude')
+        asked = 'import sys; sys.path.insert(0, sys.argv[1]); import release; print(release.main_worktree())'
+        for tree, main in ((self.repo, self.repo), (self.dir / 'other', self.repo), (self.dir / 'plain', self.dir / 'plain')):
+            said = subprocess.run([sys.executable, '-Bc', asked, tree / place], capture_output=True, text=True, check=True, env={**self.env, 'GIT_CEILING_DIRECTORIES': str(self.dir)})
+            self.assertEqual(said.stdout.strip(), str(main))
 
     def test_a_restore_that_fails_after_the_swap_goes_back(self):
         self.commit(self.repo, [(60, 'die-live')])

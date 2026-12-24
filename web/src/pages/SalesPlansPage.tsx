@@ -1,10 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { Link, useBlocker, useSearchParams } from 'react-router-dom';
 
 import { api, type SalesPlans } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync, useUnloadWarning } from '../hooks';
-import { FORECAST_PATH, monthsOf, parsePlan, planChanges, planRows, planText, planTexts, spread, sumOf, yearParam, type PlanRow } from '../lib/forecast';
+import { FORECAST_PATH, monthsOf, parsePlan, planChanges, planProblem, planRows, planText, planTexts, spread, sumOf, yearParam, type PlanRow } from '../lib/forecast';
 import { localDay } from '../lib/periods';
 import { formatTotal, periodLabel } from '../lib/reports';
 
@@ -44,13 +44,16 @@ export function SalesPlansPage() {
 
 function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: SalesPlans) => void }) {
   const [texts, setTexts] = useState(() => planTexts(plans));
+  /** Набираемые суммы года, ещё не разложенные по месяцам: тоже несохранённое. */
+  const [years, setYears] = useState<Record<string, string>>({});
+  const inputs = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [saved, setSaved] = useState(false);
   const months = monthsOf(plans.year);
   const rows = useMemo(() => planRows(plans, texts), [plans, texts]);
   const changes = useMemo(() => planChanges(plans, texts), [plans, texts]);
-  const changed = changes === null || changes.length > 0;
+  const changed = changes === null || changes.length > 0 || Object.keys(years).length > 0;
   useUnloadWarning(changed);
   const blocker = useBlocker(changed);
 
@@ -59,9 +62,17 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
     setTexts((current) => ({ ...current, [id]: { ...current[id], ...change } }));
   };
 
+  const typeYear = (id: string, text: string | null) => {
+    setSaved(false);
+    setYears(({ [id]: _, ...rest }) => (text === null ? rest : { ...rest, [id]: text }));
+  };
+
   const save = async () => {
-    if (changes === null) {
-      setError(new Error('Some plans are not amounts: correct them first.'));
+    const problem = planProblem(plans, texts, years);
+    if (problem || changes === null) {
+      const where = problem && `${problem.name}, ${problem.month === null ? `the year ${plans.year}` : periodLabel(problem.month, 'month')}`;
+      setError(new Error(`${where}: “${problem?.text}” is not an amount. Type it without separators, like 240000.`));
+      if (problem) document.getElementById(`${inputs}-${problem.id}-${problem.month ?? 'year'}`)?.focus();
       return;
     }
     setBusy(true);
@@ -70,6 +81,7 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
       const next = await api.changeSalesPlans(plans.year, changes);
       onSaved(next);
       setTexts(planTexts(next));
+      setYears({});
       setSaved(true);
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
@@ -113,7 +125,16 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
               </thead>
               <tbody>
                 {rows.map((row) => (
-                  <PlanInputs key={row.id} row={row} months={months} texts={texts[row.id] ?? {}} onChange={(change) => patch(row.id, change)} />
+                  <PlanInputs
+                    key={row.id}
+                    idBase={`${inputs}-${row.id}`}
+                    row={row}
+                    months={months}
+                    texts={texts[row.id] ?? {}}
+                    year={years[row.id] ?? null}
+                    onYear={(text) => typeYear(row.id, text)}
+                    onChange={(change) => patch(row.id, change)}
+                  />
                 ))}
               </tbody>
               <tfoot>
@@ -147,15 +168,17 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
 }
 
 interface InputsProps {
+  idBase: string;
   row: PlanRow;
   months: string[];
   texts: Record<string, string>;
+  /** Набираемая сумма года; `null` — её не правят, показана сумма месяцев. */
+  year: string | null;
+  onYear: (text: string | null) => void;
   onChange: (change: Record<string, string>) => void;
 }
 
-function PlanInputs({ row, months, texts, onChange }: InputsProps) {
-  /** Набираемая сумма года; `null` — её не правят, показана сумма месяцев. */
-  const [year, setYear] = useState<string | null>(null);
+function PlanInputs({ idBase, row, months, texts, year, onYear, onChange }: InputsProps) {
   const own = sumOf(months.map((month) => parsePlan(texts[month] ?? '') ?? null));
   const total = year === null ? null : parsePlan(year);
   const applyYear = () => {
@@ -163,7 +186,7 @@ function PlanInputs({ row, months, texts, onChange }: InputsProps) {
     const parts = total === null ? null : spread(total);
     // Ничего не изменили — месяцы остаются какими были, а не выравниваются.
     if (total !== own) onChange(Object.fromEntries(months.map((month, i) => [month, parts ? planText(parts[i]!) : ''])));
-    setYear(null);
+    onYear(null);
   };
   const team = sumOf(row.team);
   return (
@@ -174,21 +197,25 @@ function PlanInputs({ row, months, texts, onChange }: InputsProps) {
       </th>
       <td>
         <input
+          id={`${idBase}-year`}
           inputMode="decimal"
           aria-label={`${row.name}: year`}
           aria-invalid={total === undefined}
           value={year ?? (own === null ? '' : planText(own))}
           placeholder={team === null ? '' : planText(team)}
-          onChange={(e) => setYear(e.target.value)}
+          onChange={(e) => onYear(e.target.value)}
           onBlur={applyYear}
           onKeyDown={(e) => {
             if (e.key === 'Enter') applyYear();
+            // Передумали: прежняя сумма, месяцы не тронуты.
+            if (e.key === 'Escape') onYear(null);
           }}
         />
       </td>
       {months.map((month, i) => (
         <td key={month}>
           <input
+            id={`${idBase}-${month}`}
             inputMode="decimal"
             aria-label={`${row.name}: ${periodLabel(month, 'month')}`}
             aria-invalid={parsePlan(texts[month] ?? '') === undefined}

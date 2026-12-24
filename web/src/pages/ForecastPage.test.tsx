@@ -149,14 +149,33 @@ describe('sales plans', () => {
     expect(input('Max: Dec 2027').value).toBe('');
   });
 
+  it('does not lose a year that it cannot read', async () => {
+    open('/sales-plans?year=2027');
+    await screen.findByLabelText('Max: year');
+    type('Max: year', '240,000');
+    fireEvent.blur(input('Max: year'));
+    expect(closingWarns()).toBe(true);
+    // И вместе с верной правкой другого поля.
+    type('Ann: Feb 2027', '60');
+    click('Save plans');
+    await screen.findByText(/Max, the year 2027: “240,000” is not an amount/);
+    expect(document.activeElement).toBe(input('Max: year'));
+    expect(mocks.changeSalesPlans).not.toHaveBeenCalled();
+    // Передумали: месяцы целы.
+    fireEvent.keyDown(input('Max: year'), { key: 'Escape' });
+    type('Ann: Feb 2027', '50.5');
+    expect(closingWarns()).toBe(false);
+  });
+
   it('does not save a wrong amount and asks before leaving', async () => {
     const router = open('/sales-plans?year=2027');
     await screen.findByLabelText('Ann: year');
     type('Ann: Jan 2027', '50,000');
     expect(input('Ann: Jan 2027').getAttribute('aria-invalid')).toBe('true');
     click('Save plans');
-    await screen.findByText(/correct them first/);
+    await screen.findByText(/Ann, Jan 2027: “50,000” is not an amount/);
     expect(mocks.changeSalesPlans).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(input('Ann: Jan 2027'));
     click('Next year');
     await screen.findByRole('alertdialog');
     click('Stay');

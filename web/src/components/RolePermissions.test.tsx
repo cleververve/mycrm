@@ -4,10 +4,12 @@
 // сделали всегда открытым, перечитывает права роли и переносит на них правки (`rebaseRights`).
 // Сервер подменён на уровне модуля `../api`.
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, type ObjectInfo, type Permissions, type RoleField, type RolePermissions as RoleRights } from '../api';
 import { RolePermissions } from './RolePermissions';
+import { UnsavedPage } from './UnsavedPage.testing';
 
 const mocks = vi.hoisted(() => ({
   rolePermissions: vi.fn(),
@@ -64,6 +66,20 @@ afterEach(() => {
 });
 
 describe('RolePermissions: saving', () => {
+  it('asks before the changes are lost', async () => {
+    mocks.rolePermissions.mockResolvedValue(LOADED);
+    const routes = [{ path: '/role', element: <UnsavedPage><RolePermissions roleId="R1" /></UnsavedPage> }, { path: '*', element: <p>elsewhere</p> }];
+    const router = createMemoryRouter(routes, { initialEntries: ['/role'] });
+    render(<RouterProvider router={router} />);
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Accounts: Delete' }));
+    void router.navigate('/elsewhere');
+    fireEvent.click(await screen.findByRole('button', { name: 'Keep editing' }));
+    // Вернули как было — беречь нечего.
+    check('Accounts: Delete');
+    void router.navigate('/elsewhere');
+    await screen.findByText('elsewhere');
+  });
+
   it('sends only the fields whose level was changed', async () => {
     mocks.rolePermissions.mockResolvedValue(LOADED);
     mocks.changeRolePermissions.mockResolvedValue(LOADED);

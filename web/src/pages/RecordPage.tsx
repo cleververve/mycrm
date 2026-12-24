@@ -22,7 +22,7 @@ import { RecordSharing } from '../components/RecordSharing';
 import { RelatedList } from '../components/RelatedLists';
 import { RoleAssignments } from '../components/RoleAssignments';
 import { RolePermissions } from '../components/RolePermissions';
-import { LeaveGuard } from '../components/LeaveGuard';
+import { LeaveGuard, UnsavedContext, useUnsavedPanels } from '../components/LeaveGuard';
 import { Timeline } from '../components/Timeline';
 import { SubscriptionChanges } from '../components/SubscriptionChanges';
 import { AccountUsage, SubscriptionUsage } from '../components/Usage';
@@ -203,18 +203,15 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const [rolesVersion, setRolesVersion] = useState(0);
   /** Сколько раз на этой карточке меняли активности: строки заказа ведут и задачи. */
   const [activityVersion, setActivityVersion] = useState(0);
-  /** В строках заказа есть несохранённое: Edit и Delete его бы потеряли. */
-  const [linesDirty, setLinesDirty] = useState(false);
-  /** То же — в форме активности. */
-  const [activityDirty, setActivityDirty] = useState(false);
-  const unsaved = linesDirty || activityDirty;
-  const unsavedHint = linesDirty ? 'Save or cancel the lines first' : activityDirty ? 'Save or cancel the activity first' : undefined;
   /** Набранное в полях lookup, но не выбранное: у формы, а не у полей — закрытая вкладка их убирает. */
   const [typed, setTyped] = useState<Record<string, string>>({});
   const changed =
     editing && (Object.values(typed).some((text) => text.trim() !== '') || Object.keys(buildPayload(describe, values, initial)).length > 0);
   /** Уход после сохранения и по Cancel не переспрашивает. */
   const leaving = useRef(false);
+  /** Панели с несохранённым: Edit и Delete его бы потеряли. */
+  const { unsaved, panels } = useUnsavedPanels(leaving);
+  const unsavedHint = unsaved.length > 0 ? `Save or cancel ${unsaved[0]} first` : undefined;
   const root = useRef<HTMLDivElement>(null);
   const form = useRef<HTMLFormElement>(null);
   /** Сколько раз не удалось сохранить: после отрисовки фокус уходит к ошибке. */
@@ -510,7 +507,6 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
           record={record}
           applied={timelineFilter}
           onApplied={setTimelineFilter}
-          onDirty={setActivityDirty}
           onChanged={
             object === ORDER_OBJECT
               ? () => {
@@ -548,9 +544,10 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   );
 
   return (
+    <UnsavedContext value={panels}>
     <div className="page" ref={root}>
       {changed && <LeaveGuard leaving={leaving} />}
-      {activityDirty && <LeaveGuard question="Leave without saving the activity?" />}
+      {unsaved.length > 0 && <LeaveGuard question={`Leave without saving ${unsaved[0]}?`} leaving={leaving} />}
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/o/${object}`}>
@@ -577,7 +574,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
             ) : (
               <>
                 {canEdit && (
-                  <button type="button" className="primary" disabled={unsaved} title={unsavedHint} onClick={startEdit}>
+                  <button type="button" className="primary" disabled={unsaved.length > 0} title={unsavedHint} onClick={startEdit}>
                     Edit
                   </button>
                 )}
@@ -625,7 +622,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 {canDelete && (
                   <button
                     type="button"
-                    disabled={unsaved}
+                    disabled={unsaved.length > 0}
                     title={unsavedHint}
                     onClick={() => {
                       setConfirmingDelete(true);
@@ -728,7 +725,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 <SharedRecords panel="user" userId={record.id} />
               </>
             )}
-            {object === ORDER_OBJECT && objects.some((o) => o.name === ORDER_LINE_OBJECT) && <OrderLines id={record.id} version={activityVersion} onChanged={reread} onDirty={setLinesDirty} />}
+            {object === ORDER_OBJECT && objects.some((o) => o.name === ORDER_LINE_OBJECT) && <OrderLines id={record.id} version={activityVersion} onChanged={reread} />}
             {object === INVOICE_OBJECT && canEdit && <InvoiceActions invoice={record} canCreate={describe.permissions.create} onChanged={reread} />}
             {object === INVOICE_OBJECT && objects.some((o) => o.name === INVOICE_LINE_OBJECT) && <InvoiceLines invoice={record} canEdit={canEdit} onChanged={reread} />}
             {object === ACCOUNT_OBJECT && objects.some((o) => o.name === INVOICE_OBJECT) && <AccountBilling id={record.id} version={record.last_modified_date} />}
@@ -775,5 +772,6 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
         )
       )}
     </div>
+    </UnsavedContext>
   );
 }

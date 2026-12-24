@@ -10,6 +10,7 @@ import { BillingSettingsPage } from '../pages/BillingSettingsPage';
 import { AccountBilling } from './AccountBilling';
 import { InvoiceActions } from './InvoiceActions';
 import { InvoiceLines } from './InvoiceLines';
+import { UnsavedPage } from './UnsavedPage.testing';
 
 const mocks = vi.hoisted(() => ({
   describe: vi.fn(),
@@ -31,7 +32,7 @@ const invoice = (extra = {}): RecordData => ({
 const line = (id: string, extra = {}) => ({ id, name: id, description: id, quantity: 2, unit_price: 5, amount: 10, is_generated: true, ...extra });
 const onChanged = vi.fn(async () => {});
 const show = (element: ReactNode) => {
-  const router = createMemoryRouter([{ path: '/', element }, { path: '*', element: <p>elsewhere</p> }]);
+  const router = createMemoryRouter([{ path: '/', element: <UnsavedPage>{element}</UnsavedPage> }, { path: '*', element: <p>elsewhere</p> }]);
   render(<RouterProvider router={router} />);
   return router;
 };
@@ -73,13 +74,17 @@ it('records a payment of what is left', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Record a payment…' }));
   expect(screen.getByLabelText('Amount')).toHaveProperty('value', '60');
   expect(screen.queryByRole('option', { name: 'Credit note' })).toBeNull();
+  const unsaved = () => screen.getByTestId('unsaved').textContent;
+  expect(unsaved()).toBe('');
   type('Method', 'Card');
+  expect(unsaved()).toBe('the payment');
   mocks.createRecord.mockRejectedValueOnce(new ApiError(400, 'validation_failed', 'at most 60', 'amount'));
   click('Record');
   expect(await screen.findByText(/at most 60/)).toBeTruthy();
   type('Amount', '20.5');
   click('Record');
   await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  expect(unsaved()).toBe('');
   expect(mocks.createRecord).toHaveBeenLastCalledWith('payment', { invoice_id: 'I1', amount: 20.5, paid_on: localToday(), method: 'Card', reference: null });
 });
 
@@ -89,6 +94,10 @@ it('asks what a credited invoice was wrong about', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Credit this invoice…' }));
   fireEvent.click(screen.getByLabelText(/Do not invoice it again/));
   type('Reason', ' Goodwill ');
+  // Уйти, не дописав, — только подтвердив; к выписанной кредит-ноте переход свой.
+  void router.navigate('/elsewhere');
+  fireEvent.click(await screen.findByText('Keep editing'));
+  await waitFor(() => expect(screen.queryByText('Keep editing')).toBeNull());
   click('Issue the credit note');
   await waitFor(() => expect(router.state.location.pathname).toBe('/o/invoice/C1'));
   expect(mocks.creditInvoice).toHaveBeenCalledWith('I1', { again: false, reason: 'Goodwill' });
@@ -124,6 +133,7 @@ it('adds lines to a draft and deletes only own ones', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Add a line' }));
   type('Description', 'Discount');
   type('Price', '-5');
+  expect(screen.getByTestId('unsaved').textContent).toBe('the new line');
   click('Add');
   await waitFor(() => expect(mocks.createRecord).toHaveBeenCalledWith('invoice_line', { invoice_id: 'I1', description: 'Discount', quantity: 1, unit_price: -5 }));
   cleanup();

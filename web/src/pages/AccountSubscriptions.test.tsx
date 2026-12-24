@@ -70,6 +70,18 @@ describe('subscriptions of an account', () => {
     await screen.findByText('the lines');
   });
 
+  it('does not start another deal when the typed one is not chosen', async () => {
+    mocks.quoteSubscriptions.mockResolvedValue({ id: 'Q1', opportunity_id: 'O1' });
+    open('/o/account/A1/subscriptions?subscription=1');
+    fireEvent.change(await screen.findByLabelText('Opportunity'), { target: { value: 'Renewal 2027' } });
+    fireEvent.click(button());
+    await screen.findByText(/Opportunity: Choose a record/);
+    expect(mocks.quoteSubscriptions).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('Opportunity'), { target: { value: '' } });
+    fireEvent.click(button());
+    await screen.findByText('the lines');
+  });
+
   it('keeps the typed day and offers only what the action allows', async () => {
     mocks.quoteSubscriptions.mockResolvedValue({ id: 'Q1', opportunity_id: 'O1' });
     list([row('1'), row('2', { selling_model: 'Evergreen', end_date: null }), row('3', { end_date: '2020-12-31' }), row('4')], [row('5', { renewed_from_id: '4' })]);
