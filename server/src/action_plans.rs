@@ -260,7 +260,8 @@ async fn sync(conn: &mut PgConnection, id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Запись вернули из корзины: её планы ждать дальше нечего.
+/// Запись вернули из корзины: её планы ждать дальше нечего. Планы записей, вернувшихся вместе с ней, проснутся сами —
+/// не позже чем через час.
 pub async fn record_restored(conn: &mut PgConnection, id: &str) -> Result<(), ApiError> {
     sqlx::query("UPDATE crm.action_plan SET retry_after = NULL WHERE record_id = $1 AND retry_after IS NOT NULL").bind(id).execute(conn).await?;
     Ok(())
@@ -586,8 +587,8 @@ pub async fn start(
     let mut run = Run::new(&user).in_time_zone(&zone);
     advance(&mut tx, &mut run, &plan, Failure::Refuse).await.map_err(|mut e| {
         // Задачу создаёт система, и отказ мог бы назвать значение, которого пользователь не видит. Поле ошибки — задачи,
-        // а не формы, где выбирают шаблон.
-        let text = if user.is_admin { e.message.clone() } else { e.public_text(NOT_CREATED) };
+        // а не формы, где выбирают шаблон. Столкновение и предел триггеров значений не называют, а совет у них свой.
+        let text = if user.is_admin || matches!(&*e.code, "conflict" | "trigger_limit") { e.message.clone() } else { e.public_text(NOT_CREATED) };
         e.message = format!("the plan \"{}\" was not started: {text}", template.label());
         e.errors.clear();
         e.without_fields()
@@ -698,12 +699,18 @@ pub async fn retry(
     if active.is_none() {
         return Err(finished());
     }
-    // Серия уже ушла дальше: на прошедший срок задачу не создают, а план без неё не должен застрять.
+    // Серия уже ушла дальше: на прошедший срок ни саму задачу, ни зависимые от неё не создают, а план без них не должен
+    // застрять.
     sqlx::query(
-        "UPDATE crm.action_plan_step s SET state = 'skipped', done_on = crm.plan_today(p), error = NULL, detail = NULL
+        "WITH missed AS (
+         UPDATE crm.action_plan_step s SET state = 'skipped', done_on = crm.plan_today(p), error = NULL, detail = NULL
            FROM crm.action_plan p JOIN crm.plan_tasks(p.tasks) t ON t.series = t.id
           WHERE p.id::text = $1 AND s.plan_id = p.id AND s.task = t.id AND s.state = 'failed'
-            AND EXISTS (SELECT 1 FROM crm.action_plan_step l WHERE l.plan_id = p.id AND l.task = s.task AND l.number > s.number)",
+            AND EXISTS (SELECT 1 FROM crm.action_plan_step l WHERE l.plan_id = p.id AND l.task = s.task AND l.number > s.number)
+        RETURNING s.plan_id, s.task, s.number, s.occurs_on, s.due_date, s.done_on, p.tasks)
+         INSERT INTO crm.action_plan_step (plan_id, task, number, occurs_on, due_date, state, done_on)
+         SELECT m.plan_id, t.id, m.number, m.occurs_on, m.due_date, 'skipped', m.done_on
+           FROM missed m JOIN crm.plan_tasks(m.tasks) t ON t.series = m.task AND t.id <> m.task",
     )
     .bind(&plan)
     .execute(&mut *tx)

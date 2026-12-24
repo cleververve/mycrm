@@ -21877,7 +21877,9 @@ async fn a_failed_repeat_does_not_end_the_series(db: PgPool) {
     assert!(now.contains("Report:open") && !now.contains("failed"), "{now}");
 
     // Созвон №2 другого плана не создан; его срок прошёл — появился №3.
-    let endless = plan_template(&u, "account", "Endless", json!([plan_task("Visit", json!({ "repeat": { "unit": "day", "every": 7, "count": 3 } }))])).await;
+    let endless = plan_template(&u, "account", "Endless", json!([
+        plan_task("Visit", json!({ "repeat": { "unit": "day", "every": 7, "count": 3 } })), plan_task("Notes", json!({ "after": ["V"] })),
+    ])).await;
     let other = u.create("dana", "account", json!({ "name": "Other" })).await;
     let path = format!("account/{other}");
     let plan = start_plan(&u, "dana", &path, &endless).await;
@@ -21885,10 +21887,10 @@ async fn a_failed_repeat_does_not_end_the_series(db: PgPool) {
     let text = async || plan_text(&db, &u, "dana", &path).await;
     days_pass(&db, 1).await;
     plans_tick(&db).await;
-    assert_eq!(text().await, "active Visit:failed@6#2");
+    assert_eq!(text().await, "active Visit:failed@6#2 Notes:waiting");
     allow(rule).await;
     plans_tick(&db).await;
-    assert_eq!(text().await, "active Visit:failed@6#2");
+    assert_eq!(text().await, "active Visit:failed@6#2 Notes:waiting");
     days_pass(&db, 7).await;
     plans_tick(&db).await;
     let steps = || sqlx::query_as::<_, (i32, String)>(
@@ -21898,7 +21900,13 @@ async fn a_failed_repeat_does_not_end_the_series(db: PgPool) {
     // Прошедшее Try again пропускает, и план может закончиться.
     u.ok("dana", "POST", &format!("action-plans/{}/retry", plan["id"].as_str().unwrap()), None).await;
     assert_eq!(steps().await.unwrap()[1], (2, "skipped".into()));
+    // И заметок к несостоявшемуся визиту не просят.
+    let notes: Vec<(i32, String)> = sqlx::query_as("SELECT number, state FROM crm.action_plan_step WHERE task = 'N'").fetch_all(&db).await.unwrap();
+    assert_eq!(notes, [(2, "skipped".into())]);
     for task in sqlx::query_scalar::<_, String>("SELECT record_id::text FROM crm.action_plan_step WHERE task = 'V' AND state = 'open'").fetch_all(&db).await.unwrap() {
+        u.ok("dana", "PATCH", &format!("records/task/{task}"), Some(json!({ "status": "Completed" }))).await;
+    }
+    for task in sqlx::query_scalar::<_, String>("SELECT record_id::text FROM crm.action_plan_step WHERE task = 'N' AND state = 'open'").fetch_all(&db).await.unwrap() {
         u.ok("dana", "PATCH", &format!("records/task/{task}"), Some(json!({ "status": "Completed" }))).await;
     }
     assert!(text().await.starts_with("completed "), "{}", text().await);
