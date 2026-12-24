@@ -10,6 +10,7 @@ import {
   type ValidationRule,
 } from '../api';
 import { useObjects } from '../App';
+import { ActionPlanTemplateList } from '../components/ActionPlanTemplateList';
 import { ApprovalProcessList } from '../components/ApprovalProcessList';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { ObjectSettings } from '../components/ObjectSettings';
@@ -73,6 +74,7 @@ export function SetupObject() {
       <TriggerList key={`triggers-${data.name}`} object={data.name} />
       <RuleList key={`rules-${data.name}`} describe={data} />
       {!isAdminObject(data.name) && <ApprovalProcessList key={`approvals-${data.name}`} describe={data} />}
+      {!isAdminObject(data.name) && <ActionPlanTemplateList key={`action-plans-${data.name}`} object={data.name} />}
 
       {!isAdminObject(data.name) && <SharingForm describe={data} onSaved={describe.setData} />}
       {!isAdminObject(data.name) && hasObjectShares(data) && (

@@ -47,7 +47,7 @@ use crate::rules::{self, ClientTimeZone, Saved};
 use crate::source::FIELDS_PER_CALL;
 use crate::triggers::{Event, Run, Subject, Timing};
 use crate::quotes::LinePrice;
-use crate::{AppState, attributes, begin_as, bundles, configurator, formula, quotes};
+use crate::{AppState, action_plans, attributes, begin_as, bundles, configurator, formula, quotes};
 
 /// Записей в одной пачке.
 pub const MAX_RECORDS: usize = 200;
@@ -936,6 +936,10 @@ impl Attempt<'_, '_> {
         event: Event,
         saved: &[(Item, String)],
     ) -> Result<HashMap<String, ApiError>, ApiError> {
+        if obj.name == action_plans::TASK && event != Event::Insert {
+            let ids: Vec<&str> = saved.iter().map(|(_, id)| id.as_str()).collect();
+            action_plans::tasks_changed(conn, run, &ids).await?;
+        }
         let header = obj.name == quotes::QUOTE_OBJECT;
         let line = obj.name == quotes::LINE_OBJECT;
         // У новой группы строк ещё нет, у удалённой — уже.

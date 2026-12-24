@@ -1,0 +1,248 @@
+import { useLayoutEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+
+import { api, type ActionPlan, type RecordData, type RecordPlans } from '../api';
+import { useAsync } from '../hooks';
+import { PLAN_STATUS, describeRepeat, planDay, planProgress, previewDates, stepState } from '../lib/actionPlans';
+import { localDay } from '../lib/periods';
+import { ErrorBanner } from './ErrorBanner';
+
+interface Props {
+  object: string;
+  record: RecordData;
+  /** Меняется, когда ленту перечитали: задачу могли выполнить. */
+  version: number;
+  /** План начали или остановили: у записи другие задачи. */
+  onChanged: () => void;
+}
+
+/** Планы действий записи: начать по шаблону, посмотреть, что сделано и чего ждёт, остановить. */
+export function ActionPlans({ object, record, version, onChanged }: Props) {
+  const loaded = useAsync((signal) => api.recordPlans(object, record.id, signal), [object, record, version]);
+  const [starting, setStarting] = useState(false);
+  const [status, setStatus] = useState('');
+  const heading = useRef<HTMLHeadingElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  /** Форму закрыли: фокус — на её кнопку. */
+  const closed = useRef(false);
+  useLayoutEffect(() => {
+    if (starting || !closed.current) return;
+    closed.current = false;
+    (opener.current ?? heading.current)?.focus();
+  }, [starting]);
+
+  const { data } = loaded;
+  if (!data) return <ErrorBanner error={loaded.error} />;
+  if (!data.can_start && data.plans.length === 0) return null;
+  const running = data.plans.filter((p) => p.status === 'active');
+  const finished = data.plans.filter((p) => p.status !== 'active');
+  const close = () => {
+    closed.current = true;
+    setStarting(false);
+  };
+  const changed = (text: string) => {
+    setStatus(text);
+    onChanged();
+  };
+  const view = (plan: ActionPlan) => <PlanView key={plan.id} plan={plan} onChanged={changed} onGone={() => heading.current?.focus()} />;
+  return (
+    <section className="action-plans" aria-label="Action plans">
+      <div className="related-header">
+        <h3 ref={heading} tabIndex={-1}>
+          Action plans
+        </h3>
+        {data.can_start && !starting && (
+          <button type="button" className="button" ref={opener} onClick={() => setStarting(true)}>
+            Start action plan
+          </button>
+        )}
+      </div>
+      <p className="visually-hidden" role="status">
+        {status}
+      </p>
+      {starting && (
+        <StartForm
+          object={object}
+          record={record}
+          templates={data.templates}
+          onStarted={(plan) => {
+            close();
+            changed(`“${plan.label}” was started.`);
+          }}
+          onCancel={close}
+        />
+      )}
+      {running.map(view)}
+      {finished.length > 0 && (
+        <details>
+          <summary>Finished plans ({finished.length})</summary>
+          {finished.map(view)}
+        </details>
+      )}
+    </section>
+  );
+}
+
+interface StartProps {
+  object: string;
+  record: RecordData;
+  templates: RecordPlans['templates'];
+  onStarted: (plan: ActionPlan) => void;
+  onCancel: () => void;
+}
+
+function StartForm({ object, record, templates, onStarted, onCancel }: StartProps) {
+  const today = localDay(new Date());
+  const [chosen, setChosen] = useState(templates.length === 1 ? templates[0]!.id : '');
+  const [start, setStart] = useState(today);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const template = templates.find((t) => t.id === chosen);
+  const preview = useAsync(
+    async (signal) => (chosen !== '' && start !== '' ? { key: `${chosen} ${start}`, steps: await api.previewPlan(object, record.id, chosen, start, signal) } : null),
+    [object, record.id, chosen, start],
+  );
+  // Даты прежнего выбора не показываются под новым.
+  const dates = preview.data?.key === `${chosen} ${start}` ? preview.data.steps : null;
+  return (
+    <form
+      className="plan-start"
+      aria-label="Start action plan"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (busy) return;
+        setBusy(true);
+        setError(null);
+        try {
+          onStarted(await api.startPlan(object, record.id, { template_id: chosen, start_date: start }));
+        } catch (failed) {
+          setError(failed instanceof Error ? failed : new Error(String(failed)));
+          setBusy(false);
+        }
+      }}
+    >
+      <ErrorBanner error={error ?? preview.error} />
+      <div className="fields columns">
+        <div className="field">
+          <label htmlFor="plan-template">Template</label>
+          <select id="plan-template" autoFocus required value={chosen} onChange={(e) => setChosen(e.target.value)}>
+            <option value="" disabled>
+              — Choose a template —
+            </option>
+            {templates.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+          {template?.description && <div className="hint">{template.description}</div>}
+        </div>
+        <div className="field">
+          <label htmlFor="plan-start">Start date</label>
+          <input id="plan-start" type="date" required min={today} value={start} onChange={(e) => setStart(e.target.value)} />
+        </div>
+      </div>
+      {template && (
+        <ol className="plan-steps" aria-label="Tasks of the plan">
+          {template.tasks.map((task) => (
+            <li key={task.id}>
+              <span className="plan-step-name">{task.subject}</span>
+              {dates && <span>{previewDates(task, dates.find((d) => d.task === task.id)?.dates ?? [])}</span>}
+              {task.repeat && <span className="hint">{describeRepeat(task.repeat)}</span>}
+            </li>
+          ))}
+        </ol>
+      )}
+      <div className="form-actions">
+        <button type="submit" className="primary" disabled={busy || !template}>
+          {busy ? 'Starting…' : 'Start'}
+        </button>
+        <button type="button" disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function PlanView({ plan, onChanged, onGone }: { plan: ActionPlan; onChanged: (text: string) => void; onGone: () => void }) {
+  const [stopping, setStopping] = useState(false);
+  const [withTasks, setWithTasks] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const open = plan.steps.some((s) => s.state === 'open');
+  const failed = plan.steps.some((s) => s.state === 'failed');
+  const run = async (action: () => Promise<unknown>, done: string) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+      setStopping(false);
+      onGone();
+      onChanged(done);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <article className="plan" aria-label={plan.label}>
+      <div className="plan-head">
+        <strong>{plan.label}</strong>
+        <span className="hint">
+          {plan.status === 'active' ? planProgress(plan) : PLAN_STATUS[plan.status]} · started {planDay(plan.start_date)}
+          {plan.owner && ` by ${plan.owner.name}`}
+        </span>
+        {plan.can_retry && failed && (
+          <button type="button" className="link" disabled={busy} onClick={() => void run(() => api.retryPlan(plan.id), `“${plan.label}”: tried again.`)}>
+            Try again
+          </button>
+        )}
+        {plan.can_stop && !stopping && (
+          <button type="button" className="link" disabled={busy} aria-label={`Stop ${plan.label}`} onClick={() => setStopping(true)}>
+            Stop…
+          </button>
+        )}
+      </div>
+      <ErrorBanner error={error} />
+      {stopping && (
+        <div className="plan-stop form-actions" role="group" aria-label={`Stop ${plan.label}?`}>
+          <span>Stop the plan? It will create no more tasks.</span>
+          {open && (
+            <label>
+              <input type="checkbox" checked={withTasks} onChange={(e) => setWithTasks(e.target.checked)} /> Move its open tasks to the recycle bin (those you cannot
+              delete stay)
+            </label>
+          )}
+          <button
+            type="button"
+            className="danger"
+            autoFocus
+            disabled={busy}
+            onClick={() => void run(() => api.stopPlan(plan.id, withTasks), `“${plan.label}” was stopped.`)}
+          >
+            Stop the plan
+          </button>
+          <button type="button" disabled={busy} onClick={() => setStopping(false)}>
+            Cancel
+          </button>
+        </div>
+      )}
+      <ol className="plan-steps">
+        {plan.steps.map((step) => (
+          <li key={step.task} data-state={step.state}>
+            <span className="plan-step-name">{step.record_id ? <Link to={`/o/task/${step.record_id}`}>{step.subject}</Link> : step.subject}</span>
+            <span>
+              {stepState(step, plan.steps)}
+              {step.state === 'open' && step.due_date && ` · due ${planDay(step.due_date)}`}
+            </span>
+            {step.repeat && <span className="hint">{describeRepeat(step.repeat)}</span>}
+            {step.error && <span className="plan-step-error">{step.error}</span>}
+          </li>
+        ))}
+      </ol>
+    </article>
+  );
+}

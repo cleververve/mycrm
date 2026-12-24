@@ -64,6 +64,19 @@ impl ApiError {
         self
     }
 
+    /// Текст для того, кто поля и значения записи видеть не обязан: слова администратора — как есть, остальное — общо.
+    /// Так, в отличие от [`crate::access::Access::without_hidden_fields`], прячут ошибку, которую прочитают многие.
+    pub fn public_text(&self, other: &str) -> String {
+        if self.errors.is_empty() {
+            return if self.authored { self.message.clone() } else { other.to_string() };
+        }
+        let mut texts: Vec<&str> = self.errors.iter().filter(|e| e.authored).map(|e| e.message.as_str()).collect();
+        if texts.len() < self.errors.len() {
+            texts.push(other);
+        }
+        texts.join("; ")
+    }
+
     pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, message)
     }

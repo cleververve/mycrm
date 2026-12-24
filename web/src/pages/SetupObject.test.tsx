@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   listTriggers: vi.fn(),
   listRules: vi.fn(),
   listApprovalProcesses: vi.fn(),
+  listPlanTemplates: vi.fn(),
   listObjectShares: vi.fn(),
   setSharing: vi.fn(),
 }));
@@ -29,6 +30,7 @@ vi.mock('../api', async (importOriginal) => ({
     listTriggers: mocks.listTriggers,
     listRules: mocks.listRules,
     listApprovalProcesses: mocks.listApprovalProcesses,
+    listPlanTemplates: mocks.listPlanTemplates,
     listObjectShares: mocks.listObjectShares,
     setSharing: mocks.setSharing,
   },
@@ -88,6 +90,7 @@ async function open(describe: ObjectDescribe) {
   mocks.listTriggers.mockResolvedValue([]);
   mocks.listRules.mockResolvedValue([]);
   mocks.listApprovalProcesses.mockResolvedValue([]);
+  mocks.listPlanTemplates.mockResolvedValue({ available: true, templates: [] });
   mocks.listObjectShares.mockResolvedValue({ shares: [], total: 0 });
   const router = createMemoryRouter([{ path: '/setup/:object', element: <SetupObject /> }], {
     initialEntries: [`/setup/${describe.name}`],

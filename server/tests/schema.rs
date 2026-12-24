@@ -38,6 +38,7 @@ macro_rules! sql_tests {
 sql_tests!(
     access_test,
     account_contact_test,
+    action_plans_test,
     condition_logic_test,
     fields_test,
     formula_fields_test,
