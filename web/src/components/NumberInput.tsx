@@ -12,7 +12,7 @@ interface Props {
   onClear?: () => void;
 }
 
-/** Целое число в пределах. Недописанное остаётся в поле, но наружу не уходит, а с потерей фокуса сменяется последним годным. */
+/** Целое число в пределах. Недописанное остаётся в поле, наружу уходит ближайшее годное — его и покажет поле, потеряв фокус. */
 export function NumberInput({ id, min, max, value, invalid, placeholder, onChange, onClear }: Props) {
   const [text, setText] = useState<string | null>(null);
   return (
@@ -26,9 +26,8 @@ export function NumberInput({ id, min, max, value, invalid, placeholder, onChang
       aria-invalid={invalid}
       onChange={(e) => {
         setText(e.target.value);
-        const number = Number(e.target.value);
         if (e.target.value === '') onClear?.();
-        else if (Number.isInteger(number) && number >= min && number <= max) onChange(number);
+        else onChange(Math.min(max, Math.max(min, Math.trunc(Number(e.target.value)))));
       }}
       onBlur={() => setText(null)}
     />

@@ -151,7 +151,8 @@ describe('action plan templates', () => {
     card(1).getByText('Every month on the first Thursday');
     choose(every, '99');
     fireEvent.blur(every);
-    expect(every.value).toBe('1');
+    // Больше предела — предел, а не «9», набранное по пути к «99».
+    expect(every.value).toBe('60');
     choose(every, '2');
     card(1).getByText('Every 2 months on the first Thursday');
     expect(screen.queryByText(/When the tasks before it are done/)).toBeNull();

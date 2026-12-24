@@ -28,6 +28,8 @@ use crate::{AppState, begin_as};
 pub const TASK: &str = "task";
 /// Как часто сервер ищет планы, у которых подошёл срок повторения.
 const TICK: Duration = Duration::from_secs(300);
+/// Почему задача не создана — для тех, кто видит план: полный текст мог бы назвать скрытое от них поле.
+const NOT_CREATED: &str = "the task could not be created: ask your administrator";
 /// Начатых и законченных планов в ответе.
 const SHOWN: i64 = 50;
 
@@ -142,6 +144,7 @@ struct Plan {
     record_id: String,
     owner_id: Option<String>,
     tasks: Value,
+    stopped: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -164,29 +167,37 @@ async fn advance(conn: &mut PgConnection, run: &mut Run, id: &str, failure: Fail
     result
 }
 
-/// Создаёт всё, что пора создать, и обновляет состояние плана. План остановлен или его запись в корзине — ничего.
+/// Создаёт всё, что пора создать, и обновляет состояние плана. У остановленного — только состояния шагов; запись в
+/// корзине — ничего.
 async fn create_ready(conn: &mut PgConnection, run: &mut Run, id: &str, failure: Failure) -> Result<(), ApiError> {
     let plan: Option<Plan> = sqlx::query_as(
-        "SELECT c.relname::text AS object, p.record_id::text, p.owner_id::text, p.tasks
+        "SELECT c.relname::text AS object, p.record_id::text, p.owner_id::text, p.tasks, p.status = 'stopped' AS stopped
            FROM crm.action_plan p JOIN pg_class c ON c.oid = p.object_rel
-          WHERE p.id = $1::uuid AND p.status <> 'stopped' FOR NO KEY UPDATE OF p",
+          WHERE p.id = $1::uuid FOR NO KEY UPDATE OF p",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(plan) = plan else { return Ok(()) };
+    if plan.stopped {
+        return sync(conn, id).await;
+    }
     let obj = load_object(conn, &plan.object).await?;
     // Отдельный оператор после блокировки: предшественника мог только что выполнить другой запрос.
     let owner = if obj.field("owner_id").is_some() { "t.owner_id::text" } else { "NULL::text" };
     let sql = format!("SELECT {owner} FROM {} t WHERE t.id = $1 AND NOT t.is_deleted", obj.table());
     let record: Option<Option<String>> =
         sqlx::query_scalar(AssertSqlSafe(sql)).bind(&plan.record_id).fetch_optional(&mut *conn).await?;
-    let Some(record_owner) = record else { return Ok(()) };
+    let Some(record_owner) = record else {
+        // Вернут запись — план проснётся сразу ([`record_restored`]).
+        sqlx::query("UPDATE crm.action_plan SET retry_after = now() + interval '1 hour' WHERE id = $1::uuid").bind(id).execute(conn).await?;
+        return Ok(());
+    };
     let broken = |e: String| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("action plan {id}: {e}"));
     let tasks: Vec<TaskBody> = serde_json::from_value(plan.tasks.clone()).map_err(|e| broken(e.to_string()))?;
     let mut repeated: HashSet<String> = HashSet::new();
     loop {
-        sqlx::query("SELECT crm.sync_plan(p) FROM crm.action_plan p WHERE p.id = $1::uuid").bind(id).execute(&mut *conn).await?;
+        sync(conn, id).await?;
         let ready: Vec<Ready> = sqlx::query_as(
             "SELECT r.task, r.number, r.occurs_on::text, r.due_date::text
                FROM crm.action_plan p CROSS JOIN LATERAL crm.plan_ready(p) r WHERE p.id = $1::uuid",
@@ -201,12 +212,15 @@ async fn create_ready(conn: &mut PgConnection, run: &mut Run, id: &str, failure:
             let task = tasks.iter().find(|t| t.id == step.task).ok_or_else(|| broken(format!("no task {}", step.task)))?;
             let created = if task.repeat.is_some() && !repeated.insert(step.task.clone()) {
                 let text = "the task is closed as soon as it is created, so it would repeat without end";
-                Err(ApiError::bad_request("validation_failed", text))
+                Err(ApiError::bad_request("validation_failed", text).authored())
             } else {
+                run.collided = false;
                 create_task(conn, run, &obj, &plan, record_owner.as_deref(), task, &step.due_date).await
             };
-            let (record, error) = match created {
-                Ok(record) => (Some(record), None),
+            let (record, error, detail) = match created {
+                Ok(record) => (Some(record), None, None),
+                // Столкнулись с чужим сохранением: причина пройдёт, а запомненный отказ — остался бы.
+                Err(_) if run.collided => return Err(ApiError::conflict("conflict", "the save collided with another one; try again")),
                 Err(error)
                     if failure == Failure::Refuse
                         || error.status.is_server_error()
@@ -214,11 +228,15 @@ async fn create_ready(conn: &mut PgConnection, run: &mut Run, id: &str, failure:
                 {
                     return Err(error);
                 }
-                Err(error) => (None, Some(run.generic_for_user(conn, TASK.to_string(), error).await?.message)),
+                Err(error) => {
+                    let public = error.public_text(NOT_CREATED);
+                    let detail = Some(error.message).filter(|text| *text != public);
+                    (None, Some(public), detail)
+                }
             };
             sqlx::query(
-                "INSERT INTO crm.action_plan_step (plan_id, task, number, record_id, occurs_on, due_date, state, error)
-                 VALUES ($1::uuid, $2, $3, $4, $5::date, $6::date, CASE WHEN $4 IS NULL THEN 'failed' ELSE 'open' END, $7)",
+                "INSERT INTO crm.action_plan_step (plan_id, task, number, record_id, occurs_on, due_date, state, error, detail)
+                 VALUES ($1::uuid, $2, $3, $4, $5::date, $6::date, CASE WHEN $4 IS NULL THEN 'failed' ELSE 'open' END, $7, $8)",
             )
             .bind(id)
             .bind(&step.task)
@@ -227,11 +245,24 @@ async fn create_ready(conn: &mut PgConnection, run: &mut Run, id: &str, failure:
             .bind(&step.occurs_on)
             .bind(&step.due_date)
             .bind(error)
+            .bind(detail)
             .execute(&mut *conn)
             .await?;
         }
     }
     sqlx::query("SELECT crm.settle_plan($1::uuid)").bind(id).execute(conn).await?;
+    Ok(())
+}
+
+/// Приводит шаги к нынешнему состоянию их задач.
+async fn sync(conn: &mut PgConnection, id: &str) -> Result<(), ApiError> {
+    sqlx::query("SELECT crm.sync_plan(p) FROM crm.action_plan p WHERE p.id = $1::uuid").bind(id).execute(conn).await?;
+    Ok(())
+}
+
+/// Запись вернули из корзины: её планы ждать дальше нечего.
+pub async fn record_restored(conn: &mut PgConnection, id: &str) -> Result<(), ApiError> {
+    sqlx::query("UPDATE crm.action_plan SET retry_after = NULL WHERE record_id = $1 AND retry_after IS NOT NULL").bind(id).execute(conn).await?;
     Ok(())
 }
 
@@ -282,13 +313,14 @@ async fn create_task(
         }
     }
     if obj.name == "lead" {
-        // Активности конвертированного лида идут дальше с клиентом и сделкой — и новые тоже.
+        // Активности конвертированного лида идут дальше с клиентом и сделкой — и новые тоже; удалённой записи задача
+        // не достаётся.
         let links: Value = sqlx::query_scalar(
             "SELECT coalesce(jsonb_object_agg(l.col, l.id) FILTER (WHERE l.col IS NOT NULL AND l.id IS NOT NULL), '{}')
                FROM crm.lead t CROSS JOIN LATERAL (VALUES
-                    (crm.link_column('crm.task', 'crm.account'),     t.converted_account_id),
-                    (crm.link_column('crm.task', 'crm.contact'),     t.converted_contact_id),
-                    (crm.link_column('crm.task', 'crm.opportunity'), t.converted_opportunity_id)) AS l (col, id)
+                    (crm.link_column('crm.task', 'crm.account'),     (SELECT x.id FROM crm.account x WHERE x.id = t.converted_account_id AND NOT x.is_deleted)),
+                    (crm.link_column('crm.task', 'crm.contact'),     (SELECT x.id FROM crm.contact x WHERE x.id = t.converted_contact_id AND NOT x.is_deleted)),
+                    (crm.link_column('crm.task', 'crm.opportunity'), (SELECT x.id FROM crm.opportunity x WHERE x.id = t.converted_opportunity_id AND NOT x.is_deleted))) AS l (col, id)
               WHERE t.id = $1 AND t.is_converted",
         )
         .bind(&plan.record_id)
@@ -308,7 +340,7 @@ async fn create_task(
 pub async fn tasks_changed(conn: &mut PgConnection, run: &mut Run, ids: &[&str]) -> Result<(), ApiError> {
     let plans: Vec<String> = sqlx::query_scalar(
         "SELECT p.id::text FROM crm.action_plan p
-          WHERE p.status <> 'stopped' AND p.id IN (SELECT plan_id FROM crm.action_plan_step WHERE record_id = ANY ($1))
+          WHERE p.id IN (SELECT plan_id FROM crm.action_plan_step WHERE record_id = ANY ($1))
           ORDER BY p.id",
     )
     .bind(ids)
@@ -326,10 +358,14 @@ pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
     let plans: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT p.id::text, coalesce(u.id, crm.system_user_id())::text, p.time_zone
            FROM crm.action_plan p LEFT JOIN crm.app_user u ON u.id = p.owner_id AND u.is_active AND NOT u.is_deleted
-          WHERE p.status = 'active'
-            AND (p.next_check <= crm.plan_today(p)
-                 OR p.id IN (SELECT s.plan_id FROM crm.action_plan_step s LEFT JOIN crm.task t ON t.id = s.record_id
-                              WHERE s.state = 'open' AND (t.id IS NULL OR t.is_deleted OR t.is_closed)))
+          WHERE p.status = 'active' AND (p.retry_after IS NULL OR p.retry_after <= now())
+            AND p.id IN (
+                -- Впереди UTC не больше чем на день: по этому сравнению работает индекс, по поясу плана — уже нет.
+                SELECT d.id FROM crm.action_plan d
+                 WHERE d.status = 'active' AND d.next_check <= (now() AT TIME ZONE 'UTC')::date + 1 AND d.next_check <= crm.plan_today(d)
+                UNION
+                SELECT s.plan_id FROM crm.action_plan_step s LEFT JOIN crm.task t ON t.id = s.record_id
+                 WHERE s.state = 'open' AND (t.id IS NULL OR t.is_deleted OR t.is_closed))
           ORDER BY p.id",
     )
     .fetch_all(db)
@@ -337,14 +373,21 @@ pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
     let mut done = 0;
     for (plan, user, zone) in plans {
         match tick_one(db, &plan, &user, &zone).await {
-            Ok(()) => done += 1,
-            Err(error) => tracing::error!("action plan {plan}: {} ({})", error.message, error.code),
+            Ok(checked) => done += usize::from(checked),
+            Err(error) => {
+                tracing::error!("action plan {plan}: {} ({})", error.message, error.code);
+                // Триггер, который не укладывается в свой предел, не должен каждый раз задерживать остальные планы.
+                if error.code != "conflict" {
+                    sqlx::query("UPDATE crm.action_plan SET retry_after = now() + interval '1 hour' WHERE id = $1::uuid").bind(&plan).execute(db).await?;
+                }
+            }
         }
     }
     Ok(done)
 }
 
-async fn tick_one(db: &PgPool, plan: &str, user: &str, zone: &str) -> Result<(), ApiError> {
+/// `false` — план занят.
+async fn tick_one(db: &PgPool, plan: &str, user: &str, zone: &str) -> Result<bool, ApiError> {
     let mut tx = begin_as(db, user).await?;
     sqlx::query("SELECT set_config('crm.time_zone', $1, true)").bind(zone).execute(&mut *tx).await?;
     // План, занятый запросом пользователя, дождётся следующего раза.
@@ -357,7 +400,7 @@ async fn tick_one(db: &PgPool, plan: &str, user: &str, zone: &str) -> Result<(),
         advance(&mut tx, &mut Run::new(&user).in_time_zone(zone), plan, Failure::Remember).await?;
         tx.commit().await?;
     }
-    Ok(())
+    Ok(free.is_some())
 }
 
 /// Проверяет планы, пока работает сервер; первый раз — сразу после запуска.
@@ -399,25 +442,25 @@ async fn plans(
     record: &str,
     plan: Option<&str>,
 ) -> Result<Value, ApiError> {
-    let due = if access.field_hidden(TASK, "due_date") { "NULL::date" } else { "CASE WHEN v.id IS NOT NULL OR s.record_id IS NULL THEN coalesce(v.due_date, s.due_date) END" };
+    let due = if access.field_hidden(TASK, "due_date") { "NULL::date" } else { "CASE WHEN s.record_id IS NULL THEN s.due_date ELSE v.due_date END" };
     let sql = format!(
         "SELECT coalesce(jsonb_agg(x.plan ORDER BY x.status <> 'active', x.created_date DESC), '[]') FROM (
             SELECT p.status, p.created_date, jsonb_build_object(
                 'id', p.id, 'label', p.label, 'status', p.status, 'start_date', p.start_date, 'finished_date', p.finished_date,
                 'owner', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = p.owner_id),
-                'can_stop', p.status = 'active' AND ($3 OR p.owner_id = $4),
+                'can_stop', p.status = 'active' AND ($3 OR p.owner_id = $4), 'can_retry', p.status = 'active' AND $3 AND $5,
                 'steps', (SELECT jsonb_agg(jsonb_build_object(
                         'task', t.id, 'subject', t.body ->> 'subject', 'after', t.after, 'repeat', t.repeat, 'required', t.required,
                         'state', coalesce(s.state, 'waiting'), 'number', s.number, 'record_id', v.id, 'due_date', {due},
-                        'error', s.error) ORDER BY t.place)
+                        'error', CASE WHEN $6 THEN coalesce(s.detail, s.error) ELSE s.error END) ORDER BY t.place)
                     FROM crm.plan_tasks(p.tasks) t
                     LEFT JOIN LATERAL (
                         SELECT o.* FROM crm.action_plan_step o
                          WHERE o.plan_id = p.id AND o.task = t.id
-                           -- Повторяющаяся ушла вперёд, а зависимая её ещё ждёт.
+                           -- Повторяющаяся ушла вперёд, а зависимая её ещё ждёт. Неудавшийся шаг ждёт человека, поэтому виден первым.
                            AND (o.done_on IS NULL OR t.series IS NULL OR o.number = (
                                     SELECT max(l.number) FROM crm.action_plan_step l WHERE l.plan_id = p.id AND l.task = t.series))
-                         ORDER BY o.number DESC LIMIT 1) s ON true
+                         ORDER BY o.state <> 'failed', o.number DESC LIMIT 1) s ON true
                     LEFT JOIN (SELECT t.id, t.due_date FROM crm.task t WHERE NOT t.is_deleted AND {visible}) v ON v.id = s.record_id)
                 ) AS plan
               FROM crm.action_plan p
@@ -431,6 +474,8 @@ async fn plans(
         .bind(plan)
         .bind(editable || user.is_admin)
         .bind(&user.id)
+        .bind(access.can(TASK, Action::Create))
+        .bind(user.is_admin)
         .fetch_one(conn)
         .await?)
 }
@@ -540,10 +585,12 @@ pub async fn start(
     .await?;
     let mut run = Run::new(&user).in_time_zone(&zone);
     advance(&mut tx, &mut run, &plan, Failure::Refuse).await.map_err(|mut e| {
-        // Поле ошибки — задачи, а не формы, где выбирают шаблон.
-        e = access.without_hidden_fields(TASK, e).without_fields();
-        e.message = format!("the plan \"{}\" was not started: {}", template.label(), e.message);
-        e
+        // Задачу создаёт система, и отказ мог бы назвать значение, которого пользователь не видит. Поле ошибки — задачи,
+        // а не формы, где выбирают шаблон.
+        let text = if user.is_admin { e.message.clone() } else { e.public_text(NOT_CREATED) };
+        e.message = format!("the plan \"{}\" was not started: {text}", template.label());
+        e.errors.clear();
+        e.without_fields()
     })?;
     let mut plans = plans(&mut tx, &access, &user, true, &id, Some(&plan)).await?;
     tx.commit().await?;
@@ -583,7 +630,7 @@ fn finished() -> ApiError {
     ApiError::conflict("plan_finished", "this plan is no longer running: reload the page")
 }
 
-/// `POST /api/action-plans/{id}/stop`.
+/// `POST /api/action-plans/{id}/stop`. С `delete_open_tasks` удаляются только те задачи, которые пользователь мог бы удалить сам.
 pub async fn stop(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -595,14 +642,18 @@ pub async fn stop(
     let access = Access::load(&mut tx, &user).await?;
     let (_, record, editable) = managed(&mut tx, &access, &user, &plan).await?;
     // Задачи — раньше плана, как у сохранения задачи.
-    let open: Vec<String> = sqlx::query_scalar(
-        "SELECT t.id::text FROM crm.task t
-          WHERE t.id IN (SELECT s.record_id FROM crm.action_plan_step s WHERE s.plan_id::text = $1 AND s.state = 'open')
-            AND NOT t.is_deleted AND NOT t.is_closed ORDER BY t.id FOR UPDATE",
-    )
-    .bind(&plan)
-    .fetch_all(&mut *tx)
-    .await?;
+    let open: Vec<String> = if body.delete_open_tasks && access.can(TASK, Action::Delete) {
+        let sql = format!(
+            "SELECT t.id::text FROM crm.task t
+              WHERE t.id IN (SELECT s.record_id FROM crm.action_plan_step s WHERE s.plan_id::text = $1 AND s.state = 'open')
+                AND NOT t.is_deleted AND NOT t.is_closed AND {} AND {} ORDER BY t.id FOR UPDATE",
+            access.row_condition(TASK, Action::Read),
+            access.row_condition(TASK, Action::Delete)
+        );
+        sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(&plan).fetch_all(&mut *tx).await?
+    } else {
+        Vec::new()
+    };
     let stopped = sqlx::query(
         "UPDATE crm.action_plan SET status = 'stopped', finished_date = now(), next_check = NULL WHERE id::text = $1 AND status = 'active'",
     )
@@ -612,12 +663,10 @@ pub async fn stop(
     if stopped.rows_affected() == 0 {
         return Err(finished());
     }
-    if body.delete_open_tasks && !open.is_empty() {
-        // Задачу мог создать план между чтением и остановкой — её покажет лента; список же заблокирован и неизменен.
+    if !open.is_empty() {
         let mut run = Run::new(&user).in_time_zone(&zone);
-        let system = run.system_access(&mut tx).await?;
         let tasks = load_object(&mut tx, TASK).await?;
-        let results = batch::delete(&mut tx, &mut run, &tasks, &Options::all_or_none(&system), open).await?;
+        let results = batch::delete(&mut tx, &mut run, &tasks, &Options::all_or_none(&access), open).await?;
         if let Some(error) = results.into_iter().find_map(Result::err) {
             return Err(access.without_hidden_fields(TASK, error).without_fields());
         }
@@ -627,7 +676,7 @@ pub async fn stop(
     Ok(Json(plans[0].take()))
 }
 
-/// `POST /api/action-plans/{id}/retry` — ещё раз создать то, что не удалось.
+/// `POST /api/action-plans/{id}/retry` — ещё раз создать то, что не удалось. Права — как у начала плана: задачи создаёт система.
 pub async fn retry(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -637,6 +686,10 @@ pub async fn retry(
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let (_, record, editable) = managed(&mut tx, &access, &user, &plan).await?;
+    access.require(TASK, Action::Create)?;
+    if !editable {
+        return Err(ApiError::forbidden("you cannot change this record"));
+    }
     let active: Option<String> =
         sqlx::query_scalar("SELECT id::text FROM crm.action_plan WHERE id::text = $1 AND status = 'active' FOR NO KEY UPDATE")
             .bind(&plan)
@@ -645,6 +698,16 @@ pub async fn retry(
     if active.is_none() {
         return Err(finished());
     }
+    // Серия уже ушла дальше: на прошедший срок задачу не создают, а план без неё не должен застрять.
+    sqlx::query(
+        "UPDATE crm.action_plan_step s SET state = 'skipped', done_on = crm.plan_today(p), error = NULL, detail = NULL
+           FROM crm.action_plan p JOIN crm.plan_tasks(p.tasks) t ON t.series = t.id
+          WHERE p.id::text = $1 AND s.plan_id = p.id AND s.task = t.id AND s.state = 'failed'
+            AND EXISTS (SELECT 1 FROM crm.action_plan_step l WHERE l.plan_id = p.id AND l.task = s.task AND l.number > s.number)",
+    )
+    .bind(&plan)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM crm.action_plan_step WHERE plan_id::text = $1 AND state = 'failed'").bind(&plan).execute(&mut *tx).await?;
     advance(&mut tx, &mut Run::new(&user).in_time_zone(&zone), &plan, Failure::Remember).await?;
     let mut plans = plans(&mut tx, &access, &user, editable, &record, Some(&plan)).await?;

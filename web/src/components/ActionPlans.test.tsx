@@ -23,6 +23,7 @@ const plan = (extra: Partial<ActionPlan> = {}): ActionPlan => ({
   finished_date: null,
   owner: { id: 'U1', name: 'Ann' },
   can_stop: true,
+  can_retry: true,
   steps: [
     step('Call', 'open', { record_id: 'T1', due_date: '2027-01-07', repeat: { unit: 'month', every: 1, nth: 1, weekday: 4 } }),
     step('Report', 'waiting', { after: ['Call'] }),
@@ -114,7 +115,7 @@ describe('action plans of a record', () => {
     fireEvent.click(button('Cancel'));
     expect(mocks.stopPlan).not.toHaveBeenCalled();
     fireEvent.click(button('Stop Onboarding'));
-    fireEvent.click(screen.getByLabelText('Move its open tasks to the recycle bin'));
+    fireEvent.click(screen.getByLabelText(/^Move its open tasks to the recycle bin/));
     mocks.stopPlan.mockRejectedValueOnce(new Error('no way'));
     fireEvent.click(button('Stop the plan'));
     await screen.findByText('no way');
@@ -133,6 +134,13 @@ describe('action plans of a record', () => {
     fireEvent.click(button('Try again'));
     await waitFor(() => expect(mocks.retryPlan).toHaveBeenCalledWith('P1'));
     await waitFor(() => expect(changed).toHaveBeenCalledTimes(1));
+  });
+
+  it('offers to try again only to those who may', async () => {
+    server({ plans: [plan({ can_retry: false, steps: [step('Report', 'failed', { error: 'No reports today' })] })] });
+    render(page());
+    await screen.findByText('No reports today');
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   });
 
   it('does not take room when there is nothing to start or show', async () => {

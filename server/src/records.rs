@@ -407,6 +407,7 @@ pub async fn undelete_record(
     if obj.name == action_plans::TASK {
         action_plans::tasks_changed(conn, run, &[id]).await?;
     }
+    action_plans::record_restored(conn, id).await?;
     let saved = [rules::Saved { id, old: None, approving: false }];
     let errors = rules::failures(conn, run, obj, &saved, Moment::Restore).await?.concat();
     if !errors.is_empty() {

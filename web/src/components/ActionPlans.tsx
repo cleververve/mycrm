@@ -195,7 +195,7 @@ function PlanView({ plan, onChanged, onGone }: { plan: ActionPlan; onChanged: (t
           {plan.status === 'active' ? planProgress(plan) : PLAN_STATUS[plan.status]} · started {planDay(plan.start_date)}
           {plan.owner && ` by ${plan.owner.name}`}
         </span>
-        {plan.can_stop && failed && (
+        {plan.can_retry && failed && (
           <button type="button" className="link" disabled={busy} onClick={() => void run(() => api.retryPlan(plan.id), `“${plan.label}”: tried again.`)}>
             Try again
           </button>
@@ -212,7 +212,8 @@ function PlanView({ plan, onChanged, onGone }: { plan: ActionPlan; onChanged: (t
           <span>Stop the plan? It will create no more tasks.</span>
           {open && (
             <label>
-              <input type="checkbox" checked={withTasks} onChange={(e) => setWithTasks(e.target.checked)} /> Move its open tasks to the recycle bin
+              <input type="checkbox" checked={withTasks} onChange={(e) => setWithTasks(e.target.checked)} /> Move its open tasks to the recycle bin (those you cannot
+              delete stay)
             </label>
           )}
           <button

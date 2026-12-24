@@ -21795,7 +21795,9 @@ async fn a_plan_of_a_converted_lead_goes_on(db: PgPool) {
     let u = Users::new(&db, &["root", "dana"]).await;
     let lead = u.create("dana", "lead", json!({ "last_name": "Ray", "company": "Rays" })).await;
     let path = format!("lead/{lead}");
-    let template = plan_template(&u, "lead", "Nurture", json!([plan_task("Call", json!({})), plan_task("Report", json!({ "after": ["C"] }))])).await;
+    let template = plan_template(&u, "lead", "Nurture", json!([
+        plan_task("Call", json!({})), plan_task("Report", json!({ "after": ["C"] })), plan_task("Sum", json!({ "after": ["R"] })),
+    ])).await;
     start_plan(&u, "dana", &path, &template).await;
     let made = u.ok("dana", "POST", &format!("leads/{lead}/convert"), Some(json!({}))).await;
     close_step(&u, "dana", &path, "Call").await;
@@ -21804,6 +21806,216 @@ async fn a_plan_of_a_converted_lead_goes_on(db: PgPool) {
         (&report["lead_id"], &report["account_id"], &report["contact_id"], &report["opportunity_id"]),
         (&json!(lead), &made["account_id"], &made["contact_id"], &made["opportunity_id"])
     );
+    // Сделку удалили — план идёт без неё.
+    u.ok("dana", "DELETE", &format!("records/opportunity/{}", made["opportunity_id"].as_str().unwrap()), None).await;
+    close_step(&u, "dana", &path, "Report").await;
+    let sum = u.ok("dana", "GET", &format!("records/task/{}", plan_step(&u, &path, "Sum").await), None).await;
+    assert_eq!((&sum["account_id"], &sum["opportunity_id"]), (&made["account_id"], &Value::Null), "{sum}");
+}
+
+/// Причину отказа читают все, кто видит план: чужого скрытого поля и его значения в ней нет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_failed_step_does_not_tell_hidden_values(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve"]).await;
+    for object in ["account", "task"] {
+        u.share(object, "read_write").await;
+    }
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let path = format!("account/{acme}");
+    let field = json!({ "name": "salary", "label": "Salary", "type": "integer" });
+    u.ok("root", "POST", "objects/task/fields", Some(field)).await;
+    let role = u.give_role("eve", "Caller", json!({ "account": full(), "task": full() })).await;
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(json!({ "fields": { "task": { "salary": "none" } } }))).await;
+    let source = "if (record.name === 'Report') record.salary = 'secret-5000' as any;";
+    add_trigger(&u, "task", "Pay", "before insert", source).await;
+    let template = plan_template(&u, "account", "Care", json!([plan_task("Call", json!({})), plan_task("Report", json!({ "after": ["C"] }))])).await;
+    start_plan(&u, "dana", &path, &template).await;
+    close_step(&u, "root", &path, "Call").await;
+    let error = async |who: &str| {
+        let plans = u.ok(who, "GET", &format!("records/{path}/action-plans"), None).await;
+        assert_eq!(plans["plans"][0]["steps"][1]["state"], "failed", "{plans}");
+        plans["plans"][0]["steps"][1]["error"].as_str().unwrap().to_string()
+    };
+    assert_eq!(error("eve").await, "the task could not be created: ask your administrator");
+    let full_text = error("root").await;
+    assert!(full_text.contains("salary") || full_text.contains("secret-5000"), "{full_text}");
+    // И отказ в самом начале плана.
+    let direct = plan_template(&u, "account", "Direct", json!([plan_task("Report", json!({}))])).await;
+    let start = format!("records/{path}/action-plans");
+    let (_, answer) = u.call("eve", "POST", &start, Some(json!({ "template_id": direct }))).await;
+    assert_eq!(
+        answer["error"]["message"],
+        "the plan \"Direct\" was not started: the task could not be created: ask your administrator", "{answer}"
+    );
+    assert!(!answer.to_string().contains("salary") && !answer.to_string().contains("secret"), "{answer}");
+}
+
+/// Отказ в одном повторении не обрывает серию и не прячется за следующим.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_failed_repeat_does_not_end_the_series(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let path = format!("account/{acme}");
+    let template = plan_template(&u, "account", "Care", json!([
+        plan_task("Call", json!({ "repeat": { "unit": "day", "every": 7, "count": 3 } })),
+        plan_task("Report", json!({ "after": ["C"] })),
+    ])).await;
+    let plan = start_plan(&u, "dana", &path, &template).await;
+    let retry = format!("action-plans/{}/retry", plan["id"].as_str().unwrap());
+    let text = async || plan_text(&db, &u, "dana", &path).await;
+    let forbid = async |name: &str| add_rule(&u, "task", "No", json!([{ "field": "name", "op": "eq", "value": name }]), "Not today", None).await;
+    let allow = async |rule: String| u.ok("root", "DELETE", &format!("objects/task/rules/{rule}"), None).await;
+    // Отчёт №1 не создан, №2 создан: виден неудавшийся, а Try again его и создаёт.
+    let rule = forbid("Report").await;
+    close_step(&u, "dana", &path, "Call").await;
+    allow(rule).await;
+    close_step(&u, "dana", &path, "Call").await;
+    let now = text().await;
+    assert!(now.contains("Call:open@14#3") && now.contains("Report:failed") && now.ends_with("#1"), "{now}");
+    u.ok("dana", "POST", &retry, None).await;
+    let now = text().await;
+    assert!(now.contains("Report:open") && !now.contains("failed"), "{now}");
+
+    // Созвон №2 другого плана не создан; его срок прошёл — появился №3.
+    let endless = plan_template(&u, "account", "Endless", json!([plan_task("Visit", json!({ "repeat": { "unit": "day", "every": 7, "count": 3 } }))])).await;
+    let other = u.create("dana", "account", json!({ "name": "Other" })).await;
+    let path = format!("account/{other}");
+    let plan = start_plan(&u, "dana", &path, &endless).await;
+    let rule = forbid("Visit").await;
+    let text = async || plan_text(&db, &u, "dana", &path).await;
+    days_pass(&db, 1).await;
+    plans_tick(&db).await;
+    assert_eq!(text().await, "active Visit:failed@6#2");
+    allow(rule).await;
+    plans_tick(&db).await;
+    assert_eq!(text().await, "active Visit:failed@6#2");
+    days_pass(&db, 7).await;
+    plans_tick(&db).await;
+    let steps = || sqlx::query_as::<_, (i32, String)>(
+        "SELECT number, state FROM crm.action_plan_step WHERE task = 'V' ORDER BY number",
+    ).fetch_all(&db);
+    assert_eq!(steps().await.unwrap(), [(1, "open".into()), (2, "failed".into()), (3, "open".into())]);
+    // Прошедшее Try again пропускает, и план может закончиться.
+    u.ok("dana", "POST", &format!("action-plans/{}/retry", plan["id"].as_str().unwrap()), None).await;
+    assert_eq!(steps().await.unwrap()[1], (2, "skipped".into()));
+    for task in sqlx::query_scalar::<_, String>("SELECT record_id::text FROM crm.action_plan_step WHERE task = 'V' AND state = 'open'").fetch_all(&db).await.unwrap() {
+        u.ok("dana", "PATCH", &format!("records/task/{task}"), Some(json!({ "status": "Completed" }))).await;
+    }
+    assert!(text().await.starts_with("completed "), "{}", text().await);
+}
+
+/// Триггер новой задачи столкнулся с чужим сохранением: отказ не запомнен, повтор проходит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_collision_is_not_remembered_as_a_failed_step(db: PgPool) {
+    let u = std::sync::Arc::new(Users::new(&db, &["root", "dana"]).await);
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let path = format!("account/{acme}");
+    let source = "if (record.name === 'Report') db.update('task', db.query('task', { where: { name: 'Visit' } })[0].id, { description: 'x' });";
+    add_trigger(&u, "task", "Echo", "after insert", source).await;
+    let template = plan_template(&u, "account", "Care", json!([
+        plan_task("Call", json!({})), plan_task("Visit", json!({})), plan_task("Report", json!({ "after": ["C"] })),
+    ])).await;
+    start_plan(&u, "root", &path, &template).await;
+    let (call, visit) = (plan_step(&u, &path, "Call").await, plan_step(&u, &path, "Visit").await);
+    let mut tx = lock_record(&db, &u, "root", "task", &visit).await;
+    sqlx::query("SET LOCAL deadlock_timeout = '20s'").execute(&mut *tx).await.unwrap();
+    let close = {
+        let (u, call) = (u.clone(), call.clone());
+        tokio::spawn(async move { u.call("root", "PATCH", &format!("records/task/{call}"), Some(json!({ "status": "Completed" }))).await })
+    };
+    wait_for_lock(&db, &close).await;
+    sqlx::query("SELECT 1 FROM crm.task WHERE id = $1 FOR NO KEY UPDATE").bind(&call).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (status, answer) = close.await.unwrap();
+    assert_eq!((status, error_code(&answer)), (StatusCode::CONFLICT, "conflict"), "{answer}");
+    assert_eq!(plan_text(&db, &u, "root", &path).await, "active Call:open@0 Visit:open@0 Report:waiting");
+    close_step(&u, "root", &path, "Call").await;
+    assert_eq!(plan_text(&db, &u, "root", &path).await, "active Call:done@0 Visit:open@0 Report:open@0");
+}
+
+/// Остановка и повтор не дают больше прав, чем у человека есть.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn stopping_a_plan_does_not_widen_access(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana", "eve", "bob"]).await;
+    u.share("account", "read_write").await;
+    u.share("task", "read").await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let path = format!("account/{acme}");
+    let template = plan_template(&u, "account", "Care", json!([
+        plan_task("Call", json!({ "required": true })), plan_task("Visit", json!({ "assignee": { "kind": "plan_owner" } })),
+    ])).await;
+    let open = || sqlx::query_scalar::<_, String>("SELECT name FROM crm.task WHERE NOT is_deleted ORDER BY name").fetch_all(&db);
+    let stop = |plan: &Value| format!("action-plans/{}/stop", plan["id"].as_str().unwrap());
+    let with_tasks = || Some(json!({ "delete_open_tasks": true }));
+    // Правит клиента, но удалять задачи не вправе вовсе.
+    let plan = start_plan(&u, "dana", &path, &template).await;
+    u.give_role("eve", "Editor", json!({ "account": full(), "task": { "read": true, "create": true, "edit": true } })).await;
+    assert_eq!(u.ok("eve", "POST", &stop(&plan), with_tasks()).await["status"], "stopped");
+    assert_eq!(open().await.unwrap(), ["Call", "Visit"]);
+    // Вправе, но не чужие: уходит только своя.
+    u.give_role("bob", "Full", json!({ "account": full(), "task": full() })).await;
+    let plan = start_plan(&u, "bob", &path, &template).await;
+    let stopped = u.ok("bob", "POST", &stop(&plan), with_tasks()).await;
+    let states: Vec<&str> = stopped["steps"].as_array().unwrap().iter().map(|s| s["state"].as_str().unwrap()).collect();
+    assert_eq!(states, ["open", "skipped"], "{stopped}");
+    assert_eq!(open().await.unwrap(), ["Call", "Call", "Visit"]);
+    // Закрыли после остановки — шаг это знает.
+    close_step(&u, "root", &path, "Call").await;
+    assert_eq!(plan_text(&db, &u, "bob", &path).await.split(' ').next(), Some("stopped"));
+    assert!(plan_text(&db, &u, "bob", &path).await.contains("Call:done"));
+
+    // Начавший, у которого осталось чтение: остановить — да, повторить — нет.
+    let plan = start_plan(&u, "bob", &path, &template).await;
+    u.give_role("bob", "Reader", json!({ "account": { "read": true }, "task": { "read": true, "create": true } })).await;
+    let seen = u.ok("bob", "GET", &format!("records/{path}/action-plans"), None).await;
+    assert_eq!((&seen["plans"][0]["can_stop"], &seen["plans"][0]["can_retry"]), (&json!(true), &json!(false)), "{seen}");
+    u.refused("bob", "POST", &format!("action-plans/{}/retry", plan["id"].as_str().unwrap()), None, "forbidden").await;
+    assert_eq!(u.ok("bob", "POST", &stop(&plan), Some(json!({}))).await["status"], "stopped");
+}
+
+/// Проверка по времени: чужое сохранение не ждёт, запись из корзины не перебирает, начавшего может уже не быть.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_check_of_plans_skips_what_it_cannot_do(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let acme = u.create("dana", "account", json!({ "name": "Acme" })).await;
+    let path = format!("account/{acme}");
+    let template = plan_template(&u, "account", "Care", json!([plan_task("Call", json!({ "repeat": { "unit": "day", "every": 7 } }))])).await;
+    start_plan(&u, "dana", &path, &template).await;
+    days_pass(&db, 1).await;
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.action_plan FOR UPDATE").execute(&mut *hold).await.unwrap();
+    let checked = tokio::time::timeout(std::time::Duration::from_secs(60), plans_tick(&db)).await.expect("the check waits for a lock");
+    assert_eq!(checked, 0);
+    hold.rollback().await.unwrap();
+    let steps = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM crm.action_plan_step").fetch_one(&db);
+    u.ok("dana", "DELETE", &format!("records/{path}"), None).await;
+    plans_tick(&db).await;
+    assert_eq!((plans_tick(&db).await, steps().await.unwrap()), (0, 1));
+    u.ok("dana", "POST", &format!("records/{path}/undelete"), None).await;
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["dana"]), Some(json!({ "is_active": false }))).await;
+    assert_eq!(plans_tick(&db).await, 1);
+    assert_eq!(plan_text(&db, &u, "root", &path).await, "active Call:open@6#2");
+    // Срок убрали — прежний не показан.
+    let call = plan_step(&u, &path, "Call").await;
+    u.ok("root", "PATCH", &format!("records/task/{call}"), Some(json!({ "due_date": null }))).await;
+    assert_eq!(plan_text(&db, &u, "root", &path).await, "active Call:open#2");
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_plan_counts_working_days(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme" })).await;
+    let path = format!("account/{acme}");
+    let body = json!({ "label": "Care", "active": true, "skip_weekends": true,
+                       "tasks": [plan_task("Call", json!({})), plan_task("Report", json!({ "after": ["C"], "days": 5 }))] });
+    let template = u.ok("root", "POST", "objects/account/action-plan-templates", Some(body)).await;
+    start_plan(&u, "root", &path, template["id"].as_str().unwrap()).await;
+    close_step(&u, "root", &path, "Call").await;
+    let fifth: i32 = sqlx::query_scalar(
+        "SELECT n FROM generate_series(1, 14) n WHERE extract(isodow FROM (now() AT TIME ZONE 'UTC')::date + n) < 6 ORDER BY n OFFSET 4 LIMIT 1",
+    ).fetch_one(&db).await.unwrap();
+    let now = plan_text(&db, &u, "root", &path).await;
+    assert!(now.ends_with(&format!("Report:open@{fifth}")), "{now}, expected {fifth}");
 }
 
 /// «Сегодня» плана — в поясе того, кто его начал.

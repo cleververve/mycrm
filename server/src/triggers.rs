@@ -162,6 +162,8 @@ pub struct Run {
     pub(crate) approved_objects: HashMap<String, bool>,
     /// Планы действий, которые сейчас создают задачи, см. [`crate::action_plans`].
     pub(crate) advancing: Vec<String>,
+    /// Обращение скрипта столкнулось с чужим сохранением: в отказе триггера код `conflict` уже не виден.
+    pub(crate) collided: bool,
 }
 
 tokio::task_local! {
@@ -207,6 +209,7 @@ impl Run {
             approval_processes: HashMap::new(),
             approved_objects: HashMap::new(),
             advancing: Vec::new(),
+            collided: false,
         }
     }
 
@@ -780,6 +783,7 @@ impl Run {
                     savepoint.rollback().await?;
                     // Откатанные вложенные изменения не в счёт.
                     self.writes = writes;
+                    self.collided |= e.code == "conflict";
                     // Скрипт видит код и поле отказа, но текст про поле, скрытое от пользователя
                     // запуска, получает общий: иначе он дошёл бы до пользователя в `trigger_failed`.
                     match object {

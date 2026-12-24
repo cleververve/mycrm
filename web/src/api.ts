@@ -1583,6 +1583,7 @@ export interface ActionPlan {
   finished_date: string | null;
   owner: { id: string; name: string } | null;
   can_stop: boolean;
+  can_retry: boolean;
   steps: PlanStep[];
 }
 

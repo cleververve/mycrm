@@ -41,6 +41,8 @@ CREATE TABLE crm.action_plan (
     time_zone     text     NOT NULL,
     -- День, в который пора создать следующее повторение; по нему сервер находит планы, до которых дошла очередь.
     next_check    date,
+    -- Проверка не удалась или запись в корзине: раньше этого сервер к плану не возвращается.
+    retry_after   timestamptz,
     created_date  timestamptz NOT NULL DEFAULT now(),
     finished_date timestamptz,
     CONSTRAINT action_plan_finished_check CHECK ((status = 'active') = (finished_date IS NULL))
@@ -67,11 +69,13 @@ CREATE TABLE crm.action_plan_step (
     state     text    NOT NULL
         CONSTRAINT action_plan_step_state_check CHECK (state IN ('open', 'done', 'skipped', 'failed')),
     done_on   date,
+    -- Почему задачу не создать: для всех, кто видит план, и подробно — для администратора.
     error     text,
+    detail    text,
     PRIMARY KEY (plan_id, task, number),
     CONSTRAINT action_plan_step_done_check CHECK ((state IN ('done', 'skipped')) = (done_on IS NOT NULL)),
-    CONSTRAINT action_plan_step_record_check CHECK ((state = 'failed') = (record_id IS NULL)),
-    CONSTRAINT action_plan_step_error_check CHECK ((state = 'failed') = (error IS NOT NULL))
+    CONSTRAINT action_plan_step_record_check CHECK (CASE state WHEN 'failed' THEN record_id IS NULL WHEN 'skipped' THEN true ELSE record_id IS NOT NULL END),
+    CONSTRAINT action_plan_step_error_check CHECK ((state = 'failed') = (error IS NOT NULL) AND (detail IS NULL OR state = 'failed'))
 );
 
 COMMENT ON TABLE crm.action_plan_step IS 'Задачи, которые план уже создал или не смог создать.';
@@ -226,17 +230,21 @@ DECLARE
     v_first date;
     v_day   date;
     v_done  date;
+    v_series jsonb := (SELECT jsonb_object_agg(x.id, x.series) FROM crm.plan_tasks(p.tasks) x);
+    v_alone text[];
+    v_along text[];
 BEGIN
     FOR t IN SELECT * FROM crm.plan_tasks(p.tasks) x ORDER BY x.place LOOP
         IF t.repeat IS NOT NULL THEN
             SELECT s.* INTO v_last FROM crm.action_plan_step s
              WHERE s.plan_id = p.id AND s.task = t.id ORDER BY s.number DESC LIMIT 1;
             IF v_last.plan_id IS NOT NULL THEN
-                CONTINUE WHEN v_last.state = 'failed' OR v_last.number >= (t.repeat ->> 'count')::integer;
+                CONTINUE WHEN v_last.number >= (t.repeat ->> 'count')::integer;
                 IF t.repeat ->> 'unit' = 'completion' THEN
                     CONTINUE WHEN v_last.done_on IS NULL;
                     v_day := greatest(v_last.done_on + (t.repeat ->> 'every')::integer, v_today);
                 ELSE
+                    -- Невыполненная и неудавшаяся держат серию только до своего срока.
                     CONTINUE WHEN v_last.done_on IS NULL AND v_last.due_date >= v_today;
                     SELECT s.occurs_on INTO STRICT v_first FROM crm.action_plan_step s
                      WHERE s.plan_id = p.id AND s.task = t.id AND s.number = 1;
@@ -250,24 +258,29 @@ BEGIN
                 CONTINUE;
             END IF;
         END IF;
+        -- Предшественники завершены: из того же повторения — в нём, остальные — единожды.
+        v_alone := ARRAY(SELECT a FROM unnest(t.after) a WHERE v_series ->> a IS NULL);
+        v_along := ARRAY(SELECT a FROM unnest(t.after) a WHERE v_series ->> a IS NOT NULL);
+        CONTINUE WHEN EXISTS (
+            SELECT 1 FROM unnest(v_alone) a WHERE NOT EXISTS (
+                SELECT 1 FROM crm.action_plan_step b WHERE b.plan_id = p.id AND b.task = a AND b.number = 0 AND b.done_on IS NOT NULL));
         -- Повторения, в которых задача ещё не создана; у задачи вне повторения и у самой повторяющейся — одно, нулевое.
         FOR r IN
             SELECT s.number, s.due_date FROM crm.action_plan_step s
              WHERE t.series <> t.id AND s.plan_id = p.id AND s.task = t.series
+               AND NOT EXISTS (SELECT 1 FROM crm.action_plan_step o WHERE o.plan_id = p.id AND o.task = t.id AND o.number = s.number)
+               AND NOT EXISTS (
+                    SELECT 1 FROM unnest(v_along) a WHERE NOT EXISTS (
+                        SELECT 1 FROM crm.action_plan_step b
+                         WHERE b.plan_id = p.id AND b.task = a AND b.number = s.number AND b.done_on IS NOT NULL))
             UNION ALL
-            SELECT 0, p.start_date WHERE t.series IS NULL OR t.series = t.id
+            SELECT 0, p.start_date
+             WHERE (t.series IS NULL OR t.series = t.id)
+               AND NOT EXISTS (SELECT 1 FROM crm.action_plan_step o WHERE o.plan_id = p.id AND o.task = t.id)
              ORDER BY 1
         LOOP
-            CONTINUE WHEN EXISTS (SELECT 1 FROM crm.action_plan_step s
-                                   WHERE s.plan_id = p.id AND s.task = t.id AND s.number = r.number);
-            -- Все предшественники завершены: в своём повторении — своём, вне его — единожды.
-            SELECT max(s.done_on) INTO v_done
-              FROM unnest(t.after) a
-              JOIN crm.plan_tasks(p.tasks) b ON b.id = a
-              LEFT JOIN crm.action_plan_step s ON s.plan_id = p.id AND s.task = a
-                                              AND s.number = CASE WHEN b.series IS NULL THEN 0 ELSE r.number END
-            HAVING count(s.done_on) = cardinality(t.after);
-            CONTINUE WHEN NOT FOUND;
+            SELECT max(s.done_on) INTO v_done FROM crm.action_plan_step s
+             WHERE s.plan_id = p.id AND (s.task = ANY (v_alone) AND s.number = 0 OR s.task = ANY (v_along) AND s.number = r.number);
             v_day := crm.plan_day(CASE WHEN t.days_from = 'previous' THEN coalesce(v_done, r.due_date) ELSE r.due_date END,
                                   t.days, p.skip_weekends);
             IF t.repeat IS NOT NULL THEN
@@ -303,9 +316,10 @@ CREATE FUNCTION crm.settle_plan(p_plan uuid) RETURNS void
 LANGUAGE sql AS $$
     UPDATE crm.action_plan p
        SET status = CASE WHEN x.done THEN 'completed' ELSE 'active' END,
+           retry_after = NULL,
            finished_date = CASE WHEN x.done THEN coalesce(p.finished_date, now()) END,
            next_check = (SELECT min(s.due_date) + 1 FROM crm.action_plan_step s JOIN crm.plan_tasks(p.tasks) t ON t.id = s.task
-                          WHERE s.plan_id = p.id AND s.state = 'open' AND t.repeat ->> 'unit' <> 'completion'
+                          WHERE s.plan_id = p.id AND s.state IN ('open', 'failed') AND t.repeat ->> 'unit' <> 'completion'
                             AND s.number < coalesce((t.repeat ->> 'count')::integer, s.number + 1)
                             AND NOT EXISTS (SELECT 1 FROM crm.action_plan_step l
                                              WHERE l.plan_id = p.id AND l.task = s.task AND l.number > s.number))
