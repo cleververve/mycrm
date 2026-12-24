@@ -78,7 +78,7 @@ BEGIN
         SELECT DISTINCT 'dashboard ' || b.label || ': shows a test report'
           FROM crm.dashboard_item i JOIN crm.dashboard b ON b.id = i.dashboard_id JOIN demo.record d ON d.id = i.report_id::text
          WHERE NOT EXISTS (SELECT 1 FROM demo.record x WHERE x.id = b.id::text)
-        UNION ALL SELECT 'home page: shows a test report' FROM crm.home_page h
+        UNION ALL SELECT 'home page' || coalesce(' of ' || p.label, '') || ': shows a test report' FROM crm.home_page h LEFT JOIN crm.app p ON p.id = h.app_id
          WHERE EXISTS (SELECT 1 FROM demo.record d WHERE d.kind = 'report' AND strpos(h.page::text, d.id) > 0)
         UNION ALL SELECT 'report ' || t.label || ': changed since it was loaded' FROM crm.report t JOIN demo.record d ON d.id = t.id::text WHERE t.last_modified_date <> d.loaded
         UNION ALL SELECT 'dashboard ' || t.label || ': changed since it was loaded' FROM crm.dashboard t JOIN demo.record d ON d.id = t.id::text WHERE t.last_modified_date <> d.loaded

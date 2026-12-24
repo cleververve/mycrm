@@ -12,6 +12,7 @@ pub mod action_plans;
 pub mod activities;
 pub mod approval_processes;
 pub mod approvals;
+pub mod apps;
 pub mod attributes;
 pub mod auth;
 pub mod batch;
@@ -208,6 +209,10 @@ pub fn app(state: AppState) -> Router {
             "/api/dashboards/{id}",
             get(dashboards::get).put(dashboards::replace).delete(dashboards::delete),
         )
+        .route("/api/apps", get(apps::list).post(apps::create))
+        .route("/api/apps/setup", get(apps::setup))
+        .route("/api/apps/order", put(apps::reorder))
+        .route("/api/apps/{id}", get(apps::get).put(apps::replace).delete(apps::delete))
         .route("/api/home", get(home::get))
         .route("/api/home/setup", get(home::setup).put(home::replace).delete(home::delete))
         .route("/api/forecast", get(forecast::get))

@@ -149,6 +149,9 @@ description: Куда и как встраивать новую функцию m
   `components/PageLayout.tsx`. Оба общие с домашней страницей (MC-47, `docs/home-page.md`): своё у формы — в `LayoutPage.tsx` и
   `RecordPage.tsx`, у домашней — в `HomeSetup.tsx` и `HomePage.tsx`; слова интерфейса — `PageWords`. Менять общее — проверить обе.
   Сервер сам кладёт блок только на СОХРАНЁННУЮ форму; стандартную (`layout: null`) строит `standardPage`.
+- Новая страница или стандартный объект попадают в меню только через приложения (MC-52, `docs/apps.md`): страницу — в `PAGES`
+  (`server/src/apps.rs`) и `APP_PAGES` (`web/src/lib/apps.ts`), вкладку готовому приложению — миграцией (`crm.app.tabs`), если
+  администратор её не переставил сам; без этого — только «All items».
 - Новая таблица, которая упоминает поля (условия, место показа), — блокировать удаление поля:
   `CREATE OR REPLACE FUNCTION crm.field_blockers` в новой миграции, тело — копия ПОСЛЕДНЕЙ версии
   (`grep -n "FUNCTION crm.field_blockers" migrations/*.sql`, сейчас 0060) плюс своё условие через

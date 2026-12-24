@@ -1230,6 +1230,41 @@ export interface SavedLayout extends LayoutInput {
   last_modified_date: string;
 }
 
+/** Вкладка приложения (docs/apps.md): объект по имени или страница (`APP_PAGES` в `lib/apps.ts`). */
+export interface AppTab {
+  type: 'object' | 'page';
+  name: string;
+}
+
+/** Приложение глазами пользователя: только вкладки, которые ему открыты. */
+export interface AppInfo {
+  id: string;
+  label: string;
+  tabs: AppTab[];
+}
+
+/** Кому видно приложение: всем, выбранным ролям, только администраторам (им видно любое). */
+export type AppAudience = 'everyone' | 'roles' | 'admins';
+
+export interface AppInput {
+  label: string;
+  audience: AppAudience;
+  /** Id ролей, если приложение — для них; иначе пусто. */
+  roles: string[];
+  tabs: AppTab[];
+}
+
+/** Приложение для настройки. */
+export interface AppSetup extends AppInfo {
+  audience: AppAudience;
+  /** Удалённых ролей здесь нет. */
+  roles: { id: string; name: string }[];
+  /** Есть ли своя домашняя страница; нет — показывается общая. */
+  has_home: boolean;
+  last_modified_by: string | null;
+  last_modified_date: string;
+}
+
 /** График домашней страницы (docs/home-page.md): сохранённый отчёт и цель, если он — одно число. */
 export interface HomeChartInput {
   report_id: string;
@@ -1982,6 +2017,8 @@ const pageParams = (query: { offset: number; limit: number }) =>
 /** Сколько названий сервер отдаёт за один запрос. */
 const MAX_NAMES = 500;
 
+const ofApp = (app: string | null) => (app === null ? '' : `?app=${enc(app)}`);
+
 export const api = {
   me: (signal?: AbortSignal) => request<CurrentUser>('GET', '/me', undefined, signal),
 
@@ -2132,17 +2169,38 @@ export const api = {
 
   deleteDashboard: (id: string) => request<void>('DELETE', `/dashboards/${enc(id)}`),
 
-  /** Домашняя страница глазами пользователя; `null` — не настроена или ничего на ней ему не доступно. */
-  home: (signal?: AbortSignal) => request<{ page: HomeLayout | null }>('GET', '/home', undefined, signal).then((r) => r.page),
+  /** Приложения, которые пользователю видны, по порядку. */
+  apps: (signal?: AbortSignal) => request<{ apps: AppInfo[] }>('GET', '/apps', undefined, signal).then((r) => r.apps),
+
+  /** Все приложения с настройками. */
+  appsSetup: (signal?: AbortSignal) => request<{ apps: AppSetup[] }>('GET', '/apps/setup', undefined, signal).then((r) => r.apps),
+
+  app: (id: string, signal?: AbortSignal) => request<AppSetup>('GET', `/apps/${enc(id)}`, undefined, signal),
+
+  createApp: (body: AppInput) => request<AppSetup>('POST', '/apps', body),
+
+  replaceApp: (id: string, body: AppInput) => request<AppSetup>('PUT', `/apps/${enc(id)}`, body),
+
+  deleteApp: (id: string) => request<void>('DELETE', `/apps/${enc(id)}`),
+
+  /** Порядок приложений: Id всех. */
+  orderApps: (ids: string[]) => request<{ apps: AppSetup[] }>('PUT', '/apps/order', { ids }).then((r) => r.apps),
+
+  /**
+   * Домашняя страница приложения (`null` — общая) глазами пользователя. `page: null` — не настроена или ничего на ней ему
+   * не доступно; `common` — показана общая.
+   */
+  home: (app: string | null, signal?: AbortSignal) =>
+    request<{ page: HomeLayout | null; common: boolean }>('GET', `/home${ofApp(app)}`, undefined, signal),
 
   /** Домашняя страница для редактора; `null` — не настроена. */
-  homeSetup: (signal?: AbortSignal) =>
-    request<{ home: SavedHome | null }>('GET', '/home/setup', undefined, signal).then((r) => r.home),
+  homeSetup: (app: string | null, signal?: AbortSignal) =>
+    request<{ home: SavedHome | null }>('GET', `/home/setup${ofApp(app)}`, undefined, signal).then((r) => r.home),
 
-  replaceHome: (page: HomeLayout<HomeChartInput>) =>
-    request<{ home: SavedHome }>('PUT', '/home/setup', { page }).then((r) => r.home),
+  replaceHome: (app: string | null, page: HomeLayout<HomeChartInput>) =>
+    request<{ home: SavedHome }>('PUT', `/home/setup${ofApp(app)}`, { page }).then((r) => r.home),
 
-  deleteHome: () => request<void>('DELETE', '/home/setup'),
+  deleteHome: (app: string | null) => request<void>('DELETE', `/home/setup${ofApp(app)}`),
 
   /** Настроенная форма записи; `null` — форма стандартная (см. `standardPage` в `lib/page.ts`). */
   getLayout: (object: string, signal?: AbortSignal) =>

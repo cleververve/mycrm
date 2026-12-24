@@ -1,13 +1,12 @@
 import { createContext, useContext, useEffect, useState } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 
-import { api, ApiError, setUnauthorizedHandler, type CurrentUser, type ObjectInfo } from './api';
+import { api, ApiError, setUnauthorizedHandler, type AppInfo, type CurrentUser, type ObjectInfo } from './api';
 import { ErrorBanner } from './components/ErrorBanner';
 import { GlobalSearch } from './components/GlobalSearch';
-import { FORECAST_PATH } from './lib/forecast';
 import { useAsync } from './hooks';
-import { menuObjects } from './lib/access';
 import { APPROVALS_PATH, ApprovalsChanged } from './lib/approvals';
+import { ALL_ITEMS, appMenu, fullMenu, HOME_PATH, rememberApp, rememberedApp, type MenuItem } from './lib/apps';
 import { binObjects } from './lib/recycleBin';
 import { Login } from './pages/Login';
 
@@ -16,11 +15,15 @@ interface ObjectsContextValue {
   objects: ObjectInfo[];
   /** Пользователь, который вошёл в приложение. */
   me: CurrentUser | null;
-  /** Перечитать список, например после создания объекта. */
+  /** Открытое приложение (docs/apps.md); `null` — полный список. */
+  app: AppInfo | null;
+  /** Пункты его меню. */
+  menu: MenuItem[];
+  /** Перечитать объекты и приложения, например после создания объекта. */
   reload: () => void;
 }
 
-const ObjectsContext = createContext<ObjectsContextValue>({ objects: [], me: null, reload: () => {} });
+const ObjectsContext = createContext<ObjectsContextValue>({ objects: [], me: null, app: null, menu: [], reload: () => {} });
 
 export function useObjects(): ObjectsContextValue {
   return useContext(ObjectsContext);
@@ -73,8 +76,18 @@ export function App() {
 }
 
 function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }) {
-  const { data, error, loading, reload } = useAsync((signal) => api.listObjects(signal), []);
-  const objects = data ?? [];
+  const { data, error, loading, reload } = useAsync(async (signal) => {
+    const [objects, apps] = await Promise.all([api.listObjects(signal), api.apps(signal)]);
+    return { objects, apps };
+  }, []);
+  const objects = data?.objects ?? [];
+  const [chosen, setChosen] = useState(() => rememberedApp(me.id));
+  // Приложение, в котором пользователю нечего открыть, ему не предлагается.
+  const apps = (data?.apps ?? []).map((app) => ({ app, menu: appMenu(app, objects, me) })).filter(({ menu }) => menu.length > 0);
+  const full = fullMenu(objects, me);
+  // Выбранного уже нет — открывается первое.
+  const current = chosen === ALL_ITEMS ? undefined : (apps.find(({ app }) => app.id === chosen) ?? apps[0]);
+  const menu = current?.menu ?? full;
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const navigate = useNavigate();
   // Счётчик свежий на каждой странице и после возвращения в окно. По таймеру не спрашивается:
@@ -85,6 +98,12 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
     window.addEventListener('focus', recount);
     return () => window.removeEventListener('focus', recount);
   }, [recount]);
+
+  const openApp = (id: string) => {
+    rememberApp(me.id, id);
+    setChosen(id);
+    navigate((apps.find(({ app }) => app.id === id)?.menu ?? full)[0]?.path ?? HOME_PATH);
+  };
 
   const signOut = async () => {
     setSignOutError(null);
@@ -100,37 +119,36 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
   };
 
   return (
-    <ObjectsContext.Provider value={{ objects, me, reload }}>
+    <ObjectsContext.Provider value={{ objects, me, app: current?.app ?? null, menu, reload }}>
       <div className="shell">
         <nav className="sidebar" aria-label="Objects">
           <div className="brand">mycrm</div>
+          {apps.length > 0 && (
+            <select className="app-switch" aria-label="App" value={current?.app.id ?? ALL_ITEMS} onChange={(e) => openApp(e.target.value)}>
+              {apps.map(({ app }) => (
+                <option key={app.id} value={app.id}>
+                  {app.label}
+                </option>
+              ))}
+              <option value={ALL_ITEMS}>All items</option>
+            </select>
+          )}
           <ul>
-            <li>
-              <NavLink to="/" end>
-                Home
-              </NavLink>
-            </li>
-            {menuObjects(objects, me).map((o) => (
-              <li key={o.name}>
-                <NavLink to={`/o/${o.name}`}>{o.label}</NavLink>
-              </li>
-            ))}
+            {data &&
+              menu.map((item) => (
+                <li key={item.key}>
+                  <NavLink to={item.path} end={item.path === HOME_PATH}>
+                    {item.label}
+                  </NavLink>
+                </li>
+              ))}
           </ul>
           <div className="sidebar-footer">
             <NavLink to={APPROVALS_PATH}>
               My Approvals
               {waiting !== null && waiting > 0 && <span className="menu-count">{waiting}</span>}
             </NavLink>
-            {objects.some((o) => o.name === 'opportunity') && <NavLink to={FORECAST_PATH}>Forecast</NavLink>}
-            <NavLink to="/dashboards">Dashboards</NavLink>
-            <NavLink to="/reports">Reports</NavLink>
             {binObjects(objects).length > 0 && <NavLink to="/recycle-bin">Recycle Bin</NavLink>}
-            {me.manages_pricing && <NavLink to="/price-rules">Price Rules</NavLink>}
-            {me.manages_pricing && <NavLink to="/price-procedures">Price Procedures</NavLink>}
-            {me.is_admin && <NavLink to="/config-rules">Configuration Rules</NavLink>}
-            {me.is_admin && <NavLink to="/quote-templates">Document Templates</NavLink>}
-            {me.is_admin && <NavLink to="/billing-settings">Billing Settings</NavLink>}
-            {me.is_admin && <NavLink to="/setup">Object Manager</NavLink>}
             <div className="whoami">
               Signed in as {me.name}
               {me.is_admin && ' (administrator)'}

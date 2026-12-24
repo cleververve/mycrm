@@ -16,6 +16,8 @@ import { MAX_ITEMS, parseGoal } from './dashboards';
 import { pageSections, type PageWords } from './page';
 
 export const HOME_SETUP_PATH = '/home/setup';
+/** Настройка домашней страницы приложения; `null` — общей. */
+export const homeSetupPath = (app: string | null) => (app === null ? HOME_SETUP_PATH : `${HOME_SETUP_PATH}?app=${encodeURIComponent(app)}`);
 export const HOME_WORDS: PageWords = { page: 'page', lists: false };
 
 /** Цели показателей, как набраны, по id отчёта. */

@@ -24050,3 +24050,114 @@ async fn usage_terms_of_a_subscription_are_guarded(db: PgPool) {
     }
     assert_eq!(u.ok("root", "GET", &format!("records/subscription/{sub}"), None).await["status"], "Cancelled");
 }
+
+// Приложения (MC-52, docs/apps.md)
+
+fn tabs(names: &[&str]) -> Value {
+    let tab = |name: &&str| match name.strip_prefix('/') {
+        Some(page) => json!({ "type": "page", "name": page }),
+        None => json!({ "type": "object", "name": name }),
+    };
+    names.iter().map(tab).collect()
+}
+
+/// Имена приложений ответа.
+fn app_labels(answer: &Value) -> Vec<&str> {
+    answer["apps"].as_array().unwrap().iter().map(|a| a["label"].as_str().unwrap()).collect()
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn apps_are_shown_to_their_roles_with_the_tabs_open_to_the_user(db: PgPool) {
+    let u = Users::new(&db, &["root", "seller", "clerk"]).await;
+    // Готовые приложения целы: каждая вкладка что-то открывает.
+    let all = u.ok("root", "GET", "apps/setup", None).await;
+    assert_eq!(app_labels(&all), ["Sales", "Account Management", "Revenue", "Product Catalog", "Setup"]);
+    for app in all["apps"].as_array().unwrap() {
+        let body = json!({ "label": app["label"], "audience": app["audience"], "tabs": app["tabs"] });
+        let saved = u.ok("root", "PUT", &format!("apps/{}", app["id"].as_str().unwrap()), Some(body)).await;
+        assert_eq!((&saved["tabs"], &saved["last_modified_by"]), (&app["tabs"], &json!("root")));
+    }
+    assert_eq!(app_labels(&u.ok("root", "GET", "apps", None).await).len(), 5);
+    assert_eq!(app_labels(&u.ok("seller", "GET", "apps", None).await), ["Sales", "Account Management", "Revenue", "Product Catalog"]);
+
+    // Роль открывает приложение и основная, и дополнительная; вкладок без права читать нет.
+    let role = u.give_role("clerk", "Clerk", json!({ "lead": { "read": true } })).await;
+    let desk = json!({ "label": " Front desk ", "audience": "roles", "roles": [role], "tabs": tabs(&["/home", "lead", "account"]) });
+    let desk = u.ok("root", "POST", "apps", Some(desk)).await;
+    assert_eq!((&desk["label"], &desk["roles"]), (&json!("Front desk"), &json!([{ "id": role, "name": "Clerk" }])));
+    let id = desk["id"].as_str().unwrap();
+    let hers = u.ok("clerk", "GET", "apps", None).await;
+    assert_eq!(app_labels(&hers), ["Sales", "Front desk"], "an app without a record to open is left out");
+    assert_eq!(hers["apps"][1], json!({ "id": id, "label": "Front desk", "tabs": tabs(&["/home", "lead"]) }));
+    assert!(!app_labels(&u.ok("seller", "GET", "apps", None).await).contains(&"Front desk"));
+    u.ok("root", "PUT", &format!("users/{}/roles/{role}", u.ids["seller"]), None).await;
+    assert!(app_labels(&u.ok("seller", "GET", "apps", None).await).contains(&"Front desk"));
+
+    // Роли не стало — приложение не открылось всем.
+    let spare = u.create("root", "role", json!({ "name": "Spare" })).await;
+    let body = json!({ "label": "Spare desk", "audience": "roles", "roles": [spare], "tabs": tabs(&["lead"]) });
+    let spare_desk = u.ok("root", "POST", "apps", Some(body)).await["id"].as_str().unwrap().to_string();
+    u.ok("root", "DELETE", &format!("records/role/{spare}"), None).await;
+    assert_eq!(u.ok("root", "GET", &format!("apps/{spare_desk}"), None).await["roles"], json!([]));
+    assert!(!app_labels(&u.ok("clerk", "GET", "apps", None).await).contains(&"Spare desk"));
+    u.ok("root", "DELETE", &format!("apps/{spare_desk}"), None).await;
+
+    // Только администраторам; удаление объекта убирает вкладку, а правке не мешает.
+    gizmo(&u).await;
+    let hidden = json!({ "label": "Front desk", "audience": "admins", "tabs": tabs(&["gizmo", "/reports"]) });
+    u.ok("root", "PUT", &format!("apps/{id}"), Some(hidden)).await;
+    assert!(!app_labels(&u.ok("clerk", "GET", "apps", None).await).contains(&"Front desk"));
+    u.ok("root", "DELETE", "objects/gizmo", None).await;
+    assert_eq!(u.ok("root", "GET", &format!("apps/{id}"), None).await["tabs"], tabs(&["/reports"]));
+
+    // Порядок — всех сразу.
+    let ids: Vec<Value> = u.ok("root", "GET", "apps/setup", None).await["apps"].as_array().unwrap().iter().rev().map(|a| a["id"].clone()).collect();
+    let turned = u.ok("root", "PUT", "apps/order", Some(json!({ "ids": ids }))).await;
+    assert_eq!(app_labels(&turned)[0], "Front desk");
+    assert_eq!(app_labels(&u.ok("seller", "GET", "apps", None).await)[0], "Product Catalog");
+    u.refused("root", "PUT", "apps/order", Some(json!({ "ids": ids[1..] })), "apps_changed").await;
+    let twice: Vec<&Value> = ids[1..].iter().chain([&ids[1]]).collect();
+    u.refused("root", "PUT", "apps/order", Some(json!({ "ids": twice })), "apps_changed").await;
+    u.ok("root", "DELETE", &format!("apps/{id}"), None).await;
+    u.refused("root", "DELETE", &format!("apps/{id}"), None, "not_found").await;
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_wrong_app_is_refused(db: PgPool) {
+    let u = Users::new(&db, &["root", "seller"]).await;
+    let role = u.role_of("seller").await;
+    let good = json!({ "label": "Mine", "audience": "everyone", "tabs": tabs(&["lead"]) });
+    let id = u.ok("root", "POST", "apps", Some(good.clone())).await["id"].as_str().unwrap().to_string();
+    let one = format!("apps/{id}");
+    for (method, path, body) in [
+        ("GET", "apps/setup", None), ("GET", one.as_str(), None), ("POST", "apps", Some(good.clone())), ("PUT", one.as_str(), Some(good.clone())),
+        ("DELETE", one.as_str(), None), ("PUT", "apps/order", Some(json!({ "ids": [] }))), ("GET", "home/setup", None),
+    ] {
+        u.refused("seller", method, path, body, "forbidden").await;
+    }
+    let many: Value = json!(vec![json!({ "type": "object", "name": "lead" }); 41]);
+    for (change, code, field) in [
+        (json!({ "label": " " }), "validation_failed", "label"),
+        (json!({ "label": "x".repeat(81) }), "validation_failed", "label"),
+        (json!({ "label": "mine" }), "duplicate_value", "label"),
+        (json!({ "tabs": [] }), "validation_failed", "tabs"),
+        (json!({ "tabs": many }), "validation_failed", "tabs"),
+        (json!({ "tabs": tabs(&["lead", "lead"]) }), "validation_failed", "tabs"),
+        (json!({ "tabs": tabs(&["nothing"]) }), "validation_failed", "tabs"),
+        (json!({ "tabs": tabs(&["/lead"]) }), "validation_failed", "tabs"),
+        (json!({ "audience": "roles", "roles": ["nobody"] }), "validation_failed", "roles"),
+        (json!({ "audience": "roles" }), "validation_failed", "roles"),
+        (json!({ "audience": "admins", "roles": [role] }), "validation_failed", "roles"),
+    ] {
+        let mut body = json!({ "label": "Other", "audience": "everyone", "tabs": tabs(&["lead"]) });
+        body.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        assert_eq!(u.refused("root", "POST", "apps", Some(body), code).await, field, "{change}");
+    }
+    u.refused("root", "PUT", "apps/nothing", Some(good), "not_found").await;
+    // Сервер и клиент знают одни и те же страницы.
+    let client = include_str!("../../web/src/lib/apps.ts");
+    let pages: Vec<String> = client.split("{ name: '").skip(1).map(|p| format!("/{}", p.split('\'').next().unwrap())).collect();
+    assert_eq!(pages.len(), 12);
+    let names: Vec<&str> = pages.iter().map(String::as_str).collect();
+    u.ok("root", "POST", "apps", Some(json!({ "label": "Pages", "audience": "everyone", "tabs": tabs(&names) }))).await;
+}

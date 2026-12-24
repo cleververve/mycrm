@@ -7,6 +7,8 @@ import '@cleververve/datagrid/style.css';
 import './styles.css';
 
 import { AdminOnly, App, PricingOnly } from './App';
+import { AppPage } from './pages/AppPage';
+import { Apps } from './pages/Apps';
 import { ActionPlanTemplatePage } from './pages/ActionPlanTemplatePage';
 import { ApprovalProcessPage } from './pages/ApprovalProcessPage';
 import { Approvals } from './pages/Approvals';
@@ -84,6 +86,8 @@ const router = createBrowserRouter(
         <Route path="setup" element={<Setup />} />
         <Route path="sales-plans" element={<SalesPlansPage />} />
         <Route path="home/setup" element={<HomeSetup />} />
+        <Route path="apps" element={<Apps />} />
+        <Route path="apps/:id" element={<AppPage />} />
         <Route path="config-rules" element={<ConfigRules />} />
         <Route path="billing-settings" element={<BillingSettingsPage />} />
         <Route path="quote-templates" element={<QuoteTemplates />} />

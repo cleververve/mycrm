@@ -7,7 +7,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
 import { sharingLabel } from '../lib/access';
 import { SALES_PLANS_PATH } from '../lib/forecast';
-import { HOME_SETUP_PATH } from '../lib/home';
+import { APPS_PATH } from '../lib/apps';
 import { suggestApiName } from '../lib/fields';
 import { objectNameKind } from '../lib/setup';
 
@@ -102,9 +102,9 @@ export function Setup() {
       </section>
 
       <section className="card">
-        <h2>Home page</h2>
+        <h2>Apps and home pages</h2>
         <p className="hint">
-          <Link to={HOME_SETUP_PATH}>Set up the home page</Link>: charts of shared reports everyone starts with.
+          <Link to={APPS_PATH}>Apps</Link> group the tabs of the menu by the kind of work and have home pages with charts of shared reports.
         </p>
       </section>
 
@@ -119,7 +119,8 @@ export function Setup() {
       <section className="card">
         <h2>New object</h2>
         <p className="hint">
-          Only administrators see a new object until a <Link to="/o/role">role</Link> is given access to it.
+          Only administrators see a new object until a <Link to="/o/role">role</Link> is given access to it. To have it on the menu of an app, add a
+          tab in <Link to={APPS_PATH}>Apps</Link>; “All items” shows it anyway.
         </p>
         <ErrorBanner error={error} />
         <form onSubmit={create} className="fields">

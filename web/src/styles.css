@@ -108,6 +108,44 @@ code {
   font-weight: 700;
 }
 
+/* Переключатель приложений. */
+.app-switch {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+}
+
+.app-roles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0 0 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.app-page table.app-tabs {
+  width: auto;
+  margin-bottom: 12px;
+}
+
+.app-page #app-add {
+  max-width: 340px;
+}
+
+.app-roles button {
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: inherit;
+}
+
 .sidebar ul {
   flex: 1;
   margin: 0;
@@ -2509,7 +2547,7 @@ fieldset.events > label {
   margin-top: 16px;
 }
 
-:is(.quote-lines, .price-rule, .report-page, .dashboard-page, .layout-editor, .quote-template, .billing-settings, .sales-plans) .leave-question {
+:is(.quote-lines, .price-rule, .report-page, .dashboard-page, .layout-editor, .quote-template, .billing-settings, .sales-plans, .app-page) .leave-question {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -2549,7 +2587,7 @@ fieldset.events > label {
 }
 
 /* Карточки внутри — с теми же промежутками, что у страницы. */
-:is(:is(.price-rule, .quote-template) > .plain-fieldset, .account-subscriptions > form) {
+:is(:is(.price-rule, .quote-template, .app-page) > .plain-fieldset, .account-subscriptions > form) {
   display: flex;
   flex-direction: column;
   gap: 14px;

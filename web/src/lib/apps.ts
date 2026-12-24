@@ -1,0 +1,92 @@
+// Приложения (MC-52, docs/apps.md): из чего собрано меню. Без React.
+
+import type { AppInfo, AppTab, CurrentUser, ObjectInfo } from '../api';
+import { menuObjects } from './access';
+import { FORECAST_PATH, SALES_PLANS_PATH } from './forecast';
+
+export const APPS_PATH = '/apps';
+export const HOME_PATH = '/';
+
+/** Пункт меню. */
+export interface MenuItem {
+  key: string;
+  label: string;
+  path: string;
+}
+
+interface AppPage {
+  name: string;
+  label: string;
+  path: string;
+  open: (me: CurrentUser | null, objects: ObjectInfo[]) => boolean;
+}
+
+const everyone = () => true;
+const admin = (me: CurrentUser | null) => me?.is_admin === true;
+const pricing = (me: CurrentUser | null) => me?.manages_pricing === true;
+
+/** Страницы, которые бывают вкладками: те же имена знает сервер (`server/src/apps.rs`). Порядок — как в полном списке. */
+export const APP_PAGES: AppPage[] = [
+  { name: 'home', label: 'Home', path: HOME_PATH, open: everyone },
+  { name: 'forecast', label: 'Forecast', path: FORECAST_PATH, open: (_, objects) => objects.some((o) => o.name === 'opportunity') },
+  { name: 'dashboards', label: 'Dashboards', path: '/dashboards', open: everyone },
+  { name: 'reports', label: 'Reports', path: '/reports', open: everyone },
+  { name: 'price_rules', label: 'Price Rules', path: '/price-rules', open: pricing },
+  { name: 'price_procedures', label: 'Price Procedures', path: '/price-procedures', open: pricing },
+  { name: 'config_rules', label: 'Configuration Rules', path: '/config-rules', open: admin },
+  { name: 'quote_templates', label: 'Document Templates', path: '/quote-templates', open: admin },
+  { name: 'billing_settings', label: 'Billing Settings', path: '/billing-settings', open: admin },
+  { name: 'sales_plans', label: 'Sales Plans', path: SALES_PLANS_PATH, open: admin },
+  { name: 'object_manager', label: 'Object Manager', path: '/setup', open: admin },
+  { name: 'apps', label: 'Apps', path: APPS_PATH, open: admin },
+];
+
+export const tabKey = (tab: AppTab) => `${tab.type}:${tab.name}`;
+
+/** Пункты меню приложения: то, что пользователю открыто. */
+export function appMenu(app: AppInfo, objects: ObjectInfo[], me: CurrentUser | null): MenuItem[] {
+  const shown = menuObjects(objects, me);
+  return app.tabs.flatMap((tab) => {
+    if (tab.type === 'object') {
+      const object = shown.find((o) => o.name === tab.name);
+      return object ? [{ key: tabKey(tab), label: object.label, path: `/o/${object.name}` }] : [];
+    }
+    const page = APP_PAGES.find((p) => p.name === tab.name);
+    return page?.open(me, objects) ? [{ key: tabKey(tab), label: page.label, path: page.path }] : [];
+  });
+}
+
+/** Полный список: Home, все объекты, остальные страницы. */
+export function fullMenu(objects: ObjectInfo[], me: CurrentUser | null): MenuItem[] {
+  const [home, ...pages] = APP_PAGES;
+  const tab = (name: string): AppTab => ({ type: 'page', name });
+  const tabs: AppTab[] = [
+    tab(home!.name),
+    ...menuObjects(objects, me).map((o): AppTab => ({ type: 'object', name: o.name })),
+    ...pages.map((p) => tab(p.name)),
+  ];
+  return appMenu({ id: '', label: '', tabs }, objects, me);
+}
+
+/** Выбор полного списка вместо приложения. */
+export const ALL_ITEMS = 'all';
+
+const storageKey = (user: string) => `mycrm.app.${user}`;
+
+/** Что выбрали последним: в этой вкладке браузера, а в новой — где угодно. Хранилище бывает закрыто. */
+export function rememberedApp(user: string): string | null {
+  try {
+    return sessionStorage.getItem(storageKey(user)) ?? localStorage.getItem(storageKey(user));
+  } catch {
+    return null;
+  }
+}
+
+export function rememberApp(user: string, id: string): void {
+  try {
+    sessionStorage.setItem(storageKey(user), id);
+    localStorage.setItem(storageKey(user), id);
+  } catch {
+    // Не запомнится — откроется первое приложение.
+  }
+}

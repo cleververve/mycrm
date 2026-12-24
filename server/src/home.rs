@@ -1,14 +1,15 @@
 //! Домашняя страница (MC-47, `docs/home-page.md`): шаблон, секции и вкладки, как у формы записи ([`crate::layouts`]), но в
 //! секциях вместо полей — графики сохранённых отчётов ([`crate::reports`]).
 //!
-//! Страница одна на всех, настраивает её администратор; пока её нет, приложение открывается списком первого объекта.
+//! Страница своя у каждого приложения ([`crate::apps`]) и общая для тех, у которых её нет; настраивает администратор. Нет
+//! никакой — приложение открывается первой своей вкладкой.
 //! График считает клиент как отчёт, от имени смотрящего. Показываются только общие отчёты и только те, что смотрящему
 //! доступны: остальное, как и закрытые поля на форме записи, ему не показывается вовсе.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,7 +20,15 @@ use crate::auth::CurrentUser;
 use crate::dashboards::{MAX_ITEMS, parse_goal};
 use crate::error::{ApiError, ApiJson};
 use crate::layouts::{check_default_tab, check_tab_set, invalid, section_label, tab_label, template_regions};
-use crate::{AppState, begin_as, reports};
+use crate::{AppState, apps, begin_as, reports};
+
+/// Чья страница: Id приложения; без него — общая.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Whose {
+    #[serde(default)]
+    app: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,9 +204,9 @@ impl PageCheck {
     }
 }
 
-async fn stored(conn: &mut PgConnection) -> Result<Option<Page>, ApiError> {
+async fn stored(conn: &mut PgConnection, app: Option<&str>) -> Result<Option<Page>, ApiError> {
     let page: Option<sqlx::types::Json<Page>> =
-        sqlx::query_scalar("SELECT page FROM crm.home_page").fetch_optional(conn).await?;
+        sqlx::query_scalar("SELECT page FROM crm.home_page WHERE app_id::text IS NOT DISTINCT FROM $1").bind(app).fetch_optional(conn).await?;
     Ok(page.map(|page| page.0))
 }
 
@@ -223,9 +232,9 @@ async fn with_reports(conn: &mut PgConnection, user: &CurrentUser, page: &mut Pa
 
 /// Графики — только общих отчётов: личный отчёт администратора другим не показать. Отчёт, который уже стоит на странице
 /// и перестал быть общим, сохранению не мешает: иначе не изменить и остального.
-async fn check_reports(conn: &mut PgConnection, user: &CurrentUser, page: &mut Page) -> Result<(), ApiError> {
+async fn check_reports(conn: &mut PgConnection, user: &CurrentUser, app: Option<&str>, page: &mut Page) -> Result<(), ApiError> {
     let mut standing = HashSet::new();
-    if let Some(mut before) = stored(&mut *conn).await? {
+    if let Some(mut before) = stored(&mut *conn, app).await? {
         standing.extend(before.charts().map(|chart| chart.report_id.clone()));
     }
     let access = Access::load(&mut *conn, user).await?;
@@ -244,31 +253,52 @@ async fn check_reports(conn: &mut PgConnection, user: &CurrentUser, page: &mut P
     Ok(())
 }
 
-/// `GET /api/home` — страница глазами пользователя; `null` — не настроена или ничего на ней ему не доступно.
-pub async fn get(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+/// Страница глазами пользователя; `None` — не настроена или ничего на ней ему не доступно.
+async fn shown(conn: &mut PgConnection, user: &CurrentUser, app: Option<&str>) -> Result<Option<Page>, ApiError> {
+    let Some(mut page) = stored(&mut *conn, app).await? else { return Ok(None) };
+    with_reports(conn, user, &mut page).await?;
+    page.retain(|chart| chart.report.as_ref().is_some_and(|report| report["shared"] == true && report["available"] == true));
+    Ok(page.prune().then_some(page))
+}
+
+/// `GET /api/home?app=<Id>` — страница приложения, а нет её — общая (`common`); `page: null` — показать нечего.
+pub async fn get(State(state): State<AppState>, user: CurrentUser, Query(whose): Query<Whose>) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let mut page = stored(&mut tx).await?;
-    if let Some(page) = &mut page {
-        with_reports(&mut tx, &user, page).await?;
-        page.retain(|chart| {
-            chart.report.as_ref().is_some_and(|report| report["shared"] == true && report["available"] == true)
-        });
-    }
+    // Чужое приложение — всё равно что никакое.
+    let sql = format!("SELECT a.id::text FROM crm.app a WHERE a.id::text = $3 AND {}", apps::VISIBLE);
+    let app: Option<String> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(&user.id).bind(user.is_admin).bind(&whose.app).fetch_optional(&mut *tx).await?;
+    let own = match &app {
+        Some(app) => shown(&mut tx, &user, Some(app)).await?,
+        None => None,
+    };
+    let common = own.is_none();
+    let page = match own {
+        None => shown(&mut tx, &user, None).await?,
+        own => own,
+    };
     tx.commit().await?;
-    let shown = page.and_then(|mut page| page.prune().then_some(page));
-    Ok(Json(json!({ "page": shown })))
+    Ok(Json(json!({ "page": page, "common": common })))
+}
+
+/// Настраивают страницу приложения, которое есть. Держит его, чтобы не удалили.
+async fn require_app(conn: &mut PgConnection, app: Option<&str>) -> Result<(), ApiError> {
+    let Some(id) = app else { return Ok(()) };
+    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM crm.app WHERE id::text = $1 FOR KEY SHARE").bind(id).fetch_optional(conn).await?;
+    found.map(|_| ()).ok_or_else(|| ApiError::not_found(format!("app \"{id}\" not found")))
 }
 
 /// Страница для редактора: со всеми графиками, и с теми, которые никому не видны.
-async fn find(conn: &mut PgConnection, user: &CurrentUser) -> Result<Value, ApiError> {
-    let Some(mut page) = stored(&mut *conn).await? else { return Ok(json!({ "home": null })) };
+async fn find(conn: &mut PgConnection, user: &CurrentUser, app: Option<&str>) -> Result<Value, ApiError> {
+    let Some(mut page) = stored(&mut *conn, app).await? else { return Ok(json!({ "home": null })) };
     with_reports(&mut *conn, user, &mut page).await?;
     let mut home: Value = sqlx::query_scalar(
         "SELECT jsonb_build_object(
                     'last_modified_date', h.last_modified_date,
                     'last_modified_by', (SELECT u.name FROM crm.app_user u WHERE u.id = h.last_modified_by_id))
-           FROM crm.home_page h",
+           FROM crm.home_page h WHERE h.app_id::text IS NOT DISTINCT FROM $1",
     )
+    .bind(app)
     .fetch_one(conn)
     .await?;
     home["page"] = json!(page);
@@ -276,10 +306,11 @@ async fn find(conn: &mut PgConnection, user: &CurrentUser) -> Result<Value, ApiE
 }
 
 /// `GET /api/home/setup` — страница, какой её настроил администратор; `null` — не настроена.
-pub async fn setup(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+pub async fn setup(State(state): State<AppState>, user: CurrentUser, Query(whose): Query<Whose>) -> Result<Json<Value>, ApiError> {
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let home = find(&mut tx, &user).await?;
+    require_app(&mut tx, whose.app.as_deref()).await?;
+    let home = find(&mut tx, &user, whose.app.as_deref()).await?;
     tx.commit().await?;
     Ok(Json(home))
 }
@@ -288,31 +319,36 @@ pub async fn setup(State(state): State<AppState>, user: CurrentUser) -> Result<J
 pub async fn replace(
     State(state): State<AppState>,
     user: CurrentUser,
+    Query(whose): Query<Whose>,
     ApiJson(HomeBody { mut page }): ApiJson<HomeBody>,
 ) -> Result<Json<Value>, ApiError> {
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
+    let app = whose.app.as_deref();
+    require_app(&mut tx, app).await?;
     PageCheck::default().page(&mut page)?;
-    check_reports(&mut tx, &user, &mut page).await?;
+    check_reports(&mut tx, &user, app, &mut page).await?;
     sqlx::query(
-        "INSERT INTO crm.home_page (page, last_modified_by_id) VALUES ($1, $2)
-         ON CONFLICT (id) DO UPDATE
+        "INSERT INTO crm.home_page (page, last_modified_by_id, app_id) VALUES ($1, $2, $3::uuid)
+         ON CONFLICT (app_id) DO UPDATE
             SET page = excluded.page, last_modified_by_id = excluded.last_modified_by_id, last_modified_date = now()",
     )
     .bind(sqlx::types::Json(&page))
     .bind(&user.id)
+    .bind(app)
     .execute(&mut *tx)
     .await?;
-    let home = find(&mut tx, &user).await?;
+    let home = find(&mut tx, &user, app).await?;
     tx.commit().await?;
     Ok(Json(home))
 }
 
 /// `DELETE /api/home/setup` — домашней страницы снова нет.
-pub async fn delete(State(state): State<AppState>, user: CurrentUser) -> Result<StatusCode, ApiError> {
+pub async fn delete(State(state): State<AppState>, user: CurrentUser, Query(whose): Query<Whose>) -> Result<StatusCode, ApiError> {
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
-    sqlx::query("DELETE FROM crm.home_page").execute(&mut *tx).await?;
+    require_app(&mut tx, whose.app.as_deref()).await?;
+    sqlx::query("DELETE FROM crm.home_page WHERE app_id::text IS NOT DISTINCT FROM $1").bind(&whose.app).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

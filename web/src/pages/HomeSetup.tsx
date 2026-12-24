@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 
-import { api, ApiError, type Report, type SavedHome } from '../api';
+import { api, ApiError, type AppSetup, type Report, type SavedHome } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { PageEditor, type PageItem } from '../components/PageEditor';
 import { useAsync } from '../hooks';
+import { APPS_PATH } from '../lib/apps';
 import { parseGoal } from '../lib/dashboards';
 import {
   EMPTY_HOME,
@@ -19,18 +20,28 @@ import {
 } from '../lib/home';
 import { REPORTS_PATH } from '../lib/reports';
 
-/** Настройка домашней страницы (маршрут `/home/setup`): тот же редактор, что у формы записи, в секциях — графики. */
+/** Настройка домашней страницы — общей или приложения (маршрут `/home/setup?app=Id`): тот же редактор, что у формы записи, в секциях — графики. */
 export function HomeSetup() {
+  const [params] = useSearchParams();
+  const id = params.get('app');
   const { data, error } = useAsync(async (signal) => {
-    const [saved, reports] = await Promise.all([api.homeSetup(signal), api.reports(signal)]);
-    return { saved, reports };
-  }, []);
+    const [saved, reports, app] = await Promise.all([api.homeSetup(id, signal), api.reports(signal), id === null ? null : api.app(id, signal)]);
+    return { id, saved, reports, app };
+  }, [id]);
   if (error) return <ErrorBanner error={error} />;
-  if (!data) return <p className="empty">Loading…</p>;
-  return <HomeEditor saved={data.saved} reports={data.reports} />;
+  if (!data || data.id !== id) return <p className="empty">Loading…</p>;
+  return <HomeEditor key={id} app={data.app} saved={data.saved} reports={data.reports} />;
 }
 
-function HomeEditor({ saved: loaded, reports }: { saved: SavedHome | null; reports: Report[] }) {
+interface Props {
+  /** Чья страница; `null` — общая. */
+  app: AppSetup | null;
+  saved: SavedHome | null;
+  reports: Report[];
+}
+
+function HomeEditor({ app, saved: loaded, reports }: Props) {
+  const id = app?.id ?? null;
   const [saved, setSaved] = useState(loaded);
   const savedGoals = homeGoals(saved?.page ?? null);
   const [goals, setGoals] = useState<Goals>(savedGoals);
@@ -52,24 +63,28 @@ function HomeEditor({ saved: loaded, reports }: { saved: SavedHome | null; repor
 
   return (
     <PageEditor
-      crumb={{ to: '/setup', label: 'Object Manager' }}
-      title="Home page"
+      crumb={app ? { to: `${APPS_PATH}/${app.id}`, label: app.label } : { to: APPS_PATH, label: 'Apps' }}
+      title={app ? `Home page of ${app.label}` : 'Common home page'}
       words={{ ...HOME_WORDS, item: 'chart' }}
       texts={{
         customized: 'Customized page',
-        standard: 'There is no home page yet: the application opens with the first object of the menu.',
+        standard: app
+          ? 'This app has no home page of its own yet: it shows the common one.'
+          : 'There is no common home page yet: without it an app opens with its first tab with records.',
         intro:
-          'Everyone starts here. A chart is a shared report, calculated with the rights of the person who looks at it. Charts a person has no access to are left out for them, and so are sections and tabs left without charts. Whoever has nothing to see here starts with the first object of the menu.',
+          (app ? 'What people see on the Home tab of this app. ' : 'What people see on the Home tab of every app without a page of its own. ') +
+          'A chart is a shared report, calculated with the rights of the person who looks at it. Charts a person has no access to are left out for them, and so are sections and tabs left without charts. ' +
+          (app ? 'Whoever has nothing to see here gets the common page.' : 'Whoever has nothing to see here starts with the first tab with records.'),
         reset: 'Remove the page',
         resetConfirm: 'Remove',
-        resetQuestion: 'Remove the home page? The application will open with the first object of the menu again.',
+        resetQuestion: app ? 'Remove this page? The app will show the common home page again.' : 'Remove the common home page?',
         resetDone: 'The home page is removed.',
       }}
       base={saved ? editorPage(saved.page) : EMPTY_HOME}
       saved={saved}
       items={items}
       onSave={async (page) => {
-        const next = await api.replaceHome(homeInput(page, goals)).catch((e: unknown) => {
+        const next = await api.replaceHome(id, homeInput(page, goals)).catch((e: unknown) => {
           // Сервер называет отчёт по id, а на экране — имена.
           throw e instanceof ApiError && e.field ? new Error(`${labelOf(e.field)}: ${e.message}`) : e;
         });
@@ -78,7 +93,7 @@ function HomeEditor({ saved: loaded, reports }: { saved: SavedHome | null; repor
         return editorPage(next.page);
       }}
       onReset={async () => {
-        await api.deleteHome();
+        await api.deleteHome(id);
         setSaved(null);
         setGoals({});
         return EMPTY_HOME;

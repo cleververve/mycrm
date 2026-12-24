@@ -531,6 +531,18 @@ async fn migration_0076_keeps_what_was_sold_before(db: PgPool) {
     assert_eq!(rights, [(true, false, false, false); 2]);
 }
 
+/// 0078 на базе с домашней страницей: она становится общей, вторая общая невозможна.
+#[sqlx::test(migrations = false)]
+async fn migration_0078_keeps_the_home_page(db: PgPool) {
+    migrate(&db, 1..=77).await;
+    run(&db, r#"INSERT INTO crm.home_page (page, last_modified_by_id) SELECT '{"template": "one_column", "regions": {}}', crm.system_user_id()"#).await;
+    migrate(&db, 78..=78).await;
+    let common: Vec<bool> = sqlx::query_scalar("SELECT app_id IS NULL AND page ->> 'template' = 'one_column' FROM crm.home_page").fetch_all(&db).await.unwrap();
+    assert_eq!(common, [true]);
+    let second = sqlx::query("INSERT INTO crm.home_page (page) SELECT page FROM crm.home_page").execute(&db).await.unwrap_err();
+    assert_eq!(second.as_database_error().unwrap().constraint(), Some("home_page_app_key"));
+}
+
 /// 0077 на базе с проданным: у прежних подписок использования нет, условия видит роль, которая видит цены.
 #[sqlx::test(migrations = false)]
 async fn migration_0077_keeps_what_was_sold_before(db: PgPool) {

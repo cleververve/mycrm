@@ -642,7 +642,7 @@ async fn the_home_page_shows_each_viewer_the_charts_open_to_them(db: PgPool) {
     let chart = |report: &str| json!({ "report_id": report });
     let shown = |answer: &Value| answer["page"]["regions"]["main"].clone();
 
-    assert_eq!(u.ok("dana", "GET", "home", None).await, json!({ "page": null }), "nothing is set up yet");
+    assert_eq!(u.ok("dana", "GET", "home", None).await, json!({ "page": null, "common": true }), "nothing is set up yet");
     assert_eq!(u.ok("root", "GET", "home/setup", None).await, json!({ "home": null }));
 
     let main = json!([
@@ -669,7 +669,7 @@ async fn the_home_page_shows_each_viewer_the_charts_open_to_them(db: PgPool) {
     assert_eq!(shown(&hers)[0]["tabs"][0]["blocks"][0]["charts"][0]["report"]["label"], "Kinds");
     assert!(!hers.to_string().contains("Money") && !hers.to_string().contains("9007199254740993"), "{hers}");
     // Eve не читает и объекта: страницы для неё нет.
-    assert_eq!(u.ok("eve", "GET", "home", None).await, json!({ "page": null }));
+    assert_eq!(u.ok("eve", "GET", "home", None).await, json!({ "page": null, "common": true }));
 
     // Настраивает администратор, и только из общих отчётов.
     for (method, body) in [("GET", None), ("PUT", home(json!([section("x", json!([]))]))), ("DELETE", None)] {
@@ -682,7 +682,7 @@ async fn the_home_page_shows_each_viewer_the_charts_open_to_them(db: PgPool) {
 
     // Отчёт стал личным: не виден никому, владельцу тоже, но правке страницы не мешает.
     u.ok("root", "PUT", &format!("reports/{open}"), save("Kinds of mine", false, &by_kind)).await;
-    assert_eq!(u.ok("dana", "GET", "home", None).await, json!({ "page": null }));
+    assert_eq!(u.ok("dana", "GET", "home", None).await, json!({ "page": null, "common": true }));
     assert!(!u.ok("root", "GET", "home", None).await.to_string().contains("of mine"));
     let kept = home(json!([section("Rest", json!([chart(&open), chart(&money)]))]));
     let saved = u.ok("root", "PUT", "home/setup", kept).await["home"].clone();
@@ -693,7 +693,58 @@ async fn the_home_page_shows_each_viewer_the_charts_open_to_them(db: PgPool) {
     let left = u.ok("root", "GET", "home/setup", None).await["home"].clone();
     assert_eq!(shown(&left)[0]["charts"].as_array().unwrap().len(), 1);
     u.ok("root", "DELETE", "home/setup", None).await;
-    assert_eq!(u.ok("root", "GET", "home", None).await, json!({ "page": null }));
+    assert_eq!(u.ok("root", "GET", "home", None).await, json!({ "page": null, "common": true }));
+}
+
+/// Своя страница приложения — вместо общей; показать на своей нечего или её нет — общая.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_app_has_its_own_home_page_or_shows_the_common_one(db: PgPool) {
+    let u = Crm::new(&db, &["root", "dana"]).await;
+    gizmo(&u).await;
+    u.role("dana", json!({ "gizmo": { "read": true } }), json!({ "gizmo": { "kind": "read" } })).await;
+    let by_kind = report(json!({ "field": "kind" }), count());
+    let price = json!({ "object": "gizmo", "chart": "number", "measure": { "function": "sum", "field": "price" } });
+    let mut ids = Vec::new();
+    for (label, definition) in [("Kinds", &by_kind), ("Again", &by_kind), ("Money", &price)] {
+        ids.push(u.ok("root", "POST", "reports", Some(json!({ "label": label, "shared": true, "definition": definition }))).await["id"].clone());
+    }
+    let page = |n: usize| home(json!([section(&format!("Page {n}"), json!([{ "report_id": ids[n] }]))]));
+    let mut apps = Vec::new();
+    for (label, audience) in [("Desk", "everyone"), ("Back office", "admins")] {
+        let body = json!({ "label": label, "audience": audience, "tabs": [{ "type": "object", "name": "gizmo" }] });
+        apps.push(u.ok("root", "POST", "apps", Some(body)).await["id"].as_str().unwrap().to_string());
+    }
+    let (desk, office) = (format!("?app={}", apps[0]), format!("?app={}", apps[1]));
+    let seen = async |who: &str, whose: &str| {
+        let answer = u.ok(who, "GET", &format!("home{whose}"), None).await;
+        (answer["page"]["regions"]["main"][0]["label"].as_str().unwrap_or("nothing").to_string(), answer["common"] == true)
+    };
+    let common = |label: &str| (label.to_string(), true);
+    let own = |label: &str| (label.to_string(), false);
+
+    u.ok("root", "PUT", &format!("home/setup{desk}"), page(1)).await;
+    assert_eq!((seen("dana", &desk).await, seen("dana", "").await), (own("Page 1"), common("nothing")));
+    u.ok("root", "PUT", "home/setup", page(0)).await;
+    u.ok("root", "PUT", &format!("home/setup{office}"), page(1)).await;
+    assert_eq!((seen("dana", &desk).await, seen("dana", "").await), (own("Page 1"), common("Page 0")));
+    assert_eq!(seen("root", &office).await, own("Page 1"));
+    assert_eq!(seen("dana", &office).await, common("Page 0"), "the app is not hers");
+    assert_eq!(seen("dana", "?app=nothing").await, common("Page 0"));
+    // Замена меняет только свою; на ней Dana не видит ничего — остаётся общая.
+    u.ok("root", "PUT", &format!("home/setup{desk}"), page(2)).await;
+    assert_eq!((seen("root", &desk).await, seen("dana", &desk).await), (own("Page 2"), common("Page 0")));
+    assert_eq!(u.ok("root", "GET", &format!("apps/{}", apps[0]), None).await["has_home"], true);
+    u.ok("root", "DELETE", &format!("home/setup{desk}"), None).await;
+    assert_eq!(u.ok("root", "GET", &format!("home/setup{desk}"), None).await, json!({ "home": null }));
+    assert_eq!((seen("root", &desk).await, seen("root", &office).await), (common("Page 0"), own("Page 1")));
+    // С приложением уходит его страница, общая остаётся.
+    u.ok("root", "DELETE", &format!("apps/{}", apps[1]), None).await;
+    assert_eq!(seen("root", &office).await, common("Page 0"));
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.home_page").fetch_one(&db).await.unwrap();
+    assert_eq!(left, 1);
+    for method in ["GET", "PUT", "DELETE"] {
+        assert_eq!(u.refused("root", method, &format!("home/setup{office}"), (method == "PUT").then(|| page(0).unwrap())).await.0, "not_found");
+    }
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
