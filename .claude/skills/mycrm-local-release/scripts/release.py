@@ -3,6 +3,9 @@
 
   release.py check  [ветка]   собрать и запустить новую сборку на копии рабочей базы; CRM и main не меняются
   release.py deploy [ветка]   то же, затем перемотка main, сборка, копия базы, перезапуск, сверка числа строк
+  release.py backup           копия рабочей базы в папку ежедневных (--daily) и во второе место (--also)
+  release.py restore <файл>   проба: копия развёрнута рядом, сверена с рабочей базой и убрана
+  release.py restore <файл> --swap   CRM переходит на базу из копии; прежняя остаётся рядом под другим именем
 
 Без ветки — нынешний main (только перезапуск). На GitHub скрипт ничего не отправляет. Разрешение пользователя на слияние
 и перезапуск должно быть получено до deploy: скрипт не спрашивает.
@@ -24,6 +27,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -39,6 +43,7 @@ SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # Во сколько раз дольше --wait ждать живой процесс: рабочая база медленнее пробной, а прежняя сборка может ждать, пока
 # PostgreSQL бросит оборванную миграцию.
 PATIENCE = 10
+DAILY = 'mycrm-daily'
 
 
 class Refused(Exception):
@@ -169,6 +174,7 @@ class Release:
         self.db = self.new = self.title = self.pid = self.pidfd = self.backup = None
         self.kept_versions = None  # миграции базы, с которыми работала прежняя сборка
         self.started = False  # начались ли изменения
+        self.swapped = False  # рабочее имя — у базы из копии
         self.down = False  # CRM остановлена выкаткой — этой или прерванной
 
     # --- Условия ---------------------------------------------------------------
@@ -176,7 +182,8 @@ class Release:
     def lock(self):
         self.lock_file = open(self.state / 'release.lock', 'w')
         try:
-            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Ежедневная копия дождётся конца выкатки, остальное — отказ.
+            fcntl.flock(self.lock_file, fcntl.LOCK_EX | (0 if self.args.command == 'backup' else fcntl.LOCK_NB))
         except BlockingIOError:
             raise Refused('выкатку уже ведёт другой процесс (release.lock)')
 
@@ -232,7 +239,8 @@ class Release:
 
     @staticmethod
     def chosen(env):
-        return {k: v for k, v in env.items() if k in ('DATABASE_URL', 'PATH', 'HOME', 'LANG', 'TZ') or k.startswith(('CRM_', 'RUST_'))}
+        # Миграции разрешает сама выкатка (`allowed`): сервер, запущенный этим окружением руками, базу не меняет.
+        return {k: v for k, v in env.items() if k in ('DATABASE_URL', 'PATH', 'HOME', 'LANG', 'TZ') or k != 'CRM_MIGRATE' and k.startswith(('CRM_', 'RUST_'))}
 
     def database(self, env):
         if 'DATABASE_URL' not in env:
@@ -243,7 +251,23 @@ class Release:
             raise Refused(f'сервер работает с {db.url.hostname}:{db.url.port}, а это не контейнер {self.args.container}')
         return db
 
+    def allowed(self, **more):
+        """Окружение сборки, которой можно применить свои миграции."""
+        return {**self.env, 'CRM_MIGRATE': 'true', **more}
+
     # --- Сборка и проба --------------------------------------------------------
+
+    def check_client(self, tree, sha):
+        """Клиент ветки собирается: иначе ошибку увидел бы пользователь — Vite отдаёт main сразу после перемотки."""
+        if not git(self.repo, 'diff', '--name-only', self.main, sha, '--', 'web'):
+            return
+        web = tree / 'web'
+        if not (web / 'node_modules').is_dir():
+            raise Refused(f'{web}: зависимости клиента не установлены (npm ci)')
+        run('npm', 'ci', '--dry-run', '--no-audit', '--no-fund', cwd=web, what='package-lock.json клиента')
+        with tempfile.TemporaryDirectory(dir=self.state, prefix='release-web-') as out:
+            run('nice', '-n', '10', 'npm', 'run', 'build', '--', '--outDir', out, '--emptyOutDir', cwd=web, what='сборка клиента')
+        say('Клиент собирается')
 
     def build(self, tree):
         env = {**os.environ, 'CARGO_BUILD_JOBS': str(self.args.jobs)}
@@ -281,7 +305,7 @@ class Release:
                 s.bind(('127.0.0.1', 0))
                 free = s.getsockname()[1]
             log = self.state / 'release-trial.log'
-            env = {**self.env, 'DATABASE_URL': copy.url.geturl(), 'CRM_BIND': f'127.0.0.1:{free}'}
+            env = self.allowed(DATABASE_URL=copy.url.geturl(), CRM_BIND=f'127.0.0.1:{free}')
             with open(log, 'w') as out:
                 process = subprocess.Popen([binary], cwd=self.server, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, preexec_fn=with_parent)
             if not answers(free, process, self.args.wait):
@@ -324,9 +348,9 @@ class Release:
         if (head := self.main_tree()) != main:
             raise Refused(f'main тем временем сдвинулся: {main[:7]} → {head[:7]}')
 
-    def make_backup(self, versions):
+    def make_backup(self, versions, folder=None, name='mycrm-backup'):
         stamp = datetime.datetime.now().strftime('%Y-%m-%d-%H%M%S')
-        path = Path(self.args.backups).expanduser() / f'mycrm-backup-{stamp}-v{max(versions, default=0):04}.dump'
+        path = (folder or Path(self.args.backups).expanduser()) / f'{name}-{stamp}-v{max(versions, default=0):04}.dump'
         partial = path.with_name(path.name + '.partial')
         # Своё имя копия получает целой: оборванную под именем .dump приняли бы за годную. O_EXCL и link не
         # перезаписывают ничего, в том числе чужого.
@@ -349,7 +373,7 @@ class Release:
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
         try:
             with open(self.log, 'ab') as out:
-                self.new, self.title = subprocess.Popen([binary], cwd=self.server, env=self.env, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                self.new, self.title = subprocess.Popen([binary], cwd=self.server, env=self.allowed(), stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                                                         start_new_session=True, preexec_fn=plain_signals), title
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -373,14 +397,7 @@ class Release:
         self.make_backup(versions)
         say(f'Копия базы: {self.backup}')
         before = self.db.counts()
-        if (other := listener(self.args.port)) is not None:
-            raise Refused(f'порт {self.args.port} занял другой процесс: pid {other}')
-        self.start(self.binary, 'новая сборка')
-        if not answers(self.args.port, self.new, self.args.wait * PATIENCE):
-            raise Refused('новый сервер не ответил; конец журнала:\n' + '\n'.join(self.log.read_text(errors='replace').splitlines()[-8:]))
-        self.down = False
-        self.kept_env.unlink(missing_ok=True)
-        self.kept.unlink(missing_ok=True)
+        self.launch('новая сборка')
         diff, versions = changes(before, self.db.counts()), self.db.versions()
         say(f'CRM запущена: pid {self.new.pid}, миграции базы — до {max(versions, default=0):04}. Число строк:')
         show(diff)
@@ -390,6 +407,132 @@ class Release:
             raise Refused(f'строк стало меньше, чем на пробе: {", ".join(sorted(unexpected))}; копия — {self.backup}')
         if versions != expected_versions:
             raise Refused(f'миграции базы не те, что после пробы: {sorted(set(versions) ^ set(expected_versions))}')
+
+    def launch(self, title):
+        if (other := listener(self.args.port)) is not None:
+            raise Refused(f'порт {self.args.port} занял другой процесс: pid {other}')
+        self.start(self.binary, title)
+        if not answers(self.args.port, self.new, self.args.wait * PATIENCE):
+            raise Refused('новый сервер не ответил; конец журнала:\n' + '\n'.join(self.log.read_text(errors='replace').splitlines()[-8:]))
+        self.down = False
+        self.kept_env.unlink(missing_ok=True)
+        self.kept.unlink(missing_ok=True)
+
+    # --- Ежедневная копия --------------------------------------------------------
+
+    def daily(self):
+        """Работает и при остановленной CRM: о базе спрашивает сам контейнер."""
+        box = self.args.container
+        port = run('docker', 'port', box, '5432').splitlines()[0].rsplit(':', 1)[1]
+        user, name = (run('docker', 'exec', box, 'printenv', key) for key in ('POSTGRES_USER', 'POSTGRES_DB'))
+        self.db = Database(box, f'postgres://{user}@127.0.0.1:{port}/{name}')
+        folder = Path(self.args.daily).expanduser()
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.make_backup(self.db.versions(), folder, DAILY)
+        self.prune(folder)
+        say(f'Копия базы: {self.backup}')
+        self.started = True  # копия уже есть: дальше может подвести только второе место
+        if not self.args.also:
+            return say('Второе место не задано (--also): копия лежит только на этом компьютере')
+        place = Path(self.args.also).expanduser()
+        if not place.is_dir():  # отключённый диск: создать папку значило бы писать на свой же
+            raise Refused(f'второго места нет: {place}')
+        second, partial = place / self.backup.name, place / (self.backup.name + '.partial')
+        try:
+            fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with open(self.backup, 'rb') as source, open(fd, 'wb') as out:
+                shutil.copyfileobj(source, out)
+                out.flush()
+                os.fsync(out.fileno())
+            if digest(partial) != digest(self.backup):
+                raise Refused(f'копия во втором месте не совпала: {place}')
+            os.rename(partial, second)
+        finally:
+            partial.unlink(missing_ok=True)
+        self.prune(place)
+        say(f'И во втором месте: {second}')
+
+    def prune(self, folder):
+        """Старше последних --keep убираются только ежедневные копии: снятые выкаткой и чужие файлы не трогаются."""
+        mine = sorted(p for p in folder.iterdir() if re.fullmatch(DAILY + r'-\d{4}-\d\d-\d\d-\d{6}-v\d{4,}\.dump', p.name))
+        for old in mine[:-self.args.keep]:
+            old.unlink()
+
+    # --- Восстановление ----------------------------------------------------------
+
+    def restore(self):
+        source = Path(self.args.branch).expanduser().resolve()
+        if not source.is_file():
+            raise Refused(f'нет файла копии: {source}')
+        self.pid, self.env = self.running()
+        self.db = self.database(self.env)
+        if self.args.swap and self.pid and digest(self.binary) != digest(f'/proc/{self.pid}/exe'):
+            raise Refused('в основном дереве собран не тот сервер, что работает: сначала release.py deploy')
+        stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        fresh, before = f'{self.db.name}_restore_{stamp}', f'{self.db.name}_before_{stamp}'
+        self.db.psql(f'CREATE DATABASE "{fresh}"', 'postgres')
+        try:
+            with open(source, 'rb') as f:
+                run('docker', 'exec', '-i', self.args.container, 'pg_restore', '--exit-on-error', '-U', self.db.user, '-d', fresh, stdin=f, what='pg_restore')
+            copy = Database(self.args.container, self.db.url._replace(path='/' + fresh).geturl())
+            versions = copy.versions()
+            say(f'Копия {source.name}: миграции до {max(versions, default=0):04}. Число строк сейчас → в копии:')
+            try:
+                show(changes(self.db.counts(), copy.counts()))
+            except Refused as e:  # возвращаются к копии и тогда, когда рабочая база испорчена
+                say(f'  рабочую базу не прочитать: {e}')
+            self.try_on(copy)
+            if self.args.swap:
+                self.swap(fresh, before)
+        finally:
+            if not self.swapped:
+                self.db.psql(f'DROP DATABASE IF EXISTS "{fresh}" WITH (FORCE)', 'postgres')
+        if not self.args.swap:
+            return say('Копия годится: сервер на ней работает. Рабочая база не менялась. Перейти на копию — повторить с --swap')
+        say(f'CRM работает на базе из копии, pid {self.new.pid}. Прежняя база цела: {before} в том же контейнере')
+
+    def try_on(self, copy):
+        """Нынешняя сборка на развёрнутой копии: недостающие миграции ставит здесь же, до остановки CRM."""
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            free = s.getsockname()[1]
+        log = self.state / 'release-trial.log'
+        with open(log, 'w') as out:
+            process = subprocess.Popen([self.binary], cwd=self.server, env=self.allowed(DATABASE_URL=copy.url.geturl(), CRM_BIND=f'127.0.0.1:{free}'),
+                                       stdin=subprocess.DEVNULL, stdout=out, stderr=out, preexec_fn=with_parent)
+        try:
+            if not answers(free, process, self.args.wait * PATIENCE):
+                raise Refused(f'на этой копии сервер не запустился; конец {log}:\n' + '\n'.join(log.read_text().splitlines()[-8:]))
+        finally:
+            process.kill()
+            process.wait()
+
+    def swap(self, fresh, before):
+        name = self.db.name
+        try:
+            versions = self.db.versions()
+        except Refused:  # рабочая база испорчена
+            versions = None
+        self.started = True
+        self.stop(versions)
+        # Одной транзакцией: база с рабочим именем есть всегда. Прежняя остаётся целой — отдельная её копия не нужна.
+        rename = 'ALTER DATABASE "{}" RENAME TO "{}"; ALTER DATABASE "{}" RENAME TO "{}"'
+        # Сигнал посреди обмена ждёт: иначе не узнать, чья база теперь рабочая.
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        try:
+            self.db.psql(rename.format(name, before, fresh, name), 'postgres')
+            self.swapped = True
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        try:
+            self.launch('сервер на базе из копии')
+        except BaseException:
+            if self.new and self.new.poll() is None:
+                self.new.kill()
+                self.new.wait()
+            self.db.psql(rename.format(name, fresh, before, name), 'postgres')
+            self.swapped = False
+            raise
 
     def recover(self):
         """CRM лежит: оставить работать ту сборку, которая подходит базе. Прежняя на базе с новой миграцией не запустится."""
@@ -430,12 +573,17 @@ class Release:
     def client(self):
         """Зависимости клиента: отметка переживает сбой, и следующий запуск установит их, хотя main уже сдвинут."""
         if self.npm_due.exists():
-            run('npm', 'install', '--no-audit', '--no-fund', cwd=self.repo / 'web', what='npm install')
+            # Не `npm ci`: он стирает node_modules, из которых прямо сейчас работает клиент. Файлы main не меняются.
+            run('npm', 'install', '--no-save', '--no-audit', '--no-fund', cwd=self.repo / 'web', what='npm install')
             self.npm_due.unlink()
             say('Зависимости клиента обновлены')
 
     def go(self):
         self.lock()
+        if self.args.command == 'backup':
+            return self.daily()
+        if self.args.command == 'restore':
+            return self.restore()
         tree, sha = self.branch_tree()
         self.pid, self.env = self.running()
         self.db = self.database(self.env)
@@ -443,6 +591,7 @@ class Release:
         built = self.build(tree)
         if git(tree, 'rev-parse', 'HEAD') != sha or git(tree, 'status', '--porcelain'):
             raise Refused(f'{tree} изменили во время сборки: собрано не то, что выкатывается')
+        self.check_client(tree, sha)
         if sha == self.main and self.pid and digest(built) == digest(f'/proc/{self.pid}/exe'):
             if self.args.command == 'deploy':
                 self.started = True
@@ -477,9 +626,13 @@ class Parser(argparse.ArgumentParser):
 
 def main():
     p = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('command', choices=['check', 'deploy'], help='check — только проба на копии; deploy — выкатить')
-    p.add_argument('branch', nargs='?', help='ветка со своим worktree; без неё — нынешний main')
+    p.add_argument('command', choices=['check', 'deploy', 'backup', 'restore'], help='check — только проба на копии; deploy — выкатить; backup — ежедневная копия; restore — вернуть базу из копии')
+    p.add_argument('branch', nargs='?', help='ветка со своим worktree; без неё — нынешний main; для restore — файл копии')
     p.add_argument('--allow-loss', action='store_true', help='миграция вправе убавить строки (по умолчанию — отказ)')
+    p.add_argument('--swap', action='store_true', help='restore: перевести CRM на базу из копии (по умолчанию — только проба)')
+    p.add_argument('--daily', default='~/.local/state/mycrm/backups', help='backup: папка ежедневных копий')
+    p.add_argument('--also', help='backup: второе место, например папка на другом диске')
+    p.add_argument('--keep', type=int, default=30, help='backup: сколько ежедневных копий хранить в каждом месте (30)')
     p.add_argument('--jobs', type=int, default=4, help='сколько ядер отдать cargo (4)')
     p.add_argument('--wait', type=int, default=30, help='сколько секунд ждать остановки и запуска сервера (30)')
     p.add_argument('--repo', default='/home/serhii/Projects/mycrm', help='основное дерево, из которого работает CRM')
@@ -488,7 +641,12 @@ def main():
     p.add_argument('--web-port', type=int, default=5173, help='порт клиента (Vite)')
     p.add_argument('--state', default='~/.local/state/mycrm', help='папка журналов и блокировки')
     p.add_argument('--backups', default='~', help='папка копий базы')
-    release = Release(p.parse_args())
+    args = p.parse_args()
+    if args.command == 'restore' and not args.branch:
+        p.error('restore: не назван файл копии')
+    if args.keep < 1:
+        p.error('--keep: хотя бы одна копия')
+    release = Release(args)
 
     def interrupted(number, _):
         raise Interrupted(f'прервано сигналом {signal.Signals(number).name}')

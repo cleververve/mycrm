@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
 import { api, ApiError, type ListFilter, type RecordData } from '../api';
 import { useDebounced } from '../hooks';
@@ -24,6 +24,42 @@ interface Props {
   filter?: ListFilter;
 }
 
+/** Сколько места списку нужно, пока он не упёрся в край окна; то же число — в `.lookup-list`. */
+const LIST_HEIGHT = 260;
+
+/**
+ * Ставит список к полю поверх всей страницы: карточка с прокруткой его бы обрезала. В панели фильтров
+ * таблицы он раздвигает панель сам (styles.css), а браузер без `popover` показывает его по-старому.
+ */
+function useListPlace(input: RefObject<HTMLInputElement | null>, list: RefObject<HTMLUListElement | null>, open: boolean) {
+  useLayoutEffect(() => {
+    const popup = list.current;
+    if (!open || !popup?.showPopover || popup.closest('.dg-panel')) return;
+    popup.popover = 'manual';
+    popup.showPopover();
+    let frame = 0;
+    let last = '';
+    // Каждый кадр: сдвинуть поле может не только прокрутка, но и всё, что появилось или исчезло выше него.
+    const place = () => {
+      frame = requestAnimationFrame(place);
+      const field = input.current?.getBoundingClientRect();
+      const now = field && [field.left, field.top, field.width, field.height, window.innerHeight].join();
+      if (!field || !now || now === last) return;
+      last = now;
+      const below = window.innerHeight - field.bottom - 8;
+      const above = field.top - 8;
+      const up = below < LIST_HEIGHT && above > below;
+      popup.style.left = `${field.left}px`;
+      popup.style.width = `${field.width}px`;
+      popup.style.maxHeight = `${Math.min(LIST_HEIGHT, Math.max(up ? above : below, 60))}px`;
+      popup.style.top = up ? 'auto' : `${field.bottom + 2}px`;
+      popup.style.bottom = up ? `${window.innerHeight - field.top + 2}px` : 'auto';
+    };
+    place();
+    return () => cancelAnimationFrame(frame);
+  }, [input, list, open]);
+}
+
 /** Выбор записи для lookup-поля: поиск по названию с выпадающим списком. */
 export function LookupInput({ id, object, value, displayName, invalid, onChange, label, describedBy, exclude, filter }: Props) {
   const [query, setQuery] = useState('');
@@ -36,7 +72,11 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   const [active, setActive] = useState(0);
   const [failed, setFailed] = useState<string | null>(null);
   const debounced = useDebounced(query, 200);
+  /** Из поля ушли, набрав текст и не выбрав записи: в форму он не попал, и об этом надо сказать. */
+  const [unchosen, setUnchosen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+  useListPlace(inputRef, listRef, open);
   const limit = fetchLimit(exclude);
   // Условия сравниваются по содержанию: объект у родителя новый на каждый рендер.
   const conditions = JSON.stringify(filter);
@@ -46,6 +86,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   if (queryObject !== object) {
     setQueryObject(object);
     setQuery('');
+    setUnchosen(false);
     setActive(0);
     setFailed(null);
   }
@@ -108,8 +149,11 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   const choose = (record: RecordData) => {
     onChange(record.id, record.name);
     setOpen(false);
+    setUnchosen(false);
     setQuery('');
   };
+  const typed = query.trim() !== '';
+  const complaint = unchosen && label === undefined ? `${id}-unchosen` : undefined;
 
   return (
     <div className="lookup">
@@ -119,20 +163,26 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
         type="text"
         role="combobox"
         aria-label={label}
-        aria-describedby={describedBy}
+        aria-describedby={[describedBy, complaint].filter(Boolean).join(' ') || undefined}
         aria-expanded={open}
         aria-controls={`${id}-list`}
         aria-autocomplete="list"
-        aria-invalid={invalid}
+        aria-invalid={invalid || unchosen}
+        // По этой отметке форма не даёт сохранить набранное, но не выбранное (`stoppedByLookup`).
+        data-unchosen={typed || undefined}
         autoComplete="off"
         placeholder="Search…"
         value={query}
         onChange={(e) => {
           setQuery(e.target.value);
+          setUnchosen(false);
           setOpen(true);
         }}
         onFocus={() => setOpen(true)}
-        onBlur={() => setOpen(false)}
+        onBlur={() => {
+          setOpen(false);
+          setUnchosen(typed);
+        }}
         onKeyDown={(e) => {
           if (e.key === 'ArrowDown') {
             e.preventDefault();
@@ -156,7 +206,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
         }}
       />
       {open && (
-        <ul className="lookup-list" id={`${id}-list`} role="listbox">
+        <ul ref={listRef} className="lookup-list" id={`${id}-list`} role="listbox">
           {failed && <li className="lookup-empty">{failed}</li>}
           {!failed && !fresh && <li className="lookup-empty">Searching…</li>}
           {!failed && fresh && shown.length === 0 && <li className="lookup-empty">{emptyText(results, limit)}</li>}
@@ -178,6 +228,11 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
               </li>
             ))}
         </ul>
+      )}
+      {complaint && (
+        <div className="field-error" id={complaint}>
+          Choose a record from the list, or clear this field
+        </div>
       )}
     </div>
   );

@@ -22,7 +22,9 @@ The password is asked on the terminal, or read from the first line of stdin.";
 ///   CRM_BIND           — адрес сервера, по умолчанию 127.0.0.1:8080;
 ///   CRM_COOKIE_SECURE  — `false` разрешает cookie сессии по обычному HTTP
 ///                        (для разработки); по умолчанию cookie только для HTTPS;
-///   CRM_FONTS          — каталог своих шрифтов для документов, в дополнение к встроенным.
+///   CRM_FONTS          — каталог своих шрифтов для документов, в дополнение к встроенным;
+///   CRM_MIGRATE        — `true` разрешает применить к базе новые миграции; без него сборка,
+///                        которой они нужны, отказывается работать с базой.
 fn main() -> ExitCode {
     // Печать документа — свой процесс: ни базы, ни настроек ему не нужно.
     if env::args().nth(1).as_deref() == Some(print::COMMAND) {
@@ -31,10 +33,20 @@ fn main() -> ExitCode {
     start()
 }
 
-#[tokio::main]
-async fn start() -> ExitCode {
+/// Стек рабочих потоков: скрипту триггера движок отводит свою долю, а вложенные триггеры
+/// (глубина 10) идут друг в друге. С обычными 2 МиБ переполнение роняло весь сервер.
+const STACK: usize = 8 << 20;
+
+fn start() -> ExitCode {
     tracing_subscriber::fmt::init();
-    match run().await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(STACK).build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -58,7 +70,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let database_url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
     let db = PgPoolOptions::new().max_connections(10).connect_with(without_jit(database_url.parse()?)).await?;
-    MIGRATOR.run(&db).await?;
+    migrate(&db).await?;
 
     match args[..] {
         ["create-user", username] => create_user(&db, username, username, false).await,
@@ -70,6 +82,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ["revoke-admin", username] => set_admin(&db, username, false).await,
         _ => serve(db).await,
     }
+}
+
+/// Новые миграции применяет только выкатка (`CRM_MIGRATE=true`): сборка из ветки, запущенная с базой по ошибке, и
+/// команда вроде `set-password` рабочую базу не переделывают.
+async fn migrate(db: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    let allowed = match env::var("CRM_MIGRATE").as_deref() {
+        Err(_) | Ok("false") => false,
+        Ok("true") => true,
+        Ok(other) => return Err(format!("CRM_MIGRATE must be true or false, not \"{other}\"").into()),
+    };
+    if !allowed {
+        let started: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL").fetch_one(db).await?;
+        let applied: Vec<i64> = if started {
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations").fetch_all(db).await?
+        } else {
+            Vec::new()
+        };
+        let pending: Vec<String> =
+            MIGRATOR.iter().filter(|m| !applied.contains(&m.version)).map(|m| format!("{:04}", m.version)).collect();
+        if let (Some(first), Some(last)) = (pending.first(), pending.last()) {
+            let which = if first == last { first.clone() } else { format!("{first} to {last}") };
+            return Err(format!(
+                "the database needs {} new migration(s), {which}: back it up and start with CRM_MIGRATE=true to apply them",
+                pending.len()
+            )
+            .into());
+        }
+    }
+    // Без новых миграций — только сверка: те же ли применены.
+    Ok(MIGRATOR.run(db).await?)
 }
 
 /// JIT PostgreSQL выключен: запросы сервера короткие, но у многих оценка цены выше его

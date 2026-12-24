@@ -48,13 +48,17 @@ pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
     .await?;
     let mut done = 0;
     for (account, zone) in accounts {
-        let mut result = prepare(db, &account, &zone).await;
+        let attempt = || {
+            let (db, account, zone) = (db.clone(), account.clone(), zone.clone());
+            crate::action_plans::guarded(async move { prepare(&db, &account, &zone).await })
+        };
+        let mut result = attempt().await;
         // Черновик в этот миг правили или удаляли.
         for _ in 0..3 {
             if !matches!(&result, Err(error) if error.code == "conflict") {
                 break;
             }
-            result = prepare(db, &account, &zone).await;
+            result = attempt().await;
         }
         match result {
             Ok(()) => done += 1,

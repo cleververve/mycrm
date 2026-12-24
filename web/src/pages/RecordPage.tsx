@@ -22,6 +22,7 @@ import { RecordSharing } from '../components/RecordSharing';
 import { RelatedList } from '../components/RelatedLists';
 import { RoleAssignments } from '../components/RoleAssignments';
 import { RolePermissions } from '../components/RolePermissions';
+import { LeaveGuard } from '../components/LeaveGuard';
 import { Timeline } from '../components/Timeline';
 import { SubscriptionChanges } from '../components/SubscriptionChanges';
 import { AccountUsage, SubscriptionUsage } from '../components/Usage';
@@ -64,6 +65,7 @@ import {
   type ShownContent,
   type ShownTabs,
 } from '../lib/page';
+import { attentionText, showFailure, stoppedByLookup } from '../lib/formFocus';
 import { listKey } from '../lib/relatedLists';
 import { mainRoleOf } from '../lib/roles';
 import { formErrors, withoutFieldError } from '../lib/rules';
@@ -198,6 +200,19 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const [activityVersion, setActivityVersion] = useState(0);
   /** В строках заказа есть несохранённое: Edit и Delete его бы потеряли. */
   const [linesDirty, setLinesDirty] = useState(false);
+  /** То же — в форме активности. */
+  const [activityDirty, setActivityDirty] = useState(false);
+  const unsaved = linesDirty || activityDirty;
+  const changed = editing && Object.keys(buildPayload(describe, values, initial)).length > 0;
+  /** Уход после сохранения и по Cancel не переспрашивает. */
+  const leaving = useRef(false);
+  const root = useRef<HTMLDivElement>(null);
+  const form = useRef<HTMLFormElement>(null);
+  /** Сколько раз не удалось сохранить: после отрисовки фокус уходит к ошибке. */
+  const [failures, setFailures] = useState(0);
+  useEffect(() => {
+    if (failures > 0) showFailure(form.current, root.current);
+  }, [failures]);
   // Вкладки, которые уже открывали на этой странице записи: их панели остаются
   // смонтированными (скрытыми), и списки на них не грузятся заново при каждом
   // переключении. Другая запись — новый `RecordView` (ключ) и пустой набор.
@@ -271,6 +286,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
 
   const cancel = () => {
     if (record === null) {
+      leaving.current = true;
       navigate(`/o/${object}`);
       return;
     }
@@ -280,12 +296,14 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
+    if (stoppedByLookup(form.current)) return;
     const invalid = validateValues(describe, values);
     if (invalid) {
       // Ошибка поля, которого сейчас не видно, покажется над формой: без названия поля её не понять.
       const label = describe.fields.find((f) => f.name === invalid.field)?.label ?? invalid.field;
       const message = shownNames.has(invalid.field) ? invalid.message : `${label}: ${invalid.message}`;
       setError(new ApiError(400, 'invalid_value', message, invalid.field));
+      setFailures((n) => n + 1);
       return;
     }
     setSaving(true);
@@ -313,18 +331,21 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
         const notice = changedOwner
           ? `${saved.name} was saved. It now belongs to another user and is no longer visible to you.`
           : `${saved.name} was saved. It is no longer available to you.`;
+        leaving.current = true;
         navigate(`/o/${object}`, { state: { notice } });
         return;
       }
-      const savedNames = await api.names(lookupIds(describe.fields, [saved]));
       if (record) {
-        onSaved(saved, savedNames);
+        // Запись уже сохранена: без названий связанных записей видны их id, а правка всё равно закончена.
+        onSaved(saved, await api.names(lookupIds(describe.fields, [saved])).catch(() => names));
         setEditing(false);
       } else {
+        leaving.current = true;
         navigate(`/o/${object}/${saved.id}`, { replace: true });
       }
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
+      setFailures((n) => n + 1);
     } finally {
       setSaving(false);
     }
@@ -468,6 +489,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
           record={record}
           applied={timelineFilter}
           onApplied={setTimelineFilter}
+          onDirty={setActivityDirty}
           onChanged={
             object === ORDER_OBJECT
               ? () => {
@@ -505,7 +527,8 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   );
 
   return (
-    <div className="page">
+    <div className="page" ref={root}>
+      {changed && <LeaveGuard leaving={leaving} />}
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/o/${object}`}>
@@ -532,7 +555,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
             ) : (
               <>
                 {canEdit && (
-                  <button type="button" className="primary" disabled={linesDirty} onClick={startEdit}>
+                  <button type="button" className="primary" disabled={unsaved} onClick={startEdit}>
                     Edit
                   </button>
                 )}
@@ -580,7 +603,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 {canDelete && (
                   <button
                     type="button"
-                    disabled={linesDirty}
+                    disabled={unsaved}
                     onClick={() => {
                       setConfirmingDelete(true);
                       // Кнопка Sharing на время подтверждения уходит, и закрытой панели
@@ -600,7 +623,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
       <ErrorBanner error={shownErrors.banner} />
 
       {editing ? (
-        <form className="record-form" onSubmit={save} noValidate>
+        <form ref={form} className="record-form" onSubmit={save} noValidate>
           {sectionFields.size === 0 ? (
             <p className="empty">The form of this object has no fields to fill in.</p>
           ) : (
@@ -613,6 +636,11 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
             <button type="button" disabled={saving} onClick={cancel}>
               Cancel
             </button>
+            {shownErrors.byField.size > 0 && (
+              <span className="attention" role="alert">
+                {attentionText(shownErrors.byField.size)}
+              </span>
+            )}
           </div>
         </form>
       ) : (

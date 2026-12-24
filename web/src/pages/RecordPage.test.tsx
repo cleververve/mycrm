@@ -5,7 +5,7 @@
 // И обзора «Shared records»: только администратору, на карточке пользователя в просмотре (MC-18).
 // И уведомления о сохранённой записи, которая пользователю больше не доступна (MC-18).
 // Сервер подменён на уровне модуля `../api`.
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -182,6 +182,146 @@ describe('RecordPage: choices of a dependent picklist', () => {
     expect(choices('City')).toEqual(['kyiv', 'lviv']);
     fireEvent.change(screen.getByLabelText('Country'), { target: { value: 'pl' } });
     expect(choices('City')).toEqual(['krakow']);
+  });
+});
+
+describe('RecordPage: what is typed is not lost', () => {
+  const change = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  const question = () => screen.queryByRole('alertdialog', { name: 'Unsaved changes' });
+  /** Закрытие вкладки переспрашивает? */
+  const warns = () => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+
+  async function open(path: string, extra: Partial<ObjectDescribe> = {}) {
+    mocks.describe.mockImplementation(async (name: string) => ({ ...item(false), ...extra, name }));
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue(RECORD);
+    const router = createMemoryRouter(
+      [{ path: '/o/:object/new', element: <RecordPage /> }, { path: '/o/:object/:id', element: <RecordPage /> }, { path: '*', element: <p>Elsewhere</p> }],
+      { initialEntries: [path] },
+    );
+    render(<RouterProvider router={router} />);
+    return router;
+  }
+
+  it('asks before leaving an edited record, and not when nothing is changed', async () => {
+    const router = await open('/o/item/R1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    expect(warns()).toBe(false);
+    change('Name *', 'Depot');
+    expect(warns()).toBe(true);
+    await act(() => router.navigate('/o/item'));
+    expect([question() !== null, router.state.location.pathname]).toEqual([true, '/o/item/R1']);
+    fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+    expect(question()).toBeNull();
+    expect(screen.getByLabelText<HTMLInputElement>('Name *').value).toBe('Depot');
+    // Вкладка формы — та же страница.
+    await act(() => router.navigate('/o/item/R1?tab=details'));
+    expect(question()).toBeNull();
+    // Вернули как было — терять нечего.
+    change('Name *', 'Warehouse');
+    expect(warns()).toBe(false);
+    change('Name *', 'Depot');
+    await act(() => router.navigate('/o/item'));
+    fireEvent.click(screen.getByRole('button', { name: 'Leave' }));
+    expect(await screen.findByText('Elsewhere')).toBeTruthy();
+  });
+
+  it('does not ask after Save and Cancel, also while the question is open', async () => {
+    const router = await open('/o/item/R1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    change('Name *', 'Depot');
+    await act(() => router.navigate('/o/item'));
+    mocks.updateRecord.mockResolvedValue({ ...RECORD, name: 'Depot' });
+    // Названия связанных записей не пришли, а запись сохранена: правка закончена.
+    mocks.names.mockRejectedValue(new Error('no network'));
+    save();
+    await screen.findByRole('heading', { name: 'Depot' });
+    expect([question(), warns(), screen.queryByRole('alert')]).toEqual([null, false, null]);
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    change('Name *', 'Shed');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(warns()).toBe(false);
+    await act(() => router.navigate('/o/item'));
+    expect(await screen.findByText('Elsewhere')).toBeTruthy();
+  });
+
+  it('opens a created record at once, without asking for names', async () => {
+    const router = await open('/o/item/new');
+    await screen.findByLabelText('Name *');
+    change('Name *', 'Depot');
+    await act(() => router.navigate('/o/item'));
+    expect(question()).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+    mocks.createRecord.mockResolvedValue(RECORD);
+    const asked = mocks.names.mock.calls.length;
+    mocks.getRecord.mockReturnValue(new Promise(() => {}));
+    save();
+    await waitFor(() => expect(router.state.location.pathname).toBe('/o/item/R1'));
+    expect([mocks.createRecord.mock.calls.length, mocks.names.mock.calls.length]).toEqual([1, asked]);
+    cleanup();
+    const other = await open('/o/item/new');
+    await screen.findByLabelText('Name *');
+    change('Name *', 'Depot');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(other.state.location.pathname).toBe('/o/item'));
+  });
+
+  it('takes the focus to the field that did not let it save', async () => {
+    await open('/o/item/R1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    change('Name *', 'Depot');
+    mocks.updateRecord.mockRejectedValue(
+      new ApiError(400, 'validation_failed', 'No', null, [{ field: 'city', message: 'Pick a city' }, { field: 'country', message: 'Wrong country' }]),
+    );
+    save();
+    expect((await screen.findByRole('alert')).textContent).toBe('2 fields need attention');
+    expect(document.activeElement).toBe(screen.getByLabelText('Country'));
+    expect(document.getElementById(document.activeElement!.getAttribute('aria-describedby')!)!.textContent).toBe('Wrong country');
+    change('Country', 'ua');
+    expect(screen.getByRole('alert').textContent).toBe('1 field needs attention');
+    mocks.updateRecord.mockRejectedValue(new ApiError(400, 'required_field', 'No', 'name'));
+    change('Name *', '');
+    save();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText('Name *')));
+    expect(screen.getByText('This field is required')).toBeTruthy();
+  });
+
+  it('does not save while a lookup has text and no record', async () => {
+    await open('/o/item/R1', { fields: [...item(false).fields, field('account_id', 'lookup', { label: 'Account', references: 'account' })] });
+    mocks.listRecords.mockResolvedValue({ records: [{ id: 'A1', name: 'Acme' }], total: 1 });
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    change('Name *', 'Depot');
+    change('Account', 'Acme');
+    fireEvent.blur(screen.getByLabelText('Account'));
+    const complaint = 'Choose a record from the list, or clear this field';
+    expect(screen.getByText(complaint)).toBeTruthy();
+    save();
+    expect(document.activeElement).toBe(screen.getByLabelText('Account'));
+    fireEvent.mouseDown(await screen.findByRole('option', { name: 'Acme' }));
+    expect(screen.queryByText(complaint)).toBeNull();
+    mocks.updateRecord.mockResolvedValue({ ...RECORD, account_id: 'A1' });
+    save();
+    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('item', 'R1', { name: 'Depot', account_id: 'A1' }));
+    expect(mocks.updateRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an open activity form: asks before leaving, and Edit waits', async () => {
+    const kind = { key: 'task', label: 'Task', icon: 'task', object: 'task', date_field: 'd', end_field: null, done_field: null, done_date_field: null, link_field: null, create: true, defaults: {}, completion: null };
+    mocks.timelineInfo.mockResolvedValue({ kinds: [kind], rollup: [], default_rollup: [], filter: null });
+    mocks.timeline.mockResolvedValue({ rows: [], next: null });
+    const router = await open('/o/lead/R1', { activities: ['task'] } as Partial<ObjectDescribe>);
+    fireEvent.click(await screen.findByRole('tab', { name: 'Activity' }));
+    fireEvent.click(await screen.findByRole('button', { name: /New Task/ }));
+    const edit = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Edit' }).disabled;
+    expect([warns(), edit()]).toEqual([false, false]);
+    fireEvent.change(document.querySelector('.activity-form input')!, { target: { value: 'Call' } });
+    expect([warns(), edit()]).toEqual([true, true]);
+    await act(() => router.navigate('/o/lead'));
+    expect(question()!.textContent).toContain('Leave without saving the task?');
+    fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect([warns(), edit()]).toEqual([false, false]);
   });
 });
 

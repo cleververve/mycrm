@@ -3,7 +3,7 @@
 // догрузка. Чистая логика — lib/timeline.test.ts. Сервер подменён на уровне `../api`.
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { ComponentProps } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, type FieldMeta, type ObjectDescribe, type RecordData, type TimelineInfo, type TimelineRow } from '../api';
@@ -62,11 +62,8 @@ const ACME = { id: 'A1', name: 'Acme' } as RecordData;
 let server: Record<'upcoming' | 'past', TimelineRow[]>;
 
 const open = async (rollup: { object: string; field: string }[] | null = null, props: Partial<ComponentProps<typeof Timeline>> = {}) => {
-  render(
-    <MemoryRouter>
-      <Timeline block={{ type: 'timeline', label: null, rollup, visibility: null }} describe={ACCOUNT} record={ACME} {...props} />
-    </MemoryRouter>,
-  );
+  const element = <Timeline block={{ type: 'timeline', label: null, rollup, visibility: null }} describe={ACCOUNT} record={ACME} {...props} />;
+  render(<RouterProvider router={createMemoryRouter([{ path: '*', element }])} />);
   await waitFor(() => expect(document.querySelector('[data-section="past"]')).not.toBeNull());
 };
 const section = (name: string) => document.querySelector<HTMLElement>(`[data-section="${name}"]`)!;

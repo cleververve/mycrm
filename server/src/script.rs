@@ -339,6 +339,10 @@ mod tests {
         }
         assert!(failure("record.revenue = 0 / 0;").0.contains("\"revenue\" is NaN"));
         assert!(failure("throw 5;").0.contains("it threw 5"));
+        assert!(failure("record.name = '😀'.slice(0, 1);").0.contains("\"name\" has half of a character"));
+        assert!(failure("db.insert('account', { name: 'a' + '😀'.slice(1) });").0.contains("half of a character"));
+        assert_eq!(done("record.name = '😀'.slice(0, 2);")["name"], "😀");
+        assert!(matches!(run("fail('😀'.slice(0, 1));"), Outcome::Rejected { .. } | Outcome::Failed(_)));
         assert!(failure("(function f() { f(); })()").0.contains("stack"));
     }
 

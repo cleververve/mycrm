@@ -699,6 +699,17 @@ master-detail, сводные поля, стандартные объекты п
 
 Нет: личного набора вкладок, логотипа и цвета. Миграция 0078.
 
+## MC-53 — Исправления по ревью
+
+- [x] Форма записи и форма активности не теряют введённое: вопрос при уходе и закрытии вкладки, вход поверх страницы, когда кончился сеанс.
+- [x] Отказ в сохранении виден: фокус в поле, число полей у кнопки; набранное в поиске, но не выбранное сохранить не даёт.
+- [x] Список вариантов в полях поиска не обрезается; на узком экране меню — за кнопкой.
+- [x] Сервер не падает от триггера (половинка символа, вложенность), фоновая работа переживает сбой, миграции — только с разрешения выкатки.
+- [x] Выкатка собирает клиент до слияния; ежедневная копия и восстановление (`docs/backup.md`).
+- [ ] Таймер ежедневной копии на компьютере пользователя и второе место — решает пользователь.
+
+Миграций нет. Остальные находки — ниже, без отметки `Status`.
+
 ## Review 2026-12-24 — all — deep
 
 Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (`server/`, axum + sqlx, PostgreSQL 16) exposes `/api/*`; metadata, DDL and much domain logic (quotes, subscriptions, orders, billing, usage) live in PL/pgSQL migrations 0001-0077 that run at server start. Record writes made through the API go through `batch.rs`, rights are enforced by the server only (`access.rs`), administrator-written JS/TS triggers run in QuickJS, PDFs are printed by Typst in a child process, and one background worker drives action plans and invoice drafts. The client (`web/`) is a React 19 + Vite SPA linked to the sibling repositories `datagrid` and `charts`; `cli/` is a small Rust client. There is no CI; releases are made by `.claude/skills/mycrm-local-release`, which runs a debug build next to a Vite dev server.
@@ -706,6 +717,7 @@ Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (
 Method: seven read-only area passes over a fixed snapshot, then merged; the server and tests were not run. PLAUSIBLE marks what is not fully confirmed. No P1 findings. Every area has findings; the transactional core (batch saves, quote acceptance, billing locks), route authentication, SQL construction and the script sandbox were checked and found sound.
 
 ### [R20261224-01] Return `trigger_failed` instead of panicking when a trigger result is not valid JSON
+- Status: done, MC-53: половинка символа — отказ триггера с его именем
 - Severity: P2
 - Area: reliability
 - Location: server/src/triggers.rs:651; server/src/prelude.js:205-212
@@ -715,6 +727,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-02] Supervise the background worker so one panic does not stop action plans and billing
+- Status: done, MC-53: план, счёт клиента и каждый проход — своей задачей (`guarded`)
 - Severity: P2
 - Area: reliability
 - Location: server/src/main.rs:108; server/src/action_plans.rs:396-418, 459-478
@@ -724,6 +737,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-03] Stop unmerged builds from migrating the live database
+- Status: done, MC-53: миграции — только с `CRM_MIGRATE=true`; скилл смоука — на временной базе
 - Severity: P2
 - Area: devops
 - Location: server/src/main.rs:59-71; compose.yaml:1-13; .claude/skills/mycrm-ui-smoke/SKILL.md:18-21
@@ -733,6 +747,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-04] Give the server worker threads a larger stack
+- Status: done, MC-53: падение воспроизведено на сборке со стеком 2 МиБ
 - Severity: P2
 - Area: reliability
 - Location: server/src/main.rs:34; .cargo/config.toml:1-4; server/src/triggers.rs:50, 466-480
@@ -742,6 +757,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-05] Check the web client before a release
+- Status: done, MC-53: `npm install --no-save` вместо `npm ci`: тот стёр бы `node_modules` под работающим Vite
 - Severity: P2
 - Area: devops
 - Location: .claude/skills/mycrm-local-release/scripts/release.py:248-252, 387-388, 430-469
@@ -751,6 +767,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-06] Guard the record form against losing typed input
+- Status: done, MC-53: `LeaveGuard` в форме записи, активности и строках заказа; поля, триггеры и правила — по-прежнему только при закрытии вкладки
 - Severity: P2
 - Area: ui-ux
 - Location: web/src/pages/RecordPage.tsx:260-326, 603-617; web/src/components/ActivityForm.tsx
@@ -760,6 +777,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-07] Stop clipping the "Add a product" dropdown on the quote lines page
+- Status: done, MC-53: список поверх страницы (`popover`) во всех полях поиска
 - Severity: P2
 - Area: ui-ux
 - Location: web/src/styles.css:2259-2264, 766-784; web/src/pages/QuoteLines.tsx:1053-1077
@@ -769,6 +787,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-08] Schedule backups, keep a copy off the machine and document the restore
+- Status: partly done, MC-53: `release.py backup`, `restore`, `docs/backup.md`; таймер и второе место ждут решения пользователя
 - Severity: P2
 - Area: devops
 - Location: .claude/skills/mycrm-local-release/scripts/release.py:327-345, 465-466; .claude/skills/mycrm-local-release/SKILL.md:59-75
@@ -787,6 +806,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: M
 
 ### [R20261224-10] Make the page content reachable on phones and at browser zoom
+- Status: done, MC-53: кнопка Menu
 - Severity: P2
 - Area: ui-ux
 - Location: web/src/styles.css:90-102, 1011-1026; web/src/App.tsx:107-146
@@ -877,6 +897,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-22] Navigate right after a record is created, before loading lookup names
+- Status: done, MC-53
 - Severity: P3
 - Area: reliability
 - Location: web/src/pages/RecordPage.tsx:299-326
@@ -913,6 +934,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-26] Show and announce a failed Save on the record form
+- Status: done, MC-53: форма записи и активности
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/pages/RecordPage.tsx:281-290, 600-610; web/src/lib/rules.ts:116-130; web/src/components/FieldInput.tsx:30-39
@@ -922,6 +944,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-27] Do not drop text typed into a lookup without choosing a record
+- Status: done, MC-53
 - Severity: P3
 - Area: ui-ux
 - Location: web/src/components/LookupInput.tsx:29, 131-135
@@ -1003,6 +1026,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: M
 
 ### [R20261224-37] Keep unsaved work when the session ends
+- Status: done, MC-53: вход поверх страницы
 - Severity: P3
 - Area: reliability
 - Location: web/src/api.ts:489; web/src/App.tsx:41, 65-87

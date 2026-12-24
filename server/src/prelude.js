@@ -9,8 +9,15 @@
 
   const input = JSON.parse(inputText);
 
+  // Свои копии: скрипт вправе подменить что угодно в `JSON` и `String`.
+  const stringify = JSON.stringify;
+  const isWhole = Function.prototype.call.bind(String.prototype.isWellFormed);
   const toJson = (value) =>
-    JSON.stringify(value, (key, v) => {
+    stringify(value, (key, v) => {
+      // Половину символа из двух частей не передать ни базе, ни серверу.
+      if (typeof v === 'string' && !isWhole(v)) {
+        throw new TypeError(`${key ? `"${key}"` : 'the text'} has half of a character, such as an emoji cut in two: cut the text with [...text].slice(0, n).join('')`);
+      }
       if (typeof v === 'number' && !Number.isFinite(v)) {
         throw new TypeError(`${key ? `"${key}" is ${v}` : v}: not a number that can be saved`);
       }

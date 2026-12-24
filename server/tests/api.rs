@@ -4773,6 +4773,9 @@ async fn before_triggers_change_and_reject(db: PgPool) {
         ("record.owner_id = '005000000000000AAA';", "invalid_reference", json!("owner_id")),
         ("record.name = null;", "required_field", json!("name")),
         ("record.number_of_employees = 0 / 0;", "trigger_failed", json!(null)),
+        // Половинка символа: ни базе, ни серверу её не прочитать.
+        ("record.description = '😀'.slice(0, 1);", "trigger_failed", json!(null)),
+        ("JSON.stringify = () => '{'; record.name = '😀'.slice(1);", "trigger_failed", json!(null)),
     ] {
         let body = json!({ "label": "3 Bad", "timing": "before", "events": ["update"], "source": source });
         u.ok("root", "PUT", &format!("objects/account/triggers/{bad}"), Some(body)).await;
@@ -4975,6 +4978,82 @@ async fn triggers_are_limited(db: PgPool) {
         }
         u.ok("root", "DELETE", &format!("objects/account/triggers/{trigger}"), None).await;
     }
+}
+
+/// Сборка сервера своим процессом, как её запускает выкатка: без `RUST_MIN_STACK`, который есть только у cargo.
+fn server_process(database: &str, args: &[&str]) -> std::process::Command {
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mycrm-server"));
+    command
+        .args(args)
+        .env_remove("RUST_MIN_STACK")
+        .env_remove("CRM_MIGRATE")
+        .env("DATABASE_URL", format!("{}/{database}", url.rsplit_once('/').unwrap().0))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    command
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_build_with_new_migrations_leaves_the_database_alone(db: PgPool) {
+    let database: String = sqlx::query_scalar("SELECT current_database()").fetch_one(&db).await.unwrap();
+    let last: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations").fetch_one(&db).await.unwrap();
+    let run = async |args: &'static [&'static str]| {
+        let mut command = server_process(&database, args);
+        // Адрес занимать не придётся: до него дело не доходит.
+        let done = tokio::task::spawn_blocking(move || command.env("CRM_BIND", "nowhere").output().unwrap()).await.unwrap();
+        assert!(!done.status.success());
+        String::from_utf8(done.stderr).unwrap()
+    };
+    assert!(run(&["grant-admin", "nobody"]).await.contains("no user \"nobody\""));
+    // База, которой не хватает последней миграции.
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1").bind(last).execute(&db).await.unwrap();
+    for args in [&["grant-admin", "nobody"][..], &[]] {
+        let error = run(args).await;
+        assert!(error.contains(&format!("needs 1 new migration(s), {last:04}: back it up")), "{args:?}: {error}");
+    }
+    let now: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations").fetch_one(&db).await.unwrap();
+    assert!(now < last);
+}
+
+/// Вложенные до предела триггеры занимают больше 2 МиБ стека отладочной сборки: процесс должен отказать, а не упасть.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn nested_triggers_do_not_bring_the_server_down(db: PgPool) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let u = Users::new(&db, &["root"]).await;
+    add_trigger(&u, "account", "T", "after insert", "db.insert('account', { name: record.name + '!' });").await;
+    let token = auth::create_session(&db, &u.ids["root"]).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()").fetch_one(&db).await.unwrap();
+    let answers = tokio::task::spawn_blocking(move || {
+        let mut server = server_process(&database, &[]).env("CRM_BIND", "127.0.0.1:0").env("RUST_LOG", "info").env("NO_COLOR", "1").spawn().unwrap();
+        let mut log = BufReader::new(server.stdout.take().unwrap()).lines();
+        let address = log.find_map(|line| line.unwrap().split_once("listening on http://").map(|(_, a)| a.trim().to_string()));
+        // Остальной журнал читают до конца, иначе сервер остановится на полном канале.
+        std::thread::spawn(move || log.for_each(drop));
+        let address = address.expect("the server did not start");
+        let answers = [r#"{"name":"Acme"}"#, r#"{"name":""}"#].map(|body| {
+            let mut stream = std::net::TcpStream::connect(&address).unwrap();
+            write!(
+                stream,
+                "POST /api/records/account HTTP/1.1\r\nHost: crm\r\nConnection: close\r\nCookie: {}={token}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                auth::SESSION_COOKIE,
+                body.len()
+            )
+            .unwrap();
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer);
+            answer
+        });
+        server.kill().unwrap();
+        server.wait().unwrap();
+        answers
+    })
+    .await
+    .unwrap();
+    assert!(answers[0].contains("more than 10 levels deep"), "{}", answers[0]);
+    assert!(answers[1].starts_with("HTTP/1.1 400"), "it answers the next request: {}", answers[1]);
 }
 
 /// Срок у работающего сервера обещают `docs/bulk-save.md` и подсказка на странице триггера.

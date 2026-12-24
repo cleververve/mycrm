@@ -15,10 +15,9 @@ description: Живая проверка интерфейса mycrm без бр�
    сервера нужен, только если менялся `server/`; чужой сервер на 8080 со старой сборкой не трогать — поднять свой
    рядом: `CRM_BIND=127.0.0.1:8081 … ./target/debug/mycrm-server`, Vite к нему
    `CRM_API=http://127.0.0.1:8081 npx vite --host 127.0.0.1 --port 5174 --strictPort`, сценарий с `MYCRM_WEB=http://127.0.0.1:5174`.
-1. `docker compose up -d` в корне; сервер: `cd server && cargo build`, затем в фоне
-   `DATABASE_URL=postgres://mycrm:mycrm@127.0.0.1:5432/mycrm CRM_COOKIE_SECURE=false ./target/debug/mycrm-server`
-   (при старте сам применяет новые миграции к базе `mycrm` — до этого снять дамп затрагиваемых таблиц:
-   `docker compose exec -T db pg_dump -U mycrm -d mycrm -t crm.<таблица>`).
+1. Только временная база — своя, не `mycrm` контейнера `mycrm-db-1`: это рабочая CRM пользователя. `CREATE DATABASE smoke` в своём
+   тестовом контейнере, `cd server && cargo build`, затем в фоне `DATABASE_URL=…/smoke CRM_BIND=127.0.0.1:8081 CRM_COOKIE_SECURE=false
+   CRM_MIGRATE=true ./target/debug/mycrm-server`. Без `CRM_MIGRATE=true` сервер новых миграций не применяет и не запускается (MC-53).
 2. Vite в фоне: `cd web && npx vite --host 127.0.0.1 --port 5173`.
 3. Готовность: `until curl -s -o /dev/null 127.0.0.1:8080/api/me && curl -s -o /dev/null 127.0.0.1:5173; do sleep 1; done`.
 4. Учётка: пароля пользователя `admin` у агента нет. Свой администратор — пароль первой строкой stdin:

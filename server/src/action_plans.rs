@@ -406,7 +406,11 @@ pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
     .await?;
     let mut done = 0;
     for (plan, user, zone) in plans {
-        match tick_one(db, &plan, &user, &zone).await {
+        let checked = {
+            let (db, plan) = (db.clone(), plan.clone());
+            guarded(async move { tick_one(&db, &plan, &user, &zone).await }).await
+        };
+        match checked {
             Ok(checked) => done += usize::from(checked),
             Err(error) => {
                 tracing::error!("action plan {plan}: {} ({})", error.message, error.code);
@@ -418,6 +422,15 @@ pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
         }
     }
     Ok(done)
+}
+
+/// Работа фоном своей задачей: паника в ней — ошибка этой работы, а не конец всех следующих проходов.
+pub(crate) async fn guarded<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(work).await.unwrap_or_else(|error| {
+        Err(ApiError::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal_error", format!("it was cut short: {error}")))
+    })
 }
 
 /// `false` — план занят.
@@ -468,10 +481,12 @@ pub async fn keep_going(db: PgPool) {
             _ = timer.tick() => {}
             () = woken(&mut listener) => {}
         }
-        if let Err(error) = tick(&db).await {
+        let plans = db.clone();
+        if let Err(error) = guarded(async move { tick(&plans).await }).await {
             tracing::error!("action plans: {} ({})", error.message, error.code);
         }
-        if let Err(error) = crate::billing::tick(&db).await {
+        let invoices = db.clone();
+        if let Err(error) = guarded(async move { crate::billing::tick(&invoices).await }).await {
             tracing::error!("billing: {} ({})", error.message, error.code);
         }
     }
@@ -781,4 +796,18 @@ pub async fn retry(
     let mut plans = plans(&mut tx, &access, &user, editable, &record, Some(&plan)).await?;
     tx.commit().await?;
     Ok(Json(plans[0].take()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_in_background_work_is_its_error() {
+        assert_eq!(guarded(async { Ok(5) }).await.unwrap(), 5);
+        let panicked = guarded(async { if TICK > std::time::Duration::ZERO { panic!("boom") } else { Ok(()) } }).await.unwrap_err();
+        assert_eq!(panicked.code, "internal_error");
+        let refused = guarded(async { Err::<(), _>(ApiError::conflict("conflict", "busy")) }).await.unwrap_err();
+        assert_eq!(refused.code, "conflict");
+    }
 }

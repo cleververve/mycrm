@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   deleteApp: vi.fn(),
   orderApps: vi.fn(),
   listRecords: vi.fn(),
+  login: vi.fn(),
 }));
 vi.mock('./api', async (importOriginal) => ({ ...(await importOriginal<typeof import('./api')>()), api: mocks }));
 
@@ -145,6 +146,21 @@ describe('the menu', () => {
     expect(localStorage.getItem('mycrm.app.U2')).toBe('A1');
   });
 
+  it('opens with a button on a narrow screen, and closes when a page is chosen', async () => {
+    const router = open();
+    await screen.findByText('A page');
+    const toggle = screen.getByRole('button', { name: 'Menu' });
+    const isOpen = () => [toggle.getAttribute('aria-expanded'), screen.getByRole('navigation').hasAttribute('data-open')];
+    expect(isOpen()).toEqual(['false', false]);
+    fireEvent.click(toggle);
+    expect(isOpen()).toEqual(['true', true]);
+    await act(() => router.navigate('/o/lead'));
+    expect(isOpen()).toEqual(['false', false]);
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(isOpen()).toEqual(['false', false]);
+  });
+
   it('is full when there are no apps, with the pages of an administrator', async () => {
     mocks.apps.mockResolvedValue([]);
     mocks.me.mockResolvedValue(me({ is_admin: true, manages_pricing: true }));
@@ -153,6 +169,46 @@ describe('the menu', () => {
     expect(screen.queryByRole('button', { name: /^App: / })).toBeNull();
     expect(menu()).toEqual(['Home', 'Account', 'Lead', 'Product', 'Role', 'Dashboards', 'Reports', 'Price Rules', 'Price Procedures',
       'Configuration Rules', 'Document Templates', 'Billing Settings', 'Sales Plans', 'Object Manager', 'Apps']);
+  });
+});
+
+describe('the session that has ended', () => {
+  const Draft = () => <input aria-label="Draft" />;
+  /** Ответ «сессии нет» на любой запрос. */
+  const end = () => act(() => unauthorized());
+  let unauthorized = () => {};
+  const start = async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'No session' } }), { status: 401 })));
+    const { api: real } = await vi.importActual<typeof import('./api')>('./api');
+    unauthorized = () => void real.approvalCount().catch(() => {});
+    render(<RouterProvider router={createMemoryRouter([{ element: <App />, children: [{ path: '*', element: <Draft /> }] }])} />);
+    fireEvent.change(await screen.findByLabelText('Draft'), { target: { value: 'typed' } });
+    end();
+    await screen.findByRole('dialog', { name: 'Sign in again' });
+  };
+  const signIn = (user: string) => {
+    mocks.login.mockResolvedValue(me({ id: user }));
+    change('Password', 'secret');
+    click('Sign in');
+  };
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('asks to sign in over the page, and gives the page back as it was', async () => {
+    await start();
+    expect(document.querySelector('.shell')!.hasAttribute('inert')).toBe(true);
+    expect(screen.getByLabelText<HTMLInputElement>('Username').value).toBe('ann');
+    expect(document.activeElement).toBe(screen.getByLabelText('Password'));
+    signIn('U1');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.querySelector('.shell')!.hasAttribute('inert')).toBe(false);
+    expect(screen.getByLabelText<HTMLInputElement>('Draft').value).toBe('typed');
+  });
+
+  it('leaves nothing of it to another user', async () => {
+    await start();
+    signIn('U2');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect((await screen.findByLabelText<HTMLInputElement>('Draft')).value).toBe('');
   });
 });
 

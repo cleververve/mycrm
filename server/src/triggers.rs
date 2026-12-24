@@ -648,7 +648,14 @@ impl Run {
     /// `{changes, rejected}`) или в ошибку операции.
     fn settle(&mut self, trigger: &Trigger, outcome: Outcome) -> Result<Value, ApiError> {
         match outcome {
-            Outcome::Done(changes) => Ok(serde_json::from_str(&changes).expect("the prelude returns JSON")),
+            Outcome::Done(changes) => match serde_json::from_str(&changes) {
+                Ok(changes) => Ok(changes),
+                // Скрипт добрался до внутренностей движка: отказ этого сохранения, а не сервера.
+                Err(_) => {
+                    let message = "the record it returned cannot be read".to_string();
+                    self.settle(trigger, Outcome::Failed(ScriptError { message, line: None }))
+                }
+            },
             Outcome::Rejected { message, field } => {
                 let mut error = ApiError::bad_request("trigger_rejected", message).authored();
                 error.field = field;

@@ -13,6 +13,9 @@ description: Слить готовую ветку mycrm в локальный ma
 любого дерева; без ветки — перезапуск на нынешнем `main`). Он сам делает пробу на копии базы, копию, перемотку, сборку, перезапуск и
 сверку строк; коды: 0 — готово, 1 — отказ, 2 — сбой после начала; последняя строка говорит, какая сборка работает. На GitHub не
 отправляет, память не пишет. На загруженной машине `check` идёт до 10 минут: запускать в фоне.
+`check` и `deploy` собирают и клиент ветки (`npm ci --dry-run`, `npm run build` во временную папку): в её `web/` нужны `node_modules`.
+**Копия и возврат базы → `release.py backup`, `release.py restore <файл>` (проба), `… --swap` (после отдельного «да»)**; таймер, второе
+место и новый компьютер — `docs/backup.md`.
 Ручной порядок ниже — запасной, если скрипт не подошёл.
 
 ## Правила
@@ -45,7 +48,7 @@ docker exec <c> psql -qU mycrm -c 'DROP DATABASE copy'
 «Names are already taken» на копии — миграция уже применена другим агентом: `max(version)` этого не показывает, номера ставятся не
 по порядку (MC-44: в базе был максимум 70, а 0061 уже стояла).
 
-Точнее — запустить на копии новую сборку сервера (`DATABASE_URL=…/copy CRM_BIND=127.0.0.1:8092`): она применит миграции сама. Номер
+Точнее — запустить на копии новую сборку сервера (`DATABASE_URL=…/copy CRM_BIND=127.0.0.1:8092 CRM_MIGRATE=true`): она применит миграции сама. Номер
 меньше уже стоящего в базе не мешает (0062 после 0070, 0061 после обеих).
 
 `main` ушёл вперёд — перенести ветку (`git rebase main`) и повторить все проверки. В `todo.md` не склеивать обе стороны
@@ -66,10 +69,10 @@ docker exec <c> psql -qU mycrm -c 'DROP DATABASE copy'
    `SELECT table_schema||'.'||table_name||' '||(xpath('/row/c/text()', query_to_xml(format('select count(*) c from %I.%I',
    table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_type = 'BASE TABLE'
    AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1`.
-5. `DATABASE_URL` взять из `/proc/<pid>/environ` прежнего сервера (не печатая), `CRM_COOKIE_SECURE=false`; `kill <pid>`,
+5. `DATABASE_URL` взять из `/proc/<pid>/environ` прежнего сервера (не печатая), `CRM_COOKIE_SECURE=false`, `CRM_MIGRATE=true` (без неё сборка с новой миграцией откажется); `kill <pid>`,
    дождаться выхода, из `server/`: `setsid nohup ./target/debug/mycrm-server >> ~/.local/state/mycrm/server.log 2>&1 < /dev/null &`.
 6. Проверить: `/api/me` отвечает 401 на 8080 и через 5173, новая версия в списке `select version from _sqlx_migrations where version >= 60 order by 1` (не `max(version)`), хвост журнала, число строк.
 7. Записать в память (`mycrm-task-registry`): ветка слита, отправлена ли на GitHub, версия миграций, путь копии.
 
 Vite перезапускать не нужно. Откат: прежняя сборка на базе с новой миграцией не стартует — возвращать и код, и базу из копии
-(восстановление базы — только после отдельного «да»).
+(восстановление базы — только после отдельного «да»; `release.py restore`, `docs/backup.md`).

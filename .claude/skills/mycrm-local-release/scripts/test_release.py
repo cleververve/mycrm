@@ -18,7 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DOCKER = r'''#!/usr/bin/env python3
-import os, sys, time, pathlib
+import os, re, sys, time, pathlib
 D = pathlib.Path(os.environ['CRM_FAKE_DIR']); a = sys.argv[1:]
 def info(c): return (D / 'containers' / c).read_text().split('\n')
 def base(c, name): return D / info(c)[0] / name
@@ -45,7 +45,18 @@ elif a[0] == 'exec':
         if '-Fc' in a: print('TABLE DATA', flush=True); hang('backup')
         else: hang('trial')
         sys.stdout.write(text)
-    elif tool == 'pg_restore': sys.stdout.write(sys.stdin.read())
+    elif tool == 'pg_restore':
+        text = sys.stdin.read()
+        if '-l' in a: sys.stdout.write(text)
+        elif 'crm.' not in text: sys.exit('input file does not appear to be a valid archive')
+        else: base(c, a[a.index('-d') + 1]).write_text(text)
+    elif tool == 'printenv': print({'POSTGRES_USER': 'mycrm', 'POSTGRES_DB': 'crm'}[a[2]])
+    elif a[a.index('-d') + 1] == 'postgres':
+        sql = a[-1]; names = re.findall('"([^"]+)"', sql); D.joinpath('admin').open('a').write(sql + '\n')
+        if sql.startswith('CREATE'): base(c, names[0]).touch()
+        elif sql.startswith('DROP'): base(c, names[0]).unlink(missing_ok=True)
+        else:
+            for old, new in zip(names[::2], names[1::2]): base(c, old).rename(base(c, new))
     else:
         f = base(c, a[a.index('-d') + 1]); sql = a[-1]; lines = f.read_text().splitlines()
         if 'query_to_xml' in sql:
@@ -59,6 +70,14 @@ elif a[0] == 'exec':
         else: f.write_text(sys.stdin.read())
 '''
 CARGO = '#!/bin/sh\n[ -e "$CRM_FAKE_DIR/fail-build" ] && { echo "error: does not compile" >&2; exit 101; }\nmkdir -p target/debug\nexec rustc -C debuginfo=0 -C strip=symbols --remap-path-prefix "$PWD"=/s src/main.rs -o target/debug/mycrm-server\n'
+NPM = '''#!/bin/sh
+case "$1 $2" in
+  'run build') [ -e "$CRM_FAKE_DIR/fail-client" ] && { echo 'TS2322: a type error' >&2; exit 2; }; echo "$PWD $*" >> "$CRM_FAKE_DIR/npm-build";;
+  'ci --dry-run') [ ! -e "$CRM_FAKE_DIR/fail-lock" ] || { echo 'lock file is not in sync' >&2; exit 1; };;
+  'install --no-save') touch "$CRM_FAKE_DIR/npm";;
+  *) exit 9;;
+esac
+'''
 SERVER = r'''use std::io::{Read, Write};
 const MIGRATIONS: &[(u32, &str)] = &[@];
 extern "C" { fn signal(number: i32, handler: usize) -> usize; }
@@ -81,6 +100,8 @@ fn main() {
     if std::path::Path::new(&format!("{dir}/slow-exit")).exists() { unsafe { signal(15, slow_exit as *const () as usize); } }
     for (v, act) in MIGRATIONS {
         let text = std::fs::read_to_string(&file).unwrap();
+        // Без разрешения выкатки сборка базу не меняет.
+        if !text.lines().any(|l| l == format!("mig {v}")) && std::env::var("CRM_MIGRATE").as_deref() != Ok("true") { eprintln!("migration {v} is not allowed"); std::process::exit(1); }
         if text.lines().any(|l| l == format!("mig {v}")) { continue; }
         hang(live, "migration");
         if *act == "fail" || (*act == "fail-live" && live) { eprintln!("migration {v} failed"); std::process::exit(1); }
@@ -118,7 +139,7 @@ class ReleaseTest(unittest.TestCase):
             (self.dir / d).mkdir(parents=True)
         (self.fake / 'containers/db').write_text('5432\n')
         (self.fake / '5432/crm').write_text('crm.account 3\nmig 60\n')
-        for name, text in (('docker', DOCKER), ('cargo', CARGO), ('npm', '#!/bin/sh\ntouch "$CRM_FAKE_DIR/npm"\n')):
+        for name, text in (('docker', DOCKER), ('cargo', CARGO), ('npm', NPM)):
             (self.dir / 'bin' / name).write_text(text)
             (self.dir / 'bin' / name).chmod(0o755)
         with socket.socket() as s:
@@ -130,11 +151,12 @@ class ReleaseTest(unittest.TestCase):
         (self.repo / 'server/src').mkdir(parents=True)
         (self.repo / 'web').mkdir()
         (self.repo / 'web/package.json').write_text('{}')
-        (self.repo / '.gitignore').write_text('target\n')
+        (self.repo / '.gitignore').write_text('target\nnode_modules\n')
         self.git(self.repo, 'init', '-qb', 'main')
         self.commit(self.repo, OLD)
         subprocess.run(['cargo'], cwd=self.repo / 'server', env=self.env, check=True)
         self.git(self.repo, 'worktree', 'add', '-q', '-b', 'mc-1', self.tree)
+        (self.tree / 'web/node_modules').mkdir()
         self.old = self.serve()
 
     def tearDown(self):
@@ -280,7 +302,7 @@ class ReleaseTest(unittest.TestCase):
         (self.tree / 'web/package.json').write_text('{"a":1}')
         self.commit(self.tree, NEW)
         npm = (self.dir / 'bin/npm').read_text()
-        (self.dir / 'bin/npm').write_text('#!/bin/sh\nexit 1\n')
+        (self.dir / 'bin/npm').write_text(npm.replace("'install --no-save') ", "'install --no-save') exit 1;"))
         out = self.release('deploy', 'mc-1', code=2)
         self.assertIn(f'CRM: работает прежний сервер, pid {self.old.pid}', out)
         self.assertIn(f'main на {self.head()[:7]}', out)
@@ -293,6 +315,118 @@ class ReleaseTest(unittest.TestCase):
         (self.dir / 'state/release-npm').touch()
         self.assertIn('перезапуск не нужен', self.release('deploy', code=0))
         self.assertTrue((self.fake / 'npm').exists())
+
+    def test_builds_the_client_of_the_branch_before_the_merge(self):
+        (self.tree / 'web/page').write_text('x')
+        self.commit(self.tree, NEW)
+        head = self.head()
+        for point, text in (('client', 'TS2322'), ('lock', 'not in sync')):
+            (self.fake / f'fail-{point}').touch()
+            self.assertIn(text, self.release('deploy', 'mc-1', code=1))
+            (self.fake / f'fail-{point}').unlink()
+        (self.tree / 'web/node_modules').rmdir()
+        self.assertIn('не установлены', self.release('check', 'mc-1', code=1))
+        (self.tree / 'web/node_modules').mkdir()
+        self.untouched(head)
+        self.assertIn('Клиент собирается', self.release('check', 'mc-1', code=0))
+        # Собрано из ветки и не в её папку.
+        built = (self.fake / 'npm-build').read_text()
+        self.assertRegex(built, rf'^{self.tree}/web run build -- --outDir {self.dir}/state/release-web-\S+ --emptyOutDir\n$')
+        self.assertEqual(list((self.dir / 'state').glob('release-web-*')), [])
+
+    # --- Ежедневная копия и восстановление ----------------------------------------
+
+    def copies(self, folder='daily'):
+        return sorted(p.name for p in (self.dir / folder).iterdir())
+
+    def test_the_daily_copy(self):
+        self.old.kill()  # CRM может и не работать
+        self.old.wait()
+        args = ('backup', '--daily', self.dir / 'daily', '--keep', '2')
+        self.assertIn('только на этом компьютере', self.release(*args, code=0))
+        [first] = self.copies()
+        self.assertRegex(first, r'^mycrm-daily-\d{4}-\d\d-\d\d-\d{6}-v0060\.dump$')
+        self.assertEqual(((self.dir / 'daily' / first).stat().st_mode & 0o777, (self.dir / 'daily').stat().st_mode & 0o777), (0o600, 0o700))
+        time.sleep(1.1)  # имя копии — с точностью до секунды
+        # Диск не подключён: своя копия снята, а папка вместо него не создана.
+        out = self.release(*args, '--also', self.dir / 'disk', code=2)
+        self.assertIn('второго места нет', out)
+        self.assertFalse((self.dir / 'disk').exists())
+        self.assertEqual(len(self.copies()), 2)
+        time.sleep(1.1)
+        # Лишние убираются в обоих местах, но только свои.
+        (self.dir / 'disk').mkdir()
+        old = ['mycrm-daily-2026-01-01-000000-v0050.dump', 'mycrm-daily-2026-01-02-000000-v0050.dump']
+        theirs = ['mycrm-backup-2026-01-01-000000-v0050.dump', 'mycrm-daily-notes.dump']
+        for name in old + theirs:
+            (self.dir / 'daily' / name).write_text('x')
+            (self.dir / 'disk' / name).write_text('x')
+        self.release(*args, '--also', self.dir / 'disk', code=0)
+        here, there = self.copies(), self.copies('disk')
+        self.assertEqual([n for n in here if n in old + theirs], theirs)
+        self.assertEqual(len(here), 4)
+        self.assertEqual((there[0], there[1], there[3]), (theirs[0], old[1], theirs[1]))
+        self.assertIn('\n'.join(self.base()), (self.dir / 'disk' / there[2]).read_text())
+        (self.fake / 'fail-backup').touch()
+        self.release(*args, code=1)
+        self.assertEqual(self.copies(), here)
+
+    def test_the_daily_copy_waits_for_a_release(self):
+        self.commit(self.tree, NEW)
+        first = self.begin('trial')
+        daily = subprocess.Popen(self.command('backup', '--daily', self.dir / 'daily'), env=self.env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(daily.kill)
+        time.sleep(1)
+        self.assertIsNone(daily.poll())
+        self.finish(first, 'trial', 0)
+        daily.communicate(timeout=60)
+        self.assertEqual(daily.returncode, 0)
+        self.assertIn('-v0061.dump', self.copies()[0])
+
+    def bases(self):
+        return sorted(p.name for p in (self.fake / '5432').iterdir())
+
+    def test_restore_tries_the_copy_and_leaves_the_base_alone(self):
+        copy = self.dir / 'copy.dump'
+        copy.write_text('crm.account 2\nmig 60\n')
+        out = self.release('restore', copy, code=0)
+        self.assertIn('crm.account: 3 → 2', out)
+        self.assertIn('Копия годится', out)
+        self.assertEqual((self.bases(), self.listening()), (['crm'], self.old.pid))
+        self.assertIn('crm.account 3', self.base())
+        self.assertIn('нет файла', self.release('restore', self.dir / 'none', code=1))
+        self.release('restore', code=1)
+        copy.write_text('обрывок')
+        self.assertIn('valid archive', self.release('restore', copy, '--swap', code=1))
+        self.assertEqual((self.bases(), self.listening()), (['crm'], self.old.pid))
+
+    def test_restore_swaps_the_bases(self):
+        copy = self.dir / 'copy.dump'
+        copy.write_text('crm.account 2\n')  # старше нынешней сборки: миграции она поставит сама
+        out = self.release('restore', copy, '--swap', code=0)
+        self.assertNotIn(self.listening(), (None, self.old.pid))
+        self.assertIn('crm.account 2', self.base())
+        self.assertIn('mig 60', self.base())
+        [now, before] = self.bases()
+        self.assertEqual(now, 'crm')
+        self.assertRegex(before, r'^crm_before_\d{8}_\d{6}$')
+        self.assertIn(before, out)
+        self.assertIn('crm.account 3', (self.fake / '5432' / before).read_text())
+        self.assertFalse((self.dir / 'state/release-env').exists())
+
+    def test_a_restore_that_fails_after_the_swap_goes_back(self):
+        self.commit(self.repo, [(60, 'die-live')])
+        subprocess.run(['cargo'], cwd=self.repo / 'server', env=self.env, check=True)
+        copy = self.dir / 'copy.dump'
+        copy.write_text('crm.account 2\nmig 60\n')
+        self.assertIn('не тот сервер', self.release('restore', copy, '--swap', code=1))
+        self.old.kill()
+        self.old.wait()
+        self.env.update(DATABASE_URL='postgres://mycrm:pw@127.0.0.1:5432/crm', CRM_BIND=f'127.0.0.1:{self.port}', CRM_COOKIE_SECURE='false')
+        out = self.release('restore', copy, '--swap', code=2)
+        self.assertIn('новый сервер не ответил', out)
+        self.assertEqual(self.bases(), ['crm'])
+        self.assertIn('crm.account 3', self.base())
 
     # --- Отказы: ничего не изменено ---------------------------------------------
 
@@ -442,7 +576,7 @@ http.server.HTTPServer(('127.0.0.1', {self.port}), H).serve_forever()"""])
         # pid сменился уже после пробы: подменный npm (идёт после слияния) перезапускает CRM, как это сделал бы другой агент.
         (self.tree / 'web/package.json').write_text('{"a":1}')
         self.commit(self.tree, NEW)
-        (self.dir / 'bin/npm').write_text(f'#!/bin/sh\nkill {self.old.pid}; sleep 0.3; cd {self.repo}/server\n'
+        (self.dir / 'bin/npm').write_text(f'#!/bin/sh\n[ "$1" = install ] || exit 0\nkill {self.old.pid}; sleep 0.3; cd {self.repo}/server\n'
                                           f'DATABASE_URL=postgres://mycrm:pw@127.0.0.1:5432/crm CRM_BIND=127.0.0.1:{self.port} setsid ./target/debug/mycrm-server >/dev/null 2>&1 &\nsleep 1\n')
         out = self.release('deploy', 'mc-1', code=2)
         self.assertIn('перезапустил другой процесс', out)

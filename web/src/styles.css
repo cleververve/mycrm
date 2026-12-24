@@ -102,6 +102,20 @@ code {
   overflow-y: auto;
 }
 
+/* Кнопка меню нужна только узкому экрану (ниже, `max-width: 720px`). */
+.menu-toggle {
+  display: none;
+}
+
+/* Вход поверх приложения, когда сеанс кончился: чужому глазу за ним ничего не видно. */
+.session-ended {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  overflow-y: auto;
+  background: var(--bg);
+}
+
 .brand {
   padding: 4px 10px 12px;
   font-size: 16px;
@@ -176,11 +190,6 @@ code {
 .app-page table.app-tabs {
   width: auto;
   margin-bottom: 12px;
-}
-
-/* Список ролей раскрывается за край карточки. */
-.price-rules.app-page .card {
-  overflow: visible;
 }
 
 .app-page #app-add {
@@ -450,7 +459,7 @@ code {
 /* --- Элементы управления ------------------------------------------------- */
 
 /* Стили привязаны к своим контейнерам, чтобы не задевать кнопки и поля таблицы datagrid. */
-:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods) button,
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods, .leave-question) button,
 .button {
   display: inline-flex;
   align-items: center;
@@ -467,7 +476,7 @@ code {
   text-decoration: none;
 }
 
-:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods) button:hover:not(:disabled),
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip, .forecast-periods, .leave-question) button:hover:not(:disabled),
 .button:hover {
   border-color: var(--accent);
 }
@@ -484,7 +493,7 @@ code {
   color: var(--accent-text);
 }
 
-:is(.page-header, .form-actions, .inline-form) button.danger {
+:is(.page-header, .form-actions, .inline-form, .leave-question) button.danger {
   border-color: var(--danger);
   background: var(--danger);
   color: var(--surface);
@@ -871,6 +880,13 @@ p.hint {
   list-style: none;
 }
 
+/* Поверх всей страницы (`useListPlace`): место у поля задаёт скрипт. */
+.lookup-list:popover-open {
+  position: fixed;
+  right: auto;
+  color: inherit;
+}
+
 .lookup-list li {
   padding: 6px 9px;
   border-radius: 4px;
@@ -1104,10 +1120,47 @@ table.plain .row-actions button {
     flex: none;
     border-right: 0;
     border-bottom: 1px solid var(--border);
+    max-height: 100%;
+  }
+
+  /* Название — своей строкой: рядом с кнопками ему оставалось по слогу. */
+  .page-header :is(h1, .titles) {
+    flex-basis: 100%;
+  }
+
+  .sidebar-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sidebar-top .brand {
+    padding-bottom: 4px;
+  }
+
+  .menu-toggle {
+    display: block;
+    padding: 6px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  /* Свёрнутое меню оставляет место странице. */
+  .sidebar:not([data-open]) > :not(.sidebar-top) {
+    display: none;
+  }
+
+  .sidebar[data-open] > .app-switch {
+    margin-top: 10px;
   }
 
   .sidebar ul {
     display: flex;
+    flex: none;
     flex-wrap: wrap;
   }
 }
@@ -2596,10 +2649,16 @@ fieldset.events > label {
   margin-top: 16px;
 }
 
-:is(.quote-lines, .price-rule, .report-page, .dashboard-page, .layout-editor, .quote-template, .billing-settings, .sales-plans, .app-page) .leave-question {
+.leave-question {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
+}
+
+.attention {
+  color: var(--danger);
+  font-size: 13px;
 }
 
 /* --- Правила цены --------------------------------------------------------- */

@@ -34,9 +34,14 @@ export function FieldInput({ field, values, fields, names, error, onChange }: Pr
         fields={fields}
         names={names}
         invalid={error !== undefined}
+        describedBy={error === undefined ? undefined : `${id}-error`}
         onChange={onChange}
       />
-      {error && <div className="field-error">{error}</div>}
+      {error && (
+        <div className="field-error" id={`${id}-error`}>
+          {error}
+        </div>
+      )}
     </div>
   );
 }

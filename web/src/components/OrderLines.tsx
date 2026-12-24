@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
-import { Link, useBlocker } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 
 import { api, type RecordData } from '../api';
-import { useAsync, useUnloadWarning } from '../hooks';
+import { useAsync } from '../hooks';
 import { formatValue, lookupIds } from '../lib/fields';
 import { ORDER_LINE_OBJECT, editedLine, isOpen, orderTree, shownLine, type LineDraft } from '../lib/orders';
 import { ErrorBanner } from './ErrorBanner';
+import { LeaveGuard } from './LeaveGuard';
 
 /** Строк за запрос и в одном сохранении: предел сервера. */
 const PAGE = 200;
@@ -48,9 +49,6 @@ export function OrderLines({ id, version, onChanged, onDirty }: Props) {
 
   const dirty = Object.keys(drafts).length > 0;
   useEffect(() => onDirty(dirty), [dirty, onDirty]);
-  useUnloadWarning(dirty);
-  // Вкладка карточки — та же страница.
-  const blocker = useBlocker(({ currentLocation, nextLocation }) => dirty && currentLocation.pathname !== nextLocation.pathname);
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
   if (!loaded.data) return null;
@@ -104,17 +102,7 @@ export function OrderLines({ id, version, onChanged, onDirty }: Props) {
           </button>
         )}
       </div>
-      {blocker.state === 'blocked' && (
-        <div className="leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>Leave without saving the lines?</span>
-          <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Leave
-          </button>
-          <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Keep editing
-          </button>
-        </div>
-      )}
+      {dirty && <LeaveGuard question="Leave without saving the lines?" />}
       <ErrorBanner error={error} />
       <p className="visually-hidden" role="status">
         {status}

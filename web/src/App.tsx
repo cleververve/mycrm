@@ -33,7 +33,8 @@ export function useObjects(): ObjectsContextValue {
 type Session =
   | { status: 'loading' }
   | { status: 'anonymous' }
-  | { status: 'user'; me: CurrentUser }
+  /** `expired` — сеанс кончился: вход поверх приложения, а открытое в нём остаётся как было. */
+  | { status: 'user'; me: CurrentUser; expired?: boolean }
   | { status: 'error'; error: Error };
 
 /** Решает, что показать: вход или приложение вошедшего пользователя. */
@@ -41,8 +42,8 @@ export function App() {
   const [session, setSession] = useState<Session>({ status: 'loading' });
 
   useEffect(() => {
-    // Любой запрос, на который сервер ответил «сессии нет», возвращает на экран входа.
-    setUnauthorizedHandler(() => setSession({ status: 'anonymous' }));
+    // Любой запрос, на который сервер ответил «сессии нет», просит войти.
+    setUnauthorizedHandler(() => setSession((now) => (now.status === 'user' ? { ...now, expired: true } : { status: 'anonymous' })));
     const controller = new AbortController();
     api.me(controller.signal).then(
       (me) => setSession({ status: 'user', me }),
@@ -71,12 +72,19 @@ export function App() {
     case 'user':
       // key: после входа другого пользователя ничего из загруженного прежним не остаётся.
       return (
-        <Shell key={session.me.id} me={session.me} onSignedOut={() => setSession({ status: 'anonymous' })} />
+        <>
+          <Shell key={session.me.id} me={session.me} asleep={session.expired === true} onSignedOut={() => setSession({ status: 'anonymous' })} />
+          {session.expired && (
+            <div className="session-ended">
+              <Login expired={session.me} onSignedIn={(me) => setSession({ status: 'user', me })} />
+            </div>
+          )}
+        </>
       );
   }
 }
 
-function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }) {
+function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; onSignedOut: () => void }) {
   const { data: fresh, error, loading, reload } = useAsync(async (signal) => {
     const [objects, apps] = await Promise.all([api.listObjects(signal), api.apps(signal)]);
     return { objects, apps };
@@ -110,13 +118,18 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
   const menu = current?.menu ?? full;
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const navigate = useNavigate();
+  // На узком экране меню спрятано за кнопкой; выбрали в нём страницу — закрывается.
+  const [menuAt, setMenuAt] = useState<string | null>(null);
+  const menuOpen = menuAt === key;
   // Счётчик свежий на каждой странице и после возвращения в окно. По таймеру не спрашивается:
   // забытая вкладка держала бы сеанс открытым.
   const { data: waiting, reload: recount } = useAsync((signal) => api.approvalCount(signal), [pathname]);
+  // Пока вход не повторён, спрашивать сервер не о чем.
   useEffect(() => {
+    if (asleep) return;
     window.addEventListener('focus', recount);
     return () => window.removeEventListener('focus', recount);
-  }, [recount]);
+  }, [recount, asleep]);
 
   const openApp = (id: string) => {
     navigate((apps.find(({ app }) => app.id === id)?.menu ?? full)[0]?.path ?? HOME_PATH, { state: { app: id, user: me.id } });
@@ -137,9 +150,14 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
 
   return (
     <ObjectsContext.Provider value={{ objects, me, app: current?.app ?? null, menu, reload }}>
-      <div className="shell">
-        <nav className="sidebar" aria-label="Objects">
-          <div className="brand">mycrm</div>
+      <div className="shell" inert={asleep}>
+        <nav className="sidebar" aria-label="Objects" data-open={menuOpen || undefined}>
+          <div className="sidebar-top">
+            <div className="brand">mycrm</div>
+            <button type="button" className="menu-toggle" aria-expanded={menuOpen} onClick={() => setMenuAt(menuOpen ? null : key)}>
+              Menu
+            </button>
+          </div>
           {apps.length > 0 && (
             <AppSwitch apps={apps.map(({ app }) => app)} current={current?.app.id ?? ALL_ITEMS} onOpen={openApp} />
           )}

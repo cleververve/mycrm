@@ -4,10 +4,12 @@ import { api, ApiError, type ActivityKind, type NameMap, type ObjectDescribe, ty
 import { useObjects } from '../App';
 import { newRecordPreset } from '../lib/access';
 import { applyChange, buildPayload, describeFor, initialFormValues, validateValues, withFixedControlling, type FormValues } from '../lib/fields';
+import { attentionText, showFailure, stoppedByLookup } from '../lib/formFocus';
 import { formErrors, withoutFieldError } from '../lib/rules';
 import { activityFields, createLabel, newActivityValues } from '../lib/timeline';
 import { ErrorBanner } from './ErrorBanner';
 import { FieldInput } from './FieldInput';
+import { LeaveGuard } from './LeaveGuard';
 
 /** Введённое в форму: переживает её переезд, когда у ленты пропала правимая строка. */
 export interface ActivityDraft {
@@ -29,10 +31,12 @@ interface Props {
   draft: RefObject<ActivityDraft | null>;
   onSaved: (saved: RecordData) => void;
   onCancel: () => void;
+  /** Есть ли несохранённое: карточка не должна от него уходить. */
+  onDirty?: (dirty: boolean) => void;
 }
 
 /** Краткая форма активности прямо в ленте; остальные поля — по «More fields». */
-export function ActivityForm({ kind, describe: described, record, about, names: loadedNames, draft, onSaved, onCancel }: Props) {
+export function ActivityForm({ kind, describe: described, record, about, names: loadedNames, draft, onSaved, onCancel, onDirty }: Props) {
   const { me } = useObjects();
   const describe = describeFor(described, record ? 'edit' : 'create');
   const [initial] = useState<FormValues>(() =>
@@ -52,6 +56,18 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const form = useRef<HTMLFormElement>(null);
+
+  const changed = Object.keys(buildPayload(describe, values, initial)).length > 0;
+  useEffect(() => {
+    onDirty?.(changed);
+    return () => onDirty?.(false);
+  }, [changed, onDirty]);
+
+  /** Сколько раз не удалось сохранить: после отрисовки фокус уходит к ошибке. */
+  const [failures, setFailures] = useState(0);
+  useEffect(() => {
+    if (failures > 0) showFailure(form.current);
+  }, [failures]);
 
   const mounted = useRef(false);
   useEffect(() => {
@@ -75,6 +91,7 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
 
   const fail = (e: Error) => {
     setError(e);
+    setFailures((n) => n + 1);
     // Поле, которое не дало сохранить, должно быть видно.
     const named = e instanceof ApiError ? [e.field, ...e.errors.map((one) => one.field)] : [];
     if (fields.more.some((f) => named.includes(f.name))) setMore(true);
@@ -82,7 +99,7 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || stoppedByLookup(form.current)) return;
     const invalid = validateValues(describe, values);
     if (invalid) return fail(new ApiError(400, 'invalid_value', invalid.message, invalid.field));
     const payload = buildPayload(describe, values, record ? initial : null);
@@ -114,6 +131,7 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
         if (event.key === 'Escape' && !event.defaultPrevented && !saving && untouched) onCancel();
       }}
     >
+      {changed && <LeaveGuard question={`Leave without saving the ${kind.label.toLowerCase()}?`} />}
       <h3>{title}</h3>
       <ErrorBanner error={errors.banner} />
       <div className="fields columns">
@@ -146,6 +164,11 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
           <button type="button" aria-expanded={more} onClick={() => setMore(!more)}>
             {more ? 'Fewer fields' : 'More fields'}
           </button>
+        )}
+        {errors.byField.size > 0 && (
+          <span className="attention" role="alert">
+            {attentionText(errors.byField.size)}
+          </span>
         )}
       </div>
     </form>
