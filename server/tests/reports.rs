@@ -962,10 +962,11 @@ async fn plans_are_set_by_an_administrator(db: PgPool) {
 async fn a_report_shows_the_forecast_and_the_plan(db: PgPool) {
     let u = Crm::new(&db, &["root", "ann", "zoe"]).await;
     let prices = price_of_one(&u).await;
-    deal(&u, &prices, "ann", "2040-01-10", "Prospecting", 100).await;
-    deal(&u, &prices, "ann", "2040-05-10", "Value Proposition", 30).await;
-    deal(&u, &prices, "zoe", "2040-05-11", "Closed Won", 8).await;
-    plans(&u, 2040, &[("ann", "2040-01-01", Some("50")), ("ann", "2040-03-01", Some("5")), ("zoe", "2040-05-01", Some("20"))]).await;
+    // Закреплённые даты — в прошлом: «этот» и «прошлый» год до них не дойдут.
+    deal(&u, &prices, "ann", "2001-01-10", "Prospecting", 100).await;
+    deal(&u, &prices, "ann", "2001-05-10", "Value Proposition", 30).await;
+    deal(&u, &prices, "zoe", "2001-05-11", "Closed Won", 8).await;
+    plans(&u, 2001, &[("ann", "2001-01-01", Some("50")), ("ann", "2001-03-01", Some("5")), ("zoe", "2001-05-01", Some("20"))]).await;
 
     let funnel = json!({
         "object": "opportunity", "chart": "funnel", "measure": { "function": "sum", "field": "amount" },
@@ -982,9 +983,9 @@ async fn a_report_shows_the_forecast_and_the_plan(db: PgPool) {
         "group": { "field": "close_date", "by": "quarter" }, "plan": true,
     }), more);
     // План — смотрящего и его команды, у администратора — всех.
-    assert_eq!(u.run("root", bars(json!({}))).await["plan"], json!({ "2040-01-01": "55.00", "2040-04-01": "20.00" }));
+    assert_eq!(u.run("root", bars(json!({}))).await["plan"], json!({ "2001-01-01": "55.00", "2001-04-01": "20.00" }));
     let split = u.run("ann", bars(json!({ "split": { "field": "forecast_category" } }))).await;
-    assert_eq!((&split["plan"], split["series"].as_array().unwrap().len()), (&json!({ "2040-01-01": "55.00" }), 2));
+    assert_eq!((&split["plan"], split["series"].as_array().unwrap().len()), (&json!({ "2001-01-01": "55.00" }), 2));
 
     // Одно число — за период из условия.
     let year = |delta: i32| {
@@ -1001,8 +1002,8 @@ async fn a_report_shows_the_forecast_and_the_plan(db: PgPool) {
     // Период назван — план за весь него, и за месяцы без сделок; не назван — между первой и последней сделкой.
     let this_year = json!({ "group": { "field": "close_date", "by": "year" }, "filter": { "conditions": [{ "field": "close_date", "op": "eq", "value": "last_year" }] } });
     assert_eq!(u.run("ann", bars(this_year)).await["plan"], json!({ format!("{}-01-01", now - 1): "4.00" }));
-    plans(&u, 2045, &[("ann", "2045-01-01", Some("9"))]).await;
-    assert_eq!(u.run("ann", bars(json!({}))).await["plan"], json!({ "2040-01-01": "55.00" }));
+    plans(&u, 2006, &[("ann", "2006-01-01", Some("9"))]).await;
+    assert_eq!(u.run("ann", bars(json!({}))).await["plan"], json!({ "2001-01-01": "55.00" }));
 
     // Второе число и план хранятся в отчёте; поле второго числа закрывает отчёт, как и поле первого.
     let body = json!({ "label": "Funnel", "shared": true, "definition": funnel });

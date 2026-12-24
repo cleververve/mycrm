@@ -210,14 +210,15 @@ function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; 
           <header className="topbar">
             <GlobalSearch />
           </header>
+          {/* Вне прокрутки: страница списка занимает всю оставшуюся высоту. */}
+          {warning && (
+            <div className="error-banner" role="status">
+              {warning}
+            </div>
+          )}
           <div className="content-body">
             {/* Не в меню: на узком экране оно уже закрыто. */}
             <ErrorBanner error={signOutError} />
-            {warning && (
-              <div className="error-banner" role="status">
-                {warning}
-              </div>
-            )}
             <ApprovalsChanged.Provider value={recount}>
               <LoadError error={error} loading={loading} onRetry={reload} />
               {data ? <Outlet /> : !error && <p className="empty">Loading…</p>}

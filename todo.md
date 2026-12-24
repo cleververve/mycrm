@@ -750,6 +750,7 @@ Assigned To) сразу или позже.
 - [x] Строки заказа, счёта и использование: не удалось перечитать — набранное и таблица остаются, рядом «Try again» (`-69`).
 - [x] База поднимается сама после перезапуска Docker (`-77`, `docs/autostart.md`).
 - [x] Ежедневные копии остановились — об этом говорят CRM (администратору) и `release.py check`/`deploy` (`-79`, `docs/backup.md`).
+- [ ] Импорт CSV и согласование, которое ставит статус «принята», принимают квоты без вопроса: нужно ли спрашивать и там — решить.
 - [ ] Срок сертификата по-прежнему проверяет только выкатка (остаток `-79`).
 
 ## Review 2026-12-24 — all — deep
@@ -1379,7 +1380,7 @@ Self-hosted CRM modelled on crmsf, reviewed at `main` @ 414682a, after MC-53…M
 Method: seven read-only area passes over new or thinly covered parts, then merged and spot-checked; the server and the tests were not run. PLAUSIBLE marks what is not fully confirmed. No P1 findings. Security: no P1 or P2; five smaller findings are kept outside this public registry, as before. Checked and found sound: the TLS listener, file serving and sign-in throttling, rights on endpoints outside the generic record path, billing and usage arithmetic, lock order, re-login over the page, `release.py` interruption and rollback.
 
 ### [R20261224-66] Fix two server tests that start failing on 2027-01-01 [RESOLVED as of 2026-12-25]
-- Status: done, MC-57: подписка начинается через 30 дней от сегодня; закреплённые сделки и планы — в 2040 году
+- Status: done, MC-57: подписка начинается через 30 дней от сегодня; закреплённые сделки и планы — в 2001 году
 - Severity: P2
 - Area: devops
 - Location: server/tests/api.rs:23296-23312 (`the_sums_of_an_account_leave_out_hidden_records`); server/tests/reports.rs:988-1005 (`a_report_shows_the_forecast_and_the_plan`)

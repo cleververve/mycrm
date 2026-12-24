@@ -807,6 +807,10 @@ p.hint {
   padding-left: 20px;
 }
 
+.content > .error-banner {
+  margin: 14px 22px 0;
+}
+
 .card > .error-banner {
   margin-bottom: 12px;
 }

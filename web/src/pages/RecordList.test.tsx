@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   downloadCsv: vi.fn(),
   replaceView: vi.fn(),
   saveRecords: vi.fn(),
+  getRecord: vi.fn(),
 }));
 
 // Только то, что страница списка зовёт; вызов другого метода упадёт — сети в тесте нет.
@@ -40,6 +41,7 @@ vi.mock('../api', async (importOriginal) => ({
     names: mocks.names,
     replaceView: mocks.replaceView,
     saveRecords: mocks.saveRecords,
+    getRecord: mocks.getRecord,
   },
 }));
 
@@ -339,13 +341,17 @@ describe('RecordList: accepting quotes', () => {
     fireEvent.keyDown(screen.getByRole('combobox', { name: /Status/ }), { key: 'Enter' });
     fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
     expect(await screen.findByText(/^Accept this quote\?/)).toBeTruthy();
+    // Второе нажатие на том же месте ничего не принимает и не выбрасывает.
+    expect(document.activeElement?.textContent).toBe('Keep editing');
+    expect([...document.querySelectorAll('.edit-panel-actions button')].map((b) => b.textContent)).toEqual(['Accept', 'Keep editing']);
     fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
     expect(mocks.saveRecords).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
-    // У квоты не было строк: статус сохранён, а принятия не случилось.
+    // У квоты не было строк: статус сохранён, а принятия не случилось — и на странице её больше нет.
     mocks.saveRecords.mockResolvedValue([{ id: 'Q1', action: 'updated' }]);
-    mocks.listRecords.mockResolvedValue({ ...RECORDS, records: [record({ status: 'Accepted' })] });
+    mocks.listRecords.mockResolvedValue({ ...RECORDS, records: [], total: 0 });
+    mocks.getRecord.mockResolvedValue(record({ status: 'Accepted' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Accept' }));
     expect(await screen.findByText('Saved 1 record. 1 quote is not accepted: it is not primary or has no lines')).toBeTruthy();
     expect(mocks.saveRecords.mock.calls).toEqual([['quote', { all_or_none: false, records: [{ id: 'Q1', status: 'Accepted' }] }]]);

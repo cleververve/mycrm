@@ -570,7 +570,7 @@ class Release:
             say(f'Отметка о копии: {e}')
 
     def check_copies(self):
-        folder = Path(self.args.daily).expanduser()
+        folder = Path(self.next.get('CRM_BACKUPS', self.args.daily)).expanduser()
         newest = max((p.stat().st_mtime for p in self.copies(folder)), default=0)
         if (folder / FAILED).exists():
             say(f'Внимание: последняя ежедневная копия базы не удалась — systemctl --user status mycrm-backup, {folder / FAILED}')

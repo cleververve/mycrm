@@ -11,11 +11,14 @@ const accepts = (describe: ObjectDescribe, status: unknown): boolean =>
  * Примет ли квоту сохранение `changes` — по тому же правилу, что сервер (`accept` в quotes.rs): сменился статус или признак
  * «основная», и вместе они значат «принята». Есть ли у квоты строки, здесь не известно; признака, закрытого ролью, — тоже.
  */
-export function wouldAccept(describe: ObjectDescribe, record: Values, changes: Values): boolean {
+export const wouldAccept = (describe: ObjectDescribe, record: Values, changes: Values): boolean =>
+  meansAccepted(describe, record, changes) && { ...record, ...changes }.is_primary !== false;
+
+/** Правка статуса или признака «основная», после которой статус говорит «принята», а квота ещё не принята. */
+export function meansAccepted(describe: ObjectDescribe, record: Values, changes: Values): boolean {
   if (describe.name !== QUOTE_OBJECT || record.accepted_date != null) return false;
   const after = { ...record, ...changes };
-  const moved = after.status !== record.status || after.is_primary !== record.is_primary;
-  return moved && accepts(describe, after.status) && after.is_primary !== false;
+  return (after.status !== record.status || after.is_primary !== record.is_primary) && accepts(describe, after.status);
 }
 
 /** Статус говорит «принята», а квота не принята. */
@@ -30,7 +33,7 @@ export const acceptQuestion = (count: number): string =>
 /** Почему ничего не создано и что сделать. */
 export const notAcceptedText = (record: Values): string =>
   record.is_primary === false
-    ? 'This quote is not accepted yet: it is not the primary quote of its opportunity, so no subscriptions or order were created. Making it primary accepts it.'
+    ? 'This quote is not accepted yet: it is not the primary quote of its opportunity, so no subscriptions or order were created. If it has lines, making it primary accepts it.'
     : 'This quote is not accepted yet: no subscriptions or order were created. Check that it has lines, then save another status and set this one again.';
 
 export const leftUnaccepted = (count: number): string =>

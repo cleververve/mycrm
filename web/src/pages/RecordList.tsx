@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Link,
   useBlocker,
@@ -36,7 +36,7 @@ import { CellEditor, CellView, InlineEditContext, RowMarker, type InlineEditValu
 import { ListSettings } from '../components/ListSettings';
 import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
-import { acceptQuestion, leftUnaccepted, looksAccepted, wouldAccept } from '../lib/acceptance';
+import { acceptQuestion, leftUnaccepted, looksAccepted, meansAccepted, wouldAccept } from '../lib/acceptance';
 import { downloadCsv } from '../lib/csv';
 import { EXPORT_LIMIT, exportFileName, exportList } from '../lib/csvExport';
 import { describeFor, lookupIds } from '../lib/fields';
@@ -741,7 +741,11 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
       const askedFor = loadKey;
       try {
         const fresh = await loadPage();
-        unaccepted = fresh.list.records.filter((r) => savedIds.has(r.id) && 'status' in (start.get(r.id)?.values ?? {}) && looksAccepted(describe, r)).length;
+        // Квоты, которым поставили «принята»: со страницы они могли и уйти — их отбор больше не находит.
+        const meant = [...start].filter(([id, edit]) => savedIds.has(id) && meansAccepted(describe, edit.base, edit.values)).map(([id]) => id);
+        const shown = new Map(fresh.list.records.map((r) => [r.id, r]));
+        const read = await Promise.all(meant.map((id) => shown.get(id) ?? api.getRecord(object, id).catch(() => null)));
+        unaccepted = read.filter((r) => r !== null && looksAccepted(describe, r)).length;
         if (loadKeyRef.current === askedFor) {
           const rebased = rebaseEdits(ctx, nextEdits, nextErrors, fresh.list.records);
           nextEdits = rebased.edits;
@@ -1076,23 +1080,31 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
           {accepting > 0 && <span role="alert">{acceptQuestion(accepting)}</span>}
           <span className="edit-panel-actions">
             {accepting > 0 ? (
-              <>
-                <button type="button" autoFocus onClick={() => setAsked(null)}>
-                  Keep editing
-                </button>
+              // Свои ключи и «Keep editing» на месте Save: второе нажатие на Save не должно принять квоту.
+              <Fragment key="accepting">
                 <button type="button" className="primary" onClick={() => void save(edits)}>
                   Accept
                 </button>
-              </>
+                <button
+                  type="button"
+                  autoFocus
+                  onClick={() => {
+                    setAsked(null);
+                    focusGrid(gridBoxRef.current);
+                  }}
+                >
+                  Keep editing
+                </button>
+              </Fragment>
             ) : (
-              <>
+              <Fragment key="editing">
                 <button type="button" aria-disabled={saving || undefined} onClick={cancelEdits}>
                   Cancel
                 </button>
                 <button type="button" className="primary" aria-disabled={saving || undefined} onClick={() => void save()}>
                   {saving ? 'Saving…' : 'Save'}
                 </button>
-              </>
+              </Fragment>
             )}
           </span>
         </div>

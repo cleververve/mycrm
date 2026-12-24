@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
+import { Fragment, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 
 import { api, ApiError, type NameMap, type ObjectDescribe, type RecordData, type RecordPageLayout, type TimelineFilter } from '../api';
@@ -657,7 +657,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
           )}
           <div className="form-actions">
             {accepting ? (
-              <>
+              <Fragment key="accepting">
                 <span role="alert">{acceptQuestion(1)}</span>
                 <button type="button" className="primary" disabled={saving} onClick={() => void save(true)}>
                   Accept the quote
@@ -665,16 +665,16 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 <button type="button" autoFocus onClick={() => setAsked(null)}>
                   Keep editing
                 </button>
-              </>
+              </Fragment>
             ) : (
-              <>
+              <Fragment key="editing">
                 <button type="submit" className="primary" disabled={saving}>
                   {saving ? 'Saving…' : 'Save'}
                 </button>
                 <button type="button" disabled={saving} onClick={cancel}>
                   Cancel
                 </button>
-              </>
+              </Fragment>
             )}
             {shownErrors.byField.size > 0 && (
               <span className="attention" role="alert">
