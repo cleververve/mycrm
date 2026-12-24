@@ -19,28 +19,11 @@ CRM во время копии работает; остановленная CRM 
 
 ## Ежедневный таймер
 
-Два файла в `~/.config/systemd/user/`:
+`mycrm-backup.service` и `mycrm-backup.timer` из `deploy/systemd/`; как поставить — [autostart.md](autostart.md). Второе место
+добавляется в `ExecStart` установленной службы: `… release.py backup --also <папка>`.
 
-```ini
-# mycrm-backup.service
-[Unit]
-Description=Ежедневная копия базы mycrm
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 /home/<пользователь>/Projects/mycrm/.claude/skills/mycrm-local-release/scripts/release.py backup --also <второе место>
-
-# mycrm-backup.timer
-[Unit]
-Description=Ежедневная копия базы mycrm
-[Timer]
-OnCalendar=*-*-* 03:00
-Persistent=true
-[Install]
-WantedBy=timers.target
-```
-
-`systemctl --user daemon-reload && systemctl --user enable --now mycrm-backup.timer`. `Persistent` — компьютер ночью был выключен,
-копия снимется после входа в систему. Проверка: `systemctl --user list-timers mycrm-backup.timer`, итог последней —
+`Persistent` — компьютер ночью был выключен,
+копия снимется после включения. Проверка: `systemctl --user list-timers mycrm-backup.timer`, итог последней —
 `systemctl --user status mycrm-backup.service`.
 
 ## Восстановление
@@ -56,7 +39,7 @@ WantedBy=timers.target
 
 **На новом компьютере**: исходники и соседние `datagrid`, `charts`; `docker compose up -d` — пустая база; сборка (`cargo build` в `server/`,
 `npm ci` в `web/`); затем `DATABASE_URL=postgres://mycrm:…@127.0.0.1:5432/mycrm CRM_COOKIE_SECURE=false python3 $R restore <файл> --swap`
-и клиент (`npx vite` в `web/`).
+и клиент (`npx vite` в `web/`). Чтобы всё запускалось само — [autostart.md](autostart.md).
 
 ## Кто меняет схему базы
 

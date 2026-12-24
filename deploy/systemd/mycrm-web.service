@@ -1,0 +1,16 @@
+[Unit]
+Description=mycrm: клиент (Vite)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+[Service]
+ExecCondition=/bin/sh -c '! ss -Hltn "sport = :5173" | grep -q .'
+WorkingDirectory=%h/Projects/mycrm/web
+# При включении компьютера PATH ещё без своих папок.
+Environment=PATH=%h/.local/opt/node/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/opt/node/bin/node node_modules/.bin/vite --host 0.0.0.0 --port 5173 --strictPort
+StandardOutput=append:%h/.local/state/mycrm/vite.log
+StandardError=inherit
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=default.target

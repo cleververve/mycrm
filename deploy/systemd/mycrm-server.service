@@ -1,0 +1,19 @@
+[Unit]
+Description=mycrm: сервер
+Requires=mycrm-db.service
+After=mycrm-db.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+[Service]
+# Сервер уже работает (его запустила выкатка) — второй не нужен.
+ExecCondition=/bin/sh -c '! ss -Hltn "sport = :8080" | grep -q .'
+WorkingDirectory=%h/Projects/mycrm/server
+# DATABASE_URL и CRM_COOKIE_SECURE; без CRM_MIGRATE: схему базы меняет только выкатка.
+EnvironmentFile=%h/.config/mycrm/server.env
+ExecStart=%h/Projects/mycrm/server/target/debug/mycrm-server
+StandardOutput=append:%h/.local/state/mycrm/server.log
+StandardError=inherit
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=default.target

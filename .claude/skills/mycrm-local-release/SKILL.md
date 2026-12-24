@@ -74,5 +74,8 @@ docker exec <c> psql -qU mycrm -c 'DROP DATABASE copy'
 6. Проверить: `/api/me` отвечает 401 на 8080 и через 5173, новая версия в списке `select version from _sqlx_migrations where version >= 60 order by 1` (не `max(version)`), хвост журнала, число строк.
 7. Записать в память (`mycrm-task-registry`): ветка слита, отправлена ли на GitHub, версия миграций, путь копии.
 
+После включения компьютера базу, сервер и клиент поднимают службы `mycrm-db`, `mycrm-server`, `mycrm-web` (`docs/autostart.md`); упавшую
+CRM — `systemctl --user start mycrm-server`. Выкатка с ними не спорит.
+
 Vite перезапускать не нужно. Откат: прежняя сборка на базе с новой миграцией не стартует — возвращать и код, и базу из копии
 (восстановление базы — только после отдельного «да»; `release.py restore`, `docs/backup.md`).

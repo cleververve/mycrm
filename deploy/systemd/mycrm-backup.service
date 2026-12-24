@@ -1,0 +1,7 @@
+[Unit]
+Description=Ежедневная копия базы mycrm
+Requires=mycrm-db.service
+After=mycrm-db.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B %h/Projects/mycrm/.claude/skills/mycrm-local-release/scripts/release.py backup

@@ -1,0 +1,8 @@
+[Unit]
+Description=mycrm: контейнер базы
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=300
+# Docker после включения компьютера поднимается не сразу. Работающему контейнеру `docker start` ничего не делает.
+ExecStart=/bin/sh -c 'until docker start mycrm-db-1 && docker exec mycrm-db-1 pg_isready -q -h 127.0.0.1; do sleep 2; done'
