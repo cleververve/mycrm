@@ -607,7 +607,9 @@ impl<'a> Selection<'a> {
 
     /// Колонка поля, по которому раскладывают доску: своё поле-список, открытое пользователю.
     fn board_column(&self, field: &str) -> Result<String, ApiError> {
-        let (column, meta) = self.source.column(field).ok_or_else(|| {
+        // Своё: поле за ссылкой источник знает, только если её уже подключил отбор, в том числе скрытый от пользователя.
+        let own = self.obj.field(field).and_then(|_| self.source.column(field));
+        let (column, meta) = own.ok_or_else(|| {
             ApiError::bad_request("unknown_field", format!("unknown board field \"{field}\"")).with_field(field)
         })?;
         if meta.field_type != "picklist" {
@@ -623,7 +625,7 @@ impl<'a> Selection<'a> {
             .map_err(|e| ApiError::bad_request("invalid_parameter", format!("invalid column: {e}")))?;
         self.board_column(&column.field)?;
         // Дат в условии нет, и пояс не важен.
-        self.filter(conn, &Filter::is(&column.field, column.value), "UTC").await
+        self.filter(conn, &Filter::is(&column.field, column.value.filter(|value| !value.is_empty())), "UTC").await
     }
 
     /// Сколько отобранных записей в каждой колонке доски; `value: null` — без значения. Пустых колонок в ответе нет.

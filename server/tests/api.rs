@@ -24376,6 +24376,7 @@ async fn a_board_loads_and_counts_its_columns(db: PgPool) {
     assert_eq!(columns_of(&u, "dana", "account", "by=industry&q=a").await, "Banking=1");
     assert_eq!(shown(&u, "dana", "account", &column(json!("Banking"))).await, "A,B");
     assert_eq!(shown(&u, "dana", "account", &column(Value::Null)).await, "E");
+    assert_eq!(shown(&u, "dana", "account", &column(json!(""))).await, "E");
     assert_eq!(shown(&u, "dana", "account", &column(json!("Energy"))).await, "");
 
     // «Или» фильтра колонку не расширяет; число у списка — той же колонки.
@@ -24400,6 +24401,15 @@ async fn a_board_loads_and_counts_its_columns(db: PgPool) {
     // Доска — только по своему открытому полю-списку.
     for (query, code) in [("by=phone", "unknown_field"), ("by=nope", "unknown_field"), ("by=name", "invalid_parameter"), ("by=owner_id.name", "unknown_field")] {
         u.refused("dana", "GET", &format!("records/account/columns?{query}"), None, code).await;
+    }
+    // Поле за ссылкой — не своё, и когда ссылку уже подключил фильтр или скрытое условие представления.
+    let linked = filter_with("and", json!([{ "field": "parent_id.name", "op": "not_empty" }]));
+    let secret = u.ok("root", "POST", "objects/account/views", Some(json!({ "label": "Linked", "shared": true,
+        "filter": { "conditions": [{ "field": "parent_id.phone", "op": "not_empty" }] } }))).await;
+    for more in ["q=".to_string(), linked, format!("view={}", secret["id"].as_str().unwrap())] {
+        u.refused("dana", "GET", &format!("records/account/columns?by=parent_id.industry&{more}"), None, "unknown_field").await;
+        let column = percent_encode(r#"{"field":"parent_id.industry","value":"Retail"}"#);
+        u.refused("dana", "GET", &format!("records/account?column={column}&{more}"), None, "unknown_field").await;
     }
     for column in [r#"{"field":"industry"}"#, r#"{"field":"name","value":"A"}"#, r#"{"field":"industry","value":"A","op":"ne"}"#, "industry"] {
         u.refused("dana", "GET", &format!("records/account?column={}", percent_encode(column)), None, "invalid_parameter").await;
