@@ -220,6 +220,8 @@ export interface ObjectDescribe extends ObjectInfo {
   child_relationships: ChildRelationship[];
   /** Объекты, записи которых показывает лента активностей (docs/activities.md); нет ключа — ленты нет. */
   activities?: string[];
+  /** У записей бывают планы действий (docs/action-plans.md). */
+  action_plans?: boolean;
 }
 
 /** Что текущий пользователь может делать с этой записью. */
@@ -1551,6 +1553,84 @@ export interface PriceProcedure extends Omit<PriceProcedureInput, 'condition' | 
   last_modified_date: string;
 }
 
+// --- Планы действий (docs/action-plans.md) --------------------------------------
+
+export type PlanAssignee = { kind: 'record_owner' } | { kind: 'plan_owner' } | { kind: 'user'; id: string };
+
+/** Повторение задачи; дни недели — от 1 (понедельник) до 7. `count` нет — пока план не остановят. */
+export type PlanRepeat = { count?: number } & (
+  | { unit: 'day' | 'completion'; every: number }
+  | { unit: 'week'; every: number; weekdays: number[] }
+  | { unit: 'month'; every: number; day: number | 'last' }
+  | { unit: 'month'; every: number; nth: number | 'last'; weekday: number }
+);
+
+export interface PlanTask {
+  id: string;
+  subject: string;
+  description: string | null;
+  priority: string | null;
+  /** Id задач, которые надо выполнить раньше. */
+  after: string[];
+  days: number;
+  days_from: 'start' | 'previous';
+  assignee: PlanAssignee;
+  required: boolean;
+  repeat: PlanRepeat | null;
+}
+
+export interface PlanTemplateInput {
+  label: string;
+  description: string | null;
+  active: boolean;
+  skip_weekends: boolean;
+  tasks: PlanTask[];
+}
+
+export interface PlanTemplate extends PlanTemplateInput {
+  id: string;
+  /** Сколько начатых по нему планов идёт. */
+  running: number;
+  /** Имена пользователей из `assignee`. */
+  users: Record<string, string>;
+}
+
+/** Даты, известные заранее: у повторяющейся — первые, у ждущей выполнения других — ни одной. */
+export type PlanDates = { task: string; dates: string[] }[];
+
+export interface PlanStep {
+  task: string;
+  subject: string;
+  after: string[];
+  repeat: PlanRepeat | null;
+  required: boolean;
+  state: 'waiting' | 'open' | 'done' | 'skipped' | 'failed';
+  /** Номер повторения; у задачи без него — 0. */
+  number: number | null;
+  /** `null` — задачи ещё нет, она удалена или закрыта от пользователя. */
+  record_id: string | null;
+  due_date: string | null;
+  error: string | null;
+}
+
+export interface ActionPlan {
+  id: string;
+  label: string;
+  status: 'active' | 'completed' | 'stopped';
+  start_date: string;
+  finished_date: string | null;
+  owner: { id: string; name: string } | null;
+  can_stop: boolean;
+  can_retry: boolean;
+  steps: PlanStep[];
+}
+
+export interface RecordPlans {
+  can_start: boolean;
+  templates: { id: string; label: string; description: string | null; tasks: Pick<PlanTask, 'id' | 'subject' | 'after' | 'repeat' | 'required'>[] }[];
+  plans: ActionPlan[];
+}
+
 // --- Согласование (docs/approvals.md) ------------------------------------------
 
 /** Кто решает на уровне: `manager` — руководитель отправителя, `field` — пользователь из поля записи. */
@@ -1887,6 +1967,40 @@ export const api = {
     request<ValidationRule>('PUT', `/objects/${enc(object)}/rules/${enc(id)}`, body),
 
   deleteRule: (object: string, id: string) => request<void>('DELETE', `/objects/${enc(object)}/rules/${enc(id)}`),
+
+  listPlanTemplates: (object: string, signal?: AbortSignal) =>
+    request<{ available: boolean; templates: PlanTemplate[] }>('GET', `/objects/${enc(object)}/action-plan-templates`, undefined, signal),
+
+  createPlanTemplate: (object: string, body: PlanTemplateInput) =>
+    request<PlanTemplate>('POST', `/objects/${enc(object)}/action-plan-templates`, body),
+
+  replacePlanTemplate: (object: string, id: string, body: PlanTemplateInput) =>
+    request<PlanTemplate>('PUT', `/objects/${enc(object)}/action-plan-templates/${enc(id)}`, body),
+
+  deletePlanTemplate: (object: string, id: string) =>
+    request<void>('DELETE', `/objects/${enc(object)}/action-plan-templates/${enc(id)}`),
+
+  previewPlanTemplate: (object: string, template: PlanTemplateInput) =>
+    request<{ steps: PlanDates }>('POST', `/objects/${enc(object)}/action-plan-templates/preview`, { template }).then((r) => r.steps),
+
+  recordPlans: (object: string, id: string, signal?: AbortSignal) =>
+    request<RecordPlans>('GET', `/records/${enc(object)}/${enc(id)}/action-plans`, undefined, signal),
+
+  previewPlan: (object: string, id: string, template: string, start: string, signal?: AbortSignal) =>
+    request<{ steps: PlanDates }>(
+      'GET',
+      `/records/${enc(object)}/${enc(id)}/action-plans/preview?${new URLSearchParams({ template_id: template, start_date: start })}`,
+      undefined,
+      signal,
+    ).then((r) => r.steps),
+
+  startPlan: (object: string, id: string, body: { template_id: string; start_date: string }) =>
+    request<ActionPlan>('POST', `/records/${enc(object)}/${enc(id)}/action-plans`, body),
+
+  stopPlan: (id: string, delete_open_tasks: boolean) =>
+    request<ActionPlan>('POST', `/action-plans/${enc(id)}/stop`, { delete_open_tasks }),
+
+  retryPlan: (id: string) => request<ActionPlan>('POST', `/action-plans/${enc(id)}/retry`),
 
   listApprovalProcesses: (object: string, signal?: AbortSignal) =>
     request<{ processes: ApprovalProcess[] }>('GET', `/objects/${enc(object)}/approval-processes`, undefined, signal).then(

@@ -53,7 +53,13 @@ description: Куда и как встраивать новую функцию m
   даты после любой правки выравнивает `crm.settle_bundles` (мимо триггеров) — оба из `Attempt::settle`, до `quotes::settle`.
   Место в бандле проверяет `crm.settle_component`, полноту состава — `crm.bundle_problem`. Копию или квоту из готовых строк
   пишут `bundles::save_tree` с `Expand::Nothing`: иначе состав добавится второй раз. Последняя версия `crm.tg_quote_line`,
-  `crm.product_attributes`, `crm.tg_before_delete` — в 0051, `crm.accept_quote` — в 0061. Удаление и возврат дерева ведёт корзина базы (`tg_quote_line_bin`).
+  `crm.product_attributes` — в 0051, `crm.tg_before_delete` — в 0072, `crm.accept_quote` — в 0061. Удаление и возврат дерева ведёт корзина базы (`tg_quote_line_bin`).
+
+- Планы действий (MC-45, `docs/action-plans.md`): следующие задачи плана создаёт `action_plans::tasks_changed` — из
+  `Attempt::settle` при правке и удалении задачи и из возврата из корзины; что пора создать, решает `crm.plan_ready`. Задача
+  плана создаётся вложенной пачкой, поэтому повторный вход закрывает `Run::advancing`. Работа по времени — `action_plans::tick`
+  (раз в 5 минут, `main.rs`): другого планировщика на сервере нет, новое периодическое дело — рядом с ним. «Прошло N дней» в
+  тестах — `days_pass`: сдвигает даты плана, а не часы.
 
 ## Права: обязательный минимум (подробно — `access.md` рядом)
 
@@ -114,7 +120,7 @@ description: Куда и как встраивать новую функцию m
 
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
   `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `drop_field`, `alter_field`, `field_usage`,
-  `refresh_object_view` — 0039, `field_blockers`, `set_sharing` — 0060, `tg_before_delete` — 0051, `drop_object` — 0047 (сначала блокирует строку объекта: порядок тот же, что у
+  `refresh_object_view` — 0039, `field_blockers`, `set_sharing` — 0060, `tg_before_delete` — 0072, `drop_object` — 0047 (сначала блокирует строку объекта: порядок тот же, что у
   сохранения прав, — объект, затем поля; создание поля берёт роли (`lock_roles`) ПОСЛЕ таблицы объекта, MC-25: до неё —
   взаимоблокировка с выдачей доступа к записи),
   `tg_field_not_required` — 0032,

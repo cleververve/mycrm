@@ -96,6 +96,7 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
+    tokio::spawn(mycrm_server::action_plans::keep_going(db.clone()));
     axum::serve(listener, app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT }))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

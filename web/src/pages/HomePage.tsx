@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from 'react';
+import { useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Link, Navigate, useSearchParams } from 'react-router-dom';
 
 import { api, type HomeLayout, type HomeSection } from '../api';
@@ -17,10 +17,16 @@ const TAB_PARAM = 'tab';
 /** Стартовая страница: настроенная администратором (docs/home-page.md), а без неё — список первого объекта. */
 export function HomePage() {
   const { objects } = useObjects();
-  const { data, error, loading, reload } = useAsync(async (signal) => ({ page: await api.home(signal) }), []);
+  const loads = useRef(0);
+  // Номер загрузки — он же номер пересчёта: графики считаются заново уже по перечитанной странице.
+  const { data, error, loading, reload } = useAsync(async (signal) => {
+    const page = await api.home(signal);
+    loads.current += 1;
+    return { page, version: loads.current };
+  }, []);
   if (error) return <ErrorBanner error={error} />;
   if (!data) return <p className="empty">Loading…</p>;
-  if (data.page) return <HomeView page={data.page} loading={loading} onRefresh={reload} />;
+  if (data.page) return <HomeView page={data.page} version={data.version} loading={loading} onRefresh={reload} />;
   const first = objects.find((o) => !isAdminObject(o.name));
   if (first) return <Navigate to={`/o/${first.name}`} replace />;
   return (
@@ -30,9 +36,15 @@ export function HomePage() {
   );
 }
 
-function HomeView({ page, loading, onRefresh }: { page: HomeLayout; loading: boolean; onRefresh: () => void }) {
+interface ViewProps {
+  page: HomeLayout;
+  version: number;
+  loading: boolean;
+  onRefresh: () => void;
+}
+
+function HomeView({ page, version, loading, onRefresh }: ViewProps) {
   const { me } = useObjects();
-  const [version, setVersion] = useState(0);
   const source = useTileSource(version);
   const [searchParams, setSearchParams] = useSearchParams();
   const [visited, setVisited] = useState<ReadonlySet<string>>(() => new Set());
@@ -78,15 +90,7 @@ function HomeView({ page, loading, onRefresh }: { page: HomeLayout; loading: boo
       <header className="page-header">
         <h1>Home</h1>
         <div className="actions">
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => {
-              // Перечитывается и сама страница: отчёты на ней могли измениться.
-              onRefresh();
-              setVersion((v) => v + 1);
-            }}
-          >
+          <button type="button" disabled={loading} onClick={onRefresh}>
             Refresh
           </button>
           {me?.is_admin && (

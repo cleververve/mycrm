@@ -1,6 +1,7 @@
 # Перетаскивание в редакторе формы записи (MC-3)
 
-Редактор формы (`/setup/:object/form`, `web/src/pages/LayoutPage.tsx`) меняет порядок
+Редактор формы (`/setup/:object/form`, `web/src/pages/LayoutPage.tsx`) и домашней страницы (`/home/setup`,
+`web/src/pages/HomeSetup.tsx`; вместо полей — графики) — один `web/src/components/PageEditor.tsx`. Он меняет порядок
 перетаскиванием, как редактор страниц crmsf. Кнопки ←/→, ↑/↓ и список «Move to…» остаются:
 это путь с клавиатуры и для скринридера.
 
