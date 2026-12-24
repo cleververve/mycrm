@@ -106,10 +106,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
   };
   return (
     <section className="card usage" aria-label="Usage">
-      <h2>
-        {name}
-        {unit && `, ${unit}`}
-      </h2>
+      <h2>Usage: {name}</h2>
       {periods.length === 0 ? (
         <p className="hint">The first period has not started yet.</p>
       ) : (
@@ -169,7 +166,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
             <input type="date" value={adding.used_on} onChange={(e) => setAdding({ ...adding, used_on: e.target.value })} />
           </label>
           <label>
-            Quantity
+            {unit ? `Quantity, ${unit}` : 'Quantity'}
             <input type="number" required step="any" value={adding.quantity} onChange={(e) => setAdding({ ...adding, quantity: e.target.value })} />
           </label>
           <button type="submit" disabled={saving}>

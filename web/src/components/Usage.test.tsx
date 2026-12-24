@@ -71,7 +71,7 @@ it('shows what a subscription has used and records more', async () => {
   expect(await screen.findByRole('columnheader', { name: 'Kept from before' })).toBeTruthy();
   expect(screen.queryByRole('columnheader', { name: 'From prepaid' })).toBeNull();
   expect(screen.getAllByRole('row').map((r) => r.textContent)).toContain('2026-01-012026-01-31 so far12,50010,00002,500250.00 EUR');
-  fireEvent.change(await screen.findByLabelText('Quantity'), { target: { value: '40' } });
+  fireEvent.change(await screen.findByLabelText('Quantity, calls'), { target: { value: '40' } });
   fireEvent.click(screen.getByRole('button', { name: 'Record usage' }));
   expect(await screen.findByText(/was not active/)).toBeTruthy();
   // Набранное не пропало.

@@ -796,6 +796,9 @@ async fn standard_objects_are_described(db: PgPool) {
             "role",
             "subscription",
             "task",
+            "usage_record",
+            "usage_tier",
+            "usage_type",
             "app_user"
         ],
         "sorted by label"
@@ -3666,7 +3669,7 @@ async fn object_manager(db: PgPool) {
     let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
     assert_eq!(described["fields"].as_array().unwrap().len(), 16);
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 30);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 33);
 }
 
 /// Представление списка одной строкой: «поля условий | сортировка | колонки».
@@ -4004,7 +4007,7 @@ async fn malformed_bodies_get_json_errors(db: PgPool) {
         assert_eq!(error_code(&response), "invalid_body");
     }
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 28);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 31);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
