@@ -115,6 +115,7 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
               My Approvals
               {waiting !== null && waiting > 0 && <span className="menu-count">{waiting}</span>}
             </NavLink>
+            <NavLink to="/dashboards">Dashboards</NavLink>
             <NavLink to="/reports">Reports</NavLink>
             {binObjects(objects).length > 0 && <NavLink to="/recycle-bin">Recycle Bin</NavLink>}
             {me.manages_pricing && <NavLink to="/price-rules">Price Rules</NavLink>}

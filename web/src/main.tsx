@@ -11,6 +11,8 @@ import { ApprovalProcessPage } from './pages/ApprovalProcessPage';
 import { Approvals } from './pages/Approvals';
 import { ChangePassword } from './pages/ChangePassword';
 import { ConvertLead } from './pages/ConvertLead';
+import { DashboardPage } from './pages/DashboardPage';
+import { Dashboards } from './pages/Dashboards';
 import { FieldPage } from './pages/FieldPage';
 import { ImportPage } from './pages/ImportPage';
 import { LayoutPage } from './pages/LayoutPage';
@@ -91,6 +93,8 @@ const router = createBrowserRouter(
         <Route path="o/app_user/:id/password" element={<SetUserPassword />} />
       </Route>
       <Route path="search" element={<SearchPage />} />
+      <Route path="dashboards" element={<Dashboards />} />
+      <Route path="dashboards/:id" element={<DashboardPage />} />
       <Route path="reports" element={<Reports />} />
       <Route path="reports/:id" element={<ReportPage />} />
       <Route path="approvals" element={<Approvals />} />

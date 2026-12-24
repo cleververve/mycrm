@@ -14,6 +14,7 @@ description: Слить готовую ветку mycrm в локальный ma
 - Слияние, перезапуск и отправка на GitHub — три разных разрешения. Вопрос называет действия и цель; «да» на «слить в
   локальный main» push не разрешает. Спрашивать об одном действии: «yes» на вопрос «всё или только часть?» выбора не
   делает — тогда выполнять только общее для обоих вариантов. Часть `main` отправляется так: `git push origin <sha>:main`.
+  Между вопросом и «да» в `main` попадают чужие коммиты: перед отправкой `git log origin/main..<sha>` — ничего, чего не было в вопросе.
 - CRM и `main` общие для нескольких агентов: пользователь может ответить «да» сразу двоим. pid на 8080 и `git rev-parse main`
   сверять прямо перед копией, а не в начале (2026-12-24 второй агент перезапустил CRM за секунды до этого). Сервер уже новый — не
   перезапускать, только проверить. После выкатки написать остальным агентам: sha, версия базы, отправлено ли на GitHub.
@@ -34,6 +35,9 @@ docker exec mycrm-db-1 pg_dump -U mycrm mycrm | docker exec -i <c> psql -qU mycr
 docker exec -i <c> psql -qU mycrm -d copy -1 -v ON_ERROR_STOP=1 -f - < migrations/<новая>.sql
 docker exec <c> psql -qU mycrm -c 'DROP DATABASE copy'
 ```
+
+«Names are already taken» на копии — миграция уже применена другим агентом: `max(version)` этого не показывает, номера ставятся не
+по порядку (MC-44: в базе был максимум 70, а 0061 уже стояла).
 
 Точнее — запустить на копии новую сборку сервера (`DATABASE_URL=…/copy CRM_BIND=127.0.0.1:8092`): она применит миграции сама. Номер
 меньше уже стоящего в базе не мешает (0062 после 0070, 0061 после обеих).
@@ -58,7 +62,7 @@ docker exec <c> psql -qU mycrm -c 'DROP DATABASE copy'
    AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1`.
 5. `DATABASE_URL` взять из `/proc/<pid>/environ` прежнего сервера (не печатая), `CRM_COOKIE_SECURE=false`; `kill <pid>`,
    дождаться выхода, из `server/`: `setsid nohup ./target/debug/mycrm-server >> ~/.local/state/mycrm/server.log 2>&1 < /dev/null &`.
-6. Проверить: `/api/me` отвечает 401 на 8080 и через 5173, `max(version)` в `_sqlx_migrations`, хвост журнала, число строк.
+6. Проверить: `/api/me` отвечает 401 на 8080 и через 5173, новая версия в списке `select version from _sqlx_migrations where version >= 60 order by 1` (не `max(version)`), хвост журнала, число строк.
 7. Записать в память (`mycrm-task-registry`): ветка слита, отправлена ли на GitHub, версия миграций, путь копии.
 
 Vite перезапускать не нужно. Откат: прежняя сборка на базе с новой миграцией не стартует — возвращать и код, и базу из копии

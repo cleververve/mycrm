@@ -819,6 +819,41 @@ export interface Report {
   last_modified_date: string;
 }
 
+/** Ширина плитки в третях страницы. */
+export type DashboardWidth = 1 | 2 | 3;
+
+export interface DashboardItemInput {
+  report_id: string;
+  width: DashboardWidth;
+  /** Цель показателя, число текстом; видна у отчёта из одного числа. */
+  goal: string | null;
+}
+
+export interface DashboardItem extends DashboardItemInput {
+  /** `null` — для пользователя такого отчёта нет. */
+  report: Report | null;
+}
+
+export interface DashboardInput {
+  label: string;
+  /** Общий: видят все, меняет администратор. */
+  shared: boolean;
+  items: DashboardItemInput[];
+}
+
+/** Дашборд в перечне (docs/dashboards.md). */
+export interface DashboardInfo {
+  id: string;
+  label: string;
+  shared: boolean;
+  editable: boolean;
+  last_modified_date: string;
+}
+
+export interface Dashboard extends DashboardInfo {
+  items: DashboardItem[];
+}
+
 /** Объект за ссылкой, который нужен представлению, и роли, которые его не читают. */
 export interface ViewWarning {
   object: string;
@@ -1764,6 +1799,17 @@ export const api = {
   replaceReport: (id: string, body: ReportInput) => request<Report>('PUT', `/reports/${enc(id)}`, body),
 
   deleteReport: (id: string) => request<void>('DELETE', `/reports/${enc(id)}`),
+
+  dashboards: (signal?: AbortSignal) =>
+    request<{ dashboards: DashboardInfo[] }>('GET', '/dashboards', undefined, signal).then((r) => r.dashboards),
+
+  dashboard: (id: string, signal?: AbortSignal) => request<Dashboard>('GET', `/dashboards/${enc(id)}`, undefined, signal),
+
+  createDashboard: (body: DashboardInput) => request<Dashboard>('POST', '/dashboards', body),
+
+  replaceDashboard: (id: string, body: DashboardInput) => request<Dashboard>('PUT', `/dashboards/${enc(id)}`, body),
+
+  deleteDashboard: (id: string) => request<void>('DELETE', `/dashboards/${enc(id)}`),
 
   /** Настроенная форма записи; `null` — форма стандартная (см. `standardPage` в `lib/page.ts`). */
   getLayout: (object: string, signal?: AbortSignal) =>

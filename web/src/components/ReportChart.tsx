@@ -11,6 +11,8 @@ interface Props {
   fields: FieldMeta[];
   /** Записи за элементом графика; `series` — если отчёт разбит на ряды. */
   onOpen: (group: ReportGroup, series: ReportSeries | null) => void;
+  /** Высота графика; у горизонтальных столбиков и воронки она от числа групп. */
+  height?: number;
 }
 
 /** Цвет «остальных»: не из палитры рядов, чтобы его не приняли за ещё одно значение. */
@@ -18,7 +20,7 @@ const OTHER_COLOR = 'var(--report-other)';
 const HEIGHT = 380;
 
 /** График отчёта. Точные числа — в таблице под ним: сюда они приходят округлёнными до числа JavaScript. */
-export function ReportChart({ definition, result, view, fields, onOpen }: Props) {
+export function ReportChart({ definition, result, view, fields, onOpen, height = HEIGHT }: Props) {
   const { rows, series, rest } = view;
   const dataset = useMemo(
     () => rows.map((row) => ({ name: row.name, value: row.value, ...Object.fromEntries(row.cells.map((cell, i) => [`s${i}`, cell])) })),
@@ -36,7 +38,7 @@ export function ReportChart({ definition, result, view, fields, onOpen }: Props)
     );
   }
 
-  const common = { className: 'report-chart', colorScheme: 'auto' as const, title, height: HEIGHT };
+  const common = { className: 'report-chart', colorScheme: 'auto' as const, title, height };
   const open = (_: unknown, item: ChartsItemDetails) => {
     const group = item.dataIndex === undefined ? undefined : rows[item.dataIndex]?.group;
     if (!group) return;
@@ -111,7 +113,7 @@ export function ReportChart({ definition, result, view, fields, onOpen }: Props)
     <BarChart
       {...common}
       layout={horizontal ? 'horizontal' : 'vertical'}
-      height={horizontal ? Math.max(200, 90 + rows.length * (16 + 14 * lanes)) : HEIGHT}
+      height={horizontal ? Math.max(200, 90 + rows.length * (16 + 14 * lanes)) : height}
       {...(horizontal ? { yAxis: band } : { xAxis: band })}
       dataset={dataset}
       series={lines.map((line) => ({ ...line, ...(adds && series.length > 0 ? { stack: 'all' } : {}) }))}

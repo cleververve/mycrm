@@ -116,6 +116,12 @@ description: Живая проверка интерфейса mycrm без бр�
 - Лента активностей (MC-42): `/o/<объект>/<id>?tab=activity`, вся — `/o/<объект>/<id>/timeline`; блок `[data-timeline]`, строки
   `.timeline-row`, название `.timeline-name`, меню `[aria-label="Actions for <название>"]`, флажок «Complete <название>»,
   фильтр `.timeline-gear`, кнопки «New Task», «New Event», «Log a Call». Чужая задача без права правки — без меню и флажка.
+- Отчёты (MC-43): `/reports/new` — `#report-label`, `#report-object`, `#report-chart`, `#report-function`, `#report-measure`,
+  `#report-group`, `#report-split`; через API — `POST /reports` `{label, shared, definition:{object, chart, measure:{function, field?},
+  group?:{field, by?}, split?, order?}}`. Дашборд (MC-44): `/dashboards/new` — `#dashboard-label`, `#dashboard-add` (значение опции —
+  Id отчёта), `[aria-label="Goal of <отчёт>"]`, `[aria-label="Width of <отчёт>"]`; плитка — `.dashboard > .card[aria-label="<отчёт>"]`,
+  вопрос об уходе — `.leave-question`. Щелчок по графику — `Input.dispatchMouseEvent` по координатам внутри `svg`.
+  Суммы проверять на своём поле (`POST /objects/opportunity/fields`): `opportunity.amount` вычисляемое, записать его нельзя.
 - Тёмная тема: `b.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme', value:'dark'}]})`.
 - Панель Sharing карточки (MC-15): кнопка «Sharing» в `.actions` (есть при `_access.share`), панель
   `.record-sharing`; строки получателей — `.record-sharing tbody tr`, уровень — `select[aria-label="Access for <Имя>"]`
@@ -195,7 +201,7 @@ description: Живая проверка интерфейса mycrm без бр�
 - Назначенную роль API в корзину не пускает (409 `record_in_use`). «Роль в корзине» у пользователя: удалить
   пользователя, удалить роль, вернуть пользователя (`POST /api/records/app_user/<id>/undelete`).
 - Сценарий завис на `b.goto` со страницы с несохранёнными правками — это её `beforeunload` (верное поведение): сначала
-  `h.btn('Cancel')` (MC-25). Первый прогон на только что запущенном Vite тоже может повиснуть — повторить (MC-26).
+  `h.btn('Cancel')` (MC-25). Первый прогон на только что запущенном Vite может повиснуть или упасть на входе с `Failed to fetch` — повторить (MC-26, MC-44).
 - Скрипт, который поднимает стенд в фоне, не соединять с `| tail`: Vite держит конвейер, и команда висит. Вывод — в файл (MC-42).
 - pid своего Vite: `setsid npx vite … & echo $!` записывает не тот процесс, и сервер остаётся жить. Запускать
   `node node_modules/vite/bin/vite.js … & echo $!`; потерянный — найти по порту (`ss -ltnp`) и сверить cwd.

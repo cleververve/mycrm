@@ -21,7 +21,7 @@ import { ReportChart } from '../components/ReportChart';
 import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
 import { isAdminObject } from '../lib/access';
 import { filterRecordIds } from '../lib/filters';
-import { allListFields, relatedObjects } from '../lib/relatedFields';
+import { loadReportFields } from '../lib/reportFields';
 import {
   CHARTS,
   MAX_GROUPS,
@@ -135,9 +135,7 @@ function ReportFields(props: FieldsProps) {
   const { objects } = useObjects();
   const { data, error } = useAsync(
     async (signal) => {
-      const describe = await api.describe(object, signal);
-      const related = await Promise.all(relatedObjects(describe, objects).map((name) => api.describe(name, signal)));
-      const fields = allListFields(describe, objects, related).available;
+      const fields = await loadReportFields(object, objects, signal);
       const filter = saved?.object === object ? saved.definition?.filter : undefined;
       const names = filter ? await api.names(filterRecordIds(filter, fields), signal) : {};
       return { fields, names };
