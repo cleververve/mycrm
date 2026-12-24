@@ -146,6 +146,7 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    auth::prepare().await.map_err(|e| e.message)?;
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("listening on http://{}", listener.local_addr()?);
     tokio::spawn(mycrm_server::action_plans::keep_going(db.clone()));

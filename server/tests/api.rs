@@ -317,6 +317,14 @@ async fn failed_sign_ins_pause_the_sender_and_not_the_user(db: PgPool) {
     assert_eq!(attempt("10.0.0.7", "dana", "battery staple").await.0, 200);
     assert_eq!(attempt("10.0.0.7", "ghost", "battery staple").await, paused);
 
+    // На все имена сразу у адреса свой предел: его пауза не трогает других.
+    let mut refused = 0;
+    for n in 0..70 {
+        refused += usize::from(attempt("10.0.0.9", &format!("guess{n}"), "wrong").await == paused);
+    }
+    assert_eq!(refused, 10);
+    assert_eq!(attempt("10.0.0.7", "dana", "battery staple").await.0, 200);
+
     // Нынешний пароль при смене тоже не подобрать, а входу это не мешает.
     let cookie = sign_in(&u.app, "dana", "battery staple").await;
     let change = async |current: &str| {

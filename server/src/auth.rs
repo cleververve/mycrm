@@ -138,7 +138,8 @@ fn internal(what: &str, err: impl std::fmt::Display) -> ApiError {
 
 /// Сколько паролей хэшировать сразу. Хэширование намеренно дорогое (десятки миллисекунд и 19 МБ памяти): без предела
 /// поток входов занял бы память и потоки, в которых работают и триггеры.
-static HASHERS: Semaphore = Semaphore::const_new(4);
+const HASHING: usize = 4;
+static HASHERS: Semaphore = Semaphore::const_new(HASHING);
 const QUEUE_LIMIT: Duration = Duration::from_secs(20);
 
 /// Выполняет `work` в потоке для блокирующих задач, когда подойдёт очередь.
@@ -255,9 +256,16 @@ enum Who<'a> {
     Id(&'a str),
 }
 
-/// Имя для счёта попыток: регистр при входе не важен.
-fn name_key(username: &str) -> [u8; 32] {
-    Sha256::digest(username.to_lowercase().as_bytes()).into()
+/// Имя для счёта попыток: регистр при входе не важен. Приводит его база, как и при поиске пользователя: у других правил
+/// (`İ`) одно имя имело бы несколько счётчиков.
+async fn name_key(db: &PgPool, username: &str) -> Result<[u8; 32], ApiError> {
+    let name: String = sqlx::query_scalar("SELECT lower($1)").bind(username).fetch_one(db).await?;
+    Ok(Sha256::digest(name.as_bytes()).into())
+}
+
+/// Готовит вход к работе: первый ответ о неизвестном имени не должен быть дольше остальных.
+pub async fn prepare() -> Result<(), ApiError> {
+    dummy_hash().await.map(drop)
 }
 
 async fn dummy_hash() -> Result<String, ApiError> {
@@ -304,7 +312,7 @@ pub async fn login(
     ApiJson(body): ApiJson<Login>,
 ) -> Result<Response, ApiError> {
     let username = body.username.trim();
-    let key = Key::SignIn(address, name_key(username));
+    let key = Key::SignIn(address, name_key(&state.db, username).await?);
     let Some(user_id) = check_password(&state.db, &attempts, &key, Who::Username(username), body.password).await? else {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_credentials", "wrong username or password"));
     };
@@ -386,7 +394,11 @@ pub async fn set_user_password(
     };
     // Сессия администратора остаётся, даже если пароль он задаёт самому себе.
     set_password(&state.db, &id, &body.password, session_token(&headers)).await?;
-    attempts.forget(&id, username.as_deref().map(name_key));
+    let name = match username {
+        Some(username) => Some(name_key(&state.db, &username).await?),
+        None => None,
+    };
+    attempts.forget(&id, name);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -424,4 +436,29 @@ pub async fn security_headers(request: Request, next: Next) -> Response {
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn passwords_are_hashed_a_few_at_a_time() {
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..5 * HASHING {
+            let (now, most) = (now.clone(), most.clone());
+            all.spawn(hashing(move || {
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                now.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        assert!(all.join_all().await.iter().all(Result::is_ok));
+        let most = most.load(Ordering::SeqCst);
+        assert!((2..=HASHING).contains(&most), "{most}");
+    }
 }

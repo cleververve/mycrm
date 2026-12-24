@@ -1,10 +1,12 @@
 //! Неудачные попытки входа: после пятой подряд — пауза.
 //!
 //! Счёт отдельный у каждой пары «адрес и имя»: кто подбирает пароль, не закрывает вход хозяину имени с другого
-//! компьютера. Есть ли такое имя, здесь не знают, поэтому отказ о нём ничего не говорит. Счёт живёт в памяти:
-//! перезапуск сервера его обнуляет.
+//! компьютера. Второй счёт — у самого адреса, на все имена сразу: он не даёт перебирать имена и вытеснить чужие счётчики
+//! выдуманными. Есть ли такое имя, здесь не знают, поэтому отказ о нём ничего не говорит. Счёт живёт в памяти: перезапуск
+//! сервера его обнуляет.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -14,6 +16,8 @@ use axum::http::request::Parts;
 
 /// Сколько попыток до паузы.
 const LIMIT: u32 = 5;
+/// Сколько неудач за [`PAUSE`] разрешено одному адресу на все имена: за ним может быть и целый офис.
+const ADDRESS_LIMIT: u32 = 60;
 /// Пауза; она же — сколько помнится последняя неудача.
 const PAUSE: Duration = Duration::from_secs(5 * 60);
 /// Больше счётчиков не держим: имена приходят снаружи, и память ими не занять.
@@ -33,11 +37,38 @@ struct Failures {
     until: Instant,
 }
 
+#[derive(Default)]
+struct Counters {
+    keys: HashMap<Key, Failures>,
+    addresses: HashMap<Option<IpAddr>, Failures>,
+}
+
 #[derive(Clone, Default)]
-pub struct Attempts(Arc<Mutex<HashMap<Key, Failures>>>);
+pub struct Attempts(Arc<Mutex<Counters>>);
+
+/// Сколько неудач в счёте; истёкший — забыт.
+fn count<K: Eq + Hash>(all: &mut HashMap<K, Failures>, key: &K, now: Instant) -> u32 {
+    if all.get(key).is_some_and(|f| f.until <= now) {
+        all.remove(key);
+    }
+    all.get(key).map_or(0, |f| f.count)
+}
+
+/// Счёт для ещё одной неудачи. Полно — место уступает истёкший, потом старейший; стоящий на паузе — последним.
+fn counter<'a, K: Eq + Hash + Clone>(all: &'a mut HashMap<K, Failures>, key: &K, limit: u32, now: Instant) -> &'a mut Failures {
+    if !all.contains_key(key) && all.len() >= MAX_KEYS {
+        all.retain(|_, f| f.until > now);
+        if all.len() >= MAX_KEYS
+            && let Some(oldest) = all.iter().min_by_key(|(_, f)| (f.count >= limit, f.until)).map(|(key, _)| key.clone())
+        {
+            all.remove(&oldest);
+        }
+    }
+    all.entry(key.clone()).or_insert(Failures { count: 0, until: now + PAUSE })
+}
 
 impl Attempts {
-    fn all(&self) -> MutexGuard<'_, HashMap<Key, Failures>> {
+    fn all(&self) -> MutexGuard<'_, Counters> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -47,22 +78,17 @@ impl Attempts {
     }
 
     fn begin_at(&self, key: &Key, now: Instant) -> bool {
-        let mut all = self.all();
-        if all.get(key).is_some_and(|f| f.until <= now) {
-            all.remove(key);
-        }
-        if !all.contains_key(key) && all.len() >= MAX_KEYS {
-            all.retain(|_, f| f.until > now);
-            if all.len() >= MAX_KEYS
-                && let Some(oldest) = all.iter().min_by_key(|(_, f)| f.until).map(|(key, _)| key.clone())
-            {
-                all.remove(&oldest);
+        let Counters { keys, addresses } = &mut *self.all();
+        if let Key::SignIn(address, _) = key {
+            if count(addresses, address, now) >= ADDRESS_LIMIT || count(keys, key, now) >= LIMIT {
+                return false;
             }
-        }
-        let failures = all.entry(key.clone()).or_insert(Failures { count: 0, until: now });
-        if failures.count >= LIMIT {
+            // Срок — от первой неудачи: иначе редкие промахи целого офиса копились бы без конца.
+            counter(addresses, address, ADDRESS_LIMIT, now).count += 1;
+        } else if count(keys, key, now) >= LIMIT {
             return false;
         }
+        let failures = counter(keys, key, LIMIT, now);
         failures.count += 1;
         failures.until = now + PAUSE;
         true
@@ -70,22 +96,36 @@ impl Attempts {
 
     /// Пароль не проверили (сервер занят): попытка не в счёт.
     pub fn undo(&self, key: &Key) {
-        if let Some(failures) = self.all().get_mut(key) {
+        let mut all = self.all();
+        if let Some(failures) = all.keys.get_mut(key) {
             failures.count = failures.count.saturating_sub(1);
         }
+        all.undo_address(key);
     }
 
-    /// Пароль подошёл.
+    /// Пароль подошёл. У адреса снимается только эта попытка: свой верный пароль не прощает промахов по чужим именам.
     pub fn succeeded(&self, key: &Key) {
-        self.all().remove(key);
+        let mut all = self.all();
+        all.keys.remove(key);
+        all.undo_address(key);
     }
 
     /// Пароль задали заново: прежние промахи не в счёт, откуда бы они ни были.
     pub fn forget(&self, user_id: &str, username: Option<[u8; 32]>) {
-        self.all().retain(|key, _| match key {
+        self.all().keys.retain(|key, _| match key {
             Key::SignIn(_, name) => Some(*name) != username,
             Key::Change(id) => id != user_id,
         });
+    }
+}
+
+impl Counters {
+    fn undo_address(&mut self, key: &Key) {
+        if let Key::SignIn(address, _) = key
+            && let Some(failures) = self.addresses.get_mut(address)
+        {
+            failures.count = failures.count.saturating_sub(1);
+        }
     }
 }
 
@@ -148,8 +188,45 @@ mod tests {
             assert!(attempts.begin_at(&key(n), start + Duration::from_millis(n as u64)));
         }
         let all = attempts.all();
-        assert_eq!(all.len(), MAX_KEYS);
-        assert!(!all.contains_key(&key(0)) && all.contains_key(&key(5)));
+        assert_eq!(all.keys.len(), MAX_KEYS);
+        assert!(!all.keys.contains_key(&key(0)) && all.keys.contains_key(&key(5)));
+    }
+
+    #[test]
+    fn made_up_names_do_not_end_a_pause() {
+        let (attempts, start) = (Attempts::default(), Instant::now());
+        let sign_in = |from: u32, name: u32| {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&name.to_le_bytes());
+            Key::SignIn(Some(IpAddr::V4(from.into())), hash)
+        };
+        for _ in 0..LIMIT {
+            assert!(attempts.begin_at(&sign_in(1, 0), start));
+        }
+        // С того же адреса — столько имён, сколько ему позволено, и ни одного сверх.
+        let made = (1..20_000).filter(|&n| attempts.begin_at(&sign_in(1, n), start)).count();
+        assert_eq!(made as u32, ADDRESS_LIMIT - LIMIT);
+        // И со многих адресов сразу: стоящий на паузе уходит последним.
+        for n in 0..MAX_KEYS as u32 + 300 {
+            assert!(attempts.begin_at(&sign_in(2 + n, n), start + Duration::from_millis(n.into())));
+        }
+        assert!(attempts.all().keys.len() <= MAX_KEYS && attempts.all().addresses.len() <= MAX_KEYS);
+        assert!(!attempts.begin_at(&sign_in(1, 0), start + Duration::from_secs(60)));
+        // Срок адреса идёт от первой неудачи.
+        assert!(attempts.begin_at(&sign_in(1, 7), start + PAUSE));
+    }
+
+    #[test]
+    fn a_good_password_does_not_clear_the_address() {
+        let (attempts, start) = (Attempts::default(), Instant::now());
+        for n in 0..ADDRESS_LIMIT as u8 {
+            assert!(attempts.begin_at(&Key::SignIn(None, [n; 32]), start));
+            assert!(attempts.begin_at(&Key::SignIn(None, [255; 32]), start) || n == ADDRESS_LIMIT as u8 - 1);
+            if n < ADDRESS_LIMIT as u8 - 1 {
+                attempts.succeeded(&Key::SignIn(None, [255; 32]));
+            }
+        }
+        assert!(!attempts.begin_at(&Key::SignIn(None, [255; 32]), start));
     }
 
     #[tokio::test]
