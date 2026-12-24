@@ -113,6 +113,10 @@ description: Живая проверка интерфейса mycrm без бр�
 - Поле-ссылка формы с выбранным значением — не `input`, а `.lookup-chip` с кнопкой `aria-label="Clear"`;
   `#field-<имя>` появляется только после очистки: `document.querySelector('#field-<имя>-label')
   .parentElement.querySelector('button[aria-label=Clear]').click()`, затем ввод и Enter.
+- Лента активностей (MC-42): `/o/<объект>/<id>?tab=activity`, вся — `/o/<объект>/<id>/timeline`; блок `[data-timeline]`, строки
+  `.timeline-row`, название `.timeline-name`, меню `[aria-label="Actions for <название>"]`, флажок «Complete <название>»,
+  фильтр `.timeline-gear`, кнопки «New Task», «New Event», «Log a Call». Чужая задача без права правки — без меню и флажка.
+- Тёмная тема: `b.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme', value:'dark'}]})`.
 - Панель Sharing карточки (MC-15): кнопка «Sharing» в `.actions` (есть при `_access.share`), панель
   `.record-sharing`; строки получателей — `.record-sharing tbody tr`, уровень — `select[aria-label="Access for <Имя>"]`
   (`h.selectValue(…, 'edit')`), снятие — `button[aria-label="Remove <Имя>"]`; добавление —
@@ -192,6 +196,7 @@ description: Живая проверка интерфейса mycrm без бр�
   пользователя, удалить роль, вернуть пользователя (`POST /api/records/app_user/<id>/undelete`).
 - Сценарий завис на `b.goto` со страницы с несохранёнными правками — это её `beforeunload` (верное поведение): сначала
   `h.btn('Cancel')` (MC-25). Первый прогон на только что запущенном Vite тоже может повиснуть — повторить (MC-26).
+- Скрипт, который поднимает стенд в фоне, не соединять с `| tail`: Vite держит конвейер, и команда висит. Вывод — в файл (MC-42).
 - pid своего Vite: `setsid npx vite … & echo $!` записывает не тот процесс, и сервер остаётся жить. Запускать
   `node node_modules/vite/bin/vite.js … & echo $!`; потерянный — найти по порту (`ss -ltnp`) и сверить cwd.
 - Регулярное выражение внутри `b.eval(\`…\`)`: обратную косую удваивать (`/\\s+/g`), иначе в страницу уйдёт `/s+/`.

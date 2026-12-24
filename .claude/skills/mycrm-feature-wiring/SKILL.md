@@ -50,7 +50,7 @@ description: Куда и как встраивать новую функцию m
   даты после любой правки выравнивает `crm.settle_bundles` (мимо триггеров) — оба из `Attempt::settle`, до `quotes::settle`.
   Место в бандле проверяет `crm.settle_component`, полноту состава — `crm.bundle_problem`. Копию или квоту из готовых строк
   пишут `bundles::save_tree` с `Expand::Nothing`: иначе состав добавится второй раз. Последняя версия `crm.tg_quote_line`,
-  `crm.accept_quote`, `crm.product_attributes`, `crm.tg_before_delete` — в 0051. Удаление и возврат дерева ведёт корзина базы (`tg_quote_line_bin`).
+  `crm.product_attributes`, `crm.tg_before_delete` — в 0051, `crm.accept_quote` — в 0061. Удаление и возврат дерева ведёт корзина базы (`tg_quote_line_bin`).
 
 ## Права: обязательный минимум (подробно — `access.md` рядом)
 
@@ -110,12 +110,12 @@ description: Куда и как встраивать новую функцию m
 ## Миграции и поля
 
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
-  `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `field_blockers`, `drop_field`, `alter_field`, `field_usage`,
-  `refresh_object_view` — 0039, `tg_before_delete` — 0030, `drop_object` — 0035 (сначала блокирует строку объекта: порядок тот же, что у
+  `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `drop_field`, `alter_field`, `field_usage`,
+  `refresh_object_view` — 0039, `field_blockers`, `set_sharing` — 0060, `tg_before_delete` — 0051, `drop_object` — 0047 (сначала блокирует строку объекта: порядок тот же, что у
   сохранения прав, — объект, затем поля; создание поля берёт роли (`lock_roles`) ПОСЛЕ таблицы объекта, MC-25: до неё —
   взаимоблокировка с выдачей доступа к записи),
   `tg_field_not_required` — 0032,
-  `share_recipients`, `field_is_open`, `set_sharing` — 0038, `page_condition_fields`, `block_without_list`, `tg_relationship_leave_layout` — 0062, `register_object` — 0024 (ставит на новую таблицу и индекс поиска),
+  `share_recipients`, `field_is_open` — 0038, `page_condition_fields`, `block_without_list`, `tg_relationship_leave_layout` — 0062, `register_object` — 0024 (ставит на новую таблицу и индекс поиска),
   `tg_relationship_join_layout` и `set_field_history` — 0026 (пределы страницы: 50 списков, 20 вкладок —
   `crm.page_lists_full`, те же числа, что `MAX_RELATED_LISTS`/`MAX_TABS` в `layouts.rs`).
 - Таблица, ссылающаяся на запись ЛЮБОГО объекта (образцы `field_history` 0023, `record_share` 0030): `record_id
@@ -175,6 +175,14 @@ description: Куда и как встраивать новую функцию m
   пассивного эффекта, и проверки `document.activeElement` мигают под нагрузкой (5 из 75 прогонов; мутант виден
   только стрессом: файл теста ×30 в три потока). Потерю фокуса заблокированной кнопкой jsdom не воспроизводит
   (`blur()` не срабатывает) — в тесте её даёт временный `input`: сфокусировать и удалить из DOM.
+
+- Клиент: форма, которая переезжает в другое место страницы (правка строки, ушедшей из списка), монтируется заново и теряет
+  введённое. Черновик держать в `ref` у родителя (`draft` в `Timeline.tsx`), фокус при переезде не отбирать, вторую форму поверх
+  открытой не давать. Состояние блока карточки, которое должно пережить Edit → Cancel, — в `RecordView` (MC-42).
+- Поле `date` вмещает годы, которых нет у `timestamp`: приведение одной далёкой даты или `infinity` роняет весь запрос. Границы —
+  `moment` в `timeline.rs`; `least`/`greatest` пропускают NULL, поэтому внутри `CASE WHEN … IS NOT NULL`.
+- Запрос, который собирает записи чужих объектов, проверять записью в корзине и полем-формулой: на MC-42 таблица вместо представления
+  дала 200 на удалённую карточку и ошибку на виде с датой-формулой, нашло только ревью.
 
 ## Тесты (подробно — `tests.md` рядом)
 

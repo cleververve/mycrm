@@ -43,6 +43,12 @@
   прогону (ревьюер с мутациями рядом с исполнителем) — свой Postgres: `docker run -d --name <имя> -e
   POSTGRES_USER=mycrm -e POSTGRES_PASSWORD=mycrm -e POSTGRES_DB=mycrm -p 127.0.0.1:5433:5432
   postgres:16-alpine -c fsync=off -c jit=off` (с JIT `related_lists_test` идёт 61 с вместо 1,6 — MC-28), `DATABASE_URL=postgres://mycrm:mycrm@127.0.0.1:5433/mycrm`, в конце `docker rm -f <имя>`.
+- Полный прогон сервера быстрее половинами (MC-42, 6–9 мин при загрузке 30–45): `cargo test --no-run`, взять бинарники
+  `target/debug/deps/*`, имена — `api --list`; чётные и нечётные — `--exact --test-threads 5` одновременно на ДВУХ своих
+  Postgres, рядом остальные бинарники; `trigger_limits_are_per_batch` и `scripts_save_arrays_as_one_batch` — после, отдельно.
+- Мутации прямо в рабочем дереве опасны: остановленный прогон оставил мутанта в `timeline.rs` (MC-42). Гонять на копии; сначала
+  прогон без мутаций, иначе «пойман» мутант, которого уронил уже красный тест; остановил — сверить `git diff`.
+- Компонентный тест на 100+ строках: `getByRole` в jsdom ищет секундами и упирается в 5 с — брать элемент через `querySelector`.
 - Копия дерева для мутантов и зондов (ревьюер, фиксер): брать вместе с корневым `.cargo/config.toml`
   (`RUST_MIN_STACK` — без него тесты глубины триггеров падают переполнением стека в debug) и со СВОИМ
   `CARGO_TARGET_DIR` (почему — `sdd-model-economy/toolchain-gotchas.md`, «Один `CARGO_TARGET_DIR` на два пути»;
