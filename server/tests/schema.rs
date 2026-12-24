@@ -555,71 +555,77 @@ async fn demo_data_comes_and_goes(db: PgPool) {
     const REMOVE: &str = include_str!("../../demo/sales_remove.sql");
     // Всё — на одном соединении: отказ скрипта оставляет в нём незакрытую транзакцию.
     let mut conn = db.acquire().await.unwrap();
-    let mut before = String::new();
-    // Своя запись, привязанная к тестовой; что о ней сказано; уходит ли с `demo.everything`; что после уборки остаётся.
-    let user = |name: &str| format!("(SELECT id FROM crm.app_user WHERE username = 'demo.{name}')");
-    let account = "(SELECT min(id) FROM crm.account WHERE name <> 'Mine')";
-    let cases = [
-        (String::new(), "", true),
-        (format!("INSERT INTO crm.contact (last_name, account_id) VALUES ('Mine', {account})"), "crm.contact Mine: its account_id is test data", true),
-        (format!("UPDATE crm.app_user SET manager_id = {} WHERE username = 'me'", user("martin")), "crm.app_user Me: its manager_id is test data", true),
-        (format!("INSERT INTO crm.task (name, account_id, owner_id) VALUES ('Mine', {account}, (SELECT id FROM crm.app_user WHERE username = 'me'))"), "crm.task Mine: goes with", true),
-        (format!("SELECT set_config('crm.user_id', (SELECT id FROM crm.app_user WHERE username = 'me'), true); UPDATE crm.account SET phone = '1' WHERE id = {account}"), "changed since", true),
-        ("INSERT INTO crm.dashboard (label) VALUES ('Mine'); INSERT INTO crm.dashboard_item (dashboard_id, position, report_id, width)
-          SELECT d.id, 1, r.id, 1 FROM crm.dashboard d, crm.report r WHERE d.label = 'Mine' AND r.label LIKE '%by industry'".to_string(), "dashboard Mine: shows a test report", true),
-        (format!("INSERT INTO crm.account (name, owner_id) VALUES ('Mine', {})", user("ivy")), "crm.account Mine: its owner_id is test data", false),
-        ("INSERT INTO crm.opportunity (name, stage, close_date, pricebook_id) SELECT 'Mine', 'Prospecting', current_date, id FROM crm.pricebook WHERE name = 'Demo Price Book';
-          INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) SELECT o.id, min(e.id), 1 FROM crm.opportunity o, crm.pricebook_entry e WHERE o.name = 'Mine' GROUP BY o.id"
-            .to_string(), "its pricebook_entry_id is test data", false),
-    ];
-    for (mine, said, goes) in cases {
-        let mut sql = async |text: &str| sqlx::raw_sql(sqlx::AssertSqlSafe(text.to_string())).execute(&mut *conn).await.map(|_| ()).map_err(|e| e.to_string());
-        if before.is_empty() {
-            sql("BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true);
-                 INSERT INTO crm.app_user (name, username, role_id) SELECT 'Me', 'me', id FROM crm.role WHERE name = 'Standard User'; COMMIT").await.unwrap();
-            before = sqlx::query_scalar(COUNTS).fetch_one(&db).await.unwrap();
-        }
-        sql(include_str!("../../demo/sales.sql")).await.unwrap();
-        let sales: (i64, i64, i64, i64) = sqlx::query_as(
-            "SELECT count(*), count(*) FILTER (WHERE is_won), count(*) FILTER (WHERE NOT is_closed), count(*) FILTER (WHERE amount IS NULL OR amount <= 0) FROM crm.opportunity",
-        ).fetch_one(&db).await.unwrap();
-        assert!(sales.0 == 520 && sales.1 > 100 && sales.2 > 100 && sales.3 == 0, "{sales:?}");
-        if !mine.is_empty() {
-            sql(&format!("BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true); {mine}; COMMIT")).await.unwrap();
-            let loaded: String = sqlx::query_scalar(COUNTS).fetch_one(&db).await.unwrap();
-            let refused = sql(REMOVE).await.unwrap_err();
-            assert!(refused.contains(said), "{mine}: {refused}");
-            sql("ROLLBACK; SET demo.everything = 'on'").await.unwrap();
-            if !goes {
-                let refused = sql(REMOVE).await.unwrap_err();
-                assert!(refused.contains("change or delete them first") && refused.contains(said), "{mine}: {refused}");
-                sql("ROLLBACK").await.unwrap();
-                assert_eq!(sqlx::query_scalar::<_, String>(COUNTS).fetch_one(&db).await.unwrap(), loaded, "a refusal changes nothing");
-                sql("BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true);
-                     UPDATE crm.account SET owner_id = crm.system_user_id() WHERE name = 'Mine';
-                     SELECT crm.delete_record(id) FROM crm.opportunity WHERE name = 'Mine'; SELECT crm.purge_record(id) FROM crm.opportunity WHERE name = 'Mine'; COMMIT").await.unwrap();
-            }
-        }
-        sql(REMOVE).await.unwrap();
-        // Своё осталось — без ссылки на то, чего больше нет.
-        let left: i64 = sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM crm.contact WHERE last_name = 'Mine' AND account_id IS NULL) + (SELECT count(*) FROM crm.account WHERE name = 'Mine')
-                  + (SELECT count(*) FROM crm.dashboard WHERE label = 'Mine')",
-        ).fetch_one(&db).await.unwrap();
-        assert_eq!(left, i64::from(["contact Mine", "account Mine", "dashboard Mine"].iter().any(|own| said.contains(own) && !said.contains("changed"))), "{mine}");
-        sql("RESET demo.everything; BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true); DELETE FROM crm.dashboard;
-             SELECT crm.delete_record(id) FROM crm.contact; SELECT crm.purge_record(id) FROM crm.contact;
-             SELECT crm.delete_record(id) FROM crm.account; SELECT crm.purge_record(id) FROM crm.account; COMMIT").await.unwrap();
-        assert_eq!(sqlx::query_scalar::<_, String>(COUNTS).fetch_one(&db).await.unwrap(), before, "{mine}");
-    }
+    let mut sql = async |text: &str| sqlx::raw_sql(sqlx::AssertSqlSafe(text.to_string())).execute(&mut *conn).await.map(|_| ()).map_err(|e| e.to_string());
+    let by = |who: &str, text: &str| format!("BEGIN; SELECT set_config('crm.user_id', (SELECT id::text FROM crm.app_user WHERE username = '{who}'), true); {text}; COMMIT");
+    let one = async |text: &str| sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(text.to_string())).fetch_one(&db).await.unwrap();
+    let load = include_str!("../../demo/sales.sql");
+    sql("BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true);
+         INSERT INTO crm.app_user (name, username, role_id) SELECT 'Me', 'me', id FROM crm.role WHERE name = 'Standard User'; COMMIT").await.unwrap();
+    let before = one(COUNTS).await;
 
-    // Тестовый человек правил своё для пользователя: удалить его нельзя, он отключается, и данные заливаются снова.
-    let mut sql = async |text: &str| sqlx::raw_sql(sqlx::AssertSqlSafe(text.to_string())).execute(&mut *conn).await.unwrap();
-    sql("BEGIN; SELECT set_config('crm.user_id', crm.system_user_id(), true); INSERT INTO crm.account (name) VALUES ('Mine'); COMMIT").await;
-    sql(include_str!("../../demo/sales.sql")).await;
-    sql(&format!("BEGIN; SELECT set_config('crm.user_id', {}, true); UPDATE crm.account SET phone = '1' WHERE name = 'Mine'; COMMIT", user("ivy"))).await;
-    sql(REMOVE).await;
-    let ivy: Vec<(bool, bool)> = sqlx::query_as("SELECT is_active, username LIKE 'demo.ivy.%' FROM crm.app_user WHERE name = 'Ivy Chen'").fetch_all(&db).await.unwrap();
-    assert_eq!(ivy, [(false, true)]);
-    sql(include_str!("../../demo/sales.sql")).await;
+    sql(load).await.unwrap();
+    let sales = one("SELECT concat_ws(' ', count(*), count(*) FILTER (WHERE is_won) > 100, count(*) FILTER (WHERE NOT is_closed) > 100, bool_and(amount > 0)) FROM crm.opportunity").await;
+    assert_eq!(sales, "520 t t t");
+    sql(REMOVE).await.unwrap();
+    assert_eq!(one(COUNTS).await, before);
+
+    // Своё, привязанное к тестовому, и переделанное тестовое: названо всё, сколько бы его ни было.
+    let me = "(SELECT id FROM crm.app_user WHERE username = 'me')";
+    let demo = |name: &str| format!("(SELECT id FROM crm.app_user WHERE username = 'demo.{name}')");
+    let account = "(SELECT min(id) FROM crm.account WHERE name <> 'Mine')";
+    sql(load).await.unwrap();
+    sql(&by("me", &format!(
+        "UPDATE crm.account SET phone = '1'; INSERT INTO crm.contact (last_name, account_id) VALUES ('Mine', {account});
+         INSERT INTO crm.task (name, account_id, owner_id) VALUES ('Mine', {account}, {me});
+         UPDATE crm.app_user SET manager_id = {} WHERE username = 'me';
+         INSERT INTO crm.dashboard (label) VALUES ('Mine'); INSERT INTO crm.dashboard_item (dashboard_id, position, report_id, width)
+         SELECT d.id, 1, r.id, 1 FROM crm.dashboard d, crm.report r WHERE d.label = 'Mine' AND r.label LIKE '%by industry';
+         UPDATE crm.report SET label = 'My funnel', last_modified_date = now() WHERE label LIKE '%sales funnel%';
+         UPDATE crm.dashboard SET label = 'My board', last_modified_date = now() WHERE label LIKE 'Demo:%';
+         INSERT INTO crm.report (label, object_rel, definition, owner_id) SELECT 'Private', object_rel, definition, {martin} FROM crm.report WHERE label = 'My funnel';
+         UPDATE crm.sales_plan SET amount = 1, last_modified_by_id = {me} WHERE user_id = {ivy}", demo("martin"), martin = demo("martin"), ivy = demo("ivy")))).await.unwrap();
+    const ME: &str = "SELECT concat_ws(' ', last_modified_by_id, last_modified_date) FROM crm.app_user WHERE username = 'me'";
+    let (loaded, edited) = (one(COUNTS).await, one(ME).await);
+    let refused = sql(REMOVE).await.unwrap_err();
+    for said in [
+        "crm.contact Mine: its account_id is test data", "crm.app_user Me: its manager_id is test data", "crm.task Mine: goes with the test data", "crm.account: 72 changed",
+        "dashboard Mine: shows a test report", "report My funnel: changed", "dashboard My board: changed", "report Private: belongs to a test user", "sales plan of Ivy Chen: 36 months",
+    ] {
+        assert!(refused.contains(said), "{said}: {refused}");
+    }
+    sql("ROLLBACK").await.unwrap();
+    assert_eq!(one(COUNTS).await, loaded, "a refusal changes nothing");
+    sql(&format!("SET demo.everything = 'on'; {REMOVE}")).await.unwrap();
+    assert_eq!(one("SELECT concat_ws(' ', (SELECT count(*) FROM crm.contact WHERE last_name = 'Mine' AND account_id IS NULL), (SELECT count(*) FROM crm.dashboard WHERE label = 'Mine'),
+        (SELECT count(*) FROM crm.task), (SELECT count(*) FROM crm.report), (SELECT count(*) FROM crm.sales_plan), (SELECT count(*) FROM crm.app_user))").await,
+        format!("1 1 0 0 0 {}", before.split(' ').next().unwrap()));
+    assert_eq!(one(ME).await, edited, "a manager that is gone is not an edit");
+
+    // Без владельца, товара строки и товара договорной цены вашей записи не обойтись: держат в любом режиме.
+    sql(load).await.unwrap();
+    let ivy = demo("ivy");
+    sql(&by("me", &format!(
+        "INSERT INTO crm.account (name, owner_id) VALUES ('Mine', {ivy});
+         INSERT INTO crm.contracted_price (account_id, product_id, unit_price) SELECT a.id, min(p.id), 5 FROM crm.account a, crm.product p WHERE a.name = 'Mine' GROUP BY a.id;
+         INSERT INTO crm.opportunity (name, stage, close_date, pricebook_id) SELECT 'Mine', 'Prospecting', current_date, id FROM crm.pricebook WHERE name = 'Demo Price Book';
+         INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) SELECT o.id, min(e.id), 1 FROM crm.opportunity o, crm.pricebook_entry e WHERE o.name = 'Mine' GROUP BY o.id"
+    ))).await.unwrap();
+    let refused = sql(REMOVE).await.unwrap_err();
+    for said in ["change or delete them first", "crm.account Mine: its owner_id", ": its pricebook_entry_id", ": its product_id"] {
+        assert!(refused.contains(said), "{said}: {refused}");
+    }
+    sql("ROLLBACK; RESET demo.everything").await.unwrap();
+    sql(&by("me", &format!(
+        "UPDATE crm.account SET owner_id = {me} WHERE name = 'Mine'; SELECT crm.delete_record(id) FROM crm.contracted_price; SELECT crm.purge_record(id) FROM crm.contracted_price;
+         SELECT crm.delete_record(id) FROM crm.opportunity WHERE name = 'Mine'; SELECT crm.purge_record(id) FROM crm.opportunity WHERE name = 'Mine'"
+    ))).await.unwrap();
+
+    // Тестовые люди работали с вашим: оно остаётся, а они отключаются. Данные после этого заливаются снова.
+    sql(&by("demo.ivy", "UPDATE crm.account SET phone = '2' WHERE name = 'Mine'")).await.unwrap();
+    sql(&by("demo.martin", &format!("INSERT INTO crm.contact (last_name, owner_id) VALUES ('Theirs', {me})"))).await.unwrap();
+    sql(REMOVE).await.unwrap();
+    assert_eq!(one("SELECT concat_ws(' ', (SELECT count(*) FROM crm.account), (SELECT count(*) FROM crm.contact WHERE last_name = 'Theirs'),
+        (SELECT string_agg(name || is_active || (username LIKE 'demo.%.%'), ' ' ORDER BY name) FROM crm.app_user WHERE username LIKE 'demo.%'))").await,
+        "1 1 Ivy Chenfalsetrue Martin Halefalsetrue");
+    sql(load).await.unwrap();
 }

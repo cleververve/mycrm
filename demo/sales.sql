@@ -9,7 +9,7 @@ SELECT set_config('crm.user_id', crm.system_user_id(), true), set_config('crm.se
 
 -- Второй раз не заливаются: схема уже есть.
 CREATE SCHEMA demo;
-CREATE TABLE demo.record (id text PRIMARY KEY, kind text NOT NULL);
+CREATE TABLE demo.record (id text PRIMARY KEY, kind text NOT NULL, loaded timestamptz NOT NULL DEFAULT now());
 
 DO $$
 DECLARE

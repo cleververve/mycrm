@@ -287,7 +287,8 @@ export function periodLabel(day: string, by: ReportPeriod, locale?: string): str
 function withEmptyPeriods(definition: ReportDefinition, groups: ReportGroup[], planned: string[]): ReportGroup[] | null {
   const by = definition.group?.by;
   const dated = groups.filter((g) => g.key !== null);
-  if (!by || definition.order !== 'natural' || dated.length + planned.length === 0) return groups;
+  // По величине расставить можно только то, что есть; одни планы без единой сделки идут по датам.
+  if (!by || (definition.order !== 'natural' && groups.length > 0) || dated.length + planned.length === 0) return groups;
   // План бывает и там, где сделок ещё нет. Даты одной длины: порядок строк — порядок дат.
   const days = [...dated.map((g) => g.key!), ...planned].sort();
   const last = days[days.length - 1]!;

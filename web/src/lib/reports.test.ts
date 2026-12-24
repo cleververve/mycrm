@@ -268,6 +268,7 @@ describe('a second number and the sales plan', () => {
     // Сделок ещё нет вовсе, а план уже есть.
     const none = result([], { total: { value: null, count: 0 }, plan: answer.plan! });
     expect(reportView(definition, none, FIELDS, 'en-US').rows).toHaveLength(4);
+    expect(reportView({ ...definition, order: 'desc' }, none, FIELDS, 'en-US').rows).toHaveLength(4);
     expect([none, { ...none, plan: '5.00' }, { ...none, plan: {} }, { ...none, plan: null }, result([], { total: { value: null, count: 0 } }), answer].map(isEmptyResult)).toEqual([
       false, false, true, true, true, false,
     ]);

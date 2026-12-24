@@ -129,8 +129,9 @@ describe('HomePage', () => {
     expect(screen.getByRole('link', { name: 'Edit page' }).getAttribute('href')).toBe('/home/setup');
     mocks.home.mockResolvedValue({ template: 'one_column', regions: { main: [section('Now', [PLAN], '100')] } });
     click('Refresh');
+    // Новая цель видна сразу, на прежнем итоге, — расчёт уходит следом.
     await screen.findByText('50% of the goal 100');
-    expect(mocks.runReport).toHaveBeenCalledTimes(3);
+    await waitFor(() => expect(mocks.runReport).toHaveBeenCalledTimes(3));
     expect(screen.queryByRole('tab', { name: 'Overdue' })).toBeNull();
   });
 

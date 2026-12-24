@@ -1023,6 +1023,13 @@ async fn a_stage_says_what_it_means_for_the_forecast(db: PgPool) {
         u.ok("root", "PUT", path, Some(json!(values_now))).await;
         assert_eq!(probabilities().await, [json!(expected), json!(25)]);
     }
+    // Ноль у сделки поставил человек, ноль у стадии — администратор: стадия от этого ненастроенной не становится.
+    u.ok("root", "PATCH", &format!("records/opportunity/{own}"), Some(json!({ "probability": 0 }))).await;
+    for setting in [open(0, "Pipeline"), open(70, "Commit")] {
+        values_now[2] = stage("New one", setting);
+        u.ok("root", "PUT", path, Some(json!(values_now))).await;
+        assert_eq!(probabilities().await, [json!(80), json!(0)]);
+    }
 
     let record = format!("records/opportunity/{id}");
     let state = |r: &Value| (r["probability"].clone(), r["forecast_category"].clone(), r["is_won"].clone(), r["expected_revenue"].clone());

@@ -109,9 +109,9 @@ CREATE TRIGGER stage_outcome BEFORE INSERT OR UPDATE ON crm.opportunity
     FOR EACH ROW EXECUTE FUNCTION crm.tg_stage_outcome();
 
 -- Администратор сменил тип стадий: сделки, которые в них стоят, закрываются или открываются заново. Удалённую сделку
--- приведёт в порядок возврат из корзины. Перед правкой пиклиста вызывающий берёт crm.lock_deals_for_stages().
+-- закроет или откроет возврат из корзины. Перед правкой пиклиста вызывающий берёт crm.lock_deals_for_stages().
 -- p_first — стадии, которые настроили впервые: до этого взять вероятность их сделкам было неоткуда, и нетронутый ноль
--- заменяется настройкой стадии.
+-- заменяется настройкой стадии (у сделки в корзине он останется: её править нельзя).
 CREATE FUNCTION crm.apply_stage_types(p_first text[] DEFAULT '{}') RETURNS void
 LANGUAGE sql
 SET crm.system_update = 'on'

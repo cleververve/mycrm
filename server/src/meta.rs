@@ -1030,7 +1030,7 @@ async fn save_picklist_values(
     .await?;
     sqlx::query("SELECT crm.check_picklist_values($1::regclass, $2)").bind(&rel).bind(field).execute(&mut *conn).await?;
     if stages {
-        // Открытая стадия с нулём и Pipeline — та, которую не настраивали: так её и хранят, без настройки.
+        // Стадия, которую не настраивали, приходит открытой, с нулём и Pipeline: пока это так, её и хранят без настройки.
         let first: Vec<String> = sqlx::query_scalar(
             "WITH sent AS (
                  SELECT e->>'value' AS value, e->'stage'->>'type' AS type, (e->'stage'->>'probability')::numeric AS probability, e->'stage'->>'category' AS category
@@ -1046,7 +1046,7 @@ async fn save_picklist_values(
                             SELECT CASE WHEN set THEN c.type END,
                                    CASE c.type WHEN 'won' THEN 100 WHEN 'lost' THEN 0 ELSE CASE WHEN set THEN c.probability END END,
                                    CASE c.type WHEN 'won' THEN 'Closed' WHEN 'lost' THEN 'Omitted' ELSE CASE WHEN set THEN c.category END END
-                              FROM (SELECT c.type <> 'open' OR (c.probability, c.category) <> (0, 'Pipeline')) AS x (set))
+                              FROM (SELECT v.stage_type IS NOT NULL OR c.type <> 'open' OR (c.probability, c.category) <> (0, 'Pipeline')) AS x (set))
                    FROM changed c
                   WHERE v.object_rel = 'crm.opportunity'::regclass AND v.column_name = 'stage' AND v.value = c.value
              )
