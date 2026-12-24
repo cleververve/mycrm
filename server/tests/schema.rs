@@ -458,3 +458,23 @@ async fn migration_0064_adds_the_standard_template(db: PgPool) {
     ).fetch_all(&db).await.unwrap();
     assert_eq!(rights, [false]);
 }
+
+/// Заказы видит роль, которая видит квоты, а суммы — только та, что видит их в строке квоты; прежним квотам заказ не заводят.
+#[sqlx::test(migrations = false)]
+async fn migration_0074_follows_the_rights_on_quotes(db: PgPool) {
+    migrate(&db, 1..=73).await;
+    run(&db, "DELETE FROM crm.field_permission p USING crm.role r
+               WHERE r.id = p.role_id AND r.name = 'Standard User' AND p.object_rel = 'crm.quote_line'::regclass AND p.column_name = 'total_price'").await;
+    migrate(&db, 74..=74).await;
+    let rights: Vec<(String, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT p.object_rel::regclass::text, can_read, can_create, can_edit, can_delete FROM crm.object_permission p JOIN crm.role r ON r.id = p.role_id
+          WHERE r.name = 'Standard User' AND p.object_rel IN ('crm.sales_order'::regclass, 'crm.order_line'::regclass) ORDER BY 1",
+    ).fetch_all(&db).await.unwrap();
+    assert_eq!(rights, [("crm.order_line".into(), true, false, true, false), ("crm.sales_order".into(), true, false, true, false)]);
+    let shown: Vec<String> = sqlx::query_scalar(
+        "SELECT p.column_name FROM crm.field_permission p JOIN crm.role r ON r.id = p.role_id
+          WHERE r.name = 'Standard User' AND p.object_rel IN ('crm.sales_order'::regclass, 'crm.order_line'::regclass)
+            AND p.column_name IN ('total', 'total_price', 'fulfilled_quantity') ORDER BY 1",
+    ).fetch_all(&db).await.unwrap();
+    assert_eq!(shown, ["fulfilled_quantity"]);
+}

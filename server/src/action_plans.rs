@@ -12,6 +12,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sqlx::postgres::PgListener;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 
 use crate::access::{Access, Action};
@@ -26,6 +27,7 @@ use crate::triggers::Run;
 use crate::{AppState, begin_as};
 
 pub const TASK: &str = "task";
+const ORDER_LINE: &str = crate::orders::LINE_OBJECT;
 /// Как часто сервер ищет планы, у которых подошёл срок повторения.
 const TICK: Duration = Duration::from_secs(300);
 /// Почему задача не создана — для тех, кто видит план: полный текст мог бы назвать скрытое от них поле.
@@ -184,7 +186,14 @@ async fn create_ready(conn: &mut PgConnection, run: &mut Run, id: &str, failure:
     }
     let obj = load_object(conn, &plan.object).await?;
     // Отдельный оператор после блокировки: предшественника мог только что выполнить другой запрос.
-    let owner = if obj.field("owner_id").is_some() { "t.owner_id::text" } else { "NULL::text" };
+    let owner = if obj.name == ORDER_LINE {
+        // Своего владельца у строки нет: это владелец заказа.
+        "(SELECT o.owner_id::text FROM crm.sales_order o WHERE o.id = t.sales_order_id)"
+    } else if obj.field("owner_id").is_some() {
+        "t.owner_id::text"
+    } else {
+        "NULL::text"
+    };
     let sql = format!("SELECT {owner} FROM {} t WHERE t.id = $1 AND NOT t.is_deleted", obj.table());
     let record: Option<Option<String>> =
         sqlx::query_scalar(AssertSqlSafe(sql)).bind(&plan.record_id).fetch_optional(&mut *conn).await?;
@@ -329,6 +338,18 @@ async fn create_task(
         .await?;
         body.extend(links.as_object().cloned().unwrap_or_default());
     }
+    if obj.name == ORDER_LINE {
+        // Видна и у заказа, и у клиента.
+        let links: Value = sqlx::query_scalar(
+            "SELECT jsonb_strip_nulls(jsonb_build_object('sales_order_id', o.id, 'account_id',
+                        (SELECT a.id FROM crm.account a WHERE a.id = o.account_id AND NOT a.is_deleted)))
+               FROM crm.order_line l JOIN crm.sales_order o ON o.id = l.sales_order_id WHERE l.id = $1",
+        )
+        .bind(&plan.record_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        body.extend(links.as_object().cloned().unwrap_or_default());
+    }
     let system = run.system_access(conn).await?;
     let tasks = load_object(conn, TASK).await?;
     let entry = Entry { id: None, body: Value::Object(body) };
@@ -356,6 +377,13 @@ pub async fn tasks_changed(conn: &mut PgConnection, run: &mut Run, ids: &[&str])
 /// Планы, до которых дошла очередь: подошёл срок повторения либо задачу закрыли или удалили мимо пути записи.
 /// Каждый — своей транзакцией: ошибка одного не задерживает остальных. Ответ — сколько обработано.
 pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
+    // Строку заказа отменили: дальше её план не нужен. Начатые задачи закроет или удалит тот, кому они достались.
+    sqlx::query(
+        "UPDATE crm.action_plan p SET status = 'stopped', finished_date = now(), next_check = NULL
+           FROM crm.order_line l WHERE p.for_order AND p.status = 'active' AND l.id = p.record_id AND l.status = 'Cancelled'",
+    )
+    .execute(db)
+    .await?;
     let plans: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT p.id::text, coalesce(u.id, crm.system_user_id())::text, p.time_zone
            FROM crm.action_plan p LEFT JOIN crm.app_user u ON u.id = p.owner_id AND u.is_active AND NOT u.is_deleted
@@ -404,12 +432,37 @@ async fn tick_one(db: &PgPool, plan: &str, user: &str, zone: &str) -> Result<boo
     Ok(free.is_some())
 }
 
+/// Ждёт, пока база скажет, что планам есть что делать: приняли квоту или отменили строку заказа.
+async fn woken(listener: &mut Option<PgListener>) {
+    if let Some(open) = listener {
+        match open.recv().await {
+            Ok(_) => return,
+            Err(error) => tracing::error!("action plans: {error}"),
+        }
+        *listener = None;
+    }
+    std::future::pending().await
+}
+
+async fn listen(db: &PgPool) -> Result<PgListener, sqlx::Error> {
+    let mut listener = PgListener::connect_with(db).await?;
+    listener.listen("crm_action_plans").await?;
+    Ok(listener)
+}
+
 /// Проверяет планы, пока работает сервер; первый раз — сразу после запуска.
 pub async fn keep_going(db: PgPool) {
+    let mut listener = None;
     let mut timer = tokio::time::interval(TICK);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        timer.tick().await;
+        if listener.is_none() {
+            listener = listen(&db).await.inspect_err(|error| tracing::error!("action plans: {error}")).ok();
+        }
+        tokio::select! {
+            _ = timer.tick() => {}
+            () = woken(&mut listener) => {}
+        }
         if let Err(error) = tick(&db).await {
             tracing::error!("action plans: {} ({})", error.message, error.code);
         }

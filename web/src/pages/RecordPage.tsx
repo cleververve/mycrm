@@ -8,8 +8,10 @@ import { GroupMembers } from '../components/GroupMembers';
 import { FieldInput } from '../components/FieldInput';
 import { FieldValue } from '../components/FieldValue';
 import { HistoryList } from '../components/HistoryList';
+import { OrderLines } from '../components/OrderLines';
 import { PageLayout } from '../components/PageLayout';
 import { ProductAttributes } from '../components/ProductAttributes';
+import { ProductPlans } from '../components/ProductPlans';
 import { QuotePdf } from '../components/QuotePdf';
 import { RecordApproval } from '../components/RecordApproval';
 import { RecordSharing } from '../components/RecordSharing';
@@ -40,6 +42,7 @@ import {
 import { formRecord, type ShownSection } from '../lib/layouts';
 import { LEAD_OBJECT, isConvertedLead } from '../lib/leads';
 import { QUOTE_OBJECT } from '../lib/quoteLines';
+import { ORDER_LINE_OBJECT, ORDER_OBJECT } from '../lib/orders';
 import { ACCOUNT_OBJECT, SUBSCRIPTION_OBJECT, subscriptionsUrl } from '../lib/subscriptions';
 import {
   activeTab,
@@ -630,6 +633,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 <SharedRecords panel="user" userId={record.id} />
               </>
             )}
+            {object === ORDER_OBJECT && objects.some((o) => o.name === ORDER_LINE_OBJECT) && <OrderLines id={record.id} onChanged={reread} />}
             {layoutView}
             {object === 'product' && record.product_class_id && describe.fields.some((f) => f.name === 'attribute_overrides') && (
               <ProductAttributes
@@ -639,6 +643,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 onSaved={reread}
               />
             )}
+            {object === 'product' && objects.some((o) => o.name === ORDER_LINE_OBJECT) && <ProductPlans id={record.id} canEdit={canEdit} isAdmin={me?.is_admin === true} />}
             {object === 'bundle_component' && describe.fields.some((f) => f.name === 'attribute_overrides') && (
               <ProductAttributes
                 key={`${String(record.component_id)}-${String(record.component_class_id)}`}

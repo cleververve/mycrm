@@ -21466,6 +21466,13 @@ async fn a_ramp_makes_a_chain_of_subscriptions(db: PgPool) {
     // Первый год продлевать незачем: он продолжен.
     let (renewal, _) = quote_from(&u, &s.deal, &[&ids[1]], "renew", "").await;
     u.refused("root", "POST", &format!("quotes/{renewal}/calculate"), Some(json!({ "quote": { "status": "Accepted" } })), "subscription_changed").await;
+    // Исполняют разницу с прошлым годом.
+    let order = order_of(&u, &quote).await;
+    let works: Vec<String> = order_lines(&u, &order).await.iter().map(work).collect();
+    assert_eq!(works, [
+        "Add 0.0/10.0 Not started (10.0 -> 20.0)", "Add 0.0/10.0 Not started (0.0 -> 10.0)",
+        "Add 0.0/1.0 Not started (0.0 -> 1.0)", "None 0.0/0.0 Completed (1.0 -> 1.0)",
+    ]);
     // С принятой квотой ни скидку, ни группу не меняют.
     let group = made["groups"][0]["id"].as_str().unwrap();
     u.refused("root", "PATCH", &format!("records/quote_group/{group}"), Some(json!({ "discount_percent": 5 })), "quote_accepted").await;
@@ -22756,4 +22763,196 @@ async fn a_plan_counts_days_in_the_zone_of_its_starter(db: PgPool) {
            FROM crm.action_plan p JOIN crm.action_plan_step s ON s.plan_id = p.id AND s.number = 2 ORDER BY 1",
     ).fetch_all(&db).await.unwrap();
     assert_eq!(steps, [("Pacific/Kiritimati".into(), true), ("Pacific/Pago_Pago".into(), true)]);
+}
+
+// ---------------------------------------------------------------------------
+// Заказы (MC-48, docs/orders.md)
+// ---------------------------------------------------------------------------
+
+/// Заказ квоты.
+async fn order_of(u: &Users, quote: &str) -> Value {
+    let list = u.ok("root", "GET", "records/sales_order", None).await;
+    let found = list["records"].as_array().unwrap().iter().find(|o| o["quote_id"] == quote);
+    found.unwrap_or_else(|| panic!("no order of {quote}: {list}")).clone()
+}
+
+/// Строки заказа по порядку.
+async fn order_lines(u: &Users, order: &Value) -> Vec<Value> {
+    let list = u.ok("root", "GET", "records/order_line?sort=name", None).await;
+    list["records"].as_array().unwrap().iter().filter(|l| l["sales_order_id"] == order["id"]).cloned().collect()
+}
+
+/// Строка словами: «работа сделано/надо состояние (было -> стало)».
+fn work(line: &Value) -> String {
+    format!(
+        "{} {}/{} {} ({} -> {})",
+        line["action"].as_str().unwrap(), line["fulfilled_quantity"], line["quantity"], line["status"].as_str().unwrap(),
+        line["prior_quantity"], line["sold_quantity"],
+    )
+}
+
+/// Принятая квота заводит один заказ со всеми строками, разовыми тоже; состояния складываются из сделанного.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_accepted_quote_makes_an_order(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let (s, account) = subscriber(&u).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "owner_id": u.ids["dana"] }))).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let lines = json!([year(&s.seat, 10), { "pricebook_entry_id": s.setup, "quantity": 1 }]);
+    u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": lines }))).await;
+    assert!(u.listed("root", "sales_order").await.is_empty());
+    let accepted = accept_with(&u, &quote, json!([])).await;
+    let order = order_of(&u, &quote).await;
+    assert_eq!((&order["account_id"], &order["opportunity_id"], &order["owner_id"]), (&json!(account), &json!(s.deal), &json!(u.ids["dana"])));
+    assert_eq!((&order["status"], &order["completed_on"]), (&json!("Not started"), &Value::Null));
+    assert_eq!((order["total"].as_f64(), &order["total"]), (Some(8050.0), &accepted["quote"]["total"]));
+    let made = order_lines(&u, &order).await;
+    assert_eq!(made.iter().map(work).collect::<Vec<_>>(), ["Add 0.0/10.0 Not started (0.0 -> 10.0)", "Add 0.0/1.0 Not started (0.0 -> 1.0)"]);
+    let bought = subscription_with(&u, "quote_line_id", &made[0]["quote_line_id"]).await;
+    assert_eq!((&made[0]["subscription_id"], &made[1]["subscription_id"]), (&bought["id"], &Value::Null));
+
+    // Часть, целое, назад, отмена.
+    let [seats, setup] = [&made[0], &made[1]].map(|l| format!("records/order_line/{}", l["id"].as_str().unwrap()));
+    let status = || async { order_of(&u, &quote).await["status"].as_str().unwrap().to_string() };
+    for (path, body, line, whole) in [
+        (&seats, json!({ "fulfilled_quantity": 6 }), "Add 6.0/10.0 In progress (0.0 -> 10.0)", "In progress"),
+        (&seats, json!({ "fulfilled_quantity": 10 }), "Add 10.0/10.0 Completed (0.0 -> 10.0)", "In progress"),
+        (&seats, json!({ "status": "In progress" }), "Add 0.0/10.0 In progress (0.0 -> 10.0)", "In progress"),
+        (&seats, json!({ "status": "Completed" }), "Add 10.0/10.0 Completed (0.0 -> 10.0)", "In progress"),
+        (&setup, json!({ "status": "Cancelled" }), "Add 0.0/1.0 Cancelled (0.0 -> 1.0)", "Completed"),
+        (&seats, json!({ "status": "Not started" }), "Add 0.0/10.0 Not started (0.0 -> 10.0)", "Not started"),
+        (&seats, json!({ "status": "Cancelled" }), "Add 0.0/10.0 Cancelled (0.0 -> 10.0)", "Cancelled"),
+        (&seats, json!({ "status": "Completed" }), "Add 10.0/10.0 Completed (0.0 -> 10.0)", "Completed"),
+    ] {
+        assert_eq!(work(&u.ok("root", "PATCH", path, Some(body.clone())).await), line, "{body}");
+        assert_eq!(status().await, whole, "{body}");
+    }
+    assert_ne!(order_of(&u, &quote).await["completed_on"], Value::Null);
+    u.ok("root", "PATCH", &seats, Some(json!({ "status": "Not started" }))).await;
+    for (body, field) in [
+        (json!({ "fulfilled_quantity": 11 }), "fulfilled_quantity"),
+        (json!({ "fulfilled_quantity": -1 }), "fulfilled_quantity"),
+        (json!({ "status": "In progress", "fulfilled_quantity": 10 }), "status"),
+        (json!({ "status": null }), "status"),
+    ] {
+        assert_eq!(u.refused("root", "PATCH", &seats, Some(body.clone()), "validation_failed").await, field, "{body}");
+    }
+
+    // Заказ и строки заводит только квота; строку отдельно не удалить, а заказ — вместе с ними.
+    u.refused("root", "POST", "records/sales_order", Some(json!({ "description": "x" })), "validation_failed").await;
+    u.refused("root", "POST", "records/order_line", Some(json!({ "sales_order_id": order["id"] })), "validation_failed").await;
+    u.refused("root", "DELETE", &seats, None, "validation_failed").await;
+    let path = format!("records/sales_order/{}", order["id"].as_str().unwrap());
+    u.ok("root", "DELETE", &path, None).await;
+    assert!(u.listed("root", "order_line").await.is_empty());
+    u.ok("root", "POST", &format!("{path}/undelete"), None).await;
+    assert_eq!(order_lines(&u, &order).await.len(), 2);
+    // Без квоты заказ живёт дальше.
+    u.ok("root", "DELETE", &format!("records/quote/{quote}"), None).await;
+    u.ok("root", "DELETE", &format!("records/quote/{quote}?permanent=true"), None).await;
+    assert_eq!(u.ok("root", "GET", &path, None).await["quote_id"], Value::Null);
+
+    // Состояния держат ход заказа: переименовать можно, убрать — нет, своё добавить можно только строке.
+    let values = |own: &str| json!([{ "value": "Not started", "label": "New" }, { "value": "In progress" }, { "value": "Completed" }, { "value": "Cancelled" }, { "value": own }]);
+    u.ok("root", "PUT", "objects/order_line/fields/status/picklist-values", Some(values("Waiting"))).await;
+    assert_eq!(work(&u.ok("root", "PATCH", &setup, Some(json!({ "status": "Waiting" }))).await), "Add 0.0/1.0 Waiting (0.0 -> 1.0)");
+    assert_eq!(u.ok("root", "GET", &path, None).await["status"], "In progress");
+    let short = json!([{ "value": "Not started" }, { "value": "Completed" }, { "value": "Cancelled" }]);
+    u.refused("root", "PUT", "objects/order_line/fields/status/picklist-values", Some(short), "validation_failed").await;
+}
+
+/// Изменение подписки: исполняют разницу; только цена или срок — делать нечего; нечего записать — нет и заказа.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_order_holds_only_the_difference(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let id = sell(&u, &s.deal, year(&s.seat, 9)).await;
+    let mut said = Vec::new();
+    for (kind, day, edit) in [
+        ("change", json!("2027-03-01"), Some(json!({ "quantity": 12 }))),
+        ("change", json!("2027-04-01"), Some(json!({ "quantity": 7 }))),
+        ("change", json!("2027-05-01"), Some(json!({ "discount_percent": 50 }))),
+        ("renew", Value::Null, Some(json!({ "quantity": 8 }))),
+        ("cancel", json!("2027-06-01"), None),
+    ] {
+        let (quote, line) = about(&u, &id, kind, day).await;
+        let edits: Vec<Value> = edit.into_iter().map(|mut edit| { edit["id"] = line["id"].clone(); edit }).collect();
+        accept_with(&u, &quote, json!(edits)).await;
+        let order = order_of(&u, &quote).await;
+        said.push(format!("{} | {}", work(&order_lines(&u, &order).await[0]), order["status"].as_str().unwrap()));
+    }
+    assert_eq!(said, [
+        "Add 0.0/3.0 Not started (9.0 -> 12.0) | Not started",
+        "Remove 0.0/5.0 Not started (12.0 -> 7.0) | Not started",
+        "None 0.0/0.0 Completed (7.0 -> 7.0) | Completed",
+        "Add 0.0/1.0 Not started (7.0 -> 8.0) | Not started",
+        "Remove 0.0/7.0 Not started (7.0 -> 0.0) | Not started",
+    ]);
+    let other = sell(&u, &s.deal, year(&s.seat, 2)).await;
+    let (quote, _) = about(&u, &other, "change", json!("2027-03-01")).await;
+    let before = u.listed("root", "sales_order").await.len();
+    accept_with(&u, &quote, json!([])).await;
+    assert_eq!(u.listed("root", "sales_order").await.len(), before);
+}
+
+/// План продукта начинается сам после принятия; его задачи ведут строку, а та — заказ.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_order_starts_the_plans_of_its_products(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let (s, account) = subscriber(&u).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", s.deal), Some(json!({ "owner_id": u.ids["dana"] }))).await;
+    let install = plan_template(&u, "order_line", "Install", json!([plan_task("Ship", json!({})), plan_task("Train", json!({ "after": ["S"] }))])).await;
+    let elsewhere = plan_template(&u, "account", "Care", json!([plan_task("Call", json!({}))])).await;
+    let product = u.ok("root", "GET", &format!("records/pricebook_entry/{}", s.seat), None).await["product_id"].as_str().unwrap().to_string();
+    let path = format!("products/{product}/order-plans");
+    let none = json!({ "add": null, "change": null, "remove": null });
+    assert_eq!(u.ok("dana", "GET", &path, None).await, json!({ "templates": [{ "id": install, "label": "Install", "active": true }], "plans": none }));
+    assert_eq!(u.refused("root", "PUT", &path, Some(json!({ "remove": elsewhere })), "template_unavailable").await, "remove");
+    sqlx::query("UPDATE crm.object_permission SET can_edit = false, can_delete = false, modify_all = false WHERE object_rel = 'crm.product'::regclass").execute(&db).await.unwrap();
+    u.refused("dana", "PUT", &path, Some(json!({ "add": install })), "forbidden").await;
+    assert_eq!(u.ok("root", "PUT", &path, Some(json!({ "add": install }))).await["plans"], json!({ "add": install, "change": null, "remove": null }));
+
+    let sold = || async {
+        let quote = new_quote(&u, &s.deal, true).await;
+        accept_with(&u, &quote, json!([year(&s.seat, 3), { "pricebook_entry_id": s.setup, "quantity": 1 }])).await;
+        let order = order_of(&u, &quote).await;
+        let line = order_lines(&u, &order).await[0]["id"].as_str().unwrap().to_string();
+        (format!("records/order_line/{line}"), format!("order_line/{line}"), order)
+    };
+    let (line, card, order) = sold().await;
+    assert_eq!(plan_text(&db, &u, "root", &card).await, "active Ship:waiting Train:waiting");
+    assert_eq!(plans_tick(&db).await, 1);
+    assert_eq!(plan_text(&db, &u, "root", &card).await, "active Ship:open@0 Train:waiting");
+    let task = u.ok("dana", "GET", &format!("records/task/{}", plan_step(&u, &card, "Ship").await), None).await;
+    assert_eq!((&task["owner_id"], &task["account_id"], &task["sales_order_id"]), (&json!(u.ids["dana"]), &json!(account), &order["id"]));
+    let state = || async { u.ok("root", "GET", &line, None).await["status"].as_str().unwrap().to_string() };
+    assert_eq!(state().await, "Not started");
+    close_step(&u, "dana", &card, "Ship").await;
+    assert_eq!(state().await, "In progress");
+    let last = close_step(&u, "dana", &card, "Train").await;
+    assert_eq!(work(&u.ok("root", "GET", &line, None).await), "Add 3.0/3.0 Completed (0.0 -> 3.0)");
+    // Задачу открыли заново — работа не закончена.
+    u.ok("dana", "PATCH", &format!("records/task/{last}"), Some(json!({ "status": "In Progress" }))).await;
+    assert_eq!(state().await, "In progress");
+
+    // Строку отменили: план дальше не идёт и строку не трогает.
+    let (line, card, _) = sold().await;
+    plans_tick(&db).await;
+    u.ok("root", "PATCH", &line, Some(json!({ "status": "Cancelled" }))).await;
+    plans_tick(&db).await;
+    assert_eq!(plan_text(&db, &u, "root", &card).await, "stopped Ship:open@0 Train:waiting");
+    close_step(&u, "dana", &card, "Ship").await;
+    assert_eq!(u.ok("root", "GET", &line, None).await["status"], "Cancelled");
+
+    // Удалённые задачи — не сделанные; выключенный шаблон сам не начинается.
+    let (line, card, _) = sold().await;
+    plans_tick(&db).await;
+    for subject in ["Ship", "Train"] {
+        u.ok("root", "DELETE", &format!("records/task/{}", plan_step(&u, &card, subject).await), None).await;
+    }
+    assert!(plan_text(&db, &u, "root", &card).await.starts_with("completed"));
+    assert_eq!(u.ok("root", "GET", &line, None).await["status"], "Not started");
+    sqlx::query("UPDATE crm.action_plan_template SET is_active = false").execute(&db).await.unwrap();
+    let (_, card, _) = sold().await;
+    assert_eq!(u.ok("root", "GET", &format!("records/{card}/action-plans"), None).await["plans"], json!([]));
 }

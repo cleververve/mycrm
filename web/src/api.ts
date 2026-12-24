@@ -504,6 +504,12 @@ export interface PriceStep {
 /** Квота, посчитанная сервером. */
 export type AttributeType = 'Text' | 'Number' | 'Checkbox' | 'Date' | 'List';
 
+/** Какой план действий начать у строки заказа с этим продуктом (docs/orders.md). */
+export interface OrderPlans {
+  templates: { id: string; label: string; active: boolean }[];
+  plans: Record<'add' | 'change' | 'remove', string | null>;
+}
+
 /** Чем задан атрибут продукта (docs/attributes.md). */
 export interface AttributeSettings {
   /** Значения списка; у прочих типов — `null`. */
@@ -2296,6 +2302,11 @@ export const api = {
     request<QuoteCalculation>('POST', `/quotes/${enc(id)}/calculate`, body, signal),
 
   /** Атрибуты продукта вместе со скрытыми и с тем, что задал класс (`docs/attributes.md`). */
+  /** Планы действий, которые заказ начинает для продукта. */
+  orderPlans: (id: string, signal?: AbortSignal) => request<OrderPlans>('GET', `/products/${enc(id)}/order-plans`, undefined, signal),
+
+  setOrderPlans: (id: string, plans: OrderPlans['plans']) => request<OrderPlans>('PUT', `/products/${enc(id)}/order-plans`, plans),
+
   productAttributes: (id: string, signal?: AbortSignal) =>
     request<{ attributes: ProductAttribute[] }>('GET', `/products/${enc(id)}/attributes`, undefined, signal).then(
       (r) => r.attributes,

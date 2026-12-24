@@ -2247,13 +2247,20 @@ fieldset.events > label {
 
 :is(.quote-lines, .price-rules, .price-rule, .account-subscriptions, .quote-template) .card,
 .subscription-changes,
+.order-lines,
 .product-attributes {
   overflow-x: auto;
 }
 
-:is(.quote-lines, .price-rule, .account-subscriptions, .subscription-changes) :is(td, th).number {
+:is(.quote-lines, .price-rule, .account-subscriptions, .subscription-changes, .order-lines) :is(td, th).number {
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+/* Поле исполненного — по ширине числа. */
+.order-lines td.number input {
+  width: 6em;
+  text-align: right;
 }
 
 .quote-lines td input:not([type='date']) {
