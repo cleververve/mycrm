@@ -273,8 +273,9 @@ $$;
 -- прощённого он не платил.
 CREATE FUNCTION crm.left_to_invoice(p_due numeric, p_invoiced numeric, p_forgiven numeric) RETURNS numeric
 LANGUAGE sql IMMUTABLE AS $$
-    SELECT CASE WHEN p_due >= coalesce(p_invoiced, 0) THEN p_due - coalesce(p_invoiced, 0)
-                ELSE least(p_due + coalesce(p_forgiven, 0) - coalesce(p_invoiced, 0), 0) END
+    -- held — что за клиентом числится. Больше причитающегося — вернуть; меньше, чем причитается сверх прощённого, — выставить.
+    SELECT CASE WHEN held > p_due THEN p_due - held WHEN held < least_due THEN least_due - held ELSE 0 END
+      FROM (SELECT coalesce(p_invoiced, 0) - coalesce(p_forgiven, 0), least(p_due, greatest(p_due - coalesce(p_forgiven, 0), 0))) AS x (held, least_due)
 $$;
 
 -- Сколько причитается за разовую строку заказа: сразу или по исполненному. Отменённая стоит столько, сколько сделано.
@@ -685,6 +686,7 @@ DECLARE
     v_id    crm.record_id;
     v_draft crm.record_id;
     v_own   boolean;
+    r       record;
 BEGIN
     -- Как и пересчёт черновиков: сначала клиент, потом его счета.
     PERFORM pg_advisory_xact_lock(hashtextextended('crm.billing:' || (SELECT account_id FROM crm.invoice WHERE id = p_invoice), 0));
@@ -704,7 +706,7 @@ BEGIN
     END IF;
     -- Черновик — раньше номера: так же их берёт выставление.
     SELECT id INTO v_draft FROM crm.invoice
-     WHERE v_own AND account_id = i.account_id AND currency = i.currency AND is_generated AND status = 'Draft' AND NOT is_deleted FOR UPDATE;
+     WHERE account_id = i.account_id AND currency = i.currency AND is_generated AND status = 'Draft' AND NOT is_deleted FOR UPDATE;
     INSERT INTO crm.invoice (account_id, currency, bill_to, reference, credited_invoice_id, is_written_off, description)
     VALUES (i.account_id, i.currency, i.bill_to, i.reference, i.id, NOT p_again, p_reason) RETURNING id INTO v_id;
     INSERT INTO crm.invoice_line (invoice_id, description, product_id, quantity, unit_price, amount, period_start, period_end,
@@ -717,12 +719,29 @@ BEGIN
      CROSS JOIN LATERAL (SELECT CASE WHEN p_again OR l.amount < 0 OR d.amount IS NULL THEN l.amount
                                      ELSE least(l.amount, greatest(d.amount - d.forgiven, 0)) END) AS x (amount)
      WHERE l.invoice_id = i.id AND NOT l.is_deleted ORDER BY l.sort_order, l.id;
+    -- Часть вернули раньше, и возврат из этого же счёта больше остатка: он остаётся, прощают только остаток.
+    IF (SELECT total FROM crm.invoice WHERE id = v_id) >= 0 THEN
+        FOR r IN SELECT id FROM crm.invoice_line WHERE invoice_id = v_id AND amount >= 0 AND NOT is_deleted LOOP
+            PERFORM crm.drop_draft_record(r.id);
+        END LOOP;
+    END IF;
     IF (SELECT total FROM crm.invoice WHERE id = v_id) >= 0 THEN
         RAISE EXCEPTION 'what this invoice is for is already credited: apply that credit note to it' USING HINT = 'validation_failed';
     END IF;
     UPDATE crm.invoice SET status = 'Issued' WHERE id = v_id;
     IF i.balance > 0 THEN
         PERFORM crm.apply_credit(i.id, v_id, NULL);
+    END IF;
+    -- Возврат, подготовленный за этот счёт раньше, уже не верен, а на паузе его никто не пересчитает.
+    FOR r IN SELECT l.id FROM crm.invoice_line l
+              WHERE l.invoice_id = v_draft AND l.is_generated AND l.amount < 0 AND NOT l.is_deleted
+                AND EXISTS (SELECT 1 FROM crm.invoice_line x WHERE x.invoice_id = i.id AND NOT x.is_deleted
+                               AND ((x.subscription_id = l.subscription_id AND x.period_start = l.period_start) OR x.order_line_id = l.order_line_id)) LOOP
+        PERFORM crm.drop_draft_record(r.id);
+    END LOOP;
+    IF v_draft IS NOT NULL AND NOT EXISTS (SELECT 1 FROM crm.invoice_line WHERE invoice_id = v_draft AND NOT is_deleted) THEN
+        PERFORM crm.drop_draft_record(v_draft);
+        v_draft := NULL;
     END IF;
     -- Строки, которых пересчёт не вернёт, — свои: их переносим сами.
     IF v_own THEN

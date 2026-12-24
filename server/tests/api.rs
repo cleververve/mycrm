@@ -23362,7 +23362,7 @@ async fn invoices_have_rights_settings_and_a_document(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn what_was_written_off_is_not_refunded(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
-    let (s, _) = subscriber(&u).await;
+    let (s, account) = subscriber(&u).await;
     let quote = new_quote(&u, &s.deal, true).await;
     let sold = json!([{ "pricebook_entry_id": s.seat, "quantity": 1, "start_date": "2020-01-01", "term": 1 }, { "pricebook_entry_id": s.setup, "quantity": 2 }]);
     accept_with(&u, &quote, sold).await;
@@ -23427,9 +23427,41 @@ async fn what_was_written_off_is_not_refunded(db: PgPool) {
     u.ok("root", "PATCH", &other, Some(json!({ "status": "Cancelled" }))).await;
     bill(&db).await;
     assert_eq!(invoice_text(&u, &draft_of(&u).await).await.len(), 2);
+    // Возврат подготовили, клиента поставили на паузу и простили счёт: прежний возврат выставить уже нельзя.
+    let work = sell_setup(10).await;
+    bill(&db).await;
+    let sixth = draft_of(&u).await;
+    assert_eq!(issue(&u, &sixth).await["total"], 450.0);
+    let stop = |on: bool| { let (u, path) = (&u, format!("records/account/{account}")); async move { u.ok("root", "PATCH", &path, Some(json!({ "is_billing_on_hold": on }))).await } };
+    u.ok("root", "PATCH", &work, Some(json!({ "fulfilled_quantity": 4 }))).await;
+    u.ok("root", "PATCH", &work, Some(json!({ "status": "Cancelled" }))).await;
+    bill(&db).await;
+    let stale = draft_of(&u).await;
+    assert_eq!(invoice_text(&u, &stale).await[1..], ["Setup — change -6.0 = -300.0"]);
+    stop(true).await;
+    credit(sixth, false).await;
+    u.refused("root", "GET", &format!("records/invoice/{stale}"), None, "not_found").await;
+    stop(false).await;
+    bill(&db).await;
+    assert_eq!(invoice_text(&u, &draft_of(&u).await).await[1..], ["Setup — change -1.0 = -50.0"]);
+    // От счёта осталось меньше, чем в нём возвращали: прощают остаток, возврат остаётся.
+    let work = sell_setup(2).await;
+    bill(&db).await;
+    let seventh = draft_of(&u).await;
+    assert_eq!(issue(&u, &seventh).await["total"], 50.0);
+    u.ok("root", "PATCH", &work, Some(json!({ "fulfilled_quantity": 1 }))).await;
+    u.ok("root", "PATCH", &work, Some(json!({ "status": "Cancelled" }))).await;
+    bill(&db).await;
+    assert_eq!(issue(&u, &draft_of(&u).await).await["total"], -50.0);
+    let note = credit(seventh, false).await["id"].as_str().unwrap().to_string();
+    assert_eq!(invoice_text(&u, &note).await[1..], ["Setup null = -50.0"]);
+    bill(&db).await;
+    let drafts = u.ok("root", "GET", "records/invoice?limit=200", None).await;
+    assert!(drafts["records"].as_array().unwrap().iter().all(|i| i["status"] != "Draft"), "{drafts}");
     // А за выставленное сверх прощённого — возвращают.
     let left = |due: i32, invoiced: i32, forgiven: i32| { let db = &db; async move { sql_text(db, &format!("SELECT crm.left_to_invoice({due}, {invoiced}, {forgiven})::text")).await } };
     assert_eq!((left(100, 1200, 1000).await, left(500, 1200, 1000).await, left(1300, 1200, 1000).await, left(800, 1000, 0).await), ("-100".into(), "0".into(), "100".into(), "-200".into()));
+    assert_eq!((left(60, 60, 100).await, left(-36, 0, 0).await), ("40".into(), "-36".into()));
 }
 
 /// Выставляют то, что видели: пересчитанный с тех пор счёт не уходит. Частоту, которой биллинг не знает, завести нельзя.
