@@ -722,7 +722,7 @@ Assigned To) сразу или позже.
 - [x] Список вариантов в полях поиска не обрезается; на узком экране меню — за кнопкой.
 - [x] Сервер не падает от триггера (половинка символа, вложенность), фоновая работа переживает сбой, миграции — только с разрешения выкатки.
 - [x] Выкатка собирает клиент до слияния; ежедневная копия и восстановление (`docs/backup.md`).
-- [ ] Таймер ежедневной копии на компьютере пользователя и второе место — решает пользователь.
+- [ ] Второе место для копий — решает пользователь; таймер ежедневной копии включён (MC-54).
 
 Миграций нет. Остальные находки — ниже, без отметки `Status`.
 
@@ -749,7 +749,7 @@ Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (
 
 Method: seven read-only area passes over a fixed snapshot, then merged; the server and tests were not run. PLAUSIBLE marks what is not fully confirmed. No P1 findings. Every area has findings; the transactional core (batch saves, quote acceptance, billing locks), route authentication, SQL construction and the script sandbox were checked and found sound.
 
-### [R20261224-01] Return `trigger_failed` instead of panicking when a trigger result is not valid JSON
+### [R20261224-01] Return `trigger_failed` instead of panicking when a trigger result is not valid JSON [RESOLVED as of 2026-12-24]
 - Status: done, MC-53: половинка символа — отказ триггера с его именем
 - Severity: P2
 - Area: reliability
@@ -759,7 +759,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Map the parse error to the existing `trigger_failed` error naming the trigger, and add a test with `"😀".slice(0, 1)`. Capture `JSON.stringify` in the prelude before user code runs.
 - Effort: S
 
-### [R20261224-02] Supervise the background worker so one panic does not stop action plans and billing
+### [R20261224-02] Supervise the background worker so one panic does not stop action plans and billing [RESOLVED as of 2026-12-24]
 - Status: done, MC-53: план, счёт клиента и каждый проход — своей задачей (`guarded`)
 - Severity: P2
 - Area: reliability
@@ -769,7 +769,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Run each plan and each billing tick in its own task, treat a `JoinError` like an error (log, set `retry_after`, continue).
 - Effort: S
 
-### [R20261224-03] Stop unmerged builds from migrating the live database
+### [R20261224-03] Stop unmerged builds from migrating the live database [RESOLVED as of 2026-12-24]
 - Status: done, MC-53: миграции — только с `CRM_MIGRATE=true`; скилл смоука — на временной базе
 - Severity: P2
 - Area: devops
@@ -779,7 +779,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Do not migrate in user-management subcommands; let `serve` migrate only with an explicit flag set by `release.py`, otherwise fail with "pending migrations: …". Make smoke step 1 always use a temporary database.
 - Effort: S
 
-### [R20261224-04] Give the server worker threads a larger stack
+### [R20261224-04] Give the server worker threads a larger stack [RESOLVED as of 2026-12-24]
 - Status: done, MC-53: падение воспроизведено на сборке со стеком 2 МиБ
 - Severity: P2
 - Area: reliability
@@ -789,7 +789,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Build the runtime explicitly with `.thread_stack_size(8 << 20)`, then run the runaway trigger against a separately started binary on a scratch database.
 - Effort: S
 
-### [R20261224-05] Check the web client before a release
+### [R20261224-05] Check the web client before a release [RESOLVED as of 2026-12-24]
 - Status: done, MC-53: сборка клиента и сверка `package-lock.json` до слияния; `npm install --no-save` вместо `npm ci`: тот стёр бы `node_modules` под работающим Vite
 - Severity: P2
 - Area: devops
@@ -799,7 +799,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Run `npm run build` (to a temporary output directory) in the branch worktree before the trial, and replace `npm install` with `npm ci`.
 - Effort: S
 
-### [R20261224-06] Guard the record form against losing typed input
+### [R20261224-06] Guard the record form against losing typed input [RESOLVED as of 2026-12-24]
 - Status: done, MC-53: `LeaveGuard` в форме записи, активности и строках заказа; поля, триггеры и правила — по-прежнему только при закрытии вкладки
 - Severity: P2
 - Area: ui-ux
@@ -809,7 +809,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add one `useLeaveGuard(changed)` to `web/src/hooks.ts` that does both checks and use it in `RecordPage` first (dirty = non-empty `buildPayload`), then in the activity form and in the editors that only warn on tab close.
 - Effort: S
 
-### [R20261224-07] Stop clipping the "Add a product" dropdown on the quote lines page
+### [R20261224-07] Stop clipping the "Add a product" dropdown on the quote lines page [RESOLVED as of 2026-12-24]
 - Status: done, MC-53: список поверх страницы (`popover`) во всех полях поиска
 - Severity: P2
 - Area: ui-ux
@@ -820,7 +820,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-08] Schedule backups, keep a copy off the machine and document the restore
-- Status: partly done, MC-53: `release.py backup`, `restore`, `docs/backup.md`; таймер и второе место ждут решения пользователя
+- Status: partly done, MC-53: `release.py backup`, `restore`, `docs/backup.md`; MC-54: таймер ежедневной копии включён. Второе место ждёт решения пользователя
 - Severity: P2
 - Area: devops
 - Location: .claude/skills/mycrm-local-release/scripts/release.py:327-345, 465-466; .claude/skills/mycrm-local-release/SKILL.md:59-75
@@ -838,7 +838,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add an administrator action "start invoicing from date X" that sets the frequency and treats earlier periods as invoiced. Until then show "not invoiced by CRM" on such subscriptions and correct both docs.
 - Effort: M
 
-### [R20261224-10] Make the page content reachable on phones and at browser zoom
+### [R20261224-10] Make the page content reachable on phones and at browser zoom [RESOLVED as of 2026-12-24]
 - Status: done, MC-53: кнопка Menu
 - Severity: P2
 - Area: ui-ux
@@ -903,6 +903,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: S
 
 ### [R20261224-19] Split the client bundle by route and compress API responses
+- Status: partly done, MC-56: файлы страницы сжаты заранее; ответы API и деление по страницам — нет
 - Severity: P3
 - Area: performance
 - Location: web/src/main.tsx:10-61; server/Cargo.toml; server/src/lib.rs:239-241
@@ -929,7 +930,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add a parameter that skips the total after the first page; later page by the last sort key and Id.
 - Effort: S
 
-### [R20261224-22] Navigate right after a record is created, before loading lookup names
+### [R20261224-22] Navigate right after a record is created, before loading lookup names [RESOLVED as of 2026-12-24]
 - Status: done, MC-53
 - Severity: P3
 - Area: reliability
@@ -966,7 +967,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add counts of reports, validation rules, approval processes and action plan templates to `object_usage` and `objectRemovalEffects`.
 - Effort: S
 
-### [R20261224-26] Show and announce a failed Save on the record form
+### [R20261224-26] Show and announce a failed Save on the record form [RESOLVED as of 2026-12-24]
 - Status: done, MC-53: форма записи и активности
 - Severity: P3
 - Area: ui-ux
@@ -976,7 +977,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: After a failed save focus the first invalid field, link the message through `describedBy`, and show a short "N fields need attention" alert next to Save.
 - Effort: S
 
-### [R20261224-27] Do not drop text typed into a lookup without choosing a record
+### [R20261224-27] Do not drop text typed into a lookup without choosing a record [RESOLVED as of 2026-12-24]
 - Status: done, MC-53
 - Severity: P3
 - Area: ui-ux
@@ -1059,7 +1060,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Start `getRecord` together with `describe` and `getLayout`, then keep a per-session cache of descriptions cleared on setup changes.
 - Effort: M
 
-### [R20261224-37] Keep unsaved work when the session ends
+### [R20261224-37] Keep unsaved work when the session ends [RESOLVED as of 2026-12-24]
 - Status: done, MC-53: вход поверх страницы
 - Severity: P3
 - Area: reliability
@@ -1160,6 +1161,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: M
 
 ### [R20261224-48] Stop replaying all migrations for every server test
+- Status: partly done: `server_tests.py` даёт готовую базу 478 тестам `api`; `reports` и `pricing` и голый `cargo test` по-прежнему ставят все миграции
 - Severity: P3
 - Area: devops
 - Location: server/tests/api.rs; server/tests/{schema,reports,pricing}.rs
@@ -1360,3 +1362,346 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 
 Duplicates skipped: none
 Existing items now resolved: none
+
+## Review 2026-12-24 — all — deep (second pass)
+
+Self-hosted CRM modelled on crmsf, reviewed at `main` @ 414682a, after MC-53…MC-56. The project map is the one of the first pass above, with these changes: one Rust process now serves both the API and the built React client (plain HTTP for the local machine, HTTPS with its own certificate authority for the network), systemd user units start the database, the server and a daily backup, and `server_tests.py` runs all server tests with one command. Business logic is still split between Rust (`server/src`) and PL/pgSQL (migrations 0001-0078). There is still no CI.
+
+Method: seven read-only area passes over new or thinly covered parts, then merged and spot-checked; the server and the tests were not run. PLAUSIBLE marks what is not fully confirmed. No P1 findings. Security: no P1 or P2; five smaller findings are kept outside this public registry, as before. Checked and found sound: the TLS listener, file serving and sign-in throttling, rights on endpoints outside the generic record path, billing and usage arithmetic, lock order, re-login over the page, `release.py` interruption and rollback.
+
+### [R20261224-66] Fix two server tests that start failing on 2027-01-01
+- Severity: P2
+- Area: devops
+- Location: server/tests/api.rs:23296-23312 (`the_sums_of_an_account_leave_out_hidden_records`); server/tests/reports.rs:988-1005 (`a_report_shows_the_forecast_and_the_plan`)
+- Problem: Both tests mix fixed 2027 dates with the real current day, so the full server run turns red on New Year with no code change and hides real failures. The first expects future billing periods of a subscription that starts 2027-01-01; the second expects `58.00` when the current year is 2027, but saving a plan replaces the month instead of adding to it.
+- Evidence: `billing.rs:220-233` drops periods already due, and `forecast.rs:556-562` upserts with `amount = excluded.amount`, which gives 8.00. Confirmed by reading and by a small model of both rules; the tests were not run with a shifted clock. A scan for other fixed 2027/2028 dates found none.
+- Suggested fix: Start the subscription at `current_date + n` in the first test; move the fixed part of the second to a far year and drop the `if now == 2027` branch.
+- Effort: S
+
+### [R20261224-67] Let a list request ask for one column of a view, and count records by column, before building the board
+- Severity: P2
+- Area: architecture
+- Location: server/src/records.rs:547-580 (`filter_in_view`), 699-745 (`list`); server/src/filter.rs:88-99, 243-248
+- Problem: A board (MC-40) loads "this saved view AND status = X" per column and shows a true count per column. The list contract can express neither: `filter` is a flat list with one `and`/`or`, and `list` returns one `total`. In a view joined by `or`, adding the column to the filter returns cards of other columns.
+- Evidence: `Filter::parse` refuses numbered logic for lists. Hidden view conditions are joined as `({request}{glue}{hidden})` with the glue of the view, so with `or` they escape the column condition. The code that builds the selection is inline in the `list` handler, so a count endpoint would copy it.
+- Suggested fix: Move the first half of `records::list` into `Selection::of_list`, add a separate column parameter (field and value, "empty" included) that is always joined with AND outside the view filter, then a grouped count over the same selection.
+- Effort: M
+
+### [R20261224-68] Ask before a quote is accepted, and say when acceptance did nothing
+- Severity: P2
+- Area: ui-ux
+- Location: web/src/pages/RecordPage.tsx:303-360; web/src/pages/RecordList.tsx:695-754; web/src/components/InlineCells.tsx:221-233; migrations/0046_subscriptions.sql:408-415
+- Problem: Saving the status "Accepted" from the form or a list cell (also for all selected records) creates subscriptions, an order and billing and closes the quote for good, without a warning. The opposite is silent too: a quote that is not Primary or has no lines saves the same status and creates nothing. Quotes made by "Change or renew" start as not Primary, so renewals meet the silent case by default.
+- Evidence: `awaits_acceptance` requires `is_primary` and a line. The client describes the consequences only in the hint of `PicklistEditor.tsx:87-92`. `docs/subscriptions.md` records automatic acceptance as a decision and says a mistaken one cannot be undone.
+- Suggested fix: Show a notice on the quote card when the status means accepted but `accepted_date` is empty; then ask for confirmation, naming the consequences, when a save would accept a quote.
+- Effort: M
+
+### [R20261224-69] Keep unsaved order-line edits on screen when a reload fails
+- Severity: P3
+- Area: reliability
+- Location: web/src/hooks.ts:42-47; web/src/components/OrderLines.tsx:53, 70-93, 105; web/src/components/Usage.tsx:86, 93-107; web/src/components/InvoiceLines.tsx
+- Problem: A failed reload sets `data` to null, and these panels then render only an error banner with no retry. `OrderLines.save()` reloads even after a refused save, so if the server is restarting, all typed quantities and statuses disappear, and the leave question disappears with them. In `Usage` a failed reload hides "The usage is recorded." and invites a second entry.
+- Evidence: `setState({ data: null, error })` in `useAsync`; `LeaveGuard` is rendered in the part that is skipped. `App.tsx:99-101` already keeps the last good value.
+- Suggested fix: Keep the previous `data` when a `reload()` with the same inputs fails, and show the error above the table with "Try again" in the three panels; then check the other early returns on `error`.
+- Effort: S
+
+### [R20261224-70] Show that a yearly sales plan was not understood
+- Severity: P3
+- Area: ui-ux
+- Location: web/src/pages/SalesPlansPage.tsx:51-55, 62-79, 134-187; web/src/lib/forecast.ts:86-93; web/src/styles.css:681
+- Problem: An administrator types "240,000" in Year and leaves the field: the months stay empty and Save stays disabled without a reason. If another plan was changed too, Save answers "Saved." while "240,000" is still shown and was never sent.
+- Evidence: `parsePlan` returns `undefined` for such text and `applyYear` returns early; the text lives in local state that `planChanges` and the leave question do not see. The invalid style does not cover this table, and the error does not name the month.
+- Suggested fix: Lift the pending Year text into the form state so that it counts as a change and stops Save; name the person and month in the error and mark the input.
+- Effort: S
+
+### [R20261224-71] Guard the editable panels on record pages against losing changes
+- Severity: P3
+- Area: ui-ux
+- Location: web/src/components/RolePermissions.tsx:42, 252-270; ProductAttributes.tsx:56-60; ProductPlans.tsx:35-38; InvoiceActions.tsx:180-197; web/src/pages/RecordPage.tsx:202-207, 571
+- Problem: A changed permission matrix of a role is dropped without a question by a menu link or by Edit on the same card. Product attribute exceptions, product task plans and a half-filled payment behave the same way.
+- Evidence: None of these files uses `LeaveGuard`; `RecordPage` counts only `linesDirty || activityDirty`. R20261224-06 covered the record form, activities and order lines.
+- Suggested fix: Render `LeaveGuard` while a panel is changed, as `OrderLines.tsx:105` does, and replace the two flags with one "unsaved panel" callback. Start with `RolePermissions`.
+- Effort: S
+
+### [R20261224-72] Do not create a second opportunity when the typed one was not chosen
+- Severity: P3
+- Area: ui-ux
+- Location: web/src/pages/AccountSubscriptions.tsx:79-96, 194-206; web/src/components/LookupInput.tsx:187; web/src/components/InlineCells.tsx:140-152
+- Problem: On "Make a quote for the chosen ones" a salesperson types the name of an existing opportunity and presses Create without picking it from the list. The quote is made under a new opportunity, and the deal is now in the pipeline twice.
+- Evidence: `submit` sends `opportunity_id: deal.id || null`, and `server/src/subscriptions.rs:167-199` creates a deal for `null`. The check for unchosen text (R20261224-27) was added only to the record and activity forms.
+- Suggested fix: Keep the typed text through `onTyped` and stop with the existing `UNCHOSEN` message; then do the same in the cell editor.
+- Effort: S
+
+### [R20261224-73] Start a prepaid usage pack with its period, not on the day the quote is accepted
+- Severity: P3
+- Area: functional
+- Location: migrations/0077_usage.sql:312-320 (`crm.accept_usage`); migrations/0063_quote_discounts.sql:196-204 (`crm.group_dates`)
+- Problem: Acceptance starts every one-time usage pack today. In a multi-year quote the pack of the "Year 2" group runs during year 1 and expires before year 2 begins, so usage the customer has paid for is billed as overage. The dates on the order line are read-only and cannot be corrected.
+- Evidence: `usage_from = crm.local_date(now())` with no look at the group. `docs/usage.md:35` gives the length of a pack, never its start. "Add the next period" does not copy one-time products, so the pack must have been added to the later group by hand.
+- Suggested fix: Take `greatest(today, start_date of the group)` as the start and state the rule in `docs/usage.md`; decide separately about packs outside groups.
+- Effort: S
+
+### [R20261224-74] Keep one list of currencies, and do not let its editor stop invoicing
+- Severity: P3
+- Area: architecture
+- Location: migrations/0076_billing.sql:382-387; migrations/0045_contracted_prices.sql:19, 34-36; migrations/0061_derived_prices.sql:221-226; migrations/0075_sales_forecast.sql:182; web/src/components/PicklistEditor.tsx:77-80
+- Problem: The Currency list of Price Book became a hard rule for invoices, but its editor still says that the list only drives what the form offers. Deleting a currency that active subscriptions use stops new invoices for those accounts, and only the server log says so. Contracted Price and Product Cost have their own copies of the list, so a currency added later is not offered there and such prices are ignored.
+- Evidence: `tg_invoice` refuses a currency missing from the list; the worker logs the failure and retries hourly. `check_picklist_values` protects task, order and forecast values, not this one. Deactivating a value is safe.
+- Suggested fix: In `check_picklist_values` refuse to remove a currency used by a price book, subscription, order or invoice; then make the two copies follow the Price Book list.
+- Effort: S
+
+### [R20261224-75] Handle a required custom field on objects that the CRM fills itself
+- Severity: P3
+- Area: architecture
+- Location: migrations/0074_orders.sql:312-346; migrations/0063_quote_discounts.sql:616; migrations/0077_usage.sql:708-730, 777-787; migrations/0039_formula_fields.sql:387 (`alter_field`)
+- Problem: An administrator can add a required field to Order, Order Line, Subscription, Invoice or Invoice Line. The SQL functions that create these records use fixed column lists, so quote acceptance then fails with a field that is not on the quote, and invoice drafts silently stop.
+- Evidence: `billing::tick` logs the error and retries in an hour. Only `sync_deal_products` (0041:365) handles this case and gives a clear message.
+- Suggested fix: Mark these objects as filled by the system and let `add_field`/`alter_field` refuse `required` on them, suggesting a validation rule.
+- Effort: S
+
+### [R20261224-76] Run the live server on optimised dependencies
+- Severity: P3
+- Area: devops
+- Location: server/Cargo.toml:36-42; .claude/skills/mycrm-local-release/scripts/release.py:174, 345-349; deploy/systemd/mycrm-server.service
+- Problem: The release script and the service run a debug build in which only the password hashing is optimised; the PDF engine, the script engine, TLS and JSON are not. Printing a quote of 1,000 lines, the documented maximum, can pass the 20-second limit, and the user is told to make the template simpler.
+- Evidence: The existing binary printed 100 lines in 1.4 s and 1,000 lines in 11.3 s of CPU and 25 s of wall time on a heavily loaded machine; `print.rs` limits both to 20 s. The speeds in `docs/price-rules.md` and `docs/cpq-design.md` were measured with `--release`. The gain itself is not measured. Found by two passes.
+- Suggested fix: Add `[profile.dev.package."*"] opt-level = 2` and repeat the 1,000-line print.
+- Effort: S
+
+### [R20261224-77] Bring the database back when only Docker restarts
+- Severity: P3
+- Area: devops
+- Location: deploy/systemd/mycrm-db.service; compose.yaml:3-13; docs/autostart.md:26-36
+- Problem: If the Docker daemon restarts while the machine stays up (a package upgrade, a crash), the database container stays stopped while its unit still counts as active. The CRM answers 500, the documented `systemctl --user start mycrm-server` does not help, and the nightly backup fails.
+- Evidence: `RemainAfterExit=yes` with a one-time `docker start`, and no `restart:` in `compose.yaml`. This is what is left of R20261224-33. How often it happens is not known.
+- Suggested fix: Add `restart: unless-stopped` to `compose.yaml`, apply it to the existing container with `docker update`, and add the case to `docs/autostart.md`.
+- Effort: S
+
+### [R20261224-78] Make the documented recovery on a new computer work
+- Severity: P3
+- Area: devops
+- Location: .claude/skills/mycrm-local-release/scripts/release.py:749, 588-591, 695; docs/backup.md:39-41
+- Problem: `--repo` defaults to one absolute path of one computer, so under another user name or folder the `restore … --swap` and `deploy` commands of the "new computer" section are refused, and the docs do not mention `--repo`. A first installation without a backup is refused too, because an empty database has no `_sqlx_migrations`.
+- Evidence: The binary path and the working folder are both built from that default; `go()` reads the migration journal before anything else. No document gives the first-run steps. By reading.
+- Suggested fix: Take the default from the location of the script, treat a missing journal as "no migrations", and walk through the documented commands in a copy under another path.
+- Effort: S
+
+### [R20261224-79] Tell someone when the nightly backup fails
+- Severity: P3
+- Area: devops
+- Location: deploy/systemd/mycrm-backup.service; docs/backup.md:20-27; .claude/skills/mycrm-local-release/scripts/release.py:497-549, 686-710
+- Problem: A full disk, a stopped container or an unmounted second disk stops the copies, and nobody learns of it until a restore is needed. The certificate has the same weakness: its expiry is checked only during a release. An interrupted dump also leaves a `.partial` file that is never removed.
+- Evidence: The unit has no `OnFailure=`; `check` and `deploy` do not look at the age of the newest copy; `prune` matches only names ending in `.dump`. Found by two passes. R20261224-08 is about the schedule and the second place.
+- Suggested fix: Warn in `check` and `deploy` when the newest daily copy is older than two days, add an `OnFailure=` notification, run the certificate check nightly and let `prune` remove old partial files.
+- Effort: S
+
+### [R20261224-80] Split the list page into "what is selected" and "how it is drawn"
+- Severity: P3
+- Area: architecture
+- Location: web/src/pages/RecordList.tsx:294-1076 (`RecordTable`); server/src/views.rs:36-70, 445-515; web/src/lib/views.ts:143-180; migrations/0039_formula_fields.sql:568-580, 735-748
+- Problem: One component of about 780 lines holds both the view state that a board needs (address, filter, search, sort, export, view bar) and table-only state (cell edits, selection, grid API). MC-40 would have to copy the first half or branch throughout.
+- Evidence: Filter changes go through the guard for unsaved cells. A view stores only filter, sort, columns and filter mode, rejects other keys, and the SQL that cleans views after a field is deleted knows only these.
+- Suggested fix: Extract a `useListSelection` hook and a toolbar with no change in behaviour, then add the view kind and its column field, including the field-deletion SQL.
+- Effort: M
+
+### [R20261224-81] Carry custom lead fields over on conversion, or say on the page what stays behind
+- Severity: P3
+- Area: functional
+- Location: migrations/0014_triggers.sql:46-72 (`crm.lead_conversion_values`); web/src/pages/ConvertLead.tsx:212-215
+- Problem: Conversion copies a fixed list of standard fields. A "Budget" field added to both Lead and Opportunity stays empty on the new opportunity. `rating` is never copied; `lead_source` is lost without an opportunity and `description` when an existing contact is chosen. The user is not told.
+- Evidence: The function is one literal `jsonb_build_object`, and `server/src/leads.rs` adds only the account link and the name. The converted lead stays readable, so nothing is destroyed; a trigger is a workaround.
+- Suggested fix: Add custom lead fields whose name and type match a field of the target object, then list on the page the filled fields that will not be carried.
+- Effort: M
+
+### [R20261224-82] Warn before repeating a payment, credit, usage entry or plan start whose answer was lost
+- Severity: P4
+- Area: reliability
+- Location: web/src/components/InvoiceActions.tsx:85-100, 180-197, 265-269; Usage.tsx:93-107; ActionPlans.tsx:117; migrations/0076_billing.sql:504-549, 647-677
+- Problem: If the server commits but the answer is lost, the form stays filled in with a plain error, and pressing the button again records a partial payment, credit, usage entry or plan twice.
+- Evidence: `tg_payment` and `apply_credit` refuse only an amount above what is left; the usage form sends no `external_id`. Quote lines already handle this with `isUncertain` (`lib/quoteLines.ts:230-237`). Not reproduced. R20261224-54 is different: there the answer arrives.
+- Suggested fix: When `isUncertain(e)` is true, re-read the record and ask to check it before trying again.
+- Effort: S
+
+### [R20261224-83] Do not mark refused import rows as "Unknown: no answer"
+- Severity: P4
+- Area: reliability
+- Location: web/src/pages/ImportPage.tsx:209-227
+- Problem: Every error except `conflict` marks the batch as "Unknown: no answer for this row", also 400, 401 and 403, where the server answered and saved nothing. The user checks up to 200 rows for no reason.
+- Evidence: The import commits once at the end (`server/src/import.rs:137, 260`); `docs/csv-import-export.md:58` reserves "Unknown" for network and server errors.
+- Suggested fix: Set `unanswered` only when `isUncertain(error)` is true; otherwise report "Not imported: <message>".
+- Effort: S
+
+### [R20261224-84] Refuse "12.500" in CSV import when it can mean twelve thousand five hundred
+- Severity: P4
+- Area: functional
+- Location: server/src/import.rs:638-682
+- Problem: "12,500" is refused as ambiguous, but "12.500" is silently read as 12.5. In a price list with dots for thousands, the rows without cents load 1,000 times too small.
+- Evidence: The check runs only for a text with one comma and no dot. The import accepts decimal commas and `DD.MM.YYYY` dates, so such files are expected. `docs/csv-import-export.md:116` names only the comma case.
+- Suggested fix: Judge the column as a whole: if another value in it uses a decimal comma or several dots, refuse "12.500" too.
+- Effort: S
+
+### [R20261224-85] Do not leave bundle parts out of a subscription quote without saying so
+- Severity: P4
+- Area: functional
+- Location: server/src/subscriptions.rs:89-137
+- Problem: The code collects the whole bundle on purpose and then filters the parts by row access, but reports a missing one only if the user chose it directly. With narrowed sharing, a change or renewal quote can miss a component without a message. PLAUSIBLE.
+- Evidence: `whole` is built without an access condition, `bought` applies it, and the `lost` check runs over the chosen ids only. Whether acceptance refuses such a quote was not traced.
+- Suggested fix: Compare `bought` with the ids of `whole` and refuse with "a part of this bundle is not available to you".
+- Effort: S
+
+### [R20261224-86] Apply picklist dependencies to defaults in the new-record form
+- Severity: P4
+- Area: architecture
+- Location: web/src/lib/fields.ts:190-218; server/src/picklists.rs:89-153
+- Problem: The server sets the default of a dependent picklist only if the controlling value allows it; the form sets every default. The form can therefore save a pair that the dependency forbids, and the same record gets other values from import.
+- Evidence: Running the real `fields.ts` with Region (default EU) controlling Plant (default allowed only for US) gave the forbidden pair. `docs/csv-import-export.md:108-109` says both work the same way.
+- Suggested fix: In `initialFormValues` set controlling fields first and drop a default that is not allowed; put the cases in a shared JSON file.
+- Effort: S
+
+### [R20261224-87] Ask before changing "Records" wipes a report
+- Severity: P4
+- Area: ui-ux
+- Location: web/src/pages/ReportPage.tsx:84-89, 163-167, 300
+- Problem: Changing "Records" in the report editor replaces chart, grouping, measure and filter with defaults. Switching back restores only the last saved definition, and nothing for a new report.
+- Evidence: The form is keyed by the object and remounts with `newReport(...)`, which also drops keyboard focus.
+- Suggested fix: Keep drafts per object in the parent, as `PriceRulePage.tsx:111` does for value kinds.
+- Effort: S
+
+### [R20261224-88] Let keyboard users reach every option in "add by select" lists
+- Severity: P4
+- Area: ui-ux
+- Location: web/src/pages/AppPage.tsx:218-242; DashboardPage.tsx:233; LayoutPage.tsx:109-120; ApprovalProcessPage.tsx:452-456; ActionPlanTemplatePage.tsx:383-387; web/src/components/PageEditor.tsx:600-614; KeyColumns.tsx:43
+- Problem: These selects act on `change` and reset to empty. Where an arrow key changes a closed select at once, the first press adds the first item, and the rest are hard to reach. PLAUSIBLE: depends on the browser and was not tested.
+- Evidence: `AppSwitch.tsx:14-15` names this behaviour as the reason not to use a select there.
+- Suggested fix: Add an "Add" button next to the select, starting with the app and dashboard editors.
+- Effort: S
+
+### [R20261224-89] Return to the parent record when a new related record is cancelled
+- Severity: P4
+- Area: ui-ux
+- Location: web/src/pages/RecordPage.tsx:293-298; web/src/components/RelatedLists.tsx:64
+- Problem: New in the Contacts list of an account, then Cancel, leads to the list of all contacts instead of the account.
+- Evidence: `cancel` always navigates to `/o/${object}`; the link passes only the value of the parent field.
+- Suggested fix: Pass the parent path in the `state` of the link and use it in `cancel`.
+- Effort: S
+
+### [R20261224-90] Keep keyboard focus when a button replaces itself
+- Severity: P4
+- Area: ui-ux
+- Location: web/src/pages/RecordPage.tsx:554-650; web/src/pages/AppPage.tsx:208, 248-267; web/src/components/LeaveGuard.tsx:36
+- Problem: Edit, Delete, Cancel and Save on a record, removing a tab of an app and "Keep editing" remove the pressed button, so focus falls to the page body and a screen-reader user does not hear the question or that the form opened.
+- Evidence: Other places handle this on purpose (`InvoiceActions`, `GroupMembers`). R20261224-30 is about navigation between pages.
+- Suggested fix: Put `autoFocus` on the safe button of each question; focus the first field after Edit and the Edit button after Save or Cancel.
+- Effort: S
+
+### [R20261224-91] Ask before "Complete all" on an order
+- Severity: P4
+- Area: ui-ux
+- Location: web/src/components/OrderLines.tsx:66-103
+- Problem: One click marks every open line as fulfilled; for products invoiced on fulfilment this makes the whole amount ready to invoice, and partial progress is lost. PLAUSIBLE: the effect of setting a line back was not traced.
+- Evidence: The button saves at once. `docs/orders.md` says a line returned to work starts from zero.
+- Suggested fix: Ask "Mark N lines as fulfilled?" in place of the button, as invoices do for Issue.
+- Effort: S
+
+### [R20261224-92] Name the row in the picklist values editor
+- Severity: P4
+- Area: ui-ux
+- Location: web/src/components/PicklistEditor.tsx:117-190, 223-251
+- Problem: Every row has controls named just "Value", "Active", "Accepted" or "Remove", so a screen-reader user cannot tell which stage or quote status they belong to.
+- Evidence: The `aria-label` texts are constants. `PriceRows.tsx:98-146` includes the row.
+- Suggested fix: Add the label or number of the row to each `aria-label`.
+- Effort: S
+
+### [R20261224-93] Merge queued wake-ups before the background worker runs a pass
+- Severity: P4
+- Area: performance
+- Location: server/src/action_plans.rs:454-493; server/src/billing.rs:33-97; migrations/0077_usage.sql:568-600
+- Problem: Each database notification starts a full pass over action plans and billing. During a usage import every 200-row batch sends one, so drafts are rebuilt while the next batches make them out of date, and leftover passes run afterwards.
+- Evidence: `woken` returns after one `recv()`, and the listener returns one notification per call. Correctness is not affected; the cost is reasoned, not measured.
+- Suggested fix: After the first notification keep receiving until 1-2 quiet seconds pass, with an upper limit, and then run the pass.
+- Effort: S
+
+### [R20261224-94] Refresh planner statistics after restoring a backup
+- Severity: P4
+- Area: performance
+- Location: .claude/skills/mycrm-local-release/scripts/release.py:550-628 (`restore`, `swap`)
+- Problem: A database just loaded by `pg_restore` has no planner statistics, and the script never runs `ANALYZE`. Lists can be slow until autovacuum reaches each table, right after an incident.
+- Evidence: `docs/record-sharing.md` records 2.1 s instead of 11 ms for one list with stale statistics. Autovacuum is on, so large tables should recover within minutes.
+- Suggested fix: Run `ANALYZE` right after `pg_restore`.
+- Effort: S
+
+### [R20261224-95] Do not count rows removed by the running server as migration loss
+- Severity: P4
+- Area: devops
+- Location: .claude/skills/mycrm-local-release/scripts/release.py:160-161, 376-398, 474-482; server/src/main.rs:163-175; server/src/billing.rs:91-94
+- Problem: The script compares row counts after the new server is already running. If the worker empties `crm.billing_queue` or a sign-in removes expired sessions in that window, a correct release is reported as lost rows and points to the backup. PLAUSIBLE: the window is short.
+- Evidence: The worker starts before the port opens and its first tick is immediate; the fake server of `test_release.py` has no worker.
+- Suggested fix: Ignore a short list of transient tables in `lost()` but still print them; add a test.
+- Effort: S
+
+### [R20261224-96] Make the two report race tests wait for the lock instead of 500 ms
+- Severity: P4
+- Area: devops
+- Location: server/tests/reports.rs:488-503, 601-615
+- Problem: The tests sleep 500 ms before the deletion commits. If the request arrives later, it sees the finished deletion and returns the very refusal the test expects, so on a loaded machine they pass even without the lock.
+- Evidence: `api.rs:12090` already has `wait_for_lock`, which fails if the request did not wait.
+- Suggested fix: Move `wait_for_lock` to a shared module and commit only after the wait is seen.
+- Effort: S
+
+### [R20261224-97] Make the subscription status follow its dates, or offer a "current" filter
+- Severity: P4
+- Area: functional
+- Location: migrations/0063_quote_discounts.sql:582-587; migrations/0046_subscriptions.sql:33, 474; web/src/lib/subscriptions.ts:37
+- Problem: `Active` and `Cancelled` are written only at acceptance. A renewed subscription stays Active after its end, so a report "quantity where status = Active" counts 10 seats as 20 after the first renewal. One cancelled from a future date is Cancelled at once.
+- Evidence: No other code writes the status. The page of the account has its own `hasEnded` check and billing uses dates; lists, reports and dashboards do not, and the docs do not warn.
+- Suggested fix: Document the condition on dates first; then add a computed state usable in filters.
+- Effort: M
+
+### [R20261224-98] Keep typing smooth in long quotes
+- Severity: P4
+- Area: performance
+- Location: web/src/pages/QuoteLines.tsx:193-207, 302-305, 690-900; web/src/lib/quoteLines.ts:220-222
+- Problem: Each keystroke renders every row again and calls `isEdited`, which searches the loaded lines from the start for each line. Quotes of 10-100 lines are fine; the documented maximum is 1,000. Visible lag is PLAUSIBLE.
+- Evidence: The real helpers took about 25 ms per keystroke at 1,000 lines and 4 ms at 100, on an overloaded machine; rendering was not measured.
+- Suggested fix: Build a `Map` of the loaded lines once, then move the row into a memoised component.
+- Effort: M
+
+### Summary
+| ID | Title | Severity | Area | Effort |
+|----|-------|----------|------|--------|
+| R20261224-66 | Fix two server tests that start failing on 2027-01-01 | P2 | devops | S |
+| R20261224-67 | Let a list request ask for one column of a view, and count records by column, before building the board | P2 | architecture | M |
+| R20261224-68 | Ask before a quote is accepted, and say when acceptance did nothing | P2 | ui-ux | M |
+| R20261224-69 | Keep unsaved order-line edits on screen when a reload fails | P3 | reliability | S |
+| R20261224-70 | Show that a yearly sales plan was not understood | P3 | ui-ux | S |
+| R20261224-71 | Guard the editable panels on record pages against losing changes | P3 | ui-ux | S |
+| R20261224-72 | Do not create a second opportunity when the typed one was not chosen | P3 | ui-ux | S |
+| R20261224-73 | Start a prepaid usage pack with its period, not on the day the quote is accepted | P3 | functional | S |
+| R20261224-74 | Keep one list of currencies, and do not let its editor stop invoicing | P3 | architecture | S |
+| R20261224-75 | Handle a required custom field on objects that the CRM fills itself | P3 | architecture | S |
+| R20261224-76 | Run the live server on optimised dependencies | P3 | devops | S |
+| R20261224-77 | Bring the database back when only Docker restarts | P3 | devops | S |
+| R20261224-78 | Make the documented recovery on a new computer work | P3 | devops | S |
+| R20261224-79 | Tell someone when the nightly backup fails | P3 | devops | S |
+| R20261224-80 | Split the list page into "what is selected" and "how it is drawn" | P3 | architecture | M |
+| R20261224-81 | Carry custom lead fields over on conversion, or say on the page what stays behind | P3 | functional | M |
+| R20261224-82 | Warn before repeating a payment, credit, usage entry or plan start whose answer was lost | P4 | reliability | S |
+| R20261224-83 | Do not mark refused import rows as "Unknown: no answer" | P4 | reliability | S |
+| R20261224-84 | Refuse "12.500" in CSV import when it can mean twelve thousand five hundred | P4 | functional | S |
+| R20261224-85 | Do not leave bundle parts out of a subscription quote without saying so | P4 | functional | S |
+| R20261224-86 | Apply picklist dependencies to defaults in the new-record form | P4 | architecture | S |
+| R20261224-87 | Ask before changing "Records" wipes a report | P4 | ui-ux | S |
+| R20261224-88 | Let keyboard users reach every option in "add by select" lists | P4 | ui-ux | S |
+| R20261224-89 | Return to the parent record when a new related record is cancelled | P4 | ui-ux | S |
+| R20261224-90 | Keep keyboard focus when a button replaces itself | P4 | ui-ux | S |
+| R20261224-91 | Ask before "Complete all" on an order | P4 | ui-ux | S |
+| R20261224-92 | Name the row in the picklist values editor | P4 | ui-ux | S |
+| R20261224-93 | Merge queued wake-ups before the background worker runs a pass | P4 | performance | S |
+| R20261224-94 | Refresh planner statistics after restoring a backup | P4 | performance | S |
+| R20261224-95 | Do not count rows removed by the running server as migration loss | P4 | devops | S |
+| R20261224-96 | Make the two report race tests wait for the lock instead of 500 ms | P4 | devops | S |
+| R20261224-97 | Make the subscription status follow its dates, or offer a "current" filter | P4 | functional | M |
+| R20261224-98 | Keep typing smooth in long quotes | P4 | performance | M |
+
+Duplicates skipped: none (each pass was given the list of existing items)
+Existing items now resolved: R20261224-01, R20261224-02, R20261224-03, R20261224-04, R20261224-05, R20261224-06, R20261224-07, R20261224-10, R20261224-22, R20261224-26, R20261224-27, R20261224-37; partly: R20261224-08, -19, -33, -47 (`Login`), -48
