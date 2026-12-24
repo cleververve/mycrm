@@ -657,14 +657,17 @@ impl Discount {
             return Ok(Some((Decimal::ZERO, None)));
         }
         let given = before - sum(prices)?;
-        let of = self.name.as_ref().map(|name| format!("{name}: ")).unwrap_or_default();
         let error = wanted.filter(|wanted| *wanted != given).map(|wanted| {
-            if wanted < Decimal::ZERO {
-                format!("{of}the lines cost {before:.2} together, less than the target of {:.2}: a target only lowers prices.", before - wanted)
+            let text = if wanted < Decimal::ZERO {
+                format!("The lines cost {before:.2} together, less than the target of {:.2}: a target only lowers prices.", before - wanted)
             } else if rooms.is_empty() {
-                format!("{of}no line here takes a discount, so {wanted:.2} could not be given.")
+                format!("No line here takes a discount, so {wanted:.2} could not be given.")
             } else {
-                format!("{of}only {given:.2} of {wanted:.2} could be given: the lines are at their lowest prices.")
+                format!("Only {given:.2} of {wanted:.2} could be given: the lines are at their lowest prices.")
+            };
+            match &self.name {
+                Some(name) => format!("{name}: {text}"),
+                None => text,
             }
         });
         Ok(Some((given, error)))

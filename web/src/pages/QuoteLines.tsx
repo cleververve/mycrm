@@ -341,6 +341,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     nextFocus.current = `group-${next.group.key}-name`;
     setDrafts([...drafts, ...next.lines]);
     setGroups([...groups, next.group]);
+    setTarget(next.group.key);
   };
   /** Ключ строки на экране по её Id в ответе. */
   const keyOf = (line: string | null): string | undefined => {
@@ -1019,7 +1020,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           </tfoot>
         </table>
         {open && groupRights?.create === true && canGroup && (
-          <div>
+          <div className="form-actions">
             <button type="button" id="add-group" disabled={saving} onClick={addGroup}>
               Add a group
             </button>

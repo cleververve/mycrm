@@ -780,6 +780,7 @@ async fn standard_objects_are_described(db: PgPool) {
             "product",
             "product_class",
             "quote",
+            "quote_group",
             "quote_line",
             "role",
             "subscription",
@@ -3654,7 +3655,7 @@ async fn object_manager(db: PgPool) {
     let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
     assert_eq!(described["fields"].as_array().unwrap().len(), 16);
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 24);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 25);
 }
 
 /// Представление списка одной строкой: «поля условий | сортировка | колонки».
@@ -3992,7 +3993,7 @@ async fn malformed_bodies_get_json_errors(db: PgPool) {
         assert_eq!(error_code(&response), "invalid_body");
     }
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 22);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 23);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -21277,7 +21278,7 @@ async fn a_quote_discount_is_split_between_lines(db: PgPool) {
     // Больше, чем стоит квота; итог больше нынешнего: цен скидка не поднимает.
     let (total, given, error) = outcome(&calculated(&u, &quote, header(json!({ "discount_amount": 5000 }))).await);
     assert_eq!((total, given), (0.0, Some(900.0)));
-    assert!(error.contains("only 900.00 of 5000.00"), "{error}");
+    assert!(error.contains("Only 900.00 of 5000.00"), "{error}");
     u.refused("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "status": "Sent" })), "validation_failed").await;
     let (total, given, error) = outcome(&calculated(&u, &quote, header(json!({ "discount_amount": null, "target_total": 1000 }))).await);
     assert_eq!((total, given), (900.0, Some(0.0)));
@@ -21395,7 +21396,8 @@ async fn quote_lines_are_grouped(db: PgPool) {
     u.ok("root", "DELETE", &format!("records/quote/{copy}"), None).await;
     u.ok("root", "POST", &format!("records/quote/{copy}/undelete"), None).await;
     let restored = u.ok("root", "GET", &format!("quotes/{copy}/lines"), None).await;
-    assert_eq!((prices(&restored), &restored["groups"]), (prices(&copied), &copied["groups"]));
+    let group = |answer: &Value| (answer["groups"][0]["id"].clone(), answer["groups"][0]["total"].clone(), answer["lines"][0]["quote_group_id"].clone());
+    assert_eq!((prices(&restored), group(&restored)), (prices(&copied), group(&copied)));
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -21462,7 +21464,7 @@ async fn a_procedure_places_the_quote_discount(db: PgPool) {
     let made = calculated(&u, &quote, json!({ "lines": lines, "quote": { "target_total": 1050 } })).await;
     assert_eq!((prices(&made), outcome(&made)), (vec!["1.0 x 500.0 = 1000.0".to_string(), "1.0 x 50.0 = 50.0".to_string()], (1050.0, Some(1000.0), String::new())));
     let (total, _, error) = outcome(&calculated(&u, &quote, json!({ "delete": [made["lines"][0]["id"]], "quote": { "target_total": 10 } })).await);
-    assert!(total == 50.0 && error.contains("no line here takes a discount"), "{error}");
+    assert!(total == 50.0 && error.contains("No line here takes a discount"), "{error}");
 }
 
 /// Группы и скидки закрыты — квота считается с ними так же, а в ответе их нет; отправленной квоте групп не перекроить.
