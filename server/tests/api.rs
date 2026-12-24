@@ -23907,6 +23907,23 @@ async fn billed_usage_follows_later_changes(db: PgPool) {
     assert!(!twin.is_empty());
     let moved = u.ok("root", "PATCH", &format!("records/usage_record/{record}"), Some(json!({ "used_on": days(-2).await }))).await;
     assert_eq!([&moved["subscription_id"], &moved["account_id"]], [&json!(live), &json!(account)]);
+
+    // Начали 31-го: у возврата те же дни, что были в счёте.
+    issue(&u, &draft_of(&u).await).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": entry, "quantity": 1, "start_date": "2022-07-31", "term": 4 }])).await;
+    let sub = subscription_with(&u, "start_date", &json!("2022-07-31")).await["id"].as_str().unwrap().to_string();
+    let days = "2022-10-01–2022-10-30";
+    bill(&db).await;
+    let billed = draft_of(&u).await;
+    let lines = invoice_text(&u, &billed).await;
+    assert!(lines.contains(&format!("API calls — minimum charge null = 50.0 {days}")), "{lines:?}");
+    issue(&u, &billed).await;
+    let (quote, _) = about(&u, &sub, "cancel", json!("2022-08-31")).await;
+    accept_with(&u, &quote, json!([])).await;
+    bill(&db).await;
+    let back = invoice_text(&u, &draft_of(&u).await).await;
+    assert!(back.contains(&format!("API calls — change null = -50.0 {days}")), "{back:?}");
 }
 
 /// Условия согласуют, копируют и обновляют так же, как цены.

@@ -523,7 +523,7 @@ BEGIN
     IF TG_OP = 'UPDATE' AND NEW.subscription_id IS NOT DISTINCT FROM OLD.subscription_id
        AND ROW(NEW.account_id, NEW.usage_type_id, NEW.used_on) IS DISTINCT FROM ROW(OLD.account_id, OLD.usage_type_id, OLD.used_on)
        AND NOT EXISTS (SELECT 1 FROM crm.subscription x
-                        WHERE x.id = NEW.subscription_id AND x.account_id = NEW.account_id AND x.usage_type_id = NEW.usage_type_id
+                        WHERE x.id = NEW.subscription_id AND NOT x.is_deleted AND x.account_id = NEW.account_id AND x.usage_type_id = NEW.usage_type_id
                           AND NEW.used_on >= x.start_date AND coalesce(NEW.used_on <= x.end_date, true) AND coalesce(NEW.used_on < x.cancelled_on, true)) THEN
         NEW.subscription_id := NULL;
     END IF;
@@ -663,7 +663,9 @@ LANGUAGE sql STABLE AS $$
     UNION ALL
     -- Отменили задним числом: за периоды после отмены не причитается ничего, а выставленное возвращают.
     SELECT s.currency, s.id, NULL, s.product_id, left(coalesce(y.name, 'Usage of ' || s.name) || ' — change', 255),
-           d.period_start, least(crm.add_periods(d.period_start, 1, s.usage_period) - 1, s.end_date), NULL, x.amount, s.name, true
+           d.period_start,
+           -- Конец периода — от начала подписки: у начатой 31-го он иначе съехал бы.
+           least(crm.add_periods(s.start_date, round(crm.periods_between(s.start_date, d.period_start - 1, s.usage_period))::integer + 1, s.usage_period) - 1, s.end_date), NULL, x.amount, s.name, true
       FROM done d
       JOIN crm.subscription s ON s.id = d.subscription_id AND NOT s.is_deleted AND s.invoice_frequency IS NOT NULL
       LEFT JOIN crm.usage_type y ON y.id = s.usage_type_id
