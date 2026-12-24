@@ -137,7 +137,7 @@ describe('sales plans', () => {
   it('spreads the sum of a year, and leaves the months alone when it is the same', async () => {
     open('/sales-plans?year=2027');
     await screen.findByLabelText('Ann: year');
-    type('Ann: year', '150.50');
+    type('Ann: year', '150,5');
     fireEvent.blur(input('Ann: year'));
     expect(input('Ann: Jan 2027').value).toBe('100');
     type('Max: year', '1200');
