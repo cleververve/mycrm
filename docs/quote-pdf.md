@@ -1,7 +1,7 @@
-# PDF квоты (MC-38)
+# PDF квоты и счёта (MC-38, MC-50)
 
 Кнопка **PDF** на карточке квоты скачивает документ для клиента. Шаблонов несколько — рядом выбор; первым стоит обычный.
-Администратор ведёт шаблоны на странице **Quote Templates**.
+Администратор ведёт шаблоны на странице **Document Templates**: у квоты свои, у счёта (`docs/billing.md`) свои.
 
 ## Что в документе
 
@@ -26,7 +26,8 @@
 | Поле | |
 |---|---|
 | `label` | Имя, без повторов |
-| `is_default` | Им печатают, если шаблон не назван. Такой всегда один: удалить его нельзя, можно назначить другой |
+| `document` | `quote` или `invoice`; после создания не меняется |
+| `is_default` | Им печатают, если шаблон не назван. Такой у каждого документа один: удалить его нельзя, можно назначить другой |
 | `seller`, `terms` | Кто продаёт и условия под таблицей: обычный текст, разметка в нём не действует |
 | `body` | Текст вида на языке [Typst](https://typst.app/docs/); `null` — стандартный вид, он обновляется вместе с сервером |
 | Логотип | PNG или JPEG до 1 МБ |
@@ -39,18 +40,20 @@
 - `quote` (в нём `account` и `opportunity` записями), `lines`, `groups`, `data` — всё вместе, ещё `data.today`, `data.user`,
   `data.template`. Числа и даты — текстом. Закрытого поля в записи нет вовсе, поэтому читают их через
   `quote.at("total", default: none)`.
-- у строки кроме полей: `product` — запись продукта, `group` — Id группы, `depth` — глубина в бандле, `attributes` — список
+- в шаблоне счёта вместо `quote` и `groups` — `invoice` (в нём `account` и `credited` — счёт, к которому кредит-нота) и `lines`;
+- у строки квоты кроме полей: `product` — запись продукта, `group` — Id группы, `depth` — глубина в бандле, `attributes` — список
   `label` и `value`;
 - `money("1234.5")` → 1,234.50, `unit-money("0.0045")` → 0.0045 (цена за единицу без потерь), `number(…)`, `day("2027-01-31")` → 31 Jan 2027, `text-lines(…)` — текст с переносами,
   `logo(height: 1.6cm)`, `is-blank(…)`.
 
 ## API
 
-- `GET /api/quotes/{id}/pdf?template={id}` — документ; право читать квоту и её строки.
-- `GET /api/quote-templates` — всем `id`, `label`, `is_default`; администратору — всё и `standard`, текст стандартного вида.
+- `GET /api/quotes/{id}/pdf?template={id}`, `GET /api/invoices/{id}/pdf` — документ; право читать квоту или счёт и строки.
+- `GET /api/quote-templates` — всем `id`, `label`, `document`, `is_default`; администратору — всё, `standard` и
+  `standard_invoice` — тексты стандартных видов.
 - `POST /api/quote-templates`, `PUT` и `DELETE /api/quote-templates/{id}` — администратор. `PUT` заменяет всё, кроме логотипа.
 - `PUT /api/quote-templates/{id}/logo` — картинка телом запроса; пустое тело убирает её.
-- `POST /api/quote-templates/preview` — `quote_id`, `seller`, `terms`, `body` и `id` шаблона, чей логотип взять.
+- `POST /api/quote-templates/preview` — `quote_id` или `invoice_id`, `seller`, `terms`, `body` и `id` шаблона, чей логотип взять.
 
 Ошибка шаблона — 400 `template_failed`: `line 12: unknown variable: foo`.
 

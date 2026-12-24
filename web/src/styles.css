@@ -352,7 +352,7 @@ code {
 /* --- Элементы управления ------------------------------------------------- */
 
 /* Стили привязаны к своим контейнерам, чтобы не задевать кнопки и поля таблицы datagrid. */
-:is(.page-header, .form-actions, table.plain, .lookup-chip) button,
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip) button,
 .button {
   display: inline-flex;
   align-items: center;
@@ -369,24 +369,24 @@ code {
   text-decoration: none;
 }
 
-:is(.page-header, .form-actions, table.plain, .lookup-chip) button:hover:not(:disabled),
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip) button:hover:not(:disabled),
 .button:hover {
   border-color: var(--accent);
 }
 
-:is(.page-header, .form-actions, table.plain, .lookup-chip) button:disabled {
+:is(.page-header, .form-actions, .inline-form, table.plain, .lookup-chip) button:disabled {
   opacity: 0.55;
   cursor: default;
 }
 
-:is(.page-header, .form-actions) button.primary,
+:is(.page-header, .form-actions, .inline-form) button.primary,
 .button.primary {
   border-color: var(--accent);
   background: var(--accent);
   color: var(--accent-text);
 }
 
-:is(.page-header, .form-actions) button.danger {
+:is(.page-header, .form-actions, .inline-form) button.danger {
   border-color: var(--danger);
   background: var(--danger);
   color: var(--surface);
@@ -551,7 +551,7 @@ table.plain .check {
   margin: 6px 0 0;
 }
 
-:is(.field, table.plain) :is(input[type='text'], input[type='number'], input[type='password'], input[type='date'], input[type='datetime-local'], input:not([type]), select, textarea),
+:is(.field, .inline-form, table.plain) :is(input[type='text'], input[type='number'], input[type='password'], input[type='date'], input[type='datetime-local'], input:not([type]), select, textarea),
 .search {
   width: 100%;
   padding: 6px 9px;
@@ -2252,7 +2252,7 @@ fieldset.events > label {
   overflow-x: auto;
 }
 
-:is(.quote-lines, .price-rule, .account-subscriptions, .subscription-changes, .order-lines) :is(td, th).number {
+:is(.quote-lines, .price-rule, .account-subscriptions, .subscription-changes, .order-lines, .invoice-lines, .account-billing) :is(td, th).number {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
@@ -2260,6 +2260,43 @@ fieldset.events > label {
 /* В узком окне таблица прокручивается, а состояние видно целиком. */
 .order-lines td select {
   min-width: 9em;
+}
+
+/* --- Счета ---------------------------------------------------------------- */
+
+.invoice-actions :is(.form-actions, .inline-form) {
+  margin-top: 0;
+}
+
+.invoice-lines {
+  overflow-x: auto;
+}
+
+.inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.inline-form > label {
+  display: grid;
+  gap: 4px;
+}
+
+.inline-form > :is(fieldset, .hint) {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.inline-form fieldset label {
+  display: block;
+  margin-top: 6px;
+}
+
+.account-billing .overdue {
+  color: var(--danger);
 }
 
 /* Поле исполненного — по ширине числа. */

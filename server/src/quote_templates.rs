@@ -1,4 +1,4 @@
-//! Документ квоты: шаблоны и PDF (контракт — `docs/quote-pdf.md`). Вёрстка — [`crate::print`].
+//! Документы квоты и счёта: шаблоны и PDF (контракт — `docs/quote-pdf.md`). Вёрстка — [`crate::print`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -28,14 +28,43 @@ const MAX_TEMPLATES: i64 = 50;
 // ---------------------------------------------------------------------------
 
 const TEMPLATE_JSON: &str = "jsonb_build_object(
-    'id', t.id, 'label', t.label, 'is_default', t.is_default, 'seller', t.seller, 'terms', t.terms, 'body', t.body,
+    'id', t.id, 'label', t.label, 'document', t.document, 'is_default', t.is_default, 'seller', t.seller, 'terms', t.terms, 'body', t.body,
     'has_logo', t.logo IS NOT NULL, 'last_modified_date', t.last_modified_date,
     'last_modified_by', (SELECT u.name FROM crm.app_user u WHERE u.id = t.last_modified_by_id))";
+
+/// Чего документ. У каждого свои шаблоны и свой обычный.
+#[derive(Deserialize, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Document {
+    #[default]
+    Quote,
+    Invoice,
+}
+
+impl Document {
+    fn name(self) -> &'static str {
+        match self {
+            Document::Quote => "quote",
+            Document::Invoice => "invoice",
+        }
+    }
+
+    /// Текст стандартного вида.
+    fn standard(self) -> &'static str {
+        match self {
+            Document::Quote => print::QUOTE,
+            Document::Invoice => print::INVOICE,
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateBody {
     label: String,
+    /// После создания не меняется.
+    #[serde(default)]
+    document: Document,
     #[serde(default)]
     is_default: bool,
     #[serde(default)]
@@ -50,12 +79,13 @@ pub struct TemplateBody {
 /// `GET /api/quote-templates` — шаблоны, первым — тот, которым печатают обычно. Их имена видит каждый, кто печатает квоты,
 /// остальное — администратор; ему же — `standard`, текст стандартного вида.
 pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
-    let shown = if user.is_admin { TEMPLATE_JSON } else { "jsonb_build_object('id', t.id, 'label', t.label, 'is_default', t.is_default)" };
-    let sql = format!("SELECT {shown} FROM crm.quote_template t ORDER BY t.is_default DESC, lower(t.label)");
+    let shown = if user.is_admin { TEMPLATE_JSON } else { "jsonb_build_object('id', t.id, 'label', t.label, 'document', t.document, 'is_default', t.is_default)" };
+    let sql = format!("SELECT {shown} FROM crm.quote_template t ORDER BY t.document DESC, t.is_default DESC, lower(t.label)");
     let templates: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(sql)).fetch_all(&state.db).await?;
     let mut answer = json!({ "templates": templates });
     if user.is_admin {
         answer["standard"] = json!(print::QUOTE);
+        answer["standard_invoice"] = json!(print::INVOICE);
     }
     Ok(Json(answer))
 }
@@ -76,13 +106,16 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
     lock(conn).await?;
     if let Some(id) = id {
         let old = read(conn, id).await?;
+        if old["document"] != body.document.name() {
+            return Err(ApiError::bad_request("invalid_body", "a template cannot change its document: make another one").with_field("document"));
+        }
         if old["is_default"] == true && !body.is_default {
             return Err(ApiError::bad_request("default_template", "make another template the default one instead").with_field("is_default"));
         }
     } else {
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.quote_template").fetch_one(&mut *conn).await?;
         if count >= MAX_TEMPLATES {
-            return Err(ApiError::bad_request("too_many_templates", format!("there can be at most {MAX_TEMPLATES} quote templates")));
+            return Err(ApiError::bad_request("too_many_templates", format!("there can be at most {MAX_TEMPLATES} document templates")));
         }
     }
     for (field, value, most) in [("label", Some(&body.label), 80), ("seller", Some(&body.seller), 2000), ("terms", Some(&body.terms), 20_000), ("body", body.body.as_ref(), 100_000)] {
@@ -95,30 +128,32 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
         return Err(ApiError::bad_request("invalid_body", "enter the name of the template").with_field("label"));
     }
     let taken: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM crm.quote_template WHERE lower(label) = lower($1) AND id::text IS DISTINCT FROM $2)",
+        "SELECT EXISTS (SELECT 1 FROM crm.quote_template WHERE lower(label) = lower($1) AND id::text IS DISTINCT FROM $2 AND document = $3)",
     )
     .bind(label)
     .bind(id)
+    .bind(body.document.name())
     .fetch_one(&mut *conn)
     .await?;
     if taken {
-        return Err(ApiError::conflict("duplicate_label", format!("there is already a quote template \"{label}\"")).with_field("label"));
+        return Err(ApiError::conflict("duplicate_label", format!("there is already a template \"{label}\"")).with_field("label"));
     }
     if body.is_default {
-        sqlx::query("UPDATE crm.quote_template SET is_default = false WHERE is_default AND id::text IS DISTINCT FROM $1")
+        sqlx::query("UPDATE crm.quote_template SET is_default = false WHERE is_default AND id::text IS DISTINCT FROM $1 AND document = $2")
             .bind(id)
+            .bind(body.document.name())
             .execute(&mut *conn)
             .await?;
     }
     let sql = match id {
         None => {
-            "INSERT INTO crm.quote_template (label, is_default, seller, terms, body, last_modified_by_id)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id::text, $7::text"
+            "INSERT INTO crm.quote_template (label, is_default, seller, terms, body, last_modified_by_id, document)
+             VALUES ($1, $2, $3, $4, $5, $6, $8) RETURNING id::text, $7::text"
         }
         Some(_) => {
             "UPDATE crm.quote_template
                 SET label = $1, is_default = $2, seller = $3, terms = $4, body = $5, last_modified_by_id = $6, last_modified_date = now()
-              WHERE id::text = $7 RETURNING id::text, $7::text"
+              WHERE id::text = $7 AND document = $8 RETURNING id::text, $7::text"
         }
     };
     let (id, _): (String, Option<String>) = sqlx::query_as(sql)
@@ -129,6 +164,7 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
         .bind(body.body.as_deref().filter(|text| !text.trim().is_empty()))
         .bind(&user.id)
         .bind(id)
+        .bind(body.document.name())
         .fetch_one(&mut *conn)
         .await?;
     read(conn, &id).await
@@ -217,7 +253,7 @@ pub async fn put_logo(
 
 /// Чем печатать.
 #[derive(sqlx::FromRow, Default)]
-struct Template {
+pub struct Template {
     seller: String,
     terms: String,
     body: Option<String>,
@@ -225,9 +261,10 @@ struct Template {
 }
 
 /// Шаблон `id`, без него — обычный.
-async fn template(conn: &mut PgConnection, id: Option<&str>) -> Result<Template, ApiError> {
-    let found = sqlx::query_as("SELECT seller, terms, body, logo FROM crm.quote_template WHERE CASE WHEN $1 IS NULL THEN is_default ELSE id::text = $1 END")
+pub async fn template(conn: &mut PgConnection, document: Document, id: Option<&str>) -> Result<Template, ApiError> {
+    let found = sqlx::query_as("SELECT seller, terms, body, logo FROM crm.quote_template WHERE document = $2 AND CASE WHEN $1 IS NULL THEN is_default ELSE id::text = $1 END")
         .bind(id)
+        .bind(document.name())
         .fetch_optional(conn)
         .await?;
     found.ok_or_else(|| ApiError::not_found("quote template not found"))
@@ -235,7 +272,7 @@ async fn template(conn: &mut PgConnection, id: Option<&str>) -> Result<Template,
 
 #[derive(Deserialize)]
 pub struct PdfParams {
-    template: Option<String>,
+    pub template: Option<String>,
 }
 
 /// `GET /api/quotes/{id}/pdf?template=…` — документ квоты. В нём только то, что видит сам пользователь.
@@ -246,11 +283,11 @@ pub async fn pdf(
     Query(params): Query<PdfParams>,
 ) -> Result<Response, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let template = template(&mut tx, params.template.as_deref()).await?;
-    let data = document(&mut tx, &user, &id, &template).await?;
+    let template = template(&mut tx, Document::Quote, params.template.as_deref()).await?;
+    let data = document(&mut tx, &user, &id).await?;
     // Соединение с базой печать не держит.
     tx.commit().await?;
-    printed(&state, &template, &data).await
+    printed(&state, Document::Quote, &template, data).await
 }
 
 #[derive(Deserialize)]
@@ -259,7 +296,11 @@ pub struct PreviewBody {
     /// Сохранённый шаблон, который правят: логотип — его.
     #[serde(default)]
     id: Option<String>,
-    quote_id: String,
+    /// Одно из двух: по чему печатать.
+    #[serde(default)]
+    quote_id: Option<String>,
+    #[serde(default)]
+    invoice_id: Option<String>,
     #[serde(default)]
     seller: String,
     #[serde(default)]
@@ -268,7 +309,7 @@ pub struct PreviewBody {
     body: Option<String>,
 }
 
-/// `POST /api/quote-templates/preview` — документ квоты по ещё не сохранённому шаблону.
+/// `POST /api/quote-templates/preview` — документ квоты или счёта по ещё не сохранённому шаблону.
 pub async fn preview(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -276,24 +317,29 @@ pub async fn preview(
 ) -> Result<Response, ApiError> {
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
+    let (kind, data) = match (&body.quote_id, &body.invoice_id) {
+        (Some(id), None) => (Document::Quote, document(&mut tx, &user, id).await?),
+        (None, Some(id)) => (Document::Invoice, crate::billing::document(&mut tx, &user, id).await?),
+        _ => return Err(ApiError::bad_request("invalid_body", "name a quote or an invoice")),
+    };
     let logo = match &body.id {
-        Some(id) => template(&mut tx, Some(id)).await?.logo,
+        Some(id) => template(&mut tx, kind, Some(id)).await?.logo,
         None => None,
     };
-    let PreviewBody { quote_id, seller, terms, body, .. } = body;
+    let PreviewBody { seller, terms, body, .. } = body;
     let template = Template { seller, terms, body: body.filter(|text| !text.trim().is_empty()), logo };
-    let data = document(&mut tx, &user, &quote_id, &template).await?;
     tx.commit().await?;
-    printed(&state, &template, &data).await
+    printed(&state, kind, &template, data).await
 }
 
-async fn printed(state: &AppState, template: &Template, data: &Value) -> Result<Response, ApiError> {
-    let text = template.body.as_deref().unwrap_or(print::QUOTE);
-    let pdf = print::print(&state.printer, text, data, template.logo.as_deref()).await?;
-    // Имя квоты — по образцу администратора: в имя файла годится не всё.
-    let name = data["quote"]["name"].as_str().unwrap_or_default();
+pub async fn printed(state: &AppState, document: Document, template: &Template, mut data: Value) -> Result<Response, ApiError> {
+    data["template"] = json!({ "seller": template.seller, "terms": template.terms, "logo": template.logo.is_some() });
+    let text = template.body.as_deref().unwrap_or(document.standard());
+    let pdf = print::print(&state.printer, text, &data, template.logo.as_deref()).await?;
+    // Имя записи — по образцу администратора: в имя файла годится не всё.
+    let name = data[document.name()]["name"].as_str().unwrap_or_default();
     let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
-    let name = if name.trim_matches(['.', '_']).is_empty() { "quote" } else { &name };
+    let name = if name.trim_matches(['.', '_']).is_empty() { document.name() } else { &name };
     let headers = [
         (header::CONTENT_TYPE, "application/pdf".to_string()),
         (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.pdf\"")),
@@ -304,7 +350,7 @@ async fn printed(state: &AppState, template: &Template, data: &Value) -> Result<
 }
 
 /// Данные документа. Закрытых полей и записей в них нет, как и в ответах API; числа — текстом.
-async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str, template: &Template) -> Result<Value, ApiError> {
+async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> Result<Value, ApiError> {
     let access = Access::load(conn, user).await?;
     let quote = load_object(conn, QUOTE_OBJECT).await?;
     access.require(LINE_OBJECT, Action::Read)?;
@@ -347,14 +393,11 @@ async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str, templat
 
     let (today, name): (Option<String>, Option<String>) =
         sqlx::query_as("SELECT crm.local_date(now())::text, (SELECT name::text FROM crm.app_user WHERE id = $1)").bind(&user.id).fetch_one(conn).await?;
-    Ok(json!({
-        "quote": quote, "groups": groups, "lines": lines, "today": today, "user": name,
-        "template": { "seller": template.seller, "terms": template.terms, "logo": template.logo.is_some() },
-    }))
+    Ok(json!({ "quote": quote, "groups": groups, "lines": lines, "today": today, "user": name }))
 }
 
-/// Записи объекта, видимые пользователю, без закрытых полей.
-async fn visible(conn: &mut PgConnection, access: &Access, object: &str, ids: &[String]) -> Result<HashMap<String, Value>, ApiError> {
+/// Записи объекта, видимые пользователю, без закрытых полей; числа — текстом.
+pub async fn visible(conn: &mut PgConnection, access: &Access, object: &str, ids: &[String]) -> Result<HashMap<String, Value>, ApiError> {
     if ids.is_empty() || !access.can(object, Action::Read) {
         return Ok(HashMap::new());
     }

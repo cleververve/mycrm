@@ -3,17 +3,20 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { api, ApiError, type NameMap, type ObjectDescribe, type RecordData, type RecordPageLayout, type TimelineFilter } from '../api';
 import { useObjects } from '../App';
+import { AccountBilling } from '../components/AccountBilling';
+import { DocumentPdf } from '../components/DocumentPdf';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { GroupMembers } from '../components/GroupMembers';
 import { FieldInput } from '../components/FieldInput';
 import { FieldValue } from '../components/FieldValue';
 import { HistoryList } from '../components/HistoryList';
+import { InvoiceActions } from '../components/InvoiceActions';
+import { InvoiceLines } from '../components/InvoiceLines';
 import { OrderLines } from '../components/OrderLines';
 import { PageLayout } from '../components/PageLayout';
 import { ProductAttributes } from '../components/ProductAttributes';
 import { ProductPlans } from '../components/ProductPlans';
 import { QuoteOrder } from '../components/QuoteOrder';
-import { QuotePdf } from '../components/QuotePdf';
 import { RecordApproval } from '../components/RecordApproval';
 import { RecordSharing } from '../components/RecordSharing';
 import { RelatedList } from '../components/RelatedLists';
@@ -40,6 +43,7 @@ import {
   withFixedControlling,
   type FormValues,
 } from '../lib/fields';
+import { INVOICE_LINE_OBJECT, INVOICE_OBJECT } from '../lib/invoices';
 import { formRecord, type ShownSection } from '../lib/layouts';
 import { LEAD_OBJECT, isConvertedLead } from '../lib/leads';
 import { QUOTE_OBJECT } from '../lib/quoteLines';
@@ -507,7 +511,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
           </Link>
           <h1>{title}</h1>
         </div>
-        {record && !editing && (canEdit || canDelete || canShare || object === QUOTE_OBJECT || subscriptions !== null) && (
+        {record && !editing && (canEdit || canDelete || canShare || object === QUOTE_OBJECT || object === INVOICE_OBJECT || subscriptions !== null) && (
           <div className="actions">
             {confirmingDelete ? (
               <>
@@ -541,7 +545,8 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                   </Link>
                 )}
                 {object === QUOTE_OBJECT && record.accepted_date != null && objects.some((o) => o.name === ORDER_OBJECT) && <QuoteOrder quote={record.id} />}
-                {object === QUOTE_OBJECT && <QuotePdf quote={record.id} onError={setError} />}
+                {object === QUOTE_OBJECT && <DocumentPdf document="quote" id={record.id} onError={setError} />}
+                {object === INVOICE_OBJECT && <DocumentPdf document="invoice" id={record.id} onError={setError} />}
                 {object === QUOTE_OBJECT && canEdit && describe.permissions.create && (
                   <button type="button" disabled={saving} onClick={copyQuote}>
                     Copy
@@ -649,6 +654,9 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               </>
             )}
             {object === ORDER_OBJECT && objects.some((o) => o.name === ORDER_LINE_OBJECT) && <OrderLines id={record.id} version={activityVersion} onChanged={reread} onDirty={setLinesDirty} />}
+            {object === INVOICE_OBJECT && canEdit && <InvoiceActions invoice={record} canCreate={describe.permissions.create} onChanged={reread} />}
+            {object === INVOICE_OBJECT && objects.some((o) => o.name === INVOICE_LINE_OBJECT) && <InvoiceLines invoice={record} canEdit={canEdit} onChanged={reread} />}
+            {object === ACCOUNT_OBJECT && objects.some((o) => o.name === INVOICE_OBJECT) && <AccountBilling id={record.id} version={record.last_modified_date} />}
             {layoutView}
             {object === 'product' && record.product_class_id && describe.fields.some((f) => f.name === 'attribute_overrides') && (
               <ProductAttributes

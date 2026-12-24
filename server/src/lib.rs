@@ -15,6 +15,7 @@ pub mod approvals;
 pub mod attributes;
 pub mod auth;
 pub mod batch;
+pub mod billing;
 pub mod bundles;
 pub mod condition_logic;
 pub mod config_rules;
@@ -185,6 +186,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/price-rules/try", post(price_rules::try_out).layer(price_table()))
         .route("/api/price-rules/{id}", put(price_rules::replace).delete(price_rules::delete).layer(price_table()))
         .route("/api/price-rules/{id}/rows", get(price_rules::rows))
+        .route("/api/accounts/{id}/billing", get(billing::of_account))
+        .route("/api/invoices/{id}/pdf", get(billing::pdf))
+        .route("/api/invoices/{id}/credit", post(billing::credit))
+        .route("/api/invoices/{id}/apply-credit", post(billing::apply_credit))
+        .route("/api/billing-settings", get(billing::settings).put(billing::save_settings))
         .route("/api/products/{id}/order-plans", get(orders::plans).put(orders::set_plans))
         .route("/api/subscriptions/quote", post(subscriptions::quote))
         .route("/api/subscriptions/{id}/changes", get(subscriptions::changes))

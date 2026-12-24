@@ -505,6 +505,25 @@ export interface PriceStep {
 export type AttributeType = 'Text' | 'Number' | 'Checkbox' | 'Date' | 'List';
 
 /** Какой план действий начать у строки заказа с этим продуктом (docs/orders.md). */
+/** Клиент в биллинге (docs/billing.md); суммы — текстом. */
+export interface AccountBilling {
+  /** `null` — поле роли закрыто. */
+  on_hold: boolean | null;
+  balances: { currency: string; due: string; overdue: string; credit: string }[];
+  upcoming: { date: string; currency: string; amount: string }[];
+  /** Разовое, которое выставят по исполнении. */
+  awaiting: { currency: string; amount: string }[];
+}
+
+export interface BillingSettings {
+  invoice_format: string;
+  credit_format: string;
+  next_invoice: number;
+  next_credit: number;
+  payment_days: number;
+  time_zone: string | null;
+}
+
 export interface OrderPlans {
   templates: { id: string; label: string; active: boolean }[];
   plans: Record<'add' | 'change' | 'remove', string | null>;
@@ -1569,7 +1588,12 @@ export interface ProcedureStep {
   whole_periods?: boolean;
 }
 
+/** Чего документ: у каждого вида свои шаблоны и свой обычный. */
+export type DocumentKind = 'quote' | 'invoice';
+
 export interface QuoteTemplateInput {
+  /** После создания не меняется. */
+  document: DocumentKind;
   label: string;
   is_default: boolean;
   /** Кто продаёт: имя, адрес, реквизиты. */
@@ -2322,12 +2346,12 @@ export const api = {
   copyQuote: (id: string) => request<{ id: string }>('POST', `/quotes/${enc(id)}/copy`),
 
   /** Документ квоты; `template` не назван — обычный шаблон (`docs/quote-pdf.md`). */
-  quotePdf: (id: string, template: string | null) =>
-    requestFile('GET', `/quotes/${enc(id)}/pdf${template === null ? '' : `?template=${enc(template)}`}`),
+  documentPdf: (document: DocumentKind, id: string, template: string | null) =>
+    requestFile('GET', `/${document}s/${enc(id)}/pdf${template === null ? '' : `?template=${enc(template)}`}`),
 
-  /** Шаблоны документа квоты, первым — обычный. Не администратору — только имена. */
+  /** Шаблоны квот, за ними — счетов; у каждого вида первым — обычный. Не администратору — только имена. */
   listQuoteTemplates: (signal?: AbortSignal) =>
-    request<{ templates: QuoteTemplate[]; standard?: string }>('GET', '/quote-templates', undefined, signal),
+    request<{ templates: QuoteTemplate[]; standard?: string; standard_invoice?: string }>('GET', '/quote-templates', undefined, signal),
 
   createQuoteTemplate: (body: QuoteTemplateInput) => request<QuoteTemplate>('POST', '/quote-templates', body),
 
@@ -2345,8 +2369,20 @@ export const api = {
     }).then((response) => answer<QuoteTemplate>(response)),
 
   /** Документ по шаблону, который ещё правят. */
-  previewQuoteTemplate: (body: Omit<QuoteTemplateInput, 'label' | 'is_default'> & { id: string | null; quote_id: string }) =>
+  previewQuoteTemplate: (body: Pick<QuoteTemplateInput, 'seller' | 'terms' | 'body'> & { id: string | null; quote_id?: string; invoice_id?: string }) =>
     requestFile('POST', '/quote-templates/preview', body),
+
+  /** Кредит-нота на весь счёт; `again` — то же самое причитается снова. */
+  creditInvoice: (id: string, body: { again: boolean; reason: string | null }) => request<{ id: string }>('POST', `/invoices/${enc(id)}/credit`, body),
+
+  /** Зачесть кредит-ноту в счёт; без суммы — сколько можно. */
+  applyCredit: (id: string, body: { credit_note_id: string; amount: number | null }) => request<void>('POST', `/invoices/${enc(id)}/apply-credit`, body),
+
+  accountBilling: (id: string, signal?: AbortSignal) => request<AccountBilling>('GET', `/accounts/${enc(id)}/billing`, undefined, signal),
+
+  billingSettings: (signal?: AbortSignal) => request<BillingSettings>('GET', '/billing-settings', undefined, signal),
+
+  saveBillingSettings: (body: BillingSettings) => request<BillingSettings>('PUT', '/billing-settings', body),
 
   /** Квота на изменение, отмену или продление подписок. */
   quoteSubscriptions: (body: SubscriptionQuoteRequest) =>

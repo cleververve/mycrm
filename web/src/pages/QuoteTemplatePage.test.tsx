@@ -4,7 +4,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, type QuoteTemplate } from '../api';
-import { QuotePdf } from '../components/QuotePdf';
+import { DocumentPdf } from '../components/DocumentPdf';
 import { closingWarns } from '../test/dom';
 import { QuoteTemplatePage } from './QuoteTemplatePage';
 import { QuoteTemplates } from './QuoteTemplates';
@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   deleteQuoteTemplate: vi.fn(),
   setQuoteTemplateLogo: vi.fn(),
   previewQuoteTemplate: vi.fn(),
-  quotePdf: vi.fn(),
+  documentPdf: vi.fn(),
   listRecords: vi.fn(),
 }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
@@ -24,7 +24,7 @@ const download = vi.hoisted(() => vi.fn());
 vi.mock('../lib/csv', () => ({ download }));
 
 const template = (extra: Partial<QuoteTemplate> = {}): QuoteTemplate => ({
-  id: 'T1', label: 'Standard', is_default: true, seller: 'Us Ltd', terms: '', body: null, has_logo: false,
+  id: 'T1', document: 'quote', label: 'Standard', is_default: true, seller: 'Us Ltd', terms: '', body: null, has_logo: false,
   last_modified_date: '2026-12-01T10:00:00Z', last_modified_by: 'Ann', ...extra,
 });
 const SHORT = template({ id: 'T2', label: 'Short', is_default: false, body: '= Short', has_logo: true });
@@ -41,7 +41,7 @@ const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('butto
 const pdf = { name: 'Q-1.pdf', content: new Blob(['%PDF']) };
 
 beforeEach(() => {
-  mocks.listQuoteTemplates.mockResolvedValue({ templates: [template(), SHORT], standard: '= Standard text' });
+  mocks.listQuoteTemplates.mockResolvedValue({ templates: [template(), SHORT], standard: '= Standard text', standard_invoice: '= Invoice text' });
   URL.createObjectURL = vi.fn(() => 'blob:preview');
   URL.revokeObjectURL = vi.fn();
 });
@@ -70,7 +70,7 @@ describe('quote templates', () => {
     expect(closingWarns()).toBe(true);
     mocks.replaceQuoteTemplate.mockResolvedValue(template({ body: '= Mine' }));
     click('Save');
-    await waitFor(() => expect(mocks.replaceQuoteTemplate).toHaveBeenCalledWith('T1', { label: 'Standard', is_default: true, seller: 'Us Ltd', terms: '', body: '= Mine' }));
+    await waitFor(() => expect(mocks.replaceQuoteTemplate).toHaveBeenCalledWith('T1', { document: 'quote', label: 'Standard', is_default: true, seller: 'Us Ltd', terms: '', body: '= Mine' }));
     expect(await screen.findByText('Saved')).toBeTruthy();
     expect(closingWarns()).toBe(false);
     // Обычный шаблон не удалить и не разжаловать.
@@ -98,6 +98,19 @@ describe('quote templates', () => {
     expect(screen.queryByTitle('Preview of the PDF')).toBeNull();
   });
 
+  it('makes a template of an invoice from its own standard text', async () => {
+    open('/quote-templates/new');
+    fireEvent.click(await screen.findByLabelText('Own'));
+    fireEvent.change(screen.getByLabelText('Document'), { target: { value: 'invoice' } });
+    expect(screen.getByLabelText(/Text of the layout/)).toHaveProperty('value', '= Invoice text');
+    expect(screen.getByLabelText('Invoice')).toBeTruthy();
+    click('Show the PDF');
+    expect(await screen.findByText(/Choose an invoice/)).toBeTruthy();
+    cleanup();
+    open('/quote-templates/T1');
+    expect(await screen.findByLabelText('Document')).toHaveProperty('disabled', true);
+  });
+
   it('saves the logo at once and keeps the rest unsaved', async () => {
     open('/quote-templates/T2');
     fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'Shorter' } });
@@ -112,25 +125,26 @@ describe('quote templates', () => {
 
 describe('the PDF button of a quote', () => {
   it('offers a choice only when there is one', async () => {
-    mocks.quotePdf.mockResolvedValue(pdf);
-    mocks.listQuoteTemplates.mockResolvedValue({ templates: [template()] });
+    mocks.documentPdf.mockResolvedValue(pdf);
+    // Шаблоны счёта квоте не предлагают.
+    mocks.listQuoteTemplates.mockResolvedValue({ templates: [template(), template({ id: 'T9', document: 'invoice' })] });
     const onError = vi.fn();
-    render(<QuotePdf quote="Q1" onError={onError} />);
+    render(<DocumentPdf document="quote" id="Q1" onError={onError} />);
     click('PDF');
     await waitFor(() => expect(download).toHaveBeenCalledWith('Q-1.pdf', pdf.content));
-    expect(mocks.quotePdf).toHaveBeenCalledWith('Q1', null);
+    expect(mocks.documentPdf).toHaveBeenCalledWith('quote', 'Q1', null);
     expect(screen.queryByLabelText('PDF template')).toBeNull();
   });
 
   it('prints with the chosen template and reports a failure', async () => {
     const onError = vi.fn();
-    render(<QuotePdf quote="Q1" onError={onError} />);
+    render(<DocumentPdf document="quote" id="Q1" onError={onError} />);
     fireEvent.change(await screen.findByLabelText('PDF template'), { target: { value: 'T2' } });
     const failure = new ApiError(400, 'template_failed', 'line 1: no', null);
-    mocks.quotePdf.mockRejectedValue(failure);
+    mocks.documentPdf.mockRejectedValue(failure);
     click('PDF');
     await waitFor(() => expect(onError).toHaveBeenLastCalledWith(failure));
-    expect(mocks.quotePdf).toHaveBeenCalledWith('Q1', 'T2');
+    expect(mocks.documentPdf).toHaveBeenCalledWith('quote', 'Q1', 'T2');
     expect(await screen.findByRole('button', { name: 'PDF' })).toBeTruthy();
   });
 });

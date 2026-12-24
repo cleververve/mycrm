@@ -31,6 +31,8 @@ pub const COMMAND: &str = "render-pdf";
 const FONTS: &str = "CRM_FONTS";
 /// Стандартный вид квоты.
 pub const QUOTE: &str = include_str!("print/quote.typ");
+/// Стандартный вид счёта.
+pub const INVOICE: &str = include_str!("print/invoice.typ");
 /// Помощники шаблонов.
 const HELPERS: &str = include_str!("print/crm.typ");
 

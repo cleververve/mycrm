@@ -1,18 +1,19 @@
 import { useState } from 'react';
 
-import { api } from '../api';
+import { api, type DocumentKind } from '../api';
 import { useAsync } from '../hooks';
 import { download } from '../lib/csv';
 
 interface Props {
-  quote: string;
+  document: DocumentKind;
+  id: string;
   onError: (error: Error | null) => void;
 }
 
-/** Документ квоты: шаблон выбирают, только если их несколько. */
-export function QuotePdf({ quote, onError }: Props) {
+/** Документ квоты или счёта: шаблон выбирают, только если их несколько. */
+export function DocumentPdf({ document, id, onError }: Props) {
   // Список не пришёл — печатаем обычным шаблоном: скажет, что не так, сама печать.
-  const { data: templates } = useAsync((signal) => api.listQuoteTemplates(signal).then((r) => r.templates), []);
+  const { data: templates } = useAsync((signal) => api.listQuoteTemplates(signal).then((r) => r.templates.filter((t) => t.document === document)), [document]);
   const [chosen, setChosen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -21,7 +22,7 @@ export function QuotePdf({ quote, onError }: Props) {
     setBusy(true);
     onError(null);
     try {
-      const { name, content } = await api.quotePdf(quote, chosen);
+      const { name, content } = await api.documentPdf(document, id, chosen);
       download(name, content);
     } catch (e) {
       onError(e instanceof Error ? e : new Error(String(e)));

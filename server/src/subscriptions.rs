@@ -69,6 +69,8 @@ struct Bought {
     bundle_component_id: Option<String>,
     /// С какого дня её ещё можно менять.
     changed_on: Option<String>,
+    /// Как часто ей выставляют счёт, если не каждый период цены.
+    invoice_frequency: Option<String>,
 }
 
 /// `POST /api/subscriptions/quote` — квота со строками о выбранных подписках. Изменение начинается со строк «без
@@ -110,7 +112,8 @@ pub async fn quote(
                 CASE WHEN p.periods = trunc(p.periods) THEN p.periods::bigint END AS term,
                 (coalesce($2::date, t.end_date + 1) + (t.end_date - t.start_date))::text AS until,
                 crm.whole_subscription(t) AS parent_id, t.component_quantity::text, t.bundle_component_id::text,
-                greatest(t.changed_on, crm.local_date(now()))::text AS changed_on
+                greatest(t.changed_on, crm.local_date(now()))::text AS changed_on,
+                CASE WHEN t.invoice_frequency <> t.billing_period THEN t.invoice_frequency END AS invoice_frequency
            FROM crm.subscription t
            JOIN crm.account a ON a.id = t.account_id
            LEFT JOIN crm.pricebook_entry e ON e.id = t.pricebook_entry_id
@@ -195,8 +198,10 @@ pub async fn quote(
             quotes::first_error(made).map_err(|(_, error)| error)?.swap_remove(0)
         }
     };
-    let header = json!({ "opportunity_id": deal, "account_id": first.account_id, "pricebook_id": first.pricebook_id });
-    let options = Options { given: &["account_id", "pricebook_id"], ..own };
+    // Продлённому счета идут как прежде; у подписок по-разному — решает человек.
+    let every = first.invoice_frequency.as_ref().filter(|every| body.kind == Kind::Renew && bought.iter().all(|b| b.invoice_frequency.as_ref() == Some(*every)));
+    let header = json!({ "opportunity_id": deal, "account_id": first.account_id, "pricebook_id": first.pricebook_id, "invoice_frequency": every });
+    let options = Options { given: &["account_id", "pricebook_id", "invoice_frequency"], ..own };
     let made = batch::save(&mut tx, &mut run, &quote_object, &options, &[Entry { id: None, body: header }]).await?;
     let quote = quotes::first_error(made).map_err(|(_, error)| error)?.swap_remove(0);
     let places: HashMap<&str, usize> = bought.iter().enumerate().map(|(n, b)| (b.id.as_str(), n)).collect();

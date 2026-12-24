@@ -1539,7 +1539,7 @@ async fn accept_one(conn: &mut PgConnection, run: &mut Run, quote: &str) -> Resu
     if let Some(error) = approvals::guard(conn, run, &obj, &families, &nobody, None).await?.into_iter().flatten().next() {
         return Err(error);
     }
-    sqlx::query("SELECT crm.accept_with_order($1)").bind(quote).execute(&mut *conn).await?;
+    sqlx::query("SELECT crm.accept_and_bill($1)").bind(quote).execute(&mut *conn).await?;
     approvals::withdraw(conn, run, families.iter().flatten(), None).await
 }
 

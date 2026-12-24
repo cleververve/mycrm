@@ -596,7 +596,7 @@ async fn only_administrators_manage_schema_and_users(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn master_detail(db: PgPool) {
     let app = test_app(&db).await;
-    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Invoice Line"), ("line_note", "Line Note")] {
+    for (name, label) in [("bill", "Invoice"), ("bill_line", "Invoice Line"), ("line_note", "Line Note")] {
         let (status, body) =
             call(&app, "POST", "/api/objects", Some(json!({ "name": name, "label": label }))).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -605,21 +605,21 @@ async fn master_detail(db: PgPool) {
         json!({ "name": format!("{parent}_id"), "type": "masterdetail", "label": "Master", "references": parent })
     };
     let (status, line) =
-        call(&app, "POST", "/api/objects/invoice_line/fields", Some(master_field("invoice"))).await;
+        call(&app, "POST", "/api/objects/bill_line/fields", Some(master_field("bill"))).await;
     assert_eq!(status, StatusCode::CREATED, "{line}");
-    let described = field(&line, "invoice_id");
+    let described = field(&line, "bill_id");
     assert_eq!(described["type"], "masterdetail");
-    assert_eq!(described["references"], "invoice");
+    assert_eq!(described["references"], "bill");
     assert_eq!(described["required"], true, "required even though the request did not say so");
     let (status, body) =
-        call(&app, "POST", "/api/objects/line_note/fields", Some(master_field("invoice_line"))).await;
+        call(&app, "POST", "/api/objects/line_note/fields", Some(master_field("bill_line"))).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
     // Главный объект знает своих дочерних.
-    let (_, invoice) = call(&app, "GET", "/api/objects/invoice", None).await;
+    let (_, bill) = call(&app, "GET", "/api/objects/bill", None).await;
     assert_eq!(
-        invoice["child_relationships"],
-        json!([{ "object": "invoice_line", "field": "invoice_id", "type": "masterdetail" }])
+        bill["child_relationships"],
+        json!([{ "object": "bill_line", "field": "bill_id", "type": "masterdetail" }])
     );
     let (_, account) = call(&app, "GET", "/api/objects/account", None).await;
     let children = account["child_relationships"].as_array().unwrap();
@@ -629,13 +629,13 @@ async fn master_detail(db: PgPool) {
     let (status, body) = call(
         &app,
         "POST",
-        "/api/objects/invoice/fields",
+        "/api/objects/bill/fields",
         Some(json!({ "name": "x_id", "type": "masterdetail", "label": "X" })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    for parent in ["invoice", "line_note"] {
-        let (status, body) = call(&app, "POST", "/api/objects/invoice/fields", Some(master_field(parent))).await;
+    for parent in ["bill", "line_note"] {
+        let (status, body) = call(&app, "POST", "/api/objects/bill/fields", Some(master_field(parent))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{parent}: {body}");
         assert_eq!(error_code(&body), "rejected");
     }
@@ -644,43 +644,43 @@ async fn master_detail(db: PgPool) {
         let app = app.clone();
         async move { call(&app, "POST", &format!("/api/records/{object}"), Some(body)).await }
     };
-    let (_, first) = create("invoice", json!({ "name": "INV-1" })).await;
-    let (_, second) = create("invoice", json!({ "name": "INV-2" })).await;
+    let (_, first) = create("bill", json!({ "name": "INV-1" })).await;
+    let (_, second) = create("bill", json!({ "name": "INV-2" })).await;
     let (first, second) = (first["id"].as_str().unwrap(), second["id"].as_str().unwrap());
 
     // Дочерняя запись: главная обязательна, должна существовать и не меняется.
-    let (status, body) = create("invoice_line", json!({ "name": "orphan" })).await;
+    let (status, body) = create("bill_line", json!({ "name": "orphan" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error_code(&body), "required_field");
-    assert_eq!(body["error"]["field"], "invoice_id");
-    let (status, body) = create("invoice_line", json!({ "name": "x", "invoice_id": "a00000000000999AAA" })).await;
+    assert_eq!(body["error"]["field"], "bill_id");
+    let (status, body) = create("bill_line", json!({ "name": "x", "bill_id": "a00000000000999AAA" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    let (status, line) = create("invoice_line", json!({ "name": "Line 1", "invoice_id": first })).await;
+    let (status, line) = create("bill_line", json!({ "name": "Line 1", "bill_id": first })).await;
     assert_eq!(status, StatusCode::CREATED, "{line}");
     let line_id = line["id"].as_str().unwrap();
-    let (_, other_line) = create("invoice_line", json!({ "name": "Line 2", "invoice_id": second })).await;
+    let (_, other_line) = create("bill_line", json!({ "name": "Line 2", "bill_id": second })).await;
     let other_line_id = other_line["id"].as_str().unwrap();
-    let (status, note) = create("line_note", json!({ "name": "Note", "invoice_line_id": line_id })).await;
+    let (status, note) = create("line_note", json!({ "name": "Note", "bill_line_id": line_id })).await;
     assert_eq!(status, StatusCode::CREATED, "{note}");
     let note_id = note["id"].as_str().unwrap();
 
-    let line_uri = format!("/api/records/invoice_line/{line_id}");
+    let line_uri = format!("/api/records/bill_line/{line_id}");
     let note_uri = format!("/api/records/line_note/{note_id}");
-    let invoice_uri = format!("/api/records/invoice/{first}");
-    let (status, body) = call(&app, "PATCH", &line_uri, Some(json!({ "invoice_id": second }))).await;
+    let bill_uri = format!("/api/records/bill/{first}");
+    let (status, body) = call(&app, "PATCH", &line_uri, Some(json!({ "bill_id": second }))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(error_code(&body), "rejected");
     let (status, body) =
-        call(&app, "PATCH", &line_uri, Some(json!({ "name": "Line 1a", "invoice_id": first }))).await;
+        call(&app, "PATCH", &line_uri, Some(json!({ "name": "Line 1a", "bill_id": first }))).await;
     assert_eq!(status, StatusCode::OK, "the same master is not a change: {body}");
 
     // Главная в корзину — дочерние всех уровней следом; чужие остаются.
-    let (status, _) = call(&app, "DELETE", &invoice_uri, None).await;
+    let (status, _) = call(&app, "DELETE", &bill_uri, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(call(&app, "GET", &line_uri, None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&app, "GET", &note_uri, None).await.0, StatusCode::NOT_FOUND);
-    let (_, lines) = call(&app, "GET", "/api/records/invoice_line", None).await;
+    let (_, lines) = call(&app, "GET", "/api/records/bill_line", None).await;
     assert_eq!(lines["total"], 1);
     assert_eq!(lines["records"][0]["id"], other_line_id);
 
@@ -688,11 +688,11 @@ async fn master_detail(db: PgPool) {
     let (status, body) = call(&app, "POST", &format!("{line_uri}/undelete"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(error_code(&body), "master_in_recycle_bin");
-    let (status, _) = create("invoice_line", json!({ "name": "late", "invoice_id": first })).await;
+    let (status, _) = create("bill_line", json!({ "name": "late", "bill_id": first })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Восстановление главной возвращает всех.
-    let (status, _) = call(&app, "POST", &format!("{invoice_uri}/undelete"), None).await;
+    let (status, _) = call(&app, "POST", &format!("{bill_uri}/undelete"), None).await;
     assert_eq!(status, StatusCode::OK);
     let (status, line) = call(&app, "GET", &line_uri, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -700,22 +700,22 @@ async fn master_detail(db: PgPool) {
     assert_eq!(call(&app, "GET", &note_uri, None).await.0, StatusCode::OK);
 
     // Окончательное удаление главной уносит дочерних насовсем.
-    call(&app, "DELETE", &invoice_uri, None).await;
-    let (status, body) = call(&app, "DELETE", &format!("{invoice_uri}?permanent=true"), None).await;
+    call(&app, "DELETE", &bill_uri, None).await;
+    let (status, body) = call(&app, "DELETE", &format!("{bill_uri}?permanent=true"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let left: (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM crm.invoice_line), (SELECT count(*) FROM crm.line_note)",
+        "SELECT (SELECT count(*) FROM crm.bill_line), (SELECT count(*) FROM crm.line_note)",
     )
     .fetch_one(&db)
     .await
     .unwrap();
-    assert_eq!(left, (1, 0), "only the other invoice's line is left");
+    assert_eq!(left, (1, 0), "only the other bill's line is left");
 
     // К объекту с записями связь master-detail уже не добавить.
     let (status, body) = call(
         &app,
         "POST",
-        "/api/objects/invoice_line/fields",
+        "/api/objects/bill_line/fields",
         Some(json!({ "name": "account_id", "type": "masterdetail", "label": "Account", "references": "account" })),
     )
     .await;
@@ -778,11 +778,14 @@ async fn standard_objects_are_described(db: PgPool) {
             "contracted_price",
             "event",
             "user_group",
+            "invoice",
+            "invoice_line",
             "lead",
             "opportunity",
             "opportunity_product",
             "sales_order",
             "order_line",
+            "payment",
             "pricebook",
             "pricebook_entry",
             "product",
@@ -855,53 +858,53 @@ async fn field_name_tab_is_reserved(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn rollup_fields(db: PgPool) {
     let app = test_app(&db).await;
-    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Invoice Line")] {
+    for (name, label) in [("bill", "Invoice"), ("bill_line", "Invoice Line")] {
         let (status, body) =
             call(&app, "POST", "/api/objects", Some(json!({ "name": name, "label": label }))).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
     for body in [
-        json!({ "name": "invoice_id", "type": "masterdetail", "label": "Invoice", "references": "invoice" }),
+        json!({ "name": "bill_id", "type": "masterdetail", "label": "Invoice", "references": "bill" }),
         json!({ "name": "amount", "type": "decimal", "label": "Amount", "precision": 10, "scale": 2 }),
         json!({ "name": "note", "type": "text", "label": "Note" }),
     ] {
-        let (status, body) = call(&app, "POST", "/api/objects/invoice_line/fields", Some(body)).await;
+        let (status, body) = call(&app, "POST", "/api/objects/bill_line/fields", Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
     }
-    let add = |body: Value| call(&app, "POST", "/api/objects/invoice/fields", Some(body));
+    let add = |body: Value| call(&app, "POST", "/api/objects/bill/fields", Some(body));
 
     // Сводное поле описывается типом результата и тем, что оно считает.
-    let (status, invoice) = add(json!({
+    let (status, bill) = add(json!({
         "name": "total", "type": "rollup", "label": "Total",
-        "rollup": { "object": "invoice_line", "function": "sum", "field": "amount" }
+        "rollup": { "object": "bill_line", "function": "sum", "field": "amount" }
     }))
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{invoice}");
-    let total = field(&invoice, "total");
+    assert_eq!(status, StatusCode::CREATED, "{bill}");
+    let total = field(&bill, "total");
     assert_eq!(total["type"], "decimal");
     assert_eq!(total["scale"], 2);
     assert_eq!(total["read_only"], true);
     assert_eq!(total["required"], false);
     assert_eq!(
         total["rollup"],
-        json!({ "object": "invoice_line", "relationship": "invoice_id", "function": "sum", "field": "amount" })
+        json!({ "object": "bill_line", "relationship": "bill_id", "function": "sum", "field": "amount" })
     );
-    assert_eq!(field(&invoice, "name")["rollup"], Value::Null);
-    let (status, invoice) = add(json!({
+    assert_eq!(field(&bill, "name")["rollup"], Value::Null);
+    let (status, bill) = add(json!({
         "name": "line_count", "type": "rollup", "label": "Lines",
-        "rollup": { "object": "invoice_line", "function": "count", "relationship": "invoice_id" }
+        "rollup": { "object": "bill_line", "function": "count", "relationship": "bill_id" }
     }))
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{invoice}");
-    assert_eq!(field(&invoice, "line_count")["type"], "integer");
-    assert_eq!(field(&invoice, "line_count")["rollup"]["field"], Value::Null);
+    assert_eq!(status, StatusCode::CREATED, "{bill}");
+    assert_eq!(field(&bill, "line_count")["type"], "integer");
+    assert_eq!(field(&bill, "line_count")["rollup"]["field"], Value::Null);
 
     // Неверные описания отклоняются и ничего не создают.
     let rejected = [
         (json!({ "name": "x", "type": "rollup", "label": "X" }), StatusCode::BAD_REQUEST, "validation_failed"),
         (
             json!({ "name": "x", "type": "decimal", "label": "X",
-                    "rollup": { "object": "invoice_line", "function": "count" } }),
+                    "rollup": { "object": "bill_line", "function": "count" } }),
             StatusCode::BAD_REQUEST,
             "validation_failed",
         ),
@@ -919,19 +922,19 @@ async fn rollup_fields(db: PgPool) {
         ),
         (
             json!({ "name": "x", "type": "rollup", "label": "X",
-                    "rollup": { "object": "invoice_line", "function": "sum", "field": "note" } }),
+                    "rollup": { "object": "bill_line", "function": "sum", "field": "note" } }),
             StatusCode::BAD_REQUEST,
             "rejected",
         ),
         (
             json!({ "name": "x", "type": "rollup", "label": "X",
-                    "rollup": { "object": "invoice_line", "function": "avg", "field": "amount" } }),
+                    "rollup": { "object": "bill_line", "function": "avg", "field": "amount" } }),
             StatusCode::BAD_REQUEST,
             "rejected",
         ),
         (
             json!({ "name": "total", "type": "rollup", "label": "Again",
-                    "rollup": { "object": "invoice_line", "function": "count" } }),
+                    "rollup": { "object": "bill_line", "function": "count" } }),
             StatusCode::BAD_REQUEST,
             "rejected",
         ),
@@ -941,21 +944,21 @@ async fn rollup_fields(db: PgPool) {
         assert_eq!(status, expected_status, "{body} -> {response}");
         assert_eq!(error_code(&response), expected_code, "{body} -> {response}");
     }
-    let (_, invoice) = call(&app, "GET", "/api/objects/invoice", None).await;
-    assert!(invoice["fields"].as_array().unwrap().iter().all(|f| f["name"] != "x"));
+    let (_, bill) = call(&app, "GET", "/api/objects/bill", None).await;
+    assert!(bill["fields"].as_array().unwrap().iter().all(|f| f["name"] != "x"));
 
     // Значение считает база; записать его нельзя.
-    let (status, inv) = call(&app, "POST", "/api/records/invoice", Some(json!({ "name": "INV-1" }))).await;
+    let (status, inv) = call(&app, "POST", "/api/records/bill", Some(json!({ "name": "INV-1" }))).await;
     assert_eq!(status, StatusCode::CREATED, "{inv}");
     let inv_id = inv["id"].as_str().unwrap().to_string();
     assert_eq!(inv["total"], json!(0.0));
     assert_eq!(inv["line_count"], 0);
-    let inv_path = format!("/api/records/invoice/{inv_id}");
+    let inv_path = format!("/api/records/bill/{inv_id}");
     let (status, body) = call(&app, "PATCH", &inv_path, Some(json!({ "total": 5 }))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error_code(&body), "read_only_field");
     let (status, body) =
-        call(&app, "POST", "/api/records/invoice", Some(json!({ "name": "INV-2", "line_count": 3 }))).await;
+        call(&app, "POST", "/api/records/bill", Some(json!({ "name": "INV-2", "line_count": 3 }))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     let mut lines = Vec::new();
@@ -963,8 +966,8 @@ async fn rollup_fields(db: PgPool) {
         let (status, line) = call(
             &app,
             "POST",
-            "/api/records/invoice_line",
-            Some(json!({ "name": "L", "invoice_id": inv_id, "amount": amount })),
+            "/api/records/bill_line",
+            Some(json!({ "name": "L", "bill_id": inv_id, "amount": amount })),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{line}");
@@ -975,7 +978,7 @@ async fn rollup_fields(db: PgPool) {
         (inv["total"].as_f64().unwrap(), inv["line_count"].as_i64().unwrap())
     };
     assert_eq!(totals().await, (14.75, 2));
-    let line_path = format!("/api/records/invoice_line/{}", lines[0]);
+    let line_path = format!("/api/records/bill_line/{}", lines[0]);
     let (status, _) = call(&app, "PATCH", &line_path, Some(json!({ "amount": 20 }))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(totals().await, (24.25, 2));
@@ -987,7 +990,7 @@ async fn rollup_fields(db: PgPool) {
     assert_eq!(totals().await, (24.25, 2));
 
     // По сводному полю можно сортировать список, как по обычному числу.
-    let (status, list) = call(&app, "GET", "/api/records/invoice?sort=-total", None).await;
+    let (status, list) = call(&app, "GET", "/api/records/bill?sort=-total", None).await;
     assert_eq!(status, StatusCode::OK, "{list}");
     assert_eq!(list["records"][0]["total"], json!(24.25));
 
@@ -995,25 +998,25 @@ async fn rollup_fields(db: PgPool) {
     let (status, body) = call(
         &app,
         "POST",
-        "/api/objects/invoice_line/fields",
-        Some(json!({ "name": "corrects_id", "type": "lookup", "label": "Corrects", "references": "invoice" })),
+        "/api/objects/bill_line/fields",
+        Some(json!({ "name": "corrects_id", "type": "lookup", "label": "Corrects", "references": "bill" })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let (status, body) = add(json!({
         "name": "corrections", "type": "rollup", "label": "Corrections",
-        "rollup": { "object": "invoice_line", "function": "count" }
+        "rollup": { "object": "bill_line", "function": "count" }
     }))
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(error_code(&body), "rejected");
-    let (status, invoice) = add(json!({
+    let (status, bill) = add(json!({
         "name": "corrections", "type": "rollup", "label": "Corrections",
-        "rollup": { "object": "invoice_line", "function": "count", "relationship": "corrects_id" }
+        "rollup": { "object": "bill_line", "function": "count", "relationship": "corrects_id" }
     }))
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{invoice}");
-    assert_eq!(field(&invoice, "corrections")["rollup"]["relationship"], "corrects_id");
+    assert_eq!(status, StatusCode::CREATED, "{bill}");
+    assert_eq!(field(&bill, "corrections")["rollup"]["relationship"], "corrects_id");
     let (status, _) = call(&app, "PATCH", &line_path, Some(json!({ "corrects_id": inv_id }))).await;
     assert_eq!(status, StatusCode::OK);
     let (_, inv) = call(&app, "GET", &inv_path, None).await;
@@ -3663,7 +3666,7 @@ async fn object_manager(db: PgPool) {
     let (_, described) = call(&app, "GET", "/api/objects/project", None).await;
     assert_eq!(described["fields"].as_array().unwrap().len(), 16);
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 27);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 30);
 }
 
 /// Представление списка одной строкой: «поля условий | сортировка | колонки».
@@ -4001,7 +4004,7 @@ async fn malformed_bodies_get_json_errors(db: PgPool) {
         assert_eq!(error_code(&response), "invalid_body");
     }
     let (_, objects) = call(&app, "GET", "/api/objects", None).await;
-    assert_eq!(objects["objects"].as_array().unwrap().len(), 25);
+    assert_eq!(objects["objects"].as_array().unwrap().len(), 28);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -5287,40 +5290,40 @@ async fn recycle_bin_and_detail_records(db: PgPool) {
     let field = |name: &str, master: &str| {
         json!({ "name": name, "label": name, "type": "masterdetail", "references": master })
     };
-    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Line"), ("line_note", "Note")] {
+    for (name, label) in [("bill", "Invoice"), ("bill_line", "Line"), ("line_note", "Note")] {
         u.ok("root", "POST", "objects", Some(json!({ "name": name, "label": label }))).await;
     }
-    u.ok("root", "POST", "objects/invoice_line/fields", Some(field("invoice_id", "invoice"))).await;
-    u.ok("root", "POST", "objects/line_note/fields", Some(field("line_id", "invoice_line"))).await;
+    u.ok("root", "POST", "objects/bill_line/fields", Some(field("bill_id", "bill"))).await;
+    u.ok("root", "POST", "objects/line_note/fields", Some(field("line_id", "bill_line"))).await;
 
-    let invoice = u.create("root", "invoice", json!({ "name": "Inv 1" })).await;
+    let bill = u.create("root", "bill", json!({ "name": "Inv 1" })).await;
     let mut lines = Vec::new();
     for name in ["Line 1", "Line 2", "Line 3"] {
-        lines.push(u.create("root", "invoice_line", json!({ "name": name, "invoice_id": invoice })).await);
+        lines.push(u.create("root", "bill_line", json!({ "name": name, "bill_id": bill })).await);
     }
     u.create("root", "line_note", json!({ "name": "Note 1", "line_id": lines[0] })).await;
 
     // Строка удалена сама, затем счёт увёл за собой остальные и примечание.
-    u.ok("root", "DELETE", &format!("records/invoice_line/{}", lines[2]), None).await;
-    u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
+    u.ok("root", "DELETE", &format!("records/bill_line/{}", lines[2]), None).await;
+    u.ok("root", "DELETE", &format!("records/bill/{bill}"), None).await;
     assert_eq!(binned(&u, "root", "").await, ["Inv 1", "Line 3"]);
     let bin = u.ok("root", "GET", "recycle-bin", None).await;
     assert_eq!(bin["records"][0]["details"], 3, "two lines and the note of one of them");
     assert_eq!(bin["records"][1]["details"], 0);
 
-    let undelete = format!("records/invoice_line/{}/undelete", lines[2]);
+    let undelete = format!("records/bill_line/{}/undelete", lines[2]);
     let (_, answer) = u.call("root", "POST", &undelete, None).await;
     assert_eq!(answer["error"]["message"], "Invoice \"Inv 1\" is in the recycle bin; restore it first");
-    u.ok("root", "POST", &format!("records/invoice/{invoice}/undelete"), None).await;
+    u.ok("root", "POST", &format!("records/bill/{bill}/undelete"), None).await;
     assert_eq!(binned(&u, "root", "").await, ["Line 3"]);
     u.ok("root", "POST", &undelete, None).await;
-    assert_eq!(u.listed("root", "invoice_line").await.len(), 3);
+    assert_eq!(u.listed("root", "bill_line").await.len(), 3);
     assert_eq!(u.listed("root", "line_note").await.len(), 1);
 
     // Окончательное удаление счёта забирает и строку, удалённую раньше сама.
-    u.ok("root", "DELETE", &format!("records/invoice_line/{}", lines[2]), None).await;
-    u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
-    u.ok("root", "DELETE", &format!("records/invoice/{invoice}?permanent=true"), None).await;
+    u.ok("root", "DELETE", &format!("records/bill_line/{}", lines[2]), None).await;
+    u.ok("root", "DELETE", &format!("records/bill/{bill}"), None).await;
+    u.ok("root", "DELETE", &format!("records/bill/{bill}?permanent=true"), None).await;
     assert!(binned(&u, "root", "").await.is_empty());
 }
 
@@ -5527,17 +5530,17 @@ async fn recycle_bin_lists_who_deleted_what_the_user_sees(db: PgPool) {
     assert_eq!(deleters(&u, "dana").await, std::slice::from_ref(&dana));
 
     // Дочерние записи, ушедшие за главной, не считаются: их отдельно в корзине нет.
-    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Line")] {
+    for (name, label) in [("bill", "Invoice"), ("bill_line", "Line")] {
         u.ok("root", "POST", "objects", Some(json!({ "name": name, "label": label }))).await;
     }
-    let field = json!({ "name": "invoice_id", "label": "Invoice", "type": "masterdetail", "references": "invoice" });
-    u.ok("root", "POST", "objects/invoice_line/fields", Some(field)).await;
-    u.share("invoice", "read_write").await;
-    let invoice = u.create("root", "invoice", json!({ "name": "Inv 1" })).await;
-    u.create("root", "invoice_line", json!({ "name": "Line 1", "invoice_id": invoice })).await;
-    u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
+    let field = json!({ "name": "bill_id", "label": "Invoice", "type": "masterdetail", "references": "bill" });
+    u.ok("root", "POST", "objects/bill_line/fields", Some(field)).await;
+    u.share("bill", "read_write").await;
+    let bill = u.create("root", "bill", json!({ "name": "Inv 1" })).await;
+    u.create("root", "bill_line", json!({ "name": "Line 1", "bill_id": bill })).await;
+    u.ok("root", "DELETE", &format!("records/bill/{bill}"), None).await;
     let edit = json!({ "read": true, "edit": true });
-    let rights = json!({ "invoice": edit, "invoice_line": full(), "contact": full() });
+    let rights = json!({ "bill": edit, "bill_line": full(), "contact": full() });
     u.give_role("dana", "Lines", rights).await;
     assert_eq!(binned(&u, "dana", "").await, ["Ann"]);
     assert_eq!(deleters(&u, "dana").await, std::slice::from_ref(&dana));
@@ -6716,26 +6719,26 @@ async fn field_history_follows_every_way_of_saving(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn field_history_follows_the_recycle_bin(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
-    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Line")] {
+    for (name, label) in [("bill", "Invoice"), ("bill_line", "Line")] {
         u.ok("root", "POST", "objects", Some(json!({ "name": name, "label": label }))).await;
     }
-    let master = json!({ "name": "invoice_id", "type": "masterdetail", "label": "Invoice", "references": "invoice" });
-    u.ok("root", "POST", "objects/invoice_line/fields", Some(master)).await;
-    track(&u, "invoice", "name", true).await;
-    track(&u, "invoice_line", "name", true).await;
-    let invoice = u.create("root", "invoice", json!({ "name": "Inv" })).await;
-    let line = u.create("root", "invoice_line", json!({ "name": "Line", "invoice_id": invoice })).await;
+    let master = json!({ "name": "bill_id", "type": "masterdetail", "label": "Invoice", "references": "bill" });
+    u.ok("root", "POST", "objects/bill_line/fields", Some(master)).await;
+    track(&u, "bill", "name", true).await;
+    track(&u, "bill_line", "name", true).await;
+    let bill = u.create("root", "bill", json!({ "name": "Inv" })).await;
+    let line = u.create("root", "bill_line", json!({ "name": "Line", "bill_id": bill })).await;
 
     // Корзина и возвращение из неё, и каскадом у строки счёта.
-    u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
-    u.ok("root", "POST", &format!("records/invoice/{invoice}/undelete"), None).await;
-    assert_eq!(history(&u, "invoice", &invoice).await, ["restored", "deleted", "created"]);
-    assert_eq!(history(&u, "invoice_line", &line).await, ["restored", "deleted", "created"]);
+    u.ok("root", "DELETE", &format!("records/bill/{bill}"), None).await;
+    u.ok("root", "POST", &format!("records/bill/{bill}/undelete"), None).await;
+    assert_eq!(history(&u, "bill", &bill).await, ["restored", "deleted", "created"]);
+    assert_eq!(history(&u, "bill_line", &line).await, ["restored", "deleted", "created"]);
 
     // Окончательное удаление стирает историю записи и её строк.
-    u.ok("root", "DELETE", &format!("records/invoice/{invoice}"), None).await;
-    u.ok("root", "DELETE", &format!("records/invoice/{invoice}?permanent=true"), None).await;
-    assert_eq!(history_rows(&db, Some(&invoice)).await, 0);
+    u.ok("root", "DELETE", &format!("records/bill/{bill}"), None).await;
+    u.ok("root", "DELETE", &format!("records/bill/{bill}?permanent=true"), None).await;
+    assert_eq!(history_rows(&db, Some(&bill)).await, 0);
     assert_eq!(history_rows(&db, Some(&line)).await, 0);
 
     // Очистка ссылки на удалённую насовсем запись — тоже изменение.
@@ -7379,10 +7382,10 @@ async fn global_search_pages_one_object(db: PgPool) {
     u.refused("root", "GET", "search?q=nimbus&object=nope", None, "not_found").await;
 
     // Name с автонумерацией ищется так же.
-    let body = json!({ "name": "invoice", "label": "Invoice", "name_format": "INV-{0000}" });
+    let body = json!({ "name": "bill", "label": "Invoice", "name_format": "INV-{0000}" });
     u.ok("root", "POST", "objects", Some(body)).await;
-    u.create("root", "invoice", json!({})).await;
-    assert_eq!(found(&u, "root", "inv-00").await, ["invoice (1): INV-0001"]);
+    u.create("root", "bill", json!({})).await;
+    assert_eq!(found(&u, "root", "inv-00").await, ["bill (1): INV-0001"]);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -8498,30 +8501,30 @@ async fn import_cuts_the_batch_at_a_repeated_id(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn batches_recalculate_rollups_and_keep_history(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
-    for (name, label) in [("invoice", "Invoice"), ("invoice_line", "Invoice Line")] {
+    for (name, label) in [("bill", "Invoice"), ("bill_line", "Invoice Line")] {
         u.ok("root", "POST", "objects", Some(json!({ "name": name, "label": label }))).await;
     }
     for body in [
-        json!({ "name": "invoice_id", "type": "masterdetail", "label": "Invoice", "references": "invoice" }),
+        json!({ "name": "bill_id", "type": "masterdetail", "label": "Invoice", "references": "bill" }),
         json!({ "name": "amount", "type": "decimal", "label": "Amount", "precision": 10, "scale": 2 }),
     ] {
-        u.ok("root", "POST", "objects/invoice_line/fields", Some(body)).await;
+        u.ok("root", "POST", "objects/bill_line/fields", Some(body)).await;
     }
-    u.ok("root", "POST", "objects/invoice/fields", Some(json!({ "name": "total", "type": "rollup", "label": "Total",
-        "rollup": { "object": "invoice_line", "function": "sum", "field": "amount" } }))).await;
-    track(&u, "invoice_line", "amount", true).await;
-    let invoice = u.create("root", "invoice", json!({ "name": "INV-1" })).await;
-    let total = async || u.ok("root", "GET", &format!("records/invoice/{invoice}"), None).await["total"].clone();
+    u.ok("root", "POST", "objects/bill/fields", Some(json!({ "name": "total", "type": "rollup", "label": "Total",
+        "rollup": { "object": "bill_line", "function": "sum", "field": "amount" } }))).await;
+    track(&u, "bill_line", "amount", true).await;
+    let bill = u.create("root", "bill", json!({ "name": "INV-1" })).await;
+    let total = async || u.ok("root", "GET", &format!("records/bill/{bill}"), None).await["total"].clone();
 
-    let line = |name: &str, amount: f64| json!({ "name": name, "invoice_id": invoice, "amount": amount });
-    let results = batch(&u, "root", "invoice_line", false, json!([line("L1", 1.0), line("L2", 2.0), line("L3", 3.5)])).await;
+    let line = |name: &str, amount: f64| json!({ "name": name, "bill_id": bill, "amount": amount });
+    let results = batch(&u, "root", "bill_line", false, json!([line("L1", 1.0), line("L2", 2.0), line("L3", 3.5)])).await;
     assert_eq!(total().await, json!(6.5));
     let ids: Vec<String> = results.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
-    batch(&u, "root", "invoice_line", false, json!([{ "id": ids[0], "amount": 10 }, { "id": ids[1], "amount": 20 }])).await;
+    batch(&u, "root", "bill_line", false, json!([{ "id": ids[0], "amount": 10 }, { "id": ids[1], "amount": 20 }])).await;
     assert_eq!(total().await, json!(33.5));
-    assert_eq!(history(&u, "invoice_line", &ids[0]).await, ["changed amount: 1.0 -> 10.0", "created"]);
-    assert_eq!(history(&u, "invoice_line", &ids[1]).await, ["changed amount: 2.0 -> 20.0", "created"]);
-    assert_eq!(history(&u, "invoice_line", &ids[2]).await, ["created"]);
+    assert_eq!(history(&u, "bill_line", &ids[0]).await, ["changed amount: 1.0 -> 10.0", "created"]);
+    assert_eq!(history(&u, "bill_line", &ids[1]).await, ["changed amount: 2.0 -> 20.0", "created"]);
+    assert_eq!(history(&u, "bill_line", &ids[2]).await, ["created"]);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -21928,7 +21931,13 @@ async fn quote_templates_are_kept_by_administrators(db: PgPool) {
     assert_eq!(u.refused("root", "PUT", &own_path, Some(json!({ "label": "Own", "seller": "x".repeat(2001) })), "invalid_body").await, "seller");
     u.ok("root", "PUT", &own_path, Some(json!({ "label": "Own", "is_default": true, "body": "= Own" }))).await;
     let labels: Vec<Value> = u.ok("dana", "GET", "quote-templates", None).await["templates"].as_array().unwrap().clone();
-    assert_eq!(labels, [json!({ "id": own["id"], "label": "Own", "is_default": true }), json!({ "id": standard["id"], "label": "Standard", "is_default": false })]);
+    let quotes = |own_default: bool| [
+        json!({ "id": own["id"], "label": "Own", "document": "quote", "is_default": own_default }),
+        json!({ "id": standard["id"], "label": "Standard", "document": "quote", "is_default": !own_default }),
+    ];
+    assert_eq!(labels[..2], quotes(true));
+    // У счёта свой обычный шаблон и свои имена.
+    assert_eq!((labels.len(), &labels[2]["document"], &labels[2]["label"], &labels[2]["is_default"]), (3, &json!("invoice"), &json!("Standard"), &json!(true)));
     u.ok("root", "DELETE", &path, None).await;
     u.refused("root", "GET", &format!("quotes/{quote}/pdf?template={}", standard["id"].as_str().unwrap()), None, "not_found").await;
     for (method, path, body) in [("POST", "quote-templates", json!({ "label": "Mine" })), ("PUT", &own_path, json!({ "label": "Mine" })), ("DELETE", &own_path, Value::Null), ("POST", "quote-templates/preview", json!({ "quote_id": quote }))] {
@@ -22973,4 +22982,352 @@ async fn an_order_starts_the_plans_of_its_products(db: PgPool) {
     sqlx::query("UPDATE crm.action_plan_template SET is_active = false").execute(&db).await.unwrap();
     let (_, card, _) = sold().await;
     assert_eq!(u.ok("root", "GET", &format!("records/{card}/action-plans"), None).await["plans"], json!([]));
+}
+
+// ---------------------------------------------------------------------------
+// Счета (MC-50)
+// ---------------------------------------------------------------------------
+
+async fn bill(db: &PgPool) -> usize {
+    mycrm_server::billing::tick(db).await.unwrap_or_else(|e| panic!("{}", e.message))
+}
+
+/// Счёт словами: «имя вид состояние итог» и строки «что количество = сумма с–по».
+async fn invoice_text(u: &Users, id: &str) -> Vec<String> {
+    let i = u.ok("root", "GET", &format!("records/invoice/{id}"), None).await;
+    let mut said = vec![format!("{} {} {} {}", i["name"].as_str().unwrap(), i["kind"].as_str().unwrap(), i["status"].as_str().unwrap(), i["total"])];
+    let list = u.ok("root", "GET", "records/invoice_line?limit=200&sort=sort_order", None).await;
+    for l in list["records"].as_array().unwrap().iter().filter(|l| l["invoice_id"] == *id) {
+        let dates = l["period_start"].as_str().map(|from| format!(" {from}–{}", l["period_end"].as_str().unwrap())).unwrap_or_default();
+        said.push(format!("{} {} = {}{dates}", l["description"].as_str().unwrap(), l["quantity"], l["amount"]));
+    }
+    said
+}
+
+/// Id единственного черновика, который подготовила CRM.
+async fn draft_of(u: &Users) -> String {
+    let list = u.ok("root", "GET", "records/invoice?limit=200", None).await;
+    let drafts: Vec<&Value> = list["records"].as_array().unwrap().iter().filter(|i| i["status"] == "Draft" && i["is_generated"] == true).collect();
+    assert_eq!(drafts.len(), 1, "{list}");
+    drafts[0]["id"].as_str().unwrap().to_string()
+}
+
+async fn issue(u: &Users, id: &str) -> Value {
+    u.ok("root", "PATCH", &format!("records/invoice/{id}"), Some(json!({ "status": "Issued" }))).await;
+    u.ok("root", "GET", &format!("records/invoice/{id}"), None).await
+}
+
+async fn sql_text(db: &PgPool, sql: &str) -> String {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string())).fetch_one(db).await.unwrap()
+}
+
+/// Принятая квота готовит черновик: по строке на каждый начавшийся период. Доплата и отмена сходятся с суммами квот.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn invoices_follow_what_is_sold(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let seats = json!({ "pricebook_entry_id": s.seat, "quantity": 9, "start_date": "2020-01-01", "term": 3 });
+    accept_with(&u, &quote, json!([seats, { "pricebook_entry_id": s.setup, "quantity": 2 }])).await;
+    assert_eq!((bill(&db).await, bill(&db).await), (1, 0));
+    let draft = draft_of(&u).await;
+    assert_eq!(invoice_text(&u, &draft).await, [
+        "DRAFT-000001 Invoice Draft 24400.0",
+        "Setup 2.0 = 100.0", "Seat 9.0 = 8100.0 2020-01-01–2020-12-31", "Seat 9.0 = 8100.0 2021-01-01–2021-12-31", "Seat 9.0 = 8100.0 2022-01-01–2022-12-31",
+    ]);
+    let issued = issue(&u, &draft).await;
+    let today = sql_text(&db, "SELECT current_date::text").await;
+    let due = sql_text(&db, "SELECT (current_date + 30)::text").await;
+    assert_eq!([&issued["name"], &issued["balance"], &issued["issue_date"], &issued["due_date"], &issued["bill_to"]],
+               [&json!("INV-000001"), &json!(24400.0), &json!(today), &json!(due), &json!("Acme")]);
+
+    // С 2 июля 2021 — 10 мест по 800: до конца года доплата, дальше −100 в год.
+    let subscription = subscription_with(&u, "status", &json!("Active")).await["id"].as_str().unwrap().to_string();
+    let (change, line) = about(&u, &subscription, "change", json!("2021-07-02")).await;
+    let changed = accept_with(&u, &change, json!([{ "id": line["id"], "quantity": 10 }])).await;
+    bill(&db).await;
+    let draft = draft_of(&u).await;
+    let said = invoice_text(&u, &draft).await;
+    assert_eq!(said[2], "Seat — change null = -100.0 2022-01-01–2022-12-31");
+    let sum = |v: &Value| v.as_f64().unwrap();
+    let total = sum(&u.ok("root", "GET", &format!("records/invoice/{draft}"), None).await["total"]);
+    assert_eq!(total, sum(&changed["quote"]["total"]), "{said:?}");
+    // Отмена до выставления доплаты: черновик пересчитан, а не дополнен.
+    let (cancel, _) = about(&u, &subscription, "cancel", json!("2022-01-01")).await;
+    let cancelled = accept_with(&u, &cancel, json!([])).await;
+    bill(&db).await;
+    assert_eq!(draft_of(&u).await, draft);
+    let said = invoice_text(&u, &draft).await;
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert_eq!(said[2], "Seat — change null = -8100.0 2022-01-01–2022-12-31");
+    let credit = issue(&u, &draft).await;
+    assert_eq!((sum(&credit["total"]) * 100.0).round(), ((total + sum(&cancelled["quote"]["total"])) * 100.0).round());
+    assert_eq!([&credit["name"], &credit["kind"], &credit["status"], &credit["due_date"]], ["CN-000001", "Credit note", "Issued", &today]);
+    assert_eq!(bill(&db).await, 0);
+    u.ok("root", "PATCH", &format!("records/account/{account}"), Some(json!({ "is_billing_on_hold": true }))).await;
+    bill(&db).await;
+    assert_eq!(u.listed("root", "invoice").await.len(), 2);
+}
+
+/// Как ни режь срок на счета, их сумма — сумма строк квот; после отмены за полные периоды не причитается ничего.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn invoices_of_any_frequency_add_up(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    for (every, periods) in [(Value::Null, 2), (json!("Month"), 14), (json!("Quarter"), 5), (json!("Year"), 2), (json!("Full term"), 1)] {
+        let quote = new_quote(&u, &s.deal, true).await;
+        u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "invoice_frequency": every }))).await;
+        let sold = json!({ "pricebook_entry_id": s.seat, "quantity": 7, "start_date": "2020-01-31", "end_date": "2021-03-15", "discount_percent": 3.33 });
+        accept_with(&u, &quote, json!([sold])).await;
+        let id = subscription_with(&u, "quote_line_id", &u.ok("root", "GET", &format!("quotes/{quote}/lines"), None).await["lines"][0]["id"]).await["id"].as_str().unwrap().to_string();
+        let sums = || async {
+            let sql = format!(
+                "SELECT concat_ws(' ', count(*), sum(p.amount) = (SELECT sum(amount) FROM crm.subscription_change WHERE subscription_id = s.id),
+                                  max(p.period_end), sum(p.amount) FILTER (WHERE p.period_start > '2020-10-10'))
+                   FROM crm.subscription s CROSS JOIN LATERAL crm.subscription_schedule(s, '2030-01-01') p WHERE s.id = '{id}' GROUP BY s.id");
+            sql_text(&db, &sql).await
+        };
+        let first = sums().await;
+        assert!(first.starts_with(&format!("{periods} t 2021-03-15")), "{every}: {first}");
+        for (kind, day, edit) in [("change", "2020-05-17", json!({ "quantity": 12 })), ("change", "2020-05-31", json!({ "quantity": 3 })), ("cancel", "2020-10-10", json!({}))] {
+            let (quote, line) = about(&u, &id, kind, json!(day)).await;
+            let mut edit = edit;
+            edit["id"] = line["id"].clone();
+            let edits = if kind == "cancel" { json!([]) } else { json!([edit]) };
+            accept_with(&u, &quote, edits).await;
+            let said = sums().await;
+            assert!(said.starts_with(&format!("{periods} t ")), "{every} {kind} {day}: {said}");
+            if kind == "cancel" && periods > 1 {
+                assert!(said.ends_with(" 0.00"), "{every}: {said}");
+            }
+        }
+    }
+    // Продление предлагает прежнюю частоту.
+    let quote = new_quote(&u, &s.deal, true).await;
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "invoice_frequency": "Quarter" }))).await;
+    accept_with(&u, &quote, json!([year(&s.seat, 4)])).await;
+    let quarterly = subscription_with(&u, "quantity", &json!(4.0)).await["id"].as_str().unwrap().to_string();
+    for (kind, start, every) in [("renew", Value::Null, json!("Quarter")), ("change", json!("2027-03-01"), Value::Null)] {
+        let (quote, _) = about(&u, &quarterly, kind, start).await;
+        assert_eq!(u.ok("root", "GET", &format!("records/quote/{quote}"), None).await["invoice_frequency"], every, "{kind}");
+    }
+    // Месяцы равны, хотя дней в них разное число; копейка округления — в первом.
+    let quote = new_quote(&u, &s.deal, true).await;
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "invoice_frequency": "Month" }))).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.seat, "quantity": 1, "start_date": "2020-01-01", "term": 1 }])).await;
+    let months = "SELECT string_agg(p.amount::text, ' ' ORDER BY p.period_start) FROM crm.subscription s
+                   CROSS JOIN LATERAL crm.subscription_schedule(s, '2020-04-01') p WHERE s.quantity = 1";
+    assert_eq!(sql_text(&db, months).await, "83.37 83.33 83.33 83.33");
+}
+
+/// Бессрочная: счёт каждый период, изменение внутри него — за оставшиеся дни; будущее изменение ждёт своего дня.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_endless_subscription_is_invoiced_as_it_goes(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    let entry = priced_as(&u, &s, "Line", json!({ "selling_model": "Evergreen", "billing_period": "Month", "unit_price": 30 })).await;
+    let id = sell(&u, &s.deal, json!({ "pricebook_entry_id": entry, "quantity": 1, "start_date": "2020-01-01" })).await;
+    let (quote, line) = about(&u, &id, "change", json!("2020-02-15")).await;
+    accept_with(&u, &quote, json!([{ "id": line["id"], "quantity": 3 }])).await;
+    let (quote, _) = about(&u, &id, "cancel", json!("2020-04-16")).await;
+    accept_with(&u, &quote, json!([])).await;
+    let at = |day: &'static str| {
+        let db = db.clone();
+        async move {
+            let sql = format!("SELECT coalesce(string_agg(p.amount::text, ' ' ORDER BY p.period_start), '') || ' / ' || coalesce(crm.subscription_next_invoice(s, '{day}')::text, '-')
+                                 FROM crm.subscription s LEFT JOIN LATERAL crm.subscription_schedule(s, '{day}') p ON true GROUP BY s.*, s.id");
+            sql_text(&db, &sql).await
+        }
+    };
+    assert_eq!(at("2019-12-31").await, " / 2020-01-01");
+    assert_eq!(at("2020-02-14").await, "30.00 30.00 / 2020-02-15");
+    // 15 из 29 дней февраля по 60 в месяц — 31,03.
+    assert_eq!(at("2020-02-15").await, "30.00 61.03 / 2020-03-01");
+    assert_eq!(at("2020-03-31").await, "30.00 61.03 90.00 / 2020-04-01");
+    assert_eq!(at("2020-04-16").await, "30.00 61.03 90.00 45.00 / -");
+    assert_eq!(at("2020-08-01").await, "30.00 61.03 90.00 45.00 0.00 0.00 0.00 0.00 / -");
+    bill(&db).await;
+    assert_eq!(invoice_text(&u, &draft_of(&u).await).await[0], "DRAFT-000001 Invoice Draft 226.03");
+    // Действующая: год вперёд виден на карточке клиента.
+    sell(&u, &s.deal, json!({ "pricebook_entry_id": entry, "quantity": 2 })).await;
+    let ahead = u.ok("root", "GET", &format!("accounts/{account}/billing"), None).await;
+    let upcoming = ahead["upcoming"].as_array().unwrap();
+    assert_eq!((upcoming.len(), &upcoming[0]["amount"], &upcoming[0]["currency"]), (12, &json!("60.00"), &json!("EUR")), "{ahead}");
+}
+
+/// Разовое по исполнению выставляют частями; отменённое — только за сделанное, а лишнее возвращают.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_one_time_sale_is_invoiced_when_it_is_fulfilled(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    u.ok("root", "PATCH", &format!("records/product/{}", product_of(&u, &s.setup).await), Some(json!({ "invoice_on": "Fulfilment" }))).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": 3 }])).await;
+    bill(&db).await;
+    assert!(u.listed("root", "invoice").await.is_empty());
+    let ahead = || async { u.ok("root", "GET", &format!("accounts/{account}/billing"), None).await };
+    assert_eq!(ahead().await["awaiting"], json!([{ "currency": "EUR", "amount": "150.00" }]));
+    let line = format!("records/order_line/{}", order_lines(&u, &order_of(&u, &quote).await).await[0]["id"].as_str().unwrap());
+    let fulfil = |change: Value| async { u.ok("root", "PATCH", &line, Some(change)).await; bill(&db).await; };
+    fulfil(json!({ "fulfilled_quantity": 2 })).await;
+    let draft = draft_of(&u).await;
+    assert_eq!(invoice_text(&u, &draft).await, ["DRAFT-000001 Invoice Draft 100.0", "Setup 2.0 = 100.0"]);
+    // Передумали до выставления — черновика нет вовсе.
+    fulfil(json!({ "fulfilled_quantity": 0 })).await;
+    assert!(u.listed("root", "invoice").await.is_empty());
+    fulfil(json!({ "fulfilled_quantity": 2 })).await;
+    issue(&u, &draft_of(&u).await).await;
+    fulfil(json!({ "status": "Completed" })).await;
+    assert_eq!(invoice_text(&u, &draft_of(&u).await).await[1..], ["Setup 1.0 = 50.0"]);
+    fulfil(json!({ "fulfilled_quantity": 1, "status": "Cancelled" })).await;
+    assert_eq!(invoice_text(&u, &draft_of(&u).await).await, ["DRAFT-000003 Credit note Draft -50.0", "Setup -1.0 = -50.0"]);
+    let balances = ahead().await["balances"].clone();
+    assert_eq!(balances, json!([{ "currency": "EUR", "due": "100.00", "overdue": "0", "credit": "0" }]));
+}
+
+/// Черновик правят, выставленный — нет; номера без пропусков; удалённый черновик возвращается.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_issued_invoice_does_not_change(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": 2 }])).await;
+    bill(&db).await;
+    let first = draft_of(&u).await;
+    let own = json!({ "invoice_id": first, "description": "Travel", "quantity": 3, "unit_price": 10.5 });
+    let own = u.create("root", "invoice_line", own).await;
+    let lines = u.ok("root", "GET", "records/invoice_line?sort=sort_order", None).await;
+    let made = format!("records/invoice_line/{}", lines["records"][0]["id"].as_str().unwrap());
+    u.refused("root", "PATCH", &made, Some(json!({ "amount": 1 })), "validation_failed").await;
+    u.refused("root", "DELETE", &made, None, "validation_failed").await;
+    u.ok("root", "PATCH", &made, Some(json!({ "description": "Set-up on site" }))).await;
+    u.refused("root", "POST", "records/invoice_line", Some(json!({ "invoice_id": first, "description": "Gift" })), "validation_failed").await;
+    // Пересчёт своих строк и подписей не трогает.
+    u.ok("root", "PATCH", &format!("records/order_line/{}", order_lines(&u, &order_of(&u, &quote).await).await[0]["id"].as_str().unwrap()), Some(json!({ "status": "In progress" }))).await;
+    bill(&db).await;
+    assert_eq!(invoice_text(&u, &first).await, ["DRAFT-000001 Invoice Draft 131.5", "Set-up on site 2.0 = 100.0", "Travel 3.0 = 31.5"]);
+    u.ok("root", "DELETE", &format!("records/invoice/{first}"), None).await;
+    bill(&db).await;
+    let again = draft_of(&u).await;
+    assert_ne!(again, first);
+    let paths = [format!("records/invoice/{again}"), format!("records/invoice_line/{own}")];
+    u.refused("root", "PATCH", &paths[0], Some(json!({ "status": "Paid" })), "validation_failed").await;
+    u.refused("root", "POST", "records/payment", Some(json!({ "invoice_id": again, "amount": 1 })), "validation_failed").await;
+    issue(&u, &again).await;
+    for change in [json!({ "status": "Draft" }), json!({ "currency": "USD" }), json!({ "bill_to": "X" })] {
+        u.refused("root", "PATCH", &paths[0], Some(change), "invoice_issued").await;
+    }
+    u.ok("root", "PATCH", &paths[0], Some(json!({ "reference": "PO 7", "due_date": "2020-01-01" }))).await;
+    assert_eq!(u.ok("root", "GET", &paths[0], None).await["is_overdue"], true);
+    u.refused("root", "DELETE", &paths[0], None, "invoice_issued").await;
+    u.refused("root", "POST", "records/invoice_line", Some(json!({ "invoice_id": again, "description": "Late", "amount": 5 })), "invoice_issued").await;
+    // Свой счёт: пустой не выставить; номер — следующий, хотя черновики удаляли.
+    let manual = u.create("root", "invoice", json!({ "account_id": account, "currency": "EUR" })).await;
+    u.refused("root", "PATCH", &format!("records/invoice/{manual}"), Some(json!({ "status": "Issued" })), "validation_failed").await;
+    u.create("root", "invoice_line", json!({ "invoice_id": manual, "description": "Fee", "amount": 5 })).await;
+    assert_eq!(issue(&u, &manual).await["name"], "INV-000002");
+}
+
+/// Оплата не больше остатка; кредит-нота прощает или возвращает к выставлению; зачёт — две записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn invoices_are_paid_and_credited(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, account) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": 2 }])).await;
+    bill(&db).await;
+    let first = draft_of(&u).await;
+    issue(&u, &first).await;
+    let state = |id: String| { let u = &u; async move {
+        let i = u.ok("root", "GET", &format!("records/invoice/{id}"), None).await;
+        format!("{} {} {}/{}", i["name"].as_str().unwrap(), i["status"].as_str().unwrap(), i["balance"], i["total"])
+    } };
+    let pay = |id: &str, amount: f64| json!({ "invoice_id": id, "amount": amount });
+    for wrong in [0.0, -5.0, 100.01] {
+        assert_eq!(u.refused("root", "POST", "records/payment", Some(pay(&first, wrong)), "validation_failed").await, "amount");
+    }
+    let part = u.create("root", "payment", pay(&first, 40.0)).await;
+    assert_eq!(state(first.clone()).await, "INV-000001 Issued 60.0/100.0");
+    u.ok("root", "PATCH", &format!("records/payment/{part}"), Some(json!({ "amount": 100 }))).await;
+    assert_eq!(state(first.clone()).await, "INV-000001 Paid 0.0/100.0");
+    u.ok("root", "PATCH", &format!("records/payment/{part}"), Some(json!({ "amount": 40 }))).await;
+    // Ошиблись в счёте: кредит-нота гасит остаток, 40 оплаченных ждут зачёта, а причитающееся приходит снова.
+    let path = format!("invoices/{first}/credit");
+    let note = u.ok("root", "POST", &path, Some(json!({ "again": true, "reason": "Wrong address" }))).await["id"].as_str().unwrap().to_string();
+    assert_eq!((state(first.clone()).await, state(note.clone()).await), ("INV-000001 Paid 0.0/100.0".into(), "CN-000001 Issued -40.0/-100.0".into()));
+    u.refused("root", "POST", &path, Some(json!({ "again": false })), "validation_failed").await;
+    bill(&db).await;
+    let second = draft_of(&u).await;
+    assert_eq!(invoice_text(&u, &second).await[1..], ["Setup 2.0 = 100.0"]);
+    issue(&u, &second).await;
+    let apply = format!("invoices/{second}/apply-credit");
+    u.refused("root", "POST", &apply, Some(json!({ "credit_note_id": note, "amount": 41 })), "validation_failed").await;
+    u.ok("root", "POST", &apply, Some(json!({ "credit_note_id": note }))).await;
+    assert_eq!((state(second.clone()).await, state(note.clone()).await), ("INV-000002 Issued 60.0/100.0".into(), "CN-000001 Paid 0.0/-100.0".into()));
+    // Зачёт отменяют целиком.
+    let list = u.ok("root", "GET", "records/payment?limit=200", None).await;
+    let applied = list["records"].as_array().unwrap().iter().find(|p| p["invoice_id"] == *second).unwrap()["id"].as_str().unwrap().to_string();
+    u.refused("root", "PATCH", &format!("records/payment/{applied}"), Some(json!({ "amount": 1 })), "validation_failed").await;
+    u.ok("root", "DELETE", &format!("records/payment/{applied}"), None).await;
+    assert_eq!((state(second.clone()).await, state(note.clone()).await), ("INV-000002 Issued 100.0/100.0".into(), "CN-000001 Issued -40.0/-100.0".into()));
+    u.refused("root", "POST", &format!("records/payment/{applied}/undelete"), None, "validation_failed").await;
+    // Возврат денег по кредит-ноте.
+    u.refused("root", "POST", "records/payment", Some(pay(&note, 40.0)), "validation_failed").await;
+    u.create("root", "payment", pay(&note, -40.0)).await;
+    assert_eq!(state(note).await, "CN-000001 Paid 0.0/-100.0");
+    // Простили: второй раз не выставляется.
+    u.ok("root", "POST", &format!("invoices/{second}/credit"), Some(json!({ "again": false }))).await;
+    bill(&db).await;
+    assert!(u.ok("root", "GET", "records/invoice?limit=200", None).await["records"].as_array().unwrap().iter().all(|i| i["status"] == "Paid"));
+    assert_eq!(u.ok("root", "GET", &format!("accounts/{account}/billing"), None).await["balances"], json!([]));
+}
+
+/// Роль видит счета, как квоты, но не выставляет их; суммы закрыты тому, кому закрыты в квоте. Настройка — администратора.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn invoices_have_rights_settings_and_a_document(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let (s, account) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": 2 }])).await;
+    bill(&db).await;
+    let id = draft_of(&u).await;
+    let card = format!("records/invoice/{id}");
+    assert_eq!(u.ok("dana", "GET", &card, None).await["total"], 100.0);
+    u.refused("dana", "PATCH", &card, Some(json!({ "status": "Issued" })), "forbidden").await;
+    u.refused("dana", "POST", &format!("invoices/{id}/credit"), Some(json!({ "again": true })), "forbidden").await;
+    u.refused("dana", "GET", "billing-settings", None, "forbidden").await;
+    let mut settings = u.ok("root", "GET", "billing-settings", None).await;
+    assert_eq!(settings, json!({ "invoice_format": "INV-{000000}", "credit_format": "CN-{000000}", "next_invoice": 1, "next_credit": 1, "payment_days": 30, "time_zone": "UTC" }));
+    settings["next_invoice"] = json!(500);
+    settings["invoice_format"] = json!("A{0000}");
+    settings["payment_days"] = json!(14);
+    u.ok("root", "PUT", "billing-settings", Some(settings.clone())).await;
+    for (field, value) in [("next_invoice", json!(499)), ("invoice_format", json!("INV")), ("credit_format", json!("A{0000}")), ("payment_days", json!(400)), ("time_zone", json!("Mars"))] {
+        let mut wrong = settings.clone();
+        wrong[field] = value;
+        assert_eq!(u.refused("root", "PUT", "billing-settings", Some(wrong), "validation_failed").await, field);
+    }
+    u.ok("root", "PATCH", &format!("records/account/{account}"), Some(json!({ "payment_days": 5, "billing_city": "Oslo" }))).await;
+    let issued = issue(&u, &id).await;
+    let due = sql_text(&db, "SELECT (current_date + 5)::text").await;
+    assert_eq!([&issued["name"], &issued["due_date"], &issued["bill_to"]], ["A0500", &due, "Acme\nOslo"]);
+
+    // Документ: у счёта свои шаблоны.
+    let (status, answer) = u.call("dana", "GET", &format!("invoices/{id}/pdf"), None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let spill = json!({ "label": "Spill", "document": "invoice", "seller": "Us", "terms": "Net 30", "body": SPILL });
+    let spill = u.ok("root", "POST", "quote-templates", Some(spill)).await;
+    let own = format!("invoices/{id}/pdf?template={}", spill["id"].as_str().unwrap());
+    let data = spilled(&u.call("root", "GET", &own, None).await.1);
+    assert_eq!([&data["invoice"]["total"], &data["invoice"]["account"]["name"], &data["lines"][0]["description"], &data["template"]["seller"]], ["100", "Acme", "Setup", "Us"]);
+    u.refused("root", "GET", &format!("quotes/{quote}/pdf?template={}", spill["id"].as_str().unwrap()), None, "not_found").await;
+    let moved = json!({ "label": "Spill", "seller": "", "terms": "", "body": null });
+    assert_eq!(u.refused("root", "PUT", &format!("quote-templates/{}", spill["id"].as_str().unwrap()), Some(moved), "invalid_body").await, "document");
+
+    sqlx::query("DELETE FROM crm.field_permission WHERE object_rel = 'crm.invoice'::regclass AND column_name IN ('total', 'balance')").execute(&db).await.unwrap();
+    assert_eq!(u.ok("dana", "GET", &card, None).await.get("total"), None);
+    assert_eq!(u.ok("dana", "GET", &format!("accounts/{account}/billing"), None).await["balances"], json!([]));
+    assert_eq!(spilled(&u.call("dana", "GET", &own, None).await.1)["invoice"].get("total"), None);
+    sqlx::query("DELETE FROM crm.object_permission WHERE object_rel = 'crm.invoice'::regclass").execute(&db).await.unwrap();
+    u.refused("dana", "GET", &format!("accounts/{account}/billing"), None, "forbidden").await;
 }

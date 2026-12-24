@@ -1,0 +1,159 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
+import { ApiError, type RecordData } from '../api';
+import { localToday } from '../lib/invoices';
+import { BillingSettingsPage } from '../pages/BillingSettingsPage';
+import { AccountBilling } from './AccountBilling';
+import { InvoiceActions } from './InvoiceActions';
+import { InvoiceLines } from './InvoiceLines';
+
+const mocks = vi.hoisted(() => ({
+  describe: vi.fn(),
+  listRecords: vi.fn(),
+  createRecord: vi.fn(),
+  updateRecord: vi.fn(),
+  deleteRecord: vi.fn(),
+  creditInvoice: vi.fn(),
+  applyCredit: vi.fn(),
+  accountBilling: vi.fn(),
+  billingSettings: vi.fn(),
+  saveBillingSettings: vi.fn(),
+}));
+vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
+
+const invoice = (extra = {}): RecordData => ({
+  id: 'I1', name: 'INV-1', kind: 'Invoice', status: 'Issued', account_id: 'A1', currency: 'EUR', total: 100, balance: 60, last_modified_date: '1', ...extra,
+});
+const line = (id: string, extra = {}) => ({ id, name: id, description: id, quantity: 2, unit_price: 5, amount: 10, is_generated: true, ...extra });
+const onChanged = vi.fn(async () => {});
+const show = (element: ReactNode) => {
+  const router = createMemoryRouter([{ path: '/', element }, { path: '*', element: <p>elsewhere</p> }]);
+  render(<RouterProvider router={router} />);
+  return router;
+};
+const actions = (extra = {}) => show(<InvoiceActions invoice={invoice(extra)} canCreate onChanged={onChanged} />);
+const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+beforeEach(() => {
+  const method = { name: 'method', picklist_values: ['Card', 'Credit note'].map((value) => ({ value, label: value, active: true, default: false })) };
+  mocks.describe.mockResolvedValue({ permissions: { create: true, delete: true }, fields: [method] });
+  mocks.listRecords.mockResolvedValue({ records: [], total: 0 });
+  onChanged.mockResolvedValue(undefined);
+});
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
+
+it('issues a draft only after a question', async () => {
+  actions({ status: 'Draft', name: 'DRAFT-1', balance: 0 });
+  await screen.findByText(/owes nothing yet/);
+  expect(screen.queryByRole('button', { name: /payment/ })).toBeNull();
+  click('Issue…');
+  expect(mocks.updateRecord).not.toHaveBeenCalled();
+  click('Issue');
+  await waitFor(() => expect(onChanged).toHaveBeenCalled());
+  expect(mocks.updateRecord).toHaveBeenCalledWith('invoice', 'I1', { status: 'Issued' });
+});
+
+it('records a payment of what is left', async () => {
+  actions();
+  fireEvent.click(await screen.findByRole('button', { name: 'Record a payment…' }));
+  expect(screen.getByLabelText('Amount')).toHaveProperty('value', '60');
+  expect(screen.queryByRole('option', { name: 'Credit note' })).toBeNull();
+  type('Method', 'Card');
+  mocks.createRecord.mockRejectedValueOnce(new ApiError(400, 'validation_failed', 'at most 60', 'amount'));
+  click('Record');
+  expect(await screen.findByText(/at most 60/)).toBeTruthy();
+  type('Amount', '20.5');
+  click('Record');
+  await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  expect(mocks.createRecord).toHaveBeenLastCalledWith('payment', { invoice_id: 'I1', amount: 20.5, paid_on: localToday(), method: 'Card', reference: null });
+});
+
+it('asks what a credited invoice was wrong about', async () => {
+  mocks.creditInvoice.mockResolvedValue({ id: 'C1' });
+  const router = actions({ balance: 0, status: 'Paid' });
+  fireEvent.click(await screen.findByRole('button', { name: 'Credit this invoice…' }));
+  fireEvent.click(screen.getByLabelText(/Do not invoice it again/));
+  type('Reason', ' Goodwill ');
+  click('Issue the credit note');
+  await waitFor(() => expect(router.state.location.pathname).toBe('/o/invoice/C1'));
+  expect(mocks.creditInvoice).toHaveBeenCalledWith('I1', { again: false, reason: 'Goodwill' });
+  // Прежний счёт, прочитанный заново, встал бы на место новой карточки.
+  expect(onChanged).not.toHaveBeenCalled();
+  cleanup();
+  mocks.listRecords.mockResolvedValue({ records: [invoice({ id: 'C1', name: 'CN-1' })], total: 1 });
+  actions({ balance: 0, status: 'Paid' });
+  expect(await screen.findByRole('link', { name: 'CN-1' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Credit this invoice…' })).toBeNull();
+});
+
+it('applies a credit note and refunds one', async () => {
+  mocks.listRecords.mockResolvedValue({ records: [invoice({ id: 'C1', name: 'CN-1', balance: -40 })], total: 1 });
+  actions();
+  fireEvent.click(await screen.findByRole('button', { name: 'Apply a credit note…' }));
+  click('Apply');
+  await waitFor(() => expect(mocks.applyCredit).toHaveBeenCalledWith('I1', { credit_note_id: 'C1', amount: null }));
+  cleanup();
+  actions({ kind: 'Credit note', balance: -40 });
+  fireEvent.click(await screen.findByRole('button', { name: 'Record a refund…' }));
+  expect(screen.getByLabelText('Amount')).toHaveProperty('value', '-40');
+  expect(screen.queryByRole('button', { name: /Credit this/ })).toBeNull();
+});
+
+it('adds lines to a draft and deletes only own ones', async () => {
+  mocks.listRecords.mockResolvedValue({ records: [line('Seat'), line('Travel', { is_generated: false })], total: 2 });
+  show(<InvoiceLines invoice={invoice({ status: 'Draft' })} canEdit onChanged={onChanged} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Delete the line: Travel' }));
+  await waitFor(() => expect(mocks.deleteRecord).toHaveBeenCalledWith('invoice_line', 'Travel'));
+  expect(screen.queryByRole('button', { name: 'Delete the line: Seat' })).toBeNull();
+  await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  fireEvent.click(await screen.findByRole('button', { name: 'Add a line' }));
+  type('Description', 'Discount');
+  type('Price', '-5');
+  click('Add');
+  await waitFor(() => expect(mocks.createRecord).toHaveBeenCalledWith('invoice_line', { invoice_id: 'I1', description: 'Discount', quantity: 1, unit_price: -5 }));
+  cleanup();
+  show(<InvoiceLines invoice={invoice()} canEdit onChanged={onChanged} />);
+  await screen.findByText('Travel');
+  expect(screen.queryByRole('button')).toBeNull();
+});
+
+it('says what the account owes, and nothing when invoices are closed', async () => {
+  const billing = {
+    on_hold: true,
+    balances: [{ currency: 'EUR', due: '100.00', overdue: '40.00', credit: '0' }],
+    upcoming: [{ date: '2027-01-01', currency: 'EUR', amount: '30.00' }],
+    awaiting: [{ currency: 'EUR', amount: '150.00' }],
+  };
+  mocks.accountBilling.mockResolvedValue(billing);
+  show(<AccountBilling id="A1" version="1" />);
+  expect((await screen.findByLabelText('Billing')).textContent).toMatch(/on hold.*Owes.*100.*40.*overdue.*150.*once fulfilled.*Next invoice: 2027-01-01/);
+  cleanup();
+  mocks.accountBilling.mockRejectedValue(new ApiError(403, 'forbidden', 'no', null));
+  show(<AccountBilling id="A1" version="1" />);
+  await waitFor(() => expect(mocks.accountBilling).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('saves the settings and shows which one is wrong', async () => {
+  const settings = { invoice_format: 'INV-{0000}', credit_format: 'CN-{0000}', next_invoice: 5, next_credit: 1, payment_days: 30, time_zone: null };
+  mocks.billingSettings.mockResolvedValue(settings);
+  show(<BillingSettingsPage />);
+  fireEvent.change(await screen.findByLabelText('Next invoice'), { target: { value: '3' } });
+  mocks.saveBillingSettings.mockRejectedValueOnce(new ApiError(400, 'validation_failed', 'numbers up to 4 are already used', 'next_invoice'));
+  click('Save');
+  expect(await screen.findByText(/numbers up to 4/)).toBeTruthy();
+  expect(screen.getByLabelText('Next invoice').getAttribute('aria-invalid')).toBe('true');
+  type('Next invoice', '9');
+  mocks.saveBillingSettings.mockImplementation(async (body: unknown) => body);
+  click('Save');
+  expect(await screen.findByText('Saved')).toBeTruthy();
+  expect(mocks.saveBillingSettings).toHaveBeenLastCalledWith({ ...settings, next_invoice: 9 });
+});

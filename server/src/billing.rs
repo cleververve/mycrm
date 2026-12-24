@@ -1,0 +1,304 @@
+//! Счета (MC-50, контракт — `docs/billing.md`). Что и когда причитается, считает база (`crm.invoice_due`); здесь — черновики по
+//! расписанию, кредит-ноты, зачёт, документ и настройка. Выставляет счёт обычная правка его статуса.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+
+use crate::access::{Access, Action};
+use crate::auth::CurrentUser;
+use crate::error::{ApiError, ApiJson};
+use crate::meta::load_object;
+use crate::quote_templates::{self, Document, PdfParams};
+use crate::records::require_record;
+use crate::{AppState, begin_as};
+
+pub const INVOICE_OBJECT: &str = "invoice";
+pub const INVOICE_LINE_OBJECT: &str = "invoice_line";
+const PAYMENT_OBJECT: &str = "payment";
+const ACCOUNT_OBJECT: &str = "account";
+const SUBSCRIPTION_OBJECT: &str = "subscription";
+
+// ---------------------------------------------------------------------------
+// Черновики
+// ---------------------------------------------------------------------------
+
+/// Клиенты, у которых что-то изменилось или подошёл срок счёта. Ответ — сколько пересчитано.
+pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
+    let accounts: Vec<(String, String)> = sqlx::query_as(
+        "WITH today AS (SELECT coalesce(time_zone, 'UTC') AS zone, (now() AT TIME ZONE coalesce(time_zone, 'UTC'))::date AS day FROM crm.billing_settings)
+         SELECT x.account_id::text, t.zone
+           FROM (SELECT account_id FROM crm.billing_queue
+                 UNION
+                 SELECT s.account_id FROM crm.subscription_billing b JOIN today t ON b.next_on <= t.day
+                   JOIN crm.subscription s ON s.id = b.subscription_id AND NOT s.is_deleted
+                   JOIN crm.account a ON a.id = s.account_id AND NOT a.is_deleted AND a.is_billing_on_hold IS NOT TRUE) x
+          CROSS JOIN today t
+          WHERE NOT EXISTS (SELECT 1 FROM crm.billing_queue q WHERE q.account_id = x.account_id AND q.retry_after > now())
+          ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut done = 0;
+    for (account, zone) in accounts {
+        match prepare(db, &account, &zone).await {
+            Ok(()) => done += 1,
+            Err(error) => {
+                tracing::error!("invoices of account {account}: {} ({})", error.message, error.code);
+                // Клиент, чей счёт не собрать, остальных не задерживает.
+                sqlx::query(
+                    "INSERT INTO crm.billing_queue (account_id, retry_after) SELECT id, now() + interval '1 hour' FROM crm.account WHERE id = $1
+                         ON CONFLICT (account_id) DO UPDATE SET retry_after = excluded.retry_after",
+                )
+                .bind(&account)
+                .execute(db)
+                .await?;
+            }
+        }
+    }
+    Ok(done)
+}
+
+async fn prepare(db: &PgPool, account: &str, zone: &str) -> Result<(), ApiError> {
+    let system: String = sqlx::query_scalar("SELECT crm.system_user_id()::text").fetch_one(db).await?;
+    let mut tx = begin_as(db, &system).await?;
+    sqlx::query("SELECT set_config('crm.time_zone', $1, true)").bind(zone).execute(&mut *tx).await?;
+    // Сначала из очереди: изменение, которое придёт, пока считаем, встанет в неё снова.
+    sqlx::query("DELETE FROM crm.billing_queue WHERE account_id = $1").bind(account).execute(&mut *tx).await?;
+    sqlx::query("SELECT crm.prepare_invoices($1)").bind(account).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Кредит-нота и зачёт
+// ---------------------------------------------------------------------------
+
+/// Права на счёт: `action` — его самого; `payments` — ещё и завести оплату.
+async fn require_invoice(conn: &mut PgConnection, access: &Access, id: &str, action: Action, payments: bool) -> Result<(), ApiError> {
+    let invoice = load_object(conn, INVOICE_OBJECT).await?;
+    if payments {
+        access.require(PAYMENT_OBJECT, Action::Create)?;
+    }
+    require_record(conn, access, &invoice, id, action, false).await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreditBody {
+    /// Выставить то же самое заново: ошибка в счёте. Иначе сумму клиенту прощают.
+    again: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// `POST /api/invoices/{id}/credit` — кредит-нота на весь счёт, сразу выставленная и зачтённая в его остаток.
+pub async fn credit(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<CreditBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    access.require(INVOICE_OBJECT, Action::Create)?;
+    require_invoice(&mut tx, &access, &id, Action::Edit, true).await?;
+    let reason = body.reason.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    let made: String =
+        sqlx::query_scalar("SELECT crm.credit_invoice($1, $2, $3)").bind(&id).bind(body.again).bind(reason).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(json!({ "id": made }))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyBody {
+    credit_note_id: String,
+    /// Нет — сколько можно.
+    #[serde(default)]
+    amount: Option<serde_json::Number>,
+}
+
+/// `POST /api/invoices/{id}/apply-credit` — зачесть в счёт кредит-ноту того же клиента.
+pub async fn apply_credit(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<ApplyBody>,
+) -> Result<StatusCode, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    require_invoice(&mut tx, &access, &id, Action::Edit, true).await?;
+    require_invoice(&mut tx, &access, &body.credit_note_id, Action::Edit, true).await?;
+    let amount = body.amount.map(|amount| amount.to_string());
+    sqlx::query("SELECT crm.apply_credit($1, $2, $3::numeric)").bind(&id).bind(&body.credit_note_id).bind(amount).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Клиент: сколько должен и что впереди
+// ---------------------------------------------------------------------------
+
+/// `GET /api/accounts/{id}/billing` → `{"on_hold", "balances", "upcoming", "awaiting"}`: долг по валютам, счета на год вперёд и
+/// разовое, которое выставят по исполнении. Чего роль не видит в самих записях, того нет.
+pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let account = load_object(&mut tx, ACCOUNT_OBJECT).await?;
+    require_record(&mut tx, &access, &account, &id, Action::Read, false).await?;
+    access.require(INVOICE_OBJECT, Action::Read)?;
+    let open = |object: &str, field: &str| access.can(object, Action::Read) && !access.field_hidden(object, field);
+    let sql = format!(
+        "SELECT jsonb_build_object(
+            'on_hold', CASE WHEN $2 THEN (SELECT coalesce(is_billing_on_hold, false) FROM crm.account WHERE id = $1) END,
+            'balances', (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.currency), '[]') FROM (
+                SELECT t.currency, sum(greatest(t.balance, 0))::text AS due,
+                       coalesce(sum(t.balance) FILTER (WHERE t.balance > 0 AND t.due_date < crm.local_date(now())), 0)::text AS overdue,
+                       (-sum(least(t.balance, 0)))::text AS credit
+                  FROM crm.invoice t WHERE $3 AND t.account_id = $1 AND NOT t.is_deleted AND t.balance <> 0 AND {}
+                 GROUP BY t.currency) x),
+            'upcoming', (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.date, x.currency), '[]') FROM (
+                SELECT y.date, y.currency, sum(y.amount)::text AS amount
+                  FROM (SELECT s.currency, p.amount - coalesce(n.amount, 0) AS amount,
+                               -- Изменение начатого периода выставят, когда оно вступит.
+                               CASE WHEN n.period_start IS NULL THEN p.period_start
+                                    ELSE (SELECT min(c.changed_on) FROM crm.subscription_change c WHERE c.subscription_id = s.id AND c.changed_on > d.today) END AS date
+                          FROM (SELECT crm.local_date(now()) AS today) d
+                         CROSS JOIN crm.subscription s
+                         CROSS JOIN LATERAL crm.subscription_schedule(s, (d.today + interval '1 year')::date) p
+                          LEFT JOIN LATERAL crm.subscription_schedule(s, d.today) n ON n.period_start = p.period_start
+                         WHERE $4 AND s.account_id = $1 AND NOT s.is_deleted AND s.invoice_frequency IS NOT NULL) y
+                 WHERE y.amount <> 0 GROUP BY y.date, y.currency) x),
+            'awaiting', (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.currency), '[]') FROM (
+                SELECT o.currency, sum(l.total_price - crm.order_line_due(l))::text AS amount
+                  FROM crm.sales_order o JOIN crm.order_line l ON l.sales_order_id = o.id AND NOT l.is_deleted
+                 WHERE $5 AND o.account_id = $1 AND NOT o.is_deleted AND l.invoice_on = 'Fulfilment' AND l.status <> 'Cancelled'
+                   AND l.total_price <> crm.order_line_due(l)
+                 GROUP BY o.currency) x))",
+        access.row_condition(INVOICE_OBJECT, Action::Read)
+    );
+    let answer: Value = sqlx::query_scalar(AssertSqlSafe(sql))
+        .persistent(false)
+        .bind(&id)
+        .bind(!access.field_hidden(ACCOUNT_OBJECT, "is_billing_on_hold"))
+        .bind(open(INVOICE_OBJECT, "balance") && open(INVOICE_OBJECT, "currency") && open(INVOICE_OBJECT, "due_date"))
+        .bind(open(SUBSCRIPTION_OBJECT, "period_total"))
+        .bind(open(crate::orders::LINE_OBJECT, "total_price"))
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(Json(answer))
+}
+
+// ---------------------------------------------------------------------------
+// Документ
+// ---------------------------------------------------------------------------
+
+/// `GET /api/invoices/{id}/pdf?template=…` — документ счёта, с тем, что видит сам пользователь.
+pub async fn pdf(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    Query(params): Query<PdfParams>,
+) -> Result<Response, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let template = quote_templates::template(&mut tx, Document::Invoice, params.template.as_deref()).await?;
+    let data = document(&mut tx, &user, &id).await?;
+    tx.commit().await?;
+    quote_templates::printed(&state, Document::Invoice, &template, data).await
+}
+
+/// `{"invoice", "lines"}`: у счёта — `account` и `credited`, у строки — `product`; числа — текстом.
+pub async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> Result<Value, ApiError> {
+    let access = Access::load(conn, user).await?;
+    let obj = load_object(conn, INVOICE_OBJECT).await?;
+    access.require(INVOICE_LINE_OBJECT, Action::Read)?;
+    require_record(conn, &access, &obj, id, Action::Read, false).await?;
+    let ids = [id.to_string()];
+    let mut invoice = quote_templates::visible(conn, &access, INVOICE_OBJECT, &ids).await?.remove(id).unwrap_or_default();
+    for (field, name) in [("account_id", ACCOUNT_OBJECT), ("credited_invoice_id", INVOICE_OBJECT)] {
+        let ids: Vec<String> = invoice[field].as_str().map(str::to_string).into_iter().collect();
+        let found = quote_templates::visible(conn, &access, name, &ids).await?.into_values().next().unwrap_or_default();
+        invoice[if field == "account_id" { "account" } else { "credited" }] = found;
+    }
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id::text FROM crm.invoice_line WHERE invoice_id = $1 AND NOT is_deleted ORDER BY sort_order, id")
+        .bind(id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut lines = quote_templates::visible(conn, &access, INVOICE_LINE_OBJECT, &ids).await?;
+    let lines: Vec<Value> = ids.iter().filter_map(|id| lines.remove(id)).collect();
+    Ok(json!({ "invoice": invoice, "lines": lines }))
+}
+
+// ---------------------------------------------------------------------------
+// Настройка
+// ---------------------------------------------------------------------------
+
+const SETTINGS: &str = "SELECT to_jsonb(s) - 'id' FROM crm.billing_settings s";
+
+/// `GET /api/billing-settings` — номера счетов, срок оплаты, часовой пояс; только администратор.
+pub async fn settings(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    Ok(Json(sqlx::query_scalar(SETTINGS).fetch_one(&state.db).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsBody {
+    invoice_format: String,
+    credit_format: String,
+    next_invoice: i64,
+    next_credit: i64,
+    payment_days: i32,
+    #[serde(default)]
+    time_zone: Option<String>,
+}
+
+/// `PUT /api/billing-settings`. Номер назад не идёт: следующий уже выдан или пропущен намеренно.
+pub async fn save_settings(State(state): State<AppState>, user: CurrentUser, ApiJson(body): ApiJson<SettingsBody>) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let wrong = |field: &str, text: String| ApiError::bad_request("validation_failed", text).with_field(field);
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let old: (i64, i64) = sqlx::query_as("SELECT next_invoice, next_credit FROM crm.billing_settings FOR UPDATE").fetch_one(&mut *tx).await?;
+    for (field, format) in [("invoice_format", &body.invoice_format), ("credit_format", &body.credit_format)] {
+        let zeros = format.split_once('{').and_then(|(_, rest)| rest.split_once('}')).map(|(zeros, _)| zeros);
+        if format.chars().count() > 40 || !zeros.is_some_and(|zeros| !zeros.is_empty() && zeros.chars().all(|c| c == '0')) {
+            return Err(wrong(field, "enter a pattern like INV-{000000}, at most 40 characters".to_string()));
+        }
+    }
+    if body.invoice_format.trim() == body.credit_format.trim() {
+        return Err(wrong("credit_format", "credit notes need a pattern of their own: otherwise two documents would get one number".to_string()));
+    }
+    for (field, new, old) in [("next_invoice", body.next_invoice, old.0), ("next_credit", body.next_credit, old.1)] {
+        if new < old {
+            return Err(wrong(field, format!("numbers up to {} are already used", old - 1)));
+        }
+    }
+    if !(0..=365).contains(&body.payment_days) {
+        return Err(wrong("payment_days", "enter from 0 to 365 days".to_string()));
+    }
+    if let Some(zone) = &body.time_zone {
+        if crate::rules::known_zone(&mut tx, zone).await? != zone {
+            return Err(wrong("time_zone", format!("unknown time zone \"{zone}\"")));
+        }
+    }
+    sqlx::query(
+        "UPDATE crm.billing_settings SET invoice_format = $1, credit_format = $2, next_invoice = $3, next_credit = $4, payment_days = $5, time_zone = $6",
+    )
+    .bind(body.invoice_format.trim())
+    .bind(body.credit_format.trim())
+    .bind(body.next_invoice)
+    .bind(body.next_credit)
+    .bind(body.payment_days)
+    .bind(&body.time_zone)
+    .execute(&mut *tx)
+    .await?;
+    let saved = sqlx::query_scalar(SETTINGS).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(saved))
+}

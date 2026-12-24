@@ -451,11 +451,11 @@ async fn woken(listener: &mut Option<PgListener>) {
 
 async fn listen(db: &PgPool) -> Result<PgListener, sqlx::Error> {
     let mut listener = PgListener::connect_with(db).await?;
-    listener.listen("crm_action_plans").await?;
+    listener.listen_all(["crm_action_plans", "crm_billing"]).await?;
     Ok(listener)
 }
 
-/// Проверяет планы, пока работает сервер; первый раз — сразу после запуска.
+/// Проверяет планы и черновики счетов, пока работает сервер; первый раз — сразу после запуска.
 pub async fn keep_going(db: PgPool) {
     let mut listener = None;
     let mut timer = tokio::time::interval(TICK);
@@ -470,6 +470,9 @@ pub async fn keep_going(db: PgPool) {
         }
         if let Err(error) = tick(&db).await {
             tracing::error!("action plans: {} ({})", error.message, error.code);
+        }
+        if let Err(error) = crate::billing::tick(&db).await {
+            tracing::error!("billing: {} ({})", error.message, error.code);
         }
     }
 }

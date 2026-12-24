@@ -1,9 +1,11 @@
 // Помощники шаблонов документов: `#import "/crm.typ": *`. Числа и даты приходят текстом.
 
 #let data = sys.inputs.data
-#let quote = data.quote
+// Чего документ, то и заполнено: квота с группами или счёт.
+#let quote = data.at("quote", default: (:))
+#let invoice = data.at("invoice", default: (:))
 #let lines = data.lines
-#let groups = data.groups
+#let groups = data.at("groups", default: ())
 
 #let is-blank(x) = x == none or x == ""
 

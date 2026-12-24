@@ -15,7 +15,7 @@
   Место в бандле проверяет `crm.settle_component`, полноту состава — `crm.bundle_problem`. Копию или квоту из готовых строк
   пишут `bundles::save_tree` с `Expand::Nothing`: иначе состав добавится второй раз. Последняя версия
   `crm.product_attributes` — в 0051, `crm.tg_before_delete` — в 0072, остальных — ниже. Удаление и возврат дерева ведёт корзина базы (`tg_quote_line_bin`).
-- PDF квоты (MC-38, `docs/quote-pdf.md`): данные собирает `quote_templates::document` — только видимое пользователю, числа
+- PDF квоты и счёта (`docs/quote-pdf.md`): данные собирает `quote_templates::document` или `billing::document` — только видимое пользователю, числа
   текстом; вёрстка — `print::print`, отдельный процесс того же бинарника (`render-pdf`), поэтому в тестах
   `AppState.printer` — `CARGO_BIN_EXE_mycrm-server`. Что попало в документ, тест читает шаблоном `SPILL` (`#panic`), а не из PDF.
 
@@ -35,11 +35,15 @@
 - Миграция, которая заполняет колонку объекта, — между `SET LOCAL crm.system_update = 'on'` и `'off'`: иначе на базе с записями
   `current user is not set`, а на пустой тестовой всё проходит. Поэтому к такой миграции — тест в `schema.rs` на базе с записями.
 - Подписки меняет только
-  `crm.accept_quote`: его зовёт `quotes::accept` в конце `settle`, после строк и пересчёта, — через `crm.accept_with_order`
-  (0074, `docs/orders.md`): запоминает, что у клиента было, принимает, по разнице заводит заказ. Новое действие при принятии —
-  туда же.
-- Работа после фиксации, которой не место в самом сохранении, — строка в базе и `pg_notify('crm_action_plans', '')`: сервер
-  просыпается и зовёт `action_plans::tick`. Последняя версия `check_picklist_values` — 0074.
+  `crm.accept_quote`: его зовёт `quotes::accept` в конце `settle`, после строк и пересчёта, — через `crm.accept_and_bill` (0076):
+  `accept_with_order` (0074, `docs/orders.md`) запоминает, что у клиента было, принимает, по разнице заводит заказ, затем
+  `start_billing` ставит, как выставлять счета. Новое действие при принятии — туда же.
+- Счета (MC-50, `docs/billing.md`): начислений в базе нет, черновик — это `crm.invoice_due` = причитается по
+  `subscription_schedule` и `order_line_due` минус выставлено (`invoiced`). Что меняет причитающееся, обязано позвать
+  `crm.queue_billing(клиент)`; черновики строит `billing::tick`, в тесте его зовут сами. Выставленный счёт и его строки база
+  менять не даёт: новое поле, которое меняют и после, — в список `tg_invoice`.
+- Работа после фиксации, которой не место в самом сохранении, — строка в базе и `pg_notify('crm_action_plans', '')` (счета —
+  `crm_billing`): сервер просыпается и зовёт `action_plans::tick` и `billing::tick`. Последняя версия `check_picklist_values` — 0074.
 - Что читают правила цены — `price_rules::active`, поля формул раскрывает `crm.fields_behind`. Право вести правила —
   `crm.manages_pricing`, а не `is_admin`.
 - Пока квоты считаются, правила заняты общей advisory-блокировкой (`price_rules::active`), правка правил берёт

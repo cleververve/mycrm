@@ -1,0 +1,160 @@
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
+
+import { api, type RecordData } from '../api';
+import { useAsync } from '../hooks';
+import { INVOICE_LINE_OBJECT, isDraft } from '../lib/invoices';
+import { money } from '../lib/quoteLines';
+import { ErrorBanner } from './ErrorBanner';
+
+const PAGE = 200;
+const EMPTY = { description: '', quantity: '1', unit_price: '' };
+
+interface Props {
+  invoice: RecordData;
+  canEdit: boolean;
+  /** Строки изменились: у счёта другой итог. */
+  onChanged: () => Promise<void>;
+}
+
+/** Строки счёта: за что и сколько. В черновик добавляют свои. */
+export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
+  const loaded = useAsync(
+    async (signal) => {
+      const describe = await api.describe(INVOICE_LINE_OBJECT, signal);
+      const lines: RecordData[] = [];
+      for (;;) {
+        const page = await api.listRecords(
+          INVOICE_LINE_OBJECT,
+          { filter: { conditions: [{ field: 'invoice_id', op: 'eq', value: invoice.id }] }, sort: 'sort_order', limit: PAGE, offset: lines.length },
+          signal,
+        );
+        lines.push(...page.records);
+        if (page.records.length === 0 || lines.length >= page.total) break;
+      }
+      return { describe, lines };
+    },
+    [invoice.id, invoice.last_modified_date],
+  );
+  const [adding, setAdding] = useState<typeof EMPTY | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+
+  if (loaded.error) return <ErrorBanner error={loaded.error} />;
+  if (!loaded.data) return null;
+  const { describe, lines } = loaded.data;
+  const mine = canEdit && isDraft(invoice);
+  const canAdd = mine && describe.permissions.create;
+
+  const run = async (action: () => Promise<unknown>) => {
+    setSaving(true);
+    setError(null);
+    try {
+      await action();
+      setAdding(null);
+      loaded.reload();
+      await onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="card invoice-lines" aria-label="Invoice lines">
+      <div className="related-header">
+        <h2>Lines</h2>
+        {canAdd && !adding && (
+          <button type="button" className="button" disabled={saving} onClick={() => setAdding(EMPTY)}>
+            Add a line
+          </button>
+        )}
+      </div>
+      <ErrorBanner error={error} />
+      {lines.length === 0 ? (
+        <p className="hint">No lines.</p>
+      ) : (
+        <table className="plain">
+          <thead>
+            <tr>
+              <th>Description</th>
+              <th>From</th>
+              <th>To</th>
+              <th className="number">Quantity</th>
+              <th className="number">Price</th>
+              <th className="number">Amount</th>
+              {mine && <th aria-label="Actions" />}
+            </tr>
+          </thead>
+          <tbody>
+            {lines.map((line) => (
+              <tr key={line.id}>
+                <td>
+                  <Link to={`/o/${INVOICE_LINE_OBJECT}/${line.id}`}>{String(line.description ?? line.name)}</Link>
+                </td>
+                <td>{String(line.period_start ?? '')}</td>
+                <td>{String(line.period_end ?? '')}</td>
+                <td className="number">{line.quantity != null && Number(line.quantity)}</td>
+                <td className="number">{line.unit_price != null && money(line.unit_price)}</td>
+                <td className="number">{line.amount != null && money(line.amount)}</td>
+                {mine && (
+                  <td>
+                    {line.is_generated === false && describe.permissions.delete && (
+                      <button
+                        type="button"
+                        className="link"
+                        aria-label={`Delete the line: ${String(line.description)}`}
+                        disabled={saving}
+                        onClick={() => run(() => api.deleteRecord(INVOICE_LINE_OBJECT, line.id))}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {adding && (
+        <form
+          className="inline-form"
+          aria-label="New line"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run(() =>
+              api.createRecord(INVOICE_LINE_OBJECT, {
+                invoice_id: invoice.id,
+                description: adding.description,
+                quantity: Number(adding.quantity),
+                unit_price: Number(adding.unit_price),
+              }),
+            );
+          }}
+        >
+          <label>
+            Description
+            <input type="text" required autoFocus maxLength={255} value={adding.description} onChange={(e) => setAdding({ ...adding, description: e.target.value })} />
+          </label>
+          <label>
+            Quantity
+            <input type="number" required step="any" value={adding.quantity} onChange={(e) => setAdding({ ...adding, quantity: e.target.value })} />
+          </label>
+          <label>
+            Price
+            <input type="number" required step="any" value={adding.unit_price} onChange={(e) => setAdding({ ...adding, unit_price: e.target.value })} />
+          </label>
+          <button type="submit" className="primary" disabled={saving}>
+            Add
+          </button>
+          <button type="button" disabled={saving} onClick={() => setAdding(null)}>
+            Cancel
+          </button>
+          <p className="hint">A price below 0 is a discount.</p>
+        </form>
+      )}
+    </section>
+  );
+}

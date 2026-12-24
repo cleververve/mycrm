@@ -1,35 +1,36 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useBlocker, useNavigate, useParams } from 'react-router-dom';
 
-import { api, ApiError, type QuoteTemplate, type QuoteTemplateInput } from '../api';
+import { api, ApiError, type DocumentKind, type QuoteTemplate, type QuoteTemplateInput } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync, useUnloadWarning } from '../hooks';
+import { INVOICE_OBJECT } from '../lib/invoices';
 import { QUOTE_OBJECT } from '../lib/quoteLines';
 
 const NEW = 'new';
 const MAX_LOGO = 1024 * 1024;
-const EMPTY: QuoteTemplateInput = { label: '', is_default: false, seller: '', terms: '', body: null };
+const EMPTY: QuoteTemplateInput = { document: 'quote', label: '', is_default: false, seller: '', terms: '', body: null };
 
-const inputOf = ({ label, is_default, seller, terms, body }: QuoteTemplate): QuoteTemplateInput => ({ label, is_default, seller, terms, body });
+const inputOf = ({ document, label, is_default, seller, terms, body }: QuoteTemplate): QuoteTemplateInput => ({ document, label, is_default, seller, terms, body });
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
-/** Шаблон документа квоты (`docs/quote-pdf.md`). */
+/** Шаблон документа квоты или счёта (`docs/quote-pdf.md`). */
 export function QuoteTemplatePage() {
   const { id = NEW } = useParams();
   const loaded = useAsync((signal) => api.listQuoteTemplates(signal).then((answer) => ({ id, ...answer })), [id]);
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
   if (!loaded.data || loaded.data.id !== id) return <p className="empty">Loading…</p>;
   const template = loaded.data.templates.find((t) => t.id === id) ?? null;
-  if (!template && id !== NEW) return <p className="empty">Quote template not found.</p>;
-  return <TemplateForm key={id} loaded={template} standard={loaded.data.standard ?? ''} />;
+  if (!template && id !== NEW) return <p className="empty">Template not found.</p>;
+  return <TemplateForm key={id} loaded={template} standard={{ quote: loaded.data.standard ?? '', invoice: loaded.data.standard_invoice ?? '' }} />;
 }
 
 interface FormProps {
   /** `null` — новый. */
   loaded: QuoteTemplate | null;
   /** Текст стандартного вида. */
-  standard: string;
+  standard: Record<DocumentKind, string>;
 }
 
 function TemplateForm({ loaded, standard }: FormProps) {
@@ -37,12 +38,13 @@ function TemplateForm({ loaded, standard }: FormProps) {
   const [saved, setSaved] = useState(loaded);
   const [draft, setDraft] = useState<QuoteTemplateInput>(loaded ? inputOf(loaded) : EMPTY);
   /** Свой текст, пока выбран стандартный вид: передумают — он на месте. */
-  const [ownText, setOwnText] = useState(loaded?.body ?? standard);
+  const [ownText, setOwnText] = useState(loaded?.body ?? standard[loaded?.document ?? 'quote']);
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [status, setStatus] = useState('');
-  const [quote, setQuote] = useState<{ id: string; name: string } | null>(null);
+  /** Чей документ показать. */
+  const [sample, setSample] = useState<{ id: string; name: string } | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const leaving = useRef(false);
   const changed = JSON.stringify(draft) !== JSON.stringify(saved ? inputOf(saved) : EMPTY);
@@ -102,9 +104,9 @@ function TemplateForm({ loaded, standard }: FormProps) {
     run(async () => {
       // Прежний документ — не ответ на новый вопрос.
       setPreview(null);
-      if (!quote) throw new Error('Choose a quote to see it with this template.');
-      const { label: _, is_default: __, ...look } = draft;
-      const { content } = await api.previewQuoteTemplate({ id: saved?.id ?? null, quote_id: quote.id, ...look });
+      if (!sample) throw new Error(`Choose ${draft.document === 'invoice' ? 'an invoice' : 'a quote'} to see it with this template.`);
+      const { seller, terms, body } = draft;
+      const { content } = await api.previewQuoteTemplate({ id: saved?.id ?? null, [`${draft.document}_id`]: sample.id, seller, terms, body });
       setPreview(URL.createObjectURL(content));
     });
 
@@ -113,9 +115,9 @@ function TemplateForm({ loaded, standard }: FormProps) {
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to="/quote-templates">
-            Quote templates
+            Document templates
           </Link>
-          <h1>{saved?.label ?? 'New quote template'}</h1>
+          <h1>{saved?.label ?? 'New template'}</h1>
         </div>
         {saved && !saved.is_default && !confirmingDelete && (
           <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
@@ -152,11 +154,30 @@ function TemplateForm({ loaded, standard }: FormProps) {
       <p className="hint" role="status">
         {status}
       </p>
-      <fieldset className="plain-fieldset" disabled={busy} aria-label="Quote template">
+      <fieldset className="plain-fieldset" disabled={busy} aria-label="Template">
         <section className="card fields">
           <div className="field">
             <label htmlFor="template-label">Name</label>
             <input id="template-label" type="text" maxLength={80} value={draft.label} aria-invalid={field === 'label'} onChange={(e) => patch({ label: e.target.value })} />
+          </div>
+          <div className="field">
+            <label htmlFor="template-document">Document</label>
+            <select
+              id="template-document"
+              value={draft.document}
+              disabled={saved !== null}
+              onChange={(e) => {
+                // У другого документа другие данные: его текст — от его стандартного вида.
+                const document = e.target.value as DocumentKind;
+                setOwnText(standard[document]);
+                setSample(null);
+                setPreview(null);
+                patch({ document, body: draft.body === null ? null : standard[document] });
+              }}
+            >
+              <option value="quote">Quote</option>
+              <option value="invoice">Invoice</option>
+            </select>
           </div>
           <div className="field">
             <label>
@@ -236,10 +257,10 @@ function TemplateForm({ loaded, standard }: FormProps) {
         </section>
         <section className="card">
           <h2>Preview</h2>
-          <p className="hint">Shows a quote with what is on this page now, saved or not.</p>
+          <p className="hint">Shows a document with what is on this page now, saved or not.</p>
           <div className="field">
-            <label htmlFor="template-quote">Quote</label>
-            <LookupInput id="template-quote" object={QUOTE_OBJECT} value={quote?.id ?? ''} displayName={quote?.name} invalid={false} onChange={(chosen, name) => setQuote(chosen ? { id: chosen, name } : null)} />
+            <label htmlFor="template-sample">{draft.document === 'invoice' ? 'Invoice' : 'Quote'}</label>
+            <LookupInput key={draft.document} id="template-sample" object={draft.document === 'invoice' ? INVOICE_OBJECT : QUOTE_OBJECT} value={sample?.id ?? ''} displayName={sample?.name} invalid={false} onChange={(chosen, name) => setSample(chosen ? { id: chosen, name } : null)} />
           </div>
           <div className="form-actions">
             <button type="button" onClick={show}>

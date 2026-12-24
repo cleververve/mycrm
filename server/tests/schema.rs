@@ -389,15 +389,16 @@ async fn migration_0063_adds_steps_to_procedures(db: PgPool) {
     ]);
 }
 
-/// Формула «On Sale» заведена миграцией (0042): её SQL — тот же, что собрал бы сервер.
+/// Формулы, заведённые миграциями (0042, 0076): их SQL — тот же, что собрал бы сервер.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
-async fn the_on_sale_formula_is_what_the_server_compiles(db: PgPool) {
+async fn formulas_of_migrations_are_what_the_server_compiles(db: PgPool) {
     let mut conn = db.acquire().await.unwrap();
-    let (expression, sql): (String, String) =
-        sqlx::query_as("SELECT expression, sql FROM crm.formula WHERE column_name = 'on_sale'").fetch_one(&mut *conn).await.unwrap();
-    let compiled =
-        mycrm_server::formula::compile(&mut conn, "pricebook_entry", &expression, "checkbox", None).await.unwrap();
-    assert_eq!(sql, compiled.sql());
+    for (object, field) in [("pricebook_entry", "on_sale"), ("invoice", "is_overdue")] {
+        let (expression, sql): (String, String) =
+            sqlx::query_as("SELECT expression, sql FROM crm.formula WHERE column_name = $1").bind(field).fetch_one(&mut *conn).await.unwrap();
+        let compiled = mycrm_server::formula::compile(&mut conn, object, &expression, "checkbox", None).await.unwrap();
+        assert_eq!(sql, compiled.sql(), "{field}");
+    }
 }
 
 /// Доля срока: целые периоды от даты начала и дни остатка, делённые на длину неполного периода.
@@ -495,4 +496,36 @@ async fn migration_0074_does_not_open_hidden_lines(db: PgPool) {
             AND column_name IN ('total', 'total_price')",
     ).fetch_all(&db).await.unwrap();
     assert_eq!(opened, ["crm.sales_order"]);
+}
+
+/// 0076 на базе с проданным: прежние подписки не выставляются, у счёта свой шаблон с прежним продавцом, а суммы видит только
+/// роль, которая видит их в строке квоты.
+#[sqlx::test(migrations = false)]
+async fn migration_0076_keeps_what_was_sold_before(db: PgPool) {
+    migrate(&db, 1..=75).await;
+    run(&db, "DO $$ BEGIN PERFORM set_config('crm.user_id', crm.system_user_id(), true);
+              INSERT INTO crm.account (name) VALUES ('Acme');
+              SET LOCAL crm.system_update = 'on';
+              INSERT INTO crm.subscription (account_id, currency, quantity, unit_price, period_total, start_date, billing_period, status)
+              SELECT id, 'EUR', 1, 10, 10, '2020-01-01', 'Month', 'Active' FROM crm.account; END $$").await;
+    run(&db, "UPDATE crm.quote_template SET seller = 'Us Ltd'").await;
+    run(&db, "DELETE FROM crm.field_permission p USING crm.role r
+               WHERE r.id = p.role_id AND r.name = 'Standard User' AND p.object_rel = 'crm.quote_line'::regclass AND p.column_name = 'total_price'").await;
+    migrate(&db, 76..=76).await;
+    let due: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.account a CROSS JOIN LATERAL crm.invoice_due(a.id, '2030-01-01')").fetch_one(&db).await.unwrap();
+    assert_eq!(due, 0);
+    let templates: Vec<(String, String, bool)> =
+        sqlx::query_as("SELECT document, seller, is_default FROM crm.quote_template ORDER BY 1").fetch_all(&db).await.unwrap();
+    assert_eq!(templates, [("invoice".into(), "Us Ltd".into(), true), ("quote".into(), "Us Ltd".into(), true)]);
+    let shown: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT p.column_name FROM crm.field_permission p JOIN crm.role r ON r.id = p.role_id
+          WHERE r.name = 'Standard User' AND p.object_rel IN ('crm.invoice'::regclass, 'crm.invoice_line'::regclass, 'crm.payment'::regclass)
+            AND p.column_name IN ('status', 'total', 'paid', 'balance', 'is_overdue', 'amount', 'unit_price') ORDER BY 1",
+    ).fetch_all(&db).await.unwrap();
+    assert_eq!(shown, ["status"]);
+    let rights: Vec<(bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT can_read, can_create, can_edit, can_delete FROM crm.object_permission p JOIN crm.role r ON r.id = p.role_id
+          WHERE r.name = 'Standard User' AND p.object_rel IN ('crm.invoice'::regclass, 'crm.payment'::regclass)",
+    ).fetch_all(&db).await.unwrap();
+    assert_eq!(rights, [(true, false, false, false); 2]);
 }

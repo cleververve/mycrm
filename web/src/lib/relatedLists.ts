@@ -8,6 +8,7 @@
 import type { ChildRelationship, FieldMeta, ObjectDescribe, ObjectInfo, RelatedListItem } from '../api';
 import { ROLE_OBJECT, USER_OBJECT } from './access';
 import { availableListFields, isReference, relatedListFields } from './fields';
+import { INVOICE_LINE_OBJECT, INVOICE_OBJECT } from './invoices';
 import { ORDER_LINE_OBJECT, ORDER_OBJECT } from './orders';
 import { canSort } from './relatedFields';
 
@@ -44,7 +45,8 @@ export function standardList(relationship: Relationship): RelatedListItem {
 export function standardLists(describe: ObjectDescribe, usersPanel = false): RelatedListItem[] {
   if (describe.name === USER_OBJECT) return [];
   const repeated = (r: ObjectDescribe['child_relationships'][number]) =>
-    // Строки заказа карточка показывает сама.
+    // Строки заказа и счёта карточка показывает сама.
+    (describe.name === INVOICE_OBJECT && r.object === INVOICE_LINE_OBJECT && r.field === 'invoice_id') ||
     (describe.name === ORDER_OBJECT && r.object === ORDER_LINE_OBJECT && r.field === 'sales_order_id') ||
     (usersPanel && describe.name === ROLE_OBJECT && r.object === USER_OBJECT && r.field === 'role_id');
   return describe.child_relationships.filter((r) => !repeated(r)).map(standardList);
