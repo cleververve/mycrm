@@ -1,0 +1,612 @@
+"""Проверка release.py на подставной CRM: python3 test_release.py. Рабочую CRM, docker и её базу не трогает.
+
+Подставные docker, cargo, npm лежат первыми в PATH; «база» — папка с файлами «таблица число»; «сервер» — маленькая
+программа на Rust, которая при запуске применяет свои миграции к такому файлу и отвечает 401.
+"""
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import warnings
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DOCKER = r'''#!/usr/bin/env python3
+import os, sys, time, pathlib
+D = pathlib.Path(os.environ['CRM_FAKE_DIR']); a = sys.argv[1:]
+def info(c): return (D / 'containers' / c).read_text().split('\n')
+def base(c, name): return D / info(c)[0] / name
+def hang(point):
+    if (D / ('fail-' + point)).exists(): sys.exit('no space left on device')
+    if (D / ('hang-' + point)).exists():
+        (D / 'hanging').touch()
+        while (D / ('hang-' + point)).exists(): time.sleep(0.05)
+if a[0] == 'port': print('127.0.0.1:' + info(a[1])[0])
+elif a[0] == 'inspect': print('postgres')
+elif a[0] == 'ps':
+    want = [a[i + 1].removeprefix('label=') for i, x in enumerate(a) if x == '--filter']
+    fits = lambda label: all(label == w or label.split('=')[0] == w for w in want)
+    print('\n'.join(p.name for p in (D / 'containers').iterdir() if fits(info(p.name)[1])))
+elif a[0] == 'rm':
+    for c in a[2:]: (D / 'containers' / c).unlink()
+elif a[0] == 'run':
+    n = a[a.index('--name') + 1]; q = str(50000 + os.getpid() % 9000)
+    (D / q).mkdir(); (D / q / 'trial').write_text(''); (D / 'containers' / n).write_text(q + '\n' + a[a.index('--label') + 1])
+elif a[0] == 'exec':
+    a = [x for i, x in enumerate(a) if i and x not in ('-i', '-e') and a[i - 1] != '-e']; c, tool = a[0], a[1]
+    if tool == 'pg_dump':
+        text = base(c, a[-1]).read_text()
+        if '-Fc' in a: print('TABLE DATA', flush=True); hang('backup')
+        else: hang('trial')
+        sys.stdout.write(text)
+    elif tool == 'pg_restore': sys.stdout.write(sys.stdin.read())
+    else:
+        f = base(c, a[a.index('-d') + 1]); sql = a[-1]; lines = f.read_text().splitlines()
+        if 'query_to_xml' in sql:
+            hang('counts')
+            if c == 'db': hang('counts-live')
+            print('\n'.join(l for l in lines if not l.startswith('mig')))
+        elif '_sqlx_migrations' in sql:
+            if c != 'db': hang('versions')
+            print('\n'.join(l[4:] for l in lines if l.startswith('mig')))
+        elif sql == 'SELECT 1': hang('ready'); print(1)
+        else: f.write_text(sys.stdin.read())
+'''
+CARGO = '#!/bin/sh\n[ -e "$CRM_FAKE_DIR/fail-build" ] && { echo "error: does not compile" >&2; exit 101; }\nmkdir -p target/debug\nexec rustc -C debuginfo=0 -C strip=symbols --remap-path-prefix "$PWD"=/s src/main.rs -o target/debug/mycrm-server\n'
+SERVER = r'''use std::io::{Read, Write};
+const MIGRATIONS: &[(u32, &str)] = &[@];
+extern "C" { fn signal(number: i32, handler: usize) -> usize; }
+extern "C" fn slow_exit(_: i32) { std::thread::sleep(std::time::Duration::from_secs(1)); std::process::exit(0); }
+fn hang(live: bool, point: &str) {
+    let dir = std::env::var("CRM_FAKE_DIR").unwrap();
+    let file = format!("{dir}/hang-{point}");
+    while live && std::path::Path::new(&file).exists() {
+        std::fs::write(format!("{dir}/hanging"), "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+// Как настоящий сервер: сначала миграции, потом порт.
+fn main() {
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let rest = url.rsplit(':').next().unwrap().to_string();
+    let live = rest.ends_with("/crm");
+    let dir = std::env::var("CRM_FAKE_DIR").unwrap();
+    let file = format!("{dir}/{rest}");
+    if std::path::Path::new(&format!("{dir}/slow-exit")).exists() { unsafe { signal(15, slow_exit as *const () as usize); } }
+    for (v, act) in MIGRATIONS {
+        let text = std::fs::read_to_string(&file).unwrap();
+        if text.lines().any(|l| l == format!("mig {v}")) { continue; }
+        hang(live, "migration");
+        if *act == "fail" || (*act == "fail-live" && live) { eprintln!("migration {v} failed"); std::process::exit(1); }
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        lines.push(format!("mig {v}"));
+        if *act == "lose" || (*act == "lose-live" && live) { lines.retain(|l| l != "crm.account 3"); lines.push("crm.account 1".into()); } else { lines.push(format!("crm.new_{v} 0")); }
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        if *act == "die-once" && live { eprintln!("panicked after migration"); std::process::exit(1); }
+    }
+    if live && MIGRATIONS.iter().any(|m| m.1 == "die-live") { eprintln!("panicked after migration"); std::process::exit(1); }
+    hang(live, "bind");
+    let listener = std::net::TcpListener::bind(std::env::var("CRM_BIND").unwrap()).unwrap();
+    for s in listener.incoming() {
+        let mut s = s.unwrap(); let mut b = [0u8; 2048]; let _ = s.read(&mut b);
+        let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+}
+'''
+
+
+def server(*migrations):
+    return SERVER.replace('@', ', '.join(f'({v}, "{a}")' for v, a in migrations))
+
+
+OLD, NEW = [(60, 'add')], [(60, 'add'), (61, 'add')]
+
+
+class ReleaseTest(unittest.TestCase):
+    def setUp(self):
+        warnings.simplefilter('ignore', ResourceWarning)
+        self.dir = Path(tempfile.mkdtemp(prefix='release-test-'))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.fake, self.repo, self.tree = self.dir / 'fake', self.dir / 'crm', self.dir / 'branch'
+        for d in ('fake/containers', 'fake/5432', 'bin', 'home', 'state'):
+            (self.dir / d).mkdir(parents=True)
+        (self.fake / 'containers/db').write_text('5432\n')
+        (self.fake / '5432/crm').write_text('crm.account 3\nmig 60\n')
+        for name, text in (('docker', DOCKER), ('cargo', CARGO), ('npm', '#!/bin/sh\ntouch "$CRM_FAKE_DIR/npm"\n')):
+            (self.dir / 'bin' / name).write_text(text)
+            (self.dir / 'bin' / name).chmod(0o755)
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            self.port = s.getsockname()[1]
+        self.env = {**os.environ, 'PATH': f'{self.dir}/bin:{os.environ["PATH"]}', 'CRM_FAKE_DIR': str(self.fake)}
+        self.env.pop('DATABASE_URL', None)
+        self.addCleanup(self.kill_servers)
+        (self.repo / 'server/src').mkdir(parents=True)
+        (self.repo / 'web').mkdir()
+        (self.repo / 'web/package.json').write_text('{}')
+        (self.repo / '.gitignore').write_text('target\n')
+        self.git(self.repo, 'init', '-qb', 'main')
+        self.commit(self.repo, OLD)
+        subprocess.run(['cargo'], cwd=self.repo / 'server', env=self.env, check=True)
+        self.git(self.repo, 'worktree', 'add', '-q', '-b', 'mc-1', self.tree)
+        self.old = self.serve()
+
+    def tearDown(self):
+        for hang in self.fake.glob('hang-*'):  # подставные docker дожидаются этого сами
+            hang.unlink()
+
+    # --- Помощники -------------------------------------------------------------
+
+    def git(self, tree, *args):
+        return subprocess.run(['git', '-C', tree, '-c', 'user.name=t', '-c', 'user.email=t@t', *map(str, args)], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, tree, migrations):
+        (tree / 'server/src/main.rs').write_text(server(*migrations))
+        self.git(tree, 'add', '-A')
+        self.git(tree, 'commit', '-qm', 'x', '--allow-empty')
+
+    def serve(self):
+        env = {'DATABASE_URL': 'postgres://mycrm:pw@127.0.0.1:5432/crm', 'CRM_BIND': f'127.0.0.1:{self.port}', 'CRM_FAKE_DIR': str(self.fake), 'PATH': os.environ['PATH']}
+        p = subprocess.Popen(['./target/debug/mycrm-server'], cwd=self.repo / 'server', env=env, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.wait(lambda: self.listening() == p.pid)
+        return p
+
+    def listening(self):
+        out = subprocess.run(['ss', '-Hltnp', f'sport = :{self.port}'], capture_output=True, text=True).stdout
+        found = re.search(r'pid=(\d+)', out)
+        return int(found[1]) if found else None
+
+    def kill_servers(self):
+        for pid in self.servers():
+            os.kill(pid, signal.SIGKILL)
+
+    def wait(self, ready):
+        for _ in range(600):
+            if ready():
+                return
+            time.sleep(0.1)
+        self.fail('не дождались')
+
+    def command(self, *args):
+        return [sys.executable, HERE / 'release.py', '--repo', self.repo, '--container', 'db', '--port', str(self.port), '--web-port', '1',
+                '--state', self.dir / 'state', '--backups', self.dir / 'home', '--wait', '5', *args]
+
+    def release(self, *args, code):
+        done = subprocess.run(self.command(*args), env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        self.assertNotIn('Traceback', done.stderr)
+        self.old.poll()
+        return done.stdout
+
+    def begin(self, point, *args):
+        """Выкатка, застывшая в точке point; дальше её пускает finish."""
+        (self.fake / f'hang-{point}').touch()
+        p = subprocess.Popen(self.command('deploy', 'mc-1', *args), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.wait(lambda: (self.fake / 'hanging').exists() or p.poll() is not None)
+        self.assertIsNone(p.poll(), p.poll() is not None and p.stdout.read())
+        return p
+
+    def finish(self, p, point, code):
+        (self.fake / f'hang-{point}').unlink(missing_ok=True)
+        out = p.communicate(timeout=90)[0]
+        (self.fake / 'hanging').unlink(missing_ok=True)
+        self.old.poll()
+        self.assertEqual(p.returncode, code, out)
+        self.assertNotIn('Traceback', out)
+        return out
+
+    def interrupt(self, point, sig, code):
+        p = self.begin(point)
+        p.send_signal(sig)
+        p.wait(90)
+        return self.finish(p, point, code)
+
+    def containers(self):
+        return sorted(p.name for p in (self.fake / 'containers').iterdir())
+
+    def servers(self):
+        found = []
+        for p in Path('/proc').iterdir():
+            try:
+                if p.name.isdigit() and str(self.dir) in os.readlink(p / 'exe'):
+                    found.append(int(p.name))
+            except OSError:
+                pass
+        return found
+
+    def base(self):
+        return (self.fake / '5432/crm').read_text().split('\n')
+
+    def head(self):
+        return self.git(self.repo, 'rev-parse', 'main')
+
+    def backups(self):
+        return sorted((self.dir / 'home').iterdir())
+
+    def untouched(self, head):
+        self.assertEqual((self.listening(), self.head(), self.backups()), (self.old.pid, head, []))
+        self.assertNotIn('mig 61', self.base())
+        self.assertEqual(self.containers(), ['db'])
+
+    # --- Обычный ход -----------------------------------------------------------
+
+    def test_check_changes_nothing_and_deploy_does_it_all(self):
+        self.commit(self.tree, NEW)
+        head = self.head()
+        out = self.release('check', 'mc-1', code=0)
+        self.assertIn('Новые миграции: 0061', out)
+        self.assertIn('crm.new_61: нет → 0', out)
+        self.untouched(head)
+        out = self.release('deploy', 'mc-1', code=0)
+        self.assertEqual(self.head(), self.git(self.tree, 'rev-parse', 'HEAD'))
+        self.assertIn('mig 61', self.base())
+        self.assertNotIn(self.listening(), (None, self.old.pid))
+        [copy] = self.backups()
+        self.assertNotIn('mig 61', copy.read_text())
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        self.assertRegex(copy.name, r'^mycrm-backup-\d{4}-\d\d-\d\d-\d{6}-v0060\.dump$')
+        self.assertNotIn('pw@', out)
+        self.assertFalse((self.dir / 'state/release-env').exists())
+        self.assertFalse((self.fake / 'npm').exists())
+        self.assertRegex(out, r'Готово')
+        # Второй раз — нечего делать: CRM уже на этой сборке.
+        pid = self.listening()
+        self.assertIn('перезапуск не нужен', self.release('deploy', code=0))
+        self.assertEqual((self.listening(), len(self.backups())), (pid, 1))
+
+    def test_restart_on_a_main_that_moved_before(self):
+        self.commit(self.repo, NEW)
+        self.release('deploy', code=0)
+        self.assertIn('mig 61', self.base())
+
+    def test_merges_without_a_restart_when_the_server_is_the_same(self):
+        (self.tree / 'web/page').write_text('x')
+        self.commit(self.tree, OLD)
+        self.assertIn('CRM не перезапускалась', self.release('deploy', 'mc-1', code=0))
+        self.assertEqual((self.listening(), self.backups()), (self.old.pid, []))
+        self.assertEqual(self.head(), self.git(self.tree, 'rev-parse', 'HEAD'))
+
+    def test_installs_the_dependencies_of_the_client(self):
+        (self.tree / 'web/package.json').write_text('{"a":1}')
+        self.commit(self.tree, NEW)
+        npm = (self.dir / 'bin/npm').read_text()
+        (self.dir / 'bin/npm').write_text('#!/bin/sh\nexit 1\n')
+        out = self.release('deploy', 'mc-1', code=2)
+        self.assertIn(f'CRM: работает прежний сервер, pid {self.old.pid}', out)
+        self.assertIn(f'main на {self.head()[:7]}', out)
+        # main уже сдвинут, но зависимости всё ещё ждут — и когда сервер новый, и когда выкатывать больше нечего.
+        self.release('deploy', 'mc-1', code=2)
+        (self.dir / 'bin/npm').write_text(npm)
+        self.release('deploy', code=0)
+        self.assertTrue((self.fake / 'npm').exists())
+        (self.fake / 'npm').unlink()
+        (self.dir / 'state/release-npm').touch()
+        self.assertIn('перезапуск не нужен', self.release('deploy', code=0))
+        self.assertTrue((self.fake / 'npm').exists())
+
+    # --- Отказы: ничего не изменено ---------------------------------------------
+
+    def test_refuses_before_any_change(self):
+        self.commit(self.tree, NEW)
+        head = self.head()
+        (self.tree / 'extra').write_text('x')
+        self.assertIn('незакоммиченное', self.release('deploy', 'mc-1', code=1))
+        (self.tree / 'extra').unlink()
+        (self.repo / 'extra').write_text('x')
+        self.assertIn('незакоммиченное', self.release('deploy', 'mc-1', code=1))
+        (self.repo / 'extra').unlink()
+        self.release('deploy', 'no-such', code=1)
+        (self.fake / 'fail-build').touch()
+        self.assertIn('does not compile', self.release('deploy', 'mc-1', code=1))
+        (self.fake / 'fail-build').unlink()
+        (self.fake / 'containers/db').write_text('5999\n')
+        self.assertIn('не контейнер', self.release('deploy', 'mc-1', code=1))
+        (self.fake / 'containers/db').write_text('5432\n')
+        self.untouched(head)
+        self.commit(self.repo, OLD)
+        self.assertIn('не продолжает main', self.release('deploy', 'mc-1', code=1))
+
+    def test_refuses_a_foreign_server_on_the_port(self):
+        self.old.kill()
+        self.old.wait()
+        other = subprocess.Popen([sys.executable, '-m', 'http.server', str(self.port), '--bind', '127.0.0.1'], cwd=self.dir, stderr=subprocess.DEVNULL)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.wait(self.listening)
+        self.assertIn('занимает не CRM', self.release('deploy', code=1))
+        self.assertIsNone(other.poll())
+        other.kill()
+        other.wait()
+        # Та же сборка, но запущена не из дерева CRM.
+        env = {'DATABASE_URL': 'postgres://mycrm:pw@127.0.0.1:5432/crm', 'CRM_BIND': f'127.0.0.1:{self.port}', 'CRM_FAKE_DIR': str(self.fake)}
+        apart = subprocess.Popen([self.repo / 'server/target/debug/mycrm-server'], cwd=self.dir, env=env)
+        self.addCleanup(apart.wait)
+        self.addCleanup(apart.kill)
+        self.wait(self.listening)
+        self.assertIn('занимает не CRM', self.release('deploy', code=1))
+        self.assertIsNone(apart.poll())
+
+    def test_refuses_a_migration_that_fails_or_loses_rows_on_the_copy(self):
+        head = self.head()
+        self.commit(self.tree, [(60, 'add'), (61, 'fail')])
+        self.assertIn('migration 61 failed', self.release('deploy', 'mc-1', code=1))
+        self.untouched(head)
+        self.commit(self.tree, [(60, 'add'), (61, 'lose')])
+        out = self.release('deploy', 'mc-1', code=1)
+        self.assertIn('crm.account: 3 → 1', out)
+        self.untouched(head)
+        self.release('deploy', 'mc-1', '--allow-loss', code=0)
+        self.assertIn('crm.account 1', self.base())
+
+    def test_a_stopped_crm_needs_its_environment(self):
+        self.old.kill()
+        self.old.wait()
+        self.assertIn('DATABASE_URL не задан', self.release('deploy', code=1))
+        self.env['DATABASE_URL'] = 'postgres://mycrm:se/cret@127.0.0.1:5432/crm'
+        self.assertIn('CRM_COOKIE_SECURE', self.release('deploy', code=1))
+        self.env['CRM_COOKIE_SECURE'] = 'false'
+        self.assertNotIn('se', self.release('deploy', code=1).split('DATABASE_URL')[1].splitlines()[0])
+        self.env.update(DATABASE_URL='postgres://mycrm:pw@127.0.0.1:5432/crm', CRM_BIND=f'127.0.0.1:{self.port}')
+        self.assertIn('Готово', self.release('deploy', code=0))
+        self.assertIsNotNone(self.listening())
+
+    def test_two_at_once(self):
+        self.commit(self.tree, NEW)
+        first = self.begin('trial')
+        self.assertIn('уже ведёт другой процесс', self.release('deploy', 'mc-1', code=1))
+        self.finish(first, 'trial', 0)
+
+    # --- Вмешательство другого агента --------------------------------------------
+
+    def test_another_agent_restarts_the_crm_during_the_trial(self):
+        self.commit(self.tree, NEW)
+        head = self.head()
+        ours = self.begin('trial')
+        self.old.kill()
+        self.old.wait()
+        self.old = self.serve()
+        self.assertIn('перезапустил другой процесс', self.finish(ours, 'trial', 1))
+        self.untouched(head)
+
+    def test_another_agent_moves_main_during_the_trial(self):
+        self.commit(self.tree, NEW)
+        ours = self.begin('trial')
+        self.commit(self.repo, OLD)
+        head = self.head()
+        self.assertIn('main тем временем сдвинулся', self.finish(ours, 'trial', 1))
+        self.untouched(head)
+        # Выкатка самого main: слияния, которое отказало бы само, здесь нет.
+        self.commit(self.repo, NEW)
+        (self.fake / 'hang-trial').touch()
+        ours = subprocess.Popen(self.command('deploy'), env=self.env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(ours.kill)
+        self.wait((self.fake / 'hanging').exists)
+        self.commit(self.repo, NEW)
+        self.assertIn('main тем временем сдвинулся', self.finish(ours, 'trial', 1))
+        self.untouched(self.head())
+
+    def test_a_branch_changed_while_it_was_built(self):
+        self.commit(self.tree, NEW)
+        cargo = self.dir / 'bin/cargo'
+        cargo.write_text(cargo.read_text().replace('exec rustc', f'touch {self.tree}/extra; exec rustc'))
+        self.assertIn('во время сборки', self.release('deploy', 'mc-1', code=1))
+
+    def test_a_trial_of_another_release_is_not_touched(self):
+        self.commit(self.tree, NEW)
+        (self.fake / 'containers/theirs').write_text('5000\nmycrm-release-trial=/another/state')
+        (self.fake / 'containers/ours').write_text(f'5001\nmycrm-release-trial={(self.dir / "state").resolve()}')
+        self.release('check', 'mc-1', code=0)
+        self.assertEqual(self.containers(), ['db', 'theirs'])
+
+    def occupy(self):
+        other = subprocess.Popen([sys.executable, '-c', f"""
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(401); self.end_headers()
+    def log_message(self, *a): pass
+http.server.HTTPServer(('127.0.0.1', {self.port}), H).serve_forever()"""])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.wait(lambda: self.listening() == other.pid)
+        return other
+
+    def test_the_port_is_taken_before_the_new_server_starts(self):
+        self.commit(self.tree, NEW)
+        ours = self.begin('counts-live')
+        other = self.occupy()
+        out = self.finish(ours, 'counts-live', 2)
+        self.assertIn(f'занял другой процесс: pid {other.pid}', out)
+        self.assertIn('не из этой выкатки', out)
+        self.assertNotIn('mig 61', self.base())
+
+    def test_the_port_is_taken_while_the_new_server_migrates(self):
+        self.commit(self.tree, NEW)
+        ours = self.begin('bind')
+        other = self.occupy()
+        time.sleep(1)  # чужой 401 уже слышен, а наш сервер порта ещё не занял
+        out = self.finish(ours, 'bind', 2)
+        self.assertNotIn('Готово', out)
+        self.assertIn(f'pid {other.pid}, не из этой выкатки', out)
+
+    def test_a_restart_unseen_by_the_trial_is_still_noticed(self):
+        # pid сменился уже после пробы: подменный npm (идёт после слияния) перезапускает CRM, как это сделал бы другой агент.
+        (self.tree / 'web/package.json').write_text('{"a":1}')
+        self.commit(self.tree, NEW)
+        (self.dir / 'bin/npm').write_text(f'#!/bin/sh\nkill {self.old.pid}; sleep 0.3; cd {self.repo}/server\n'
+                                          f'DATABASE_URL=postgres://mycrm:pw@127.0.0.1:5432/crm CRM_BIND=127.0.0.1:{self.port} setsid ./target/debug/mycrm-server >/dev/null 2>&1 &\nsleep 1\n')
+        out = self.release('deploy', 'mc-1', code=2)
+        self.assertIn('перезапустил другой процесс', out)
+        self.assertIn(f'pid {self.listening()}, не из этой выкатки', out)
+        self.assertEqual(self.backups(), [])
+
+    # --- Сбой и остановка посреди выкатки ------------------------------------------
+
+    def test_a_failed_backup_brings_the_old_build_back(self):
+        self.commit(self.tree, NEW)
+        (self.fake / 'slow-exit').touch()
+        self.old.kill()
+        self.old.wait()
+        self.old = self.serve()
+        (self.fake / 'fail-backup').touch()
+        out = self.release('deploy', 'mc-1', code=2)
+        self.assertEqual(self.backups(), [])
+        self.assertNotIn('mig 61', self.base())
+        [pid] = self.servers()  # прежний вышел, запущен ровно один
+        self.assertEqual(self.listening(), pid)
+        self.assertIn(f'CRM: работает прежняя сборка, pid {pid}', out)
+        self.assertFalse((self.dir / 'state/release-env').exists())
+        # Возвращённый сервер останавливается обычным сигналом: следующая выкатка доводит дело до конца.
+        (self.fake / 'slow-exit').unlink()
+        (self.fake / 'fail-backup').unlink()
+        self.release('deploy', code=0)
+        self.assertIn('mig 61', self.base())
+
+    def test_a_migration_that_fails_only_on_the_live_base_brings_the_old_build_back(self):
+        self.commit(self.tree, [(60, 'add'), (61, 'fail-live')])
+        began = time.monotonic()
+        out = self.release('deploy', 'mc-1', code=2)
+        self.assertLess(time.monotonic() - began, 40, 'умершего сервера ждать незачем')
+        self.assertIn('migration 61 failed', out)
+        self.assertIn('CRM: работает прежняя сборка', out)
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_a_new_server_that_dies_after_the_migration(self):
+        self.commit(self.tree, [(60, 'add'), (61, 'die-once')])
+        out = self.release('deploy', 'mc-1', code=2)
+        self.assertIn(f'CRM: работает новая сборка, pid {self.listening()}; миграции базы — до 0061', out)
+        self.commit(self.tree, [(60, 'add'), (61, 'add'), (62, 'die-live')])
+        out = self.release('deploy', 'mc-1', code=2)
+        self.assertIn('CRM: ОСТАНОВЛЕНА; миграции базы — до 0062', out)
+        self.assertIn(str(self.backups()[1]), out)
+        self.assertIsNone(self.listening())
+
+    def test_rows_lost_only_on_the_live_base(self):
+        self.commit(self.tree, [(60, 'add'), (61, 'lose-live')])
+        out = self.release('deploy', 'mc-1', code=2)
+        self.assertIn('строк стало меньше, чем на пробе: crm.account', out)
+        self.assertIn(f'CRM: работает новая сборка, pid {self.listening()}', out)
+
+    def test_a_failure_after_the_start_says_that_the_new_build_works(self):
+        self.commit(self.tree, NEW)
+        ours = self.begin('bind')
+        (self.fake / 'fail-counts').touch()
+        out = self.finish(ours, 'bind', 2)
+        self.assertIn(f'CRM: работает новая сборка, pid {self.listening()}; миграции базы — до 0061', out)
+
+    def test_a_build_that_fails_after_the_merge(self):
+        self.commit(self.tree, NEW)
+        ours = self.begin('versions')
+        (self.fake / 'fail-build').touch()
+        out = self.finish(ours, 'versions', 2)
+        self.assertIn(f'CRM: работает прежний сервер, pid {self.old.pid}', out)
+        self.assertEqual(self.listening(), self.old.pid)
+
+    def test_interrupted_while_the_live_base_migrates(self):
+        self.commit(self.tree, NEW)
+        # База ещё прежняя — возвращается прежняя сборка.
+        ours = self.begin('migration')
+        ours.send_signal(signal.SIGTERM)
+        out = self.finish_later(ours, 'migration')
+        self.assertIn('CRM: работает прежняя сборка', out)
+        self.assertNotIn('mig 61', self.base())
+        # База уже новая — исправный новый сервер не трогают.
+        (self.fake / 'hang-bind').touch()
+        ours = subprocess.Popen(self.command('deploy'), env=self.env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(ours.kill)
+        self.wait((self.fake / 'hanging').exists)
+        [new] = self.servers()
+        ours.send_signal(signal.SIGTERM)
+        out = self.finish_later(ours, 'bind')
+        self.assertIn(f'CRM: работает новая сборка, pid {new}', out)
+
+    def finish_later(self, p, point):
+        """Скрипт успевает заняться восстановлением раньше, чем сервер идёт дальше."""
+        time.sleep(1.5)
+        return self.finish(p, point, 2)
+
+    def test_an_old_build_that_starts_slowly_is_waited_for(self):
+        self.commit(self.tree, NEW)
+        (self.fake / 'fail-backup').touch()
+        ours = self.begin('bind', '--wait', '1')
+        time.sleep(3)
+        self.assertIn('CRM: работает прежняя сборка', self.finish(ours, 'bind', 2))
+
+    def test_killed_during_the_trial(self):
+        self.commit(self.tree, NEW)
+        head = self.head()
+        for point in ('ready', 'trial', 'versions'):
+            self.interrupt(point, signal.SIGTERM, 1)
+            self.untouched(head)
+        for point in ('trial', 'versions'):
+            self.interrupt(point, signal.SIGKILL, -9)
+            self.wait(lambda: self.servers() == [self.old.pid])  # пробный сервер ушёл вместе со скриптом
+        self.release('deploy', 'mc-1', code=0)
+        self.assertEqual(self.containers(), ['db'])
+
+    def test_killed_after_the_crm_was_stopped(self):
+        self.commit(self.tree, NEW)
+        out = self.interrupt('backup', signal.SIGTERM, 2)
+        self.assertIn('CRM: работает прежняя сборка', out)
+        self.assertIsNotNone(self.listening())
+        self.assertEqual(self.backups(), [])
+        # SIGKILL: CRM стоит, но следующий запуск её поднимет — и тогда, когда сам не дойдёт до конца.
+        self.interrupt('backup', signal.SIGKILL, -9)
+        self.assertIsNone(self.listening())
+        (self.fake / 'fail-trial').touch()
+        self.release('check', code=1)
+        self.assertIsNone(self.listening())
+        self.assertIn('CRM: работает прежняя сборка', self.release('deploy', code=1))
+        (self.fake / 'fail-trial').unlink()
+        self.interrupt('backup', signal.SIGKILL, -9)
+        (self.fake / 'fail-backup').touch()
+        out = self.release('deploy', code=2)
+        self.assertIn('окружение взято у прерванной выкатки', out)
+        self.assertIn('CRM: работает прежняя сборка', out)
+        (self.fake / 'fail-backup').unlink()
+        self.interrupt('backup', signal.SIGKILL, -9)
+        self.release('deploy', code=0)
+        self.assertIn('mig 61', self.base())
+
+    def test_the_reader_of_the_output_leaves(self):
+        self.commit(self.tree, NEW)
+        ours = self.begin('trial')
+        ours.stdout.close()
+        (self.fake / 'hang-trial').unlink()
+        self.assertEqual(ours.wait(90), 0)
+        self.assertIn('mig 61', self.base())
+
+    def test_never_overwrites_a_backup(self):
+        sys.path.insert(0, str(HERE))
+        self.addCleanup(sys.path.remove, str(HERE))
+        import release
+        fixed = release.datetime.datetime(2026, 12, 24, 6, 16, 38)
+        theirs = self.dir / 'home/mycrm-backup-2026-12-24-061638-v0060.dump'
+        theirs.write_text('чужая копия')
+        r = object.__new__(release.Release)
+        r.args = type('A', (), {'backups': self.dir / 'home', 'container': 'db'})
+        r.db = type('D', (), {'user': 'mycrm', 'name': 'crm'})
+        clock = type('C', (), {'datetime': type('T', (), {'now': staticmethod(lambda: fixed)})})
+        real, release.datetime = release.datetime, clock
+        self.addCleanup(setattr, release, 'datetime', real)
+        for name in ('PATH', 'CRM_FAKE_DIR'):  # и здесь docker — только подставной
+            self.addCleanup(os.environ.update, {name: os.environ.get(name, '')})
+            os.environ[name] = self.env[name]
+        with self.assertRaises(FileExistsError):
+            r.make_backup([60])
+        self.assertEqual(theirs.read_text(), 'чужая копия')
+        self.assertEqual(self.backups(), [theirs])
+
+
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+    unittest.main()
