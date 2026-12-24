@@ -1,6 +1,6 @@
 ---
 name: mycrm-ui-smoke
-description: Живая проверка интерфейса mycrm без браузера пользователя — запуск сервера и Vite (или переиспользование уже запущенных), вход, headless-сценарии через cdp.cjs с готовыми помощниками (вход, клик по кнопке/вкладке, ввод в React-поле и select, перетаскивание за ручку в редакторе формы), селекторы карточки записи и таблиц менеджера объектов, временные данные через API, стенд на временной базе с ролями и пользователями (заготовка сценария), проверка ширин грида, уборка после себя. Читать перед любой проверкой карточки записи, редактора формы, менеджера объектов или списков mycrm «глазами», после того как тесты зелёные.
+description: Живая проверка интерфейса mycrm без браузера пользователя — запуск сервера и Vite (или переиспользование уже запущенных), вход, headless-сценарии через cdp.cjs с готовыми помощниками (вход, клик по кнопке/вкладке, ввод в React-поле и select, перетаскивание за ручку в редакторе формы), селекторы по страницам (`pages.md`), временные данные через API, стенд на временной базе с ролями и пользователями (заготовка сценария), проверка ширин грида, уборка после себя. Читать перед любой проверкой карточки записи, редактора формы, менеджера объектов или списков mycrm «глазами», после того как тесты зелёные.
 ---
 
 # Смоук интерфейса mycrm
@@ -70,40 +70,10 @@ description: Живая проверка интерфейса mycrm без бр�
   `AbortError` (необработанный отказ обёртки, не приложения).
   Клавиатура — `b.key('ArrowRight'|'Home'|'End'|'Tab', {alt})` по сфокусированному элементу (`el.focus()` через eval).
 - Свою тестовую запись убрать: одиночный `DELETE /api/records/<object>/<id>` → 204 (в корзину) проходит; массовое — нет.
+- Селекторы страниц — `pages.md` рядом: редактор формы и домашней страницы, поле и поле-формула, условия, история, поиск, роли,
+  права, Sharing, лента, отчёты и дашборды, представления, корзина, импорт. Нужный пункт — `grep -n "^- \|^## " pages.md`.
 - Селекторы: поле ввода карточки `#field-<api-имя>`; полоса вкладок `.tab-strip button` (`aria-selected`);
   метка ошибки на вкладке — в тексте кнопки («Details! 1 error»); баннер ошибки `.error-banner`.
-- Редактор формы (`/setup/<object>/form`): ручка `.drag-handle` внутри `[data-drag-field]`, `.layout-block-bar`,
-  `.layout-tabs > .layout-tab`, `.layout-palette-list li`; цели и их атрибуты — `docs/layout-drag.md`. Во время жеста
-  есть `.drag-ghost` и `.drop-line` (над палитрой линии нет — подсветка `.palette-target`). Сохранение — кнопка Save.
-- Поле (MC-25): список — `/setup/<object>` (подпись — ссылка), мастер — `/setup/<object>/new-field`, страница —
-  `/setup/<object>/fields/<поле>`. Свойства — `#field-label`, `#field-name`, `#field-length`, `#field-required`,
-  `#field-history` (`[data-track-history]`), `#field-searchable`, `#field-external-id`; тип в мастере —
-  `input[name=field-type][value=<тип>]`, значения — `#field-values`, права — `input[aria-label="<Роль>: Read and edit"]`,
-  форма — `#field-on-form`; кнопки — «Next», «Back», «Create field», «Save properties», «Save values», «Save access».
-- Редактор условий (правило, связанный список, история, видимость; MC-27): строки `.condition-row[role=group]`, номер —
-  `.condition-number`, связка — `h.selectValue('[aria-label="How the conditions combine"]', 'custom')` (вариант есть
-  от двух строк), выражение — `.condition-logic`, ошибка — `.conditions .warning`, кнопки —
-  `[aria-label="Move condition 1 down"]`, `[aria-label="Remove condition 1"]`; видимость в редакторе формы открывает
-  `[aria-label^="Visibility of"]`.
-- Карточка History: `[data-history]`, строки `tr[data-history-event=created|changed|deleted|restored]`, кнопка «Show
-  more»; на стандартной форме она на вкладке Related (`h.tab(/Related/)`). В редакторе формы — опция `History` в
-  `select[aria-label^="Add a related list"]`, удаление — кнопка `aria-label="Remove related list History"`.
-- Глобальный поиск (шапка `header.topbar`, прокручивается `.content-body`): `input[type=search][aria-label="Search
-  records"]`; вводить настоящими клавишами `b.type(...)` после `b.click(...)`, ответ ~250 мс задержки + запрос —
-  ждать ~900 мс; список `.global-search-popup`, строки `[role=option]`, выбранная — `aria-activedescendant` поля.
-  Прокрутку выбора проверять на низком окне (высота 450): иначе все строки влезают и `scrollTop` всегда 0.
-- Карточка роли (`/o/role/<id>`, MC-14): блок `.role-permissions`; раскрывашка полей объекта — кнопка с
-  `aria-label` «`<Объект> fields: N of M open`»; флажки — `input[aria-label="Account › Phone: Read"]` (и `: Edit`),
-  «все» — `input[aria-label="Account: Read for all fields"]`; сохранение — кнопка «Save permissions» (не «Save»);
-  проверка — `GET /api/roles/<id>/permissions` → `fields.<объект>[{name, access}]`. Роль и пользователь — обычные
-  записи (`POST /api/records/role`, `/records/app_user` с `role_id`), пароль — `PUT /api/users/<id>/password`.
-- Панели ролей (MC-16, только администратору, в режиме просмотра): на карточке пользователя — `.user-roles`
-  (строка «Main role», поиск `input[aria-label="Role to add"]`), на карточке роли — `.role-users`
-  (`input[aria-label="User to add"]`); строки — `<панель> tbody tr`, кнопки «Add» и
-  `button[aria-label="Remove <название>"]`. Выбор в поиске: `b.click(input)`, `b.type('Edi')`, ждать ~1100 мс,
-  `b.key('Enter')`, затем кнопка. После Add фокус — на Remove новой строки, список поиска закрыт.
-- Обзор прав (MC-19): `.user-rights` на карточке пользователя, строки — объекты, ячейки — названия ролей;
-  поля — кнопка `aria-label="<Объект> fields"`. Пользователи роли — по 50, кнопка «Show more» в `.role-users`.
 - Кнопка, после которой фокус переходит на другую кнопку (Add → Remove новой строки, Remove → Remove
   соседней), обязана пройти пробу удержанной клавишей: сфокусировать кнопку (`el.focus()`), `h.holdKey('Enter')`,
   сверить перечень через API. На MC-16 удержанный Enter на Add добавлял строку и снимал весь перечень —
@@ -113,46 +83,10 @@ description: Живая проверка интерфейса mycrm без бр�
 - Поле-ссылка формы с выбранным значением — не `input`, а `.lookup-chip` с кнопкой `aria-label="Clear"`;
   `#field-<имя>` появляется только после очистки: `document.querySelector('#field-<имя>-label')
   .parentElement.querySelector('button[aria-label=Clear]').click()`, затем ввод и Enter.
-- Лента активностей (MC-42): `/o/<объект>/<id>?tab=activity`, вся — `/o/<объект>/<id>/timeline`; блок `[data-timeline]`, строки
-  `.timeline-row`, название `.timeline-name`, меню `[aria-label="Actions for <название>"]`, флажок «Complete <название>»,
-  фильтр `.timeline-gear`, кнопки «New Task», «New Event», «Log a Call». Чужая задача без права правки — без меню и флажка.
-- Отчёты (MC-43): `/reports/new` — `#report-label`, `#report-object`, `#report-chart`, `#report-function`, `#report-measure`,
-  `#report-group`, `#report-split`; через API — `POST /reports` `{label, shared, definition:{object, chart, measure:{function, field?},
-  group?:{field, by?}, split?, order?}}`. Дашборд (MC-44): `/dashboards/new` — `#dashboard-label`, `#dashboard-add` (значение опции —
-  Id отчёта), `[aria-label="Goal of <отчёт>"]`, `[aria-label="Width of <отчёт>"]`; плитка — `.dashboard > .card[aria-label="<отчёт>"]`,
-  вопрос об уходе — `.leave-question`. Щелчок по графику — `Input.dispatchMouseEvent` по координатам внутри `svg`.
-  Суммы проверять на своём поле (`POST /objects/opportunity/fields`): `opportunity.amount` вычисляемое, записать его нельзя.
 - Тёмная тема: `b.send('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme', value:'dark'}]})`.
-- Панель Sharing карточки (MC-15): кнопка «Sharing» в `.actions` (есть при `_access.share`), панель
-  `.record-sharing`; строки получателей — `.record-sharing tbody tr`, уровень — `select[aria-label="Access for <Имя>"]`
-  (`h.selectValue(…, 'edit')`), снятие — `button[aria-label="Remove <Имя>"]`; добавление —
-  `b.click('input[aria-label="User to share with"]')`, `b.type('Rita')`, ждать ~1100 мс, `b.key('Enter')`, `h.btn('Share')`.
-  Получатель-роль (MC-18): вид — `h.selectValue('select[aria-label="Share with"]', 'role')`, поиск —
-  `input[aria-label="Role to share with"]`, метки строк роли — «Remove <Название> (role)» / «Access for <Название>
-  (role)»; уровень строки добавления — `select[aria-label="Access for the new user"]` (или `… role`).
-  Обзор для администратора: `.user-shares` на карточке пользователя (под `.user-roles`), `.object-shares` в
-  `/setup/<object>`; кнопка «Show more», счётчик и подсказки — `p.hint`; API — `GET /api/users/<id>/shares`,
-  `GET /api/objects/<object>/shares`. Готовый сценарий — `scripts/mc18-sharing.cjs` (панель, роли, обзоры).
-  Проверка — `GET /api/records/<object>/<id>/shares`. Объект закрыть: `PUT /api/objects/<object>/sharing {sharing:'private'}`;
-  руководитель — `manager_id` у пользователя. Новая роль не видит настраиваемых полей (MC-14) — для проверки
-  доступа к записям хватает Name и владельца.
 - «Другой администратор, пока карточка открыта» (MC-17) — без второй сессии: `h.ok(...)` из той же страницы
   меняет данные на сервере, а открытая карточка остаётся со старым снимком. Тело запроса страницы — обёртка
   `window.fetch`, собирающая `o.body` у `PUT …/permissions` (ставить после каждого `goto`).
-- Представления списка (MC-17): `POST /api/objects/<o>/views` `{label, shared, filter:{conditions:[…]}, sort,
-  columns}`; страница — `/o/<o>?view=<id>`, выбор — `select[aria-label="List view"]`; подсказка администратору —
-  `p.hint.warning` под панелью; строки грида — `[role=row][data-id]`. Чтобы у роли сработал отказ «не читает
-  связанный объект», а не «условие скрыто», ей надо открыть само поле-ссылку (`fields: {contact: {account_id:
-  'read'}}`): у новой роли настраиваемые поля скрыты, и получится `view_unavailable`.
-- Корзина (`/recycle-bin`): флажок строки — `[role=row][data-id="<id>"] input[type=checkbox]`, кнопка «Delete
-  permanently», подтверждение — `[role=alertdialog] button.danger`, итог — `p.notice`. Окончательное удаление
-  через API — `DELETE /api/records/<o>/<id>?permanent=true`. Роль без права Delete на объект получает 403 на
-  любой id; 404 «как у несуществующей» — у роли с правом Delete, но без доступа к самой записи.
-- Мастер импорта (`/o/<o>/import`): файл — `DOM.getDocument` → `DOM.querySelector` (`input[type=file]`) →
-  `DOM.setFileInputFiles {nodeId, files:[путь]}`; режимы — `fieldset.choices input[type=radio]` (второй —
-  «Create and update»), ключ — `.match-by select` (значение — API-имя поля, пусто — Id), подсказка —
-  `.match-by .hint`; сопоставление — `select[aria-label="Field for column <заголовок>"]`; запуск — кнопка
-  «Import»; ключ-поле — `PATCH /api/objects/<o>/fields/<f>` `{external_id: true}`.
 - Вторая сессия (администратор меняет что-то, пока у пользователя открыта страница): `curl` из сценария через
   `execSync` со своим cookie-файлом (`-c jar` на `POST :8081/api/auth/login`, тело — из файла), страница не трогается.
   Смена пользователя в одной вкладке — `POST /api/auth/logout`, затем `h.login`.
@@ -208,11 +142,3 @@ description: Живая проверка интерфейса mycrm без бр�
 - Регулярное выражение внутри `b.eval(\`…\`)`: обратную косую удваивать (`/\\s+/g`), иначе в страницу уйдёт `/s+/`.
 - Колонки грида виртуализованы по горизонтали: после правки ячейки справа грид уезжает вбок, и `Name` пропадает из
   DOM — перед кликом по заголовку `document.querySelector('.dg-virtualScroller').scrollLeft = 0`.
-
-## Поле-формула (MC-26)
-
-Мастер — тип `input[name=field-type][value=formula]`; текст — `#field-formula`, итог проверки (через ~600 мс после
-правки) — `#field-formula-status`, предупреждение о скрытых полях — `[data-reveals]`, вставка поля —
-`h.selectValue('#formula-insert', 'industry')` и `h.btn('Insert field')`. `b.type` теряет `(`, `"` и `&` (их коды — клавиши стрелок и PageDown):
-формулы вводить через `b.send('Input.insertText', { text })`. Выражение для ожидания приводить к логическому
-(`!!(…)`): узел DOM через CDP не передать.
