@@ -208,7 +208,7 @@ function PlanView({ plan, onChanged, onGone }: { plan: ActionPlan; onChanged: (t
       </div>
       <ErrorBanner error={error} />
       {stopping && (
-        <div className="plan-stop" role="group" aria-label={`Stop ${plan.label}?`}>
+        <div className="plan-stop form-actions" role="group" aria-label={`Stop ${plan.label}?`}>
           <span>Stop the plan? It will create no more tasks.</span>
           {open && (
             <label>

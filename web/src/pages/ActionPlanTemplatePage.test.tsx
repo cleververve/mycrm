@@ -144,7 +144,16 @@ describe('action plan templates', () => {
     click('Preview dates');
     await card(1).findByText(new RegExp(planDay('2027-02-04')));
     card(2).getByText(/When the tasks before it are done/);
-    choose(card(1).getByLabelText('Every how many months'), '2');
+    // Стёртое число дописывают, а не получают вместо него единицу.
+    const every = card(1).getByLabelText('Every how many months') as HTMLInputElement;
+    choose(every, '');
+    expect(every.value).toBe('');
+    card(1).getByText('Every month on the first Thursday');
+    choose(every, '99');
+    fireEvent.blur(every);
+    expect(every.value).toBe('1');
+    choose(every, '2');
+    card(1).getByText('Every 2 months on the first Thursday');
     expect(screen.queryByText(/When the tasks before it are done/)).toBeNull();
   });
 

@@ -4,6 +4,7 @@ import { Link, useBlocker, useNavigate, useParams } from 'react-router-dom';
 import { api, ApiError, type FieldMeta, type ObjectDescribe, type PlanAssignee, type PlanDates, type PlanTask, type PlanTemplate, type PlanTemplateInput } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
+import { NumberInput } from '../components/NumberInput';
 import { RepeatEditor } from '../components/RepeatEditor';
 import { useAsync, useUnloadWarning } from '../hooks';
 import {
@@ -404,15 +405,7 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
       <div className="fields">
         <div className="field">
           <label htmlFor={`${id}-days`}>Days</label>
-          <input
-            id={`${id}-days`}
-            type="number"
-            min={0}
-            max={3650}
-            value={task.days}
-            aria-invalid={invalid === 'days'}
-            onChange={(e) => onChange({ ...task, days: Math.min(3650, Math.max(0, Math.trunc(Number(e.target.value)) || 0)) })}
-          />
+          <NumberInput id={`${id}-days`} min={0} max={3650} value={task.days} invalid={invalid === 'days'} onChange={(days) => onChange({ ...task, days })} />
         </div>
         <div className="field">
           <label htmlFor={`${id}-from`}>Counted from</label>

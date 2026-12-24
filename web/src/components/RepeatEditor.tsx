@@ -1,5 +1,6 @@
 import type { PlanRepeat } from '../api';
 import { NTH, REPEAT_KINDS, WEEKDAYS, describeRepeat, repeatKind, withRepeatKind, type RepeatKind } from '../lib/actionPlans';
+import { NumberInput } from './NumberInput';
 
 const UNIT = { day: 'days', completion: 'days', week: 'weeks', month: 'months' };
 const MAX_EVERY = { day: 365, completion: 365, week: 52, month: 60 };
@@ -13,8 +14,6 @@ interface Props {
 
 /** Когда задача повторяется: «каждый первый четверг», «через 30 дней после выполнения». */
 export function RepeatEditor({ id, value, invalid, onChange }: Props) {
-  /** Пустое поле остаётся прежним числом: сервер без него повторение не примет. */
-  const number = (text: string, max: number) => Math.min(max, Math.max(1, Math.trunc(Number(text)) || 1));
   const place = (text: string) => (text === 'last' ? 'last' : Number(text));
   const weekdayOptions = WEEKDAYS.map((label, i) => (
     <option key={label} value={i + 1}>
@@ -98,27 +97,20 @@ export function RepeatEditor({ id, value, invalid, onChange }: Props) {
           )}
           <div className="field">
             <label htmlFor={`${id}-every`}>{value.unit === 'completion' ? 'Days after it is done' : `Every how many ${UNIT[value.unit]}`}</label>
-            <input
-              id={`${id}-every`}
-              type="number"
-              min={1}
-              max={MAX_EVERY[value.unit]}
-              value={value.every}
-              onChange={(e) => onChange({ ...value, every: number(e.target.value, MAX_EVERY[value.unit]) })}
-            />
+            <NumberInput id={`${id}-every`} min={1} max={MAX_EVERY[value.unit]} value={value.every} onChange={(every) => onChange({ ...value, every })} />
           </div>
           <div className="field">
             <label htmlFor={`${id}-count`}>How many times</label>
-            <input
+            <NumberInput
               id={`${id}-count`}
-              type="number"
               min={1}
               max={500}
-              placeholder="Until the plan is stopped"
-              value={value.count ?? ''}
-              onChange={(e) => {
+              placeholder="No limit"
+              value={value.count ?? null}
+              onChange={(count) => onChange({ ...value, count })}
+              onClear={() => {
                 const { count: _, ...rest } = value;
-                onChange(e.target.value === '' ? rest : { ...rest, count: number(e.target.value, 500) });
+                onChange(rest);
               }}
             />
           </div>

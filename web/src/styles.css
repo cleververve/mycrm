@@ -394,6 +394,7 @@ code {
 
 table.plain button.link,
 .setup-grid button.link,
+.plan-head button.link,
 .hint button.link {
   padding: 0;
   border: 0;
@@ -550,7 +551,7 @@ table.plain .check {
   margin: 6px 0 0;
 }
 
-:is(.field, table.plain) :is(input[type='text'], input[type='password'], input[type='date'], input[type='datetime-local'], input:not([type]), select, textarea),
+:is(.field, table.plain) :is(input[type='text'], input[type='number'], input[type='password'], input[type='date'], input[type='datetime-local'], input:not([type]), select, textarea),
 .search {
   width: 100%;
   padding: 6px 9px;
@@ -3033,6 +3034,16 @@ fieldset.events > label {
 
 .plan-pair label {
   flex-basis: 100%;
+}
+
+/* Выбор предшественника — в списке меток, а не в поле. */
+[aria-label^='Task '] .watched select {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
 }
 
 .plan-pair select {
