@@ -6477,7 +6477,7 @@ async fn fields_used_by_validation_rules_are_kept(db: PgPool) {
     // Объект уходит вместе со своими правилами.
     let (status, _) = u.call("root", "DELETE", "objects/gizmo", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.validation_rule WHERE object_rel NOT IN ('crm.quote'::regclass, 'crm.quote_line'::regclass)")
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.validation_rule WHERE object_rel NOT IN ('crm.quote'::regclass, 'crm.quote_line'::regclass, 'crm.quote_group'::regclass)")
         .fetch_one(&db)
         .await
         .unwrap();
