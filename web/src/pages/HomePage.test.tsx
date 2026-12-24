@@ -84,6 +84,7 @@ function open(path: string) {
       { path: '/', element: <HomePage /> },
       { path: '/home/setup', element: <HomeSetup /> },
       { path: '/o/:object', element: <p>The list</p> },
+      { path: '/reports', element: <p>The reports</p> },
     ],
     { initialEntries: [path] },
   );
@@ -180,16 +181,18 @@ describe('HomePage', () => {
     await screen.findByText('The list');
     expect(router.state.location.pathname).toBe('/o/invoice');
     cleanup();
-    // В приложении — первая его вкладка с записями, а нет таких — любой открытый объект.
+    // В приложении — первая его вкладка с записями, а нет таких — просто первая.
     objects.list = [...OBJECTS, { name: 'lead', label: 'Lead' }];
     objects.menu = [{ path: '/' }, { path: '/reports' }, { path: '/o/lead' }, { path: '/o/invoice' }];
     expect(open('/').state.location.pathname).toBe('/');
     await screen.findByText('The list');
     cleanup();
+    objects.app = { id: 'A1', label: 'Analytics' };
     objects.menu = [{ path: '/' }, { path: '/reports' }];
     const other = open('/');
-    await screen.findByText('The list');
-    expect(other.state.location.pathname).toBe('/o/invoice');
+    await screen.findByText('The reports');
+    expect(other.state.location.pathname).toBe('/reports');
+    objects.app = null;
     cleanup();
     objects.list = [OBJECTS[0]!];
     open('/');
@@ -354,9 +357,16 @@ describe('HomeSetup', () => {
   });
 
   it('sets up the page of an app apart from the common one', async () => {
-    mocks.app.mockResolvedValue({ id: 'A1', label: 'Sales' });
+    mocks.app.mockResolvedValue({ id: 'A1', label: 'Sales', tabs: [] });
     open('/home/setup?app=A1');
     await screen.findByRole('heading', { name: 'Home page of Sales' });
+    expect(screen.getByText(/Nobody will see this page/)).toBeTruthy();
+    cleanup();
+    mocks.homeSetup.mockClear();
+    mocks.app.mockResolvedValue({ id: 'A1', label: 'Sales', tabs: [{ type: 'page', name: 'home' }] });
+    open('/home/setup?app=A1');
+    await screen.findByRole('heading', { name: 'Home page of Sales' });
+    expect(screen.queryByText(/Nobody will see this page/)).toBeNull();
     expect(screen.getByText(/it shows the common one/)).toBeTruthy();
     expect(mocks.homeSetup.mock.calls[0]![0]).toBe('A1');
     click('Add Stages to the page');

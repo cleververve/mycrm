@@ -52,6 +52,10 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
   const field = error instanceof ApiError ? error.field : null;
   useUnloadWarning(changed);
   const blocker = useBlocker(() => changed && !leaving.current);
+  // Сохранили, не ответив на вопрос об уходе: терять больше нечего.
+  useEffect(() => {
+    if (!changed && blocker.state === 'blocked') blocker.reset();
+  }, [changed, blocker]);
 
   const patch = (change: Partial<Draft>) => {
     setStatus('');
@@ -117,7 +121,7 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
           <h1>{saved?.label ?? 'New app'}</h1>
         </div>
         <div className="actions">
-          {saved && (
+          {saved?.tabs.some((tab) => tab.type === 'page' && tab.name === 'home') && (
             <Link className="button" to={homeSetupPath(saved.id)}>
               Home page
             </Link>
@@ -131,7 +135,7 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
       <p className="hint" role="status">
         {status}
       </p>
-      {blocker.state === 'blocked' && changed && (
+      {blocker.state === 'blocked' && (
         <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
           <span>The app has unsaved changes.</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
@@ -236,7 +240,7 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
                 ))}
               </optgroup>
             </select>
-            <div className="hint">Switching to the app opens its first tab.</div>
+            <div className="hint">Switching to the app opens its first tab. For a home page of its own, add the tab Home and save.</div>
           </div>
         </section>
       </fieldset>

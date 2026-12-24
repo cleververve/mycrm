@@ -55,7 +55,9 @@ function Home() {
   if (!data) return <p className="empty">Loading…</p>;
   if (me?.is_admin) return <NoHome />;
   const mine = objects.filter((o) => !isAdminObject(o.name)).map((o) => `/o/${o.name}`);
-  const first = menu.find((item) => mine.includes(item.path))?.path ?? mine[0];
+  // В приложении без записей — другая его вкладка: в чужой список из него не уводим.
+  const other = app ? menu.find((item) => item.path !== HOME_PATH) : undefined;
+  const first = (menu.find((item) => mine.includes(item.path)) ?? other)?.path ?? mine[0];
   if (first) return <Navigate to={first} replace />;
   return (
     <p className="empty">

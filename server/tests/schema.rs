@@ -531,12 +531,16 @@ async fn migration_0076_keeps_what_was_sold_before(db: PgPool) {
     assert_eq!(rights, [(true, false, false, false); 2]);
 }
 
-/// 0078 на базе с домашней страницей: она становится общей, вторая общая невозможна.
+/// 0078 на базе с домашней страницей: она становится общей, вторая общая невозможна. Свои объекты остаются в меню.
 #[sqlx::test(migrations = false)]
 async fn migration_0078_keeps_the_home_page(db: PgPool) {
     migrate(&db, 1..=77).await;
     run(&db, r#"INSERT INTO crm.home_page (page, last_modified_by_id) SELECT '{"template": "one_column", "regions": {}}', crm.system_user_id()"#).await;
+    run(&db, "UPDATE crm.object_type SET is_custom = true WHERE rel = 'crm.payment'::regclass").await;
     migrate(&db, 78..=78).await;
+    let with_payments: Vec<String> =
+        sqlx::query_scalar("SELECT label FROM crm.app WHERE tabs @> '[{\"type\": \"object\", \"name\": \"payment\"}]' ORDER BY position").fetch_all(&db).await.unwrap();
+    assert_eq!(with_payments, ["Sales", "Revenue"]);
     let common: Vec<bool> = sqlx::query_scalar("SELECT app_id IS NULL AND page ->> 'template' = 'one_column' FROM crm.home_page").fetch_all(&db).await.unwrap();
     assert_eq!(common, [true]);
     let second = sqlx::query("INSERT INTO crm.home_page (page) SELECT page FROM crm.home_page").execute(&db).await.unwrap_err();

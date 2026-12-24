@@ -44,3 +44,9 @@ SELECT a.label, a.position, a.audience,
                                         '/price_rules', '/price_procedures', '/config_rules']),
     ('Setup', 5, 'admins', ARRAY['app_user', 'role', 'user_group', '/object_manager', '/apps', '/sales_plans', '/quote_templates', '/billing_settings'])
   ) AS a (label, position, audience, tabs);
+
+-- Свои объекты до приложений были в меню у всех: пусть там и останутся.
+UPDATE crm.app a
+   SET tabs = a.tabs || (SELECT coalesce(jsonb_agg(jsonb_build_object('type', 'object', 'name', c.relname) ORDER BY t.label), '[]')
+                           FROM (SELECT * FROM crm.object_type WHERE is_custom ORDER BY label LIMIT 25) t JOIN pg_class c ON c.oid = t.rel)
+ WHERE a.label = 'Sales';

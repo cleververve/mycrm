@@ -1,7 +1,8 @@
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { api, ApiError, setUnauthorizedHandler, type AppInfo, type CurrentUser, type ObjectInfo } from './api';
+import { AppSwitch } from './components/AppSwitch';
 import { ErrorBanner } from './components/ErrorBanner';
 import { GlobalSearch } from './components/GlobalSearch';
 import { useAsync } from './hooks';
@@ -76,12 +77,28 @@ export function App() {
 }
 
 function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }) {
-  const { data, error, loading, reload } = useAsync(async (signal) => {
+  const { data: fresh, error, loading, reload } = useAsync(async (signal) => {
     const [objects, apps] = await Promise.all([api.listObjects(signal), api.apps(signal)]);
     return { objects, apps };
   }, []);
+  // Не удалось перечитать — меню и открытая страница остаются как были.
+  const last = useRef(fresh);
+  if (fresh) last.current = fresh;
+  const data = fresh ?? last.current;
   const objects = data?.objects ?? [];
+  const { pathname, state, key } = useLocation();
   const [chosen, setChosen] = useState(() => rememberedApp(me.id));
+  // Приложение меняется вместе с переходом на его первую вкладку: страница с несохранённым может перехода и не отпустить.
+  // Во время отрисовки, а не эффектом: иначе новая страница успела бы увидеть прежнее меню.
+  const [seen, setSeen] = useState<string | null>(null);
+  const asked: unknown = (state as { app?: unknown } | null)?.app;
+  if (key !== seen) {
+    setSeen(key);
+    if (typeof asked === 'string') setChosen(asked);
+  }
+  useEffect(() => {
+    if (typeof asked === 'string') rememberApp(me.id, asked);
+  }, [asked, key, me.id]);
   // Приложение, в котором пользователю нечего открыть, ему не предлагается.
   const apps = (data?.apps ?? []).map((app) => ({ app, menu: appMenu(app, objects, me) })).filter(({ menu }) => menu.length > 0);
   const full = fullMenu(objects, me);
@@ -92,7 +109,6 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
   const navigate = useNavigate();
   // Счётчик свежий на каждой странице и после возвращения в окно. По таймеру не спрашивается:
   // забытая вкладка держала бы сеанс открытым.
-  const { pathname } = useLocation();
   const { data: waiting, reload: recount } = useAsync((signal) => api.approvalCount(signal), [pathname]);
   useEffect(() => {
     window.addEventListener('focus', recount);
@@ -100,9 +116,7 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
   }, [recount]);
 
   const openApp = (id: string) => {
-    rememberApp(me.id, id);
-    setChosen(id);
-    navigate((apps.find(({ app }) => app.id === id)?.menu ?? full)[0]?.path ?? HOME_PATH);
+    navigate((apps.find(({ app }) => app.id === id)?.menu ?? full)[0]?.path ?? HOME_PATH, { state: { app: id } });
   };
 
   const signOut = async () => {
@@ -124,14 +138,7 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
         <nav className="sidebar" aria-label="Objects">
           <div className="brand">mycrm</div>
           {apps.length > 0 && (
-            <select className="app-switch" aria-label="App" value={current?.app.id ?? ALL_ITEMS} onChange={(e) => openApp(e.target.value)}>
-              {apps.map(({ app }) => (
-                <option key={app.id} value={app.id}>
-                  {app.label}
-                </option>
-              ))}
-              <option value={ALL_ITEMS}>All items</option>
-            </select>
+            <AppSwitch apps={apps.map(({ app }) => app)} current={current?.app.id ?? ALL_ITEMS} onOpen={openApp} />
           )}
           <ul>
             {data &&
@@ -170,7 +177,15 @@ function Shell({ me, onSignedOut }: { me: CurrentUser; onSignedOut: () => void }
           </header>
           <div className="content-body">
             <ApprovalsChanged.Provider value={recount}>
-              {loading && !data ? <p className="empty">Loading…</p> : error ? <ErrorBanner error={error} /> : <Outlet />}
+              {error && (
+                <>
+                  <ErrorBanner error={error} />
+                  <button type="button" className="button" disabled={loading} onClick={reload}>
+                    Try again
+                  </button>
+                </>
+              )}
+              {data ? <Outlet /> : !error && <p className="empty">Loading…</p>}
             </ApprovalsChanged.Provider>
           </div>
         </main>

@@ -44,7 +44,13 @@ const open = (path = '/') => {
   return router;
 };
 const menu = () => within(within(screen.getByRole('navigation')).getByRole('list')).queryAllByRole('link').map((a) => a.textContent);
-const switcher = () => screen.getByLabelText<HTMLSelectElement>('App');
+const switcher = () => screen.getByRole('button', { name: /^App: / });
+const inApp = () => switcher().textContent!.replace('▾', '');
+const offered = () => screen.getAllByRole('menuitemradio').map((item) => item.textContent);
+const openApp = (label: string) => {
+  fireEvent.click(switcher());
+  fireEvent.click(screen.getByRole('menuitemradio', { name: label }));
+};
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
 const change = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 
@@ -68,12 +74,19 @@ describe('the menu', () => {
     await screen.findByText('A page');
     // Запись другого приложения открывается, а меню остаётся.
     expect(menu()).toEqual(['Home', 'Lead', 'Account', 'Reports']);
-    expect([...switcher().options].map((o) => o.text)).toEqual(['Sales', 'Catalog', 'All items']);
+    fireEvent.click(switcher());
+    expect(offered()).toEqual(['Sales', 'Catalog', 'All items']);
+    // Стрелки только переводят фокус.
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' });
+    expect(document.activeElement!.textContent).toBe('All items');
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(document.activeElement).toBe(switcher());
+    expect(inApp()).toBe('Sales');
     expect(screen.getByRole('link', { name: 'My Approvals2' })).toBeTruthy();
-    change('App', 'A2');
+    openApp('Catalog');
     await waitFor(() => expect(router.state.location.pathname).toBe('/o/product'));
     expect(menu()).toEqual(['Product']);
-    change('App', 'all');
+    openApp('All items');
     await waitFor(() => expect(router.state.location.pathname).toBe('/'));
     expect(menu()).toEqual(['Home', 'Account', 'Lead', 'Product', 'Dashboards', 'Reports']);
   });
@@ -81,28 +94,29 @@ describe('the menu', () => {
   it('remembers the app for the user, and starts with the first one when it is gone', async () => {
     open();
     await screen.findByText('A page');
-    change('App', 'A2');
+    openApp('Catalog');
+    await waitFor(() => expect(inApp()).toBe('Catalog'));
     cleanup();
     open();
     await screen.findByText('A page');
-    expect(switcher().value).toBe('A2');
+    expect(inApp()).toBe('Catalog');
     cleanup();
     // Новая вкладка браузера начинает с последнего выбранного где угодно, а эта держится своего.
     localStorage.setItem('mycrm.app.U1', 'A1');
     open();
     await screen.findByText('A page');
-    expect(switcher().value).toBe('A2');
+    expect(inApp()).toBe('Catalog');
     cleanup();
     mocks.apps.mockResolvedValue([SALES]);
     open();
     await screen.findByText('A page');
-    expect(switcher().value).toBe('A1');
+    expect(inApp()).toBe('Sales');
     cleanup();
     mocks.apps.mockResolvedValue([SALES, CATALOG]);
     mocks.me.mockResolvedValue(me({ id: 'U2' }));
     open();
     await screen.findByText('A page');
-    expect(switcher().value).toBe('A1');
+    expect(inApp()).toBe('Sales');
   });
 
   it('is full when there are no apps, with the pages of an administrator', async () => {
@@ -110,7 +124,7 @@ describe('the menu', () => {
     mocks.me.mockResolvedValue(me({ is_admin: true, manages_pricing: true }));
     open();
     await screen.findByText('A page');
-    expect(screen.queryByLabelText('App')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^App: / })).toBeNull();
     expect(menu()).toEqual(['Home', 'Account', 'Lead', 'Product', 'Role', 'Dashboards', 'Reports', 'Price Rules', 'Price Procedures',
       'Configuration Rules', 'Document Templates', 'Billing Settings', 'Sales Plans', 'Object Manager', 'Apps']);
   });
@@ -135,7 +149,8 @@ describe('Apps', () => {
     await screen.findByText('Sales is now number 2 of 3');
     expect(mocks.orderApps).toHaveBeenCalledWith(['A2', 'A1', 'A3']);
     // Переключатель перечитан.
-    await waitFor(() => expect(switcher().options[0]!.text).toBe('Catalog'));
+    fireEvent.click(switcher());
+    await waitFor(() => expect(offered()[0]).toBe('Catalog'));
   });
 
   it('makes an app of chosen tabs for chosen roles', async () => {
@@ -183,5 +198,45 @@ describe('Apps', () => {
     click('Delete');
     await waitFor(() => expect(router.state.location.pathname).toBe('/apps'));
     expect(mocks.deleteApp).toHaveBeenCalledWith('A1');
+  });
+
+  it('stays in its app with unsaved changes, and asks about leaving once', async () => {
+    mocks.app.mockResolvedValue(setup(SALES));
+    const router = open('/apps/A1');
+    await screen.findByRole('heading', { name: 'Sales' });
+    change('Name', 'Selling');
+    openApp('Catalog');
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Stay' }));
+    expect(inApp()).toBe('Sales');
+    expect(localStorage.length + sessionStorage.length).toBe(0);
+    // Сохранили вместо ответа: вопрос больше не вернётся.
+    openApp('Catalog');
+    await screen.findByRole('alertdialog');
+    mocks.replaceApp.mockResolvedValue(setup({ ...SALES, label: 'Selling' }));
+    click('Save');
+    await screen.findByText('The app is saved.');
+    change('Name', 'Selling!');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    openApp('Catalog');
+    fireEvent.click(await screen.findByRole('button', { name: 'Discard them' }));
+    await waitFor(() => expect(router.state.location.pathname).toBe('/o/product'));
+    expect(inApp()).toBe('Catalog');
+  });
+
+  it('keeps the menu and the page when they cannot be read again', async () => {
+    mocks.app.mockResolvedValue(setup(CATALOG));
+    open('/apps/A2');
+    await screen.findByRole('heading', { name: 'Catalog' });
+    // Вкладки Home нет — и страницу показать негде.
+    expect(screen.queryByRole('link', { name: 'Home page' })).toBeNull();
+    mocks.apps.mockRejectedValueOnce(new Error('No connection'));
+    mocks.replaceApp.mockResolvedValue(setup({ ...CATALOG, label: 'Goods' }));
+    change('Name', 'Goods');
+    click('Save');
+    await screen.findByText('No connection');
+    expect(screen.getByRole('heading', { name: 'Goods' })).toBeTruthy();
+    expect(inApp()).toBe('Sales');
+    click('Try again');
+    await waitFor(() => expect(screen.queryByText('No connection')).toBeNull());
   });
 });

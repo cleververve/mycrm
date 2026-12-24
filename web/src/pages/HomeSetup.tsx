@@ -62,73 +62,80 @@ function HomeEditor({ app, saved: loaded, reports }: Props) {
   const labelOf = (id: string) => items.find((item) => item.name === id)?.label ?? 'a report';
 
   return (
-    <PageEditor
-      crumb={app ? { to: `${APPS_PATH}/${app.id}`, label: app.label } : { to: APPS_PATH, label: 'Apps' }}
-      title={app ? `Home page of ${app.label}` : 'Common home page'}
-      words={{ ...HOME_WORDS, item: 'chart' }}
-      texts={{
-        customized: 'Customized page',
-        standard: app
-          ? 'This app has no home page of its own yet: it shows the common one.'
-          : 'There is no common home page yet: without it an app opens with its first tab with records.',
-        intro:
-          (app ? 'What people see on the Home tab of this app. ' : 'What people see on the Home tab of every app without a page of its own. ') +
-          'A chart is a shared report, calculated with the rights of the person who looks at it. Charts a person has no access to are left out for them, and so are sections and tabs left without charts. ' +
-          (app ? 'Whoever has nothing to see here gets the common page.' : 'Whoever has nothing to see here starts with the first tab with records.'),
-        reset: 'Remove the page',
-        resetConfirm: 'Remove',
-        resetQuestion: app ? 'Remove this page? The app will show the common home page again.' : 'Remove the common home page?',
-        resetDone: 'The home page is removed.',
-      }}
-      base={saved ? editorPage(saved.page) : EMPTY_HOME}
-      saved={saved}
-      items={items}
-      onSave={async (page) => {
-        const next = await api.replaceHome(id, homeInput(page, goals)).catch((e: unknown) => {
-          // Сервер называет отчёт по id, а на экране — имена.
-          throw e instanceof ApiError && e.field ? new Error(`${labelOf(e.field)}: ${e.message}`) : e;
-        });
-        setSaved(next);
-        setGoals(homeGoals(next.page));
-        return editorPage(next.page);
-      }}
-      onReset={async () => {
-        await api.deleteHome(id);
-        setSaved(null);
-        setGoals({});
-        return EMPTY_HOME;
-      }}
-      extra={{
-        changed: (page) => goalsChanged(page, goals, savedGoals),
-        problem: (page) => homeProblem(page, goals, labelOf),
-        onDiscard: () => setGoals(savedGoals),
-      }}
-      itemFoot={(item, touched) =>
-        charts.get(item.name) === 'number' && (
-          <label className="home-goal">
-            Goal{' '}
-            <input
-              type="text"
-              inputMode="decimal"
-              aria-label={`Goal of ${item.label}`}
-              placeholder="No goal"
-              value={goals[item.name] ?? ''}
-              aria-invalid={parseGoal(goals[item.name] ?? '') === undefined}
-              onChange={(e) => {
-                setGoals((current) => ({ ...current, [item.name]: e.target.value }));
-                touched();
-              }}
-            />
-          </label>
-        )
-      }
-      noItems={
-        shared.length === 0 ? (
-          <>
-            There are no shared reports yet. Make one in <Link to={REPORTS_PATH}>Reports</Link> and let everyone see it.
-          </>
-        ) : undefined
-      }
-    />
+    <>
+      {app && !app.tabs.some((tab) => tab.type === 'page' && tab.name === 'home') && (
+        <p className="card" role="note">
+          Nobody will see this page: {app.label} has no Home tab. Add it to <Link to={`${APPS_PATH}/${app.id}`}>the tabs of the app</Link>.
+        </p>
+      )}
+      <PageEditor
+        crumb={app ? { to: `${APPS_PATH}/${app.id}`, label: app.label } : { to: APPS_PATH, label: 'Apps' }}
+        title={app ? `Home page of ${app.label}` : 'Common home page'}
+        words={{ ...HOME_WORDS, item: 'chart' }}
+        texts={{
+          customized: 'Customized page',
+          standard: app
+            ? 'This app has no home page of its own yet: it shows the common one.'
+            : 'There is no common home page yet: without it an app opens with its first tab with records.',
+          intro:
+            (app ? 'What people see on the Home tab of this app. ' : 'What people see on the Home tab of every app without a page of its own. ') +
+            'A chart is a shared report, calculated with the rights of the person who looks at it. Charts a person has no access to are left out for them, and so are sections and tabs left without charts. ' +
+            (app ? 'Whoever has nothing to see here gets the common page.' : 'Whoever has nothing to see here starts with the first tab with records.'),
+          reset: 'Remove the page',
+          resetConfirm: 'Remove',
+          resetQuestion: app ? 'Remove this page? The app will show the common home page again.' : 'Remove the common home page?',
+          resetDone: 'The home page is removed.',
+        }}
+        base={saved ? editorPage(saved.page) : EMPTY_HOME}
+        saved={saved}
+        items={items}
+        onSave={async (page) => {
+          const next = await api.replaceHome(id, homeInput(page, goals)).catch((e: unknown) => {
+            // Сервер называет отчёт по id, а на экране — имена.
+            throw e instanceof ApiError && e.field ? new Error(`${labelOf(e.field)}: ${e.message}`) : e;
+          });
+          setSaved(next);
+          setGoals(homeGoals(next.page));
+          return editorPage(next.page);
+        }}
+        onReset={async () => {
+          await api.deleteHome(id);
+          setSaved(null);
+          setGoals({});
+          return EMPTY_HOME;
+        }}
+        extra={{
+          changed: (page) => goalsChanged(page, goals, savedGoals),
+          problem: (page) => homeProblem(page, goals, labelOf),
+          onDiscard: () => setGoals(savedGoals),
+        }}
+        itemFoot={(item, touched) =>
+          charts.get(item.name) === 'number' && (
+            <label className="home-goal">
+              Goal{' '}
+              <input
+                type="text"
+                inputMode="decimal"
+                aria-label={`Goal of ${item.label}`}
+                placeholder="No goal"
+                value={goals[item.name] ?? ''}
+                aria-invalid={parseGoal(goals[item.name] ?? '') === undefined}
+                onChange={(e) => {
+                  setGoals((current) => ({ ...current, [item.name]: e.target.value }));
+                  touched();
+                }}
+              />
+            </label>
+          )
+        }
+        noItems={
+          shared.length === 0 ? (
+            <>
+              There are no shared reports yet. Make one in <Link to={REPORTS_PATH}>Reports</Link> and let everyone see it.
+            </>
+          ) : undefined
+        }
+      />
+    </>
   );
 }

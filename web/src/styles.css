@@ -110,13 +110,57 @@ code {
 
 /* Переключатель приложений. */
 .app-switch {
-  margin: 0 0 10px;
+  position: relative;
+  margin-bottom: 10px;
+}
+
+.app-switch > button {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
   color: var(--text);
   font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.app-switch > [role='menu'] {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  left: 0;
+  z-index: 1400;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 25%);
+}
+
+.app-switch [role='menuitemradio'] {
+  display: block;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.app-switch :is(button:hover, [role='menuitemradio']:focus-visible) {
+  background: var(--bg);
+}
+
+.app-switch [aria-checked='true'] {
+  color: var(--accent);
   font-weight: 600;
 }
 
