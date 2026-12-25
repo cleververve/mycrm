@@ -504,7 +504,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               <div className={`field${field.type === 'textarea' ? ' wide' : ''}`} key={field.name}>
                 <dt>{field.label}</dt>
                 <dd>
-                  <FieldValue field={field} value={record[field.name]} names={names} />
+                  <FieldValue field={field} value={record[field.name]} names={names} total={record._totals?.[field.name]} />
                 </dd>
               </div>
             ))}

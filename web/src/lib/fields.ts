@@ -1,6 +1,6 @@
 // Чистая логика форм и отображения полей: без React и без сети.
 
-import type { FieldMeta, FieldType, ObjectDescribe, PicklistValue, RecordData, RollupFunction, RollupInfo } from '../api';
+import type { FieldMeta, FieldType, ObjectDescribe, PicklistValue, RecordData, RecordTotal, RollupFunction, RollupInfo } from '../api';
 import { attributesText } from './attributes';
 
 /** Значение поля в состоянии формы. */
@@ -454,4 +454,13 @@ export const RESERVED_FIELD_NAMES = ['tab'];
 export function suggestFieldName(label: string): string {
   const name = suggestApiName(label);
   return RESERVED_FIELD_NAMES.includes(name) ? `${name}_field` : name;
+}
+
+/** Почему сводной суммы нет и что сделать, чтобы она появилась; `null` — она посчитана или складывать нечего. */
+export function totalProblem(total: RecordTotal): string | null {
+  if (total.reason === null) return null;
+  if (total.reason === 'too_large') return `Not calculated: the total in ${total.currency} does not fit this field.`;
+  if (total.missing.length === 0) return `Not calculated: an exchange rate to ${total.currency} is missing.`;
+  const rates = total.missing.map((m) => `${m.currency} on ${m.date}`);
+  return `Not calculated: no exchange rate for ${rates.join(', ')}.`;
 }

@@ -315,4 +315,32 @@ describe('NewFieldPage', () => {
       expect(area.value).toBe('LEN(account_id.industry)');
     });
   });
+
+  it('marks a total of amounts as money until told otherwise', async () => {
+    const line = testInvoice([testField('amount', 'decimal', { money: true }), testField('hours', 'decimal')]);
+    mocks.describe.mockImplementation(async (name: string) =>
+      name === 'line'
+        ? { ...line, name: 'line', label: 'Line' }
+        : { ...testInvoice([testField('name', 'text')]), child_relationships: [{ object: 'line', field: 'invoice_id', label: 'Lines', type: 'lookup' }] },
+    );
+    await open();
+    pick('Roll-up summary');
+    press('Next');
+    type('Label', 'Total');
+    type('Summarized object', 'line.invoice_id');
+    type('Function', 'sum');
+    await screen.findByRole('option', { name: 'amount' });
+    const money = () => screen.getByLabelText<HTMLInputElement>('Money').checked;
+    type('Field to summarize', 'amount');
+    expect(money()).toBe(true);
+    type('Field to summarize', 'hours');
+    expect(money()).toBe(false);
+    type('Field to summarize', 'amount');
+    fireEvent.click(screen.getByLabelText('Money'));
+    press('Next');
+    press('Next');
+    press('Create field');
+    await screen.findByText('object page');
+    expect(mocks.createField.mock.calls[0]?.[1]).toMatchObject({ rollup: { field: 'amount' }, money: false });
+  });
 });

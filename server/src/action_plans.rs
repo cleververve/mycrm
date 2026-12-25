@@ -468,7 +468,7 @@ async fn listen(db: &PgPool) -> Result<PgListener, sqlx::Error> {
     Ok(listener)
 }
 
-/// Проверяет планы и черновики счетов, пока работает сервер; первый раз — сразу после запуска.
+/// Проверяет планы, черновики счетов и раз в сутки сводные суммы по курсам, пока работает сервер; первый раз — сразу после запуска.
 pub async fn keep_going(db: PgPool) {
     let mut listener = None;
     let mut timer = tokio::time::interval(TICK);
@@ -488,6 +488,10 @@ pub async fn keep_going(db: PgPool) {
         let invoices = db.clone();
         if let Err(error) = guarded(async move { crate::billing::tick(&invoices).await }).await {
             tracing::error!("billing: {} ({})", error.message, error.code);
+        }
+        let rates = db.clone();
+        if let Err(error) = guarded(async move { crate::currencies::tick(&rates).await }).await {
+            tracing::error!("roll-up totals by exchange rates: {} ({})", error.message, error.code);
         }
     }
 }

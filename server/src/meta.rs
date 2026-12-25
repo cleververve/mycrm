@@ -396,8 +396,8 @@ pub struct NewField {
     searchable: bool,
     #[serde(default)]
     external_id: bool,
-    #[serde(default)]
-    money: bool,
+    /// Нет ключа — нет, а у сводного поля — как у поля, которое оно складывает.
+    money: Option<bool>,
     /// Права ролей на поле, по Id роли. Не названная роль поля не видит.
     #[serde(default)]
     access: BTreeMap<String, FieldAccess>,
@@ -523,7 +523,20 @@ pub async fn create_field(
         save_picklist_values(&mut tx, &obj, &body.name, values).await?;
     }
     let on = |flag: bool| flag.then_some(true);
-    set_field_flags(&mut tx, &obj, &body.name, on(body.track_history), on(body.searchable), on(body.external_id), on(body.money)).await?;
+    let money = match (&body.rollup, body.money) {
+        (Some(_), None) => {
+            sqlx::query_scalar(
+                "SELECT s.is_money FROM crm.rollup r JOIN crm.field s ON s.object_rel = r.child_rel AND s.column_name = r.summarized_column
+                  WHERE r.object_rel = $1::regclass AND r.column_name = $2 AND r.function <> 'count'",
+            )
+            .bind(obj.table())
+            .bind(&body.name)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        (_, money) => money,
+    };
+    set_field_flags(&mut tx, &obj, &body.name, on(body.track_history), on(body.searchable), on(body.external_id), on(money == Some(true))).await?;
     // Роли — после таблицы объекта (её держит `add_field`): выдача доступа к записи и сохранение
     // пользователя тоже берут роль второй. Раньше — взаимоблокировка с ними, а пока поле ждёт
     // долгую запись в таблицу, стояло бы и назначение ролей.

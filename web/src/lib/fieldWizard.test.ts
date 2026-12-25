@@ -130,6 +130,7 @@ describe('newFieldBody', () => {
       type: 'rollup',
       label: 'Total',
       rollup: { object: 'line', relationship: 'invoice_id', function: 'sum', field: 'amount' },
+      money: false,
       access: { W: 'read', R: 'read', N: 'read' },
     });
     expect(body({ ...value, rollupFunction: 'count' }).rollup).not.toHaveProperty('field');

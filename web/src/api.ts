@@ -321,7 +321,18 @@ export type RecordData = Record<string, unknown> & {
   name: string;
   /** Есть у одной записи; в списке — только если его попросили (`ListQuery.access`). */
   _access?: RecordAccess;
+  /** Есть у одной записи, если у объекта есть сводные суммы по записям в разных валютах (`docs/currencies.md`). */
+  _totals?: Record<string, RecordTotal>;
 };
+
+/** Сводная сумма, чьи слагаемые приведены к одной валюте. */
+export interface RecordTotal {
+  currency: string;
+  /** Почему итог пуст: нет курса либо число не помещается в поле; `null` — посчитан или складывать нечего. */
+  reason: 'rates' | 'too_large' | null;
+  /** Каких курсов нет и с какого дня; пусто и тогда, когда складываемые записи от пользователя закрыты. */
+  missing: { currency: string; date: string; records: number }[];
+}
 
 export interface RecordList {
   records: RecordData[];
@@ -1426,6 +1437,7 @@ export interface NewField {
   track_history?: boolean;
   searchable?: boolean;
   external_id?: boolean;
+  /** Нет ключа — нет, а у сводного поля — как у поля, которое оно складывает. */
   money?: boolean;
   /** Права ролей на поле, по Id роли; не названная роль его не видит. */
   access?: Record<string, FieldAccess>;

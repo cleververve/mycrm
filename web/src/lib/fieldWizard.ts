@@ -231,7 +231,8 @@ export function newFieldBody(draft: FieldDraft, object: string, roles: readonly 
     body.rollup = { object: child, relationship, function: draft.rollupFunction };
     if (draft.rollupFunction !== 'count') {
       body.rollup.field = draft.rollupField;
-      if (form.money) body.money = true;
+      // И «нет» — тоже: без ключа сервер возьмёт признак складываемого поля.
+      body.money = form.money;
     }
   } else {
     const { changes } = fieldChanges(draftMeta(draft), form);

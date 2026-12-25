@@ -25095,3 +25095,158 @@ async fn a_view_keeps_its_board(db: PgPool) {
     let left: Vec<Option<Value>> = sqlx::query_scalar("SELECT board FROM crm.list_view WHERE label = 'By stage'").fetch_all(&db).await.unwrap();
     assert_eq!(left, [None]);
 }
+
+/// Клиент со сделками в трёх валютах: 1 000 USD, 42 000 UAH (по 40 — 1 050 USD), 100 EUR (по 2 — 200 USD).
+async fn deals_in_three_currencies(u: &Users) -> (String, [String; 3], [String; 3], String) {
+    let account = u.create("root", "account", json!({ "name": "Buyer" })).await;
+    let product = u.create("root", "product", json!({ "name": "Hour" })).await;
+    let (mut deals, mut books) = (vec![], vec![]);
+    for (currency, quantity) in [("USD", "1000"), ("UAH", "42000"), ("EUR", "100")] {
+        let book = u.create("root", "pricebook", json!({ "name": currency, "currency": currency })).await;
+        let entry = u.create("root", "pricebook_entry", json!({ "pricebook_id": book, "product_id": product, "unit_price": "1" })).await;
+        let deal = json!({ "name": currency, "account_id": account, "close_date": "2026-01-10", "stage": "Prospecting", "pricebook_id": book });
+        let deal = u.create("root", "opportunity", deal).await;
+        u.create("root", "opportunity_product", json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": quantity })).await;
+        deals.push(deal);
+        books.push(book);
+    }
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": [
+        { "currency": "EUR", "date": "2026-01-01", "rate": "2" }, { "currency": "UAH", "date": "2026-01-01", "inverse_rate": "40" }] }))).await;
+    (account, deals.try_into().unwrap(), books.try_into().unwrap(), product)
+}
+
+fn deals_rollup(name: &str, function: &str) -> Value {
+    json!({ "name": name, "type": "rollup", "label": name, "rollup": { "object": "opportunity", "function": function, "field": "amount" } })
+}
+
+/// Своё сводное поле по сделкам в разных валютах: итог — в валюте компании, по курсу дня каждой сделки, и следует за всем, от чего зависит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn rollups_convert_currencies(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let (account, [usd, _, eur], [_, _, eur_book], _) = deals_in_three_currencies(&u).await;
+    for (name, function) in [("total", "sum"), ("largest", "max"), ("smallest", "min")] {
+        let described = u.ok("root", "POST", "objects/account/fields", Some(deals_rollup(name, function))).await;
+        assert_eq!(field(&described, name)["money"], true, "как у складываемого поля");
+    }
+    let mut plain = deals_rollup("plain", "sum");
+    plain["money"] = json!(false);
+    u.ok("root", "POST", "objects/account/fields", Some(plain)).await;
+    let read = async || u.ok("root", "GET", &format!("records/account/{account}"), None).await;
+    let total = async || read().await["total"].clone();
+    let rates = async |action: &str, rows: Value| u.ok("root", "POST", "exchange-rates", Some(json!({ "action": action, "rates": rows }))).await;
+    let edit = async |object: &str, id: &str, body: Value| u.ok("root", "PATCH", &format!("records/{object}/{id}"), Some(body)).await;
+
+    let record = read().await;
+    assert_eq!([&record["total"], &record["largest"], &record["smallest"]], [&json!(2250.0), &json!(1050.0), &json!(200.0)], "{record}");
+    assert_eq!(record["plain"], 43100.0, "без признака складывается как есть");
+    assert_eq!(record["_totals"]["total"], json!({ "currency": "USD", "reason": null, "missing": [] }));
+    assert_eq!(record["_totals"]["plain"], Value::Null);
+
+    // Курсы: новый — с его дня, удалённый — прежний снова.
+    rates("set", json!([{ "currency": "EUR", "date": "2026-01-05", "rate": "3" }, { "currency": "EUR", "date": "2026-01-11", "rate": "9" }])).await;
+    assert_eq!(total().await, 2350.0);
+    edit("opportunity", &eur, json!({ "close_date": "2026-01-02" })).await;
+    assert_eq!(total().await, 2250.0, "дата сделки");
+    // Раньше первого курса: неполного числа нет, причина названа.
+    edit("opportunity", &eur, json!({ "close_date": "2025-12-30" })).await;
+    let record = read().await;
+    assert_eq!([&record["total"], &record["largest"], &record["smallest"]], [&Value::Null; 3]);
+    assert_eq!(record["_totals"]["total"], json!({ "currency": "USD", "reason": "rates", "missing": [{ "currency": "EUR", "date": "2025-12-30", "records": 1 }] }));
+    // Корзина и возврат.
+    u.ok("root", "DELETE", &format!("records/opportunity/{eur}"), None).await;
+    assert_eq!(total().await, 2050.0);
+    u.ok("root", "POST", &format!("records/opportunity/{eur}/undelete"), None).await;
+    assert_eq!(total().await, Value::Null);
+    // Валюта сделки: у её прайс-листа она была указана неверно.
+    edit("pricebook", &eur_book, json!({ "currency": "USD" })).await;
+    assert_eq!(total().await, 2150.0);
+    edit("pricebook", &eur_book, json!({ "currency": "EUR" })).await;
+    assert_eq!(total().await, Value::Null);
+    rates("set", json!([{ "currency": "EUR", "date": "2025-12-01", "rate": "1.5" }])).await;
+    assert_eq!(total().await, 2200.0);
+
+    // Признак «Money» у готового поля.
+    let money = async |on: bool| u.ok("root", "PATCH", "objects/account/fields/total", Some(json!({ "money": on }))).await;
+    money(false).await;
+    assert_eq!(total().await, 43100.0);
+    money(true).await;
+    assert_eq!(total().await, 2200.0);
+
+    // Валюта компании.
+    let rows = u.ok("root", "GET", "exchange-rates", None).await["rates"].as_array().unwrap().iter()
+        .map(|r| json!({ "currency": r["currency"], "date": r["date"] })).collect::<Vec<_>>();
+    rates("delete", json!(rows)).await;
+    assert_eq!(total().await, Value::Null);
+    u.ok("root", "PUT", "currencies/company", Some(json!({ "currency": "UAH" }))).await;
+    rates("set", json!([{ "currency": "USD", "date": "2025-01-01", "rate": "40" }, { "currency": "EUR", "date": "2025-01-01", "rate": "50" }])).await;
+    let record = read().await;
+    assert_eq!((&record["total"], &record["_totals"]["total"]["currency"]), (&json!(87000.0), &json!("UAH")));
+
+    // Число не помещается в поле — пусто, а курс всё равно записан.
+    rates("set", json!([{ "currency": "USD", "date": "2025-01-01", "rate": "10000000000" }])).await;
+    edit("opportunity", &usd, json!({ "close_date": "2026-01-12" })).await;
+    let record = read().await;
+    assert_eq!((&record["total"], &record["_totals"]["total"]), (&json!(10000000047000.0), &json!({ "currency": "UAH", "reason": null, "missing": [] })));
+    rates("set", json!([{ "currency": "USD", "date": "2025-01-01", "rate": "100000000000000" }])).await;
+    let record = read().await;
+    assert_eq!((&record["total"], &record["_totals"]["total"]["reason"]), (&Value::Null, &json!("too_large")));
+
+    // Кому сделки закрыты, тому итог виден, а недостающих курсов не называют.
+    rates("delete", json!([{ "currency": "EUR", "date": "2025-01-01" }])).await;
+    let role = u.ok("root", "GET", &format!("records/app_user/{}", u.ids["dana"]), None).await["role_id"].as_str().unwrap().to_string();
+    let rights = json!({ "permissions": { "opportunity": { "read": false, "create": false, "edit": false, "delete": false } }, "fields": { "account": { "total": "read" } } });
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(rights)).await;
+    u.share("account", "read_write").await;
+    let seen = u.ok("dana", "GET", &format!("records/account/{account}"), None).await;
+    assert_eq!(seen["_totals"], json!({ "total": { "currency": "UAH", "reason": "rates", "missing": [] } }), "{seen}");
+}
+
+/// Итог записи со своей валютой — в ней; сумма без даты — по сегодняшнему курсу, и раз в сутки он пересматривается.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rollup_is_in_the_currency_of_its_record(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (_, [usd, _, eur], [_, _, eur_book], _) = deals_in_three_currencies(&u).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "expense", "label": "Expense" }))).await;
+    for body in [
+        json!({ "name": "deal_id", "type": "lookup", "label": "Deal", "references": "opportunity" }),
+        json!({ "name": "amount", "type": "decimal", "label": "Amount", "precision": 10, "scale": 2, "money": true }),
+        json!({ "name": "hours", "type": "decimal", "label": "Hours", "precision": 10, "scale": 2 }),
+    ] {
+        u.ok("root", "POST", "objects/expense/fields", Some(body)).await;
+    }
+    for deal in [&usd, &eur] {
+        u.create("root", "expense", json!({ "name": "Taxi", "deal_id": deal, "amount": "10", "hours": "3" })).await;
+        // Без суммы, и ноль: на итог не влияют.
+        u.create("root", "expense", json!({ "name": "Free", "deal_id": deal, "amount": "0" })).await;
+        u.create("root", "expense", json!({ "name": "Unknown", "deal_id": deal })).await;
+    }
+    for name in ["amount", "hours"] {
+        let body = json!({ "name": format!("expense_{name}"), "type": "rollup", "label": name, "rollup": { "object": "expense", "function": "sum", "field": name } });
+        let described = u.ok("root", "POST", "objects/opportunity/fields", Some(body)).await;
+        assert_eq!(field(&described, &format!("expense_{name}"))["money"], name == "amount");
+    }
+    let spent = async |deal: &str| {
+        let r = u.ok("root", "GET", &format!("records/opportunity/{deal}"), None).await;
+        (r["expense_amount"].clone(), r["_totals"]["expense_amount"]["currency"].clone(), r["expense_hours"].clone())
+    };
+    assert_eq!(spent(&usd).await, (json!(10.0), json!("USD"), json!(3.0)));
+    assert_eq!(spent(&eur).await, (json!(5.0), json!("EUR"), json!(3.0)));
+    // Валюта самой сделки.
+    u.ok("root", "PATCH", &format!("records/pricebook/{eur_book}"), Some(json!({ "currency": "UAH" }))).await;
+    assert_eq!(spent(&eur).await, (json!(400.0), json!("UAH"), json!(3.0)));
+
+    // Курс вступил в силу сам — в этот день базу никто не менял.
+    sqlx::raw_sql(
+        "ALTER TABLE crm.exchange_rate DISABLE TRIGGER rates_changed;
+         INSERT INTO crm.exchange_rate (currency, valid_from, rate) VALUES ('UAH', (now() AT TIME ZONE 'UTC')::date, 0.1);
+         ALTER TABLE crm.exchange_rate ENABLE TRIGGER rates_changed;",
+    ).execute(&db).await.unwrap();
+    assert_eq!(spent(&eur).await.0, 400.0);
+    mycrm_server::currencies::tick(&db).await.unwrap();
+    assert_eq!(spent(&eur).await.0, 100.0);
+    // Второй раз за день не считается.
+    sqlx::raw_sql("UPDATE crm.opportunity SET expense_amount = 1 WHERE currency = 'UAH'").execute(&db).await.ok();
+    let before = spent(&eur).await.0;
+    mycrm_server::currencies::tick(&db).await.unwrap();
+    assert_eq!(spent(&eur).await.0, before);
+}

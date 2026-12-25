@@ -6,11 +6,13 @@ use axum::extract::{Query, State};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, PgPool};
 
+use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::filter::is_date;
+use crate::meta::ObjectMeta;
 use crate::{AppState, begin_as};
 
 const MAX_ROWS: usize = 200;
@@ -84,7 +86,51 @@ pub(crate) async fn shown(conn: &mut PgConnection, user: &CurrentUser, asked: Op
     Ok(Shown { company, own, currency })
 }
 
-/// Валюта записи объекта и день, на который берут курс её сумм.
+/// Сводные суммы записи, чьи слагаемые приводят к одной валюте: `{поле: {"currency", "reason", "missing": [{"currency", "date",
+/// "records"}]}}` — в какой она валюте и почему пуста (`crm.record_totals`). `None` — у объекта таких полей нет. Кому дочерние записи
+/// закрыты, тому недостающих курсов не называют.
+pub(crate) async fn totals(conn: &mut PgConnection, access: &Access, obj: &ObjectMeta, id: &str) -> Result<Option<Value>, ApiError> {
+    let sources: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT r.column_name, c.relname::text, r.relationship_column, r.summarized_column
+           FROM crm.currency_rollup r JOIN pg_class c ON c.oid = r.child_rel WHERE r.object_rel = $1::regclass",
+    )
+    .bind(obj.table())
+    .fetch_all(&mut *conn)
+    .await?;
+    if sources.iter().all(|(field, ..)| access.field_hidden(&obj.name, field)) {
+        return Ok(None);
+    }
+    let mut totals: Value =
+        sqlx::query_scalar("SELECT crm.record_totals($1::regclass, $2)").bind(obj.table()).bind(id).fetch_one(conn).await?;
+    for (field, child, relationship, summarized) in sources {
+        if access.field_hidden(&obj.name, &field) {
+            totals.as_object_mut().map(|t| t.remove(&field));
+        } else if !access.can(&child, Action::Read) || access.field_hidden(&child, &relationship) || access.field_hidden(&child, &summarized) {
+            totals[&field]["missing"] = json!([]);
+        }
+    }
+    Ok(Some(totals))
+}
+
+/// Раз в сутки, по UTC: курс, введённый на будущее, вступает в силу сам, а сумма без своей даты считается по сегодняшнему.
+pub async fn tick(db: &PgPool) -> Result<(), ApiError> {
+    let mut tx = db.begin().await?;
+    let due = sqlx::query(
+        "UPDATE crm.currency_settings SET rollups_on = (now() AT TIME ZONE 'UTC')::date
+          WHERE rollups_on IS DISTINCT FROM (now() AT TIME ZONE 'UTC')::date",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if due > 0 {
+        sqlx::query("SELECT crm.recompute_currency_rollups()").execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Валюта записи объекта и день, на который берут курс её сумм. То же для базы — `crm.money_source` (0086): новый объект с валютой
+/// добавляют в обе, их сверяет тест `both_sides_know_the_same_currencies`.
 pub(crate) struct Moneys {
     /// Подключение главной записи, если валюта у неё.
     pub join: String,
@@ -381,4 +427,36 @@ async fn delete_rate(conn: &mut PgConnection, row: &RateRow) -> Result<&'static 
         .await?
         .rows_affected();
     Ok(if deleted == 0 { "unchanged" } else { "deleted" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[sqlx::test(migrator = "crate::MIGRATOR")]
+    async fn both_sides_know_the_same_currencies(db: PgPool) {
+        let objects: Vec<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT c.relname::text, r.relname::text, m.currency, m.day FROM crm.object_type o JOIN pg_class c ON c.oid = o.rel
+               LEFT JOIN LATERAL crm.money_source(o.rel) m ON true LEFT JOIN pg_class r ON r.oid = m.root ORDER BY 1",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert!(objects.len() > 20);
+        for (object, root, currency, day) in objects {
+            let Some(ours) = moneys(&object, "c", "r") else {
+                assert_eq!(currency, None, "{object}");
+                continue;
+            };
+            let root = root.unwrap_or_else(|| panic!("{object}"));
+            // У самой записи второго имени нет: `{r}` — она же.
+            let alias = if root == object { "c" } else { "r" };
+            assert_eq!(currency.unwrap().replace("{r}", alias), ours.currency, "{object}");
+            assert!(root == object || ours.join.contains(&root), "{object}: {}", ours.join);
+            // Пояс у дней разный: здесь — смотрящего, в базе — UTC.
+            let day = day.map_or("NULL::date".into(), |d| d.replace("{r}", alias).replace("{c}", "c"));
+            let day = day.replace("(c.accepted_date AT TIME ZONE 'UTC')::date", "crm.local_date(c.accepted_date)");
+            assert_eq!(day.replace("(r.accepted_date AT TIME ZONE 'UTC')::date", "crm.local_date(r.accepted_date)"), ours.day, "{object}");
+        }
+    }
 }

@@ -136,7 +136,7 @@ export const EXTERNAL_ID_HINT =
 
 /** Подсказка флажка «Money». */
 export const MONEY_HINT =
-  'An amount in the currency of the record, or in the company currency if the record has none. Reports convert it into the currency of the person who looks at them.';
+  'An amount in the currency of the record, or in the company currency if the record has none. Reports convert it into the currency of the person who looks at them; a roll-up summary converts the amounts it adds up.';
 
 /** Состояние формы правки поля: числа — текстом, как их вводят. */
 export interface FieldForm {

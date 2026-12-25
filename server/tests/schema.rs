@@ -821,3 +821,34 @@ async fn migration_0085_numbers_the_tasks_that_were_there(db: PgPool) {
     let expected = [("first", "T-000001"), ("second", "T-000002"), ("third", "T-000003"), ("newest", "T-000004")];
     assert_eq!(numbers, expected.map(|(name, number)| (name.to_string(), number.to_string())));
 }
+
+/// 0086: своё сводное поле, заведённое раньше, пересчитывается, стандартные остаются как были.
+#[sqlx::test(migrations = false)]
+async fn migration_0086_converts_the_rollups_that_were_there(db: PgPool) {
+    migrate(&db, 1..=85).await;
+    let run = async |sql: &'static str| {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::raw_sql("SELECT set_config('crm.user_id', crm.system_user_id(), true)").execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    run("INSERT INTO crm.exchange_rate (currency, valid_from, rate) VALUES ('EUR', '2026-01-01', 2);
+         INSERT INTO crm.account (name) VALUES ('A');
+         INSERT INTO crm.product (name) VALUES ('P');
+         INSERT INTO crm.pricebook (name, currency) VALUES ('USD', 'USD'), ('EUR', 'EUR');
+         INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price) SELECT b.id, p.id, 1 FROM crm.pricebook b, crm.product p;
+         INSERT INTO crm.opportunity (name, account_id, stage, close_date, pricebook_id)
+         SELECT b.name, a.id, 'Prospecting', '2026-02-01', b.id FROM crm.account a, crm.pricebook b WHERE b.name IN ('USD', 'EUR');
+         INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity)
+         SELECT o.id, e.id, 100 FROM crm.opportunity o JOIN crm.pricebook_entry e ON e.pricebook_id = o.pricebook_id;").await;
+    run("SELECT crm.add_rollup('crm.account', 'deals', 'Deals', 'crm.opportunity', 'sum', 'amount', 'account_id', true),
+                crm.add_rollup('crm.account', 'plain', 'Plain', 'crm.opportunity', 'sum', 'amount', 'account_id', true),
+                crm.set_field_money('crm.account', 'deals', true)").await;
+    let sums = async || -> (String, String, String) {
+        sqlx::query_as("SELECT deals::text, plain::text, (SELECT string_agg(amount::text, ' ') FROM crm.opportunity) FROM crm.account").fetch_one(&db).await.unwrap()
+    };
+    let (deals, plain, amounts) = sums().await;
+    assert_eq!((deals.as_str(), plain.as_str()), ("200.00", "200.00"));
+    migrate(&db, 86..=86).await;
+    assert_eq!(sums().await, ("300.00".to_string(), plain, amounts));
+}

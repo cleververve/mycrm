@@ -26,7 +26,7 @@ use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
-use crate::{AppState, action_plans, approvals, begin_as, board, bundles, configurator, quotes, views};
+use crate::{AppState, action_plans, approvals, begin_as, board, bundles, configurator, currencies, quotes, views};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
@@ -103,11 +103,15 @@ async fn fetch_record(
         access_json(access, obj),
         obj.view()
     );
-    Ok(sqlx::query_scalar(AssertSqlSafe(sql))
-        .persistent(false)
-        .bind(id)
-        .fetch_optional(conn)
-        .await?)
+    let mut record: Option<Value> =
+        sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(&mut *conn).await?;
+    if let Some(record) = &mut record {
+        // Ключ — только там, где есть что сказать.
+        if let Some(totals) = currencies::totals(conn, access, obj, id).await? {
+            record["_totals"] = totals;
+        }
+    }
+    Ok(record)
 }
 
 /// Запись после операции (создание, правка, восстановление). Её может уже не быть,

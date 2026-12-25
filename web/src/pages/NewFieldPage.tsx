@@ -348,6 +348,11 @@ function Rollup({ draft, describe, onChange }: StepProps) {
   );
   const summarizable = child.data && child.data.name === source ? rollupSourceFields(child.data, rollupFunction) : [];
   const objectLabel = (name: string) => objects.find((o) => o.name === name)?.label ?? name;
+  /** Итог сумм — сумма: признак «Money» следует за выбранным полем, снять его можно. */
+  const withField = (name: string): Partial<FieldDraft> => ({
+    rollupField: name,
+    form: { ...draft.form, money: summarizable.some((f) => f.name === name && f.money) },
+  });
   return (
     <>
       <div className="field">
@@ -355,7 +360,7 @@ function Rollup({ draft, describe, onChange }: StepProps) {
         <select
           id="rollup-source"
           value={draft.rollupSource}
-          onChange={(e) => onChange({ rollupSource: e.target.value, rollupField: '' })}
+          onChange={(e) => onChange({ rollupSource: e.target.value, ...withField('') })}
         >
           <option value="">— Select —</option>
           {describe.child_relationships.map((r) => (
@@ -376,7 +381,7 @@ function Rollup({ draft, describe, onChange }: StepProps) {
         <select
           id="rollup-function"
           value={rollupFunction}
-          onChange={(e) => onChange({ rollupFunction: e.target.value as RollupFunction, rollupField: '' })}
+          onChange={(e) => onChange({ rollupFunction: e.target.value as RollupFunction, ...withField('') })}
         >
           {ROLLUP_FUNCTIONS.map((f) => (
             <option key={f.value} value={f.value}>
@@ -388,7 +393,7 @@ function Rollup({ draft, describe, onChange }: StepProps) {
       {rollupFunction !== 'count' && (
         <div className="field">
           <label htmlFor="rollup-field">Field to summarize</label>
-          <select id="rollup-field" value={draft.rollupField} onChange={(e) => onChange({ rollupField: e.target.value })}>
+          <select id="rollup-field" value={draft.rollupField} onChange={(e) => onChange(withField(e.target.value))}>
             <option value="">— Select —</option>
             {summarizable.map((f) => (
               <option key={f.name} value={f.name}>

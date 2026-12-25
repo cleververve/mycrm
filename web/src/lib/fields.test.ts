@@ -10,6 +10,7 @@ import {
   detailObjects,
   editableFields,
   formFields,
+  totalProblem,
   formatValue,
   fromFormValue,
   initialFormValues,
@@ -515,5 +516,18 @@ describe('describeFor', () => {
     expect(writable('edit')).toEqual(['note', 'phone']);
     // Менять нечего — то же описание: по нему кэшируются поля ячеек списка.
     expect(describeFor(item, 'edit')).toBe(item);
+  });
+});
+
+describe('totalProblem', () => {
+  it('names the missing rates, but not to those who do not see the records', () => {
+    const missing = [
+      { currency: 'EUR', date: '2025-12-30', records: 2 },
+      { currency: 'UAH', date: '2026-01-02', records: 1 },
+    ];
+    expect(totalProblem({ currency: 'USD', reason: null, missing: [] })).toBeNull();
+    expect(totalProblem({ currency: 'USD', reason: 'rates', missing })).toBe('Not calculated: no exchange rate for EUR on 2025-12-30, UAH on 2026-01-02.');
+    expect(totalProblem({ currency: 'USD', reason: 'rates', missing: [] })).toBe('Not calculated: an exchange rate to USD is missing.');
+    expect(totalProblem({ currency: 'USD', reason: 'too_large', missing: [] })).toMatch(/does not fit/);
   });
 });
