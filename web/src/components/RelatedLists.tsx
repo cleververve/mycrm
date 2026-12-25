@@ -14,10 +14,12 @@ interface Props {
   item: RelatedListItem;
   describe: ObjectDescribe;
   record: RecordData;
+  /** Меняется, когда карточку перечитали: в списке могло что-то появиться. */
+  version?: number;
 }
 
 /** Связанный список карточки: записи другого объекта, которые ссылаются на эту. */
-export function RelatedList({ item, describe, record }: Props) {
+export function RelatedList({ item, describe, record, version = 0 }: Props) {
   const parentId = record.id;
   const parentEditable = record._access?.edit === true;
   const { object, field } = item;
@@ -38,7 +40,7 @@ export function RelatedList({ item, describe, record }: Props) {
       const names = await api.names(lookupIds(columns, list.records), signal);
       return { child, list, columns, names };
     },
-    [object, field, parentId, item.rows, item.sort, item.columns?.join() ?? null, objects],
+    [object, field, parentId, item.rows, item.sort, item.columns?.join() ?? null, objects, version],
   );
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;

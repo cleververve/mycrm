@@ -120,6 +120,12 @@ it('completes all that is left at once', async () => {
   expect(screen.getByText(/Mark 2 lines as completed in full/)).toBeTruthy();
   fireEvent.click(screen.getByText('Cancel'));
   expect(mocks.saveRecords).not.toHaveBeenCalled();
+  // Правка строки снимает вопрос: сам он не возвращается.
+  fireEvent.click(screen.getByText('Complete all…'));
+  expect(document.activeElement?.textContent).toBe('Cancel');
+  fireEvent.change(screen.getByLabelText('Status: Seat'), { target: { value: 'Completed' } });
+  fireEvent.click(screen.getByText('Cancel'));
+  expect(screen.queryByText(/Mark 2 lines/)).toBeNull();
   fireEvent.click(screen.getByText('Complete all…'));
   fireEvent.click(screen.getByText('Complete all'));
   await waitFor(() => expect(onChanged).toHaveBeenCalled());

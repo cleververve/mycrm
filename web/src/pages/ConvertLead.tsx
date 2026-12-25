@@ -222,7 +222,7 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
         {stays.length > 0 && (
           <div className="hint" role="note">
             <strong>Stays only on the lead:</strong> {stays.join(', ')}.
-            {me?.is_admin && ' To carry a field over, give the new record a field of its own with the same API name and type.'}
+            {me?.is_admin && ' To carry a field over, the new record needs a field with the same API name and type.'}
           </div>
         )}
         <div className="form-actions">

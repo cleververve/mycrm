@@ -32,6 +32,7 @@ import {
   summarize,
   upsertLabel,
   unmappedRequired,
+  dotColumns,
   usesDecimalComma,
   type ImportFile,
   type RowOutcome,
@@ -157,6 +158,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
   const problem = file ? mappingProblem(mapping, describe) : null;
   const keyMissing = file ? keyProblem(mapping, describe, key) : null;
   const missing = file ? unmappedRequired(describe, mapping) : [];
+  const dots = useMemo(() => (file ? dotColumns(file.rows, mapping, describe) : []), [file, mapping, describe]);
   const willCreate = rowsMayCreate(mode, key, mapping);
 
   const chooseFile = async (chosen: File | undefined) => {
@@ -402,6 +404,11 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                 </table>
               </div>
               {problem && <p className="field-error">{problem}</p>}
+              {dots.map(({ label, example }) => (
+                <p key={label} className="notice" role="status">
+                  {label}: “{example}” will be read as {Number(example)}. If the dot separates thousands, remove it from the file first.
+                </p>
+              ))}
               {!problem && willCreate && missing.length > 0 && (
                 <p className="notice" role="status">
                   Required {missing.length === 1 ? 'field' : 'fields'} without a column:{' '}

@@ -64,6 +64,7 @@ export function OrderLines({ id, version, onChanged }: Props) {
 
   const edit = (line: RecordData, change: LineDraft) => {
     setStatus('');
+    setAsking(false);
     setDrafts(({ [line.id]: current = {}, ...rest }) => {
       const next = editedLine(line, current, change);
       return next ? { ...rest, [line.id]: next } : rest;
@@ -112,7 +113,6 @@ export function OrderLines({ id, version, onChanged }: Props) {
           <button
             type="button"
             className="primary"
-            autoFocus
             disabled={saving}
             onClick={async () => {
               await save(open.map((l) => ({ id: l.id, status: 'Completed' })), 'All lines are completed.');
@@ -121,7 +121,7 @@ export function OrderLines({ id, version, onChanged }: Props) {
           >
             Complete all
           </button>
-          <button type="button" disabled={saving} onClick={() => setAsking(false)}>
+          <button type="button" autoFocus disabled={saving} onClick={() => setAsking(false)}>
             Cancel
           </button>
         </div>

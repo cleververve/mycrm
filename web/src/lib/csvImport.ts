@@ -269,6 +269,20 @@ export function usesDecimalComma(rows: FileRow[], mapping: Target[], describe: O
   return rows.some((row) => columns.some((index) => comma.test((row.cells[index] ?? '').replace(/^\s*'/, '').replace(/\s/g, ''))));
 }
 
+/**
+ * Числовые колонки, где у каждого числа с точкой за ней три цифры: «12.500» прочтётся как 12.5, а могло значить тысячи.
+ * Запятых, которые бы это решили, в файле нет. Поле и пример значения.
+ */
+export function dotColumns(rows: FileRow[], mapping: Target[], describe: ObjectDescribe): { label: string; example: string }[] {
+  if (usesDecimalComma(rows, mapping, describe)) return [];
+  return mapping.flatMap((target, index) => {
+    const field = describe.fields.find((f) => f.name === target && f.type === 'decimal');
+    if (!field) return [];
+    const dotted = rows.map((row) => (row.cells[index] ?? '').replace(/^\s*'/, '').replace(/\s/g, '')).filter((text) => text.includes('.'));
+    return dotted.length > 0 && dotted.every((text) => /^[-+]?[1-9]\d{0,2}\.\d{3}$/.test(text)) ? [{ label: field.label, example: dotted[0]! }] : [];
+  });
+}
+
 const encoder = new TextEncoder();
 
 /** Строки, разложенные по пачкам; размер считается в байтах UTF-8, как предел тела запроса. */

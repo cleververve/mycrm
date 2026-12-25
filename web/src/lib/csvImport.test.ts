@@ -20,6 +20,7 @@ import {
   summarize,
   unmappedRequired,
   upsertLabel,
+  dotColumns,
   usesDecimalComma,
 } from './csvImport';
 
@@ -331,4 +332,11 @@ it('notices a decimal comma in the numbers of the file', () => {
   for (const text of ['12,5', '-0,25', '1.234,56', '1 234,5', '1.234.567', '1,2345', "'-7,5"]) expect([text, uses(text)]).toEqual([text, true]);
   for (const text of ['12,500', '12.5', '1,234.5', '1,234,567', 'a,b', ',', '', '2026,', '12.500']) expect([text, uses(text)]).toEqual([text, false]);
   expect(uses('1', '12,5')).toBe(false);
+});
+
+it('points at numbers whose dot could separate thousands', () => {
+  const fields = { fields: [{ name: 'price', type: 'decimal', label: 'Price' }] } as unknown as ObjectDescribe;
+  const found = (...cells: string[]) => dotColumns(cells.map((cell, row) => ({ row, cells: [cell] })), ['price'], fields);
+  expect(found('12.500', '900', '')).toEqual([{ label: 'Price', example: '12.500' }]);
+  expect([found('12.500', '7.25'), found('12.500', '7,5'), found('0.500'), found('12')]).toEqual([[], [], [], []]);
 });

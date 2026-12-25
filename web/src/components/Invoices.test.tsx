@@ -212,6 +212,33 @@ it('still asks about the other panels when a credit note is issued', async () =>
   expect([router.state.location.pathname, screen.getByTestId('unsaved').textContent]).toEqual(['/', 'the activity']);
 });
 
+it('does not offer to repeat a payment until the invoice is read again', async () => {
+  mocks.createRecord.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+  onChanged.mockRejectedValueOnce(new Error('no network'));
+  actions();
+  fireEvent.click(await screen.findByRole('button', { name: 'Record a payment…' }));
+  type('Amount', '25');
+  click('Record');
+  // Остаток на экране — прежний: по нему решать нельзя.
+  expect(await screen.findByText(/may be out of date/)).toBeTruthy();
+  expect(screen.queryByText(/The customer owes/)).toBeNull();
+  expect(screen.getByRole('button', { name: 'Record again' })).toHaveProperty('disabled', true);
+  click('Try again');
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Record again' })).toHaveProperty('disabled', false));
+  expect(screen.getByText(/The customer owes 60.00 EUR/)).toBeTruthy();
+});
+
+it('says that a payment is recorded even when the invoice cannot be read again', async () => {
+  mocks.createRecord.mockResolvedValueOnce({ id: 'P1' });
+  onChanged.mockRejectedValueOnce(new Error('no network'));
+  actions();
+  fireEvent.click(await screen.findByRole('button', { name: 'Record a payment…' }));
+  click('Record');
+  expect(await screen.findByText('no network')).toBeTruthy();
+  expect(screen.getByText('The payment is recorded.').className).toBe('');
+  expect(screen.queryByText(/may be recorded already/)).toBeNull();
+});
+
 it('does not repeat a payment blindly when the answer is lost', async () => {
   mocks.createRecord.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(new ApiError(400, 'validation_failed', 'more than is left to pay', 'amount'));
   actions();

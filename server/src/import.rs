@@ -184,7 +184,7 @@ pub async fn import(
     }
     let decimals = |row: &Map<String, Value>| {
         row.iter().any(|(name, value)| {
-            fields.get(name).is_some_and(|f| f.field_type == "decimal") && value.as_str().is_some_and(uses_decimal_comma)
+            fields.get(name).is_some_and(|f| f.field_type == "decimal") && value.as_str().is_some_and(|text| uses_decimal_comma(unescape_formula(text.trim())))
         })
     };
     let decimal_comma = body.decimal_comma || body.rows.iter().any(decimals);

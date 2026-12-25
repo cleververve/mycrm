@@ -4623,6 +4623,44 @@ async fn detail_records_follow_the_master(db: PgPool) {
     u.refused("eve", "PATCH", &entry_path, Some(json!({ "unit_price": 11 })), "forbidden").await;
 }
 
+/// Стандартные поля лида — в новых записях, все до одного; стадия сделки — значение по умолчанию.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn lead_conversion_carries_standard_fields(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let lead = json!({
+        "salutation": "Ms.", "first_name": "Ann", "last_name": "Lee", "company": "Globex", "title": "CTO", "email": "ann@globex.test",
+        "phone": "+1 555 0100", "mobile_phone": "+1 555 0101", "website": "globex.test", "lead_source": "Web", "industry": "Technology",
+        "rating": "Hot", "annual_revenue": 1500000.5, "number_of_employees": 120, "street": "1 Main St", "city": "Springfield",
+        "state": "IL", "postal_code": "62701", "country": "USA", "description": "Met at the expo",
+    });
+    let lead = u.create("root", "lead", lead).await;
+    as_system(&db, "UPDATE crm.picklist_value SET is_default = (value = $1) WHERE object_rel = 'crm.opportunity'::regclass AND column_name = 'stage'", "Qualification").await;
+    let made = u.ok("root", "POST", &format!("leads/{lead}/convert"), Some(json!({}))).await;
+    let end = sql_text(&db, "SELECT ((date_trunc('quarter', current_date) + interval '3 months' - interval '1 day')::date)::text").await;
+    let expected = json!({
+        "account": {
+            "name": "Globex", "owner_id": u.ids["root"], "phone": "+1 555 0100", "website": "globex.test", "industry": "Technology",
+            "annual_revenue": 1500000.5, "number_of_employees": 120, "billing_street": "1 Main St", "billing_city": "Springfield",
+            "billing_state": "IL", "billing_postal_code": "62701", "billing_country": "USA", "description": null,
+        },
+        "contact": {
+            "owner_id": u.ids["root"], "salutation": "Ms.", "first_name": "Ann", "last_name": "Lee", "title": "CTO", "email": "ann@globex.test",
+            "phone": "+1 555 0100", "mobile_phone": "+1 555 0101", "description": "Met at the expo", "mailing_street": "1 Main St",
+            "mailing_city": "Springfield", "mailing_state": "IL", "mailing_postal_code": "62701", "mailing_country": "USA",
+        },
+        "opportunity": {
+            "name": "Globex-", "owner_id": u.ids["root"], "lead_source": "Web", "stage": "Qualification", "close_date": end, "description": null,
+        },
+    });
+    for (object, fields) in expected.as_object().unwrap() {
+        let id = made[format!("{object}_id")].as_str().unwrap();
+        let record = u.ok("root", "GET", &format!("records/{object}/{id}"), None).await;
+        for (field, value) in fields.as_object().unwrap() {
+            assert_eq!(&record[field], value, "{object}.{field}");
+        }
+    }
+}
+
 /// Своё поле лида переходит в поле новой записи с тем же именем и типом; что останется у лида, известно заранее.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn lead_conversion_carries_custom_fields(db: PgPool) {
@@ -4651,11 +4689,14 @@ async fn lead_conversion_carries_custom_fields(db: PgPool) {
     u.ok("root", "PATCH", "objects/account/fields/tax", Some(json!({ "external_id": true }))).await;
     // Стандартному полю лида — своё поле клиента.
     add("account", pick("rating", values(&["Hot"]))).await;
+    // И наоборот. А стадию сделке ставит конвертация.
+    add("lead", text("next_step", 20)).await;
+    add("lead", pick("stage", values(&["Closed Won"]))).await;
 
     let gone = u.create("root", "account", json!({ "name": "Gone" })).await;
     let person = json!({
         "last_name": "Lee", "company": "Globex", "rating": "Hot", "lead_source": "Web", "description": "Tall", "budget": 1250.5, "partner_id": gone,
-        "needs": "two", "exact": 1.2345, "note": "longer", "size": "5", "region": "North", "tax": "T-1",
+        "needs": "two", "exact": 1.2345, "note": "longer", "size": "5", "region": "North", "tax": "T-1", "next_step": "Call", "stage": "Closed Won",
     });
     let lead = u.create("root", "lead", person.clone()).await;
     let plan = async |who: &str, lead: &str| {
@@ -4667,7 +4708,7 @@ async fn lead_conversion_carries_custom_fields(db: PgPool) {
     };
     assert_eq!(
         plan("root", &lead).await,
-        "budget:o description:c exact: lead_source:o needs:o note: partner_id:o rating:a region: size: tax:"
+        "budget:o description:c exact: lead_source:o needs:o next_step:o note: partner_id:o rating:a region: size: stage: tax:"
     );
     // Удалённая запись, на которую ссылался лид, конвертации не мешает.
     u.ok("root", "DELETE", &format!("records/account/{gone}"), None).await;
@@ -4678,6 +4719,7 @@ async fn lead_conversion_carries_custom_fields(db: PgPool) {
     let (account, contact, deal) = (get("account").await, get("contact").await, get("opportunity").await);
     assert_eq!((&deal["budget"], &deal["needs"], &deal["partner_id"], &deal["lead_source"]), (&json!(1250.5), &json!("two"), &Value::Null, &json!("Web")));
     assert_eq!([&account["rating"], &account["exact"], &account["size"], &account["region"], &account["tax"]], [&json!("Hot"), &Value::Null, &Value::Null, &Value::Null, &Value::Null]);
+    assert_eq!((&deal["next_step"], &deal["stage"]), (&json!("Call"), &json!("Prospecting")));
     assert_eq!((&contact["note"], &contact["description"]), (&Value::Null, &json!("Tall")));
 
     // Зависимое значение — только вместе с управляющим, которое его разрешает.
@@ -19615,6 +19657,28 @@ async fn a_bundle_subscription_changes_as_a_whole(db: PgPool) {
     assert_eq!(tree(&u, &all).await, ["Station 0.0 x 1000.0 = -800.0", "- Support 0.0 x 100.0 = -80.0"]);
     accept_with(&u, &cancel, json!([])).await;
     assert_eq!(state(&u, &support).await, "Cancelled 0.0 x 100.0 v3");
+}
+
+/// Согласующий видит подписку, которая ждёт его решения, но не её части: квоты без них не будет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_bundle_quote_needs_every_part(db: PgPool) {
+    let u = Users::new(&db, &["root", "bob"]).await;
+    let s = station(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    let mut line = s.line("Station", 1);
+    line.as_object_mut().unwrap().extend(json!({ "key": "a", "start_date": "2027-01-01", "term": 1 }).as_object().unwrap().clone());
+    let mut screen = s.part("a", "Screen");
+    screen["pricebook_entry_id"] = json!(s.entries["M24"]);
+    u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": [line, screen, s.part("a", "Support")] }))).await;
+    accept_with(&u, &quote, json!([])).await;
+    let whole = subscription_with(&u, "product_id", &json!(s.products["Station"])).await["id"].clone();
+    add_process(&u, "subscription", "Terms", json!({ "levels": [level("Boss", json!([]), &["quantity"], user(&u, "bob"))] })).await;
+    u.share("account", "private").await;
+    let body = json!({ "subscriptions": [whole], "kind": "renew" });
+    u.refused("bob", "POST", "subscriptions/quote", Some(body.clone()), "not_found").await;
+    submit(&u, "root", "subscription", whole.as_str().unwrap()).await;
+    let text = refusal(&u, "bob", "POST", "subscriptions/quote", Some(body), "forbidden").await;
+    assert!(text.contains("a part of this bundle is not available to you"), "{text}");
 }
 
 /// Пачка и одиночное создание складывают бандл так же, как экран.

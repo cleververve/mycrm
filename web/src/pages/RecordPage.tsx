@@ -193,6 +193,8 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const [asked, setAsked] = useState<FormValues | null>(null);
   const accepting = asked === values;
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  /** Сколько раз карточку перечитали: связанные списки перечитываются с ней. */
+  const [rereads, setRereads] = useState(0);
   // Панель «Sharing». Другая запись — новый `RecordView` (ключ), и панель закрыта.
   const [sharing, setSharing] = useState(false);
   const sharingButton = useRef<HTMLButtonElement>(null);
@@ -383,12 +385,13 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     }
   };
 
-  /** Согласование поменяло запись. Решивший мог видеть её только на время своего уровня. */
+  /** Согласование или панель поменяли запись. Решивший мог видеть её только на время своего уровня. */
   const reread = async () => {
     if (!record) return;
     try {
       const fresh = await api.getRecord(object, record.id);
       onSaved(fresh, await api.names(lookupIds(describe.fields, [fresh])));
+      setRereads((n) => n + 1);
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 404)) throw e;
       navigate(APPROVALS_PATH);
@@ -521,7 +524,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     return block.type === 'history' ? (
       <HistoryList key="history" block={block.history} describe={describe} record={record} />
     ) : (
-      <RelatedList key={listKey(block.list)} item={block.list} describe={describe} record={record} />
+      <RelatedList key={listKey(block.list)} item={block.list} describe={describe} record={record} version={rereads} />
     );
   };
 

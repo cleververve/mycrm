@@ -135,6 +135,11 @@ pub async fn quote(
     if let Some(lost) = ids.iter().find(|id| !bought.iter().any(|b| b.id == **id)) {
         return Err(ApiError::not_found(format!("subscription \"{lost}\" not found")));
     }
+    // Подписки бандла видны вместе с клиентом, но согласующий видит одну — ту, что ждёт его решения.
+    if bought.len() < whole.len() {
+        let text = "a part of this bundle is not available to you: ask its owner or an administrator to make this quote";
+        return Err(ApiError::forbidden(text).with_field("subscriptions"));
+    }
     if let Some(part) = bought.iter().find(|b| b.parent_id.as_ref().is_some_and(|id| !whole.contains(id))) {
         let name: Option<String> = sqlx::query_scalar("SELECT name FROM crm.subscription WHERE id = $1")
             .bind(&part.parent_id)

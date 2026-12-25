@@ -302,6 +302,27 @@ describe('ReportPage', () => {
     await waitFor(() => expect((screen.getByLabelText('Chart') as HTMLSelectElement).value).toBe('line'));
   });
 
+  it('asks before it leaves what was typed for another object, and forgets what was discarded', async () => {
+    const router = open('/reports/R1');
+    await screen.findByRole('table');
+    choose('By', 'paid');
+    choose('Records', 'visit');
+    await waitFor(() => expect(lastRun().object).toBe('visit'));
+    void router.navigate('/reports/new');
+    fireEvent.click(await screen.findByRole('button', { name: 'Discard them' }));
+    await screen.findByRole('heading', { name: 'New report' });
+    choose('Chart', 'line');
+    await waitFor(() => expect(lastRun().chart).toBe('line'));
+    choose('Records', 'visit');
+    await waitFor(() => expect((screen.getByLabelText('Chart') as HTMLSelectElement).value).not.toBe('line'));
+    await waitFor(() => expect(lastRun().object).toBe('visit'));
+    expect(closingWarns()).toBe(true);
+    void router.navigate('/reports/R1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Discard them' }));
+    await waitFor(() => expect((screen.getByLabelText('Records') as HTMLSelectElement).value).toBe('invoice'));
+    await waitFor(() => expect(lastRun().group).toEqual({ field: 'stage' }));
+  });
+
   it('does not take the object chosen in one report to another', async () => {
     mocks.report.mockImplementation(async (id: string) => saved({ id, label: id }));
     const router = open('/reports/R2');

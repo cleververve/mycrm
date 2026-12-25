@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 
 import { api, ApiError, type LineUsage, type UsagePeriod } from '../api';
 import { useAsync } from '../hooks';
+import { localDay } from '../lib/periods';
 import { equal, money, type UsageDraft, type UsageField } from '../lib/quoteLines';
 import { SUBSCRIPTION_OBJECT } from '../lib/subscriptions';
 import { isUncertain, uncertainError } from '../lib/uncertain';
@@ -110,7 +111,11 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
       const reason = e instanceof Error ? e : new Error(String(e));
       const lost = isUncertain(reason);
       setUncertain(lost);
-      setFailed(lost ? uncertainError('the usage', 'Compare what is used in the table') : reason);
+      // Таблица сейчас перечитается: с чем сравнивать, должно остаться на экране.
+      const day = adding.used_on || localDay(new Date());
+      const before = periods.find((p) => p.period_start <= day && day <= p.period_end);
+      const look = before?.used == null ? 'Check the table' : `Check the table: the period from ${before.period_start} had ${amountOf(before.used)} used`;
+      setFailed(lost ? uncertainError('the usage', look) : reason);
       if (lost) reload();
     } finally {
       setSaving(false);

@@ -8,6 +8,7 @@ import { money } from '../lib/quoteLines';
 import { isUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
+import { LoadError } from './LoadError';
 
 type Step = 'issue' | 'payment' | 'credit' | 'apply';
 
@@ -28,6 +29,8 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
   const [error, setError] = useState<Error | null>(null);
   /** Ответа на прошлую отправку не было: она могла и записаться. */
   const [uncertain, setUncertain] = useState(false);
+  /** Почему карточку не удалось перечитать после сохранения. */
+  const [unread, setUnread] = useState<Error | null>(null);
   const [status, setStatus] = useState('');
   const [payment, setPayment] = useState({ amount: '', paid_on: '', method: '', reference: '' });
   const [again, setAgain] = useState<boolean | null>(null);
@@ -64,6 +67,8 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
     [invoice],
   );
   const usable = notes.data ?? [];
+  /** Выбранную ноту могли зачесть целиком, пока форма открыта. */
+  const note = usable.some((n) => n.id === credit.id) ? credit.id : '';
   const credited = useAsync(
     async (signal) => {
       if (isCredit || isDraft(invoice)) return null;
@@ -90,6 +95,20 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
     }
     if (next === 'apply') setCredit({ id: usable[0]?.id ?? '', amount: '' });
   };
+  /** Перечитать карточку; не вышло — на ней прежние суммы, и об этом сказано. */
+  const refresh = async () => {
+    setSaving(true);
+    try {
+      await onChanged();
+      setUnread(null);
+    } catch (e) {
+      setUnread(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setSaving(false);
+    }
+  };
+  /** Повторить можно, только увидев, что стало со счётом. */
+  const blind = uncertain && unread !== null;
   /** `said` нет — открывается другая запись, и эту перечитывать нельзя: она заняла бы место новой. */
   const run = async (action: () => Promise<unknown>, said?: string, what?: string) => {
     if (saving) return;
@@ -101,19 +120,17 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
       if (said === undefined) return;
       setStep(null);
       setStatus(said);
-      await onChanged();
     } catch (e) {
       const failed = e instanceof Error ? e : new Error(String(e));
       if (what === undefined || !isUncertain(failed)) {
         setError(failed);
+        setSaving(false);
         return;
       }
       setError(uncertainError(what, `Check what is left to pay and the related lists of this ${word}`));
       setUncertain(true);
-      await onChanged().catch(() => {});
-    } finally {
-      setSaving(false);
     }
+    await refresh();
   };
   const issue = () =>
     run(async () => {
@@ -151,10 +168,11 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
   return (
     <section className="card invoice-actions" aria-label="What to do with it">
       <ErrorBanner error={error} />
-      <p className="visually-hidden" role="status">
+      <p className={unread && status ? undefined : 'visually-hidden'} role="status">
         {status}
       </p>
-      {step !== null && uncertain && <p>{left}</p>}
+      <LoadError error={unread} loading={saving} onRetry={refresh} stale />
+      {step !== null && uncertain && !unread && <p>{left}</p>}
       {step === null && (
         <div className="form-actions">
           {isDraft(invoice) && (
@@ -243,7 +261,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
             Reference
             <input type="text" maxLength={255} value={payment.reference} onChange={(e) => setPayment({ ...payment, reference: e.target.value })} />
           </label>
-          <button type="submit" className="primary" disabled={saving}>
+          <button type="submit" className="primary" disabled={saving || blind}>
             {uncertain ? 'Record again' : 'Record'}
           </button>
           {cancel}
@@ -277,7 +295,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
             Reason
             <input type="text" maxLength={255} value={reason} onChange={(e) => setReason(e.target.value)} />
           </label>
-          <button type="submit" className="primary" disabled={saving}>
+          <button type="submit" className="primary" disabled={saving || blind}>
             {uncertain ? 'Issue it again' : 'Issue the credit note'}
           </button>
           {cancel}
@@ -289,8 +307,9 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
           onChange={() => setTouched(true)}
           onSubmit={(e) => {
             e.preventDefault();
+            if (note === '') return;
             void run(
-              () => api.applyCredit(invoice.id, { credit_note_id: credit.id, amount: credit.amount === '' ? null : Number(credit.amount) }),
+              () => api.applyCredit(invoice.id, { credit_note_id: note, amount: credit.amount === '' ? null : Number(credit.amount) }),
               'The credit note is applied.',
               'the credit',
             );
@@ -298,10 +317,11 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
         >
           <label>
             Credit note
-            <select autoFocus required value={credit.id} onChange={(e) => setCredit({ ...credit, id: e.target.value })}>
-              {usable.map((note) => (
-                <option key={note.id} value={note.id}>
-                  {note.name}: {money(-Number(note.balance), note.currency)} left
+            <select autoFocus required value={note} onChange={(e) => setCredit({ ...credit, id: e.target.value })}>
+              {note === '' && <option value="">— Choose —</option>}
+              {usable.map((one) => (
+                <option key={one.id} value={one.id}>
+                  {one.name}: {money(-Number(one.balance), one.currency)} left
                 </option>
               ))}
             </select>
@@ -310,7 +330,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
             Amount
             <input type="number" min={0} step="0.01" placeholder="As much as possible" value={credit.amount} onChange={(e) => setCredit({ ...credit, amount: e.target.value })} />
           </label>
-          <button type="submit" className="primary" disabled={saving}>
+          <button type="submit" className="primary" disabled={saving || blind}>
             {uncertain ? 'Apply again' : 'Apply'}
           </button>
           {cancel}

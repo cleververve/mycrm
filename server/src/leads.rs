@@ -1,7 +1,7 @@
 //! Конвертация Lead в Account, Contact и Opportunity.
 //!
 //! Записи создаются обычными операциями, поэтому их триггеры срабатывают. Стандартные
-//! поля переносятся по списку [`CARRIED`], остальные — в своё поле новой записи с тем же
+//! поля переносятся по списку [`CARRIED`], остальные — в поле новой записи с тем же
 //! именем и типом ([`carried_by_name`]). Менять конвертированный лид не даёт триггер базы
 //! (миграция 0011).
 
@@ -105,8 +105,8 @@ async fn create(
     Ok(record["id"].as_str().unwrap_or_default().to_string())
 }
 
-/// Свои поля новых записей с тем же именем и типом, что у заполненного поля лида, — те, что примут его значение:
-/// `(объект, поле)`. Ключи записей (External ID) не копируются: второй такой же база не примет.
+/// Поля новых записей с тем же именем и типом, что у заполненного поля лида, — те, что примут его значение: `(объект, поле)`.
+/// Хотя бы одно из двух заведено администратором: стандартные пары перечислены в [`CARRIED`]. Ключи записей (External ID) не копируются: второй такой же база не примет.
 const CARRIED_BY_NAME: &str = "
     SELECT o.name, t.column_name
       FROM (SELECT ot.rel, c.relname::text AS name FROM crm.object_type ot JOIN pg_class c ON c.oid = ot.rel) AS o
@@ -114,7 +114,7 @@ const CARRIED_BY_NAME: &str = "
       JOIN crm.field l ON l.object_rel = 'crm.lead'::regclass AND l.column_name = t.column_name AND l.type = t.type
                       AND l.references_rel IS NOT DISTINCT FROM t.references_rel
      CROSS JOIN LATERAL (SELECT $1::jsonb -> l.column_name) AS v (value)
-     WHERE o.name = ANY ($2) AND t.is_custom AND NOT t.is_read_only AND NOT t.is_external_id
+     WHERE o.name = ANY ($2) AND (t.is_custom OR l.is_custom) AND NOT t.is_system AND NOT t.is_read_only AND NOT t.is_external_id
        AND NOT l.is_read_only AND NOT l.is_system AND l.column_name <> ALL ($3)
        AND coalesce(v.value, 'null') <> 'null'
        AND CASE
@@ -161,7 +161,9 @@ async fn future_of(conn: &mut PgConnection, system: &Access, lead: &ObjectMeta, 
     for object in TARGETS {
         let target = load_object(conn, object).await?;
         let mut candidates = Vec::new();
-        for (_, field) in own.iter().filter(|(name, _)| name == object) {
+        // Стандартное поле, которое конвертация заполняет сама, своим полем лида не подменяется.
+        let taken = |field: &str| field == "account_id" || values[object].get(field).is_some();
+        for (_, field) in own.iter().filter(|(name, field)| name == object && !taken(field)) {
             let value = &record[field];
             // Запись, на которую лид ссылается, могли удалить.
             if let (Some(to), Some(found)) = (target.field(field).and_then(|f| f.references.as_deref()), value.as_str()) {

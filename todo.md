@@ -771,7 +771,7 @@ Assigned To) сразу или позже.
 - [x] Импорт CSV: «12.500» рядом с десятичными запятыми — отказ (`-84`); отклонённое не названо неизвестным (`-83`).
 - [x] Конвертация лида переносит свои поля и называет те, что останутся (`-81`, миграция 0080).
 - [x] Смена объекта отчёта не стирает набранное (`-87`), «Complete all» спрашивает (`-91`).
-- [x] Квота без части бандла (`-85`) — проверено: невозможна, код не менялся.
+- [x] Квота без части бандла не создаётся молча (`-85`).
 
 ## Review 2026-12-24 — all — deep
 
@@ -1588,8 +1588,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Judge the column as a whole: if another value in it uses a decimal comma or several dots, refuse "12.500" too.
 - Effort: S
 
-### [R20261224-85] Do not leave bundle parts out of a subscription quote without saying so [NOT REPRODUCIBLE as of 2026-12-25]
-- Status: closed, MC-59: код не менялся: все подписки бандла принадлежат одному клиенту и видны по доступу к нему, поэтому часть их скрытой быть не может
+### [R20261224-85] Do not leave bundle parts out of a subscription quote without saying so [RESOLVED as of 2026-12-25]
+- Status: done, MC-59: подписки бандла видны вместе с клиентом, поэтому обычный доступ часть их не скрывает; оставался согласующий, который видит одну подписку, — ему отказ
 - Severity: P4
 - Area: functional
 - Location: server/src/subscriptions.rs:89-137

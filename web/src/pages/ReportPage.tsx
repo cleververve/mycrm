@@ -56,6 +56,7 @@ import {
   withChart,
 } from '../lib/reports';
 
+const unfinishedText = (row: number) => `Condition ${row} has no usable value: finish it or remove it.`;
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
 /** Что набрано к смене объекта: поля у нового объекта другие, а имя остаётся. */
@@ -73,6 +74,8 @@ interface Draft {
   definition: ReportDefinition;
   /** Названия записей в условиях. */
   names: NameMap;
+  /** Есть ли в нём что терять. */
+  changed: boolean;
 }
 
 /** Отчёт: график, таблица чисел под ним и настройка. */
@@ -85,6 +88,8 @@ export function ReportPage() {
   // Страница одна на все отчёты: до ответа в `data` лежит прежний.
   const saved = !isNew && data?.id === id ? data : null;
   const chosen = choice?.id === id ? choice : null;
+  // Ушли к другому отчёту — от набранного здесь отказались: вернувшись, его не увидят.
+  if (choice && !chosen) setChoice(null);
 
   if (error) return <ErrorBanner error={error} />;
   if (!isNew && !saved) return <p className="empty">Loading…</p>;
@@ -188,7 +193,8 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
   const before: ReportInput = saved?.definition
     ? { label: saved.label, shared: saved.shared, definition: saved.definition }
     : { label: '', shared: false, definition: newReport(object, fields) };
-  const changed = unfinished !== null || reportKey(draft) !== reportKey(before);
+  const elsewhere = Object.entries(chosen?.drafts ?? {}).some(([name, kept]) => name !== object && kept.changed);
+  const changed = unfinished !== null || elsewhere || reportKey(draft) !== reportKey(before);
   const missing = missingPart(definition);
   const fieldError = error instanceof ApiError ? error.field : null;
   // Чужой общий отчёт меняют у себя: сохраняется свой.
@@ -217,7 +223,7 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
 
   const save = (copy: boolean) =>
     run(async () => {
-      if (unfinished !== null) throw new Error(`Condition ${unfinished} has no usable value: finish it or remove it.`);
+      if (unfinished !== null) throw new Error(unfinishedText(unfinished));
       if (missing) throw new Error(missing);
       const label = draft.label.trim();
       const body: ReportInput = {
@@ -313,14 +319,12 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
             <select id="report-object" value={object}
               // Форма другого объекта — новая: фокус остаётся там, где его сменили.
               autoFocus={chosen !== null}
-              onChange={(e) =>
-                onObject({
-                  object: e.target.value,
-                  label: draft.label,
-                  shared: draft.shared,
-                  drafts: { ...chosen?.drafts, [object]: { definition, names } },
-                })
-              }
+              onChange={(e) => {
+                // Недописанное условие живёт в редакторе и пропало бы вместе с ним.
+                if (unfinished !== null) return setError(new Error(unfinishedText(unfinished)));
+                const kept = { definition, names, changed: reportKey({ ...before, definition }) !== reportKey(before) };
+                onObject({ object: e.target.value, label: draft.label, shared: draft.shared, drafts: { ...chosen?.drafts, [object]: kept } });
+              }}
             >
               {objects.map((o) => (
                 <option key={o.name} value={o.name}>

@@ -1,5 +1,5 @@
--- Проверки той части конвертации Lead, что живёт в базе: сторож полей и значения
--- новых записей. Сама конвертация — на сервере, её проверки в server/tests/api.rs.
+-- Проверки той части конвертации Lead, что живёт в базе: сторож полей. Сама
+-- конвертация и перенос значений — на сервере, их проверки в server/tests/api.rs.
 -- Запуск: psql -v ON_ERROR_STOP=1 -f tests/lead_conversion_test.sql
 -- Всё выполняется в одной транзакции и откатывается.
 
@@ -31,7 +31,6 @@ DECLARE
     v_acme  text;
     v_john  text;
     v_deal  text;
-    vals    jsonb;
     r       record;
 BEGIN
     PERFORM set_config('crm.user_id', v_sys, true);
@@ -62,29 +61,6 @@ BEGIN
         format($q$UPDATE crm.lead SET converted_date = current_date WHERE id = %L$q$, v_l1), 'set by lead conversion');
     PERFORM pg_temp.expect_error(
         $q$INSERT INTO crm.lead (last_name, company, is_converted) VALUES ('X', 'Y', true)$q$, 'set by lead conversion');
-
-    -- Значения будущих записей.
-    vals := crm.lead_conversion_values(v_l1);
-    ASSERT vals -> 'account' = jsonb_build_object(
-        'name', 'Globex', 'owner_id', v_alice, 'phone', '+1 555 0100', 'website', 'globex.test',
-        'industry', 'Technology', 'annual_revenue', 1500000.50, 'number_of_employees', 120,
-        'billing_street', '1 Main St', 'billing_city', 'Springfield', 'billing_state', 'IL',
-        'billing_postal_code', '62701', 'billing_country', 'USA'), 'account: ' || (vals -> 'account');
-    ASSERT vals -> 'contact' = jsonb_build_object(
-        'owner_id', v_alice, 'salutation', 'Ms.', 'first_name', 'Ann', 'last_name', 'Lee', 'title', 'CTO',
-        'email', 'ann@globex.test', 'phone', '+1 555 0100', 'mobile_phone', '+1 555 0101',
-        'description', 'Met at the expo', 'mailing_street', '1 Main St', 'mailing_city', 'Springfield',
-        'mailing_state', 'IL', 'mailing_postal_code', '62701', 'mailing_country', 'USA'),
-        'contact: ' || (vals -> 'contact');
-    ASSERT vals -> 'opportunity' = jsonb_build_object(
-        'name', 'Globex-', 'owner_id', v_alice, 'lead_source', 'Web', 'stage', 'Prospecting',
-        'close_date', (date_trunc('quarter', current_date) + interval '3 months' - interval '1 day')::date),
-        'opportunity: ' || (vals -> 'opportunity');
-    ASSERT (vals #>> '{opportunity,close_date}')::date >= current_date, 'closes at the end of this quarter';
-    -- Стадия — значение по умолчанию из метаданных, а не зашитая в код.
-    UPDATE crm.picklist_value SET is_default = (value = 'Qualification')
-     WHERE object_rel = 'crm.opportunity'::regclass AND column_name = 'stage';
-    ASSERT crm.lead_conversion_values(v_l1) #>> '{opportunity,stage}' = 'Qualification', 'default stage from metadata';
 
     -- Конвертация, как её делает сервер: режим включён только на время правки.
     INSERT INTO crm.account (name) VALUES ('Acme') RETURNING id INTO v_acme;
