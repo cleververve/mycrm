@@ -147,6 +147,8 @@ it('дорожки людей: сначала моя, перенос меняе�
   await waitFor(() => expect(laneNames()).toHaveLength(3));
   expect(laneNames().map((t) => t?.replace(/^▾|\d.*$/g, ''))).toEqual(['Ann (me)', 'Bob', 'Zoe']);
   expect(screen.getByText('Modified')).toBeTruthy();
+  // Владелец уже назван дорожкой.
+  expect(item('Task 1').textContent).not.toContain('Assigned To');
   expect(JSON.parse(new URLSearchParams(router.state.location.search).get('board')!)).toMatchObject({ lane: 'owner_id' });
   await press('Task 1', ' ', 'ArrowUp', 'Enter');
   expect(mocks.updateRecord).toHaveBeenLastCalledWith('task', '1', { owner_id: 'u3', _seen: { owner_id: 'u2' } });
@@ -347,4 +349,24 @@ it('«Move to…»: выбор дорожки закрыл выбранную к
   expect(dialog.getByLabelText<HTMLSelectElement>('Status').value).toBe('value:Open');
   await act(async () => click('Move'));
   expect(mocks.updateRecord).toHaveBeenCalledExactlyOnceWith('task', '1', { priority: 'Low', _seen: { priority: 'High' } });
+});
+
+it('галочка — только у выполненной задачи', async () => {
+  const typed = { ...TASK, fields: [...TASK.fields, field('type', 'Type', 'picklist', { picklist_values: picklist('Task', 'Call') })] };
+  mocks.describe.mockImplementation(async (name: string) => (name === 'task' ? typed : { ...TASK, name, fields: [] }));
+  mocks.listViews.mockResolvedValue([view({ ...BOARD, fields: ['type'] })]);
+  server = [card('1', 'Open', { type: 'Task' }), card('2', 'Done', { type: 'Task' }), card('3', 'Done', { type: 'Call' })];
+  await opened();
+  const icon = (name: string, label: string) => within(item(name)).getByRole('img', { name: label }).firstElementChild!.className;
+  expect(icon('Task 1', 'Type: Task')).toContain('activity-icon-todo');
+  expect(icon('Task 2', 'Type: Task, completed')).toContain('activity-icon-task');
+  expect(icon('Task 3', 'Type: Call, completed')).toContain('activity-icon-call');
+});
+
+it('дорожка «Other» называет значение поля на карточке: дорожки для него нет', async () => {
+  mocks.listViews.mockResolvedValue([view({ ...BOARD, lane: 'owner_id' })]);
+  mocks.countColumns.mockImplementation(async () => ({ columns: [{ value: 'Open', total: 2, older: 0 }], lanes: [{ value: 'u1', total: 1 }] }));
+  await opened();
+  expect(item('Task 1').textContent).toContain('Assigned ToZoe');
+  expect(item('Task 2').textContent).not.toContain('Assigned To');
 });

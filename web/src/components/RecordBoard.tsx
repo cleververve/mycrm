@@ -337,10 +337,13 @@ export default function RecordBoard({ describe, board, query, version, sortField
   const today = localDay(new Date());
   const shownFields = useMemo(() => board.fields.flatMap((name) => byName.get(name) ?? []), [board.fields, byName]);
   const renderCard = useCallback<KanbanProps<RecordData>['renderCard']>(
-    ({ card }) => (
-      <CardContent describe={describe} card={card} fields={shownFields} names={names} today={today} onMove={isCardDraggable(card) ? setMoving : null} />
-    ),
-    [describe, shownFields, names, today, isCardDraggable],
+    ({ card }) => {
+      // Дорожка уже подписана этим значением. В служебной «Other» значения разные — там поле остаётся.
+      const said = lane !== null && lanePlaces.some((place) => place.value === placeValue(card, lane));
+      const fields = said ? shownFields.filter((f) => f.name !== lane) : shownFields;
+      return <CardContent describe={describe} card={card} fields={fields} names={names} today={today} onMove={isCardDraggable(card) ? setMoving : null} />;
+    },
+    [describe, shownFields, lane, lanePlaces, names, today, isCardDraggable],
   );
   const moveTo = (card: RecordData, columnId: string, laneId: string | undefined) => {
     setMoving(null);
@@ -506,13 +509,14 @@ function MoveDialog({ card, column, lane, onMove, onClose }: MoveProps) {
 const PRIORITY_ICONS: Record<string, string> = { High: '▲', Normal: '=', Low: '▼' };
 
 /** Значок вместо строки «подпись: значение»; `null` — у такого поля или значения его нет. */
-function fieldIcon(object: string, field: FieldMeta, value: unknown): ReactNode {
+function fieldIcon(object: string, field: FieldMeta, value: unknown, closed: boolean): ReactNode {
   if (object !== 'task' || typeof value !== 'string') return null;
   const label = `${field.label}: ${formatValue(field, value)}`;
   if (field.name === 'type' && (value === 'Task' || value === 'Call')) {
+    const text = closed ? `${label}, completed` : label;
     return (
-      <span role="img" aria-label={label} title={label}>
-        <ActivityIcon icon={value === 'Task' ? 'task' : 'call'} />
+      <span role="img" aria-label={text} title={text}>
+        <ActivityIcon icon={value === 'Call' ? 'call' : closed ? 'task' : 'todo'} />
       </span>
     );
   }
@@ -542,7 +546,7 @@ function CardContent({ describe, card, fields, names, today, onMove }: CardProps
     const value = card[field.name];
     // Незаполненное и «нет» у флажка места на карточке не занимают.
     if (value === null || value === undefined || value === '' || value === false || (Array.isArray(value) && value.length === 0)) continue;
-    const icon = fieldIcon(describe.name, field, value);
+    const icon = fieldIcon(describe.name, field, value, card.is_closed === true);
     if (icon) {
       icons.push(<span key={field.name}>{icon}</span>);
     } else if (field.name === 'number') {

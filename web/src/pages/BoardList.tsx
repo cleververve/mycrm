@@ -214,7 +214,7 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
               );
             })}
           </div>
-          <p className="hint">Up to {MAX_CARD_FIELDS}, shown in the order you choose them. Empty fields take no space. Save the list view to keep the choice.</p>
+          <p className="hint">Up to {MAX_CARD_FIELDS}, shown in the order you choose them. Empty fields take no space, and the field of the lanes is not repeated on the cards. Save the list view to keep the choice.</p>
         </fieldset>
       )}
       {exported?.notice && (
