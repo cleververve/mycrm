@@ -30,6 +30,8 @@ export interface RowEdit {
   values: Record<string, unknown>;
   /** Поле ссылки → набранное в поиске, но не выбранное: записи с ним не сохраняются. */
   unchosen?: Readonly<Record<string, string>>;
+  /** Поле → каким его видел правящий, если в `base` оно уже другое, а он об этом не знает: сервер ответит отказом. */
+  seen?: Readonly<Record<string, unknown>>;
 }
 
 /** Id записи → её правки; порядок — в каком записи начинали править. */
@@ -253,7 +255,8 @@ export function commitCell(
     }
     const { [commit.field]: _, ...others } = edit?.unchosen ?? {};
     const unchosen = typed === null ? others : { ...others, [commit.field]: typed };
-    nextEdits.set(row.id, { base, values, ...(Object.keys(unchosen).length > 0 && { unchosen }) });
+    const seen = Object.fromEntries(Object.entries(edit?.seen ?? {}).filter(([name]) => name in values));
+    nextEdits.set(row.id, { base, values, ...(Object.keys(unchosen).length > 0 && { unchosen }), ...(Object.keys(seen).length > 0 && { seen }) });
     const rowErrors = nextErrors.get(row.id);
     if (rowErrors && fixed.some((name) => name in rowErrors.cells)) {
       const cells = { ...rowErrors.cells };
@@ -377,7 +380,7 @@ export function saveBatches(ctx: EditContext, edits: Edits, size = BATCH_SIZE): 
   const invalid: string[] = [];
   for (const [id, edit] of edits) {
     if (Object.keys(clientErrors(ctx, edit)).length > 0) invalid.push(id);
-    else ready.push({ ...withSeen(edit.values, edit.base), id });
+    else ready.push({ ...withSeen(edit.values, { ...edit.base, ...edit.seen }), id });
   }
   const batches: SaveRecord[][] = [];
   for (let start = 0; start < ready.length; start += size) batches.push(ready.slice(start, start + size));
@@ -421,9 +424,9 @@ export function applyBatchResults(
 /**
  * Свежая страница после сохранения: правки остаются поверх новых значений сервера; правка,
  * которая с ними совпала, перестаёт быть правкой. Записи, которой на странице больше нет,
- * правки остаются как были.
+ * правки остаются как были. `clashing` — Id → поля, о чужой правке которых уже сказано: следующее сохранение их заменит.
  */
-export function rebaseEdits(ctx: EditContext, edits: Edits, errors: SaveErrors, rows: RecordData[]): { edits: Edits; errors: SaveErrors } {
+export function rebaseEdits(ctx: EditContext, edits: Edits, errors: SaveErrors, rows: RecordData[], clashing: ReadonlyMap<string, string[]> = new Map()): { edits: Edits; errors: SaveErrors } {
   const byId = new Map(rows.map((r) => [r.id, r]));
   const nextEdits = new Map<string, RowEdit>();
   const nextErrors = new Map(errors);
@@ -435,6 +438,7 @@ export function rebaseEdits(ctx: EditContext, edits: Edits, errors: SaveErrors, 
     }
     const values: Record<string, unknown> = {};
     const unchosen: Record<string, string> = {};
+    const seen: Record<string, unknown> = {};
     for (const field of cellFields(ctx.describe)) {
       const name = field.name;
       if (!(name in edit.values)) continue;
@@ -445,8 +449,12 @@ export function rebaseEdits(ctx: EditContext, edits: Edits, errors: SaveErrors, 
         unchosen[name] = typed;
       } else if (sameFieldValue(field, edit.values[name], fresh[name])) continue;
       values[name] = edit.values[name];
+      const before = edit.seen && name in edit.seen ? edit.seen[name] : edit.base[name];
+      if (!clashing.get(id)?.includes(name) && !sameFieldValue(field, before, fresh[name])) seen[name] = before;
     }
-    if (Object.keys(values).length > 0) nextEdits.set(id, { base: fresh, values, ...(Object.keys(unchosen).length > 0 && { unchosen }) });
+    if (Object.keys(values).length > 0) {
+      nextEdits.set(id, { base: fresh, values, ...(Object.keys(unchosen).length > 0 && { unchosen }), ...(Object.keys(seen).length > 0 && { seen }) });
+    }
     else nextErrors.delete(id);
   }
   return { edits: nextEdits, errors: nextErrors };

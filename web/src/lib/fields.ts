@@ -260,7 +260,18 @@ export function withSeen(payload: Record<string, unknown>, record: RecordData): 
 }
 
 /** Поля записи успели поменять ({@link withSeen}). */
-export const RECORD_CHANGED = 'record_changed';
+const RECORD_CHANGED = 'record_changed';
+
+/** Поля, о чужой правке которых сказал отказ; `null` — отказ о другом. */
+export function clashingFields(error: { code: string; field: string | null; errors?: { field: string | null }[] }): string[] | null {
+  if (error.code !== RECORD_CHANGED) return null;
+  return [error.field, ...(error.errors ?? []).map((one) => one.field)].filter((name) => name !== null);
+}
+
+/** `current` со свежими значениями только этих полей: о других чужих правках человек ещё не знает. */
+export function withFresh<T extends object>(current: T, fresh: Partial<T>, names: string[]): T {
+  return { ...current, ...Object.fromEntries(Object.entries(fresh).filter(([name]) => names.includes(name))) };
+}
 
 // --- Пиклисты ----------------------------------------------------------------
 

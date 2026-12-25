@@ -9,9 +9,11 @@
 CREATE FUNCTION crm.tg_sales_order_binned() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    -- Черновик в этот миг могут выставлять: дождаться и посмотреть, что вышло.
+    PERFORM 1 FROM crm.invoice WHERE account_id = NEW.account_id AND status = 'Draft' AND NOT is_deleted ORDER BY id FOR UPDATE;
     IF EXISTS (SELECT 1 FROM crm.invoiced(NEW.account_id) i JOIN crm.order_line l ON l.id = i.order_line_id
                 WHERE l.sales_order_id = NEW.id AND i.amount <> i.forgiven) THEN
-        RAISE EXCEPTION '% is already invoiced: cancel its lines instead, and CRM prepares the refund', NEW.name USING HINT = 'validation_failed';
+        RAISE EXCEPTION '% is already invoiced: credit that invoice first, or cancel the lines that are not fulfilled yet and issue the credit note that CRM prepares', NEW.name USING HINT = 'validation_failed';
     ELSIF EXISTS (SELECT 1 FROM crm.order_line WHERE sales_order_id = NEW.id AND usage_type_id IS NOT NULL AND NOT is_deleted)
           AND EXISTS (SELECT 1 FROM crm.account_usage(NEW.account_id, crm.local_date(now())) u
                        CROSS JOIN LATERAL jsonb_object_keys(u.packs) AS k (id)
@@ -24,6 +26,41 @@ END;
 $$;
 CREATE TRIGGER sales_order_binned BEFORE UPDATE ON crm.sales_order
     FOR EACH ROW WHEN (NEW.is_deleted AND NOT OLD.is_deleted) EXECUTE FUNCTION crm.tg_sales_order_binned();
+
+-- Черновик, который CRM ещё не пересчитала (клиент на паузе, согласование), удалённого не выставит: вернуть его было бы
+-- нечем. Кредит-нота на выставленный счёт — другое дело.
+CREATE FUNCTION crm.tg_invoice_sources() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_gone text := crm.deleted_source(NEW.id);
+BEGIN
+    -- Удалённое окончательно оставило строку без ссылки.
+    IF v_gone IS NULL AND EXISTS (SELECT 1 FROM crm.invoice_line WHERE invoice_id = NEW.id AND is_generated AND NOT is_deleted
+                                                                   AND subscription_id IS NULL AND order_line_id IS NULL) THEN
+        RAISE EXCEPTION 'something this draft was prepared for is deleted for good: let CRM recalculate the draft first (it does not while the account is on hold)'
+            USING HINT = 'validation_failed';
+    END IF;
+    IF v_gone IS NOT NULL THEN
+        RAISE EXCEPTION '% is in the recycle bin, so this draft is out of date: restore it, or let CRM recalculate the draft (it does not while the account is on hold)', v_gone
+            USING HINT = 'validation_failed';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+-- Счёт с итогом 0 к этому месту уже «Paid»: статус поставил tg_invoice.
+CREATE TRIGGER invoice_sources BEFORE UPDATE ON crm.invoice
+    FOR EACH ROW WHEN (OLD.status = 'Draft' AND NEW.status <> 'Draft' AND NEW.credited_invoice_id IS NULL) EXECUTE FUNCTION crm.tg_invoice_sources();
+
+-- Подписка или заказ из строк счёта, которые лежат в корзине.
+CREATE FUNCTION crm.deleted_source(p_invoice text) RETURNS text
+LANGUAGE sql STABLE AS $$
+    SELECT coalesce(s.name, o.name)
+      FROM crm.invoice_line l
+      LEFT JOIN crm.subscription s ON s.id = l.subscription_id AND s.is_deleted
+      LEFT JOIN crm.order_line x ON x.id = l.order_line_id
+      LEFT JOIN crm.sales_order o ON o.id = x.sales_order_id AND (o.is_deleted OR x.is_deleted)
+     WHERE l.invoice_id = p_invoice AND NOT l.is_deleted AND (s.id IS NOT NULL OR o.id IS NOT NULL) ORDER BY 1 LIMIT 1
+$$;
 
 -- ---------------------------------------------------------------------------
 -- Черновик на согласовании
@@ -147,6 +184,7 @@ DECLARE
     v_draft crm.record_id;
     v_own   boolean;
     v_gone  text;
+    v_copy  text;
     r       record;
 BEGIN
     -- Как и пересчёт черновиков: сначала клиент, потом его счета.
@@ -161,17 +199,10 @@ BEGIN
         RAISE EXCEPTION '% is already credited', i.name USING HINT = 'validation_failed';
     END IF;
     -- Удалённое пересчёт обратно не вернёт, и сумма пропала бы.
-    IF p_again THEN
-        SELECT coalesce(s.name, o.name) INTO v_gone
-          FROM crm.invoice_line l
-          LEFT JOIN crm.subscription s ON s.id = l.subscription_id AND s.is_deleted
-          LEFT JOIN crm.order_line x ON x.id = l.order_line_id
-          LEFT JOIN crm.sales_order o ON o.id = x.sales_order_id AND (o.is_deleted OR x.is_deleted)
-         WHERE l.invoice_id = i.id AND NOT l.is_deleted AND (s.id IS NOT NULL OR o.id IS NOT NULL) ORDER BY 1 LIMIT 1;
-        IF FOUND THEN
-            RAISE EXCEPTION '% is in the recycle bin, so it cannot be invoiced again: restore it first, or credit the invoice without invoicing it again', v_gone
-                USING HINT = 'validation_failed';
-        END IF;
+    v_gone := crm.deleted_source(i.id);
+    IF p_again AND v_gone IS NOT NULL THEN
+        RAISE EXCEPTION '% is in the recycle bin, so it cannot be invoiced again: restore it first, or credit the invoice without invoicing it again', v_gone
+            USING HINT = 'validation_failed';
     END IF;
     v_own := p_again AND i.account_id IS NOT NULL
              AND EXISTS (SELECT 1 FROM crm.invoice_line WHERE invoice_id = i.id AND NOT is_deleted AND subscription_id IS NULL AND order_line_id IS NULL);
@@ -188,6 +219,12 @@ BEGIN
     END IF;
     INSERT INTO crm.invoice (account_id, currency, bill_to, reference, credited_invoice_id, is_written_off, description)
     VALUES (i.account_id, i.currency, i.bill_to, i.reference, i.id, NOT p_again, p_reason) RETURNING id INTO v_id;
+    -- Свои поля — как у счёта: заполнить их у кредит-ноты негде, а правило может их требовать. Внешний Id второй раз не поставить.
+    SELECT string_agg(format('%1$I = i.%1$I', column_name), ', ') INTO v_copy FROM crm.field
+     WHERE object_rel = 'crm.invoice'::regclass AND is_custom AND NOT is_read_only AND NOT is_external_id;
+    IF v_copy IS NOT NULL THEN
+        EXECUTE format('UPDATE crm.invoice n SET %s FROM crm.invoice i WHERE n.id = $1 AND i.id = $2', v_copy) USING v_id, i.id;
+    END IF;
     INSERT INTO crm.invoice_line (invoice_id, description, product_id, quantity, unit_price, amount, period_start, period_end,
                                   subscription_id, order_line_id, is_usage, is_generated, sort_order)
     SELECT v_id, l.description, l.product_id, CASE WHEN x.amount = l.amount THEN -l.quantity END, CASE WHEN x.amount = l.amount THEN l.unit_price END,

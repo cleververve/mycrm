@@ -33,9 +33,9 @@ import { GROUP_OBJECT, ROLE_OBJECT, USER_OBJECT, isAdminObject, isOwnUser, newRe
 import { APPROVALS_PATH } from '../lib/approvals';
 import { ignoreKeyRepeat } from '../lib/assignments';
 import {
-  RECORD_CHANGED,
   applyChange,
   buildPayload,
+  clashingFields,
   describeFor,
   detailObjects,
   formFields,
@@ -44,6 +44,7 @@ import {
   presetFromParams,
   validateValues,
   withFixedControlling,
+  withFresh,
   withSeen,
   type FormValues,
 } from '../lib/fields';
@@ -366,11 +367,13 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
       setFailures((n) => n + 1);
-      // Чужую правку человек теперь видит: второе Save её заменит, а Cancel покажет.
-      if (record && e instanceof ApiError && e.code === RECORD_CHANGED) {
+      // О чужой правке этих полей человек теперь знает: второе Save её заменит, а Cancel покажет.
+      const clashing = record && e instanceof ApiError ? clashingFields(e) : null;
+      if (record && clashing) {
         const fresh = await api.getRecord(object, record.id).catch(() => null);
         if (fresh) {
-          seen.current = fresh;
+          seen.current = withFresh(seen.current ?? record, fresh, clashing);
+          setInitial((shown) => withFresh(shown, initialFormValues(describe, fresh), clashing));
           onSaved(fresh, await api.names(lookupIds(describe.fields, [fresh])).catch(() => names));
         }
       }

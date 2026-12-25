@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type FormEvent, type RefObject } from 'rea
 import { api, ApiError, type ActivityKind, type NameMap, type ObjectDescribe, type RecordData } from '../api';
 import { useObjects } from '../App';
 import { newRecordPreset } from '../lib/access';
-import { RECORD_CHANGED, applyChange, buildPayload, describeFor, initialFormValues, validateValues, withFixedControlling, withSeen, type FormValues } from '../lib/fields';
+import { applyChange, buildPayload, clashingFields, describeFor, initialFormValues, validateValues, withFixedControlling, withFresh, withSeen, type FormValues } from '../lib/fields';
 import { attentionText, showFailure } from '../lib/formFocus';
 import { UNCHOSEN } from '../lib/lookup';
 import { formErrors, withoutFieldError } from '../lib/rules';
@@ -40,7 +40,7 @@ interface Props {
 export function ActivityForm({ kind, describe: described, record, about, names: loadedNames, draft, onSaved, onCancel }: Props) {
   const { me } = useObjects();
   const describe = describeFor(described, record ? 'edit' : 'create');
-  const [initial] = useState<FormValues>(() =>
+  const [initial, setInitial] = useState<FormValues>(() =>
     initialFormValues(
       describe,
       record,
@@ -118,9 +118,12 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
       );
     } catch (e) {
       fail(e instanceof Error ? e : new Error(String(e)));
-      // Чужую правку человек теперь видит: второе сохранение её заменит.
-      if (record && e instanceof ApiError && e.code === RECORD_CHANGED) {
-        seen.current = await api.getRecord(describe.name, record.id).catch(() => seen.current);
+      // О чужой правке этих полей человек теперь знает: второе сохранение её заменит.
+      const clashing = record && e instanceof ApiError ? clashingFields(e) : null;
+      const fresh = clashing && (await api.getRecord(describe.name, record!.id).catch(() => null));
+      if (fresh) {
+        seen.current = withFresh(seen.current ?? record!, fresh, clashing);
+        setInitial((shown) => withFresh(shown, initialFormValues(describe, fresh), clashing));
       }
       setSaving(false);
     }

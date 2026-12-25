@@ -676,7 +676,7 @@ impl Attempt<'_, '_> {
         }
         let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
         if let Some(seen) = &seen {
-            check_seen(obj, seen, &body, &current)?;
+            check_seen(conn, obj, seen, &body, &current).await?;
         }
         let sent_quantity = if typed { bundles::check_sent(conn, Some(&current), &body).await? } else { None };
         if let Some(sent) = &sent_attributes {
@@ -1306,9 +1306,6 @@ async fn check_owner_change(
     Err(ApiError::forbidden("only the owner of this record, their managers or users with Modify all can change its owner").with_field("owner_id"))
 }
 
-/// Область видимости записи меняет только её владелец (и администратор), в том числе когда
-/// этим же запросом меняется владелец (`docs/activities.md`). Руководитель, забравший запись
-/// `Managers` себе, — уже владелец; запись `Owner` ему не видна, и забрать её он не может.
 /// Равны ли значения: `12.50` из базы и `12.5` из браузера — одно число.
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -1320,14 +1317,29 @@ fn same_value(a: &Value, b: &Value) -> bool {
 }
 
 /// Поле тем временем поменяли: молча затирать чужое нельзя. Правки разных полей друг другу не мешают, одинаковые — тоже.
-fn check_seen(obj: &ObjectMeta, seen: &Value, body: &Value, current: &Value) -> Result<(), ApiError> {
+async fn check_seen(conn: &mut PgConnection, obj: &ObjectMeta, seen: &Value, body: &Value, current: &Value) -> Result<(), ApiError> {
     let seen = seen.as_object().ok_or_else(|| ApiError::bad_request("invalid_body", format!("\"{SEEN}\" must be a JSON object")))?;
+    let mut changed: Map<String, Value> = Map::new();
+    for name in obj.fields.iter().map(|field| &field.name) {
+        if let (Some(seen), Some(sent), Some(now)) = (seen.get(name), body.get(name), current.get(name))
+            && !same_value(seen, now)
+        {
+            changed.insert(name.clone(), sent.clone());
+        }
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    // «13» с формы и 13 в базе — одно и то же. Негодное значение своим отказом ответит дальше.
+    let mut savepoint = conn.begin().await?;
+    let sent = crate::records::typed(&mut savepoint, obj, &Value::Object(changed.clone())).await.unwrap_or(changed);
+    savepoint.rollback().await?;
     let errors: Vec<FieldError> = obj
         .fields
         .iter()
         .filter_map(|field| {
-            let (seen, sent, now) = (seen.get(&field.name)?, body.get(&field.name)?, current.get(&field.name)?);
-            if same_value(seen, now) || same_value(sent, now) {
+            let (sent, now) = (sent.get(&field.name)?, current.get(&field.name)?);
+            if same_value(sent, now) {
                 return None;
             }
             let value = match now {
@@ -1352,6 +1364,9 @@ fn check_seen(obj: &ObjectMeta, seen: &Value, body: &Value, current: &Value) -> 
     Err(error)
 }
 
+/// Область видимости записи меняет только её владелец (и администратор), в том числе когда
+/// этим же запросом меняется владелец (`docs/activities.md`). Руководитель, забравший запись
+/// `Managers` себе, — уже владелец; запись `Owner` ему не видна, и забрать её он не может.
 fn check_visibility_change(access: &Access, obj: &ObjectMeta, body: &Value, current: &Value) -> Result<(), ApiError> {
     const FIELD: &str = "visibility";
     match body.get(FIELD) {

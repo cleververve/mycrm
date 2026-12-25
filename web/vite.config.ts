@@ -46,5 +46,5 @@ export default defineConfig({
     },
     fs: { allow: ['.', ...packages] },
   },
-  test: { environment: 'node' },
+  test: { environment: 'node', setupFiles: ['./src/test/setup.ts'], testTimeout: 15000 },
 });

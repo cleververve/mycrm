@@ -486,6 +486,17 @@ describe('saving', () => {
     expect(saveBatches(ctx, edits, 450).batches.length).toBe(1);
   });
 
+  it('remembers what was seen until the clash is told, and then sends the fresh value', () => {
+    const edits: Edits = new Map([['1', { base: row('1', { name: 'Old', qty: 1 }), values: { name: 'Mine', qty: '5' } }]]);
+    const seenOf = (e: Edits) => saveBatches(ctx, e).batches[0]![0]!._seen;
+    const theirs = row('1', { name: 'Theirs', qty: 2 });
+    const quiet = rebaseEdits(ctx, edits, NO_ERRORS, [theirs]).edits;
+    expect(quiet.get('1')!.base.name).toBe('Theirs');
+    expect(seenOf(quiet)).toEqual({ name: 'Old', qty: 1 });
+    const told = rebaseEdits(ctx, quiet, NO_ERRORS, [theirs], new Map([['1', ['name']]])).edits;
+    expect(seenOf(told)).toEqual({ name: 'Theirs', qty: 1 });
+  });
+
   it('keeps the records with format errors back', () => {
     const edits: Edits = new Map([
       ['1', { base: row('1'), values: { qty: '1.5' } }],

@@ -89,6 +89,11 @@ async fn prepare(db: &PgPool, account: &str, zone: &str) -> Result<(), ApiError>
     sqlx::query("SELECT set_config('crm.time_zone', $1, true)").bind(zone).execute(&mut *tx).await?;
     // Клиент, потом очередь: в том же порядке их берёт кредит-нота.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('crm.billing:' || $1, 0))").bind(account).execute(&mut *tx).await?;
+    // Черновики — раньше очереди, как у решения согласующего и удаления черновика.
+    sqlx::query("SELECT 1 FROM crm.invoice WHERE account_id = $1 AND is_generated AND status = 'Draft' AND NOT is_deleted ORDER BY id FOR UPDATE")
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
     // Сначала из очереди: изменение, которое придёт, пока считаем, встанет в неё снова.
     sqlx::query("DELETE FROM crm.billing_queue WHERE account_id = $1").bind(account).execute(&mut *tx).await?;
     sqlx::query("SELECT crm.prepare_invoices($1)").bind(account).execute(&mut *tx).await?;

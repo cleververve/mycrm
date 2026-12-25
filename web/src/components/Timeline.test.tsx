@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   names: vi.fn(),
   createRecord: vi.fn(),
   updateRecord: vi.fn(),
+  getRecord: vi.fn(),
   deleteRecord: vi.fn(),
   saveTimelineFilter: vi.fn(),
   deleteTimelineFilter: vi.fn(),
@@ -202,6 +203,21 @@ describe('Timeline', () => {
     fireEvent.change(await screen.findByLabelText(/^Subject/), { target: { value: 'Tidy up' } });
   };
   const subject = () => screen.getByLabelText<HTMLInputElement>(/^Subject/).value;
+
+  it('replaces what another user has saved only after telling about it', async () => {
+    await open();
+    await editTidy();
+    const text = 'Name has changed since you opened it';
+    mocks.updateRecord.mockRejectedValueOnce(new ApiError(409, 'record_changed', text, 'name', [{ field: 'name', message: text }]));
+    mocks.getRecord.mockResolvedValue({ id: 'T1', name: 'Theirs' });
+    fireEvent.submit(screen.getByRole('form'));
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(subject()).toBe('Tidy up');
+    await waitFor(() => expect(within(screen.getByRole('form')).getByRole('button', { name: 'Save' })).toHaveProperty('disabled', false));
+    mocks.updateRecord.mockResolvedValue({ id: 'T1', name: 'Tidy up' });
+    fireEvent.submit(screen.getByRole('form'));
+    await waitFor(() => expect(mocks.updateRecord).toHaveBeenLastCalledWith('task', 'T1', { name: 'Tidy up', _seen: { name: 'Theirs' } }));
+  });
 
   it('keeps an open edit when its row leaves the timeline or the timeline cannot be read', async () => {
     await open();

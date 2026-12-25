@@ -296,7 +296,7 @@ describe('RecordPage: what is typed is not lost', () => {
     change('Name *', 'Mine');
     const text = 'Name has changed since you opened it and is now "Theirs": save again to replace it, or cancel';
     mocks.updateRecord.mockRejectedValue(new ApiError(409, 'record_changed', text, 'name', [{ field: 'name', message: text }]));
-    mocks.getRecord.mockResolvedValue({ ...RECORD, name: 'Theirs' });
+    mocks.getRecord.mockResolvedValue({ ...RECORD, name: 'Theirs', country: 'de' });
     save();
     expect(await screen.findByText(text)).toBeTruthy();
     expect(screen.getByLabelText<HTMLInputElement>('Name *').value).toBe('Mine');
@@ -307,6 +307,13 @@ describe('RecordPage: what is typed is not lost', () => {
       { name: 'Mine', _seen: { name: 'Warehouse' } },
       { name: 'Mine', _seen: { name: 'Theirs' } },
     ]);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toHaveProperty('disabled', false));
+    // Вернуть прежнее — тоже правка; о стране, которую тоже поменяли, человеку не сказали: сверяется с тем, что он видел.
+    change('Name *', 'Warehouse');
+    change('Country', 'ua');
+    save();
+    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledTimes(3));
+    expect(mocks.updateRecord.mock.calls[2]![2]).toMatchObject({ name: 'Warehouse', country: 'ua', _seen: { name: 'Theirs', country: 'pl' } });
     await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toHaveProperty('disabled', false));
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(await screen.findByRole('heading', { name: 'Theirs' })).toBeTruthy();

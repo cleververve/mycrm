@@ -23667,18 +23667,36 @@ async fn invoices_are_paid_and_credited(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn what_is_invoiced_is_not_lost_with_its_source(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
-    let (s, _) = subscriber(&u).await;
+    let (s, account) = subscriber(&u).await;
     let quote = new_quote(&u, &s.deal, true).await;
     accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": 2 }])).await;
     let order = format!("records/sales_order/{}", order_of(&u, &quote).await["id"].as_str().unwrap());
     bill(&db).await;
     let invoice = draft_of(&u).await;
-    // Черновик ещё ничего не значит: без заказа он уйдёт, с заказом вернётся.
+    // Черновик ещё ничего не значит: без заказа он уйдёт, с заказом вернётся. Но и на паузе удалённого он не выставит.
+    let account = format!("records/account/{account}");
+    u.ok("root", "PATCH", &account, Some(json!({ "is_billing_on_hold": true }))).await;
     u.ok("root", "DELETE", &order, None).await;
+    bill(&db).await;
+    let text = refusal(&u, "root", "PATCH", &format!("records/invoice/{invoice}"), Some(json!({ "status": "Issued" })), "validation_failed").await;
+    assert!(text.contains("so this draft is out of date"), "{text}");
+    // Итог 0 — сразу «Paid», мимо проверки он не проходит; удалённое окончательно — тоже.
+    let discount = u.create("root", "invoice_line", json!({ "invoice_id": invoice, "description": "Discount", "quantity": 1, "unit_price": -100 })).await;
+    let text = refusal(&u, "root", "PATCH", &format!("records/invoice/{invoice}"), Some(json!({ "status": "Issued" })), "validation_failed").await;
+    assert!(text.contains("so this draft is out of date"), "{text}");
+    u.ok("root", "DELETE", &format!("records/invoice_line/{discount}"), None).await;
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT set_config('crm.user_id', crm.system_user_id(), true); SET LOCAL crm.system_update = 'on'; SELECT crm.purge_record('{}')", order.rsplit('/').next().unwrap()
+    ))).execute(&mut *tx).await.unwrap();
+    let lost = sqlx::query("UPDATE crm.invoice SET status = 'Issued' WHERE id = $1").bind(&invoice).execute(&mut *tx).await.unwrap_err().to_string();
+    assert!(lost.contains("is deleted for good"), "{lost}");
+    tx.rollback().await.unwrap();
+    u.ok("root", "PATCH", &account, Some(json!({ "is_billing_on_hold": false }))).await;
     u.ok("root", "POST", &format!("{order}/undelete"), None).await;
     issue(&u, &invoice).await;
     let text = refusal(&u, "root", "DELETE", &order, None, "validation_failed").await;
-    assert!(text.contains("is already invoiced: cancel its lines instead"), "{text}");
+    assert!(text.contains("is already invoiced: credit that invoice first"), "{text}");
     // Вернули всё — выставленного больше нет.
     u.ok("root", "POST", &format!("invoices/{invoice}/credit"), Some(json!({ "again": true }))).await;
     u.ok("root", "DELETE", &order, None).await;
@@ -23732,6 +23750,21 @@ async fn a_draft_waiting_for_approval_stays_as_it_is(db: PgPool) {
     assert_eq!(state().await, "50.0 \"Approved\"");
     bill(&db).await;
     assert_eq!(state().await, "200.0 null");
+    // Отказали или отозвали — тоже.
+    for (recalled, sum) in [(false, "350.0 \"Rejected\""), (true, "500.0 null")] {
+        submit(&u, "root", "invoice", &draft).await;
+        sell(3).await;
+        bill(&db).await;
+        if recalled {
+            let request = u.ok("root", "GET", &format!("records/invoice/{draft}/approval"), None).await;
+            let id = request["requests"][0]["id"].as_str().unwrap_or_else(|| panic!("{request}")).to_string();
+            u.ok("root", "POST", &format!("approvals/{id}/recall"), Some(json!({}))).await;
+        } else {
+            decide(&u, "bob", false).await;
+        }
+        bill(&db).await;
+        assert_eq!(state().await, sum);
+    }
     // Кредит-нота, которая добавила бы в этот черновик свои строки счёта, ждёт решения.
     let own = u.create("root", "invoice", json!({ "account_id": account })).await;
     u.create("root", "invoice_line", json!({ "invoice_id": own, "description": "Visit", "quantity": 1, "unit_price": 7 })).await;
@@ -23752,6 +23785,10 @@ async fn a_credit_note_obeys_rules_and_triggers(db: PgPool) {
     accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": 2 }])).await;
     bill(&db).await;
     let invoice = draft_of(&u).await;
+    // Своё поле, которого требует правило, кредит-нота берёт у счёта: ввести его негде.
+    u.ok("root", "POST", "objects/invoice/fields", Some(json!({ "name": "centre", "label": "Cost Centre", "type": "text", "length": 20 }))).await;
+    u.ok("root", "PATCH", &format!("records/invoice/{invoice}"), Some(json!({ "centre": "C-7" }))).await;
+    add_rule(&u, "invoice", "Centre", json!([{ "field": "status", "op": "eq", "value": "Issued" }, { "field": "centre", "op": "empty" }]), "Centre?", None).await;
     issue(&u, &invoice).await;
     add_rule(&u, "invoice", "Reason", json!([
         { "field": "kind", "op": "eq", "value": "Credit note" }, { "field": "status", "op": "eq", "value": "Issued" }, { "field": "description", "op": "empty" }
@@ -23763,7 +23800,7 @@ async fn a_credit_note_obeys_rules_and_triggers(db: PgPool) {
     assert_eq!((&left["total"], &left["records"][0]["status"]), (&json!(1), &json!("Issued")));
     let note = u.ok("root", "POST", &credit, Some(json!({ "again": false, "reason": "Wrong address" }))).await["id"].as_str().unwrap().to_string();
     let note = u.ok("root", "GET", &format!("records/invoice/{note}"), None).await;
-    assert_eq!([&note["name"], &note["status"], &note["reference"]], ["CN-000001", "Paid", "exported"]);
+    assert_eq!([&note["name"], &note["status"], &note["reference"], &note["centre"]], ["CN-000001", "Paid", "exported", "C-7"]);
 }
 
 /// Поле, которое тем временем поменял другой, молча не затирается; правки разных полей не мешают друг другу.
@@ -23781,8 +23818,9 @@ async fn a_field_changed_meanwhile_is_not_overwritten(db: PgPool) {
     let fields: Vec<&Value> = answer["error"]["errors"].as_array().unwrap().iter().map(|e| &e["field"]).collect();
     assert_eq!(fields, ["name", "phone"], "{answer}");
     assert!(answer["error"]["message"].as_str().unwrap().contains("and is now \"Acme Ltd\": save again to replace it, or cancel"), "{answer}");
-    // Оба ввели одно и то же — спорить не о чем.
-    save(json!({ "phone": "2", "_seen": { "phone": "1" } })).await;
+    // Оба ввели одно и то же — спорить не о чем; число форма шлёт строкой.
+    save(json!({ "phone": "2", "annual_revenue": "13", "_seen": { "phone": "1", "annual_revenue": 12.5 } })).await;
+    u.refused("root", "PATCH", &path, Some(json!({ "annual_revenue": "many", "_seen": { "annual_revenue": 1 } })), "record_changed").await;
     let mut row = stale;
     row["id"] = json!(account);
     let (_, answer) = u.call("root", "POST", "records/account/batch", Some(json!({ "records": [row] }))).await;
