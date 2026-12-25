@@ -921,6 +921,13 @@ export interface ReportSeries {
   other: boolean;
 }
 
+/** Записи вне итогов: курса `currency` на их день нет. `first_rate` — день её первого курса, `null` — курсов нет вовсе. */
+export interface LeftOut {
+  currency: string;
+  count: number;
+  first_rate: string | null;
+}
+
 export interface ReportResult {
   total: ReportValue;
   /** Итог групп, которые не показаны; `null` — показаны все. */
@@ -941,7 +948,7 @@ export interface ReportResult {
   /** Пересчитано ли хоть что-то. */
   converted?: boolean;
   /** Записи, которых в итогах нет: нет курса этой валюты. */
-  left_out?: { currency: string; count: number }[];
+  left_out?: LeftOut[];
   /** Сколько `currency` стоит сегодня единица валюты компании; `null` — курса нет. */
   company_rate?: string | null;
 }
@@ -985,7 +992,7 @@ export interface Forecast {
   /** Валюта смотрящего; `null` — валюта компании. */
   own_currency: string | null;
   /** Сделки вне итогов: в день их закрытия нет курса этой валюты. */
-  left_out: { currency: string; count: number }[];
+  left_out: LeftOut[];
   /** Первые дни месяцев, чьи планы в `currency` не пересчитать. */
   plans_without_rate: string[];
 }
@@ -1677,6 +1684,14 @@ export interface ExchangeRate {
   inverse_rate: string;
   last_modified_by: string | null;
   last_modified_date: string;
+}
+
+export interface ExchangeRates {
+  rates: ExchangeRate[];
+  /** В `before` следующей страницы. */
+  next: string | null;
+  /** Администратору: сделки, закрытые до первого курса валюты, и день самой ранней. */
+  early_deals?: { count: number; from: string | null };
 }
 
 export type ExchangeRateInput = { currency: string; date: string; rate?: string; inverse_rate?: string };
@@ -2681,7 +2696,7 @@ export const api = {
 
   /** Курсы валюты, новые сверху; `before` — `next` прошлой страницы. */
   exchangeRates: (currency: string, before: string | null, limit: number, signal?: AbortSignal) =>
-    request<{ rates: ExchangeRate[]; next: string | null }>(
+    request<ExchangeRates>(
       'GET',
       `/exchange-rates?${new URLSearchParams({ currency, limit: String(limit), ...(before === null ? {} : { before }) })}`,
       undefined,

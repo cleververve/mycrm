@@ -73,7 +73,7 @@
 |---|---|
 | `GET /api/currencies` | всем: `{ company, currencies: [{ code, label, active, rate, inverse_rate, date }], own }` — курс на сегодня, `null` — курса нет; `own` — своя валюта |
 | `PUT /api/currencies/company` | администратор: `{ currency }` → то же |
-| `GET /api/exchange-rates?currency=&before=&limit=` | всем: `{ rates: [{ currency, date, rate, inverse_rate, last_modified_by, last_modified_date }], next }`, новые сверху; `next` — в `before` следующей страницы |
+| `GET /api/exchange-rates?currency=&before=&limit=` | всем: `{ rates: [{ currency, date, rate, inverse_rate, last_modified_by, last_modified_date }], next }`, новые сверху; `next` — в `before` следующей страницы. С `currency` администратору ещё `early_deals: { count, from }` — сделки, закрытые до первого курса валюты, и день самой ранней |
 | `POST /api/exchange-rates` | администратор: `{ action: "set" \| "delete", rates: [{ currency, date, rate \| inverse_rate }] }`, до 200 строк → `{ results: [{ result: "set" \| "unchanged" \| "deleted" } \| { error }] }`; негодная строка прочим не мешает |
 | `PUT /api/me/currency` | себе: `{ currency }`, `null` — валюта компании → как `GET /api/me`, где есть `currency` и `company_currency` |
 

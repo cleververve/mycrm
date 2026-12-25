@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 
+import type { LeftOut } from '../api';
 import { useObjects } from '../App';
 import { CURRENCIES_PATH } from '../lib/currencies';
 import { periodLabel } from '../lib/reports';
@@ -57,7 +58,7 @@ export function CurrencySelect({ own, company, asked, onChange }: SelectProps) {
 interface MissingProps {
   /** В чём показаны суммы. */
   currency: string;
-  leftOut: { currency: string; count: number }[];
+  leftOut: LeftOut[];
   /** Первые дни месяцев, чьи планы не пересчитать. */
   months: string[];
   /** Что считали: одно и несколько. */
@@ -75,7 +76,8 @@ export function MissingRates({ currency, leftOut, months, things = ['record', 'r
       {leftOut.map((d) => (
         <p key={d.currency}>
           {d.count === 1 ? `1 ${things[0]} is` : `${d.count} ${things[1]} are`} not included: there is no exchange rate of {d.currency} on{' '}
-          {day ?? (d.count === 1 ? 'its date' : 'their dates')}.
+          {day ?? (d.count === 1 ? 'its date' : 'their dates')}
+          {d.first_rate === null ? '' : `, the first one is from ${d.first_rate}`}.
         </p>
       ))}
       {months.length > 0 && (

@@ -413,6 +413,12 @@ pub async fn get(
     .fetch_all(&mut *tx)
     .await?;
     let (plans, months_without_rate) = team.plans(&mut tx, Some((&from, &to)), Some(&currency)).await?;
+    // С какого дня курс есть: иначе не понять, чего не хватило.
+    let first_rates: Vec<(String, String)> = if deals.iter().any(|d| d.without_rate.is_some()) {
+        sqlx::query_as("SELECT currency, min(valid_from)::text FROM crm.exchange_rate GROUP BY currency").fetch_all(&mut *tx).await?
+    } else {
+        Vec::new()
+    };
     tx.commit().await?;
 
     let index: HashMap<&str, usize> = team.people.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
@@ -492,7 +498,11 @@ pub async fn get(
         })
         .collect();
     let periods: Vec<Value> = periods.iter().map(|(start, end)| json!({ "start": start, "end": end })).collect();
-    let left_out: Vec<Value> = left_out.into_iter().map(|(currency, count)| json!({ "currency": currency, "count": count })).collect();
+    let first_rate = |currency: &str| first_rates.iter().find(|(code, _)| code == currency).map(|(_, day)| day);
+    let left_out: Vec<Value> = left_out
+        .into_iter()
+        .map(|(currency, count)| json!({ "currency": currency, "count": count, "first_rate": first_rate(currency) }))
+        .collect();
     Ok(Json(json!({
         "periods": periods, "total": array(&total), "people": people, "stages": stages, "currency": currency,
         "company_currency": company, "own_currency": own_currency, "left_out": left_out, "plans_without_rate": months_without_rate,

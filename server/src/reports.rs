@@ -518,7 +518,8 @@ async fn calculate(conn: &mut PgConnection, access: &Access, definition: &Defini
     let compare = compare.unwrap_or_else(|| "NULL::numeric".to_string());
     let total = format!("(SELECT jsonb_build_object('value', ({value})::text, 'count', count(*){second}) FROM rows r)");
     let left_out = if money {
-        "'converted', EXISTS (SELECT 1 FROM rates WHERE rate IS NOT NULL), 'left_out', (SELECT coalesce(jsonb_agg(jsonb_build_object('currency', missing, 'count', n) ORDER BY missing), '[]'::jsonb)
+        "'converted', EXISTS (SELECT 1 FROM rates WHERE rate IS NOT NULL), 'left_out', (SELECT coalesce(jsonb_agg(jsonb_build_object('currency', missing, 'count', n, 'first_rate',
+                            (SELECT min(valid_from) FROM crm.exchange_rate WHERE currency = missing)) ORDER BY missing), '[]'::jsonb)
                         FROM (SELECT missing, count(*) AS n FROM rows WHERE missing IS NOT NULL GROUP BY missing) x), "
     } else {
         ""

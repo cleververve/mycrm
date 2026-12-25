@@ -210,7 +210,8 @@ pub struct RatesQuery {
     limit: Option<i64>,
 }
 
-/// `GET /api/exchange-rates` — курсы, новые сверху: `{"rates": [{"currency", "date", "rate", "inverse_rate", …}], "next"}`.
+/// `GET /api/exchange-rates` — курсы, новые сверху: `{"rates": [{"currency", "date", "rate", "inverse_rate", …}], "next"}`. Одной валюты и
+/// администратору — ещё `early_deals`: `{"count", "from"}`, сделки, закрытые до её первого курса, и день самой ранней.
 pub async fn rates(State(state): State<AppState>, user: CurrentUser, Query(query): Query<RatesQuery>) -> Result<Json<Value>, ApiError> {
     let limit = query.limit.unwrap_or(PAGE);
     if !(1..=PAGE).contains(&limit) {
@@ -239,11 +240,27 @@ pub async fn rates(State(state): State<AppState>, user: CurrentUser, Query(query
         .bind(limit + 1)
         .fetch_all(&mut *tx)
         .await?;
+    let early: Option<Value> = match &query.currency {
+        Some(currency) if user.is_admin => Some(
+            sqlx::query_scalar(
+                "SELECT jsonb_build_object('count', count(*), 'from', min(close_date)) FROM crm.opportunity
+                  WHERE NOT is_deleted AND close_date < coalesce((SELECT min(valid_from) FROM crm.exchange_rate WHERE currency = $1), 'infinity')",
+            )
+            .bind(currency)
+            .fetch_one(&mut *tx)
+            .await?,
+        ),
+        _ => None,
+    };
     tx.commit().await?;
     let more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
     let next = rows.last().filter(|_| more).map(|r| format!("{}|{}", r["date"].as_str().unwrap_or(""), r["currency"].as_str().unwrap_or("")));
-    Ok(Json(json!({ "rates": rows, "next": next })))
+    let mut answer = json!({ "rates": rows, "next": next });
+    if let Some(early) = early {
+        answer["early_deals"] = early;
+    }
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]

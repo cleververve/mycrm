@@ -131,6 +131,8 @@ function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
   const [problem, setProblem] = useState<Error | null>(null);
   const [status, setStatus] = useState('');
   const typing = typed.text !== '';
+  /** День самой ранней сделки, на который курса нет. */
+  const early = data?.early_deals?.from ?? null;
   useEffect(() => {
     onTyping(typing);
     return () => onTyping(false);
@@ -168,7 +170,7 @@ function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
     setProblem(null);
     try {
       const page = await api.exchangeRates(code, data.next, PAGE);
-      setData({ rates: [...data.rates, ...page.rates], next: page.next });
+      setData({ ...data, rates: [...data.rates, ...page.rates], next: page.next });
     } catch (e) {
       setProblem(asError(e));
     } finally {
@@ -213,6 +215,17 @@ function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
         {status || (replaced && typed.text !== '' && `Replaces 1 ${code} = ${shortRate(replaced.rate)} ${company} from the same day.`)}
       </p>
       {data && data.rates.length === 0 && <p className="hint">No rates yet.</p>}
+      {data?.early_deals && early !== null && (
+        <p className="hint">
+          {data.early_deals.count === 1 ? '1 deal closes' : `${data.early_deals.count} deals close`} before the first rate of {code}, the earliest on {early}.
+          Totals that need this rate leave them out.{' '}
+          {date !== early && (
+            <button type="button" className="link" disabled={busy} onClick={() => setDate(early)}>
+              Enter a rate from {early}
+            </button>
+          )}
+        </p>
+      )}
       {data && data.rates.length > 0 && (
         <table className="plain">
           <thead>

@@ -102,3 +102,17 @@ it('shows why the company currency cannot be changed', async () => {
   expect(await screen.findByText(/are given in USD/)).toBeTruthy();
   expect(field('Company currency').value).toBe('EUR');
 });
+
+it('says which deals have no rate and offers their first day', async () => {
+  mocks.exchangeRates.mockResolvedValue({ rates: [rate('2026-01-01', '0.02150537634409', '46.5')], next: null, early_deals: { count: 253, from: '2025-01-09' } });
+  await open();
+  expect(screen.getByText(/^253 deals close before the first rate of UAH, the earliest on 2025-01-09\./)).toBeTruthy();
+  click('Enter a rate from 2025-01-09');
+  expect(field('From').value).toBe('2025-01-09');
+  expect(screen.queryByRole('button', { name: /^Enter a rate from/ })).toBeNull();
+  // Все сделки с курсом — говорить не о чем.
+  mocks.exchangeRates.mockResolvedValue({ rates: [rate('2025-01-09', '0.02150537634409', '46.5')], next: null, early_deals: { count: 0, from: null } });
+  type('UAH for 1 USD', '46.5');
+  click('Save rate');
+  await waitFor(() => expect(screen.queryByText(/before the first rate/)).toBeNull());
+});

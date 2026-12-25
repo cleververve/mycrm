@@ -161,7 +161,7 @@ describe('ReportPage', () => {
       company_currency: 'USD',
       own_currency: 'EUR',
       converted: true,
-      left_out: [{ currency: 'GBP', count: 1 }],
+      left_out: [{ currency: 'GBP', count: 1, first_rate: null }],
       plans_without_rate: ['2027-02-01'],
     }));
     const router = open('/reports/R1');

@@ -984,7 +984,7 @@ async fn the_forecast_is_in_one_currency(db: PgPool) {
     let seen = |answer: &Value| (cell(&answer["total"][0]), answer["total"][0]["count"].clone(), answer["currency"].clone());
     let all = u.ok("ann", "GET", quarter, None).await;
     assert_eq!(seen(&all), ("500 245 0 0 0 245".into(), json!(4), json!("USD")));
-    assert_eq!((&all["left_out"], &all["plans_without_rate"]), (&json!([{ "currency": "GBP", "count": 1 }]), &json!([])));
+    assert_eq!((&all["left_out"], &all["plans_without_rate"]), (&json!([{ "currency": "GBP", "count": 1, "first_rate": null }]), &json!([])));
     // Своя валюта смотрящего; валюту можно назвать и прямо.
     u.ok("ann", "PUT", "me/currency", Some(json!({ "currency": "EUR" }))).await;
     let own = u.ok("ann", "GET", quarter, None).await;
@@ -994,7 +994,7 @@ async fn the_forecast_is_in_one_currency(db: PgPool) {
     // На фунт курса нет ни на один день: не показать ни планов, ни чужих сделок.
     let blind = u.ok("ann", "GET", &format!("{quarter}&currency=GBP"), None).await;
     assert_eq!(seen(&blind), ("- 40 0 0 0 40".into(), json!(2), json!("GBP")));
-    assert_eq!((&blind["left_out"], &blind["plans_without_rate"]), (&json!([{ "currency": "GBP", "count": 3 }]), &json!(["2027-01-01", "2027-02-01"])));
+    assert_eq!((&blind["left_out"], &blind["plans_without_rate"]), (&json!([{ "currency": "GBP", "count": 3, "first_rate": null }]), &json!(["2027-01-01", "2027-02-01"])));
     assert_eq!(u.refused("ann", "GET", &format!("{quarter}&currency=XXX"), None).await, ("validation_failed".into(), json!("currency")));
 }
 
@@ -1153,19 +1153,19 @@ async fn a_report_is_in_one_currency(db: PgPool) {
     let asked = async |who: &str, query: &str, definition: Value| u.ok(who, "POST", &format!("reports/run{query}"), Some(definition)).await;
     let one = |object: &str, function: &str, field: &str| json!({ "object": object, "chart": "number", "measure": { "function": function, "field": field } });
     let shown = |result: &Value| format!("{} {}", result["total"]["value"].as_str().unwrap_or("-"), result["currency"].as_str().unwrap_or("-"));
-    let left = json!([{ "currency": "EUR", "count": 1 }, { "currency": "GBP", "count": 1 }]);
+    let left = json!([{ "currency": "EUR", "count": 1, "first_rate": "2001-01-01" }, { "currency": "GBP", "count": 1, "first_rate": null }]);
 
     // 100 / 2 + 10 + 50 · 0,03 / 4 + 3 = 63,375; фунту пересчитаться не по чему, а евро курс не нужен.
     let sum = one("opportunity", "sum", "amount");
     let own = u.run("ann", sum.clone()).await;
-    assert_eq!((shown(&own), &own["left_out"], &own["total"]["count"]), ("63.38 EUR".into(), &json!([{ "currency": "GBP", "count": 1 }]), &json!(5)));
+    assert_eq!((shown(&own), &own["left_out"], &own["total"]["count"]), ("63.38 EUR".into(), &json!([{ "currency": "GBP", "count": 1, "first_rate": null }]), &json!(5)));
     assert_eq!((&own["own_currency"], &own["company_currency"]), (&json!("EUR"), &json!("USD")));
     assert_eq!((&own["company_rate"], &own["converted"]), (&json!("0.25"), &json!(true)));
     let company = asked("ann", "?currency=USD", sum.clone()).await;
     assert_eq!((shown(&company), &company["company_rate"], &company["left_out"]), ("141.50 USD".into(), &json!("1"), &left));
     let pounds = asked("root", "?currency=GBP", sum.clone()).await;
     assert_eq!((shown(&pounds), &pounds["company_rate"], &pounds["converted"]), ("7.00 GBP".into(), &Value::Null, &json!(false)));
-    assert_eq!(pounds["left_out"], json!([{ "currency": "EUR", "count": 1 }, { "currency": "GBP", "count": 3 }]));
+    assert_eq!(pounds["left_out"], json!([{ "currency": "EUR", "count": 1, "first_rate": "2001-01-01" }, { "currency": "GBP", "count": 3, "first_rate": null }]));
     assert_eq!(shown(&u.run("root", sum.clone()).await), "141.50 USD");
     assert_eq!(u.refused("ann", "POST", "reports/run?currency=XXX", Some(sum.clone())).await, ("validation_failed".into(), json!("currency")));
     let of = async |function: &str| shown(&u.run("root", one("opportunity", function, "amount")).await);

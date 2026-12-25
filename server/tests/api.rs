@@ -16785,6 +16785,14 @@ async fn exchange_rates_are_kept_by_date(db: PgPool) {
     assert_eq!((keys(&first), keys(&second)), (vec!["EUR 2099-01-01".into(), "EUR 2026-02-01".into(), "EUR 2026-01-01".into()], vec!["UAH 2026-01-01".to_string()]));
     assert_eq!((&second["next"], &second["rates"][0]["last_modified_by"]), (&Value::Null, &json!("root")));
     u.refused("dana", "GET", &format!("{rates}?before=x"), None, "validation_failed").await;
+    // Сделки до первого курса — администратору и для одной валюты.
+    for day in ["2025-12-31", "2025-06-01", "2026-01-01"] {
+        u.create("root", "opportunity", json!({ "name": day, "close_date": day, "stage": "Prospecting" })).await;
+    }
+    let early = async |who: &str, query: &str| u.ok(who, "GET", &format!("{rates}{query}"), None).await.get("early_deals").cloned();
+    assert_eq!(early("root", "?currency=EUR").await, Some(json!({ "count": 2, "from": "2025-06-01" })));
+    assert_eq!(early("root", "?currency=GBP").await.unwrap()["count"], 3, "a currency without rates covers no deal");
+    assert_eq!((early("root", "").await, early("dana", "?currency=EUR").await), (None, None));
 
     let convert = async |amount: i32, from: &str, to: &str, day: &str| -> Option<String> {
         sqlx::query_scalar("SELECT round(crm.convert_currency($1, $2, $3, $4::text::date), 2)::text").bind(amount).bind(from).bind(to).bind(day).fetch_one(&db).await.unwrap()

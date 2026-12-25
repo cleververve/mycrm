@@ -114,7 +114,7 @@ describe('the forecast', () => {
     expect(screen.queryByLabelText('In')).toBeNull();
     expect(screen.queryByText(/not included/)).toBeNull();
     cleanup();
-    mocks.forecast.mockResolvedValue({ ...FORECAST, currency: 'EUR', own_currency: 'EUR', left_out: [{ currency: 'GBP', count: 2 }, { currency: 'PLN', count: 1 }], plans_without_rate: ['2027-01-01'] });
+    mocks.forecast.mockResolvedValue({ ...FORECAST, currency: 'EUR', own_currency: 'EUR', left_out: [{ currency: 'GBP', count: 2, first_rate: null }, { currency: 'PLN', count: 1, first_rate: null }], plans_without_rate: ['2027-01-01'] });
     const router = open('/forecast');
     await screen.findByText(/2 deals are not included: there is no exchange rate of GBP/);
     expect(screen.getByText(/1 deal is not included.*PLN/)).toBeTruthy();
