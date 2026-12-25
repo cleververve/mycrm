@@ -32,10 +32,12 @@ import {
   summarize,
   upsertLabel,
   unmappedRequired,
+  usesDecimalComma,
   type ImportFile,
   type RowOutcome,
   type Target,
 } from '../lib/csvImport';
+import { isUncertain } from '../lib/uncertain';
 
 /** Мастер импорта CSV в объект (docs/csv-import-export.md, поиск по ключу — docs/import-by-key.md). */
 export function ImportPage() {
@@ -186,6 +188,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
     if (!file || problem || keyMissing) return;
     cancelled.current = false;
     const batches = makeBatches(file.rows, mapping);
+    const decimalComma = usesDecimalComma(file.rows, mapping, describe);
     const outcomes: RowOutcome[] = file.problems.map((p) => ({ row: p.row, error: { field: '', message: p.message } }));
     const total = file.rows.length;
     let done = 0;
@@ -193,14 +196,14 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
     setRun({ done, total, outcomes: [...outcomes], finished: false, stopped });
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     for (const [index, batch] of batches.entries()) {
-      /** Пачка, ответа на которую нет: сервер мог её и сохранить. */
-      let unanswered: number[] = [];
+      /** Что сказать о строках пачки, если она не прошла. */
+      let failed = 'Not imported: the import stopped before this row';
       if (cancelled.current) {
         stopped = 'You stopped the import.';
       } else {
         try {
           const { results } = await untilSettled(() =>
-            api.importRecords(object, { mode, ...(key !== null && { key }), time_zone: timeZone, rows: batch.values }),
+            api.importRecords(object, { mode, ...(key !== null && { key }), ...(decimalComma && { decimal_comma: true }), time_zone: timeZone, rows: batch.values }),
           );
           outcomes.push(...batchOutcomes(batch.rows, results, describe));
           done += batch.rows.length;
@@ -214,18 +217,15 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
             setRun({ done, total, outcomes: [...outcomes], finished: false, stopped });
             continue;
           }
-          stopped = `The import stopped: ${error instanceof Error ? error.message : String(error)}.`;
-          unanswered = batch.rows;
+          const reason = error instanceof Error ? error : new Error(String(error));
+          stopped = `The import stopped: ${reason.message}.`;
+          // Без ответа сервер мог пачку и сохранить; отказ — это ответ: из неё не сохранено ничего.
+          failed = isUncertain(reason) ? 'Unknown: no answer for this row; check the list before importing it again' : `Not imported: ${reason.message}`;
         }
       }
       // Необработанные строки — в отчёт, чтобы их можно было скачать и загрузить снова.
-      outcomes.push(
-        ...unanswered.map((row) => ({
-          row,
-          error: { field: '', message: 'Unknown: no answer for this row; check the list before importing it again' },
-        })),
-      );
-      for (const rest of batches.slice(unanswered.length > 0 ? index + 1 : index)) {
+      outcomes.push(...batch.rows.map((row) => ({ row, error: { field: '', message: failed } })));
+      for (const rest of batches.slice(index + 1)) {
         outcomes.push(...rest.rows.map((row) => ({ row, error: { field: '', message: 'Not imported: the import stopped before this row' } })));
       }
       break;

@@ -1,8 +1,11 @@
 //! Конвертация Lead в Account, Contact и Opportunity.
 //!
-//! Записи создаются обычными операциями, поэтому их триггеры срабатывают. Что
-//! куда переносится, описывает функция базы `crm.lead_conversion_values`; менять
-//! конвертированный лид не даёт триггер базы (миграция 0011).
+//! Записи создаются обычными операциями, поэтому их триггеры срабатывают. Стандартные
+//! поля переносятся по списку [`CARRIED`], остальные — в своё поле новой записи с тем же
+//! именем и типом ([`carried_by_name`]). Менять конвертированный лид не даёт триггер базы
+//! (миграция 0011).
+
+use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -13,11 +16,52 @@ use sqlx::PgConnection;
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
-use crate::meta::load_object;
+use crate::meta::{ObjectMeta, load_object};
+use crate::picklists::Picklists;
 use crate::records::{check_reference, insert_record, mark_converted, raw_record, require_record};
 use crate::rules::ClientTimeZone;
 use crate::triggers::Run;
 use crate::{AppState, begin_as};
+
+/// Чем становится лид.
+const TARGETS: [&str; 3] = ["account", "contact", "opportunity"];
+
+/// Что переносится всегда: поле лида → объект и поле новой записи.
+const CARRIED: &[(&str, &str, &str)] = &[
+    ("company", "account", "name"),
+    ("owner_id", "account", "owner_id"),
+    ("phone", "account", "phone"),
+    ("website", "account", "website"),
+    ("industry", "account", "industry"),
+    ("annual_revenue", "account", "annual_revenue"),
+    ("number_of_employees", "account", "number_of_employees"),
+    ("street", "account", "billing_street"),
+    ("city", "account", "billing_city"),
+    ("state", "account", "billing_state"),
+    ("postal_code", "account", "billing_postal_code"),
+    ("country", "account", "billing_country"),
+    ("owner_id", "contact", "owner_id"),
+    ("salutation", "contact", "salutation"),
+    ("first_name", "contact", "first_name"),
+    ("last_name", "contact", "last_name"),
+    ("title", "contact", "title"),
+    ("email", "contact", "email"),
+    ("phone", "contact", "phone"),
+    ("mobile_phone", "contact", "mobile_phone"),
+    ("description", "contact", "description"),
+    ("street", "contact", "mailing_street"),
+    ("city", "contact", "mailing_city"),
+    ("state", "contact", "mailing_state"),
+    ("postal_code", "contact", "mailing_postal_code"),
+    ("country", "contact", "mailing_country"),
+    ("owner_id", "opportunity", "owner_id"),
+    ("lead_source", "opportunity", "lead_source"),
+];
+
+/// Поля самого лида: в новые записи не идут, и о них не предупреждают.
+const OWN: [&str; 3] = ["owner_id", "status", "visibility"];
+/// Кто этот лид: у новых записей это название, а существующие пользователь выбрал сам.
+const IDENTITY: [&str; 4] = ["company", "salutation", "first_name", "last_name"];
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +103,107 @@ async fn create(
     let record =
         insert_record(conn, run, access, &obj, values).await.map_err(|e| without_field(user, object, e))?;
     Ok(record["id"].as_str().unwrap_or_default().to_string())
+}
+
+/// Свои поля новых записей с тем же именем и типом, что у заполненного поля лида, — те, что примут его значение:
+/// `(объект, поле)`. Ключи записей (External ID) не копируются: второй такой же база не примет.
+const CARRIED_BY_NAME: &str = "
+    SELECT o.name, t.column_name
+      FROM (SELECT ot.rel, c.relname::text AS name FROM crm.object_type ot JOIN pg_class c ON c.oid = ot.rel) AS o
+      JOIN crm.field t ON t.object_rel = o.rel
+      JOIN crm.field l ON l.object_rel = 'crm.lead'::regclass AND l.column_name = t.column_name AND l.type = t.type
+                      AND l.references_rel IS NOT DISTINCT FROM t.references_rel
+     CROSS JOIN LATERAL (SELECT $1::jsonb -> l.column_name) AS v (value)
+     WHERE o.name = ANY ($2) AND t.is_custom AND NOT t.is_read_only AND NOT t.is_external_id
+       AND NOT l.is_read_only AND NOT l.is_system AND l.column_name <> ALL ($3)
+       AND coalesce(v.value, 'null') <> 'null'
+       AND CASE
+           WHEN l.type IN ('text', 'textarea') THEN t.length IS NULL OR char_length(v.value #>> '{}') <= t.length
+           WHEN l.type = 'decimal' THEN t.scale IS NULL
+                OR coalesce(l.scale <= t.scale AND l.precision - l.scale <= t.precision - t.scale, false)
+           WHEN l.type IN ('picklist', 'multipicklist') THEN NOT EXISTS (
+                SELECT FROM jsonb_array_elements_text(CASE jsonb_typeof(v.value) WHEN 'array' THEN v.value ELSE jsonb_build_array(v.value) END) AS x (item)
+                 WHERE NOT EXISTS (SELECT FROM crm.picklist_value p
+                                    WHERE p.object_rel = t.object_rel AND p.column_name = t.column_name AND p.value = x.item AND p.is_active))
+           ELSE l.type <> 'attributes' END
+     ORDER BY t.column_name";
+
+/// Чем станет лид.
+struct Future {
+    /// Лид, как его видит база.
+    record: Value,
+    /// Значения будущих записей по объектам. Ссылку на Account в контакте и сделке добавляет `convert`.
+    values: HashMap<&'static str, Value>,
+    /// Поля, перенесённые по имени: объект и поле.
+    by_name: Vec<(&'static str, String)>,
+}
+
+async fn future_of(conn: &mut PgConnection, system: &Access, lead: &ObjectMeta, id: &str) -> Result<Future, ApiError> {
+    let record = raw_record(conn, lead, id).await?.unwrap_or_default();
+    let mut values: HashMap<&'static str, Value> = TARGETS.map(|object| (object, json!({}))).into();
+    for (from, object, to) in CARRIED {
+        values.get_mut(object).expect("a target")[*to] = record[*from].clone();
+    }
+    let deal = values.get_mut("opportunity").expect("a target");
+    deal["name"] = format!("{}-", record["company"].as_str().unwrap_or_default()).into();
+    (deal["close_date"], deal["stage"]) = sqlx::query_as(
+        "SELECT to_jsonb((date_trunc('quarter', current_date) + interval '3 months' - interval '1 day')::date),
+                to_jsonb(coalesce((SELECT value FROM crm.picklist_value
+                                    WHERE object_rel = 'crm.opportunity'::regclass AND column_name = 'stage' AND is_active
+                                    ORDER BY is_default DESC, sort_order, value LIMIT 1), 'Prospecting'))",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+
+    let own: Vec<(String, String)> =
+        sqlx::query_as(CARRIED_BY_NAME).bind(&record).bind(TARGETS.as_slice()).bind(OWN.as_slice()).fetch_all(&mut *conn).await?;
+    let mut by_name = Vec::new();
+    for object in TARGETS {
+        let target = load_object(conn, object).await?;
+        let mut candidates = Vec::new();
+        for (_, field) in own.iter().filter(|(name, _)| name == object) {
+            let value = &record[field];
+            // Запись, на которую лид ссылается, могли удалить.
+            if let (Some(to), Some(found)) = (target.field(field).and_then(|f| f.references.as_deref()), value.as_str()) {
+                match check_reference(conn, system, to, found, Action::Read, field).await {
+                    Err(e) if e.status.is_server_error() => return Err(e),
+                    Err(_) => continue,
+                    Ok(()) => {}
+                }
+            }
+            candidates.push((field.as_str(), value.clone()));
+        }
+        if !candidates.is_empty() {
+            let picklists = Picklists::load(conn, &target).await?;
+            let added = picklists.add_allowed(values.get_mut(object).expect("a target"), candidates);
+            by_name.extend(added.into_iter().map(|field| (object, field)));
+        }
+    }
+    Ok(Future { record, values, by_name })
+}
+
+/// `GET /api/leads/{id}/conversion` — заполненные поля лида, видимые пользователю, и в какие новые записи каждое
+/// перейдёт: `{"fields": [{"name", "to": ["account", …]}]}`. Пустой `to` — поле останется только у лида.
+pub async fn conversion(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let lead = load_object(&mut tx, "lead").await?;
+    require_record(&mut tx, &access, &lead, &id, Action::Read, false).await?;
+    let system = Run::new(&user).system_access(&mut tx).await?;
+    let Future { record, by_name, .. } = future_of(&mut tx, &system, &lead, &id).await?;
+    let fields: Vec<Value> = lead
+        .fields
+        .iter()
+        .filter(|f| !f.read_only && !f.system && !OWN.contains(&f.name.as_str()) && !IDENTITY.contains(&f.name.as_str()))
+        .filter(|f| !access.field_hidden("lead", &f.name) && !matches!(record[&f.name], Value::Null | Value::Bool(false)))
+        .map(|f| {
+            let standard = |object: &str| CARRIED.iter().any(|(from, to, _)| *from == f.name && *to == object);
+            let own = |object: &str| by_name.iter().any(|(to, field)| *to == object && *field == f.name);
+            let to: Vec<&str> = TARGETS.into_iter().filter(|object| standard(object) || own(object)).collect();
+            json!({ "name": f.name, "to": to })
+        })
+        .collect();
+    Ok(Json(json!({ "fields": fields })))
 }
 
 /// `POST /api/leads/{id}/convert` — отвечает Id записей, которыми стал лид
@@ -117,14 +262,11 @@ pub async fn convert(
     // лида, и новый Account самому пользователю может быть не виден.
     let mut run = Run::new(&user).in_time_zone(&zone);
     let system = run.system_access(&mut tx).await?;
-    let mut values: Value = sqlx::query_scalar("SELECT crm.lead_conversion_values($1)")
-        .bind(&id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let mut values = future_of(&mut tx, &system, &lead, &id).await?.values;
     if let Some(visibility) = visibility {
-        for object in ["account", "contact", "opportunity"] {
+        for object in TARGETS {
             if access.record_visibility(object) {
-                values[object]["visibility"] = visibility.clone().into();
+                values.get_mut(object).expect("a target")["visibility"] = visibility.clone().into();
             }
         }
     }
@@ -156,16 +298,17 @@ pub async fn convert(
     let contact_id = match contact_id {
         Some(contact) => contact.to_string(),
         None => {
-            values["contact"]["account_id"] = account_id.clone().into();
+            values.get_mut("contact").expect("a target")["account_id"] = account_id.clone().into();
             create(&mut tx, &mut run, &system, &access, "contact", &values["contact"]).await?
         }
     };
     let opportunity_id = if create_opportunity {
-        values["opportunity"]["account_id"] = account_id.clone().into();
+        let deal = values.get_mut("opportunity").expect("a target");
+        deal["account_id"] = account_id.clone().into();
         if let Some(name) = given(&body.opportunity_name) {
-            values["opportunity"]["name"] = name.into();
+            deal["name"] = name.into();
         }
-        Some(create(&mut tx, &mut run, &system, &access, "opportunity", &values["opportunity"]).await?)
+        Some(create(&mut tx, &mut run, &system, &access, "opportunity", deal).await?)
     } else {
         None
     };

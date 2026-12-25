@@ -195,6 +195,23 @@ describe('ImportPage: a batch that collides with another save', () => {
   }, 15_000);
 });
 
+describe('ImportPage: a batch that fails', () => {
+  it('is unknown only without an answer', async () => {
+    for (const [error, said] of [
+      [new ApiError(403, 'forbidden', 'your roles changed', null), 'Not imported: your roles changed'],
+      [new TypeError('Failed to fetch'), 'Unknown: no answer for this row; check the list before importing it again'],
+    ] as const) {
+      await openWizard();
+      await chooseCsv(`Name\n${Array.from({ length: 201 }, (_, n) => `N${n}`).join('\n')}\n`);
+      mocks.importRecords.mockReset().mockRejectedValue(error);
+      fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+      expect((await screen.findAllByText(said)).length).toBe(200);
+      expect(mocks.importRecords.mock.lastCall![1]).not.toHaveProperty('decimal_comma');
+      cleanup();
+    }
+  }, 15_000);
+});
+
 describe('ImportPage: a field the roles open in existing records only', () => {
   it('maps its column when the mode changes to updating, and keeps the choice not to import it', async () => {
     mocks.describe.mockResolvedValue({ ...CONTACT, fields: [...CONTACT.fields, field('industry', 'text', { label: 'Industry', read_only_on: 'create' })] });

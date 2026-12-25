@@ -377,6 +377,8 @@ export interface ImportRequest {
   key?: string;
   /** Пояс, в котором читается дата со временем без пояса. */
   time_zone: string;
+  /** Где-то в файле дробная часть отделена запятой: «12.500» тогда неоднозначно. */
+  decimal_comma?: true;
   rows: Record<string, string>[];
 }
 
@@ -1527,6 +1529,11 @@ export interface ConvertLeadRequest {
   status?: string;
 }
 
+/** Что станет с заполненными полями лида: в какие новые записи каждое перейдёт. */
+export interface LeadConversion {
+  fields: { name: string; to: string[] }[];
+}
+
 /** Записи, которыми стал лид. */
 export interface ConvertLeadResult {
   account_id: string;
@@ -2507,6 +2514,8 @@ export const api = {
   purgeRecord: (object: string, id: string) =>
     request<void>('DELETE', `/records/${enc(object)}/${enc(id)}?permanent=true`),
 
+  /** Заполненные поля лида и новые записи, в которые каждое перейдёт. */
+  leadConversion: (id: string, signal?: AbortSignal) => request<LeadConversion>('GET', `/leads/${enc(id)}/conversion`, undefined, signal),
   convertLead: (id: string, body: ConvertLeadRequest) =>
     request<ConvertLeadResult>('POST', `/leads/${enc(id)}/convert`, body),
 

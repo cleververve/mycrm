@@ -7,6 +7,7 @@ import {
   convertRights,
   initialConvertForm,
   isConvertedLead,
+  staysOnLead,
   validateConvert,
   type ConvertForm,
 } from './leads';
@@ -122,6 +123,13 @@ describe('convert form', () => {
     expect(validateConvert({ ...base, accountMode: 'existing', accountId: '001A' })).toBeNull();
     expect(validateConvert({ ...base, contactMode: 'existing' })?.field).toBe('contact');
     expect(validateConvert({ ...base, contactMode: 'existing', contactId: '003A' })).toBeNull();
+  });
+
+  it('names the fields that stay on the lead for what is chosen', () => {
+    const conversion = { fields: [{ name: 'phone', to: ['account', 'contact'] }, { name: 'lead_source', to: ['opportunity'] }, { name: 'rating', to: [] }] };
+    expect(staysOnLead(conversion, base)).toEqual(['rating']);
+    expect(staysOnLead(conversion, { ...base, createOpportunity: false, accountMode: 'existing' })).toEqual(['lead_source', 'rating']);
+    expect(staysOnLead(conversion, { ...base, accountMode: 'existing', contactMode: 'existing' })).toEqual(['phone', 'rating']);
   });
 
   it('sends only what the chosen options mean', () => {

@@ -1,6 +1,6 @@
 // Конвертация Lead: чистая логика формы, без React и без сети.
 
-import type { ConvertLeadRequest, ObjectDescribe, ObjectInfo, RecordData } from '../api';
+import type { ConvertLeadRequest, LeadConversion, ObjectDescribe, ObjectInfo, RecordData } from '../api';
 
 export const LEAD_OBJECT = 'lead';
 
@@ -62,6 +62,12 @@ export function initialConvertForm(lead: RecordData, describe: ObjectDescribe, c
     // Привычный статус, если он есть в списке; иначе пользователь выбирает сам.
     status: statuses.includes(DEFAULT_CONVERTED_STATUS) ? DEFAULT_CONVERTED_STATUS : '',
   };
+}
+
+/** Заполненные поля лида, которые при таком выборе в новые записи не перейдут: их имена. */
+export function staysOnLead(conversion: LeadConversion, form: ConvertForm): string[] {
+  const made = [...(form.accountMode === 'new' ? ['account'] : []), ...(form.contactMode === 'new' ? ['contact'] : []), ...(form.createOpportunity ? ['opportunity'] : [])];
+  return conversion.fields.filter((f) => !f.to.some((object) => made.includes(object))).map((f) => f.name);
 }
 
 /** Что мешает отправить форму: поле и сообщение, либо `null`. */

@@ -116,6 +116,11 @@ it('saves how much of a line is fulfilled', async () => {
 it('completes all that is left at once', async () => {
   await show();
   mocks.saveRecords.mockResolvedValueOnce([]);
+  fireEvent.click(screen.getByText('Complete all…'));
+  expect(screen.getByText(/Mark 2 lines as completed in full/)).toBeTruthy();
+  fireEvent.click(screen.getByText('Cancel'));
+  expect(mocks.saveRecords).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Complete all…'));
   fireEvent.click(screen.getByText('Complete all'));
   await waitFor(() => expect(onChanged).toHaveBeenCalled());
   expect(mocks.saveRecords.mock.calls[0]![1].records).toEqual([{ id: '1', status: 'Completed' }, { id: '3', status: 'Completed' }]);
@@ -124,7 +129,7 @@ it('completes all that is left at once', async () => {
 it('only shows the lines to those who cannot change them', async () => {
   mocks.describe.mockResolvedValue({ name: 'order_line', fields: fields(true) });
   await show();
-  expect([screen.queryByText('Complete all'), screen.queryByLabelText('Status: Seat'), screen.queryByLabelText('Fulfilled: Seat')]).toEqual([null, null, null]);
+  expect([screen.queryByText('Complete all…'), screen.queryByLabelText('Status: Seat'), screen.queryByLabelText('Fulfilled: Seat')]).toEqual([null, null, null]);
   expect(within(screen.getByText('Seat').closest('tr')!).getByText('Not started')).toBeTruthy();
 });
 

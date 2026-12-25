@@ -65,6 +65,14 @@ interface Chosen {
   object: string;
   label: string;
   shared: boolean;
+  /** Набранное по объектам: возврат к прежнему объекту его возвращает. */
+  drafts: Record<string, Draft>;
+}
+
+interface Draft {
+  definition: ReportDefinition;
+  /** Названия записей в условиях. */
+  names: NameMap;
 }
 
 /** Отчёт: график, таблица чисел под ним и настройка. */
@@ -85,7 +93,12 @@ export function ReportPage() {
   if (!object) return <p className="empty">You do not have access to any records yet.</p>;
   return (
     // Другой отчёт или другой объект — другие поля и другое состояние формы.
-    <ReportFields key={`${id} ${object}`} object={object} saved={saved} chosen={chosen} onObject={(next) => setChoice({ id, ...next })} onSaved={setData} />
+    <ReportFields key={`${id} ${object}`} object={object} saved={saved} chosen={chosen} onObject={(next) => setChoice({ id, ...next })} onSaved={(report) => {
+        // Сохранено одно из набранного: прежнее о других объектах больше не нужно.
+        setChoice(null);
+        setData(report);
+      }}
+    />
   );
 }
 
@@ -163,9 +176,9 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
   const [draft, setDraft] = useState<ReportInput>(() => ({
     label: chosen?.label ?? saved?.label ?? '',
     shared: chosen?.shared ?? saved?.shared ?? false,
-    definition: saved?.definition && saved.object === object ? saved.definition : newReport(object, fields),
+    definition: chosen?.drafts[object]?.definition ?? (saved?.definition && saved.object === object ? saved.definition : newReport(object, fields)),
   }));
-  const [names, setNames] = useState(loadedNames);
+  const [names, setNames] = useState(() => ({ ...loadedNames, ...chosen?.drafts[object]?.names }));
   const [unfinished, setUnfinished] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -297,7 +310,18 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
           </div>
           <div className="field">
             <label htmlFor="report-object">Records</label>
-            <select id="report-object" value={object} onChange={(e) => onObject({ object: e.target.value, label: draft.label, shared: draft.shared })}>
+            <select id="report-object" value={object}
+              // Форма другого объекта — новая: фокус остаётся там, где его сменили.
+              autoFocus={chosen !== null}
+              onChange={(e) =>
+                onObject({
+                  object: e.target.value,
+                  label: draft.label,
+                  shared: draft.shared,
+                  drafts: { ...chosen?.drafts, [object]: { definition, names } },
+                })
+              }
+            >
               {objects.map((o) => (
                 <option key={o.name} value={o.name}>
                   {o.label}

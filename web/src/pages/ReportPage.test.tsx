@@ -289,6 +289,19 @@ describe('ReportPage', () => {
     expect(lastRun().group).toEqual({ field: 'paid' });
   });
 
+  it('gives back what was typed for an object when it is chosen again', async () => {
+    open('/reports/new');
+    await screen.findByLabelText('Chart');
+    choose('Records', 'invoice');
+    choose('Chart', 'line');
+    choose('Records', 'visit');
+    await waitFor(() => expect((screen.getByLabelText('Records') as HTMLSelectElement).value).toBe('visit'));
+    expect(document.activeElement).toBe(await screen.findByLabelText('Records'));
+    expect((screen.getByLabelText('Chart') as HTMLSelectElement).value).not.toBe('line');
+    choose('Records', 'invoice');
+    await waitFor(() => expect((screen.getByLabelText('Chart') as HTMLSelectElement).value).toBe('line'));
+  });
+
   it('does not take the object chosen in one report to another', async () => {
     mocks.report.mockImplementation(async (id: string) => saved({ id, label: id }));
     const router = open('/reports/R2');

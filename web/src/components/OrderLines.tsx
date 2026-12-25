@@ -18,7 +18,6 @@ interface Props {
   version: number;
   /** Строки сохранены: у заказа может быть другое состояние. */
   onChanged: () => Promise<void>;
-  /** Есть ли несохранённые правки: уходить от них карточка не должна. */
 }
 
 /** Строки заказа: что сделать по каждой и сколько сделано. */
@@ -45,6 +44,8 @@ export function OrderLines({ id, version, onChanged }: Props) {
   );
   const [drafts, setDrafts] = useState<Record<string, LineDraft>>({});
   const [saving, setSaving] = useState(false);
+  /** Спрошено, завершить ли все строки. */
+  const [asking, setAsking] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [status, setStatus] = useState('');
 
@@ -97,12 +98,34 @@ export function OrderLines({ id, version, onChanged }: Props) {
     <section className="card order-lines" aria-label="Order lines">
       <div className="related-header">
         <h2>What to fulfil</h2>
-        {open.length > 0 && !dirty && (
-          <button type="button" className="button" disabled={saving} onClick={() => save(open.map((l) => ({ id: l.id, status: 'Completed' })), 'All lines are completed.')}>
-            Complete all
+        {open.length > 0 && !dirty && !asking && (
+          <button type="button" className="button" disabled={saving} onClick={() => setAsking(true)}>
+            Complete all…
           </button>
         )}
       </div>
+      {asking && !dirty && open.length > 0 && (
+        <div className="form-actions">
+          <span>
+            Mark {open.length === 1 ? '1 line' : `${open.length} lines`} as completed in full? What is invoiced when it is fulfilled becomes ready to invoice.
+          </span>
+          <button
+            type="button"
+            className="primary"
+            autoFocus
+            disabled={saving}
+            onClick={async () => {
+              await save(open.map((l) => ({ id: l.id, status: 'Completed' })), 'All lines are completed.');
+              setAsking(false);
+            }}
+          >
+            Complete all
+          </button>
+          <button type="button" disabled={saving} onClick={() => setAsking(false)}>
+            Cancel
+          </button>
+        </div>
+      )}
       <ErrorBanner error={error} />
       {failed}
       <p className="visually-hidden" role="status">

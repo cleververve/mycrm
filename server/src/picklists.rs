@@ -122,6 +122,22 @@ impl Picklists {
         }
     }
 
+    /// Ставит в тело новой записи `body` значения из `values`, кроме тех, что не разрешены управляющим полем, —
+    /// управляющее раньше зависимых. Отвечает именами поставленных.
+    pub fn add_allowed(&self, body: &mut Value, mut values: Vec<(&str, Value)>) -> Vec<String> {
+        values.sort_by_key(|(name, _)| (self.depth(name, |_| true), *name));
+        let mut added = Vec::new();
+        for (name, value) in values {
+            let mut merged = body.clone();
+            merged[name] = value;
+            if self.dependencies_hold(&merged, name, |_| true) {
+                *body = merged;
+                added.push(name.to_string());
+            }
+        }
+        added
+    }
+
     /// Сколько управляющих полей стоит над полем `name`; неизвестное (`known`) цепочку
     /// обрывает. Цикла в цепочке база не запрещает — он обрывается на числе полей.
     fn depth(&self, name: &str, known: impl Fn(&str) -> bool) -> usize {

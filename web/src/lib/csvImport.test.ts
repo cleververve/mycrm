@@ -20,6 +20,7 @@ import {
   summarize,
   unmappedRequired,
   upsertLabel,
+  usesDecimalComma,
 } from './csvImport';
 
 function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): FieldMeta {
@@ -322,4 +323,12 @@ describe('fields the roles open in new or in existing records only', () => {
     expect(keyHint(limited(true, true), 'code')).toMatch(/Your roles cannot set Code/);
     expect(keyHint(limited(false, true), 'code')).not.toMatch(/cannot set/);
   });
+});
+
+it('notices a decimal comma in the numbers of the file', () => {
+  const describe_ = { fields: [{ name: 'price', type: 'decimal' }, { name: 'name', type: 'text' }] } as unknown as ObjectDescribe;
+  const uses = (price: string, name = 'x') => usesDecimalComma([{ row: 2, cells: [name, price] }], ['name', 'price'], describe_);
+  for (const text of ['12,5', '-0,25', '1.234,56', '1 234,5', '1.234.567', '1,2345', "'-7,5"]) expect([text, uses(text)]).toEqual([text, true]);
+  for (const text of ['12,500', '12.5', '1,234.5', '1,234,567', 'a,b', ',', '', '2026,', '12.500']) expect([text, uses(text)]).toEqual([text, false]);
+  expect(uses('1', '12,5')).toBe(false);
 });

@@ -175,6 +175,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/recycle-bin", get(recycle_bin::list))
         .route("/api/recycle-bin/deleted-by", get(recycle_bin::deleted_by))
         .route("/api/leads/{id}/convert", post(leads::convert))
+        .route("/api/leads/{id}/conversion", get(leads::conversion))
         .route("/api/quotes/{id}/lines", get(quotes::lines))
         .route("/api/quotes/{id}/calculate", post(quotes::calculate))
         .route("/api/quotes/{id}/copy", post(quotes::copy))

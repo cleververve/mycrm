@@ -765,6 +765,14 @@ Assigned To) сразу или позже.
 - [x] Рабочая сборка — с оптимизированными зависимостями: 1000 строк печатаются за 0,8 с (`-76`).
 - [x] Восстановление на новом компьютере в любой папке (`-78`).
 
+## MC-59 — деньги и данные: третья группа находок ревью
+
+- [x] Оплата, кредит-нота, использование и план без ответа сервера не повторяются вслепую (`-82`).
+- [x] Импорт CSV: «12.500» рядом с десятичными запятыми — отказ (`-84`); отклонённое не названо неизвестным (`-83`).
+- [x] Конвертация лида переносит свои поля и называет те, что останутся (`-81`, миграция 0080).
+- [x] Смена объекта отчёта не стирает набранное (`-87`), «Complete all» спрашивает (`-91`).
+- [x] Квота без части бандла (`-85`) — проверено: невозможна, код не менялся.
+
 ## Review 2026-12-24 — all — deep
 
 Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (`server/`, axum + sqlx, PostgreSQL 16) exposes `/api/*`; metadata, DDL and much domain logic (quotes, subscriptions, orders, billing, usage) live in PL/pgSQL migrations 0001-0077 that run at server start. Record writes made through the API go through `batch.rs`, rights are enforced by the server only (`access.rs`), administrator-written JS/TS triggers run in QuickJS, PDFs are printed by Typst in a child process, and one background worker drives action plans and invoice drafts. The client (`web/`) is a React 19 + Vite SPA linked to the sibling repositories `datagrid` and `charts`; `cli/` is a small Rust client. There is no CI; releases are made by `.claude/skills/mycrm-local-release`, which runs a debug build next to a Vite dev server.
@@ -1540,7 +1548,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Extract a `useListSelection` hook and a toolbar with no change in behaviour, then add the view kind and its column field, including the field-deletion SQL.
 - Effort: M
 
-### [R20261224-81] Carry custom lead fields over on conversion, or say on the page what stays behind
+### [R20261224-81] Carry custom lead fields over on conversion, or say on the page what stays behind [RESOLVED as of 2026-12-25]
+- Status: done, MC-59: поля лида переходят в свои поля новых записей с тем же именем и типом, страница называет остающиеся
 - Severity: P3
 - Area: functional
 - Location: migrations/0014_triggers.sql:46-72 (`crm.lead_conversion_values`); web/src/pages/ConvertLead.tsx:212-215
@@ -1549,7 +1558,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Add custom lead fields whose name and type match a field of the target object, then list on the page the filled fields that will not be carried.
 - Effort: M
 
-### [R20261224-82] Warn before repeating a payment, credit, usage entry or plan start whose answer was lost
+### [R20261224-82] Warn before repeating a payment, credit, usage entry or plan start whose answer was lost [RESOLVED as of 2026-12-25]
+- Status: done, MC-59: без ответа форма перечитывает карточку и просит проверить; кнопка — «Record again»
 - Severity: P4
 - Area: reliability
 - Location: web/src/components/InvoiceActions.tsx:85-100, 180-197, 265-269; Usage.tsx:93-107; ActionPlans.tsx:117; migrations/0076_billing.sql:504-549, 647-677
@@ -1558,7 +1568,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: When `isUncertain(e)` is true, re-read the record and ask to check it before trying again.
 - Effort: S
 
-### [R20261224-83] Do not mark refused import rows as "Unknown: no answer"
+### [R20261224-83] Do not mark refused import rows as "Unknown: no answer" [RESOLVED as of 2026-12-25]
+- Status: done, MC-59: «Unknown» — только без ответа; отказ — «Not imported» с причиной
 - Severity: P4
 - Area: reliability
 - Location: web/src/pages/ImportPage.tsx:209-227
@@ -1567,7 +1578,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Set `unanswered` only when `isUncertain(error)` is true; otherwise report "Not imported: <message>".
 - Effort: S
 
-### [R20261224-84] Refuse "12.500" in CSV import when it can mean twelve thousand five hundred
+### [R20261224-84] Refuse "12.500" in CSV import when it can mean twelve thousand five hundred [RESOLVED as of 2026-12-25]
+- Status: done, MC-59: «12.500» — отказ, если где-то в числах файла есть десятичная запятая
 - Severity: P4
 - Area: functional
 - Location: server/src/import.rs:638-682
@@ -1576,7 +1588,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Judge the column as a whole: if another value in it uses a decimal comma or several dots, refuse "12.500" too.
 - Effort: S
 
-### [R20261224-85] Do not leave bundle parts out of a subscription quote without saying so
+### [R20261224-85] Do not leave bundle parts out of a subscription quote without saying so [NOT REPRODUCIBLE as of 2026-12-25]
+- Status: closed, MC-59: код не менялся: все подписки бандла принадлежат одному клиенту и видны по доступу к нему, поэтому часть их скрытой быть не может
 - Severity: P4
 - Area: functional
 - Location: server/src/subscriptions.rs:89-137
@@ -1594,7 +1607,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: In `initialFormValues` set controlling fields first and drop a default that is not allowed; put the cases in a shared JSON file.
 - Effort: S
 
-### [R20261224-87] Ask before changing "Records" wipes a report
+### [R20261224-87] Ask before changing "Records" wipes a report [RESOLVED as of 2026-12-25]
+- Status: done, MC-59: набранное по каждому объекту хранится до ухода со страницы, фокус остаётся на «Records»
 - Severity: P4
 - Area: ui-ux
 - Location: web/src/pages/ReportPage.tsx:84-89, 163-167, 300
@@ -1630,7 +1644,8 @@ Method: seven read-only area passes over new or thinly covered parts, then merge
 - Suggested fix: Put `autoFocus` on the safe button of each question; focus the first field after Edit and the Edit button after Save or Cancel.
 - Effort: S
 
-### [R20261224-91] Ask before "Complete all" on an order
+### [R20261224-91] Ask before "Complete all" on an order [RESOLVED as of 2026-12-25]
+- Status: done, MC-59: вопрос перед «Complete all» с числом строк
 - Severity: P4
 - Area: ui-ux
 - Location: web/src/components/OrderLines.tsx:66-103

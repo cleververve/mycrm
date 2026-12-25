@@ -73,8 +73,14 @@ describe('action plans of a record', () => {
     fireEvent.click(form.getByRole('button', { name: 'Start' }));
     await form.findByText('the plan was not started');
     expect(changed).not.toHaveBeenCalled();
-    mocks.startPlan.mockResolvedValueOnce(plan());
+    // Ответ не дошёл: планы перечитываются, форма остаётся.
+    mocks.startPlan.mockRejectedValueOnce(new TypeError('Failed to fetch'));
     fireEvent.click(form.getByRole('button', { name: 'Start' }));
+    await form.findByText(/the plan may be recorded already/);
+    expect(changed).toHaveBeenCalledTimes(1);
+    changed.mockClear();
+    mocks.startPlan.mockResolvedValueOnce(plan());
+    fireEvent.click(form.getByRole('button', { name: 'Start again' }));
     await screen.findByText('“Onboarding” was started.');
     expect(mocks.startPlan).toHaveBeenLastCalledWith('account', 'A1', { template_id: 'A', start_date: localDay(new Date()) });
     expect(changed).toHaveBeenCalledTimes(1);

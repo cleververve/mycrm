@@ -5,6 +5,7 @@ import { api, ApiError, type LineUsage, type UsagePeriod } from '../api';
 import { useAsync } from '../hooks';
 import { equal, money, type UsageDraft, type UsageField } from '../lib/quoteLines';
 import { SUBSCRIPTION_OBJECT } from '../lib/subscriptions';
+import { isUncertain, uncertainError } from '../lib/uncertain';
 import { amountOf, termFields, USAGE_RECORD_OBJECT } from '../lib/usage';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
@@ -85,6 +86,8 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
   useUnsaved('the usage', adding.quantity !== '');
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<Error | null>(null);
+  /** Ответа на прошлую запись не было: она могла и пройти. */
+  const [uncertain, setUncertain] = useState(false);
   const [said, setSaid] = useState('');
   const stale = <LoadError error={error} loading={loading} onRetry={reload} stale={data !== null} />;
   if (!data) return stale;
@@ -100,10 +103,15 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
     try {
       await api.createRecord(USAGE_RECORD_OBJECT, { account_id: account, subscription_id: id, used_on: adding.used_on || null, quantity: Number(adding.quantity) });
       setAdding(EMPTY);
+      setUncertain(false);
       setSaid('The usage is recorded.');
       reload();
     } catch (e) {
-      setFailed(e instanceof Error ? e : new Error(String(e)));
+      const reason = e instanceof Error ? e : new Error(String(e));
+      const lost = isUncertain(reason);
+      setUncertain(lost);
+      setFailed(lost ? uncertainError('the usage', 'Compare what is used in the table') : reason);
+      if (lost) reload();
     } finally {
       setSaving(false);
     }
@@ -175,10 +183,15 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
             <input type="number" required step="any" value={adding.quantity} onChange={(e) => setAdding({ ...adding, quantity: e.target.value })} />
           </label>
           <button type="submit" disabled={saving}>
-            Record usage
+            {uncertain ? 'Record usage again' : 'Record usage'}
           </button>
           {adding.quantity !== '' && (
-            <button type="button" disabled={saving} onClick={() => setAdding(EMPTY)}>
+            <button type="button" disabled={saving} onClick={() => {
+                setAdding(EMPTY);
+                setUncertain(false);
+                setFailed(null);
+              }}
+            >
               Cancel
             </button>
           )}

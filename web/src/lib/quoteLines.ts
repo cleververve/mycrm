@@ -226,11 +226,6 @@ export function isTemporary(error: Error): boolean {
   return !(error instanceof ApiError) || error.status >= 500 || [401, 408, 409, 429].includes(error.status);
 }
 
-/** Неизвестно, выполнил ли сервер запрос: ответ не дошёл. */
-export function isUncertain(error: Error): boolean {
-  return !(error instanceof ApiError) || error.status >= 500;
-}
-
 /** Какие строки и группы видел пользователь: по ним сервер узнаёт, что они с тех пор изменились. */
 export function seenLines(answer: QuoteCalculation): Record<string, string> {
   return Object.fromEntries([...answer.lines, ...(answer.groups ?? [])].map((line) => [line.id, String(line.last_modified_date)]));

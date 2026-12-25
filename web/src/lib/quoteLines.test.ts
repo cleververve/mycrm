@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { ApiError, type RecordData } from '../api';
-import { adoptComponents, calculatedLines, describeChange, draftError, isTemporary, isUncertain, lineDraft, linesRequest, money, newLine, preferredEntry, rebase, surprising, unlistedParts, withoutLine, type LineDraft } from './quoteLines';
+import { adoptComponents, calculatedLines, describeChange, draftError, isTemporary, lineDraft, linesRequest, money, newLine, preferredEntry, rebase, surprising, unlistedParts, withoutLine, type LineDraft } from './quoteLines';
+import { isUncertain } from './uncertain';
 
 const record = (id: string, more: Partial<RecordData> = {}): RecordData => ({
   id, name: id, pricebook_entry_id: 'E1', quantity: 2, term: null, discount_percent: 5, discount_amount: null, ...more,

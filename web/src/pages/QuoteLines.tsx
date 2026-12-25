@@ -41,7 +41,6 @@ import {
   groupKeyOf,
   isEdited,
   isTemporary,
-  isUncertain,
   lineDrafts,
   linesRequest,
   inTreeOrder,
@@ -60,6 +59,7 @@ import {
   type LineDraft,
   type TermKind,
 } from '../lib/quoteLines';
+import { isUncertain } from '../lib/uncertain';
 
 interface Loaded {
   quote: RecordData;

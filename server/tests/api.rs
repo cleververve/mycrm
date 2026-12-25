@@ -4623,6 +4623,91 @@ async fn detail_records_follow_the_master(db: PgPool) {
     u.refused("eve", "PATCH", &entry_path, Some(json!({ "unit_price": 11 })), "forbidden").await;
 }
 
+/// Своё поле лида переходит в поле новой записи с тем же именем и типом; что останется у лида, известно заранее.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn lead_conversion_carries_custom_fields(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let add = async |object: &str, field: Value| u.ok("root", "POST", &format!("objects/{object}/fields"), Some(field)).await;
+    let pick = |name: &str, values: Value| json!({ "name": name, "type": "picklist", "label": name, "values": values });
+    let values = |list: &[&str]| Value::from(list.iter().map(|v| json!({ "value": v, "label": v })).collect::<Vec<_>>());
+    let money = |name: &str, precision: i64, scale: i64| json!({ "name": name, "type": "decimal", "label": name, "precision": precision, "scale": scale });
+    let text = |name: &str, length: i64| json!({ "name": name, "type": "text", "label": name, "length": length });
+    for object in ["lead", "opportunity"] {
+        add(object, money("budget", 12, 2)).await;
+        add(object, json!({ "name": "partner_id", "type": "lookup", "label": "Partner", "references": "account" })).await;
+        add(object, json!({ "name": "needs", "type": "textarea", "label": "Needs" })).await;
+    }
+    // Не поместилось бы, другой тип, нет такого значения, ключ записи.
+    add("lead", money("exact", 12, 4)).await;
+    add("account", money("exact", 12, 2)).await;
+    add("lead", text("note", 80)).await;
+    add("contact", text("note", 5)).await;
+    add("lead", text("size", 20)).await;
+    add("account", json!({ "name": "size", "type": "integer", "label": "Size" })).await;
+    add("lead", pick("region", values(&["North", "South"]))).await;
+    add("account", pick("region", values(&["South"]))).await;
+    add("lead", text("tax", 20)).await;
+    add("account", text("tax", 20)).await;
+    u.ok("root", "PATCH", "objects/account/fields/tax", Some(json!({ "external_id": true }))).await;
+    // Стандартному полю лида — своё поле клиента.
+    add("account", pick("rating", values(&["Hot"]))).await;
+
+    let gone = u.create("root", "account", json!({ "name": "Gone" })).await;
+    let person = json!({
+        "last_name": "Lee", "company": "Globex", "rating": "Hot", "lead_source": "Web", "description": "Tall", "budget": 1250.5, "partner_id": gone,
+        "needs": "two", "exact": 1.2345, "note": "longer", "size": "5", "region": "North", "tax": "T-1",
+    });
+    let lead = u.create("root", "lead", person.clone()).await;
+    let plan = async |who: &str, lead: &str| {
+        let answer = u.ok(who, "GET", &format!("leads/{lead}/conversion"), None).await;
+        let one = |f: &Value| format!("{}:{}", f["name"].as_str().unwrap(), f["to"].as_array().unwrap().iter().map(|t| &t.as_str().unwrap()[..1]).collect::<String>());
+        let mut fields: Vec<String> = answer["fields"].as_array().unwrap().iter().map(one).collect();
+        fields.sort();
+        fields.join(" ")
+    };
+    assert_eq!(
+        plan("root", &lead).await,
+        "budget:o description:c exact: lead_source:o needs:o note: partner_id:o rating:a region: size: tax:"
+    );
+    // Удалённая запись, на которую ссылался лид, конвертации не мешает.
+    u.ok("root", "DELETE", &format!("records/account/{gone}"), None).await;
+    let left = plan("root", &lead).await;
+    assert!(!left.contains("partner_id:o"), "{left}");
+    let made = u.ok("root", "POST", &format!("leads/{lead}/convert"), Some(json!({}))).await;
+    let get = async |object: &str| u.ok("root", "GET", &format!("records/{object}/{}", made[format!("{object}_id")].as_str().unwrap()), None).await;
+    let (account, contact, deal) = (get("account").await, get("contact").await, get("opportunity").await);
+    assert_eq!((&deal["budget"], &deal["needs"], &deal["partner_id"], &deal["lead_source"]), (&json!(1250.5), &json!("two"), &Value::Null, &json!("Web")));
+    assert_eq!([&account["rating"], &account["exact"], &account["size"], &account["region"], &account["tax"]], [&json!("Hot"), &Value::Null, &Value::Null, &Value::Null, &Value::Null]);
+    assert_eq!((&contact["note"], &contact["description"]), (&Value::Null, &json!("Tall")));
+
+    // Зависимое значение — только вместе с управляющим, которое его разрешает.
+    for object in ["lead", "contact"] {
+        add(object, pick("country_code", values(&["UA", "PL"]))).await;
+        add(object, pick("town", values(&["Lviv", "Gdansk"]))).await;
+    }
+    as_system(&db, "UPDATE crm.field SET controlling_field = $1 WHERE object_rel = 'crm.contact'::regclass AND column_name = 'town'", "country_code").await;
+    as_system(&db, "INSERT INTO crm.picklist_dependency VALUES ('crm.contact', 'town', 'UA', $1)", "Lviv").await;
+    let towns = async |code: Value, town: &str| {
+        let lead = u.create("root", "lead", json!({ "last_name": "Ray", "company": "Initech", "country_code": code, "town": town })).await;
+        plan("root", &lead).await
+    };
+    assert_eq!(
+        [towns(json!("UA"), "Lviv").await, towns(json!("PL"), "Lviv").await, towns(Value::Null, "Lviv").await],
+        ["country_code:c town:c", "country_code:c town:", "town:"]
+    );
+    let quiet = json!({ "last_name": "Ray", "company": "Initech", "region": "South" });
+    let second = u.create("root", "lead", quiet).await;
+    assert_eq!(plan("root", &second).await, "region:a");
+    // Скрытое поле лида не называется.
+    let role = u.give_role("dana", "Seller", json!({ "lead": { "read": true } })).await;
+    assert_eq!(plan("dana", &second).await, "region:a");
+    let hidden = json!({ "permissions": { "lead": { "read": true } }, "fields": { "lead": { "region": "none" } } });
+    u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(hidden)).await;
+    assert_eq!(plan("dana", &second).await, "");
+    u.share("lead", "private").await;
+    u.refused("dana", "GET", &format!("leads/{second}/conversion"), None, "not_found").await;
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn lead_conversion_needs_permissions(db: PgPool) {
     let u = Users::new(&db, &["root", "dana", "eve"]).await;
@@ -5826,6 +5911,15 @@ async fn import_converts_cells_row_by_row(db: PgPool) {
     let results = u.ok("root", "POST", "records/gizmo/import", Some(body)).await["results"].clone();
     assert_eq!(row_error(&results[0]), ("invalid_value", "seen"));
     assert_eq!(results[1]["action"], "created");
+
+    // «12.500» рядом с запятыми — неоднозначно; запятые могли встретиться и в другой пачке файла.
+    let mixed = import(&u, "root", "gizmo", "insert", json!([{ "name": "a", "price": "12.500" }, { "name": "b", "price": "7,5" }, { "name": "c", "price": "0.500" }])).await;
+    assert_eq!(row_error(&mixed[0]), ("invalid_value", "price"));
+    assert_eq!((&mixed[1]["action"], &mixed[2]["action"]), (&json!("created"), &json!("created")));
+    let body = |comma: bool| json!({ "mode": "insert", "decimal_comma": comma, "rows": [{ "name": "d", "price": "12.500" }] });
+    let answer = u.ok("root", "POST", "records/gizmo/import", Some(body(true))).await;
+    assert!(answer["results"][0]["error"]["message"].as_str().unwrap().contains("ambiguous"), "{answer}");
+    assert_eq!(u.ok("root", "POST", "records/gizmo/import", Some(body(false))).await["results"][0]["action"], "created");
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

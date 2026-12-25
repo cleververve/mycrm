@@ -5,7 +5,9 @@ import { api, type ActionPlan, type RecordData, type RecordPlans } from '../api'
 import { useAsync } from '../hooks';
 import { PLAN_STATUS, describeRepeat, planDay, planProgress, previewDates, stepState } from '../lib/actionPlans';
 import { localDay } from '../lib/periods';
+import { isUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
+import { LoadError } from './LoadError';
 
 interface Props {
   object: string;
@@ -18,7 +20,7 @@ interface Props {
 
 /** Планы действий записи: начать по шаблону, посмотреть, что сделано и чего ждёт, остановить. */
 export function ActionPlans({ object, record, version, onChanged }: Props) {
-  const loaded = useAsync((signal) => api.recordPlans(object, record.id, signal), [object, record, version]);
+  const loaded = useAsync((signal) => api.recordPlans(object, record.id, signal), [object, record, version], { keep: true });
   const [starting, setStarting] = useState(false);
   const [status, setStatus] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
@@ -32,7 +34,9 @@ export function ActionPlans({ object, record, version, onChanged }: Props) {
   }, [starting]);
 
   const { data } = loaded;
-  if (!data) return <ErrorBanner error={loaded.error} />;
+  // Перечитать не вышло — остаются прежние планы и начатая форма.
+  const failed = <LoadError error={loaded.error} loading={loaded.loading} onRetry={loaded.reload} stale={data !== null} />;
+  if (!data) return failed;
   if (!data.can_start && data.plans.length === 0) return null;
   const running = data.plans.filter((p) => p.status === 'active');
   const finished = data.plans.filter((p) => p.status !== 'active');
@@ -60,6 +64,7 @@ export function ActionPlans({ object, record, version, onChanged }: Props) {
       <p className="visually-hidden" role="status">
         {status}
       </p>
+      {failed}
       {starting && (
         <StartForm
           object={object}
@@ -69,6 +74,7 @@ export function ActionPlans({ object, record, version, onChanged }: Props) {
             close();
             changed(`“${plan.label}” was started.`);
           }}
+          onUncertain={onChanged}
           onCancel={close}
         />
       )}
@@ -88,15 +94,18 @@ interface StartProps {
   record: RecordData;
   templates: RecordPlans['templates'];
   onStarted: (plan: ActionPlan) => void;
+  /** Ответ не дошёл: план мог и начаться. */
+  onUncertain: () => void;
   onCancel: () => void;
 }
 
-function StartForm({ object, record, templates, onStarted, onCancel }: StartProps) {
+function StartForm({ object, record, templates, onStarted, onUncertain, onCancel }: StartProps) {
   const today = localDay(new Date());
   const [chosen, setChosen] = useState(templates.length === 1 ? templates[0]!.id : '');
   const [start, setStart] = useState(today);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
+  const [uncertain, setUncertain] = useState(false);
   const template = templates.find((t) => t.id === chosen);
   const preview = useAsync(
     async (signal) => (chosen !== '' && start !== '' ? { key: `${chosen} ${start}`, steps: await api.previewPlan(object, record.id, chosen, start, signal) } : null),
@@ -116,8 +125,12 @@ function StartForm({ object, record, templates, onStarted, onCancel }: StartProp
         try {
           onStarted(await api.startPlan(object, record.id, { template_id: chosen, start_date: start }));
         } catch (failed) {
-          setError(failed instanceof Error ? failed : new Error(String(failed)));
+          const reason = failed instanceof Error ? failed : new Error(String(failed));
+          const lost = isUncertain(reason);
+          setUncertain(lost);
+          setError(lost ? uncertainError('the plan', 'Look for it in the list of plans') : reason);
           setBusy(false);
+          if (lost) onUncertain();
         }
       }}
     >
@@ -155,7 +168,7 @@ function StartForm({ object, record, templates, onStarted, onCancel }: StartProp
       )}
       <div className="form-actions">
         <button type="submit" className="primary" disabled={busy || !template}>
-          {busy ? 'Starting…' : 'Start'}
+          {busy ? 'Starting…' : uncertain ? 'Start again' : 'Start'}
         </button>
         <button type="button" disabled={busy} onClick={onCancel}>
           Cancel

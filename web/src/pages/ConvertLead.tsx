@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, type ObjectDescribe, type RecordData } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { LoadError } from '../components/LoadError';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync } from '../hooks';
 import {
@@ -13,6 +14,7 @@ import {
   convertedStatusOptions,
   initialConvertForm,
   isConvertedLead,
+  staysOnLead,
   validateConvert,
   type ConvertForm,
 } from '../lib/leads';
@@ -58,13 +60,16 @@ export function ConvertLead() {
 
 function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: ObjectDescribe; back: string }) {
   const navigate = useNavigate();
-  const can = convertRights(useObjects().objects);
+  const { objects, me } = useObjects();
+  const can = convertRights(objects);
   const [form, setForm] = useState<ConvertForm>(() => initialConvertForm(lead, describe, can));
   // Названия выбранных записей — для показа в поле выбора.
   const [names, setNames] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ field: string | null; message: string } | null>(null);
   const statuses = convertedStatusOptions(describe);
+  const conversion = useAsync((signal) => api.leadConversion(lead.id, signal), [lead.id]);
+  const stays = conversion.data ? staysOnLead(conversion.data, form).map((name) => describe.fields.find((f) => f.name === name)?.label ?? name) : [];
   const company = typeof lead.company === 'string' ? lead.company : '';
 
   const patch = (change: Partial<ConvertForm>) => {
@@ -213,6 +218,13 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
           New records get the lead’s owner. Existing records are left as they are. A converted lead stays in the
           system but can no longer be edited.
         </p>
+        <LoadError error={conversion.error} loading={conversion.loading} onRetry={conversion.reload} stale={false} />
+        {stays.length > 0 && (
+          <div className="hint" role="note">
+            <strong>Stays only on the lead:</strong> {stays.join(', ')}.
+            {me?.is_admin && ' To carry a field over, give the new record a field of its own with the same API name and type.'}
+          </div>
+        )}
         <div className="form-actions">
           <button type="submit" className="primary" disabled={busy}>
             {busy ? 'Converting…' : 'Convert'}

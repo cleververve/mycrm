@@ -211,3 +211,20 @@ it('still asks about the other panels when a credit note is issued', async () =>
   await screen.findByText('Keep editing');
   expect([router.state.location.pathname, screen.getByTestId('unsaved').textContent]).toEqual(['/', 'the activity']);
 });
+
+it('does not repeat a payment blindly when the answer is lost', async () => {
+  mocks.createRecord.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(new ApiError(400, 'validation_failed', 'more than is left to pay', 'amount'));
+  actions();
+  fireEvent.click(await screen.findByRole('button', { name: 'Record a payment…' }));
+  type('Amount', '25');
+  click('Record');
+  // Карточка перечитана, набранное на месте, а кнопка называет вещи своими именами.
+  expect(await screen.findByText(/the payment may be recorded already/)).toBeTruthy();
+  expect(onChanged).toHaveBeenCalledTimes(1);
+  expect(screen.getByText(/The customer owes 60.00 EUR/)).toBeTruthy();
+  expect((screen.getByLabelText('Amount') as HTMLInputElement).value).toBe('25');
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Record again' })).toHaveProperty('disabled', false));
+  click('Record again');
+  expect(await screen.findByText('more than is left to pay')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Record' })).toBeTruthy();
+});

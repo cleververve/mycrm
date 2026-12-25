@@ -258,6 +258,17 @@ export function rowValues(cells: string[], mapping: Target[]): Record<string, st
   return values;
 }
 
+/**
+ * Есть ли в числах файла десятичная запятая: «12,5», «1.234,56», «1.234.567». Пачка видит только свои строки, а «12.500»
+ * неоднозначно во всём таком файле. То же правило — у сервера (`uses_decimal_comma`, `server/src/import.rs`).
+ */
+export function usesDecimalComma(rows: FileRow[], mapping: Target[], describe: ObjectDescribe): boolean {
+  const decimals = new Set(describe.fields.filter((f) => f.type === 'decimal').map((f) => f.name));
+  const columns = mapping.flatMap((target, index) => (target !== null && decimals.has(target) ? [index] : []));
+  const comma = /^[-+]?(\d+,(\d{1,2}|\d{4,})|\d[\d.]*\.[\d.]*,\d+|\d+(\.\d*){2,})$/;
+  return rows.some((row) => columns.some((index) => comma.test((row.cells[index] ?? '').replace(/^\s*'/, '').replace(/\s/g, ''))));
+}
+
 const encoder = new TextEncoder();
 
 /** Строки, разложенные по пачкам; размер считается в байтах UTF-8, как предел тела запроса. */

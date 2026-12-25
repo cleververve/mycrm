@@ -45,6 +45,9 @@ pub struct ImportRequest {
     /// Только в `upsert`: поле-ключ (External ID), по которому ищется запись строки,
     /// вместо Id.
     key: Option<String>,
+    /// Где-то в файле дробная часть отделена запятой: пачка видит только свои строки.
+    #[serde(default)]
+    decimal_comma: bool,
     rows: Vec<Map<String, Value>>,
 }
 
@@ -100,6 +103,8 @@ struct Context<'a> {
     picklists: Picklists,
     mode: Mode,
     time_zone: String,
+    /// Дробную часть числа в файле отделяют запятой: «12.500» в нём может быть и тысячами.
+    decimal_comma: bool,
     /// Поле-ключ, по которому ищется запись строки (`upsert` с `key`).
     key: Option<String>,
     /// Ключ в новой записи роли задать не дают: строка, чей ключ не нашёл записи, её не создаёт.
@@ -177,6 +182,12 @@ pub async fn import(
     if object == "app_user" && body.rows.iter().any(|r| r.contains_key("manager_id")) {
         sqlx::query("SELECT crm.lock_manager_hierarchy()").execute(&mut *tx).await?;
     }
+    let decimals = |row: &Map<String, Value>| {
+        row.iter().any(|(name, value)| {
+            fields.get(name).is_some_and(|f| f.field_type == "decimal") && value.as_str().is_some_and(uses_decimal_comma)
+        })
+    };
+    let decimal_comma = body.decimal_comma || body.rows.iter().any(decimals);
     let mut ctx = Context {
         user: &user,
         access: &access,
@@ -185,6 +196,7 @@ pub async fn import(
         picklists,
         mode,
         time_zone,
+        decimal_comma,
         key: body.key,
         read_only_key,
         names: HashMap::new(),
@@ -570,6 +582,9 @@ async fn convert(conn: &mut PgConnection, ctx: &mut Context<'_>, key: &str, raw:
     let text = unescape_formula(raw.trim());
     let value = match field.field_type.as_str() {
         "integer" => parse_integer(text).map(Value::from),
+        "decimal" if ctx.decimal_comma && dot_may_group(text) => Err(invalid(format!(
+            "\"{text}\" is ambiguous: other numbers in the file have a decimal comma. Write it without the dot, or as \"{text}0\" if the dot is decimal"
+        ))),
         "decimal" => parse_decimal(text, field.precision, field.scale).map(Value::String),
         "checkbox" => parse_checkbox(text).map(Value::Bool),
         "date" => parse_date(text).map(Value::String),
@@ -631,6 +646,31 @@ fn without_spaces(text: &str) -> String {
 
 fn parse_integer(text: &str) -> Result<i64, ApiError> {
     without_spaces(text).parse::<i64>().map_err(|_| invalid(format!("\"{text}\" is not a whole number")))
+}
+
+/// Число, по которому видно, что запятая в файле отделяет дробную часть, а точка — тысячи: «12,5», «1.234,56», «1.234.567».
+/// То же правило — у клиента (`usesDecimalComma`, `web/src/lib/csvImport.ts`).
+fn uses_decimal_comma(text: &str) -> bool {
+    let compact = without_spaces(text);
+    let digits = compact.strip_prefix(['-', '+']).unwrap_or(&compact);
+    if !digits.starts_with(|c: char| c.is_ascii_digit()) || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b',') {
+        return false;
+    }
+    match digits.split_once(',') {
+        // «12,500» само неоднозначно.
+        Some((whole, fraction)) => !fraction.is_empty() && !fraction.contains([',', '.']) && (whole.contains('.') || fraction.len() != 3),
+        None => digits.matches('.').count() > 1,
+    }
+}
+
+/// «12.500»: точка может отделять тысячи. У «0.500» и «1234.500» — нет.
+fn dot_may_group(text: &str) -> bool {
+    let compact = without_spaces(text);
+    let digits = compact.strip_prefix(['-', '+']).unwrap_or(&compact);
+    let all_digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    digits.split_once('.').is_some_and(|(whole, fraction)| {
+        (1..=3).contains(&whole.len()) && !whole.starts_with('0') && fraction.len() == 3 && all_digits(whole) && all_digits(fraction)
+    })
 }
 
 /// Десятичное число как текст для базы. Дробная часть — после `.` или `,`; если
@@ -936,6 +976,15 @@ mod tests {
         assert!(parse_decimal("12,500", None, None).is_err());
         assert_eq!(parse_decimal("12,50", None, None).unwrap(), "12.50");
         assert_eq!(parse_decimal("12,500.5", None, None).unwrap(), "12500.5");
+        for text in ["12,5", "-0,25", "1.234,56", "1 234,5", "1.234.567", "1,2345"] {
+            assert!(uses_decimal_comma(text), "{text}");
+        }
+        for text in ["12,500", "12.5", "1,234.5", "1,234,567", "a,b", ",", "", "2026,"] {
+            assert!(!uses_decimal_comma(text), "{text}");
+        }
+        for (text, may) in [("12.500", true), ("-1.000", true), ("0.500", false), ("1234.500", false), ("12.50", false), ("1.234.567", false)] {
+            assert_eq!(dot_may_group(text), may, "{text}");
+        }
     }
 
     #[test]
