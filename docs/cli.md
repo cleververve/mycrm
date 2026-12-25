@@ -102,6 +102,20 @@ mycrm api GET /api/activity-kinds   # виды активностей, docs/acti
 Создать, изменить, переставить и примерить правило — `mycrm api`. Процедуры расчёта (`docs/price-procedures.md`) и квоты по
 подпискам (`docs/subscriptions.md`) — тоже.
 
+## Курсы валют
+
+Что значит курс — `docs/currencies.md`. Меняет только администратор.
+
+- `mycrm rate list [--currency EUR] [--csv]` — все курсы, новые сверху.
+- `mycrm rate set --currency EUR --date 2027-01-31 --rate 1.0875` — курс с этого дня: сколько валюты компании стоит одна единица.
+  `--inverse` — наоборот: сколько единиц стоит одна единица валюты компании.
+- `mycrm rate set --file <файл.csv>` — колонки `currency`, `date` и ровно одна из `rate`, `inverse_rate`. Файл `rate list --csv`
+  читается обратно. Курс того же дня заменяется.
+- `mycrm rate delete --currency EUR --date 2027-01-31` или `--file` (нужны `currency` и `date`).
+- `mycrm rate company [--currency UAH]` — показать или сменить валюту компании; сменить можно, пока курсов нет.
+
+Итог — как у ролей: `set` или `deleted`, `unchanged`, `failed`, `errors`, `not_confirmed`, `stopped_by`.
+
 ## Чего нет
 
 - Отдельных токенов API с урезанными правами: у CLI права вошедшего пользователя. Агенту, которому хватит

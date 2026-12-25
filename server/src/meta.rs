@@ -1006,8 +1006,8 @@ async fn save_picklist_values(
         .with_field(field));
     }
 
-    if matches!((obj.name.as_str(), field), ("contracted_price", "currency") | ("product", "cost_currency")) {
-        // Копию списка ведёт база (0079).
+    if matches!((obj.name.as_str(), field), ("contracted_price", "currency") | ("product", "cost_currency") | ("app_user", "currency")) {
+        // Копию списка ведёт база (0082).
         let message = "these are the currencies of price books: change the values of Currency in the settings of Price Book";
         return Err(ApiError::bad_request("validation_failed", message).with_field(field));
     }

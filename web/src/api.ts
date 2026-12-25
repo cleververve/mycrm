@@ -1615,7 +1615,42 @@ export interface CurrentUser {
   system_user_id?: string;
   /** Ведёт правила цены: администратор или роль с этим правом. Сервер до MC-31 ключа не отдаёт. */
   manages_pricing?: boolean;
+  /** В какой валюте видит итоги; `null` — в валюте компании. */
+  currency?: string | null;
+  company_currency?: string;
 }
+
+// --- Валюты и курсы (docs/currencies.md) -------------------------------------
+
+export interface CurrencyInfo {
+  code: string;
+  label: string;
+  active: boolean;
+  /** Курс на сегодня: сколько валюты компании стоит единица этой; `null` — курса нет. */
+  rate: string | null;
+  /** Сколько этой валюты стоит единица валюты компании. */
+  inverse_rate: string | null;
+  /** С какого дня он действует. */
+  date: string | null;
+}
+
+export interface Currencies {
+  company: string;
+  currencies: CurrencyInfo[];
+}
+
+export interface ExchangeRate {
+  currency: string;
+  date: string;
+  rate: string;
+  inverse_rate: string;
+  last_modified_by: string | null;
+  last_modified_date: string;
+}
+
+export type ExchangeRateInput = { currency: string; date: string; rate?: string; inverse_rate?: string };
+
+export type ExchangeRateResult = { result: 'set' | 'unchanged' | 'deleted' } | { error: { code: string; message: string; field: string | null } };
 
 // --- Правила цены (docs/price-rules.md) ---------------------------------------
 
@@ -2604,6 +2639,25 @@ export const api = {
 
   /** `null` — использование подписки не измеряют. */
   subscriptionUsage: (id: string, signal?: AbortSignal) => request<SubscriptionUsage | null>('GET', `/subscriptions/${enc(id)}/usage`, undefined, signal),
+
+  currencies: (signal?: AbortSignal) => request<Currencies>('GET', '/currencies', undefined, signal),
+
+  setCompanyCurrency: (currency: string) => request<Currencies>('PUT', '/currencies/company', { currency }),
+
+  /** `null` — видеть итоги в валюте компании. */
+  setOwnCurrency: (currency: string | null) => request<CurrentUser>('PUT', '/me/currency', { currency }),
+
+  /** Курсы валюты, новые сверху; `before` — `next` прошлой страницы. */
+  exchangeRates: (currency: string, before: string | null, limit: number, signal?: AbortSignal) =>
+    request<{ rates: ExchangeRate[]; next: string | null }>(
+      'GET',
+      `/exchange-rates?${new URLSearchParams({ currency, limit: String(limit), ...(before === null ? {} : { before }) })}`,
+      undefined,
+      signal,
+    ),
+
+  changeExchangeRates: (action: 'set' | 'delete', rates: ExchangeRateInput[]) =>
+    request<{ results: ExchangeRateResult[] }>('POST', '/exchange-rates', { action, rates }),
 
   billingSettings: (signal?: AbortSignal) => request<BillingSettings>('GET', '/billing-settings', undefined, signal),
 

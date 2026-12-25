@@ -5,6 +5,7 @@ mod bulk;
 mod client;
 mod groups;
 mod prices;
+mod rates;
 mod roles;
 
 use std::fs;
@@ -57,6 +58,55 @@ enum Command {
     /// rule use `mycrm api`
     #[command(subcommand)]
     PriceRule(PriceRuleCommand),
+    /// Exchange rates by date: list, set, delete
+    #[command(subcommand)]
+    Rate(RateCommand),
+}
+
+#[derive(Subcommand)]
+enum RateCommand {
+    /// Rates, newest first
+    List {
+        #[arg(long)]
+        currency: Option<String>,
+        /// CSV instead of JSON; `rate set --file` reads it back
+        #[arg(long)]
+        csv: bool,
+    },
+    /// Set rates: one with --currency, --date and --rate, or many with --file. The rate of the same
+    /// day is replaced
+    Set(RateArgs),
+    /// Delete rates: one with --currency and --date, or many with --file
+    Delete(RateDays),
+    /// Show the company currency, or change it with --currency (only while there are no rates)
+    Company {
+        #[arg(long)]
+        currency: Option<String>,
+    },
+}
+
+#[derive(Args)]
+struct RateDays {
+    #[arg(long, required_unless_present = "file")]
+    currency: Option<String>,
+    /// Day like 2027-01-31
+    #[arg(long, required_unless_present = "file")]
+    date: Option<String>,
+    /// CSV file (- for stdin) with the columns currency and date, and rate or inverse_rate to set
+    #[arg(long, conflicts_with_all = ["currency", "date"])]
+    file: Option<String>,
+}
+
+#[derive(Args)]
+struct RateArgs {
+    #[command(flatten)]
+    days: RateDays,
+    /// How much of the company currency one unit costs, like 1.0875
+    #[arg(long, required_unless_present = "file", conflicts_with = "file")]
+    rate: Option<String>,
+    /// The rate is the other way round: units of this currency for one unit of the company currency
+    #[arg(long, conflicts_with = "file")]
+    inverse: bool,
 }
 
 #[derive(Subcommand)]
@@ -246,6 +296,7 @@ fn run(command: Command) -> Result<ExitCode, Failure> {
         Command::Role(command) => return role(command),
         Command::Group(command) => return group(command),
         Command::PriceRule(command) => price_rule(command)?,
+        Command::Rate(command) => return rate(command),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -334,6 +385,35 @@ fn price_rule(command: PriceRuleCommand) -> Result<(), Failure> {
     }
 }
 
+fn rate(command: RateCommand) -> Result<ExitCode, Failure> {
+    const PATH: &str = "/api/exchange-rates";
+    let (action, done, days, given) = match command {
+        RateCommand::List { currency, csv } => {
+            let (rows, _) = bulk::pages(&Client::saved()?, PATH, "rates", "before", given([("currency", currency)]), None)?;
+            return print_rows(rows, csv.then_some(rates::COLUMNS));
+        }
+        RateCommand::Company { currency } => {
+            let client = Client::saved()?;
+            let answer = match currency {
+                Some(currency) => client.send("PUT", "/api/currencies/company", Some(&json!({ "currency": currency })))?,
+                None => client.get("/api/currencies", &[])?,
+            };
+            print(&pretty(&json!({ "company_currency": rates::company(&answer) })))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        RateCommand::Set(RateArgs { days, rate, inverse }) => ("set", "set", days, rate.map(|rate| (rate, inverse))),
+        RateCommand::Delete(days) => ("delete", "deleted", days, None),
+    };
+    let rows = match &days.file {
+        Some(file) => rates::read_rows(&read_text(file)?, action == "delete")?,
+        None => {
+            let (currency, date) = (days.currency.unwrap_or_default(), days.date.unwrap_or_default());
+            vec![rates::row(None, &currency, &date, given.as_ref().map(|(rate, inverse)| (rate.as_str(), *inverse)))]
+        }
+    };
+    send_rows(PATH, "rates", action, done, &rows)
+}
+
 /// Выгрузка: CSV с этими колонками либо JSON.
 fn print_rows(rows: Vec<Value>, csv: Option<&[(&str, &str)]>) -> Result<ExitCode, Failure> {
     print(&match csv {
@@ -416,6 +496,13 @@ mod tests {
         assert!(!parse("mycrm group users"));
         assert!(parse("mycrm price-rule load --rule Volume --file -"));
         assert!(!parse("mycrm price-rule load --rule Volume"));
+        assert!(parse("mycrm rate set --currency EUR --date 2027-01-01 --rate 1.08"));
+        assert!(parse("mycrm rate set --currency UAH --date 2027-01-01 --rate 41.5 --inverse"));
+        assert!(parse("mycrm rate set --file rates.csv"));
+        assert!(parse("mycrm rate delete --currency EUR --date 2027-01-01"));
+        assert!(!parse("mycrm rate set --currency EUR --date 2027-01-01"));
+        assert!(!parse("mycrm rate set --file rates.csv --rate 1.08"));
+        assert!(!parse("mycrm rate delete --currency EUR"));
     }
 
     #[test]

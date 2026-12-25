@@ -2,6 +2,7 @@
 
 import type { AppInfo, AppTab, CurrentUser, ObjectInfo } from '../api';
 import { menuObjects } from './access';
+import { CURRENCIES_PATH } from './currencies';
 import { FORECAST_PATH, SALES_PLANS_PATH } from './forecast';
 
 export const APPS_PATH = '/apps';
@@ -36,6 +37,7 @@ export const APP_PAGES: AppPage[] = [
   { name: 'config_rules', label: 'Configuration Rules', path: '/config-rules', open: admin },
   { name: 'quote_templates', label: 'Document Templates', path: '/quote-templates', open: admin },
   { name: 'billing_settings', label: 'Billing Settings', path: '/billing-settings', open: admin },
+  { name: 'currencies', label: 'Currencies', path: CURRENCIES_PATH, open: admin },
   { name: 'sales_plans', label: 'Sales Plans', path: SALES_PLANS_PATH, open: admin },
   { name: 'object_manager', label: 'Object Manager', path: '/setup', open: admin },
   { name: 'apps', label: 'Apps', path: APPS_PATH, open: admin },

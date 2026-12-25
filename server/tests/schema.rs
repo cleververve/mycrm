@@ -548,6 +548,19 @@ async fn migration_0079_makes_one_list_of_currencies(db: PgPool) {
     assert_eq!(lists, ["USD, EUR Euro, GBP, UAH, PLN off"; 3]);
 }
 
+/// 0082: валюта компании — та, в которой больше прайс-листов; вкладка достаётся приложению Setup, которое не переделали.
+#[sqlx::test(migrations = false)]
+async fn migration_0082_takes_the_company_currency_from_price_books(db: PgPool) {
+    migrate(&db, 1..=81).await;
+    run(&db, "DO $$ BEGIN PERFORM set_config('crm.user_id', crm.system_user_id(), true);
+              INSERT INTO crm.pricebook (name, currency) VALUES ('A', 'UAH'), ('B', 'UAH'), ('C', 'EUR'); END $$").await;
+    migrate(&db, 82..=82).await;
+    let company: String = sqlx::query_scalar("SELECT company_currency FROM crm.currency_settings").fetch_one(&db).await.unwrap();
+    assert_eq!(company, "UAH");
+    let apps: Vec<String> = sqlx::query_scalar("SELECT label FROM crm.app WHERE tabs @> '[{\"type\": \"page\", \"name\": \"currencies\"}]'").fetch_all(&db).await.unwrap();
+    assert_eq!(apps, ["Setup"]);
+}
+
 /// 0078 на базе с домашней страницей: она становится общей, вторая общая невозможна. Свои объекты остаются в меню.
 #[sqlx::test(migrations = false)]
 async fn migration_0078_keeps_the_home_page(db: PgPool) {

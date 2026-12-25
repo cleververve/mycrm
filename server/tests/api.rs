@@ -16748,6 +16748,95 @@ async fn currencies_are_kept_in_one_list(db: PgPool) {
     }
 }
 
+/// Курсы вводит администратор, видят все; негодная строка прочим не мешает, введённое с обратной стороны возвращается им же.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn exchange_rates_are_kept_by_date(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let rates = "exchange-rates";
+    let set = |rows: Value| json!({ "action": "set", "rates": rows });
+    let one = json!([{ "currency": "EUR", "date": "2026-01-01", "rate": "1.1" }]);
+    u.refused("dana", "POST", rates, Some(set(one)), "forbidden").await;
+    u.refused("dana", "PUT", "currencies/company", Some(json!({ "currency": "EUR" })), "forbidden").await;
+    let rows = json!([
+        { "currency": "EUR", "date": "2026-01-01", "rate": "1.10" }, { "currency": "EUR", "date": "2026-02-01", "rate": "1.2" },
+        { "currency": "UAH", "date": "2026-01-01", "inverse_rate": "46.5" }, { "currency": "EUR", "date": "2099-01-01", "rate": "9" },
+        { "currency": "USD", "date": "2026-01-01", "rate": "2" }, { "currency": "XXX", "date": "2026-01-01", "rate": "2" },
+        { "currency": "EUR", "date": "2026-02-30", "rate": "2" }, { "currency": "EUR", "date": "2026-03-01", "rate": "0" },
+        { "currency": "EUR", "date": "2026-03-01", "rate": "1,2" }, { "currency": "EUR", "date": "2026-03-01" },
+        { "currency": "EUR", "date": "2026-03-01", "rate": "1", "inverse_rate": "1" }, { "currency": "EUR", "date": "2026-01-01", "rate": "1.1" },
+    ]);
+    let answer = u.ok("root", "POST", rates, Some(set(rows))).await;
+    let told: Vec<String> = answer["results"].as_array().unwrap().iter()
+        .map(|r| r["result"].as_str().or(r["error"]["field"].as_str()).unwrap().to_string()).collect();
+    assert_eq!(told, ["set", "set", "set", "set", "currency", "currency", "date", "rate", "rate", "rate", "rate", "unchanged"]);
+    u.refused("root", "POST", rates, Some(set(json!([]))), "invalid_body").await;
+
+    // На сегодня действует последний наступивший.
+    let listed = u.ok("dana", "GET", "currencies", None).await;
+    let today: Vec<String> = listed["currencies"].as_array().unwrap().iter()
+        .map(|c| format!("{} {} {} {}", c["code"], c["rate"], c["inverse_rate"], c["date"]).replace('"', "")).collect();
+    assert_eq!(listed["company"], "USD");
+    assert_eq!(today[..4], ["USD null null null", "EUR 1.2 0.8333333333 2026-02-01", "GBP null null null", "UAH 0.02150537634409 46.5 2026-01-01"]);
+    // Постранично, новые сверху.
+    let first = u.ok("dana", "GET", &format!("{rates}?limit=3"), None).await;
+    let next = first["next"].as_str().unwrap().replace('|', "%7C");
+    let second = u.ok("dana", "GET", &format!("{rates}?limit=3&before={next}"), None).await;
+    let keys = |page: &Value| page["rates"].as_array().unwrap().iter().map(|r| format!("{} {}", r["currency"].as_str().unwrap(), r["date"].as_str().unwrap())).collect::<Vec<_>>();
+    assert_eq!((keys(&first), keys(&second)), (vec!["EUR 2099-01-01".into(), "EUR 2026-02-01".into(), "EUR 2026-01-01".into()], vec!["UAH 2026-01-01".to_string()]));
+    assert_eq!((&second["next"], &second["rates"][0]["last_modified_by"]), (&Value::Null, &json!("root")));
+    u.refused("dana", "GET", &format!("{rates}?before=x"), None, "validation_failed").await;
+
+    let convert = async |amount: i32, from: &str, to: &str, day: &str| -> Option<String> {
+        sqlx::query_scalar("SELECT round(crm.convert_currency($1, $2, $3, $4::text::date), 2)::text").bind(amount).bind(from).bind(to).bind(day).fetch_one(&db).await.unwrap()
+    };
+    assert_eq!(convert(100, "EUR", "USD", "2026-01-31").await.as_deref(), Some("110.00"));
+    assert_eq!(convert(100, "EUR", "USD", "2026-02-01").await.as_deref(), Some("120.00"));
+    assert_eq!(convert(100, "EUR", "UAH", "2026-02-01").await.as_deref(), Some("5580.00"));
+    // Курса ещё не было — не ноль и не единица; своя валюта в курсе не нуждается.
+    assert_eq!(convert(100, "EUR", "USD", "2025-12-31").await, None);
+    assert_eq!(convert(100, "GBP", "GBP", "2025-12-31").await.as_deref(), Some("100.00"));
+
+    // Курсы даны к прежней валюте: сначала удалить их.
+    u.refused("root", "PUT", "currencies/company", Some(json!({ "currency": "EUR" })), "rates_exist").await;
+    let days = json!([{ "currency": "EUR", "date": "2026-01-01" }, { "currency": "EUR", "date": "2026-02-01" }, { "currency": "EUR", "date": "2099-01-01" },
+                      { "currency": "UAH", "date": "2026-01-01" }, { "currency": "UAH", "date": "2026-01-02" }]);
+    let gone = u.ok("root", "POST", rates, Some(json!({ "action": "delete", "rates": days }))).await;
+    assert_eq!(gone["results"].as_array().unwrap().iter().map(|r| r["result"].as_str().unwrap()).collect::<Vec<_>>(), ["deleted", "deleted", "deleted", "deleted", "unchanged"]);
+    assert_eq!(u.refused("root", "PUT", "currencies/company", Some(json!({ "currency": "XXX" })), "validation_failed").await, "currency");
+    assert_eq!(u.ok("root", "PUT", "currencies/company", Some(json!({ "currency": "EUR" }))).await["company"], "EUR");
+}
+
+/// Свою валюту выбирает каждый, чужую — администратор; занятую и валюту компании из списка не убрать.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn everyone_has_a_currency(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let me = u.ok("dana", "GET", "me", None).await;
+    assert_eq!((&me["currency"], &me["company_currency"]), (&Value::Null, &json!("USD")));
+    assert_eq!(u.ok("dana", "PUT", "me/currency", Some(json!({ "currency": "PLN" }))).await["currency"], "PLN");
+    assert_eq!(u.refused("dana", "PUT", "me/currency", Some(json!({ "currency": "XXX" })), "validation_failed").await, "currency");
+    let dana = format!("records/app_user/{}", me["id"].as_str().unwrap());
+    assert_eq!(u.ok("root", "GET", &dana, None).await["currency"], "PLN");
+    u.ok("root", "PATCH", &dana, Some(json!({ "currency": "GBP" }))).await;
+    assert_eq!(u.ok("dana", "GET", "me", None).await["currency"], "GBP");
+
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": [{ "currency": "EUR", "date": "2026-01-01", "rate": "1.1" }] }))).await;
+    let books = "objects/pricebook/fields/currency/picklist-values";
+    let list = |skip: &str, inactive: &str| {
+        let kept = ["USD", "EUR", "GBP", "PLN"].iter().filter(|c| **c != skip);
+        Some(Value::Array(kept.map(|c| json!({ "value": c, "active": *c != inactive })).collect()))
+    };
+    for (skip, inactive, why) in [("USD", "", "company currency"), ("", "USD", "company currency"), ("GBP", "", "records of User"), ("EUR", "", "has exchange rates")] {
+        let text = refusal(&u, "root", "PUT", books, list(skip, inactive), "validation_failed").await;
+        assert!(text.contains(why), "{text}");
+    }
+    u.ok("root", "PUT", books, list("PLN", "EUR")).await;
+    assert_eq!(u.refused("root", "PUT", "objects/app_user/fields/currency/picklist-values", list("", ""), "validation_failed").await, "currency");
+    // Новый пользователь — в валюте компании: значения по умолчанию у него нет.
+    let described = u.ok("root", "GET", "objects/app_user", None).await;
+    let values = described["fields"].as_array().unwrap().iter().find(|f| f["name"] == "currency").unwrap()["picklist_values"].clone();
+    assert_eq!(values.as_array().unwrap().iter().map(|v| format!("{} {}", v["value"], v["default"])).collect::<Vec<_>>(), ["\"USD\" false", "\"EUR\" false", "\"GBP\" false"]);
+}
+
 /// Записи, которые CRM заводит сама, она не смогла бы сохранить с чужим обязательным полем: квоты не принимались бы.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn records_that_the_crm_makes_get_no_required_fields(db: PgPool) {

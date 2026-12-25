@@ -23,7 +23,7 @@ import { fieldTypeLabel } from '../lib/setup';
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
 /** Поля, чей список значений — копия списка валют прайс-листа. */
-const CURRENCY_COPIES = new Set(['contracted_price.currency', 'product.cost_currency']);
+const CURRENCY_COPIES = new Set(['contracted_price.currency', 'product.cost_currency', 'app_user.currency']);
 
 /** Страница поля: свойства, значения пиклиста, права ролей, удаление (docs/field-wizard.md). */
 export function FieldPage() {

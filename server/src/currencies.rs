@@ -1,0 +1,275 @@
+//! Валюты и курсы (MC-61, контракт — `docs/currencies.md`). Пересчёт — в базе (`crm.convert_currency`); здесь — валюта компании,
+//! валюта вошедшего и ввод курсов.
+
+use axum::Json;
+use axum::extract::{Query, State};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+
+use crate::auth::CurrentUser;
+use crate::error::{ApiError, ApiJson};
+use crate::filter::is_date;
+use crate::{AppState, begin_as};
+
+const MAX_ROWS: usize = 200;
+const PAGE: i64 = 1000;
+
+fn invalid(message: impl Into<String>, field: &str) -> ApiError {
+    ApiError::bad_request("validation_failed", message).with_field(field)
+}
+
+/// `GET /api/currencies` — `{"company", "currencies": [{"code", "label", "active", "rate", "inverse_rate", "date"}]}`: список валют и
+/// курс каждой на сегодня; нет курса — `null`.
+pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let answer = currencies(&mut tx).await?;
+    tx.commit().await?;
+    Ok(Json(answer))
+}
+
+/// Обратный курс — с десятью значащими цифрами: введённое «46.5» возвращается им же, а не «46.49999999999».
+const RATE_COLUMNS: &str = "trim_scale(r.rate)::text AS rate, trim_scale(round(1 / r.rate, 10 - ceil(log(1 / r.rate))::int))::text AS inverse_rate";
+
+async fn currencies(conn: &mut PgConnection) -> Result<Value, ApiError> {
+    let sql = format!(
+        "SELECT jsonb_build_object('company', s.company_currency, 'currencies', (
+            SELECT coalesce(jsonb_agg(jsonb_build_object('code', v.value, 'label', v.label, 'active', v.is_active, 'rate', c.rate,
+                                                         'inverse_rate', c.inverse_rate, 'date', c.valid_from) ORDER BY v.sort_order, v.value), '[]')
+              FROM crm.picklist_value v
+              LEFT JOIN LATERAL (SELECT {RATE_COLUMNS}, r.valid_from FROM crm.exchange_rate r
+                                  WHERE r.currency = v.value AND r.valid_from <= crm.local_date(now()) AND v.value <> s.company_currency
+                                  ORDER BY r.valid_from DESC LIMIT 1) c ON true
+             WHERE v.object_rel = 'crm.pricebook'::regclass AND v.column_name = 'currency'))
+           FROM crm.currency_settings s"
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_one(conn).await?)
+}
+
+/// Валюта, которую можно выбрать. Строка списка держится до конца транзакции: тем временем её не уберут.
+async fn check_active(conn: &mut PgConnection, currency: &str) -> Result<(), ApiError> {
+    let active: Option<bool> = sqlx::query_scalar(
+        "SELECT is_active FROM crm.picklist_value
+          WHERE object_rel = 'crm.pricebook'::regclass AND column_name = 'currency' AND value = $1 FOR SHARE",
+    )
+    .bind(currency)
+    .fetch_optional(conn)
+    .await?;
+    match active {
+        Some(true) => Ok(()),
+        Some(false) => Err(invalid(format!("the currency \"{currency}\" is inactive"), "currency")),
+        None => Err(invalid(format!("there is no currency \"{currency}\" on the list of currencies"), "currency")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompanyBody {
+    currency: String,
+}
+
+/// `PUT /api/currencies/company` — валюта компании. Курсы записаны к прежней: пока они есть, её не сменить.
+pub async fn set_company(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ApiJson(body): ApiJson<CompanyBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let current: String =
+        sqlx::query_scalar("SELECT company_currency FROM crm.currency_settings FOR UPDATE").fetch_one(&mut *tx).await?;
+    if current != body.currency {
+        check_active(&mut tx, &body.currency).await?;
+        if sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.exchange_rate)").fetch_one(&mut *tx).await? {
+            return Err(ApiError::conflict(
+                "rates_exist",
+                format!("the exchange rates are given in {current}: delete them first, then change the company currency and enter rates to it"),
+            )
+            .with_field("currency"));
+        }
+        sqlx::query("UPDATE crm.currency_settings SET company_currency = $1").bind(&body.currency).execute(&mut *tx).await?;
+    }
+    let answer = currencies(&mut tx).await?;
+    tx.commit().await?;
+    Ok(Json(answer))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnBody {
+    /// `null` — валюта компании.
+    currency: Option<String>,
+}
+
+/// `PUT /api/me/currency` — в какой валюте вошедший видит итоги. Ответ — как у `GET /api/me`.
+pub async fn set_own(State(state): State<AppState>, user: CurrentUser, ApiJson(body): ApiJson<OwnBody>) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    if let Some(currency) = &body.currency {
+        check_active(&mut tx, currency).await?;
+    }
+    sqlx::query("UPDATE crm.app_user SET currency = $2 WHERE id = $1 AND currency IS DISTINCT FROM $2")
+        .bind(&user.id)
+        .bind(&body.currency)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    crate::auth::user_json(&state.db, &user.id).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RatesQuery {
+    currency: Option<String>,
+    /// `next` прошлой страницы.
+    before: Option<String>,
+    limit: Option<i64>,
+}
+
+/// `GET /api/exchange-rates` — курсы, новые сверху: `{"rates": [{"currency", "date", "rate", "inverse_rate", …}], "next"}`.
+pub async fn rates(State(state): State<AppState>, user: CurrentUser, Query(query): Query<RatesQuery>) -> Result<Json<Value>, ApiError> {
+    let limit = query.limit.unwrap_or(PAGE);
+    if !(1..=PAGE).contains(&limit) {
+        return Err(invalid(format!("limit must be from 1 to {PAGE}"), "limit"));
+    }
+    let before = match query.before.as_deref().map(|b| b.split_once('|')) {
+        None => None,
+        Some(Some((date, currency))) if is_date(date) => Some((date.to_string(), currency.to_string())),
+        Some(_) => return Err(invalid("\"before\" must be the \"next\" of the previous page", "before")),
+    };
+    let (date, currency) = before.unzip();
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let sql = format!(
+        "SELECT to_jsonb(x) FROM (
+            SELECT r.currency, r.valid_from AS date, {RATE_COLUMNS}, r.last_modified_date,
+                   (SELECT u.name FROM crm.app_user u WHERE u.id = r.last_modified_by_id) AS last_modified_by
+              FROM crm.exchange_rate r
+             WHERE ($1::text IS NULL OR r.currency = $1)
+               AND ($2::text IS NULL OR r.valid_from < $2::date OR (r.valid_from = $2::date AND r.currency > $3))
+             ORDER BY r.valid_from DESC, r.currency LIMIT $4) x"
+    );
+    let mut rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(&query.currency)
+        .bind(date)
+        .bind(currency)
+        .bind(limit + 1)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let next = rows.last().filter(|_| more).map(|r| format!("{}|{}", r["date"].as_str().unwrap_or(""), r["currency"].as_str().unwrap_or("")));
+    Ok(Json(json!({ "rates": rows, "next": next })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RatesBody {
+    action: RateAction,
+    rates: Vec<RateRow>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum RateAction {
+    Set,
+    Delete,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RateRow {
+    currency: String,
+    date: String,
+    /// Сколько валюты компании стоит единица этой — текстом.
+    rate: Option<String>,
+    /// Наоборот: сколько этой валюты стоит единица валюты компании.
+    inverse_rate: Option<String>,
+}
+
+impl RateRow {
+    /// Число и то, с какой стороны оно названо.
+    fn given(&self) -> Result<(Decimal, bool), ApiError> {
+        let (text, inverse, field) = match (&self.rate, &self.inverse_rate) {
+            (Some(rate), None) => (rate, false, "rate"),
+            (None, Some(rate)) => (rate, true, "inverse_rate"),
+            _ => return Err(invalid("give either \"rate\" or \"inverse_rate\"", "rate")),
+        };
+        // Пределы колонки: с обратной стороны не меньше четырёх значащих цифр.
+        let (least, most) = (Decimal::new(1, 10), Decimal::from(10_000_000_000_i64));
+        match text.trim().parse::<Decimal>() {
+            Ok(rate) if (least..=most).contains(&rate) => Ok((rate, inverse)),
+            _ => Err(invalid(format!("\"{text}\" is not an exchange rate: enter a number above zero, like 1.0875"), field)),
+        }
+    }
+
+    fn check_date(&self) -> Result<(), ApiError> {
+        let year = self.date.get(..4).and_then(|y| y.parse::<i32>().ok()).unwrap_or(0);
+        if is_date(&self.date) && (1990..=2100).contains(&year) {
+            return Ok(());
+        }
+        Err(invalid(format!("\"{}\" is not a date like 2027-01-31", self.date), "date"))
+    }
+}
+
+/// `POST /api/exchange-rates` — `{"action": "set" | "delete", "rates": [{"currency", "date", "rate" | "inverse_rate"}]}`, до 200 строк.
+/// Ответ — `{"results": [{"result": "set" | "unchanged" | "deleted"} | {"error"}]}` в порядке строк: негодная прочим не мешает.
+pub async fn change_rates(State(state): State<AppState>, user: CurrentUser, ApiJson(body): ApiJson<RatesBody>) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    if body.rates.is_empty() || body.rates.len() > MAX_ROWS {
+        return Err(ApiError::bad_request("invalid_body", format!("send from 1 to {MAX_ROWS} rates")));
+    }
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    // Валюта компании до конца записи не сменится, и встречные записи идут по одной.
+    let company: String =
+        sqlx::query_scalar("SELECT company_currency FROM crm.currency_settings FOR UPDATE").fetch_one(&mut *tx).await?;
+    let mut results = Vec::with_capacity(body.rates.len());
+    for row in &body.rates {
+        let result = match body.action {
+            RateAction::Set => set_rate(&mut tx, &company, row).await,
+            RateAction::Delete => delete_rate(&mut tx, row).await,
+        };
+        results.push(match result {
+            Ok(done) => json!({ "result": done }),
+            Err(error) if error.status.is_server_error() => return Err(error),
+            Err(error) => json!({ "error": error.body() }),
+        });
+    }
+    tx.commit().await?;
+    Ok(Json(json!({ "results": results })))
+}
+
+async fn set_rate(conn: &mut PgConnection, company: &str, row: &RateRow) -> Result<&'static str, ApiError> {
+    row.check_date()?;
+    let (rate, inverse) = row.given()?;
+    if row.currency == company {
+        return Err(invalid(format!("{company} is the company currency: its rate is always 1"), "currency"));
+    }
+    check_active(conn, &row.currency).await?;
+    let changed = sqlx::query(
+        "INSERT INTO crm.exchange_rate AS r (currency, valid_from, rate, last_modified_by_id)
+         SELECT $1, $2::date, round(CASE WHEN $4 THEN 1 / $3::numeric ELSE $3::numeric END, 14), crm.current_user_id()
+         ON CONFLICT (currency, valid_from) DO UPDATE
+            SET rate = excluded.rate, last_modified_by_id = excluded.last_modified_by_id, last_modified_date = now()
+          WHERE r.rate <> excluded.rate",
+    )
+    .bind(&row.currency)
+    .bind(&row.date)
+    .bind(rate.to_string())
+    .bind(inverse)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(if changed == 0 { "unchanged" } else { "set" })
+}
+
+async fn delete_rate(conn: &mut PgConnection, row: &RateRow) -> Result<&'static str, ApiError> {
+    row.check_date()?;
+    let deleted = sqlx::query("DELETE FROM crm.exchange_rate WHERE currency = $1 AND valid_from = $2::date")
+        .bind(&row.currency)
+        .bind(&row.date)
+        .execute(conn)
+        .await?
+        .rows_affected();
+    Ok(if deleted == 0 { "unchanged" } else { "deleted" })
+}

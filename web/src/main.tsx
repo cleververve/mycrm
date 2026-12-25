@@ -27,6 +27,7 @@ import { AccountSubscriptions } from './pages/AccountSubscriptions';
 import { PriceProcedurePage } from './pages/PriceProcedurePage';
 import { PriceProcedures } from './pages/PriceProcedures';
 import { BillingSettingsPage } from './pages/BillingSettingsPage';
+import { CurrenciesPage } from './pages/CurrenciesPage';
 import { ConfigRulePage } from './pages/ConfigRulePage';
 import { ConfigRules } from './pages/ConfigRules';
 import { PriceRulePage } from './pages/PriceRulePage';
@@ -90,6 +91,7 @@ const router = createBrowserRouter(
         <Route path="apps/:id" element={<AppPage />} />
         <Route path="config-rules" element={<ConfigRules />} />
         <Route path="billing-settings" element={<BillingSettingsPage />} />
+        <Route path="currencies" element={<CurrenciesPage />} />
         <Route path="quote-templates" element={<QuoteTemplates />} />
         <Route path="quote-templates/:id" element={<QuoteTemplatePage />} />
         <Route path="config-rules/:id" element={<ConfigRulePage />} />

@@ -21,7 +21,7 @@
 - **Кому видно:** всем, выбранным ролям (основная или дополнительная роль пользователя) или только администраторам. Администратор видит все. Роль удалили — приложение
   всем не открывается.
 - **Вкладки:** объекты — и свои, и части других записей (Quote Line, Invoice Line) — и страницы: Home, Forecast, Dashboards, Reports,
-  Price Rules, Price Procedures, Configuration Rules, Document Templates, Billing Settings, Sales Plans, Object Manager, Apps. До 40.
+  Price Rules, Price Procedures, Configuration Rules, Document Templates, Billing Settings, Currencies, Sales Plans, Object Manager, Apps. До 40.
 - **Home page:** своя или общая; показывается, если есть вкладка Home.
 - Новый объект сам ни в какое приложение не попадает: его вкладку добавляют, а до того он в «All items». Свои объекты, которые были до
   обновления, миграция поставила в Sales. Удалённый со вкладок уходит.

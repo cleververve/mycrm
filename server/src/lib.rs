@@ -24,6 +24,7 @@ pub mod condition_logic;
 pub mod config_rules;
 pub mod configurator;
 pub mod counts;
+pub mod currencies;
 pub mod dashboards;
 pub mod error;
 pub mod groups;
@@ -231,6 +232,10 @@ pub fn app(state: AppState) -> Router {
         .route("/api/names", post(records::names))
         .route("/api/search", get(search::search))
         .route("/api/me", get(auth::me))
+        .route("/api/me/currency", put(currencies::set_own))
+        .route("/api/currencies", get(currencies::list))
+        .route("/api/currencies/company", put(currencies::set_company))
+        .route("/api/exchange-rates", get(currencies::rates).post(currencies::change_rates))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/password", post(auth::change_password))

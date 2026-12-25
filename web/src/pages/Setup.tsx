@@ -8,6 +8,7 @@ import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
 import { sharingLabel } from '../lib/access';
 import { SALES_PLANS_PATH } from '../lib/forecast';
 import { APPS_PATH } from '../lib/apps';
+import { CURRENCIES_PATH } from '../lib/currencies';
 import { suggestApiName } from '../lib/fields';
 import { objectNameKind } from '../lib/setup';
 
@@ -113,6 +114,13 @@ export function Setup() {
         <p className="hint">
           <Link to={SALES_PLANS_PATH}>Set sales plans</Link> by person and month. What a stage means for the forecast is set in{' '}
           <Link to="/setup/opportunity/fields/stage">the values of the field Stage</Link>.
+        </p>
+      </section>
+
+      <section className="card">
+        <h2>Currencies</h2>
+        <p className="hint">
+          <Link to={CURRENCIES_PATH}>Company currency and exchange rates</Link> by date.
         </p>
       </section>
 
