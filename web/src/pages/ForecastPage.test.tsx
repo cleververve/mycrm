@@ -118,7 +118,7 @@ describe('the forecast', () => {
     const router = open('/forecast');
     await screen.findByText(/2 deals are not included: there is no exchange rate of GBP/);
     expect(screen.getByText(/1 deal is not included.*PLN/)).toBeTruthy();
-    expect(screen.getByText(/The plans of Jan 2027 are not included.*EUR/)).toBeTruthy();
+    expect(screen.getByText(/The plan is not shown where it covers Jan 2027.*EUR/)).toBeTruthy();
     expect(mocks.forecast.mock.lastCall![0]).not.toHaveProperty('currency');
     fireEvent.change(screen.getByLabelText('In'), { target: { value: 'USD' } });
     await waitFor(() => expect(mocks.forecast.mock.lastCall![0]).toMatchObject({ currency: 'USD' }));

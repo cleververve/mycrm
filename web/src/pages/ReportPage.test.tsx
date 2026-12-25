@@ -19,7 +19,7 @@ const mocks = vi.hoisted(() => ({
   replaceReport: vi.fn(),
   deleteReport: vi.fn(),
 }));
-const user = vi.hoisted(() => ({ is_admin: false }));
+const user = vi.hoisted(() => ({ is_admin: false, currency: null, company_currency: 'USD' }));
 
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 const OBJECTS = [
@@ -31,7 +31,7 @@ vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: user, relo
 
 const FIELDS = [
   testField('stage', 'picklist', { label: 'Stage' }),
-  testField('amount', 'decimal', { label: 'Amount' }),
+  testField('amount', 'decimal', { label: 'Amount', money: true }),
   testField('paid', 'checkbox', { label: 'Paid' }),
   testField('due', 'date', { label: 'Due' }),
 ];
@@ -165,17 +165,29 @@ describe('ReportPage', () => {
       plans_without_rate: ['2027-02-01'],
     }));
     const router = open('/reports/R1');
-    await screen.findByRole('heading', { name: 'Sum of Amount by Stage, in EUR' });
+    await screen.findByRole('heading', { name: 'Sum of Amount (EUR) by Stage' });
     expect(screen.getByText(/^Each amount is converted at the exchange rate of its date/)).toBeTruthy();
-    expect(screen.getByRole('status').textContent).toMatch(/^1 record is not included: there is no exchange rate of GBP on its date\.The plans of Feb/);
+    expect(screen.getByRole('status').textContent).toMatch(/^1 record is not included: there is no exchange rate of GBP on its date\.The plan is not shown where it covers Feb/);
     expect(screen.getByRole('link', { name: 'Enter exchange rates' }).getAttribute('href')).toBe('/currencies');
     const select = screen.getByLabelText<HTMLSelectElement>('In');
     expect([...select.options].map((o) => o.text)).toEqual(['EUR, my currency', 'USD, company currency']);
     choose('Name', 'Changed');
     choose('In', 'USD');
-    await screen.findByRole('heading', { name: 'Sum of Amount by Stage, in USD' });
+    await screen.findByRole('heading', { name: 'Sum of Amount (USD) by Stage' });
     expect(router.state.location.search).toBe('?currency=USD');
     expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('lets a wrong currency of the address go', async () => {
+    mocks.runReport.mockImplementation(async (_: unknown, __: unknown, currency: string | null) => {
+      if (currency) throw new ApiError(400, 'validation_failed', 'there is no currency "XXX"', 'currency');
+      return RESULT;
+    });
+    const router = open('/reports/R1?currency=XXX');
+    await screen.findByText(/there is no currency/);
+    choose('In', 'USD');
+    await screen.findByRole('table');
+    expect(router.state.location.search).toBe('');
   });
 
   it('calculates again after a change and saves it', async () => {

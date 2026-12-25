@@ -11,7 +11,7 @@ import { CurrencySelect, MissingRates } from '../components/ReportCurrency';
 import { useAsync } from '../hooks';
 import { CATEGORY_COLORS, SALES_PLANS_PATH, SPANS, dealsFilter, forecastRange, openPeriod, yearParam } from '../lib/forecast';
 import { localDay } from '../lib/periods';
-import { formatTotal, periodLabel, recordsPath, reportView, shareOf } from '../lib/reports';
+import { formatTotal, noPlanText, periodLabel, recordsPath, reportView, shareOf } from '../lib/reports';
 
 type Amount = 'closed' | 'commit' | 'best_case' | 'pipeline';
 
@@ -84,10 +84,10 @@ export function ForecastPage() {
             ›
           </button>
         </div>
-        {data && (
+        {(data || (error && currency !== null)) && (
           <CurrencySelect
-            own={data.forecast.own_currency}
-            company={data.forecast.company_currency}
+            own={data ? data.forecast.own_currency : me?.currency}
+            company={data ? data.forecast.company_currency : me?.company_currency}
             asked={currency}
             onChange={(next) => change({ currency: next })}
           />
@@ -199,7 +199,9 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
           ) : (
             <p className="report-number">
               <strong>{money(cell.closed)}</strong>
-              <span className="hint">No sales plan is set for this period.</span>
+              <span className="hint">
+                {noPlanText(forecast.plans_without_rate.some((m) => m >= periods[period]!.start && m < periods[period]!.end))}
+              </span>
             </p>
           )}
           <dl className="forecast-facts">

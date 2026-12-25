@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from 'react';
+import { useCallback, useMemo, useState, type CSSProperties } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 
 import { api, type DashboardItem, type FieldMeta, type Report, type ReportDefinition, type ReportResult } from '../api';
@@ -19,11 +19,20 @@ export interface TileSource {
   run: <T>(task: () => Promise<T>, signal: AbortSignal) => Promise<T>;
   /** В чём показать суммы; `null` — в валюте смотрящего. */
   currency: string | null;
+  /** Своя валюта смотрящего и валюта компании — по последнему расчёту: вошедший мог получить их давно. */
+  own: string | null | undefined;
+  company: string | undefined;
+  told: (result: ReportResult) => void;
 }
 
 /** Источник плиток страницы; `version` растёт, когда просят пересчитать: тогда перечитываются и поля. */
 export function useTileSource(version: number, currency: string | null = null): TileSource {
-  const { objects } = useObjects();
+  const { objects, me } = useObjects();
+  const [known, setKnown] = useState<{ own: string | null; company: string } | null>(null);
+  const told = useCallback((result: ReportResult) => {
+    const { own_currency: own = null, company_currency: company } = result;
+    if (company) setKnown((now) => (now?.own === own && now.company === company ? now : { own, company }));
+  }, []);
   const [calculations] = useState(() => queue(AT_ONCE));
   const shared = useMemo(() => {
     const fields = new Map<string, Promise<FieldMeta[]>>();
@@ -39,7 +48,9 @@ export function useTileSource(version: number, currency: string | null = null): 
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [objects, calculations, version]);
-  return useMemo(() => ({ ...shared, currency }), [shared, currency]);
+  const own = known ? known.own : me?.currency;
+  const company = known ? known.company : me?.company_currency;
+  return useMemo(() => ({ ...shared, currency, own, company, told }), [shared, currency, own, company, told]);
 }
 
 interface Props {
@@ -81,6 +92,7 @@ function ReportTile({ report, definition, goal, style, source, version }: Report
         source.fields(definition.object),
         source.run(() => patiently(() => api.runReport(normalized(definition), signal, currency), signal), signal),
       ]);
+      source.told(result);
       return { fields, result };
     },
     // По содержанию: после сохранения то же определение приходит новым объектом.

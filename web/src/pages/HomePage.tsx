@@ -160,7 +160,7 @@ function HomeView({ page, common, version, error, loading, onRefresh }: ViewProp
       <header className="page-header">
         <h1>Home</h1>
         <div className="actions">
-          <CurrencySelect own={me?.currency} company={me?.company_currency} asked={currency} onChange={setCurrency} />
+          <CurrencySelect own={source.own} company={source.company} asked={currency} onChange={setCurrency} />
           <button type="button" disabled={loading} onClick={onRefresh}>
             Refresh
           </button>

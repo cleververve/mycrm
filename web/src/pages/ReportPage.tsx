@@ -19,7 +19,7 @@ import { useObjects } from '../App';
 import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { ReportChart } from '../components/ReportChart';
-import { CurrencySelect, MissingRates, useAskedCurrency } from '../components/ReportCurrency';
+import { CurrencySelect, MissingRates, inCurrency, useAskedCurrency } from '../components/ReportCurrency';
 import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
 import { isAdminObject } from '../lib/access';
 import { filterRecordIds } from '../lib/filters';
@@ -203,6 +203,7 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
 
   /** Уход после сохранения или удаления не переспрашивает. */
   const leaving = useRef(false);
+  const [currency] = useAskedCurrency();
   useUnloadWarning(changed);
   // Выбор валюты меняет адрес, но никуда не уводит.
   const blocker = useBlocker(
@@ -238,7 +239,7 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
       const next = saved && !copy ? await api.replaceReport(saved.id, body) : await api.createReport(body);
       if (next.id !== saved?.id) {
         leaving.current = true;
-        navigate(`${REPORTS_PATH}/${next.id}`, { replace: saved === null });
+        navigate(inCurrency(`${REPORTS_PATH}/${next.id}`, currency), { replace: saved === null });
         return;
       }
       onSaved(next);
@@ -636,6 +637,7 @@ function ReportOutput({ definition, fields, missing }: OutputProps) {
   const key = JSON.stringify(normalized(definition));
   // Настройку меняют подряд: считается последняя.
   const wanted = useDebounced(key, 300);
+  const { me } = useObjects();
   const [currency, setCurrency] = useAskedCurrency();
   const { data, error, loading } = useAsync(async (signal) => {
     if (missing) return null;
@@ -658,6 +660,8 @@ function ReportOutput({ definition, fields, missing }: OutputProps) {
       {data?.result.currency && (
         <CurrencySelect own={data.result.own_currency} company={data.result.company_currency} asked={currency} onChange={setCurrency} />
       )}
+      {/* Валюта из адреса могла и быть причиной отказа. */}
+      {error && currency !== null && <CurrencySelect own={me?.currency} company={me?.company_currency} asked={currency} onChange={setCurrency} />}
       {data && <ReportResultView definition={data.definition} result={data.result} fields={fields} />}
     </section>
   );
@@ -691,7 +695,7 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
       </>
     );
   }
-  const measure = measureLabel(definition, fields);
+  const measure = measureLabel(definition, fields, result.currency);
   const { compare } = definition;
   const digits = totalDigits(definition, fields);
   const counts = definition.measure.function === 'count';
@@ -734,7 +738,7 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
                   </th>
                 ))}
                 <th className="number">{view.series.length > 0 ? `All: ${measure}` : measure}</th>
-                {compare && <th className="number">{measureLabel({ measure: compare }, fields)}</th>}
+                {compare && <th className="number">{measureLabel({ measure: compare }, fields, result.currency)}</th>}
                 {definition.plan && <th className="number">Plan</th>}
                 {definition.plan && <th className="number">% of plan</th>}
                 {!counts && <th className="number">Records</th>}

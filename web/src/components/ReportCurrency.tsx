@@ -80,8 +80,8 @@ export function MissingRates({ currency, leftOut, months, things = ['record', 'r
       ))}
       {months.length > 0 && (
         <p>
-          The plans of {months.map((m) => periodLabel(m, 'month')).join(', ')} are not included: there is no exchange rate of {currency} yet on the
-          last day of the month.
+          The plan is not shown where it covers {months.map((m) => periodLabel(m, 'month')).join(', ')}: there is no exchange rate of {currency} yet
+          on the last day of the month.
         </p>
       )}
       {me?.is_admin && <Link to={CURRENCIES_PATH}>Enter exchange rates</Link>}

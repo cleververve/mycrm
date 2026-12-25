@@ -281,6 +281,8 @@ struct Plan {
     rows: String,
     /// Считает ли отчёт деньги.
     money: bool,
+    /// Деньги ли — первое число: с ним сравнивают план.
+    first_is_money: bool,
     binds: Vec<String>,
     value: String,
     /// Итог второго числа.
@@ -444,7 +446,7 @@ async fn plan(
         let ((vc, vd), (wc, wd)) = (first.money_columns(), second.money_columns());
         binds.push(currency.to_string());
         let shown = format!("${}::text", binds.len());
-        // Курс ищут один раз на валюту и день, а не на запись; записи без суммы он не нужен.
+        // Курс ищут один раз на валюту и день, а не на запись; записи без суммы и нулю он не нужен.
         format!(
             "raw AS MATERIALIZED (
                  SELECT {columns}, {vc} AS vc, {vd} AS vd, {wc} AS wc, {wd} AS wd FROM {from}{joins} WHERE {matches}),
@@ -452,22 +454,22 @@ async fn plan(
                  SELECT c, d, crm.convert_currency(1, c, {shown}, d) AS rate,
                         CASE WHEN crm.exchange_rate_on(c, d) IS NULL THEN c
                              WHEN crm.exchange_rate_on({shown}, d) IS NULL THEN {shown} END AS missing
-                   FROM (SELECT vc AS c, vd AS d FROM raw WHERE v IS NOT NULL UNION SELECT wc, wd FROM raw WHERE w IS NOT NULL) x
+                   FROM (SELECT vc AS c, vd AS d FROM raw WHERE v <> 0 UNION SELECT wc, wd FROM raw WHERE w <> 0) x
                   WHERE c <> {shown}),
              rows AS MATERIALIZED (
                  SELECT x.g, x.gl, x.s, x.sl,
-                        CASE WHEN x.vc <> {shown} THEN x.v * rv.rate ELSE x.v END AS v,
-                        CASE WHEN x.wc <> {shown} THEN x.w * rw.rate ELSE x.w END AS w, coalesce(rv.missing, rw.missing) AS missing
+                        CASE WHEN x.vc <> {shown} AND x.v <> 0 THEN x.v * rv.rate ELSE x.v END AS v,
+                        CASE WHEN x.wc <> {shown} AND x.w <> 0 THEN x.w * rw.rate ELSE x.w END AS w, coalesce(rv.missing, rw.missing) AS missing
                    FROM raw x
-                   LEFT JOIN rates rv ON x.v IS NOT NULL AND rv.c = x.vc AND rv.d = x.vd
-                   LEFT JOIN rates rw ON x.w IS NOT NULL AND rw.c = x.wc AND rw.d = x.wd)"
+                   LEFT JOIN rates rv ON x.v <> 0 AND rv.c = x.vc AND rv.d = x.vd
+                   LEFT JOIN rates rw ON x.w <> 0 AND rw.c = x.wc AND rw.d = x.wd)"
         )
     } else {
         format!("rows AS MATERIALIZED (SELECT {columns} FROM {from} WHERE {matches})")
     };
     let [group, split] = dimensions;
     let compare = definition.compare.is_some().then_some(second.total);
-    Ok(Plan { rows, money, binds, value: first.total, compare, group, split, scope })
+    Ok(Plan { rows, money, first_is_money: first.money.is_some(), binds, value: first.total, compare, group, split, scope })
 }
 
 impl Dimension {
@@ -592,6 +594,10 @@ async fn calculate(conn: &mut PgConnection, access: &Access, definition: &Defini
         }
     };
     sqlx::query("SELECT set_config('statement_timeout', $1, true)").bind(TIMEOUT).execute(&mut *conn).await?;
+    if money {
+        // Сколько записей в `raw`, база не знает; ожидая одну, она искала бы курс перебором — минуты вместо секунды.
+        sqlx::query("SELECT set_config('enable_nestloop', 'off', true)").execute(&mut *conn).await?;
+    }
     let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false);
     for value in &binds {
         query = query.bind(value);
@@ -633,7 +639,9 @@ pub async fn run(
     let zone = rules::known_zone(&mut tx, &zone).await?.to_string();
     let shown = shown(&mut tx, &user, query.currency.as_deref()).await?;
     let plan = plan(&mut tx, &access, &obj, &definition, &zone, &shown.currency).await?;
-    let (money, span) = (plan.money || plan.scope.is_some(), plan.scope.as_ref().and_then(|scope| scope.by));
+    let (money, span) = (plan.money, plan.scope.as_ref().and_then(|scope| scope.by));
+    // Число, которое не деньги, не пересчитано: и план рядом с ним — как задан.
+    let plan_currency = if plan.first_is_money { &shown.currency } else { &shown.company };
     let company_rate: Option<String> =
         sqlx::query_scalar("SELECT trim_scale(crm.convert_currency(1, $1, $2, crm.local_date(now())))::text")
             .bind(&shown.company)
@@ -654,11 +662,11 @@ pub async fn run(
             let within = bounds.as_ref().map(|(from, to)| (from.as_str(), to.as_str()));
             Some(match (scope.by, within) {
                 (Some(span), _) => {
-                    let (plans, missing) = forecast::plan_by(&mut tx, &user, span, within, &shown.currency).await?;
+                    let (plans, missing) = forecast::plan_by(&mut tx, &user, span, within, plan_currency).await?;
                     (Value::from(plans), missing, within.is_none())
                 }
                 (None, Some((from, to))) => {
-                    let (plan, missing) = forecast::plan_within(&mut tx, &user, from, to, &shown.currency).await?;
+                    let (plan, missing) = forecast::plan_within(&mut tx, &user, from, to, plan_currency).await?;
                     (plan, missing, false)
                 }
                 (None, None) => unreachable!("checked by plan_scope"),
@@ -686,9 +694,6 @@ pub async fn run(
         result["plans_without_rate"] = json!(missing);
     }
     if money {
-        if result["left_out"].is_null() {
-            (result["left_out"], result["converted"]) = (json!([]), json!(false));
-        }
         result["company_rate"] = company_rate.into();
         result["currency"] = shown.currency.into();
         result["company_currency"] = shown.company.into();

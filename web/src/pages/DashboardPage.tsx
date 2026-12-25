@@ -5,7 +5,7 @@ import { api, type Dashboard, type Report } from '../api';
 import { useObjects } from '../App';
 import { DashboardTile, useTileSource } from '../components/DashboardTile';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { CurrencySelect, useAskedCurrency } from '../components/ReportCurrency';
+import { CurrencySelect, inCurrency, useAskedCurrency } from '../components/ReportCurrency';
 import { useAsync, useUnloadWarning } from '../hooks';
 import {
   DASHBOARDS_PATH,
@@ -40,7 +40,6 @@ export function DashboardPage() {
 
 function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (dashboard: Dashboard) => void }) {
   const navigate = useNavigate();
-  const { me } = useObjects();
   const [currency, setCurrency] = useAskedCurrency();
   const [draft, setDraft] = useState<DashboardDraft>(() => draftOf(saved));
   const [editing, setEditing] = useState(saved === null);
@@ -106,7 +105,7 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
         const next = await api.createDashboard(body);
         if (!shown.current) return;
         leaving.current = true;
-        navigate(`${DASHBOARDS_PATH}/${next.id}`, { replace: true });
+        navigate(inCurrency(`${DASHBOARDS_PATH}/${next.id}`, currency), { replace: true });
         return;
       }
       const next = await api.replaceDashboard(saved.id, body);
@@ -146,7 +145,7 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
           </Link>
           <h1>{saved ? saved.label : 'New dashboard'}</h1>
         </div>
-        <CurrencySelect own={me?.currency} company={me?.company_currency} asked={currency} onChange={setCurrency} />
+        <CurrencySelect own={source.own} company={source.company} asked={currency} onChange={setCurrency} />
         {!editing && (
           <button type="button" disabled={busy} onClick={refresh}>
             Refresh
@@ -199,7 +198,7 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
       {editing && (
         // Ответ на сохранение заменяет черновик: правка, сделанная за это время, пропала бы.
         <fieldset className="report-settings" disabled={busy}>
-          <DashboardSettings draft={draft} onChange={setDraft} />
+          <DashboardSettings draft={draft} company={source.company} onChange={setDraft} />
         </fieldset>
       )}
       {draft.tiles.length === 0 ? (
@@ -215,7 +214,14 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
   );
 }
 
-function DashboardSettings({ draft, onChange }: { draft: DashboardDraft; onChange: (draft: DashboardDraft) => void }) {
+interface SettingsProps {
+  draft: DashboardDraft;
+  /** Валюта компании. */
+  company: string | undefined;
+  onChange: (draft: DashboardDraft) => void;
+}
+
+function DashboardSettings({ draft, company, onChange }: SettingsProps) {
   const { me } = useObjects();
   const { data: reports, error } = useAsync((signal) => api.reports(signal), []);
   const { tiles } = draft;
@@ -346,7 +352,7 @@ function DashboardSettings({ draft, onChange }: { draft: DashboardDraft; onChang
           </tbody>
         </table>
       )}
-      {me?.company_currency && tiles.some(hasGoal) && <p className="hint">The goal of an amount is in {me.company_currency}, the company currency.</p>}
+      {company && tiles.some(hasGoal) && <p className="hint">The goal of an amount is in {company}, the company currency.</p>}
     </section>
   );
 }

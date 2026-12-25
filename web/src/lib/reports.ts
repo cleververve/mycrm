@@ -198,10 +198,12 @@ export function reportKey({ label, shared, definition }: ReportInput): string {
 
 const labelOf = (name: string, fields: FieldMeta[]) => fields.find((f) => f.name === name)?.label ?? name;
 
-/** Что считается: «Sum of Amount». */
-export function measureLabel({ measure }: Pick<ReportDefinition, 'measure'>, fields: FieldMeta[]): string {
+/** Что считается: «Sum of Amount», а деньги в посчитанном отчёте — «Sum of Amount (EUR)». */
+export function measureLabel({ measure }: Pick<ReportDefinition, 'measure'>, fields: FieldMeta[], currency?: string): string {
   const name = FUNCTIONS.find((f) => f.value === measure.function)!.label;
-  return measure.field ? `${name} of ${labelOf(measure.field, fields)}` : name;
+  if (!measure.field) return name;
+  const money = currency && fields.find((f) => f.name === measure.field)?.money;
+  return `${name} of ${labelOf(measure.field, fields)}${money ? ` (${currency})` : ''}`;
 }
 
 export function groupingLabel(grouping: ReportGrouping, fields: FieldMeta[]): string {
@@ -209,13 +211,17 @@ export function groupingLabel(grouping: ReportGrouping, fields: FieldMeta[]): st
   return grouping.by ? `${label} (${grouping.by})` : label;
 }
 
-/** Отчёт словами: «Sum of Amount by Stage and Owner, in EUR»; `currency` — у отчёта о деньгах. */
+/** Почему рядом с числом нет плана. */
+export const noPlanText = (withoutRate: boolean): string =>
+  withoutRate ? 'The sales plan is not shown: there is no exchange rate for it.' : 'No sales plan is set for this period.';
+
+/** Отчёт словами: «Sum of Amount (EUR) by Stage and Owner»; `currency` — у отчёта о деньгах. */
 export function describeReport(definition: ReportDefinition, fields: FieldMeta[], currency?: string): string {
   const parts = [definition.group, definition.split].filter((g) => g !== null).map((g) => groupingLabel(g, fields));
-  const measures = [definition.measure, ...(definition.compare ? [definition.compare] : [])].map((measure) => measureLabel({ measure }, fields));
+  const measures = [definition.measure, ...(definition.compare ? [definition.compare] : [])].map((measure) => measureLabel({ measure }, fields, currency));
   if (definition.plan) measures.push('the plan');
   const what = measures.length < 3 ? measures.join(' and ') : `${measures.slice(0, -1).join(', ')} and ${measures[measures.length - 1]!}`;
-  return [what, ...(parts.length > 0 ? ['by', parts.join(' and ')] : [])].join(' ') + (currency ? `, in ${currency}` : '');
+  return [what, ...(parts.length > 0 ? ['by', parts.join(' and ')] : [])].join(' ');
 }
 
 // --- Числа ---------------------------------------------------------------------

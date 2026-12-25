@@ -1177,10 +1177,25 @@ async fn a_report_is_in_one_currency(db: PgPool) {
     }));
     plans(&u, 2000, &[("ann", "2000-12-01", Some("9"))]).await;
     plans(&u, 2001, &[("ann", "2001-01-01", Some("30")), ("ann", "2001-02-01", Some("80"))]).await;
+    let quarters = with(months.clone(), json!({ "group": { "field": "close_date", "by": "year" } }));
     let bars = u.run("ann", months.clone()).await;
     let pairs = |r: &Value| -> Vec<Value> { r["groups"].as_array().unwrap().iter().map(|g| json!([g["key"], g["value"], g["compare"]])).collect() };
     assert_eq!(json!(pairs(&bars)), json!([["2000-12-01", "3.00", "0.30"], ["2001-01-01", "50.00", "5.00"], ["2001-02-01", "10.38", "1.04"]]));
     assert_eq!((&bars["plan"], &bars["plans_without_rate"]), (&json!({ "2001-01-01": "15.00", "2001-02-01": "20.00" }), &json!(["2000-12-01"])));
+    // Год, которому не хватило курса на один месяц, плана не показывает: с половиной плана процент был бы неверен.
+    plans(&u, 2000, &[("ann", "2000-12-01", None)]).await;
+    let early = [rate("PLN", "2001-02-01", "0.25")];
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": early }))).await;
+    let zlotys = asked("ann", "?currency=PLN", quarters).await;
+    assert_eq!((&zlotys["plan"], &zlotys["plans_without_rate"]), (&json!({}), &json!(["2001-01-01"])));
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "delete", "rates": [{ "currency": "PLN", "date": "2001-02-01" }] }))).await;
+    plans(&u, 2000, &[("ann", "2000-12-01", Some("9"))]).await;
+    // Группы, которым не хватило места, и ряды — по тем же курсам.
+    let first = asked("ann", "?currency=USD", with(sum.clone(), json!({ "chart": "bar", "group": { "field": "currency" }, "split": { "field": "stage" }, "limit": 1 }))).await;
+    assert_eq!(first["groups"][0]["cells"]["1"]["value"], first["groups"][0]["value"]);
+    let shown_group: f64 = first["groups"][0]["value"].as_str().unwrap_or("0").parse().unwrap();
+    assert_eq!(shown_group + first["rest"]["value"].as_str().unwrap().parse::<f64>().unwrap(), 141.5);
+
     let dollars = asked("ann", "?currency=USD", months).await;
     assert_eq!(json!(pairs(&dollars)), json!([["2000-12-01", null, null], ["2001-01-01", "100.00", "10.00"], ["2001-02-01", "41.50", "4.15"]]));
     assert_eq!(dollars["left_out"], left, "a deal without a rate counts once");
@@ -1205,7 +1220,18 @@ async fn a_report_is_in_one_currency(db: PgPool) {
     let fee = one("opportunity", "sum", "fee");
     assert_eq!(shown(&u.run("root", fee.clone()).await), "6.000 USD");
     u.ok("root", "PATCH", "objects/opportunity/fields/fee", Some(json!({ "money": false }))).await;
-    assert_eq!(shown(&u.run("root", fee).await), "1.500 -");
+    assert_eq!(shown(&u.run("root", fee.clone()).await), "1.500 -");
+    // Число, которое не деньги, не пересчитано — и план рядом с ним в валюте компании.
+    let planned = with(fee, json!({ "chart": "bar", "group": { "field": "close_date", "by": "month" }, "plan": true }));
+    let planned = asked("root", "?currency=EUR", planned).await;
+    assert_eq!((&planned["plan"]["2001-02-01"], planned.get("currency")), (&json!("80.00"), None));
+    // Нулю курс не нужен.
+    let body = json!({ "name": "Free", "close_date": "1999-01-01", "stage": "Prospecting" });
+    let free = u.create("root", "opportunity", body).await;
+    u.create("root", "opportunity_product", json!({ "opportunity_id": free, "pricebook_entry_id": price_of_one(&u).await.1, "quantity": 1, "unit_price": "0" })).await;
+    let zero = with(sum.clone(), json!({ "filter": { "conditions": [{ "field": "name", "op": "eq", "value": "Free" }] } }));
+    let zero = asked("root", "?currency=GBP", zero).await;
+    assert_eq!((shown(&zero), &zero["left_out"]), ("0.00 GBP".into(), &json!([])));
     // И вычисляемое поле — тоже.
     let share = json!({ "name": "share", "type": "formula", "label": "Share", "scale": 2, "money": true, "formula": { "expression": "amount / 2", "result": "decimal" } });
     u.ok("root", "POST", "objects/opportunity/fields", Some(share)).await;
@@ -1218,6 +1244,62 @@ async fn a_report_is_in_one_currency(db: PgPool) {
     ] {
         assert_eq!(u.refused("root", method, path, Some(body)).await, ("not_money".into(), json!("money")));
     }
+}
+
+/// У каждого объекта — своя валюта и свой день курса: 1 EUR стоил 2, потом 4, сегодня 8 USD.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn every_object_has_its_currency_and_its_day(db: PgPool) {
+    let u = Crm::new(&db, &["root"]).await;
+    let rates = [("2001-01-01", "2"), ("2001-02-01", "4"), ("2001-03-01", "8")].map(|(date, rate)| json!({ "currency": "EUR", "date": date, "rate": rate }));
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": rates }))).await;
+    // Строки — мимо правил: счёт или принятую квоту иначе не завести парой слов.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql(
+        r#"SELECT set_config('crm.user_id', crm.system_user_id(), true); SET LOCAL session_replication_role = replica;
+         CREATE FUNCTION pg_temp.put(p_object text, p_values jsonb) RETURNS void LANGUAGE plpgsql AS $$
+         DECLARE v jsonb := p_values || jsonb_build_object('name', p_object, 'created_by_id', crm.system_user_id(), 'last_modified_by_id', crm.system_user_id(),
+                                                          'created_date', now(), 'last_modified_date', now(), 'system_modstamp', now());
+         BEGIN
+             EXECUTE format('INSERT INTO crm.%1$I (%2$s) SELECT %2$s FROM jsonb_populate_record(NULL::crm.%1$I, $1)', p_object,
+                            (SELECT string_agg(quote_ident(k), ', ') FROM jsonb_object_keys(v) k)) USING v;
+         END $$;
+         SELECT pg_temp.put(o, v::jsonb) FROM (VALUES
+             ('quote', '{"id": "0Q0000000000000001", "opportunity_id": "000000000000000001", "pricebook_id": "000000000000000001", "currency": "EUR", "total_cost": 1, "accepted_date": "2001-01-31T23:30:00Z"}'),
+             ('quote', '{"id": "0Q0000000000000002", "opportunity_id": "000000000000000001", "pricebook_id": "000000000000000001", "currency": "EUR", "total_cost": 1}'),
+             ('quote_line', '{"id": "0QL000000000000001", "quote_id": "0Q0000000000000001", "pricebook_entry_id": "000000000000000001", "quantity": 1, "total_cost": 1}'),
+             ('quote_group', '{"id": "0QG000000000000001", "quote_id": "0Q0000000000000001", "discount_given": 1}'),
+             ('sales_order', '{"id": "0SO000000000000001", "currency": "EUR", "order_date": "2001-02-02", "total": 1}'),
+             ('order_line', '{"id": "0OL000000000000001", "sales_order_id": "0SO000000000000001", "total_price": 1}'),
+             ('invoice', '{"id": "0IV000000000000001", "currency": "EUR", "issue_date": "2001-01-02", "total": 1}'),
+             ('invoice_line', '{"id": "0IL000000000000001", "invoice_id": "0IV000000000000001", "unit_price": 1}'),
+             ('payment', '{"id": "0PM000000000000001", "invoice_id": "0IV000000000000001", "amount": 1, "paid_on": "2001-02-02"}'),
+             ('subscription', '{"id": "0SB000000000000001", "account_id": "000000000000000001", "currency": "EUR", "unit_price": 1, "start_date": "2001-01-02"}'),
+             ('pricebook', '{"id": "01s000000000000001", "currency": "EUR"}'),
+             ('pricebook_entry', '{"id": "01u000000000000001", "pricebook_id": "01s000000000000001", "product_id": "000000000000000001", "unit_price": 1}'),
+             ('usage_tier', '{"id": "0UL000000000000001", "pricebook_entry_id": "01u000000000000001", "above_quantity": 5, "unit_price": 1}'),
+             ('contracted_price', '{"id": "0CP000000000000001", "account_id": "000000000000000001", "currency": "EUR", "unit_price": 1}'),
+             ('product', '{"id": "01t000000000000001", "unit_cost": 1, "cost_currency": "EUR"}')) AS x (o, v);"#,
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    for (object, field, dollars) in [
+        // Принята 31 января по Гринвичу: 2; не принята — по сегодняшнему: 8.
+        ("quote", "total_cost", 10.0), ("quote_line", "total_cost", 2.0), ("quote_group", "discount_given", 2.0),
+        ("sales_order", "total", 4.0), ("order_line", "total_price", 4.0),
+        ("invoice", "total", 2.0), ("invoice_line", "unit_price", 2.0), ("payment", "amount", 4.0), ("subscription", "unit_price", 2.0),
+        ("pricebook_entry", "unit_price", 8.0), ("usage_tier", "unit_price", 8.0), ("contracted_price", "unit_price", 8.0), ("product", "unit_cost", 8.0),
+    ] {
+        let result = u.run("root", json!({ "object": object, "chart": "number", "measure": { "function": "sum", "field": field } })).await;
+        assert_eq!(result["currency"], "USD", "{object}");
+        let value: f64 = result["total"]["value"].as_str().unwrap().parse().unwrap();
+        assert_eq!(value, dollars, "{object}");
+    }
+    // День принятия — в поясе смотрящего: в Киеве это уже 1 февраля.
+    let quotes = json!({ "object": "quote", "chart": "number", "measure": { "function": "sum", "field": "total_cost" } });
+    let (_, kyiv) = u.call_in("Europe/Kyiv", "root", "POST", "reports/run", Some(quotes)).await;
+    assert_eq!(kyiv["total"]["value"], "12.00");
 }
 
 /// Все стандартные дробные поля названы: деньги они или нет, решено, а не забыто.

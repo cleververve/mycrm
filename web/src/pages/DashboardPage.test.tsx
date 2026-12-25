@@ -88,7 +88,7 @@ beforeEach(() => {
   installDomStubs();
   user.is_admin = false;
   user.currency = null;
-  mocks.describe.mockResolvedValue(testInvoice([testField('stage', 'picklist', { label: 'Stage' }), testField('amount', 'decimal', { label: 'Amount', scale: 0 })]));
+  mocks.describe.mockResolvedValue(testInvoice([testField('stage', 'picklist', { label: 'Stage' }), testField('amount', 'decimal', { label: 'Amount', scale: 0, money: true })]));
   mocks.reports.mockResolvedValue([STAGES, PLAN, MINE]);
   mocks.runReport.mockResolvedValue(RESULT);
   mocks.dashboard.mockResolvedValue(saved());
@@ -127,11 +127,11 @@ describe('DashboardPage', () => {
       left_out: [{ currency: 'GBP', count: 2 }],
     }));
     const router = open('/dashboards/D1');
-    await screen.findByText('Sum of Amount by Stage, in EUR');
+    await screen.findByText('Sum of Amount (EUR) by Stage');
     await screen.findByText('50% of the goal 100.00');
     expect(tile('Stages').getByRole('status').textContent).toBe('2 records are not included: there is no exchange rate of GBP on their dates.');
     change('In', 'USD');
-    await screen.findByText('Sum of Amount by Stage, in USD');
+    await screen.findByText('Sum of Amount (USD) by Stage');
     await screen.findByText('25% of the goal 200');
     expect(router.state.location.search).toBe('?currency=USD');
     expect(tile('Stages').getByRole('link', { name: 'Stages' }).getAttribute('href')).toBe('/reports/R1?currency=USD');
@@ -145,11 +145,26 @@ describe('DashboardPage', () => {
     expect(screen.getByText('The goal of an amount is in USD, the company currency.')).toBeTruthy();
   });
 
-  it('says why a goal is not shown', async () => {
+  it('offers the currencies of the last calculation, not those of the sign-in', async () => {
+    user.currency = 'EUR';
+    mocks.runReport.mockResolvedValue({ ...RESULT, currency: 'EUR', own_currency: 'EUR', company_currency: 'GBP' });
+    open('/dashboards/D1');
+    await screen.findByRole('option', { name: 'GBP, company currency' });
+    expect(screen.queryByRole('option', { name: /USD/ })).toBeNull();
+  });
+
+  it('says why a goal or a plan is not shown', async () => {
     mocks.runReport.mockResolvedValue({ ...RESULT, currency: 'EUR', company_rate: null });
     open('/dashboards/D1');
     await screen.findByText('The goal is not shown: there is no exchange rate of EUR for today.');
     expect(screen.queryByLabelText('In')).toBeNull();
+    cleanup();
+    const planned: Report = { ...PLAN, definition: { ...PLAN.definition!, plan: true } };
+    mocks.dashboard.mockResolvedValue(saved({ items: [{ report_id: 'R2', report: planned, width: 1, goal: null }] }));
+    mocks.runReport.mockResolvedValue({ ...RESULT, currency: 'EUR', plan: null, plans_without_rate: ['2026-01-01'] });
+    open('/dashboards/D1');
+    await screen.findByText('The sales plan is not shown: there is no exchange rate for it.');
+    expect(tile('Plan').getByRole('status').textContent).toMatch(/^The plan is not shown where it covers Jan 2026/);
   });
 
   it('shows every report, a single number against its goal, and calculates again on demand', async () => {

@@ -209,10 +209,14 @@ impl Team {
     }
 }
 
-fn by_span(months: &Months, span: Span) -> Months {
+/// Планы по отрезкам. Отрезка, где хоть на один месяц не хватило курса, нет: план без месяца — не план.
+fn by_span(months: &Months, missing: &BTreeSet<String>, span: Span) -> Months {
     let mut spans = Months::new();
     for (month, amount) in months {
         *spans.entry(span.start(month)).or_default() += amount;
+    }
+    for month in missing {
+        spans.remove(&span.start(month));
     }
     spans
 }
@@ -228,11 +232,11 @@ pub(crate) async fn plan_by(
 ) -> Result<(serde_json::Map<String, Value>, BTreeSet<String>), ApiError> {
     let team = Team::load(conn, user).await?;
     let (plans, missing) = team.plans(conn, bounds, Some(currency)).await?;
-    let spans = by_span(&team.total(&plans), span);
+    let spans = by_span(&team.total(&plans), &missing, span);
     Ok((spans.into_iter().map(|(start, amount)| (start, Value::from(money(amount)))).collect(), missing))
 }
 
-/// То же одним числом, с месяца `from` до `to`, не считая его; `null` — плана нет.
+/// То же одним числом, с месяца `from` до `to`, не считая его; `null` — плана нет или на его месяц нет курса.
 pub(crate) async fn plan_within(
     conn: &mut PgConnection,
     user: &CurrentUser,
@@ -243,7 +247,7 @@ pub(crate) async fn plan_within(
     let team = Team::load(conn, user).await?;
     let (plans, missing) = team.plans(conn, Some((from, to)), Some(currency)).await?;
     let total = team.total(&plans);
-    Ok((if total.is_empty() { Value::Null } else { money(total.values().sum()).into() }, missing))
+    Ok((if total.is_empty() || !missing.is_empty() { Value::Null } else { money(total.values().sum()).into() }, missing))
 }
 
 /// Итог за отрезок.
@@ -446,7 +450,7 @@ pub async fn get(
         }
     }
     let set_plans = |cells: &mut [Cell], months: &Months| {
-        let spans = by_span(months, query.by);
+        let spans = by_span(months, &months_without_rate, query.by);
         for (cell, (start, _)) in cells.iter_mut().zip(&periods) {
             cell.plan = spans.get(start).copied();
         }
