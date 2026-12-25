@@ -13,8 +13,8 @@ import '@cleververve/datagrid/kanban/style.css';
 import { ApiError, api, type Board, type BoardCounts, type FieldMeta, type ListQuery, type NameMap, type ObjectDescribe, type RecordData } from '../api';
 import { useObjects } from '../App';
 import { acceptQuestion, looksAccepted, notAcceptedText, wouldAccept } from '../lib/acceptance';
-import { isOverdue, peoplePlaces, picklistPlaces, placeId, placeValue, type Place } from '../lib/board';
-import { allowedPicklistValues, clashingFields, describeFor, formatValue, isReference, lookupIds, withSeen, type FormValues } from '../lib/fields';
+import { fitsField, isOverdue, moveChanges, peoplePlaces, picklistPlaces, placeId, placeIdValue, placeValue, type Place } from '../lib/board';
+import { clashingFields, describeFor, formatValue, isReference, lookupIds, withSeen } from '../lib/fields';
 import { localDay } from '../lib/periods';
 import { isUncertain } from '../lib/uncertain';
 import { ActivityIcon } from './ActivityIcon';
@@ -22,9 +22,13 @@ import { ActivityIcon } from './ActivityIcon';
 const PAGE = 50;
 /** Больше названий за один запрос сервер не отдаёт. */
 const NAMES = 500;
+/** Столько дорожек сервер считает; о прочих известно только то, что загружено. */
+const MAX_LANES = 50;
 
 interface ColumnState {
   total: number;
+  /** Сколько первых записей колонки уже получено: карточек на доске может быть и больше — перенесённые. */
+  fetched: number;
   loading?: boolean;
   error?: string | null;
 }
@@ -91,19 +95,28 @@ export default function RecordBoard({ describe, board, query, version, sortField
     [board.fields, lane, byName],
   );
   const asked = useRef(new Set<string>());
+  const linkedRef = useRef(linked);
+  linkedRef.current = linked;
   const loadNames = useCallback(async (records: RecordData[], more: (string | null)[], signal?: AbortSignal) => {
-    const ids = [...new Set([...lookupIds(linked, records), ...more.filter((id) => id !== null)])].filter((id) => !asked.current.has(id));
+    const ids = [...new Set([...lookupIds(linkedRef.current, records), ...more.filter((id) => id !== null)])].filter((id) => !asked.current.has(id));
     for (let at = 0; at < ids.length; at += NAMES) {
       const part = ids.slice(at, at + NAMES);
       const found = await api.names(part, signal);
       for (const id of part) asked.current.add(id);
       setNames((current) => ({ ...current, ...found }));
     }
-  }, [linked]);
+  }, []);
+  // На карточку добавили поле-ссылку: карточки те же, не хватает только имён.
+  const cardsRef = useRef(state.cards);
+  cardsRef.current = state.cards;
+  useEffect(() => void loadNames(cardsRef.current, []).catch(() => undefined), [linked, loadNames]);
 
   // --- Загрузка ---
+  /** Нынешняя загрузка: с новой обрываются и догрузки колонок прежнего отбора. */
+  const current = useRef(new AbortController());
   useEffect(() => {
     const controller = new AbortController();
+    current.current = controller;
     const { signal } = controller;
     setLoading(true);
     void (async () => {
@@ -116,7 +129,7 @@ export default function RecordBoard({ describe, board, query, version, sortField
       const lanes = counts.lanes ?? [];
       await loadNames(cards, laneField && isReference(laneField) ? lanes.map(({ value }) => value) : [], signal);
       if (signal.aborted) return;
-      setState({ cards, lanes, columns: Object.fromEntries(filled.map(({ value }, index) => [placeId(value), { total: lists[index]!.total }])) });
+      setState({ cards, lanes, columns: Object.fromEntries(filled.map(({ value }, index) => [placeId(value), { total: lists[index]!.total, fetched: lists[index]!.records.length }])) });
       setLoading(false);
       onCounts(counts);
       if (!keepError.current) onError(null);
@@ -160,7 +173,7 @@ export default function RecordBoard({ describe, board, query, version, sortField
     return picklistPlaces(laneField, (value) => state.lanes.some((l) => l.value === value && l.total > 0));
   }, [laneField, state.lanes, me, names]);
   const lanes = useMemo<KanbanLaneDef[] | undefined>(
-    () => (laneField ? lanePlaces.map((place) => ({ ...place, id: placeId(place.value), total: state.lanes.find((l) => l.value === place.value)?.total ?? 0 })) : undefined),
+    () => (laneField ? lanePlaces.map((place) => ({ ...place, id: placeId(place.value), total: state.lanes.find((l) => l.value === place.value)?.total ?? (state.lanes.length < MAX_LANES ? 0 : undefined) })) : undefined),
     [laneField, lanePlaces, state.lanes],
   );
 
@@ -169,43 +182,59 @@ export default function RecordBoard({ describe, board, query, version, sortField
       const place = columnPlaces.find((p) => placeId(p.value) === id);
       if (!place) return;
       const patch = (change: Partial<ColumnState>) =>
-        setState((s) => ({ ...s, columns: { ...s.columns, [id]: { total: 0, ...s.columns[id], ...change } } }));
+        setState((s) => ({ ...s, columns: { ...s.columns, [id]: { total: 0, fetched: 0, ...s.columns[id], ...change } } }));
+      const { signal } = current.current;
+      const offset = state.columns[id]?.fetched ?? 0;
       patch({ loading: true, error: null });
       try {
-        const list = await api.listColumn(object, { field: by, value: place.value }, closedDays, { ...query, limit: PAGE, offset: loaded[id] ?? 0, access: true });
-        await loadNames(list.records, []);
+        const list = await api.listColumn(object, { field: by, value: place.value }, closedDays, { ...query, limit: PAGE, offset, access: true }, signal);
+        await loadNames(list.records, [], signal);
+        if (signal.aborted) return patch({ loading: false });
+        // Дошли до конца, а карточек всё ещё меньше: список за это время сдвинулся — следующая догрузка идёт с начала.
+        const fetched = offset + list.records.length;
         setState((s) => {
           // Карточка, которую успели перенести сюда или отсюда, уже есть на доске: своя версия новее.
           const known = new Set(s.cards.map((card) => card.id));
           return {
             ...s,
             cards: [...s.cards, ...list.records.filter((card) => !known.has(card.id))],
-            columns: { ...s.columns, [id]: { total: list.total, loading: false, error: null } },
+            columns: { ...s.columns, [id]: { total: list.total, fetched: fetched >= list.total ? 0 : fetched, loading: false, error: null } },
           };
         });
       } catch (error) {
-        patch({ loading: false, error: (error as Error).message });
+        patch({ loading: false, error: signal.aborted ? null : (error as Error).message });
       }
     },
-    [object, by, query, closedDays, columnPlaces, loaded, loadNames],
+    [object, by, query, closedDays, columnPlaces, state.columns, loadNames],
   );
 
   // --- Перенос ---
   /** Вопрос перед тем, что нельзя отменить: перенос ждёт ответа. */
   const [question, setQuestion] = useState<{ text: string; answer: (yes: boolean) => void } | null>(null);
+  /** Вопрос забрал фокус с карточки: после переноса или отказа его возвращают. */
+  const refocus = useRef(false);
+  const giveFocusBack = useCallback(
+    (id: string) => {
+      if (refocus.current) apiRef.current?.focusCard(id);
+      refocus.current = false;
+    },
+    [apiRef],
+  );
   const processCardMove = useCallback(
     async ({ card, from, to, toValues }: KanbanCardMoveParams<RecordData>) => {
       onError(null);
       setNotice(null);
-      const changes: Record<string, unknown> = {
+      const { changes, cleared } = moveChanges(describe, card, {
         ...(to.columnId === from.columnId ? {} : { [by]: toValues.column }),
         ...(lane === null || to.laneId === from.laneId ? {} : { [lane]: toValues.lane }),
-      };
+      });
       if (wouldAccept(describe, card, changes)) {
+        refocus.current = true;
         const yes = await new Promise<boolean>((answer) => setQuestion({ text: acceptQuestion(1), answer }));
         setQuestion(null);
         if (!yes) throw new Cancelled('Nothing is changed.');
       }
+      const load = current.current;
       const saved = await api.updateRecord(object, card.id, withSeen(changes, card));
       const next: RecordData = { ...card, ...saved };
       const gone = next._access?.read === false;
@@ -213,10 +242,11 @@ export default function RecordBoard({ describe, board, query, version, sortField
       if (!gone) await loadNames([next], []).catch(() => undefined);
       setState((s) => {
         const at = placeId(placeValue(next, by)); // и другое значение тоже
-        const moved = (id: string, step: number, all: BoardState['columns']) => ({
-          ...all,
-          [id]: { ...all[id], total: Math.max((all[id]?.total ?? 0) + step, 0) },
-        });
+        const moved = (id: string, step: number, all: BoardState['columns']) => {
+          const { total = 0, fetched = 0, ...rest } = all[id] ?? {};
+          // Ушла одна из полученных — следующие сдвинулись на её место.
+          return { ...all, [id]: { ...rest, total: Math.max(total + step, 0), fetched: Math.max(fetched + Math.min(step, 0), 0) } };
+        };
         const left = moved(placeId(placeValue(card, by)), -1, s.columns);
         const without = lane === null ? s.lanes : shifted(s.lanes, placeValue(card, lane), -1);
         return {
@@ -227,24 +257,29 @@ export default function RecordBoard({ describe, board, query, version, sortField
       });
       if (gone) setNotice(`“${card.name}” is saved. You no longer have access to it.`);
       else if (by in changes && looksAccepted(describe, next)) setNotice(notAcceptedText(next));
-      // Загрузка, начатая до сохранения, вернула бы карточку на прежнее место.
-      if (loadingRef.current) reload();
+      else if (cleared.length > 0) setNotice(`“${card.name}” is moved. Cleared, because the value does not fit the new one: ${cleared.join(', ')}.`);
+      // Загрузка, начатая до сохранения, вернула бы карточку на прежнее место, а прошедшая за это время могла её уже сосчитать.
+      if (loadingRef.current || load !== current.current) reload();
       return next;
     },
     [object, by, lane, describe, onError, loadNames, reload],
   );
   const onProcessCardMoveError = useCallback(
-    (error: unknown) => {
+    (error: unknown, { cardId }: KanbanCardMoveParams<RecordData>) => {
+      giveFocusBack(String(cardId));
       if (error instanceof Cancelled) return;
       onError(error as Error);
+      if (loadingRef.current) keepError.current = true;
       // Ответ не дошёл — запись могла и сохраниться; запись поменяли раньше — показать, какой она стала.
       if (isUncertain(error as Error) || (error instanceof ApiError && clashingFields(error) !== null)) {
         keepError.current = true;
         reload();
       }
     },
-    [onError, reload],
+    [onError, reload, giveFocusBack],
   );
+
+  const onCardMove = useCallback(({ cardId }: KanbanCardMoveParams<RecordData>) => giveFocusBack(String(cardId)), [giveFocusBack]);
 
   const writable = useMemo(() => {
     const fields = describeFor(describe, 'edit').fields;
@@ -255,18 +290,18 @@ export default function RecordBoard({ describe, board, query, version, sortField
     (card: RecordData) => (writable.column || writable.lane) && card._access?.edit === true,
     [writable],
   );
-  /** Можно ли поставить `field` этой записи такое значение: зависимый список — только доступные при управляющем поле. */
+  /** Можно ли поставить запись на это место: колонка и дорожка могут зависеть друг от друга, поэтому сверяются новые значения. */
   const fits = useCallback(
-    (field: FieldMeta, card: RecordData, id: string) => {
-      if (id === 'none') return !field.required;
-      return isReference(field) || allowedPicklistValues(field, card as FormValues, describe.fields).some(({ value }) => placeId(value) === id);
+    (field: FieldMeta, card: RecordData, columnId: string, laneId: string | undefined) => {
+      const target = { ...card, [by]: placeIdValue(columnId), ...(lane === null || laneId === undefined ? {} : { [lane]: placeIdValue(laneId) }) };
+      return fitsField(describe, field, target, placeValue(target, field.name));
     },
-    [describe],
+    [describe, by, lane],
   );
   const isValidCardMove = useCallback<NonNullable<KanbanProps<RecordData>['isValidCardMove']>>(
     ({ card, from, to }) =>
-      (to.columnId === from.columnId || (writable.column && fits(columnField, card, to.columnId))) &&
-      (to.laneId === from.laneId || (laneField !== undefined && writable.lane && fits(laneField, card, to.laneId ?? 'none'))),
+      (to.columnId === from.columnId || (writable.column && fits(columnField, card, to.columnId, to.laneId))) &&
+      (to.laneId === from.laneId || (laneField !== undefined && writable.lane && fits(laneField, card, to.columnId, to.laneId))),
     [writable, fits, columnField, laneField],
   );
   const getCardColumnValue = useCallback((card: RecordData) => placeValue(card, by), [by]);
@@ -321,6 +356,7 @@ export default function RecordBoard({ describe, board, query, version, sortField
           isCardDraggable={isCardDraggable}
           isValidCardMove={isValidCardMove}
           processCardMove={processCardMove}
+          onCardMove={onCardMove}
           onProcessCardMoveError={onProcessCardMoveError}
           colorScheme="auto"
           aria-label={`${describe.label} by ${columnField.label}`}
@@ -329,8 +365,8 @@ export default function RecordBoard({ describe, board, query, version, sortField
       {moving && (
         <MoveDialog
           card={moving}
-          column={{ label: columnField.label, places: columnPlaces, now: placeId(placeValue(moving, by)), open: writable.column, fits: (id) => fits(columnField, moving, id) }}
-          lane={laneField && lane !== null ? { label: laneField.label, places: lanePlaces, now: placeId(placeValue(moving, lane)), open: writable.lane, fits: (id) => fits(laneField, moving, id) } : null}
+          column={{ label: columnField.label, places: columnPlaces, now: placeId(placeValue(moving, by)), open: writable.column, fits: (columnId, laneId) => fits(columnField, moving, columnId, laneId) }}
+          lane={laneField && lane !== null ? { label: laneField.label, places: lanePlaces, now: placeId(placeValue(moving, lane)), open: writable.lane, fits: (columnId, laneId) => fits(laneField, moving, columnId, laneId) } : null}
           onMove={(columnId, laneId) => moveTo(moving, columnId, laneId)}
           onClose={() => setMoving(null)}
         />
@@ -342,7 +378,7 @@ export default function RecordBoard({ describe, board, query, version, sortField
             <button type="button" className="primary" onClick={() => question.answer(true)}>
               Accept
             </button>
-            <button type="button" autoFocus onClick={() => question.answer(false)}>
+            <button type="button" data-first-focus onClick={() => question.answer(false)}>
               Cancel
             </button>
           </div>
@@ -358,6 +394,8 @@ function Modal({ label, onClose, children }: { label: string; onClose: () => voi
   useLayoutEffect(() => {
     const dialog = ref.current;
     dialog?.showModal();
+    // `autoFocus` здесь не годится: React ставит фокус раньше, чем окно открыто, а окно затем отдаёт его первой кнопке.
+    dialog?.querySelector<HTMLElement>('[data-first-focus]')?.focus();
     return () => dialog?.close();
   }, []);
   return (
@@ -381,7 +419,7 @@ interface Axis {
   now: string;
   /** Вправе ли человек менять это поле. */
   open: boolean;
-  fits: (id: string) => boolean;
+  fits: (columnId: string, laneId: string | undefined) => boolean;
 }
 
 interface MoveProps {
@@ -395,13 +433,15 @@ interface MoveProps {
 /** «Move to…»: то же, что перенос мышью, — для пальца и для далёких колонок. */
 function MoveDialog({ card, column, lane, onMove, onClose }: MoveProps) {
   const [columnId, setColumnId] = useState(column.now);
-  const [laneId, setLaneId] = useState(lane?.now);
-  const choice = (axis: Axis, value: string | undefined, change: (id: string) => void) => (
+  const [chosenLane, setLaneId] = useState(lane?.now);
+  // Другая колонка могла закрыть выбранную дорожку: дорожка — прежняя.
+  const laneId = lane && chosenLane !== lane.now && !lane.fits(columnId, chosenLane) ? lane.now : chosenLane;
+  const choice = (axis: Axis, value: string | undefined, fits: (id: string) => boolean, change: (id: string) => void) => (
     <label className="field">
       <span>{axis.label}</span>
       <select value={value} disabled={!axis.open} onChange={(e) => change(e.target.value)}>
         {axis.places
-          .filter((place) => placeId(place.value) === axis.now || (!place.inactive && axis.fits(placeId(place.value))))
+          .filter((place) => placeId(place.value) === axis.now || (!place.inactive && fits(placeId(place.value))))
           .map((place) => (
             <option key={placeId(place.value)} value={placeId(place.value)}>
               {place.label || 'No value'}
@@ -421,8 +461,8 @@ function MoveDialog({ card, column, lane, onMove, onClose }: MoveProps) {
         }}
       >
         <h2>Move “{card.name}”</h2>
-        {choice(column, columnId, setColumnId)}
-        {lane && choice(lane, laneId, setLaneId)}
+        {choice(column, columnId, (id) => column.fits(id, laneId), setColumnId)}
+        {lane && choice(lane, laneId, (id) => lane.fits(columnId, id), setLaneId)}
         <div className="form-actions">
           <button type="submit" className="primary" disabled={columnId === column.now && laneId === lane?.now}>
             Move

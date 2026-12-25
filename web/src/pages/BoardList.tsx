@@ -73,7 +73,11 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
   const { exporting, exported, exportCsv } = useCsvExport(object);
   const total = counts.columns.reduce((sum, c) => sum + c.total + c.older, 0);
   const older = counts.columns.reduce((sum, c) => sum + c.older, 0);
-  const hidden = hiddenText(older, board.closed_days);
+  const hidden = hiddenText(
+    older,
+    board.closed_days,
+    describe.closing?.date === 'completed_at' ? null : (describe.fields.find((f) => f.name === describe.closing?.date)?.label ?? null),
+  );
   const sortFields = useMemo(() => {
     const own = available.filter((f) => !isRelated(f.name) && canSort(f, objects));
     // Порядок представления может идти и по полю связанной записи: его имя должно быть видно.

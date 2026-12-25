@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Board, FieldMeta, ObjectDescribe, RecordData } from '../api';
-import { boardParam, defaultBoard, hiddenText, isOverdue, laneFields, parseBoardParam, peoplePlaces, picklistPlaces, usableBoard } from './board';
+import { boardParam, defaultBoard, hiddenText, isOverdue, laneFields, moveChanges, parseBoardParam, peoplePlaces, picklistPlaces, usableBoard } from './board';
 
 const field = (name: string, type: string, extra: Partial<FieldMeta> = {}) => ({ name, label: name, type, required: false, read_only: false, references: null, ...extra }) as unknown as FieldMeta;
 const values = (...names: string[]) => names.map((value) => ({ value, label: value, active: !value.startsWith('old'), default: false }));
@@ -79,4 +79,19 @@ it('о скрытых завершённых записях говорит чи�
   expect(hiddenText(0, 14)).toBeNull();
   expect(hiddenText(1, 7)).toBe('1 record completed more than 7 days ago is hidden.');
   expect(hiddenText(12, 14)).toBe('12 records completed more than 14 days ago are hidden.');
+  expect(hiddenText(2, 14, 'Close Date')).toBe('2 records closed with Close Date more than 14 days ago are hidden.');
+});
+
+it('перенос очищает зависимые списки, которым новое значение не подходит, и по цепочке', () => {
+  const dependent = (name: string, type: string, controlling: string, dependencies: object, ...options: string[]) =>
+    field(name, type, { controlling_field: controlling, dependencies, picklist_values: values(...options) } as Partial<FieldMeta>);
+  const deal = { ...TASK, fields: [STATUS,
+    dependent('reason', 'picklist', 'status', { Open: ['New'], Done: ['Won', 'New'] }, 'New', 'Won'),
+    dependent('tags', 'multipicklist', 'status', { Open: ['a'], Done: ['a', 'b'] }, 'a', 'b'),
+    dependent('detail', 'picklist', 'reason', { Won: ['Price'] }, 'Price')] } as unknown as ObjectDescribe;
+  const record = { id: '1', name: 'x', status: 'Done', reason: 'Won', tags: ['a', 'b'], detail: 'Price' } as unknown as RecordData;
+  expect(moveChanges(deal, record, { status: 'Open' })).toEqual({ changes: { status: 'Open', reason: null, tags: ['a'], detail: null }, cleared: ['reason', 'tags', 'detail'] });
+  expect(moveChanges(deal, { ...record, reason: 'New', tags: ['a'], detail: null }, { status: 'Open' })).toEqual({ changes: { status: 'Open' }, cleared: [] });
+  // Выбранное вместе с колонкой не стирается.
+  expect(moveChanges(deal, record, { status: 'Open', reason: 'New' }).changes).toMatchObject({ reason: 'New', detail: null });
 });

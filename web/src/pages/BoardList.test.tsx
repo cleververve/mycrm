@@ -71,6 +71,11 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+const QUOTE = {
+  ...TASK, name: 'quote', label: 'Quote', closing: null,
+  fields: TASK.fields.map((f) => (f.name === 'status' ? { ...f, picklist_values: [...picklist('Open', 'Doing'), { value: 'Done', label: 'Done', active: true, default: false, accepted: true }] } : f)),
+} as unknown as ObjectDescribe;
+
 const show = async (address = '/o/task') => {
   const router = createMemoryRouter([{ path: '/o/:object', element: <RecordList /> }, { path: '*', element: <p>Elsewhere</p> }], { initialEntries: [address] });
   render(<RouterProvider router={router} />);
@@ -169,7 +174,7 @@ it('догружает колонку, поиск и срок уходят в з
   const router = await opened();
   await act(async () => click(/load more/i));
   await screen.findByText('Task d55');
-  expect(mocks.listColumn).toHaveBeenLastCalledWith('task', { field: 'status', value: 'Done' }, 14, expect.objectContaining({ offset: 50, access: true }));
+  expect(mocks.listColumn).toHaveBeenLastCalledWith('task', { field: 'status', value: 'Done' }, 14, expect.objectContaining({ offset: 50, access: true }), expect.anything());
   fireEvent.change(screen.getByLabelText('Search by name'), { target: { value: 'x' } });
   await waitFor(() => expect(mocks.countColumns).toHaveBeenLastCalledWith('task', expect.anything(), expect.objectContaining({ q: 'x' }), expect.anything()));
   choose('Completed', '');
@@ -209,4 +214,87 @@ it('из таблицы доска открывается по статусу', 
   fireEvent.click(await screen.findByRole('button', { name: 'Board' }));
   await screen.findByText('Task 1');
   expect(mocks.countColumns).toHaveBeenCalledWith('task', { column: 'status', lane: null, closed_days: 14 }, expect.anything(), expect.anything());
+});
+
+it('догрузка после переноса не пропускает записи', async () => {
+  // В колонке 60, получено 50; перенесённая карточка у сервера встаёт в конец.
+  await opened();
+  mocks.updateRecord.mockImplementationOnce(async (_object: string, id: string) => {
+    const moved = { ...server.find((c) => c.id === id)!, status: 'Done' };
+    server = [...server.filter((c) => c.id !== id), moved];
+    return moved;
+  });
+  click('Move “Task 1” to…');
+  fireEvent.change(within(screen.getByRole('dialog')).getByLabelText('Status'), { target: { value: 'value:Done' } });
+  await act(async () => click('Move'));
+  await waitFor(() => expect(header('Done').textContent).toContain('51 of 61'));
+  await act(async () => click(/load more/i));
+  await waitFor(() => expect(header('Done').textContent).toContain('61 cards'));
+  expect(screen.getByText('Task d50')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /load more/i })).toBeNull();
+});
+
+it('ушедшая карточка сдвигает догрузку назад', async () => {
+  await opened();
+  click('Move “Task d0” to…');
+  fireEvent.change(within(screen.getByRole('dialog')).getByLabelText('Status'), { target: { value: 'value:Open' } });
+  await act(async () => click('Move'));
+  await waitFor(() => expect(header('Done').textContent).toContain('49 of 59'));
+  await act(async () => click(/load more/i));
+  await waitFor(() => expect(header('Done').textContent).toContain('59 cards'));
+});
+
+it('поздняя догрузка прежнего отбора на доску не попадает', async () => {
+  await opened();
+  let answer = (_: unknown) => {};
+  mocks.listColumn.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+  click(/load more/i);
+  server = server.filter((c) => c.status !== 'Done').concat(card('new', 'Done'));
+  fireEvent.change(screen.getByLabelText('Search by name'), { target: { value: 'x' } });
+  await screen.findByText('Task new');
+  await act(async () => answer({ records: [card('late', 'Done')], total: 60, limit: 50, offset: 50 }));
+  expect(screen.queryByText('Task late')).toBeNull();
+  expect(header('Done').textContent).toContain('1 card');
+});
+
+it('отказ во время загрузки остаётся на экране', async () => {
+  await opened();
+  let refuse = (_: Error) => {};
+  mocks.updateRecord.mockImplementationOnce(() => new Promise((_, reject) => (refuse = reject)));
+  await press('Task 1', ' ', 'ArrowRight', 'Enter');
+  let go = () => {};
+  mocks.countColumns.mockImplementationOnce(() => new Promise((resolve) => (go = () => resolve({ columns: [{ value: 'Open', total: 2, older: 0 }] }))));
+  click('Refresh');
+  await act(async () => refuse(new ApiError(400, 'validation_failed', 'Not now', null)));
+  await act(async () => go());
+  await waitFor(() => expect(screen.queryByText('Task d0')).toBeNull());
+  expect(screen.getByRole('alert').textContent).toBe('Not now');
+});
+
+it('смена полей карточки не перечитывает доску', async () => {
+  await opened();
+  await act(async () => click(/load more/i));
+  await screen.findByText('Task d55');
+  click('Card fields (4)');
+  fireEvent.click(screen.getByLabelText('Assigned To', { selector: 'input' }));
+  await waitFor(() => expect(item('Task 1').textContent).not.toContain('Assigned To'));
+  expect(mocks.countColumns).toHaveBeenCalledTimes(1);
+  expect(screen.getByText('Task d55')).toBeTruthy();
+});
+
+it('принять квоту — только после вопроса: фокус на Cancel, затем снова на карточке', async () => {
+  mocks.describe.mockImplementation(async (name: string) => (name === 'quote' ? QUOTE : { ...TASK, name, fields: [] }));
+  server = [card('1', 'Doing', { accepted_date: null, is_primary: true })];
+  await show('/o/quote');
+  await screen.findByText('Task 1');
+  await press('Task 1', ' ', 'ArrowRight', 'Enter');
+  const dialog = await screen.findByRole('dialog', { name: 'Accept the quote' });
+  expect(document.activeElement).toBe(within(dialog).getByRole('button', { name: 'Cancel' }));
+  await act(async () => click('Cancel'));
+  expect(mocks.updateRecord).not.toHaveBeenCalled();
+  expect(screen.queryByRole('alert')).toBeNull();
+  await waitFor(() => expect(document.activeElement).toBe(item('Task 1')));
+  await press('Task 1', ' ', 'ArrowRight', 'Enter');
+  await act(async () => click('Accept'));
+  expect(mocks.updateRecord).toHaveBeenCalledExactlyOnceWith('quote', '1', { status: 'Done', _seen: { status: 'Doing' } });
 });

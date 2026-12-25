@@ -1,7 +1,7 @@
 // Доска списка (docs/board.md): чистая логика, без React и без сети.
 
 import type { Board, FieldMeta, ObjectDescribe, RecordData } from '../api';
-import { detailFields, isReference, systemInfoFields } from './fields';
+import { allowedPicklistValues, describeFor, detailFields, isReference, systemInfoFields, type FormValues } from './fields';
 
 /** Сколько полей помещается на карточку, кроме названия записи; больше не примет сервер. */
 export const MAX_CARD_FIELDS = 10;
@@ -85,6 +85,9 @@ export function parseBoardParam(text: string | null, saved: Board | null): Board
 /** Значение поля -> ключ колонки или дорожки; «без значения» не путается ни с каким значением. */
 export const placeId = (value: string | null): string => (value === null ? 'none' : `value:${value}`);
 
+/** Обратно к {@link placeId}. */
+export const placeIdValue = (id: string): string | null => (id === 'none' ? null : id.slice('value:'.length));
+
 export const placeValue = (record: RecordData, field: string): string | null => {
   const value = record[field];
   return typeof value === 'string' && value !== '' ? value : null;
@@ -124,8 +127,43 @@ export function isOverdue(describe: ObjectDescribe, field: FieldMeta, record: Re
   return record[closing.flag] !== true && typeof value === 'string' && value < today;
 }
 
-/** «12 records completed more than 14 days ago are hidden»; `null` — скрытых нет. */
-export function hiddenText(older: number, days: number | null): string | null {
+/** Поле зависимого списка принимает только значения, доступные при значении управляющего; ссылка — любое. */
+export function fitsField(describe: ObjectDescribe, field: FieldMeta, values: Record<string, unknown>, value: string | null): boolean {
+  if (value === null) return !field.required;
+  return isReference(field) || allowedPicklistValues(field, values as FormValues, describe.fields).some((v) => v.value === value);
+}
+
+/**
+ * Перенос вместе с тем, что он делает недопустимым: зависимые списки, чьи значения не подходят к новому, очищаются, как в форме
+ * записи. `cleared` — их подписи: на карточке этих полей может и не быть.
+ */
+export function moveChanges(describe: ObjectDescribe, record: RecordData, moved: Record<string, unknown>): { changes: Record<string, unknown>; cleared: string[] } {
+  const { fields } = describeFor(describe, 'edit');
+  const changes = { ...moved };
+  const cleared: string[] = [];
+  const names = Object.keys(moved);
+  for (let name = names.shift(); name !== undefined; name = names.shift()) {
+    for (const field of fields) {
+      if (field.controlling_field !== name || !field.dependencies || field.read_only || field.name in changes) continue;
+      const allowed = new Set(allowedPicklistValues(field, { ...record, ...changes } as FormValues, describe.fields).map((v) => v.value));
+      const now = record[field.name];
+      const several = Array.isArray(now);
+      const kept = several ? now.filter((v) => allowed.has(v as string)) : null;
+      if (several ? kept!.length === now.length : typeof now !== 'string' || now === '' || allowed.has(now)) continue;
+      changes[field.name] = kept;
+      cleared.push(field.label);
+      names.push(field.name);
+    }
+  }
+  return { changes, cleared };
+}
+
+/**
+ * «12 records completed more than 14 days ago are hidden»; `null` — скрытых нет. У сделки срок идёт по Close Date, а она бывает и
+ * не днём закрытия: тогда названо поле.
+ */
+export function hiddenText(older: number, days: number | null, dateLabel: string | null = null): string | null {
   if (older === 0 || days === null) return null;
-  return `${older === 1 ? '1 record' : `${older.toLocaleString()} records`} completed more than ${days} days ago ${older === 1 ? 'is' : 'are'} hidden.`;
+  const which = dateLabel === null ? 'completed' : `closed with ${dateLabel}`;
+  return `${older === 1 ? '1 record' : `${older.toLocaleString()} records`} ${which} more than ${days} days ago ${older === 1 ? 'is' : 'are'} hidden.`;
 }
