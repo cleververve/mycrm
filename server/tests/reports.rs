@@ -1019,7 +1019,12 @@ async fn a_deal_has_the_currency_of_its_prices(db: PgPool) {
     assert_eq!(currency().await, "EUR", "the price book of the deal is not the one it is sold by");
     set(&second.0, "UAH").await;
     assert_eq!(currency().await, "UAH");
-    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "is_primary": false }))).await;
+    let quote = format!("records/quote/{quote}");
+    assert!(u.call_in("UTC", "root", "DELETE", &quote, None).await.0.is_success());
+    assert_eq!(currency().await, "PLN");
+    assert!(u.call_in("UTC", "root", "POST", &format!("{quote}/undelete"), None).await.0.is_success());
+    assert_eq!(currency().await, "UAH");
+    u.ok("root", "PATCH", &quote, Some(json!({ "is_primary": false }))).await;
     assert_eq!(currency().await, "PLN");
     // Цена продукта бывает и не из прайс-листа сделки: сумма — в её валюте. Вторую валюту рядом не положить.
     let products = async |entry: &str| u.call_in("UTC", "root", "POST", "records/opportunity_product", Some(json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": 5 }))).await;
@@ -1030,8 +1035,21 @@ async fn a_deal_has_the_currency_of_its_prices(db: PgPool) {
     let third = price_of_one(&u).await;
     u.ok("root", "PATCH", &path, Some(json!({ "pricebook_id": third.0 }))).await;
     assert_eq!(currency().await, "UAH", "the products are still in hryvnias");
-    let change = u.refused("root", "PATCH", &format!("records/pricebook/{}", second.0), Some(json!({ "currency": "EUR" }))).await;
-    assert_eq!(change.1, "currency");
+    // Неверную валюту прайс-листа исправляют и под продуктами: числа сделок остаются.
+    set(&second.0, "EUR").await;
+    assert_eq!((currency().await, u.ok("root", "GET", &path, None).await["amount"].clone()), (json!("EUR"), json!(5.0)));
+    let fourth = price_of_one(&u).await;
+    set(&fourth.0, "EUR").await;
+    let (status, other) = products(&fourth.1).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let change = u.refused("root", "PATCH", &format!("records/pricebook/{}", second.0), Some(json!({ "currency": "UAH" }))).await;
+    assert_eq!(change.1, "currency", "the other product is still in euros");
+    // И пока сделка в корзине: вернётся она вместе с продуктами.
+    assert!(u.call_in("UTC", "root", "DELETE", &path, None).await.0.is_success());
+    u.refused("root", "PATCH", &format!("records/pricebook/{}", second.0), Some(json!({ "currency": "UAH" }))).await;
+    assert!(u.call_in("UTC", "root", "POST", &format!("{path}/undelete"), None).await.0.is_success());
+    assert!(u.call_in("UTC", "root", "DELETE", &format!("records/opportunity_product/{}", other["id"].as_str().unwrap()), None).await.0.is_success());
+    set(&second.0, "UAH").await;
     // Из корзины сделка возвращается со своими продуктами и их валютой.
     assert!(u.call_in("UTC", "root", "DELETE", &path, None).await.0.is_success());
     assert!(u.call_in("UTC", "root", "POST", &format!("{path}/undelete"), None).await.0.is_success());

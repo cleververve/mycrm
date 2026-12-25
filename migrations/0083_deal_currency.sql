@@ -39,6 +39,8 @@ LANGUAGE plpgsql
 SET crm.system_update = 'on'
 AS $$
 BEGIN
+    -- Без основной квоты валюта берётся у прайс-листа сделки, а его валюту прямо сейчас могут менять.
+    PERFORM 1 FROM crm.pricebook WHERE id = (SELECT pricebook_id FROM crm.opportunity WHERE id = NEW.opportunity_id) FOR KEY SHARE;
     UPDATE crm.opportunity o SET currency = crm.deal_currency(o.id, o.pricebook_id)
      WHERE o.id = NEW.opportunity_id AND NOT o.is_deleted AND o.currency IS DISTINCT FROM crm.deal_currency(o.id, o.pricebook_id);
     RETURN NULL;
@@ -49,28 +51,26 @@ CREATE TRIGGER deal_currency_changed AFTER UPDATE ON crm.quote FOR EACH ROW
     WHEN ((NEW.is_primary OR OLD.is_primary) AND ROW(NEW.is_primary, NEW.is_deleted, NEW.currency) IS DISTINCT FROM ROW(OLD.is_primary, OLD.is_deleted, OLD.currency))
     EXECUTE FUNCTION crm.tg_quote_deal_currency();
 
--- Продукты сделки, введённые вручную: валюта у них одна, иначе сумма сделки складывала бы разные деньги.
+-- Продукты сделки, введённые вручную: валюта у них одна, иначе сумма сделки складывала бы разные деньги. Отказ — только тому, что
+-- добавляет валюту, которой у прочих продуктов нет: смешанную раньше сделку приводят в порядок по одному продукту.
 CREATE FUNCTION crm.tg_deal_products_currency() RETURNS trigger
 LANGUAGE plpgsql
 SET crm.system_update = 'on'
 AS $$
 DECLARE
-    v_deals text[];
-    v_added text[];
-    v_mixed text[];
+    v_deals  text[];
+    -- Появились в сделке: новые, с другой ценой, из корзины.
+    v_added  text[];
+    v_priced text[];
+    v_mix    record;
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        SELECT array_agg(DISTINCT opportunity_id::text) INTO v_deals FROM new_rows;
-        v_added := v_deals;
-    ELSIF TG_OP = 'DELETE' THEN
-        SELECT array_agg(DISTINCT opportunity_id::text) INTO v_deals FROM old_rows;
+        SELECT array_agg(DISTINCT opportunity_id::text), array_agg(id::text) INTO v_deals, v_added FROM new_rows;
+        v_priced := v_added;
     ELSE
-        -- Возврат всех продуктов вместе со сделкой ничего к ней не добавляет.
-        SELECT array_agg(DISTINCT n.opportunity_id::text),
-               array_agg(DISTINCT n.opportunity_id::text) FILTER (WHERE n.pricebook_entry_id <> o.pricebook_entry_id
-                   OR EXISTS (SELECT 1 FROM crm.opportunity_product p WHERE p.opportunity_id = n.opportunity_id AND NOT p.is_deleted
-                                 AND p.id NOT IN (SELECT id FROM new_rows)))
-          INTO v_deals, v_added
+        SELECT array_agg(DISTINCT n.opportunity_id::text), array_agg(n.id::text) FILTER (WHERE NOT n.is_deleted),
+               array_agg(n.id::text) FILTER (WHERE NOT n.is_deleted AND n.pricebook_entry_id <> o.pricebook_entry_id)
+          INTO v_deals, v_added, v_priced
           FROM new_rows n JOIN old_rows o USING (id)
          WHERE n.pricebook_entry_id <> o.pricebook_entry_id OR n.is_deleted <> o.is_deleted;
     END IF;
@@ -79,20 +79,30 @@ BEGIN
     END IF;
     -- По одному на сделку: иначе два первых продукта в разных валютах не увидели бы друг друга.
     PERFORM 1 FROM crm.opportunity WHERE id = ANY (v_deals) ORDER BY id FOR NO KEY UPDATE;
-    -- Валюту прайс-листа прямо сейчас могут менять.
+    -- Валюту прайс-листа прямо сейчас могут менять — и того, что выбран у сделки.
     PERFORM 1 FROM crm.pricebook
-      WHERE id IN (SELECT e.pricebook_id FROM crm.opportunity_product p JOIN crm.pricebook_entry e ON e.id = p.pricebook_entry_id
+      WHERE id IN (SELECT pricebook_id FROM crm.opportunity WHERE id = ANY (v_deals)
+                   UNION ALL SELECT e.pricebook_id FROM crm.opportunity_product p JOIN crm.pricebook_entry e ON e.id = p.pricebook_entry_id
                     WHERE p.opportunity_id = ANY (v_deals) AND NOT p.is_deleted)
       ORDER BY id FOR KEY SHARE;
     -- Продукты основной квоты — из одного прайс-листа.
     IF v_added IS NOT NULL AND coalesce(current_setting('crm.quote_sync', true), '') <> 'on' THEN
-        SELECT array_agg(DISTINCT b.currency ORDER BY b.currency) INTO v_mixed
-          FROM crm.opportunity_product p JOIN crm.pricebook_entry e ON e.id = p.pricebook_entry_id JOIN crm.pricebook b ON b.id = e.pricebook_id
-         WHERE p.opportunity_id = ANY (v_added) AND NOT p.is_deleted
-         GROUP BY p.opportunity_id HAVING count(DISTINCT b.currency) > 1 LIMIT 1;
-        IF v_mixed IS NOT NULL THEN
-            RAISE EXCEPTION 'the products of one opportunity must be priced in one currency, not in % at once', array_to_string(v_mixed, ' and ')
-                USING COLUMN = 'pricebook_entry_id', HINT = 'validation_failed';
+        WITH live AS (
+            SELECT p.opportunity_id AS deal, b.currency, p.id = ANY (v_added) AS is_added, p.id = ANY (coalesce(v_priced, '{}')) AS is_priced
+              FROM crm.opportunity_product p JOIN crm.pricebook_entry e ON e.id = p.pricebook_entry_id JOIN crm.pricebook b ON b.id = e.pricebook_id
+             WHERE p.opportunity_id = ANY (v_deals) AND NOT p.is_deleted
+        ), deals AS (
+            SELECT deal, array_agg(DISTINCT currency) FILTER (WHERE is_added) AS added, array_agg(DISTINCT currency) FILTER (WHERE NOT is_added) AS kept,
+                   bool_or(is_priced) AS is_priced
+              FROM live GROUP BY deal
+        )
+        -- Прочих нет: все новые сразу — в одной валюте. Вернулись вместе со сделкой — какими были.
+        SELECT array_to_string(added, ', ') AS added, array_to_string(kept, ', ') AS kept INTO v_mix
+          FROM deals
+         WHERE CASE WHEN kept IS NULL THEN is_priced AND cardinality(added) > 1 ELSE NOT added <@ kept END LIMIT 1;
+        IF v_mix.added IS NOT NULL THEN
+            RAISE EXCEPTION 'the products of one opportunity must be priced in one currency: this is %, %', v_mix.added,
+                coalesce('and the others are ' || v_mix.kept, 'all at once') USING COLUMN = 'pricebook_entry_id', HINT = 'validation_failed';
         END IF;
     END IF;
     UPDATE crm.opportunity o SET currency = crm.deal_currency(o.id, o.pricebook_id)
@@ -100,24 +110,34 @@ BEGIN
     RETURN NULL;
 END;
 $$;
+-- Совсем удаляют только из корзины: на валюту это уже не влияет.
 CREATE TRIGGER products_currency_ins AFTER INSERT ON crm.opportunity_product
     REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION crm.tg_deal_products_currency();
 CREATE TRIGGER products_currency_upd AFTER UPDATE ON crm.opportunity_product
     REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION crm.tg_deal_products_currency();
-CREATE TRIGGER products_currency_del AFTER DELETE ON crm.opportunity_product
-    REFERENCING OLD TABLE AS old_rows FOR EACH STATEMENT EXECUTE FUNCTION crm.tg_deal_products_currency();
 
--- Как с квотами (0041): по проданному валюту прайс-листа не меняют — 100 USD молча стали бы 100 EUR.
+-- Валюту прайс-листа меняют, пока по нему нет квот с ценами (0041): так исправляют неверно указанную. Числа сделок остаются,
+-- меняется их валюта. Смешать её с валютой других продуктов сделки нельзя.
 CREATE FUNCTION crm.tg_pricebook_deal_currency() RETURNS trigger
 LANGUAGE plpgsql
 SET crm.system_update = 'on'
 AS $$
+DECLARE
+    v_deals text[];
 BEGIN
-    IF EXISTS (SELECT 1 FROM crm.opportunity_product p JOIN crm.pricebook_entry e ON e.id = p.pricebook_entry_id WHERE e.pricebook_id = NEW.id) THEN
-        RAISE EXCEPTION 'the currency cannot be changed: there are opportunities with prices of this price book' USING COLUMN = 'currency';
+    SELECT array_agg(DISTINCT p.opportunity_id::text) INTO v_deals
+      FROM crm.opportunity_product p JOIN crm.pricebook_entry e ON e.id = p.pricebook_entry_id
+     -- И у сделок в корзине: вернувшись со своими продуктами, такая сделка оказалась бы в двух валютах.
+     WHERE e.pricebook_id = NEW.id
+       AND (NOT p.is_deleted OR EXISTS (SELECT 1 FROM crm.cascade_delete x WHERE x.record_id = p.id AND x.master_id = p.opportunity_id));
+    IF EXISTS (SELECT 1 FROM crm.opportunity_product p JOIN crm.pricebook_entry e ON e.id = p.pricebook_entry_id JOIN crm.pricebook b ON b.id = e.pricebook_id
+                WHERE p.opportunity_id = ANY (v_deals) AND b.id <> NEW.id AND b.currency <> NEW.currency
+                  AND (NOT p.is_deleted OR EXISTS (SELECT 1 FROM crm.cascade_delete x WHERE x.record_id = p.id AND x.master_id = p.opportunity_id))) THEN
+        RAISE EXCEPTION 'the currency cannot be changed: some opportunities, here or in the recycle bin, also have products of other price books in another currency'
+            USING COLUMN = 'currency';
     END IF;
     UPDATE crm.opportunity o SET currency = crm.deal_currency(o.id, o.pricebook_id)
-     WHERE o.pricebook_id = NEW.id AND NOT o.is_deleted AND o.currency IS DISTINCT FROM crm.deal_currency(o.id, o.pricebook_id);
+     WHERE (o.pricebook_id = NEW.id OR o.id = ANY (v_deals)) AND NOT o.is_deleted AND o.currency IS DISTINCT FROM crm.deal_currency(o.id, o.pricebook_id);
     RETURN NULL;
 END;
 $$;

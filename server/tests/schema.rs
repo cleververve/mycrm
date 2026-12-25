@@ -579,14 +579,35 @@ async fn migration_0083_gives_deals_their_currency(db: PgPool) {
               INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) VALUES (v_deal, v_entry, 7);
               INSERT INTO crm.opportunity (name, close_date, stage, owner_id, pricebook_id) VALUES ('quote', '2027-01-01', 'Prospecting', v_user, v_usd) RETURNING id INTO v_deal;
               INSERT INTO crm.quote (opportunity_id, pricebook_id, is_primary) VALUES (v_deal, v_eur, true);
-              UPDATE crm.opportunity SET is_deleted = true WHERE name = 'bin'; END $$").await;
+              UPDATE crm.opportunity SET is_deleted = true WHERE name = 'bin';
+              INSERT INTO crm.opportunity (name, close_date, stage, owner_id) VALUES ('mixed', '2027-01-01', 'Prospecting', v_user) RETURNING id INTO v_deal;
+              INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) VALUES (v_deal, v_entry, 2), (v_deal, v_entry, 3);
+              INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price) VALUES (v_usd, v_product, 1) RETURNING id INTO v_entry;
+              INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) VALUES (v_deal, v_entry, 4), (v_deal, v_entry, 5); END $$").await;
     let stamps = "SELECT string_agg(name || last_modified_date::text, ',' ORDER BY name) FROM crm.opportunity";
     let before: String = sqlx::query_scalar(stamps).fetch_one(&db).await.unwrap();
     migrate(&db, 83..=83).await;
     assert_eq!(sqlx::query_scalar::<_, String>(stamps).fetch_one(&db).await.unwrap(), before);
     let deals: Vec<(String, Option<String>)> = sqlx::query_as("SELECT name, currency FROM crm.opportunity ORDER BY name").fetch_all(&db).await.unwrap();
     let deals: Vec<String> = deals.iter().map(|(name, currency)| format!("{name} {}", currency.as_deref().unwrap_or("-"))).collect();
-    assert_eq!(deals, ["bin -", "book USD", "nothing -", "product EUR", "quote EUR"]);
+    assert_eq!(deals, ["bin -", "book USD", "mixed EUR", "nothing -", "product EUR", "quote EUR"]);
+
+    // Валюты смешали раньше: сделку приводят в порядок по одному продукту, третью валюту не добавить.
+    let mixed = "opportunity_id = (SELECT id FROM crm.opportunity WHERE name = 'mixed')";
+    let one = |text: &str| format!("DO $$ BEGIN PERFORM set_config('crm.user_id', crm.system_user_id(), true); {text} END $$");
+    let apply = async |text: &str| drop(sqlx::raw_sql(sqlx::AssertSqlSafe(one(text))).execute(&db).await.unwrap());
+    apply(&format!("UPDATE crm.opportunity_product SET is_deleted = true WHERE {mixed} AND quantity = 4;")).await;
+    apply(&format!("UPDATE crm.opportunity_product SET pricebook_entry_id = (SELECT pricebook_entry_id FROM crm.opportunity_product WHERE {mixed} AND quantity = 5) WHERE {mixed} AND quantity = 3;")).await;
+    let pounds = one(&format!("INSERT INTO crm.pricebook (name, currency) VALUES ('Pounds', 'GBP');
+        INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price) SELECT b.id, p.id, 1 FROM crm.pricebook b, crm.product p WHERE b.name = 'Pounds';
+        UPDATE crm.opportunity_product SET pricebook_entry_id = (SELECT e.id FROM crm.pricebook_entry e JOIN crm.pricebook b ON b.id = e.pricebook_id WHERE b.name = 'Pounds') WHERE {mixed} AND quantity = 3;"));
+    let refusal = sqlx::raw_sql(sqlx::AssertSqlSafe(pounds)).execute(&db).await.unwrap_err().to_string();
+    assert!(refusal.contains("this is GBP, and the others are"), "{refusal}");
+    apply("UPDATE crm.opportunity SET is_deleted = true WHERE name = 'mixed';").await;
+    apply("UPDATE crm.opportunity SET is_deleted = false WHERE name = 'mixed';").await;
+    apply(&format!("UPDATE crm.opportunity_product SET is_deleted = true WHERE {mixed} AND quantity = 2;")).await;
+    let currency: Option<String> = sqlx::query_scalar("SELECT currency FROM crm.opportunity WHERE name = 'mixed'").fetch_one(&db).await.unwrap();
+    assert_eq!(currency.as_deref(), Some("USD"));
 }
 
 /// Своё поле «currency» у сделки: обновление останавливается сразу и говорит, что делать.

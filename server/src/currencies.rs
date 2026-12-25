@@ -201,7 +201,7 @@ impl RateRow {
             (None, Some(rate)) => (rate, true, "inverse_rate"),
             _ => return Err(invalid("give either \"rate\" or \"inverse_rate\"", "rate")),
         };
-        // Пределы колонки: с обратной стороны не меньше четырёх значащих цифр.
+        // Пределы колонки: с обратной стороны не меньше десяти значащих цифр.
         let (least, most) = (Decimal::new(1, 10), Decimal::from(10_000_000_000_i64));
         match text.trim().parse::<Decimal>() {
             Ok(rate) if (least..=most).contains(&rate) => Ok((rate, inverse)),
