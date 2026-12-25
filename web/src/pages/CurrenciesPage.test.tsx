@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { ApiError } from '../api';
@@ -23,14 +23,19 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-const show = () => render(<MemoryRouter><CurrenciesPage /></MemoryRouter>);
+const show = () => {
+  const router = createMemoryRouter([{ path: '/currencies', element: <CurrenciesPage /> }, { path: '*', element: <p>Elsewhere</p> }], { initialEntries: ['/currencies'] });
+  render(<RouterProvider router={router} />);
+  return router;
+};
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
 const field = (label: string) => screen.getByLabelText<HTMLInputElement>(label);
 const type = (label: string, value: string) => fireEvent.change(field(label), { target: { value } });
 const open = async () => {
-  show();
+  const router = show();
   fireEvent.click(await screen.findByRole('button', { name: 'Rates of UAH' }));
   await screen.findByText('46.5 UAH');
+  return router;
 };
 
 it('shows the rates of today and offers no rates of the company currency', async () => {
@@ -65,6 +70,19 @@ it('keeps a wrong rate on the screen and says why', async () => {
   click('Save rate');
   expect(await screen.findByText(/is inactive/)).toBeTruthy();
   expect(field('UAH for 1 USD').value).toBe('41.5');
+});
+
+it('does not lose a typed rate', async () => {
+  const router = await open();
+  type('UAH for 1 USD', '41.5');
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Rates of EUR' }).disabled).toBe(true);
+  void router.navigate('/elsewhere');
+  await screen.findByText(/The rate is not saved/);
+  click('Keep editing');
+  expect(field('UAH for 1 USD').value).toBe('41.5');
+  type('UAH for 1 USD', '');
+  click('Rates of EUR');
+  expect(await screen.findByRole('heading', { name: 'Rates of EUR' })).toBeTruthy();
 });
 
 it('asks before it deletes a rate', async () => {

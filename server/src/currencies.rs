@@ -6,7 +6,7 @@ use axum::extract::{Query, State};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
@@ -20,11 +20,12 @@ fn invalid(message: impl Into<String>, field: &str) -> ApiError {
     ApiError::bad_request("validation_failed", message).with_field(field)
 }
 
-/// `GET /api/currencies` — `{"company", "currencies": [{"code", "label", "active", "rate", "inverse_rate", "date"}]}`: список валют и
-/// курс каждой на сегодня; нет курса — `null`.
+/// `GET /api/currencies` — `{"company", "currencies": [{"code", "label", "active", "rate", "inverse_rate", "date"}], "own"}`:
+/// список валют и курс каждой на сегодня (нет курса — `null`), своя валюта вошедшего.
 pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let answer = currencies(&mut tx).await?;
+    let mut answer = currencies(&mut tx).await?;
+    answer["own"] = sqlx::query_scalar::<_, Option<String>>("SELECT currency FROM crm.app_user WHERE id = $1").bind(&user.id).fetch_one(&mut *tx).await?.into();
     tx.commit().await?;
     Ok(Json(answer))
 }
@@ -47,8 +48,9 @@ async fn currencies(conn: &mut PgConnection) -> Result<Value, ApiError> {
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_one(conn).await?)
 }
 
-/// Валюта, которую можно выбрать. Строка списка держится до конца транзакции: тем временем её не уберут.
-async fn check_active(conn: &mut PgConnection, currency: &str) -> Result<(), ApiError> {
+/// Валюта из списка, пусть и неактивная: в ней ещё смотрят прежнее, и курсы ей нужны. Ответ — действует ли она. Строка списка
+/// держится до конца транзакции: тем временем её не уберут.
+pub(crate) async fn check_known(conn: &mut PgConnection, currency: &str) -> Result<bool, ApiError> {
     let active: Option<bool> = sqlx::query_scalar(
         "SELECT is_active FROM crm.picklist_value
           WHERE object_rel = 'crm.pricebook'::regclass AND column_name = 'currency' AND value = $1 FOR SHARE",
@@ -56,22 +58,15 @@ async fn check_active(conn: &mut PgConnection, currency: &str) -> Result<(), Api
     .bind(currency)
     .fetch_optional(conn)
     .await?;
-    match active {
-        Some(true) => Ok(()),
-        Some(false) => Err(invalid(format!("the currency \"{currency}\" is inactive"), "currency")),
-        None => Err(invalid(format!("there is no currency \"{currency}\" on the list of currencies"), "currency")),
-    }
+    active.ok_or_else(|| invalid(format!("there is no currency \"{currency}\" on the list of currencies"), "currency"))
 }
 
-/// Валюта из списка, пусть и неактивная: в ней ещё смотрят прежнее.
-pub(crate) async fn check_known(conn: &mut PgConnection, currency: &str) -> Result<(), ApiError> {
-    let known: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM crm.picklist_value WHERE object_rel = 'crm.pricebook'::regclass AND column_name = 'currency' AND value = $1)",
-    )
-    .bind(currency)
-    .fetch_one(conn)
-    .await?;
-    if known { Ok(()) } else { Err(invalid(format!("there is no currency \"{currency}\" on the list of currencies"), "currency")) }
+/// Валюта, которую можно выбрать.
+async fn check_active(conn: &mut PgConnection, currency: &str) -> Result<(), ApiError> {
+    if check_known(conn, currency).await? {
+        return Ok(());
+    }
+    Err(invalid(format!("the currency \"{currency}\" is inactive"), "currency"))
 }
 
 #[derive(Deserialize)]
@@ -236,14 +231,22 @@ pub async fn change_rates(State(state): State<AppState>, user: CurrentUser, ApiJ
         sqlx::query_scalar("SELECT company_currency FROM crm.currency_settings FOR UPDATE").fetch_one(&mut *tx).await?;
     let mut results = Vec::with_capacity(body.rates.len());
     for row in &body.rates {
+        // Своя точка сохранения: после отказа базы прочие строки остались бы в оборванной транзакции.
+        let mut own = tx.begin().await?;
         let result = match body.action {
-            RateAction::Set => set_rate(&mut tx, &company, row).await,
-            RateAction::Delete => delete_rate(&mut tx, row).await,
+            RateAction::Set => set_rate(&mut own, &company, row).await,
+            RateAction::Delete => delete_rate(&mut own, row).await,
         };
         results.push(match result {
-            Ok(done) => json!({ "result": done }),
+            Ok(done) => {
+                own.commit().await?;
+                json!({ "result": done })
+            }
             Err(error) if error.status.is_server_error() => return Err(error),
-            Err(error) => json!({ "error": error.body() }),
+            Err(error) => {
+                own.rollback().await?;
+                json!({ "error": error.body() })
+            }
         });
     }
     tx.commit().await?;
@@ -256,10 +259,10 @@ async fn set_rate(conn: &mut PgConnection, company: &str, row: &RateRow) -> Resu
     if row.currency == company {
         return Err(invalid(format!("{company} is the company currency: its rate is always 1"), "currency"));
     }
-    check_active(conn, &row.currency).await?;
+    check_known(conn, &row.currency).await?;
     let changed = sqlx::query(
         "INSERT INTO crm.exchange_rate AS r (currency, valid_from, rate, last_modified_by_id)
-         SELECT $1, $2::date, round(CASE WHEN $4 THEN 1 / $3::numeric ELSE $3::numeric END, 14), crm.current_user_id()
+         SELECT $1, $2::date, round(CASE WHEN $4 THEN 1 / $3::numeric ELSE $3::numeric END, 20), crm.current_user_id()
          ON CONFLICT (currency, valid_from) DO UPDATE
             SET rate = excluded.rate, last_modified_by_id = excluded.last_modified_by_id, last_modified_date = now()
           WHERE r.rate <> excluded.rate",

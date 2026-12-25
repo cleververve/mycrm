@@ -9,7 +9,7 @@ import { ForecastPage } from './ForecastPage';
 import { SalesPlansPage } from './SalesPlansPage';
 
 const mocks = vi.hoisted(() => ({ forecast: vi.fn(), salesPlans: vi.fn(), changeSalesPlans: vi.fn() }));
-const user = vi.hoisted(() => ({ is_admin: true, currency: null as string | null }));
+const user = vi.hoisted(() => ({ is_admin: true }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 vi.mock('../App', () => ({ useObjects: () => ({ objects: [], me: user, reload: () => {} }) }));
 
@@ -32,6 +32,7 @@ const FORECAST: Forecast = {
   ],
   currency: 'USD',
   company_currency: 'USD',
+  own_currency: null,
   left_out: [],
   plans_without_rate: [],
 };
@@ -64,7 +65,6 @@ const type = (name: string, value: string) => fireEvent.change(input(name), { ta
 beforeEach(() => {
   installDomStubs();
   user.is_admin = true;
-  user.currency = null;
   mocks.forecast.mockResolvedValue(FORECAST);
   mocks.salesPlans.mockResolvedValue(PLANS);
 });
@@ -114,8 +114,7 @@ describe('the forecast', () => {
     expect(screen.queryByLabelText('In')).toBeNull();
     expect(screen.queryByText(/not included/)).toBeNull();
     cleanup();
-    user.currency = 'EUR';
-    mocks.forecast.mockResolvedValue({ ...FORECAST, currency: 'EUR', left_out: [{ currency: 'GBP', count: 2 }, { currency: 'PLN', count: 1 }], plans_without_rate: ['2027-01-01'] });
+    mocks.forecast.mockResolvedValue({ ...FORECAST, currency: 'EUR', own_currency: 'EUR', left_out: [{ currency: 'GBP', count: 2 }, { currency: 'PLN', count: 1 }], plans_without_rate: ['2027-01-01'] });
     const router = open('/forecast');
     await screen.findByText(/2 deals are not included: there is no exchange rate of GBP/);
     expect(screen.getByText(/1 deal is not included.*PLN/)).toBeTruthy();
@@ -130,7 +129,12 @@ describe('the forecast', () => {
   it('says when there is nothing to forecast and when it failed', async () => {
     mocks.forecast.mockResolvedValueOnce({ ...FORECAST, people: [], stages: [] });
     open('/forecast');
-    await screen.findByText(/Nothing to forecast/);
+    await screen.findByText(/there are no deals/);
+    cleanup();
+    mocks.forecast.mockResolvedValueOnce({ ...FORECAST, people: [], stages: [], left_out: [{ currency: 'GBP', count: 1 }] });
+    open('/forecast');
+    await screen.findByText(/Nothing else to forecast/);
+    expect(screen.queryByText(/there are no deals/)).toBeNull();
     cleanup();
     mocks.forecast.mockRejectedValueOnce(new ApiError(403, 'forbidden', 'the forecast needs the field "amount"', null));
     user.is_admin = false;

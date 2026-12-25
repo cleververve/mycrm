@@ -1013,7 +1013,7 @@ async fn a_deal_has_the_currency_of_its_prices(db: PgPool) {
     assert_eq!(currency().await, "USD");
     set(&first.0, "GBP").await;
     assert_eq!(currency().await, "GBP");
-    let quote = u.create("root", "quote", json!({ "name": "Q", "opportunity_id": deal, "pricebook_id": second.0, "is_primary": true })).await;
+    let quote = u.create("root", "quote", json!({ "opportunity_id": deal, "pricebook_id": second.0, "is_primary": true })).await;
     assert_eq!(currency().await, "EUR");
     set(&first.0, "PLN").await;
     assert_eq!(currency().await, "EUR", "the price book of the deal is not the one it is sold by");
@@ -1021,6 +1021,24 @@ async fn a_deal_has_the_currency_of_its_prices(db: PgPool) {
     assert_eq!(currency().await, "UAH");
     u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "is_primary": false }))).await;
     assert_eq!(currency().await, "PLN");
+    // Цена продукта бывает и не из прайс-листа сделки: сумма — в её валюте. Вторую валюту рядом не положить.
+    let products = async |entry: &str| u.call_in("UTC", "root", "POST", "records/opportunity_product", Some(json!({ "opportunity_id": deal, "pricebook_entry_id": entry, "quantity": 5 }))).await;
+    let (status, product) = products(&second.1).await;
+    assert_eq!((status, currency().await), (StatusCode::CREATED, json!("UAH")));
+    let (status, refusal) = products(&first.1).await;
+    assert_eq!((status, &refusal["error"]["field"]), (StatusCode::BAD_REQUEST, &json!("pricebook_entry_id")), "{refusal}");
+    let third = price_of_one(&u).await;
+    u.ok("root", "PATCH", &path, Some(json!({ "pricebook_id": third.0 }))).await;
+    assert_eq!(currency().await, "UAH", "the products are still in hryvnias");
+    let change = u.refused("root", "PATCH", &format!("records/pricebook/{}", second.0), Some(json!({ "currency": "EUR" }))).await;
+    assert_eq!(change.1, "currency");
+    // Из корзины сделка возвращается со своими продуктами и их валютой.
+    assert!(u.call_in("UTC", "root", "DELETE", &path, None).await.0.is_success());
+    assert!(u.call_in("UTC", "root", "POST", &format!("{path}/undelete"), None).await.0.is_success());
+    assert_eq!(currency().await, "UAH");
+    let product = format!("records/opportunity_product/{}", product["id"].as_str().unwrap());
+    assert!(u.call_in("UTC", "root", "DELETE", &product, None).await.0.is_success());
+    assert_eq!(currency().await, "USD", "no products: the price book of the deal");
     let (status, _) = u.call_in("UTC", "root", "PATCH", &path, Some(json!({ "currency": "USD" }))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }

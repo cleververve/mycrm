@@ -213,7 +213,7 @@ async fn sign_in_and_out(db: PgPool) {
     assert_eq!(
         body,
         json!({ "id": id, "name": "Dana", "username": "Dana", "is_admin": false, "system_user_id": system,
-            "manages_pricing": false })
+            "manages_pricing": false, "currency": null, "company_currency": "USD" })
     );
     let set_cookie = headers[SET_COOKIE].to_str().unwrap();
     for attribute in ["Path=/", "HttpOnly", "SameSite=Strict", "Secure", "Max-Age=2592000"] {
@@ -4103,7 +4103,7 @@ async fn search_and_names(db: PgPool) {
     assert_eq!(
         me,
         json!({ "id": user, "name": "System", "username": "system", "is_admin": true, "system_user_id": user,
-            "manages_pricing": true })
+            "manages_pricing": true, "currency": null, "company_currency": "USD" })
     );
 
     let (status, body) = call(&app, "POST", "/api/names", Some(json!({ "ids": [] }))).await;
@@ -16776,7 +16776,7 @@ async fn exchange_rates_are_kept_by_date(db: PgPool) {
     let today: Vec<String> = listed["currencies"].as_array().unwrap().iter()
         .map(|c| format!("{} {} {} {}", c["code"], c["rate"], c["inverse_rate"], c["date"]).replace('"', "")).collect();
     assert_eq!(listed["company"], "USD");
-    assert_eq!(today[..4], ["USD null null null", "EUR 1.2 0.8333333333 2026-02-01", "GBP null null null", "UAH 0.02150537634409 46.5 2026-01-01"]);
+    assert_eq!(today[..4], ["USD null null null", "EUR 1.2 0.8333333333 2026-02-01", "GBP null null null", "UAH 0.02150537634408602151 46.5 2026-01-01"]);
     // Постранично, новые сверху.
     let first = u.ok("dana", "GET", &format!("{rates}?limit=3"), None).await;
     let next = first["next"].as_str().unwrap().replace('|', "%7C");
@@ -16830,6 +16830,15 @@ async fn everyone_has_a_currency(db: PgPool) {
         assert!(text.contains(why), "{text}");
     }
     u.ok("root", "PUT", books, list("PLN", "EUR")).await;
+    // В неактивной ещё считают прежнее: курс ей нужен, а выбрать её нельзя.
+    let more = json!([{ "currency": "EUR", "date": "2026-02-01", "inverse_rate": "89500" }, { "currency": "EUR\u{0}", "date": "2026-02-01", "rate": "1" },
+                      { "currency": "GBP", "date": "2026-02-01", "rate": "1.3" }]);
+    let results = u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": more }))).await["results"].clone();
+    assert_eq!((&results[0], &results[2], results[1]["error"].is_object()), (&json!({ "result": "set" }), &json!({ "result": "set" }), true));
+    let kept = u.ok("dana", "GET", "exchange-rates", None).await["rates"].clone();
+    assert_eq!((kept.as_array().unwrap().len(), &kept[0]["inverse_rate"]), (3, &json!("89500")), "a refusal of the database does not undo the others");
+    assert_eq!(u.refused("dana", "PUT", "me/currency", Some(json!({ "currency": "EUR" })), "validation_failed").await, "currency");
+    assert_eq!(u.ok("dana", "GET", "currencies", None).await["own"], "GBP");
     assert_eq!(u.refused("root", "PUT", "objects/app_user/fields/currency/picklist-values", list("", ""), "validation_failed").await, "currency");
     // Новый пользователь — в валюте компании: значения по умолчанию у него нет.
     let described = u.ok("root", "GET", "objects/app_user", None).await;
@@ -24831,7 +24840,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
     // Сервер и клиент знают одни и те же страницы.
     let client = include_str!("../../web/src/lib/apps.ts");
     let pages: Vec<String> = client.split("{ name: '").skip(1).map(|p| format!("/{}", p.split('\'').next().unwrap())).collect();
-    assert_eq!(pages.len(), 12);
+    assert_eq!(pages.len(), 13);
     let names: Vec<&str> = pages.iter().map(String::as_str).collect();
     u.ok("root", "POST", "apps", Some(json!({ "label": "Pages", "audience": "everyone", "tabs": tabs(&names) }))).await;
 }

@@ -1,5 +1,18 @@
 -- MC-61. Валюта компании, валюта пользователя и курсы на дату (docs/currencies.md).
 
+-- Своё поле с этим именем уже завели: сказать об этом сразу, а не посреди обновления (0083 добавляет поле и сделке).
+DO $$
+DECLARE
+    v_object text;
+BEGIN
+    SELECT string_agg(o.label, ' and ' ORDER BY o.label) INTO v_object
+      FROM crm.field f JOIN crm.object_type o ON o.rel = f.object_rel
+     WHERE f.object_rel IN ('crm.app_user'::regclass, 'crm.opportunity'::regclass) AND f.column_name = 'currency';
+    IF v_object IS NOT NULL THEN
+        RAISE EXCEPTION 'this version adds its own field "currency" to User and Opportunity, and % already has a custom one: start the previous version, move the values to a field with another name, delete the field "currency", then update again', v_object;
+    END IF;
+END $$;
+
 -- ---------------------------------------------------------------------------
 -- Валюта компании и курсы
 -- ---------------------------------------------------------------------------
@@ -10,9 +23,11 @@ CREATE TABLE crm.currency_settings (
     company_currency text NOT NULL
 );
 COMMENT ON TABLE crm.currency_settings IS 'Валюта компании; строка одна.';
--- Валюта, в которой прайс-листов больше; их нет — та, что стоит по умолчанию.
+-- Действующая валюта, в которой прайс-листов больше; их нет — та, что стоит по умолчанию.
 INSERT INTO crm.currency_settings (company_currency)
-SELECT coalesce((SELECT currency FROM crm.pricebook WHERE NOT is_deleted GROUP BY currency ORDER BY count(*) DESC, currency LIMIT 1),
+SELECT coalesce((SELECT currency FROM crm.pricebook WHERE NOT is_deleted AND currency IN (
+                    SELECT value FROM crm.picklist_value WHERE object_rel = 'crm.pricebook'::regclass AND column_name = 'currency' AND is_active)
+                  GROUP BY currency ORDER BY count(*) DESC, currency LIMIT 1),
                 (SELECT value FROM crm.picklist_value WHERE object_rel = 'crm.pricebook'::regclass AND column_name = 'currency' AND is_active
                   ORDER BY is_default DESC, sort_order, value LIMIT 1), 'USD');
 
@@ -21,7 +36,7 @@ CREATE TABLE crm.exchange_rate (
     -- Действует с этого дня до следующего курса той же валюты.
     valid_from          date    NOT NULL,
     -- Сколько единиц валюты компании стоит одна единица этой.
-    rate                numeric(28, 14) NOT NULL CONSTRAINT exchange_rate_rate_check CHECK (rate > 0),
+    rate                numeric(38, 20) NOT NULL CONSTRAINT exchange_rate_rate_check CHECK (rate > 0),
     last_modified_by_id crm.record_id REFERENCES crm.app_user (id) ON DELETE SET NULL,
     last_modified_date  timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (currency, valid_from)

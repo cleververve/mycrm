@@ -36,12 +36,13 @@ BEGIN
     PERFORM pg_temp.expect_error(format('INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price) VALUES (%L, %L, 1)', v_book, v_product), 'pricebook_entry_product_key');
     PERFORM pg_temp.expect_error(format('INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price, selling_model) VALUES (%L, %L, 1, ''Evergreen'')', v_book, v_product), 'billing_period_check');
     INSERT INTO crm.opportunity (name, close_date, stage, pricebook_id) VALUES ('Deal', current_date, 'Prospecting', v_book) RETURNING id INTO v_deal;
-    INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) VALUES (v_deal, v_entry, 7) RETURNING id INTO v_manual;
 
     -- Валюта: пока строк нет, пустая квота получает новую.
     INSERT INTO crm.quote (opportunity_id) VALUES (v_deal) RETURNING id INTO v_a;
     UPDATE crm.pricebook SET currency = 'GBP' WHERE id = v_book;
     ASSERT (SELECT currency FROM crm.quote WHERE id = v_a) = 'GBP', 'an empty quote follows the currency';
+    INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) VALUES (v_deal, v_entry, 7) RETURNING id INTO v_manual;
+    PERFORM pg_temp.expect_error(format('UPDATE crm.pricebook SET currency = ''EUR'' WHERE id = %L', v_book), 'there are opportunities with prices');
     INSERT INTO crm.quote_line (quote_id, pricebook_entry_id, quantity, term, unit_price, total_price)
     VALUES (v_a, v_term, 1, 2, 1000, 2000) RETURNING id INTO v_line;
     PERFORM pg_temp.expect_error(format('UPDATE crm.pricebook SET currency = ''EUR'' WHERE id = %L', v_book), 'currency cannot be changed');

@@ -553,12 +553,50 @@ async fn migration_0079_makes_one_list_of_currencies(db: PgPool) {
 async fn migration_0082_takes_the_company_currency_from_price_books(db: PgPool) {
     migrate(&db, 1..=81).await;
     run(&db, "DO $$ BEGIN PERFORM set_config('crm.user_id', crm.system_user_id(), true);
-              INSERT INTO crm.pricebook (name, currency) VALUES ('A', 'UAH'), ('B', 'UAH'), ('C', 'EUR'); END $$").await;
+              INSERT INTO crm.pricebook (name, currency) VALUES ('A', 'UAH'), ('B', 'UAH'), ('C', 'EUR'), ('D', 'PLN'), ('E', 'PLN'), ('F', 'PLN');
+              UPDATE crm.picklist_value SET is_active = false WHERE object_rel = 'crm.pricebook'::regclass AND column_name = 'currency' AND value = 'PLN';
+              END $$").await;
     migrate(&db, 82..=82).await;
     let company: String = sqlx::query_scalar("SELECT company_currency FROM crm.currency_settings").fetch_one(&db).await.unwrap();
     assert_eq!(company, "UAH");
     let apps: Vec<String> = sqlx::query_scalar("SELECT label FROM crm.app WHERE tabs @> '[{\"type\": \"page\", \"name\": \"currencies\"}]'").fetch_all(&db).await.unwrap();
     assert_eq!(apps, ["Setup"]);
+}
+
+/// 0083 на заполненной базе: у каждой сделки — валюта её цен, время правки прежнее, сделка в корзине не тронута.
+#[sqlx::test(migrations = false)]
+async fn migration_0083_gives_deals_their_currency(db: PgPool) {
+    migrate(&db, 1..=82).await;
+    run(&db, "DO $$ DECLARE v_user text := crm.system_user_id(); v_usd text; v_eur text; v_product text; v_entry text; v_deal text; v_role text; BEGIN
+              PERFORM set_config('crm.user_id', v_user, true);
+              INSERT INTO crm.pricebook (name, currency) VALUES ('Dollars', 'USD') RETURNING id INTO v_usd;
+              INSERT INTO crm.pricebook (name, currency) VALUES ('Euros', 'EUR') RETURNING id INTO v_eur;
+              INSERT INTO crm.product (name) VALUES ('P') RETURNING id INTO v_product;
+              INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price) VALUES (v_eur, v_product, 1) RETURNING id INTO v_entry;
+              INSERT INTO crm.opportunity (name, close_date, stage, owner_id) VALUES ('nothing', '2027-01-01', 'Prospecting', v_user);
+              INSERT INTO crm.opportunity (name, close_date, stage, owner_id, pricebook_id) VALUES ('book', '2027-01-01', 'Prospecting', v_user, v_usd), ('bin', '2027-01-01', 'Prospecting', v_user, v_usd);
+              INSERT INTO crm.opportunity (name, close_date, stage, owner_id) VALUES ('product', '2027-01-01', 'Prospecting', v_user) RETURNING id INTO v_deal;
+              INSERT INTO crm.opportunity_product (opportunity_id, pricebook_entry_id, quantity) VALUES (v_deal, v_entry, 7);
+              INSERT INTO crm.opportunity (name, close_date, stage, owner_id, pricebook_id) VALUES ('quote', '2027-01-01', 'Prospecting', v_user, v_usd) RETURNING id INTO v_deal;
+              INSERT INTO crm.quote (opportunity_id, pricebook_id, is_primary) VALUES (v_deal, v_eur, true);
+              UPDATE crm.opportunity SET is_deleted = true WHERE name = 'bin'; END $$").await;
+    let stamps = "SELECT string_agg(name || last_modified_date::text, ',' ORDER BY name) FROM crm.opportunity";
+    let before: String = sqlx::query_scalar(stamps).fetch_one(&db).await.unwrap();
+    migrate(&db, 83..=83).await;
+    assert_eq!(sqlx::query_scalar::<_, String>(stamps).fetch_one(&db).await.unwrap(), before);
+    let deals: Vec<(String, Option<String>)> = sqlx::query_as("SELECT name, currency FROM crm.opportunity ORDER BY name").fetch_all(&db).await.unwrap();
+    let deals: Vec<String> = deals.iter().map(|(name, currency)| format!("{name} {}", currency.as_deref().unwrap_or("-"))).collect();
+    assert_eq!(deals, ["bin -", "book USD", "nothing -", "product EUR", "quote EUR"]);
+}
+
+/// Своё поле «currency» у сделки: обновление останавливается сразу и говорит, что делать.
+#[sqlx::test(migrations = false)]
+async fn migration_0082_names_a_custom_currency_field(db: PgPool) {
+    migrate(&db, 1..=81).await;
+    run(&db, "SELECT crm.add_field('crm.opportunity', 'currency', 'text', 'Currency', p_length => 3)").await;
+    let sql = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../migrations/0082_exchange_rates.sql")).unwrap();
+    let error = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&db).await.unwrap_err().to_string();
+    assert!(error.contains("Opportunity already has a custom one"), "{error}");
 }
 
 /// 0078 на базе с домашней страницей: она становится общей, вторая общая невозможна. Свои объекты остаются в меню.

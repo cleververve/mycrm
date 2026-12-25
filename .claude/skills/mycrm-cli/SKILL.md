@@ -99,13 +99,14 @@ mycrm api POST /api/price-rules/try --body @try.json          # {"id", "rule", "
 
 ```
 mycrm rate company                                   # к какой валюте записаны курсы
-mycrm rate list --csv > before.csv                   # снимок для отката: он же — файл для rate set
+mycrm rate list --csv > before.csv                   # снимок: он же — файл для rate set
 mycrm rate set --currency UAH --date 2027-01-31 --rate 41.5 --inverse   # 1 USD = 41.5 UAH
 mycrm rate set --file rates.csv                      # currency, date и rate либо inverse_rate
 ```
 
 - Сторона курса — частая ошибка: `--rate` без `--inverse` значит «сколько валюты компании за одну единицу этой». После загрузки
   прочитать `rate list` и сверить порядок числа.
+- Откат: `rate set --file before.csv` вернёт прежние числа, а добавленные после снимка дни надо убрать `rate delete`.
 - Курс прошедшего дня меняет итоги прошлых периодов: показать пользователю, что изменится, и делать после «да».
 
 ## Правила состава

@@ -7,11 +7,11 @@ import { MySettings } from './MySettings';
 const mocks = vi.hoisted(() => ({ currencies: vi.fn(), setOwnCurrency: vi.fn(), changePassword: vi.fn() }));
 const updateMe = vi.hoisted(() => vi.fn());
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
-vi.mock('../App', () => ({ useObjects: () => ({ me: { id: 'u', currency: 'CHF' }, updateMe }) }));
+vi.mock('../App', () => ({ useObjects: () => ({ updateMe }) }));
 
 const currency = (code: string, active = true) => ({ code, label: code, active, rate: null, inverse_rate: null, date: null });
 beforeEach(() => {
-  mocks.currencies.mockResolvedValue({ company: 'USD', currencies: [currency('USD'), currency('EUR'), currency('PLN', false), currency('CHF', false)] });
+  mocks.currencies.mockResolvedValue({ company: 'USD', own: 'CHF', currencies: [currency('USD'), currency('EUR'), currency('PLN', false), currency('CHF', false)] });
 });
 afterEach(() => {
   cleanup();
@@ -33,6 +33,10 @@ it('saves the own currency and passes the new user on', async () => {
   await screen.findByText('Saved.');
   expect(mocks.setOwnCurrency).toHaveBeenCalledWith(null);
   expect(updateMe).toHaveBeenCalledWith({ id: 'u', currency: null });
+  // Прежнюю можно выбрать снова.
+  pick('EUR');
+  expect(screen.queryByText('Saved.')).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save' }).disabled).toBe(false);
 });
 
 it('says why the currency was not saved', async () => {

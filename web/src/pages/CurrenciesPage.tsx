@@ -1,9 +1,10 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 
 import { api, type Currencies, type CurrencyInfo, type ExchangeRate, type ExchangeRateInput } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { useAsync, useUnloadWarning } from '../hooks';
+import { LeaveGuard } from '../components/LeaveGuard';
+import { useAsync } from '../hooks';
 import { otherSide, parseRate, shortRate } from '../lib/currencies';
 import { localDay } from '../lib/periods';
 
@@ -14,6 +15,8 @@ const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 export function CurrenciesPage() {
   const { data, error, setData, reload } = useAsync((signal) => api.currencies(signal), [], { keep: true });
   const [chosen, setChosen] = useState<string | null>(null);
+  /** Курс набран, но не сохранён: другая валюта стёрла бы его. */
+  const [typing, setTyping] = useState(false);
   if (!data) return error ? <ErrorBanner error={error} /> : <p className="empty">Loading…</p>;
   const currency = data.currencies.find((c) => c.code === chosen && c.code !== data.company);
   return (
@@ -52,7 +55,7 @@ export function CurrenciesPage() {
                   <td>{c.rate === null ? <span className="hint">No rate yet</span> : `1 ${c.code} = ${shortRate(c.rate)} ${data.company}`}</td>
                   <td>{c.date ?? '–'}</td>
                   <td>
-                    <button type="button" aria-expanded={currency?.code === c.code} onClick={() => setChosen(currency?.code === c.code ? null : c.code)}>
+                    <button type="button" aria-expanded={currency?.code === c.code} disabled={typing} onClick={() => setChosen(currency?.code === c.code ? null : c.code)}>
                       Rates of {c.code}
                     </button>
                   </td>
@@ -60,8 +63,9 @@ export function CurrenciesPage() {
               ))}
           </tbody>
         </table>
+        {typing && <p className="hint">Save or clear the rate typed below to open another currency.</p>}
       </section>
-      {currency && <CurrencyRates key={currency.code} currency={currency} company={data.company} onChanged={reload} />}
+      {currency && <CurrencyRates key={currency.code} currency={currency} company={data.company} onChanged={reload} onTyping={setTyping} />}
     </div>
   );
 }
@@ -107,10 +111,17 @@ function CompanyCurrency({ data, onSaved }: { data: Currencies; onSaved: (data: 
   );
 }
 
-function CurrencyRates({ currency, company, onChanged }: { currency: CurrencyInfo; company: string; onChanged: () => void }) {
+interface RatesProps {
+  currency: CurrencyInfo;
+  company: string;
+  onChanged: () => void;
+  onTyping: (typing: boolean) => void;
+}
+
+function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
   const { code } = currency;
   const today = localDay(new Date());
-  const { data, error, setData, reload } = useAsync((signal) => api.exchangeRates(code, null, PAGE, signal), [code], { keep: true });
+  const { data, error, loading, setData, reload } = useAsync((signal) => api.exchangeRates(code, null, PAGE, signal), [code], { keep: true });
   const [date, setDate] = useState(today);
   /** Курс этого дня уже есть: новый его заменит. */
   const replaced = data?.rates.find((r) => r.date === date);
@@ -119,7 +130,11 @@ function CurrencyRates({ currency, company, onChanged }: { currency: CurrencyInf
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<Error | null>(null);
   const [status, setStatus] = useState('');
-  useUnloadWarning(typed.text !== '');
+  const typing = typed.text !== '';
+  useEffect(() => {
+    onTyping(typing);
+    return () => onTyping(false);
+  }, [typing, onTyping]);
 
   const change = async (action: 'set' | 'delete', row: ExchangeRateInput, done: string) => {
     setBusy(true);
@@ -180,6 +195,7 @@ function CurrencyRates({ currency, company, onChanged }: { currency: CurrencyInf
   return (
     <section className="card" aria-label={`Rates of ${code}`}>
       <h2>Rates of {code}</h2>
+      {typing && <LeaveGuard question="The rate is not saved. Leave without saving?" />}
       <ErrorBanner error={problem ?? error} />
       <form className="inline-form" onSubmit={save}>
         <label>
@@ -218,7 +234,7 @@ function CurrencyRates({ currency, company, onChanged }: { currency: CurrencyInf
         </table>
       )}
       {data?.next && (
-        <button type="button" disabled={busy} onClick={() => void more()}>
+        <button type="button" disabled={busy || loading} onClick={() => void more()}>
           Show earlier rates
         </button>
       )}

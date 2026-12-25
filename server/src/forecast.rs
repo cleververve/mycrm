@@ -326,13 +326,13 @@ pub async fn get(
         team = team.below(id).ok_or_else(|| ApiError::not_found(format!("user \"{id}\" not found")))?;
     }
 
-    let (company, own): (String, Option<String>) = sqlx::query_as(
+    let (company, own_currency): (String, Option<String>) = sqlx::query_as(
         "SELECT s.company_currency, u.currency FROM crm.currency_settings s LEFT JOIN crm.app_user u ON u.id = $1",
     )
     .bind(&user.id)
     .fetch_one(&mut *tx)
     .await?;
-    let currency = query.currency.clone().or(own).unwrap_or_else(|| company.clone());
+    let currency = query.currency.clone().or_else(|| own_currency.clone()).unwrap_or_else(|| company.clone());
     if query.currency.is_some() {
         crate::currencies::check_known(&mut tx, &currency).await?;
     }
@@ -491,7 +491,7 @@ pub async fn get(
     let left_out: Vec<Value> = left_out.into_iter().map(|(currency, count)| json!({ "currency": currency, "count": count })).collect();
     Ok(Json(json!({
         "periods": periods, "total": array(&total), "people": people, "stages": stages, "currency": currency,
-        "company_currency": company, "left_out": left_out, "plans_without_rate": months_without_rate,
+        "company_currency": company, "own_currency": own_currency, "left_out": left_out, "plans_without_rate": months_without_rate,
     })))
 }
 

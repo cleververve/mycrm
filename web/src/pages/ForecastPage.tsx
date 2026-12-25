@@ -45,7 +45,7 @@ export function ForecastPage() {
     [by, year, user, currency],
   );
   const company = data?.forecast.company_currency;
-  const own = me?.currency ?? company;
+  const own = data?.forecast.own_currency ?? company;
   const change = (values: Record<string, string | null>) =>
     setParams((current) => {
       const next = new URLSearchParams(current);
@@ -168,7 +168,12 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
     return value === null ? null : money(value);
   };
   if (people.length === 0) {
-    return <p className="empty">Nothing to forecast in these periods: there are no deals and no sales plans.</p>;
+    const hidden = forecast.left_out.length > 0 || forecast.plans_without_rate.length > 0;
+    return (
+      <p className="empty">
+        {hidden ? 'Nothing else to forecast in these periods.' : 'Nothing to forecast in these periods: there are no deals and no sales plans.'}
+      </p>
+    );
   }
   return (
     <>

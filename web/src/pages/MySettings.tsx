@@ -1,6 +1,6 @@
 import { useState } from 'react';
 
-import { api, type CurrentUser } from '../api';
+import { api } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync } from '../hooks';
@@ -8,30 +8,36 @@ import { ChangePassword } from './ChangePassword';
 
 /** Что пользователь настраивает себе сам (маршрут `/my-settings`). */
 export function MySettings() {
-  const { me } = useObjects();
   return (
     <div className="page narrow">
       <header className="page-header">
         <h1>My settings</h1>
       </header>
-      {me && <OwnCurrency me={me} />}
+      <OwnCurrency />
       <ChangePassword />
     </div>
   );
 }
 
-function OwnCurrency({ me }: { me: CurrentUser }) {
+function OwnCurrency() {
   const { updateMe } = useObjects();
-  const { data, error } = useAsync((signal) => api.currencies(signal), []);
-  const [value, setValue] = useState(me.currency ?? '');
+  const { data, error, setData } = useAsync((signal) => api.currencies(signal), []);
+  /** Выбранное, но не сохранённое. */
+  const [picked, setPicked] = useState<string | null>(null);
+  const own = data?.own ?? '';
+  const value = picked ?? own;
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
   const [failed, setFailed] = useState<Error | null>(null);
   const save = async () => {
+    if (!data) return;
     setBusy(true);
     setFailed(null);
     try {
-      updateMe(await api.setOwnCurrency(value || null));
+      const me = await api.setOwnCurrency(value || null);
+      updateMe(me);
+      setData({ ...data, own: me.currency });
+      setPicked(null);
       setDone(true);
     } catch (e) {
       setFailed(e instanceof Error ? e : new Error(String(e)));
@@ -55,14 +61,14 @@ function OwnCurrency({ me }: { me: CurrentUser }) {
         <select
           id="own-currency"
           value={value}
-          disabled={!data}
+          disabled={!data || busy}
           onChange={(e) => {
-            setValue(e.target.value);
+            setPicked(e.target.value);
             setDone(false);
           }}
         >
           <option value="">{data ? `The company currency, ${data.company}` : 'The company currency'}</option>
-          {(data?.currencies ?? []).filter((c) => c.active || c.code === me.currency).map((c) => (
+          {(data?.currencies ?? []).filter((c) => c.active || c.code === own).map((c) => (
             <option key={c.code} value={c.code}>
               {c.label}
             </option>
@@ -71,7 +77,7 @@ function OwnCurrency({ me }: { me: CurrentUser }) {
       </div>
       <p className="hint">The forecast shows its totals in this currency. Records keep their own currency.</p>
       <div className="form-actions">
-        <button type="submit" className="primary" disabled={busy || !data || value === (me.currency ?? '')}>
+        <button type="submit" className="primary" disabled={busy || !data || value === own}>
           Save
         </button>
         <span className="hint" role="status">

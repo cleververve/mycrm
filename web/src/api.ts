@@ -967,6 +967,8 @@ export interface Forecast {
   /** Валюта всех сумм ответа. */
   currency: string;
   company_currency: string;
+  /** Валюта смотрящего; `null` — валюта компании. */
+  own_currency: string | null;
   /** Сделки вне итогов: в день их закрытия нет курса этой валюты. */
   left_out: { currency: string; count: number }[];
   /** Первые дни месяцев, чьи планы в `currency` не пересчитать. */
@@ -1646,6 +1648,8 @@ export interface CurrencyInfo {
 export interface Currencies {
   company: string;
   currencies: CurrencyInfo[];
+  /** Валюта вошедшего; есть в ответе `currencies`. `null` — валюта компании. */
+  own?: string | null;
 }
 
 export interface ExchangeRate {
