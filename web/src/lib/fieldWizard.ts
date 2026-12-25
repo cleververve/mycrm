@@ -87,6 +87,7 @@ export const newDraft = (): FieldDraft => ({
     trackHistory: false,
     searchable: false,
     externalId: false,
+  money: false,
     formula: '',
   },
   references: '',
@@ -123,6 +124,7 @@ export function withType(draft: FieldDraft, type: NewFieldType): FieldDraft {
       trackHistory: false,
       searchable: false,
       externalId: false,
+      money: false,
     },
   };
 }
@@ -165,6 +167,7 @@ export function draftMeta(draft: FieldDraft): FieldMeta {
     track_history: false,
     searchable: false,
     external_id: false,
+    money: false,
   };
 }
 
@@ -226,7 +229,10 @@ export function newFieldBody(draft: FieldDraft, object: string, roles: readonly 
   if (type === 'rollup') {
     const [child = '', relationship = ''] = draft.rollupSource.split('.');
     body.rollup = { object: child, relationship, function: draft.rollupFunction };
-    if (draft.rollupFunction !== 'count') body.rollup.field = draft.rollupField;
+    if (draft.rollupFunction !== 'count') {
+      body.rollup.field = draft.rollupField;
+      if (form.money) body.money = true;
+    }
   } else {
     const { changes } = fieldChanges(draftMeta(draft), form);
     if (changes.required) body.required = true;
@@ -236,6 +242,7 @@ export function newFieldBody(draft: FieldDraft, object: string, roles: readonly 
     if (changes.track_history) body.track_history = true;
     if (changes.searchable) body.searchable = true;
     if (changes.external_id) body.external_id = true;
+    if (changes.money) body.money = true;
     if (type === 'formula') body.formula = { expression: form.formula, result: draft.formulaResult };
   }
   if (isLink(type)) body.references = draft.references;

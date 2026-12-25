@@ -63,6 +63,8 @@ pub async fn values_object(conn: &mut PgConnection) -> Result<ObjectMeta, ApiErr
             system: false,
             references: None,
             external_id: false,
+            money: false,
+            scale: None,
         })
         .collect();
     Ok(ObjectMeta { name: ATTR.to_string(), fields })
@@ -82,7 +84,7 @@ pub async fn described(conn: &mut PgConnection) -> Result<Value, ApiError> {
                 options.iter().map(|v| json!({ "value": v, "label": v, "active": true, "default": false })).collect();
             json!({
                 "name": format!("{ATTR}.{code}"), "label": label, "type": field_type(&kind), "required": false, "read_only": true,
-                "system": false, "custom": false, "track_history": false, "searchable": false, "external_id": false,
+                "system": false, "custom": false, "track_history": false, "searchable": false, "external_id": false, "money": false,
                 "length": null, "precision": null, "scale": null, "references": null, "controlling_field": null,
                 "default_checked": null, "formula": null, "rollup": null, "dependencies": null,
                 "picklist_values": if kind == "List" { json!(values) } else { Value::Null },

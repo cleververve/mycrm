@@ -2857,6 +2857,11 @@ fieldset.events > label {
   opacity: 0.6;
 }
 
+.report-output > label {
+  float: right;
+  margin-left: 16px;
+}
+
 .report-output .hint {
   margin: 8px 0 0;
 }

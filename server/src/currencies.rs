@@ -61,6 +61,84 @@ pub(crate) async fn check_known(conn: &mut PgConnection, currency: &str) -> Resu
     active.ok_or_else(|| invalid(format!("there is no currency \"{currency}\" on the list of currencies"), "currency"))
 }
 
+/// В чём смотрящему показывают итоги.
+pub(crate) struct Shown {
+    pub company: String,
+    /// Своя валюта смотрящего; `None` — не выбрана, и это валюта компании.
+    pub own: Option<String>,
+    pub currency: String,
+}
+
+/// `asked` — валюта, которую просят; без неё — своя, а без своей — валюта компании.
+pub(crate) async fn shown(conn: &mut PgConnection, user: &CurrentUser, asked: Option<&str>) -> Result<Shown, ApiError> {
+    let (company, own): (String, Option<String>) = sqlx::query_as(
+        "SELECT s.company_currency, u.currency FROM crm.currency_settings s LEFT JOIN crm.app_user u ON u.id = $1",
+    )
+    .bind(&user.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if let Some(asked) = asked {
+        check_known(conn, asked).await?;
+    }
+    let currency = asked.map(str::to_string).or_else(|| own.clone()).unwrap_or_else(|| company.clone());
+    Ok(Shown { company, own, currency })
+}
+
+/// Валюта записи объекта и день, на который берут курс её сумм.
+pub(crate) struct Moneys {
+    /// Подключение главной записи, если валюта у неё.
+    pub join: String,
+    pub currency: String,
+    pub day: String,
+}
+
+/// `record` — имя записи в запросе, `join` — имя для её главной записи. День без даты в записи — сегодняшний. `None` — своей валюты
+/// у объекта нет: его суммы в валюте компании.
+pub(crate) fn moneys(object: &str, record: &str, join: &str) -> Option<Moneys> {
+    let of = |alias: &str, currency: &str, day: &str| Moneys {
+        join: String::new(),
+        currency: format!("{alias}.{currency}"),
+        day: day.replace("{a}", alias),
+    };
+    let own = |object: &str, alias: &str| {
+        Some(match object {
+            "opportunity" => of(alias, "currency", "{a}.close_date"),
+            // Пока квоту не приняли, её сумма — по сегодняшнему курсу.
+            "quote" => of(alias, "currency", "crm.local_date({a}.accepted_date)"),
+            "sales_order" => of(alias, "currency", "{a}.order_date"),
+            "invoice" => of(alias, "currency", "{a}.issue_date"),
+            "subscription" => of(alias, "currency", "{a}.start_date"),
+            "pricebook" | "contracted_price" => of(alias, "currency", "NULL::date"),
+            // Как в `crm.product_cost`: стоимость без валюты — в долларах.
+            "product" => Moneys { currency: format!("coalesce({alias}.cost_currency, 'USD')"), ..of(alias, "cost_currency", "NULL::date") },
+            _ => return None,
+        })
+    };
+    let (parent, link) = match object {
+        "opportunity_product" => ("opportunity", "opportunity_id"),
+        "quote_line" | "quote_group" => ("quote", "quote_id"),
+        "order_line" => ("sales_order", "sales_order_id"),
+        "invoice_line" | "payment" => ("invoice", "invoice_id"),
+        "pricebook_entry" => ("pricebook", "pricebook_id"),
+        "usage_tier" => {
+            return Some(Moneys {
+                join: format!(
+                    " LEFT JOIN (SELECT e.id, b.currency FROM crm.pricebook_entry e JOIN crm.pricebook b ON b.id = e.pricebook_id) {join}
+                             ON {join}.id = {record}.pricebook_entry_id"
+                ),
+                ..of(join, "currency", "NULL::date")
+            });
+        }
+        _ => return own(object, record),
+    };
+    let mut moneys = own(parent, join)?;
+    moneys.join = format!(" LEFT JOIN crm.{parent} {join} ON {join}.id = {record}.{link}");
+    if object == "payment" {
+        moneys.day = format!("{record}.paid_on");
+    }
+    Some(moneys)
+}
+
 /// Валюта, которую можно выбрать.
 async fn check_active(conn: &mut PgConnection, currency: &str) -> Result<(), ApiError> {
     if check_known(conn, currency).await? {

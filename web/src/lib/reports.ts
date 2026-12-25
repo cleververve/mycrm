@@ -209,13 +209,13 @@ export function groupingLabel(grouping: ReportGrouping, fields: FieldMeta[]): st
   return grouping.by ? `${label} (${grouping.by})` : label;
 }
 
-/** Отчёт словами: «Sum of Amount by Stage and Owner». */
-export function describeReport(definition: ReportDefinition, fields: FieldMeta[]): string {
+/** Отчёт словами: «Sum of Amount by Stage and Owner, in EUR»; `currency` — у отчёта о деньгах. */
+export function describeReport(definition: ReportDefinition, fields: FieldMeta[], currency?: string): string {
   const parts = [definition.group, definition.split].filter((g) => g !== null).map((g) => groupingLabel(g, fields));
   const measures = [definition.measure, ...(definition.compare ? [definition.compare] : [])].map((measure) => measureLabel({ measure }, fields));
   if (definition.plan) measures.push('the plan');
   const what = measures.length < 3 ? measures.join(' and ') : `${measures.slice(0, -1).join(', ')} and ${measures[measures.length - 1]!}`;
-  return [what, ...(parts.length > 0 ? ['by', parts.join(' and ')] : [])].join(' ');
+  return [what, ...(parts.length > 0 ? ['by', parts.join(' and ')] : [])].join(' ') + (currency ? `, in ${currency}` : '');
 }
 
 // --- Числа ---------------------------------------------------------------------

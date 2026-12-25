@@ -23,6 +23,7 @@ export function testField(name: string, type: FieldType, extra: Partial<FieldMet
     track_history: false,
     searchable: false,
     external_id: false,
+    money: false,
     ...extra,
   };
 }

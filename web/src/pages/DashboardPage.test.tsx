@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
   replaceDashboard: vi.fn(),
   deleteDashboard: vi.fn(),
 }));
-const user = vi.hoisted(() => ({ is_admin: false }));
+const user = vi.hoisted(() => ({ is_admin: false, currency: null as string | null, company_currency: 'USD' }));
 
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 const OBJECTS = [{ name: 'invoice', label: 'Invoice' }];
@@ -87,6 +87,7 @@ const tile = (name: string) => within(screen.getByRole('region', { name }));
 beforeEach(() => {
   installDomStubs();
   user.is_admin = false;
+  user.currency = null;
   mocks.describe.mockResolvedValue(testInvoice([testField('stage', 'picklist', { label: 'Stage' }), testField('amount', 'decimal', { label: 'Amount', scale: 0 })]));
   mocks.reports.mockResolvedValue([STAGES, PLAN, MINE]);
   mocks.runReport.mockResolvedValue(RESULT);
@@ -115,6 +116,40 @@ describe('DashboardPage', () => {
     mocks.runReport.mockResolvedValue({ ...RESULT, plan: null });
     open('/dashboards/D1');
     await screen.findByText('No sales plan is set for this period.');
+  });
+
+  it('shows amounts in the currency of the viewer or of the company, and the goal with them', async () => {
+    user.currency = 'EUR';
+    mocks.runReport.mockImplementation(async (_: unknown, __: unknown, currency: string | null) => ({
+      ...RESULT,
+      currency: currency ?? 'EUR',
+      company_rate: currency ? '1' : '0.5',
+      left_out: [{ currency: 'GBP', count: 2 }],
+    }));
+    const router = open('/dashboards/D1');
+    await screen.findByText('Sum of Amount by Stage, in EUR');
+    await screen.findByText('50% of the goal 100.00');
+    expect(tile('Stages').getByRole('status').textContent).toBe('2 records are not included: there is no exchange rate of GBP on their dates.');
+    change('In', 'USD');
+    await screen.findByText('Sum of Amount by Stage, in USD');
+    await screen.findByText('25% of the goal 200');
+    expect(router.state.location.search).toBe('?currency=USD');
+    expect(tile('Stages').getByRole('link', { name: 'Stages' }).getAttribute('href')).toBe('/reports/R1?currency=USD');
+    // Правка переживает смену валюты, а уход со страницы всё равно переспрашивает.
+    click('Edit');
+    change('Name', 'Changed');
+    change('In', 'EUR');
+    await waitFor(() => expect(router.state.location.search).toBe(''));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByLabelText<HTMLInputElement>('Name').value).toBe('Changed');
+    expect(screen.getByText('The goal of an amount is in USD, the company currency.')).toBeTruthy();
+  });
+
+  it('says why a goal is not shown', async () => {
+    mocks.runReport.mockResolvedValue({ ...RESULT, currency: 'EUR', company_rate: null });
+    open('/dashboards/D1');
+    await screen.findByText('The goal is not shown: there is no exchange rate of EUR for today.');
+    expect(screen.queryByLabelText('In')).toBeNull();
   });
 
   it('shows every report, a single number against its goal, and calculates again on demand', async () => {

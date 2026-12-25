@@ -29,6 +29,10 @@ pub struct FieldMeta {
     /// Свой ключ записи (External ID, `docs/import-by-key.md`): уникален без учёта
     /// регистра и пробелов по краям.
     pub external_id: bool,
+    /// Сумма в валюте записи (`docs/currencies.md`): отчёт пересчитывает её по курсу.
+    pub money: bool,
+    /// Знаков после запятой; только у `decimal`.
+    pub scale: Option<i32>,
 }
 
 /// Объект и его поля; имя взято из реестра, поэтому его можно подставлять в SQL.
@@ -85,7 +89,7 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 
     let fields: Vec<FieldMeta> = sqlx::query_as(
         "SELECT f.column_name AS name, f.label, f.type AS field_type, f.is_read_only AS read_only,
-                f.is_system AS system, f.is_external_id AS external_id, rc.relname::text AS \"references\"
+                f.is_system AS system, f.is_external_id AS external_id, f.is_money AS money, f.scale, rc.relname::text AS \"references\"
            FROM crm.field f
            LEFT JOIN pg_class rc ON rc.oid = f.references_rel
           WHERE f.object_rel = ('crm.' || quote_ident($1))::regclass",
@@ -106,7 +110,8 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
 /// новой записи по умолчанию); `track_history` — изменения поля пишутся в историю
 /// записи (`docs/field-history.md`); `searchable` — поле участвует в глобальном
 /// поиске (`docs/global-search.md`), у Name — всегда; `external_id` — поле —
-/// свой ключ записи (`docs/import-by-key.md`). `approvals` — записи согласуют
+/// свой ключ записи (`docs/import-by-key.md`); `money` — сумма, её отчёты пересчитывают по курсу
+/// (`docs/currencies.md`). `approvals` — записи согласуют
 /// (`docs/approvals.md`). `activities` — объекты, записи которых показывает лента записи
 /// (`docs/activities.md`). `action_plans` — у записей бывают планы действий (`docs/action-plans.md`). `attributes` — поля `attr.*` (`docs/attributes.md`). `permissions` — права того, кто спрашивает;
 /// связи с объектами, которые ему не видны, в описание не попадают. Описание —
@@ -155,6 +160,7 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
                     'track_history', f.track_history,
                     'searchable', f.is_searchable OR f.column_name = 'name',
                     'external_id', f.is_external_id,
+                    'money', f.is_money,
                     'length', f.length,
                     'precision', f.precision,
                     'scale', f.scale,
@@ -389,6 +395,8 @@ pub struct NewField {
     searchable: bool,
     #[serde(default)]
     external_id: bool,
+    #[serde(default)]
+    money: bool,
     /// Права ролей на поле, по Id роли. Не названная роль поля не видит.
     #[serde(default)]
     access: BTreeMap<String, FieldAccess>,
@@ -514,7 +522,7 @@ pub async fn create_field(
         save_picklist_values(&mut tx, &obj, &body.name, values).await?;
     }
     let on = |flag: bool| flag.then_some(true);
-    set_field_flags(&mut tx, &obj, &body.name, on(body.track_history), on(body.searchable), on(body.external_id)).await?;
+    set_field_flags(&mut tx, &obj, &body.name, on(body.track_history), on(body.searchable), on(body.external_id), on(body.money)).await?;
     // Роли — после таблицы объекта (её держит `add_field`): выдача доступа к записи и сохранение
     // пользователя тоже берут роль второй. Раньше — взаимоблокировка с ними, а пока поле ждёт
     // долгую запись в таблицу, стояло бы и назначение ролей.
@@ -632,6 +640,8 @@ pub struct FieldChanges {
     /// из HINT и полем `external_id` (общее правило `error.rs`): `not_external_id`,
     /// `too_many_keys`, `duplicate_key`.
     external_id: Option<bool>,
+    /// Сумма ли это (`crm.set_field_money`): только у своих числовых полей, считая сводные и формулы; отказ — `not_money`.
+    money: Option<bool>,
     /// Новый текст формулы; только у поля-формулы.
     formula: Option<String>,
 }
@@ -724,7 +734,7 @@ pub async fn update_field(
     .bind(scale)
     .execute(&mut *tx)
     .await?;
-    set_field_flags(&mut tx, &obj, name, body.track_history, body.searchable, body.external_id).await?;
+    set_field_flags(&mut tx, &obj, name, body.track_history, body.searchable, body.external_id, body.money).await?;
     let described = describe(&mut tx, &user, &obj.name).await?;
     tx.commit().await?;
     Ok(Json(described))
@@ -791,7 +801,7 @@ pub async fn check_formula(
     Ok(Json(checked))
 }
 
-/// Флажки поля: история, глобальный поиск, свой ключ записи. `None` — не менять.
+/// Флажки поля: история, глобальный поиск, свой ключ записи, деньги. `None` — не менять.
 async fn set_field_flags(
     conn: &mut PgConnection,
     obj: &ObjectMeta,
@@ -799,6 +809,7 @@ async fn set_field_flags(
     track_history: Option<bool>,
     searchable: Option<bool>,
     external_id: Option<bool>,
+    money: Option<bool>,
 ) -> Result<(), ApiError> {
     if let Some(on) = track_history {
         set_field_history(&mut *conn, obj, name, on).await?;
@@ -811,8 +822,11 @@ async fn set_field_flags(
             .bind(obj.table())
             .bind(name)
             .bind(on)
-            .execute(conn)
+            .execute(&mut *conn)
             .await?;
+    }
+    if let Some(on) = money {
+        sqlx::query("SELECT crm.set_field_money($1::regclass, $2, $3)").bind(obj.table()).bind(name).bind(on).execute(conn).await?;
     }
     Ok(())
 }

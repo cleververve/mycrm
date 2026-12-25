@@ -25,6 +25,7 @@ function field(name: string, type: FieldType): FieldMeta {
     track_history: false,
     searchable: false,
     external_id: false,
+    money: false,
   } as FieldMeta;
 }
 

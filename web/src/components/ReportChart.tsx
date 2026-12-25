@@ -74,7 +74,7 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
   );
   const measure = measureLabel(definition, fields);
   const digits = totalDigits(definition, fields);
-  const title = describeReport(definition, fields);
+  const title = describeReport(definition, fields, result.currency);
 
   const { compare } = definition;
   const second = compare && { label: measureLabel({ measure: compare }, fields), digits: totalDigits({ measure: compare }, fields) };

@@ -30,6 +30,8 @@ export interface FieldAbilities {
   search: boolean;
   /** Флажок «External ID»: есть у полей text и integer, которые вводят, в том числе у стандартных. */
   externalId: boolean;
+  /** Флажок «Money»: есть у своих чисел, в том числе вычисляемых. */
+  money: boolean;
   /** Почему остальное закрыто; `null` — поле своё и обычное. */
   note: string | null;
 }
@@ -58,6 +60,7 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
   const history = canTrackHistory(field);
   const search = canSearch(field);
   const externalId = canBeExternalId(field);
+  const money = field.custom && !field.system && (field.type === 'integer' || field.type === 'decimal') && field.rollup?.function !== 'count';
   const locked = (remove: boolean, note: string): FieldAbilities => ({
     required: false,
     length: false,
@@ -67,6 +70,7 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
     history,
     search,
     externalId,
+    money,
     note,
   });
   const what = `its ${listed([
@@ -77,7 +81,7 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
   ])}`;
   if (field.system) return locked(false, `A system field: only ${what} can be changed.`);
   if (!field.custom) return locked(false, `A standard field: ${what} can be changed, and it cannot be deleted.`);
-  if (field.rollup) return locked(true, 'A roll-up summary field is calculated, so only its label can be changed.');
+  if (field.rollup) return locked(true, `A roll-up summary field is calculated, so only its label${money ? ' and whether it is money' : ''} can be changed.`);
   if (field.formula !== null) {
     return { ...locked(true, 'Calculated when a record is read. Nobody can edit the value.'), formula: true };
   }
@@ -90,6 +94,7 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
     history,
     search,
     externalId,
+    money,
     note:
       field.type === 'masterdetail'
         ? 'A master-detail field is always required.'
@@ -129,6 +134,10 @@ export function searchOption(field: FieldMeta): { locked: boolean; hint: string 
 export const EXTERNAL_ID_HINT =
   'Unique, case-insensitive. Import can find records by it, and lookups can refer to records by it.';
 
+/** Подсказка флажка «Money». */
+export const MONEY_HINT =
+  'An amount in the currency of the record. Reports convert it into the currency of the person who looks at them.';
+
 /** Состояние формы правки поля: числа — текстом, как их вводят. */
 export interface FieldForm {
   label: string;
@@ -139,6 +148,7 @@ export interface FieldForm {
   trackHistory: boolean;
   searchable: boolean;
   externalId: boolean;
+  money: boolean;
   /** Текст формулы; у остальных полей пусто. */
   formula: string;
 }
@@ -150,6 +160,7 @@ export function fieldForm(field: FieldMeta): FieldForm {
     trackHistory: field.track_history,
     searchable: field.searchable,
     externalId: field.external_id,
+    money: field.money,
     formula: field.formula ?? '',
     length: field.length === null ? '' : String(field.length),
     precision: field.precision === null ? '' : String(field.precision),
@@ -180,6 +191,7 @@ export function fieldChanges(field: FieldMeta, form: FieldForm): { changes: Fiel
   if (abilities.history && form.trackHistory !== field.track_history) changes.track_history = form.trackHistory;
   if (abilities.search && form.searchable !== field.searchable) changes.searchable = form.searchable;
   if (abilities.externalId && form.externalId !== field.external_id) changes.external_id = form.externalId;
+  if (abilities.money && form.money !== field.money) changes.money = form.money;
 
   if (abilities.length) {
     const blank = form.length.trim() === '';

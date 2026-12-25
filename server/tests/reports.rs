@@ -1135,6 +1135,106 @@ async fn a_report_shows_the_forecast_and_the_plan(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_report_is_in_one_currency(db: PgPool) {
+    let u = Crm::new(&db, &["root", "ann"]).await;
+    let rate = |currency: &str, date: &str, rate: &str| json!({ "currency": currency, "date": date, "rate": rate });
+    let rates = [rate("EUR", "2001-01-01", "2"), rate("EUR", "2001-02-01", "4"), rate("UAH", "2001-01-01", "0.03")];
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": rates }))).await;
+    u.ok("ann", "PUT", "me/currency", Some(json!({ "currency": "EUR" }))).await;
+
+    let mut deals = Vec::new();
+    for (currency, date, amount) in [("USD", "2001-01-10", 100), ("EUR", "2001-02-10", 10), ("UAH", "2001-02-11", 50), ("GBP", "2001-02-12", 7), ("EUR", "2000-12-31", 3)] {
+        let book = u.create("root", "pricebook", json!({ "name": format!("{currency} {date}"), "currency": currency })).await;
+        let product = u.create("root", "product", json!({ "name": "Unit" })).await;
+        let price = json!({ "pricebook_id": book, "product_id": product, "unit_price": "1" });
+        let entry = u.create("root", "pricebook_entry", price).await;
+        deals.push(deal(&u, &(book, entry), "ann", date, "Prospecting", amount).await);
+    }
+    let asked = async |who: &str, query: &str, definition: Value| u.ok(who, "POST", &format!("reports/run{query}"), Some(definition)).await;
+    let one = |object: &str, function: &str, field: &str| json!({ "object": object, "chart": "number", "measure": { "function": function, "field": field } });
+    let shown = |result: &Value| format!("{} {}", result["total"]["value"].as_str().unwrap_or("-"), result["currency"].as_str().unwrap_or("-"));
+    let left = json!([{ "currency": "EUR", "count": 1 }, { "currency": "GBP", "count": 1 }]);
+
+    // 100 / 2 + 10 + 50 · 0,03 / 4 + 3 = 63,375; фунту пересчитаться не по чему, а евро курс не нужен.
+    let sum = one("opportunity", "sum", "amount");
+    let own = u.run("ann", sum.clone()).await;
+    assert_eq!((shown(&own), &own["left_out"], &own["total"]["count"]), ("63.38 EUR".into(), &json!([{ "currency": "GBP", "count": 1 }]), &json!(5)));
+    assert_eq!((&own["own_currency"], &own["company_currency"]), (&json!("EUR"), &json!("USD")));
+    assert_eq!((&own["company_rate"], &own["converted"]), (&json!("0.25"), &json!(true)));
+    let company = asked("ann", "?currency=USD", sum.clone()).await;
+    assert_eq!((shown(&company), &company["company_rate"], &company["left_out"]), ("141.50 USD".into(), &json!("1"), &left));
+    let pounds = asked("root", "?currency=GBP", sum.clone()).await;
+    assert_eq!((shown(&pounds), &pounds["company_rate"], &pounds["converted"]), ("7.00 GBP".into(), &Value::Null, &json!(false)));
+    assert_eq!(pounds["left_out"], json!([{ "currency": "EUR", "count": 1 }, { "currency": "GBP", "count": 3 }]));
+    assert_eq!(shown(&u.run("root", sum.clone()).await), "141.50 USD");
+    assert_eq!(u.refused("ann", "POST", "reports/run?currency=XXX", Some(sum.clone())).await, ("validation_failed".into(), json!("currency")));
+    let of = async |function: &str| shown(&u.run("root", one("opportunity", function, "amount")).await);
+    assert_eq!((of("min").await, of("max").await, of("avg").await), ("1.50 USD".into(), "100.00 USD".into(), "47.166667 USD".into()));
+
+    // Группа, где считать нечего, пуста, а не равна нулю; остальные группы и второе число — по тем же курсам.
+    let months = with(sum.clone(), json!({
+        "chart": "bar", "group": { "field": "close_date", "by": "month" }, "compare": { "function": "sum", "field": "expected_revenue" }, "plan": true,
+    }));
+    plans(&u, 2000, &[("ann", "2000-12-01", Some("9"))]).await;
+    plans(&u, 2001, &[("ann", "2001-01-01", Some("30")), ("ann", "2001-02-01", Some("80"))]).await;
+    let bars = u.run("ann", months.clone()).await;
+    let pairs = |r: &Value| -> Vec<Value> { r["groups"].as_array().unwrap().iter().map(|g| json!([g["key"], g["value"], g["compare"]])).collect() };
+    assert_eq!(json!(pairs(&bars)), json!([["2000-12-01", "3.00", "0.30"], ["2001-01-01", "50.00", "5.00"], ["2001-02-01", "10.38", "1.04"]]));
+    assert_eq!((&bars["plan"], &bars["plans_without_rate"]), (&json!({ "2001-01-01": "15.00", "2001-02-01": "20.00" }), &json!(["2000-12-01"])));
+    let dollars = asked("ann", "?currency=USD", months).await;
+    assert_eq!(json!(pairs(&dollars)), json!([["2000-12-01", null, null], ["2001-01-01", "100.00", "10.00"], ["2001-02-01", "41.50", "4.15"]]));
+    assert_eq!(dollars["left_out"], left, "a deal without a rate counts once");
+    assert_eq!(dollars["plan"], json!({ "2000-12-01": "9.00", "2001-01-01": "30.00", "2001-02-01": "80.00" }));
+
+    // Не деньги — без пересчёта и без валюты.
+    for definition in [one("opportunity", "max", "probability"), json!({ "object": "opportunity", "chart": "number", "measure": count() })] {
+        let result = u.run("ann", definition).await;
+        assert_eq!((result.get("currency"), result.get("left_out")), (None, None));
+    }
+    // Валюта — у главной записи, у записи за ссылкой, либо её нет: тогда это валюта компании по сегодняшнему курсу.
+    assert_eq!(shown(&u.run("ann", one("opportunity_product", "sum", "total_price")).await), "63.38 EUR");
+    assert_eq!(shown(&u.run("ann", one("opportunity_product", "sum", "opportunity_id.amount")).await), "63.38 EUR");
+    assert_eq!(shown(&u.run("ann", one("pricebook_entry", "sum", "unit_price")).await), "2.26 EUR");
+    u.create("ann", "account", json!({ "name": "Acme", "annual_revenue": "1000" })).await;
+    assert_eq!(shown(&u.run("ann", one("account", "sum", "annual_revenue")).await), "250.00 EUR");
+
+    // Своё число — деньги, если так сказал администратор.
+    let field = |more: Value| with(json!({ "name": "fee", "type": "decimal", "label": "Fee", "precision": 10, "scale": 3 }), more);
+    u.ok("root", "POST", "objects/opportunity/fields", Some(field(json!({ "money": true })))).await;
+    u.ok("root", "PATCH", &format!("records/opportunity/{}", deals[1]), Some(json!({ "fee": "1.5" }))).await;
+    let fee = one("opportunity", "sum", "fee");
+    assert_eq!(shown(&u.run("root", fee.clone()).await), "6.000 USD");
+    u.ok("root", "PATCH", "objects/opportunity/fields/fee", Some(json!({ "money": false }))).await;
+    assert_eq!(shown(&u.run("root", fee).await), "1.500 -");
+    // И вычисляемое поле — тоже.
+    let share = json!({ "name": "share", "type": "formula", "label": "Share", "scale": 2, "money": true, "formula": { "expression": "amount / 2", "result": "decimal" } });
+    u.ok("root", "POST", "objects/opportunity/fields", Some(share)).await;
+    assert_eq!(shown(&u.run("root", one("opportunity", "sum", "share")).await), "70.75 USD");
+    u.ok("root", "PATCH", "objects/opportunity/fields/share", Some(json!({ "money": false }))).await;
+    for (method, path, body) in [
+        ("PATCH", "objects/opportunity/fields/probability", json!({ "money": true })),
+        ("PATCH", "objects/opportunity/fields/amount", json!({ "money": false })),
+        ("POST", "objects/opportunity/fields", json!({ "name": "word", "type": "text", "label": "Word", "length": 9, "money": true })),
+    ] {
+        assert_eq!(u.refused("root", method, path, Some(body)).await, ("not_money".into(), json!("money")));
+    }
+}
+
+/// Все стандартные дробные поля названы: деньги они или нет, решено, а не забыто.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn every_standard_decimal_is_known_to_be_money_or_not(db: PgPool) {
+    let others: Vec<String> = sqlx::query_scalar(
+        "SELECT object_rel::text || '.' || column_name FROM crm.field
+          WHERE type = 'decimal' AND NOT is_money AND column_name !~ '(quantity|quantity_from|percent|usage|probability)$' ORDER BY 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let known = ["crm.opportunity_product.discount", "crm.quote.average_discount", "crm.quote.max_discount", "crm.quote_line.contracted_discount", "crm.quote_line.net_discount"];
+    assert_eq!(others, known);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_stage_says_what_it_means_for_the_forecast(db: PgPool) {
     let u = Crm::new(&db, &["root", "ann"]).await;
     let prices = price_of_one(&u).await;

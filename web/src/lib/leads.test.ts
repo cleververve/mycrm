@@ -34,6 +34,7 @@ function field(name: string, extra: Partial<FieldMeta> = {}): FieldMeta {
     track_history: false,
     searchable: false,
     external_id: false,
+    money: false,
     ...extra,
   };
 }

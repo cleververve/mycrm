@@ -19,6 +19,7 @@ import { useObjects } from '../App';
 import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { ReportChart } from '../components/ReportChart';
+import { CurrencySelect, MissingRates, useAskedCurrency } from '../components/ReportCurrency';
 import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
 import { isAdminObject } from '../lib/access';
 import { filterRecordIds } from '../lib/filters';
@@ -203,7 +204,10 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
   /** Уход после сохранения или удаления не переспрашивает. */
   const leaving = useRef(false);
   useUnloadWarning(changed);
-  const blocker = useBlocker(() => changed && !leaving.current);
+  // Выбор валюты меняет адрес, но никуда не уводит.
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) => changed && !leaving.current && currentLocation.pathname !== nextLocation.pathname,
+  );
 
   const patch = (change: Partial<ReportDefinition>) =>
     setDraft((current) => ({ ...current, definition: { ...current.definition, ...change } }));
@@ -632,12 +636,13 @@ function ReportOutput({ definition, fields, missing }: OutputProps) {
   const key = JSON.stringify(normalized(definition));
   // Настройку меняют подряд: считается последняя.
   const wanted = useDebounced(key, 300);
+  const [currency, setCurrency] = useAskedCurrency();
   const { data, error, loading } = useAsync(async (signal) => {
     if (missing) return null;
     const asked = JSON.parse(wanted) as ReportDefinition;
     // Ответ показывается вместе с настройкой, по которой посчитан: новая настройка его числам не подходит.
-    return { definition: asked, result: await api.runReport(asked, signal) };
-  }, [wanted]);
+    return { definition: asked, result: await api.runReport(asked, signal, currency) };
+  }, [wanted, currency]);
 
   if (missing) {
     return (
@@ -650,6 +655,9 @@ function ReportOutput({ definition, fields, missing }: OutputProps) {
     <section className="card report-output" aria-label="Report" aria-busy={loading || wanted !== key}>
       <ErrorBanner error={error} />
       {!data && !error && <p className="empty">Loading…</p>}
+      {data?.result.currency && (
+        <CurrencySelect own={data.result.own_currency} company={data.result.company_currency} asked={currency} onChange={setCurrency} />
+      )}
       {data && <ReportResultView definition={data.definition} result={data.result} fields={fields} />}
     </section>
   );
@@ -672,7 +680,17 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
     const filter = recordsFilter(definition, group, series, fields);
     return filter && recordsPath(definition.object, filter);
   };
-  if (isEmptyResult(result)) return <p className="empty">No records match this report.</p>;
+  const missing = result.currency && (
+    <MissingRates currency={result.currency} leftOut={result.left_out ?? []} months={result.plans_without_rate ?? []} />
+  );
+  if (isEmptyResult(result)) {
+    return (
+      <>
+        {missing}
+        <p className="empty">No records match this report.</p>
+      </>
+    );
+  }
   const measure = measureLabel(definition, fields);
   const { compare } = definition;
   const digits = totalDigits(definition, fields);
@@ -680,7 +698,14 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
   const hidden = result.group_count - result.groups.length;
   return (
     <>
-      <h2>{describeReport(definition, fields)}</h2>
+      <h2>{describeReport(definition, fields, result.currency)}</h2>
+      {result.converted && (
+        <p className="hint">
+          Each amount is converted at the exchange rate of its date: the close date of an opportunity, the issue date of an invoice. An amount
+          without a date is converted at today’s rate.
+        </p>
+      )}
+      {missing}
       <ReportChart
         definition={definition}
         result={result}

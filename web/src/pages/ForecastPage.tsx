@@ -7,8 +7,8 @@ import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { GoalGauge } from '../components/GoalGauge';
 import { PLAN_COLOR, ReportChart } from '../components/ReportChart';
+import { CurrencySelect, MissingRates } from '../components/ReportCurrency';
 import { useAsync } from '../hooks';
-import { CURRENCIES_PATH } from '../lib/currencies';
 import { CATEGORY_COLORS, SALES_PLANS_PATH, SPANS, dealsFilter, forecastRange, openPeriod, yearParam } from '../lib/forecast';
 import { localDay } from '../lib/periods';
 import { formatTotal, periodLabel, recordsPath, reportView, shareOf } from '../lib/reports';
@@ -44,8 +44,6 @@ export function ForecastPage() {
     },
     [by, year, user, currency],
   );
-  const company = data?.forecast.company_currency;
-  const own = data?.forecast.own_currency ?? company;
   const change = (values: Record<string, string | null>) =>
     setParams((current) => {
       const next = new URLSearchParams(current);
@@ -86,14 +84,13 @@ export function ForecastPage() {
             ›
           </button>
         </div>
-        {data && own !== company && (
-          <label>
-            In{' '}
-            <select value={currency ?? own} onChange={(e) => change({ currency: e.target.value === own ? null : e.target.value })}>
-              <option value={own}>{own}, my currency</option>
-              <option value={company}>{company}, company currency</option>
-            </select>
-          </label>
+        {data && (
+          <CurrencySelect
+            own={data.forecast.own_currency}
+            company={data.forecast.company_currency}
+            asked={currency}
+            onChange={(next) => change({ currency: next })}
+          />
         )}
         {me?.is_admin && (
           <Link className="button" to={SALES_PLANS_PATH}>
@@ -123,27 +120,11 @@ export function ForecastPage() {
 
 /** В чём суммы и чего в них нет. */
 function LeftOut({ forecast }: { forecast: Forecast }) {
-  const { me } = useObjects();
   const { currency, left_out: deals, plans_without_rate: months } = forecast;
   return (
     <>
       <p className="hint">All amounts are in {currency}. A deal is converted at the exchange rate of its close date.</p>
-      {(deals.length > 0 || months.length > 0) && (
-        <div className="error-banner" role="status">
-          {deals.map((d) => (
-            <p key={d.currency}>
-              {d.count === 1 ? '1 deal is' : `${d.count} deals are`} not included: there is no exchange rate of {d.currency} on the close date.
-            </p>
-          ))}
-          {months.length > 0 && (
-            <p>
-              The plans of {months.map((m) => periodLabel(m, 'month')).join(', ')} are not included: there is no exchange rate of {currency} yet
-              on the last day of the month.
-            </p>
-          )}
-          {me?.is_admin && <Link to={CURRENCIES_PATH}>Enter exchange rates</Link>}
-        </div>
-      )}
+      <MissingRates currency={currency} leftOut={deals} months={months} things={['deal', 'deals']} day="the close date" />
     </>
   );
 }

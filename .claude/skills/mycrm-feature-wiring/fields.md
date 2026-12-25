@@ -7,6 +7,9 @@
 
 - Новый объект, записи которого заводит сама база (заказ, счёт, подписка), — вписать в `MADE_BY_CRM` (`meta.rs`): своё обязательное поле у
   него запрещено, иначе встали бы принятие квот и счета. Список валют один — у `pricebook.currency`, копии ведёт триггер (0079).
+- Новое денежное поле — `is_money` в миграции (0084): без него отчёт складывает суммы разных валют как есть; новый объект с валютой —
+  ещё и в `currencies::moneys` (`docs/currencies.md`). Забытое стандартное дробное поле ловит тест
+  `every_standard_decimal_is_known_to_be_money_or_not`.
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
   `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `drop_field`, `alter_field`, `field_usage`,
   `refresh_object_view` — 0039, `field_blockers`, `set_sharing` — 0060, `tg_before_delete` — 0072, `drop_object` — 0047 (сначала блокирует строку объекта: порядок тот же, что у

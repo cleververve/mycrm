@@ -75,7 +75,7 @@ function OwnCurrency() {
           ))}
         </select>
       </div>
-      <p className="hint">The forecast shows its totals in this currency. Records keep their own currency.</p>
+      <p className="hint">Reports, dashboards and the forecast show their totals in this currency. Records keep their own currency.</p>
       <div className="form-actions">
         <button type="submit" className="primary" disabled={busy || !data || value === own}>
           Save

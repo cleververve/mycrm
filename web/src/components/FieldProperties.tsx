@@ -1,6 +1,6 @@
 import { ApiError, type FieldMeta, type ObjectDescribe } from '../api';
 import type { FormulaCheck } from '../hooks';
-import { EXTERNAL_ID_HINT, fieldAbilities, historyTracking, searchOption, type FieldForm } from '../lib/schema';
+import { EXTERNAL_ID_HINT, MONEY_HINT, fieldAbilities, historyTracking, searchOption, type FieldForm } from '../lib/schema';
 import { FormulaEditor } from './FormulaEditor';
 
 interface Props {
@@ -16,12 +16,12 @@ interface Props {
   formula?: { object: ObjectDescribe; checked: FormulaCheck | null; failed: Error | null };
 }
 
-/** Отказ сервера, относящийся к флажку (`track_history`, `searchable`, `external_id`) или к формуле: его показывают рядом с ними. */
+/** Отказ сервера, относящийся к флажку (`track_history`, `searchable`, `external_id`, `money`) или к формуле: его показывают рядом с ними. */
 const boxError = (error: Error | null, box: string) => (error instanceof ApiError && error.field === box ? error : null);
 
 /** Есть ли у отказа своё место среди свойств: общий баннер его тогда не повторяет. */
 export const isPropertyError = (error: Error | null): boolean =>
-  ['track_history', 'searchable', 'external_id', 'formula'].some((box) => boxError(error, box) !== null);
+  ['track_history', 'searchable', 'external_id', 'money', 'formula'].some((box) => boxError(error, box) !== null);
 
 /** Свойства поля, какие у его типа есть: длина, разрядность, обязательность и флажки. */
 export function FieldProperties({ field, fields, form, isNew, error, onChange, formula }: Props) {
@@ -31,6 +31,7 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
   const search = searchOption(field);
   const searchError = boxError(error, 'searchable');
   const keyError = boxError(error, 'external_id');
+  const moneyError = boxError(error, 'money');
   return (
     <>
       {abilities.formula && formula && (
@@ -175,6 +176,25 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
             {EXTERNAL_ID_HINT}
           </div>
           <PropertyError error={keyError} />
+        </div>
+      )}
+      {abilities.money && (
+        <div className="field" data-money>
+          <label htmlFor="field-money">
+            <input
+              id="field-money"
+              type="checkbox"
+              checked={form.money}
+              aria-describedby="field-money-hint"
+              aria-invalid={moneyError ? true : undefined}
+              onChange={(e) => onChange({ money: e.target.checked })}
+            />{' '}
+            Money
+          </label>
+          <div className="hint" id="field-money-hint">
+            {MONEY_HINT}
+          </div>
+          <PropertyError error={moneyError} />
         </div>
       )}
     </>

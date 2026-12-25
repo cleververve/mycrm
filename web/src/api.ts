@@ -91,6 +91,8 @@ export interface FieldMeta {
   searchable: boolean;
   /** Свой ключ записи — External ID (`docs/import-by-key.md`): уникален без учёта регистра и пробелов по краям. */
   external_id: boolean;
+  /** Сумма в валюте записи: отчёты пересчитывают её по курсу (`docs/currencies.md`). */
+  money: boolean;
 }
 
 /** Права на записи объекта: в роли либо у текущего пользователя. */
@@ -929,6 +931,19 @@ export interface ReportResult {
   series: ReportSeries[];
   /** План продаж, если отчёт его просит: первый день отрезка → сумма, а у одного числа — сама сумма (`null` — не задан). */
   plan?: Record<string, string> | string | null;
+  /** Первые дни месяцев, чьи планы в `currency` не пересчитать. */
+  plans_without_rate?: string[];
+  /** Валюта сумм и плана; этого и следующих ключей нет у отчёта не о деньгах. */
+  currency?: string;
+  company_currency?: string;
+  /** Валюта смотрящего; `null` — не выбрана, и это валюта компании. */
+  own_currency?: string | null;
+  /** Пересчитано ли хоть что-то. */
+  converted?: boolean;
+  /** Записи, которых в итогах нет: нет курса этой валюты. */
+  left_out?: { currency: string; count: number }[];
+  /** Сколько `currency` стоит сегодня единица валюты компании; `null` — курса нет. */
+  company_rate?: string | null;
 }
 
 export type ForecastSpan = 'month' | 'quarter' | 'year';
@@ -1371,6 +1386,7 @@ export interface NewField {
   track_history?: boolean;
   searchable?: boolean;
   external_id?: boolean;
+  money?: boolean;
   /** Права ролей на поле, по Id роли; не названная роль его не видит. */
   access?: Record<string, FieldAccess>;
   /** Ставить ли поле на настроенную форму записи; нет ключа — ставить. */
@@ -1413,6 +1429,8 @@ export interface FieldChanges {
   searchable?: boolean;
   /** Ключ ли поле (External ID); только у полей text и integer, кроме системных и вычисляемых. */
   external_id?: boolean;
+  /** Сумма ли это; только у своих числовых полей, считая сводные и формулы. */
+  money?: boolean;
   /** Новый текст формулы; только у поля-формулы. */
   formula?: string;
 }
@@ -2202,8 +2220,9 @@ export const api = {
 
   report: (id: string, signal?: AbortSignal) => request<Report>('GET', `/reports/${enc(id)}`, undefined, signal),
 
-  runReport: (definition: ReportDefinition, signal?: AbortSignal) =>
-    request<ReportResult>('POST', '/reports/run', definition, signal),
+  /** `currency` — в чём показать суммы; без неё — в валюте смотрящего. */
+  runReport: (definition: ReportDefinition, signal?: AbortSignal, currency?: string | null) =>
+    request<ReportResult>('POST', `/reports/run${currency ? `?${new URLSearchParams({ currency })}` : ''}`, definition, signal),
 
   forecast: (query: { by: ForecastSpan; from: string; count: number; user?: string; currency?: string }, signal?: AbortSignal) =>
     request<Forecast>(

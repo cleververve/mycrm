@@ -43,6 +43,7 @@ function field(name: string, type: FieldType = 'text', extra: Partial<FieldMeta>
     track_history: false,
     searchable: false,
     external_id: false,
+    money: false,
     ...extra,
   };
 }

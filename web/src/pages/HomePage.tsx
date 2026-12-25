@@ -4,6 +4,7 @@ import { Link, Navigate, useSearchParams } from 'react-router-dom';
 import { api, type HomeLayout, type HomeSection } from '../api';
 import { useObjects } from '../App';
 import { DashboardTile, useTileSource } from '../components/DashboardTile';
+import { CurrencySelect, useAskedCurrency } from '../components/ReportCurrency';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { PageLayout, type TabSetView } from '../components/PageLayout';
 import { useAsync } from '../hooks';
@@ -113,7 +114,8 @@ interface ViewProps {
 
 function HomeView({ page, common, version, error, loading, onRefresh }: ViewProps) {
   const { me, app } = useObjects();
-  const source = useTileSource(version);
+  const [currency, setCurrency] = useAskedCurrency();
+  const source = useTileSource(version, currency);
   const [searchParams, setSearchParams] = useSearchParams();
   const [visited, setVisited] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -158,6 +160,7 @@ function HomeView({ page, common, version, error, loading, onRefresh }: ViewProp
       <header className="page-header">
         <h1>Home</h1>
         <div className="actions">
+          <CurrencySelect own={me?.currency} company={me?.company_currency} asked={currency} onChange={setCurrency} />
           <button type="button" disabled={loading} onClick={onRefresh}>
             Refresh
           </button>

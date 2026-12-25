@@ -34,6 +34,7 @@ export const RECORD_META: FieldMeta = {
   track_history: false,
   searchable: false,
   external_id: false,
+  money: false,
 };
 
 const RECORD_OPERATORS: FilterOperator[] = [

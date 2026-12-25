@@ -153,6 +153,31 @@ describe('ReportPage', () => {
     await waitFor(() => expect(screen.queryByLabelText('Show the sales plan')).toBeNull());
   });
 
+  it('says in which currency it is, what is missing, and changes it on demand', async () => {
+    user.is_admin = true;
+    mocks.runReport.mockImplementation(async (_: unknown, __: unknown, currency: string | null) => ({
+      ...RESULT,
+      currency: currency ?? 'EUR',
+      company_currency: 'USD',
+      own_currency: 'EUR',
+      converted: true,
+      left_out: [{ currency: 'GBP', count: 1 }],
+      plans_without_rate: ['2027-02-01'],
+    }));
+    const router = open('/reports/R1');
+    await screen.findByRole('heading', { name: 'Sum of Amount by Stage, in EUR' });
+    expect(screen.getByText(/^Each amount is converted at the exchange rate of its date/)).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toMatch(/^1 record is not included: there is no exchange rate of GBP on its date\.The plans of Feb/);
+    expect(screen.getByRole('link', { name: 'Enter exchange rates' }).getAttribute('href')).toBe('/currencies');
+    const select = screen.getByLabelText<HTMLSelectElement>('In');
+    expect([...select.options].map((o) => o.text)).toEqual(['EUR, my currency', 'USD, company currency']);
+    choose('Name', 'Changed');
+    choose('In', 'USD');
+    await screen.findByRole('heading', { name: 'Sum of Amount by Stage, in USD' });
+    expect(router.state.location.search).toBe('?currency=USD');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
   it('calculates again after a change and saves it', async () => {
     mocks.replaceReport.mockImplementation(async (_: string, body: object) => saved(body));
     open('/reports/R1');

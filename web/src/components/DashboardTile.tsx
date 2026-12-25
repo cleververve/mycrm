@@ -4,29 +4,32 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api, type DashboardItem, type FieldMeta, type Report, type ReportDefinition, type ReportResult } from '../api';
 import { useObjects } from '../App';
 import { useAsync } from '../hooks';
-import { AT_ONCE, parseGoal, patiently, queue } from '../lib/dashboards';
+import { AT_ONCE, goalIn, parseGoal, patiently, queue } from '../lib/dashboards';
 import { loadReportFields } from '../lib/reportFields';
 import { REPORTS_PATH, describeReport, isEmptyResult, normalized, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
 import { ErrorBanner } from './ErrorBanner';
 import { GoalGauge } from './GoalGauge';
 import { ReportChart } from './ReportChart';
+import { MissingRates, inCurrency } from './ReportCurrency';
 
 export interface TileSource {
   /** Поля объекта; одни на все плитки страницы. */
   fields: (object: string) => Promise<FieldMeta[]>;
   /** Ставит расчёт в очередь страницы. */
   run: <T>(task: () => Promise<T>, signal: AbortSignal) => Promise<T>;
+  /** В чём показать суммы; `null` — в валюте смотрящего. */
+  currency: string | null;
 }
 
 /** Источник плиток страницы; `version` растёт, когда просят пересчитать: тогда перечитываются и поля. */
-export function useTileSource(version: number): TileSource {
+export function useTileSource(version: number, currency: string | null = null): TileSource {
   const { objects } = useObjects();
   const [calculations] = useState(() => queue(AT_ONCE));
-  return useMemo<TileSource>(() => {
+  const shared = useMemo(() => {
     const fields = new Map<string, Promise<FieldMeta[]>>();
     return {
       run: calculations,
-      fields: (object) => {
+      fields: (object: string) => {
         const known = fields.get(object) ?? loadReportFields(object, objects);
         fields.set(object, known);
         // Неудача — не ответ на все следующие пересчёты.
@@ -36,6 +39,7 @@ export function useTileSource(version: number): TileSource {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [objects, calculations, version]);
+  return useMemo(() => ({ ...shared, currency }), [shared, currency]);
 }
 
 interface Props {
@@ -70,26 +74,30 @@ interface ReportTileProps {
 }
 
 function ReportTile({ report, definition, goal, style, source, version }: ReportTileProps) {
+  const { currency } = source;
   const { data, error, loading } = useAsync(
     async (signal) => {
       const [fields, result] = await Promise.all([
         source.fields(definition.object),
-        source.run(() => patiently(() => api.runReport(normalized(definition), signal), signal), signal),
+        source.run(() => patiently(() => api.runReport(normalized(definition), signal, currency), signal), signal),
       ]);
       return { fields, result };
     },
     // По содержанию: после сохранения то же определение приходит новым объектом.
-    [JSON.stringify(definition), version],
+    [JSON.stringify(definition), version, currency],
   );
   return (
     <section className="card" style={style} aria-label={report.label} aria-busy={loading}>
       <h2>
-        <Link to={`${REPORTS_PATH}/${report.id}`}>{report.label}</Link>
+        <Link to={inCurrency(`${REPORTS_PATH}/${report.id}`, currency)}>{report.label}</Link>
       </h2>
-      {data && <p className="hint">{describeReport(definition, data.fields)}</p>}
+      {data && <p className="hint">{describeReport(definition, data.fields, data.result.currency)}</p>}
       <ErrorBanner error={error} />
       {!data && !error && <p className="empty">Loading…</p>}
       {data && <TileResult definition={definition} goal={goal} {...data} />}
+      {data?.result.currency && (
+        <MissingRates currency={data.result.currency} leftOut={data.result.left_out ?? []} months={data.result.plans_without_rate ?? []} />
+      )}
     </section>
   );
 }
@@ -102,7 +110,8 @@ function TileResult({ definition, goal, fields, result }: {
 }) {
   const navigate = useNavigate();
   const view = useMemo(() => reportView(definition, result, fields), [definition, result, fields]);
-  const target = goal === null ? null : (parseGoal(goal) ?? null);
+  const wanted = goal === null ? null : (parseGoal(goal) ?? null);
+  const target = wanted && goalIn(wanted, result);
   if (definition.chart === 'number') {
     const digits = totalDigits(definition, fields);
     // Цель плитки важнее плана: её задали именно здесь.
@@ -115,6 +124,9 @@ function TileResult({ definition, goal, fields, result }: {
   const hidden = result.group_count - result.groups.length;
   return (
     <>
+      {wanted !== null && target === null && definition.chart === 'number' && (
+        <p className="hint">The goal is not shown: there is no exchange rate of {result.currency} for today.</p>
+      )}
       <ReportChart
         definition={definition}
         result={result}

@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
+use crate::currencies::{moneys, shown};
 use crate::error::{ApiError, ApiJson};
 use crate::filter::{Filter, period_bounds};
 use crate::forecast::{DEAL, Span};
@@ -275,8 +276,11 @@ enum Kind {
 
 /// Расчёт, разобранный под права пользователя.
 struct Plan {
-    /// `SELECT` с колонками `g`, `gl`, `s`, `sl` (группа, ряд и их подписи), `v` и `w` — значение и второе число.
+    /// Таблицы запроса, последняя — `rows` с колонками `g`, `gl`, `s`, `sl` (группа, ряд и их подписи), `v` и `w` — значение и
+    /// второе число. Есть деньги — `v` и `w` уже в валюте отчёта, а `missing` называет валюту, которой не хватило курса.
     rows: String,
+    /// Считает ли отчёт деньги.
+    money: bool,
     binds: Vec<String>,
     value: String,
     /// Итог второго числа.
@@ -286,27 +290,58 @@ struct Plan {
     scope: Option<PlanScope>,
 }
 
-/// Итог по колонке `r.<column>` и значение для неё у одной записи.
+/// Число отчёта.
+struct Measured {
+    /// Итог по колонке `r.<column>`.
+    total: String,
+    /// Значение для неё у одной записи.
+    number: String,
+    /// Валюта и день курса, если это деньги, и подключение записи, у которой они есть.
+    money: Option<(String, String, String)>,
+}
+
+impl Measured {
+    fn records() -> Self {
+        Measured { total: "count(*)::numeric".to_string(), number: "NULL::numeric".to_string(), money: None }
+    }
+
+    /// Колонки валюты и дня; у прочих чисел — пустые.
+    fn money_columns(&self) -> (&str, &str) {
+        self.money.as_ref().map_or(("NULL::text", "NULL::date"), |(currency, day, _)| (currency, day))
+    }
+}
+
 async fn measured(
     conn: &mut PgConnection,
     source: &mut Source<'_>,
     measure: &Measure,
     place: &str,
     column: &str,
-) -> Result<(String, String), ApiError> {
-    let Some(path) = &measure.field else { return Ok(("count(*)::numeric".to_string(), "NULL::numeric".to_string())) };
+) -> Result<Measured, ApiError> {
+    let Some(path) = &measure.field else { return Ok(Measured::records()) };
     let (number, field) = known_field(conn, source, path).await?;
     if !matches!(field.field_type.as_str(), "integer" | "decimal") {
         return Err(invalid(format!("\"{}\" is not a number", field.label), place));
     }
-    let value = match measure.function {
-        Function::Sum => format!("sum(r.{column})"),
+    let (money, scale) = (field.money, if field.field_type == "integer" { 0 } else { field.scale.unwrap_or(2) });
+    // Пересчитанная сумма — с хвостом знаков: округляется только итог.
+    let exact = |total: String| if money { format!("round({total}, {scale})") } else { total };
+    let total = match measure.function {
+        Function::Sum => exact(format!("sum(r.{column})")),
         Function::Avg => format!("trim_scale(round(avg(r.{column}), 6))"),
-        Function::Min => format!("min(r.{column})"),
-        Function::Max => format!("max(r.{column})"),
+        Function::Min => exact(format!("min(r.{column})")),
+        Function::Max => exact(format!("max(r.{column})")),
         Function::Count => unreachable!("checked by check_shape"),
     };
-    Ok((value, format!("{number}::numeric")))
+    let money = source.record(path).filter(|_| money).map(|(record, object)| {
+        let company = "(SELECT company_currency FROM crm.currency_settings)";
+        let today = "(SELECT crm.local_date(now()))";
+        match moneys(&object.name, &record, &format!("m{column}")) {
+            Some(m) => (format!("coalesce({}, {company})", m.currency), format!("coalesce({}, {today})", m.day), m.join),
+            None => (company.to_string(), today.to_string(), String::new()),
+        }
+    });
+    Ok(Measured { total, number: format!("{number}::numeric"), money })
 }
 
 async fn known_field<'s>(conn: &mut PgConnection, source: &'s mut Source<'_>, path: &str) -> Result<(String, &'s FieldMeta), ApiError> {
@@ -373,6 +408,7 @@ async fn plan(
     obj: &ObjectMeta,
     definition: &Definition,
     zone: &str,
+    currency: &str,
 ) -> Result<Plan, ApiError> {
     definition.check_shape()?;
     let filter = Filter::conditions_from_json(definition.filter.clone())?;
@@ -381,13 +417,10 @@ async fn plan(
     filter.check_values(&source)?;
 
     let scope = definition.plan_scope(&filter)?;
-    let (value, number) = measured(conn, &mut source, &definition.measure, "measure", "v").await?;
-    let (compare, second) = match &definition.compare {
-        Some(measure) => {
-            let (value, number) = measured(conn, &mut source, measure, "compare", "w").await?;
-            (Some(value), number)
-        }
-        None => (None, "NULL::numeric".to_string()),
+    let first = measured(conn, &mut source, &definition.measure, "measure", "v").await?;
+    let second = match &definition.compare {
+        Some(measure) => measured(conn, &mut source, measure, "compare", "w").await?,
+        None => Measured::records(),
     };
     let mut dimensions = [None, None];
     for (index, (grouping, place)) in [(&definition.group, "group"), (&definition.split, "split")].into_iter().enumerate() {
@@ -403,12 +436,38 @@ async fn plan(
         None => ("''".to_string(), "NULL::text".to_string()),
     };
     let ((g, gl), (s, sl)) = (columns(&dimensions[0]), columns(&dimensions[1]));
-    let rows = format!(
-        "SELECT {g} AS g, {gl} AS gl, {s} AS s, {sl} AS sl, {number} AS v, {second} AS w FROM {} WHERE {matches}",
-        source.from_sql()
-    );
+    let columns = format!("{g} AS g, {gl} AS gl, {s} AS s, {sl} AS sl, {} AS v, {} AS w", first.number, second.number);
+    let from = source.from_sql();
+    let money = first.money.is_some() || second.money.is_some();
+    let rows = if money {
+        let joins: String = [&first, &second].into_iter().filter_map(|m| m.money.as_ref()).map(|(.., join)| join.as_str()).collect();
+        let ((vc, vd), (wc, wd)) = (first.money_columns(), second.money_columns());
+        binds.push(currency.to_string());
+        let shown = format!("${}::text", binds.len());
+        // Курс ищут один раз на валюту и день, а не на запись; записи без суммы он не нужен.
+        format!(
+            "raw AS MATERIALIZED (
+                 SELECT {columns}, {vc} AS vc, {vd} AS vd, {wc} AS wc, {wd} AS wd FROM {from}{joins} WHERE {matches}),
+             rates AS MATERIALIZED (
+                 SELECT c, d, crm.convert_currency(1, c, {shown}, d) AS rate,
+                        CASE WHEN crm.exchange_rate_on(c, d) IS NULL THEN c
+                             WHEN crm.exchange_rate_on({shown}, d) IS NULL THEN {shown} END AS missing
+                   FROM (SELECT vc AS c, vd AS d FROM raw WHERE v IS NOT NULL UNION SELECT wc, wd FROM raw WHERE w IS NOT NULL) x
+                  WHERE c <> {shown}),
+             rows AS MATERIALIZED (
+                 SELECT x.g, x.gl, x.s, x.sl,
+                        CASE WHEN x.vc <> {shown} THEN x.v * rv.rate ELSE x.v END AS v,
+                        CASE WHEN x.wc <> {shown} THEN x.w * rw.rate ELSE x.w END AS w, coalesce(rv.missing, rw.missing) AS missing
+                   FROM raw x
+                   LEFT JOIN rates rv ON x.v IS NOT NULL AND rv.c = x.vc AND rv.d = x.vd
+                   LEFT JOIN rates rw ON x.w IS NOT NULL AND rw.c = x.wc AND rw.d = x.wd)"
+        )
+    } else {
+        format!("rows AS MATERIALIZED (SELECT {columns} FROM {from} WHERE {matches})")
+    };
     let [group, split] = dimensions;
-    Ok(Plan { rows, binds, value, compare, group, split, scope })
+    let compare = definition.compare.is_some().then_some(second.total);
+    Ok(Plan { rows, money, binds, value: first.total, compare, group, split, scope })
 }
 
 impl Dimension {
@@ -450,16 +509,22 @@ impl Dimension {
 
 /// Итоги отчёта. Числа — текстом: дробные не теряют точности.
 async fn calculate(conn: &mut PgConnection, access: &Access, definition: &Definition, plan: Plan) -> Result<Value, ApiError> {
-    let Plan { rows, mut binds, value, compare, group, split, .. } = plan;
+    let Plan { rows, money, mut binds, value, compare, group, split, .. } = plan;
     // Второе число — только у отчёта, который его просит.
     let second = compare.as_ref().map(|c| format!(", 'compare', ({c})::text")).unwrap_or_default();
     let group_second = if compare.is_some() { ", 'compare', p.compare::text" } else { "" };
     let compare = compare.unwrap_or_else(|| "NULL::numeric".to_string());
     let total = format!("(SELECT jsonb_build_object('value', ({value})::text, 'count', count(*){second}) FROM rows r)");
+    let left_out = if money {
+        "'converted', EXISTS (SELECT 1 FROM rates WHERE rate IS NOT NULL), 'left_out', (SELECT coalesce(jsonb_agg(jsonb_build_object('currency', missing, 'count', n) ORDER BY missing), '[]'::jsonb)
+                        FROM (SELECT missing, count(*) AS n FROM rows WHERE missing IS NOT NULL GROUP BY missing) x), "
+    } else {
+        ""
+    };
     let sql = match &group {
         None => format!(
-            "WITH rows AS MATERIALIZED ({rows})
-             SELECT jsonb_build_object('total', {total}, 'rest', NULL, 'group_count', 0, 'groups', '[]'::jsonb, 'series', '[]'::jsonb)"
+            "WITH {rows}
+             SELECT jsonb_build_object({left_out}'total', {total}, 'rest', NULL, 'group_count', 0, 'groups', '[]'::jsonb, 'series', '[]'::jsonb)"
         ),
         Some(group) => {
             let dated = matches!(group.kind, Kind::Date);
@@ -481,7 +546,7 @@ async fn calculate(conn: &mut PgConnection, access: &Access, definition: &Defini
             let (series_join, series_label, series_order) =
                 series.unwrap_or((String::new(), "NULL::text", "x.k".to_string()));
             format!(
-                "WITH rows AS MATERIALIZED ({rows}),
+                "WITH {rows},
                  grouped AS (
                      SELECT r.g AS k, min(r.gl) AS label, {value} AS value, {compare} AS compare, count(*) AS n FROM rows r GROUP BY r.g),
                  picked AS (
@@ -506,7 +571,7 @@ async fn calculate(conn: &mut PgConnection, access: &Access, definition: &Defini
                      SELECT k, jsonb_object_agg(j::text, jsonb_build_object('value', value::text, 'count', n)) AS cells
                        FROM cells GROUP BY k)
                  SELECT jsonb_build_object(
-                     'total', {total},
+                     {left_out}'total', {total},
                      -- Группы, которые не показаны, — одним итогом по их записям.
                      'rest', (SELECT jsonb_build_object('value', ({value})::text, 'count', count(*){second})
                                 FROM rows r JOIN picked p ON p.k = r.g AND p.place > {limit} HAVING count(*) > 0),
@@ -540,11 +605,21 @@ async fn calculate(conn: &mut PgConnection, access: &Access, definition: &Defini
     })
 }
 
-/// `POST /api/reports/run` — считает отчёт по определению, сохранённому или нет.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunQuery {
+    /// В чём показать суммы; без неё — в валюте смотрящего.
+    currency: Option<String>,
+}
+
+/// `POST /api/reports/run?currency=` — считает отчёт по определению, сохранённому или нет. У отчёта о деньгах в ответе `currency`,
+/// `company_currency`, `own_currency`, `converted` — пересчитано ли хоть что-то, `left_out` — сколько записей не вошло, потому что нет
+/// курса, и `company_rate` — сегодняшний курс валюты компании к валюте отчёта: в ней задана цель плитки.
 pub async fn run(
     State(state): State<AppState>,
     user: CurrentUser,
     ClientTimeZone(zone): ClientTimeZone,
+    Query(query): Query<RunQuery>,
     ApiJson(definition): ApiJson<Definition>,
 ) -> Result<Json<Value>, ApiError> {
     // Очередь — до соединения: ожидающий его не занимает.
@@ -556,7 +631,15 @@ pub async fn run(
     let access = Access::load(&mut tx, &user).await?;
     access.require(&obj.name, Action::Read)?;
     let zone = rules::known_zone(&mut tx, &zone).await?.to_string();
-    let plan = plan(&mut tx, &access, &obj, &definition, &zone).await?;
+    let shown = shown(&mut tx, &user, query.currency.as_deref()).await?;
+    let plan = plan(&mut tx, &access, &obj, &definition, &zone, &shown.currency).await?;
+    let (money, span) = (plan.money || plan.scope.is_some(), plan.scope.as_ref().and_then(|scope| scope.by));
+    let company_rate: Option<String> =
+        sqlx::query_scalar("SELECT trim_scale(crm.convert_currency(1, $1, $2, crm.local_date(now())))::text")
+            .bind(&shown.company)
+            .bind(&shown.currency)
+            .fetch_one(&mut *tx)
+            .await?;
     let sales_plan = match &plan.scope {
         None => None,
         Some(scope) => {
@@ -570,8 +653,14 @@ pub async fn run(
             };
             let within = bounds.as_ref().map(|(from, to)| (from.as_str(), to.as_str()));
             Some(match (scope.by, within) {
-                (Some(span), _) => (forecast::plan_by(&mut tx, &user, span, within).await?.into(), within.is_none()),
-                (None, Some((from, to))) => (forecast::plan_within(&mut tx, &user, from, to).await?, false),
+                (Some(span), _) => {
+                    let (plans, missing) = forecast::plan_by(&mut tx, &user, span, within, &shown.currency).await?;
+                    (Value::from(plans), missing, within.is_none())
+                }
+                (None, Some((from, to))) => {
+                    let (plan, missing) = forecast::plan_within(&mut tx, &user, from, to, &shown.currency).await?;
+                    (plan, missing, false)
+                }
                 (None, None) => unreachable!("checked by plan_scope"),
             })
         }
@@ -584,14 +673,26 @@ pub async fn run(
         Ok::<_, ApiError>(result)
     });
     let mut result = calculation.await.map_err(|e| ApiError::from(sqlx::Error::Protocol(format!("report task: {e}"))))??;
-    if let Some((mut sales_plan, open)) = sales_plan {
+    if let Some((mut sales_plan, mut missing, open)) = sales_plan {
         // Период не назван: планы дальше первой и последней сделки растянули бы график на годы.
         if let (true, Some(plans)) = (open, sales_plan.as_object_mut()) {
             let keys = || result["groups"].as_array().into_iter().flatten().filter_map(|g| g["key"].as_str());
             let range = keys().min().zip(keys().max());
-            plans.retain(|start, _| range.is_some_and(|(first, last)| (first..=last).contains(&start.as_str())));
+            let inside = |start: &str| range.is_some_and(|(first, last)| (first..=last).contains(&start));
+            plans.retain(|start, _| inside(start));
+            missing.retain(|month| span.is_some_and(|span| inside(&span.start(month))));
         }
         result["plan"] = sales_plan;
+        result["plans_without_rate"] = json!(missing);
+    }
+    if money {
+        if result["left_out"].is_null() {
+            (result["left_out"], result["converted"]) = (json!([]), json!(false));
+        }
+        result["company_rate"] = company_rate.into();
+        result["currency"] = shown.currency.into();
+        result["company_currency"] = shown.company.into();
+        result["own_currency"] = shown.own.into();
     }
     Ok(Json(result))
 }
@@ -711,7 +812,8 @@ async fn checked(
     }
     let obj = load_object(conn, &body.definition.object).await?;
     access.require(&obj.name, Action::Read)?;
-    plan(conn, access, &obj, &body.definition, "UTC").await?;
+    // Здесь важно лишь, верен ли отчёт: валюта подойдёт любая.
+    plan(conn, access, &obj, &body.definition, "UTC", "").await?;
     Ok((label, obj))
 }
 

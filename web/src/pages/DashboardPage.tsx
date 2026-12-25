@@ -5,6 +5,7 @@ import { api, type Dashboard, type Report } from '../api';
 import { useObjects } from '../App';
 import { DashboardTile, useTileSource } from '../components/DashboardTile';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { CurrencySelect, useAskedCurrency } from '../components/ReportCurrency';
 import { useAsync, useUnloadWarning } from '../hooks';
 import {
   DASHBOARDS_PATH,
@@ -39,6 +40,8 @@ export function DashboardPage() {
 
 function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (dashboard: Dashboard) => void }) {
   const navigate = useNavigate();
+  const { me } = useObjects();
+  const [currency, setCurrency] = useAskedCurrency();
   const [draft, setDraft] = useState<DashboardDraft>(() => draftOf(saved));
   const [editing, setEditing] = useState(saved === null);
   const [version, setVersion] = useState(0);
@@ -50,7 +53,10 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
   /** Уход после сохранения или удаления не переспрашивает. */
   const leaving = useRef(false);
   useUnloadWarning(changed);
-  const blocker = useBlocker(() => changed && !leaving.current);
+  // Выбор валюты меняет адрес, но никуда не уводит.
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) => changed && !leaving.current && currentLocation.pathname !== nextLocation.pathname,
+  );
   // Сохранили, не ответив на вопрос об уходе: терять больше нечего.
   useEffect(() => {
     if (!changed && blocker.state === 'blocked') blocker.reset();
@@ -65,7 +71,7 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
     };
   }, []);
 
-  const source = useTileSource(version);
+  const source = useTileSource(version, currency);
 
   const run = async (action: () => Promise<void>) => {
     if (busy) return;
@@ -140,6 +146,7 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
           </Link>
           <h1>{saved ? saved.label : 'New dashboard'}</h1>
         </div>
+        <CurrencySelect own={me?.currency} company={me?.company_currency} asked={currency} onChange={setCurrency} />
         {!editing && (
           <button type="button" disabled={busy} onClick={refresh}>
             Refresh
@@ -339,6 +346,7 @@ function DashboardSettings({ draft, onChange }: { draft: DashboardDraft; onChang
           </tbody>
         </table>
       )}
+      {me?.company_currency && tiles.some(hasGoal) && <p className="hint">The goal of an amount is in {me.company_currency}, the company currency.</p>}
     </section>
   );
 }

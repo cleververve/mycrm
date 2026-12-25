@@ -38,6 +38,7 @@ function field(name: string, type: FieldType, extra: Partial<FieldMeta> = {}): F
     track_history: false,
     searchable: false,
     external_id: false,
+    money: false,
     ...extra,
   };
 }
@@ -458,5 +459,24 @@ describe('the External ID box of a field', () => {
     // У поля, которое ключом быть не может, флажок в запрос не попадает.
     const amount = field('amount', 'decimal', { precision: 10, scale: 2 });
     expect(fieldChanges(amount, { ...fieldForm(amount), externalId: true }).changes).toEqual({});
+  });
+});
+
+describe('the Money box of a field', () => {
+  it('is there for own numbers, calculated ones too', () => {
+    const has = (f: FieldMeta) => fieldAbilities(f).money;
+    const rollup = (fn: string) => ({ object: 'line', relationship: 'order_id', function: fn, field: null }) as FieldMeta['rollup'];
+    expect(has(field('fee', 'decimal'))).toBe(true);
+    expect(has(field('share', 'decimal', { read_only: true, formula: 'fee / 2' }))).toBe(true);
+    expect(has(field('fees', 'decimal', { read_only: true, rollup: rollup('sum') }))).toBe(true);
+    expect(has(field('lines', 'integer', { read_only: true, rollup: rollup('count') }))).toBe(false);
+    expect(has(field('note', 'text'))).toBe(false);
+    expect(has(field('amount', 'decimal', { custom: false, money: true }))).toBe(false);
+  });
+
+  it('is sent only when it changes', () => {
+    const fee = field('fee', 'decimal', { precision: 10, scale: 2 });
+    expect(fieldChanges(fee, fieldForm(fee)).changes).toEqual({});
+    expect(fieldChanges(fee, { ...fieldForm(fee), money: true }).changes).toEqual({ money: true });
   });
 });

@@ -789,7 +789,9 @@ Assigned To) сразу или позже.
 - [x] Разобрать, как это устроено в crmsf и crmsi, и предложить решения.
 - [x] Курсы на дату, валюта компании и пользователя: API, `mycrm rate`, страницы (миграция 0082, `docs/currencies.md`).
 - [x] Валюта сделки; прогноз и планы — в валюте смотрящего, с указанием, чего в итогах нет (миграция 0083).
-- [ ] Отчёты и дашборды: строки — в валюте записи, итоги — в валюте смотрящего, с переключателем на валюту компании.
+- [x] Отчёты, дашборды и домашняя страница: итоги — в валюте смотрящего, с переключателем на валюту компании; записи — в своей. Признак
+  «Money» у числовых полей (миграция 0084).
+- [ ] Сводные поля складывают дочерние записи в разных валютах как есть.
 
 ## Review 2026-12-24 — all — deep
 
@@ -1163,7 +1165,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Decide the rule first. The smallest step is a notice on the quote and the opportunity with a "Close as won" button.
 - Effort: M
 
-### [R20261224-43] Stop adding deal amounts of different currencies together
+### [R20261224-43] Stop adding deal amounts of different currencies together [RESOLVED as of 2026-12-25]
+- Status: done, MC-61: суммы пересчитываются по курсу своего дня; чего пересчитать нельзя, названо
 - Severity: P3
 - Area: architecture
 - Location: server/src/forecast.rs:337-349, 369-382; migrations/0041_quotes.sql:13-20, 315-375; migrations/0010_sales_objects.sql:234-240

@@ -228,6 +228,14 @@ impl<'a> Source<'a> {
         Some((format!("{alias}.{}", quote_ident(&field.name)), field))
     }
 
+    /// Под каким именем в запросе запись, чьё это поле, и её объект; поле подключено. У атрибута продукта записи нет.
+    pub fn record(&self, path: &str) -> Option<(String, &ObjectMeta)> {
+        let Some((link, _)) = self.split(path) else { return Some(("t".to_string(), self.obj)) };
+        let index = self.related.iter().position(|r| r.link == link)?;
+        let related = &self.related[index];
+        related.values.is_none().then(|| (format!("r{index}"), &related.obj))
+    }
+
     /// Неизвестен ли путь пользователю только из-за прав на поля: своё скрытое поле,
     /// путь через скрытую ссылку, скрытое поле связанной записи. Путь через ссылку
     /// на объект, который роль не читает, сюда не относится: о нём [`Self::connect`]
@@ -355,6 +363,8 @@ mod tests {
             system: false,
             references: references.map(str::to_string),
             external_id: false,
+            money: false,
+            scale: None,
         }
     }
 

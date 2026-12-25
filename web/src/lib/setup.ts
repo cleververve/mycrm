@@ -48,7 +48,8 @@ export function fieldTypeLabel(field: FieldMeta): string {
 
 /**
  * Метки поля в таблице полей: чьё оно, стоит ли на форме записи, пишется ли его история
- * (MC-5), ищет ли по нему глобальный поиск (MC-7) и свой ли это ключ записи (MC-12).
+ * (MC-5), ищет ли по нему глобальный поиск (MC-7) свой ли это ключ записи (MC-12)
+ * и деньги ли это (MC-61).
  * Name ищется всегда — метку Search получают только поля, где её поставил администратор.
  */
 export function fieldTags(field: FieldMeta, onForm: boolean): string[] {
@@ -59,6 +60,7 @@ export function fieldTags(field: FieldMeta, onForm: boolean): string[] {
   if (field.track_history) tags.push('History');
   if (field.searchable && !field.system) tags.push('Search');
   if (field.external_id) tags.push('External ID');
+  if (field.money) tags.push('Money');
   return tags;
 }
 

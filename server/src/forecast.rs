@@ -19,6 +19,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
+use crate::currencies::{Shown, shown};
 use crate::error::{ApiError, ApiJson};
 use crate::filter::is_date;
 use crate::meta::load_object;
@@ -58,7 +59,7 @@ impl Span {
     }
 
     /// Первый день отрезка, в который попал месяц `YYYY-MM-01`.
-    fn start(self, month: &str) -> String {
+    pub(crate) fn start(self, month: &str) -> String {
         let (year, number) = (&month[..4], month[5..7].parse::<u32>().unwrap_or(1));
         format!("{year}-{:02}-01", (number - 1) / self.months() * self.months() + 1)
     }
@@ -216,25 +217,33 @@ fn by_span(months: &Months, span: Span) -> Months {
     spans
 }
 
-/// План смотрящего и его команды для отчёта: по отрезкам, `{"2027-01-01": "1500.00"}`. `bounds` — как у [`Team::plans`].
+/// План смотрящего и его команды для отчёта: по отрезкам, `{"2027-01-01": "1500.00"}`, и месяцы, которым не хватило курса.
+/// `bounds` — как у [`Team::plans`].
 pub(crate) async fn plan_by(
     conn: &mut PgConnection,
     user: &CurrentUser,
     span: Span,
     bounds: Option<(&str, &str)>,
-) -> Result<serde_json::Map<String, Value>, ApiError> {
+    currency: &str,
+) -> Result<(serde_json::Map<String, Value>, BTreeSet<String>), ApiError> {
     let team = Team::load(conn, user).await?;
-    let (plans, _) = team.plans(conn, bounds, None).await?;
+    let (plans, missing) = team.plans(conn, bounds, Some(currency)).await?;
     let spans = by_span(&team.total(&plans), span);
-    Ok(spans.into_iter().map(|(start, amount)| (start, Value::from(money(amount)))).collect())
+    Ok((spans.into_iter().map(|(start, amount)| (start, Value::from(money(amount)))).collect(), missing))
 }
 
 /// То же одним числом, с месяца `from` до `to`, не считая его; `null` — плана нет.
-pub(crate) async fn plan_within(conn: &mut PgConnection, user: &CurrentUser, from: &str, to: &str) -> Result<Value, ApiError> {
+pub(crate) async fn plan_within(
+    conn: &mut PgConnection,
+    user: &CurrentUser,
+    from: &str,
+    to: &str,
+    currency: &str,
+) -> Result<(Value, BTreeSet<String>), ApiError> {
     let team = Team::load(conn, user).await?;
-    let (plans, _) = team.plans(conn, Some((from, to)), None).await?;
+    let (plans, missing) = team.plans(conn, Some((from, to)), Some(currency)).await?;
     let total = team.total(&plans);
-    Ok(if total.is_empty() { Value::Null } else { money(total.values().sum()).into() })
+    Ok((if total.is_empty() { Value::Null } else { money(total.values().sum()).into() }, missing))
 }
 
 /// Итог за отрезок.
@@ -326,16 +335,7 @@ pub async fn get(
         team = team.below(id).ok_or_else(|| ApiError::not_found(format!("user \"{id}\" not found")))?;
     }
 
-    let (company, own_currency): (String, Option<String>) = sqlx::query_as(
-        "SELECT s.company_currency, u.currency FROM crm.currency_settings s LEFT JOIN crm.app_user u ON u.id = $1",
-    )
-    .bind(&user.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let currency = query.currency.clone().or_else(|| own_currency.clone()).unwrap_or_else(|| company.clone());
-    if query.currency.is_some() {
-        crate::currencies::check_known(&mut tx, &currency).await?;
-    }
+    let Shown { company, own: own_currency, currency } = shown(&mut tx, &user, query.currency.as_deref()).await?;
 
     let unit = query.by.unit();
     let periods: Vec<(String, String)> = sqlx::query_as(
