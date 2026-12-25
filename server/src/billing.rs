@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 
 use crate::access::{Access, Action};
+use crate::approvals;
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
 use crate::meta::load_object;
@@ -91,6 +92,17 @@ async fn prepare(db: &PgPool, account: &str, zone: &str) -> Result<(), ApiError>
     // Сначала из очереди: изменение, которое придёт, пока считаем, встанет в неё снова.
     sqlx::query("DELETE FROM crm.billing_queue WHERE account_id = $1").bind(account).execute(&mut *tx).await?;
     sqlx::query("SELECT crm.prepare_invoices($1)").bind(account).execute(&mut *tx).await?;
+    // Согласовали одну сумму, а стала другая: согласование снимается, как после любой правки.
+    let drafts: Vec<String> = sqlx::query_scalar(
+        "SELECT i.id::text FROM crm.invoice i JOIN crm.approval_request q ON q.record_id = i.id AND q.status = 'approved'
+          WHERE i.account_id = $1 AND i.is_generated AND i.status = 'Draft' AND NOT i.is_deleted ORDER BY 1",
+    )
+    .bind(account)
+    .fetch_all(&mut *tx)
+    .await?;
+    let family: approvals::Family = drafts.into_iter().map(|id| (INVOICE_OBJECT.to_string(), id)).collect();
+    let system = CurrentUser { id: system, is_admin: false };
+    approvals::withdraw(&mut tx, &mut Run::new(&system).in_time_zone(zone), family.iter(), None).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -157,6 +169,7 @@ pub struct CreditBody {
 pub async fn credit(
     State(state): State<AppState>,
     user: CurrentUser,
+    ClientTimeZone(zone): ClientTimeZone,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<CreditBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
@@ -166,7 +179,16 @@ pub async fn credit(
     require_invoice(&mut tx, &access, &id, Action::Edit, true).await?;
     let reason = body.reason.as_deref().map(str::trim).filter(|text| !text.is_empty());
     let made: String =
-        sqlx::query_scalar("SELECT crm.credit_invoice($1, $2, $3)").bind(&id).bind(body.again).bind(reason).fetch_one(&mut *tx).await?;
+        sqlx::query_scalar("SELECT crm.draft_credit($1, $2, $3)").bind(&id).bind(body.again).bind(reason).fetch_one(&mut *tx).await?;
+    // Выставление — обычная правка, с правилами и триггерами. Права проверены на самом счёте: кредит-ноту по нему
+    // пользователь может и не видеть.
+    let obj = load_object(&mut tx, INVOICE_OBJECT).await?;
+    let mut run = Run::new(&user).in_time_zone(&zone);
+    let system = run.system_access(&mut tx).await?;
+    update_record(&mut tx, &mut run, &system, &obj, &made, &json!({ "status": "Issued" }))
+        .await
+        .map_err(|error| access.without_hidden_fields(INVOICE_OBJECT, error))?;
+    sqlx::query("SELECT crm.settle_credit($1, $2)").bind(&made).bind(body.again).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": made }))))
 }

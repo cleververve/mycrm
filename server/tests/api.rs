@@ -23663,6 +23663,134 @@ async fn invoices_are_paid_and_credited(db: PgPool) {
     assert_eq!(u.ok("root", "GET", &format!("accounts/{account}/billing"), None).await["balances"], json!([]));
 }
 
+/// Заказ, по которому уже выставлено, не удаляют; удалённую подписку не выставить заново.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn what_is_invoiced_is_not_lost_with_its_source(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": 2 }])).await;
+    let order = format!("records/sales_order/{}", order_of(&u, &quote).await["id"].as_str().unwrap());
+    bill(&db).await;
+    let invoice = draft_of(&u).await;
+    // Черновик ещё ничего не значит: без заказа он уйдёт, с заказом вернётся.
+    u.ok("root", "DELETE", &order, None).await;
+    u.ok("root", "POST", &format!("{order}/undelete"), None).await;
+    issue(&u, &invoice).await;
+    let text = refusal(&u, "root", "DELETE", &order, None, "validation_failed").await;
+    assert!(text.contains("is already invoiced: cancel its lines instead"), "{text}");
+    // Вернули всё — выставленного больше нет.
+    u.ok("root", "POST", &format!("invoices/{invoice}/credit"), Some(json!({ "again": true }))).await;
+    u.ok("root", "DELETE", &order, None).await;
+    bill(&db).await;
+
+    let subscription = sold(&u, &s, json!({ "pricebook_entry_id": s.seat, "quantity": 1, "start_date": "2020-01-01", "term": 1 })).await;
+    bill(&db).await;
+    let invoice = draft_of(&u).await;
+    issue(&u, &invoice).await;
+    u.ok("root", "DELETE", &format!("records/subscription/{subscription}"), None).await;
+    let credit = format!("invoices/{invoice}/credit");
+    let text = refusal(&u, "root", "POST", &credit, Some(json!({ "again": true })), "validation_failed").await;
+    assert!(text.contains("is in the recycle bin, so it cannot be invoiced again"), "{text}");
+    u.ok("root", "POST", &credit, Some(json!({ "again": false }))).await;
+}
+
+/// Черновик на согласовании CRM не трогает; решили — приводит к нынешнему, и согласование прежней суммы снято.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_draft_waiting_for_approval_stays_as_it_is(db: PgPool) {
+    let u = Users::new(&db, &["root", "bob"]).await;
+    let (s, account) = subscriber(&u).await;
+    add_process(&u, "invoice", "Sums", json!({ "levels": [level("Boss", json!([]), &["total"], user(&u, "bob"))] })).await;
+    let sell = |quantity: u32| { let (u, s) = (&u, &s); async move {
+        let quote = new_quote(u, &s.deal, true).await;
+        accept_with(u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": quantity }])).await;
+        order_lines(u, &order_of(u, &quote).await).await[0]["id"].as_str().unwrap().to_string()
+    } };
+    sell(2).await;
+    bill(&db).await;
+    let first = draft_of(&u).await;
+    issue(&u, &first).await;
+    let second = sell(1).await;
+    bill(&db).await;
+    let draft = draft_of(&u).await;
+    let state = || async {
+        let i = u.ok("root", "GET", &format!("records/invoice/{draft}"), None).await;
+        format!("{} {}", i["total"], i["approval_status"])
+    };
+    submit(&u, "root", "invoice", &draft).await;
+    sell(3).await;
+    bill(&db).await;
+    assert_eq!(state().await, "50.0 \"Pending\"");
+    // И не стирает его, когда причитаться стало нечего.
+    let line = format!("records/order_line/{second}");
+    let cancel = |status: &str| u.ok("root", "PATCH", &line, Some(json!({ "status": status })));
+    cancel("Cancelled").await;
+    bill(&db).await;
+    assert_eq!(state().await, "50.0 \"Pending\"");
+    cancel("Not started").await;
+    assert_eq!(decide(&u, "bob", true).await, "Approved");
+    assert_eq!(state().await, "50.0 \"Approved\"");
+    bill(&db).await;
+    assert_eq!(state().await, "200.0 null");
+    // Кредит-нота, которая добавила бы в этот черновик свои строки счёта, ждёт решения.
+    let own = u.create("root", "invoice", json!({ "account_id": account })).await;
+    u.create("root", "invoice_line", json!({ "invoice_id": own, "description": "Visit", "quantity": 1, "unit_price": 7 })).await;
+    let currency = u.ok("root", "GET", &format!("records/invoice/{draft}"), None).await["currency"].clone();
+    u.ok("root", "PATCH", &format!("records/invoice/{own}"), Some(json!({ "currency": currency }))).await;
+    issue(&u, &own).await;
+    submit(&u, "root", "invoice", &draft).await;
+    u.refused("root", "POST", &format!("invoices/{own}/credit"), Some(json!({ "again": true })), "approval_pending").await;
+    u.ok("root", "POST", &format!("invoices/{own}/credit"), Some(json!({ "again": false }))).await;
+}
+
+/// Кредит-ноту выставляет обычная правка: правила проверки и триггеры счёта действуют и на неё.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_credit_note_obeys_rules_and_triggers(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": 2 }])).await;
+    bill(&db).await;
+    let invoice = draft_of(&u).await;
+    issue(&u, &invoice).await;
+    add_rule(&u, "invoice", "Reason", json!([
+        { "field": "kind", "op": "eq", "value": "Credit note" }, { "field": "status", "op": "eq", "value": "Issued" }, { "field": "description", "op": "empty" }
+    ]), "Say why", None).await;
+    add_trigger(&u, "invoice", "Export", "before update", "if (record.kind === 'Credit note' && record.status === 'Issued') record.reference = 'exported';").await;
+    let credit = format!("invoices/{invoice}/credit");
+    assert_eq!(refusal(&u, "root", "POST", &credit, Some(json!({ "again": false })), "validation_failed").await, "Say why");
+    let left = u.ok("root", "GET", "records/invoice?limit=9", None).await;
+    assert_eq!((&left["total"], &left["records"][0]["status"]), (&json!(1), &json!("Issued")));
+    let note = u.ok("root", "POST", &credit, Some(json!({ "again": false, "reason": "Wrong address" }))).await["id"].as_str().unwrap().to_string();
+    let note = u.ok("root", "GET", &format!("records/invoice/{note}"), None).await;
+    assert_eq!([&note["name"], &note["status"], &note["reference"]], ["CN-000001", "Paid", "exported"]);
+}
+
+/// Поле, которое тем временем поменял другой, молча не затирается; правки разных полей не мешают друг другу.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_field_changed_meanwhile_is_not_overwritten(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let account = u.create("root", "account", json!({ "name": "Acme", "phone": "1", "annual_revenue": 12.5 })).await;
+    let path = format!("records/account/{account}");
+    let save = |body: Value| u.ok("root", "PATCH", &path, Some(body));
+    save(json!({ "phone": "2" })).await;
+    save(json!({ "name": "Acme Ltd", "annual_revenue": 13, "_seen": { "name": "Acme", "annual_revenue": 12.50 } })).await;
+    let stale = json!({ "phone": "3", "name": "Acme GmbH", "_seen": { "phone": "1", "name": "Acme" } });
+    let (status, answer) = u.call("root", "PATCH", &path, Some(stale.clone())).await;
+    assert_eq!((status, error_code(&answer)), (StatusCode::CONFLICT, "record_changed"), "{answer}");
+    let fields: Vec<&Value> = answer["error"]["errors"].as_array().unwrap().iter().map(|e| &e["field"]).collect();
+    assert_eq!(fields, ["name", "phone"], "{answer}");
+    assert!(answer["error"]["message"].as_str().unwrap().contains("and is now \"Acme Ltd\": save again to replace it, or cancel"), "{answer}");
+    // Оба ввели одно и то же — спорить не о чем.
+    save(json!({ "phone": "2", "_seen": { "phone": "1" } })).await;
+    let mut row = stale;
+    row["id"] = json!(account);
+    let (_, answer) = u.call("root", "POST", "records/account/batch", Some(json!({ "records": [row] }))).await;
+    assert_eq!(answer["results"][0]["error"]["code"], "record_changed", "{answer}");
+    u.refused("root", "PATCH", &path, Some(json!({ "phone": "3", "_seen": 1 })), "invalid_body").await;
+    save(json!({ "phone": "3", "_seen": { "phone": "2" } })).await;
+}
+
 /// Роль видит счета, как квоты, но не выставляет их; суммы закрыты тому, кому закрыты в квоте. Настройка — администратора.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn invoices_have_rights_settings_and_a_document(db: PgPool) {
@@ -24098,6 +24226,10 @@ async fn prepaid_usage_is_shared_by_the_account(db: PgPool) {
     // Сгоревший пакет не показывают.
     let left: Vec<String> = shown["packs"].as_array().unwrap().iter().map(|p| format!("{} {}", p["order_line_id"], p["left"].as_str().unwrap().parse::<f64>().unwrap())).collect();
     assert_eq!(left, [format!("\"{}\" 100", id(0))]);
+    // Из пакета уже брали: без заказа закрытые периоды снова стали бы платными.
+    let order = format!("records/sales_order/{}", packs[0]["sales_order_id"].as_str().unwrap());
+    let text = refusal(&u, "root", "DELETE", &order, None, "validation_failed").await;
+    assert!(text.contains("already used a prepaid pack"), "{text}");
     u.ok("root", "PATCH", &format!("records/order_line/{}", id(0)), Some(json!({ "status": "Cancelled" }))).await;
     assert_eq!(usage_of(&db, &one).await[1..], ["02-01: 100 / 0 + 0 + 0 > 100 = 100.00", "03-01: 100 / 0 + 0 + 0 > 100 = 100.00"]);
     assert_eq!(usage_of(&db, &two).await[0], "01-01: 600 / 0 + 0 + 400 > 200 = 200.00");

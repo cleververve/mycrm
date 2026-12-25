@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type FormEvent, type RefObject } from 'rea
 import { api, ApiError, type ActivityKind, type NameMap, type ObjectDescribe, type RecordData } from '../api';
 import { useObjects } from '../App';
 import { newRecordPreset } from '../lib/access';
-import { applyChange, buildPayload, describeFor, initialFormValues, validateValues, withFixedControlling, type FormValues } from '../lib/fields';
+import { RECORD_CHANGED, applyChange, buildPayload, describeFor, initialFormValues, validateValues, withFixedControlling, withSeen, type FormValues } from '../lib/fields';
 import { attentionText, showFailure } from '../lib/formFocus';
 import { UNCHOSEN } from '../lib/lookup';
 import { formErrors, withoutFieldError } from '../lib/rules';
@@ -71,6 +71,8 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
   }, [failures]);
 
   const mounted = useRef(false);
+  /** Запись, какой её видит правящий: с ней сервер сверит поля, которые он меняет. */
+  const seen = useRef(record);
   useEffect(() => {
     // Форма открыта — фокус в первое поле; переехала со своей строки — только если его больше нигде нет.
     if (!mounted.current && (draft.current === null || document.activeElement === document.body)) {
@@ -111,11 +113,15 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
     try {
       onSaved(
         record
-          ? await api.updateRecord(describe.name, record.id, payload)
+          ? await api.updateRecord(describe.name, record.id, withSeen(payload, seen.current ?? record))
           : await api.createRecord(describe.name, payload),
       );
     } catch (e) {
       fail(e instanceof Error ? e : new Error(String(e)));
+      // Чужую правку человек теперь видит: второе сохранение её заменит.
+      if (record && e instanceof ApiError && e.code === RECORD_CHANGED) {
+        seen.current = await api.getRecord(describe.name, record.id).catch(() => seen.current);
+      }
       setSaving(false);
     }
   };

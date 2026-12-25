@@ -773,6 +773,21 @@ Assigned To) сразу или позже.
 - [x] Смена объекта отчёта не стирает набранное (`-87`), «Complete all» спрашивает (`-91`).
 - [x] Квота без части бандла не создаётся молча (`-85`).
 
+## MC-60 — счета и одновременные правки: четвёртая группа находок ревью
+
+- [x] Заказ, по которому выставлено или из чьего пакета брали, не удаляют (`-23`); удалённую подписку не выставить заново (`-24`).
+- [x] Черновик счёта на согласовании CRM не трогает, после решения пересчитывает (`-40`, миграция 0081).
+- [x] Кредит-ноту выставляет обычная правка, с правилами и триггерами (`-41`).
+- [x] Поле, которое тем временем поменял другой, молча не затирается: `_seen`, `record_changed` (`-38`).
+- [x] Ошибка перечитывания после записанной оплаты названа отдельно (`-54`, сделано в MC-59).
+
+## MC-61 — Валюты (`-43`)
+
+Решение пользователя: суммы — в валюте компании по курсам, которые ведёт администратор, и в валюте того, кто смотрит отчёт.
+
+- [ ] Разобрать, как это устроено в crmsf и crmsi, и предложить решения.
+- [ ] Валюта сделки, курсы, валюта пользователя; прогноз, планы, отчёты, дашборды.
+
 ## Review 2026-12-24 — all — deep
 
 Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (`server/`, axum + sqlx, PostgreSQL 16) exposes `/api/*`; metadata, DDL and much domain logic (quotes, subscriptions, orders, billing, usage) live in PL/pgSQL migrations 0001-0077 that run at server start. Record writes made through the API go through `batch.rs`, rights are enforced by the server only (`access.rs`), administrator-written JS/TS triggers run in QuickJS, PDFs are printed by Typst in a child process, and one background worker drives action plans and invoice drafts. The client (`web/`) is a React 19 + Vite SPA linked to the sibling repositories `datagrid` and `charts`; `cli/` is a small Rust client. There is no CI; releases are made by `.claude/skills/mycrm-local-release`, which runs a debug build next to a Vite dev server.
@@ -970,7 +985,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Move the `names` call into the `if (record)` branch.
 - Effort: S
 
-### [R20261224-23] Stop order deletion from silently changing past billing
+### [R20261224-23] Stop order deletion from silently changing past billing [RESOLVED as of 2026-12-25]
 - Severity: P3
 - Area: functional
 - Location: migrations/0077_usage.sql:432-439, 642-647; migrations/0076_billing.sql:765-775
@@ -979,7 +994,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Refuse to delete an order that has invoiced lines or a used pack ("cancel its lines instead").
 - Effort: S
 
-### [R20261224-24] Refuse "Invoice it again" when a source of the invoice is deleted
+### [R20261224-24] Refuse "Invoice it again" when a source of the invoice is deleted [RESOLVED as of 2026-12-25]
 - Severity: P3
 - Area: functional
 - Location: migrations/0077_usage.sql:747-826; web/src/components/InvoiceActions.tsx
@@ -1100,7 +1115,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: On 401 with a known user keep the shell mounted and show a modal sign-in over it; drop the tree only if a different user signs in.
 - Effort: M
 
-### [R20261224-38] Detect that a record changed since the user opened it
+### [R20261224-38] Detect that a record changed since the user opened it [RESOLVED as of 2026-12-25]
 - Severity: P3
 - Area: reliability
 - Location: server/src/records.rs:801-817; web/src/pages/RecordPage.tsx:260-270
@@ -1118,7 +1133,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add a middleware that opens a span with method, path, user and id and returns the id in a header; add `/api/health` with `SELECT 1` and the time of the last worker tick.
 - Effort: M
 
-### [R20261224-40] Respect a pending approval when the CRM recalculates a draft invoice
+### [R20261224-40] Respect a pending approval when the CRM recalculates a draft invoice [RESOLVED as of 2026-12-25]
 - Severity: P3
 - Area: functional
 - Location: migrations/0077_usage.sql:676-745; migrations/0076_billing.sql:569-575
@@ -1127,7 +1142,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Skip accounts whose draft is Pending and requeue them after the decision, or withdraw the approval explicitly and record why.
 - Effort: M
 
-### [R20261224-41] Run validation rules and triggers when a credit note is issued
+### [R20261224-41] Run validation rules and triggers when a credit note is issued [RESOLVED as of 2026-12-25]
 - Severity: P3
 - Area: functional
 - Location: server/src/billing.rs (`credit`, `apply_credit`); migrations/0077_usage.sql:798; docs/billing.md:51
@@ -1218,7 +1233,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Capture a bounded stderr, log it with the exit status, keep the current message for signals and limits only, and return 500 otherwise.
 - Effort: S
 
-### [R20261224-54] Do not show an error after a payment was recorded
+### [R20261224-54] Do not show an error after a payment was recorded [RESOLVED as of 2026-12-25]
 - Severity: P4
 - Area: reliability
 - Location: web/src/components/InvoiceActions.tsx:85-100

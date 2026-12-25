@@ -33,6 +33,7 @@ import { GROUP_OBJECT, ROLE_OBJECT, USER_OBJECT, isAdminObject, isOwnUser, newRe
 import { APPROVALS_PATH } from '../lib/approvals';
 import { ignoreKeyRepeat } from '../lib/assignments';
 import {
+  RECORD_CHANGED,
   applyChange,
   buildPayload,
   describeFor,
@@ -43,6 +44,7 @@ import {
   presetFromParams,
   validateValues,
   withFixedControlling,
+  withSeen,
   type FormValues,
 } from '../lib/fields';
 import { USAGE_RECORD_OBJECT } from '../lib/usage';
@@ -211,6 +213,8 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     editing && (Object.values(typed).some((text) => text.trim() !== '') || Object.keys(buildPayload(describe, values, initial)).length > 0);
   /** Уход после сохранения и по Cancel не переспрашивает. */
   const leaving = useRef(false);
+  /** Запись, какой её видит правящий: с ней сервер сверит поля, которые он меняет. */
+  const seen = useRef(record);
   /** Панели с несохранённым: Edit и Delete его бы потеряли. */
   const { unsaved, panels } = useUnsavedPanels(leaving);
   const unsavedHint = unsaved.length > 0 ? `Save or cancel ${unsaved[0]} first` : undefined;
@@ -281,6 +285,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const details = detailObjects(describe).map((name) => objects.find((o) => o.name === name)?.label ?? name);
 
   const startEdit = () => {
+    seen.current = record;
     const fresh = initialFormValues(describe, record);
     setInitial(fresh);
     setValues(fresh);
@@ -330,7 +335,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
       }
       setAsked(null);
       const saved = record
-        ? await api.updateRecord(object, record.id, payload)
+        ? await api.updateRecord(object, record.id, withSeen(payload, seen.current ?? record))
         : await api.createRecord(object, payload);
       if (saved._access?.read === false) {
         // Сохранённая запись пользователю больше не доступна (`_access` ответа — по
@@ -361,6 +366,14 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
       setFailures((n) => n + 1);
+      // Чужую правку человек теперь видит: второе Save её заменит, а Cancel покажет.
+      if (record && e instanceof ApiError && e.code === RECORD_CHANGED) {
+        const fresh = await api.getRecord(object, record.id).catch(() => null);
+        if (fresh) {
+          seen.current = fresh;
+          onSaved(fresh, await api.names(lookupIds(describe.fields, [fresh])).catch(() => names));
+        }
+      }
     } finally {
       setSaving(false);
     }

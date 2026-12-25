@@ -29,6 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -36,7 +37,7 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use crate::access::{Access, Action, Saving, USER_OBJECT};
 use crate::approvals::{self, Family, Place};
 use crate::auth::CurrentUser;
-use crate::error::{ApiError, ApiJson};
+use crate::error::{ApiError, ApiJson, FieldError};
 use crate::filter::Moment;
 use crate::meta::{FieldMeta, ObjectMeta, load_object, quote_ident};
 use crate::picklists::Picklists;
@@ -55,6 +56,9 @@ pub const MAX_RECORDS: usize = 200;
 pub const ROLLED_BACK: &str = "rolled_back";
 /// Попыток сохранить пачку: первая и два повтора.
 const ATTEMPTS: usize = 3;
+
+/// Ключ правки: какими пользователь видел значения полей, которые меняет.
+const SEEN: &str = "_seen";
 
 /// Запись пачки: с `id` — правка этой записи, без него — новая.
 pub struct Entry {
@@ -624,6 +628,7 @@ impl Attempt<'_, '_> {
     ) -> Result<Item, ApiError> {
         let access = self.options.access;
         let mut body = entry.body.clone();
+        let seen = body.as_object_mut().and_then(|body| body.remove(SEEN));
         let line = obj.name == quotes::LINE_OBJECT && !self.options.deleting;
         // Копия берёт значения с готовой строки: присланного в ней нет.
         let typed = line && self.options.copy_of.is_empty();
@@ -670,6 +675,9 @@ impl Attempt<'_, '_> {
             }
         }
         let current = raw_record(conn, obj, id).await?.ok_or_else(|| record_not_found(id))?;
+        if let Some(seen) = &seen {
+            check_seen(obj, seen, &body, &current)?;
+        }
         let sent_quantity = if typed { bundles::check_sent(conn, Some(&current), &body).await? } else { None };
         if let Some(sent) = &sent_attributes {
             body[attributes::FIELD] = attributes::merge(current.get(attributes::FIELD), sent);
@@ -1301,6 +1309,49 @@ async fn check_owner_change(
 /// Область видимости записи меняет только её владелец (и администратор), в том числе когда
 /// этим же запросом меняется владелец (`docs/activities.md`). Руководитель, забравший запись
 /// `Managers` себе, — уже владелец; запись `Owner` ему не видна, и забрать её он не может.
+/// Равны ли значения: `12.50` из базы и `12.5` из браузера — одно число.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y || x.as_f64() == y.as_f64(),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_value(x, y)),
+        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(key, x)| y.get(key).is_some_and(|y| same_value(x, y))),
+        _ => a == b,
+    }
+}
+
+/// Поле тем временем поменяли: молча затирать чужое нельзя. Правки разных полей друг другу не мешают, одинаковые — тоже.
+fn check_seen(obj: &ObjectMeta, seen: &Value, body: &Value, current: &Value) -> Result<(), ApiError> {
+    let seen = seen.as_object().ok_or_else(|| ApiError::bad_request("invalid_body", format!("\"{SEEN}\" must be a JSON object")))?;
+    let errors: Vec<FieldError> = obj
+        .fields
+        .iter()
+        .filter_map(|field| {
+            let (seen, sent, now) = (seen.get(&field.name)?, body.get(&field.name)?, current.get(&field.name)?);
+            if same_value(seen, now) || same_value(sent, now) {
+                return None;
+            }
+            let value = match now {
+                Value::Null => " and is now empty".to_string(),
+                Value::Bool(on) => format!(" and is now {}", if *on { "on" } else { "off" }),
+                Value::Number(n) => format!(" and is now {}", n.as_f64().map_or_else(|| n.to_string(), |n| n.to_string())),
+                Value::String(text) if field.references.is_none() && field.field_type != "datetime" && !text.contains('\n') && text.chars().count() <= 80 => format!(" and is now \"{text}\""),
+                _ => String::new(),
+            };
+            Some(FieldError {
+                message: format!("{} has changed since you opened it{value}: save again to replace it, or cancel", field.label),
+                field: Some(field.name.clone()),
+                authored: false,
+            })
+        })
+        .collect();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let mut error = ApiError::several("record_changed", errors);
+    error.status = StatusCode::CONFLICT;
+    Err(error)
+}
+
 fn check_visibility_change(access: &Access, obj: &ObjectMeta, body: &Value, current: &Value) -> Result<(), ApiError> {
     const FIELD: &str = "visibility";
     match body.get(FIELD) {

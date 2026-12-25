@@ -168,7 +168,7 @@ describe('Timeline', () => {
     mocks.updateRecord.mockResolvedValue({ id: 'T1', name: 'Tidy' });
     fireEvent.submit(form);
     await waitFor(() => expect(screen.queryByRole('form')).toBeNull());
-    expect(mocks.updateRecord).toHaveBeenCalledWith('task', 'T1', { due_date: '2027-01-02' });
+    expect(mocks.updateRecord).toHaveBeenCalledWith('task', 'T1', { due_date: '2027-01-02', _seen: expect.anything() });
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Actions for Tidy' }));
 
     click('Actions for Tidy');
@@ -221,7 +221,7 @@ describe('Timeline', () => {
     // И сохраняется именно введённое.
     mocks.updateRecord.mockResolvedValue({ id: 'T1', name: 'Tidy up' });
     fireEvent.submit(screen.getByRole('form'));
-    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('task', 'T1', { name: 'Tidy up' }));
+    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('task', 'T1', { name: 'Tidy up', _seen: { name: 'Tidy' } }));
   });
 
   it('does not let the edit of another row replace an open form', async () => {

@@ -44,7 +44,7 @@
   менять не даёт: новое поле, которое меняют и после, — в список `tg_invoice`.
 - Использование (MC-51, `docs/usage.md`): остатков в базе нет, всё считает `crm.account_usage(клиент, день)`; условия строки — поля
   `usage_*` и `quote_line_usage.offered` (что предлагал прайс-лист), у подписки — `subscription_terms` по версиям. Последние версии
-  `accept_and_bill`, `invoice_due`, `invoiced`, `prepare_invoices`, `credit_invoice`, `tg_invoice_line` — миграция 0077. Новая единица
+  `accept_and_bill`, `invoice_due`, `invoiced`, `tg_invoice_line` — миграция 0077; `prepare_invoices`, `draft_credit` и `settle_credit` (между ними сервер выставляет кредит-ноту обычной правкой) — 0081. Новая единица
   расчёта в счёте — в ключ `invoiced`/`invoice_due`, как `is_usage`.
 - Работа после фиксации, которой не место в самом сохранении, — строка в базе и `pg_notify('crm_action_plans', '')` (счета —
   `crm_billing`): сервер просыпается и зовёт `action_plans::tick` и `billing::tick`. Последняя версия `check_picklist_values` — 0075.

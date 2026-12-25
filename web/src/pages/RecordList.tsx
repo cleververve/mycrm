@@ -39,7 +39,7 @@ import { useAsync, useDebounced } from '../hooks';
 import { acceptQuestion, leftUnaccepted, looksAccepted, meansAccepted, wouldAccept } from '../lib/acceptance';
 import { downloadCsv } from '../lib/csv';
 import { EXPORT_LIMIT, exportFileName, exportList } from '../lib/csvExport';
-import { describeFor, lookupIds } from '../lib/fields';
+import { RECORD_CHANGED, describeFor, lookupIds } from '../lib/fields';
 import { rowProblem } from '../lib/filterRow';
 import {
   NO_FILTER,
@@ -721,11 +721,17 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     let failedCount = invalid.length;
     let failure: Error | null = null;
     const savedIds = new Set<string>();
+    // Записи, чьи поля тем временем поменяли: правки остаются поверх нового.
+    const changedIds: string[] = [];
     let unaccepted = 0;
     try {
       for (const batch of batches) {
         const results = await api.saveRecords(object, { all_or_none: false, records: batch });
         const applied = applyBatchResults(nextEdits, nextErrors, batch, results);
+        batch.forEach(({ id }, n) => {
+          const result = results[n];
+          if (result && 'error' in result && result.error.code === RECORD_CHANGED) changedIds.push(id);
+        });
         nextEdits = applied.edits;
         nextErrors = applied.errors;
         savedCount += applied.saved.length;
@@ -736,7 +742,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
       // Упала пачка целиком (сеть, 5xx): её правки остаются, как и всех следующих.
       failure = error instanceof Error ? error : new Error(String(error));
     }
-    if (savedCount > 0) {
+    if (savedCount > 0 || changedIds.length > 0) {
       // Триггеры могли поменять и другие поля: та же страница перечитывается, правки — поверх неё.
       const askedFor = loadKey;
       try {
@@ -746,8 +752,9 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         const shown = new Map(fresh.list.records.map((r) => [r.id, r]));
         const read = await Promise.all(meant.map((id) => shown.get(id) ?? api.getRecord(object, id).catch(() => null)));
         unaccepted = read.filter((r) => r !== null && looksAccepted(describe, r)).length;
+        const changed = await Promise.all(changedIds.filter((id) => !shown.has(id)).map((id) => api.getRecord(object, id).catch(() => null)));
         if (loadKeyRef.current === askedFor) {
-          const rebased = rebaseEdits(ctx, nextEdits, nextErrors, fresh.list.records);
+          const rebased = rebaseEdits(ctx, nextEdits, nextErrors, [...fresh.list.records, ...changed.filter((r) => r !== null)]);
           nextEdits = rebased.edits;
           nextErrors = rebased.errors;
           if (editsEpoch.current === epoch) page.setData(fresh);

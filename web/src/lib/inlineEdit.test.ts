@@ -479,8 +479,8 @@ describe('saving', () => {
     );
     const { batches, invalid } = saveBatches(ctx, edits);
     expect(batches.map((b) => b.length)).toEqual([200, 200, 50]);
-    expect(batches[0]![0]).toEqual({ id: '0', name: 'N0' });
-    expect(batches[2]![49]).toEqual({ id: '449', name: 'N449' });
+    expect(batches[0]![0]).toEqual({ id: '0', name: 'N0', _seen: { name: row('0').name } });
+    expect(batches[2]![49]).toEqual({ id: '449', name: 'N449', _seen: { name: row('449').name } });
     expect(invalid).toEqual([]);
     expect(saveBatches(ctx, new Map()).batches).toEqual([]);
     expect(saveBatches(ctx, edits, 450).batches.length).toBe(1);
@@ -492,7 +492,7 @@ describe('saving', () => {
       ['2', { base: row('2'), values: { qty: '2' } }],
     ]);
     const { batches, invalid } = saveBatches(ctx, edits);
-    expect(batches).toEqual([[{ id: '2', qty: '2' }]]);
+    expect(batches).toEqual([[{ id: '2', qty: '2', _seen: { qty: row('2').qty } }]]);
     expect(invalid).toEqual(['1']);
   });
 

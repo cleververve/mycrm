@@ -290,6 +290,28 @@ describe('RecordPage: what is typed is not lost', () => {
     expect(screen.getByText('This field is required')).toBeTruthy();
   });
 
+  it('does not overwrite silently what another user has saved meanwhile', async () => {
+    await open('/o/item/R1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    change('Name *', 'Mine');
+    const text = 'Name has changed since you opened it and is now "Theirs": save again to replace it, or cancel';
+    mocks.updateRecord.mockRejectedValue(new ApiError(409, 'record_changed', text, 'name', [{ field: 'name', message: text }]));
+    mocks.getRecord.mockResolvedValue({ ...RECORD, name: 'Theirs' });
+    save();
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(screen.getByLabelText<HTMLInputElement>('Name *').value).toBe('Mine');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', false));
+    save();
+    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledTimes(2));
+    expect(mocks.updateRecord.mock.calls.map((c) => c[2])).toEqual([
+      { name: 'Mine', _seen: { name: 'Warehouse' } },
+      { name: 'Mine', _seen: { name: 'Theirs' } },
+    ]);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toHaveProperty('disabled', false));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByRole('heading', { name: 'Theirs' })).toBeTruthy();
+  });
+
   it('does not save while a lookup has text and no record', async () => {
     await open('/o/item/R1', { fields: [...item(false).fields, field('account_id', 'lookup', { label: 'Account', references: 'account' })] });
     mocks.listRecords.mockResolvedValue({ records: [{ id: 'A1', name: 'Acme' }], total: 1 });
@@ -305,7 +327,7 @@ describe('RecordPage: what is typed is not lost', () => {
     expect(screen.queryByText(complaint)).toBeNull();
     mocks.updateRecord.mockResolvedValue({ ...RECORD, account_id: 'A1' });
     save();
-    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('item', 'R1', { name: 'Depot', account_id: 'A1' }));
+    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('item', 'R1', { name: 'Depot', account_id: 'A1', _seen: { name: 'Warehouse' } }));
     expect(mocks.updateRecord).toHaveBeenCalledTimes(1);
   });
 
@@ -551,7 +573,7 @@ describe('RecordPage: a saved record the user can no longer see', () => {
     const record = { ...RECORD, owner_id: 'U2' };
     const notice = await saveAs(record, 'Depot', { ...record, name: 'Depot', _access: GONE });
     expect(notice).toBe(`Depot was saved. ${NO_LONGER}`);
-    expect(mocks.updateRecord).toHaveBeenCalledWith('item', 'R1', { name: 'Depot' });
+    expect(mocks.updateRecord).toHaveBeenCalledWith('item', 'R1', { name: 'Depot', _seen: { name: 'Warehouse' } });
   });
 
   it('tells about another owner when the saved record has one', async () => {
@@ -777,7 +799,7 @@ describe('RecordPage: tabs', () => {
     expect(screen.queryByText(new RegExp(text))).toBeNull();
     mocks.updateRecord.mockResolvedValue({ ...RECORD, account_id: 'A1' });
     fireEvent.submit(document.querySelector('form')!);
-    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('item', 'R1', { account_id: 'A1' }));
+    await waitFor(() => expect(mocks.updateRecord).toHaveBeenCalledWith('item', 'R1', { account_id: 'A1', _seen: expect.anything() }));
   });
 });
 
@@ -813,7 +835,7 @@ describe('RecordPage: accepting a quote', () => {
     mocks.updateRecord.mockResolvedValue(quote({ name: 'Q-2', status: 'Accepted', accepted_date: '2026-12-24' }));
     press('Accept the quote');
     await screen.findByRole('heading', { name: 'Q-2' });
-    expect(mocks.updateRecord.mock.calls).toEqual([['quote', 'R1', { name: 'Q-2', status: 'Accepted' }]]);
+    expect(mocks.updateRecord.mock.calls).toEqual([['quote', 'R1', { name: 'Q-2', status: 'Accepted', _seen: { name: 'Q-1', status: 'Draft' } }]]);
     expect(screen.queryByText(/not accepted yet/)).toBeNull();
   });
 

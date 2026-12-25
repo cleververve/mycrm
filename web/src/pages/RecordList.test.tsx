@@ -354,6 +354,35 @@ describe('RecordList: accepting quotes', () => {
     mocks.getRecord.mockResolvedValue(record({ status: 'Accepted' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Accept' }));
     expect(await screen.findByText('Saved 1 record. 1 quote is not accepted: it is not primary or has no lines')).toBeTruthy();
-    expect(mocks.saveRecords.mock.calls).toEqual([['quote', { all_or_none: false, records: [{ id: 'Q1', status: 'Accepted' }] }]]);
+    expect(mocks.saveRecords.mock.calls).toEqual([['quote', { all_or_none: false, records: [{ id: 'Q1', status: 'Accepted', _seen: { status: 'Draft' } }] }]]);
+  });
+
+  it('puts the changes over what another user has saved, so that the next Save replaces it', async () => {
+    const fields = [field('id', 'id', { system: true, read_only: true }), field('name', 'text', { required: true })];
+    const record = (name: string) => ({ id: 'Q1', name, _access: { read: true, edit: true, delete: true } });
+    mocks.describe.mockResolvedValue({ ...CONTACT, fields });
+    mocks.listViews.mockResolvedValue([]);
+    mocks.listRecords.mockResolvedValue({ ...RECORDS, records: [record('Bob')] });
+    render(<RouterProvider router={createMemoryRouter([{ path: '/o/:object', element: <RecordList /> }], { initialEntries: ['/o/contact'] })} />);
+    await listShown();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit name' }));
+    const box = await screen.findByDisplayValue('Bob');
+    fireEvent.change(box, { target: { value: 'Mine' } });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    const text = 'Name has changed since you opened it';
+    mocks.saveRecords.mockResolvedValue([{ error: { code: 'record_changed', message: text, field: 'name', errors: [{ field: 'name', message: text }] } }]);
+    // Со страницы запись ушла: её перечитывают отдельно.
+    mocks.listRecords.mockResolvedValue({ ...RECORDS, records: [], total: 0 });
+    mocks.getRecord.mockResolvedValue(record('Theirs'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.getRecord).toHaveBeenCalledWith('contact', 'Q1'));
+    await screen.findByText(/1 has errors/);
+    mocks.saveRecords.mockResolvedValue([{ id: 'Q1', action: 'updated' }]);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.saveRecords).toHaveBeenCalledTimes(2));
+    expect(mocks.saveRecords.mock.calls.map((c) => c[1].records[0])).toEqual([
+      { id: 'Q1', name: 'Mine', _seen: { name: 'Bob' } },
+      { id: 'Q1', name: 'Mine', _seen: { name: 'Theirs' } },
+    ]);
   });
 });

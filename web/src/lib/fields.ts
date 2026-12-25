@@ -254,6 +254,14 @@ export function buildPayload(
   return payload;
 }
 
+/** Правка вместе с тем, какими человек видел эти поля: поменял их тем временем другой — сервер откажет `record_changed`. */
+export function withSeen(payload: Record<string, unknown>, record: RecordData): Record<string, unknown> {
+  return { ...payload, _seen: Object.fromEntries(Object.keys(payload).filter((name) => record[name] !== undefined).map((name) => [name, record[name]])) };
+}
+
+/** Поля записи успели поменять ({@link withSeen}). */
+export const RECORD_CHANGED = 'record_changed';
+
 // --- Пиклисты ----------------------------------------------------------------
 
 /** Ключ значения управляющего поля в матрице зависимостей. */

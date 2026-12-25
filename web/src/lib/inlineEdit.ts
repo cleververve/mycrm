@@ -13,6 +13,7 @@ import {
   toFormValue,
   validateValues,
   withFixedControlling,
+  withSeen,
   type FormValues,
 } from './fields';
 import { isConvertedLead } from './leads';
@@ -376,7 +377,7 @@ export function saveBatches(ctx: EditContext, edits: Edits, size = BATCH_SIZE): 
   const invalid: string[] = [];
   for (const [id, edit] of edits) {
     if (Object.keys(clientErrors(ctx, edit)).length > 0) invalid.push(id);
-    else ready.push({ ...edit.values, id });
+    else ready.push({ ...withSeen(edit.values, edit.base), id });
   }
   const batches: SaveRecord[][] = [];
   for (let start = 0; start < ready.length; start += size) batches.push(ready.slice(start, start + size));
