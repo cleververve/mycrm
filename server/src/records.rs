@@ -26,7 +26,7 @@ use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::rules::{self, ClientTimeZone};
 use crate::source::Source;
 use crate::triggers::{Event, Run, Timing};
-use crate::{AppState, action_plans, approvals, begin_as, bundles, configurator, quotes, views};
+use crate::{AppState, action_plans, approvals, begin_as, board, bundles, configurator, quotes, views};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 500;
@@ -597,46 +597,69 @@ impl<'a> Selection<'a> {
             }
             None => None,
         };
-        let time_zone = given(&params.tz).unwrap_or_else(|| "UTC".to_string());
+        let time_zone = params.zone();
         match (&filter, hidden.filter(|h| !h.is_empty())) {
-            (_, Some(hidden)) => selection.filter_in_view(conn, filter.as_ref(), &hidden, &time_zone).await,
-            (Some(filter), None) => selection.filter(conn, filter, &time_zone).await,
+            (_, Some(hidden)) => selection.filter_in_view(conn, filter.as_ref(), &hidden, time_zone).await,
+            (Some(filter), None) => selection.filter(conn, filter, time_zone).await,
             (None, None) => Ok(selection),
         }
-    }
-
-    /// Колонка поля, по которому раскладывают доску: своё поле-список, открытое пользователю.
-    fn board_column(&self, field: &str) -> Result<String, ApiError> {
-        // Своё: поле за ссылкой источник знает, только если её уже подключил отбор, в том числе скрытый от пользователя.
-        let own = self.obj.field(field).and_then(|_| self.source.column(field));
-        let (column, meta) = own.ok_or_else(|| {
-            ApiError::bad_request("unknown_field", format!("unknown board field \"{field}\"")).with_field(field)
-        })?;
-        if meta.field_type != "picklist" {
-            let message = format!("a board needs a picklist field, and \"{field}\" is not one");
-            return Err(ApiError::bad_request("invalid_parameter", message).with_field(field));
-        }
-        Ok(column)
     }
 
     /// Записи одной колонки доски — среди уже отобранных.
     async fn in_column(self, conn: &mut PgConnection, column: &str) -> Result<Self, ApiError> {
         let column: BoardColumn = serde_json::from_str(column)
             .map_err(|e| ApiError::bad_request("invalid_parameter", format!("invalid column: {e}")))?;
-        self.board_column(&column.field)?;
+        board::column(&self.source, self.obj, &column.field)?;
         // Дат в условии нет, и пояс не важен.
         self.filter(conn, &Filter::is(&column.field, column.value.filter(|value| !value.is_empty())), "UTC").await
     }
 
-    /// Сколько отобранных записей в каждой колонке доски; `value: null` — без значения. Пустых колонок в ответе нет.
-    async fn count_columns(&self, conn: &mut PgConnection, field: &str) -> Result<Vec<Value>, ApiError> {
-        let column = self.board_column(field)?;
+    /// Записи, завершённые раньше срока, — условием; `None` — срока нет.
+    fn closed_before(&mut self, days: Option<i64>, time_zone: &str) -> Result<Option<String>, ApiError> {
+        let old = board::closed_before(days, &self.source, self.obj, self.binds.len() + 1)?;
+        if old.is_some() {
+            self.binds.push(time_zone.to_string());
+        }
+        Ok(old)
+    }
+
+    /// Доска без записей, завершённых раньше срока.
+    fn recent(mut self, days: Option<i64>, time_zone: &str) -> Result<Self, ApiError> {
+        if let Some(old) = self.closed_before(days, time_zone)? {
+            self.narrowing.push_str(&format!(" AND NOT {old}"));
+        }
+        Ok(self)
+    }
+
+    /// Сколько отобранных записей в каждой колонке доски; `value: null` — без значения. Пустых колонок в ответе нет. `older` —
+    /// сколько завершено раньше срока (`old`): в `total` их нет.
+    async fn count_columns(&self, conn: &mut PgConnection, field: &str, old: Option<&str>) -> Result<Vec<Value>, ApiError> {
+        let column = board::column(&self.source, self.obj, field)?;
         let sql = format!(
-            "SELECT jsonb_build_object('value', value, 'total', count(*))
-               FROM (SELECT nullif({column}, '') AS value FROM {} WHERE {}) f GROUP BY value ORDER BY value NULLS FIRST",
+            "SELECT jsonb_build_object('value', value, 'total', count(*) FILTER (WHERE NOT old), 'older', count(*) FILTER (WHERE old))
+               FROM (SELECT nullif({column}, '') AS value, {} AS old FROM {} WHERE {}) f GROUP BY value ORDER BY value NULLS FIRST",
+            old.unwrap_or("false"),
             self.source.from_sql(),
             self.matches()
         );
+        self.query(sql, conn).await
+    }
+
+    /// То же по дорожкам, самые полные первыми и не больше [`MAX_LANES`]: у доски дорожка на каждого из сотен людей не нужна.
+    async fn count_lanes(&self, conn: &mut PgConnection, field: &str, old: Option<&str>) -> Result<Vec<Value>, ApiError> {
+        let column = board::lane(&self.source, self.obj, field)?;
+        let sql = format!(
+            "SELECT jsonb_build_object('value', value, 'total', count(*))
+               FROM (SELECT nullif({column}::text, '') AS value FROM {} WHERE {} AND NOT {}) f
+              GROUP BY value ORDER BY count(*) DESC, value LIMIT {MAX_LANES}",
+            self.source.from_sql(),
+            self.matches(),
+            old.unwrap_or("false"),
+        );
+        self.query(sql, conn).await
+    }
+
+    async fn query(&self, sql: String, conn: &mut PgConnection) -> Result<Vec<Value>, ApiError> {
         let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false);
         for value in &self.binds {
             query = query.bind(value);
@@ -688,11 +711,7 @@ impl<'a> Selection<'a> {
                      ORDER BY {order}t.id LIMIT {limit} OFFSET {offset}))
               ORDER BY {order}t.id"
         );
-        let mut query = sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false);
-        for value in &self.binds {
-            query = query.bind(value);
-        }
-        Ok(query.fetch_all(conn).await?)
+        self.query(sql, conn).await
     }
 
     pub async fn count(&self, conn: &mut PgConnection) -> Result<i64, ApiError> {
@@ -723,6 +742,8 @@ pub struct ListParams {
     /// Колонка доски: `{"field": "status", "value": "Open"}`, без значения — `"value": null`. Действует вместе с
     /// отбором, а не внутри него: логика «или» фильтра и представления её не расширяет (docs/board.md).
     column: Option<String>,
+    /// Без записей, завершённых раньше, чем столько дней назад.
+    closed_days: Option<i64>,
     #[serde(flatten)]
     selection: ListSelection,
 }
@@ -746,10 +767,23 @@ pub struct ListSelection {
     view: Option<String>,
 }
 
+impl ListSelection {
+    fn zone(&self) -> &str {
+        self.tz.as_deref().filter(|zone| !zone.is_empty()).unwrap_or("UTC")
+    }
+}
+
+/// Дорожек в одном ответе.
+const MAX_LANES: usize = 50;
+
 #[derive(Deserialize)]
 pub struct ColumnsParams {
     /// Поле-список, по значениям которого разложена доска.
     by: String,
+    /// Поле дорожек: поле-список или ссылка на пользователя.
+    lane: Option<String>,
+    /// Как у списка: завершённые раньше — отдельным числом `older`.
+    closed_days: Option<i64>,
     #[serde(flatten)]
     selection: ListSelection,
 }
@@ -806,6 +840,7 @@ pub async fn list(
     if let Some(column) = params.column.as_deref().filter(|c| !c.is_empty()) {
         selection = selection.in_column(&mut tx, column).await?;
     }
+    selection = selection.recent(params.closed_days, params.selection.zone())?;
     // Число записей от порядка и колонок не зависит: считается без них.
     let total = selection.count(&mut tx).await?;
     let include: Vec<&str> = params.include.as_deref().unwrap_or("").split(',').filter(|f| !f.is_empty()).collect();
@@ -831,10 +866,14 @@ pub async fn columns(
     let obj = load_object(&mut tx, &object).await?;
     let access = Access::load(&mut tx, &user).await?;
     access.require(&obj.name, Action::Read)?;
-    let selection = Selection::of_list(&mut tx, &user, &access, &obj, &params.selection).await?;
-    let columns = selection.count_columns(&mut tx, &params.by).await?;
+    let mut selection = Selection::of_list(&mut tx, &user, &access, &obj, &params.selection).await?;
+    let old = selection.closed_before(params.closed_days, params.selection.zone())?;
+    let mut answer = json!({ "columns": selection.count_columns(&mut tx, &params.by, old.as_deref()).await? });
+    if let Some(lane) = params.lane.as_deref().filter(|name| !name.is_empty()) {
+        answer["lanes"] = selection.count_lanes(&mut tx, lane, old.as_deref()).await?.into();
+    }
     tx.commit().await?;
-    Ok(Json(json!({ "columns": columns })))
+    Ok(Json(answer))
 }
 
 pub async fn get_one(

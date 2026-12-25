@@ -3,6 +3,10 @@
 Часть скилла `mycrm-feature-wiring` (обзор — `SKILL.md` рядом). Читать до правки страниц и компонентов в `web/src`. Компонентные тесты —
 `tests.md`, страница в меню и новый блок формы — `fields.md`.
 
+- Страница списка (MC-40): таблица — `RecordTable` в `RecordList.tsx`, доска — `BoardList.tsx` и `RecordBoard.tsx`; общее — в
+  `pages/listState.ts` и `components/ListParts.tsx`, туда и добавлять новое для обоих видов. Новое свойство представления — в
+  `ListViewInput`, `isModified`, `viewInput`, `ALL_VIEW` (`lib/views.ts`) и в «Edit view» (`ViewBar`), иначе правка названия его сотрёт.
+- Доска: `cards` и `total` колонок меняются одним `setState`; перечитывание после отказа не должно стирать его текст (`keepError`).
 - Клиент: `toFilter` приводит значение флажка к boolean — операции без значения должны быть в
   `WITHOUT_VALUE` (`web/src/lib/filters.ts`), иначе сервер получит `value: false` и откажет.
 - Списки полей на клиенте: для условий — `availableListFields` (без `id`, `is_deleted`, служебных), для

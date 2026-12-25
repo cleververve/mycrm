@@ -5,6 +5,7 @@
 
 import {
   ApiError,
+  type Board,
   type FieldMeta,
   type FilterMode,
   type ListFilter,
@@ -12,6 +13,7 @@ import {
   type ListView,
   type ListViewInput,
 } from '../api';
+import { boardKey } from './board';
 import { ALL_VIEW_ID, NO_FILTER, filterKey } from './filters';
 import type { ListFields } from './relatedFields';
 
@@ -26,6 +28,7 @@ export const ALL_VIEW: ListView = {
   sort: 'name',
   columns: null,
   filter_mode: 'row',
+  board: null,
 };
 
 /**
@@ -145,6 +148,8 @@ export interface ListState {
   sort: string;
   columns: string[];
   filterMode: FilterMode;
+  /** Доска на экране; `null` — таблица. */
+  board: Board | null;
 }
 
 /** Отличается ли список от сохранённого представления. */
@@ -153,6 +158,7 @@ export function isModified(state: ListState, view: ListView, fields: ListFields)
     filterKey(state.filter) !== filterKey(view.filter) ||
     state.sort !== view.sort ||
     state.filterMode !== view.filter_mode ||
+    boardKey(state.board) !== boardKey(view.board) ||
     columnsParam(state.columns, view, fields) !== null
   );
 }
@@ -171,5 +177,6 @@ export function viewInput(
     sort: state.sort,
     columns: columnsToSave(state.columns, fields),
     filter_mode: state.filterMode,
+    board: state.board,
   };
 }

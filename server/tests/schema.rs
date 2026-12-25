@@ -795,3 +795,29 @@ async fn demo_data_comes_and_goes(db: PgPool) {
         "1 1 Ivy Chenfalsetrue Martin Halefalsetrue");
     sql(load).await.unwrap();
 }
+
+/// 0085 нумерует и прежние задачи: по порядку создания, с теми, что в корзине, и без следа правки.
+#[sqlx::test(migrations = false)]
+async fn migration_0085_numbers_the_tasks_that_were_there(db: PgPool) {
+    migrate(&db, 1..=84).await;
+    let run = async |sql: &'static str| {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::raw_sql("SELECT set_config('crm.user_id', crm.system_user_id(), true)").execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    run("SELECT set_config('crm.set_audit_fields', 'on', true);
+         INSERT INTO crm.task (name, created_date) VALUES ('second', '2026-02-01'), ('first', '2026-01-01'), ('third', '2026-03-01');").await;
+    run("UPDATE crm.task SET is_deleted = true WHERE name = 'second'").await;
+    let stamps = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT last_modified_date::text || system_modstamp FROM crm.task ORDER BY id").fetch_all(&db).await.unwrap()
+    };
+    let before = stamps().await;
+    migrate(&db, 85..=85).await;
+    assert_eq!(stamps().await, before);
+    run("INSERT INTO crm.task (name) VALUES ('new')").await;
+    run("UPDATE crm.task SET number = 'T-9', name = 'newest' WHERE name = 'new'").await;
+    let numbers: Vec<(String, String)> = sqlx::query_as("SELECT name, number FROM crm.task ORDER BY number").fetch_all(&db).await.unwrap();
+    let expected = [("first", "T-000001"), ("second", "T-000002"), ("third", "T-000003"), ("newest", "T-000004")];
+    assert_eq!(numbers, expected.map(|(name, number)| (name.to_string(), number.to_string())));
+}

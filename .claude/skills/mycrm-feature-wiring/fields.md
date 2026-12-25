@@ -11,8 +11,8 @@
   ещё и в `currencies::moneys` (`docs/currencies.md`). Забытое стандартное дробное поле ловит тест
   `every_standard_decimal_is_known_to_be_money_or_not`.
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
-  `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `drop_field`, `alter_field`, `field_usage`,
-  `refresh_object_view` — 0039, `field_blockers`, `set_sharing` — 0060, `tg_before_delete` — 0072, `drop_object` — 0047 (сначала блокирует строку объекта: порядок тот же, что у
+  `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `drop_field`, `alter_field`,
+  `refresh_object_view` — 0039, `field_usage` — 0085, `field_blockers`, `set_sharing` — 0060, `tg_before_delete` — 0072, `drop_object` — 0047 (сначала блокирует строку объекта: порядок тот же, что у
   сохранения прав, — объект, затем поля; создание поля берёт роли (`lock_roles`) ПОСЛЕ таблицы объекта, MC-25: до неё —
   взаимоблокировка с выдачей доступа к записи),
   `tg_field_not_required` — 0032,

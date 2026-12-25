@@ -24973,3 +24973,125 @@ async fn a_board_loads_and_counts_its_columns(db: PgPool) {
     u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(json!({ "permissions": { "account": { "read": false, "create": false, "edit": false, "delete": false } } }))).await;
     u.refused("dana", "GET", "records/account/columns?by=industry", None, "forbidden").await;
 }
+
+/// Доска задач (docs/board.md): номер ставит база, завершённые давно — отдельным числом, дорожки — по приоритету и по людям.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_board_hides_old_completed_tasks_and_counts_lanes(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let dana: String = sqlx::query_scalar("SELECT id::text FROM crm.app_user WHERE username = 'dana'").fetch_one(&db).await.unwrap();
+    for (name, status, priority, ago, owner) in [
+        ("Open", "Not Started", json!("High"), None, None), ("Today", "Completed", json!("Low"), Some(0), None),
+        ("Edge", "Completed", json!("High"), Some(14), Some(&dana)), ("Old", "Completed", json!("High"), Some(15), Some(&dana)),
+        ("Older", "Completed", Value::Null, Some(400), None),
+    ] {
+        let mut task = json!({ "name": name, "status": status, "priority": priority });
+        if let Some(days) = ago {
+            let at: String = sqlx::query_scalar("SELECT to_char(now() - make_interval(days => $1), 'YYYY-MM-DD') || 'T00:00:00Z'").bind(days).fetch_one(&db).await.unwrap();
+            task["completed_at"] = json!(at);
+        }
+        if let Some(owner) = owner {
+            task["owner_id"] = json!(owner);
+        }
+        u.create("root", "task", task).await;
+    }
+    let first = u.ok("root", "GET", "records/task?sort=number", None).await;
+    let numbers: Vec<&str> = first["records"].as_array().unwrap().iter().map(|t| t["number"].as_str().unwrap()).collect();
+    assert_eq!(numbers, ["T-000001", "T-000002", "T-000003", "T-000004", "T-000005"]);
+    let task = first["records"][0]["id"].as_str().unwrap();
+    for body in [json!({ "number": "T-9" }), json!({ "name": "x", "number": null })] {
+        assert_eq!(u.call("root", "PATCH", &format!("records/task/{task}"), Some(body)).await.0, StatusCode::BAD_REQUEST);
+    }
+    let found = u.ok("root", "GET", "search?q=T-000004", None).await;
+    assert!(found.to_string().contains("\"Old\""), "{found}");
+
+    let board = u.ok("root", "GET", "records/task/columns?by=status&lane=priority&closed_days=14", None).await;
+    assert_eq!(board["columns"], json!([{ "value": "Completed", "total": 2, "older": 2 }, { "value": "Not Started", "total": 1, "older": 0 }]));
+    assert_eq!(board["lanes"], json!([{ "value": "High", "total": 2 }, { "value": "Low", "total": 1 }]));
+    let all = u.ok("root", "GET", "records/task/columns?by=status&lane=priority", None).await;
+    assert_eq!(all["columns"][0], json!({ "value": "Completed", "total": 4, "older": 0 }));
+    assert_eq!(all["lanes"], json!([{ "value": "High", "total": 3 }, { "value": "Low", "total": 1 }, { "value": null, "total": 1 }]));
+    let people = u.ok("root", "GET", "records/task/columns?by=status&lane=owner_id&closed_days=14&q=e", None).await;
+    let mut lanes: Vec<(bool, i64)> = people["lanes"].as_array().unwrap().iter().map(|l| (l["value"] == json!(dana), l["total"].as_i64().unwrap())).collect();
+    lanes.sort();
+    assert_eq!(lanes, [(false, 1), (true, 1)]);
+    let completed = percent_encode(r#"{"field":"status","value":"Completed"}"#);
+    let page = u.ok("root", "GET", &format!("records/task?column={completed}&closed_days=14&sort=name"), None).await;
+    assert_eq!((page["total"].as_i64(), page["records"][1]["name"].as_str()), (Some(2), Some("Today")));
+
+    for (query, code) in [
+        ("task/columns?by=status&lane=account_id", "invalid_parameter"), ("task/columns?by=status&lane=nope", "unknown_field"),
+        ("task/columns?by=status&closed_days=0", "invalid_parameter"), ("account/columns?by=industry&closed_days=7", "invalid_parameter"),
+        ("account?closed_days=7", "invalid_parameter"),
+    ] {
+        u.refused("root", "GET", &format!("records/{query}"), None, code).await;
+    }
+
+    // Срок стоит на полях: закрыли поле — срока нет, и описание о нём молчит.
+    let role = u.give_role("dana", "Tasks", json!({ "task": full() })).await;
+    let closing = async || u.ok("dana", "GET", "objects/task", None).await["closing"].clone();
+    assert_eq!(closing().await, json!({ "flag": "is_closed", "date": "completed_at" }));
+    set_fields(&u, &role, "task", json!({ "completed_at": "none" })).await;
+    assert_eq!(closing().await, Value::Null);
+    u.refused("dana", "GET", "records/task/columns?by=status&closed_days=14", None, "unknown_field").await;
+    assert_eq!(u.ok("root", "GET", "objects/account", None).await["closing"], Value::Null);
+}
+
+/// Доска — часть представления: проверяется при сохранении, скрытых полей не называет, удалённое поле теряет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_view_keeps_its_board(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let role = u.give_role("dana", "Tasks", json!({ "task": full() })).await;
+    for (name, label) in [("stage", "Stage"), ("team", "Team")] {
+        u.ok("root", "POST", "objects/task/fields", Some(json!({ "name": name, "label": label, "type": "picklist" }))).await;
+    }
+    u.open_fields(&role).await;
+    let views = "objects/task/views";
+    let body = |label: &str, board: Value| json!({ "label": label, "shared": true, "board": board });
+    let board = json!({ "column": "status", "lane": "owner_id", "fields": ["number", "due_date", "team"], "closed_days": 14 });
+    let saved = u.ok("root", "POST", views, Some(body("Work", board.clone()))).await;
+    assert_eq!(saved["board"], board);
+    let path = format!("{views}/{}", saved["id"].as_str().unwrap());
+    let least = u.ok("root", "PUT", &path, Some(body("Work", json!({ "column": "status" })))).await;
+    assert_eq!(least["board"], json!({ "column": "status", "lane": null, "fields": [], "closed_days": null }));
+    assert_eq!(u.ok("root", "PUT", &path, Some(json!({ "label": "Work", "shared": true }))).await["board"], Value::Null, "a table again");
+
+    for (board, code, field) in [
+        (json!({ "column": "name" }), "invalid_parameter", "name"), (json!({ "column": "nope" }), "unknown_field", "nope"),
+        (json!({ "column": "status", "lane": "status" }), "validation_failed", "lane"),
+        (json!({ "column": "status", "lane": "account_id" }), "invalid_parameter", "account_id"),
+        (json!({ "column": "status", "fields": ["due_date", "due_date"] }), "validation_failed", "fields"),
+        (json!({ "column": "status", "fields": ["name"] }), "validation_failed", "fields"),
+        (json!({ "column": "status", "fields": ["account_id.name"] }), "unknown_field", "account_id.name"),
+        (json!({ "column": "status", "closed_days": 0 }), "invalid_parameter", "closed_days"),
+    ] {
+        assert_eq!(u.refused("root", "POST", views, Some(body("Bad", board)), code).await, field);
+    }
+    for board in [json!({}), json!({ "column": "status", "color": "red" }), json!("status")] {
+        assert!(u.call("root", "POST", views, Some(body("Bad", board))).await.0.is_client_error());
+    }
+
+    // Поля, скрытые ролью: дорожки и строки карточки пропадают, без поля колонок это таблица.
+    let shown = async |label: &str| {
+        let list = u.ok("dana", "GET", views, None).await;
+        list["views"].as_array().unwrap().iter().find(|v| v["label"] == *label).unwrap()["board"].clone()
+    };
+    let by_stage = json!({ "column": "stage", "lane": "team", "fields": ["number", "team"], "closed_days": null });
+    u.ok("root", "POST", views, Some(body("By stage", by_stage.clone()))).await;
+    u.ok("root", "PUT", &path, Some(body("Work", board))).await;
+    assert_eq!(shown("By stage").await, by_stage);
+    set_fields(&u, &role, "task", json!({ "team": "none" })).await;
+    assert_eq!(shown("By stage").await, json!({ "column": "stage", "lane": null, "fields": ["number"], "closed_days": null }));
+    set_fields(&u, &role, "task", json!({ "stage": "none" })).await;
+    assert_eq!(shown("By stage").await, Value::Null);
+
+    // Удаление поля: предупреждение называет доски, а сами они остаются без него.
+    let usage = u.ok("root", "GET", "objects/task/fields/team/usage", None).await;
+    let named: Vec<(&str, bool, bool)> = usage["views"].as_array().unwrap().iter()
+        .map(|v| (v["label"].as_str().unwrap(), v["board"].as_bool().unwrap(), v["columns"].as_bool().unwrap())).collect();
+    assert_eq!(named, [("By stage", true, false), ("Work", true, false)]);
+    u.ok("root", "DELETE", "objects/task/fields/team", None).await;
+    assert_eq!(shown("Work").await["fields"], json!(["number", "due_date"]));
+    u.ok("root", "DELETE", "objects/task/fields/stage", None).await;
+    let left: Vec<Option<Value>> = sqlx::query_scalar("SELECT board FROM crm.list_view WHERE label = 'By stage'").fetch_all(&db).await.unwrap();
+    assert_eq!(left, [None]);
+}

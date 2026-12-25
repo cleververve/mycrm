@@ -173,7 +173,7 @@ describe('columns', () => {
 
 describe('isModified', () => {
   const saved = view('a', { filter: { conditions: [{ field: 'phone', op: 'empty' }] }, sort: '-name' });
-  const state = { filter: saved.filter, sort: '-name', columns: STANDARD, filterMode: 'row' as const };
+  const state = { filter: saved.filter, sort: '-name', columns: STANDARD, filterMode: 'row' as const, board: null };
 
   it('compares the filter, the order, the columns and the way to filter', () => {
     expect(isModified(state, saved, ACCOUNT)).toBe(false);
@@ -181,15 +181,19 @@ describe('isModified', () => {
     expect(isModified({ ...state, sort: 'name' }, saved, ACCOUNT)).toBe(true);
     expect(isModified({ ...state, columns: ['name'] }, saved, ACCOUNT)).toBe(true);
     expect(isModified({ ...state, filterMode: 'panel' }, saved, ACCOUNT)).toBe(true);
+    const board = { column: 'status', lane: null, fields: [], closed_days: 14 };
+    expect(isModified({ ...state, board }, saved, ACCOUNT)).toBe(true);
+    expect(isModified({ ...state, board: { ...board } }, { ...saved, board }, ACCOUNT)).toBe(false);
+    expect(isModified(state, { ...saved, board }, ACCOUNT)).toBe(true);
   });
 });
 
 describe('viewInput', () => {
   it('takes the content from the screen and never makes a private view the default', () => {
-    const state = { filter: { conditions: [] }, sort: 'phone', columns: ['name'], filterMode: 'panel' as const };
+    const state = { filter: { conditions: [] }, sort: 'phone', columns: ['name'], filterMode: 'panel' as const, board: null };
     expect(viewInput(state, ACCOUNT, { label: ' Mine ', shared: false, default: true })).toEqual({
       label: 'Mine', shared: false, default: false, filter: { conditions: [] }, sort: 'phone', columns: ['name'],
-      filter_mode: 'panel',
+      filter_mode: 'panel', board: null,
     });
     expect(viewInput(state, ACCOUNT, { label: 'x', shared: true, default: true }).default).toBe(true);
   });

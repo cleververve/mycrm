@@ -1,8 +1,6 @@
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
-  Link,
   useBlocker,
-  useLocation,
   useNavigate,
   useParams,
   useSearchParams,
@@ -21,12 +19,8 @@ import {
 
 import {
   api,
-  type FieldMeta,
   type FilterMode,
-  type ListFilter,
-  type ListView,
   type NameMap,
-  type ObjectDescribe,
   type RecordData,
 } from '../api';
 import { useObjects } from '../App';
@@ -35,17 +29,14 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { CellEditor, CellView, InlineEditContext, RowMarker, type InlineEditValue, type OpenEditor } from '../components/InlineCells';
 import { ListSettings } from '../components/ListSettings';
 import { ViewBar } from '../components/ViewBar';
+import { FilterChips, ListHeader, ListNotices } from '../components/ListParts';
 import { useAsync, useDebounced } from '../hooks';
 import { acceptQuestion, leftUnaccepted, looksAccepted, meansAccepted, wouldAccept } from '../lib/acceptance';
-import { downloadCsv } from '../lib/csv';
-import { EXPORT_LIMIT, exportFileName, exportList } from '../lib/csvExport';
+import { defaultBoard, parseBoardParam, usableBoard } from '../lib/board';
 import { clashingFields, describeFor, lookupIds } from '../lib/fields';
 import { rowProblem } from '../lib/filterRow';
 import {
-  NO_FILTER,
-  describeCondition,
   filterKey,
-  filterParam,
   filterRecordIds,
   parseFilterParam,
   type FilterModel,
@@ -76,7 +67,7 @@ import {
   type Edits,
   type SaveErrors,
 } from '../lib/inlineEdit';
-import { filterChips, nextShown, shownFilter, shownToFilter, withoutChip, type Chip, type ShownFilter } from '../lib/shownFilter';
+import { filterChips } from '../lib/shownFilter';
 import {
   allListFields,
   canSort,
@@ -84,9 +75,10 @@ import {
   isRelated,
   relatedObjects,
   usableSort,
-  type ListFields,
 } from '../lib/relatedFields';
-import { chooseView, columnsFromParam, columnsParam, listQuery, viewIsGone, viewParam, viewWarnings } from '../lib/views';
+import { chooseView, listQuery, viewIsGone, viewParam, viewWarnings } from '../lib/views';
+import { BoardList } from './BoardList';
+import { useCsvExport, useFilterModel, useListParams, type ListPageProps } from './listState';
 
 const PAGE_SIZES = [25, 50, 100];
 const LOCALE_TEXT = { filterValueTrue: 'Yes', filterValueFalse: 'No' };
@@ -125,7 +117,7 @@ export function RecordList() {
   const openView = (id: string | null) =>
     navigate(`/o/${object}${id === null ? '' : `?${new URLSearchParams({ view: id })}`}`);
   return (
-    <RecordTable
+    <ListPage
       // Другое представление начинается с чистого листа: страница, поиск, недописанные условия.
       key={`${object}/${view.id}`}
       describe={describe}
@@ -148,79 +140,16 @@ export function RecordList() {
   );
 }
 
-/**
- * То, чем список отличается от своего представления, живёт в адресе страницы:
- * его можно переслать, а «назад» из карточки возвращает тот же список.
- */
-function useListParams(fields: ListFields, view: ListView) {
-  const [params, setParams] = useSearchParams();
-
-  const set = (changes: Record<string, string | null>) =>
-    setParams(
-      (current) => {
-        const next = new URLSearchParams(current);
-        for (const [name, value] of Object.entries(changes)) {
-          if (value === null) next.delete(name);
-          else next.set(name, value);
-        }
-        return next;
-      },
-      { replace: true },
-    );
-
-  const columnsText = params.get('columns');
-  const modeText = params.get('filters');
-  const filterMode: FilterMode = modeText === 'row' || modeText === 'panel' ? modeText : view.filter_mode;
-  const modeParam = (mode: FilterMode) => (mode === view.filter_mode ? null : mode);
-  return {
-    filterText: params.get('filter'),
-    setFilter: (filter: ListFilter) => set({ filter: filterParam(filter, view.filter) }),
-    filterMode,
-    setFilterMode: (mode: FilterMode) => set({ filters: modeParam(mode) }),
-    /** Другой способ фильтрации с пустым фильтром: прежний он показать не может. */
-    setFilterModeCleared: (mode: FilterMode) =>
-      set({ filters: modeParam(mode), filter: filterParam(NO_FILTER, view.filter) }),
-    sort: params.get('sort') || view.sort,
-    setSort: (sort: string) => set({ sort: sort === view.sort ? null : sort }),
-    columns: useMemo(() => columnsFromParam(columnsText, view, fields), [columnsText, view, fields]),
-    setColumns: (columns: string[]) => set({ columns: columnsParam(columns, view, fields) }),
-    reset: () => set({ filter: null, sort: null, columns: null, filters: null }),
-  };
-}
-
-/**
- * Модель фильтра: готовые условия приходят из адреса, недописанные хранятся только здесь.
- * При способе «строка» условия раскладываются по ячейкам (docs/filter-row.md).
- */
-function useFilterModel(
-  fromUrl: ListFilter,
-  fields: FieldMeta[],
-  mode: FilterMode,
-  save: (filter: ListFilter) => void,
-) {
-  const [shown, setShown] = useState<ShownFilter>(() => shownFilter(fromUrl, fields, mode));
-  const filter = useMemo(() => shownToFilter(shown, fields), [shown, fields]);
-
-  // Фильтр или способ сменился не отсюда: кнопка «назад», ссылка, сброс к представлению, шестерёнка.
-  const urlKey = `${mode} ${filterKey(fromUrl)}`;
-  const [seenKey, setSeenKey] = useState(urlKey);
-  if (urlKey !== seenKey) {
-    setSeenKey(urlKey);
-    if (mode !== shown.mode || filterKey(fromUrl) !== filterKey(filter)) setShown(shownFilter(fromUrl, fields, mode));
-  }
-
-  const apply = (edited: ShownFilter) => {
-    const next = nextShown(edited, fields);
-    setShown(next);
-    const nextFilter = shownToFilter(next, fields);
-    if (filterKey(nextFilter) !== filterKey(filter)) save(nextFilter);
-  };
-  return {
-    shown,
-    filter,
-    change: (model: FilterModel) => apply({ ...shown, model }),
-    removeChip: (chip: Chip) => apply(withoutChip(shown, chip)),
-  };
+/** Представление таблицей или доской: что из двух — в нём самом и в адресе страницы (docs/board.md). */
+function ListPage(props: Omit<ListPageProps, 'search' | 'onSearch'>) {
+  const { describe, view: saved } = props;
+  const [params] = useSearchParams();
+  const [search, setSearch] = useState('');
+  const view = useMemo(() => ({ ...saved, board: usableBoard(saved.board, describe) }), [saved, describe]);
+  const text = params.get('board');
+  const board = useMemo(() => usableBoard(parseBoardParam(text, view.board), describe), [text, view.board, describe]);
+  const page = { ...props, view, search, onSearch: setSearch };
+  return board ? <BoardList {...page} board={board} /> : <RecordTable {...page} />;
 }
 
 const ROW_HIDDEN_KEY = 'mycrm.filterRow.hidden';
@@ -244,18 +173,6 @@ function useRowHidden(): [boolean, (hidden: boolean) => void] {
     }
   };
   return [hidden, change];
-}
-
-interface TableProps {
-  describe: ObjectDescribe;
-  fields: ListFields;
-  views: ListView[];
-  view: ListView;
-  missing: boolean;
-  onOpenView: (id: string | null) => void;
-  /** Открытого представления на сервере больше нет: перечень представлений нужно перечитать. */
-  onViewsGone: () => Promise<void>;
-  onViewsChanged: (id: string | null) => Promise<void>;
 }
 
 /** Колонка отметок строк с правками: перед ячейками, её не прячут и не двигают. */
@@ -292,10 +209,8 @@ function focusGrid(box: HTMLElement | null) {
   (cell ?? box)?.focus();
 }
 
-function RecordTable({ describe, fields, views, view: saved, missing, onOpenView, onViewsGone, onViewsChanged }: TableProps) {
+function RecordTable({ describe, fields, views, view: saved, missing, onOpenView, onViewsGone, onViewsChanged, search, onSearch }: ListPageProps) {
   const object = describe.name;
-  /** С чем сюда привели: что стало с записью, карточка которой была открыта. */
-  const arrival = useLocation().state as { notice?: string; binned?: boolean } | null;
   const apiRef = useGridApiRef();
   const { objects, me } = useObjects();
   const { available } = fields;
@@ -341,7 +256,6 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   // Поля связанных записей запрашиваются, только когда показаны; от порядка колонок запрос не зависит.
   const include = useMemo(() => visible.filter(isRelated).sort(), [visible]);
   const [pagination, setPagination] = useState<GridPaginationModel>({ page: 0, pageSize: 50 });
-  const [search, setSearch] = useState('');
   const query = useDebounced(search.trim(), 250);
 
   // Новый отбор или порядок открывается с первой страницы, откуда бы он ни пришёл.
@@ -801,41 +715,8 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     grid.setCellFocus(target.id, field);
   };
 
-  /** Выгрузка идёт: сколько записей получено из скольких; итог — сообщение или ошибка. */
-  const [exporting, setExporting] = useState<{ done: number; total: number } | null>(null);
-  const [exported, setExported] = useState<{ notice: string | null; error: Error | null } | null>(null);
-  // Ушли со списка — выгрузка прерывается, файл не скачивается.
-  const exportAbort = useRef<AbortController | null>(null);
-  useEffect(() => () => exportAbort.current?.abort(), []);
-  const exportCsv = async () => {
-    const controller = new AbortController();
-    exportAbort.current = controller;
-    setExporting({ done: 0, total: page.data?.list.total ?? 0 });
-    setExported(null);
-    const shownFields = visible.flatMap((name) => available.find((f) => f.name === name) ?? []);
-    try {
-      const result = await exportList(
-        object,
-        listQuery(listed),
-        shownFields,
-        (done, total) => setExporting({ done, total }),
-        controller.signal,
-      );
-      downloadCsv(exportFileName(object), result.csv);
-      setExported({
-        notice:
-          result.total > result.exported
-            ? `The list has ${result.total.toLocaleString()} records; the file has the first ${EXPORT_LIMIT.toLocaleString()}.`
-            : null,
-        error: null,
-      });
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      setExported({ notice: null, error: error instanceof Error ? error : new Error(String(error)) });
-    } finally {
-      if (!controller.signal.aborted) setExporting(null);
-    }
-  };
+  const { exporting, exported, exportCsv } = useCsvExport(object);
+  const firstBoard = view.board ?? defaultBoard(describe);
   const chips = filterChips(shown, available, rowShown ? visible : []);
 
   return (
@@ -851,22 +732,25 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         }
       }}
     >
-      <header className="page-header">
-        <h1>{describe.label}</h1>
-        <input
-          type="search"
-          className="search"
-          placeholder="Search by name…"
-          aria-label="Search by name"
-          value={search}
-          onChange={(e) => {
-            const text = e.target.value;
-            guard(() => {
-              setSearch(text);
-              setPagination((p) => ({ ...p, page: 0 }));
-            });
-          }}
-        />
+      <ListHeader
+        describe={describe}
+        search={search}
+        onSearch={(text) =>
+          guard(() => {
+            onSearch(text);
+            setPagination((p) => ({ ...p, page: 0 }));
+          })
+        }
+        exporting={exporting}
+        onExport={() =>
+          guard(
+            () => void exportCsv(listQuery(listed), visible.flatMap((name) => available.find((f) => f.name === name) ?? []), page.data?.list.total ?? 0),
+          )
+        }
+        board={false}
+        onBoard={firstBoard && (() => guard(() => url.setBoard(firstBoard)))}
+        settings={<ListSettings mode={mode} onMode={chooseMode} buttonRef={settingsRef} />}
+      >
         <button type="button" aria-haspopup="dialog" onClick={() => apiRef.current?.showPreferences('columns')}>
           Columns
         </button>
@@ -887,23 +771,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
             Filters{filter.conditions.length > 0 && ` (${filter.conditions.length})`}
           </button>
         )}
-        <button type="button" disabled={exporting !== null} onClick={() => guard(() => void exportCsv())}>
-          {exporting
-            ? `Exporting${exporting.total > 0 ? ` ${Math.round((exporting.done / Math.min(exporting.total, EXPORT_LIMIT)) * 100)}%` : ''}…`
-            : 'Export'}
-        </button>
-        {(describe.permissions.create || describe.permissions.edit) && (
-          <Link className="button" to={`/o/${object}/import`}>
-            Import
-          </Link>
-        )}
-        {describe.permissions.create && (
-          <Link className="button primary" to={`/o/${object}/new`}>
-            New
-          </Link>
-        )}
-        <ListSettings mode={mode} onMode={chooseMode} buttonRef={settingsRef} />
-      </header>
+      </ListHeader>
       {switchProblem && (
         <div
           className="form-actions"
@@ -932,28 +800,13 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
           </button>
         </div>
       )}
-      {arrival?.notice && (
-        <p className="notice" role="status">
-          {arrival.notice}
-          {arrival.binned && (
-            <>
-              {' '}
-              <Link to="/recycle-bin">Open the recycle bin</Link>
-            </>
-          )}
-        </p>
-      )}
-      {missing && (
-        <p className="notice" role="status">
-          This list view was deleted or belongs to another user. Showing “{view.label}” instead.
-        </p>
-      )}
+      <ListNotices missing={missing} view={view} />
       <ViewBar
         describe={describe}
         fields={fields}
         views={views}
         view={view}
-        state={{ filter, sort, columns: visible, filterMode: mode }}
+        state={{ filter, sort, columns: visible, filterMode: mode, board: null }}
         onSelect={(id) => guard(() => onOpenView(id))}
         onReset={() => guard(url.reset)}
         onChanged={onViewsChanged}
@@ -969,24 +822,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
           Conditions joined with OR are shown as chips. The filter row returns when one condition is left.
         </p>
       )}
-      {chips.length > 0 && (
-        <ul className="filter-chips" aria-label="Active filters">
-          {chips.map((chip, index) => {
-            const text = describeCondition(chip.condition, available, names ?? {});
-            return (
-              <li key={chip.key}>
-                {index > 0 && <span className="filter-logic">{filter.logic ?? 'and'}</span>}
-                <span className="filter-chip">
-                  {text}
-                  <button type="button" aria-label={`Remove filter: ${text}`} onClick={() => guard(() => removeChip(chip))}>
-                    ×
-                  </button>
-                </span>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      <FilterChips chips={chips} logic={filter.logic} fields={available} names={names ?? {}} onRemove={(chip) => guard(() => removeChip(chip))} />
       {exported?.notice && (
         <p className="notice" role="status">
           {exported.notice}

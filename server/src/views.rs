@@ -27,6 +27,7 @@ use sqlx::PgConnection;
 
 use crate::access::{Access, Action, is_admin_object};
 use crate::auth::CurrentUser;
+use crate::board::{self, Board};
 use crate::error::{ApiError, ApiJson};
 use crate::filter::Filter;
 use crate::meta::{ObjectMeta, load_object, quote_ident};
@@ -36,7 +37,7 @@ use crate::{AppState, begin_as};
 const VIEW_JSON: &str = "jsonb_build_object(
     'id', v.id, 'label', v.label, 'shared', v.owner_id IS NULL, 'default', v.is_default,
     'editable', v.owner_id IS NOT NULL OR $1,
-    'filter', v.filter, 'sort', v.sort, 'columns', v.columns, 'filter_mode', v.filter_mode)";
+    'filter', v.filter, 'sort', v.sort, 'columns', v.columns, 'filter_mode', v.filter_mode, 'board', v.board)";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +57,8 @@ pub struct ViewBody {
     columns: Option<Vec<String>>,
     /// Как фильтруют список: `row` — строка под заголовками (по умолчанию), `panel` — панель.
     filter_mode: Option<String>,
+    /// Доска вместо таблицы (`docs/board.md`); `null` или нет ключа — таблица.
+    board: Option<Board>,
 }
 
 /// Проверенное определение представления, готовое к записи в базу.
@@ -65,6 +68,7 @@ struct Definition {
     sort: String,
     columns: Option<Vec<String>>,
     filter_mode: String,
+    board: Option<Value>,
 }
 
 impl ViewBody {
@@ -131,15 +135,20 @@ impl ViewBody {
             )
             .with_field("filter_mode"));
         }
-        Ok(Definition { label, filter, sort, columns: self.columns.clone(), filter_mode })
+        if let Some(board) = &self.board {
+            board.check(&source, obj)?;
+        }
+        let board = self.board.as_ref().map(|board| json!(board));
+        Ok(Definition { label, filter, sort, columns: self.columns.clone(), filter_mode, board })
     }
 }
 
 /// Представление глазами пользователя: условия по скрытым от него полям убраны из
 /// `filter.conditions` (логика и прочие условия — как сохранены), скрытые колонки —
 /// из `columns` (не осталось ни одной — `null`, стандартный набор), сортировка по
-/// скрытому полю — `name`. «Скрытое» — [`Source::hides`].
+/// скрытому полю — `name`; доска — [`board::without_hidden`]. «Скрытое» — [`Source::hides`].
 fn without_hidden(view: &mut Value, source: &Source) {
+    board::without_hidden(view, source);
     let hidden = |path: &Value| path.as_str().is_some_and(|path| source.hides(path));
     if let Some(conditions) = view.pointer_mut("/filter/conditions").and_then(Value::as_array_mut) {
         conditions.retain(|condition| !hidden(&condition["field"]));
@@ -459,8 +468,8 @@ pub async fn create(
         clear_default(&mut tx, &obj).await?;
     }
     let mut created: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO crm.list_view AS v (object_rel, owner_id, is_default, label, filter, sort, columns, filter_mode)
-         VALUES ($2::regclass, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO crm.list_view AS v (object_rel, owner_id, is_default, label, filter, sort, columns, filter_mode, board)
+         VALUES ($2::regclass, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING {VIEW_JSON}"
     )))
     .bind(user.is_admin)
@@ -472,6 +481,7 @@ pub async fn create(
     .bind(&view.sort)
     .bind(&view.columns)
     .bind(&view.filter_mode)
+    .bind(&view.board)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| save_error(e, &view.label))?;
@@ -505,7 +515,7 @@ pub async fn replace(
     }
     let mut updated: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE crm.list_view AS v
-            SET owner_id = $3, is_default = $4, label = $5, filter = $6, sort = $7, columns = $8, filter_mode = $9
+            SET owner_id = $3, is_default = $4, label = $5, filter = $6, sort = $7, columns = $8, filter_mode = $9, board = $10
           WHERE v.id::text = $2
          RETURNING {VIEW_JSON}"
     )))
@@ -518,6 +528,7 @@ pub async fn replace(
     .bind(&view.sort)
     .bind(&view.columns)
     .bind(&view.filter_mode)
+    .bind(&view.board)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| save_error(e, &view.label))?;

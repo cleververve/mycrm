@@ -241,6 +241,8 @@ export interface ObjectDescribe extends ObjectInfo {
   activities?: string[];
   /** У записей бывают планы действий (docs/action-plans.md). */
   action_plans?: boolean;
+  /** По каким полям доска узнаёт завершённые записи и когда их завершили (docs/board.md); `null` — срока у доски нет. */
+  closing?: { flag: string; date: string } | null;
 }
 
 /** Что текущий пользователь может делать с этой записью. */
@@ -783,6 +785,15 @@ export function listParams(query: ListQuery): URLSearchParams {
   return params;
 }
 
+function boardParams(query: ListQuery, closedDays: number | null): URLSearchParams {
+  const params = listParams(query);
+  if (closedDays !== null) {
+    params.set('closed_days', String(closedDays));
+    params.set('tz', timeZone());
+  }
+  return params;
+}
+
 /** Операции условий; какие подходят полю, зависит от его типа (см. `lib/filters.ts`). */
 export type FilterOp =
   | 'contains'
@@ -847,6 +858,28 @@ export interface ListViewInput {
   columns: string[] | null;
   /** Как фильтруют список: строкой под заголовками колонок или панелью (docs/filter-row.md). */
   filter_mode: FilterMode;
+  /** Доска вместо таблицы (docs/board.md); `null` — таблица. */
+  board: Board | null;
+}
+
+/** Доска представления: колонки и дорожки — по значениям полей, на карточке — выбранные поля. */
+export interface Board {
+  /** Поле-список. */
+  column: string;
+  /** Другое поле-список или ссылка на пользователя; `null` — без дорожек. */
+  lane: string | null;
+  /** Поля карточки по порядку; название записи есть на ней всегда. */
+  fields: string[];
+  /** Завершённые записи — только за столько дней; `null` — все. */
+  closed_days: number | null;
+}
+
+/** Счёт по колонкам доски; пустых колонок и дорожек в ответе нет. */
+export interface BoardCounts {
+  /** `older` — завершены раньше срока: в `total` их нет. */
+  columns: { value: string | null; total: number; older: number }[];
+  /** Самые полные первыми, не больше 50. */
+  lanes?: { value: string | null; total: number }[];
 }
 
 export type FilterMode = 'row' | 'panel';
@@ -1523,7 +1556,7 @@ export interface FieldUsage {
   /** Настроенная форма записи; `null` — форма стандартная. */
   layout: { placed: boolean; conditions: number } | null;
   /** Общие представления списков, которые перестанут упоминать поле. */
-  views: { object: string; object_label: string; label: string; filter: boolean; sort: boolean; columns: boolean }[];
+  views: { object: string; object_label: string; label: string; filter: boolean; sort: boolean; columns: boolean; board: boolean }[];
   /** Связанные списки на формах других объектов, где поле — колонка или порядок. */
   related_lists: { object: string; object_label: string; columns: boolean; sort: boolean }[];
   /** Сколько таких же личных представлений. */
@@ -2478,6 +2511,21 @@ export const api = {
     const params = listParams(query);
     const suffix = params.size > 0 ? `?${params}` : '';
     return request<RecordList>('GET', `/records/${enc(object)}${suffix}`, undefined, signal);
+  },
+
+  /** Карточки одной колонки доски (docs/board.md): отбор — как у списка, `value: null` — без значения. */
+  listColumn: (object: string, column: { field: string; value: string | null }, closedDays: number | null, query: ListQuery, signal?: AbortSignal) => {
+    const params = boardParams(query, closedDays);
+    params.set('column', JSON.stringify(column));
+    return request<RecordList>('GET', `/records/${enc(object)}?${params}`, undefined, signal);
+  },
+
+  /** Сколько записей в каждой колонке и дорожке доски. */
+  countColumns: (object: string, { column, lane, closed_days }: Omit<Board, 'fields'>, { view, q, filter }: ListQuery, signal?: AbortSignal) => {
+    const params = boardParams({ view, q, filter }, closed_days);
+    params.set('by', column);
+    if (lane !== null) params.set('lane', lane);
+    return request<BoardCounts>('GET', `/records/${enc(object)}/columns?${params}`, undefined, signal);
   },
 
   /** Пачка строк импорта CSV: по итогу на строку, в том же порядке. */

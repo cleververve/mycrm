@@ -10,7 +10,7 @@
 - `task` (Task, `00T`): Subject (`name`), Assigned To (`owner_id`), Due Date, Status, Priority, Type (`Task` / `Call`),
   Description, `is_closed` и `completed_at`. Закрывает задачу статус `Completed`: `is_closed` ставит база, `completed_at` —
   тоже, если время не указано своё (вчерашний звонок, перенос истории); открыли заново — оба пусты. Звонок — Task с типом
-  `Call`, сразу выполненная.
+  `Call`, сразу выполненная. У задачи есть номер `T-000123` (Number): ставит база, изменить нельзя (`docs/board.md`).
 - `event` (Event, `00U`): Subject, Assigned To, Start, End, Location, Description. End не раньше Start.
 - У обоих lookup на Lead, Contact, Account, Opportunity, Quote; любое может быть пустым.
 - Это обычные объекты: свои поля, форма, права ролей, триггеры, списки, импорт, корзина.

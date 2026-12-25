@@ -19,6 +19,7 @@ pub mod auth;
 pub mod backups;
 pub mod batch;
 pub mod billing;
+pub mod board;
 pub mod bundles;
 pub mod condition_logic;
 pub mod config_rules;

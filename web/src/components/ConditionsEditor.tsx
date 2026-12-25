@@ -50,6 +50,8 @@ interface Props {
   emptyHint?: string;
   /** Что будет с недописанной строкой. */
   unfinishedHint?: string;
+  /** Можно ли соединить условия выражением по номерам; фильтр списка его не принимает. */
+  customLogic?: boolean;
 }
 
 const BLANK: Omit<FilterItem, 'id'> = { field: '', operator: '' };
@@ -72,6 +74,7 @@ export function ConditionsEditor({
   operators: operatorsOf = filterOperators,
   emptyHint = 'No conditions: always shown.',
   unfinishedHint = 'A condition without a field or a usable value is ignored.',
+  customLogic = true,
 }: Props) {
   const [model, setModel] = useState<FilterModel>(() => {
     const saved = toModel(value ?? NO_FILTER);
@@ -240,7 +243,7 @@ export function ConditionsEditor({
           >
             <option value="and">All conditions must be met</option>
             <option value="or">Any condition is enough</option>
-            <option value="custom">Custom logic</option>
+            {customLogic && <option value="custom">Custom logic</option>}
           </select>
         )}
         {model.expression !== undefined && (

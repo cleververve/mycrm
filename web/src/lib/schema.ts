@@ -301,6 +301,7 @@ export function fieldRemovalEffects(field: FieldMeta, objectLabel: string, usage
       ...(view.filter ? ['its conditions on this field'] : []),
       ...(view.sort ? ['its sort order'] : []),
       ...(view.columns ? ['the column'] : []),
+      ...(view.board ? ['this field of its board'] : []),
     ];
     effects.push(`List view “${view.label}” of ${view.object_label} loses ${listed(parts)}.`);
   }

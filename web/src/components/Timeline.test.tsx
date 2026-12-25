@@ -157,7 +157,7 @@ describe('Timeline', () => {
     await waitFor(() => expect(screen.queryByRole('form')).toBeNull());
     expect(mocks.createRecord).toHaveBeenLastCalledWith('task', { name: 'Call back', account_id: 'A1', owner_id: 'U1' });
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'New Task' }));
-    expect(asked()).toHaveLength(4);
+    await waitFor(() => expect(asked()).toHaveLength(4));
   });
 
   it('edits and deletes from the menu of a row', async () => {

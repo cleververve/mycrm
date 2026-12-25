@@ -599,6 +599,8 @@ describe('leaving the list', () => {
   it('is another filter, order or view of the same list', () => {
     expect(isLeaving(at('/o/account', '?sort=name'), at('/o/account'), 'v')).toBe(true);
     expect(isLeaving(at('/o/account'), at('/o/account', '?filter=x'), 'v')).toBe(true);
+    // Доска вместо таблицы: ячеек с правкой на ней нет.
+    expect(isLeaving(at('/o/account'), at('/o/account', '?board=x'), 'v')).toBe(true);
     expect(isLeaving(at('/o/account', '?view=a'), at('/o/account', '?view=b'), 'a')).toBe(true);
     // Без представления в адресе откроется то, что по умолчанию.
     expect(isLeaving(at('/o/account', '?view=a'), at('/o/account'), 'a')).toBe(true);

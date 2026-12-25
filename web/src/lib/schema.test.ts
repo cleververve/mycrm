@@ -233,8 +233,8 @@ describe('what deleting a field does', () => {
       records: 2,
       layout: { placed: true, conditions: 2 },
       views: [
-        { object: 'project', object_label: 'Project', label: 'By code', filter: true, sort: true, columns: true },
-        { object: 'task', object_label: 'Task', label: 'Coded', filter: false, sort: false, columns: true },
+        { object: 'project', object_label: 'Project', label: 'By code', filter: true, sort: true, columns: true, board: false },
+        { object: 'task', object_label: 'Task', label: 'Coded', filter: false, sort: false, columns: true, board: false },
       ],
       personal_views: 3,
     };

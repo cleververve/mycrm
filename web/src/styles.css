@@ -3507,3 +3507,129 @@ fieldset.events > label {
   flex-basis: 100%;
   margin: 0;
 }
+
+/* --- Доска списка (docs/board.md) ---------------------------------------- */
+
+.list-kind {
+  display: flex;
+}
+
+.list-kind button:first-child {
+  border-radius: var(--radius) 0 0 var(--radius);
+}
+
+.list-kind button:last-child {
+  margin-left: -1px;
+  border-radius: 0 var(--radius) var(--radius) 0;
+}
+
+.list-kind [aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.board-box {
+  flex: 1;
+  min-height: 420px;
+}
+
+.board-card {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.board-card > a {
+  font-weight: 600;
+}
+
+.board-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+}
+
+.board-card-number {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.board-card-move {
+  margin-left: auto;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.board-card-move:hover {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.board-card dl {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+}
+
+.board-card dl > div {
+  display: flex;
+  gap: 6px;
+}
+
+.board-card dt {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.board-card dd {
+  min-width: 0;
+  margin: 0;
+}
+
+.board-overdue dd,
+.board-priority-high {
+  color: var(--danger);
+}
+
+.board-priority {
+  font-size: 11px;
+}
+
+.board-priority-normal,
+.board-priority-low {
+  color: var(--text-muted);
+}
+
+.board-dialog {
+  width: min(420px, calc(100vw - 32px));
+  color: var(--text);
+}
+
+.board-dialog form {
+  display: grid;
+  gap: 12px;
+}
+
+.board-dialog h2 {
+  margin: 0;
+}
+
+.board-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+/* Пальцем карточку не перенести: кнопка «Move to…» крупнее. */
+@media (pointer: coarse) {
+  .board-card-move {
+    min-width: 44px;
+    min-height: 36px;
+  }
+}
