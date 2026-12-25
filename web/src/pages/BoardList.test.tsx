@@ -298,3 +298,53 @@ it('принять квоту — только после вопроса: фок
   await act(async () => click('Accept'));
   expect(mocks.updateRecord).toHaveBeenCalledExactlyOnceWith('quote', '1', { status: 'Done', _seen: { status: 'Doing' } });
 });
+
+it('после «Accept» фокус не отбирают у того, что человек уже делает', async () => {
+  mocks.describe.mockImplementation(async (name: string) => (name === 'quote' ? QUOTE : { ...TASK, name, fields: [] }));
+  server = [card('1', 'Doing', { accepted_date: null, is_primary: true })];
+  await show('/o/quote');
+  await screen.findByText('Task 1');
+  let answer = () => {};
+  mocks.updateRecord.mockImplementationOnce(() => new Promise((resolve) => (answer = () => resolve(card('1', 'Done', { accepted_date: '2026-12-25', is_primary: true })))));
+  await press('Task 1', ' ', 'ArrowRight', 'Enter');
+  await act(async () => click('Accept'));
+  const search = screen.getByLabelText('Search by name');
+  act(() => search.focus());
+  await act(async () => answer());
+  await waitFor(() => expect(header('Done').textContent).toContain('1 card'));
+  expect(document.activeElement).toBe(search);
+});
+
+it('карточку перенёс другой человек: догрузка ставит её на новое место и не крутится', async () => {
+  await opened();
+  server = [...server.filter((c) => c.id !== '1'), card('1', 'Done')];
+  await act(async () => click(/load more/i));
+  await waitFor(() => expect(cellOf('Task 1')).toBe(cellOf('Task d0')));
+  expect(header('Open').textContent).toContain('1 card');
+  expect(header('Done').textContent).toContain('61 cards');
+  expect(screen.queryByRole('button', { name: /load more/i })).toBeNull();
+});
+
+it('перечитать не удалось: догрузка начинает заново, а не дописывает к прежнему отбору', async () => {
+  await opened();
+  mocks.countColumns.mockRejectedValueOnce(new Error('No connection'));
+  click('Refresh');
+  await screen.findByRole('alert');
+  await act(async () => click(/load more/i));
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  expect(mocks.listColumn.mock.calls.every(([, , , query]) => query.offset === 0)).toBe(true);
+});
+
+it('«Move to…»: выбор дорожки закрыл выбранную колонку — видно и отправится прежняя', async () => {
+  const dependent = { ...TASK, fields: TASK.fields.map((f) => (f.name === 'status' ? { ...f, controlling_field: 'priority', dependencies: { High: ['Open', 'Doing', 'Done'], Low: ['Open', 'Doing'] } } : f)) };
+  mocks.describe.mockImplementation(async (name: string) => (name === 'task' ? dependent : { ...TASK, name, fields: [] }));
+  mocks.listViews.mockResolvedValue([view({ ...BOARD, lane: 'priority' })]);
+  await opened();
+  click('Move “Task 1” to…');
+  const dialog = within(screen.getByRole('dialog'));
+  fireEvent.change(dialog.getByLabelText('Status'), { target: { value: 'value:Done' } });
+  fireEvent.change(dialog.getByLabelText('Priority'), { target: { value: 'value:Low' } });
+  expect(dialog.getByLabelText<HTMLSelectElement>('Status').value).toBe('value:Open');
+  await act(async () => click('Move'));
+  expect(mocks.updateRecord).toHaveBeenCalledExactlyOnceWith('task', '1', { priority: 'Low', _seen: { priority: 'High' } });
+});

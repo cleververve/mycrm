@@ -114,6 +114,8 @@ export default function RecordBoard({ describe, board, query, version, sortField
   // --- Загрузка ---
   /** Нынешняя загрузка: с новой обрываются и догрузки колонок прежнего отбора. */
   const current = useRef(new AbortController());
+  /** Не удалась: на экране карточки прежнего отбора, дописывать к ним нельзя. */
+  const failed = useRef(false);
   useEffect(() => {
     const controller = new AbortController();
     current.current = controller;
@@ -131,12 +133,14 @@ export default function RecordBoard({ describe, board, query, version, sortField
       if (signal.aborted) return;
       setState({ cards, lanes, columns: Object.fromEntries(filled.map(({ value }, index) => [placeId(value), { total: lists[index]!.total, fetched: lists[index]!.records.length }])) });
       setLoading(false);
+      failed.current = false;
       onCounts(counts);
       if (!keepError.current) onError(null);
       keepError.current = false;
     })().catch((error: unknown) => {
       if (signal.aborted) return;
       setLoading(false);
+      failed.current = true;
       keepError.current = false;
       onError(error as Error);
     });
@@ -177,10 +181,14 @@ export default function RecordBoard({ describe, board, query, version, sortField
     [laneField, lanePlaces, state.lanes],
   );
 
+  /** Когда карточку переносили в последний раз; бесконечность — перенос ещё сохраняется. */
+  const saves = useRef({ count: 0, last: new Map<string, number>() });
   const onColumnLoadMore = useCallback(
     async ({ columnId: id }: { columnId: string }) => {
       const place = columnPlaces.find((p) => placeId(p.value) === id);
-      if (!place) return;
+      if (failed.current) return reload();
+      if (!place || loadingRef.current) return;
+      const since = saves.current.count;
       const patch = (change: Partial<ColumnState>) =>
         setState((s) => ({ ...s, columns: { ...s.columns, [id]: { total: 0, fetched: 0, ...s.columns[id], ...change } } }));
       const { signal } = current.current;
@@ -192,31 +200,46 @@ export default function RecordBoard({ describe, board, query, version, sortField
         if (signal.aborted) return patch({ loading: false });
         // Дошли до конца, а карточек всё ещё меньше: список за это время сдвинулся — следующая догрузка идёт с начала.
         const fetched = offset + list.records.length;
+        // Карточка уже есть на доске: её перенёс сюда другой человек — верна версия сервера, или только что сам смотрящий — верна своя.
+        const own = new Set(list.records.filter((card) => (saves.current.last.get(card.id) ?? 0) > since).map((card) => card.id));
         setState((s) => {
-          // Карточка, которую успели перенести сюда или отсюда, уже есть на доске: своя версия новее.
-          const known = new Set(s.cards.map((card) => card.id));
+          const known = new Map(s.cards.map((card) => [card.id, card]));
+          const fresh = new Map(list.records.filter((card) => known.has(card.id) && !own.has(card.id)).map((card) => [card.id, card]));
+          const columns = { ...s.columns };
+          let { lanes } = s;
+          for (const [cardId, card] of fresh) {
+            const was = known.get(cardId)!;
+            const from = placeId(placeValue(was, by));
+            const left = columns[from];
+            if (from !== id && left) columns[from] = { ...left, total: Math.max(left.total - 1, 0), fetched: Math.max(left.fetched - 1, 0) };
+            if (lane !== null && placeValue(was, lane) !== placeValue(card, lane)) lanes = shifted(shifted(lanes, placeValue(was, lane), -1), placeValue(card, lane), 1);
+          }
+          columns[id] = { total: list.total, fetched: fetched >= list.total ? 0 : fetched, loading: false, error: null };
           return {
-            ...s,
-            cards: [...s.cards, ...list.records.filter((card) => !known.has(card.id))],
-            columns: { ...s.columns, [id]: { total: list.total, fetched: fetched >= list.total ? 0 : fetched, loading: false, error: null } },
+            cards: [...s.cards.map((card) => fresh.get(card.id) ?? card), ...list.records.filter((card) => !known.has(card.id))],
+            columns,
+            lanes,
           };
         });
       } catch (error) {
         patch({ loading: false, error: signal.aborted ? null : (error as Error).message });
       }
     },
-    [object, by, query, closedDays, columnPlaces, state.columns, loadNames],
+    [object, by, lane, query, closedDays, columnPlaces, state.columns, loadNames, reload],
   );
 
   // --- Перенос ---
   /** Вопрос перед тем, что нельзя отменить: перенос ждёт ответа. */
   const [question, setQuestion] = useState<{ text: string; answer: (yes: boolean) => void } | null>(null);
-  /** Вопрос забрал фокус с карточки: после переноса или отказа его возвращают. */
-  const refocus = useRef(false);
+  /** Карточка, с которой вопрос забрал фокус: после переноса или отказа его возвращают, если человек не занялся другим. */
+  const refocus = useRef<string | null>(null);
   const giveFocusBack = useCallback(
-    (id: string) => {
-      if (refocus.current) apiRef.current?.focusCard(id);
-      refocus.current = false;
+    (id: string, canceled = false) => {
+      if (refocus.current !== id) return;
+      refocus.current = null;
+      const active = document.activeElement;
+      // Отмена — ответ на вопрос, заняться другим человек не успел: фокус на окне или на карточке, которых сейчас не станет.
+      if (canceled || active === null || active === document.body) apiRef.current?.focusCard(id);
     },
     [apiRef],
   );
@@ -229,13 +252,15 @@ export default function RecordBoard({ describe, board, query, version, sortField
         ...(lane === null || to.laneId === from.laneId ? {} : { [lane]: toValues.lane }),
       });
       if (wouldAccept(describe, card, changes)) {
-        refocus.current = true;
+        refocus.current = card.id;
         const yes = await new Promise<boolean>((answer) => setQuestion({ text: acceptQuestion(1), answer }));
         setQuestion(null);
         if (!yes) throw new Cancelled('Nothing is changed.');
       }
       const load = current.current;
-      const saved = await api.updateRecord(object, card.id, withSeen(changes, card));
+      const { last } = saves.current;
+      last.set(card.id, Infinity);
+      const saved = await api.updateRecord(object, card.id, withSeen(changes, card)).finally(() => last.set(card.id, ++saves.current.count));
       const next: RecordData = { ...card, ...saved };
       const gone = next._access?.read === false;
       // Триггер мог поставить людей, чьих имён на доске ещё нет; без имени карточка всё равно верна.
@@ -266,7 +291,7 @@ export default function RecordBoard({ describe, board, query, version, sortField
   );
   const onProcessCardMoveError = useCallback(
     (error: unknown, { cardId }: KanbanCardMoveParams<RecordData>) => {
-      giveFocusBack(String(cardId));
+      giveFocusBack(String(cardId), error instanceof Cancelled);
       if (error instanceof Cancelled) return;
       onError(error as Error);
       if (loadingRef.current) keepError.current = true;
@@ -432,10 +457,11 @@ interface MoveProps {
 
 /** «Move to…»: то же, что перенос мышью, — для пальца и для далёких колонок. */
 function MoveDialog({ card, column, lane, onMove, onClose }: MoveProps) {
-  const [columnId, setColumnId] = useState(column.now);
+  const [chosenColumn, setColumnId] = useState(column.now);
   const [chosenLane, setLaneId] = useState(lane?.now);
-  // Другая колонка могла закрыть выбранную дорожку: дорожка — прежняя.
-  const laneId = lane && chosenLane !== lane.now && !lane.fits(columnId, chosenLane) ? lane.now : chosenLane;
+  // Зависимый список: выбранное там могло закрыть выбранное здесь, тогда место — прежнее.
+  const laneId = lane && chosenLane !== lane.now && !lane.fits(chosenColumn, chosenLane) ? lane.now : chosenLane;
+  const columnId = chosenColumn !== column.now && !column.fits(chosenColumn, laneId) ? column.now : chosenColumn;
   const choice = (axis: Axis, value: string | undefined, fits: (id: string) => boolean, change: (id: string) => void) => (
     <label className="field">
       <span>{axis.label}</span>
