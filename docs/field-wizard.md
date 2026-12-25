@@ -30,7 +30,7 @@
   | Ключ | Что задаёт |
   |---|---|
   | `values` | значения пиклиста, как в `PUT …/picklist-values`; у других типов — `not_a_picklist` |
-  | `track_history`, `searchable`, `external_id`, `money` | флажки поля; отказы — те же, что у `PATCH` поля |
+  | `track_history`, `searchable`, `external_id`, `money` | флажки поля; отказы — те же, что у `PATCH` поля; `money` не прислан — у сводного поля он как у складываемого |
   | `access` | `{Id роли: "none" \| "read" \| "edit"}`; не названная роль поля не видит |
   | `on_form` | `false` — не ставить на настроенную форму; нет ключа — ставить, как раньше |
 

@@ -460,6 +460,7 @@ export function suggestFieldName(label: string): string {
 export function totalProblem(total: RecordTotal): string | null {
   if (total.reason === null) return null;
   if (total.reason === 'too_large') return `Not calculated: the total in ${total.currency} does not fit this field.`;
+  if (total.reason === 'totals') return 'Not calculated: one of the totals it is made of is not calculated.';
   if (total.missing.length === 0) return `Not calculated: an exchange rate to ${total.currency} is missing.`;
   const rates = total.missing.map((m) => `${m.currency} on ${m.date}`);
   return `Not calculated: no exchange rate for ${rates.join(', ')}.`;

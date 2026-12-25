@@ -35,6 +35,12 @@ LANGUAGE sql STABLE AS $$
       FROM parts p JOIN roots r ON r.rel = p.root WHERE p.rel::regclass = p_rel
 $$;
 
+-- Колонки, из которых взято выражение money_source: p_alias — «c» или «r».
+CREATE FUNCTION crm.money_columns(p_expression text, p_alias text) RETURNS text[]
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT coalesce(array_agg(m[1]), '{}') FROM regexp_matches(p_expression, '\{' || p_alias || '\}\.(\w+)', 'g') m
+$$;
+
 -- Сводные поля, чьи слагаемые приводятся к одной валюте.
 CREATE VIEW crm.currency_rollup AS
 SELECT r.* FROM crm.rollup r
@@ -42,7 +48,22 @@ SELECT r.* FROM crm.rollup r
   JOIN crm.field s ON s.object_rel = r.child_rel AND s.column_name = r.summarized_column AND s.is_money
  WHERE r.function <> 'count';
 
--- Слагаемые: главная запись, валюта её итога, сумма, её валюта, день и сумма после пересчёта; NULL — курса на этот день нет.
+-- Они же по порядку пересчёта: сначала записи, которые складывают, потом те, у которых итог. Так же, от дочерней к главной, блокирует
+-- записи обычное сохранение, а итог итогов считается по готовым. У одного объекта — по порядку создания: складывают уже созданное.
+CREATE FUNCTION crm.ordered_currency_rollups() RETURNS SETOF crm.rollup
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE up (rel, path) AS (
+        SELECT DISTINCT child_rel, ARRAY[child_rel] FROM crm.currency_rollup
+        UNION
+        SELECT r.object_rel, up.path || r.object_rel FROM up JOIN crm.currency_rollup r ON r.child_rel = up.rel WHERE r.object_rel <> ALL (up.path)
+    )
+    SELECT r.object_rel, r.column_name, r.child_rel, r.relationship_column, r.function, r.summarized_column
+      FROM crm.currency_rollup r JOIN pg_attribute a ON a.attrelid = r.object_rel AND a.attname = r.column_name
+     ORDER BY (SELECT max(cardinality(path)) FROM up WHERE up.rel = r.object_rel), r.object_rel::text, a.attnum
+$$;
+
+-- Слагаемые: главная запись, валюта её итога, сумма, её валюта, день, не посчитан ли итог, который складывают (unready), и сумма после
+-- пересчёта; NULL — курса на этот день нет.
 -- $1 — главные записи, NULL — все.
 CREATE FUNCTION crm.currency_rollup_items(p_object regclass, p_column text) RETURNS text
 LANGUAGE plpgsql STABLE AS $$
@@ -57,7 +78,7 @@ BEGIN
     RETURN format(
         'SELECT i.*, CASE WHEN i.amount = 0 THEN 0 ELSE crm.convert_currency(i.amount, i.currency, i.target, i.day) END AS converted
            FROM (SELECT p.id AS parent_id, coalesce(%1$s, s.company_currency) AS target, c.%2$I::numeric AS amount,
-                        coalesce(%3$s, s.company_currency) AS currency, coalesce(%4$s, (now() AT TIME ZONE ''UTC'')::date) AS day
+                        coalesce(%3$s, s.company_currency) AS currency, coalesce(%4$s, (now() AT TIME ZONE ''UTC'')::date) AS day, %10$s AS unready
                    FROM %5$s p CROSS JOIN crm.currency_settings s %6$s
                    LEFT JOIN %7$s c ON c.%8$I = p.id AND NOT c.is_deleted %9$s
                   WHERE $1 IS NULL OR p.id = ANY ($1)) i',
@@ -68,7 +89,22 @@ BEGIN
         p_object,
         CASE WHEN v_target.root IS NOT NULL THEN format('LEFT JOIN %s pr ON pr.id = %s', v_target.root, replace(v_target.root_id, '{c}', 'p')) END,
         r.child_rel, r.relationship_column,
-        CASE WHEN v_source.root IS NOT NULL THEN format('LEFT JOIN %s cr ON cr.id = %s', v_source.root, replace(v_source.root_id, '{c}', 'c')) END);
+        CASE WHEN v_source.root IS NOT NULL THEN format('LEFT JOIN %s cr ON cr.id = %s', v_source.root, replace(v_source.root_id, '{c}', 'c')) END,
+        CASE WHEN EXISTS (SELECT 1 FROM crm.currency_rollup WHERE object_rel = r.child_rel AND column_name = r.summarized_column)
+             THEN format('c.id IS NOT NULL AND c.%I IS NULL AND crm.total_unready(%L, %L, c.id)', r.summarized_column, r.child_rel, r.summarized_column)
+             ELSE 'false' END);
+END;
+$$;
+
+-- Почему пуст итог записи: складывать было что (true) или нечего. Спрашивать только о пустом.
+CREATE FUNCTION crm.total_unready(p_object regclass, p_column text, p_id text) RETURNS boolean
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_unready boolean;
+BEGIN
+    EXECUTE format('SELECT bool_or(i.unready OR i.amount IS NOT NULL) FROM (%s) i', crm.currency_rollup_items(p_object, p_column))
+       INTO v_unready USING ARRAY[p_id];
+    RETURN coalesce(v_unready, false);
 END;
 $$;
 
@@ -88,16 +124,26 @@ AS $$
 DECLARE
     r           crm.rollup;
     f           crm.field;
-    v_converted boolean := EXISTS (SELECT 1 FROM crm.currency_rollup WHERE object_rel = p_object AND column_name = p_column);
+    u           record;
+    v_ids       text[];
+    v_converted boolean;
     v_totals    text;
     -- Записи, которые прямо сейчас окончательно удаляются: их менять нельзя и незачем.
     v_purging   text[] := string_to_array(nullif(current_setting('crm.purging', true), ''), ',');
 BEGIN
+    -- Сначала блокировка родителей, затем подсчёт отдельной командой: она увидит дочерние записи, зафиксированные параллельной
+    -- транзакцией, пока мы ждали. Порядок по id исключает взаимные блокировки. И когда считают все: сохранение, начатое до смены
+    -- курса или признака «Money», записало бы итог по-прежнему поверх нового. Признак поэтому читаем тоже после неё.
+    EXECUTE format('SELECT 1 FROM %s WHERE ($1 IS NULL OR id = ANY ($1)) AND ($2 IS NULL OR id <> ALL ($2))
+                     ORDER BY id FOR NO KEY UPDATE', p_object)
+      USING p_ids, v_purging;
+
     SELECT * INTO STRICT r FROM crm.rollup WHERE object_rel = p_object AND column_name = p_column;
+    v_converted := EXISTS (SELECT 1 FROM crm.currency_rollup WHERE object_rel = p_object AND column_name = p_column);
     IF v_converted THEN
         SELECT * INTO STRICT f FROM crm.field WHERE object_rel = p_object AND column_name = p_column;
         v_totals := format(
-            'SELECT i.parent_id AS id, CASE WHEN bool_or(i.amount IS NOT NULL AND i.converted IS NULL) THEN NULL
+            'SELECT i.parent_id AS id, CASE WHEN bool_or(i.unready OR (i.amount IS NOT NULL AND i.converted IS NULL)) THEN NULL
                                             ELSE crm.fit_number(%s, %L, %L) END AS v FROM (%s) i GROUP BY 1',
             CASE r.function WHEN 'sum' THEN 'coalesce(sum(i.converted), 0)' ELSE format('%s(i.converted)', r.function) END,
             f.precision, f.scale, crm.currency_rollup_items(p_object, p_column));
@@ -111,20 +157,22 @@ BEGIN
             END, r.child_rel, r.relationship_column, p_object);
     END IF;
 
-    -- Сначала блокировка родителей, затем подсчёт отдельной командой: она увидит дочерние записи, зафиксированные параллельной
-    -- транзакцией, пока мы ждали. Порядок по id исключает взаимные блокировки. Все сразу — после смены курсов: иначе сохранение,
-    -- начатое до неё, записало бы итог по прежнему курсу поверх нового.
-    IF p_ids IS NOT NULL OR v_converted THEN
-        EXECUTE format('SELECT 1 FROM %s WHERE ($1 IS NULL OR id = ANY ($1)) AND ($2 IS NULL OR id <> ALL ($2))
-                         ORDER BY id FOR NO KEY UPDATE', p_object)
-          USING p_ids, v_purging;
-    END IF;
-
     EXECUTE format(
         'UPDATE %1$s p SET %2$I = s.v FROM (%3$s) s
           WHERE p.id = s.id AND p.%2$I IS DISTINCT FROM s.v AND ($2 IS NULL OR p.id <> ALL ($2))',
         p_object, p_column, v_totals)
       USING p_ids, v_purging;
+
+    -- Пустые min и max: было нечего складывать, стало нельзя посчитать — значение то же, и tg_rollup итога итогов не пересчитает.
+    IF v_converted AND r.function IN ('min', 'max') THEN
+        FOR u IN SELECT * FROM crm.ordered_currency_rollups() WHERE child_rel = p_object AND summarized_column = p_column LOOP
+            EXECUTE format('SELECT array_agg(DISTINCT c.%1$I::text) FROM %2$s c WHERE ($1 IS NULL OR c.id = ANY ($1)) AND c.%1$I IS NOT NULL AND NOT c.is_deleted',
+                           u.relationship_column, p_object) INTO v_ids USING p_ids;
+            IF v_ids IS NOT NULL THEN
+                PERFORM crm.recompute_rollup(u.object_rel, u.column_name, v_ids);
+            END IF;
+        END LOOP;
+    END IF;
 END;
 $$;
 
@@ -234,12 +282,80 @@ BEGIN
 END;
 $$;
 
+-- 0077 + своё сводное поле у строки: курс меняют и тогда, когда её счёт уже выставлен.
+CREATE OR REPLACE FUNCTION crm.tg_invoice_line() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_system  boolean := crm.is_system_update();
+    v_invoice crm.invoice;
+    v_totals  text[];
+BEGIN
+    -- Продукт, подписку или строку заказа удалили окончательно: ссылку очищает сама база.
+    IF TG_OP = 'UPDATE' AND pg_trigger_depth() > 1
+       AND to_jsonb(NEW) - ARRAY['product_id', 'subscription_id', 'order_line_id', 'system_modstamp']
+           = to_jsonb(OLD) - ARRAY['product_id', 'subscription_id', 'order_line_id', 'system_modstamp'] THEN
+        RETURN NEW;
+    END IF;
+    -- Пересчитан только итог своего сводного поля: содержание выставленного счёта прежнее.
+    IF TG_OP = 'UPDATE' AND v_system THEN
+        SELECT array_agg(column_name) || 'system_modstamp'::text INTO v_totals FROM crm.rollup WHERE object_rel = TG_RELID;
+        IF to_jsonb(NEW) - v_totals = to_jsonb(OLD) - v_totals THEN
+            RETURN NEW;
+        END IF;
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.invoice_id <> OLD.invoice_id THEN
+        RAISE EXCEPTION 'a line cannot be moved to another invoice' USING COLUMN = 'invoice_id', HINT = 'validation_failed';
+    END IF;
+    -- Выставляют счёт и правят его строки по очереди.
+    SELECT * INTO v_invoice FROM crm.invoice WHERE id = NEW.invoice_id FOR NO KEY UPDATE;
+    -- Вместе со своим черновиком строка уходит и возвращается.
+    IF v_invoice.status <> 'Draft' THEN
+        RAISE EXCEPTION 'this invoice is issued and cannot change: credit it instead' USING HINT = 'invoice_issued';
+    END IF;
+    IF NOT v_system THEN
+        IF TG_OP = 'INSERT' THEN
+            NEW.is_generated := false;
+            NEW.subscription_id := NULL;
+            NEW.order_line_id := NULL;
+            NEW.is_usage := false;
+        ELSIF OLD.is_generated THEN
+            IF NEW.is_deleted <> OLD.is_deleted AND NOT v_invoice.is_deleted
+               AND NOT EXISTS (SELECT 1 FROM crm.cascade_delete WHERE record_id = NEW.id AND master_id = NEW.invoice_id) THEN
+                RAISE EXCEPTION 'CRM prepared this line from what the account has bought: it cannot be deleted' USING HINT = 'validation_failed';
+            ELSIF ROW(NEW.product_id, NEW.quantity, NEW.unit_price, NEW.amount, NEW.period_start, NEW.period_end)
+                  IS DISTINCT FROM ROW(OLD.product_id, OLD.quantity, OLD.unit_price, OLD.amount, OLD.period_start, OLD.period_end) THEN
+                RAISE EXCEPTION 'CRM prepared this line from what the account has bought: add a line of your own to correct the sum'
+                    USING HINT = 'validation_failed';
+            END IF;
+        END IF;
+    END IF;
+    IF NOT NEW.is_generated THEN
+        IF NEW.quantity IS NOT NULL AND NEW.unit_price IS NOT NULL THEN
+            NEW.amount := round(NEW.quantity * NEW.unit_price, 2);
+        ELSIF NEW.amount IS NULL THEN
+            RAISE EXCEPTION 'enter the amount, or the quantity and the price' USING COLUMN = 'amount', HINT = 'validation_failed';
+        END IF;
+        IF NEW.period_end < NEW.period_start THEN
+            RAISE EXCEPTION 'the line ends before it starts' USING COLUMN = 'period_end', HINT = 'validation_failed';
+        END IF;
+    END IF;
+    NEW.description := coalesce(nullif(btrim(NEW.description), ''), (SELECT left(name, 255) FROM crm.product WHERE id = NEW.product_id));
+    IF NEW.description IS NULL THEN
+        RAISE EXCEPTION 'say what this line is for' USING COLUMN = 'description', HINT = 'validation_failed';
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        NEW.sort_order := coalesce(NEW.sort_order, (SELECT max(sort_order) FROM crm.invoice_line WHERE invoice_id = NEW.invoice_id AND NOT is_deleted) + 1, 1);
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
 CREATE FUNCTION crm.recompute_currency_rollups() RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE
     r record;
 BEGIN
-    FOR r IN SELECT object_rel, column_name FROM crm.currency_rollup ORDER BY object_rel::text, column_name LOOP
+    FOR r IN SELECT object_rel, column_name FROM crm.ordered_currency_rollups() LOOP
         PERFORM crm.recompute_rollup(r.object_rel, r.column_name);
     END LOOP;
 END;
@@ -267,7 +383,7 @@ BEGIN
     IF v_changed IS NULL THEN
         RETURN NULL;
     END IF;
-    FOR r IN SELECT * FROM crm.currency_rollup ORDER BY object_rel::text, column_name LOOP
+    FOR r IN SELECT * FROM crm.ordered_currency_rollups() LOOP
         -- Слагаемые: у самой записи или у её частей.
         SELECT CASE WHEN r.child_rel = TG_RELID THEN 'c.id' ELSE replace(m.root_id, '{c}', 'c') END INTO v_root
           FROM crm.money_source(r.child_rel) m WHERE r.child_rel = TG_RELID OR m.root = TG_RELID;
@@ -305,12 +421,16 @@ BEGIN
     END LOOP;
 END $$;
 
--- Курсы и валюта компании: один раз в конце транзакции, сколько бы строк в ней ни поменяли.
+-- Курсы и валюта компании: один раз в конце транзакции, сколько бы строк в ней ни поменяли. (После SET CONSTRAINTS … IMMEDIATE второй
+-- раз не посчитает; в CRM его нет.)
 CREATE FUNCTION crm.tg_rates_changed() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     IF coalesce(current_setting('crm.rates_recomputed', true), '') <> pg_current_xact_id()::text THEN
         PERFORM set_config('crm.rates_recomputed', pg_current_xact_id()::text, true);
+        -- Запись, которую тем временем создаёт другая транзакция, отсюда не видна, а та не видит курса: ближайший проход сервера
+        -- (currencies::tick) пересчитает ещё раз.
+        UPDATE crm.currency_settings SET rollups_on = NULL WHERE rollups_on IS NOT NULL;
         PERFORM crm.recompute_currency_rollups();
     END IF;
     RETURN NULL;
@@ -327,15 +447,17 @@ LANGUAGE plpgsql AS $$
 DECLARE
     r record;
 BEGIN
+    -- Итога, который не посчитать, нет: ноль на его месте был бы неправдой. Сначала у всех: итог итогов опустеет вместе со своими.
+    FOR r IN SELECT object_rel, column_name FROM crm.currency_rollup
+              WHERE (object_rel, column_name) = (NEW.object_rel, NEW.column_name) OR (child_rel, summarized_column) = (NEW.object_rel, NEW.column_name)
+    LOOP
+        EXECUTE format('ALTER TABLE %s ALTER COLUMN %I DROP NOT NULL', r.object_rel, r.column_name);
+    END LOOP;
     FOR r IN SELECT x.object_rel, x.column_name FROM crm.rollup x JOIN crm.field f USING (object_rel, column_name)
               WHERE f.is_custom AND ((x.object_rel, x.column_name) = (NEW.object_rel, NEW.column_name)
                                      OR (x.child_rel, x.summarized_column) = (NEW.object_rel, NEW.column_name))
-              ORDER BY x.object_rel::text, x.column_name
+              ORDER BY (x.object_rel, x.column_name) <> (NEW.object_rel, NEW.column_name), x.object_rel::text, x.column_name
     LOOP
-        IF EXISTS (SELECT 1 FROM crm.currency_rollup WHERE (object_rel, column_name) = (r.object_rel, r.column_name)) THEN
-            -- Итога, который не посчитать, нет: ноль на его месте был бы неправдой.
-            EXECUTE format('ALTER TABLE %s ALTER COLUMN %I DROP NOT NULL', r.object_rel, r.column_name);
-        END IF;
         PERFORM crm.recompute_rollup(r.object_rel, r.column_name);
     END LOOP;
     RETURN NULL;
@@ -346,7 +468,7 @@ CREATE TRIGGER rollup_money AFTER UPDATE ON crm.field
 
 -- ---------------------------------------------------------------------------
 -- Что сказать об итогах записи: {поле: {"currency", "reason", "missing"}}. reason — почему пусто: "rates" — нет курсов (каких и с
--- какого дня — missing), "too_large" — число не помещается; null — итог посчитан или складывать нечего.
+-- какого дня — missing), "totals" — не посчитан итог, который складывают, "too_large" — число не помещается; null — итог посчитан или складывать нечего.
 -- ---------------------------------------------------------------------------
 
 CREATE FUNCTION crm.record_totals(p_object regclass, p_id text) RETURNS jsonb
@@ -366,6 +488,7 @@ BEGIN
              SELECT jsonb_build_object(
                  ''currency'', (SELECT target FROM i LIMIT 1),
                  ''reason'', CASE WHEN EXISTS (SELECT 1 FROM gaps) THEN ''rates''
+                                  WHEN EXISTS (SELECT 1 FROM i WHERE unready) THEN ''totals''
                                   WHEN p.%2$I IS NULL AND EXISTS (SELECT 1 FROM i WHERE amount IS NOT NULL) THEN ''too_large'' END,
                  ''missing'', (SELECT coalesce(jsonb_agg(to_jsonb(gaps) ORDER BY date, currency), ''[]'') FROM gaps))
                FROM %3$s p WHERE p.id = $1[1]',

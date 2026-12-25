@@ -88,11 +88,14 @@ pub(crate) async fn shown(conn: &mut PgConnection, user: &CurrentUser, asked: Op
 
 /// Сводные суммы записи, чьи слагаемые приводят к одной валюте: `{поле: {"currency", "reason", "missing": [{"currency", "date",
 /// "records"}]}}` — в какой она валюте и почему пуста (`crm.record_totals`). `None` — у объекта таких полей нет. Кому дочерние записи
-/// закрыты, тому недостающих курсов не называют.
+/// закрыты — хоть одна или поле, из которого взяты валюта и день, — тому недостающих курсов не называют.
 pub(crate) async fn totals(conn: &mut PgConnection, access: &Access, obj: &ObjectMeta, id: &str) -> Result<Option<Value>, ApiError> {
-    let sources: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT r.column_name, c.relname::text, r.relationship_column, r.summarized_column
-           FROM crm.currency_rollup r JOIN pg_class c ON c.oid = r.child_rel WHERE r.object_rel = $1::regclass",
+    let sources: Vec<(String, String, Vec<String>, String, Vec<String>)> = sqlx::query_as(
+        r"SELECT r.column_name, c.relname::text, ARRAY[r.relationship_column, r.summarized_column] || crm.money_columns(m.day, 'c'),
+                 coalesce(p.relname, c.relname)::text, crm.money_columns(m.currency, 'r') || crm.money_columns(m.day, 'r')
+            FROM crm.currency_rollup r JOIN pg_class c ON c.oid = r.child_rel
+            LEFT JOIN LATERAL crm.money_source(r.child_rel) m ON true LEFT JOIN pg_class p ON p.oid = m.root
+           WHERE r.object_rel = $1::regclass",
     )
     .bind(obj.table())
     .fetch_all(&mut *conn)
@@ -102,10 +105,11 @@ pub(crate) async fn totals(conn: &mut PgConnection, access: &Access, obj: &Objec
     }
     let mut totals: Value =
         sqlx::query_scalar("SELECT crm.record_totals($1::regclass, $2)").bind(obj.table()).bind(id).fetch_one(conn).await?;
-    for (field, child, relationship, summarized) in sources {
+    let open = |object: &str, fields: &[String]| access.can(object, Action::Read) && !fields.iter().any(|f| access.field_hidden(object, f));
+    for (field, child, columns, root, root_columns) in sources {
         if access.field_hidden(&obj.name, &field) {
             totals.as_object_mut().map(|t| t.remove(&field));
-        } else if !access.can(&child, Action::Read) || access.field_hidden(&child, &relationship) || access.field_hidden(&child, &summarized) {
+        } else if access.condition(&child, Action::Read) != "true" || !open(&child, &columns) || !open(&root, &root_columns) {
             totals[&field]["missing"] = json!([]);
         }
     }

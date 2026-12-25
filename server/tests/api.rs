@@ -25187,7 +25187,9 @@ async fn rollups_convert_currencies(db: PgPool) {
     edit("opportunity", &usd, json!({ "close_date": "2026-01-12" })).await;
     let record = read().await;
     assert_eq!((&record["total"], &record["_totals"]["total"]), (&json!(10000000047000.0), &json!({ "currency": "UAH", "reason": null, "missing": [] })));
-    rates("set", json!([{ "currency": "USD", "date": "2025-01-01", "rate": "100000000000000" }])).await;
+    let lines = u.ok("root", "GET", "records/opportunity_product", None).await;
+    let line = lines["records"].as_array().unwrap().iter().find(|l| l["opportunity_id"] == usd.as_str()).unwrap()["id"].as_str().unwrap().to_string();
+    edit("opportunity_product", &line, json!({ "quantity": "2000000" })).await;
     let record = read().await;
     assert_eq!((&record["total"], &record["_totals"]["total"]["reason"]), (&Value::Null, &json!("too_large")));
 
@@ -25198,7 +25200,19 @@ async fn rollups_convert_currencies(db: PgPool) {
     u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(rights)).await;
     u.share("account", "read_write").await;
     let seen = u.ok("dana", "GET", &format!("records/account/{account}"), None).await;
-    assert_eq!(seen["_totals"], json!({ "total": { "currency": "UAH", "reason": "rates", "missing": [] } }), "{seen}");
+    let closed = json!({ "total": { "currency": "UAH", "reason": "rates", "missing": [] } });
+    assert_eq!(seen["_totals"], closed, "{seen}");
+    // Сделки видны, но не все; видны все, но валюта закрыта; открыто всё.
+    let gaps = async |rights: Value| {
+        u.ok("root", "PUT", &format!("roles/{role}/permissions"), Some(rights)).await;
+        u.ok("dana", "GET", &format!("records/account/{account}"), None).await["_totals"].clone()
+    };
+    let open = |field: &str| json!({ "opportunity": { "amount": "read", "account_id": "read", "currency": field } });
+    u.share("opportunity", "private").await;
+    assert_eq!(gaps(json!({ "permissions": { "opportunity": { "read": true } }, "fields": open("read") })).await, closed);
+    u.share("opportunity", "read").await;
+    assert_eq!(gaps(json!({ "fields": open("read") })).await["total"]["missing"][0]["currency"], "EUR");
+    assert_eq!(gaps(json!({ "fields": open("none") })).await, closed);
 }
 
 /// Итог записи со своей валютой — в ней; сумма без даты — по сегодняшнему курсу, и раз в сутки он пересматривается.
@@ -25245,8 +25259,84 @@ async fn a_rollup_is_in_the_currency_of_its_record(db: PgPool) {
     mycrm_server::currencies::tick(&db).await.unwrap();
     assert_eq!(spent(&eur).await.0, 100.0);
     // Второй раз за день не считается.
-    sqlx::raw_sql("UPDATE crm.opportunity SET expense_amount = 1 WHERE currency = 'UAH'").execute(&db).await.ok();
-    let before = spent(&eur).await.0;
+    db_as_system(&db, "UPDATE crm.opportunity SET expense_amount = 1 WHERE currency = 'UAH'").await;
     mycrm_server::currencies::tick(&db).await.unwrap();
-    assert_eq!(spent(&eur).await.0, before);
+    assert_eq!(spent(&eur).await.0, 1.0);
+    // После смены любого курса — ещё раз: запись, созданная тем временем, его не увидела.
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": [{ "currency": "EUR", "date": "2020-01-01", "rate": "2" }] }))).await;
+    db_as_system(&db, "UPDATE crm.opportunity SET expense_amount = 1 WHERE currency = 'UAH'").await;
+    mycrm_server::currencies::tick(&db).await.unwrap();
+    assert_eq!(spent(&eur).await.0, 100.0);
+}
+
+/// Запрос от имени системы, как правит сводные поля сама база.
+async fn db_as_system(db: &PgPool, sql: &'static str) {
+    let mut tx = db.begin().await.unwrap();
+    sqlx::raw_sql("SELECT set_config('crm.user_id', crm.system_user_id(), true), set_config('crm.system_update', 'on', true)").execute(&mut *tx).await.unwrap();
+    assert!(sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap().rows_affected() > 0, "{sql}");
+    tx.commit().await.unwrap();
+}
+
+/// Итог итогов пуст, если не посчитан хоть один из них, — и у min с max, где пусто бывает и без причины.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_total_of_totals_is_not_partial(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (first, [_, uah, eur], ..) = deals_in_three_currencies(&u).await;
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "group_id", "type": "lookup", "label": "Group", "references": "account" }))).await;
+    let group = u.create("root", "account", json!({ "name": "Group" })).await;
+    let second = u.create("root", "account", json!({ "name": "Second", "group_id": group })).await;
+    u.ok("root", "PATCH", &format!("records/account/{first}"), Some(json!({ "group_id": group }))).await;
+    // Имена — против порядка пересчёта: итог итогов по алфавиту раньше.
+    for (function, low, high) in [("sum", "z_sum", "a_sum"), ("max", "z_max", "a_max")] {
+        u.ok("root", "POST", "objects/account/fields", Some(deals_rollup(low, function))).await;
+        let body = json!({ "name": high, "type": "rollup", "label": high, "rollup": { "object": "account", "relationship": "group_id", "function": function, "field": low } });
+        u.ok("root", "POST", "objects/account/fields", Some(body)).await;
+    }
+    let read = async || {
+        let r = u.ok("root", "GET", &format!("records/account/{group}"), None).await;
+        [r["a_sum"].clone(), r["a_max"].clone(), r["_totals"]["a_sum"]["reason"].clone(), r["_totals"]["a_max"]["reason"].clone()]
+    };
+    let deal = async |id: &str, body: Value| u.ok("root", "PATCH", &format!("records/opportunity/{id}"), Some(body)).await;
+    assert_eq!(read().await, [json!(2250.0), json!(1050.0), Value::Null, Value::Null]);
+    // Второму клиенту складывать нечего; потом есть, но не посчитать.
+    deal(&uah, json!({ "account_id": second })).await;
+    assert_eq!(read().await, [json!(2250.0), json!(1050.0), Value::Null, Value::Null]);
+    u.ok("root", "DELETE", &format!("records/opportunity/{uah}"), None).await;
+    assert_eq!(read().await, [json!(1200.0), json!(1000.0), Value::Null, Value::Null]);
+    deal(&eur, json!({ "close_date": "2025-12-30", "account_id": second })).await;
+    let unready = [Value::Null, Value::Null, json!("totals"), json!("totals")];
+    assert_eq!(read().await, unready);
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": [{ "currency": "EUR", "date": "2025-12-01", "rate": "20" }] }))).await;
+    assert_eq!(read().await, [json!(3000.0), json!(2000.0), Value::Null, Value::Null]);
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "delete", "rates": [{ "currency": "EUR", "date": "2025-12-01" }] }))).await;
+    assert_eq!(read().await, unready);
+}
+
+/// Своя сводная сумма на строке выставленного счёта не мешает менять курсы; сам счёт прежний.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn rates_change_under_an_issued_invoice(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let account = u.create("root", "account", json!({ "name": "Buyer" })).await;
+    let invoice = u.create("root", "invoice", json!({ "account_id": account, "currency": "EUR" })).await;
+    let line = u.create("root", "invoice_line", json!({ "invoice_id": invoice, "description": "Work", "amount": "100" })).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "expense", "label": "Expense" }))).await;
+    for body in [
+        json!({ "name": "line_id", "type": "lookup", "label": "Line", "references": "invoice_line" }),
+        json!({ "name": "amount", "type": "decimal", "label": "Amount", "precision": 10, "scale": 2, "money": true }),
+    ] {
+        u.ok("root", "POST", "objects/expense/fields", Some(body)).await;
+    }
+    let spent = json!({ "name": "spent", "type": "rollup", "label": "Spent", "rollup": { "object": "expense", "function": "sum", "field": "amount" } });
+    u.ok("root", "POST", "objects/invoice_line/fields", Some(spent)).await;
+    let rate = async |date: &str, rate: &str| u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": [{ "currency": "EUR", "date": date, "rate": rate }] }))).await;
+    rate("2026-01-01", "2").await;
+    u.create("root", "expense", json!({ "name": "Taxi", "line_id": line, "amount": "10" })).await;
+    issue(&u, &invoice).await;
+    let read = async || u.ok("root", "GET", &format!("records/invoice_line/{line}"), None).await;
+    let before = read().await;
+    assert_eq!(before["spent"], 5.0);
+    rate("2026-01-02", "4").await;
+    let after = read().await;
+    assert_eq!((&after["spent"], &after["amount"], &after["last_modified_date"]), (&json!(2.5), &before["amount"], &before["last_modified_date"]));
+    u.refused("root", "PATCH", &format!("records/invoice_line/{line}"), Some(json!({ "amount": "1" })), "invoice_issued").await;
 }
