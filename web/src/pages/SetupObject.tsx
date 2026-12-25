@@ -292,6 +292,13 @@ function ruleColumns(describe: ObjectDescribe): SetupColumn<ValidationRule>[] {
       hideable: false,
       renderCell: ({ row }) => <Link to={`/setup/${describe.name}/rules/${row.id}`}>{row.label}</Link>,
     },
+    {
+      field: 'description',
+      headerName: 'Description',
+      flex: 2,
+      minWidth: 260,
+      renderCell: ({ row }) => (row.description === '' ? <span className="hint">Not described yet</span> : <span title={row.description}>{row.description}</span>),
+    },
     { field: 'message', headerName: 'Error message', flex: 1, minWidth: 200 },
     {
       field: 'error_field',

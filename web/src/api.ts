@@ -805,7 +805,9 @@ export type FilterOp =
   | 'existing'
   | 'deleted'
   | 'restored'
-  | 'needs_approval';
+  | 'needs_approval'
+  | 'invoiced'
+  | 'pack_used';
 
 export interface FilterCondition {
   /** Поле объекта или, через точку, записи, на которую он ссылается: `account_id.industry`. */
@@ -1568,6 +1570,8 @@ export interface Trigger extends TriggerInput {
 export interface ValidationRuleInput {
   label: string;
   active: boolean;
+  /** Зачем правило нужно — для того, кто его не писал. */
+  description: string;
   /** Условие ошибки в формате фильтра; `field: '$record'` — сама запись (`new`, `existing`). */
   condition: ListFilter;
   message: string;

@@ -63,6 +63,8 @@ group('conditions of a validation rule', () => {
     const asked = (describe: ObjectDescribe) => ruleOperatorsOf(describe)(record).map((o) => o.op);
     expect(asked(opportunity)).not.toContain('needs_approval');
     expect(asked({ ...opportunity, approvals: true })).toContain('needs_approval');
+    expect(asked(opportunity)).not.toContain('invoiced');
+    expect(asked({ ...opportunity, name: 'sales_order' })).toEqual(expect.arrayContaining(['deleted', 'invoiced', 'pack_used']));
     const item = withOperator(withField({ id: 1, field: '', operator: '' }, record, ruleOperatorsOf({ ...opportunity, approvals: true })), record, 'needs_approval', ruleOperatorsOf({ ...opportunity, approvals: true }));
     expect(toCondition(item)).toEqual({ field: RECORD_FIELD, op: 'needs_approval' });
   });
@@ -109,6 +111,7 @@ group('a validation rule', () => {
     const draft = { ...saved, label: ' Big deals ', condition: { conditions: [{ field: 'amount', op: 'gt', value: 10 }] } };
     expect(isRuleChanged(draft as never, saved as never)).toBe(false);
     expect(isRuleChanged({ ...draft, error_field: 'amount' } as never, saved as never)).toBe(true);
+    expect(isRuleChanged({ ...draft, description: 'Why' } as never, saved as never)).toBe(true);
     expect(isRuleChanged(newRule(), null)).toBe(false);
     // Порядок условий и выражение по их номерам — тоже правка.
     const two = [{ field: 'a', op: 'empty' }, { field: 'b', op: 'empty' }];

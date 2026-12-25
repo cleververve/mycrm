@@ -45,15 +45,20 @@ const RECORD_OPERATORS: FilterOperator[] = [
 
 const NEEDS_APPROVAL: FilterOperator = { op: 'needs_approval', label: 'needs approval', input: 'none' };
 
+const ORDER_BILLING: FilterOperator[] = [
+  { op: 'invoiced', label: 'has invoiced one-time items', input: 'none' },
+  { op: 'pack_used', label: 'has a used prepaid pack', input: 'none' },
+];
+
 const CHANGE_OPERATORS: FilterOperator[] = [
   { op: 'changed', label: 'changed', input: 'none' },
   { op: 'unchanged', label: 'did not change', input: 'none' },
 ];
 
-/** Операции условия правила; `approvals` — записи объекта согласуют (docs/approvals.md). */
+/** Операции условия правила; `approvals` — записи объекта согласуют (docs/approvals.md); о счетах спрашивают только у заказа. */
 export function ruleOperatorsOf(describe: ObjectDescribe): (field: FieldMeta) => FilterOperator[] {
-  if (!describe.approvals) return ruleOperators;
-  return (field) => (field.name === RECORD_FIELD ? [...RECORD_OPERATORS, NEEDS_APPROVAL] : ruleOperators(field));
+  const record = [...RECORD_OPERATORS, ...(describe.approvals ? [NEEDS_APPROVAL] : []), ...(describe.name === 'sales_order' ? ORDER_BILLING : [])];
+  return (field) => (field.name === RECORD_FIELD ? record : ruleOperators(field));
 }
 
 /** Операции условия правила: как в фильтре, а у полей самой записи — ещё и «изменилось». */
@@ -82,7 +87,7 @@ export function ruleLocation(rule: Pick<ValidationRuleInput, 'error_field'>, des
 }
 
 export function newRule(): ValidationRuleInput {
-  return { label: '', active: true, condition: { conditions: [] }, message: '', error_field: null };
+  return { label: '', active: true, description: '', condition: { conditions: [] }, message: '', error_field: null };
 }
 
 /** Отличается ли черновик от сохранённого правила (или от пустого нового). */
@@ -91,6 +96,7 @@ export function isRuleChanged(draft: ValidationRuleInput, saved: ValidationRuleI
   return (
     draft.label.trim() !== from.label ||
     draft.active !== from.active ||
+    draft.description.trim() !== from.description ||
     draft.message.trim() !== from.message ||
     draft.error_field !== from.error_field ||
     // Порядок ключей в JSON из базы другой, чем у нас.

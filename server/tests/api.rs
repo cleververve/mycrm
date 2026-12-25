@@ -6271,7 +6271,7 @@ async fn created_kinds(u: &Users, results: &[Value]) -> Vec<Value> {
 // ---------------------------------------------------------------------------
 
 async fn add_rule(u: &Users, object: &str, label: &str, conditions: Value, message: &str, field: Option<&str>) -> String {
-    let body = json!({ "label": label, "condition": { "conditions": conditions }, "message": message,
+    let body = json!({ "label": label, "description": "Why", "condition": { "conditions": conditions }, "message": message,
                        "error_field": field });
     let created = u.ok("root", "POST", &format!("objects/{object}/rules"), Some(body)).await;
     created["id"].as_str().unwrap().to_string()
@@ -6298,7 +6298,7 @@ async fn a_rule_can_forbid_deletion(db: PgPool) {
     let ids = accounts(&u, &["Free", "Kept", "Gone"]).await;
     let contact = u.create("root", "contact", json!({ "last_name": "Doe", "account_id": ids[1] })).await;
     add_rule(&u, "account", "No Kept", json!([{ "field": "name", "op": "eq", "value": "Free" }]), "saving only", None).await;
-    let rule = json!({ "label": "Keep", "message": "Kept stays", "error_field": "name",
+    let rule = json!({ "label": "Keep", "description": "Why", "message": "Kept stays", "error_field": "name",
         "condition": { "expression": "1 AND (2 OR 3 OR 4)", "conditions": [
             { "field": "name", "op": "eq", "value": "Kept" },
             { "field": "$record", "op": "new" },
@@ -6332,7 +6332,7 @@ async fn validation_rules_are_managed_by_administrators(db: PgPool) {
     let rules = "objects/gizmo/rules";
     u.refused("dana", "GET", rules, None, "forbidden").await;
     let body = |label: &str, conditions: Value, message: &str, field: Value| {
-        json!({ "label": label, "condition": { "conditions": conditions }, "message": message, "error_field": field })
+        json!({ "label": label, "description": "Why", "condition": { "conditions": conditions }, "message": message, "error_field": field })
     };
     let qty = json!([{ "field": "qty", "op": "gt", "value": 10 }]);
     u.refused("dana", "POST", rules, Some(body("Qty", qty.clone(), "Too many", Value::Null)), "forbidden").await;
@@ -6378,6 +6378,13 @@ async fn validation_rules_are_managed_by_administrators(db: PgPool) {
     let created = u.ok("root", "POST", rules, Some(body(" Qty limit ", qty.clone(), " Too many ", json!("qty")))).await;
     assert_eq!(created["label"], "Qty limit");
     assert_eq!(created["message"], "Too many");
+    // Зачем правило, пишет его автор: без описания нового не создать и описания не стереть.
+    assert_eq!(created["description"], "Why");
+    for empty in [Value::Null, json!("  "), json!("x".repeat(1001))] {
+        let mut untold = body("Untold", qty.clone(), "m", Value::Null);
+        untold["description"] = empty;
+        assert_eq!(u.refused("root", "POST", rules, Some(untold), "validation_failed").await, "description");
+    }
     assert_eq!(created["active"], true);
     assert_eq!(created["error_field"], "qty");
     assert_eq!(created["last_modified_by"], "root");
@@ -6388,7 +6395,11 @@ async fn validation_rules_are_managed_by_administrators(db: PgPool) {
 
     let mut replaced = body("Big quantity", qty.clone(), "At most 10", Value::Null);
     replaced["active"] = json!(false);
+    replaced["description"] = json!("");
+    assert_eq!(u.refused("root", "PUT", &format!("{rules}/{id}"), Some(replaced.clone()), "validation_failed").await, "description");
+    replaced.as_object_mut().unwrap().remove("description");
     let updated = u.ok("root", "PUT", &format!("{rules}/{id}"), Some(replaced.clone())).await;
+    assert_eq!(updated["description"], "Why");
     assert_eq!((updated["label"].as_str(), updated["active"].as_bool()), (Some("Big quantity"), Some(false)));
     assert_eq!(updated["error_field"], Value::Null);
     let listed = u.ok("root", "GET", rules, None).await;
@@ -6568,7 +6579,7 @@ async fn validation_rules_combine_conditions_by_number(db: PgPool) {
     let conditions = json!([{ "field": "name", "op": "eq", "value": "Bad" },
                             { "field": "qty", "op": "gt", "value": 10 },
                             { "field": "price", "op": "gt", "value": 5 }]);
-    let body = |condition: Value| Some(json!({ "label": "R", "message": "No", "condition": condition }));
+    let body = |condition: Value| Some(json!({ "label": "R", "description": "Why", "message": "No", "condition": condition }));
     let condition = json!({ "conditions": conditions, "expression": "1 AND (2 OR 3)" });
     let created = u.ok("root", "POST", rules, body(condition.clone())).await;
     assert_eq!(created["condition"], condition);
@@ -6670,7 +6681,7 @@ async fn validation_rules_see_what_changed(db: PgPool) {
     let big = json!({ "name": "big", "type": "decimal", "label": "Big", "precision": 18, "scale": 2 });
     u.ok("root", "POST", "objects/gizmo/fields", Some(big)).await;
     let changed = |field: &str| json!({ "field": field, "op": "changed" });
-    let body = json!({ "label": "Frozen", "message": "Frozen", "condition": { "logic": "or", "conditions": [
+    let body = json!({ "label": "Frozen", "description": "Why", "message": "Frozen", "condition": { "logic": "or", "conditions": [
         changed("made"), changed("seen"), changed("tags"), changed("big"), changed("price"), changed("account_id"),
     ] } });
     u.ok("root", "POST", "objects/gizmo/rules", Some(body)).await;
@@ -6754,10 +6765,13 @@ async fn fields_used_by_validation_rules_are_kept(db: PgPool) {
     assert_eq!(status, StatusCode::NO_CONTENT);
     u.ok("root", "DELETE", "objects/account/fields/tier", None).await;
     u.ok("root", "DELETE", "objects/gizmo/fields/account_id", None).await;
+    // У готовых правил описание есть.
+    let untold: Vec<String> = sqlx::query_scalar("SELECT label FROM crm.validation_rule WHERE description = ''").fetch_all(&db).await.unwrap();
+    assert_eq!(untold, Vec::<String>::new());
     // Объект уходит вместе со своими правилами.
     let (status, _) = u.call("root", "DELETE", "objects/gizmo", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.validation_rule WHERE object_rel NOT IN ('crm.quote'::regclass, 'crm.quote_line'::regclass, 'crm.quote_group'::regclass)")
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.validation_rule WHERE object_rel NOT IN ('crm.quote'::regclass, 'crm.quote_line'::regclass, 'crm.quote_group'::regclass, 'crm.sales_order'::regclass)")
         .fetch_one(&db)
         .await
         .unwrap();
@@ -18099,7 +18113,7 @@ async fn a_refused_line_leaves_no_trace_in_prices(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
     let s = shop(&u).await;
     add_price_rule(&u, "Volume", json!({ "value": { "kind": "table", "scope": "matching" }, "rows": [{ "from": 10, "value": 50 }] })).await;
-    let limit = json!({ "label": "Limit", "message": "too many", "condition": { "conditions": [{ "field": "quantity", "op": "gt", "value": 50 }] } });
+    let limit = json!({ "label": "Limit", "description": "Why", "message": "too many", "condition": { "conditions": [{ "field": "quantity", "op": "gt", "value": 50 }] } });
     u.ok("root", "POST", "objects/quote_line/rules", Some(limit)).await;
     let quote = new_quote(&u, &s.deal, true).await;
     let mut ids = Vec::new();
@@ -23696,7 +23710,32 @@ async fn what_is_invoiced_is_not_lost_with_its_source(db: PgPool) {
     u.ok("root", "POST", &format!("{order}/undelete"), None).await;
     issue(&u, &invoice).await;
     let text = refusal(&u, "root", "DELETE", &order, None, "validation_failed").await;
-    assert!(text.contains("is already invoiced: credit that invoice first"), "{text}");
+    assert!(text.contains("are already invoiced. Credit that invoice first"), "{text}");
+    // Это правило проверки: администратор добавляет в него исключение или выключает его.
+    let rules = u.ok("root", "GET", "objects/sales_order/rules", None).await;
+    let rule = rules["rules"].as_array().unwrap().iter().find(|r| r["label"] == "An order with invoiced one-time items cannot be deleted").unwrap();
+    let path = format!("objects/sales_order/rules/{}", rule["id"].as_str().unwrap());
+    let body = |active: bool, extra: &[Value]| {
+        let mut conditions = rule["condition"]["conditions"].as_array().unwrap().clone();
+        conditions.extend_from_slice(extra);
+        json!({ "label": rule["label"], "message": rule["message"], "active": active, "condition": { "conditions": conditions } })
+    };
+    let test_only = [json!({ "field": "description", "op": "ne", "value": "Test" })];
+    u.ok("root", "PUT", &path, Some(body(true, &test_only))).await;
+    refusal(&u, "root", "DELETE", &order, None, "validation_failed").await;
+    u.ok("root", "PATCH", &order, Some(json!({ "description": "Test" }))).await;
+    for exception in [body(true, &test_only), body(false, &[])] {
+        u.ok("root", "PUT", &path, Some(exception)).await;
+        u.ok("root", "DELETE", &order, None).await;
+        bill(&db).await;
+        // Возврата CRM не готовит.
+        assert_eq!(u.ok("root", "GET", "records/invoice", None).await["records"].as_array().unwrap().len(), 1);
+        u.ok("root", "POST", &format!("{order}/undelete"), None).await;
+    }
+    u.ok("root", "PUT", &path, Some(body(true, &[]))).await;
+    refusal(&u, "root", "DELETE", &order, None, "validation_failed").await;
+    let elsewhere = json!({ "label": "Odd", "description": "Why", "message": "Odd", "condition": { "conditions": [{ "field": "$record", "op": "invoiced" }] } });
+    u.refused("root", "POST", "objects/account/rules", Some(elsewhere), "invalid_filter").await;
     // Вернули всё — выставленного больше нет.
     u.ok("root", "POST", &format!("invoices/{invoice}/credit"), Some(json!({ "again": true }))).await;
     u.ok("root", "DELETE", &order, None).await;

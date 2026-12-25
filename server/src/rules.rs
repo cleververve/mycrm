@@ -6,6 +6,7 @@
 //! запись получает ошибку, её запись откатывается, остальные пишутся заново. Поля
 //! связанных записей правило видит независимо от прав пользователя.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -44,6 +45,10 @@ impl Rule {
     }
 }
 
+/// Объект, о записях которого правило может спросить, что по ним выставлено, и сами эти условия.
+const ORDER: &str = "sales_order";
+const ORDER_BILLING: [&str; 2] = ["invoiced", "pack_used"];
+
 /// Сохранённая запись, которую проверяют правила: её Id и значения до правки —
 /// JSON строки из базы как есть (`None` — запись только что создана). Через
 /// `serde_json::Value` их не пропустить: длинное десятичное число стало бы `f64`
@@ -60,7 +65,7 @@ fn saving(moment: Moment) -> Saving {
     Saving {
         old: "o".to_string(),
         is_new: "(jsonb_typeof(x.item -> 'old') = 'null')".to_string(),
-        needs_approval: "(x.item ->> 'needs_approval')::boolean".to_string(),
+        facts: "x.item".to_string(),
         moment,
     }
 }
@@ -131,11 +136,23 @@ async fn fired(
     if rules.is_empty() || saved.is_empty() {
         return Ok(found);
     }
-    let needing = if rules.iter().any(|rule| rule.condition.asks_approval()) {
+    let needing = if rules.iter().any(|rule| rule.condition.asks(&["needs_approval"])) {
         let ids: Vec<&str> = saved.iter().filter(|s| !s.approving).map(|s| s.id).collect();
         crate::approvals::needing(conn, run, obj, &ids).await?
     } else {
         Default::default()
+    };
+    // Id → (по заказу выставлен счёт, из его пакета брали).
+    let billing: HashMap<String, (bool, bool)> = if obj.name == ORDER && rules.iter().any(|rule| rule.condition.asks(&ORDER_BILLING)) {
+        let ids: Vec<&str> = saved.iter().map(|s| s.id).collect();
+        let rows: Vec<(String, bool, bool)> = sqlx::query_as("SELECT order_id, invoiced, pack_used FROM crm.order_billing($1, $2)")
+            .bind(ids)
+            .bind(moment == Moment::Delete)
+            .fetch_all(&mut *conn)
+            .await?;
+        rows.into_iter().map(|(id, invoiced, pack_used)| (id, (invoiced, pack_used))).collect()
+    } else {
+        HashMap::new()
     };
     let access = run.system_access(conn).await?;
     let time_zone = known_zone(conn, &run.time_zone).await?;
@@ -149,7 +166,12 @@ async fn fired(
         .iter()
         .map(|s| {
             let needs = needing.contains(s.id);
-            format!("{{\"id\": {}, \"needs_approval\": {needs}, \"old\": {}}}", json!(s.id), s.old.unwrap_or("null"))
+            let (invoiced, pack_used) = billing.get(s.id).copied().unwrap_or_default();
+            format!(
+                "{{\"id\": {}, \"needs_approval\": {needs}, \"invoiced\": {invoiced}, \"pack_used\": {pack_used}, \"old\": {}}}",
+                json!(s.id),
+                s.old.unwrap_or("null")
+            )
         })
         .collect();
     let mut binds = vec![format!("[{}]", items.join(", "))];
@@ -198,7 +220,7 @@ pub async fn snapshots(
     run: &mut Run,
     obj: &ObjectMeta,
     ids: &[String],
-) -> Result<Option<std::collections::HashMap<String, String>>, ApiError> {
+) -> Result<Option<HashMap<String, String>>, ApiError> {
     if active_rules(conn, run, obj).await?.is_empty() {
         return Ok(None);
     }
@@ -274,7 +296,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientTimeZone {
 
 const RULE_JSON: &str = "jsonb_build_object(
     'id', r.id, 'label', r.label, 'active', r.is_active, 'condition', r.condition,
-    'message', r.message, 'error_field', r.error_field, 'last_modified_date', r.last_modified_date,
+    'description', r.description, 'message', r.message, 'error_field', r.error_field, 'last_modified_date', r.last_modified_date,
     'last_modified_by', (SELECT u.name FROM crm.app_user u WHERE u.id = r.last_modified_by_id))";
 
 fn yes() -> bool {
@@ -287,6 +309,8 @@ pub struct RuleBody {
     label: String,
     #[serde(default = "yes")]
     active: bool,
+    /// Зачем правило нужно; обязательно у нового, при правке нет ключа — остаётся прежнее.
+    description: Option<String>,
     /// Условие ошибки в формате фильтра, см. [`crate::filter`].
     condition: Value,
     message: String,
@@ -297,6 +321,7 @@ pub struct RuleBody {
 /// Проверенное правило, готовое к записи в базу.
 struct Definition {
     label: String,
+    description: Option<String>,
     message: String,
     error_field: Option<String>,
 }
@@ -315,10 +340,18 @@ impl RuleBody {
         if !(1..=255).contains(&message.chars().count()) {
             return Err(invalid("the error message must have 1 to 255 characters", "message"));
         }
+        let description = self.description.as_deref().map(|d| d.trim().to_string());
+        if description.as_ref().is_some_and(|d| !(1..=1000).contains(&d.chars().count())) {
+            return Err(invalid("describe what the rule is for, in 1 to 1000 characters", "description"));
+        }
         // Негодное условие обнаружится сейчас, а не при каждом сохранении записи.
         let condition = Filter::conditions_from_json(self.condition.clone())?;
         if condition.is_empty() {
             return Err(invalid("add at least one condition", "condition"));
+        }
+        if obj.name != ORDER && condition.asks(&ORDER_BILLING) {
+            let message = "invalid filter: only orders are asked whether they are invoiced or their pack is used";
+            return Err(ApiError::bad_request("invalid_filter", message).with_field("condition"));
         }
         let mut source = Source::new(obj, access);
         for field in condition.fields() {
@@ -338,7 +371,7 @@ impl RuleBody {
                 ));
             }
         }
-        Ok(Definition { label, message, error_field: error_field.map(str::to_string) })
+        Ok(Definition { label, description, message, error_field: error_field.map(str::to_string) })
     }
 }
 
@@ -387,10 +420,13 @@ pub async fn create(
     let obj = load_object(&mut tx, &object).await?;
     let access = Access::load(&mut tx, &user).await?;
     let rule = body.check(&mut tx, &access, &obj).await?;
+    let Some(description) = &rule.description else {
+        return Err(invalid("describe what the rule is for, in 1 to 1000 characters", "description"));
+    };
     let created: Value = sqlx::query_scalar(AssertSqlSafe(format!(
         "INSERT INTO crm.validation_rule AS r
-                (object_rel, label, is_active, condition, message, error_field, last_modified_by_id)
-         VALUES ($1::regclass, $2, $3, $4, $5, $6, $7)
+                (object_rel, label, is_active, condition, message, error_field, last_modified_by_id, description)
+         VALUES ($1::regclass, $2, $3, $4, $5, $6, $7, $8)
          RETURNING {RULE_JSON}"
     )))
     .bind(obj.table())
@@ -400,6 +436,7 @@ pub async fn create(
     .bind(&rule.message)
     .bind(&rule.error_field)
     .bind(&user.id)
+    .bind(description)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| save_error(e, &rule.label))?;
@@ -422,7 +459,7 @@ pub async fn replace(
     let updated: Option<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
         "UPDATE crm.validation_rule AS r
             SET label = $3, is_active = $4, condition = $5, message = $6, error_field = $7,
-                last_modified_by_id = $8, last_modified_date = now()
+                description = coalesce($9, description), last_modified_by_id = $8, last_modified_date = now()
           WHERE r.id::text = $1 AND r.object_rel = $2::regclass
          RETURNING {RULE_JSON}"
     )))
@@ -434,6 +471,7 @@ pub async fn replace(
     .bind(&rule.message)
     .bind(&rule.error_field)
     .bind(&user.id)
+    .bind(&rule.description)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| save_error(e, &rule.label))?;

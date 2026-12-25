@@ -55,9 +55,9 @@ description: Живая проверка интерфейса mycrm без бр�
 - Временный триггер (таблица триггеров пуста у всех стандартных объектов): `POST /api/objects/<object>/triggers`
   `{label, active, timing:'before', events:['insert'], order, source:'// smoke'}` → 201 `{id}`; `import`/`export` в
   `source` → 400 `invalid_script`. Удалить в `finally`: `DELETE …/triggers/<id>` → 204.
-- Временное правило проверки: `POST /api/objects/<object>/rules` `{label, message, error_field, condition:{conditions:[…]}}`
+- Временное правило проверки: `POST /api/objects/<object>/rules` `{label, description, message, error_field, condition:{conditions:[…]}}`
   → 201 `{id}`; действует сразу на все сохранения объекта в общей базе — удалить в `finally` (`DELETE …/rules/<id>` → 204).
-  Страница правила: `#rule-label`, `#rule-message`, `#rule-error-field`, условия — `select[aria-label=Field]`,
+  Страница правила: `#rule-label`, `#rule-description`, `#rule-message`, `#rule-error-field`, условия — `select[aria-label=Field]`,
   `select[aria-label=Operator]`, значение `.condition-row input`; список — `.rule-list`; ошибка под полем карточки — `.field-error`.
 - Временная форма объекта (у которого формы нет — проверить `GET …/layout` → `layout: null`, иначе не трогать):
   `PUT /api/objects/<o>/layout` `{page:{template:'one_column', regions:{main:[{type:'tabs', default:null, tabs:[{id,

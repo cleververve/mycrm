@@ -104,6 +104,7 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
       const body: ValidationRuleInput = {
         label: draft.label.trim(),
         active: draft.active,
+        description: draft.description.trim(),
         condition: draft.condition,
         message: draft.message.trim(),
         error_field: draft.error_field,
@@ -175,10 +176,27 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
             Active
           </label>
         </div>
+        <div className="field wide">
+          <label htmlFor="rule-description">Description *</label>
+          <textarea
+            id="rule-description"
+            rows={4}
+            maxLength={1000}
+            required
+            value={draft.description}
+            aria-invalid={fieldError === 'description'}
+            aria-describedby="rule-description-hint"
+            onChange={(e) => patch({ description: e.target.value })}
+          />
+          <p className="hint" id="rule-description-hint">
+            For someone who did not write this rule: what it protects, what goes wrong without it, and what to do when an
+            exception is needed. Only administrators see it.
+          </p>
+        </div>
       </section>
 
       <section className="card">
-        <h2>The record is not saved when</h2>
+        <h2>The change is refused when</h2>
         <ConditionsEditor
           id="rule-condition"
           fields={fields}
@@ -191,7 +209,8 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
         />
         <p className="hint">
           Checked whenever a record is created or changed: on the form, in an import, through the API and from
-          triggers — after before-triggers, so their changes count. Fields of related records are seen whatever the
+          triggers — after before-triggers, so their changes count. A rule about deleting or restoring needs the condition
+          “Record is being deleted” or “is being restored”. Fields of related records are seen whatever the
           user’s access.
         </p>
       </section>

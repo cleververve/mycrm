@@ -174,12 +174,16 @@ impl Filter {
     /// Проверяют ли такое правило в этот момент. Удаление и возврат из корзины правило должно
     /// назвать само: остальные написаны о сохранении.
     pub fn applies_to(&self, moment: Moment) -> bool {
-        moment.operator().is_none_or(|op| self.conditions.iter().any(|c| c.field == RECORD && c.op == op))
+        match moment.operator() {
+            Some(op) => self.asks(&[op]),
+            // «Удаляется И …» при сохранении не выполнится: незачем и узнавать остальное.
+            None => self.expression.is_some() || matches!(self.logic, Some(Logic::Or)) || !self.asks(&["deleted", "restored"]),
+        }
     }
 
-    /// Спрашивает ли правило, ждёт ли запись согласования.
-    pub fn asks_approval(&self) -> bool {
-        self.conditions.iter().any(|c| c.field == RECORD && c.op == "needs_approval")
+    /// Спрашивает ли правило о записи одно из `ops`: `needs_approval`, `invoiced`, `pack_used`.
+    pub fn asks(&self, ops: &[&str]) -> bool {
+        self.conditions.iter().any(|c| c.field == RECORD && ops.contains(&c.op.as_str()))
     }
 
     /// Выражение для `WHERE` над `source`, к которому уже подключены поля условий. Значения добавляются в `binds`: параметр `$n` — это `binds[n - 1]`.
@@ -264,14 +268,15 @@ impl Filter {
 ///   `deleted` — удаляется; `restored` — возвращается из корзины. Прежних значений у двух
 ///   последних нет: ни одно поле не изменилось;
 /// - `{"field": "$record", "op": "needs_approval"}` — запись ждёт согласования
-///   ([`crate::approvals::needing`]).
+///   ([`crate::approvals::needing`]);
+/// - `invoiced` и `pack_used` — по заказу выставлен счёт; из его предоплаченного пакета уже брали.
 pub struct Saving {
     /// Псевдоним строки с прежними значениями: `o.stage`.
     pub old: String,
     /// Выражение: истинно, когда запись создаётся.
     pub is_new: String,
-    /// Выражение: истинно, когда запись ждёт согласования.
-    pub needs_approval: String,
+    /// Строка запроса с тем, что о записи узнали заранее: `{"needs_approval": true, …}`.
+    pub facts: String,
     pub moment: Moment,
 }
 
@@ -379,10 +384,10 @@ impl Condition {
                 "new" | "existing" if saving.moment != Moment::Save => "false".to_string(),
                 "new" => saving.is_new.clone(),
                 "existing" => format!("NOT {}", saving.is_new),
-                "needs_approval" => saving.needs_approval.clone(),
+                "needs_approval" | "invoiced" | "pack_used" => format!("({} ->> '{}')::boolean", saving.facts, self.op),
                 _ => {
                     let error = format!(
-                        "unknown operator \"{}\": use \"new\", \"existing\", \"deleted\", \"restored\" or \"needs_approval\"",
+                        "unknown operator \"{}\": use \"new\", \"existing\", \"deleted\", \"restored\", \"needs_approval\", \"invoiced\" or \"pack_used\"",
                         self.op
                     );
                     return Err(self.invalid(error));

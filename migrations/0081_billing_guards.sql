@@ -5,27 +5,65 @@
 -- ---------------------------------------------------------------------------
 
 -- Причитающееся каждый раз считается заново по тому, что лежит не в корзине: без заказа выставленное никто не вернёт, а
--- закрытые периоды, которые брали из его пакета, снова станут платными.
-CREATE FUNCTION crm.tg_sales_order_binned() RETURNS trigger
+-- закрытые периоды, которые брали из его пакета, снова станут платными. Удалять ли такой заказ, решают правила проверки —
+-- условия `invoiced` и `pack_used`; готовые правила ниже администратор выключает или дополняет.
+-- p_deleting: черновики клиента блокируются — их в этот миг могут выставлять. При сохранении этого нельзя: заказ уже встал
+-- в очередь счетов, а пересчёт берёт сначала черновики.
+CREATE FUNCTION crm.order_billing(p_orders text[], p_deleting boolean)
+RETURNS TABLE (order_id text, invoiced boolean, pack_used boolean)
 LANGUAGE plpgsql AS $$
 BEGIN
-    -- Черновик в этот миг могут выставлять: дождаться и посмотреть, что вышло.
-    PERFORM 1 FROM crm.invoice WHERE account_id = NEW.account_id AND status = 'Draft' AND NOT is_deleted ORDER BY id FOR UPDATE;
-    IF EXISTS (SELECT 1 FROM crm.invoiced(NEW.account_id) i JOIN crm.order_line l ON l.id = i.order_line_id
-                WHERE l.sales_order_id = NEW.id AND i.amount <> i.forgiven) THEN
-        RAISE EXCEPTION '% is already invoiced: credit that invoice first, or cancel the lines that are not fulfilled yet and issue the credit note that CRM prepares', NEW.name USING HINT = 'validation_failed';
-    ELSIF EXISTS (SELECT 1 FROM crm.order_line WHERE sales_order_id = NEW.id AND usage_type_id IS NOT NULL AND NOT is_deleted)
-          AND EXISTS (SELECT 1 FROM crm.account_usage(NEW.account_id, crm.local_date(now())) u
-                       CROSS JOIN LATERAL jsonb_object_keys(u.packs) AS k (id)
-                        JOIN crm.order_line l ON l.id = k.id
-                       WHERE l.sales_order_id = NEW.id) THEN
-        RAISE EXCEPTION 'the customer has already used a prepaid pack of %: cancel its lines instead', NEW.name USING HINT = 'validation_failed';
+    IF p_deleting THEN
+        PERFORM 1 FROM crm.invoice WHERE account_id IN (SELECT o.account_id FROM crm.sales_order o WHERE o.id = ANY (p_orders))
+                                     AND status = 'Draft' AND NOT is_deleted ORDER BY id FOR UPDATE;
     END IF;
-    RETURN NEW;
+    RETURN QUERY
+    SELECT o.id::text,
+           EXISTS (SELECT 1 FROM crm.invoiced(o.account_id) i JOIN crm.order_line l ON l.id = i.order_line_id
+                    WHERE l.sales_order_id = o.id AND i.amount <> i.forgiven),
+           CASE WHEN EXISTS (SELECT 1 FROM crm.order_line l WHERE l.sales_order_id = o.id AND l.usage_type_id IS NOT NULL AND NOT l.is_deleted)
+                THEN EXISTS (SELECT 1 FROM crm.account_usage(o.account_id, crm.local_date(now())) u
+                              CROSS JOIN LATERAL jsonb_object_keys(u.packs) AS k (id)
+                               JOIN crm.order_line l ON l.id = k.id
+                              WHERE l.sales_order_id = o.id)
+                ELSE false END
+      FROM crm.sales_order o WHERE o.id = ANY (p_orders);
 END;
 $$;
-CREATE TRIGGER sales_order_binned BEFORE UPDATE ON crm.sales_order
-    FOR EACH ROW WHEN (NEW.is_deleted AND NOT OLD.is_deleted) EXECUTE FUNCTION crm.tg_sales_order_binned();
+
+-- Зачем правило нужно — словами для того, кто его не писал. У прежних правил администратора описания нет, пока не допишут.
+ALTER TABLE crm.validation_rule ADD COLUMN description text NOT NULL DEFAULT '' CHECK (char_length(description) <= 1000);
+
+INSERT INTO crm.validation_rule (object_rel, label, is_active, condition, message, error_field, description) VALUES
+    ('crm.sales_order', 'An order with invoiced one-time items cannot be deleted', true,
+     '{"logic": "and", "conditions": [{"field": "$record", "op": "deleted"}, {"field": "$record", "op": "invoiced"}]}',
+     'One-time items of this order are already invoiced. Credit that invoice first, or cancel the lines that are not fulfilled yet and issue the credit note that CRM prepares.', NULL,
+     'Keeps orders whose one-time items (for example, setup or hardware) the customer has been invoiced for. What a customer owes for them is worked out from the orders that are not deleted: once such an order is gone, CRM no longer prepares a refund, and the invoice has no order behind it. Subscriptions do not count here: they are records of their own, stay when the order is deleted and go on being invoiced. If you need to delete one anyway, for example a test order, make the rule inactive for that time or add a condition that lets it through.'),
+    ('crm.sales_order', 'An order with a used prepaid pack cannot be deleted', true,
+     '{"logic": "and", "conditions": [{"field": "$record", "op": "deleted"}, {"field": "$record", "op": "pack_used"}]}',
+     'The customer has already used a prepaid pack of this order. Cancel the lines that are not fulfilled yet instead.', NULL,
+     'Keeps orders with a prepaid usage pack (for example, 1,000 calls paid in advance) that the customer has already drawn from. Without the order the pack is gone, and CRM invoices that usage a second time, for past months too. If you need to delete such an order anyway, make the rule inactive for that time or add a condition that lets it through.')
+ON CONFLICT DO NOTHING;
+
+-- Правило, которое администратор переделал, описывать за него нельзя.
+UPDATE crm.validation_rule r SET description = d.description
+  FROM (VALUES
+    ('crm.quote_line'::regclass, 'Only draft quotes can be changed',
+     'Once a quote leaves Draft, the customer may have seen it, so its lines and prices must stay as they were sent. This rule refuses to add, change, delete or restore lines of such a quote. To change the offer, return the quote to Draft, if your rules allow it, or make a copy.'),
+    ('crm.quote_group', 'Only draft quotes can be changed',
+     'The same protection as for quote lines: once a quote leaves Draft, its groups (periods and parts of the offer) must stay as they were sent. To change the offer, return the quote to Draft, if your rules allow it, or make a copy.'),
+    ('crm.quote', 'A sent quote cannot return to draft',
+     'For companies that want every sent offer kept as it was. A quote back in Draft can be edited, and the version the customer received is lost. With this rule active, people make a copy instead. It is inactive by default: without it, a quote may return to Draft.'),
+    ('crm.quote', 'A quote that needs approval cannot be sent',
+     'Stops a quote that must be approved, for example because of a large discount, from leaving Draft before it is approved. Which quotes need approval is set in the approval processes of this object; while none is active, this rule does nothing.'),
+    ('crm.quote', 'An incomplete quote cannot be sent',
+     'Some products need choices before they can be sold: parts of a bundle or required attributes. This rule stops the quote from leaving Draft while such choices are missing, so the customer does not get an offer that cannot be delivered.'),
+    ('crm.quote', 'A quote that breaks a rule cannot be sent',
+     'Configuration rules say which products go together, for example that one product requires another. This rule stops a quote that breaks them from leaving Draft. The quote lines show which configuration rule is broken.'),
+    ('crm.quote', 'A quote whose discount could not be given cannot be sent',
+     'When someone asks for a total price or a discount for the whole quote, CRM spreads it over the lines, and sometimes the lines do not allow it. This rule stops such a quote from leaving Draft, so the customer does not get a total different from the one agreed.')
+  ) AS d (object_rel, label, description)
+ WHERE r.object_rel = d.object_rel AND r.label = d.label AND r.last_modified_by_id IS NULL;
 
 -- Черновик, который CRM ещё не пересчитала (клиент на паузе, согласование), удалённого не выставит: вернуть его было бы
 -- нечем. Кредит-нота на выставленный счёт — другое дело.
