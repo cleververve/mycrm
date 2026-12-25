@@ -808,6 +808,10 @@ p.hint {
   padding-left: 20px;
 }
 
+.error-banner p {
+  margin: 0 0 4px;
+}
+
 .content > .error-banner {
   margin: 14px 22px 0;
 }

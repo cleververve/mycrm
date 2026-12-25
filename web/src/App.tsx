@@ -22,11 +22,13 @@ interface ObjectsContextValue {
   app: AppInfo | null;
   /** Пункты его меню. */
   menu: MenuItem[];
+  /** Пользователь изменил свои настройки. */
+  updateMe: (me: CurrentUser) => void;
   /** Перечитать объекты и приложения, например после создания объекта. */
   reload: () => void;
 }
 
-const ObjectsContext = createContext<ObjectsContextValue>({ objects: [], me: null, app: null, menu: [], reload: () => {} });
+const ObjectsContext = createContext<ObjectsContextValue>({ objects: [], me: null, app: null, menu: [], updateMe: () => {}, reload: () => {} });
 
 export function useObjects(): ObjectsContextValue {
   return useContext(ObjectsContext);
@@ -75,7 +77,7 @@ export function App() {
       // key: после входа другого пользователя ничего из загруженного прежним не остаётся.
       return (
         <>
-          <Shell key={session.me.id} me={session.me} asleep={session.expired === true} onSignedOut={() => setSession({ status: 'anonymous' })} />
+          <Shell key={session.me.id} me={session.me} asleep={session.expired === true} onMe={(me) => setSession((now) => (now.status === 'user' ? { ...now, me } : now))} onSignedOut={() => setSession({ status: 'anonymous' })} />
           {session.expired && (
             <div className="session-ended">
               <Login
@@ -92,7 +94,7 @@ export function App() {
   }
 }
 
-function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; onSignedOut: () => void }) {
+function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boolean; onMe: (me: CurrentUser) => void; onSignedOut: () => void }) {
   const { data: fresh, error, loading, reload } = useAsync(async (signal) => {
     const [objects, apps] = await Promise.all([api.listObjects(signal), api.apps(signal)]);
     return { objects, apps };
@@ -165,7 +167,7 @@ function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; 
   }, [arrived, onSignedOut]);
 
   return (
-    <ObjectsContext.Provider value={{ objects, me, app: current?.app ?? null, menu, reload }}>
+    <ObjectsContext.Provider value={{ objects, me, app: current?.app ?? null, menu, updateMe: onMe, reload }}>
       <div className="shell" inert={asleep}>
         <nav className="sidebar" aria-label="Objects" data-open={menuOpen || undefined}
           // И когда страница с несохранённым не отпустила: её вопрос под открытым меню не виден.
@@ -200,7 +202,7 @@ function Shell({ me, asleep, onSignedOut }: { me: CurrentUser; asleep: boolean; 
               Signed in as {me.name}
               {me.is_admin && ' (administrator)'}
             </div>
-            <NavLink to="/password">Change password</NavLink>
+            <NavLink to="/my-settings">My settings</NavLink>
             <button type="button" onClick={signOut}>
               Sign out
             </button>

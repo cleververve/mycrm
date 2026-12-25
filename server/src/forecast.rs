@@ -4,9 +4,11 @@
 //! Сделки считаются только те, что смотрящий видит в списке ([`Selection`]). Чьи — администратор видит всех, остальные —
 //! себя и подчинённых на всех уровнях. Проигранные и исключённые из прогноза (`Omitted`) не считаются.
 //!
+//! Суммы — в одной валюте: сделки пересчитываются по курсу дня закрытия, планы — из валюты компании (`docs/currencies.md`).
+//!
 //! План руководителя — на всю его команду. Не задан — складывается из планов подчинённых, месяц за месяцем.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -150,21 +152,37 @@ impl Team {
     }
 
     /// Планы людей: свой, а где его нет — сумма планов подчинённых. `from`, `to` — границы месяцев, `to` не входит.
-    async fn plans(&self, conn: &mut PgConnection, bounds: Option<(&str, &str)>) -> Result<Vec<Months>, ApiError> {
+    /// `currency` — в чём их показать: план в валюте компании, пересчитывается по курсу последнего дня месяца. Месяцы, на которые
+    /// курса нет, — вторым ответом.
+    async fn plans(
+        &self,
+        conn: &mut PgConnection,
+        bounds: Option<(&str, &str)>,
+        currency: Option<&str>,
+    ) -> Result<(Vec<Months>, BTreeSet<String>), ApiError> {
         let (from, to) = bounds.unzip();
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT user_id::text, to_char(month, 'YYYY-MM-DD'), amount::text FROM crm.sales_plan
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT user_id::text, to_char(month, 'YYYY-MM-DD'),
+                    CASE WHEN $4::text IS NULL THEN amount
+                         ELSE round(crm.convert_currency(amount, (SELECT company_currency FROM crm.currency_settings), $4,
+                                                         (month + interval '1 month' - interval '1 day')::date), 6) END::text
+               FROM crm.sales_plan
               WHERE user_id = ANY ($1) AND ($2::text IS NULL OR month >= $2::date) AND ($3::text IS NULL OR month < $3::date)",
         )
         .bind(self.ids())
         .bind(from)
         .bind(to)
+        .bind(currency)
         .fetch_all(conn)
         .await?;
+        let mut missing = BTreeSet::new();
         let index: HashMap<&str, usize> = self.people.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
         let mut plans = vec![Months::new(); self.people.len()];
         for (id, month, amount) in &rows {
-            plans[index[id.as_str()]].insert(month.clone(), decimal(amount)?);
+            match amount {
+                Some(amount) => drop(plans[index[id.as_str()]].insert(month.clone(), decimal(amount)?)),
+                None => drop(missing.insert(month.clone())),
+            }
         }
         for &(i, _) in self.order.iter().rev() {
             let mut team = Months::new();
@@ -177,7 +195,7 @@ impl Team {
             team.append(&mut plans[i]);
             plans[i] = team;
         }
-        Ok(plans)
+        Ok((plans, missing))
     }
 
     /// План всех, кого видит пользователь.
@@ -206,7 +224,7 @@ pub(crate) async fn plan_by(
     bounds: Option<(&str, &str)>,
 ) -> Result<serde_json::Map<String, Value>, ApiError> {
     let team = Team::load(conn, user).await?;
-    let plans = team.plans(conn, bounds).await?;
+    let (plans, _) = team.plans(conn, bounds, None).await?;
     let spans = by_span(&team.total(&plans), span);
     Ok(spans.into_iter().map(|(start, amount)| (start, Value::from(money(amount)))).collect())
 }
@@ -214,7 +232,7 @@ pub(crate) async fn plan_by(
 /// То же одним числом, с месяца `from` до `to`, не считая его; `null` — плана нет.
 pub(crate) async fn plan_within(conn: &mut PgConnection, user: &CurrentUser, from: &str, to: &str) -> Result<Value, ApiError> {
     let team = Team::load(conn, user).await?;
-    let plans = team.plans(conn, Some((from, to))).await?;
+    let (plans, _) = team.plans(conn, Some((from, to)), None).await?;
     let total = team.total(&plans);
     Ok(if total.is_empty() { Value::Null } else { money(total.values().sum()).into() })
 }
@@ -265,6 +283,8 @@ pub struct ForecastQuery {
     count: i32,
     /// Чей прогноз, вместе с командой; без него — всех, кого видит смотрящий.
     user: Option<String>,
+    /// В какой валюте итоги; без неё — в валюте смотрящего.
+    currency: Option<String>,
 }
 
 fn invalid(message: impl Into<String>, field: &str) -> ApiError {
@@ -281,6 +301,8 @@ struct Deals {
     amount: String,
     expected: String,
     count: i64,
+    /// Валюта, на которую в день закрытия нет курса: сделки не пересчитать.
+    without_rate: Option<String>,
 }
 
 /// `GET /api/forecast?by=quarter&from=2027-01-01&count=4` — план и сделки по отрезкам, людям и стадиям.
@@ -302,6 +324,17 @@ pub async fn get(
     let mut team = Team::load(&mut tx, &user).await?;
     if let Some(id) = &query.user {
         team = team.below(id).ok_or_else(|| ApiError::not_found(format!("user \"{id}\" not found")))?;
+    }
+
+    let (company, own): (String, Option<String>) = sqlx::query_as(
+        "SELECT s.company_currency, u.currency FROM crm.currency_settings s LEFT JOIN crm.app_user u ON u.id = $1",
+    )
+    .bind(&user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let currency = query.currency.clone().or(own).unwrap_or_else(|| company.clone());
+    if query.currency.is_some() {
+        crate::currencies::check_known(&mut tx, &currency).await?;
     }
 
     let unit = query.by.unit();
@@ -334,16 +367,33 @@ pub async fn get(
     };
     let (from_at, to_at) = (bind(from.clone()), bind(to.clone()));
     let starts = bind(periods.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(","));
+    let (company_at, currency_at) = (bind(company.clone()), bind(currency.clone()));
     let owners = binds.len() + 1;
+    // Сначала — итоги по дням в своей валюте: курс ищут один раз на валюту и день, а не на сделку.
     let sql = format!(
-        "SELECT {owner}::text AS owner,
+        "WITH deals AS MATERIALIZED (
+         SELECT {owner}::text AS owner,
                 array_position(string_to_array(${starts}::text, ','), to_char(date_trunc('{unit}', {close}::timestamp), 'YYYY-MM-DD')) - 1 AS period,
-                {stage} AS stage, {category} AS category,
-                coalesce(sum({amount}), 0)::text AS amount, coalesce(sum({expected}), 0)::text AS expected, count(*) AS count
+                {stage} AS stage, {category} AS category, coalesce(t.currency, ${company_at}::text) AS currency, {close} AS day,
+                -- Сделке без суммы курс не нужен.
+                coalesce({amount}, 0) = 0 AS is_empty,
+                coalesce(sum({amount}), 0) AS amount, coalesce(sum({expected}), 0) AS expected, count(*) AS count
            FROM {}
           WHERE {matches} AND {close} >= ${from_at}::text::date AND {close} < ${to_at}::text::date
             AND {category} <> 'Omitted' AND {owner} = ANY (${owners})
-          GROUP BY 1, 2, 3, 4",
+          GROUP BY 1, 2, 3, 4, 5, 6, 7
+         ), rates AS MATERIALIZED (
+         SELECT currency, day, crm.convert_currency(1, currency, ${currency_at}::text, day) AS rate,
+                CASE WHEN currency = ${currency_at}::text THEN NULL
+                     WHEN crm.exchange_rate_on(currency, day) IS NULL THEN currency
+                     WHEN crm.exchange_rate_on(${currency_at}::text, day) IS NULL THEN ${currency_at}::text END AS without_rate
+           FROM (SELECT DISTINCT currency, day FROM deals) x
+         )
+         SELECT d.owner, d.period, d.stage, d.category, x.without_rate, sum(d.count)::bigint AS count,
+                round(coalesce(sum(d.amount * r.rate), 0), 6)::text AS amount, round(coalesce(sum(d.expected * r.rate), 0), 6)::text AS expected
+           FROM deals d JOIN rates r USING (currency, day)
+          CROSS JOIN LATERAL (SELECT CASE WHEN NOT d.is_empty THEN r.without_rate END) AS x (without_rate)
+          GROUP BY 1, 2, 3, 4, 5",
         source.from_sql()
     );
     let mut rows = sqlx::query_as(AssertSqlSafe(sql)).persistent(false);
@@ -358,13 +408,18 @@ pub async fn get(
     )
     .fetch_all(&mut *tx)
     .await?;
-    let plans = team.plans(&mut tx, Some((&from, &to))).await?;
+    let (plans, months_without_rate) = team.plans(&mut tx, Some((&from, &to)), Some(&currency)).await?;
     tx.commit().await?;
 
     let index: HashMap<&str, usize> = team.people.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
     let mut own = vec![vec![Cell::default(); periods.len()]; team.people.len()];
     let mut by_stage: BTreeMap<(usize, usize, &str), (Decimal, Decimal, i64)> = BTreeMap::new();
+    let mut left_out: BTreeMap<&str, i64> = BTreeMap::new();
     for row in &deals {
+        if let Some(currency) = &row.without_rate {
+            *left_out.entry(currency).or_default() += row.count;
+            continue;
+        }
         let period = usize::try_from(row.period).map_err(|_| broken("period"))?;
         let (amount, expected) = (decimal(&row.amount)?, decimal(&row.expected)?);
         let cell = &mut own[index[row.owner.as_str()]][period];
@@ -433,7 +488,11 @@ pub async fn get(
         })
         .collect();
     let periods: Vec<Value> = periods.iter().map(|(start, end)| json!({ "start": start, "end": end })).collect();
-    Ok(Json(json!({ "periods": periods, "total": array(&total), "people": people, "stages": stages })))
+    let left_out: Vec<Value> = left_out.into_iter().map(|(currency, count)| json!({ "currency": currency, "count": count })).collect();
+    Ok(Json(json!({
+        "periods": periods, "total": array(&total), "people": people, "stages": stages, "currency": currency,
+        "company_currency": company, "left_out": left_out, "plans_without_rate": months_without_rate,
+    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -471,9 +530,10 @@ async fn plans_of(conn: &mut PgConnection, year: i32) -> Result<Value, ApiError>
           WHERE u.id <> crm.system_user_id() AND u.id IN (SELECT id FROM shown)",
     )
     .bind(year)
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await?;
-    Ok(json!({ "year": year, "people": people }))
+    let currency: String = sqlx::query_scalar("SELECT company_currency FROM crm.currency_settings").fetch_one(conn).await?;
+    Ok(json!({ "year": year, "currency": currency, "people": people }))
 }
 
 /// `GET /api/sales-plans?year=2027`.

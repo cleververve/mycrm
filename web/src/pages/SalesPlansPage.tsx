@@ -110,7 +110,7 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
       <ErrorBanner error={error} />
       <section className="card" aria-label="Plans">
         <p className="hint">
-          How much each person is to close in a month. The plan of a manager covers the whole team: leave it empty, and it is the sum of the
+          How much each person is to close in a month, in {plans.currency}, the company currency. The plan of a manager covers the whole team: leave it empty, and it is the sum of the
           plans of the team, shown in grey. An amount typed for the year is spread evenly over the months.
         </p>
         <fieldset disabled={busy} className="report-settings">

@@ -1,6 +1,6 @@
 import { StrictMode, Suspense, lazy } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Route, RouterProvider, createBrowserRouter, createRoutesFromElements } from 'react-router-dom';
+import { Navigate, Route, RouterProvider, createBrowserRouter, createRoutesFromElements } from 'react-router-dom';
 
 import '@cleververve/charts/style.css';
 import '@cleververve/datagrid/style.css';
@@ -12,7 +12,7 @@ import { Apps } from './pages/Apps';
 import { ActionPlanTemplatePage } from './pages/ActionPlanTemplatePage';
 import { ApprovalProcessPage } from './pages/ApprovalProcessPage';
 import { Approvals } from './pages/Approvals';
-import { ChangePassword } from './pages/ChangePassword';
+import { MySettings } from './pages/MySettings';
 import { ConvertLead } from './pages/ConvertLead';
 import { DashboardPage } from './pages/DashboardPage';
 import { Dashboards } from './pages/Dashboards';
@@ -120,7 +120,8 @@ const router = createBrowserRouter(
       <Route path="reports/:id" element={<ReportPage />} />
       <Route path="approvals" element={<Approvals />} />
       <Route path="recycle-bin" element={<RecycleBin />} />
-      <Route path="password" element={<ChangePassword />} />
+      <Route path="my-settings" element={<MySettings />} />
+      <Route path="password" element={<Navigate to="/my-settings" replace />} />
       <Route path="*" element={<p className="empty">Page not found.</p>} />
     </Route>
   ),

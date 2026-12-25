@@ -5,6 +5,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 
 const MIN_LENGTH = 8;
 
+/** Карточка «Password» на странице своих настроек. */
 export function ChangePassword() {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -69,11 +70,8 @@ export function ChangePassword() {
   );
 
   return (
-    <div className="page narrow">
-      <header className="page-header">
-        <h1>Change password</h1>
-      </header>
-      <form className="card" onSubmit={submit}>
+      <form className="card" onSubmit={submit} aria-label="Password">
+        <h2>Password</h2>
         {error && error.field === null && <ErrorBanner error={error.message} />}
         {done && (
           <p className="notice" role="status">
@@ -89,6 +87,5 @@ export function ChangePassword() {
           </button>
         </div>
       </form>
-    </div>
   );
 }

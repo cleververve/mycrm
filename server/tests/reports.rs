@@ -958,6 +958,73 @@ async fn plans_are_set_by_an_administrator(db: PgPool) {
     assert_eq!(u.refused("ann", "PUT", "sales-plans", one("2027-01-01", "1")).await.0, "forbidden");
 }
 
+/// Сделки — по курсу дня закрытия, планы — по курсу последнего дня месяца; без курса сумма в итог не входит, и об этом сказано.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_forecast_is_in_one_currency(db: PgPool) {
+    let u = Crm::new(&db, &["root", "ann"]).await;
+    let dollars = price_of_one(&u).await;
+    let in_currency = async |code: &str| {
+        let prices = price_of_one(&u).await;
+        u.ok("root", "PATCH", &format!("records/pricebook/{}", prices.0), Some(json!({ "currency": code }))).await;
+        prices
+    };
+    let (euros, pounds) = (in_currency("EUR").await, in_currency("GBP").await);
+    let rates = json!([{ "currency": "EUR", "date": "2027-01-01", "rate": "1.1" }, { "currency": "EUR", "date": "2027-02-01", "rate": "1.25" }]);
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": rates }))).await;
+    deal(&u, &euros, "ann", "2027-01-31", "Closed Won", 100).await;
+    deal(&u, &euros, "ann", "2027-02-01", "Closed Won", 100).await;
+    deal(&u, &dollars, "ann", "2027-02-01", "Closed Won", 10).await;
+    let pound = deal(&u, &pounds, "ann", "2027-02-01", "Closed Won", 40).await;
+    // Сделке без суммы курс не нужен.
+    u.create("root", "opportunity", json!({ "name": "Empty", "owner_id": u.ids["ann"], "close_date": "2027-02-01", "stage": "Prospecting", "pricebook_id": pounds.0 })).await;
+    plans(&u, 2027, &[("ann", "2027-01-01", Some("250")), ("ann", "2027-02-01", Some("250"))]).await;
+    assert_eq!(u.ok("root", "GET", &format!("records/opportunity/{pound}"), None).await["currency"], "GBP");
+
+    let quarter = "forecast?by=quarter&from=2027-01-01&count=1";
+    let seen = |answer: &Value| (cell(&answer["total"][0]), answer["total"][0]["count"].clone(), answer["currency"].clone());
+    let all = u.ok("ann", "GET", quarter, None).await;
+    assert_eq!(seen(&all), ("500 245 0 0 0 245".into(), json!(4), json!("USD")));
+    assert_eq!((&all["left_out"], &all["plans_without_rate"]), (&json!([{ "currency": "GBP", "count": 1 }]), &json!([])));
+    // Своя валюта смотрящего; валюту можно назвать и прямо.
+    u.ok("ann", "PUT", "me/currency", Some(json!({ "currency": "EUR" }))).await;
+    let own = u.ok("ann", "GET", quarter, None).await;
+    // План: 250/1.1 + 250/1.25 — в январе курс ещё прежний; сделки: 100 + 100 + 10/1.25.
+    assert_eq!(seen(&own), ("427.27 208 0 0 0 208".into(), json!(4), json!("EUR")));
+    assert_eq!(seen(&u.ok("ann", "GET", &format!("{quarter}&currency=USD"), None).await), seen(&all));
+    // На фунт курса нет ни на один день: не показать ни планов, ни чужих сделок.
+    let blind = u.ok("ann", "GET", &format!("{quarter}&currency=GBP"), None).await;
+    assert_eq!(seen(&blind), ("- 40 0 0 0 40".into(), json!(2), json!("GBP")));
+    assert_eq!((&blind["left_out"], &blind["plans_without_rate"]), (&json!([{ "currency": "GBP", "count": 3 }]), &json!(["2027-01-01", "2027-02-01"])));
+    assert_eq!(u.refused("ann", "GET", &format!("{quarter}&currency=XXX"), None).await, ("validation_failed".into(), json!("currency")));
+}
+
+/// Валюта сделки — основной квоты, без неё — прайс-листа; руками её не поставить.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_deal_has_the_currency_of_its_prices(db: PgPool) {
+    let u = Crm::new(&db, &["root"]).await;
+    let (first, second) = (price_of_one(&u).await, price_of_one(&u).await);
+    let set = async |book: &str, code: &str| drop(u.ok("root", "PATCH", &format!("records/pricebook/{book}"), Some(json!({ "currency": code }))).await);
+    set(&second.0, "EUR").await;
+    let deal = u.create("root", "opportunity", json!({ "name": "D", "close_date": "2027-01-01", "stage": "Prospecting" })).await;
+    let path = format!("records/opportunity/{deal}");
+    let currency = async || u.ok("root", "GET", &path, None).await["currency"].clone();
+    assert_eq!(currency().await, Value::Null, "nothing is priced yet");
+    u.ok("root", "PATCH", &path, Some(json!({ "pricebook_id": first.0 }))).await;
+    assert_eq!(currency().await, "USD");
+    set(&first.0, "GBP").await;
+    assert_eq!(currency().await, "GBP");
+    let quote = u.create("root", "quote", json!({ "name": "Q", "opportunity_id": deal, "pricebook_id": second.0, "is_primary": true })).await;
+    assert_eq!(currency().await, "EUR");
+    set(&first.0, "PLN").await;
+    assert_eq!(currency().await, "EUR", "the price book of the deal is not the one it is sold by");
+    set(&second.0, "UAH").await;
+    assert_eq!(currency().await, "UAH");
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "is_primary": false }))).await;
+    assert_eq!(currency().await, "PLN");
+    let (status, _) = u.call_in("UTC", "root", "PATCH", &path, Some(json!({ "currency": "USD" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_report_shows_the_forecast_and_the_plan(db: PgPool) {
     let u = Crm::new(&db, &["root", "ann", "zoe"]).await;

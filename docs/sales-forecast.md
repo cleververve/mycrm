@@ -40,20 +40,23 @@
 
 - План руководителя — на всю его команду. Не задан — равен сумме планов подчинённых, **месяц за месяцем**: свой план на январь не
   отменяет сложения в феврале.
-- Подчинение — `app_user.manager_id`. Планы без валюты, как и сумма сделки.
+- Подчинение — `app_user.manager_id`. Планы — в валюте компании (`docs/currencies.md`).
 - Задаёт администратор на `/sales-plans`. Сумма, набранная за год, делится на двенадцать; остаток — в последний месяц.
   Набрано не число («240,000») — Save называет человека и месяц и не сохраняет ничего; Escape в поле года возвращает прежнее.
 
 | | |
 |---|---|
-| `GET /api/sales-plans?year=2027` | `{ year, people: [{ id, name, manager_id, active, months: { "2027-01-01": "1500.00" } }] }` |
+| `GET /api/sales-plans?year=2027` | `{ year, currency, people: [{ id, name, manager_id, active, months: { "2027-01-01": "1500.00" } }] }` |
 | `PUT /api/sales-plans` | `{ year, changes: [{ user_id, month, amount }] }` → то же; `amount: null` — плана нет; прочие планы остаются |
 
 ## Прогноз
 
-`GET /api/forecast?by=quarter&from=2027-01-01&count=4&user=…` — `by`: `month`, `quarter`, `year`; `count` до 24; `user` — один
+`GET /api/forecast?by=quarter&from=2027-01-01&count=4&user=…&currency=…` — `by`: `month`, `quarter`, `year`; `count` до 24; `user` — один
 человек с командой.
 
+- В какой валюте: `currency`, без неё — валюта смотрящего. Сделка пересчитывается по курсу дня закрытия, план месяца — по курсу его
+  последнего дня; день ещё не наступил — по последнему известному. Ответ называет `currency` и `company_currency`; чего в итогах нет, потому
+  что нет курса, — `left_out: [{ currency, count }]` (сделки) и `plans_without_rate` (месяцы).
 - Чей: администратор видит всех, остальные — себя и подчинённых на всех уровнях. Чужой `user` — `not_found`.
 - Какие сделки: те, что смотрящий видит в списке. Закрытое для него нужное поле — `forbidden`.
 - `total`, `people[].cells` — по отрезкам: `plan`, `closed`, `commit`, `best_case`, `pipeline`, `expected`, `count`. `expected` —

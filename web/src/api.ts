@@ -964,10 +964,19 @@ export interface Forecast {
   total: ForecastCell[];
   people: ForecastPerson[];
   stages: { period: number; stage: string; label: string; type: StageType; amount: string; expected: string; count: number }[];
+  /** Валюта всех сумм ответа. */
+  currency: string;
+  company_currency: string;
+  /** Сделки вне итогов: в день их закрытия нет курса этой валюты. */
+  left_out: { currency: string; count: number }[];
+  /** Первые дни месяцев, чьи планы в `currency` не пересчитать. */
+  plans_without_rate: string[];
 }
 
 export interface SalesPlans {
   year: number;
+  /** Валюта компании: планы — в ней. */
+  currency: string;
   /** `months`: первый день месяца → сумма. */
   people: { id: string; name: string; manager_id: string | null; active: boolean; months: Record<string, string> }[];
 }
@@ -2192,10 +2201,10 @@ export const api = {
   runReport: (definition: ReportDefinition, signal?: AbortSignal) =>
     request<ReportResult>('POST', '/reports/run', definition, signal),
 
-  forecast: (query: { by: ForecastSpan; from: string; count: number; user?: string }, signal?: AbortSignal) =>
+  forecast: (query: { by: ForecastSpan; from: string; count: number; user?: string; currency?: string }, signal?: AbortSignal) =>
     request<Forecast>(
       'GET',
-      `/forecast?${new URLSearchParams({ by: query.by, from: query.from, count: String(query.count), ...(query.user ? { user: query.user } : {}) })}`,
+      `/forecast?${new URLSearchParams({ by: query.by, from: query.from, count: String(query.count), ...(query.user ? { user: query.user } : {}), ...(query.currency ? { currency: query.currency } : {}) })}`,
       undefined,
       signal,
     ),

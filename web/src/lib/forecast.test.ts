@@ -6,6 +6,7 @@ import { dealsFilter, forecastRange, openPeriod, parsePlan, planChanges, planRow
 const person = (id: string, manager_id: string | null, months: Record<string, string> = {}) => ({ id, name: id, manager_id, active: true, months });
 const plans: SalesPlans = {
   year: 2027,
+  currency: 'USD',
   people: [
     person('ann', 'max', { '2027-01-01': '300.00' }),
     person('bob', 'ann', { '2027-01-01': '120.00', '2027-02-01': '80.50' }),

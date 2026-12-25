@@ -9,7 +9,7 @@ import { ForecastPage } from './ForecastPage';
 import { SalesPlansPage } from './SalesPlansPage';
 
 const mocks = vi.hoisted(() => ({ forecast: vi.fn(), salesPlans: vi.fn(), changeSalesPlans: vi.fn() }));
-const user = vi.hoisted(() => ({ is_admin: true }));
+const user = vi.hoisted(() => ({ is_admin: true, currency: null as string | null }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 vi.mock('../App', () => ({ useObjects: () => ({ objects: [], me: user, reload: () => {} }) }));
 
@@ -30,9 +30,14 @@ const FORECAST: Forecast = {
     { period: 0, stage: 'Won', label: 'Won', type: 'won', amount: '250.40', expected: '250.40', count: 1 },
     { period: 1, stage: 'New', label: 'New', type: 'open', amount: '70.00', expected: '7.00', count: 1 },
   ],
+  currency: 'USD',
+  company_currency: 'USD',
+  left_out: [],
+  plans_without_rate: [],
 };
 const PLANS: SalesPlans = {
   year: 2027,
+  currency: 'USD',
   people: [
     { id: 'ann', name: 'Ann', manager_id: 'max', active: true, months: { '2027-01-01': '100.00', '2027-02-01': '50.50' } },
     { id: 'max', name: 'Max', manager_id: null, active: false, months: {} },
@@ -59,6 +64,7 @@ const type = (name: string, value: string) => fireEvent.change(input(name), { ta
 beforeEach(() => {
   installDomStubs();
   user.is_admin = true;
+  user.currency = null;
   mocks.forecast.mockResolvedValue(FORECAST);
   mocks.salesPlans.mockResolvedValue(PLANS);
 });
@@ -100,6 +106,25 @@ describe('the forecast', () => {
     expect(router.state.location.search).not.toContain('period');
     click('Next year');
     await waitFor(() => expect(mocks.forecast.mock.lastCall![0]).toMatchObject({ from: '2028-01-01' }));
+  });
+
+  it('is in the currency of the viewer, or of the company, and says what is left out', async () => {
+    open('/forecast');
+    await screen.findByText(/All amounts are in USD/);
+    expect(screen.queryByLabelText('In')).toBeNull();
+    expect(screen.queryByText(/not included/)).toBeNull();
+    cleanup();
+    user.currency = 'EUR';
+    mocks.forecast.mockResolvedValue({ ...FORECAST, currency: 'EUR', left_out: [{ currency: 'GBP', count: 2 }, { currency: 'PLN', count: 1 }], plans_without_rate: ['2027-01-01'] });
+    const router = open('/forecast');
+    await screen.findByText(/2 deals are not included: there is no exchange rate of GBP/);
+    expect(screen.getByText(/1 deal is not included.*PLN/)).toBeTruthy();
+    expect(screen.getByText(/The plans of Jan 2027 are not included.*EUR/)).toBeTruthy();
+    expect(mocks.forecast.mock.lastCall![0]).not.toHaveProperty('currency');
+    fireEvent.change(screen.getByLabelText('In'), { target: { value: 'USD' } });
+    await waitFor(() => expect(mocks.forecast.mock.lastCall![0]).toMatchObject({ currency: 'USD' }));
+    fireEvent.change(screen.getByLabelText('In'), { target: { value: 'EUR' } });
+    await waitFor(() => expect(router.state.location.search).not.toContain('currency'));
   });
 
   it('says when there is nothing to forecast and when it failed', async () => {

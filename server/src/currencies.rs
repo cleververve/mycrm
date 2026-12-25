@@ -63,6 +63,17 @@ async fn check_active(conn: &mut PgConnection, currency: &str) -> Result<(), Api
     }
 }
 
+/// Валюта из списка, пусть и неактивная: в ней ещё смотрят прежнее.
+pub(crate) async fn check_known(conn: &mut PgConnection, currency: &str) -> Result<(), ApiError> {
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM crm.picklist_value WHERE object_rel = 'crm.pricebook'::regclass AND column_name = 'currency' AND value = $1)",
+    )
+    .bind(currency)
+    .fetch_one(conn)
+    .await?;
+    if known { Ok(()) } else { Err(invalid(format!("there is no currency \"{currency}\" on the list of currencies"), "currency")) }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompanyBody {

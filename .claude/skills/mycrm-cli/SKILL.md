@@ -93,6 +93,21 @@ mycrm api POST /api/price-rules/try --body @try.json          # {"id", "rule", "
 - Изменить правило — `PUT /api/price-rules/<id>` целиком: взять его из `list`, лишние ключи (`id`, `position`, `locked`,
   `row_count`, `last_modified_*`) убрать. Без `rows` таблица прежняя.
 
+## Курсы валют
+
+Контракт — `docs/currencies.md`. Ведёт администратор.
+
+```
+mycrm rate company                                   # к какой валюте записаны курсы
+mycrm rate list --csv > before.csv                   # снимок для отката: он же — файл для rate set
+mycrm rate set --currency UAH --date 2027-01-31 --rate 41.5 --inverse   # 1 USD = 41.5 UAH
+mycrm rate set --file rates.csv                      # currency, date и rate либо inverse_rate
+```
+
+- Сторона курса — частая ошибка: `--rate` без `--inverse` значит «сколько валюты компании за одну единицу этой». После загрузки
+  прочитать `rate list` и сверить порядок числа.
+- Курс прошедшего дня меняет итоги прошлых периодов: показать пользователю, что изменится, и делать после «да».
+
 ## Правила состава
 
 Контракт — `docs/config-rules.md`. Ведёт только администратор; таблица — ключ `rows` в теле правила, целиком.
