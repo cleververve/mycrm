@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import { api, type FieldMeta, type Flow, type ObjectDescribe } from '../api';
@@ -9,8 +9,11 @@ import { LeaveGuard } from '../components/LeaveGuard';
 import { LoadError } from '../components/LoadError';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync } from '../hooks';
+import { ROLE_OBJECT } from '../lib/access';
 import {
+  END_YAML,
   FLOW_EVENTS,
+  FLOW_KINDS,
   MAX_SENT_FIELDS,
   NEW_FLOW,
   credentialName,
@@ -21,6 +24,7 @@ import {
   refusedField,
   sendableFields,
   watchableFields,
+  watchesFields,
   webhookYaml,
   type FlowDraft,
   type FlowField,
@@ -29,7 +33,7 @@ import {
 import { rich, t } from '../lib/i18n';
 import { showFailure } from '../lib/formFocus';
 
-/** Подписка объекта: какие события записей, что отправить и какому флоу во Flowman (docs/flows.md). */
+/** Подписка объекта: какие события записей или кнопка для кого, что отправить и какому флоу во Flowman (docs/flows.md). */
 export function FlowPage() {
   const { object = '', id = NEW_FLOW } = useParams();
   const key = `${object} ${id}`;
@@ -63,6 +67,7 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
   /** Секрет, который составила страница: показывается, пока его не сменили и не сохранили. */
   const [generated, setGenerated] = useState<string | null>(null);
   const changed = JSON.stringify(draft) !== JSON.stringify(flowDraft(flow));
+  const isButton = draft.kind === 'button';
 
   const form = useRef<HTMLFormElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
@@ -169,39 +174,57 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
             <label>
               <input type="checkbox" checked={draft.is_active} onChange={(e) => patch('is_active', { is_active: e.target.checked })} /> {t('Active')}
             </label>
-            <div className="hint">{t('An inactive flow collects no new events; those already collected are still delivered.')}</div>
+            <div className="hint">
+              {isButton ? t('An inactive button is not shown; what is already requested is still delivered.') : t('An inactive flow collects no new events; those already collected are still delivered.')}
+            </div>
             {problem('is_active')}
           </div>
-          <div className="field">
-            <label htmlFor="flow-ignored">{t('Ignore changes made by')}</label>
-            <LookupInput
-              id="flow-ignored"
-              object="app_user"
-              value={draft.ignored_user?.id ?? ''}
-              displayName={draft.ignored_user?.name}
-              invalid={problems.ignored_user_id !== undefined}
-              describedBy={problems.ignored_user_id === undefined ? undefined : 'flow-ignored_user_id-error'}
-              onChange={(id, name) => patch('ignored_user_id', { ignored_user: id === '' ? null : { id, name } })}
-            />
-            <div className="hint">{t('The user the flow itself works as, so that its changes do not start it again.')}</div>
-            {problem('ignored_user_id')}
-          </div>
+          {!isButton && (
+            <div className="field">
+              <label htmlFor="flow-ignored">{t('Ignore changes made by')}</label>
+              <LookupInput
+                id="flow-ignored"
+                object="app_user"
+                value={draft.ignored_user?.id ?? ''}
+                displayName={draft.ignored_user?.name}
+                invalid={problems.ignored_user_id !== undefined}
+                describedBy={problems.ignored_user_id === undefined ? undefined : 'flow-ignored_user_id-error'}
+                onChange={(id, name) => patch('ignored_user_id', { ignored_user: id === '' ? null : { id, name } })}
+              />
+              <div className="hint">{t('The user the flow itself works as, so that its changes do not start it again.')}</div>
+              {problem('ignored_user_id')}
+            </div>
+          )}
         </section>
 
         <section className="card">
           <h2>{t('When')}</h2>
           <div className="record-form">
             <div className="field">
-              <Checkboxes
-                label={t('Events')}
-                options={FLOW_EVENTS}
-                chosen={draft.events}
-                a11y={a11y('events')}
-                onChange={(events) => patch('events', { events })}
-              />
-              {problem('events')}
+              <div className="multi" role="radiogroup" aria-label={t('What starts the flow')}>
+                {FLOW_KINDS.map((kind) => (
+                  <label key={kind.value}>
+                    <input type="radio" name="flow-kind" checked={draft.kind === kind.value} onChange={() => patch('kind', { kind: kind.value })} />
+                    {kind.label}
+                  </label>
+                ))}
+              </div>
+              {problem('kind')}
             </div>
-            {draft.events.includes('changed') && (
+            {isButton && <Roles chosen={draft.roles} a11y={a11y('roles')} problem={problem('roles')} onChange={(roles) => patch('roles', { roles })} />}
+            {!isButton && (
+              <div className="field">
+                <Checkboxes
+                  label={t('Events')}
+                  options={FLOW_EVENTS}
+                  chosen={draft.events}
+                  a11y={a11y('events')}
+                  onChange={(events) => patch('events', { events })}
+                />
+                {problem('events')}
+              </div>
+            )}
+            {watchesFields(draft) && (
               <div className="field">
                 <Checkboxes
                   label={t('Changed fields to watch')}
@@ -228,7 +251,11 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
               a11y={a11y('sent_fields')}
               onChange={(sent_fields) => patch('sent_fields', { sent_fields })}
             />
-            <div className="hint">{t('The record ID and the event are always sent. The fields are sent whoever made the change, even if that user cannot see them.')}</div>
+            <div className="hint">
+              {isButton
+                ? t('The record ID and who pressed the button are always sent. The fields are sent as they are saved, even if the user who pressed the button cannot see them.')
+                : t('The record ID and the event are always sent. The fields are sent whoever made the change, even if that user cannot see them.')}
+            </div>
             {problem('sent_fields')}
           </div>
         </section>
@@ -298,8 +325,62 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
           })}
         </p>
         <Copyable label={t('Flow trigger')} text={webhookYaml(object)} button={t('Copy YAML')} />
+        <p className="hint">
+          {rich('To see here and on the record how each run ended, add this too. <code>mycrm</code> is a credential of the type “mycrm”: the address of this CRM and an API token. Without it a run stays “Started”.', {
+            code: (inside) => <code>{inside}</code>,
+          })}
+        </p>
+        <Copyable label={t('Report of the end')} text={END_YAML} button={t('Copy the report YAML')} />
       </section>
     </form>
+  );
+}
+
+interface RolesProps {
+  chosen: Flow['roles'];
+  a11y: { 'aria-invalid': boolean; 'aria-describedby': string | undefined };
+  problem: ReactNode;
+  onChange: (roles: Flow['roles']) => void;
+}
+
+/** Кому видна кнопка. */
+function Roles({ chosen, a11y, problem, onChange }: RolesProps) {
+  return (
+    <div className="field">
+      <label htmlFor="flow-role">{t('Roles that see the button')}</label>
+      <ul className="app-roles">
+        {chosen.map((role) => (
+          <li key={role.id}>
+            {role.name}{' '}
+            <button
+              type="button"
+              aria-label={t('Remove role {name}', { name: role.name })}
+              onClick={() => {
+                onChange(chosen.filter((r) => r.id !== role.id));
+                // Кнопки больше нет: фокус — туда, где роль выбирают.
+                document.getElementById('flow-role')?.focus();
+              }}
+            >
+              ×
+            </button>
+          </li>
+        ))}
+      </ul>
+      <LookupInput
+        id="flow-role"
+        object={ROLE_OBJECT}
+        value=""
+        displayName={undefined}
+        exclude={chosen.map((role) => role.id)}
+        invalid={a11y['aria-invalid']}
+        describedBy={a11y['aria-describedby']}
+        onChange={(id, name) => {
+          if (id !== '' && !chosen.some((role) => role.id === id)) onChange([...chosen, { id, name }]);
+        }}
+      />
+      <div className="hint">{t('Administrators see every button.')}</div>
+      {problem}
+    </div>
   );
 }
 

@@ -1,5 +1,6 @@
-//! Флоу Flowman, которые запускают события записей (MC-64, контракт — `docs/flows.md`): подписки объекта и их доставки.
-//! Событие пишет триггер базы `_a_flow_event` (миграция `0088`), отправляет [`crate::flow_worker`].
+//! Флоу Flowman, которые запускают события записей (MC-64, контракт — `docs/flows.md`) и кнопки на карточке (MC-71): подписки
+//! объекта и их доставки. Событие пишет триггер базы `_a_flow_event` (миграция `0088`), нажатие — [`crate::record_flows`],
+//! отправляет и то, и другое [`crate::flow_worker`].
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -16,6 +17,7 @@ use url::Url;
 use crate::access::is_admin_object;
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
+use crate::flow_worker::{NOT_ACCEPTED, OUT_OF_TIME};
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::page_bounds_within;
 use crate::{AppState, begin_as, formula};
@@ -36,10 +38,24 @@ impl<'de> Deserialize<'de> for Hidden {
     }
 }
 
-/// Подписка целиком: чего в запросе нет, о том не догадываются. Не прислать можно лишь `url` и `secret` — останутся прежние.
+/// Что запускает флоу.
+#[derive(Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    /// События записей объекта.
+    #[default]
+    Events,
+    /// Кнопка на карточке записи.
+    Button,
+}
+
+/// Подписка целиком: чего в запросе нет, о том не догадываются. Не прислать можно `url` и `secret` — останутся прежние — и то,
+/// что есть лишь у кнопки: `kind` и `roles`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlowBody {
+    #[serde(default)]
+    kind: Kind,
     label: String,
     is_active: bool,
     events: Vec<String>,
@@ -47,6 +63,9 @@ pub struct FlowBody {
     sent_fields: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     ignored_user_id: Option<String>,
+    /// Id ролей, которым видна кнопка.
+    #[serde(default)]
+    roles: Vec<String>,
     #[serde(default)]
     url: Option<Hidden>,
     #[serde(default)]
@@ -67,18 +86,41 @@ pub fn webhook(url: &str, secret: &str, settings: Settings) -> Result<Webhook, E
 }
 
 impl FlowBody {
+    /// У кнопки — только роли, у подписки на события их нет.
+    async fn check_kind(&self, conn: &mut PgConnection) -> Result<(), ApiError> {
+        if self.kind == Kind::Events {
+            return if self.roles.is_empty() { Ok(()) } else { Err(invalid("only a button has roles", "roles")) };
+        }
+        let set = [(!self.events.is_empty(), "events"), (!self.watched_fields.is_empty(), "watched_fields"), (self.ignored_user_id.is_some(), "ignored_user_id")];
+        if let Some((_, field)) = set.iter().find(|(is_set, _)| *is_set) {
+            return Err(invalid("a button is pressed by a person: it has no events, no fields to watch and no ignored user", field));
+        }
+        if self.roles.is_empty() {
+            return Err(invalid("choose at least one role", "roles"));
+        }
+        let known: Vec<String> = sqlx::query_scalar("SELECT id::text FROM crm.role WHERE id::text = ANY ($1) AND NOT is_deleted FOR KEY SHARE")
+            .bind(&self.roles)
+            .fetch_all(conn)
+            .await?;
+        match self.roles.iter().find(|role| !known.contains(role)) {
+            Some(role) => Err(invalid(format!("role \"{role}\" not found"), "roles")),
+            None => Ok(()),
+        }
+    }
+
     /// Проверяет и приводит к виду, в котором подписка хранится. `is_new` — адрес и секрет обязательны.
     async fn check(&mut self, conn: &mut PgConnection, obj: &ObjectMeta, is_new: bool) -> Result<(), ApiError> {
         self.label = self.label.trim().to_string();
         if self.label.is_empty() || self.label.chars().count() > 80 {
             return Err(invalid("the name must have 1 to 80 characters", "label"));
         }
+        self.check_kind(conn).await?;
         if let Some(event) = self.events.iter().find(|e| !EVENTS.contains(&e.as_str())) {
             return Err(invalid(format!("\"{event}\" is not an event: use {}", EVENTS.join(", ")), "events"));
         }
         let chosen: Vec<String> = EVENTS.iter().filter(|e| self.events.iter().any(|c| c == *e)).map(|e| e.to_string()).collect();
         self.events = chosen;
-        if self.events.is_empty() {
+        if self.kind == Kind::Events && self.events.is_empty() {
             return Err(invalid("choose at least one event", "events"));
         }
 
@@ -144,9 +186,11 @@ impl FlowBody {
 
 /// Подписка в ответе. От адреса — один узел, секрета нет совсем.
 const FLOW_JSON: &str = "jsonb_build_object(
-    'id', s.id, 'label', s.label, 'is_active', s.is_active, 'events', s.events, 'watched_fields', s.watched_fields,
+    'id', s.id, 'kind', s.kind, 'label', s.label, 'is_active', s.is_active, 'events', s.events, 'watched_fields', s.watched_fields,
     'sent_fields', s.sent_fields, 'host', substring(s.url FROM '://([^/]+)/'),
     'ignored_user', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = s.ignored_user_id),
+    'roles', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'name', r.name) ORDER BY lower(r.name), r.id), '[]')
+                FROM crm.flow_subscription_role x JOIN crm.role r ON r.id = x.role_id AND NOT r.is_deleted WHERE x.subscription_id = s.id),
     'counts', jsonb_build_object(
         'pending', (SELECT count(*) FROM crm.flow_delivery d WHERE d.subscription_id = s.id AND d.status = 'pending'),
         'failed', (SELECT count(*) FROM crm.flow_delivery d WHERE d.subscription_id = s.id AND d.status = 'failed')),
@@ -188,7 +232,7 @@ async fn save(
             read_one(conn, obj, id).await?;
             "UPDATE crm.flow_subscription
                 SET label = $3, is_active = $4, events = $5, watched_fields = $6, sent_fields = $7, ignored_user_id = $8, paused_until = NULL,
-                    url = coalesce($9, url), secret = coalesce($10, secret), last_modified_by_id = $11, last_modified_date = now()
+                    url = coalesce($9, url), secret = coalesce($10, secret), last_modified_by_id = $11, last_modified_date = now(), kind = $12
               WHERE object_rel = $1::regclass AND id::text = $2 RETURNING id::text"
         }
         None => {
@@ -200,8 +244,8 @@ async fn save(
                 return Err(ApiError::bad_request("too_many_flows", format!("an object can have at most {MAX_FLOWS} flows")));
             }
             "INSERT INTO crm.flow_subscription
-                    (object_rel, label, is_active, events, watched_fields, sent_fields, ignored_user_id, url, secret, created_by_id, last_modified_by_id)
-             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11 WHERE $2::text IS NULL RETURNING id::text"
+                    (object_rel, label, is_active, events, watched_fields, sent_fields, ignored_user_id, url, secret, created_by_id, last_modified_by_id, kind)
+             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12 WHERE $2::text IS NULL RETURNING id::text"
         }
     };
     body.check(conn, obj, id.is_none()).await?;
@@ -217,7 +261,14 @@ async fn save(
         .bind(body.url.map(|url| url.0))
         .bind(body.secret.map(|secret| secret.0))
         .bind(&user.id)
+        .bind(if body.kind == Kind::Button { "button" } else { "events" })
         .fetch_one(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM crm.flow_subscription_role WHERE subscription_id = $1::uuid").bind(&id).execute(&mut *conn).await?;
+    sqlx::query("INSERT INTO crm.flow_subscription_role (subscription_id, role_id) SELECT DISTINCT $1::uuid, r FROM unnest($2::text[]) r")
+        .bind(&id)
+        .bind(&body.roles)
+        .execute(&mut *conn)
         .await?;
     set_trigger(conn, obj).await?;
     // Пауза снята, и ждать нечего.
@@ -308,6 +359,14 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Состояние запуска доставки `d`. Начат он, если Flowman её принял; дальше — его слова.
+pub(crate) const RUN_STATUS: &str = "coalesce(d.run_status, CASE WHEN d.status = 'done' THEN 'started' END)";
+
+/// Причина у доставки на языке запроса. Остальные, кроме этих, — слова Flowman: они остаются как есть.
+pub(crate) fn said(error: &str) -> String {
+    if [NOT_ACCEPTED, OUT_OF_TIME].contains(&error) { crate::language::message(error) } else { error.to_string() }
+}
+
 #[derive(Deserialize)]
 pub struct DeliveryParams {
     status: Option<String>,
@@ -337,7 +396,8 @@ pub async fn deliveries(
             'rows', (SELECT coalesce(jsonb_agg(jsonb_build_object(
                                 'id', d.id, 'event', d.event, 'record_id', d.record_id, 'record_name', t.name, 'status', d.status,
                                 'attempts', d.attempts, 'next_try_at', CASE WHEN d.status = 'pending' THEN greatest(d.next_try_at, (SELECT paused_until FROM crm.flow_subscription WHERE id = $1::uuid)) END,
-                                'error', d.error, 'run_id', d.run_id, 'created_date', d.created_date, 'finished_date', d.finished_date)
+                                'error', d.error, 'run_id', d.run_id, 'run_status', {RUN_STATUS}, 'run_error', d.run_error, 'run_ended_at', d.run_ended_at,
+                                'created_date', d.created_date, 'finished_date', d.finished_date)
                                 ORDER BY d.number DESC), '[]')
                        FROM (SELECT * FROM crm.flow_delivery
                               WHERE subscription_id = $1::uuid AND status <> 'skipped' AND ($2::text IS NULL OR status = $2)
@@ -356,7 +416,7 @@ pub async fn deliveries(
     }
     let mut page: Value = serde_json::from_str(&page).expect("the database made this JSON");
     for row in page["rows"].as_array_mut().into_iter().flatten() {
-        crate::language::put(row, "error", crate::language::message);
+        crate::language::put(row, "error", said);
     }
     Ok(([(CONTENT_TYPE, "application/json")], page.to_string()))
 }
@@ -420,7 +480,7 @@ pub async fn retry_failed(
     Ok(Json(json!({ "retried": retried })))
 }
 
-async fn wake(conn: &mut PgConnection) -> Result<(), ApiError> {
+pub(crate) async fn wake(conn: &mut PgConnection) -> Result<(), ApiError> {
     sqlx::query("SELECT pg_notify($1, '')").bind(crate::flow_worker::CHANNEL).execute(conn).await?;
     Ok(())
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { api, ApiError, type FormulaInput, type RevealedField } from './api';
 
@@ -70,6 +70,16 @@ export function useDebounced<T>(value: T, delayMs: number): T {
     return () => clearTimeout(timer);
   }, [value, delayMs]);
   return debounced;
+}
+
+function watchVisibility(changed: () => void): () => void {
+  document.addEventListener('visibilitychange', changed);
+  return () => document.removeEventListener('visibilitychange', changed);
+}
+
+/** Видна ли вкладка браузера. */
+export function useTabVisible(): boolean {
+  return useSyncExternalStore(watchVisibility, () => document.visibilityState !== 'hidden');
 }
 
 /** Пока есть несохранённое, закрытие вкладки переспрашивает. */

@@ -1,4 +1,4 @@
-//! Отправка событий записей во Flowman (MC-64, `docs/flows.md`, «Доставка»). Очередь — таблица `crm.flow_delivery`: работник
+//! Отправка событий записей и нажатых кнопок во Flowman (MC-64, `docs/flows.md`, «Доставка»). Очередь — таблица `crm.flow_delivery`: работник
 //! берёт доставку в аренду, вызывает флоу без соединения с базой и записывает исход. Повторы и сроки ведёт база, поэтому
 //! остановка сервера посреди отправки ничего не теряет.
 
@@ -12,15 +12,15 @@ use flowman_client::{Called, Error, Note, Settings};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use serde_json::value::RawValue;
-use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Postgres, Transaction};
 use tokio::task::{Id, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::action_plans::{listen, woken};
 use crate::flows::webhook;
 
-/// Сюда пишет триггер `_a_flow_event`.
+/// Сюда пишут триггер `_a_flow_event` и нажатие кнопки.
 pub(crate) const CHANNEL: &str = "crm_flows";
 const SLOTS: usize = 8;
 const TICK: Duration = Duration::from_secs(15);
@@ -32,7 +32,9 @@ pub const LEASE: Duration = Duration::from_secs(30);
 /// Сколько остановка сервера ждёт начатых отправок.
 pub const GRACE: Duration = Duration::from_secs(5);
 /// Webhook отвечает выходом флоу, а не сразу: такой запуск держит место и обрывается по времени.
-const NOT_ACCEPTED: &str = "the flow answers with its output: set respond: accepted";
+pub(crate) const NOT_ACCEPTED: &str = "the flow answers with its output: set respond: accepted";
+/// Срок вышел раньше, чем кто-нибудь ответил.
+pub(crate) const OUT_OF_TIME: &str = "Flowman could not be reached in time";
 
 /// Доставка в аренде. Без `Debug`: в ней адрес и секрет.
 #[derive(sqlx::FromRow)]
@@ -110,7 +112,17 @@ async fn send_all(db: &PgPool, roots: Vec<Vec<u8>>, lease: Duration, stop: impl 
         if listener.is_none() {
             listener = listen(&own, &[CHANNEL]).await.inspect_err(|error| tracing::error!("flows: {error}")).ok();
         }
-        let wait = match take(db, SLOTS - sending.len(), lease).await {
+        let took = tokio::select! {
+            biased;
+            // Остановка застала `take`: без фиксации доставки остаются в очереди, какими были.
+            () = &mut stop => break,
+            took = take(db, SLOTS - sending.len(), lease) => took,
+        };
+        let taken = match took {
+            Ok((tx, taken, wait)) => tx.commit().await.map(|()| (taken, wait)),
+            Err(error) => Err(error),
+        };
+        let wait = match taken {
             Ok((taken, wait)) => {
                 for delivery in taken {
                     let hold = (delivery.id.clone(), delivery.attempts);
@@ -202,13 +214,15 @@ async fn clean(db: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Берёт в аренду до `free` доставок. Вторым — через сколько подойдёт следующий срок: доставки, паузы или аренды.
-async fn take(db: &PgPool, free: usize, lease: Duration) -> Result<(Vec<Taken>, Duration), sqlx::Error> {
+/// Берёт в аренду до `free` доставок: они взяты, когда транзакция зафиксирована. Последним — через сколько подойдёт следующий
+/// срок: доставки, паузы или аренды.
+async fn take(db: &PgPool, free: usize, lease: Duration) -> Result<(Transaction<'static, Postgres>, Vec<Taken>, Duration), sqlx::Error> {
+    let mut tx = db.begin().await?;
     sqlx::query(
         "UPDATE crm.flow_delivery SET status = 'pending', leased_until = NULL
           WHERE id IN (SELECT id FROM crm.flow_delivery WHERE status = 'sending' AND leased_until <= now() FOR UPDATE SKIP LOCKED)",
     )
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     // Меньше занятые подписки — первыми: зависший флоу с длинной очередью не займёт все места. У записи впереди нет ни
     // более раннего события, ни того, что отправляется сейчас: повтор прежнего (Retry) бывает и позже следующего.
@@ -246,7 +260,7 @@ async fn take(db: &PgPool, free: usize, lease: Duration) -> Result<(Vec<Taken>, 
     )
     .bind(free as i64)
     .bind(lease.as_secs_f64())
-    .fetch_all(db)
+    .fetch_all(&mut *tx)
     .await?;
     let soonest: Option<f64> = sqlx::query_scalar(
         "SELECT extract(epoch FROM min(at) - now())::float8
@@ -260,11 +274,11 @@ async fn take(db: &PgPool, free: usize, lease: Duration) -> Result<(Vec<Taken>, 
                  -- Чужая аренда: работник, который её взял, мог и пропасть.
                  SELECT min(leased_until) FROM crm.flow_delivery WHERE status = 'sending') x",
     )
-    .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
     // Срок вышел, а доставка осталась — её держит чужая транзакция: без передышки цикл крутился бы до её конца.
     let wait = soonest.map_or(TICK, |seconds| if seconds > 0.0 { TICK.min(Duration::from_secs_f64(seconds)) } else { BLOCKED });
-    Ok((taken, wait))
+    Ok((tx, taken, wait))
 }
 
 async fn deliver(db: PgPool, roots: Arc<Vec<Vec<u8>>>, delivery: Taken) {
@@ -319,11 +333,15 @@ async fn finish(db: &PgPool, delivery: &Taken, outcome: Outcome) -> Result<(), s
         Outcome::Again { error } => ("pending", Some(error), None),
         Outcome::Failed { error } => ("failed", error, None),
     };
-    // Отправленные значения больше не нужны: повторяют только неудачную доставку, и ту — пока есть запись.
+    // Отправленные значения больше не нужны: повторяют только неудачную доставку, и ту — пока есть запись. О конце запуска
+    // Flowman мог сообщить раньше, чем ответил здесь; назвал он другой запуск — тот, прежний, уже не в счёт.
     sqlx::query(
         "UPDATE crm.flow_delivery d
-            SET status = n.status, leased_until = NULL, run_id = $5,
-                error = CASE WHEN n.status = 'done' THEN $4 ELSE coalesce($4, d.error, 'Flowman could not be reached in time') END,
+            SET status = n.status, leased_until = NULL, run_id = coalesce($5, d.run_id),
+                run_status = CASE WHEN $5 IS NULL OR d.run_id = $5 THEN d.run_status END,
+                run_error = CASE WHEN $5 IS NULL OR d.run_id = $5 THEN d.run_error END,
+                run_ended_at = CASE WHEN $5 IS NULL OR d.run_id = $5 THEN d.run_ended_at END,
+                error = CASE WHEN n.status = 'done' THEN $4 ELSE coalesce($4, d.error, $6) END,
                 payload = CASE WHEN n.status = 'done' OR (n.status = 'failed' AND d.record_gone) THEN '{}' ELSE d.payload END,
                 finished_date = CASE WHEN n.status <> 'pending' THEN now() END,
                 next_try_at = now() + n.wait, pause = least(d.pause * 2, interval '1 hour')
@@ -337,6 +355,7 @@ async fn finish(db: &PgPool, delivery: &Taken, outcome: Outcome) -> Result<(), s
     .bind(status)
     .bind(error)
     .bind(run)
+    .bind(OUT_OF_TIME)
     .execute(db)
     .await?;
     Ok(())

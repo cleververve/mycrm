@@ -20,6 +20,7 @@ import { ProductPlans } from '../components/ProductPlans';
 import { RecordTranslations } from '../components/RecordTranslations';
 import { QuoteOrder } from '../components/QuoteOrder';
 import { RecordApproval } from '../components/RecordApproval';
+import { RecordFlows } from '../components/RecordFlows';
 import { RecordSharing } from '../components/RecordSharing';
 import { RelatedList } from '../components/RelatedLists';
 import { RoleAssignments } from '../components/RoleAssignments';
@@ -733,6 +734,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               />
             )}
             {describe.approvals && <RecordApproval object={object} record={record} onChanged={reread} />}
+            {!isAdminObject(object) && <RecordFlows object={object} id={record.id} isAdmin={me?.is_admin === true} />}
             {/* Дополнительные роли — только администратору. В правке панели нет: после
                 сохранения она монтируется заново и перечитывает перечень — новая основная
                 роль из него уходит. */}

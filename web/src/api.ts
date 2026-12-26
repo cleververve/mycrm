@@ -2116,11 +2116,17 @@ export interface RecordPlans {
   plans: ActionPlan[];
 }
 
-// --- События записей запускают флоу (docs/flows.md) ----------------------------
+// --- События записей и кнопки карточки запускают флоу (docs/flows.md) -----------
 
 export type FlowEvent = 'created' | 'changed' | 'deleted' | 'restored';
+/** События записей объекта или кнопка на карточке. */
+export type FlowKind = 'events' | 'button';
 
 export interface FlowInput {
+  /** Нет — события. */
+  kind?: FlowKind;
+  /** Id ролей, которым видна кнопка. */
+  roles?: string[];
   label: string;
   is_active: boolean;
   events: FlowEvent[];
@@ -2135,6 +2141,8 @@ export interface FlowInput {
 
 export interface Flow {
   id: string;
+  kind: FlowKind;
+  roles: { id: string; name: string }[];
   label: string;
   is_active: boolean;
   events: FlowEvent[];
@@ -2148,10 +2156,13 @@ export interface Flow {
 }
 
 export type DeliveryStatus = 'pending' | 'sending' | 'done' | 'failed';
+/** Чем кончился запуск, по словам Flowman; `started` — ещё не сообщал или сообщать не настроен. */
+export type FlowRunStatus = 'started' | 'completed' | 'failed' | 'cancelled';
 
 export interface FlowDelivery {
   id: string;
-  event: FlowEvent;
+  /** `requested` — нажали кнопку. */
+  event: FlowEvent | 'requested';
   record_id: string;
   /** `null` — карточки нет. */
   record_name: string | null;
@@ -2161,6 +2172,11 @@ export interface FlowDelivery {
   error: string | null;
   /** Номер запуска во Flowman, если он его назвал. */
   run_id: string | number | null;
+  /** `null` — запуск ещё не начат. */
+  run_status: FlowRunStatus | null;
+  /** Слова Flowman: не переводятся. */
+  run_error: string | null;
+  run_ended_at: string | null;
   created_date: string;
   finished_date: string | null;
 }
@@ -2168,6 +2184,35 @@ export interface FlowDelivery {
 export interface FlowDeliveries {
   total: number;
   rows: FlowDelivery[];
+}
+
+/** Кнопка флоу на карточке; `busy` — прежнее нажатие на этой записи ещё не доставлено. */
+export interface FlowButton {
+  id: string;
+  label: string;
+  busy: boolean;
+}
+
+export interface FlowRun {
+  id: number;
+  flow: { id: string; label: string };
+  event: FlowDelivery['event'];
+  user: { id: string; name: string } | null;
+  created_date: string;
+  status: DeliveryStatus;
+  run_status: FlowRunStatus | null;
+  run_ended_at: string | null;
+  /** Дальше — только администратору. */
+  error?: string | null;
+  run_error?: string | null;
+  run_id?: number | null;
+  flowman_url?: string;
+}
+
+export interface RecordFlows {
+  buttons: FlowButton[];
+  /** Новые сверху. */
+  runs: FlowRun[];
 }
 
 // --- Вход для программ (docs/program-access.md) ---------------------------------
@@ -2593,6 +2638,10 @@ export const api = {
 
   listFlows: (object: string, signal?: AbortSignal) =>
     request<{ flows: Flow[] }>('GET', `/objects/${enc(object)}/flows`, undefined, signal).then((r) => r.flows),
+
+  recordFlows: (object: string, id: string, signal?: AbortSignal) => request<RecordFlows>('GET', `/records/${enc(object)}/${enc(id)}/flows`, undefined, signal),
+
+  pressFlow: (object: string, id: string, button: string) => request<{ id: number }>('POST', `/records/${enc(object)}/${enc(id)}/flows/${enc(button)}`),
 
   createFlow: (object: string, body: FlowInput) => request<Flow>('POST', `/objects/${enc(object)}/flows`, body),
 

@@ -51,6 +51,7 @@ pub mod print;
 pub mod quote_templates;
 pub mod quotes;
 pub mod records;
+pub mod record_flows;
 pub mod recycle_bin;
 pub mod reports;
 pub mod role_assignments;
@@ -168,6 +169,9 @@ pub fn app(state: AppState) -> Router {
         .route("/api/records/{object}/{id}/shares", get(shares::list))
         .route("/api/records/{object}/{id}/shares/{recipient_id}", put(shares::put).delete(shares::delete))
         .route("/api/records/{object}/{id}/approval", get(approvals::of_record).post(approvals::submit))
+        .route("/api/records/{object}/{id}/flows", get(record_flows::of_record))
+        .route("/api/records/{object}/{id}/flows/{button}", post(record_flows::press))
+        .route("/api/flow-runs/{delivery}", post(record_flows::ended))
         .route("/api/approvals", get(approvals::list))
         .route("/api/approvals/count", get(approvals::count))
         .route("/api/approvals/{id}/decision", post(approvals::decide))

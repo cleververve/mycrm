@@ -1,6 +1,6 @@
-// Подписки «событие записи → флоу во Flowman» (docs/flows.md). Без React и без сети.
+// Подписки «событие записи или кнопка → флоу во Flowman» (docs/flows.md). Без React и без сети.
 
-import { ApiError, type DeliveryStatus, type FieldMeta, type Flow, type FlowEvent, type FlowInput, type ObjectDescribe } from '../api';
+import { ApiError, type DeliveryStatus, type FieldMeta, type Flow, type FlowDelivery, type FlowEvent, type FlowInput, type FlowKind, type FlowRun, type FlowRunStatus, type ObjectDescribe } from '../api';
 import { availableListFields, detailFields } from './fields';
 import { t } from './i18n';
 
@@ -17,7 +17,12 @@ export const FLOW_EVENTS: { value: FlowEvent; label: string }[] = [
   { value: 'deleted', label: t('Deleted') },
   { value: 'restored', label: t('Restored') },
 ];
-export const eventLabel = (event: FlowEvent) => FLOW_EVENTS.find((e) => e.value === event)?.label ?? event;
+export const eventLabel = (event: FlowDelivery['event']) => (event === 'requested' ? t('Button pressed') : (FLOW_EVENTS.find((e) => e.value === event)?.label ?? event));
+
+export const FLOW_KINDS: { value: FlowKind; label: string }[] = [
+  { value: 'events', label: t('When a record changes') },
+  { value: 'button', label: t('With a button on the record') },
+];
 
 export const DELIVERY_STATUSES: { value: DeliveryStatus; label: string }[] = [
   { value: 'pending', label: t('Waiting') },
@@ -27,8 +32,34 @@ export const DELIVERY_STATUSES: { value: DeliveryStatus; label: string }[] = [
 ];
 export const statusLabel = (status: DeliveryStatus) => DELIVERY_STATUSES.find((s) => s.value === status)?.label ?? status;
 
+const RUN_STATUSES: Record<FlowRunStatus, string> = {
+  started: t('Started', {}, 'run'),
+  completed: t('Completed', {}, 'run'),
+  failed: t('Failed', {}, 'run'),
+  cancelled: t('Cancelled', {}, 'run'),
+};
+export const runStatusLabel = (status: FlowRunStatus) => RUN_STATUSES[status];
+
+/** Что стало с запуском на карточке: что сказал Flowman, а до того — что с отправкой. */
+export function runLabel(run: Pick<FlowRun, 'status' | 'run_status'>): string {
+  if (run.run_status !== null) return runStatusLabel(run.run_status);
+  return run.status === 'failed' ? t('Not delivered', {}, 'run') : t('Waiting to start');
+}
+
+/** Состояние запуска ещё переменится: доставка в пути или Flowman не сказал, чем он кончился. */
+export const isUnfinished = (run: Pick<FlowRun, 'status' | 'run_status'>) =>
+  run.status === 'pending' || run.status === 'sending' || run.run_status === 'started';
+
+/**
+ * Через сколько спросить снова, если уже спрашивали `asked` раз: от двух секунд до минуты. `null` — хватит, прошло около
+ * четверти часа: флоу долгий или о конце не сообщает.
+ */
+export const nextLook = (asked: number): number | null => (asked >= 20 ? null : Math.min(60_000, 2000 * 1.5 ** asked));
+
 /** Черновик страницы. Адрес и секрет сохранённой подписки сервер не показывает: пустые — прежние. */
 export interface FlowDraft {
+  kind: FlowKind;
+  roles: Flow['roles'];
   label: string;
   is_active: boolean;
   events: FlowEvent[];
@@ -41,6 +72,8 @@ export interface FlowDraft {
 
 export function flowDraft(flow: Flow | null): FlowDraft {
   return {
+    kind: flow?.kind ?? 'events',
+    roles: flow?.roles ?? [],
     label: flow?.label ?? '',
     is_active: flow?.is_active ?? true,
     events: flow?.events ?? [],
@@ -52,18 +85,24 @@ export function flowDraft(flow: Flow | null): FlowDraft {
   };
 }
 
-/** Тело запроса: пустые адрес и секрет не шлются, а поля, за которыми следить не для чего, — пустым набором. */
+/** Тело запроса: пустые адрес и секрет не шлются, а то, чего у этого вида нет или за чем следить не для чего, — пустое. */
 export function flowInput(draft: FlowDraft): FlowInput {
-  const { ignored_user, url, secret, ...rest } = draft;
+  const { kind, roles, ignored_user, url, secret, ...rest } = draft;
+  const isButton = kind === 'button';
   return {
     ...rest,
+    ...(isButton && { kind, roles: roles.map((role) => role.id) }),
     label: draft.label.trim(),
-    watched_fields: draft.events.includes('changed') ? draft.watched_fields : [],
-    ignored_user_id: ignored_user?.id ?? null,
+    events: isButton ? [] : draft.events,
+    watched_fields: watchesFields(draft) ? draft.watched_fields : [],
+    ignored_user_id: isButton ? null : (ignored_user?.id ?? null),
     ...(url.trim() !== '' && { url: url.trim() }),
     ...(secret !== '' && { secret }),
   };
 }
+
+/** Показаны ли на странице поля, за которыми следить. */
+export const watchesFields = (draft: FlowDraft) => draft.kind === 'events' && draft.events.includes('changed');
 
 /** Поля формы, у которых страница показывает ошибку. */
 export type FlowField = keyof FlowInput;
@@ -73,7 +112,8 @@ export type FlowProblems = Partial<Record<FlowField, string>>;
 export function flowProblems(draft: FlowDraft, isNew: boolean): FlowProblems {
   const problems: FlowProblems = {};
   if (draft.label.trim() === '') problems.label = t('Give it a name.');
-  if (draft.events.length === 0) problems.events = t('Choose at least one event.');
+  if (draft.kind === 'button' && draft.roles.length === 0) problems.roles = t('Choose at least one role.');
+  if (draft.kind === 'events' && draft.events.length === 0) problems.events = t('Choose at least one event.');
   if (isNew && draft.url.trim() === '') problems.url = t('Enter the webhook address of the flow.');
   if (draft.secret === '') {
     if (isNew) problems.secret = t('Enter or generate the signing secret.');
@@ -83,15 +123,20 @@ export function flowProblems(draft: FlowDraft, isNew: boolean): FlowProblems {
   return problems;
 }
 
-const FLOW_FIELDS: readonly string[] = ['label', 'is_active', 'events', 'watched_fields', 'sent_fields', 'ignored_user_id', 'url', 'secret'] satisfies FlowField[];
+const FLOW_FIELDS: readonly string[] = ['label', 'is_active', 'kind', 'sent_fields', 'url', 'secret'] satisfies FlowField[];
+/** Чего нет у другого вида подписки. */
+const OWN_FIELDS: Record<FlowKind, readonly string[]> = {
+  events: ['events', 'watched_fields', 'ignored_user_id'] satisfies FlowField[],
+  button: ['roles'] satisfies FlowField[],
+};
 
 /** Отказ сервера — у поля, если оно сейчас на странице; иначе `null`, и сообщение встаёт над формой. */
 export function refusedField(error: unknown, draft: FlowDraft): FlowProblems | null {
   if (!(error instanceof ApiError) || error.field === null) return null;
   // Элемент набора — `sent_fields.3`.
   const name = error.field.split('.')[0]!;
-  if (!FLOW_FIELDS.includes(name)) return null;
-  if (name === 'watched_fields' && !draft.events.includes('changed')) return null;
+  if (!FLOW_FIELDS.includes(name) && !OWN_FIELDS[draft.kind].includes(name)) return null;
+  if (name === 'watched_fields' && !watchesFields(draft)) return null;
   return { [name]: error.message };
 }
 
@@ -126,6 +171,12 @@ export function webhookYaml(object: string): string {
       credential: ${credentialName(object)}
 `;
 }
+
+/** Чтобы Flowman сообщал, чем кончился запуск: тоже для вставки в описание флоу. */
+export const END_YAML = `onEnd:
+  endpoint: "cred://api/flow-runs/\${ .payload.id }"
+  credentials: mycrm
+`;
 
 /** Почему доставку не вернули в очередь. */
 export function retryProblem(error: unknown): string {

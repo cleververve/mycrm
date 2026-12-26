@@ -1,0 +1,237 @@
+//! Флоу на карточке записи (MC-71, контракт — `docs/flows.md`): кнопки, последние запуски и сообщение Flowman о конце запуска.
+//! Нажатие — та же доставка, что и событие записи: отправляет её [`crate::flow_worker`].
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, PgConnection};
+
+use crate::access::{Access, Action};
+use crate::auth::CurrentUser;
+use crate::error::{ApiError, ApiJson};
+use crate::flows::{RUN_STATUS, said, wake};
+use crate::meta::{ObjectMeta, load_object};
+use crate::records::record_not_found;
+use crate::tokens::Program;
+use crate::{AppState, begin_as};
+
+const SHOWN_RUNS: i64 = 10;
+const MAX_ERROR: usize = 1000;
+
+/// Видна ли человеку `$1` кнопка `s`; `$2` — администратор ли он.
+const VISIBLE: &str = "s.kind = 'button' AND ($2 OR EXISTS (SELECT 1 FROM crm.flow_subscription_role r
+    WHERE r.subscription_id = s.id AND r.role_id IN (SELECT crm.user_role_ids($1))))";
+
+/// Запись `t` из `$1` — не в корзине и открыта этому пользователю.
+fn readable(access: &Access, obj: &ObjectMeta) -> String {
+    format!("t.id = $1 AND NOT t.is_deleted AND {}", access.row_condition(&obj.name, Action::Read))
+}
+
+/// Нажатие кнопки `s` на записи, которое ещё не доставлено.
+fn waiting(record: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM crm.flow_delivery d
+                      WHERE d.record_id = {record} AND d.subscription_id = s.id AND d.event = 'requested' AND d.status IN ('pending', 'sending'))")
+}
+
+/// `GET /api/records/{object}/{id}/flows` — кнопки этого человека и последние запуски записи, новые сверху. Причины отказов и
+/// запуски от событий — только администратору.
+pub async fn of_record(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM {} t WHERE {})", obj.table(), readable(&access, &obj));
+    if !sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(&id).fetch_one(&mut *tx).await? {
+        return Err(record_not_found(&id));
+    }
+    let buttons: Value = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT coalesce(jsonb_agg(jsonb_build_object('id', s.id, 'label', s.label, 'busy', {}) ORDER BY lower(s.label), s.id), '[]')
+           FROM crm.flow_subscription s WHERE s.object_rel = $3::regclass AND s.is_active AND {VISIBLE}",
+        waiting("$4")
+    )))
+    .bind(&user.id)
+    .bind(user.is_admin)
+    .bind(obj.table())
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let runs = runs(&mut tx, &user, &id).await?;
+    Ok(Json(json!({ "buttons": buttons, "runs": runs })))
+}
+
+async fn runs(conn: &mut PgConnection, user: &CurrentUser, record: &str) -> Result<Vec<Value>, ApiError> {
+    // `id` — порядковый номер, а не номер доставки: тем сообщают о конце запуска, и знать его остальным незачем. От адреса
+    // webhook виден один узел, и страницы отдельного запуска, известной по его номеру, у редактора Flowman нет.
+    let mut runs: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT jsonb_build_object(
+                    'id', d.number, 'flow', jsonb_build_object('id', s.id, 'label', s.label), 'event', d.event,
+                    'user', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = d.user_id),
+                    'created_date', d.created_date, 'status', d.status, 'run_status', {RUN_STATUS}, 'run_ended_at', d.run_ended_at)
+                || CASE WHEN $2 THEN jsonb_build_object('error', d.error, 'run_error', d.run_error, 'run_id', d.run_id,
+                                                        'flowman_url', substring(s.url FROM '^https?://[^/]+/') || 'executions') ELSE '{{}}' END
+           FROM crm.flow_delivery d JOIN crm.flow_subscription s ON s.id = d.subscription_id
+          WHERE d.record_id = $3 AND d.status <> 'skipped' AND ($2 OR d.event = 'requested' AND {VISIBLE})
+          ORDER BY d.number DESC LIMIT $4"
+    )))
+    .bind(&user.id)
+    .bind(user.is_admin)
+    .bind(record)
+    .bind(SHOWN_RUNS)
+    .fetch_all(conn)
+    .await?;
+    for run in &mut runs {
+        crate::language::put(run, "error", said);
+    }
+    Ok(runs)
+}
+
+/// Кнопки нет, она не этого объекта, выключена, не для этого человека, или запись ему недоступна: чего именно, не говорят.
+fn no_button() -> ApiError {
+    ApiError::not_found("there is no such button on this record")
+}
+
+/// `POST /api/records/{object}/{id}/flows/{button}` — нажать кнопку: 202 и `{"id"}`, номер запуска в списке карточки.
+pub async fn press(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((object, id, button)): Path<(String, String, String)>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &object).await?;
+    let access = Access::load(&mut tx, &user).await?;
+    // Нажатия одной кнопки — по очереди: второе из двух разом увидит доставку первого.
+    let button: String = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT s.id::text FROM crm.flow_subscription s
+          WHERE s.id::text = $3 AND s.object_rel = $4::regclass AND s.is_active AND {VISIBLE} FOR NO KEY UPDATE OF s"
+    )))
+    .bind(&user.id)
+    .bind(user.is_admin)
+    .bind(&button)
+    .bind(obj.table())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(no_button)?;
+    // Значения — как у событий: `to_jsonb` строки таблицы, какие поля видит нажавший, неважно. Окончательное удаление записи
+    // ждёт этой транзакции и увидит её доставку.
+    let sql = format!(
+        "SELECT (SELECT coalesce(jsonb_object_agg(f, to_jsonb(t) -> f), '{{}}') FROM unnest(s.sent_fields) f)::text, {}
+           FROM {} t, crm.flow_subscription s WHERE {} AND s.id = $2::uuid FOR KEY SHARE OF t",
+        waiting("t.id"),
+        obj.table(),
+        readable(&access, &obj)
+    );
+    let found: Option<(String, bool)> =
+        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(&id).bind(&button).fetch_optional(&mut *tx).await?;
+    let (payload, is_waiting) = found.ok_or_else(no_button)?;
+    if is_waiting {
+        return Err(ApiError::conflict("already_requested", "this flow is already requested for this record and is not delivered yet"));
+    }
+    let number: i64 = sqlx::query_scalar(
+        "INSERT INTO crm.flow_delivery (subscription_id, object_rel, record_id, event, was, changed, payload, user_id, status)
+         VALUES ($1::uuid, $2::regclass, $3, 'requested', 'live', '{}', $4::jsonb, $5, 'pending') RETURNING number",
+    )
+    .bind(&button)
+    .bind(obj.table())
+    .bind(&id)
+    .bind(&payload)
+    .bind(&user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    wake(&mut tx).await?;
+    tx.commit().await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "id": number }))))
+}
+
+/// Чем кончился запуск, по словам Flowman (`onEnd`). Ключи, которых CRM не читает (`started_at` и будущие), не мешают.
+#[derive(Deserialize)]
+pub struct Ended {
+    execution_id: i64,
+    status: Status,
+    #[serde(default)]
+    error: Option<RunError>,
+    ended_at: String,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl Status {
+    fn name(self) -> &'static str {
+        match self {
+            Status::Completed => "completed",
+            Status::Failed => "failed",
+            Status::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RunError {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    title: Option<String>,
+    detail: Option<String>,
+}
+
+impl RunError {
+    /// Название и подробности одной строкой, без управляющих знаков и не длиннее [`MAX_ERROR`]; сказать нечего — `None`.
+    fn text(&self) -> Option<String> {
+        let clean = |part: &Option<String>| {
+            let text: String = part.iter().flat_map(|part| part.chars()).map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control()).collect();
+            Some(text.trim().to_string()).filter(|text| !text.is_empty())
+        };
+        let parts: Vec<String> = [clean(&self.title).or_else(|| clean(&self.kind)), clean(&self.detail)].into_iter().flatten().collect();
+        let text = parts.join(": ");
+        if text.chars().count() <= MAX_ERROR {
+            return Some(text).filter(|text| !text.is_empty());
+        }
+        Some(text.chars().take(MAX_ERROR - 1).chain(['…']).collect())
+    }
+}
+
+/// `POST /api/flow-runs/{delivery}` — запуск этой доставки кончился: 204. Меняет только состояние запуска. Приходит дважды, не
+/// по порядку и раньше ответа на саму доставку, поэтому верно то, у чего `ended_at` позже.
+pub async fn ended(
+    State(state): State<AppState>,
+    _program: Program,
+    Path(delivery): Path<String>,
+    ApiJson(body): ApiJson<Ended>,
+) -> Result<StatusCode, ApiError> {
+    // База понимает и «infinity» с «tomorrow»: такой конец был бы верен навсегда.
+    if !body.ended_at.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(ApiError::bad_request("validation_failed", "ended_at must be a date and time").with_field("ended_at"));
+    }
+    let unknown = || ApiError::not_found("this delivery does not exist: it may be too old");
+    if !is_uuid(&delivery) {
+        return Err(unknown());
+    }
+    let is_known: bool = sqlx::query_scalar(
+        "WITH d AS (SELECT id FROM crm.flow_delivery WHERE id = $1::uuid AND status <> 'skipped'),
+              changed AS (UPDATE crm.flow_delivery x SET run_id = $2, run_status = $3, run_error = $4, run_ended_at = $5::timestamptz
+                            FROM d WHERE x.id = d.id AND (x.run_ended_at IS NULL OR x.run_ended_at < $5::timestamptz))
+         SELECT EXISTS (SELECT 1 FROM d)",
+    )
+    .bind(&delivery)
+    .bind(body.execution_id)
+    .bind(body.status.name())
+    .bind(body.error.and_then(|error| error.text()))
+    .bind(&body.ended_at)
+    .fetch_one(&state.db)
+    .await?;
+    if is_known { Ok(StatusCode::NO_CONTENT) } else { Err(unknown()) }
+}
+
+/// Похож ли текст на Id доставки: сравнивать `id::text` значило бы читать всю таблицу.
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36 && text.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}

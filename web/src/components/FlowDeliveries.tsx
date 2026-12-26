@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import { api, ApiError, type DeliveryStatus, type FlowDelivery } from '../api';
 import { useAsync } from '../hooks';
 import { formatDateTime } from '../lib/fields';
-import { DELIVERIES_PAGE, DELIVERY_STATUSES, eventLabel, retryProblem, statusLabel } from '../lib/flows';
+import { DELIVERIES_PAGE, DELIVERY_STATUSES, eventLabel, retryProblem, runStatusLabel, statusLabel } from '../lib/flows';
 import { t } from '../lib/i18n';
 import { recordPath } from '../lib/search';
 import { ErrorBanner } from './ErrorBanner';
@@ -132,8 +132,15 @@ export function FlowDeliveries({ object, flow }: { object: string; flow: string 
                 <td>{row.record_name === null ? <code>{row.record_id}</code> : <Link to={recordPath(object, row.record_id)}>{row.record_name || row.record_id}</Link>}</td>
                 <td>{row.attempts}</td>
                 <td>{row.status === 'pending' && row.next_try_at !== null ? formatDateTime(row.next_try_at) : '–'}</td>
-                <td>{row.error ?? ''}</td>
-                <td>{row.run_id ?? '–'}</td>
+                <td>{[row.error, row.run_error].filter((text) => text !== null).join('; ')}</td>
+                <td>
+                  {row.run_id ?? '–'}
+                  {row.run_status !== null && (
+                    <div className="hint">
+                      {runStatusLabel(row.run_status)} {row.run_ended_at !== null && formatDateTime(row.run_ended_at)}
+                    </div>
+                  )}
+                </td>
                 <td>{formatDateTime(row.created_date)}</td>
                 <td>{row.finished_date === null ? '–' : formatDateTime(row.finished_date)}</td>
                 <td>

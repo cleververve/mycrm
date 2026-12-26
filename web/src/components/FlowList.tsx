@@ -9,7 +9,13 @@ import { MAX_FLOWS, NEW_FLOW, eventLabel } from '../lib/flows';
 import { LoadError } from './LoadError';
 import { ErrorBanner } from './ErrorBanner';
 
-/** Подписки объекта: какие события записей запускают флоу во Flowman (docs/flows.md). */
+/** Чем запускается флоу. */
+function startedBy(flow: Flow): string {
+  if (flow.kind === 'events') return flow.events.map(eventLabel).join(', ');
+  return flow.roles.length === 0 ? t('Button for administrators only') : t('Button for {roles}', { roles: flow.roles.map((role) => role.name).join(', ') });
+}
+
+/** Подписки объекта: какие события записей и кнопки карточки запускают флоу во Flowman (docs/flows.md). */
 export function FlowList({ object }: { object: string }) {
   const { data: flows, error, loading, reload, setData } = useAsync((signal) => api.listFlows(object, signal), [object]);
   /** Подписка, об удалении которой спрашивают. */
@@ -55,13 +61,13 @@ export function FlowList({ object }: { object: string }) {
       <p className="visually-hidden" role="status">
         {status}
       </p>
-      <p className="hint">{t('Run a flow in Flowman when a record is created, changed, deleted or restored.')}</p>
+      <p className="hint">{t('Run a flow in Flowman when a record is created, changed, deleted or restored, or with a button on the record.')}</p>
       {flows && flows.length > 0 && (
         <table className="plain" aria-label={t('Flows')}>
           <thead>
             <tr>
               <th>{t('Name')}</th>
-              <th>{t('Events')}</th>
+              <th>{t('Started by')}</th>
               <th>{t('Server')}</th>
               <th>{t('Active')}</th>
               <th>{t('Waiting')}</th>
@@ -76,7 +82,7 @@ export function FlowList({ object }: { object: string }) {
                 <td>
                   <Link to={`/setup/${object}/flows/${flow.id}`}>{flow.label}</Link>
                 </td>
-                <td>{flow.events.map(eventLabel).join(', ')}</td>
+                <td>{startedBy(flow)}</td>
                 <td>{flow.host}</td>
                 <td>{flow.is_active ? t('Yes') : t('No')}</td>
                 <td>{flow.counts.pending}</td>

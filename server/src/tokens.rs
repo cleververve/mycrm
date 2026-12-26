@@ -4,8 +4,9 @@
 //! пускает и администратора. В базе — только SHA-256 токена; ни в журнал, ни в ошибку он не попадает.
 
 use axum::Json;
-use axum::extract::{MatchedPath, Path, Request, State};
+use axum::extract::{FromRequestParts, MatchedPath, Path, Request, State};
 use axum::http::header::AUTHORIZATION;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -21,7 +22,8 @@ const PREFIX: &str = "mcrm_";
 const MAX_TOKENS: i64 = 20;
 const MAX_DAYS: i32 = 3650;
 
-/// Что доступно по токену: записи и описания объектов. Маршрута нет в списке — токен на него не пускает, поэтому новый
+/// Что доступно по токену: записи и описания объектов, а ещё сообщение о конце запуска флоу. Кнопок флоу здесь нет: флоу
+/// запускали бы друг друга по кругу. Маршрута нет в списке — токен на него не пускает, поэтому новый
 /// маршрут для программ закрыт, пока его не впишут сюда.
 const FOR_PROGRAMS: &[(&str, &[Method])] = &[
     ("/api/me", &[Method::GET]),
@@ -45,11 +47,25 @@ const FOR_PROGRAMS: &[(&str, &[Method])] = &[
     ("/api/records/{object}/{id}/approval", &[Method::GET, Method::POST]),
     ("/api/records/{object}/{id}/action-plans", &[Method::GET, Method::POST]),
     ("/api/records/{object}/{id}/action-plans/preview", &[Method::GET]),
+    ("/api/flow-runs/{delivery}", &[Method::POST]),
 ];
 
 /// Пользователь, от имени которого пришла программа; кладёт в запрос только [`admit`].
 #[derive(Clone)]
 pub struct Program(pub CurrentUser);
+
+/// Для маршрутов, где человеку делать нечего.
+impl FromRequestParts<AppState> for Program {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(program) = parts.extensions.get::<Program>() {
+            return Ok(program.clone());
+        }
+        CurrentUser::from_request_parts(parts, state).await?;
+        Err(ApiError::new(StatusCode::FORBIDDEN, "only_for_programs", "only a program with an API token can do this"))
+    }
+}
 
 /// Токен из заголовка `Authorization: Bearer`; негодный заголовок — пустой токен. `None` — заголовка нет, и решает сессия.
 pub fn bearer(headers: &HeaderMap) -> Option<&str> {

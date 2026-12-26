@@ -37,6 +37,7 @@ const mocks = vi.hoisted(() => ({
   timelineInfo: vi.fn(),
   timeline: vi.fn(),
   listQuoteTemplates: vi.fn(),
+  recordFlows: vi.fn(),
 }));
 
 // Только то, что карточка зовёт; вызов другого метода упадёт — сети в тесте нет.
@@ -66,6 +67,7 @@ vi.mock('../api', async (importOriginal) => ({
     timelineInfo: mocks.timelineInfo,
     timeline: mocks.timeline,
     listQuoteTemplates: mocks.listQuoteTemplates,
+    recordFlows: mocks.recordFlows,
   },
 }));
 
@@ -166,6 +168,7 @@ beforeEach(() => {
   mocks.listQuoteTemplates.mockResolvedValue([]);
   mocks.userRights.mockResolvedValue({ is_admin: false, roles: [], objects: {} });
   mocks.listTokens.mockResolvedValue([]);
+  mocks.recordFlows.mockResolvedValue({ buttons: [], runs: [] });
 });
 
 afterEach(() => {
@@ -884,6 +887,40 @@ describe('RecordPage: accepting a quote', () => {
     press('Save');
     expect(await screen.findByText(/not the primary quote of its opportunity/)).toBeTruthy();
     expect(mocks.updateRecord).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('RecordPage: flows', () => {
+  const card = { buttons: [{ id: 'B1', label: 'Send to billing', busy: false }], runs: [{ id: 1, flow: { id: 'B1', label: 'Send to billing' }, event: 'requested', user: null, created_date: '2026-12-26T08:00:00Z', status: 'done', run_status: 'completed', run_ended_at: null }] };
+  const show = (described: ObjectDescribe) => {
+    mocks.describe.mockResolvedValue(described);
+    mocks.getLayout.mockResolvedValue(null);
+    mocks.getRecord.mockResolvedValue(RECORD);
+    const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], { initialEntries: [`/o/${described.name}/R1`] });
+    render(<RouterProvider router={router} />);
+  };
+
+  it('are on a saved record of an ordinary object, and not in an edit form', async () => {
+    mocks.recordFlows.mockResolvedValue(card);
+    show(item(false));
+    await screen.findByRole('button', { name: 'Send to billing' });
+    expect(mocks.recordFlows.mock.calls.map((call) => call.slice(0, 2))).toEqual([['item', 'R1']]);
+    expect(screen.queryByRole('link', { name: 'Send to billing' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(screen.queryByRole('region', { name: 'Flows' })).toBeNull();
+  });
+
+  it('lead an administrator to their settings', async () => {
+    ME.is_admin = true;
+    mocks.recordFlows.mockResolvedValue(card);
+    show(item(false));
+    expect((await screen.findByRole('link', { name: 'Send to billing' })).getAttribute('href')).toBe('/setup/item/flows/B1');
+  });
+
+  it('are not asked about on a user', async () => {
+    show({ ...item(false), name: 'app_user' });
+    await screen.findByRole('heading', { name: 'Warehouse' });
+    expect(mocks.recordFlows).not.toHaveBeenCalled();
   });
 });
 

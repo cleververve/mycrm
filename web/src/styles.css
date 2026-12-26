@@ -2813,7 +2813,7 @@ fieldset.events > label {
   font-size: 12px;
 }
 
-:is(.approval-processes, .record-approval) {
+:is(.approval-processes, .record-approval, .record-flows) {
   overflow-x: auto;
 }
 
@@ -2829,7 +2829,7 @@ fieldset.events > label {
   padding: 2px 8px;
 }
 
-.approval-processes button[aria-disabled='true'] {
+:is(.approval-processes, .record-flows) button[aria-disabled='true'] {
   opacity: 0.55;
   cursor: default;
 }

@@ -1,4 +1,5 @@
-//! События записей запускают флоу (MC-64, `docs/flows.md`): настоящий PostgreSQL и заглушка Flowman на 127.0.0.1.
+//! События записей и кнопки на карточке запускают флоу (MC-64, MC-71, `docs/flows.md`): настоящий PostgreSQL и заглушка Flowman
+//! на 127.0.0.1.
 //!
 //! Заглушка отдаёт каждый вызов тесту и ждёт, чем ему ответить: порядок событий проверяется без пауз.
 
@@ -68,10 +69,15 @@ impl Crm {
     }
 
     async fn call(&self, who: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.send(("cookie", &self.cookies[who]), method, path, body).await
+    }
+
+    /// Запрос с этим входом: cookie или токен.
+    async fn send(&self, entry: (&str, &str), method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         let request = Request::builder()
             .method(method)
             .uri(format!("/api/{path}"))
-            .header("cookie", &self.cookies[who])
+            .header(entry.0, entry.1)
             .header("content-type", "application/json")
             .body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
             .unwrap();
@@ -146,6 +152,48 @@ impl Crm {
     }
 }
 
+/// Кнопки и запуски на карточке, конец запуска.
+impl Crm {
+    async fn role(&self, name: &str) -> String {
+        sqlx::query_scalar("SELECT id::text FROM crm.role WHERE name = $1").bind(name).fetch_one(&self.db).await.unwrap()
+    }
+
+    async fn new_role(&self, name: &str) -> String {
+        self.ok("root", "POST", "records/role", Some(json!({ "name": name }))).await["id"].as_str().unwrap().to_string()
+    }
+
+    /// Кнопка на карточках клиентов: её Id и путь к подписке.
+    async fn button(&self, flowman: &Flowman, roles: &[&str], changes: Value) -> (String, String) {
+        let path = self.flow("account", flowman.button(roles, changes)).await;
+        (path.rsplit('/').next().unwrap().to_string(), path)
+    }
+
+    async fn press(&self, who: &str, record: &str, button: &str) -> (u16, Value) {
+        let (status, answer) = self.call(who, "POST", &format!("records/account/{record}/flows/{button}"), None).await;
+        (status.as_u16(), if status.is_success() { answer["id"].clone() } else { answer["error"]["code"].clone() })
+    }
+
+    async fn card(&self, who: &str, record: &str) -> Value {
+        self.ok(who, "GET", &format!("records/account/{record}/flows"), None).await
+    }
+
+    /// Токен пользователя заголовком.
+    async fn token(&self, who: &str) -> String {
+        let made = self.ok("root", "POST", &format!("users/{}/tokens", self.ids[who]), Some(json!({ "name": "Flowman", "expires_in_days": 1 }))).await;
+        format!("Bearer {}", made["token"].as_str().unwrap())
+    }
+
+    /// Flowman сообщает о конце запуска.
+    async fn ended(&self, token: &str, delivery: &str, body: Value) -> u16 {
+        self.send(("authorization", token), "POST", &format!("flow-runs/{delivery}"), Some(body)).await.0.as_u16()
+    }
+}
+
+/// Тело, каким его шлёт Flowman; конец — в эту минуту полудня.
+fn end(run: i64, status: &str, minute: u32) -> Value {
+    json!({ "execution_id": run, "status": status, "error": null, "started_at": "2026-12-26T12:00:00Z", "ended_at": format!("2026-12-26T12:{minute:02}:00.123456789Z") })
+}
+
 struct Call {
     path: String,
     headers: HeaderMap,
@@ -216,6 +264,13 @@ impl Flowman {
 
     fn is_quiet(&mut self) -> bool {
         self.calls.try_recv().is_err()
+    }
+
+    /// Кнопка для этих ролей, с этими отличиями.
+    fn button(&self, roles: &[&str], changes: Value) -> Value {
+        let mut button = self.flow(json!({ "kind": "button", "label": "Send to billing", "events": [], "roles": roles }));
+        button.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+        button
     }
 
     /// Подписка на всё, с этими отличиями.
@@ -754,7 +809,7 @@ async fn flows_are_set_up_by_administrators(db: PgPool) {
         "label": "  Accounts ", "events": ["deleted", "created", "created"], "watched_fields": ["name", "phone"], "ignored_user_id": crm.ids["dana"] })))).await;
     let id = made["id"].as_str().unwrap();
     let expected = json!({
-        "id": id, "label": "Accounts", "is_active": true, "events": ["created", "deleted"], "watched_fields": ["name", "phone"],
+        "id": id, "kind": "events", "roles": [], "label": "Accounts", "is_active": true, "events": ["created", "deleted"], "watched_fields": ["name", "phone"],
         "sent_fields": ["name", "phone"], "ignored_user": { "id": crm.ids["dana"], "name": "dana" }, "host": flowman.url.strip_prefix("http://").unwrap(),
         "counts": { "pending": 0, "failed": 0 }, "last_done_at": null });
     assert_eq!(made, expected);
@@ -1311,4 +1366,380 @@ async fn a_flow_is_called_over_https_with_an_own_authority(db: PgPool) {
 
     assert!(roots(&dir.join("server.key")).unwrap_err().contains("no certificates"));
     assert!(roots(&dir.join("missing.pem")).is_err());
+}
+
+/// Нажатие уходит во флоу тем же путём, что и событие, а сама кнопка событий не слушает и триггера не ставит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_button_sends_the_record_as_it_is_now(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let _worker = Worker::new(&db);
+    let digits = json!({ "name": "size", "type": "decimal", "label": "Size", "precision": 38, "scale": 10 });
+    crm.ok("root", "POST", "objects/account/fields", Some(digits)).await;
+    let standard = crm.role("Standard User").await;
+    let (button, flow) = crm.button(&flowman, &[&standard], json!({ "sent_fields": ["name", "phone", "size"] })).await;
+    let shown = &crm.ok("root", "GET", "objects/account/flows", None).await["flows"][0];
+    assert_eq!((&shown["kind"], &shown["roles"], &shown["events"]), (&json!("button"), &json!([{ "id": standard, "name": "Standard User" }]), &json!([])));
+    let stands: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = '_a_flow_event')").fetch_one(&db).await.unwrap();
+    assert!(!stands, "a button needs no trigger");
+
+    // Триггер ставит соседняя подписка, и кнопки он не видит: ни правок, ни корзины.
+    let events = crm.flow("account", flowman.flow(json!({ "events": ["restored"], "label": "Restored" }))).await;
+    let acme = crm.account("Acme").await;
+    crm.transaction("root", &format!("UPDATE crm.account SET size = 123456789012345.1234567891, phone = '1' WHERE id = '{acme}'")).await;
+    crm.transaction("root", &format!("UPDATE crm.account SET is_deleted = true WHERE id = '{acme}'")).await;
+    // Уход в корзину триггер отмечает строкой и у подписки, которая его не слушает.
+    let seen: Vec<bool> = sqlx::query_scalar("SELECT subscription_id::text = $1 FROM crm.flow_delivery").bind(&button).fetch_all(&db).await.unwrap();
+    assert_eq!(seen, [false], "a button listens to no events");
+    crm.sql("DELETE FROM crm.flow_delivery").await;
+    crm.ok("root", "PUT", &events, Some(flowman.flow(json!({ "is_active": false })))).await;
+    crm.transaction("root", &format!("UPDATE crm.account SET is_deleted = false WHERE id = '{acme}'")).await;
+
+    // Нажавший не видит поля, а флоу его получает, как и при событии.
+    let record = crm.ok("dana", "GET", &format!("records/account/{acme}"), None).await;
+    assert!(record.get("size").is_none() && record["phone"] == "1", "{record}");
+    let (status, id) = crm.press("dana", &acme, &button).await;
+    assert!(status == 202 && id.is_i64(), "{status} {id}");
+    let call = flowman.next().await;
+    assert_eq!(call.headers["x-hub-signature-256"], format!("sha256={}", hmac(SECRET, &call.text)));
+    assert!(call.text.contains("\"size\": 123456789012345.1234567891"), "{}", call.text);
+    let (delivery, at) = (call.body["id"].clone(), call.body["at"].clone());
+    let mut told = call.body.clone();
+    told["record"].as_object_mut().unwrap().remove("size");
+    assert_eq!(
+        told,
+        json!({ "id": delivery, "object": "account", "event": "requested", "record_id": acme, "changed": [], "user_id": crm.ids["dana"], "at": at,
+            "record": { "name": "Acme", "phone": "1" } })
+    );
+    call.accept(41);
+    crm.status(&acme, "done").await;
+    let row = &crm.rows(&flow).await[0];
+    assert_eq!((&row["id"], &row["event"], &row["run_id"], &row["run_status"], &row["run_ended_at"]), (&delivery, &json!("requested"), &json!(41), &json!("started"), &Value::Null));
+    let card = crm.card("dana", &acme).await;
+    assert_eq!(card["buttons"], json!([{ "id": button, "label": "Send to billing", "busy": false }]));
+    let run = &card["runs"][0];
+    assert_eq!(
+        run,
+        &json!({ "id": id, "flow": { "id": button, "label": "Send to billing" }, "event": "requested", "user": { "id": crm.ids["dana"], "name": "dana" },
+            "created_date": run["created_date"], "status": "done", "run_status": "started", "run_ended_at": null })
+    );
+    assert_ne!(run["created_date"], Value::Null);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_button_waits_until_it_is_delivered(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let standard = crm.role("Standard User").await;
+    let (button, flow) = crm.button(&flowman, &[&standard], json!({})).await;
+    let (other, _) = crm.button(&flowman, &[&standard], json!({ "label": "Another" })).await;
+    let (acme, beta) = (crm.account("Acme").await, crm.account("Beta").await);
+    let busy = async |record: &str| {
+        let card = crm.card("dana", record).await;
+        card["buttons"].as_array().unwrap().iter().map(|b| (b["label"].as_str().unwrap().to_string(), b["busy"] == true)).collect::<Vec<_>>()
+    };
+    let both = |another: bool, billing: bool| vec![("Another".to_string(), another), ("Send to billing".to_string(), billing)];
+
+    // Второе из двух нажатий разом: оба дошли до кнопки раньше, чем хоть одно записалось.
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.flow_subscription FOR UPDATE").execute(&mut *held).await.unwrap();
+    let pressed = async {
+        let press = || crm.press("dana", &acme, &button);
+        let mut answers: [(u16, Value); 2] = tokio::join!(press(), press()).into();
+        answers.sort_by_key(|(status, _)| *status);
+        answers
+    };
+    let release = async {
+        crm.until("SELECT count(*) = 2 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").await;
+        held.commit().await.unwrap();
+    };
+    let (answers, ()) = soon("both presses", async { tokio::join!(pressed, release) }).await;
+    assert!(answers[0].0 == 202 && answers[1] == (409, json!("already_requested")), "{answers:?}");
+    let made: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.flow_delivery").fetch_one(&db).await.unwrap();
+    assert_eq!(made, 1);
+
+    // Занята только эта кнопка на этой записи — и для всех, кому она видна.
+    assert_eq!((busy(&acme).await, busy(&beta).await), (both(false, true), both(false, false)));
+    assert_eq!(crm.press("root", &acme, &button).await.0, 409);
+    assert_eq!((crm.press("dana", &beta, &button).await.0, crm.press("dana", &acme, &other).await.0), (202, 202));
+
+    let _worker = Worker::new(&db);
+    let mut calls = Vec::new();
+    for _ in 0..3 {
+        calls.push(flowman.next().await);
+    }
+    let billing = json!("Send to billing");
+    assert_eq!(crm.press("dana", &acme, &button).await.0, 409, "it is being sent");
+    for call in calls {
+        call.reply(404, "no such flow");
+    }
+    crm.until("SELECT count(*) = 3 FROM crm.flow_delivery WHERE status = 'failed'").await;
+    // Не дошло — нажимают снова. Причину видит администратор.
+    assert_eq!(busy(&acme).await, both(false, false));
+    let run = |card: Value| card["runs"].as_array().unwrap().iter().find(|run| run["flow"]["label"] == billing).unwrap().clone();
+    let (seen, whole) = (run(crm.card("dana", &acme).await), run(crm.card("root", &acme).await));
+    assert_eq!((&seen["status"], &seen["run_status"], seen.get("error")), (&json!("failed"), &Value::Null, None));
+    assert!(whole["error"].as_str().unwrap().contains("404"), "{whole}");
+    let (status, second) = crm.press("dana", &acme, &button).await;
+    assert_eq!(status, 202);
+    flowman.next().await.accept(7);
+    crm.until("SELECT count(*) = 1 FROM crm.flow_delivery WHERE status = 'done'").await;
+    let card = crm.card("dana", &acme).await;
+    assert_eq!((&card["runs"][0]["id"], &card["runs"][0]["run_status"], card["runs"].as_array().unwrap().len()), (&second, &json!("started"), 3), "new ones first");
+    assert_eq!(crm.rows(&flow).await.len(), 3);
+
+    // Показаны последние десять.
+    for n in 0..9 {
+        assert_eq!(crm.press("dana", &acme, &button).await.0, 202);
+        flowman.next().await.accept(8 + n);
+        crm.until("SELECT count(*) = 0 FROM crm.flow_delivery WHERE status IN ('pending', 'sending')").await;
+    }
+    let runs = crm.card("root", &acme).await["runs"].clone();
+    assert_eq!(runs.as_array().unwrap().iter().map(|run| run["run_id"].as_i64().unwrap()).collect::<Vec<_>>(), (7..=16).rev().collect::<Vec<_>>());
+}
+
+/// Кому кнопка видна, решает роль; почему её нет, ответ не говорит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_button_is_for_its_roles(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let flowman = Flowman::new().await;
+    let (standard, sales) = (crm.role("Standard User").await, crm.new_role("Sales").await);
+    let (ours, ours_path) = crm.button(&flowman, &[&standard, &sales], json!({ "label": "Ours" })).await;
+    let (theirs, theirs_path) = crm.button(&flowman, &[&sales], json!({ "label": "Theirs" })).await;
+    let (off, _) = crm.button(&flowman, &[&standard], json!({ "label": "Off", "is_active": false })).await;
+    let events = crm.flow("account", flowman.flow(json!({ "events": ["changed"], "label": "Events" }))).await;
+    let contact = crm.flow("contact", flowman.button(&[&standard], json!({ "sent_fields": ["name"] }))).await;
+    let (events, contact) = (events.rsplit('/').next().unwrap(), contact.rsplit('/').next().unwrap());
+    let acme = crm.account("Acme").await;
+    let labels = async |who: &str, record: &str| {
+        crm.card(who, record).await["buttons"].as_array().unwrap().iter().map(|b| b["label"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!((labels("dana", &acme).await, labels("root", &acme).await), (vec!["Ours".to_string()], vec!["Ours".to_string(), "Theirs".to_string()]));
+
+    let answer = async |who: &str, record: &str, button: &str| crm.call(who, "POST", &format!("records/account/{record}/flows/{button}"), None).await;
+    let nobody = "00000000-0000-0000-0000-000000000000";
+    let refusal = answer("dana", &acme, nobody).await;
+    assert_eq!((refusal.0, &refusal.1["error"]["code"]), (StatusCode::NOT_FOUND, &json!("not_found")));
+    for (who, button) in [("dana", theirs.as_str()), ("dana", &off), ("root", &off), ("root", events), ("root", contact), ("root", "not-an-id")] {
+        assert_eq!(answer(who, &acme, button).await, refusal, "{who} {button}");
+    }
+
+    // Чужой запуск: администратор нажал кнопку, которой dana не видит, и ещё есть событие. Общую видят оба.
+    assert_eq!((crm.press("root", &acme, &theirs).await.0, crm.press("root", &acme, &ours).await.0), (202, 202));
+    crm.phone(&acme, "1").await;
+    let seen = async |who: &str| crm.card(who, &acme).await["runs"].as_array().unwrap().iter().map(|run| run["flow"]["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(seen("root").await, ["Events", "Ours", "Theirs"]);
+    assert_eq!(seen("dana").await, ["Ours"]);
+    let run = &crm.card("dana", &acme).await["runs"][0];
+    for hidden in ["error", "run_error", "run_id", "flowman_url"] {
+        assert!(run.get(hidden).is_none(), "{hidden}: {run}");
+    }
+    assert_eq!(crm.card("root", &acme).await["runs"][0]["flowman_url"], json!(format!("{}/executions", flowman.url)));
+
+    // Запись в корзине, чужая закрытая и несуществующая.
+    let hidden = crm.ok("root", "POST", "records/account", Some(json!({ "name": "Hidden" }))).await["id"].as_str().unwrap().to_string();
+    assert_eq!(labels("dana", &hidden).await, ["Ours"]);
+    crm.ok("root", "PUT", "objects/account/sharing", Some(json!({ "sharing": "private" }))).await;
+    crm.ok("root", "POST", &format!("records/account/{hidden}/flows/{ours}"), None).await;
+    let binned = crm.account("Binned").await;
+    crm.ok("dana", "DELETE", &format!("records/account/{binned}"), None).await;
+    for (who, record) in [("dana", hidden.as_str()), ("dana", &binned), ("root", &binned), ("root", "001000000000zzzAAA")] {
+        assert_eq!(answer(who, record, &ours).await, refusal, "{who} {record}");
+        assert_eq!(crm.call(who, "GET", &format!("records/account/{record}/flows"), None).await.0, StatusCode::NOT_FOUND, "{who} {record}");
+    }
+    assert_eq!(crm.press("dana", &acme, &ours).await.0, 409, "her own record is still open to her");
+    // Объект, который роль не читает.
+    let rights = async |rights: Value| crm.ok("root", "PUT", &format!("roles/{standard}/permissions"), Some(json!({ "permissions": { "account": rights } }))).await;
+    rights(json!({ "read": false, "create": false, "edit": false, "delete": false, "view_all": false, "modify_all": false })).await;
+    assert_eq!(answer("dana", &acme, &ours).await, refusal);
+    rights(json!({ "read": true })).await;
+    assert_eq!(labels("dana", &acme).await, ["Ours"]);
+
+    // Дополнительная роль открывает кнопку, корзина роли и её конец — закрывают. Последней роли нет — кнопка только у администратора.
+    crm.ok("root", "PUT", &format!("users/{}/roles/{sales}", crm.ids["dana"]), None).await;
+    assert_eq!(labels("dana", &acme).await, ["Ours", "Theirs"]);
+    crm.ok("root", "DELETE", &format!("users/{}/roles/{sales}", crm.ids["dana"]), None).await;
+    crm.ok("root", "DELETE", &format!("records/role/{sales}"), None).await;
+    let flow = |id: &str| format!("objects/account/flows/{id}");
+    let roles = async |id: &str| {
+        let flows = crm.ok("root", "GET", "objects/account/flows", None).await;
+        flows["flows"].as_array().unwrap().iter().find(|f| f["id"] == id).unwrap()["roles"].as_array().unwrap().len()
+    };
+    assert_eq!((roles(&ours).await, roles(&theirs).await), (1, 0));
+    crm.transaction("root", &format!("SELECT crm.purge_record('{sales}')")).await;
+    assert_eq!((roles(&ours).await, roles(&theirs).await), (1, 0));
+    assert_eq!((labels("dana", &acme).await, labels("root", &acme).await), (vec!["Ours".to_string()], vec!["Ours".to_string(), "Theirs".to_string()]));
+    assert_eq!((ours_path, theirs_path), (flow(&ours), flow(&theirs)));
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_button_is_set_up_with_roles_and_no_events(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let flowman = Flowman::new().await;
+    let (standard, gone) = (crm.role("Standard User").await, crm.new_role("Gone").await);
+    crm.ok("root", "DELETE", &format!("records/role/{gone}"), None).await;
+    for (change, wrong) in [
+        (json!({ "roles": [] }), "roles"),
+        (json!({ "roles": ["nobody"] }), "roles"),
+        (json!({ "roles": [standard, gone] }), "roles"),
+        (json!({ "events": ["changed"] }), "events"),
+        (json!({ "watched_fields": ["phone"] }), "watched_fields"),
+        (json!({ "ignored_user_id": crm.ids["dana"] }), "ignored_user_id"),
+        (json!({ "sent_fields": ["nope"] }), "sent_fields"),
+        (json!({ "url": null }), "url"),
+    ] {
+        let refused = crm.refused("POST", "objects/account/flows", Some(flowman.button(&[&standard], change.clone()))).await;
+        assert_eq!(refused, (400, "validation_failed".into(), json!(wrong)), "{change}");
+    }
+    assert_eq!(crm.refused("POST", "objects/account/flows", Some(flowman.flow(json!({ "roles": [standard] })))).await.2, "roles");
+    assert_eq!(crm.refused("POST", "objects/account/flows", Some(flowman.flow(json!({ "kind": "timer" })))).await.1, "invalid_body");
+
+    // Одну подписку переделывают в другую: от прежнего вида ничего не остаётся.
+    let (_, path) = crm.button(&flowman, &[&standard, &standard], json!({})).await;
+    let stands = "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = '_a_flow_event')";
+    for (body, kind, roles, has_trigger) in [(flowman.flow(json!({})), "events", 0, true), (flowman.button(&[&standard], json!({})), "button", 1, false)] {
+        let saved = crm.ok("root", "PUT", &path, Some(body)).await;
+        assert_eq!((&saved["kind"], saved["roles"].as_array().unwrap().len()), (&json!(kind), roles));
+        assert_eq!(sqlx::query_scalar::<_, bool>(stands).fetch_one(&db).await.unwrap(), has_trigger, "{kind}");
+    }
+}
+
+/// Сообщение о конце приходит дважды, не по порядку и раньше ответа на доставку: верно самое позднее.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn flowman_tells_how_a_run_ended(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let _worker = Worker::new(&db);
+    let token = crm.token("dana").await;
+    let standard = crm.role("Standard User").await;
+    let (button, flow) = crm.button(&flowman, &[&standard], json!({})).await;
+    let acme = crm.account("Acme").await;
+    let shown = async |who: &str| {
+        let run = crm.card(who, &acme).await["runs"][0].clone();
+        (run["status"].as_str().unwrap().to_string(), run["run_status"].as_str().unwrap_or("-").to_string(), run["run_ended_at"].as_str().map(|at| at[14..16].to_string()))
+    };
+    let is = |status: &str, run: &str, minute: Option<&str>| (status.to_string(), run.to_string(), minute.map(str::to_string));
+
+    crm.press("dana", &acme, &button).await;
+    let call = flowman.next().await;
+    let delivery = call.body["id"].as_str().unwrap().to_string();
+    assert_eq!(shown("dana").await, is("sending", "-", None));
+    // Раньше ответа на доставку. Состояние самой доставки от этого не меняется.
+    assert_eq!(crm.ended(&token, &delivery, end(41, "completed", 10)).await, 204);
+    assert_eq!(shown("dana").await, is("sending", "completed", Some("10")));
+    call.accept(41);
+    crm.status(&acme, "done").await;
+    assert_eq!(shown("dana").await, is("done", "completed", Some("10")));
+
+    // Возобновлённый запуск кончился снова; опоздавшее и повторное ничего не меняют.
+    let because = |detail: String| {
+        let mut body = end(41, "failed", 20);
+        body["error"] = json!({ "type": "https://flows.example/errors/communication", "status": 502, "title": "Communication\u{0} error", "detail": detail });
+        body
+    };
+    assert_eq!(crm.ended(&token, &delivery, because("line one\nline two \u{1b}[31m".into())).await, 204);
+    for late in [end(41, "completed", 10), end(41, "cancelled", 15), end(41, "completed", 20)] {
+        assert_eq!(crm.ended(&token, &delivery, late).await, 204);
+    }
+    assert_eq!(shown("dana").await, is("done", "failed", Some("20")));
+    let (hers, whole) = (crm.card("dana", &acme).await["runs"][0].clone(), crm.card("root", &acme).await["runs"][0].clone());
+    assert!(hers.get("run_error").is_none() && !hers.to_string().contains("Communication"), "{hers}");
+    assert_eq!((&whole["run_error"], &whole["error"], &whole["run_id"]), (&json!("Communication error: line one line two [31m"), &Value::Null, &json!(41)));
+    let row = &crm.rows(&flow).await[0];
+    assert_eq!((&row["run_status"], &row["run_error"], &row["run_ended_at"]), (&json!("failed"), &whole["run_error"], &whole["run_ended_at"]));
+    let mut long = because("я".repeat(5000));
+    long["ended_at"] = json!("2026-12-26T14:21:00+02:00");
+    assert_eq!(crm.ended(&token, &delivery, long).await, 204);
+    let text = crm.rows(&flow).await[0]["run_error"].as_str().unwrap().to_string();
+    assert!(text.chars().count() == 1000 && text.starts_with("Communication error: яяя") && text.ends_with("я…"), "{text}");
+    // Отменён — и прежней причины больше нет.
+    assert_eq!(crm.ended(&token, &delivery, end(41, "cancelled", 22)).await, 204);
+    assert_eq!((shown("root").await, &crm.rows(&flow).await[0]["run_error"]), (is("done", "cancelled", Some("22")), &Value::Null));
+
+    // Упавший запуск повторили, и Flowman начал другой: конец прежнего — не его конец.
+    crm.press("dana", &acme, &button).await;
+    let call = flowman.next().await;
+    let delivery = call.body["id"].as_str().unwrap().to_string();
+    assert_eq!(crm.ended(&token, &delivery, end(50, "failed", 30)).await, 204);
+    call.reply(500, "the run failed");
+    crm.until("SELECT count(*) = 1 FROM crm.flow_delivery WHERE status = 'failed'").await;
+    assert_eq!(shown("dana").await, is("failed", "failed", Some("30")));
+    crm.ok("root", "POST", &format!("{flow}/deliveries/{delivery}/retry"), None).await;
+    let again = flowman.next().await;
+    assert_eq!(again.body["id"], json!(delivery));
+    again.accept(51);
+    crm.until("SELECT count(*) = 2 FROM crm.flow_delivery WHERE status = 'done'").await;
+    assert_eq!(shown("dana").await, is("done", "started", None));
+    // А ответ «такой уже был» номера не называет, и известный конец остаётся.
+    assert_eq!(crm.ended(&token, &delivery, end(51, "completed", 31)).await, 204);
+    crm.sql("UPDATE crm.flow_delivery SET status = 'pending', finished_date = NULL, next_try_at = now() WHERE run_id = 51; SELECT pg_notify('crm_flows', '')").await;
+    flowman.next().await.reply(200, json!({ "status": "duplicate" }).to_string());
+    crm.until("SELECT count(*) = 2 FROM crm.flow_delivery WHERE status = 'done'").await;
+    assert_eq!((shown("dana").await, &crm.card("root", &acme).await["runs"][0]["run_id"]), (is("done", "completed", Some("31")), &json!(51)));
+
+    // У доставки события — то же самое.
+    let events = crm.flow("account", flowman.flow(json!({ "events": ["changed"], "label": "Events" }))).await;
+    crm.phone(&acme, "1").await;
+    let call = flowman.next().await;
+    let delivery = call.body["id"].as_str().unwrap().to_string();
+    call.accept(60);
+    crm.until("SELECT count(*) = 3 FROM crm.flow_delivery WHERE status = 'done'").await;
+    assert_eq!(crm.rows(&events).await[0]["run_status"], "started");
+    assert_eq!(crm.ended(&token, &delivery, end(60, "completed", 40)).await, 204);
+    assert_eq!(crm.rows(&events).await[0]["run_status"], "completed");
+    assert_eq!(shown("root").await, is("done", "completed", Some("40")));
+}
+
+/// О конце сообщает только программа, только о доставке, которая есть, и только понятное.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn only_a_program_tells_how_a_run_ended(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let flowman = Flowman::new().await;
+    let token = crm.token("dana").await;
+    let standard = crm.role("Standard User").await;
+    let (button, flow) = crm.button(&flowman, &[&standard], json!({})).await;
+    let acme = crm.account("Acme").await;
+    crm.press("dana", &acme, &button).await;
+    let delivery = crm.rows(&flow).await[0]["id"].as_str().unwrap().to_string();
+    let path = format!("flow-runs/{delivery}");
+
+    for who in ["dana", "root"] {
+        let (status, answer) = crm.call(who, "POST", &path, Some(end(1, "completed", 1))).await;
+        assert_eq!((status, &answer["error"]["code"]), (StatusCode::FORBIDDEN, &json!("only_for_programs")), "{who}");
+    }
+    for entry in [("x-nothing", "none"), ("authorization", "Bearer mcrm_made_up")] {
+        assert_eq!(crm.send(entry, "POST", &path, Some(end(1, "completed", 1))).await.0, StatusCode::UNAUTHORIZED);
+    }
+    for unknown in ["00000000-0000-0000-0000-000000000000", "not-an-id", "1"] {
+        assert_eq!(crm.ended(&token, unknown, end(1, "completed", 1)).await, 404, "{unknown}");
+    }
+    let but = |key: &str, value: Value| {
+        let mut body = end(1, "completed", 1);
+        body[key] = value;
+        body
+    };
+    for (body, status) in [
+        (but("status", json!("exploded")), 422),
+        (but("execution_id", Value::Null), 422),
+        (but("ended_at", Value::Null), 422),
+        (but("ended_at", json!("infinity")), 400),
+        (but("ended_at", json!("tomorrow")), 400),
+        (but("ended_at", json!("2026-13-45T00:00:00Z")), 400),
+    ] {
+        assert_eq!(crm.ended(&token, &delivery, body.clone()).await, status, "{body}");
+    }
+    let row = &crm.rows(&flow).await[0];
+    assert_eq!((&row["status"], &row["run_status"], &row["run_id"]), (&json!("pending"), &Value::Null, &Value::Null), "nothing of this changed the run");
+    // Лишний ключ из будущего не мешает, ошибка без подробностей — тоже.
+    let mut body = but("error", json!({ "type": "timeout", "status": 408, "title": null }));
+    body["surprise"] = json!(1);
+    body["status"] = json!("failed");
+    assert_eq!(crm.ended(&token, &delivery, body).await, 204);
+    assert_eq!(crm.rows(&flow).await[0]["run_error"], "timeout");
+
+    // Запись удалили насовсем — ждущая доставка остаётся, законченная уходит, и сообщать больше не о чем.
+    crm.ok("dana", "DELETE", &format!("records/account/{acme}"), None).await;
+    crm.sql("UPDATE crm.flow_delivery SET status = 'done', finished_date = now()").await;
+    crm.transaction("root", &format!("SELECT crm.purge_record('{acme}')")).await;
+    assert_eq!(crm.ended(&token, &delivery, end(1, "completed", 5)).await, 404);
 }

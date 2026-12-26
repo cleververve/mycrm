@@ -13,6 +13,8 @@ import { FlowPage } from './FlowPage';
 const SECRET = 'not-a-real-secret-0123';
 const flow = (extra: Partial<Flow> = {}): Flow => ({
   id: 'F1',
+  kind: 'events',
+  roles: [],
   label: 'Send to billing',
   is_active: true,
   events: ['created', 'changed'],
@@ -34,6 +36,9 @@ const delivery = (extra: Partial<FlowDelivery> = {}): FlowDelivery => ({
   next_try_at: null,
   error: 'answered 404',
   run_id: null,
+  run_status: null,
+  run_error: null,
+  run_ended_at: null,
   created_date: '2026-12-26T08:00:00Z',
   finished_date: '2026-12-26T08:01:00Z',
   ...extra,
@@ -118,6 +123,14 @@ describe('the flows of an object', () => {
     expect(second!.slice(3, 6)).toEqual(['No', '3', '1']);
     expect(second![6]).toContain('2026');
     expect(screen.getByRole('link', { name: 'New flow' }).getAttribute('href')).toBe('/setup/invoice/flows/new');
+  });
+
+  it('say who sees a button', async () => {
+    const button = (id: string, roles: Flow['roles']) => flow({ id, label: id, kind: 'button', events: [], roles });
+    routes[`GET ${FLOWS}`] = () => [200, { flows: [button('B1', [{ id: 'R1', name: 'Sales' }, { id: 'R2', name: 'Support' }]), button('B2', [])] }];
+    open();
+    await screen.findByRole('link', { name: 'B1' });
+    expect(screen.getAllByRole('row').slice(1).map((row) => row.querySelectorAll('td')[1]!.textContent)).toEqual(['Button for Sales, Support', 'Button for administrators only']);
   });
 
   it('may be none', async () => {
@@ -329,6 +342,61 @@ describe('a flow', () => {
     expect(router.state.location.pathname).toBe('/elsewhere');
   });
 
+  it('is a button for chosen roles, without events', async () => {
+    routes[`POST ${FLOWS}`] = () => [201, flow({ id: 'F9' })];
+    routes[`GET ${FLOWS}/F9/deliveries`] = () => [200, { total: 0, rows: [] }];
+    routes['GET /api/records/role'] = () => [200, { records: [{ id: 'R1', name: 'Sales' }, { id: 'R2', name: 'Support' }], total: 2, limit: 8, offset: 0 }];
+    const router = open('new');
+    await screen.findByLabelText('Name');
+    // Выбранное для событий в кнопку не уходит.
+    fireEvent.click(input('Changed'));
+    fireEvent.click(group('Changed fields to watch').getByLabelText('Stage'));
+    fireEvent.click(input('With a button on the record'));
+    expect(screen.queryByRole('group', { name: 'Events' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Changed fields to watch' })).toBeNull();
+    expect(screen.queryByLabelText('Ignore changes made by')).toBeNull();
+    screen.getByText(/even if the user who pressed the button cannot see them/);
+    screen.getByText(/An inactive button is not shown/);
+    type('Name', 'Send to billing');
+    type('Webhook URL', 'https://flows.example.com/webhook/abc');
+    type('Signing secret', SECRET);
+    click('Save');
+    screen.getByText('Choose at least one role.');
+    expect(document.activeElement).toBe(input('Roles that see the button'));
+    for (const name of ['Sales', 'Support']) {
+      fireEvent.focus(input('Roles that see the button'));
+      fireEvent.mouseDown(await screen.findByRole('option', { name }));
+    }
+    expect(screen.queryByText('Choose at least one role.')).toBeNull();
+    screen.getByRole('button', { name: 'Remove role Sales' }).focus();
+    click('Remove role Sales');
+    expect(document.activeElement).toBe(input('Roles that see the button'));
+    click('Save');
+    await waitFor(() => expect(router.state.location.pathname).toBe('/setup/invoice/flows/F9'));
+    expect(requests('POST', FLOWS).map((r) => r.body)).toEqual([
+      { kind: 'button', roles: ['R2'], label: 'Send to billing', is_active: true, events: [], watched_fields: [], sent_fields: [], ignored_user_id: null, url: 'https://flows.example.com/webhook/abc', secret: SECRET },
+    ]);
+  });
+
+  it('shows the saved button, and what to paste so that Flowman reports the end', async () => {
+    const button = flow({ kind: 'button', events: [], watched_fields: [], ignored_user: null, roles: [{ id: 'R1', name: 'Sales' }] });
+    routes[`GET ${FLOWS}`] = () => [200, { flows: [button] }];
+    routes[`PUT ${FLOWS}/F1`] = () => refused(400, 'validation_failed', 'role "R1" not found', 'roles');
+    open('F1');
+    await screen.findByLabelText('Name');
+    expect([input('With a button on the record').checked, input('When a record changes').checked]).toEqual([true, false]);
+    expect(screen.getByLabelText('Report of the end').textContent).toBe('onEnd:\n  endpoint: "cred://api/flow-runs/${ .payload.id }"\n  credentials: mycrm\n');
+    type('Name', 'Renamed');
+    click('Save');
+    await screen.findByText('role "R1" not found');
+    expect(input('Roles that see the button').getAttribute('aria-invalid')).toBe('true');
+    // Отказ о том, чего у этого вида нет, — над формой.
+    fireEvent.click(input('When a record changes'));
+    fireEvent.click(input('Created'));
+    click('Save');
+    expect((await screen.findByRole('alert')).textContent).toBe('role "R1" not found');
+  });
+
   it('may not exist', async () => {
     open('F404');
     await screen.findByText('Flow not found.');
@@ -360,6 +428,22 @@ describe('deliveries of a flow', () => {
     expect(done!.slice(0, 7)).toEqual(['Delivered', 'Created', 'INV-7', '1', '–', '', '481']);
     expect(warned!.slice(0, 7)).toEqual(['Delivered', 'Created', 'INV-7', '1', '–', 'the flow answers with its output: set respond: accepted', '–']);
     expect(screen.getAllByRole('button', { name: /^Retry (?!all)/ })).toHaveLength(1);
+  });
+
+  it('say how the run ended', async () => {
+    const rows = [
+      delivery({ id: 'D1', event: 'requested', status: 'done', error: null, run_id: 41, run_status: 'failed', run_error: 'Communication error: 502', run_ended_at: '2027-03-04T08:00:00Z' }),
+      delivery({ id: 'D2', status: 'done', error: null, run_id: 40, run_status: 'started' }),
+      delivery({ id: 'D3', status: 'done', error: null, run_id: 39, run_status: 'cancelled', run_ended_at: '2027-03-04T08:00:00Z' }),
+    ];
+    routes[`GET ${DELIVERIES}`] = () => [200, { total: 3, rows }];
+    open('F1');
+    await screen.findAllByRole('link', { name: 'INV-7' });
+    const [failed, started, cancelled] = cells();
+    expect([failed![1], failed![5]]).toEqual(['Button pressed', 'Communication error: 502']);
+    expect(failed![6]).toMatch(/^41Failed .*2027/);
+    expect([started![5], started![6]!.trim()]).toEqual(['', '40Started']);
+    expect(cancelled![6]).toMatch(/^39Cancelled .*2027/);
   });
 
   it('are retried one by one, and a refusal is explained', async () => {
