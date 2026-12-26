@@ -20,6 +20,7 @@ import { SharedRecords } from '../components/SharedRecords';
 import { useAsync } from '../hooks';
 import { SHARING_OPTIONS, isAdminObject } from '../lib/access';
 import { formatDateTime } from '../lib/fields';
+import { inSentence, rich, t } from '../lib/i18n';
 import { placedNames, unplacedFields } from '../lib/layouts';
 import { pageHistory, pageLayout, pageLists, pageSections, pageTabs, templateLabel } from '../lib/page';
 import { NEW_RULE, ruleLocation } from '../lib/rules';
@@ -36,7 +37,7 @@ export function SetupObject() {
   const layout = useAsync((signal) => api.getLayout(object, signal), [object]);
 
   if (describe.error) return <ErrorBanner error={describe.error} />;
-  if (!describe.data) return <p className="empty">Loading…</p>;
+  if (!describe.data) return <p className="empty">{t('Loading…')}</p>;
   const data = describe.data;
   const offForm = layout.data ? unplacedFields(data, pageLayout(layout.data.page)).length : 0;
 
@@ -45,12 +46,12 @@ export function SetupObject() {
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to="/setup">
-            Object Manager
+            {t('Object Manager')}
           </Link>
           <h1>{data.label}</h1>
         </div>
         <Link className="button" to={`/o/${data.name}`}>
-          View records
+          {t('View records')}
         </Link>
       </header>
 
@@ -59,10 +60,10 @@ export function SetupObject() {
 
       <section className="card field-list">
         <div className="related-header">
-          <h2>Fields</h2>
+          <h2>{t('Fields')}</h2>
           <div className="form-actions">
             <Link className="button primary" to={`/setup/${data.name}/new-field`}>
-              New field
+              {t('New field')}
             </Link>
           </div>
         </div>
@@ -115,16 +116,16 @@ function FieldList({ describe, layout }: FieldListProps) {
       // История (MC-5), поиск (MC-7) и свой ключ (MC-12) — метки в Tags, а не свои колонки.
       {
         field: 'label',
-        headerName: 'Label',
+        headerName: t('Label'),
         width: 200,
         rowHeader: true,
         hideable: false,
         renderCell: ({ row }) => <Link to={fieldPath(describe.name, row.name)}>{row.label}</Link>,
       },
-      { field: 'name', headerName: 'API name', width: 180, renderCell: codeCell },
+      { field: 'name', headerName: t('API name'), width: 180, renderCell: codeCell },
       {
         field: 'type',
-        headerName: 'Type',
+        headerName: t('Type'),
         flex: 1,
         minWidth: 140,
         valueGetter: (_, field) => fieldTypeLabel(field),
@@ -132,14 +133,14 @@ function FieldList({ describe, layout }: FieldListProps) {
       },
       {
         field: 'required',
-        headerName: 'Required',
+        headerName: t('Required'),
         width: 130,
-        valueGetter: (_, field) => (field.required ? 'Yes' : ''),
-        filter: { values: (field) => [field.required ? 'Yes' : 'No'] },
+        valueGetter: (_, field) => (field.required ? t('Yes') : ''),
+        filter: { values: (field) => [field.required ? t('Yes') : t('No')] },
       },
       {
         field: 'tags',
-        headerName: 'Tags',
+        headerName: t('Tags'),
         flex: 1,
         minWidth: 160,
         valueGetter: (_, field) => fieldTags(field, !offForm.has(field.name)).join(', '),
@@ -157,40 +158,53 @@ function FieldList({ describe, layout }: FieldListProps) {
 
   return (
     <SetupGrid<FieldMeta>
-      label="Fields"
+      label={t('Fields')}
       rows={describe.fields}
       columns={columns}
       getRowId={fieldId}
-      noRowsLabel="No fields."
+      noRowsLabel={t('No fields.')}
+      searchLabel={t('Search fields')}
+      noMatchLabel={t('No fields match the search and the filters.')}
     />
   );
 }
 
 /** Форма записи одной строкой и ссылка на её настройку. */
 function LayoutSummary({ object, layout, offForm }: { object: string; layout: SavedLayout | null; offForm: number }) {
-  const count = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
+  const parts = () => {
+    if (!layout) return '';
+    const sections = pageSections(layout.page).length;
+    const fields = placedNames(pageLayout(layout.page)).size;
+    const lists = pageLists(layout.page).length + pageHistory(layout.page).length;
+    const tabs = pageTabs(layout.page).length;
+    return [
+      inSentence(templateLabel(layout.page.template)),
+      t('{count, plural, one {# section} other {# sections}}', { count: sections }),
+      t('{count, plural, one {# field} other {# fields}}', { count: fields }),
+      ...(offForm > 0 ? [t('{count, plural, one {# field not on the form} other {# fields not on the form}}', { count: offForm })] : []),
+      t('{count, plural, one {# related list} other {# related lists}}', { count: lists }),
+      ...(tabs > 0 ? [t('{count, plural, one {# tab} other {# tabs}}', { count: tabs })] : []),
+    ].join(', ');
+  };
+  const changed = () => {
+    if (!layout) return '';
+    const date = formatDateTime(layout.last_modified_date);
+    return layout.last_modified_by
+      ? t('Last changed {date} by {user}.', { date, user: layout.last_modified_by })
+      : t('Last changed {date}.', { date });
+  };
   return (
     <section className="card">
-      <h2>Record form</h2>
+      <h2>{t('Record form')}</h2>
       <p className="hint">
         {layout
-          ? `Customized: ${templateLabel(layout.page.template).toLowerCase()}, ${count(
-              pageSections(layout.page).length,
-              'section',
-            )}, ${count(placedNames(pageLayout(layout.page)).size, 'field')}${
-              offForm > 0 ? `, ${count(offForm, 'field')} not on the form` : ''
-            }, ${count(pageLists(layout.page).length + pageHistory(layout.page).length, 'related list')}${
-              pageTabs(layout.page).length > 0 ? `, ${count(pageTabs(layout.page).length, 'tab')}` : ''
-            }. Last changed ${formatDateTime(layout.last_modified_date)}${
-              layout.last_modified_by ? ` by ${layout.last_modified_by}` : ''
-            }.`
-          : 'Standard: a Details tab with every field, in the order the fields were created, and a Related tab with every related list, and the History list when fields track history.'}{' '}
-        The form sets which fields and related lists a record page shows, where, in which order and under which
-        conditions.
+          ? `${t('Customized: {summary}.', { summary: parts() })} ${changed()}`
+          : t('Standard: a Details tab with every field, in the order the fields were created, and a Related tab with every related list, and the History list when fields track history.')}{' '}
+        {t('The form sets which fields and related lists a record page shows, where, in which order and under which conditions.')}
       </p>
       <div className="form-actions">
         <Link className="button" to={`/setup/${object}/form`}>
-          Edit record form
+          {t('Edit record form')}
         </Link>
       </div>
     </section>
@@ -203,7 +217,7 @@ function triggerColumns(object: string): SetupColumn<Trigger>[] {
   return [
     {
       field: 'label',
-      headerName: 'Name',
+      headerName: t('Name'),
       width: 170,
       rowHeader: true,
       hideable: false,
@@ -211,41 +225,41 @@ function triggerColumns(object: string): SetupColumn<Trigger>[] {
     },
     {
       field: 'timing',
-      headerName: 'When',
+      headerName: t('When'),
       flex: 1,
       minWidth: 170,
       // Поиск находит и метку пакетного триггера.
-      valueGetter: (_, trigger) => `${triggerMoment(trigger)}${trigger.scope === 'batch' ? ' Batch' : ''}`,
+      valueGetter: (_, trigger) => `${triggerMoment(trigger)}${trigger.scope === 'batch' ? ` ${t('Batch')}` : ''}`,
       renderCell: ({ row }) => (
         <>
           {triggerMoment(row)}
           {row.scope === 'batch' && (
             <>
               {' '}
-              <span className="tag">Batch</span>
+              <span className="tag">{t('Batch')}</span>
             </>
           )}
         </>
       ),
     },
-    { field: 'order', headerName: 'Order', width: 110, type: 'number' },
+    { field: 'order', headerName: t('Order'), width: 110, type: 'number' },
     {
       field: 'last_modified_date',
-      headerName: 'Last modified',
+      headerName: t('Last modified'),
       width: 160,
       type: 'dateTime',
       valueGetter: (value: string) => new Date(value),
       valueFormatter: (value: unknown) => formatDateTime(value),
     },
-    { field: 'last_modified_by', headerName: 'Modified by', width: 150 },
+    { field: 'last_modified_by', headerName: t('Modified by'), width: 150 },
     {
       field: 'active',
-      headerName: 'Status',
+      headerName: t('Status'),
       width: 110,
       // Поиск находит то, что видно: у активного триггера ячейка пустая.
-      valueGetter: (_, trigger) => (trigger.active ? '' : 'Inactive'),
-      filter: { values: (trigger) => [trigger.active ? 'Active' : 'Inactive'] },
-      renderCell: ({ row }) => !row.active && <span className="tag">Inactive</span>,
+      valueGetter: (_, trigger) => (trigger.active ? '' : t('Inactive')),
+      filter: { values: (trigger) => [trigger.active ? t('Active') : t('Inactive')] },
+      renderCell: ({ row }) => !row.active && <span className="tag">{t('Inactive')}</span>,
     },
   ];
 }
@@ -256,26 +270,28 @@ function TriggerList({ object }: { object: string }) {
   const columns = useMemo(() => triggerColumns(object), [object]);
   return (
     <section className="card trigger-list">
-      <h2>Triggers</h2>
+      <h2>{t('Triggers')}</h2>
       <ErrorBanner error={triggers.error} />
       {triggers.data && triggers.data.length > 0 ? (
         <SetupGrid<Trigger>
-          label="Triggers"
+          label={t('Triggers')}
           rows={triggers.data}
           columns={columns}
           getRowId={triggerId}
-          noRowsLabel="No triggers."
+          noRowsLabel={t('No triggers.')}
+          searchLabel={t('Search triggers')}
+          noMatchLabel={t('No triggers match the search and the filters.')}
         />
       ) : (
         triggers.data && (
           <p className="hint">
-            Code in JavaScript or TypeScript that runs whenever records are created, changed, deleted or restored.
+            {t('Code in JavaScript or TypeScript that runs whenever records are created, changed, deleted or restored.')}
           </p>
         )
       )}
       <div className="form-actions">
         <Link className="button" to={`/setup/${object}/triggers/${NEW_TRIGGER}`}>
-          New trigger
+          {t('New trigger')}
         </Link>
       </div>
     </section>
@@ -288,7 +304,7 @@ function ruleColumns(describe: ObjectDescribe): SetupColumn<ValidationRule>[] {
   return [
     {
       field: 'label',
-      headerName: 'Name',
+      headerName: t('Name'),
       width: 220,
       rowHeader: true,
       hideable: false,
@@ -296,21 +312,21 @@ function ruleColumns(describe: ObjectDescribe): SetupColumn<ValidationRule>[] {
     },
     {
       field: 'description',
-      headerName: 'Description',
+      headerName: t('Description'),
       flex: 2,
       minWidth: 260,
-      renderCell: ({ row }) => (row.description === '' ? <span className="hint">Not described yet</span> : <span title={row.description}>{row.description}</span>),
+      renderCell: ({ row }) => (row.description === '' ? <span className="hint">{t('Not described yet')}</span> : <span title={row.description}>{row.description}</span>),
     },
-    { field: 'message', headerName: 'Error message', flex: 1, minWidth: 200 },
+    { field: 'message', headerName: t('Error message'), flex: 1, minWidth: 200 },
     {
       field: 'error_field',
-      headerName: 'Shown at',
+      headerName: t('Shown at'),
       width: 160,
       valueGetter: (_, rule) => ruleLocation(rule, describe),
     },
     {
       field: 'last_modified_date',
-      headerName: 'Last modified',
+      headerName: t('Last modified'),
       width: 180,
       type: 'dateTime',
       valueGetter: (value: string) => new Date(value),
@@ -318,11 +334,11 @@ function ruleColumns(describe: ObjectDescribe): SetupColumn<ValidationRule>[] {
     },
     {
       field: 'active',
-      headerName: 'Status',
+      headerName: t('Status'),
       width: 110,
-      valueGetter: (_, rule) => (rule.active ? '' : 'Inactive'),
-      filter: { values: (rule) => [rule.active ? 'Active' : 'Inactive'] },
-      renderCell: ({ row }) => !row.active && <span className="tag">Inactive</span>,
+      valueGetter: (_, rule) => (rule.active ? '' : t('Inactive')),
+      filter: { values: (rule) => [rule.active ? t('Active') : t('Inactive')] },
+      renderCell: ({ row }) => !row.active && <span className="tag">{t('Inactive')}</span>,
     },
   ];
 }
@@ -333,26 +349,28 @@ function RuleList({ describe }: { describe: ObjectDescribe }) {
   const columns = useMemo(() => ruleColumns(describe), [describe]);
   return (
     <section className="card rule-list">
-      <h2>Validation rules</h2>
+      <h2>{t('Validation rules')}</h2>
       <ErrorBanner error={rules.error} />
       {rules.data && rules.data.length > 0 ? (
         <SetupGrid<ValidationRule>
-          label="Validation rules"
+          label={t('Validation rules')}
           rows={rules.data}
           columns={columns}
           getRowId={ruleId}
-          noRowsLabel="No validation rules."
+          noRowsLabel={t('No validation rules.')}
+          searchLabel={t('Search validation rules')}
+          noMatchLabel={t('No validation rules match the search and the filters.')}
         />
       ) : (
         rules.data && (
           <p className="hint">
-            Conditions under which a record is not saved, with the message the user sees. No code needed.
+            {t('Conditions under which a record is not saved, with the message the user sees. No code needed.')}
           </p>
         )
       )}
       <div className="form-actions">
         <Link className="button" to={`/setup/${describe.name}/rules/${NEW_RULE}`}>
-          New rule
+          {t('New rule')}
         </Link>
       </div>
     </section>
@@ -382,15 +400,14 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
 
   return (
     <section className="card">
-      <h2>Records of other users</h2>
+      <h2>{t('Records of other users')}</h2>
       <ErrorBanner error={error} />
       {describe.sharing === 'master' ? (
         <p className="hint">
-          {describe.label} is a detail object: whoever sees the master record sees its details, whoever can edit the
-          master record can edit them.
+          {t('{object} is a detail object: whoever sees the master record sees its details, whoever can edit the master record can edit them.', { object: describe.label })}
         </p>
       ) : (
-        <fieldset className="choices" aria-label="Records of other users" disabled={saving}>
+        <fieldset className="choices" aria-label={t('Records of other users')} disabled={saving}>
           {SHARING_OPTIONS.map((option) => (
             <label className="choice" key={option.value}>
               <input
@@ -409,7 +426,7 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
         </fieldset>
       )}
       {describe.sharing !== 'master' && hasOwner && (
-        <fieldset className="choices" aria-label="Limits on access" disabled={saving}>
+        <fieldset className="choices" aria-label={t('Limits on access')} disabled={saving}>
           <label className="choice">
             <input
               type="checkbox"
@@ -417,7 +434,9 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
               onChange={(e) => apply(api.setSharing(describe.name, { manager_access: e.target.checked }))}
             />
             <span>
-              Managers <span className="hint">— have the owner's access to records of their subordinates.</span>
+              {rich("Managers <hint>— have the owner's access to records of their subordinates.</hint>", {
+                hint: (text) => <span className="hint">{text}</span>,
+              })}
             </span>
           </label>
           <label className="choice">
@@ -427,30 +446,35 @@ function SharingForm({ describe, onSaved }: { describe: ObjectDescribe; onSaved:
               onChange={(e) => apply(api.setSharing(describe.name, { record_visibility: e.target.checked }))}
             />
             <span>
-              Visibility of each record{' '}
-              <span className="hint">
-                — adds the Visibility field: the owner can leave a record to themselves or to themselves and their managers,
-                whatever is chosen above.
-              </span>
+              {rich('Visibility of each record <hint>— adds the Visibility field: the owner can leave a record to themselves or to themselves and their managers, whatever is chosen above.</hint>', {
+                hint: (text) => <span className="hint">{text}</span>,
+              })}
             </span>
           </label>
         </fieldset>
       )}
       {describe.sharing !== 'master' && !hasOwner && (
         <p className="hint">
-          {describe.label} records have no owner, so they cannot be private or follow related records.{' '}
-          <button type="button" className="link" disabled={saving} onClick={() => apply(api.addOwner(describe.name))}>
-            Add an owner field
-          </button>{' '}
-          — the creator of each existing record becomes its owner.
+          {rich('{object} records have no owner, so they cannot be private or follow related records. <button>Add an owner field</button> — the creator of each existing record becomes its owner.', {
+            object: describe.label,
+            button: (text) => (
+              <button type="button" className="link" disabled={saving} onClick={() => apply(api.addOwner(describe.name))}>
+                {text}
+              </button>
+            ),
+          })}
         </p>
       )}
       <p className="hint">
-        What a user can do with {describe.label} records at all is set in their <Link to="/o/role">role</Link>.
+        {rich('What a user can do with {object} records at all is set in their <link>role</link>.', {
+          object: describe.label,
+          link: (text) => <Link to="/o/role">{text}</Link>,
+        })}
+        {describe.sharing !== 'master' && ' '}
         {describe.sharing !== 'master' &&
-          ` “View all” and “Modify all” in a role open the records of other users regardless of this setting${
-            describe.record_visibility ? ', except those visible to the owner only' : ''
-          }.`}
+          (describe.record_visibility
+            ? t('“View all” and “Modify all” in a role open the records of other users regardless of this setting, except those visible to the owner only.')
+            : t('“View all” and “Modify all” in a role open the records of other users regardless of this setting.'))}
       </p>
     </section>
   );

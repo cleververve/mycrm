@@ -18,6 +18,7 @@ import { PriceTrial } from '../components/PriceTrial';
 import { useAsync, useUnloadWarning } from '../hooks';
 import { availableListFields } from '../lib/fields';
 import { filterRecordIds } from '../lib/filters';
+import { t } from '../lib/i18n';
 import {
   MAX_STEPS,
   NEW_PRICE_PROCEDURE,
@@ -75,10 +76,10 @@ export function PriceProcedurePage() {
   );
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data || loaded.data.key !== `${id} ${from}`) return <p className="empty">Loading…</p>;
+  if (!loaded.data || loaded.data.key !== `${id} ${from}`) return <p className="empty">{t('Loading…')}</p>;
   const { source, isNew, key, ...rest } = loaded.data;
-  if (!source) return <p className="empty">Price procedure not found.</p>;
-  if (source.locked) return <p className="empty">This procedure uses fields that are hidden from you: ask your administrator.</p>;
+  if (!source) return <p className="empty">{t('Price procedure not found.')}</p>;
+  if (source.locked) return <p className="empty">{t('This procedure uses fields that are hidden from you: ask your administrator.')}</p>;
   return <ProcedureForm key={key} loaded={isNew ? null : source} draft={isNew ? copyOf(source) : toProcedureDraft(source)} {...rest} />;
 }
 
@@ -149,11 +150,11 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
   };
 
   const body = () => {
-    if (unfinished.quote != null) throw new Error(`Condition ${unfinished.quote} on the quote has no usable value: finish it or remove it.`);
+    if (unfinished.quote != null) throw new Error(t('Condition {number} on the quote has no usable value: finish it or remove it.', { number: unfinished.quote }));
     draft.steps.forEach((item, index) => {
       const row = unfinished[item.key];
       if (item.conditional && row != null) {
-        throw new Error(`Condition ${row} of step ${index + 1} has no usable value: finish it or remove it.`);
+        throw new Error(t('Condition {number} of step {step} has no usable value: finish it or remove it.', { number: row, step: index + 1 }));
       }
     });
     return procedureInput(draft);
@@ -183,7 +184,7 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
       const next = await api.replacePriceProcedure(loaded.id, body());
       setSaved(procedureKey(draft));
       setTitle(next.label);
-      setStatus('Saved');
+      setStatus(t('Saved'));
     });
   const remove = () =>
     run(async () => {
@@ -200,56 +201,56 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to="/price-procedures">
-            Price procedures
+            {t('Price procedures')}
           </Link>
-          <h1>{title ?? 'New price procedure'}</h1>
+          <h1>{title ?? t('New price procedure')}</h1>
         </div>
         {loaded && !confirmingDelete && (
           <Link className="button" to={`/price-procedures/new?from=${loaded.id}`}>
-            Copy
+            {t('Copy')}
           </Link>
         )}
         {loaded && !standard && !confirmingDelete && (
           <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
-            Delete…
+            {t('Delete…')}
           </button>
         )}
         {confirmingDelete && (
           <>
-            <span className="hint">Delete this procedure? Quotes keep their prices until their lines are edited.</span>
+            <span className="hint">{t('Delete this procedure? Quotes keep their prices until their lines are edited.')}</span>
             <button type="button" className="danger" disabled={busy} onClick={remove}>
-              Delete
+              {t('Delete')}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
-              Cancel
+              {t('Cancel')}
             </button>
           </>
         )}
         {!standard && (
           <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
-            {busy ? 'Saving…' : 'Save'}
+            {busy ? t('Saving…') : t('Save')}
           </button>
         )}
       </header>
       {blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The procedure has unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('The procedure has unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
       <ErrorBanner error={error} />
       <p className="hint" role="status">
-        {status || (standard ? 'The standard procedure cannot be changed: copy it and change the copy.' : '')}
+        {status || (standard ? t('The standard procedure cannot be changed: copy it and change the copy.') : '')}
       </p>
 
       {standard ? (
         <section className="card">
-          <h2>Steps</h2>
+          <h2>{t('Steps')}</h2>
           <ol className="procedure-steps">
             {draft.steps.map((item) => (
               <li key={item.key}>{describeStep(item.step)}</li>
@@ -257,10 +258,10 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
           </ol>
         </section>
       ) : (
-        <fieldset className="plain-fieldset" disabled={busy} aria-label="Price procedure">
+        <fieldset className="plain-fieldset" disabled={busy} aria-label={t('Price procedure')}>
           <section className="card fields">
             <div className="field">
-              <label htmlFor="procedure-label">Name</label>
+              <label htmlFor="procedure-label">{t('Name')}</label>
               <input
                 id="procedure-label"
                 type="text"
@@ -272,12 +273,13 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
             </div>
             <div className="field">
               <label>
-                <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> Active
+                <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} />{' '}
+                {t('Active')}
               </label>
             </div>
           </section>
           <section className="card">
-            <h2>Used by quotes when</h2>
+            <h2>{t('Used by quotes when')}</h2>
             <ConditionsEditor
               id="procedure-condition"
               fields={quoteFields}
@@ -289,8 +291,8 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
                 setUnfinished((current) => ({ ...current, quote: row }));
                 patch({ condition: condition ?? { conditions: [] } });
               }}
-              emptyHint="No conditions: used by every quote, and the procedures below it by none."
-              unfinishedHint="Without conditions every quote uses the procedure. A condition with a field needs a value."
+              emptyHint={t('No conditions: used by every quote, and the procedures below it by none.')}
+              unfinishedHint={t('Without conditions every quote uses the procedure. A condition with a field needs a value.')}
             />
           </section>
           {draft.steps.map((item, index) => (
@@ -311,7 +313,7 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
           ))}
           <div className="form-actions">
             <button type="button" disabled={draft.steps.length >= MAX_STEPS} onClick={add}>
-              Add a step
+              {t('Add a step')}
             </button>
           </div>
         </fieldset>
@@ -319,8 +321,7 @@ function ProcedureForm({ loaded, draft: initial, lineFields, quoteFields, names:
 
       {!standard && (
         <PriceTrial what="procedure" version={version} run={async (quotes) => api.tryPriceProcedure(loaded?.id ?? null, body(), quotes)}>
-          Shows the prices with this procedure turned on next to the prices of today. A quote that meets the conditions of
-          a procedure higher in the list keeps using that one. Nothing is saved, neither the procedure nor the quotes.
+          {t('Shows the prices with this procedure turned on next to the prices of today. A quote that meets the conditions of a procedure higher in the list keeps using that one. Nothing is saved, neither the procedure nor the quotes.')}
         </PriceTrial>
       )}
     </div>
@@ -349,24 +350,24 @@ function StepCard({ item, index, count, fields, names, sets, onNames, onChange, 
   // Исходная цена нужна каждой строке: первый шаг — всегда она и без условия.
   const first = index === 0;
   return (
-    <section className="card" aria-label={`Step ${index + 1}`}>
+    <section className="card" aria-label={t('Step {number}', { number: index + 1 })}>
       <div className="step-header">
-        <h2>Step {index + 1}</h2>
+        <h2>{t('Step {number}', { number: index + 1 })}</h2>
         <div className="form-actions">
-          <button type="button" aria-label={`Move step ${index + 1} up`} aria-disabled={first} onClick={() => !first && onMove(-1)}>
+          <button type="button" aria-label={t('Move step {number} up', { number: index + 1 })} aria-disabled={first} onClick={() => !first && onMove(-1)}>
             ↑
           </button>
-          <button type="button" aria-label={`Move step ${index + 1} down`} aria-disabled={index === count - 1} onClick={() => index < count - 1 && onMove(1)}>
+          <button type="button" aria-label={t('Move step {number} down', { number: index + 1 })} aria-disabled={index === count - 1} onClick={() => index < count - 1 && onMove(1)}>
             ↓
           </button>
-          <button type="button" id={`${id}-remove`} aria-label={`Remove step ${index + 1}`} disabled={count === 1} onClick={onRemove}>
-            Remove
+          <button type="button" id={`${id}-remove`} aria-label={t('Remove step {number}', { number: index + 1 })} disabled={count === 1} onClick={onRemove}>
+            {t('Remove')}
           </button>
         </div>
       </div>
       <div className="fields">
         <div className="field">
-          <label htmlFor={`${id}-kind`}>What it does</label>
+          <label htmlFor={`${id}-kind`}>{t('What it does')}</label>
           <select
             id={`${id}-kind`}
             value={step.kind}
@@ -382,7 +383,7 @@ function StepCard({ item, index, count, fields, names, sets, onNames, onChange, 
         {step.kind === 'price' &&
           [...from, ''].slice(0, SOURCES.length).map((source, at) => (
             <div className="field" key={at}>
-              <label htmlFor={`${id}-from-${at}`}>{at === 0 ? 'From' : 'If there is none, from'}</label>
+              <label htmlFor={`${id}-from-${at}`}>{at === 0 ? t('From', {}, 'source') : t('If there is none, from')}</label>
               <select
                 id={`${id}-from-${at}`}
                 value={source}
@@ -399,7 +400,7 @@ function StepCard({ item, index, count, fields, names, sets, onNames, onChange, 
           ))}
         {step.kind === 'rules' && (
           <div className="field">
-            <label htmlFor={`${id}-set`}>Set</label>
+            <label htmlFor={`${id}-set`}>{t('Set', {}, 'rule set')}</label>
             <input
               id={`${id}-set`}
               type="text"
@@ -413,15 +414,15 @@ function StepCard({ item, index, count, fields, names, sets, onNames, onChange, 
                 <option key={set} value={set} />
               ))}
             </datalist>
-            <div className="hint">Empty: all rules that no other step of this procedure takes.</div>
+            <div className="hint">{t('Empty: all rules that no other step of this procedure takes.')}</div>
           </div>
         )}
         {step.kind === 'amendment' && (
           <div className="field">
-            <label htmlFor={`${id}-mode`}>When units are added</label>
+            <label htmlFor={`${id}-mode`}>{t('When units are added')}</label>
             <select id={`${id}-mode`} value={step.mode ?? 'replace'} onChange={(e) => patch({ mode: e.target.value as 'replace' | 'added_only' })}>
-              <option value="replace">all units get the new price</option>
-              <option value="added_only">only the added units get the new price</option>
+              <option value="replace">{t('all units get the new price')}</option>
+              <option value="added_only">{t('only the added units get the new price')}</option>
             </select>
           </div>
         )}
@@ -433,7 +434,7 @@ function StepCard({ item, index, count, fields, names, sets, onNames, onChange, 
                 checked={step.whole_periods ?? false}
                 onChange={(e) => patch({ whole_periods: e.target.checked })}
               />{' '}
-              Charge a part of a period as a whole one
+              {t('Charge a part of a period as a whole one')}
             </label>
           </div>
         )}
@@ -451,7 +452,7 @@ function StepCard({ item, index, count, fields, names, sets, onNames, onChange, 
                   });
                 }}
               />{' '}
-              Only for some lines
+              {t('Only for some lines')}
             </label>
           </div>
         )}
@@ -471,8 +472,8 @@ function StepCard({ item, index, count, fields, names, sets, onNames, onChange, 
               return { ...old, step: condition ? { ...step, condition } : step };
             });
           }}
-          emptyHint="No conditions yet."
-          unfinishedHint="A condition with a field needs a value."
+          emptyHint={t('No conditions yet.')}
+          unfinishedHint={t('A condition with a field needs a value.')}
         />
       )}
     </section>

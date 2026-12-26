@@ -194,7 +194,10 @@ fn parse(source: &str) -> Parsed<Node> {
     let node = parser.level(0)?;
     match parser.peek() {
         Token::End => Ok(node),
-        other => problem(parser.at(), format!("unexpected {}: an operator is expected", shown(other))),
+        other => {
+            let type_token = shown(other);
+            problem(parser.at(), format!("unexpected {type_token}: an operator is expected"))
+        }
     }
 }
 
@@ -237,7 +240,10 @@ impl Parser {
     fn expect(&mut self, sign: &str, why: &str) -> Parsed<()> {
         match self.accept(&[sign]) {
             Some(_) => Ok(()),
-            None => problem(self.at(), format!("\"{sign}\" is expected {why}, not {}", shown(self.peek()))),
+            None => {
+                let type_token = shown(self.peek());
+                problem(self.at(), format!("\"{sign}\" is expected {why}, not {type_token}"))
+            }
         }
     }
 
@@ -312,7 +318,10 @@ impl Parser {
                 };
                 self.node(expr, at, 0)
             }
-            other => problem(at, format!("unexpected {}: a value is expected", shown(&other))),
+            other => {
+                let type_token = shown(&other);
+                problem(at, format!("unexpected {type_token}: a value is expected"))
+            }
         }
     }
 }
@@ -539,10 +548,8 @@ impl Compiler<'_> {
             .ok_or_else(|| Problem { message: format!("a formula cannot give \"{field_type}\""), at: 0 })?;
         let value = self.node(object, alias, node, nesting)?;
         if value.kind != kind && value.kind != Type::Null {
-            return problem(
-                node.at,
-                format!("the formula gives {}, but the field holds {}", value.kind.shown(), kind.shown()),
-            );
+            let (type_given, type_held) = (value.kind.shown(), kind.shown());
+            return problem(node.at, format!("the formula gives {type_given}, but the field holds {type_held}"));
         }
         let value = cast(value, kind);
         let sql = match kind {
@@ -672,7 +679,8 @@ fn cast(value: Sql, kind: Type) -> Sql {
 /// Аргумент нужного типа.
 fn want(value: Sql, kind: Type, at: usize, whose: &str) -> Parsed<String> {
     if value.kind != kind && value.kind != Type::Null {
-        return problem(at, format!("{whose} needs {}, not {}", kind.shown(), value.kind.shown()));
+        let (type_needed, type_given) = (kind.shown(), value.kind.shown());
+        return problem(at, format!("{whose} needs {type_needed}, not {type_given}"));
     }
     Ok(cast(value, kind).sql)
 }
@@ -685,7 +693,8 @@ fn as_text(value: Sql, at: usize, whose: &str) -> Parsed<String> {
         Type::Date => format!("to_char({}::timestamp, 'YYYY-MM-DD')", value.sql),
         Type::DateTime => format!("to_char({} AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS\"Z\"')", value.sql),
         Type::Bool | Type::List => {
-            return problem(at, format!("{whose} cannot turn {} into text", value.kind.shown()));
+            let type_given = value.kind.shown();
+            return problem(at, format!("{whose} cannot turn {type_given} into text"));
         }
     })
 }
@@ -700,7 +709,8 @@ fn common(values: &[(Sql, usize)], whose: &str) -> Parsed<Type> {
         if kind == Type::Null {
             kind = value.kind;
         } else if kind != value.kind {
-            return problem(*at, format!("{whose} mixes {} and {}", kind.shown(), value.kind.shown()));
+            let (type_one, type_other) = (kind.shown(), value.kind.shown());
+            return problem(*at, format!("{whose} mixes {type_one} and {type_other}"));
         }
     }
     if kind == Type::List {
@@ -725,7 +735,8 @@ fn binary(sign: &str, a: Sql, b: Sql, at: usize, left: usize, right: usize) -> P
     let whose = format!("\"{sign}\"");
     let done = |kind: Type, sql: String| Ok(Sql { sql, kind });
     let mismatch = |a: Type, b: Type| {
-        problem(at, format!("{whose} cannot be used between {} and {}", a.shown(), b.shown()))
+        let (type_left, type_right) = (a.shown(), b.shown());
+        problem(at, format!("{whose} cannot be used between {type_left} and {type_right}"))
     };
     match sign {
         "||" | "&&" => {
@@ -797,10 +808,9 @@ fn call(name: &str, args: Vec<(Sql, usize)>, at: usize) -> Parsed<Sql> {
     };
     if !(*least..=*most).contains(&args.len()) {
         let needed = if least == most { least.to_string() } else { format!("{least} or more") };
-        return problem(
-            at,
-            format!("{name} needs {needed} argument{}, not {}", if *least == 1 { "" } else { "s" }, args.len()),
-        );
+        let given = args.len();
+        let message = if *least == 1 { format!("{name} needs {needed} argument, not {given}") } else { format!("{name} needs {needed} arguments, not {given}") };
+        return problem(at, message);
     }
     let done = |kind: Type, sql: String| Ok(Sql { sql, kind });
     let count = args.len();
@@ -913,7 +923,8 @@ fn call(name: &str, args: Vec<(Sql, usize)>, at: usize) -> Parsed<Sql> {
             let values: Vec<_> = args.collect();
             let kind = common(&values, name)?;
             if !matches!(kind, Number | Date | DateTime) {
-                return problem(at, format!("{name} compares numbers or dates, not {}", kind.shown()));
+                let type_given = kind.shown();
+                return problem(at, format!("{name} compares numbers or dates, not {type_given}"));
             }
             let values: Vec<_> = values.into_iter().map(|(v, _)| cast(v, kind).sql).collect();
             done(kind, format!("{}({})", if name == "MIN" { "least" } else { "greatest" }, values.join(", ")))

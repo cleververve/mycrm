@@ -1,6 +1,7 @@
 import { useState } from 'react';
 
 import type { CountCondition, FieldMeta, NameMap } from '../api';
+import { t } from '../lib/i18n';
 import { priceOperators } from '../lib/priceRules';
 import { ConditionsEditor } from './ConditionsEditor';
 
@@ -23,18 +24,18 @@ interface Props {
 const MAX_COUNTS = 5;
 
 export const WITHIN: { value: CountCondition['within']; label: string }[] = [
-  { value: 'quote', label: 'the whole quote' },
-  { value: 'bundle', label: 'the bundle of the line' },
-  { value: 'parts', label: 'the components of the line' },
+  { value: 'quote', label: t('the whole quote') },
+  { value: 'bundle', label: t('the bundle of the line') },
+  { value: 'parts', label: t('the components of the line') },
 ];
 
 const OPERATORS: { value: CountCondition['op']; label: string }[] = [
-  { value: 'gte', label: 'at least' },
-  { value: 'gt', label: 'more than' },
-  { value: 'lte', label: 'at most' },
-  { value: 'lt', label: 'less than' },
-  { value: 'eq', label: 'exactly' },
-  { value: 'ne', label: 'not' },
+  { value: 'gte', label: t('at least') },
+  { value: 'gt', label: t('more than') },
+  { value: 'lte', label: t('at most') },
+  { value: 'lt', label: t('less than') },
+  { value: 'eq', label: t('exactly') },
+  { value: 'ne', label: t('not', {}, 'count condition') },
 ];
 
 export const numeric = (fields: FieldMeta[]): FieldMeta[] => fields.filter((f) => f.type === 'integer' || f.type === 'decimal');
@@ -64,12 +65,11 @@ export function CountsEditor({ id, fields, ownFields, places, value, names, onNa
     <div className="counts">
       {rows.map(({ key, count }, index) => {
         const own = typeof count.value === 'object';
-        const name = `lines condition ${index + 1}`;
         return (
-          <div key={key} className="count" role="group" aria-label={`Lines condition ${index + 1}`}>
+          <div key={key} className="count" role="group" aria-label={t('Lines condition {number}', { number: index + 1 })}>
             <div className="fields">
               <div className="field">
-                <label htmlFor={`${id}-${key}-within`}>In</label>
+                <label htmlFor={`${id}-${key}-within`}>{t('In')}</label>
                 <select
                   id={`${id}-${key}-within`}
                   value={count.within}
@@ -83,7 +83,7 @@ export function CountsEditor({ id, fields, ownFields, places, value, names, onNa
                 </select>
               </div>
               <div className="field">
-                <label htmlFor={`${id}-${key}-op`}>there must be</label>
+                <label htmlFor={`${id}-${key}-op`}>{t('there must be')}</label>
                 <select id={`${id}-${key}-op`} value={count.op} onChange={(e) => patch(key, { op: e.target.value as CountCondition['op'] })}>
                   {OPERATORS.map((o) => (
                     <option key={o.value} value={o.value}>
@@ -93,7 +93,7 @@ export function CountsEditor({ id, fields, ownFields, places, value, names, onNa
                 </select>
               </div>
               <div className="field">
-                <label htmlFor={`${id}-${key}-value`}>{own ? 'this field' : 'this number'}</label>
+                <label htmlFor={`${id}-${key}-value`}>{own ? t('this field') : t('this number')}</label>
                 <span className="with-unit">
                   {typeof count.value === 'object' ? (
                     <select id={`${id}-${key}-value`} value={count.value.field} onChange={(e) => patch(key, { value: { field: e.target.value } })}>
@@ -108,18 +108,18 @@ export function CountsEditor({ id, fields, ownFields, places, value, names, onNa
                     disabled={!own && numeric(ownFields).length === 0}
                     onClick={() => patch(key, { value: own ? '1' : { field: numeric(ownFields)[0]?.name ?? '' } })}
                   >
-                    {own ? 'Use a number' : 'Use a field'}
+                    {own ? t('Use a number') : t('Use a field')}
                   </button>
                 </span>
               </div>
               <div className="field">
-                <label htmlFor={`${id}-${key}-sum`}>of</label>
+                <label htmlFor={`${id}-${key}-sum`}>{t('of', {}, 'count condition')}</label>
                 <span className="with-unit">
                   <select id={`${id}-${key}-sum`} value={count.sum ?? ''} onChange={(e) => patch(key, { sum: e.target.value || null })}>
-                    <option value="">lines</option>
+                    <option value="">{t('lines', {}, 'count condition')}</option>
                     {options(numeric(fields), count.sum ?? '')}
                   </select>
-                  <button type="button" aria-label={`Remove ${name}`} onClick={() => change(rows.filter((row) => row.key !== key))}>
+                  <button type="button" aria-label={t('Remove lines condition {number}', { number: index + 1 })} onClick={() => change(rows.filter((row) => row.key !== key))}>
                     ×
                   </button>
                 </span>
@@ -133,8 +133,8 @@ export function CountsEditor({ id, fields, ownFields, places, value, names, onNa
               onNames={onNames}
               operators={priceOperators}
               onChange={(condition, draft) => patch(key, { condition: condition ?? { conditions: [] } }, draft !== null)}
-              emptyHint="No conditions: every line counts."
-              unfinishedHint="Only the lines that meet these conditions count. A condition with a field needs a value."
+              emptyHint={t('No conditions: every line counts.')}
+              unfinishedHint={t('Only the lines that meet these conditions count. A condition with a field needs a value.')}
             />
           </div>
         );
@@ -147,7 +147,7 @@ export function CountsEditor({ id, fields, ownFields, places, value, names, onNa
             setNextKey(nextKey + 1);
           }}
         >
-          Add a condition about other lines
+          {t('Add a condition about other lines')}
         </button>
       )}
     </div>

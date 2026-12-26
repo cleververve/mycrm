@@ -22,6 +22,7 @@ import {
   withAfter,
   withoutPlanTask,
 } from '../lib/actionPlans';
+import { t } from '../lib/i18n';
 import { moved } from '../lib/priceRules';
 
 /** Шаблон плана действий: какие задачи, когда, кому и в каком порядке. */
@@ -35,9 +36,9 @@ export function ActionPlanTemplatePage() {
     [object, id],
   );
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data || loaded.data.key !== `${object} ${id}`) return <p className="empty">Loading…</p>;
+  if (!loaded.data || loaded.data.key !== `${object} ${id}`) return <p className="empty">{t('Loading…')}</p>;
   const { key, describe, task, template } = loaded.data;
-  if (!template && id !== NEW_TEMPLATE) return <p className="empty">Action plan template not found.</p>;
+  if (!template && id !== NEW_TEMPLATE) return <p className="empty">{t('Action plan template not found.')}</p>;
   return <TemplateForm key={key} loaded={template} describe={describe} priority={task.fields.find((f) => f.name === 'priority')} />;
 }
 
@@ -108,7 +109,7 @@ function TemplateForm({ loaded, describe, priority }: { loaded: PlanTemplate | n
       setDraft(stored);
       setSaved(JSON.stringify(stored));
       setTitle(next.label);
-      setStatus('Saved. Plans already in progress keep the tasks they started with.');
+      setStatus(t('Saved. Plans already in progress keep the tasks they started with.'));
     });
   const remove = () =>
     run(async () => {
@@ -140,50 +141,50 @@ function TemplateForm({ loaded, describe, priority }: { loaded: PlanTemplate | n
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/setup/${object}`}>
-            {describe.label}: action plans
+            {t('{object}: action plans', { object: describe.label })}
           </Link>
-          <h1>{title ?? 'New action plan template'}</h1>
+          <h1>{title ?? t('New action plan template')}</h1>
         </div>
         {loaded && !confirmingDelete && (
           <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
-            Delete…
+            {t('Delete…')}
           </button>
         )}
         {confirmingDelete && (
           <>
-            <span className="hint">Delete this template? Plans already in progress go on.</span>
+            <span className="hint">{t('Delete this template? Plans already in progress go on.')}</span>
             <button type="button" className="danger" disabled={busy} onClick={remove}>
-              Delete
+              {t('Delete')}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
-              Cancel
+              {t('Cancel')}
             </button>
           </>
         )}
         <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
-          {busy ? 'Saving…' : 'Save'}
+          {busy ? t('Saving…') : t('Save')}
         </button>
       </header>
       {blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The template has unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('The template has unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
-      <ErrorBanner error={error && wrong ? `Task ${wrong.index + 1}: ${error.message}` : error} />
+      <ErrorBanner error={error && wrong ? t('Task {number}: {message}', { number: wrong.index + 1, message: error.message }) : error} />
       <p className="hint" role="status">
         {status}
       </p>
 
-      <fieldset className="plain-fieldset" disabled={busy} aria-label="Action plan template">
+      <fieldset className="plain-fieldset" disabled={busy} aria-label={t('Action plan template')}>
         <section className="card fields">
           <div className="field">
-            <label htmlFor="template-label">Name</label>
+            <label htmlFor="template-label">{t('Name')}</label>
             <input
               id="template-label"
               type="text"
@@ -194,7 +195,7 @@ function TemplateForm({ loaded, describe, priority }: { loaded: PlanTemplate | n
             />
           </div>
           <div className="field">
-            <label htmlFor="template-description">When to use it</label>
+            <label htmlFor="template-description">{t('When to use it')}</label>
             <textarea
               id="template-description"
               rows={2}
@@ -205,15 +206,15 @@ function TemplateForm({ loaded, describe, priority }: { loaded: PlanTemplate | n
           </div>
           <div className="field">
             <label>
-              <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> Active
+              <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> {t('Active')}
             </label>
-            <div className="hint">An inactive template cannot be started; plans already in progress go on.</div>
+            <div className="hint">{t('An inactive template cannot be started; plans already in progress go on.')}</div>
           </div>
           <div className="field">
             <label>
-              <input type="checkbox" checked={draft.skip_weekends} onChange={(e) => patch({ skip_weekends: e.target.checked })} /> Skip weekends
+              <input type="checkbox" checked={draft.skip_weekends} onChange={(e) => patch({ skip_weekends: e.target.checked })} /> {t('Skip weekends')}
             </label>
-            <div className="hint">Days are counted as working days, and a repeat that falls on a weekend moves to Monday.</div>
+            <div className="hint">{t('Days are counted as working days, and a repeat that falls on a weekend moves to Monday.')}</div>
           </div>
         </section>
         {draft.tasks.map((task, index) => (
@@ -234,12 +235,12 @@ function TemplateForm({ loaded, describe, priority }: { loaded: PlanTemplate | n
         ))}
         <div className="form-actions">
           <button type="button" disabled={draft.tasks.length >= MAX_PLAN_TASKS} onClick={add}>
-            Add a task
+            {t('Add a task')}
           </button>
           <button type="button" onClick={preview}>
-            Preview dates
+            {t('Preview dates')}
           </button>
-          {dates && <span className="hint">Shown at each task: the dates of a plan started today.</span>}
+          {dates && <span className="hint">{t('Shown at each task: the dates of a plan started today.')}</span>}
         </div>
       </fieldset>
     </div>
@@ -265,28 +266,28 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
   const id = `task-${task.id}`;
   const count = tasks.length;
   const series = repeatsWith(tasks, task);
-  const nameOf = (t: PlanTask) => t.subject.trim() || `Task ${tasks.indexOf(t) + 1}`;
-  const before = task.after.flatMap((a) => tasks.find((t) => t.id === a) ?? []);
-  const selectable = tasks.filter((t) => t.id !== task.id && !task.after.includes(t.id) && !waitsFor(tasks, t, task.id));
+  const nameOf = (other: PlanTask) => other.subject.trim() || t('Task {number}', { number: tasks.indexOf(other) + 1 });
+  const before = task.after.flatMap((a) => tasks.find((other) => other.id === a) ?? []);
+  const selectable = tasks.filter((other) => other.id !== task.id && !task.after.includes(other.id) && !waitsFor(tasks, other, task.id));
   return (
-    <section className="card" aria-label={`Task ${index + 1}`}>
+    <section className="card" aria-label={t('Task {number}', { number: index + 1 })}>
       <div className="step-header">
-        <h2>Task {index + 1}</h2>
+        <h2>{t('Task {number}', { number: index + 1 })}</h2>
         <div className="form-actions">
-          <button type="button" aria-label={`Move task ${index + 1} up`} aria-disabled={index === 0} onClick={() => index > 0 && onMove(-1)}>
+          <button type="button" aria-label={t('Move task {number} up', { number: index + 1 })} aria-disabled={index === 0} onClick={() => index > 0 && onMove(-1)}>
             ↑
           </button>
-          <button type="button" aria-label={`Move task ${index + 1} down`} aria-disabled={index === count - 1} onClick={() => index < count - 1 && onMove(1)}>
+          <button type="button" aria-label={t('Move task {number} down', { number: index + 1 })} aria-disabled={index === count - 1} onClick={() => index < count - 1 && onMove(1)}>
             ↓
           </button>
-          <button type="button" id={`${id}-remove`} aria-label={`Remove task ${index + 1}`} disabled={count === 1} onClick={onRemove}>
-            Remove
+          <button type="button" id={`${id}-remove`} aria-label={t('Remove task {number}', { number: index + 1 })} disabled={count === 1} onClick={onRemove}>
+            {t('Remove')}
           </button>
         </div>
       </div>
       <div className="fields">
         <div className="field">
-          <label htmlFor={`${id}-subject`}>Subject</label>
+          <label htmlFor={`${id}-subject`}>{t('Subject')}</label>
           <input
             id={`${id}-subject`}
             type="text"
@@ -297,7 +298,7 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
           />
         </div>
         <div className="field">
-          <label htmlFor={`${id}-assignee`}>Assigned to</label>
+          <label htmlFor={`${id}-assignee`}>{t('Assigned to')}</label>
           <select
             id={`${id}-assignee`}
             value={task.assignee.kind}
@@ -315,7 +316,7 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
         </div>
         {task.assignee.kind === 'user' && (
           <div className="field">
-            <label htmlFor={`${id}-user`}>Person</label>
+            <label htmlFor={`${id}-user`}>{t('Person')}</label>
             <LookupInput
               id={`${id}-user`}
               object="app_user"
@@ -331,14 +332,14 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
         )}
         {priority?.picklist_values && (
           <div className="field">
-            <label htmlFor={`${id}-priority`}>Priority</label>
+            <label htmlFor={`${id}-priority`}>{t('Priority')}</label>
             <select
               id={`${id}-priority`}
               value={task.priority ?? ''}
               aria-invalid={invalid === 'priority'}
               onChange={(e) => onChange({ ...task, priority: e.target.value === '' ? null : e.target.value })}
             >
-              <option value="">As usual</option>
+              <option value="">{t('As usual')}</option>
               {priority.picklist_values.map((v) => (
                 <option key={v.value} value={v.value}>
                   {v.label}
@@ -348,7 +349,7 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
           </div>
         )}
         <div className="field">
-          <label htmlFor={`${id}-description`}>Description</label>
+          <label htmlFor={`${id}-description`}>{t('Description')}</label>
           <textarea
             id={`${id}-description`}
             rows={2}
@@ -359,21 +360,21 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
         </div>
         <div className="field">
           <label>
-            <input type="checkbox" checked={task.required} onChange={(e) => onChange({ ...task, required: e.target.checked })} /> Required
+            <input type="checkbox" checked={task.required} onChange={(e) => onChange({ ...task, required: e.target.checked })} /> {t('Required')}
           </label>
-          <div className="hint">Cannot be deleted while the plan is in progress, only completed.</div>
+          <div className="hint">{t('Cannot be deleted while the plan is in progress, only completed.')}</div>
         </div>
       </div>
-      <h3>After these tasks</h3>
+      <h3>{t('After these tasks')}</h3>
       <div className="watched">
-        {before.map((t) => (
-          <span className="tag" key={t.id}>
-            {nameOf(t)}{' '}
+        {before.map((other) => (
+          <span className="tag" key={other.id}>
+            {nameOf(other)}{' '}
             <button
               type="button"
               className="link"
-              aria-label={`Do not wait for ${nameOf(t)}`}
-              onClick={() => onChange(withAfter(task, task.after.filter((a) => a !== t.id)))}
+              aria-label={t('Do not wait for {task}', { task: nameOf(other) })}
+              onClick={() => onChange(withAfter(task, task.after.filter((a) => a !== other.id)))}
             >
               ×
             </button>
@@ -381,37 +382,37 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
         ))}
         {selectable.length > 0 && task.after.length < MAX_AFTER && (
           <select
-            aria-label={`Task that task ${index + 1} waits for`}
+            aria-label={t('Task that task {number} waits for', { number: index + 1 })}
             aria-invalid={invalid === 'after'}
             value=""
             onChange={(e) => onChange(withAfter(task, [...task.after, e.target.value]))}
           >
             <option value="" disabled>
-              — Add a task —
+              {t('— Add a task —')}
             </option>
-            {selectable.map((t) => (
-              <option key={t.id} value={t.id}>
-                {nameOf(t)}
+            {selectable.map((other) => (
+              <option key={other.id} value={other.id}>
+                {nameOf(other)}
               </option>
             ))}
           </select>
         )}
       </div>
       <p className="hint">
-        {before.length === 0 ? 'Waits for nothing: created as soon as the plan starts.' : 'Created when all of them are done or deleted.'}
-        {series && ` Repeats together with “${nameOf(series)}”.`}
+        {before.length === 0 ? t('Waits for nothing: created as soon as the plan starts.') : t('Created when all of them are done or deleted.')}
+        {series && ` ${t('Repeats together with “{task}”.', { task: nameOf(series) })}`}
       </p>
-      <h3>Due</h3>
+      <h3>{t('Due')}</h3>
       <div className="fields">
         <div className="field">
-          <label htmlFor={`${id}-days`}>Days</label>
+          <label htmlFor={`${id}-days`}>{t('Days')}</label>
           <NumberInput id={`${id}-days`} min={0} max={3650} value={task.days} invalid={invalid === 'days'} onChange={(days) => onChange({ ...task, days })} />
         </div>
         <div className="field">
-          <label htmlFor={`${id}-from`}>Counted from</label>
+          <label htmlFor={`${id}-from`}>{t('Counted from')}</label>
           <select id={`${id}-from`} value={task.days_from} onChange={(e) => onChange({ ...task, days_from: e.target.value as PlanTask['days_from'] })}>
-            <option value="start">{series ? `the due date of “${nameOf(series)}”` : 'the start of the plan'}</option>
-            {before.length > 0 && <option value="previous">the day the tasks before it are done</option>}
+            <option value="start">{series ? t('the due date of “{task}”', { task: nameOf(series) }) : t('the start of the plan')}</option>
+            {before.length > 0 && <option value="previous">{t('the day the tasks before it are done')}</option>}
           </select>
         </div>
       </div>
@@ -421,7 +422,7 @@ function TaskCard({ task, index, tasks, priority, users, invalid, dates, onUser,
       )}
       {dates && (
         <p className="plan-dates">
-          <strong>Dates:</strong> {previewDates(task, dates)}
+          <strong>{t('Dates:')}</strong> {previewDates(task, dates)}
         </p>
       )}
     </section>

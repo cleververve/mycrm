@@ -18,6 +18,7 @@ import type {
 } from '../api';
 import { useUnloadWarning } from '../hooks';
 import { formatDateTime } from '../lib/fields';
+import { t } from '../lib/i18n';
 import { keyOf, moveBlockByKey, moveTabBefore, withKeys } from '../lib/layoutDrag';
 import {
   COLUMN_CHOICES,
@@ -90,10 +91,8 @@ export type OtherBlock = Exclude<TabContentBlock, SectionBlock>;
 interface Props {
   crumb: { to: string; label: string };
   title: string;
-  words: PageWords & { item: string };
+  words: PageWords;
   texts: {
-    /** Начало строки «…, last changed». */
-    customized: string;
     /** Что действует, пока страницу не настроили. */
     standard: string;
     intro: string;
@@ -114,7 +113,8 @@ interface Props {
   /** Поля для условий видимости; без них условий нет. */
   conditions?: { fields: FieldMeta[]; names: NameMap; onNames: (more: NameMap) => void };
   blocks?: {
-    title: (block: OtherBlock) => string;
+    /** Название списка, истории или ленты, без слова о виде блока. */
+    name: (block: OtherBlock) => string;
     kind: (block: OtherBlock) => string;
     editor: (block: OtherBlock, patch: (change: object) => void) => ReactNode;
     /** Кнопки добавления в контейнер с подписью `place`. */
@@ -132,7 +132,81 @@ interface Props {
 
 const columnsStyle = (columns: number) => ({ '--columns': columns }) as CSSProperties;
 
-const count = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
+/** Всё, что говорится о блоке: вид блока — часть фразы, словом его не подставить. */
+interface BlockPhrases {
+  /** Имя группы блока, со строчной буквы. */
+  group: string;
+  /** Подпись под указателем при перетаскивании. */
+  label: string;
+  drag: string;
+  moveTo: string;
+  up: string;
+  down: string;
+  remove: string;
+}
+
+const sectionPhrases = (name: string): BlockPhrases => ({
+  group: t('section {name}', { name }),
+  label: t('Section {name}', { name }),
+  drag: t('Drag Section {name}', { name }),
+  moveTo: t('Move section {name} to', { name }),
+  up: t('Move section {name} up', { name }),
+  down: t('Move section {name} down', { name }),
+  remove: t('Remove section {name}', { name }),
+});
+
+const unnamedSectionPhrases = (): BlockPhrases => ({
+  group: t('section without a name'),
+  label: t('Section without a name'),
+  drag: t('Drag Section without a name'),
+  moveTo: t('Move section without a name to'),
+  up: t('Move section without a name up'),
+  down: t('Move section without a name down'),
+  remove: t('Remove section without a name'),
+});
+
+const tabSetPhrases = (name: string): BlockPhrases => ({
+  group: t('tab set {name}', { name }),
+  label: t('Tab set {name}', { name }),
+  drag: t('Drag Tab set {name}', { name }),
+  moveTo: t('Move tab set {name} to', { name }),
+  up: t('Move tab set {name} up', { name }),
+  down: t('Move tab set {name} down', { name }),
+  remove: t('Remove tab set {name}', { name }),
+});
+
+const listPhrases = (name: string): BlockPhrases => ({
+  group: t('related list {name}', { name }),
+  label: t('Related list {name}', { name }),
+  drag: t('Drag Related list {name}', { name }),
+  moveTo: t('Move related list {name} to', { name }),
+  up: t('Move related list {name} up', { name }),
+  down: t('Move related list {name} down', { name }),
+  remove: t('Remove related list {name}', { name }),
+});
+
+const timelinePhrases = (name: string): BlockPhrases => ({
+  group: t('timeline {name}', { name }),
+  label: t('Timeline {name}', { name }),
+  drag: t('Drag Timeline {name}', { name }),
+  moveTo: t('Move timeline {name} to', { name }),
+  up: t('Move timeline {name} up', { name }),
+  down: t('Move timeline {name} down', { name }),
+  remove: t('Remove timeline {name}', { name }),
+});
+
+/** Куда уехали блоки убранной вкладки, когда соседней не осталось. */
+const MOVED_TO_REGION: Record<PageRegion, (from: string) => string> = {
+  header: (from) => t('The blocks of the tab “{from}” were moved to Header, where the tab set stood.', { from }),
+  main: (from) => t('The blocks of the tab “{from}” were moved to Main, where the tab set stood.', { from }),
+  side: (from) => t('The blocks of the tab “{from}” were moved to Side, where the tab set stood.', { from }),
+};
+
+const REGION_ARIA: Record<PageRegion, () => string> = {
+  header: () => t('Header region'),
+  main: () => t('Main region'),
+  side: () => t('Side region'),
+};
 
 export function PageEditor({
   crumb,
@@ -167,6 +241,8 @@ export function PageEditor({
   const [error, setError] = useState<Error | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  /** Домашняя страница с графиками, а не форма с полями. */
+  const home = words.page === 'page';
   const byName = new Map(items.map((item) => [item.name, item]));
   const sections = pageSections(page);
   const layout = { sections };
@@ -189,7 +265,7 @@ export function PageEditor({
     const content = pageContent(page);
     return sections.map((s, i) => {
       const at = content.find((p) => p.block === s);
-      const label = s.label.trim() || `Section ${i + 1}`;
+      const label = s.label.trim() || t('Section {number}', { number: i + 1 });
       return at ? `${label} (${containerLabel(at.container)})` : label;
     });
   })();
@@ -242,7 +318,7 @@ export function PageEditor({
     }
     void run(async () => {
       restart(await onSave(savedPage(page)));
-      setNotice(`The ${words.page} is saved.`);
+      setNotice(home ? t('The page is saved.') : t('The form is saved.'));
     });
   };
   const reset = () =>
@@ -271,18 +347,26 @@ export function PageEditor({
     change(next);
     if (moved > 0) {
       setNotice(
-        `${count(moved, 'block')} from the regions this layout does not have ${moved === 1 ? 'was' : 'were'} moved to the end of Main.`,
+        t(
+          '{count, plural, one {# block from the regions this layout does not have was moved to the end of Main.} other {# blocks from the regions this layout does not have were moved to the end of Main.}}',
+          { count: moved },
+        ),
       );
     }
   };
 
-  const visibility = (id: string, label: string, filter: ListFilter | null, set: (next: ListFilter | null) => void) => conditions && (
+  const visibility = (
+    id: string,
+    label: (visibility: string) => string,
+    filter: ListFilter | null,
+    set: (next: ListFilter | null) => void,
+  ) => conditions && (
     <>
       <button
         type="button"
         className="link"
         aria-expanded={open === id}
-        aria-label={`Visibility of ${label}: ${describeVisibility(filter, conditions.fields, conditions.names)}`}
+        aria-label={label(describeVisibility(filter, conditions.fields, conditions.names))}
         onClick={() => setOpen(open === id ? null : id)}
       >
         {describeVisibility(filter, conditions.fields, conditions.names)}
@@ -316,7 +400,7 @@ export function PageEditor({
           <span className="layout-tile-label">
             {field.label}
             {field.required && (
-              <span className="required" title="Required">
+              <span className="required" title={t('Required')}>
                 {' '}
                 *
               </span>
@@ -326,7 +410,7 @@ export function PageEditor({
           <span className="layout-moves">
             <button
               type="button"
-              aria-label={`Move ${field.label} earlier`}
+              aria-label={t('Move {name} earlier', { name: field.label })}
               disabled={index === 0}
               onClick={() => change(editSections(page, (l) => moveField(l, field.name, -1)))}
             >
@@ -334,7 +418,7 @@ export function PageEditor({
             </button>
             <button
               type="button"
-              aria-label={`Move ${field.label} later`}
+              aria-label={t('Move {name} later', { name: field.label })}
               disabled={index === section.fields.length - 1}
               onClick={() => change(editSections(page, (l) => moveField(l, field.name, 1)))}
             >
@@ -342,7 +426,7 @@ export function PageEditor({
             </button>
             <button
               type="button"
-              aria-label={`Remove ${field.label} from the ${words.page}`}
+              aria-label={t(home ? 'Remove {name} from the page' : 'Remove {name} from the form', { name: field.label })}
               onClick={() => {
                 change(editSections(page, (l) => removeField(l, field.name)));
                 if (open === id) setOpen(null);
@@ -355,7 +439,7 @@ export function PageEditor({
         <div className="layout-tile-foot">
           {sections.length > 1 && (
             <select
-              aria-label={`Section of ${field.label}`}
+              aria-label={t('Section of {name}', { name: field.label })}
               value={at}
               onChange={(e) => change(editSections(page, (l) => placeField(l, field.name, Number(e.target.value))))}
             >
@@ -367,8 +451,11 @@ export function PageEditor({
             </select>
           )}
           {itemFoot?.(field, touched)}
-          {visibility(id, field.label, filter, (next) =>
-            change(editSections(page, (l) => setFieldVisibility(l, field.name, next))),
+          {visibility(
+            id,
+            (shown) => t('Visibility of {name}: {visibility}', { name: field.label, visibility: shown }),
+            filter,
+            (next) => change(editSections(page, (l) => setFieldVisibility(l, field.name, next))),
           )}
         </div>
       </div>
@@ -385,30 +472,36 @@ export function PageEditor({
         <div className="layout-section-head">
           <input
             type="text"
-            aria-label="Section name"
+            aria-label={t('Section name')}
             value={section.label}
             maxLength={80}
             onChange={(e) => patch({ label: e.target.value })}
           />
           <select
-            aria-label="Columns"
+            aria-label={t('Columns')}
             value={section.columns}
             onChange={(e) => patch({ columns: Number(e.target.value) })}
           >
             {COLUMN_CHOICES.map((n) => (
               <option key={n} value={n}>
-                {n === 1 ? '1 column' : `${n} columns`}
+                {t('{count, plural, one {# column} other {# columns}}', { count: n })}
               </option>
             ))}
           </select>
         </div>
         <div className="layout-section-visibility">
-          {visibility(id, `section ${section.label}`, section.visibility, (next) => patch({ visibility: next }))}
+          {visibility(
+            id,
+            (shown) => t('Visibility of section {name}: {visibility}', { name: section.label, visibility: shown }),
+            section.visibility,
+            (next) => patch({ visibility: next }),
+          )}
         </div>
         {section.fields.length === 0 ? (
           <p className="hint" data-field-area>
-            No {words.item}s here yet. Drag them here, move them here from another section or add them from “Not on
-            the {words.page}”.
+            {home
+              ? t('No charts here yet. Drag them here, move them here from another section or add them from “Not on the page”.')
+              : t('No fields here yet. Drag them here, move them here from another section or add them from “Not on the form”.')}
           </p>
         ) : (
           <div className="fields columns" style={columnsStyle(section.columns)} data-field-area>
@@ -422,10 +515,16 @@ export function PageEditor({
     );
   };
 
-  const blockTitle = (block: PageBlock) => {
-    if (block.type === 'section') return `section ${block.label.trim() || 'without a name'}`;
-    if (block.type === 'tabs') return `tab set ${block.tabs.map((t) => t.label.trim()).join(', ')}`;
-    return blocks?.title(block) ?? block.type;
+  const tabNames = (block: TabsBlock) => block.tabs.map((tab) => tab.label.trim()).join(', ');
+
+  const blockPhrases = (block: PageBlock): BlockPhrases => {
+    if (block.type === 'section') {
+      const name = block.label.trim();
+      return name ? sectionPhrases(name) : unnamedSectionPhrases();
+    }
+    if (block.type === 'tabs') return tabSetPhrases(tabNames(block));
+    const name = blocks?.name(block) ?? block.type;
+    return block.type === 'timeline' ? timelinePhrases(name) : listPhrases(name);
   };
 
   /** Что можно добавить в контейнер: секцию, другой блок страницы, в область — набор вкладок. */
@@ -436,21 +535,30 @@ export function PageEditor({
       <div className="layout-add">
         <button
           type="button"
-          aria-label={`Add a section to ${place}`}
+          aria-label={t('Add a section to {place}', { place })}
           onClick={() => change(insertBlock(page, container, asSectionBlock(newSection(layout))))}
         >
-          + Section
+          {t('+ Section')}
         </button>
         {blocks?.add(page, place, (block) => change(insertBlock(page, container, block)))}
         {inRegion && (
           <button
             type="button"
-            aria-label={`Add a tab set to ${place}`}
+            aria-label={t('Add a tab set to {place}', { place })}
             disabled={pageTabSets(page).length >= MAX_TAB_SETS}
-            title={pageTabSets(page).length >= MAX_TAB_SETS ? `A ${words.page} has at most ${MAX_TAB_SETS} tab sets` : undefined}
+            title={
+              pageTabSets(page).length >= MAX_TAB_SETS
+                ? t(
+                    home
+                      ? 'A page has at most {count, plural, one {# tab set} other {# tab sets}}'
+                      : 'A form has at most {count, plural, one {# tab set} other {# tab sets}}',
+                    { count: MAX_TAB_SETS },
+                  )
+                : undefined
+            }
             onClick={() => change(insertBlock(page, container, newTabSet(page)))}
           >
-            + Tab set
+            {t('+ Tab set')}
           </button>
         )}
       </div>
@@ -463,27 +571,30 @@ export function PageEditor({
     change(removeTab(page, region, set, index));
     if (tab.blocks.length > 0) {
       const neighbour = block.tabs[index > 0 ? index - 1 : index + 1];
+      const from = tab.label.trim();
       setNotice(
-        `The blocks of the tab “${tab.label.trim()}” were moved to ${
-          neighbour ? `the tab “${neighbour.label.trim()}”` : `${REGION_LABELS[region]}, where the tab set stood`
-        }.`,
+        neighbour
+          ? t('The blocks of the tab “{from}” were moved to the tab “{to}”.', { from, to: neighbour.label.trim() })
+          : MOVED_TO_REGION[region](from),
       );
     }
   };
 
   const tabsEditor = (region: PageRegion, set: number, block: TabsBlock) => (
     <div className="layout-tabs" data-tabset={`${region}:${set}`}>
-      {block.tabs.map((tab, t) => {
-        const container = { region, set, tab: t };
+      {block.tabs.map((tab, at) => {
+        const container = { region, set, tab: at };
         const id = `t:${keyOf(tab)}`;
-        const label = `Tab ${tab.label.trim() || t + 1}`;
-        const drag: DragItem = { kind: 'tab', key: keyOf(tab), label, region, set, index: t };
+        const name = tab.label.trim();
+        const label = name ? t('Tab {name}', { name }) : t('Tab {number}', { number: at + 1 });
+        const hint = name ? t('Drag Tab {name}', { name }) : t('Drag Tab {number}', { number: at + 1 });
+        const drag: DragItem = { kind: 'tab', key: keyOf(tab), label, hint, region, set, index: at };
         return (
           <div
             className="layout-tab"
             key={keyOf(tab)}
             role="group"
-            aria-label={`Tab ${tab.label}`}
+            aria-label={t('Tab {name}', { name: tab.label })}
             data-drop-tab={keyOf(tab)}
             {...dragMark(drag)}
           >
@@ -491,12 +602,12 @@ export function PageEditor({
               {block.tabs.length > 1 && <DragHandle item={drag} />}
               <input
                 type="text"
-                aria-label="Tab name"
+                aria-label={t('Tab name')}
                 value={tab.label}
                 maxLength={80}
-                onChange={(e) => change(renameTab(page, region, set, t, e.target.value, fixedIds))}
+                onChange={(e) => change(renameTab(page, region, set, at, e.target.value, fixedIds))}
               />
-              <span className="tag" title={`A link can open this tab with ?tab=${tab.id}`}>
+              <span className="tag" title={t('A link can open this tab with ?tab={id}', { id: tab.id })}>
                 {tab.id}
               </span>
               <label className="layout-check">
@@ -505,31 +616,31 @@ export function PageEditor({
                   checked={block.default === tab.id}
                   onChange={(e) => change(setDefaultTab(page, region, set, e.target.checked ? tab.id : null))}
                 />
-                Default
+                {t('Default')}
               </label>
               <span className="layout-moves">
                 <button
                   type="button"
-                  aria-label={`Move tab ${tab.label} earlier`}
-                  disabled={t === 0}
-                  onClick={() => change(moveTab(page, region, set, t, -1))}
+                  aria-label={t('Move tab {name} earlier', { name: tab.label })}
+                  disabled={at === 0}
+                  onClick={() => change(moveTab(page, region, set, at, -1))}
                 >
                   ←
                 </button>
                 <button
                   type="button"
-                  aria-label={`Move tab ${tab.label} later`}
-                  disabled={t === block.tabs.length - 1}
-                  onClick={() => change(moveTab(page, region, set, t, 1))}
+                  aria-label={t('Move tab {name} later', { name: tab.label })}
+                  disabled={at === block.tabs.length - 1}
+                  onClick={() => change(moveTab(page, region, set, at, 1))}
                 >
                   →
                 </button>
                 <button
                   type="button"
-                  aria-label={`Remove tab ${tab.label}`}
-                  title={tab.blocks.length > 0 ? 'Its blocks move to the tab next to it' : undefined}
+                  aria-label={t('Remove tab {name}', { name: tab.label })}
+                  title={tab.blocks.length > 0 ? t('Its blocks move to the tab next to it') : undefined}
                   onClick={() => {
-                    removeTabOf(region, set, block, t);
+                    removeTabOf(region, set, block, at);
                     setOpen(null);
                   }}
                 >
@@ -538,13 +649,18 @@ export function PageEditor({
               </span>
             </div>
             <div className="layout-section-visibility">
-              {visibility(id, `tab ${tab.label}`, tab.visibility, (next) =>
-                change(setTabVisibility(page, region, set, t, next)),
+              {visibility(
+                id,
+                (shown) => t('Visibility of tab {name}: {visibility}', { name: tab.label, visibility: shown }),
+                tab.visibility,
+                (next) => change(setTabVisibility(page, region, set, at, next)),
               )}
             </div>
             {tab.blocks.length === 0 && (
               <p className="hint warning" data-drop-empty>
-                This tab is empty: add {words.lists ? 'a section or a related list' : 'a section'} to it, or remove it.
+                {words.lists
+                  ? t('This tab is empty: add a section or a related list to it, or remove it.')
+                  : t('This tab is empty: add a section to it, or remove it.')}
               </p>
             )}
             {tab.blocks.map((inner, i) => blockEditor(container, inner, i, tab.blocks.length))}
@@ -555,30 +671,37 @@ export function PageEditor({
       <div className="layout-add">
         <button
           type="button"
-          aria-label={`Add a tab to tab set ${block.tabs.map((t) => t.label.trim()).join(', ')}`}
+          aria-label={t('Add a tab to tab set {name}', { name: tabNames(block) })}
           disabled={block.tabs.length >= MAX_TABS}
-          title={block.tabs.length >= MAX_TABS ? `A tab set has at most ${MAX_TABS} tabs` : undefined}
+          title={
+            block.tabs.length >= MAX_TABS
+              ? t('A tab set has at most {count, plural, one {# tab} other {# tabs}}', { count: MAX_TABS })
+              : undefined
+          }
           onClick={() => change(addTab(page, region, set))}
         >
-          + Tab
+          {t('+ Tab')}
         </button>
         <span className="hint">
           {block.default === null
-            ? `Opens on the first tab${conditions ? ' the record shows' : ''}.`
-            : `Opens on the default tab, or on the first one${conditions ? ' the record shows' : ''} if the default one is hidden.`}
+            ? conditions
+              ? t('Opens on the first tab the record shows.')
+              : t('Opens on the first tab.')
+            : conditions
+              ? t('Opens on the default tab, or on the first one the record shows if the default one is hidden.')
+              : t('Opens on the default tab, or on the first one if the default one is hidden.')}
         </span>
       </div>
     </div>
   );
 
   function blockEditor(container: Container, block: PageBlock, index: number, total: number) {
-    const title = blockTitle(block);
+    const phrases = blockPhrases(block);
     const targets = containers.filter(
       (c) => !sameContainer(c.container, container) && (block.type !== 'tabs' || c.container.set === undefined),
     );
     const only = topBlocks === 1 && container.set === undefined;
-    const label = title.charAt(0).toUpperCase() + title.slice(1);
-    const drag: DragItem = { kind: 'block', key: keyOf(block), label, tabs: block.type === 'tabs' };
+    const drag: DragItem = { kind: 'block', key: keyOf(block), label: phrases.label, hint: phrases.drag, tabs: block.type === 'tabs' };
     // В секцию бросают поля: их сетка берёт число колонок секции.
     const fieldDrop = block.type === 'section' ? { 'data-drop-section': keyOf(block), 'data-columns': block.columns } : {};
     return (
@@ -586,7 +709,7 @@ export function PageEditor({
         className={`layout-block layout-block-${block.type}`}
         key={keyOf(block)}
         role="group"
-        aria-label={title}
+        aria-label={phrases.group}
         data-block-key={keyOf(block)}
         {...fieldDrop}
         {...dragMark(drag)}
@@ -594,18 +717,18 @@ export function PageEditor({
         <div className="layout-block-bar">
           <DragHandle item={drag} />
           <span className="layout-block-kind">
-            {block.type === 'section' ? 'Section' : block.type === 'tabs' ? 'Tab set' : blocks?.kind(block)}
+            {block.type === 'section' ? t('Section') : block.type === 'tabs' ? t('Tab set') : blocks?.kind(block)}
           </span>
           {targets.length > 0 && (
             <select
-              aria-label={`Move ${title} to`}
+              aria-label={phrases.moveTo}
               value=""
               onChange={(e) => {
                 const to = parseContainerKey(e.target.value);
                 if (to) change(moveBlockTo(page, container, index, to));
               }}
             >
-              <option value="">Move to…</option>
+              <option value="">{t('Move to…')}</option>
               {targets.map((c) => (
                 <option key={containerKey(c.container)} value={containerKey(c.container)}>
                   {c.label}
@@ -616,7 +739,7 @@ export function PageEditor({
           <span className="layout-moves">
             <button
               type="button"
-              aria-label={`Move ${title} up`}
+              aria-label={phrases.up}
               disabled={index === 0}
               onClick={() => change(moveBlock(page, container, index, -1))}
             >
@@ -624,7 +747,7 @@ export function PageEditor({
             </button>
             <button
               type="button"
-              aria-label={`Move ${title} down`}
+              aria-label={phrases.down}
               disabled={index === total - 1}
               onClick={() => change(moveBlock(page, container, index, 1))}
             >
@@ -632,8 +755,8 @@ export function PageEditor({
             </button>
             <button
               type="button"
-              aria-label={`Remove ${title}`}
-              title={only ? `A ${words.page} needs at least one block` : undefined}
+              aria-label={phrases.remove}
+              title={only ? (home ? t('A page needs at least one block') : t('A form needs at least one block')) : undefined}
               disabled={only}
               onClick={() => {
                 change(removeBlock(page, container, index));
@@ -655,6 +778,15 @@ export function PageEditor({
     );
   }
 
+  /** Кто и когда настроил — целой фразой на каждый вид страницы. */
+  const lastChanged = ({ last_modified_by: name, last_modified_date }: NonNullable<Props['saved']>) => {
+    const date = formatDateTime(last_modified_date);
+    if (home) {
+      return name ? t('Customized page, last changed {date} by {name}.', { date, name }) : t('Customized page, last changed {date}.', { date });
+    }
+    return name ? t('Customized form, last changed {date} by {name}.', { date, name }) : t('Customized form, last changed {date}.', { date });
+  };
+
   return (
     <div className="page layout-editor">
       <header className="page-header">
@@ -673,22 +805,22 @@ export function PageEditor({
               {texts.resetConfirm}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingReset(false)}>
-              Keep
+              {t('Keep')}
             </button>
           </div>
         ) : (
           <div className="actions">
             <button type="button" className="primary" disabled={busy || !dirty} onClick={save}>
-              {busy ? 'Saving…' : 'Save'}
+              {busy ? t('Saving…') : t('Save')}
             </button>
             {dirty && (
               <button type="button" disabled={busy} onClick={discard}>
-                Discard changes
+                {t('Discard changes')}
               </button>
             )}
             {saved && (
               <button type="button" disabled={busy} onClick={() => setConfirmingReset(true)}>
-                {texts.reset}…
+                {texts.reset}
               </button>
             )}
           </div>
@@ -697,33 +829,27 @@ export function PageEditor({
 
       <p className="notice" role="status">
         {notice ??
-          (dirty
-            ? 'There are unsaved changes.'
-            : saved
-              ? `${texts.customized}, last changed ${formatDateTime(saved.last_modified_date)}${
-                  saved.last_modified_by ? ` by ${saved.last_modified_by}` : ''
-                }.`
-              : texts.standard)}
+          (dirty ? t('There are unsaved changes.') : saved ? lastChanged(saved) : texts.standard)}
       </p>
       {dirty && blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The {words.page} has unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{home ? t('The page has unsaved changes.') : t('The form has unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
       <ErrorBanner error={error} />
-      {dirty && problem && <p className="hint warning">Cannot be saved yet: {problem}.</p>}
+      {dirty && problem && <p className="hint warning">{t('Cannot be saved yet: {problem}.', { problem })}</p>}
       <p className="hint">{texts.intro}</p>
 
       <fieldset className="report-settings" disabled={busy}>
-        <section className="card layout-templates" aria-label="Layout">
-          <h2>Layout</h2>
-          <div className="layout-template-list" role="radiogroup" aria-label="Layout">
+        <section className="card layout-templates" aria-label={t('Layout')}>
+          <h2>{t('Layout')}</h2>
+          <div className="layout-template-list" role="radiogroup" aria-label={t('Layout')}>
             {TEMPLATES.map((template) => (
               <label
                 className={`layout-template${page.template === template.value ? ' selected' : ''}`}
@@ -746,7 +872,7 @@ export function PageEditor({
             ))}
           </div>
           <p className="hint">
-            On a narrow screen the regions stand one under another: header, main, side. An empty region is not shown.
+            {t('On a narrow screen the regions stand one under another: header, main, side. An empty region is not shown.')}
           </p>
         </section>
 
@@ -758,13 +884,13 @@ export function PageEditor({
               <section
                 className="card layout-region"
                 key={region}
-                aria-label={`${REGION_LABELS[region]} region`}
+                aria-label={REGION_ARIA[region]()}
                 data-drop-region={region}
               >
                 <h2>{REGION_LABELS[region]}</h2>
                 {placedBlocks.length === 0 && (
                   <p className="hint" data-drop-empty>
-                    Nothing here yet: the region is not shown.
+                    {t('Nothing here yet: the region is not shown.')}
                   </p>
                 )}
                 {placedBlocks.map((block, index) => blockEditor(container, block, index, placedBlocks.length))}
@@ -773,22 +899,26 @@ export function PageEditor({
             );
           })}
 
-          <section className="card layout-palette" aria-label={`Not on the ${words.page}`} data-drop-palette>
-            <h2>Not on the {words.page}</h2>
+          <section className="card layout-palette" aria-label={home ? t('Not on the page') : t('Not on the form')} data-drop-palette>
+            <h2>{home ? t('Not on the page') : t('Not on the form')}</h2>
             {paletteWarning?.(page)}
             {unplaced.length === 0 ? (
-              <p className="hint">{noItems ?? `Every ${words.item} is on the ${words.page}.`}</p>
+              <p className="hint">{noItems ?? (home ? t('Every chart is on the page.') : t('Every field is on the form.'))}</p>
             ) : sections.length === 0 ? (
               <p className="hint">
-                {words.item.charAt(0).toUpperCase() + words.item.slice(1)}s not on the {words.page}: {unplaced.map((f) => f.label).join(', ')}. Add a section to put them on the{' '}
-                {words.page}.
+                {t(
+                  home
+                    ? 'Charts not on the page: {names}. Add a section to put them on the page.'
+                    : 'Fields not on the form: {names}. Add a section to put them on the form.',
+                  { names: unplaced.map((f) => f.label).join(', ') },
+                )}
               </p>
             ) : (
               <>
                 {sections.length > 1 && (
                   <p className="hint">
                     <label>
-                      Add to section{' '}
+                      {t('Add to section')}{' '}
                       <select value={target} onChange={(e) => setTargetKey(keyOf(sections[Number(e.target.value)] ?? {}))}>
                         {sections.map((s, i) => (
                           <option key={keyOf(s)} value={i}>
@@ -807,7 +937,7 @@ export function PageEditor({
                         <DragHandle item={drag} />
                         <button
                           type="button"
-                          aria-label={`Add ${field.label} to the ${words.page}`}
+                          aria-label={t(home ? 'Add {name} to the page' : 'Add {name} to the form', { name: field.label })}
                           onClick={() => change(editSections(page, (l) => placeField(l, field.name, target)))}
                         >
                           + {field.label}

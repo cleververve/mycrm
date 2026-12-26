@@ -1,5 +1,6 @@
 import { ApiError, type FieldMeta, type ObjectDescribe } from '../api';
 import type { FormulaCheck } from '../hooks';
+import { t } from '../lib/i18n';
 import { EXTERNAL_ID_HINT, MONEY_HINT, fieldAbilities, historyTracking, searchOption, type FieldForm } from '../lib/schema';
 import { FormulaEditor } from './FormulaEditor';
 
@@ -38,14 +39,14 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
         <>
           {field.type === 'decimal' && (
             <div className="field">
-              <label htmlFor="field-scale">Decimal places</label>
+              <label htmlFor="field-scale">{t('Decimal places')}</label>
               <input
                 id="field-scale"
                 inputMode="numeric"
                 value={form.scale}
                 onChange={(e) => onChange({ scale: e.target.value })}
               />
-              <div className="hint">From 0 to 18. The result is rounded.</div>
+              <div className="hint">{t('From 0 to 18. The result is rounded.')}</div>
             </div>
           )}
           <FormulaEditor
@@ -61,24 +62,24 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
       )}
       {abilities.length && (
         <div className="field">
-          <label htmlFor="field-length">Max length</label>
+          <label htmlFor="field-length">{t('Max length')}</label>
           <input
             id="field-length"
             inputMode="numeric"
-            placeholder={field.type === 'textarea' ? 'Unlimited' : undefined}
+            placeholder={field.type === 'textarea' ? t('Unlimited') : undefined}
             value={form.length}
             onChange={(e) => onChange({ length: e.target.value })}
           />
           <div className="hint">
-            {!isNew && 'Cannot go below the longest text already stored. '}
-            {field.type === 'textarea' ? 'Leave empty for no limit.' : 'From 1 to 255.'}
+            {!isNew && `${t('Cannot go below the longest text already stored.')} `}
+            {field.type === 'textarea' ? t('Leave empty for no limit.') : t('From 1 to 255.')}
           </div>
         </div>
       )}
       {abilities.digits && (
         <>
           <div className="field">
-            <label htmlFor="field-precision">Total digits</label>
+            <label htmlFor="field-precision">{t('Total digits')}</label>
             <input
               id="field-precision"
               inputMode="numeric"
@@ -87,7 +88,7 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
             />
           </div>
           <div className="field">
-            <label htmlFor="field-scale">Decimal places</label>
+            <label htmlFor="field-scale">{t('Decimal places')}</label>
             <input
               id="field-scale"
               inputMode="numeric"
@@ -95,7 +96,7 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
               onChange={(e) => onChange({ scale: e.target.value })}
             />
             {!isNew && (
-              <div className="hint">Stored values are never rounded or cut: they must fit the new digits.</div>
+              <div className="hint">{t('Stored values are never rounded or cut: they must fit the new digits.')}</div>
             )}
           </div>
         </>
@@ -109,12 +110,12 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
               checked={form.required}
               onChange={(e) => onChange({ required: e.target.checked })}
             />{' '}
-            Required
+            {t('Required')}
           </label>
           <div className="hint">
             {isNew
-              ? 'A required field cannot be added while the object has records.'
-              : 'Can be switched on once every record, the recycle bin included, has a value in this field.'}
+              ? t('A required field cannot be added while the object has records.')
+              : t('Can be switched on once every record, the recycle bin included, has a value in this field.')}
           </div>
         </div>
       )}
@@ -131,10 +132,10 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
               aria-invalid={trackError ? true : undefined}
               onChange={(e) => onChange({ trackHistory: e.target.checked })}
             />{' '}
-            Track history
+            {t('Track history')}
           </label>
           <div className="hint" id="field-history-hint">
-            {tracking.hint}. {tracking.blocked ?? 'Changes are listed in the History list on the record page.'}
+            {tracking.hint}. {tracking.blocked ?? t('Changes are listed in the History list on the record page.')}
           </div>
           <PropertyError error={trackError} />
         </div>
@@ -151,7 +152,7 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
               aria-invalid={searchError ? true : undefined}
               onChange={(e) => onChange({ searchable: e.target.checked })}
             />{' '}
-            Searchable
+            {t('Searchable')}
           </label>
           <div className="hint" id="field-searchable-hint">
             {search.hint}
@@ -170,7 +171,7 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
               aria-invalid={keyError ? true : undefined}
               onChange={(e) => onChange({ externalId: e.target.checked })}
             />{' '}
-            External ID
+            {t('External ID')}
           </label>
           <div className="hint" id="field-external-id-hint">
             {EXTERNAL_ID_HINT}
@@ -189,7 +190,7 @@ export function FieldProperties({ field, fields, form, isNew, error, onChange, f
               aria-invalid={moneyError ? true : undefined}
               onChange={(e) => onChange({ money: e.target.checked })}
             />{' '}
-            Money
+            {t('Money')}
           </label>
           <div className="hint" id="field-money-hint">
             {MONEY_HINT}

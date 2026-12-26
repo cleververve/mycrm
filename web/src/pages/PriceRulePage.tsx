@@ -23,6 +23,7 @@ import { PriceRows } from '../components/PriceRows';
 import { PriceTrial } from '../components/PriceTrial';
 import { useAsync, useUnloadWarning } from '../hooks';
 import { filterRecordIds } from '../lib/filters';
+import { t } from '../lib/i18n';
 import {
   EFFECTS,
   LINE_OBJECT,
@@ -73,10 +74,10 @@ export function PriceRulePage() {
   );
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data || loaded.data.id !== id) return <p className="empty">Loading…</p>;
+  if (!loaded.data || loaded.data.id !== id) return <p className="empty">{t('Loading…')}</p>;
   const { line, fields, rule, names, table, groups, sets } = loaded.data;
-  if (!rule && id !== NEW_PRICE_RULE) return <p className="empty">Price rule not found.</p>;
-  if (rule?.locked) return <p className="empty">This rule uses fields that are hidden from you: ask your administrator.</p>;
+  if (!rule && id !== NEW_PRICE_RULE) return <p className="empty">{t('Price rule not found.')}</p>;
+  if (rule?.locked) return <p className="empty">{t('This rule uses fields that are hidden from you: ask your administrator.')}</p>;
   return <RuleForm key={id} line={line} fields={fields} groups={groups} sets={sets} saved={rule} names={names} table={table} />;
 }
 
@@ -147,8 +148,8 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
 
   /** Правило к отправке. Нетронутые строки таблицы не уходят: их тем временем мог сменить кто-то ещё. */
   const body = (): PriceRuleInput => {
-    if (unfinished !== null) throw new Error(`Condition ${unfinished} has no usable value: finish it or remove it.`);
-    if (unfinishedCount) throw new Error('A condition about the lines of the quote has no usable value: finish it or remove it.');
+    if (unfinished !== null) throw new Error(t('Condition {number} has no usable value: finish it or remove it.', { number: unfinished }));
+    if (unfinishedCount) throw new Error(t('A condition about the lines of the quote has no usable value: finish it or remove it.'));
     const { counts = [], ...rest } = draft;
     return {
       ...rest,
@@ -193,7 +194,7 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
         setRows(table.rows);
         setStored(table);
       }
-      setStatus('Saved');
+      setStatus(t('Saved'));
     });
 
   const remove = () =>
@@ -213,38 +214,38 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to="/price-rules">
-            Price rules
+            {t('Price rules')}
           </Link>
-          <h1>{saved ? saved.label : 'New price rule'}</h1>
+          <h1>{saved ? saved.label : t('New price rule')}</h1>
         </div>
         {saved && !confirmingDelete && (
           <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
-            Delete…
+            {t('Delete…')}
           </button>
         )}
         {confirmingDelete && (
           <>
-            <span className="hint">Delete this rule? Quotes keep their prices until their lines are edited.</span>
+            <span className="hint">{t('Delete this rule? Quotes keep their prices until their lines are edited.')}</span>
             <button type="button" className="danger" disabled={busy} onClick={remove}>
-              Delete
+              {t('Delete')}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
-              Cancel
+              {t('Cancel')}
             </button>
           </>
         )}
         <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
-          {busy ? 'Saving…' : 'Save'}
+          {busy ? t('Saving…') : t('Save')}
         </button>
       </header>
       {blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The rule has unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('The rule has unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
@@ -263,10 +264,10 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
       </p>
 
       {/* Набранное, пока правило сохраняется, пропало бы: ответ заменяет черновик. */}
-      <fieldset className="plain-fieldset" disabled={busy} aria-label="Price rule">
+      <fieldset className="plain-fieldset" disabled={busy} aria-label={t('Price rule')}>
         <section className="card fields">
           <div className="field">
-            <label htmlFor="price-label">Name</label>
+            <label htmlFor="price-label">{t('Name')}</label>
             <input
               id="price-label"
               type="text"
@@ -277,7 +278,7 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
             />
           </div>
           <div className="field">
-            <label htmlFor="price-from">First day</label>
+            <label htmlFor="price-from">{t('First day')}</label>
             <input
               id="price-from"
               type="date"
@@ -287,7 +288,7 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
             />
           </div>
           <div className="field">
-            <label htmlFor="price-to">Last day</label>
+            <label htmlFor="price-to">{t('Last day')}</label>
             <input
               id="price-to"
               type="date"
@@ -298,13 +299,14 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
           </div>
           <div className="field">
             <label>
-              <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> Active
+              <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} />{' '}
+              {t('Active')}
             </label>
           </div>
         </section>
 
         <section className="card">
-          <h2>Applies to quote lines when</h2>
+          <h2>{t('Applies to quote lines when')}</h2>
           <ConditionsEditor
             id="price-condition"
             fields={fields}
@@ -316,8 +318,8 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
               setUnfinished(draftRow);
               patch({ condition: condition ?? { conditions: [] } });
             }}
-            emptyHint="No conditions: applies to every line."
-            unfinishedHint="Without conditions the rule applies to every line. A condition with a field needs a value."
+            emptyHint={t('No conditions: applies to every line.')}
+            unfinishedHint={t('Without conditions the rule applies to every line. A condition with a field needs a value.')}
           />
           <CountsEditor
             id="price-counts"
@@ -335,10 +337,10 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
         </section>
 
         <section className="card">
-          <h2>Price</h2>
+          <h2>{t('Price')}</h2>
           <div className="fields">
             <div className="field">
-              <label htmlFor="price-effect">Effect</label>
+              <label htmlFor="price-effect">{t('Effect')}</label>
               <select
                 id="price-effect"
                 value={draft.effect}
@@ -353,23 +355,23 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
             </div>
             {usesBase(draft.effect) && (
               <div className="field">
-                <label htmlFor="price-base">Percent of</label>
+                <label htmlFor="price-base">{t('Percent of')}</label>
                 <select
                   id="price-base"
                   value={draft.base}
                   onChange={(e) => patch({ base: e.target.value as PriceRuleInput['base'] })}
                 >
-                  <option value="current">the price after the rules above</option>
-                  <option value="list">the list price</option>
+                  <option value="current">{t('the price after the rules above')}</option>
+                  <option value="list">{t('the list price')}</option>
                 </select>
               </div>
             )}
             <div className="field">
-              <label htmlFor="price-kind">Value from</label>
+              <label htmlFor="price-kind">{t('Value from')}</label>
               <select id="price-kind" value={value.kind} onChange={(e) => chooseKind(e.target.value as PriceValue['kind'])}>
-                <option value="number">One number</option>
-                <option value="table">A table</option>
-                <option value="formula">A formula</option>
+                <option value="number">{t('One number')}</option>
+                <option value="table">{t('A table')}</option>
+                <option value="formula">{t('A formula')}</option>
               </select>
             </div>
             {value.kind === 'number' && (
@@ -397,7 +399,7 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
                 failed={null}
                 onChange={(expression) => patch({ value: { kind: 'formula', expression } })}
               />
-              <p className="hint">The formula gives a number for each line. Where it gives nothing, the rule does not apply.</p>
+              <p className="hint">{t('The formula gives a number for each line. Where it gives nothing, the rule does not apply.')}</p>
             </>
           )}
           {value.kind === 'table' && (
@@ -416,9 +418,9 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
               rows={rows}
               names={stored.names}
               byId={stored.by_id}
-              fromLabel={`${MEASURES.find((m) => m.value === value.measure)?.label ?? ''} from`}
+              fromLabel={MEASURES.find((m) => m.value === value.measure)?.from ?? ''}
               valueLabel={unit}
-              fileName={`${draft.label.trim() || 'price rule'}.csv`}
+              fileName={`${draft.label.trim() || t('price rule')}.csv`}
               disabled={busy}
               onChange={(next) => {
                 setStatus('');
@@ -430,7 +432,7 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
 
         <section className="card fields">
           <div className="field">
-            <label htmlFor="price-group">Best of</label>
+            <label htmlFor="price-group">{t('Best of')}</label>
             <input
               id="price-group"
               type="text"
@@ -446,18 +448,18 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
               ))}
             </datalist>
             <div className="hint" id="price-group-hint">
-              Of the rules with the same name here only one applies: the one with the lowest price.
+              {t('Of the rules with the same name here only one applies: the one with the lowest price.')}
             </div>
           </div>
           <div className="field">
             <label>
-              <input type="checkbox" checked={draft.last} onChange={(e) => patch({ last: e.target.checked })} /> Stop after this
-              rule
+              <input type="checkbox" checked={draft.last} onChange={(e) => patch({ last: e.target.checked })} />{' '}
+              {t('Stop after this rule')}
             </label>
-            <div className="hint">Where this rule applies, the rules below it do not.</div>
+            <div className="hint">{t('Where this rule applies, the rules below it do not.')}</div>
           </div>
           <div className="field">
-            <label htmlFor="price-set">Set</label>
+            <label htmlFor="price-set">{t('Set', {}, 'rule set')}</label>
             <input
               id="price-set"
               type="text"
@@ -474,15 +476,14 @@ function RuleForm({ line, fields, groups, sets, saved: loadedRule, names: loaded
               ))}
             </datalist>
             <div className="hint" id="price-set-hint">
-              A price procedure can apply the rules of one set in a step of its own.
+              {t('A price procedure can apply the rules of one set in a step of its own.')}
             </div>
           </div>
         </section>
       </fieldset>
 
       <PriceTrial what="rule" version={version} run={(quotes) => api.tryPriceRule(saved?.id ?? null, body(), quotes)}>
-        Shows the prices with this rule turned on, whatever its dates, next to the prices by the rules in force today.
-        Nothing is saved, neither the rule nor the quotes.
+        {t('Shows the prices with this rule turned on, whatever its dates, next to the prices by the rules in force today. Nothing is saved, neither the rule nor the quotes.')}
       </PriceTrial>
     </div>
   );
@@ -504,7 +505,7 @@ function TableSettings({ table, fields, onChange, onKeys }: TableProps) {
       </div>
       <div className="fields">
         <div className="field">
-          <label htmlFor="price-measure">Tiers by</label>
+          <label htmlFor="price-measure">{t('Tiers by')}</label>
           <select
             id="price-measure"
             value={table.measure}
@@ -519,7 +520,7 @@ function TableSettings({ table, fields, onChange, onKeys }: TableProps) {
         </div>
         {table.measure !== 'months' && (
           <div className="field">
-            <label htmlFor="price-scope">Counted</label>
+            <label htmlFor="price-scope">{t('Counted')}</label>
             <select
               id="price-scope"
               value={table.scope}
@@ -535,14 +536,14 @@ function TableSettings({ table, fields, onChange, onKeys }: TableProps) {
         )}
         {table.measure === 'quantity' && (
           <div className="field">
-            <label htmlFor="price-tiers">The reached tier</label>
+            <label htmlFor="price-tiers">{t('The reached tier')}</label>
             <select
               id="price-tiers"
               value={table.tiers}
               onChange={(e) => onChange({ tiers: e.target.value as PriceTable['tiers'] })}
             >
-              <option value="whole">applies to every unit</option>
-              <option value="steps">applies to the units above it</option>
+              <option value="whole">{t('applies to every unit')}</option>
+              <option value="steps">{t('applies to the units above it')}</option>
             </select>
           </div>
         )}

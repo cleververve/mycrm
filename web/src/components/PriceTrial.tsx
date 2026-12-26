@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 import type { TriedPrice, TriedQuote } from '../api';
+import { t } from '../lib/i18n';
 import { MAX_TRIED, QUOTE_OBJECT } from '../lib/priceRules';
 import { money } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
@@ -16,6 +17,12 @@ interface Props {
   /** Меняется с каждой правкой черновика: показанный итог уже не о нём. */
   version: unknown;
 }
+
+const NOTHING: Record<Props['what'], string> = {
+  rule: t('The rule changes nothing here.'),
+  procedure: t('The procedure changes nothing here.'),
+};
+const WITH: Record<Props['what'], string> = { rule: t('With the rule'), procedure: t('With the procedure') };
 
 const unit = (price: TriedPrice) => (price && 'unit_price' in price ? price.unit_price : null);
 
@@ -49,7 +56,7 @@ export function PriceTrial({ what, run: calculate, version, children }: Props) {
 
   return (
     <section className="card price-trial">
-      <h2>Try it on quotes</h2>
+      <h2>{t('Try it on quotes')}</h2>
       <p className="hint">{children}</p>
       <ul className="tried-quotes">
         {quotes.map((quote) => (
@@ -57,7 +64,7 @@ export function PriceTrial({ what, run: calculate, version, children }: Props) {
             {quote.name}{' '}
             <button
               type="button"
-              aria-label={`Do not try ${quote.name}`}
+              aria-label={t('Do not try {name}', { name: quote.name })}
               onClick={() => setQuotes(quotes.filter((q) => q.id !== quote.id))}
             >
               ×
@@ -67,7 +74,7 @@ export function PriceTrial({ what, run: calculate, version, children }: Props) {
       </ul>
       {quotes.length < MAX_TRIED && (
         <div className="field">
-          <label htmlFor="try-quote">Add a quote</label>
+          <label htmlFor="try-quote">{t('Add a quote')}</label>
           <LookupInput
             id="try-quote"
             object={QUOTE_OBJECT}
@@ -81,7 +88,7 @@ export function PriceTrial({ what, run: calculate, version, children }: Props) {
       )}
       <div className="form-actions">
         <button type="button" disabled={busy || quotes.length === 0} onClick={() => void run()}>
-          {busy ? 'Calculating…' : 'Try'}
+          {busy ? t('Calculating…') : t('Try')}
         </button>
       </div>
       <ErrorBanner error={error} />
@@ -99,19 +106,19 @@ function Tried({ quote, what }: { quote: TriedQuote; what: Props['what'] }) {
     <div className="tried-quote">
       <h3>
         {quote.name}
-        {quote.status && ` (${quote.status})`}: {quote.before === null ? 'no price' : shown(quote.before)} →{' '}
-        {quote.after === null ? 'no price' : shown(quote.after)}
+        {quote.status && ` (${quote.status})`}: {quote.before === null ? t('no price') : shown(quote.before)} →{' '}
+        {quote.after === null ? t('no price') : shown(quote.after)}
       </h3>
       {changed.length === 0 ? (
-        <p className="hint">The {what} changes nothing here.</p>
+        <p className="hint">{NOTHING[what]}</p>
       ) : (
         <table className="plain">
           <thead>
             <tr>
-              <th>Product</th>
-              <th className="number">Quantity</th>
-              <th className="number">Net price now</th>
-              <th className="number">With the {what}</th>
+              <th>{t('Product')}</th>
+              <th className="number">{t('Quantity')}</th>
+              <th className="number">{t('Net price now')}</th>
+              <th className="number">{WITH[what]}</th>
             </tr>
           </thead>
           <tbody>

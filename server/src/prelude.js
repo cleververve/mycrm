@@ -9,6 +9,9 @@
 
   const input = JSON.parse(inputText);
 
+  // Текст ошибки CRM переводится на язык пользователя, текст движка и самого триггера — нет: их отличает `ours`.
+  const mistake = (message) => Object.assign(new TypeError(message), { ours: true });
+
   // Свои копии: скрипт вправе подменить что угодно в `JSON` и `String`.
   const stringify = JSON.stringify;
   const isWhole = Function.prototype.call.bind(String.prototype.isWellFormed);
@@ -16,10 +19,15 @@
     stringify(value, (key, v) => {
       // Половину символа из двух частей не передать ни базе, ни серверу.
       if (typeof v === 'string' && !isWhole(v)) {
-        throw new TypeError(`${key ? `"${key}"` : 'the text'} has half of a character, such as an emoji cut in two: cut the text with [...text].slice(0, n).join('')`);
+        const hint = "cut the text with [...text].slice(0, n).join('')";
+        throw mistake(
+          key
+            ? `"${key}" has half of a character, such as an emoji cut in two: ${hint}`
+            : `the text has half of a character, such as an emoji cut in two: ${hint}`,
+        );
       }
       if (typeof v === 'number' && !Number.isFinite(v)) {
-        throw new TypeError(`${key ? `"${key}" is ${v}` : v}: not a number that can be saved`);
+        throw mistake(key ? `"${key}" is ${v}: not a number that can be saved` : `${v}: not a number that can be saved`);
       }
       return v;
     });
@@ -29,6 +37,8 @@
     if (answer.error) {
       const error = new Error(answer.error.message);
       error.code = answer.error.code;
+      error.ours = true;
+      error.foreign = answer.error.foreign;
       error.field = answer.error.field;
       if (answer.error.index !== null && answer.error.index !== undefined) error.index = answer.error.index;
       // Отказ вложенного триггера остаётся отказом, а не ошибкой этого скрипта.
@@ -46,7 +56,7 @@
   const wrap = (target, object, writable, whyNot) => {
     if (target === null) return null;
     if (!writable) for (const value of Object.values(target)) if (value !== null) Object.freeze(value);
-    const unknown = (name) => new TypeError(`unknown field "${name}" of "${object}"`);
+    const unknown = (name) => mistake(`unknown field "${name}" of "${object}"`);
     return new Proxy(target, {
       get(fields, name) {
         if (typeof name !== 'string' || name in fields || name === 'toJSON') return fields[name];
@@ -54,16 +64,16 @@
       },
       set(fields, name, value) {
         if (!Object.hasOwn(fields, name)) throw unknown(String(name));
-        if (!writable) throw new TypeError(`cannot change "${name}": ${whyNot}`);
-        if (!writable.has(name)) throw new TypeError(`field "${name}" is read-only`);
+        if (!writable) throw mistake(`cannot change "${name}": ${whyNot}`);
+        if (!writable.has(name)) throw mistake(`field "${name}" is read-only`);
         fields[name] = value === undefined ? null : value;
         return true;
       },
       deleteProperty(fields, name) {
-        throw new TypeError(`cannot delete field "${String(name)}": assign null to clear it`);
+        throw mistake(`cannot delete field "${String(name)}": assign null to clear it`);
       },
       defineProperty() {
-        throw new TypeError('cannot define new fields');
+        throw mistake('cannot define new fields');
       },
     });
   };
@@ -86,10 +96,10 @@
   const selection = (options = {}) => {
     const known = ['where', 'filter', 'logic', 'sort', 'limit', 'offset'];
     for (const key of Object.keys(options)) {
-      if (!known.includes(key)) throw new TypeError(`unknown option "${key}"; use ${known.join(', ')}`);
+      if (!known.includes(key)) throw mistake(`unknown option "${key}"; use ${known.join(', ')}`);
     }
     const where = Object.entries(options.where ?? {}).map(([field, value]) => {
-      if (value === undefined) throw new TypeError(`where: "${field}" is undefined`);
+      if (value === undefined) throw mistake(`where: "${field}" is undefined`);
       return value === null ? { field, op: 'empty' } : { field, op: 'eq', value };
     });
     return {
@@ -121,15 +131,15 @@
   });
 
   const needsMessage = (message) => {
-    if (typeof message !== 'string' || message.trim() === '') throw new TypeError('fail() needs a message');
+    if (typeof message !== 'string' || message.trim() === '') throw mistake('fail() needs a message');
   };
   const knownField = (source, field) => {
     if (field !== undefined && field !== null && !Object.hasOwn(source, field)) {
-      throw new TypeError(`fail(): unknown field "${field}"`);
+      throw mistake(`fail(): unknown field "${field}"`);
     }
   };
   const differs = (source, before, field) => {
-    if (!Object.hasOwn(source, field)) throw new TypeError(`changed(): unknown field "${field}"`);
+    if (!Object.hasOwn(source, field)) throw mistake(`changed(): unknown field "${field}"`);
     const was = before ? before[field] : null;
     return toJson(source[field] ?? null) !== toJson(was ?? null);
   };
@@ -147,7 +157,7 @@
   const positions = new Map(wrapped.map((one, index) => [one, index]));
   const position = (record, name) => {
     const index = positions.get(record);
-    if (index === undefined) throw new TypeError(`${name}(): the first argument must be one of records`);
+    if (index === undefined) throw mistake(`${name}(): the first argument must be one of records`);
     return index;
   };
   const rejected = new Map();
@@ -201,7 +211,7 @@
     });
     Object.defineProperty(globalThis, 'record', {
       get() {
-        throw new ReferenceError('record is not defined in a batch trigger: use records');
+        throw mistake('record is not defined in a batch trigger: use records');
       },
     });
   } else {

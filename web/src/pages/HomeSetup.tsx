@@ -7,6 +7,7 @@ import { PageEditor, type PageItem } from '../components/PageEditor';
 import { useAsync } from '../hooks';
 import { APPS_PATH } from '../lib/apps';
 import { parseGoal } from '../lib/dashboards';
+import { rich, t } from '../lib/i18n';
 import {
   EMPTY_HOME,
   HOME_WORDS,
@@ -29,7 +30,7 @@ export function HomeSetup() {
     return { id, saved, reports, app };
   }, [id]);
   if (error) return <ErrorBanner error={error} />;
-  if (!data || data.id !== id) return <p className="empty">Loading…</p>;
+  if (!data || data.id !== id) return <p className="empty">{t('Loading…')}</p>;
   return <HomeEditor key={id} app={data.app} saved={data.saved} reports={data.reports} />;
 }
 
@@ -53,38 +54,43 @@ function HomeEditor({ app, saved: loaded, reports }: Props) {
     ...shared.map((r) => ({ name: r.id, label: r.label, offered: true })),
     ...standing.map((c) => ({
       name: c.report_id,
-      label: c.report?.label ?? 'Unavailable report',
-      tag: c.report?.shared ? 'Not available' : 'Personal: not shown',
+      label: c.report?.label ?? t('Unavailable report'),
+      tag: c.report?.shared ? t('Not available') : t('Personal: not shown'),
       offered: false,
     })),
   ];
   const charts = new Map([...shared, ...standing.flatMap((c) => c.report ?? [])].map((r) => [r.id, r.definition?.chart]));
-  const labelOf = (id: string) => items.find((item) => item.name === id)?.label ?? 'a report';
+  const labelOf = (id: string) => items.find((item) => item.name === id)?.label ?? t('a report');
 
   return (
     <>
       {app && !app.tabs.some((tab) => tab.type === 'page' && tab.name === 'home') && (
         <p className="card" role="note">
-          Nobody will see this page: {app.label} has no Home tab. Add it to <Link to={`${APPS_PATH}/${app.id}`}>the tabs of the app</Link>.
+          {rich('Nobody will see this page: {app} has no Home tab. Add it to <link>the tabs of the app</link>.', {
+            app: app.label,
+            link: (text) => <Link to={`${APPS_PATH}/${app.id}`}>{text}</Link>,
+          })}
         </p>
       )}
       <PageEditor
-        crumb={app ? { to: `${APPS_PATH}/${app.id}`, label: app.label } : { to: APPS_PATH, label: 'Apps' }}
-        title={app ? `Home page of ${app.label}` : 'Common home page'}
-        words={{ ...HOME_WORDS, item: 'chart' }}
+        crumb={app ? { to: `${APPS_PATH}/${app.id}`, label: app.label } : { to: APPS_PATH, label: t('Apps') }}
+        title={app ? t('Home page of {name}', { name: app.label }) : t('Common home page')}
+        words={HOME_WORDS}
         texts={{
-          customized: 'Customized page',
           standard: app
-            ? 'This app has no home page of its own yet: it shows the common one.'
-            : 'There is no common home page yet: without it an app opens with its first tab with records.',
-          intro:
-            (app ? 'What people see on the Home tab of this app. ' : 'What people see on the Home tab of every app without a page of its own. ') +
-            'A chart is a shared report, calculated with the rights of the person who looks at it. Charts a person has no access to are left out for them, and so are sections and tabs left without charts. ' +
-            (app ? 'Whoever has nothing to see here gets the common page.' : 'Whoever has nothing to see here starts with the first tab with records.'),
-          reset: 'Remove the page',
-          resetConfirm: 'Remove',
-          resetQuestion: app ? 'Remove this page? The app will show the common home page again.' : 'Remove the common home page?',
-          resetDone: 'The home page is removed.',
+            ? t('This app has no home page of its own yet: it shows the common one.')
+            : t('There is no common home page yet: without it an app opens with its first tab with records.'),
+          intro: [
+            app ? t('What people see on the Home tab of this app.') : t('What people see on the Home tab of every app without a page of its own.'),
+            t(
+              'A chart is a shared report, calculated with the rights of the person who looks at it. Charts a person has no access to are left out for them, and so are sections and tabs left without charts.',
+            ),
+            app ? t('Whoever has nothing to see here gets the common page.') : t('Whoever has nothing to see here starts with the first tab with records.'),
+          ].join(' '),
+          reset: t('Remove the page…'),
+          resetConfirm: t('Remove'),
+          resetQuestion: app ? t('Remove this page? The app will show the common home page again.') : t('Remove the common home page?'),
+          resetDone: t('The home page is removed.'),
         }}
         base={saved ? editorPage(saved.page) : EMPTY_HOME}
         saved={saved}
@@ -112,12 +118,12 @@ function HomeEditor({ app, saved: loaded, reports }: Props) {
         itemFoot={(item, touched) =>
           charts.get(item.name) === 'number' && (
             <label className="home-goal">
-              Goal{' '}
+              {t('Goal')}{' '}
               <input
                 type="text"
                 inputMode="decimal"
-                aria-label={`Goal of ${item.label}`}
-                placeholder="No goal"
+                aria-label={t('Goal of {name}', { name: item.label })}
+                placeholder={t('No goal')}
                 value={goals[item.name] ?? ''}
                 aria-invalid={parseGoal(goals[item.name] ?? '') === undefined}
                 onChange={(e) => {
@@ -131,7 +137,9 @@ function HomeEditor({ app, saved: loaded, reports }: Props) {
         noItems={
           shared.length === 0 ? (
             <>
-              There are no shared reports yet. Make one in <Link to={REPORTS_PATH}>Reports</Link> and let everyone see it.
+              {rich('There are no shared reports yet. Make one in <link>Reports</link> and let everyone see it.', {
+                link: (text) => <Link to={REPORTS_PATH}>{text}</Link>,
+              })}
             </>
           ) : undefined
         }

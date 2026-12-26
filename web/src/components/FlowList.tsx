@@ -4,7 +4,8 @@ import { Link } from 'react-router-dom';
 import { api, type Flow } from '../api';
 import { useAsync } from '../hooks';
 import { formatDateTime } from '../lib/fields';
-import { MAX_FLOWS, NEW_FLOW, eventLabel, plural } from '../lib/flows';
+import { t } from '../lib/i18n';
+import { MAX_FLOWS, NEW_FLOW, eventLabel } from '../lib/flows';
 import { LoadError } from './LoadError';
 import { ErrorBanner } from './ErrorBanner';
 
@@ -35,7 +36,7 @@ export function FlowList({ object }: { object: string }) {
       await api.deleteFlow(object, flow.id);
       nextFocus.current = 'heading';
       setAsking(null);
-      setStatus(`${flow.label} is deleted.`);
+      setStatus(t('{name} is deleted.', { name: flow.label }));
       setData((flows ?? []).filter((f) => f.id !== flow.id));
     } catch (e) {
       setFailed(e instanceof Error ? e : new Error(String(e)));
@@ -47,25 +48,25 @@ export function FlowList({ object }: { object: string }) {
   return (
     <section className="card approval-processes">
       <h2 ref={heading} tabIndex={-1}>
-        Flows
+        {t('Flows')}
       </h2>
       <ErrorBanner error={failed} />
       <LoadError error={error} loading={loading} onRetry={reload} />
       <p className="visually-hidden" role="status">
         {status}
       </p>
-      <p className="hint">Run a flow in Flowman when a record is created, changed, deleted or restored.</p>
+      <p className="hint">{t('Run a flow in Flowman when a record is created, changed, deleted or restored.')}</p>
       {flows && flows.length > 0 && (
-        <table className="plain" aria-label="Flows">
+        <table className="plain" aria-label={t('Flows')}>
           <thead>
             <tr>
-              <th>Name</th>
-              <th>Events</th>
-              <th>Server</th>
-              <th>Active</th>
-              <th>Waiting</th>
-              <th>Failed</th>
-              <th>Last delivered</th>
+              <th>{t('Name')}</th>
+              <th>{t('Events')}</th>
+              <th>{t('Server')}</th>
+              <th>{t('Active')}</th>
+              <th>{t('Waiting')}</th>
+              <th>{t('Failed')}</th>
+              <th>{t('Last delivered')}</th>
               <th />
             </tr>
           </thead>
@@ -77,20 +78,20 @@ export function FlowList({ object }: { object: string }) {
                 </td>
                 <td>{flow.events.map(eventLabel).join(', ')}</td>
                 <td>{flow.host}</td>
-                <td>{flow.is_active ? 'Yes' : 'No'}</td>
+                <td>{flow.is_active ? t('Yes') : t('No')}</td>
                 <td>{flow.counts.pending}</td>
                 <td>{flow.counts.failed}</td>
                 <td>{flow.last_done_at === null ? '–' : formatDateTime(flow.last_done_at)}</td>
                 <td>
                   {asking === flow.id ? (
-                    <div role="group" aria-label={`Delete ${flow.label}`}>
+                    <div role="group" aria-label={t('Delete {name}', { name: flow.label })}>
                       <span className="hint">
                         {flow.counts.pending > 0
-                          ? `${plural(flow.counts.pending, 'waiting delivery', 'waiting deliveries')} will not be sent.`
-                          : 'Deliveries still waiting will not be sent.'}
+                          ? t('{count, plural, one {# waiting delivery will not be sent.} other {# waiting deliveries will not be sent.}}', { count: flow.counts.pending })
+                          : t('Deliveries still waiting will not be sent.')}
                       </span>{' '}
                       <button type="button" className="danger" disabled={busy} onClick={() => void remove(flow)}>
-                        Delete {flow.label}
+                        {t('Delete {name}', { name: flow.label })}
                       </button>{' '}
                       <button
                         type="button"
@@ -101,12 +102,12 @@ export function FlowList({ object }: { object: string }) {
                           setAsking(null);
                         }}
                       >
-                        Keep it
+                        {t('Keep it')}
                       </button>
                     </div>
                   ) : (
-                    <button type="button" id={`flow-${flow.id}-delete`} aria-label={`Delete ${flow.label}…`} disabled={busy} onClick={() => setAsking(flow.id)}>
-                      Delete…
+                    <button type="button" id={`flow-${flow.id}-delete`} aria-label={t('Delete {name}…', { name: flow.label })} disabled={busy} onClick={() => setAsking(flow.id)}>
+                      {t('Delete…')}
                     </button>
                   )}
                 </td>
@@ -119,10 +120,10 @@ export function FlowList({ object }: { object: string }) {
         <div className="form-actions">
           {flows.length < MAX_FLOWS ? (
             <Link className="button" to={`/setup/${object}/flows/${NEW_FLOW}`}>
-              New flow
+              {t('New flow')}
             </Link>
           ) : (
-            <span className="hint">An object can have up to {MAX_FLOWS} flows.</span>
+            <span className="hint">{t('{count, plural, one {An object can have up to # flow.} other {An object can have up to # flows.}}', { count: MAX_FLOWS })}</span>
           )}
         </div>
       )}

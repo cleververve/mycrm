@@ -1,4 +1,5 @@
 import type { FieldMeta } from '../api';
+import { t } from '../lib/i18n';
 import { MAX_KEYS, keyFields } from '../lib/priceRules';
 
 interface Props {
@@ -14,7 +15,7 @@ export function KeyColumns({ fields, keys, onChange }: Props) {
     <>
       {keys.map((key, index) => (
         <div className="field" key={key}>
-          <label htmlFor={`price-key-${index}`}>Column {index + 1}</label>
+          <label htmlFor={`price-key-${index}`}>{t('Column {number}', { number: index + 1 })}</label>
           <span className="with-unit">
             <select
               id={`price-key-${index}`}
@@ -31,7 +32,7 @@ export function KeyColumns({ fields, keys, onChange }: Props) {
                   </option>
                 ))}
             </select>
-            <button type="button" aria-label={`Remove column ${index + 1}`} onClick={() => onChange(keys.filter((_, i) => i !== index))}>
+            <button type="button" aria-label={t('Remove column {number}', { number: index + 1 })} onClick={() => onChange(keys.filter((_, i) => i !== index))}>
               ×
             </button>
           </span>
@@ -39,10 +40,10 @@ export function KeyColumns({ fields, keys, onChange }: Props) {
       ))}
       {keys.length < MAX_KEYS && (
         <div className="field">
-          <label htmlFor="price-key-new">Add a column</label>
+          <label htmlFor="price-key-new">{t('Add a column')}</label>
           <select id="price-key-new" value="" onChange={(e) => onChange([...keys, e.target.value])}>
             <option value="" disabled>
-              — Field —
+              {t('— Field —')}
             </option>
             {candidates
               .filter((f) => !keys.includes(f.name))

@@ -40,6 +40,7 @@ import {
   withScope,
   withTableKeys,
 } from '../lib/configRules';
+import { t } from '../lib/i18n';
 import { LINE_OBJECT, QUOTE_OBJECT, isBlankRow, priceOperators, pricedObjects, sentCounts } from '../lib/priceRules';
 
 const NO_TABLE: PriceRow[] = [];
@@ -70,9 +71,9 @@ export function ConfigRulePage() {
   );
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data || loaded.data.id !== id) return <p className="empty">Loading…</p>;
+  if (!loaded.data || loaded.data.id !== id) return <p className="empty">{t('Loading…')}</p>;
   const { line, fields, rule, names, table } = loaded.data;
-  if (!rule && id !== NEW_CONFIG_RULE) return <p className="empty">Configuration rule not found.</p>;
+  if (!rule && id !== NEW_CONFIG_RULE) return <p className="empty">{t('Configuration rule not found.')}</p>;
   return <RuleForm key={id} line={line} fields={fields} saved={rule} names={names} table={table} />;
 }
 
@@ -135,7 +136,7 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
 
   /** Правило к отправке. Нетронутые строки таблицы не уходят: их тем временем мог сменить кто-то ещё. */
   const body = (sent: PriceRow[]): ConfigRuleInput => {
-    if (open) throw new Error('One of the conditions has no usable value: finish it or remove it.');
+    if (open) throw new Error(t('One of the conditions has no usable value: finish it or remove it.'));
     return {
       ...draft,
       label: draft.label.trim(),
@@ -185,7 +186,7 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
         setStored(fresh);
         setTables((current) => withActionTable(current, next.action, fresh.rows));
       }
-      setStatus('Saved');
+      setStatus(t('Saved'));
     });
 
   const remove = () =>
@@ -205,38 +206,38 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to="/config-rules">
-            Configuration rules
+            {t('Configuration rules')}
           </Link>
-          <h1>{saved ? saved.label : 'New configuration rule'}</h1>
+          <h1>{saved ? saved.label : t('New configuration rule')}</h1>
         </div>
         {saved && !confirmingDelete && (
           <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
-            Delete…
+            {t('Delete…')}
           </button>
         )}
         {confirmingDelete && (
           <>
-            <span className="hint">Delete this rule? The lines it has added stay in their quotes.</span>
+            <span className="hint">{t('Delete this rule? The lines it has added stay in their quotes.')}</span>
             <button type="button" className="danger" disabled={busy} onClick={remove}>
-              Delete
+              {t('Delete')}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
-              Cancel
+              {t('Cancel')}
             </button>
           </>
         )}
         <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
-          {busy ? 'Saving…' : 'Save'}
+          {busy ? t('Saving…') : t('Save')}
         </button>
       </header>
       {blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The rule has unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('The rule has unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
@@ -255,14 +256,14 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
       </p>
 
       {/* Набранное, пока правило сохраняется, пропало бы: ответ заменяет черновик. */}
-      <fieldset className="plain-fieldset" disabled={busy} aria-label="Configuration rule">
+      <fieldset className="plain-fieldset" disabled={busy} aria-label={t('Configuration rule')}>
         <section className="card fields">
           <div className="field">
-            <label htmlFor="config-label">Name</label>
+            <label htmlFor="config-label">{t('Name')}</label>
             <input id="config-label" type="text" maxLength={80} value={draft.label} aria-invalid={field === 'label'} onChange={(e) => patch({ label: e.target.value })} />
           </div>
           <div className="field">
-            <label htmlFor="config-scope">Looks at</label>
+            <label htmlFor="config-scope">{t('Looks at')}</label>
             <select
               id="config-scope"
               value={draft.scope}
@@ -271,27 +272,27 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
                 patch(withScope(draft, e.target.value as ConfigRuleInput['scope']));
               }}
             >
-              <option value="line">each line of the quote</option>
-              <option value="quote">the quote as a whole</option>
+              <option value="line">{t('each line of the quote')}</option>
+              <option value="quote">{t('the quote as a whole')}</option>
             </select>
           </div>
           <div className="field">
-            <label htmlFor="config-from">First day</label>
+            <label htmlFor="config-from">{t('First day')}</label>
             <input id="config-from" type="date" value={draft.valid_from ?? ''} aria-invalid={field === 'valid_from'} onChange={(e) => patch({ valid_from: e.target.value || null })} />
           </div>
           <div className="field">
-            <label htmlFor="config-to">Last day</label>
+            <label htmlFor="config-to">{t('Last day')}</label>
             <input id="config-to" type="date" value={draft.valid_to ?? ''} aria-invalid={field === 'valid_to'} onChange={(e) => patch({ valid_to: e.target.value || null })} />
           </div>
           <div className="field">
             <label>
-              <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> Active
+              <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> {t('Active')}
             </label>
           </div>
         </section>
 
         <section className="card">
-          <h2>{draft.scope === 'line' ? 'Applies to quote lines when' : 'Applies to the quote when'}</h2>
+          <h2>{draft.scope === 'line' ? t('Applies to quote lines when') : t('Applies to the quote when')}</h2>
           <ConditionsEditor
             key={draft.scope}
             id="config-condition"
@@ -304,8 +305,8 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
               setUnfinished((current) => ({ ...current, condition: row !== null }));
               patch({ condition: condition ?? { conditions: [] } });
             }}
-            emptyHint={draft.scope === 'line' ? 'No conditions: applies to every line.' : 'No conditions: applies to every quote.'}
-            unfinishedHint="Without conditions the rule always applies. A condition with a field needs a value."
+            emptyHint={draft.scope === 'line' ? t('No conditions: applies to every line.') : t('No conditions: applies to every quote.')}
+            unfinishedHint={t('Without conditions the rule always applies. A condition with a field needs a value.')}
           />
           <CountsEditor
             key={`counts-${draft.scope}`}
@@ -324,7 +325,7 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
         </section>
 
         <section className="card">
-          <h2>Then</h2>
+          <h2>{t('Then')}</h2>
           <ConfigActionEditor
             scope={draft.scope}
             action={draft.action}
@@ -355,8 +356,8 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
                 fromLabel={null}
                 valueLabel={target === null ? null : (targetField?.label ?? target)}
                 valueField={targetField}
-                hint={target === null ? 'Only these combinations can be sold.' : 'The row with the most matching cells wins.'}
-                fileName={`${draft.label.trim() || 'configuration rule'}.csv`}
+                hint={target === null ? t('Only these combinations can be sold.') : t('The row with the most matching cells wins.')}
+                fileName={`${draft.label.trim() || t('configuration rule')}.csv`}
                 disabled={busy}
                 onChange={(next) => {
                   setStatus('');
@@ -366,7 +367,7 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
             </>
           )}
           <div className="field wide">
-            <label htmlFor="config-message">Message</label>
+            <label htmlFor="config-message">{t('Message')}</label>
             <input
               id="config-message"
               type="text"
@@ -377,7 +378,7 @@ function RuleForm({ line, fields, saved: loadedRule, names: loadedNames, table }
               onChange={(e) => patch({ message: e.target.value })}
             />
             <div className="hint" id="config-message-hint">
-              {draft.action.kind === 'message' ? 'Everyone who sees the lines of the quote sees it.' : 'Shown instead of the usual text. Everyone who sees the lines of the quote sees it.'}
+              {draft.action.kind === 'message' ? t('Everyone who sees the lines of the quote sees it.') : t('Shown instead of the usual text. Everyone who sees the lines of the quote sees it.')}
             </div>
           </div>
         </section>

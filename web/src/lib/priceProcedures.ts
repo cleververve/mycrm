@@ -2,26 +2,27 @@
 
 import type { ListFilter, PriceProcedure, PriceProcedureInput, PriceSource, ProcedureStep, ProcedureStepKind } from '../api';
 import { conditionsKey } from './filters';
+import { t } from './i18n';
 
 export const NEW_PRICE_PROCEDURE = 'new';
 /** Шагов в процедуре не больше. */
 export const MAX_STEPS = 24;
 
 export const STEP_KINDS: { value: ProcedureStepKind; label: string }[] = [
-  { value: 'price', label: 'Take the price' },
-  { value: 'rules', label: 'Apply price rules' },
-  { value: 'manual_discount', label: 'Apply the discount typed in the line' },
-  { value: 'quote_discount', label: 'Apply the discount of the quote and its groups' },
-  { value: 'floor', label: 'Stop at the lowest price' },
-  { value: 'amendment', label: 'Settle a subscription change' },
-  { value: 'term', label: 'Multiply by the term' },
+  { value: 'price', label: t('Take the price') },
+  { value: 'rules', label: t('Apply price rules') },
+  { value: 'manual_discount', label: t('Apply the discount typed in the line') },
+  { value: 'quote_discount', label: t('Apply the discount of the quote and its groups') },
+  { value: 'floor', label: t('Stop at the lowest price') },
+  { value: 'amendment', label: t('Settle a subscription change') },
+  { value: 'term', label: t('Multiply by the term') },
 ];
 
 export const SOURCES: { value: PriceSource; label: string }[] = [
-  { value: 'contracted', label: 'the contracted price of the account' },
-  { value: 'list', label: 'the price book' },
-  { value: 'subscription', label: 'the price of the subscription' },
-  { value: 'first_purchase', label: 'the list price of the first purchase' },
+  { value: 'contracted', label: t('the contracted price of the account') },
+  { value: 'list', label: t('the price book') },
+  { value: 'subscription', label: t('the price of the subscription') },
+  { value: 'first_purchase', label: t('the list price of the first purchase') },
 ];
 
 /** Шаг в редакторе: ключ держит его поля при перестановке. */
@@ -89,7 +90,7 @@ export function procedureInput(draft: ProcedureDraft): PriceProcedureInput {
     steps: draft.steps.map(({ step, conditional }, index) => {
       const { condition, set, ...rest } = step;
       if (conditional && (condition?.conditions.length ?? 0) === 0) {
-        throw new Error(`Step ${index + 1} has no condition: add one or apply the step to every line.`);
+        throw new Error(t('Step {number} has no condition: add one or apply the step to every line.', { number: index + 1 }));
       }
       return {
         ...rest,
@@ -120,24 +121,26 @@ export function procedureKey(draft: ProcedureDraft): string {
 
 /** Шаг одной фразой: «Price: the contracted price of the account, then the price book». */
 export function describeStep(step: ProcedureStep): string {
-  const some = (step.condition?.conditions.length ?? 0) > 0 ? ' (some lines)' : '';
   const said = (): string => {
     switch (step.kind) {
-      case 'price':
-        return `Price: ${(step.from ?? []).map((s) => SOURCES.find((o) => o.value === s)?.label ?? s).join(', then ')}`;
+      case 'price': {
+        const names = (step.from ?? []).map((s) => SOURCES.find((o) => o.value === s)?.label ?? s);
+        const sources = names.length > 0 ? names.reduce((done, next) => t('{done}, then {next}', { done, next })) : '';
+        return t('Price: {sources}', { sources });
+      }
       case 'rules':
-        return step.set ? `Price rules of the set “${step.set}”` : 'Price rules';
+        return step.set ? t('Price rules of the set “{set}”', { set: step.set }) : t('Price rules');
       case 'manual_discount':
-        return 'Manual discount';
+        return t('Manual discount');
       case 'quote_discount':
-        return 'Discount of the quote and its groups';
+        return t('Discount of the quote and its groups');
       case 'floor':
-        return 'Not below the lowest price';
+        return t('Not below the lowest price');
       case 'amendment':
-        return step.mode === 'added_only' ? 'Subscription change: new price for added units only' : 'Subscription change';
+        return step.mode === 'added_only' ? t('Subscription change: new price for added units only') : t('Subscription change');
       case 'term':
-        return step.whole_periods ? 'Term in whole periods' : 'Term';
+        return step.whole_periods ? t('Term in whole periods') : t('Term', {}, 'length');
     }
   };
-  return said() + some;
+  return (step.condition?.conditions.length ?? 0) > 0 ? t('{step} (some lines)', { step: said() }) : said();
 }

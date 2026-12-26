@@ -1,13 +1,15 @@
 import type { TriggerEvent, TriggerInput, TriggerScope, TriggerTiming } from '../api';
 
+import { t } from './i18n';
+
 /** На месте id в адресе страницы триггера, которого ещё нет. */
 export const NEW_TRIGGER = 'new';
 
 export const TRIGGER_EVENTS: { value: TriggerEvent; label: string }[] = [
-  { value: 'insert', label: 'Insert' },
-  { value: 'update', label: 'Update' },
-  { value: 'delete', label: 'Delete' },
-  { value: 'undelete', label: 'Undelete' },
+  { value: 'insert', label: t('Insert', {}, 'event') },
+  { value: 'update', label: t('Update', {}, 'event') },
+  { value: 'delete', label: t('Delete', {}, 'event') },
+  { value: 'undelete', label: t('Undelete', {}, 'event') },
 ];
 
 /** События, доступные до и после записи: восстановленная запись бывает только «после». */
@@ -15,16 +17,27 @@ export function eventsFor(timing: TriggerTiming): TriggerEvent[] {
   return TRIGGER_EVENTS.map((e) => e.value).filter((e) => timing === 'after' || e !== 'undelete');
 }
 
+/** Выбранные события в порядке `TRIGGER_EVENTS`. */
+const orderedEvents = (events: TriggerEvent[]) => TRIGGER_EVENTS.map((e) => e.value).filter((e) => events.includes(e));
+
+/** Событие посреди фразы. */
+const EVENT_IN_MOMENT: Record<TriggerEvent, string> = {
+  insert: t('insert'),
+  update: t('update'),
+  delete: t('delete'),
+  undelete: t('undelete'),
+};
+
 /** «Before insert, update». */
 export function triggerMoment({ timing, events }: Pick<TriggerInput, 'timing' | 'events'>): string {
-  const ordered = TRIGGER_EVENTS.map((e) => e.value).filter((e) => events.includes(e));
-  return `${timing === 'before' ? 'Before' : 'After'} ${ordered.join(', ')}`;
+  const names = orderedEvents(events).map((e) => EVENT_IN_MOMENT[e]).join(', ');
+  return timing === 'before' ? t('Before {events}', { events: names }) : t('After {events}', { events: names });
 }
 
 /** Как часто вызывается триггер (docs/bulk-save.md). */
 export const TRIGGER_SCOPES: { value: TriggerScope; label: string }[] = [
-  { value: 'record', label: 'Once per record' },
-  { value: 'batch', label: 'Once for the whole batch' },
+  { value: 'record', label: t('Once per record') },
+  { value: 'batch', label: t('Once for the whole batch') },
 ];
 
 /** Заготовка кода нового триггера. */
@@ -67,12 +80,17 @@ export function isChanged(draft: TriggerInput, saved: TriggerInput | null): bool
     draft.label.trim() !== from.label ||
     draft.active !== from.active ||
     draft.timing !== from.timing ||
-    triggerMoment(draft) !== triggerMoment(from) ||
+    orderedEvents(draft.events).join() !== orderedEvents(from.events).join() ||
     draft.scope !== from.scope ||
     draft.order !== from.order ||
     draft.source !== from.source
   );
 }
+
+const notAnObject = () =>
+  t('Values must be a JSON object, for example {example}', {
+    example: '{ "phone": "555" }', // not-translated: код
+  });
 
 /** Значения для пробного запуска: JSON-объект либо ничего. */
 export function parseValues(text: string): Record<string, unknown> {
@@ -81,18 +99,12 @@ export function parseValues(text: string): Record<string, unknown> {
   try {
     parsed = JSON.parse(text);
   } catch {
-    throw new Error('Values must be a JSON object, for example { "phone": "555" }');
+    throw new Error(notAnObject());
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('Values must be a JSON object, for example { "phone": "555" }');
+    throw new Error(notAnObject());
   }
   return parsed as Record<string, unknown>;
-}
-
-/** Строка кода, на которую жалуется сервер при сохранении: «line 3: …». */
-export function errorLine(message: string): number | null {
-  const match = /^line (\d+): /.exec(message);
-  return match ? Number(match[1]) : null;
 }
 
 /** Значение поля в итогах пробного запуска. */
@@ -118,22 +130,22 @@ export interface Vocabulary {
 
 const COMMON: Suggestion[] = [
   { label: 'event', detail: "'insert' | 'update' | …", type: 'variable' },
-  { label: 'user', detail: 'who saves the record', type: 'variable' },
-  { label: 'db', detail: 'other records', type: 'variable' },
+  { label: 'user', detail: t('who saves the record'), type: 'variable' },
+  { label: 'db', detail: t('other records'), type: 'variable' },
   { label: 'today', detail: '(days?): string', type: 'function' },
 ];
 
 const GLOBALS: Record<TriggerScope, Suggestion[]> = {
   record: [
-    { label: 'record', detail: 'the record', type: 'variable' },
-    { label: 'old', detail: 'its values before the update', type: 'variable' },
+    { label: 'record', detail: t('the record'), type: 'variable' },
+    { label: 'old', detail: t('its values before the update'), type: 'variable' },
     ...COMMON,
     { label: 'changed', detail: '(field): boolean', type: 'function' },
     { label: 'fail', detail: '(message, field?)', type: 'function' },
   ],
   batch: [
-    { label: 'records', detail: 'the records saved together', type: 'variable' },
-    { label: 'old', detail: 'values before the update, by Id', type: 'variable' },
+    { label: 'records', detail: t('the records saved together'), type: 'variable' },
+    { label: 'old', detail: t('values before the update, by Id'), type: 'variable' },
     ...COMMON,
     { label: 'changed', detail: '(record, field): boolean', type: 'function' },
     { label: 'fail', detail: '(record, message, field?)', type: 'function' },

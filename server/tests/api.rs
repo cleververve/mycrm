@@ -4855,6 +4855,8 @@ async fn triggers_are_managed_by_administrators(db: PgPool) {
         refusal(&u, "root", "POST", path, with("source", json!("let a = 1;\nlet b = ;")), "invalid_script").await,
         "line 2: Unexpected token"
     );
+    let (_, answer) = u.call("root", "POST", path, with("source", json!("let a = 1;\nlet b = ;"))).await;
+    assert_eq!(answer["error"]["line"], 2, "the editor marks the line whatever the language of the message");
 
     let changed = u.ok("root", "PUT", &one, with("active", json!(false))).await;
     assert_eq!((&changed["active"], &changed["id"]), (&json!(false), &created["id"]));
@@ -25545,6 +25547,63 @@ async fn everyone_reads_crm_in_their_language(db: PgPool) {
         let (status, answer) = u.call("root", "PUT", &format!("languages/{code}"), Some(json!({ "name": "X", "active": false }))).await;
         assert!(status.is_client_error(), "{code}: {answer}");
     }
+}
+
+/// Страница настройки (`X-Message-Language`) правит сами названия, поэтому получает исходные, а говорят с ней на языке пользователя.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn setup_keeps_the_names_and_translates_the_messages(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    esperanto(&u).await;
+    let said = |text: &str, own: &str| translated("message", "", text, own);
+    translate(&u, json!([
+        translated("object", "account", "label", "Kliento"),
+        said("field \"{label}\" cannot be deleted: {1}", "ne eblas forigi la kampon «{label}»: {1}"),
+        said("validation rule \"{1}\" of {2} uses it", "ĝin uzas la regulo «{1}» de {2}"),
+        said("report \"{1}\" uses it", "ĝin uzas la raporto «{1}»"),
+        said("line {line}: {1}", "linio {line}: {1}"),
+    ]))
+    .await;
+    let ask = async |method: &str, path: &str, body: Option<Value>| {
+        call_with(&u.app, method, &format!("/api/{path}"), body, &[("cookie", &u.cookies["root"]), ("x-message-language", "eo")]).await.2
+    };
+    assert_eq!(ask("GET", "objects/account", None).await["label"], "Account");
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "tier", "type": "text", "label": "Tier" }))).await;
+    for label in ["One", "Two"] {
+        add_rule(&u, "account", label, json!([{ "field": "tier", "op": "eq", "value": "x" }]), "No", None).await;
+    }
+    let reasons = json!(["ĝin uzas la regulo «One» de Account", "ĝin uzas la regulo «Two» de Account"]);
+    assert_eq!(ask("GET", "objects/account/fields/tier/usage", None).await["blockers"], reasons);
+    let refused = ask("DELETE", "objects/account/fields/tier", None).await["error"]["message"].clone();
+    assert_eq!(refused, "ne eblas forigi la kampon «Tier»: ĝin uzas la regulo «One» de Account; ĝin uzas la regulo «Two» de Account");
+    // Слова движка и самого триггера не переводятся, даже если похожи на сообщение CRM; ошибка окружения триггера — переводится.
+    translate(&u, json!([
+        said("{what} is required", "mankas {what}"),
+        said("unknown field \"{name}\" of \"{object}\"", "«{object}» ne havas kampon «{name}»"),
+        said("trigger \"{label}\" failed on line {line}: {message}", "la ekagilo «{label}» haltis en linio {line}: {message}"),
+        said("the formula gives {type_given}, but the field holds {type_held}", "la formulo donas {type_given}, sed la kampo tenas {type_held}"),
+        said("type|text", "tekston"),
+        said("type|a number", "nombron"),
+    ]))
+    .await;
+    let draft = async |source: &str| {
+        let trigger = json!({ "label": "T", "active": true, "timing": "before", "events": ["insert"], "scope": "record", "order": 1, "source": source });
+        let saved = ask("POST", "objects/account/triggers", Some(trigger)).await;
+        let Some(id) = saved["id"].as_str() else { return saved["error"].clone() };
+        let refused = ask("POST", "records/account", Some(json!({ "name": "Acme" }))).await["error"].clone();
+        ask("DELETE", &format!("objects/account/triggers/{id}"), None).await;
+        refused
+    };
+    let thrown = draft("throw new Error('Discount is required');").await["message"].clone();
+    assert!(thrown.as_str().unwrap().ends_with(": Discount is required"), "{thrown}");
+    let unknown = draft("record.wrong = 1;").await["message"].clone();
+    assert!(unknown.as_str().unwrap().ends_with("«account» ne havas kampon «wrong»"), "{unknown}");
+    let broken = draft("let a = 1;\nlet b = ;").await;
+    assert_eq!((&broken["message"], &broken["line"]), (&json!("linio 2: Unexpected token"), &json!(2)));
+    let formula = json!({ "name": "twice", "label": "Twice", "type": "formula", "formula": { "expression": "\"a\"", "result": "decimal" } });
+    let refused = ask("POST", "objects/account/fields", Some(formula)).await["error"]["message"].clone();
+    assert!(refused.as_str().unwrap().ends_with("la formulo donas tekston, sed la kampo tenas nombron"), "{refused}");
+    // Без заголовка — как было: на исходном.
+    assert_eq!(u.ok("root", "GET", "objects/account/fields/tier/usage", None).await["blockers"][0], "validation rule \"One\" of Account uses it");
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]

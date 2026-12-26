@@ -2,6 +2,7 @@ import { useState } from 'react';
 
 import type { FieldMeta, HistoryBlock, NameMap } from '../api';
 import { HISTORY_TITLE, historyTitle } from '../lib/history';
+import { known, t } from '../lib/i18n';
 import { describeVisibility } from '../lib/layouts';
 import { ROW_CHOICES } from '../lib/relatedLists';
 import { ConditionsEditor } from './ConditionsEditor';
@@ -31,28 +32,29 @@ export function HistoryEditor({ block, tracked, fields, names, onNames, onChange
   const rowOptions = ROW_CHOICES.includes(block.rows) ? ROW_CHOICES : [...ROW_CHOICES, block.rows].sort((a, b) => a - b);
   const visibility = describeVisibility(block.visibility, fields, names);
   return (
-    <div className="layout-list" role="group" aria-label={`Related list ${title}`} data-history-editor>
+    <div className="layout-list" role="group" aria-label={t('Related list {title}', { title })} data-history-editor>
       <div className="layout-list-head">
         <input
           type="text"
-          aria-label={`Title of related list ${HISTORY_TITLE}`}
-          placeholder={HISTORY_TITLE}
+          aria-label={t('Title of related list {title}', { title: known(HISTORY_TITLE) })}
+          placeholder={known(HISTORY_TITLE)}
           value={block.label ?? ''}
           maxLength={80}
           onChange={(e) => patch({ label: e.target.value === '' ? null : e.target.value })}
         />
-        <span className="hint">Who changed the record, when, and the values before and after, newest first</span>
+        <span className="hint">{t('Who changed the record, when, and the values before and after, newest first')}</span>
       </div>
       {!tracked && (
         <p className="hint warning">
-          No field of this object tracks history now: the list shows the history recorded before. Switch on “Track
-          history” in a field’s settings to record more.
+          {t(
+            'No field of this object tracks history now: the list shows the history recorded before. Switch on “Track history” in a field’s settings to record more.',
+          )}
         </p>
       )}
       <div className="layout-list-row">
         <label>
-          <span className="layout-list-caption">Rows</span>
-          <select aria-label={`Rows of ${title}`} value={block.rows} onChange={(e) => patch({ rows: Number(e.target.value) })}>
+          <span className="layout-list-caption">{t('Rows')}</span>
+          <select aria-label={t('Rows of {title}', { title })} value={block.rows} onChange={(e) => patch({ rows: Number(e.target.value) })}>
             {rowOptions.map((n) => (
               <option key={n} value={n}>
                 {n}
@@ -60,14 +62,14 @@ export function HistoryEditor({ block, tracked, fields, names, onNames, onChange
             ))}
           </select>
         </label>
-        <span className="hint">“Show more” on the record page loads as many more.</span>
+        <span className="hint">{t('“Show more” on the record page loads as many more.')}</span>
       </div>
       <div className="layout-list-row">
         <button
           type="button"
           className="link"
           aria-expanded={open}
-          aria-label={`Visibility of related list ${title}: ${visibility}`}
+          aria-label={t('Visibility of related list {title}: {visibility}', { title, visibility })}
           onClick={() => setOpen(!open)}
         >
           {visibility}

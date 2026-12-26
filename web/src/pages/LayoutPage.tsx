@@ -14,6 +14,7 @@ import { PageEditor, type OtherBlock, type PageItem } from '../components/PageEd
 import { RelatedListEditor } from '../components/RelatedListEditor';
 import { TimelineEditor } from '../components/TimelineEditor';
 import { useAsync } from '../hooks';
+import { known, t } from '../lib/i18n';
 import { HISTORY_TITLE, historyTitle, newHistoryBlock, tracksHistory } from '../lib/history';
 import { missingRequired, placeableFields } from '../lib/layouts';
 import {
@@ -48,7 +49,7 @@ export function LayoutPage() {
   );
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (loaded.data?.describe.name !== object) return <p className="empty">Loading…</p>;
+  if (loaded.data?.describe.name !== object) return <p className="empty">{t('Loading…')}</p>;
   const { describe, saved, names, childObjects } = loaded.data;
   return <LayoutEditor key={object} describe={describe} saved={saved} names={names} childObjects={childObjects} />;
 }
@@ -77,16 +78,16 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
     name: field.name,
     label: field.label,
     required: field.required && !field.read_only,
-    tag: field.read_only ? 'Read only' : null,
+    tag: field.read_only ? t('Read only') : null,
     wide: field.type === 'textarea',
     offered: fields.includes(field),
   }));
 
-  const blockTitle = (block: OtherBlock) => {
-    if (block.type === 'history') return `related list ${historyTitle(block)}`;
-    if (block.type === 'timeline') return `timeline ${timelineTitle(block)}`;
+  const blockName = (block: OtherBlock) => {
+    if (block.type === 'history') return historyTitle(block);
+    if (block.type === 'timeline') return timelineTitle(block);
     const child = childObjects.get(block.object);
-    return `related list ${child ? listTitle(block, describe, child) : block.object}`;
+    return child ? listTitle(block, describe, child) : block.object;
   };
 
   const blockEditor = (block: OtherBlock, onChange: (patch: object) => void) => {
@@ -95,7 +96,7 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
     if (block.type === 'timeline')
       return <TimelineEditor block={block} describe={describe} childObjects={childObjects} {...common} />;
     const child = childObjects.get(block.object);
-    if (!child) return <p className="hint">This relationship is no longer available.</p>;
+    if (!child) return <p className="hint">{t('This relationship is no longer available.')}</p>;
     return <RelatedListEditor describe={describe} child={child} item={block} {...common} />;
   };
 
@@ -107,7 +108,7 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
       <>
         {(unusedLists.length > 0 || historyAddable) && (
           <select
-            aria-label={`Add a related list to ${place}`}
+            aria-label={t('Add a related list to {place}', { place })}
             value=""
             onChange={(e) => {
               if (e.target.value === HISTORY_OPTION) {
@@ -118,7 +119,7 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
               if (relationship) insert(asListBlock(standardList(relationship)));
             }}
           >
-            <option value="">+ Related list…</option>
+            <option value="">{t('+ Related list…')}</option>
             {unusedLists.map((relationship) => {
               const child = childObjects.get(relationship.object);
               const value = `${relationship.object}.${relationship.field}`;
@@ -128,16 +129,16 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
                 </option>
               );
             })}
-            {historyAddable && <option value={HISTORY_OPTION}>{HISTORY_TITLE}</option>}
+            {historyAddable && <option value={HISTORY_OPTION}>{known(HISTORY_TITLE)}</option>}
           </select>
         )}
         {canAddTimeline(page) && hasActivities(describe) && (
           <button
             type="button"
-            aria-label={`Add an activity timeline to ${place}`}
+            aria-label={t('Add an activity timeline to {place}', { place })}
             onClick={() => insert(newTimelineBlock())}
           >
-            + Activity timeline
+            {t('+ Activity timeline')}
           </button>
         )}
       </>
@@ -149,8 +150,10 @@ function LayoutEditor({ describe, saved: loadedSaved, names: loadedNames, childO
     return (
 missing.length > 0 && (
             <p className="hint warning" role="alert">
-              Required and not on the form: {missing.map((f) => f.label).join(', ')}. A new record cannot be saved without{' '}
-              {missing.length === 1 ? 'it' : 'them'}, unless a trigger fills {missing.length === 1 ? 'it' : 'them'} in.
+              {t(
+                'Required and not on the form: {fields}. {count, plural, one {A new record cannot be saved without it, unless a trigger fills it in.} other {A new record cannot be saved without them, unless a trigger fills them in.}}',
+                { fields: missing.map((f) => f.label).join(', '), count: missing.length },
+              )}
             </p>
           )
     );
@@ -163,15 +166,17 @@ missing.length > 0 && (
 (describe.child_relationships.length > 0 || historyAddable) && (
             <p className="hint" data-palette-lists>
               {unusedLists.length === 0 && !historyAddable
-                ? 'Every related list is on the form.'
-                : `Related lists not on the form: ${[
-                    ...unusedLists.map((r) => {
-                      const child = childObjects.get(r.object);
-                      return child ? listTitle({ ...r, label: null }, describe, child) : `${r.object}.${r.field}`;
-                    }),
-                    ...(historyAddable ? [HISTORY_TITLE] : []),
-                  ].join(', ')}. Add them with “+ Related list” in a region or a tab.`}{' '}
-              A list for a new relationship is added next to the last related list by itself.
+                ? t('Every related list is on the form.')
+                : t('Related lists not on the form: {lists}. Add them with “+ Related list” in a region or a tab.', {
+                    lists: [
+                      ...unusedLists.map((r) => {
+                        const child = childObjects.get(r.object);
+                        return child ? listTitle({ ...r, label: null }, describe, child) : `${r.object}.${r.field}`;
+                      }),
+                      ...(historyAddable ? [known(HISTORY_TITLE)] : []),
+                    ].join(', '),
+                  })}{' '}
+              {t('A list for a new relationship is added next to the last related list by itself.')}
             </p>
           )
     );
@@ -180,20 +185,23 @@ missing.length > 0 && (
   return (
     <PageEditor
       crumb={{ to: `/setup/${object}`, label: describe.label }}
-      title="Record form"
-      words={{ ...FORM_WORDS, item: 'field' }}
+      title={t('Record form')}
+      words={FORM_WORDS}
       texts={{
-        customized: 'Customized form',
-        standard: `This object uses the standard form: a Details tab with every field, in the order the fields were created, and a Related tab with every related list${
-          tracked ? ', and the History list' : ''
-        }.`,
-        intro:
+        standard: tracked
+          ? t(
+              'This object uses the standard form: a Details tab with every field, in the order the fields were created, and a Related tab with every related list, and the History list.',
+            )
+          : t(
+              'This object uses the standard form: a Details tab with every field, in the order the fields were created, and a Related tab with every related list.',
+            ),
+        intro: t(
           'The form decides which fields and related lists a record page shows, where, in which order and when. Conditions are checked against the record as it is being edited, so fields, sections and tabs appear and disappear as the user types. A hidden field keeps its value: visibility tidies the form up, it does not protect data.',
-        reset: 'Reset to standard',
-        resetConfirm: 'Reset',
-        resetQuestion:
-          'Go back to the standard form? The layout, sections, tabs, related lists and conditions set up here will be lost.',
-        resetDone: 'The object uses the standard form again.',
+        ),
+        reset: t('Reset to standard…'),
+        resetConfirm: t('Reset'),
+        resetQuestion: t('Go back to the standard form? The layout, sections, tabs, related lists and conditions set up here will be lost.'),
+        resetDone: t('The object uses the standard form again.'),
       }}
       base={withoutUnknown(saved?.page ?? standardPage(describe), describe)}
       saved={saved}
@@ -210,9 +218,9 @@ missing.length > 0 && (
       }}
       conditions={{ fields, names, onNames }}
       blocks={{
-        title: blockTitle,
+        name: blockName,
         kind: (block) =>
-          block.type === 'related_list' ? 'Related list' : block.type === 'history' ? HISTORY_TITLE : 'Activity timeline',
+          block.type === 'related_list' ? t('Related list') : block.type === 'history' ? known(HISTORY_TITLE) : t('Activity timeline'),
         editor: blockEditor,
         add: addButtons,
       }}

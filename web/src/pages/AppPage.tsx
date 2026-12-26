@@ -9,6 +9,7 @@ import { useAsync, useUnloadWarning } from '../hooks';
 import { ROLE_OBJECT } from '../lib/access';
 import { APP_PAGES, APPS_PATH, tabKey } from '../lib/apps';
 import { homeSetupPath } from '../lib/home';
+import { t } from '../lib/i18n';
 import { moved } from '../lib/priceRules';
 
 const NEW = 'new';
@@ -25,7 +26,7 @@ export function AppPage() {
   const { id = NEW } = useParams();
   const loaded = useAsync(async (signal) => ({ id, app: id === NEW ? null : await api.app(id, signal) }), [id]);
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data || loaded.data.id !== id) return <p className="empty">Loading…</p>;
+  if (!loaded.data || loaded.data.id !== id) return <p className="empty">{t('Loading…')}</p>;
   return <AppForm key={id} loaded={loaded.data.app} />;
 }
 
@@ -76,14 +77,14 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
   };
   const save = () =>
     run(async () => {
-      if (body.audience === 'roles' && body.roles.length === 0) throw new Error('Choose a role, or let everyone see the app.');
+      if (body.audience === 'roles' && body.roles.length === 0) throw new Error(t('Choose a role, or let everyone see the app.'));
       const next = await (saved ? api.replaceApp(saved.id, body) : api.createApp(body));
       reload();
       // Со страницы ушли, не дождавшись, — никуда не переводим.
       if (!shown.current) return;
       setSaved(next);
       setDraft(draftOf(next));
-      setStatus('The app is saved.');
+      setStatus(t('The app is saved.'));
       if (!saved) {
         leaving.current = true;
         navigate(`${APPS_PATH}/${next.id}`, { replace: true });
@@ -108,7 +109,7 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
     const to = index + delta;
     if (to < 0 || to >= draft.tabs.length) return;
     patch({ tabs: moved(draft.tabs, index, delta) });
-    setStatus(`${labelOf(draft.tabs[index]!)} is now tab ${to + 1} of ${draft.tabs.length}`);
+    setStatus(t('{name} is now tab {position} of {total}', { name: labelOf(draft.tabs[index]!), position: to + 1, total: draft.tabs.length }));
   };
 
   return (
@@ -116,18 +117,18 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={APPS_PATH}>
-            Apps
+            {t('Apps')}
           </Link>
-          <h1>{saved?.label ?? 'New app'}</h1>
+          <h1>{saved?.label ?? t('New app')}</h1>
         </div>
         <div className="actions">
           {saved?.tabs.some((tab) => tab.type === 'page' && tab.name === 'home') && (
             <Link className="button" to={homeSetupPath(saved.id)}>
-              Home page
+              {t('Home page')}
             </Link>
           )}
           <button type="button" className="primary" disabled={busy || !changed} onClick={() => void save()}>
-            Save
+            {t('Save')}
           </button>
         </div>
       </header>
@@ -136,39 +137,39 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
         {status}
       </p>
       {blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The app has unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('The app has unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
 
-      <fieldset className="plain-fieldset" disabled={busy} aria-label="App">
+      <fieldset className="plain-fieldset" disabled={busy} aria-label={t('App')}>
         <section className="card fields">
           <div className="field">
-            <label htmlFor="app-label">Name</label>
+            <label htmlFor="app-label">{t('Name')}</label>
             <input id="app-label" type="text" maxLength={80} value={draft.label} aria-invalid={field === 'label'} onChange={(e) => patch({ label: e.target.value })} />
           </div>
           <div className="field">
-            <label htmlFor="app-audience">Seen by</label>
+            <label htmlFor="app-audience">{t('Seen by')}</label>
             <select id="app-audience" value={draft.audience} onChange={(e) => patch({ audience: e.target.value as AppAudience })}>
-              <option value="everyone">Everyone</option>
-              <option value="roles">Chosen roles</option>
-              <option value="admins">Administrators only</option>
+              <option value="everyone">{t('Everyone')}</option>
+              <option value="roles">{t('Chosen roles')}</option>
+              <option value="admins">{t('Administrators only')}</option>
             </select>
           </div>
           {draft.audience === 'roles' && (
             <div className="field">
-              <label htmlFor="app-role">Roles</label>
+              <label htmlFor="app-role">{t('Roles')}</label>
               <ul className="app-roles">
                 {draft.roles.map((role) => (
                   <li key={role.id}>
                     {role.name}{' '}
-                    <button type="button" aria-label={`Remove role ${role.name}`} onClick={() => patch({ roles: draft.roles.filter((r) => r.id !== role.id) })}>
+                    <button type="button" aria-label={t('Remove role {name}', { name: role.name })} onClick={() => patch({ roles: draft.roles.filter((r) => r.id !== role.id) })}>
                       ×
                     </button>
                   </li>
@@ -185,27 +186,27 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
                   if (id && !draft.roles.some((r) => r.id === id)) patch({ roles: [...draft.roles, { id, name }] });
                 }}
               />
-              <div className="hint">Administrators see every app.</div>
+              <div className="hint">{t('Administrators see every app.')}</div>
             </div>
           )}
         </section>
         <section className="card">
-          <h2>Tabs</h2>
-          <table className="plain app-tabs" aria-label="Tabs">
+          <h2>{t('Tabs')}</h2>
+          <table className="plain app-tabs" aria-label={t('Tabs')}>
             <tbody>
               {draft.tabs.map((tab, index) => (
                 <tr key={tabKey(tab)}>
                   <td className="rule-order">
-                    <button type="button" aria-label={`Move ${labelOf(tab)} up`} aria-disabled={index === 0} onClick={() => move(index, -1)}>
+                    <button type="button" aria-label={t('Move {name} up', { name: labelOf(tab) })} aria-disabled={index === 0} onClick={() => move(index, -1)}>
                       ↑
                     </button>
-                    <button type="button" aria-label={`Move ${labelOf(tab)} down`} aria-disabled={index === draft.tabs.length - 1} onClick={() => move(index, 1)}>
+                    <button type="button" aria-label={t('Move {name} down', { name: labelOf(tab) })} aria-disabled={index === draft.tabs.length - 1} onClick={() => move(index, 1)}>
                       ↓
                     </button>
                   </td>
                   <td>{labelOf(tab)}</td>
                   <td className="row-actions">
-                    <button type="button" aria-label={`Remove ${labelOf(tab)}`} onClick={() => patch({ tabs: draft.tabs.filter((t) => t !== tab) })}>
+                    <button type="button" aria-label={t('Remove {name}', { name: labelOf(tab) })} onClick={() => patch({ tabs: draft.tabs.filter((t) => t !== tab) })}>
                       ×
                     </button>
                   </td>
@@ -214,7 +215,7 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
             </tbody>
           </table>
           <div className="field">
-            <label htmlFor="app-add">Add a tab</label>
+            <label htmlFor="app-add">{t('Add a tab')}</label>
             <select
               id="app-add"
               value=""
@@ -224,15 +225,15 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
                 if (tab) patch({ tabs: [...draft.tabs, tab] });
               }}
             >
-              <option value="">Choose…</option>
-              <optgroup label="Pages">
+              <option value="">{t('Choose…')}</option>
+              <optgroup label={t('Pages')}>
                 {pages.map((tab) => (
                   <option key={tabKey(tab)} value={tabKey(tab)}>
                     {labelOf(tab)}
                   </option>
                 ))}
               </optgroup>
-              <optgroup label="Records">
+              <optgroup label={t('Records')}>
                 {others.map((tab) => (
                   <option key={tabKey(tab)} value={tabKey(tab)}>
                     {labelOf(tab)}
@@ -240,7 +241,7 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
                 ))}
               </optgroup>
             </select>
-            <div className="hint">Switching to the app opens its first tab. For a home page of its own, add the tab Home and save.</div>
+            <div className="hint">{t('Switching to the app opens its first tab. For a home page of its own, add the tab Home and save.')}</div>
           </div>
         </section>
       </fieldset>
@@ -249,18 +250,18 @@ function AppForm({ loaded }: { loaded: AppSetup | null }) {
         <section className="card">
             {confirmingDelete ? (
               <div className="form-actions">
-                <span>Delete the app {saved.label} and its home page? Records are not touched.</span>
+                <span>{t('Delete the app {name} and its home page? Records are not touched.', { name: saved.label })}</span>
                 <button type="button" onClick={() => setConfirmingDelete(false)}>
-                  Cancel
+                  {t('Cancel')}
                 </button>
                 <button type="button" className="danger" disabled={busy} onClick={() => void remove()}>
-                  Delete
+                  {t('Delete')}
                 </button>
               </div>
             ) : (
               <div className="form-actions">
               <button type="button" onClick={() => setConfirmingDelete(true)}>
-                Delete the app…
+                {t('Delete the app…')}
               </button>
             </div>
             )}

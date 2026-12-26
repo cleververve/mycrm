@@ -2,6 +2,7 @@ import { useState } from 'react';
 
 import { api, type FieldMeta, type NameMap, type ObjectDescribe, type TimelineBlock } from '../api';
 import { useAsync } from '../hooks';
+import { known, t } from '../lib/i18n';
 import { describeVisibility } from '../lib/layouts';
 import { listTitle } from '../lib/relatedLists';
 import { TIMELINE_TITLE, childKey, chosenChildren, timelineTitle, toggleChild } from '../lib/timeline';
@@ -30,26 +31,26 @@ export function TimelineEditor({ block, describe, childObjects, fields, names, o
   const visibility = describeVisibility(block.visibility, fields, names);
   const chosen = new Set(info ? chosenChildren(block, info).map(childKey) : []);
   return (
-    <div className="layout-list" role="group" aria-label={`Timeline ${title}`} data-timeline-editor>
+    <div className="layout-list" role="group" aria-label={t('Timeline {title}', { title })} data-timeline-editor>
       <div className="layout-list-head">
         <input
           type="text"
-          aria-label="Title of the activity timeline"
-          placeholder={TIMELINE_TITLE}
+          aria-label={t('Title of the activity timeline')}
+          placeholder={known(TIMELINE_TITLE)}
           value={block.label ?? ''}
           maxLength={80}
           onChange={(e) => patch({ label: e.target.value === '' ? null : e.target.value })}
         />
         <span className="hint">
           {info && info.kinds.length === 0
-            ? 'No activity type refers to this object yet, so the timeline is empty'
-            : 'What is planned and what has been done, with buttons to add activities'}
+            ? t('No activity type refers to this object yet, so the timeline is empty')
+            : t('What is planned and what has been done, with buttons to add activities')}
         </span>
       </div>
       <ErrorBanner error={error} />
       {info && info.rollup.length > 0 && (
-        <div className="layout-list-row" role="group" aria-label="Also show activities of">
-          <span className="layout-list-caption">Also show activities of</span>
+        <div className="layout-list-row" role="group" aria-label={t('Also show activities of')}>
+          <span className="layout-list-caption">{t('Also show activities of')}</span>
           {info.rollup.map((child) => {
             const described = childObjects.get(child.object);
             return (
@@ -65,7 +66,7 @@ export function TimelineEditor({ block, describe, childObjects, fields, names, o
           })}
           {block.rollup !== null && (
             <button type="button" className="link" onClick={() => patch({ rollup: null })}>
-              Use the standard set
+              {t('Use the standard set')}
             </button>
           )}
         </div>
@@ -75,7 +76,7 @@ export function TimelineEditor({ block, describe, childObjects, fields, names, o
           type="button"
           className="link"
           aria-expanded={open}
-          aria-label={`Visibility of the timeline ${title}: ${visibility}`}
+          aria-label={t('Visibility of the timeline {title}: {visibility}', { title, visibility })}
           onClick={() => setOpen(!open)}
         >
           {visibility}

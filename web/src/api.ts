@@ -1,5 +1,5 @@
 // Клиент HTTP API сервера mycrm.
-import { t } from './lib/i18n';
+import { language as spoken, t } from './lib/i18n';
 import { requestLanguage } from './lib/languages';
 
 
@@ -469,7 +469,7 @@ export class ApiError extends Error {
     readonly field: string | null,
     /** Все ошибки по отдельности, когда их несколько; иначе пусто. */
     readonly errors: FieldError[] = [],
-    /** Номер строки квоты в запросе расчёта, на которой он остановился. */
+    /** Номер строки: квоты — на которой остановился расчёт, кода — которую не разобрать (`invalid_script`). */
     readonly line: number | null = null,
     /** То же у группы строк. */
     readonly group: number | null = null,
@@ -494,7 +494,9 @@ type Named = boolean | 'source';
 /** `named` — на языке пользователя и на странице настройки; `'source'` — исходные названия на любой. */
 function pageHeaders(named: Named = false): Record<string, string> {
   const language = named === 'source' ? null : requestLanguage(named ? '' : undefined);
-  return { 'x-time-zone': timeZone(), ...(language ? { 'x-language': language } : {}) };
+  // Названия нужны исходные, а сообщения и тогда — на языке пользователя.
+  const code = language ?? spoken().code;
+  return { 'x-time-zone': timeZone(), ...(code !== 'en' && { [language ? 'x-language' : 'x-message-language']: code }) };
 }
 
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, named: Named = false): Promise<T> {
@@ -2904,7 +2906,7 @@ export const api = {
   setQuoteTemplateLogo: (id: string, image: Blob | null) =>
     fetch(`/api/quote-templates/${enc(id)}/logo`, {
       method: 'PUT',
-      headers: { 'content-type': 'application/octet-stream' },
+      headers: { ...pageHeaders(), 'content-type': 'application/octet-stream' },
       body: image ?? '',
     }).then((response) => answer<QuoteTemplate>(response)),
 

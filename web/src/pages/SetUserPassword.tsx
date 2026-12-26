@@ -4,6 +4,7 @@ import { Link, useParams } from 'react-router-dom';
 import { api, ApiError } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync } from '../hooks';
+import { t } from '../lib/i18n';
 import { USER_OBJECT } from '../lib/access';
 
 const MIN_LENGTH = 8;
@@ -23,11 +24,11 @@ export function SetUserPassword() {
     event.preventDefault();
     setDone(false);
     if ([...password].length < MIN_LENGTH) {
-      setError({ field: 'password', message: `Use at least ${MIN_LENGTH} characters` });
+      setError({ field: 'password', message: t('Use at least {count, plural, one {# character} other {# characters}}', { count: MIN_LENGTH }) });
       return;
     }
     if (password !== repeat) {
-      setError({ field: 'repeat', message: 'The passwords do not match' });
+      setError({ field: 'repeat', message: t('The passwords do not match') });
       return;
     }
     setBusy(true);
@@ -54,7 +55,7 @@ export function SetUserPassword() {
       </div>
     );
   }
-  if (!user.data) return <p className="empty">Loading…</p>;
+  if (!user.data) return <p className="empty">{t('Loading…')}</p>;
 
   const field = (inputId: string, name: string, label: string, value: string, set: (value: string) => void) => (
     <div className="field">
@@ -82,24 +83,24 @@ export function SetUserPassword() {
           <Link className="crumb" to={back}>
             {user.data.name}
           </Link>
-          <h1>Set password</h1>
+          <h1>{t('Set password')}</h1>
         </div>
       </header>
       <form className="card" onSubmit={submit}>
         {error && error.field === null && <ErrorBanner error={error.message} />}
         {done && (
           <p className="notice" role="status">
-            Password set. {user.data.name} has to sign in again with it.
+            {t('Password set. {name} has to sign in again with it.', { name: String(user.data.name) })}
           </p>
         )}
-        {field('user-password', 'password', 'New password', password, setPassword)}
-        {field('user-password-repeat', 'repeat', 'Repeat new password', repeat, setRepeat)}
+        {field('user-password', 'password', t('New password'), password, setPassword)}
+        {field('user-password-repeat', 'repeat', t('Repeat new password'), repeat, setRepeat)}
         <div className="form-actions">
           <button type="submit" className="primary" disabled={busy}>
-            Set password
+            {t('Set password')}
           </button>
           <Link className="button" to={back}>
-            Back
+            {t('Back')}
           </Link>
         </div>
       </form>

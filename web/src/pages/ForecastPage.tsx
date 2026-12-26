@@ -10,7 +10,7 @@ import { PLAN_COLOR, ReportChart } from '../components/ReportChart';
 import { CurrencySelect, MissingRates } from '../components/ReportCurrency';
 import { useAsync } from '../hooks';
 import { chartLocale } from '../lib/chartLocale';
-import { CATEGORY_COLORS, SALES_PLANS_PATH, SPANS, dealsFilter, forecastRange, openPeriod, yearParam } from '../lib/forecast';
+import { CATEGORY_COLORS, CATEGORY_LABELS, SALES_PLANS_PATH, SPANS, dealsFilter, forecastRange, openPeriod, yearParam } from '../lib/forecast';
 import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 import { formatTotal, noPlanText, periodLabel, recordsPath, reportView, shareOf } from '../lib/reports';
@@ -19,10 +19,10 @@ type Amount = 'closed' | 'commit' | 'best_case' | 'pipeline';
 
 /** От верного к возможному. */
 const CATEGORIES: { key: Amount; label: string; color: string }[] = [
-  { key: 'closed', label: t('Closed', {}, 'forecast category'), color: CATEGORY_COLORS.Closed! },
-  { key: 'commit', label: t('Commit', {}, 'forecast category'), color: CATEGORY_COLORS.Commit! },
-  { key: 'best_case', label: t('Best Case', {}, 'forecast category'), color: CATEGORY_COLORS['Best Case']! },
-  { key: 'pipeline', label: t('Pipeline', {}, 'forecast category'), color: CATEGORY_COLORS.Pipeline! },
+  { key: 'closed', label: CATEGORY_LABELS.Closed!, color: CATEGORY_COLORS.Closed! },
+  { key: 'commit', label: CATEGORY_LABELS.Commit!, color: CATEGORY_COLORS.Commit! },
+  { key: 'best_case', label: CATEGORY_LABELS['Best Case']!, color: CATEGORY_COLORS['Best Case']! },
+  { key: 'pipeline', label: CATEGORY_LABELS.Pipeline!, color: CATEGORY_COLORS.Pipeline! },
 ];
 
 /** Копейки в прогнозе не читают. */

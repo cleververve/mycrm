@@ -1875,7 +1875,7 @@ fn renamed(value: Value, ids: &HashMap<&str, &str>) -> Value {
 
 /// Сообщения, которые написал администратор: переводу не подлежат. Без языка запроса не нужны.
 pub async fn authored(conn: &mut PgConnection) -> Result<Vec<String>, ApiError> {
-    if crate::language::code().is_none() {
+    if !crate::language::translates() {
         return Ok(Vec::new());
     }
     Ok(sqlx::query_scalar("SELECT message FROM crm.config_rule WHERE message IS NOT NULL UNION SELECT message FROM crm.validation_rule").fetch_all(conn).await?)

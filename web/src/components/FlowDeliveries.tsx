@@ -4,7 +4,8 @@ import { Link } from 'react-router-dom';
 import { api, ApiError, type DeliveryStatus, type FlowDelivery } from '../api';
 import { useAsync } from '../hooks';
 import { formatDateTime } from '../lib/fields';
-import { DELIVERIES_PAGE, DELIVERY_STATUSES, eventLabel, plural, retryProblem, statusLabel } from '../lib/flows';
+import { DELIVERIES_PAGE, DELIVERY_STATUSES, eventLabel, retryProblem, statusLabel } from '../lib/flows';
+import { t } from '../lib/i18n';
 import { recordPath } from '../lib/search';
 import { ErrorBanner } from './ErrorBanner';
 import { LoadError } from './LoadError';
@@ -59,26 +60,26 @@ export function FlowDeliveries({ object, flow }: { object: string; flow: string 
     run(async () => {
       retriedIn.current = data;
       await api.retryDelivery(object, flow, delivery.id);
-      return 'The delivery is waiting to be sent again.';
+      return t('The delivery is waiting to be sent again.');
     });
   const retryAll = () =>
     run(async () => {
       const count = await api.retryFailedDeliveries(object, flow);
       return count === 0
-        ? 'There are no failed deliveries that can still be retried.'
-        : `${plural(count, 'delivery is', 'deliveries are')} waiting to be sent again.`;
+        ? t('There are no failed deliveries that can still be retried.')
+        : t('{count, plural, one {# delivery is waiting to be sent again.} other {# deliveries are waiting to be sent again.}}', { count });
     });
 
   return (
-    <section className="card approval-processes" aria-label="Deliveries" aria-busy={loading}>
+    <section className="card approval-processes" aria-label={t('Deliveries')} aria-busy={loading}>
       <h2 ref={heading} tabIndex={-1}>
-        Deliveries
+        {t('Deliveries')}
       </h2>
       <ErrorBanner error={failed} />
       <LoadError error={error} loading={loading} onRetry={reload} stale={data !== null} />
       <div className="inline-form">
         <label>
-          Status
+          {t('Status')}
           <select
             value={status ?? ''}
             onChange={(e) => {
@@ -86,7 +87,7 @@ export function FlowDeliveries({ object, flow }: { object: string; flow: string 
               setOffset(0);
             }}
           >
-            <option value="">All</option>
+            <option value="">{t('All')}</option>
             {DELIVERY_STATUSES.map((s) => (
               <option key={s.value} value={s.value}>
                 {s.label}
@@ -96,30 +97,30 @@ export function FlowDeliveries({ object, flow }: { object: string; flow: string 
         </label>
         {/* Не `disabled`: у выключенной кнопки пропал бы фокус. */}
         <button type="button" aria-disabled={loading} onClick={() => !loading && reload()}>
-          Refresh
+          {t('Refresh')}
         </button>
         <button type="button" aria-disabled={busy} onClick={() => void retryAll()}>
-          Retry all failed
+          {t('Retry all failed')}
         </button>
       </div>
       <p className="hint" role="status">
         {done}
       </p>
-      {!data && !error && <p className="hint">Loading…</p>}
-      {data && data.total === 0 && <p className="hint">{status === null ? 'Nothing has been sent yet.' : 'No deliveries with this status.'}</p>}
+      {!data && !error && <p className="hint">{t('Loading…')}</p>}
+      {data && data.total === 0 && <p className="hint">{status === null ? t('Nothing has been sent yet.') : t('No deliveries with this status.')}</p>}
       {data && data.rows.length > 0 && (
-        <table className="plain" aria-label="Deliveries">
+        <table className="plain" aria-label={t('Deliveries')}>
           <thead>
             <tr>
-              <th>Status</th>
-              <th>Event</th>
-              <th>Record</th>
-              <th>Attempts</th>
-              <th>Next attempt</th>
-              <th>Error</th>
-              <th>Run</th>
-              <th>Created</th>
-              <th>Finished</th>
+              <th>{t('Status')}</th>
+              <th>{t('Event')}</th>
+              <th>{t('Record')}</th>
+              <th>{t('Attempts')}</th>
+              <th>{t('Next attempt')}</th>
+              <th>{t('Error')}</th>
+              <th>{t('Run', {}, 'noun')}</th>
+              <th>{t('Created')}</th>
+              <th>{t('Finished')}</th>
               <th />
             </tr>
           </thead>
@@ -137,8 +138,8 @@ export function FlowDeliveries({ object, flow }: { object: string; flow: string 
                 <td>{row.finished_date === null ? '–' : formatDateTime(row.finished_date)}</td>
                 <td>
                   {row.status === 'failed' && (
-                    <button type="button" aria-label={`Retry ${eventLabel(row.event)} of ${row.record_name || row.record_id}`} aria-disabled={busy} onClick={() => void retry(row)}>
-                      Retry
+                    <button type="button" aria-label={t('Retry {event} of {record}', { event: eventLabel(row.event), record: row.record_name || row.record_id })} aria-disabled={busy} onClick={() => void retry(row)}>
+                      {t('Retry')}
                     </button>
                   )}
                 </td>
@@ -150,17 +151,17 @@ export function FlowDeliveries({ object, flow }: { object: string; flow: string 
       {data && data.total > DELIVERIES_PAGE && (
         <div className="form-actions">
           <button type="button" aria-disabled={loading || data.offset === 0} onClick={() => !loading && data.offset > 0 && setOffset(data.offset - DELIVERIES_PAGE)}>
-            Previous
+            {t('Previous')}
           </button>
           <span className="hint">
-            {data.offset + 1}–{data.offset + data.rows.length} of {data.total}
+            {t('{from}–{to} of {count}', { from: data.offset + 1, to: data.offset + data.rows.length, count: data.total })}
           </span>
           <button
             type="button"
             aria-disabled={loading || data.offset + DELIVERIES_PAGE >= data.total}
             onClick={() => !loading && data.offset + DELIVERIES_PAGE < data.total && setOffset(data.offset + DELIVERIES_PAGE)}
           >
-            Next
+            {t('Next')}
           </button>
         </div>
       )}

@@ -9,6 +9,7 @@ import { EditorView, keymap } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import { basicSetup } from 'codemirror';
 
+import { t } from '../lib/i18n';
 import { suggest, type Vocabulary } from '../lib/triggers';
 
 // Цвета — переменные из styles.css: у светлой и тёмной темы они свои.
@@ -66,7 +67,7 @@ export function CodeEditor({ initial, vocabulary, error, onChange, onSave }: Pro
         language,
         language.language.data.of({ autocomplete: complete }),
         syntaxHighlighting(highlight),
-        EditorView.contentAttributes.of({ 'aria-label': 'Code' }),
+        EditorView.contentAttributes.of({ 'aria-label': t('Code', {}, 'source') }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) latest.current.onChange(update.state.doc.toString());
         }),

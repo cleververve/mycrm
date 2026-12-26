@@ -30,6 +30,15 @@ const PRELUDE: &str = include_str!("prelude.js");
 pub struct ScriptError {
     pub message: String,
     pub line: Option<usize>,
+    /// Конец текста, который написала не CRM: движок или сам триггер (`throw`). Он не переводится.
+    pub foreign: Option<String>,
+}
+
+impl ScriptError {
+    /// Ошибка, которую описала сама CRM.
+    pub fn ours(message: impl Into<String>) -> Self {
+        Self { message: message.into(), line: None, foreign: None }
+    }
 }
 
 impl std::fmt::Display for ScriptError {
@@ -71,6 +80,7 @@ pub fn compile(source: &str) -> Result<Compiled, ScriptError> {
     let error = |message: &str, offset: Option<u32>| ScriptError {
         message: message.to_string(),
         line: offset.map(|o| line_at(source, o)),
+        foreign: (!matches!(message, SYNC_HINT | MODULE_HINT)).then(|| message.to_string()),
     };
     let allocator = Allocator::default();
     let options = ParseOptions { allow_return_outside_function: true, ..ParseOptions::default() };
@@ -152,7 +162,7 @@ pub fn execute(
     time_limit: Duration,
     host: impl Fn(String) -> Option<String> + 'static,
 ) -> Outcome {
-    let failed = |message: String| Outcome::Failed(ScriptError { message, line: None });
+    let failed = |message: String| Outcome::Failed(ScriptError::ours(message));
     let Ok(runtime) = Runtime::new() else {
         return failed("the script engine did not start".to_string());
     };
@@ -196,23 +206,23 @@ fn options(name: &str) -> EvalOptions {
 
 /// Разбирает исключение: отказ через `fail()` или ошибка со строкой исходника.
 fn describe(script: &Compiled, caught: Option<Value<'_>>) -> Outcome {
-    let failed = |message: String, line| Outcome::Failed(ScriptError { message, line });
+    let failed = |message: String| Outcome::Failed(ScriptError::ours(message));
     let Some(value) = caught else {
-        return failed("the script returned something unexpected".to_string(), None);
+        return failed("the script returned something unexpected".to_string());
     };
     // Исключение «кончилась память» движку уже не из чего построить.
     if value.is_null() {
-        return failed(format!("it needs more than {} MB of memory", MEMORY_LIMIT / 1024 / 1024), None);
+        return failed(format!("it needs more than {} MB of memory", MEMORY_LIMIT / 1024 / 1024));
     }
     let Some(object) = value.as_object() else {
         let text = value.ctx().json_stringify(&value).ok().flatten().and_then(|s| s.to_string().ok());
-        return failed(format!("it threw {}", text.unwrap_or_else(|| "undefined".to_string())), None);
+        return failed(format!("it threw {}", text.unwrap_or_else(|| "undefined".to_string())));
     };
     let code: Option<String> = object.get("code").unwrap_or_default();
     if code.as_deref() == Some("trigger_limit") {
         let stack: String = object.get("stack").unwrap_or_default();
         let line = position(&stack).and_then(|(line, column)| script.source_line(line, column));
-        return Outcome::Limit(ScriptError { message: object.get("message").unwrap_or_default(), line });
+        return Outcome::Limit(ScriptError { message: object.get("message").unwrap_or_default(), line, foreign: None });
     }
     if let Ok(rejected) = object.get::<_, Object>("rejected") {
         return Outcome::Rejected {
@@ -223,10 +233,9 @@ fn describe(script: &Compiled, caught: Option<Value<'_>>) -> Outcome {
     let stack: String = object.get("stack").unwrap_or_default();
     let message: String = object.get("message").unwrap_or_else(|_| "unknown error".to_string());
     let line = position(&stack).and_then(|(line, column)| script.source_line(line, column));
-    if object.get("nested").unwrap_or(false) {
-        return Outcome::Nested(ScriptError { message, line });
-    }
-    failed(message, line)
+    let foreign = if object.get("ours").unwrap_or(false) { object.get("foreign").unwrap_or_default() } else { Some(message.clone()) };
+    let error = ScriptError { message, line, foreign };
+    if object.get("nested").unwrap_or(false) { Outcome::Nested(error) } else { Outcome::Failed(error) }
 }
 
 /// Ближайшее к ошибке место в самом скрипте: `… (trigger:3:15)` -> (3, 15).

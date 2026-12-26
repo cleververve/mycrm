@@ -6,6 +6,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { LeaveGuard } from '../components/LeaveGuard';
 import { useAsync } from '../hooks';
 import { otherSide, parseRate, shortRate } from '../lib/currencies';
+import { rich, t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 
 const PAGE = 50;
@@ -17,28 +18,29 @@ export function CurrenciesPage() {
   const [chosen, setChosen] = useState<string | null>(null);
   /** Курс набран, но не сохранён: другая валюта стёрла бы его. */
   const [typing, setTyping] = useState(false);
-  if (!data) return error ? <ErrorBanner error={error} /> : <p className="empty">Loading…</p>;
+  if (!data) return error ? <ErrorBanner error={error} /> : <p className="empty">{t('Loading…')}</p>;
   const currency = data.currencies.find((c) => c.code === chosen && c.code !== data.company);
   return (
     <div className="page currencies">
       <header className="page-header">
-        <h1>Currencies</h1>
+        <h1>{t('Currencies')}</h1>
       </header>
       <ErrorBanner error={error} />
       <CompanyCurrency key={data.company} data={data} onSaved={setData} />
       <section className="card">
-        <h2>Exchange rates</h2>
+        <h2>{t('Exchange rates')}</h2>
         <p className="hint">
-          A rate is in effect from its date until the next one. A sum is converted at the rate of its day; without a rate it is left out of
-          totals, and CRM says so. The list of currencies is kept in{' '}
-          <Link to="/setup/pricebook/fields/currency">Price Book › Currency</Link>.
+          {rich('A rate is in effect from its date until the next one. A sum is converted at the rate of its day; without a rate it is left out of totals, and CRM says so. The list of currencies is kept in <link>{place}</link>.', {
+            place: 'Price Book › Currency', // not-translated: названия объекта и поля
+            link: (text) => <Link to="/setup/pricebook/fields/currency">{text}</Link>,
+          })}
         </p>
-        <table className="plain" aria-label="Exchange rates today">
+        <table className="plain" aria-label={t('Exchange rates today')}>
           <thead>
             <tr>
-              <th>Currency</th>
-              <th>Rate today</th>
-              <th>In effect from</th>
+              <th>{t('Currency')}</th>
+              <th>{t('Rate today')}</th>
+              <th>{t('In effect from')}</th>
               <th />
             </tr>
           </thead>
@@ -50,20 +52,20 @@ export function CurrenciesPage() {
                   <th scope="row">
                     {c.code}
                     {c.label !== c.code && ` — ${c.label}`}
-                    {!c.active && <span className="tag">Inactive</span>}
+                    {!c.active && <span className="tag">{t('Inactive')}</span>}
                   </th>
-                  <td>{c.rate === null ? <span className="hint">No rate yet</span> : `1 ${c.code} = ${shortRate(c.rate)} ${data.company}`}</td>
+                  <td>{c.rate === null ? <span className="hint">{t('No rate yet')}</span> : `1 ${c.code} = ${shortRate(c.rate)} ${data.company}`}</td>
                   <td>{c.date ?? '–'}</td>
                   <td>
                     <button type="button" aria-expanded={currency?.code === c.code} disabled={typing} onClick={() => setChosen(currency?.code === c.code ? null : c.code)}>
-                      Rates of {c.code}
+                      {t('Rates of {code}', { code: c.code })}
                     </button>
                   </td>
                 </tr>
               ))}
           </tbody>
         </table>
-        {typing && <p className="hint">Save or clear the rate typed below to open another currency.</p>}
+        {typing && <p className="hint">{t('Save or clear the rate typed below to open another currency.')}</p>}
       </section>
       {currency && <CurrencyRates key={currency.code} currency={currency} company={data.company} onChanged={reload} onTyping={setTyping} />}
     </div>
@@ -87,10 +89,10 @@ function CompanyCurrency({ data, onSaved }: { data: Currencies; onSaved: (data: 
   };
   return (
     <form className="card" onSubmit={save}>
-      <h2>Company currency</h2>
+      <h2>{t('Company currency')}</h2>
       <ErrorBanner error={error} />
       <div className="inline-form">
-        <select aria-label="Company currency" value={draft} disabled={busy} onChange={(e) => setDraft(e.target.value)}>
+        <select aria-label={t('Company currency')} value={draft} disabled={busy} onChange={(e) => setDraft(e.target.value)}>
           {data.currencies
             .filter((c) => c.active || c.code === data.company)
             .map((c) => (
@@ -100,12 +102,11 @@ function CompanyCurrency({ data, onSaved }: { data: Currencies; onSaved: (data: 
             ))}
         </select>
         <button type="submit" className="primary" disabled={busy || draft === data.company}>
-          Save
+          {t('Save')}
         </button>
       </div>
       <p className="hint">
-        Sales plans are set in it, and rates are given to it. It can be changed while there are no exchange rates. Plans that are already set
-        keep their numbers and are read in the new currency.
+        {t('Sales plans are set in it, and rates are given to it. It can be changed while there are no exchange rates. Plans that are already set keep their numbers and are read in the new currency.')}
       </p>
     </form>
   );
@@ -144,7 +145,7 @@ function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
     setStatus('');
     try {
       const [answer] = (await api.changeExchangeRates(action, [row])).results;
-      if (!answer || 'error' in answer) throw new Error(answer?.error.message ?? 'The rate was not saved');
+      if (!answer || 'error' in answer) throw new Error(answer?.error.message ?? t('The rate was not saved'));
       if (action === 'set') setTyped({ text: '', inverse: typed.inverse });
       setStatus(done);
       reload();
@@ -159,10 +160,10 @@ function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
     event.preventDefault();
     const rate = parseRate(typed.text);
     if (rate === null) {
-      setProblem(new Error(`“${typed.text}” is not a rate. Type a number above zero with a point, like 1.0875.`));
+      setProblem(new Error(t('“{text}” is not a rate. Type a number above zero with a point, like 1.0875.', { text: typed.text })));
       return;
     }
-    void change('set', { currency: code, date, ...(typed.inverse ? { inverse_rate: rate } : { rate }) }, `The rate from ${date} is saved.`);
+    void change('set', { currency: code, date, ...(typed.inverse ? { inverse_rate: rate } : { rate }) }, t('The rate from {date} is saved.', { date }));
   };
   const more = async () => {
     if (!data?.next) return;
@@ -182,7 +183,7 @@ function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
       1 {inverse ? company : code} ={' '}
       <input
         inputMode="decimal"
-        aria-label={inverse ? `${code} for 1 ${company}` : `${company} for 1 ${code}`}
+        aria-label={inverse ? t('{currency} for 1 {other}', { currency: code, other: company }) : t('{currency} for 1 {other}', { currency: company, other: code })}
         value={typed.inverse === inverse ? typed.text : otherSide(typed.text)}
         disabled={busy}
         onChange={(e) => {
@@ -195,33 +196,36 @@ function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
   );
 
   return (
-    <section className="card" aria-label={`Rates of ${code}`}>
-      <h2>Rates of {code}</h2>
-      {typing && <LeaveGuard question="The rate is not saved. Leave without saving?" />}
+    <section className="card" aria-label={t('Rates of {code}', { code })}>
+      <h2>{t('Rates of {code}', { code })}</h2>
+      {typing && <LeaveGuard question={t('The rate is not saved. Leave without saving?')} />}
       <ErrorBanner error={problem ?? error} />
       <form className="inline-form" onSubmit={save}>
         <label>
-          From{' '}
+          {t('From')}{' '}
           <input type="date" value={date} required disabled={busy} onChange={(e) => setDate(e.target.value)} />
         </label>
         {side(false)}
-        <span className="hint">or</span>
+        <span className="hint">{t('or')}</span>
         {side(true)}
         <button type="submit" className="primary" disabled={busy || typed.text.trim() === '' || date === ''}>
-          Save rate
+          {t('Save rate')}
         </button>
       </form>
       <p className="hint" role="status">
-        {status || (replaced && typed.text !== '' && `Replaces 1 ${code} = ${shortRate(replaced.rate)} ${company} from the same day.`)}
+        {status || (replaced && typed.text !== '' && t('Replaces 1 {code} = {rate} {company} from the same day.', { code, rate: shortRate(replaced.rate), company }))}
       </p>
-      {data && data.rates.length === 0 && <p className="hint">No rates yet.</p>}
+      {data && data.rates.length === 0 && <p className="hint">{t('No rates yet.')}</p>}
       {data?.early_deals && early !== null && (
         <p className="hint">
-          {data.early_deals.count === 1 ? '1 deal closes' : `${data.early_deals.count} deals close`} before the first rate of {code}, the earliest on {early}.
-          Totals that need this rate leave them out.{' '}
+          {t('{count, plural, one {# deal closes} other {# deals close}} before the first rate of {code}, the earliest on {early}. Totals that need this rate leave them out.', {
+            count: data.early_deals.count,
+            code,
+            early,
+          })}{' '}
           {date !== early && (
             <button type="button" className="link" disabled={busy} onClick={() => setDate(early)}>
-              Enter a rate from {early}
+              {t('Enter a rate from {date}', { date: early })}
             </button>
           )}
         </p>
@@ -230,17 +234,17 @@ function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
         <table className="plain">
           <thead>
             <tr>
-              <th>From</th>
+              <th>{t('From')}</th>
               <th>1 {code}</th>
               <th>1 {company}</th>
-              <th>Entered by</th>
+              <th>{t('Entered by')}</th>
               <th />
             </tr>
           </thead>
           <tbody>
             {data.rates.map((rate) => (
               <RateRow key={rate.date} rate={rate} company={company} ahead={rate.date > today} busy={busy}
-                onDelete={() => void change('delete', { currency: code, date: rate.date }, `The rate from ${rate.date} is deleted.`)}
+                onDelete={() => void change('delete', { currency: code, date: rate.date }, t('The rate from {date} is deleted.', { date: rate.date }))}
               />
             ))}
           </tbody>
@@ -248,7 +252,7 @@ function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
       )}
       {data?.next && (
         <button type="button" disabled={busy || loading} onClick={() => void more()}>
-          Show earlier rates
+          {t('Show earlier rates')}
         </button>
       )}
     </section>
@@ -270,7 +274,7 @@ function RateRow({ rate, company, ahead, busy, onDelete }: RowProps) {
     <tr>
       <th scope="row">
         {rate.date}
-        {ahead && <span className="tag">Upcoming</span>}
+        {ahead && <span className="tag">{t('Upcoming')}</span>}
       </th>
       <td>
         {shortRate(rate.rate)} {company}
@@ -282,17 +286,17 @@ function RateRow({ rate, company, ahead, busy, onDelete }: RowProps) {
       <td>
         {asking ? (
           <>
-            <span className="hint">Totals of these days will change.</span>{' '}
+            <span className="hint">{t('Totals of these days will change.')}</span>{' '}
             <button type="button" className="danger" disabled={busy} onClick={onDelete}>
-              Delete the rate from {rate.date}
+              {t('Delete the rate from {date}', { date: rate.date })}
             </button>{' '}
             <button type="button" autoFocus disabled={busy} onClick={() => setAsking(false)}>
-              Keep it
+              {t('Keep it')}
             </button>
           </>
         ) : (
-          <button type="button" aria-label={`Delete the rate from ${rate.date}…`} disabled={busy} onClick={() => setAsking(true)}>
-            Delete…
+          <button type="button" aria-label={t('Delete the rate from {date}…', { date: rate.date })} disabled={busy} onClick={() => setAsking(true)}>
+            {t('Delete…')}
           </button>
         )}
       </td>

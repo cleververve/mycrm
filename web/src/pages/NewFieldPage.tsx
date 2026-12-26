@@ -28,13 +28,14 @@ import {
 } from '../lib/fieldWizard';
 import { rollupSourceFields } from '../lib/fields';
 import { formulaInput } from '../lib/formula';
+import { t } from '../lib/i18n';
 import { pageSections } from '../lib/page';
 
 const ROLLUP_FUNCTIONS: { value: RollupFunction; label: string }[] = [
-  { value: 'count', label: 'Count' },
-  { value: 'sum', label: 'Sum' },
-  { value: 'min', label: 'Min' },
-  { value: 'max', label: 'Max' },
+  { value: 'count', label: t('Count') },
+  { value: 'sum', label: t('Sum') },
+  { value: 'min', label: t('Min') },
+  { value: 'max', label: t('Max') },
 ];
 
 /** Мастер нового поля: тип → свойства → права ролей → форма записи (docs/field-wizard.md). */
@@ -54,7 +55,7 @@ export function NewFieldPage() {
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
   if (!known && roles.error) return <ErrorBanner error={roles.error} />;
-  if (!loaded.data || !known || loaded.data.describe.name !== object) return <p className="empty">Loading…</p>;
+  if (!loaded.data || !known || loaded.data.describe.name !== object) return <p className="empty">{t('Loading…')}</p>;
   return (
     <Wizard
       // Другой объект — другой черновик.
@@ -132,7 +133,7 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
   const next = async (event: FormEvent) => {
     event.preventDefault();
     if (saving || checking) return;
-    if (step === 0 && draft.type === null) return setError(new Error('Choose a type.'));
+    if (step === 0 && draft.type === null) return setError(new Error(t('Choose a type.')));
     const problem = step === 0 ? null : detailsProblem(draft, describe);
     if (problem) {
       setStep(1);
@@ -150,21 +151,21 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
     else go(step + 1);
   };
 
-  const typeLabel = NEW_FIELD_TYPES.find((t) => t.value === draft.type)?.label;
+  const typeLabel = NEW_FIELD_TYPES.find((option) => option.value === draft.type)?.label;
   return (
     <div className="page">
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/setup/${describe.name}`}>
-            {describe.label}: fields
+            {t('{object}: fields', { object: describe.label })}
           </Link>
-          <h1>New field</h1>
+          <h1>{t('New field')}</h1>
         </div>
       </header>
-      <nav aria-label="Steps">
+      <nav aria-label={t('Steps')}>
         <ol className="wizard-steps">
           {STEPS.map((title, index) => (
-            <li key={title}>
+            <li key={index}>
               <button
                 type="button"
                 aria-current={index === step ? 'step' : undefined}
@@ -179,28 +180,27 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
       </nav>
       <form className="card" onSubmit={next} noValidate>
         <h2 ref={heading} tabIndex={-1}>
-          {STEPS[step]}
-          {step > 0 && typeLabel ? `: ${typeLabel}` : ''}
+          {step > 0 && typeLabel ? t('{step}: {type}', { step: STEPS[step]!, type: typeLabel }) : STEPS[step]}
         </h2>
         <ErrorBanner error={step === 1 && isPropertyError(error) ? null : error} />
         {step === 2 && <ErrorBanner error={rolesError} />}
         {step === 0 && (
           <fieldset className="field-types">
-            <legend className="visually-hidden">Type</legend>
-            {NEW_FIELD_TYPES.map((t) => (
-              <label key={t.value}>
+            <legend className="visually-hidden">{t('Type')}</legend>
+            {NEW_FIELD_TYPES.map((option) => (
+              <label key={option.value}>
                 <input
                   type="radio"
                   name="field-type"
-                  value={t.value}
-                  aria-label={t.label}
-                  aria-describedby={`type-hint-${t.value}`}
-                  checked={draft.type === t.value}
-                  onChange={() => patch(withType(draft, t.value))}
+                  value={option.value}
+                  aria-label={option.label}
+                  aria-describedby={`type-hint-${option.value}`}
+                  checked={draft.type === option.value}
+                  onChange={() => patch(withType(draft, option.value))}
                 />
-                <span>{t.label}</span>
-                <span className="hint" id={`type-hint-${t.value}`}>
-                  {t.hint}
+                <span>{option.label}</span>
+                <span className="hint" id={`type-hint-${option.value}`}>
+                  {option.hint}
                 </span>
               </label>
             ))}
@@ -213,14 +213,14 @@ function Wizard({ describe, layout, roles, rolesError, onRolesOutdated }: Wizard
         <div className="form-actions">
           {step > 0 && (
             <button type="button" disabled={saving || checking} onClick={() => go(step - 1)}>
-              Back
+              {t('Back')}
             </button>
           )}
           <button type="submit" className="primary" disabled={saving || checking}>
-            {checking ? 'Checking…' : step < last ? 'Next' : saving ? 'Creating…' : 'Create field'}
+            {checking ? t('Checking…') : step < last ? t('Next') : saving ? t('Creating…') : t('Create field')}
           </button>
           <Link className="button" to={`/setup/${describe.name}`}>
-            Cancel
+            {t('Cancel')}
           </Link>
         </div>
       </form>
@@ -248,7 +248,7 @@ function Details({
   return (
     <div className="fields">
       <div className="field">
-        <label htmlFor="field-label">Label</label>
+        <label htmlFor="field-label">{t('Label')}</label>
         <input
           id="field-label"
           value={draft.form.label}
@@ -256,19 +256,19 @@ function Details({
         />
       </div>
       <div className="field">
-        <label htmlFor="field-name">API name</label>
+        <label htmlFor="field-name">{t('API name')}</label>
         <input id="field-name" value={apiName(draft)} onChange={(e) => onChange({ name: e.target.value })} />
-        <div className="hint">Used by the API, triggers and imports. Cannot be changed later.</div>
+        <div className="hint">{t('Used by the API, triggers and imports. Cannot be changed later.')}</div>
       </div>
       {link && (
         <div className="field">
-          <label htmlFor="field-references">{type === 'masterdetail' ? 'Master object' : 'Related object'}</label>
+          <label htmlFor="field-references">{type === 'masterdetail' ? t('Master object') : t('Related object')}</label>
           <select
             id="field-references"
             value={draft.references}
             onChange={(e) => onChange({ references: e.target.value })}
           >
-            <option value="">— Select —</option>
+            <option value="">{t('— Select —')}</option>
             {/* Объект не бывает главным для самого себя. */}
             {objects
               .filter((o) => type !== 'masterdetail' || o.name !== describe.name)
@@ -282,14 +282,13 @@ function Details({
       )}
       {type === 'masterdetail' && (
         <p className="hint wide">
-          Always required and cannot be changed after a record is created. Deleting the master record deletes its detail
-          records too. Can only be added while the object has no records, the recycle bin included.
+          {t('Always required and cannot be changed after a record is created. Deleting the master record deletes its detail records too. Can only be added while the object has no records, the recycle bin included.')}
         </p>
       )}
       {type === 'rollup' && <Rollup draft={draft} describe={describe} onChange={onChange} />}
       {type === 'formula' && (
         <div className="field">
-          <label htmlFor="formula-result">Result type</label>
+          <label htmlFor="formula-result">{t('Result type')}</label>
           <select
             id="formula-result"
             value={draft.formulaResult}
@@ -301,12 +300,12 @@ function Details({
               </option>
             ))}
           </select>
-          <div className="hint">What the formula gives. Cannot be changed later.</div>
+          <div className="hint">{t('What the formula gives. Cannot be changed later.')}</div>
         </div>
       )}
       {isPicklist(type) && (
         <div className="field wide">
-          <label htmlFor="field-values">Values, one per line</label>
+          <label htmlFor="field-values">{t('Values, one per line')}</label>
           <textarea
             id="field-values"
             rows={8}
@@ -320,9 +319,9 @@ function Details({
               checked={draft.firstIsDefault}
               onChange={(e) => onChange({ firstIsDefault: e.target.checked })}
             />{' '}
-            Use the first value as the default
+            {t('Use the first value as the default')}
           </label>
-          <div className="hint">Labels, the order and inactive values are set on the page of the field.</div>
+          <div className="hint">{t('Labels, the order and inactive values are set on the page of the field.')}</div>
         </div>
       )}
       <FieldProperties
@@ -356,13 +355,13 @@ function Rollup({ draft, describe, onChange }: StepProps) {
   return (
     <>
       <div className="field">
-        <label htmlFor="rollup-source">Summarized object</label>
+        <label htmlFor="rollup-source">{t('Summarized object')}</label>
         <select
           id="rollup-source"
           value={draft.rollupSource}
           onChange={(e) => onChange({ rollupSource: e.target.value, ...withField('') })}
         >
-          <option value="">— Select —</option>
+          <option value="">{t('— Select —')}</option>
           {describe.child_relationships.map((r) => (
             <option key={`${r.object}.${r.field}`} value={`${r.object}.${r.field}`}>
               {objectLabel(r.object)} ({r.field})
@@ -371,13 +370,12 @@ function Rollup({ draft, describe, onChange }: StepProps) {
         </select>
         {describe.child_relationships.length === 0 && (
           <div className="hint">
-            No object refers to {describe.label} yet. Add a lookup or master-detail field pointing here to the object
-            whose records you want to summarize.
+            {t('No object refers to {object} yet. Add a lookup or master-detail field pointing here to the object whose records you want to summarize.', { object: describe.label })}
           </div>
         )}
       </div>
       <div className="field">
-        <label htmlFor="rollup-function">Function</label>
+        <label htmlFor="rollup-function">{t('Function')}</label>
         <select
           id="rollup-function"
           value={rollupFunction}
@@ -392,9 +390,9 @@ function Rollup({ draft, describe, onChange }: StepProps) {
       </div>
       {rollupFunction !== 'count' && (
         <div className="field">
-          <label htmlFor="rollup-field">Field to summarize</label>
+          <label htmlFor="rollup-field">{t('Field to summarize')}</label>
           <select id="rollup-field" value={draft.rollupField} onChange={(e) => onChange(withField(e.target.value))}>
-            <option value="">— Select —</option>
+            <option value="">{t('— Select —')}</option>
             {summarizable.map((f) => (
               <option key={f.name} value={f.name}>
                 {f.label}
@@ -402,14 +400,13 @@ function Rollup({ draft, describe, onChange }: StepProps) {
             ))}
           </select>
           <div className="hint">
-            {rollupFunction === 'sum' ? 'Integer and decimal fields.' : 'Integer, decimal, date and date-time fields.'}
+            {rollupFunction === 'sum' ? t('Integer and decimal fields.') : t('Integer, decimal, date and date-time fields.')}
           </div>
           <ErrorBanner error={child.error} />
         </div>
       )}
       <p className="hint wide">
-        Calculated from the related records that are not in the recycle bin and kept up to date automatically. The field
-        is read-only.
+        {t('Calculated from the related records that are not in the recycle bin and kept up to date automatically. The field is read-only.')}
       </p>
     </>
   );
@@ -433,8 +430,7 @@ function Placement({ draft, describe, layout, onChange }: StepProps & { layout: 
   if (!layout) {
     return (
       <p className="hint">
-        {describe.label} uses the standard record form: it shows every field, so the new one appears at the end of
-        Details.
+        {t('{object} uses the standard record form: it shows every field, so the new one appears at the end of Details.', { object: describe.label })}
       </p>
     );
   }
@@ -442,7 +438,7 @@ function Placement({ draft, describe, layout, onChange }: StepProps & { layout: 
   if (!section) {
     return (
       <p className="hint">
-        The record form has no section to put the field in. Add one in the form editor, then place the field there.
+        {t('The record form has no section to put the field in. Add one in the form editor, then place the field there.')}
       </p>
     );
   }
@@ -455,11 +451,12 @@ function Placement({ draft, describe, layout, onChange }: StepProps & { layout: 
           checked={draft.onForm}
           onChange={(e) => onChange({ onForm: e.target.checked })}
         />{' '}
-        Add to the record form
+        {t('Add to the record form')}
       </label>
       <div className="hint">
-        The field goes to the end of the first section{section.label ? `, “${section.label}”` : ''}. Move it in the form
-        editor.
+        {section.label
+          ? t('The field goes to the end of the first section, “{section}”. Move it in the form editor.', { section: section.label })
+          : t('The field goes to the end of the first section. Move it in the form editor.')}
       </div>
     </div>
   );

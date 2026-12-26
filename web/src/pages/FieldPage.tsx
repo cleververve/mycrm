@@ -18,6 +18,7 @@ import { useAsync, useFormulaCheck, useUnloadWarning } from '../hooks';
 import { accessChanges, alwaysOpenReason } from '../lib/fieldWizard';
 import { fieldAbilities, fieldChanges, fieldForm, hasChanges, type FieldForm } from '../lib/schema';
 import { formulaInput } from '../lib/formula';
+import { rich, t } from '../lib/i18n';
 import { fieldTypeLabel } from '../lib/setup';
 
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
@@ -33,23 +34,23 @@ export function FieldPage() {
   const [removing, setRemoving] = useState<string | null>(null);
 
   if (describe.error) return <ErrorBanner error={describe.error} />;
-  if (!describe.data || describe.data.name !== object) return <p className="empty">Loading…</p>;
+  if (!describe.data || describe.data.name !== object) return <p className="empty">{t('Loading…')}</p>;
   const data = describe.data;
   const field = data.fields.find((f) => f.name === name);
-  if (!field) return <p className="empty">Field not found.</p>;
+  if (!field) return <p className="empty">{t('Field not found.')}</p>;
 
   return (
     <div className="page">
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/setup/${object}`}>
-            {data.label}: fields
+            {t('{object}: fields', { object: data.label })}
           </Link>
           <h1>{field.label}</h1>
         </div>
         {fieldAbilities(field).remove && removing !== name && (
           <button type="button" onClick={() => setRemoving(name)}>
-            Delete field…
+            {t('Delete field…')}
           </button>
         )}
       </header>
@@ -68,9 +69,12 @@ export function FieldPage() {
       {field.picklist_values &&
         (CURRENCY_COPIES.has(`${object}.${name}`) ? (
           <section className="card">
-            <h2>Values</h2>
+            <h2>{t('Values')}</h2>
             <p className="hint">
-              These are the currencies of price books: change them in <Link to="/setup/pricebook/fields/currency">Price Book › Currency</Link>.
+              {rich('These are the currencies of price books: change them in <link>{path}</link>.', {
+                path: 'Price Book › Currency', // not-translated: названия объекта и поля
+                link: (text) => <Link to="/setup/pricebook/fields/currency">{text}</Link>,
+              })}
             </p>
           </section>
         ) : (
@@ -133,20 +137,20 @@ function PropertiesForm({ describe, field, onSaved }: PropertiesProps) {
 
   return (
     <section className="card">
-      <h2>Properties</h2>
+      <h2>{t('Properties')}</h2>
       <ErrorBanner error={isPropertyError(error) ? null : error} />
       <form onSubmit={save}>
         <fieldset className="fields plain-fieldset" disabled={saving}>
           <div className="field">
-            <label htmlFor="field-label">Label</label>
+            <label htmlFor="field-label">{t('Label')}</label>
             <input id="field-label" value={form.label} required onChange={(e) => patch({ label: e.target.value })} />
           </div>
           <div className="field">
-            <div className="label">API name and type</div>
+            <div className="label">{t('API name and type')}</div>
             <div>
               <code>{field.name}</code>, {fieldTypeLabel(field)}
             </div>
-            <div className="hint">Cannot be changed.</div>
+            <div className="hint">{t('Cannot be changed.')}</div>
           </div>
           <FieldProperties
             field={field}
@@ -161,11 +165,11 @@ function PropertiesForm({ describe, field, onSaved }: PropertiesProps) {
         </fieldset>
         <div className="form-actions">
           <button type="submit" className="primary" disabled={saving || !changed}>
-            {saving ? 'Saving…' : 'Save properties'}
+            {saving ? t('Saving…') : t('Save properties')}
           </button>
           {saved && (
             <span className="hint" role="status">
-              Saved.
+              {t('Saved.')}
             </span>
           )}
         </div>
@@ -203,12 +207,12 @@ function AccessForm({ describe, field }: { describe: ObjectDescribe; field: Fiel
 
   return (
     <section className="card">
-      <h2>Role access</h2>
+      <h2>{t('Role access')}</h2>
       <ErrorBanner error={error ?? access.error} />
-      {!info && !access.error && <p className="hint">Loading…</p>}
+      {!info && !access.error && <p className="hint">{t('Loading…')}</p>}
       {info?.open && (
         <p className="hint">
-          {alwaysOpenReason(describe.name, field.required) ?? 'This field is open to every role that works with the object.'}
+          {alwaysOpenReason(describe.name, field.required) ?? t('This field is open to every role that works with the object.')}
         </p>
       )}
       {info && !info.open && (
@@ -227,11 +231,11 @@ function AccessForm({ describe, field }: { describe: ObjectDescribe; field: Fiel
           {info.roles.length > 0 && (
             <div className="form-actions">
               <button type="button" className="primary" disabled={saving || !changed} onClick={save}>
-                {saving ? 'Saving…' : 'Save access'}
+                {saving ? t('Saving…') : t('Save access')}
               </button>
               {saved && (
                 <span className="hint" role="status">
-                  Saved.
+                  {t('Saved.')}
                 </span>
               )}
             </div>

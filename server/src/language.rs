@@ -121,9 +121,48 @@ impl Texts {
 
     fn translate(&self, text: &str, depth: usize) -> Option<String> {
         // Сообщение бывает внутри другого: «line 3: …».
-        let inner = |part: &str| if depth < 3 { self.translate(part, depth + 1) } else { None };
-        self.messages.translate(text, inner).or_else(|| self.shipped.messages.translate(text, inner))
+        let inner = |part: &str| {
+            let words = part.trim_start();
+            let said = if depth < 3 { self.translate(words, depth + 1) } else { None };
+            said.map(|said| format!("{}{said}", &part[..part.len() - words.len()]))
+        };
+        // Вставленными бывают и несколько причин сразу: «field "X" cannot be deleted: …; …», «… is used by price rule "A", list view "B"».
+        let lists: Vec<(&str, Vec<(&str, Option<String>)>)> = ["; ", ", "]
+            .into_iter()
+            .map(|separator| (separator, if depth > 0 { split(text, separator) } else { Vec::new() }))
+            .filter(|(_, parts)| (2..=MAX_PARTS).contains(&parts.len()))
+            .map(|(separator, parts)| (separator, parts.into_iter().map(|part| (part, inner(part))).collect()))
+            .collect();
+        let join = |(separator, parts): &(&str, Vec<(&str, Option<String>)>)| {
+            parts.iter().map(|(source, said)| said.as_deref().unwrap_or(source)).collect::<Vec<_>>().join(separator)
+        };
+        // Список, в котором знакомо всё, — раньше образца: образец одной причины принял бы остальные за имя.
+        lists
+            .iter()
+            .find(|(_, parts)| parts.iter().all(|(_, said)| said.is_some()))
+            .map(join)
+            .or_else(|| self.messages.translate(text, inner))
+            .or_else(|| self.shipped.messages.translate(text, inner))
+            .or_else(|| lists.iter().find(|(_, parts)| parts.iter().any(|(_, said)| said.is_some())).map(join))
     }
+}
+
+/// Длиннее этого — не список причин, а чьи-то данные.
+const MAX_PARTS: usize = 40;
+
+/// Делит список; разделитель в кавычках — часть имени.
+fn split<'t>(text: &'t str, separator: &str) -> Vec<&'t str> {
+    let (mut parts, mut start, mut quoted) = (Vec::new(), 0, false);
+    for (at, c) in text.char_indices() {
+        if c == '"' {
+            quoted = !quoted;
+        } else if !quoted && at >= start && text[at..].starts_with(separator) {
+            parts.push(&text[start..at]);
+            start = at + separator.len();
+        }
+    }
+    parts.push(&text[start..]);
+    parts
 }
 
 /// Сообщения с подстановками: `field "{name}" is required`. Сообщение собрано раньше, чем стал известен язык, поэтому его узнают
@@ -167,9 +206,13 @@ impl Messages {
             for (i, part) in fixed.iter().enumerate() {
                 said.push_str(part);
                 if let Some(name) = names.get(i) {
-                    let value = pattern.names.iter().position(|n| n == name).map(|at| values[at]);
-                    let value = value?;
-                    said.push_str(&inner(value).unwrap_or_else(|| value.to_string()));
+                    let at = pattern.names.iter().position(|n| n == name)?;
+                    // В кавычках — имя, которое кто-то дал, даже если такое же слово есть среди сообщений.
+                    let quoted = pattern.fixed[at].ends_with('"') && pattern.fixed[at + 1].starts_with('"');
+                    // Вид значения («a number», «text») — слово, которое вне своего места ничего не значит: `type|text`.
+                    let kind = if name.starts_with("type") { self.words.get(&format!("type|{}", values[at])).cloned() } else { None };
+                    let value = if quoted { None } else { kind.or_else(|| inner(values[at])) };
+                    said.push_str(&value.unwrap_or_else(|| values[at].to_string()));
                 }
             }
             Some(said)
@@ -190,7 +233,9 @@ impl Pattern {
         }
         // Подстановка в начале — имя, а не начало другого сообщения.
         let whole = self.fixed[0].is_empty() && self.fixed[1] != ": " && values[0].contains(": ");
-        (!whole && values.iter().all(|value| !value.is_empty())).then_some(values)
+        // `{count} records` — число записей, а не объект «Medical records».
+        let counts = self.names.iter().zip(&values).all(|(name, value)| name != "count" || value.bytes().all(|b| b.is_ascii_digit()));
+        (!whole && counts && values.iter().all(|value| !value.is_empty())).then_some(values)
     }
 }
 
@@ -232,7 +277,20 @@ pub fn names_in(text: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 tokio::task_local! {
-    static REQUEST: Arc<Texts>;
+    static REQUEST: Spoken;
+}
+
+/// Чем отвечать на запрос.
+#[derive(Clone)]
+struct Spoken {
+    texts: Arc<Texts>,
+    /// Названия — тоже на языке; иначе только сообщения: страница настройки правит сами названия и должна получить исходные.
+    names: bool,
+}
+
+/// Работает с текстами языка, если ответ на нём; `None` — названия нужны исходные.
+fn named<T>(work: impl FnOnce(&Texts) -> T) -> Option<T> {
+    REQUEST.try_with(|spoken| spoken.names.then(|| work(&spoken.texts))).ok().flatten()
 }
 
 /// Тексты уже спрошенных языков; `i64` — номер `crm.text_version`, с которым они прочитаны.
@@ -284,7 +342,7 @@ pub async fn document(conn: &mut PgConnection, cache: &Cache, wanted: Option<&st
 impl Document {
     /// Собирает данные документа на его языке.
     pub async fn read<T>(&self, work: impl Future<Output = T>) -> T {
-        REQUEST.scope(self.texts.clone(), work).await
+        REQUEST.scope(Spoken { texts: self.texts.clone(), names: true }, work).await
     }
 
     /// `data.language`, `data.texts` — слова, `data.labels` — свои надписи администратора.
@@ -317,14 +375,21 @@ impl Document {
 
 /// Помнит язык, пока обрабатывается запрос. Не вышло прочитать переводы — ответ будет на исходном: из-за них не отказывают.
 pub async fn with_language(State((db, cache)): State<(PgPool, Cache)>, request: Request, next: Next) -> Response {
-    let asked = request.headers().get("x-language").and_then(|v| v.to_str().ok()).filter(|c| *c != ENGLISH && c.len() <= 20).map(str::to_string);
-    let Some(code) = asked else { return next.run(request).await };
+    let headers = request.headers().clone();
+    let asked = |header: &str| {
+        headers.get(header).and_then(|v| v.to_str().ok()).filter(|c| *c != ENGLISH && c.len() <= 20).map(str::to_string)
+    };
+    let (names, code) = match (asked("x-language"), asked("x-message-language")) {
+        (Some(code), _) => (true, code),
+        (None, Some(code)) => (false, code),
+        (None, None) => return next.run(request).await,
+    };
     let texts = async {
         let mut conn = db.acquire().await?;
         cache.texts(&mut conn, &code).await
     };
     match texts.await {
-        Ok(Some(texts)) => REQUEST.scope(texts, next.run(request)).await,
+        Ok(Some(texts)) => REQUEST.scope(Spoken { texts, names }, next.run(request)).await,
         Ok(None) => next.run(request).await,
         Err(error) => {
             tracing::warn!(%error, "the translations could not be read");
@@ -333,14 +398,19 @@ pub async fn with_language(State((db, cache)): State<(PgPool, Cache)>, request: 
     }
 }
 
-/// Язык этого запроса; `None` — исходный.
+/// Язык названий в ответе; `None` — исходный.
 pub fn code() -> Option<String> {
-    REQUEST.try_with(|texts| texts.code.clone()).ok().filter(|code| code != ENGLISH)
+    named(|texts| texts.code.clone()).filter(|code| code != ENGLISH)
+}
+
+/// Переводятся ли сообщения этого запроса.
+pub fn translates() -> bool {
+    REQUEST.try_with(|_| ()).is_ok()
 }
 
 /// Название из настроек на языке запроса.
 pub fn setup(kind: &str, owner: &str, part: &str, source: &str) -> String {
-    REQUEST.try_with(|texts| texts.setup(kind, owner, part, source)).unwrap_or_else(|_| source.to_string())
+    named(|texts| texts.setup(kind, owner, part, source)).unwrap_or_else(|| source.to_string())
 }
 
 pub fn object(object: &str, source: &str) -> String {
@@ -372,13 +442,31 @@ pub fn entry_words() -> String {
 
 /// Сообщение сервера на языке запроса.
 pub fn message(text: &str) -> String {
-    REQUEST.try_with(|texts| texts.message(text)).unwrap_or_else(|_| text.to_string())
+    REQUEST.try_with(|spoken| spoken.texts.message(text)).unwrap_or_else(|_| text.to_string())
+}
+
+/// Список причин в ответе (`blockers`) — на языке запроса.
+pub fn reasons(list: &mut Value) {
+    for reason in list.as_array_mut().into_iter().flatten() {
+        if let Value::String(text) = reason {
+            *text = message(text);
+        }
+    }
 }
 
 /// Сообщение переводится, а вставленное в него `text` — уже такое, каким его покажут.
 pub fn around(phrase: impl FnOnce(&str) -> String, text: &str) -> String {
     const HERE: &str = "\u{FFFC}";
     message(&phrase(HERE)).replace(HERE, text)
+}
+
+/// Сообщение, конец которого (`foreign`) написала не CRM: он остаётся как есть.
+pub fn but(text: &str, foreign: Option<&str>) -> String {
+    match foreign.and_then(|own| Some((text.strip_suffix(own)?, own))) {
+        Some(("", own)) => own.to_string(),
+        Some((start, own)) => around(|end| format!("{start}{end}"), own),
+        None => message(text),
+    }
 }
 
 /// Сообщение CRM, в конце которого бывают слова администратора: «… cannot be added: …». Они остаются как есть.
@@ -391,7 +479,7 @@ pub fn composed(text: &str, authored: &[String]) -> String {
 
 /// Что CRM записала сама вперемешку со словами администратора (`authored`), через «; »: переводится только своё.
 pub fn problems(text: &str, authored: &[String]) -> String {
-    if code().is_none() {
+    if !translates() {
         return text.to_string();
     }
     let mut said = Vec::new();
@@ -411,7 +499,7 @@ pub fn problems(text: &str, authored: &[String]) -> String {
 
 /// Слово или фраза документа, пока его собирают ([`Document::read`]); подстановки остаются на месте.
 pub fn document_word(text: &str) -> String {
-    REQUEST.try_with(|texts| texts.document().get(text).map(|word| word.to_string())).ok().flatten().unwrap_or_else(|| text.to_string())
+    named(|texts| texts.document().get(text).map(|word| word.to_string())).flatten().unwrap_or_else(|| text.to_string())
 }
 
 /// Своя надпись администратора на языке запроса.
@@ -651,11 +739,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn data_and_names_are_not_taken_for_messages() {
+        let words = messages(&[
+            ("{1} uses it: {2}", "його використовує {1}: {2}"),
+            ("price rule \"{1}\"", "правило ціни «{1}»"),
+            ("list view \"{1}\"", "представлення «{1}»"),
+            ("{count} records", "записів: {count}"),
+            ("ask to view {what}", "попросіть показати {what}"),
+            ("it is now \"{value}\"", "тепер «{value}»"),
+            ("type|text", "текст"),
+            ("it needs {type_needed}", "потрібен {type_needed}"),
+        ]);
+        let texts = Texts { code: "uk".into(), own: HashMap::new(), shipped: Box::leak(Box::default()), messages: words };
+        for (source, said) in [
+            ("X uses it: price rule \"A, B\", list view \"C\"", "його використовує X: правило ціни «A, B», представлення «C»"),
+            ("ask to view 12 records", "попросіть показати записів: 12"),
+            ("ask to view Medical records", "попросіть показати Medical records"),
+            ("it is now \"phone, text\"", "тепер «phone, text»"),
+            ("it needs text", "потрібен текст"),
+            ("text", "text"),
+        ] {
+            assert_eq!(texts.message(source), said);
+        }
+    }
+
     #[tokio::test]
     async fn the_words_of_the_administrator_stay_as_they_are() {
         let texts = Texts { code: "uk".into(), own: HashMap::new(), shipped: Box::leak(Box::default()), messages: messages(&[("{what} is required", "потрібно вказати: {what}")]) };
         let authored = ["A contract; signed is required".to_string(), "A contract".to_string()];
-        let said = REQUEST.scope(Arc::new(texts), async { problems("a date is required; A contract; signed is required; a price is required", &authored) }).await;
+        let said = REQUEST.scope(Spoken { texts: Arc::new(texts), names: true }, async { problems("a date is required; A contract; signed is required; a price is required", &authored) }).await;
         assert_eq!(said, "потрібно вказати: a date; A contract; signed is required; потрібно вказати: a price");
         let words = messages(&[("{what} is required", "потрібно вказати: {what}"), ("cannot be added: {reason}", "не додати: {reason}")]);
         let texts = Texts { code: "uk".into(), own: HashMap::new(), shipped: Box::leak(Box::default()), messages: words };
@@ -663,7 +776,7 @@ mod tests {
         let refused = crate::error::ApiError::several("validation_failed", vec![rule]);
         let refused = crate::error::ApiError { message: format!("cannot be added: {}", refused.message), ..refused };
         let (own, wrapped) = REQUEST
-            .scope(Arc::new(texts), async { (composed("cannot be added: A contract is required", &["A contract is required".to_string()]), refused.said()) })
+            .scope(Spoken { texts: Arc::new(texts), names: true }, async { (composed("cannot be added: A contract is required", &["A contract is required".to_string()]), refused.said()) })
             .await;
         assert_eq!([own, wrapped], ["не додати: A contract is required", "не додати: A contract is required"]);
         assert_eq!(problems("a date is required", &authored), "a date is required");

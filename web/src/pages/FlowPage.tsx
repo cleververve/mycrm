@@ -25,6 +25,7 @@ import {
   type FlowField,
   type FlowProblems,
 } from '../lib/flows';
+import { rich, t } from '../lib/i18n';
 import { showFailure } from '../lib/formFocus';
 
 /** Подписка объекта: какие события записей, что отправить и какому флоу во Flowman (docs/flows.md). */
@@ -39,8 +40,8 @@ export function FlowPage() {
     [object, id],
   );
   if (error) return <LoadError error={error} loading={loading} onRetry={reload} />;
-  if (!data || data.key !== key) return <p className="empty">Loading…</p>;
-  if (!data.flow && id !== NEW_FLOW) return <p className="empty">Flow not found.</p>;
+  if (!data || data.key !== key) return <p className="empty">{t('Loading…')}</p>;
+  if (!data.flow && id !== NEW_FLOW) return <p className="empty">{t('Flow not found.')}</p>;
   return (
     <div className="page" key={key}>
       <FlowForm loaded={data.flow} describe={data.describe} />
@@ -112,7 +113,7 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
       setFlow(next);
       setDraft(flowDraft(next));
       setGenerated(null);
-      setStatus('Saved.');
+      setStatus(t('Saved.'));
       finished.current = 'saved';
     } catch (e) {
       const refused = refusedField(e, draft);
@@ -141,37 +142,37 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/setup/${object}`}>
-            {describe.label}: flows
+            {t('{object}: flows', { object: describe.label })}
           </Link>
           <h1 ref={title} tabIndex={-1}>
-            {flow?.label ?? 'New flow'}
+            {flow?.label ?? t('New flow')}
           </h1>
         </div>
         <button type="submit" className="primary" disabled={busy || !changed}>
-          {busy ? 'Saving…' : 'Save'}
+          {busy ? t('Saving…') : t('Save')}
         </button>
       </header>
-      {changed && <LeaveGuard question="The flow has unsaved changes. Leave without saving?" leaving={leaving} />}
+      {changed && <LeaveGuard question={t('The flow has unsaved changes. Leave without saving?')} leaving={leaving} />}
       <ErrorBanner error={error} />
       <p className="hint" role="status">
         {status}
       </p>
-      <fieldset className="plain-fieldset" disabled={busy} aria-label="Flow">
+      <fieldset className="plain-fieldset" disabled={busy} aria-label={t('Flow')}>
         <section className="card fields">
           <div className="field">
-            <label htmlFor="flow-label">Name</label>
+            <label htmlFor="flow-label">{t('Name')}</label>
             <input id="flow-label" type="text" maxLength={80} value={draft.label} {...a11y('label')} onChange={(e) => patch('label', { label: e.target.value })} />
             {problem('label')}
           </div>
           <div className="field">
             <label>
-              <input type="checkbox" checked={draft.is_active} onChange={(e) => patch('is_active', { is_active: e.target.checked })} /> Active
+              <input type="checkbox" checked={draft.is_active} onChange={(e) => patch('is_active', { is_active: e.target.checked })} /> {t('Active')}
             </label>
-            <div className="hint">An inactive flow collects no new events; those already collected are still delivered.</div>
+            <div className="hint">{t('An inactive flow collects no new events; those already collected are still delivered.')}</div>
             {problem('is_active')}
           </div>
           <div className="field">
-            <label htmlFor="flow-ignored">Ignore changes made by</label>
+            <label htmlFor="flow-ignored">{t('Ignore changes made by')}</label>
             <LookupInput
               id="flow-ignored"
               object="app_user"
@@ -181,17 +182,17 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
               describedBy={problems.ignored_user_id === undefined ? undefined : 'flow-ignored_user_id-error'}
               onChange={(id, name) => patch('ignored_user_id', { ignored_user: id === '' ? null : { id, name } })}
             />
-            <div className="hint">The user the flow itself works as, so that its changes do not start it again.</div>
+            <div className="hint">{t('The user the flow itself works as, so that its changes do not start it again.')}</div>
             {problem('ignored_user_id')}
           </div>
         </section>
 
         <section className="card">
-          <h2>When</h2>
+          <h2>{t('When')}</h2>
           <div className="record-form">
             <div className="field">
               <Checkboxes
-                label="Events"
+                label={t('Events')}
                 options={FLOW_EVENTS}
                 chosen={draft.events}
                 a11y={a11y('events')}
@@ -202,13 +203,13 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
             {draft.events.includes('changed') && (
               <div className="field">
                 <Checkboxes
-                  label="Changed fields to watch"
+                  label={t('Changed fields to watch')}
                   options={fieldOptions(watchableFields(describe), describe, draft.watched_fields)}
                   chosen={draft.watched_fields}
                   a11y={a11y('watched_fields')}
                   onChange={(watched_fields) => patch('watched_fields', { watched_fields })}
                 />
-                <div className="hint">{draft.watched_fields.length === 0 ? 'None chosen: any change starts the flow.' : 'Other changes do not start the flow.'}</div>
+                <div className="hint">{draft.watched_fields.length === 0 ? t('None chosen: any change starts the flow.') : t('Other changes do not start the flow.')}</div>
                 {problem('watched_fields')}
               </div>
             )}
@@ -216,42 +217,42 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
         </section>
 
         <section className="card">
-          <h2>What to send</h2>
+          <h2>{t('What to send')}</h2>
           <div className="field">
             <Checkboxes
-              label="Record fields to send"
+              label={t('Record fields to send')}
               options={fieldOptions(sendableFields(describe), describe, draft.sent_fields)}
               chosen={draft.sent_fields}
               max={MAX_SENT_FIELDS}
               a11y={a11y('sent_fields')}
               onChange={(sent_fields) => patch('sent_fields', { sent_fields })}
             />
-            <div className="hint">The record ID and the event are always sent. The fields are sent whoever made the change, even if that user cannot see them.</div>
+            <div className="hint">{t('The record ID and the event are always sent. The fields are sent whoever made the change, even if that user cannot see them.')}</div>
             {problem('sent_fields')}
           </div>
         </section>
 
         <section className="card">
-          <h2>Where to send</h2>
+          <h2>{t('Where to send')}</h2>
           <div className="fields">
             <div className="field">
-              <label htmlFor="flow-url">Webhook URL</label>
+              <label htmlFor="flow-url">{t('Webhook URL')}</label>
               <input
                 id="flow-url"
                 type="text"
                 inputMode="url"
                 autoComplete="off"
                 spellCheck={false}
-                placeholder="https://flows.example.com/webhook/…"
+                placeholder="https://flows.example.com/webhook/…" // not-translated: пример адреса
                 value={draft.url}
                 {...a11y('url')}
                 onChange={(e) => patch('url', { url: e.target.value })}
               />
-              <div className="hint">{flow ? `An address on ${flow.host} is saved; leave blank to keep.` : 'The address of the webhook of the flow in Flowman.'}</div>
+              <div className="hint">{flow ? t('An address on {host} is saved; leave blank to keep.', { host: flow.host }) : t('The address of the webhook of the flow in Flowman.')}</div>
               {problem('url')}
             </div>
             <div className="field">
-              <label htmlFor="flow-secret">Signing secret</label>
+              <label htmlFor="flow-secret">{t('Signing secret')}</label>
               <input
                 id="flow-secret"
                 type="password"
@@ -263,7 +264,7 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
                   patch('secret', { secret: e.target.value });
                 }}
               />
-              <div className="hint">{flow ? 'Saved; leave blank to keep.' : '16 to 200 characters; Flowman checks the signature with the same secret.'}</div>
+              <div className="hint">{flow ? t('Saved; leave blank to keep.') : t('16 to 200 characters; Flowman checks the signature with the same secret.')}</div>
               {problem('secret')}
               <div className="form-actions">
                 <button
@@ -274,26 +275,28 @@ function FlowForm({ loaded, describe }: { loaded: Flow | null; describe: ObjectD
                     patch('secret', { secret });
                   }}
                 >
-                  Generate
+                  {t('Generate')}
                 </button>
               </div>
             </div>
           </div>
           {generated !== null && (
-            <Copyable label="Generated secret" text={generated} button="Copy secret">
-              Copy it into Flowman now: it is not shown again after you save.
+            <Copyable label={t('Generated secret')} text={generated} button={t('Copy secret')}>
+              {t('Copy it into Flowman now: it is not shown again after you save.')}
             </Copyable>
           )}
         </section>
       </fieldset>
 
       <section className="card">
-        <h2>Set up the flow in Flowman</h2>
+        <h2>{t('Set up the flow in Flowman')}</h2>
         <p className="hint">
-          In Flowman, keep the signing secret as the API key of a credential named <code>{credentialName(object)}</code>, and paste this into the definition of the flow. If
-          you name the credential differently, change the name here too.
+          {rich('In Flowman, keep the signing secret as the API key of a credential named <code>{name}</code>, and paste this into the definition of the flow. If you name the credential differently, change the name here too.', {
+            name: credentialName(object),
+            code: (inside) => <code>{inside}</code>,
+          })}
         </p>
-        <Copyable label="Flow trigger" text={webhookYaml(object)} button="Copy YAML" />
+        <Copyable label={t('Flow trigger')} text={webhookYaml(object)} button={t('Copy YAML')} />
       </section>
     </form>
   );
@@ -344,7 +347,7 @@ function Checkboxes<T extends string>({ label, options, chosen, max = Infinity, 
           );
         })}
       </div>
-      {chosen.length >= max && <div className="hint">No more than {max} fields.</div>}
+      {chosen.length >= max && <div className="hint">{t('{count, plural, one {No more than # field.} other {No more than # fields.}}', { count: max })}</div>}
     </>
   );
 }
@@ -355,9 +358,9 @@ function Copyable({ label, text, button, children }: { label: string; text: stri
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
-      setResult('Copied.');
+      setResult(t('Copied.'));
     } catch {
-      setResult('Could not copy: select the text and copy it yourself.');
+      setResult(t('Could not copy: select the text and copy it yourself.'));
     }
   };
   useEffect(() => setResult(''), [text]);

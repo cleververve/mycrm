@@ -2,6 +2,7 @@ import { useRef } from 'react';
 
 import type { ConfigAction, ConfigRuleInput, ConfigSetValue, FieldMeta, NameMap, ObjectDescribe } from '../api';
 import { ACTIONS, SOURCES, newAction, newSource } from '../lib/configRules';
+import { t } from '../lib/i18n';
 import { priceOperators } from '../lib/priceRules';
 import { ConditionsEditor } from './ConditionsEditor';
 import { WITHIN, numeric } from './CountsEditor';
@@ -30,7 +31,7 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
   /** Настройки других действий: переключение туда и обратно их не теряет. */
   const kept = useRef<Partial<Record<ConfigAction['kind'], ConfigAction>>>({});
   const keptSources = useRef<Partial<Record<ConfigSetValue['kind'], ConfigSetValue>>>({});
-  const attributes = fields.filter((f) => f.name.startsWith('attr.'));
+  const attributes = fields.filter((f) => f.name.startsWith('attr.')); // not-translated: префикс имени поля
   const set = (next: ConfigAction) => onChange(next);
   const source = (value: ConfigSetValue, unfinished?: boolean) => {
     if (action.kind === 'set') onChange({ ...action, value }, unfinished);
@@ -38,7 +39,7 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
   const choices = (list: FieldMeta[], chosen: string) => (
     <>
       <option value="" disabled>
-        — Choose —
+        {t('— Choose —')}
       </option>
       {chosen !== '' && !list.some((f) => f.name === chosen) && <option value={chosen}>{chosen}</option>}
       {list.map((f) => (
@@ -55,7 +56,7 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
     <>
       <div className="fields">
         <div className="field">
-          <label htmlFor="config-action">Action</label>
+          <label htmlFor="config-action">{t('Action')}</label>
           <select
             id="config-action"
             value={action.kind}
@@ -77,7 +78,7 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
         {action.kind === 'require' && (
           <>
             <div className="field">
-              <label htmlFor="config-product">Product</label>
+              <label htmlFor="config-product">{t('Product')}</label>
               <LookupInput
                 id="config-product"
                 object="product"
@@ -91,7 +92,7 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
               />
             </div>
             <div className="field">
-              <label htmlFor="config-quantity">Quantity</label>
+              <label htmlFor="config-quantity">{t('Quantity')}</label>
               <input
                 id="config-quantity"
                 type="text"
@@ -103,37 +104,36 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
             </div>
             {scope === 'line' && (
               <div className="field">
-                <label htmlFor="config-place">Where</label>
+                <label htmlFor="config-place">{t('Where')}</label>
                 <select
                   id="config-place"
                   value={action.place}
                   onChange={(e) => set({ ...action, place: e.target.value as 'quote' | 'bundle', per: 'quote' })}
                 >
-                  <option value="quote">a line of its own</option>
-                  <option value="bundle">a component of the bundle, for each bundle</option>
+                  <option value="quote">{t('a line of its own')}</option>
+                  <option value="bundle">{t('a component of the bundle, for each bundle')}</option>
                 </select>
               </div>
             )}
             {scope === 'line' && action.place === 'quote' && (
               <div className="field">
-                <label htmlFor="config-per">For each</label>
+                <label htmlFor="config-per">{t('For each')}</label>
                 <select id="config-per" value={action.per} onChange={(e) => set({ ...action, per: e.target.value as 'quote' | 'line' | 'unit' })}>
-                  <option value="quote">quote</option>
-                  <option value="line">line that meets the conditions</option>
-                  <option value="unit">unit of such lines</option>
+                  <option value="quote">{t('quote', {}, 'for each')}</option>
+                  <option value="line">{t('line that meets the conditions')}</option>
+                  <option value="unit">{t('unit of such lines')}</option>
                 </select>
               </div>
             )}
             <div className="field">
               <label>
-                <input type="checkbox" checked={action.add} onChange={(e) => set({ ...action, add: e.target.checked })} /> Add it automatically
+                <input type="checkbox" checked={action.add} onChange={(e) => set({ ...action, add: e.target.checked })} /> {t('Add it automatically')}
               </label>
-              <div className="hint">Otherwise the editor offers a button.</div>
+              <div className="hint">{t('Otherwise the editor offers a button.')}</div>
             </div>
             <div className="field">
               <label>
-                <input type="checkbox" checked={action.must} onChange={(e) => set({ ...action, must: e.target.checked })} /> The quote
-                cannot be sent without it
+                <input type="checkbox" checked={action.must} onChange={(e) => set({ ...action, must: e.target.checked })} /> {t('The quote cannot be sent without it')}
               </label>
             </div>
           </>
@@ -141,21 +141,20 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
 
         {action.kind === 'forbid' && (
           <>
-            <Named id="config-products" label="Products" object="product" ids={action.products} names={names} onNames={onNames} onChange={(products) => set({ ...action, products })} />
-            <Named id="config-classes" label="Product classes" object="product_class" ids={action.classes} names={names} onNames={onNames} onChange={(classes) => set({ ...action, classes })} />
+            <Named id="config-products" label={t('Products')} object="product" ids={action.products} names={names} onNames={onNames} onChange={(products) => set({ ...action, products })} />
+            <Named id="config-classes" label={t('Product classes')} object="product_class" ids={action.classes} names={names} onNames={onNames} onChange={(classes) => set({ ...action, classes })} />
             <div className="field">
               <label>
-                <input type="checkbox" checked={action.remove} onChange={(e) => set({ ...action, remove: e.target.checked })} /> Remove
-                them automatically
+                <input type="checkbox" checked={action.remove} onChange={(e) => set({ ...action, remove: e.target.checked })} /> {t('Remove them automatically')}
               </label>
-              <div className="hint">Otherwise their lines get an error.</div>
+              <div className="hint">{t('Otherwise their lines get an error.')}</div>
             </div>
           </>
         )}
 
         {(action.kind === 'limit' || action.kind === 'hide') && (
           <div className="field">
-            <label htmlFor="config-attribute">Attribute</label>
+            <label htmlFor="config-attribute">{t('Attribute')}</label>
             <select
               id="config-attribute"
               value={action.attribute}
@@ -168,10 +167,10 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
         )}
         {action.kind === 'limit' && (
           <div className="field">
-            <label htmlFor="config-except">Available</label>
+            <label htmlFor="config-except">{t('Available')}</label>
             <select id="config-except" value={String(action.except)} onChange={(e) => set({ ...action, except: e.target.value === 'true' })}>
-              <option value="false">only the chosen values</option>
-              <option value="true">all except the chosen values</option>
+              <option value="false">{t('only the chosen values')}</option>
+              <option value="true">{t('all except the chosen values')}</option>
             </select>
           </div>
         )}
@@ -179,7 +178,7 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
         {action.kind === 'set' && (
           <>
             <div className="field">
-              <label htmlFor="config-field">Field to set</label>
+              <label htmlFor="config-field">{t('Field to set')}</label>
               <select
                 id="config-field"
                 value={action.field}
@@ -194,7 +193,7 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
               </select>
             </div>
             <div className="field">
-              <label htmlFor="config-source">Value from</label>
+              <label htmlFor="config-source">{t('Value from')}</label>
               <select
                 id="config-source"
                 value={action.value.kind}
@@ -213,13 +212,13 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
             </div>
             {action.value.kind === 'value' && (
               <div className="field">
-                <span className="label">Value</span>
-                <KeyInput field={target} label="Value" empty="" value={action.value.value} disabled={false} onChange={(value) => source({ kind: 'value', value })} />
+                <span className="label">{t('Value')}</span>
+                <KeyInput field={target} label={t('Value')} empty="" value={action.value.value} disabled={false} onChange={(value) => source({ kind: 'value', value })} />
               </div>
             )}
             {action.value.kind === 'path' && (
               <div className="field">
-                <label htmlFor="config-path">Taken from</label>
+                <label htmlFor="config-path">{t('Taken from')}</label>
                 <select id="config-path" value={action.value.path} onChange={(e) => source({ kind: 'path', path: e.target.value })}>
                   {choices(fields, action.value.path)}
                 </select>
@@ -231,10 +230,9 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
             {action.field !== 'quantity' && (
               <div className="field">
                 <label>
-                  <input type="checkbox" checked={action.suggest} onChange={(e) => set({ ...action, suggest: e.target.checked })} /> Only
-                  suggest it
+                  <input type="checkbox" checked={action.suggest} onChange={(e) => set({ ...action, suggest: e.target.checked })} /> {t('Only suggest it')}
                 </label>
-                <div className="hint">Set once, when the attribute is empty; then it can be changed.</div>
+                <div className="hint">{t('Set once, when the attribute is empty; then it can be changed.')}</div>
               </div>
             )}
           </>
@@ -242,22 +240,22 @@ export function ConfigActionEditor({ scope, action, line, fields, names, invalid
 
         {action.kind === 'message' && (
           <div className="field">
-            <label htmlFor="config-level">Kind</label>
+            <label htmlFor="config-level">{t('Kind')}</label>
             <select id="config-level" value={action.level} onChange={(e) => set({ kind: 'message', level: e.target.value as 'info' | 'warning' | 'error' })}>
-              <option value="info">Information</option>
-              <option value="warning">Warning</option>
-              <option value="error">Error: the quote cannot be sent</option>
+              <option value="info">{t('Information')}</option>
+              <option value="warning">{t('Warning')}</option>
+              <option value="error">{t('Error: the quote cannot be sent')}</option>
             </select>
           </div>
         )}
       </div>
 
       {action.kind === 'forbid' && scope === 'line' && action.products.length + action.classes.length === 0 && (
-        <p className="hint">Nothing is chosen: the line that meets the conditions is itself forbidden.</p>
+        <p className="hint">{t('Nothing is chosen: the line that meets the conditions is itself forbidden.')}</p>
       )}
       {action.kind === 'limit' && action.attribute !== '' && (
         <fieldset className="choices">
-          <legend>Values</legend>
+          <legend>{t('Values')}</legend>
           {[...new Set([...(fields.find((f) => f.name === action.attribute)?.picklist_values ?? []).map((v) => v.value), ...action.values])].map((value) => (
             <label key={value}>
               <input
@@ -294,9 +292,9 @@ function SumFields({ value, fields, onChange }: { value: Sum; fields: FieldMeta[
   return (
     <>
       <div className="field">
-        <label htmlFor="config-sum">Sum of</label>
+        <label htmlFor="config-sum">{t('Sum of')}</label>
         <select id="config-sum" value={value.field ?? ''} onChange={(e) => onChange({ ...value, field: e.target.value || null })}>
-          <option value="">lines (their number)</option>
+          <option value="">{t('lines (their number)')}</option>
           {value.field && !numeric(fields).some((f) => f.name === value.field) && <option value={value.field}>{value.field}</option>}
           {numeric(fields).map((f) => (
             <option key={f.name} value={f.name}>
@@ -306,7 +304,7 @@ function SumFields({ value, fields, onChange }: { value: Sum; fields: FieldMeta[
         </select>
       </div>
       <div className="field">
-        <label htmlFor="config-within">Over</label>
+        <label htmlFor="config-within">{t('Over', {}, 'sum over')}</label>
         <select id="config-within" value={value.within} onChange={(e) => onChange({ ...value, within: e.target.value as Sum['within'] })}>
           {WITHIN.map((w) => (
             <option key={w.value} value={w.value}>
@@ -337,8 +335,8 @@ function SumCondition({ value, fields, names, onNames, onChange }: SumProps) {
       onNames={onNames}
       operators={priceOperators}
       onChange={(condition, draft) => onChange({ ...value, condition: condition ?? { conditions: [] } }, draft !== null)}
-      emptyHint="No conditions: every line counts."
-      unfinishedHint="Only the lines that meet these conditions count. A condition with a field needs a value."
+      emptyHint={t('No conditions: every line counts.')}
+      unfinishedHint={t('Only the lines that meet these conditions count. A condition with a field needs a value.')}
     />
   );
 }
@@ -359,11 +357,11 @@ function Named({ id, label, object, ids, names, onNames, onChange }: NamedProps)
     <div className="field">
       <label htmlFor={id}>{label}</label>
       {ids.length > 0 && (
-        <ul className="named" aria-label={`Chosen: ${label}`}>
+        <ul className="named" aria-label={t('Chosen: {label}', { label })}>
           {ids.map((chosen) => (
             <li key={chosen} className="lookup-chip">
               <span>{names[chosen]?.name ?? chosen}</span>
-              <button type="button" aria-label={`Remove ${names[chosen]?.name ?? chosen}`} onClick={() => onChange(ids.filter((i) => i !== chosen))}>
+              <button type="button" aria-label={t('Remove {name}', { name: names[chosen]?.name ?? chosen })} onClick={() => onChange(ids.filter((i) => i !== chosen))}>
                 ×
               </button>
             </li>

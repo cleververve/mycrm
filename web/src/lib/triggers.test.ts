@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  errorLine,
   eventsFor,
   isChanged,
   newTrigger,
@@ -56,11 +55,6 @@ describe('triggers', () => {
       expect(() => parseValues(text)).toThrow('must be a JSON object');
     }
     expect([null, 'x', 5, ['a']].map(shownValue)).toEqual(['—', 'x', '5', '["a"]']);
-  });
-
-  it('finds the line of an error', () => {
-    expect(errorLine('line 12: Unexpected token')).toBe(12);
-    expect(errorLine('the name is taken on line 3: x')).toBe(null);
   });
 
   it('suggests what fits the place', () => {

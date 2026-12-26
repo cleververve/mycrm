@@ -7,12 +7,13 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync } from '../hooks';
 import { APP_PAGES, APPS_PATH } from '../lib/apps';
 import { homeSetupPath } from '../lib/home';
+import { t } from '../lib/i18n';
 import { moved } from '../lib/priceRules';
 
 /** Кому видно приложение. */
 function seenBy({ audience, roles }: AppSetup): string {
-  if (audience !== 'roles') return audience === 'everyone' ? 'Everyone' : 'Administrators';
-  return roles.map((r) => r.name).join(', ') || 'Administrators: its roles are deleted';
+  if (audience !== 'roles') return audience === 'everyone' ? t('Everyone') : t('Administrators');
+  return roles.map((r) => r.name).join(', ') || t('Administrators: its roles are deleted');
 }
 
 /** Приложения в порядке переключателя (маршрут `/apps`). */
@@ -29,7 +30,7 @@ export function Apps() {
     setFailed(null);
     try {
       setData(await api.orderApps(moved(apps, index, delta).map((a) => a.id)));
-      setStatus(`${app.label} is now number ${index + delta + 1} of ${apps.length}`);
+      setStatus(t('{name} is now number {position} of {total}', { name: app.label, position: index + delta + 1, total: apps.length }));
       reloadMenu();
     } catch (e) {
       setFailed(e instanceof Error ? e : new Error(String(e)));
@@ -44,36 +45,36 @@ export function Apps() {
   return (
     <div className="page price-rules">
       <header className="page-header">
-        <h1>Apps</h1>
+        <h1>{t('Apps')}</h1>
         <div className="actions">
           <Link className="button" to={homeSetupPath(null)}>
-            Common home page
+            {t('Common home page')}
           </Link>
           <Link className="button primary" to={`${APPS_PATH}/new`}>
-            New app
+            {t('New app')}
           </Link>
         </div>
       </header>
       <ErrorBanner error={failed ?? error} />
       <p className="hint">
-        An app is a menu for one kind of work: its tabs, their order and its home page. People switch apps at the top of the menu; who has not
-        chosen one starts with the first app they can see. An app does not change what a person may open: a tab without rights is not shown, and
-        everything else is under “All items”.
+        {t(
+          'An app is a menu for one kind of work: its tabs, their order and its home page. People switch apps at the top of the menu; who has not chosen one starts with the first app they can see. An app does not change what a person may open: a tab without rights is not shown, and everything else is under “All items”.',
+        )}
       </p>
       <p className="visually-hidden" role="status">
         {status}
       </p>
-      {apps && apps.length === 0 && <p className="empty">No apps yet: everyone has the full menu.</p>}
+      {apps && apps.length === 0 && <p className="empty">{t('No apps yet: everyone has the full menu.')}</p>}
       {apps && apps.length > 0 && (
         <section className="card">
           <table className="plain">
             <thead>
               <tr>
-                <th>Order</th>
-                <th>Name</th>
-                <th>Seen by</th>
-                <th>Tabs</th>
-                <th>Home page</th>
+                <th>{t('Order')}</th>
+                <th>{t('Name')}</th>
+                <th>{t('Seen by')}</th>
+                <th>{t('Tabs')}</th>
+                <th>{t('Home page')}</th>
               </tr>
             </thead>
             <tbody>
@@ -82,7 +83,7 @@ export function Apps() {
                   <td className="rule-order">
                     <button
                       type="button"
-                      aria-label={`Move ${app.label} up`}
+                      aria-label={t('Move {name} up', { name: app.label })}
                       // Не `disabled`: у выключенной кнопки пропал бы фокус.
                       aria-disabled={busy || index === 0}
                       onClick={() => index > 0 && void move(app, index, -1)}
@@ -91,7 +92,7 @@ export function Apps() {
                     </button>
                     <button
                       type="button"
-                      aria-label={`Move ${app.label} down`}
+                      aria-label={t('Move {name} down', { name: app.label })}
                       aria-disabled={busy || index === apps.length - 1}
                       onClick={() => index < apps.length - 1 && void move(app, index, 1)}
                     >
@@ -105,11 +106,11 @@ export function Apps() {
                   <td>{labels(app).join(', ')}</td>
                   <td>
                     {app.tabs.some((tab) => tab.type === 'page' && tab.name === 'home') ? (
-                      <Link to={homeSetupPath(app.id)} aria-label={`Home page of ${app.label}`}>
-                        {app.has_home ? 'Own' : 'Common'}
+                      <Link to={homeSetupPath(app.id)} aria-label={t('Home page of {name}', { name: app.label })}>
+                        {app.has_home ? t('Own', {}, 'home page') : t('Common', {}, 'home page')}
                       </Link>
                     ) : (
-                      'No tab'
+                      t('No tab')
                     )}
                   </td>
                 </tr>

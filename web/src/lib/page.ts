@@ -32,8 +32,8 @@ import type {
   TimelineBlock,
 } from '../api';
 import { conditionsKey, filterRecordIds } from './filters';
-import { HISTORY_TITLE, newHistoryBlock, storedHistory, tracksHistory } from './history';
-import { msg } from './i18n';
+import { newHistoryBlock, storedHistory, tracksHistory } from './history';
+import { msg, t } from './i18n';
 import { standardTitle } from './languages';
 import { defaultLayout, shownSection, type ShownSection } from './layouts';
 import { listKey, standardLists, storedList } from './relatedLists';
@@ -50,24 +50,24 @@ export interface TemplateInfo {
 
 /** Шаблоны раскладки в порядке выбора. */
 export const TEMPLATES: TemplateInfo[] = [
-  { value: 'one_column', label: 'One column', regions: ['main'] },
-  { value: 'main_side', label: 'Main and side', regions: ['main', 'side'] },
+  { value: 'one_column', label: t('One column'), regions: ['main'] },
+  { value: 'main_side', label: t('Main and side'), regions: ['main', 'side'] },
   {
     value: 'header_main_side',
-    label: 'Header, main and side',
+    label: t('Header, main and side'),
     regions: ['header', 'main', 'side'],
   },
   {
     value: 'header_two_columns',
-    label: 'Header and two equal columns',
+    label: t('Header and two equal columns'),
     regions: ['header', 'main', 'side'],
   },
 ];
 
 export const REGION_LABELS: Record<PageRegion, string> = {
-  header: 'Header',
-  main: 'Main',
-  side: 'Side',
+  header: t('Header'),
+  main: t('Main'),
+  side: t('Side'),
 };
 
 /** Порядок областей при обходе и на узком экране. */
@@ -657,9 +657,9 @@ export function pageContainers(page: RecordPageLayout): { container: Container; 
     { container: { region }, label: REGION_LABELS[region] },
     ...regionBlocks(page, region).flatMap((block, set) =>
       block.type === 'tabs'
-        ? block.tabs.map((tab, t) => ({
-            container: { region, set, tab: t },
-            label: `${REGION_LABELS[region]} › ${tab.label.trim() || `Tab ${t + 1}`}`,
+        ? block.tabs.map((tab, at) => ({
+            container: { region, set, tab: at },
+            label: `${REGION_LABELS[region]} › ${tab.label.trim() || t('Tab {number}', { number: at + 1 })}`,
           }))
         : [],
     ),
@@ -669,8 +669,8 @@ export function pageContainers(page: RecordPageLayout): { container: Container; 
 /** Подпись новой вкладки, которой в наборе ещё нет. */
 function newTabLabel(set: TabsBlock): string {
   const taken = new Set(set.tabs.map((t) => t.label.trim().toLowerCase()));
-  let label = 'New Tab';
-  for (let n = 2; taken.has(label.toLowerCase()); n += 1) label = `New Tab ${n}`;
+  let label = 'New Tab'; // not-translated: сохраняется в базу
+  for (let n = 2; taken.has(label.toLowerCase()); n += 1) label = `New Tab ${n}`; // not-translated: сохраняется в базу
   return label;
 }
 
@@ -699,7 +699,7 @@ function newTab(page: RecordPageLayout, label: string): PageTab {
 
 /** Новый набор с одной пустой вкладкой: блоки в неё добавляет администратор. */
 export function newTabSet(page: RecordPageLayout): TabsBlock {
-  return { type: 'tabs', default: null, tabs: [newTab(page, 'New Tab')] };
+  return { type: 'tabs', default: null, tabs: [newTab(page, 'New Tab')] }; // not-translated: сохраняется в базу
 }
 
 /** Добавляет в набор пустую вкладку в конец. */
@@ -846,58 +846,99 @@ export interface PageWords {
 
 export const FORM_WORDS: PageWords = { page: 'form', lists: true };
 
+/** «В этом шаблоне нет такой области» — целой фразой на каждую область. */
+const NO_REGION: Record<PageRegion, (layout: string) => string> = {
+  header: (layout) => t('The “{layout}” layout has no Header region', { layout }),
+  main: (layout) => t('The “{layout}” layout has no Main region', { layout }),
+  side: (layout) => t('The “{layout}” layout has no Side region', { layout }),
+};
+
 /**
  * Что мешает сохранить страницу: сообщение либо `null`. Проверки те же, что
  * делает сервер, кроме условий видимости — их разбирает сервер.
  */
 export function pageProblem(page: RecordPageLayout, words: PageWords = FORM_WORDS): string | null {
+  const home = words.page === 'page';
   const regions = templateRegions(page.template);
   for (const region of Object.keys(page.regions) as PageRegion[]) {
     if (!regions.includes(region) && regionBlocks(page, region).length > 0) {
-      return `The “${templateLabel(page.template)}” layout has no ${REGION_LABELS[region]} region`;
+      return NO_REGION[region](templateLabel(page.template));
     }
   }
   const top = REGION_ORDER.flatMap((region) => regionBlocks(page, region));
-  if (top.length === 0) 
-    return `The ${words.page} needs at least one block: a section${words.lists ? ', a related list' : ''} or a tab set`;
+  if (top.length === 0) {
+    if (home) return t('The page needs at least one block: a section or a tab set');
+    return words.lists
+      ? t('The form needs at least one block: a section, a related list or a tab set')
+      : t('The form needs at least one block: a section or a tab set');
+  }
 
   const sets = pageTabSets(page);
-  if (sets.length > MAX_TAB_SETS) return `A ${words.page} has at most ${MAX_TAB_SETS} tab sets`;
+  if (sets.length > MAX_TAB_SETS) {
+    return t(
+      home
+        ? 'A page has at most {count, plural, one {# tab set} other {# tab sets}}'
+        : 'A form has at most {count, plural, one {# tab set} other {# tab sets}}',
+      { count: MAX_TAB_SETS },
+    );
+  }
   const ids = new Set<string>();
   let tabNumber = 0;
   for (const [s, set] of sets.entries()) {
-    if (set.tabs.length === 0) return `Tab set ${s + 1} needs at least one tab`;
-    if (set.tabs.length > MAX_TABS) return `Tab set ${s + 1} has more than ${MAX_TABS} tabs`;
+    if (set.tabs.length === 0) return t('Tab set {number} needs at least one tab', { number: s + 1 });
+    if (set.tabs.length > MAX_TABS) {
+      return t('Tab set {number} has more than {count, plural, one {# tab} other {# tabs}}', { number: s + 1, count: MAX_TABS });
+    }
     for (const tab of set.tabs) {
       tabNumber += 1;
       const label = tab.label.trim();
-      if (label === '') return `Tab ${tabNumber} needs a name`;
-      if (labelLength(label) > MAX_LABEL) return `Tab “${label}”: the name must have at most ${MAX_LABEL} characters`;
-      if (!TAB_ID.test(tab.id)) return `Tab “${label}”: the id “${tab.id}” is not valid`;
-      if (ids.has(tab.id)) return `Two tabs have the id “${tab.id}”`;
+      if (label === '') return t('Tab {number} needs a name', { number: tabNumber });
+      if (labelLength(label) > MAX_LABEL) {
+        return t('Tab “{name}”: the name must have at most {count, plural, one {# character} other {# characters}}', {
+          name: label,
+          count: MAX_LABEL,
+        });
+      }
+      if (!TAB_ID.test(tab.id)) return t('Tab “{name}”: the id “{id}” is not valid', { name: label, id: tab.id });
+      if (ids.has(tab.id)) return t('Two tabs have the id “{id}”', { id: tab.id });
       ids.add(tab.id);
       if ((tab.blocks as PageBlock[]).some((b) => b.type === 'tabs'))
-        return `Tab “${label}”: tabs cannot be put inside a tab`;
-      if (tab.blocks.length === 0)
-        return `Tab “${label}” is empty: add a section${words.lists ? ' or a related list' : ''} to it, or remove it`;
+        return t('Tab “{name}”: tabs cannot be put inside a tab', { name: label });
+      if (tab.blocks.length === 0) {
+        return words.lists
+          ? t('Tab “{name}” is empty: add a section or a related list to it, or remove it', { name: label })
+          : t('Tab “{name}” is empty: add a section to it, or remove it', { name: label });
+      }
     }
     if (set.default !== null && !set.tabs.some((t) => t.id === set.default)) {
-      return `Tab set ${s + 1}: the default tab “${set.default}” is not in it`;
+      return t('Tab set {number}: the default tab “{id}” is not in it', { number: s + 1, id: set.default });
     }
   }
 
   const sections = pageSections(page);
-  if (sections.length > MAX_SECTIONS) return `A ${words.page} has at most ${MAX_SECTIONS} sections`;
+  if (sections.length > MAX_SECTIONS) {
+    return t(
+      home
+        ? 'A page has at most {count, plural, one {# section} other {# sections}}'
+        : 'A form has at most {count, plural, one {# section} other {# sections}}',
+      { count: MAX_SECTIONS },
+    );
+  }
   const fields = new Set<string>();
   for (const [index, section] of sections.entries()) {
     const label = section.label.trim();
-    if (label === '') return `Section ${index + 1} needs a name`;
-    if (labelLength(label) > MAX_LABEL) return `Section “${label}”: the name must have at most ${MAX_LABEL} characters`;
+    if (label === '') return t('Section {number} needs a name', { number: index + 1 });
+    if (labelLength(label) > MAX_LABEL) {
+      return t('Section “{name}”: the name must have at most {count, plural, one {# character} other {# characters}}', {
+        name: label,
+        count: MAX_LABEL,
+      });
+    }
     if (!(section.columns >= 1 && section.columns <= MAX_COLUMNS)) {
-      return `Section “${label}”: the number of columns must be from 1 to ${MAX_COLUMNS}`;
+      return t('Section “{name}”: the number of columns must be from 1 to {max}', { name: label, max: MAX_COLUMNS });
     }
     for (const item of section.fields) {
-      if (fields.has(item.field)) return `Field “${item.field}” is on the form twice`;
+      if (fields.has(item.field)) return t('Field “{name}” is on the form twice', { name: item.field });
       fields.add(item.field);
     }
   }
@@ -905,32 +946,41 @@ export function pageProblem(page: RecordPageLayout, words: PageWords = FORM_WORD
   const lists = pageLists(page);
   const history = pageHistory(page);
   // History — тоже связанный список: считается в предел.
-  if (lists.length + history.length > MAX_LISTS) return `A form has at most ${MAX_LISTS} related lists`;
+  if (lists.length + history.length > MAX_LISTS) {
+    return t('A form has at most {count, plural, one {# related list} other {# related lists}}', { count: MAX_LISTS });
+  }
   const placed = new Set<string>();
   for (const item of lists) {
     const key = listKey(item);
-    if (placed.has(key)) return `Related list “${key}” is on the form twice`;
+    if (placed.has(key)) return t('Related list “{name}” is on the form twice', { name: key });
     placed.add(key);
     if (labelLength(item.label ?? '') > MAX_LABEL) {
-      return `Related list “${key}”: the title must have at most ${MAX_LABEL} characters`;
+      return t('Related list “{name}”: the title must have at most {count, plural, one {# character} other {# characters}}', {
+        name: key,
+        count: MAX_LABEL,
+      });
     }
     if (!(Number.isInteger(item.rows) && item.rows >= 1 && item.rows <= MAX_ROWS)) {
-      return `Related list “${key}”: the number of rows must be from 1 to ${MAX_ROWS}`;
+      return t('Related list “{name}”: the number of rows must be from 1 to {max}', { name: key, max: MAX_ROWS });
     }
   }
-  if (history.length > 1) return `The ${HISTORY_TITLE} list is on the form twice`;
+  if (history.length > 1) return t('The History list is on the form twice');
   for (const item of history) {
     if (labelLength(item.label ?? '') > MAX_LABEL) {
-      return `The ${HISTORY_TITLE} list: the title must have at most ${MAX_LABEL} characters`;
+      return t('The History list: the title must have at most {count, plural, one {# character} other {# characters}}', {
+        count: MAX_LABEL,
+      });
     }
     if (!(Number.isInteger(item.rows) && item.rows >= 1 && item.rows <= MAX_ROWS)) {
-      return `The ${HISTORY_TITLE} list: the number of rows must be from 1 to ${MAX_ROWS}`;
+      return t('The History list: the number of rows must be from 1 to {max}', { max: MAX_ROWS });
     }
   }
   const timelines = pageTimelines(page);
-  if (timelines.length > 1) return 'The activity timeline is on the form twice';
+  if (timelines.length > 1) return t('The activity timeline is on the form twice');
   if (timelines.some((t) => labelLength(t.label ?? '') > MAX_LABEL)) {
-    return `The activity timeline: the title must have at most ${MAX_LABEL} characters`;
+    return t('The activity timeline: the title must have at most {count, plural, one {# character} other {# characters}}', {
+      count: MAX_LABEL,
+    });
   }
   return null;
 }

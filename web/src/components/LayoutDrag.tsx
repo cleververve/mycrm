@@ -16,16 +16,19 @@ import {
 } from '@dnd-kit/core';
 
 import type { PageRegion } from '../api';
+import { t } from '../lib/i18n';
 import { insertionIndex, type BlockTarget, type Box } from '../lib/layoutDrag';
 
 /** Что тащат. */
 export type DragItem =
   | { kind: 'field'; name: string; label: string; placed: boolean }
-  | { kind: 'block'; key: number; label: string; tabs: boolean }
+  | { kind: 'block'; key: number; label: string; hint: string; tabs: boolean }
   | {
       kind: 'tab';
       key: number;
       label: string;
+      /** Подсказка ручки целой фразой: вид элемента нельзя подставить словом. */
+      hint: string;
       region: PageRegion;
       set: number;
       index: number;
@@ -53,7 +56,7 @@ export function DragHandle({ item }: { item: DragItem }) {
     data: item,
   });
   return (
-    <span ref={setNodeRef} className="drag-handle" aria-hidden="true" title={`Drag ${item.label}`} {...listeners}>
+    <span ref={setNodeRef} className="drag-handle" aria-hidden="true" title={item.kind === 'field' ? t('Drag {name}', { name: item.label }) : item.hint} {...listeners}>
       ⠿
     </span>
   );
@@ -240,7 +243,7 @@ export function LayoutDrag({ onDrop, children: content }: LayoutDragProps) {
       onDragCancel={finish}
     >
       <div className={`layout-drag${item ? ' is-dragging' : ''}${palette ? ' palette-target' : ''}`}>
-        {item && <style>{`[data-drag-id="${dragId(item)}"] { opacity: 0.45; }`}</style>}
+        {item && <style>{`[data-drag-id="${dragId(item)}"] { opacity: 0.45; }`}</style>}{/* not-translated: CSS */}
         {content}
       </div>
       {line && <div className="drop-line" style={line} aria-hidden="true" />}

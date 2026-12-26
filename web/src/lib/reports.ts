@@ -283,7 +283,7 @@ export function shareOf(value: string | null, target: string | null): number | n
 
 // --- Отрезки времени -----------------------------------------------------------
 
-const localDate = (day: string) => {
+export const localDate = (day: string) => {
   const [y = 1970, m = 1, d = 1] = day.split('-').map(Number);
   const date = new Date(y, m - 1, d);
   // Конструктор считает годы 0–99 двадцатым веком.

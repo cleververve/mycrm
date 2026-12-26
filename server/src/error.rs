@@ -25,6 +25,10 @@ pub struct ApiError {
     /// Текст написал администратор (отказ триггера `fail()`, правило проверки), а не сервер:
     /// при сокрытии поля он остаётся как есть. В ответ API не попадает.
     pub authored: bool,
+    /// Конец текста, который CRM не писала, — слова движка JavaScript или триггера: они не переводятся. В ответ API не попадает.
+    pub foreign: Option<String>,
+    /// Строка кода, на которой споткнулся разбор (`invalid_script`); в ответе — `line`.
+    pub line: Option<usize>,
 }
 
 /// Одна из нескольких ошибок: сообщение и поле, к которому оно относится.
@@ -51,14 +55,14 @@ impl FieldError {
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code: Cow::Borrowed(code), message: message.into(), field: None, errors: Vec::new(), index: None, authored: false }
+        Self { status, code: Cow::Borrowed(code), message: message.into(), field: None, errors: Vec::new(), index: None, authored: false, foreign: None, line: None }
     }
 
     /// Несколько ошибок разом: `message` — все сообщения через `; `, `field` — поле первой.
     pub fn several(code: &'static str, errors: Vec<FieldError>) -> Self {
         let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
         let field = errors.first().and_then(|e| e.field.clone());
-        Self { status: StatusCode::BAD_REQUEST, code: Cow::Borrowed(code), message, field, errors, index: None, authored: false }
+        Self { status: StatusCode::BAD_REQUEST, code: Cow::Borrowed(code), message, field, errors, index: None, authored: false, foreign: None, line: None }
     }
 
     /// Та же ошибка без полей: они относятся не к той форме, что её покажет.
@@ -124,6 +128,9 @@ impl ApiError {
             let errors = self.errors.iter().map(|e| json!({ "message": e.said(), "field": e.field }));
             body["errors"] = errors.collect();
         }
+        if let Some(line) = self.line {
+            body["line"] = line.into();
+        }
         body
     }
 
@@ -137,7 +144,12 @@ impl ApiError {
                 return if start.is_empty() { said } else { crate::language::around(|end| format!("{start}{end}"), &said) };
             }
         }
-        if self.authored { self.message.clone() } else { crate::language::message(&self.message) }
+        if self.authored { self.message.clone() } else { crate::language::but(&self.message, self.foreign.as_deref()) }
+    }
+
+    /// Чужие слова в конце сообщения — чтобы и обёрнутое оно их не перевело.
+    pub fn foreign_text(&self) -> Option<String> {
+        if self.authored || self.errors.iter().any(|e| e.authored) { Some(self.message.clone()) } else { self.foreign.clone() }
     }
 }
 

@@ -17,6 +17,7 @@ import type {
 import { detectDelimiter, escapeFormula, parseCsv, toCsv } from './csv';
 import { availableListFields } from './fields';
 import { conditionsKey, filterOperators, filterRecordIds, type OperatorsOf } from './filters';
+import { t } from './i18n';
 import { relatedFields, relatedObjects } from './relatedFields';
 
 export const LINE_OBJECT = 'quote_line';
@@ -27,24 +28,24 @@ export const MAX_KEYS = 4;
 export const MAX_TRIED = 20;
 export const NEW_PRICE_RULE = 'new';
 
-export const EFFECTS: { value: PriceEffect; label: string; unit: string }[] = [
-  { value: 'discount_percent', label: 'Discount, %', unit: '% off' },
-  { value: 'discount_amount', label: 'Discount per unit', unit: 'off per unit' },
-  { value: 'markup_percent', label: 'Markup, %', unit: '% on top' },
-  { value: 'markup_amount', label: 'Markup per unit', unit: 'on top per unit' },
-  { value: 'price', label: 'Set the price', unit: 'per unit' },
+export const EFFECTS: { value: PriceEffect; label: string; unit: string; of: (value: string) => string }[] = [
+  { value: 'discount_percent', label: t('Discount, %'), unit: t('% off'), of: (value) => t('{value}% off', { value }) },
+  { value: 'discount_amount', label: t('Discount per unit'), unit: t('off per unit'), of: (value) => t('{value} off per unit', { value }) },
+  { value: 'markup_percent', label: t('Markup, %'), unit: t('% on top'), of: (value) => t('{value}% on top', { value }) },
+  { value: 'markup_amount', label: t('Markup per unit'), unit: t('on top per unit'), of: (value) => t('{value} on top per unit', { value }) },
+  { value: 'price', label: t('Set the price'), unit: t('per unit'), of: (value) => t('{value} per unit', { value }) },
 ];
 
-export const MEASURES: { value: PriceTable['measure']; label: string }[] = [
-  { value: 'quantity', label: 'Quantity' },
-  { value: 'amount', label: 'Amount at list price' },
-  { value: 'months', label: 'Term in months' },
+export const MEASURES: { value: PriceTable['measure']; label: string; from: string }[] = [
+  { value: 'quantity', label: t('Quantity'), from: t('Quantity from') },
+  { value: 'amount', label: t('Amount at list price'), from: t('Amount at list price from') },
+  { value: 'months', label: t('Term in months'), from: t('Term in months from') },
 ];
 
 export const SCOPES: { value: PriceTable['scope']; label: string }[] = [
-  { value: 'line', label: 'of the line' },
-  { value: 'product', label: 'of the product in the whole quote' },
-  { value: 'matching', label: 'of all lines that meet the conditions' },
+  { value: 'line', label: t('of the line') },
+  { value: 'product', label: t('of the product in the whole quote') },
+  { value: 'matching', label: t('of all lines that meet the conditions') },
 ];
 
 /** Цена, которую ставит сам расчёт: читать её правило не может. */
@@ -217,17 +218,21 @@ export function countRecordIds(counts: readonly CountCondition[], fields: FieldM
 
 /** Что делает правило, одной фразой: «10% off», «table: % off». */
 export function describePrice(rule: Pick<PriceRule, 'effect' | 'value' | 'row_count'>): string {
-  const unit = EFFECTS.find((e) => e.value === rule.effect)?.unit ?? rule.effect;
+  const effect = EFFECTS.find((e) => e.value === rule.effect);
+  const unit = effect?.unit ?? rule.effect;
   const { value } = rule;
   if (value === null) return unit;
-  if (value.kind === 'number') return `${value.value}${unit.startsWith('%') ? '' : ' '}${unit}`;
-  if (value.kind === 'formula') return `Formula: ${unit}`;
-  return `Table of ${rule.row_count} ${rule.row_count === 1 ? 'row' : 'rows'}: ${unit}`;
+  if (value.kind === 'number') return effect ? effect.of(String(value.value)) : `${value.value} ${unit}`;
+  if (value.kind === 'formula') return t('Formula: {unit}', { unit });
+  return t('Table of {count, plural, one {# row} other {# rows}}: {unit}', { count: rule.row_count, unit });
 }
 
 /** Когда правило действует: «from 2027-01-01 to 2027-03-31»; без сроков — пусто. */
 export function describeDates(rule: Pick<PriceRule, 'valid_from' | 'valid_to'>): string {
-  return [rule.valid_from && `from ${rule.valid_from}`, rule.valid_to && `to ${rule.valid_to}`].filter(Boolean).join(' ');
+  const { valid_from: from, valid_to: to } = rule;
+  if (from && to) return t('from {from} to {to}', { from, to });
+  if (from) return t('from {from}', { from });
+  return to ? t('to {to}', { to }) : '';
 }
 
 /** Список, в котором элемент `index` сдвинут на `delta`. */
@@ -289,11 +294,11 @@ export function rowsFromCsv(
   const from = extras.includes('from') ? find('from') : -1;
   const value = extras.includes('value') ? find('value') : -1;
   const missing = [...keys.filter((_, i) => columns[i] === -1), ...(extras.includes('value') && value === -1 ? ['value'] : [])];
-  if (missing.length > 0) throw new Error(`The file has no column ${missing.map((name) => `"${name}"`).join(', ')}.`);
+  if (missing.length > 0) throw new Error(t('The file has no column {columns}.', { columns: missing.map((name) => `"${name}"`).join(', ') }));
   const known = new Set([...columns, from, value]);
   const extra = header.filter((cell, i) => !known.has(i) && cell.trim() !== '');
   // Лишняя колонка — скорее всего ключ, которого у правила нет: без него строки значили бы другое.
-  if (extra.length > 0) throw new Error(`The table has no column ${extra.map((name) => `"${name.trim()}"`).join(', ')}.`);
+  if (extra.length > 0) throw new Error(t('The table has no column {columns}.', { columns: extra.map((name) => `"${name.trim()}"`).join(', ') }));
   const number = (cell: string) => (delimiter === ',' ? cell : cell.replace(/^(\d+),(\d+)$/, '$1.$2'));
   const read = (record: string[], index: number) => (index === -1 ? '' : (record[index] ?? '').trim().replace(/^'(?=[=+\-@])/, ''));
   return records

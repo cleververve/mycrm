@@ -499,6 +499,11 @@ code {
   color: var(--surface);
 }
 
+/* Тип и категория стадии видны целиком: в переводе они длиннее. */
+.picklist-values td > select {
+  min-width: max-content;
+}
+
 table.plain button.link,
 .setup-grid button.link,
 .plan-head button.link,

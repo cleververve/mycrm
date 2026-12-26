@@ -17,6 +17,15 @@ export const STAGE_TYPES: { value: StageType; label: string }[] = [
 /** Категории, которые бывают у открытой сделки. */
 export const OPEN_CATEGORIES = ['Pipeline', 'Best Case', 'Commit', 'Omitted'];
 
+/** Подписи категорий; в сделке хранится сама категория. */
+export const CATEGORY_LABELS: Record<string, string> = {
+  Pipeline: t('Pipeline', {}, 'forecast category'),
+  'Best Case': t('Best Case', {}, 'forecast category'),
+  Commit: t('Commit', {}, 'forecast category'),
+  Omitted: t('Omitted', {}, 'forecast category'),
+  Closed: t('Closed', {}, 'forecast category'),
+};
+
 /** Цвета категорий: шаги одного тона от верного к возможному (styles.css). */
 export const CATEGORY_COLORS: Record<string, string> = {
   Closed: 'var(--forecast-1)',

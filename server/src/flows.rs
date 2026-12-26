@@ -119,10 +119,10 @@ impl FlowBody {
             }
         }
 
-        for (given, name) in [(&mut self.url, "url"), (&mut self.secret, "secret")] {
+        for (given, name, required) in [(&mut self.url, "url", "the url is required"), (&mut self.secret, "secret", "the secret is required")] {
             given.take_if(|value| value.0.trim().is_empty());
             if is_new && given.is_none() {
-                return Err(invalid(format!("the {name} is required"), name));
+                return Err(invalid(required, name));
             }
         }
         if let Some(secret) = &self.secret
@@ -351,7 +351,14 @@ pub async fn deliveries(
     .bind(offset)
     .fetch_one(&mut *tx)
     .await?;
-    Ok(([(CONTENT_TYPE, "application/json")], page))
+    if !crate::language::translates() {
+        return Ok(([(CONTENT_TYPE, "application/json")], page));
+    }
+    let mut page: Value = serde_json::from_str(&page).expect("the database made this JSON");
+    for row in page["rows"].as_array_mut().into_iter().flatten() {
+        crate::language::put(row, "error", crate::language::message);
+    }
+    Ok(([(CONTENT_TYPE, "application/json")], page.to_string()))
 }
 
 /// Что меняет Retry: очередь, паузы и трое суток — заново, счёт попыток — дальше.

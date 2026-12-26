@@ -169,24 +169,24 @@ async fn check_level(
         let message = "add a condition or a field to watch: otherwise the approval would survive any change of the record";
         return Err(invalid(message, "levels"));
     }
-    let missing = |what: &str| Err(invalid(format!("choose the {what} who approves"), "levels"));
+    let missing = |message: &str| Err(invalid(message, "levels"));
     match &level.approver {
         Approver::User { id } => {
             let sql = "SELECT EXISTS (SELECT 1 FROM crm.app_user WHERE id = $1 AND NOT is_deleted AND id <> crm.system_user_id())";
             if !sqlx::query_scalar::<_, bool>(sql).bind(id).fetch_one(&mut *conn).await? {
-                return missing("user");
+                return missing("choose the user who approves");
             }
         }
         Approver::Role { id } => {
             let sql = "SELECT EXISTS (SELECT 1 FROM crm.role WHERE id = $1 AND NOT is_deleted)";
             if !sqlx::query_scalar::<_, bool>(sql).bind(id).fetch_one(&mut *conn).await? {
-                return missing("role");
+                return missing("choose the role who approves");
             }
         }
         Approver::Group { id } => {
             let sql = "SELECT EXISTS (SELECT 1 FROM crm.user_group WHERE id = $1 AND NOT is_deleted)";
             if !sqlx::query_scalar::<_, bool>(sql).bind(id).fetch_one(&mut *conn).await? {
-                return missing("group");
+                return missing("choose the group who approves");
             }
         }
         Approver::Manager => {}

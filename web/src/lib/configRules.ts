@@ -14,6 +14,7 @@ import type {
 } from '../api';
 import { availableListFields } from './fields';
 import { conditionsKey, filterRecordIds } from './filters';
+import { t } from './i18n';
 import { countRecordIds, countsKey, isBlankRow, plainNumber, priceFields, withKeys } from './priceRules';
 import { relatedFields } from './relatedFields';
 
@@ -23,21 +24,21 @@ type Kind = ConfigAction['kind'];
 
 /** Действия; о квоте целиком — только те, у которых есть `quote`. */
 export const ACTIONS: { value: Kind; label: string; quote: boolean }[] = [
-  { value: 'require', label: 'Require a product', quote: true },
-  { value: 'forbid', label: 'Forbid products', quote: true },
-  { value: 'set', label: 'Set a value', quote: false },
-  { value: 'limit', label: 'Limit the values of an attribute', quote: false },
-  { value: 'hide', label: 'Hide an attribute', quote: false },
-  { value: 'allow', label: 'Allow only listed combinations', quote: false },
-  { value: 'message', label: 'Show a message', quote: true },
+  { value: 'require', label: t('Require a product'), quote: true },
+  { value: 'forbid', label: t('Forbid products'), quote: true },
+  { value: 'set', label: t('Set a value'), quote: false },
+  { value: 'limit', label: t('Limit the values of an attribute'), quote: false },
+  { value: 'hide', label: t('Hide an attribute'), quote: false },
+  { value: 'allow', label: t('Allow only listed combinations'), quote: false },
+  { value: 'message', label: t('Show a message'), quote: true },
 ];
 
 export const SOURCES: { value: ConfigSetValue['kind']; label: string }[] = [
-  { value: 'value', label: 'One value' },
-  { value: 'path', label: 'Another field' },
-  { value: 'formula', label: 'A formula' },
-  { value: 'table', label: 'A table' },
-  { value: 'sum', label: 'A sum over lines' },
+  { value: 'value', label: t('One value') },
+  { value: 'path', label: t('Another field') },
+  { value: 'formula', label: t('A formula') },
+  { value: 'table', label: t('A table') },
+  { value: 'sum', label: t('A sum over lines') },
 ];
 
 export function newAction(kind: Kind): ConfigAction {
@@ -213,32 +214,79 @@ export const toTableRows = (rows: readonly ConfigRow[]): PriceRow[] => rows.map(
 export const toConfigRows = (rows: readonly PriceRow[], valued: boolean): ConfigRow[] =>
   rows.filter((row) => !isBlankRow(row)).map((row) => ({ keys: row.keys, value: valued ? row.value : null }));
 
+type RequiredPlace = 'quote' | 'line' | 'unit' | 'bundle';
+
+/** Фраза о нужном продукте — целиком на каждое сочетание глагола и места. */
+const REQUIRED: Record<'add' | 'must' | 'suggest', Record<RequiredPlace, (product: string) => string>> = {
+  add: {
+    quote: (product) => t('Adds {product}', { product }),
+    line: (product) => t('Adds {product} for each line', { product }),
+    unit: (product) => t('Adds {product} for each unit', { product }),
+    bundle: (product) => t('Adds {product} to the bundle', { product }),
+  },
+  must: {
+    quote: (product) => t('Requires {product}', { product }),
+    line: (product) => t('Requires {product} for each line', { product }),
+    unit: (product) => t('Requires {product} for each unit', { product }),
+    bundle: (product) => t('Requires {product} to the bundle', { product }),
+  },
+  suggest: {
+    quote: (product) => t('Suggests {product}', { product }),
+    line: (product) => t('Suggests {product} for each line', { product }),
+    unit: (product) => t('Suggests {product} for each unit', { product }),
+    bundle: (product) => t('Suggests {product} to the bundle', { product }),
+  },
+};
+
 /** Что делает правило, одной фразой: «Adds 2 × Dock for each unit». */
 export function describeAction(rule: Pick<ConfigRule, 'action' | 'names' | 'row_count'>): string {
   const { action, names } = rule;
-  const table = `table of ${rule.row_count} ${rule.row_count === 1 ? 'row' : 'rows'}`;
   switch (action.kind) {
     case 'require': {
       const product = `${action.quantity} × ${names[action.product_id] ?? action.product_id}`;
-      const each = action.place === 'bundle' ? ' to the bundle' : action.per === 'quote' ? '' : ` for each ${action.per}`;
-      return `${action.add ? 'Adds' : action.must ? 'Requires' : 'Suggests'} ${product}${each}`;
+      const verb = action.add ? 'add' : action.must ? 'must' : 'suggest';
+      return REQUIRED[verb][action.place === 'bundle' ? 'bundle' : action.per](product);
     }
     case 'forbid': {
       const named = [...action.products, ...action.classes].map((id) => names[id] ?? id);
-      const shown = named.length > 3 ? `${named.slice(0, 3).join(', ')} and ${named.length - 3} more` : named.join(', ');
-      return `${action.remove ? 'Removes' : 'Forbids'} ${shown || 'the line'}`;
+      const shown =
+        named.length > 3
+          ? t('{names} and {count, plural, one {# more} other {# more}}', { names: named.slice(0, 3).join(', '), count: named.length - 3 })
+          : named.join(', ');
+      if (!shown) return action.remove ? t('Removes the line') : t('Forbids the line');
+      return action.remove ? t('Removes {products}', { products: shown }) : t('Forbids {products}', { products: shown });
     }
-    case 'limit':
-      return `${action.attribute}: ${action.except ? 'all except' : 'only'} ${action.values.join(', ')}`;
+    case 'limit': {
+      const params = { attribute: action.attribute, values: action.values.join(', ') };
+      return action.except ? t('{attribute}: all except {values}', params) : t('{attribute}: only {values}', params);
+    }
     case 'hide':
-      return `Hides ${action.attribute}`;
+      return t('Hides {attribute}', { attribute: action.attribute });
     case 'allow':
-      return `Allowed combinations: ${table}`;
+      return t('Allowed combinations: table of {count, plural, one {# row} other {# rows}}', { count: rule.row_count });
     case 'set': {
-      const from = action.value.kind === 'value' ? action.value.value : action.value.kind === 'path' ? action.value.path : action.value.kind === 'table' ? table : action.value.kind;
-      return `${action.suggest ? 'Suggests' : 'Sets'} ${action.field}: ${from}`;
+      const { value, field, suggest } = action;
+      switch (value.kind) {
+        case 'value':
+        case 'path': {
+          const params = { field, from: value.kind === 'value' ? value.value : value.path };
+          return suggest ? t('Suggests {field}: {from}', params) : t('Sets {field}: {from}', params);
+        }
+        case 'table': {
+          const params = { field, count: rule.row_count };
+          return suggest
+            ? t('Suggests {field}: table of {count, plural, one {# row} other {# rows}}', params)
+            : t('Sets {field}: table of {count, plural, one {# row} other {# rows}}', params);
+        }
+        case 'formula':
+          return suggest ? t('Suggests {field}: formula', { field }) : t('Sets {field}: formula', { field });
+        case 'sum':
+          return suggest ? t('Suggests {field}: sum', { field }) : t('Sets {field}: sum', { field });
+      }
+      // Все виды значения разобраны выше.
+      return value satisfies never;
     }
     case 'message':
-      return { info: 'Shows a message', warning: 'Shows a warning', error: 'Shows an error' }[action.level];
+      return { info: t('Shows a message'), warning: t('Shows a warning'), error: t('Shows an error') }[action.level];
   }
 }

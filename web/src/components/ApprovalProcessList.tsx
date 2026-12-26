@@ -5,6 +5,7 @@ import { api, type ApprovalProcess, type ObjectDescribe } from '../api';
 import { useAsync } from '../hooks';
 import { NEW_PROCESS, describeApprover } from '../lib/approvals';
 import { formatDateTime } from '../lib/fields';
+import { t } from '../lib/i18n';
 import { moved } from '../lib/priceRules';
 import { ErrorBanner } from './ErrorBanner';
 
@@ -22,7 +23,7 @@ export function ApprovalProcessList({ describe }: { describe: ObjectDescribe }) 
     setFailed(null);
     try {
       setData(await api.orderApprovalProcesses(object, moved(list, index, delta).map((p) => p.id)));
-      setStatus(`${list[index]?.label} is now number ${index + delta + 1}`);
+      setStatus(t('{name} is now number {number}', { name: list[index]?.label ?? '', number: index + delta + 1 }));
     } catch (e) {
       setFailed(e instanceof Error ? e : new Error(String(e)));
       reload();
@@ -33,23 +34,23 @@ export function ApprovalProcessList({ describe }: { describe: ObjectDescribe }) 
 
   return (
     <section className="card approval-processes">
-      <h2>Approval processes</h2>
+      <h2>{t('Approval processes')}</h2>
       <ErrorBanner error={failed ?? error} />
       <p className="visually-hidden" role="status">
         {status}
       </p>
       <p className="hint">
-        Who has to approve a record, and when. A record uses the first active process whose conditions it meets.
+        {t('Who has to approve a record, and when. A record uses the first active process whose conditions it meets.')}
       </p>
       {processes && processes.length > 0 && (
         <table className="plain">
           <thead>
             <tr>
-              <th>Order</th>
-              <th>Name</th>
-              <th>Active</th>
-              <th>Levels</th>
-              <th>Last changed</th>
+              <th>{t('Order')}</th>
+              <th>{t('Name')}</th>
+              <th>{t('Active')}</th>
+              <th>{t('Levels')}</th>
+              <th>{t('Last changed')}</th>
             </tr>
           </thead>
           <tbody>
@@ -58,7 +59,7 @@ export function ApprovalProcessList({ describe }: { describe: ObjectDescribe }) 
                 <td className="rule-order">
                   <button
                     type="button"
-                    aria-label={`Move ${process.label} up`}
+                    aria-label={t('Move {name} up', { name: process.label })}
                     // Не `disabled`: у выключенной кнопки пропал бы фокус.
                     aria-disabled={busy || index === 0}
                     onClick={() => index > 0 && void move(processes, index, -1)}
@@ -67,7 +68,7 @@ export function ApprovalProcessList({ describe }: { describe: ObjectDescribe }) 
                   </button>
                   <button
                     type="button"
-                    aria-label={`Move ${process.label} down`}
+                    aria-label={t('Move {name} down', { name: process.label })}
                     aria-disabled={busy || index === processes.length - 1}
                     onClick={() => index < processes.length - 1 && void move(processes, index, 1)}
                   >
@@ -77,7 +78,7 @@ export function ApprovalProcessList({ describe }: { describe: ObjectDescribe }) 
                 <td>
                   <Link to={`/setup/${object}/approvals/${process.id}`}>{process.label}</Link>
                 </td>
-                <td>{process.active ? 'Yes' : 'No'}</td>
+                <td>{process.active ? t('Yes') : t('No')}</td>
                 <td>
                   <ol className="procedure-steps">
                     {process.levels.map((level) => (
@@ -98,7 +99,7 @@ export function ApprovalProcessList({ describe }: { describe: ObjectDescribe }) 
       )}
       <div className="form-actions">
         <Link className="button" to={`/setup/${object}/approvals/${NEW_PROCESS}`}>
-          New approval process
+          {t('New approval process')}
         </Link>
       </div>
     </section>

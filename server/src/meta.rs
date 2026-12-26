@@ -612,10 +612,11 @@ pub async fn object_usage(
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
-    let usage: Value = sqlx::query_scalar("SELECT crm.object_usage($1::regclass)")
+    let mut usage: Value = sqlx::query_scalar("SELECT crm.object_usage($1::regclass)")
         .bind(obj.table())
         .fetch_one(&mut *tx)
         .await?;
+    language::reasons(&mut usage["blockers"]);
     tx.commit().await?;
     Ok(Json(usage))
 }
@@ -928,6 +929,7 @@ pub async fn field_usage(
     if let Some(blockers) = usage["blockers"].as_array_mut() {
         blockers.extend(reports::users_of(&mut tx, &obj.table(), name).await?.into_iter().map(Value::String));
     }
+    language::reasons(&mut usage["blockers"]);
     tx.commit().await?;
     Ok(Json(usage))
 }

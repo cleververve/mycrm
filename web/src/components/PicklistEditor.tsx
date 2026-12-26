@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react';
 
 import { api, type FieldMeta, type ObjectDescribe, type PicklistValueInput, type StageOutcome } from '../api';
-import { OPEN_CATEGORIES, STAGE_TYPES, stageInput, stageOfType, unusableProbability } from '../lib/forecast';
+import { CATEGORY_LABELS, OPEN_CATEGORIES, STAGE_TYPES, stageInput, stageOfType, unusableProbability } from '../lib/forecast';
 import { useUnloadWarning } from '../hooks';
+import { t } from '../lib/i18n';
 import { ErrorBanner } from './ErrorBanner';
 
 interface PicklistEditorProps {
@@ -58,7 +59,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
     event.preventDefault();
     const wrong = rows.find((r) => r.value.trim() !== '' && r.stage && unusableProbability(r.stage));
     if (wrong) {
-      setError(new Error(`The probability of “${wrong.label || wrong.value}” must be a whole number from 0 to 100.`));
+      setError(new Error(t('The probability of “{value}” must be a whole number from 0 to 100.', { value: wrong.label || wrong.value })));
       return;
     }
     setSaving(true);
@@ -79,37 +80,35 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
 
   return (
     <section className="card">
-      <h2>Values</h2>
+      <h2>{t('Values')}</h2>
       <p className="hint">
         {object === 'pricebook' && field.name === 'currency'
-          ? 'These are the currencies of the whole CRM: of price books, contracted prices and product costs. A currency that records use can be made inactive, but not removed.'
-          : 'The list only drives what the form offers: records keep whatever value they already have, and removing a value here does not change them.'}
+          ? t('These are the currencies of the whole CRM: of price books, contracted prices and product costs. A currency that records use can be made inactive, but not removed.')
+          : t('The list only drives what the form offers: records keep whatever value they already have, and removing a value here does not change them.')}
       </p>
       {accepting && (
         <p className="hint">
-          A primary quote that gets a status marked Accepted creates and changes the subscriptions of its account, and its
-          lines are closed for good.
+          {t('A primary quote that gets a status marked Accepted creates and changes the subscriptions of its account, and its lines are closed for good.')}
         </p>
       )}
       {staged && (
         <p className="hint">
-          A deal takes the probability and the forecast category of its stage when it enters the stage; deals that are
-          already there keep theirs. Changing the type of a stage closes or opens the deals in it.
+          {t('A deal takes the probability and the forecast category of its stage when it enters the stage; deals that are already there keep theirs. Changing the type of a stage closes or opens the deals in it.')}
         </p>
       )}
       <ErrorBanner error={error} />
       <form onSubmit={save}>
-        <table className="plain">
+        <table className="plain picklist-values">
           <thead>
             <tr>
-              <th>Value</th>
-              <th>Label</th>
-              <th>Active</th>
-              <th>Default</th>
-              {accepting && <th>Accepted</th>}
-              {staged && <th>Type</th>}
-              {staged && <th>Probability, %</th>}
-              {staged && <th>Forecast category</th>}
+              <th>{t('Value')}</th>
+              <th>{t('Label')}</th>
+              <th>{t('Active')}</th>
+              <th>{t('Default')}</th>
+              {accepting && <th>{t('Accepted')}</th>}
+              {staged && <th>{t('Type')}</th>}
+              {staged && <th>{t('Probability, %')}</th>}
+              {staged && <th>{t('Forecast category')}</th>}
               <th></th>
             </tr>
           </thead>
@@ -118,14 +117,14 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
               <tr key={row.key}>
                 <td>
                   <input
-                    aria-label="Value"
+                    aria-label={t('Value')}
                     value={row.value}
                     onChange={(e) => patch(row.key, { value: e.target.value })}
                   />
                 </td>
                 <td>
                   <input
-                    aria-label="Label"
+                    aria-label={t('Label')}
                     value={row.label}
                     placeholder={row.value}
                     onChange={(e) => patch(row.key, { label: e.target.value })}
@@ -134,7 +133,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                 <td>
                   <input
                     type="checkbox"
-                    aria-label="Active"
+                    aria-label={t('Active')}
                     checked={row.active}
                     onChange={(e) => patch(row.key, { active: e.target.checked })}
                   />
@@ -142,7 +141,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                 <td>
                   <input
                     type="checkbox"
-                    aria-label="Default"
+                    aria-label={t('Default')}
                     checked={row.default}
                     onChange={(e) =>
                       // У обычного пиклиста значение по умолчанию одно.
@@ -162,7 +161,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                   <td>
                     <input
                       type="checkbox"
-                      aria-label="Accepted"
+                      aria-label={t('Accepted')}
                       checked={row.accepted ?? false}
                       onChange={(e) => patch(row.key, { accepted: e.target.checked })}
                     />
@@ -170,12 +169,12 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                 )}
                 {row.stage && <StageCells stage={row.stage} onChange={(stage) => patch(row.key, { stage })} />}
                 <td className="row-actions">
-                  <button type="button" aria-label="Move up" disabled={index === 0} onClick={() => move(index, -1)}>
+                  <button type="button" aria-label={t('Move up')} disabled={index === 0} onClick={() => move(index, -1)}>
                     ↑
                   </button>
                   <button
                     type="button"
-                    aria-label="Move down"
+                    aria-label={t('Move down')}
                     disabled={index === rows.length - 1}
                     onClick={() => move(index, 1)}
                   >
@@ -183,7 +182,7 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
                   </button>
                   <button
                     type="button"
-                    aria-label="Remove"
+                    aria-label={t('Remove')}
                     onClick={() => setRows((current) => current.filter((r) => r.key !== row.key))}
                   >
                     ×
@@ -201,14 +200,14 @@ export function PicklistEditor({ object, field, onSaved }: PicklistEditorProps) 
               setNextKey((k) => k + 1);
             }}
           >
-            Add value
+            {t('Add value')}
           </button>
           <button type="submit" className="primary" disabled={saving}>
-            Save values
+            {t('Save values')}
           </button>
           {saved && rows === stored && (
             <span className="hint" role="status">
-              Saved.
+              {t('Saved.')}
             </span>
           )}
         </div>
@@ -224,13 +223,13 @@ function StageCells({ stage, onChange }: { stage: StageOutcome; onChange: (stage
     <>
       <td>
         <select
-          aria-label="Type"
+          aria-label={t('Type')}
           value={stage.type}
-          onChange={(e) => onChange(stageOfType(STAGE_TYPES.find((t) => t.value === e.target.value)!.value))}
+          onChange={(e) => onChange(stageOfType(STAGE_TYPES.find((type) => type.value === e.target.value)!.value))}
         >
-          {STAGE_TYPES.map((t) => (
-            <option key={t.value} value={t.value}>
-              {t.label}
+          {STAGE_TYPES.map((type) => (
+            <option key={type.value} value={type.value}>
+              {type.label}
             </option>
           ))}
         </select>
@@ -238,7 +237,7 @@ function StageCells({ stage, onChange }: { stage: StageOutcome; onChange: (stage
       <td>
         <input
           type="number"
-          aria-label="Probability"
+          aria-label={t('Probability')}
           min={0}
           max={100}
           step={1}
@@ -248,10 +247,10 @@ function StageCells({ stage, onChange }: { stage: StageOutcome; onChange: (stage
         />
       </td>
       <td>
-        <select aria-label="Forecast category" disabled={!open} value={stage.category} onChange={(e) => onChange({ ...stage, category: e.target.value })}>
+        <select aria-label={t('Forecast category')} disabled={!open} value={stage.category} onChange={(e) => onChange({ ...stage, category: e.target.value })}>
           {(open ? OPEN_CATEGORIES : [stage.category]).map((category) => (
             <option key={category} value={category}>
-              {category}
+              {CATEGORY_LABELS[category] ?? category}
             </option>
           ))}
         </select>

@@ -152,13 +152,17 @@ pub fn duplicate_id(first: usize, second: usize) -> ApiError {
 }
 
 fn rolled_back(deleting: bool) -> ApiError {
-    let done = if deleting { "deleted" } else { "saved" };
-    ApiError::bad_request(ROLLED_BACK, format!("not {done} because other records in the batch failed"))
+    let message = if deleting { "not deleted because other records in the batch failed" } else { "not saved because other records in the batch failed" };
+    ApiError::bad_request(ROLLED_BACK, message)
 }
 
 fn batch_failed(deleting: bool) -> ApiError {
-    let (done, again) = if deleting { ("deleted", "delete") } else { ("saved", "save") };
-    ApiError::bad_request("batch_failed", format!("not {done}: the batch failed three times; {again} this record again"))
+    let message = if deleting {
+        "not deleted: the batch failed three times; delete this record again"
+    } else {
+        "not saved: the batch failed three times; save this record again"
+    };
+    ApiError::bad_request("batch_failed", message)
 }
 
 /// Переносит записи в корзину одной пачкой; этапы, ответ и `Err` — как у [`save`]. Дочерние записи
@@ -1342,15 +1346,25 @@ async fn check_seen(conn: &mut PgConnection, obj: &ObjectMeta, seen: &Value, bod
             if same_value(sent, now) {
                 return None;
             }
-            let value = match now {
-                Value::Null => " and is now empty".to_string(),
-                Value::Bool(on) => format!(" and is now {}", if *on { "on" } else { "off" }),
-                Value::Number(n) => format!(" and is now {}", n.as_f64().map_or_else(|| n.to_string(), |n| n.to_string())),
-                Value::String(text) if field.references.is_none() && field.field_type != "datetime" && !text.contains('\n') && text.chars().count() <= 80 => format!(" and is now \"{text}\""),
-                _ => String::new(),
+            let label = &field.label;
+            // Фразы — целиком: по ним узнают перевод.
+            let shown = match now {
+                Value::Number(n) => Some(n.as_f64().map_or_else(|| n.to_string(), |n| n.to_string())),
+                Value::String(text) if field.references.is_none() && field.field_type != "datetime" && !text.contains('\n') && text.chars().count() <= 80 => Some(text.clone()),
+                _ => None,
+            };
+            let message = match (now, shown) {
+                (Value::Null, _) => format!("{label} has changed since you opened it and is now empty: save again to replace it, or cancel"),
+                (Value::Bool(true), _) => format!("{label} has changed since you opened it and is now on: save again to replace it, or cancel"),
+                (Value::Bool(false), _) => format!("{label} has changed since you opened it and is now off: save again to replace it, or cancel"),
+                (Value::String(_), Some(value)) => {
+                    format!("{label} has changed since you opened it and is now \"{value}\": save again to replace it, or cancel")
+                }
+                (_, Some(value)) => format!("{label} has changed since you opened it and is now {value}: save again to replace it, or cancel"),
+                _ => format!("{label} has changed since you opened it: save again to replace it, or cancel"),
             };
             Some(FieldError {
-                message: format!("{} has changed since you opened it{value}: save again to replace it, or cancel", field.label),
+                message,
                 field: Some(field.name.clone()),
                 authored: false,
                 rule: None,
@@ -1827,13 +1841,13 @@ async fn duplicate_key(
         .fetch_optional(conn)
         .await?;
     let (value, deleted) = found.unwrap_or_default();
-    let mut message = format!("another record already has this {}", field.label);
-    if let Some(value) = value {
-        message.push_str(&format!(": \"{value}\""));
-    }
-    if deleted == Some(true) {
-        message.push_str(" (it is in the Recycle Bin)");
-    }
+    let label = &field.label;
+    let message = match (value, deleted == Some(true)) {
+        (Some(value), false) => format!("another record already has this {label}: \"{value}\""),
+        (Some(value), true) => format!("another record already has this {label}: \"{value}\" (it is in the Recycle Bin)"),
+        (None, false) => format!("another record already has this {label}"),
+        (None, true) => format!("another record already has this {label} (it is in the Recycle Bin)"),
+    };
     Ok(ApiError::conflict("duplicate_value", message).with_field(&field.name))
 }
 

@@ -10,6 +10,7 @@ import type {
 } from '../api';
 import { isAdminObject } from './access';
 import { suggestFieldName } from './fields';
+import { t } from './i18n';
 import { fieldChanges, type FieldForm } from './schema';
 
 // Мастер нового поля (docs/field-wizard.md): черновик, проверки шагов и тело запроса. Без React и без сети.
@@ -18,43 +19,43 @@ import { fieldChanges, type FieldForm } from './schema';
 export type NewFieldType = FieldType | 'rollup' | 'formula';
 
 export const NEW_FIELD_TYPES: { value: NewFieldType; label: string; hint: string }[] = [
-  { value: 'text', label: 'Text', hint: 'One line, up to 255 characters.' },
-  { value: 'textarea', label: 'Text area', hint: 'Several lines of text, with or without a limit.' },
-  { value: 'integer', label: 'Integer', hint: 'A whole number.' },
-  { value: 'decimal', label: 'Decimal', hint: 'A number with decimal places: money, percent, quantity.' },
-  { value: 'checkbox', label: 'Checkbox', hint: 'Yes or no.' },
-  { value: 'date', label: 'Date', hint: 'A day in the calendar.' },
-  { value: 'datetime', label: 'Date and time', hint: 'A moment, shown in the time zone of the user.' },
-  { value: 'picklist', label: 'Picklist', hint: 'One value from a list you define.' },
-  { value: 'multipicklist', label: 'Multi-select picklist', hint: 'Several values from a list you define.' },
-  { value: 'lookup', label: 'Lookup', hint: 'A link to a record of another object, or of the same one.' },
+  { value: 'text', label: t('Text'), hint: t('One line, up to 255 characters.') },
+  { value: 'textarea', label: t('Text area'), hint: t('Several lines of text, with or without a limit.') },
+  { value: 'integer', label: t('Integer'), hint: t('A whole number.') },
+  { value: 'decimal', label: t('Decimal'), hint: t('A number with decimal places: money, percent, quantity.') },
+  { value: 'checkbox', label: t('Checkbox'), hint: t('Yes or no.') },
+  { value: 'date', label: t('Date'), hint: t('A day in the calendar.') },
+  { value: 'datetime', label: t('Date and time'), hint: t('A moment, shown in the time zone of the user.') },
+  { value: 'picklist', label: t('Picklist'), hint: t('One value from a list you define.') },
+  { value: 'multipicklist', label: t('Multi-select picklist'), hint: t('Several values from a list you define.') },
+  { value: 'lookup', label: t('Lookup'), hint: t('A link to a record of another object, or of the same one.') },
   {
     value: 'masterdetail',
-    label: 'Master-detail relationship',
-    hint: 'A required link to a master record: details follow its access and are deleted with it.',
+    label: t('Master-detail relationship'),
+    hint: t('A required link to a master record: details follow its access and are deleted with it.'),
   },
   {
     value: 'rollup',
-    label: 'Roll-up summary',
-    hint: 'Read-only: count, sum, minimum or maximum over records that refer to this one.',
+    label: t('Roll-up summary'),
+    hint: t('Read-only: count, sum, minimum or maximum over records that refer to this one.'),
   },
   {
     value: 'formula',
-    label: 'Formula',
-    hint: 'Read-only: calculated from other fields of the record and of the records it refers to.',
+    label: t('Formula'),
+    hint: t('Read-only: calculated from other fields of the record and of the records it refers to.'),
   },
 ];
 
 /** Типы значения формулы. */
 export const FORMULA_RESULTS: { value: FormulaResult; label: string }[] = [
-  { value: 'text', label: 'Text' },
-  { value: 'decimal', label: 'Number' },
-  { value: 'checkbox', label: 'Checkbox' },
-  { value: 'date', label: 'Date' },
-  { value: 'datetime', label: 'Date and time' },
+  { value: 'text', label: t('Text') },
+  { value: 'decimal', label: t('Number') },
+  { value: 'checkbox', label: t('Checkbox') },
+  { value: 'date', label: t('Date') },
+  { value: 'datetime', label: t('Date and time') },
 ];
 
-export const STEPS = ['Type', 'Details', 'Role access', 'Record form'] as const;
+export const STEPS = [t('Type'), t('Details'), t('Role access'), t('Record form')] as const;
 
 export interface FieldDraft {
   type: NewFieldType | null;
@@ -181,21 +182,21 @@ export const valueLines = (text: string): string[] =>
 /** Что не так на шаге «Details»; `null` — всё в порядке. */
 export function detailsProblem(draft: FieldDraft, describe: Pick<ObjectDescribe, 'label' | 'fields'>): string | null {
   const name = apiName(draft);
-  if (draft.form.label.trim() === '') return 'Enter a label.';
+  if (draft.form.label.trim() === '') return t('Enter a label.');
   if (!/^[a-z][a-z0-9_]*$/.test(name)) {
-    return 'The API name starts with a lowercase letter and has only lowercase letters, digits and underscores.';
+    return t('The API name starts with a lowercase letter and has only lowercase letters, digits and underscores.');
   }
-  if (describe.fields.some((f) => f.name === name)) return `${describe.label} already has a field with the API name ${name}.`;
-  if (isLink(draft.type) && draft.references === '') return 'Choose the object the field refers to.';
+  if (describe.fields.some((f) => f.name === name)) return t('{object} already has a field with the API name {name}.', { object: describe.label, name });
+  if (isLink(draft.type) && draft.references === '') return t('Choose the object the field refers to.');
   if (draft.type === 'rollup') {
-    if (draft.rollupSource === '') return 'Choose the object to summarize.';
-    if (draft.rollupFunction !== 'count' && draft.rollupField === '') return 'Choose the field to summarize.';
+    if (draft.rollupSource === '') return t('Choose the object to summarize.');
+    if (draft.rollupFunction !== 'count' && draft.rollupField === '') return t('Choose the field to summarize.');
   }
   if (isPicklist(draft.type)) {
     const values = valueLines(draft.values);
-    if (values.length === 0) return 'Enter at least one value.';
+    if (values.length === 0) return t('Enter at least one value.');
     const twice = values.find((v, i) => values.indexOf(v) !== i);
-    if (twice !== undefined) return `The value “${twice}” is listed twice.`;
+    if (twice !== undefined) return t('The value “{value}” is listed twice.', { value: twice });
   }
   return fieldChanges(draftMeta(draft), draft.form).problem;
 }
@@ -208,8 +209,8 @@ export function reachableStep(draft: FieldDraft, describe: Pick<ObjectDescribe, 
 
 /** Почему права ролей на поле не настраиваются: оно открыто всегда. `null` — настраиваются. */
 export function alwaysOpenReason(object: string, required: boolean): string | null {
-  if (isAdminObject(object)) return 'Every user can read all fields of this object, and only administrators change them.';
-  return required ? 'A required field is open to every role that works with the object.' : null;
+  if (isAdminObject(object)) return t('Every user can read all fields of this object, and only administrators change them.');
+  return required ? t('A required field is open to every role that works with the object.') : null;
 }
 
 export const draftOpenReason = (draft: FieldDraft, object: string): string | null =>

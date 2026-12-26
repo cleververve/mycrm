@@ -4,12 +4,13 @@ import { useBlocker } from 'react-router-dom';
 import { api, ApiError, type BillingSettings } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync, useUnloadWarning } from '../hooks';
+import { t } from '../lib/i18n';
 
 /** Номера счетов, срок оплаты и часовой пояс (`docs/billing.md`). */
 export function BillingSettingsPage() {
   const loaded = useAsync((signal) => api.billingSettings(signal), []);
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data) return <p className="empty">Loading…</p>;
+  if (!loaded.data) return <p className="empty">{t('Loading…')}</p>;
   return <SettingsForm loaded={loaded.data} />;
 }
 
@@ -36,7 +37,7 @@ function SettingsForm({ loaded }: { loaded: BillingSettings }) {
       const next = await api.saveBillingSettings(draft);
       setSaved(next);
       setDraft(next);
-      setStatus('Saved');
+      setStatus(t('Saved'));
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
     } finally {
@@ -62,19 +63,19 @@ function SettingsForm({ loaded }: { loaded: BillingSettings }) {
   return (
     <form className="page billing-settings" onSubmit={save}>
       <header className="page-header">
-        <h1>Billing settings</h1>
+        <h1>{t('Billing settings')}</h1>
         <button type="submit" className="primary" disabled={busy || !changed}>
-          Save
+          {t('Save')}
         </button>
       </header>
       {blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The settings have unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('The settings have unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
@@ -83,12 +84,12 @@ function SettingsForm({ loaded }: { loaded: BillingSettings }) {
         {status}
       </p>
       <section className="card fields">
-        {input('invoice_format', 'Invoice number', 'Zeros in braces are the number itself: INV-{000000} makes INV-000001.')}
-        {input('next_invoice', 'Next invoice', 'It only goes up: earlier numbers are already used.', 'number')}
-        {input('credit_format', 'Credit note number', 'Credit notes have numbers of their own.')}
-        {input('next_credit', 'Next credit note', 'It only goes up: earlier numbers are already used.', 'number')}
-        {input('payment_days', 'Days to pay', 'From the issue date to the due date. An account can have its own.', 'number')}
-        {input('time_zone', 'Time zone', 'When a new day starts for invoices, for example Europe/Kyiv. Empty means UTC.')}
+        {input('invoice_format', t('Invoice number'), t('Zeros in braces are the number itself: {format} makes {number}.', { format: 'INV-{000000}', number: 'INV-000001' }))}
+        {input('next_invoice', t('Next invoice'), t('It only goes up: earlier numbers are already used.'), 'number')}
+        {input('credit_format', t('Credit note number'), t('Credit notes have numbers of their own.'))}
+        {input('next_credit', t('Next credit note'), t('It only goes up: earlier numbers are already used.'), 'number')}
+        {input('payment_days', t('Days to pay'), t('From the issue date to the due date. An account can have its own.'), 'number')}
+        {input('time_zone', t('Time zone'), t('When a new day starts for invoices, for example Europe/Kyiv. Empty means UTC.'))}
       </section>
     </form>
   );

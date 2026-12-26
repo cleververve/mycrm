@@ -2,6 +2,7 @@
 
 import { ApiError, type DeliveryStatus, type FieldMeta, type Flow, type FlowEvent, type FlowInput, type ObjectDescribe } from '../api';
 import { availableListFields, detailFields } from './fields';
+import { t } from './i18n';
 
 /** Id в адресе страницы новой подписки. */
 export const NEW_FLOW = 'new';
@@ -11,18 +12,18 @@ const SECRET_LENGTH = { min: 16, max: 200 };
 export const DELIVERIES_PAGE = 50;
 
 export const FLOW_EVENTS: { value: FlowEvent; label: string }[] = [
-  { value: 'created', label: 'Created' },
-  { value: 'changed', label: 'Changed' },
-  { value: 'deleted', label: 'Deleted' },
-  { value: 'restored', label: 'Restored' },
+  { value: 'created', label: t('Created') },
+  { value: 'changed', label: t('Changed') },
+  { value: 'deleted', label: t('Deleted') },
+  { value: 'restored', label: t('Restored') },
 ];
 export const eventLabel = (event: FlowEvent) => FLOW_EVENTS.find((e) => e.value === event)?.label ?? event;
 
 export const DELIVERY_STATUSES: { value: DeliveryStatus; label: string }[] = [
-  { value: 'pending', label: 'Waiting' },
-  { value: 'sending', label: 'Sending' },
-  { value: 'done', label: 'Delivered' },
-  { value: 'failed', label: 'Failed' },
+  { value: 'pending', label: t('Waiting') },
+  { value: 'sending', label: t('Sending') },
+  { value: 'done', label: t('Delivered') },
+  { value: 'failed', label: t('Failed') },
 ];
 export const statusLabel = (status: DeliveryStatus) => DELIVERY_STATUSES.find((s) => s.value === status)?.label ?? status;
 
@@ -71,13 +72,13 @@ export type FlowProblems = Partial<Record<FlowField, string>>;
 /** Чего не хватает, чтобы сохранить. */
 export function flowProblems(draft: FlowDraft, isNew: boolean): FlowProblems {
   const problems: FlowProblems = {};
-  if (draft.label.trim() === '') problems.label = 'Give it a name.';
-  if (draft.events.length === 0) problems.events = 'Choose at least one event.';
-  if (isNew && draft.url.trim() === '') problems.url = 'Enter the webhook address of the flow.';
+  if (draft.label.trim() === '') problems.label = t('Give it a name.');
+  if (draft.events.length === 0) problems.events = t('Choose at least one event.');
+  if (isNew && draft.url.trim() === '') problems.url = t('Enter the webhook address of the flow.');
   if (draft.secret === '') {
-    if (isNew) problems.secret = 'Enter or generate the signing secret.';
+    if (isNew) problems.secret = t('Enter or generate the signing secret.');
   } else if (draft.secret.length < SECRET_LENGTH.min || draft.secret.length > SECRET_LENGTH.max) {
-    problems.secret = `The secret must be ${SECRET_LENGTH.min} to ${SECRET_LENGTH.max} characters long.`;
+    problems.secret = t('The secret must be {min} to {max} characters long.', SECRET_LENGTH);
   }
   return problems;
 }
@@ -128,11 +129,9 @@ export function webhookYaml(object: string): string {
 
 /** Почему доставку не вернули в очередь. */
 export function retryProblem(error: unknown): string {
-  if (error instanceof ApiError && error.code === 'not_failed') return 'This delivery is no longer failed: it has already been retried.';
+  if (error instanceof ApiError && error.code === 'not_failed') return t('This delivery is no longer failed: it has already been retried.');
   if (error instanceof ApiError && error.code === 'too_old') {
-    return 'This delivery is more than six days old and cannot be retried: Flowman may no longer remember it and would run the flow twice.';
+    return t('This delivery is more than six days old and cannot be retried: Flowman may no longer remember it and would run the flow twice.');
   }
   return error instanceof Error ? error.message : String(error);
 }
-
-export const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;

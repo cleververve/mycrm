@@ -5,8 +5,9 @@ import { api, type SalesPlans } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync, useUnloadWarning } from '../hooks';
 import { FORECAST_PATH, monthsOf, parsePlan, planChanges, planProblem, planRows, planText, planTexts, sumOf, yearParam, yearToMonths, type PlanRow } from '../lib/forecast';
+import { locale, t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
-import { formatTotal, periodLabel } from '../lib/reports';
+import { formatTotal, localDate, periodLabel } from '../lib/reports';
 
 const shown = (cents: bigint | null) => (cents === null ? '–' : formatTotal(planText(cents)));
 
@@ -21,22 +22,22 @@ export function SalesPlansPage() {
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={FORECAST_PATH}>
-            Forecast
+            {t('Forecast')}
           </Link>
-          <h1>Sales plans</h1>
+          <h1>{t('Sales plans')}</h1>
         </div>
-        <div className="forecast-year" role="group" aria-label="Year">
-          <button type="button" aria-label="Previous year" onClick={() => setParams({ year: String(year - 1) })}>
+        <div className="forecast-year" role="group" aria-label={t('Year')}>
+          <button type="button" aria-label={t('Previous year')} onClick={() => setParams({ year: String(year - 1) })}>
             ‹
           </button>
           <strong>{year}</strong>
-          <button type="button" aria-label="Next year" onClick={() => setParams({ year: String(year + 1) })}>
+          <button type="button" aria-label={t('Next year')} onClick={() => setParams({ year: String(year + 1) })}>
             ›
           </button>
         </div>
       </header>
       <ErrorBanner error={error} />
-      {!plans && !error && <p className="empty">Loading…</p>}
+      {!plans && !error && <p className="empty">{t('Loading…')}</p>}
       {plans && <PlansForm key={year} plans={plans} onSaved={setData} />}
     </div>
   );
@@ -74,8 +75,13 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
     for (const [id, year] of Object.entries(years)) whole[id] = { ...texts[id], ...yearToMonths(year, texts[id] ?? {}, months) };
     const changes = planChanges(plans, whole);
     if (problem || changes === null) {
-      const where = problem && `${problem.name}, ${problem.month === null ? `the year ${plans.year}` : periodLabel(problem.month, 'month')}`;
-      setError(new Error(`${where}: “${problem?.text}” is not an amount. Type it without separators, like 240000.`));
+      const name = problem?.name ?? '';
+      const text = problem?.text ?? '';
+      const message =
+        problem && problem.month !== null
+          ? t('{name}, {month}: “{text}” is not an amount. Type it without separators, like 240000.', { name, month: periodLabel(problem.month, 'month'), text })
+          : t('{name}, the year {year}: “{text}” is not an amount. Type it without separators, like 240000.', { name, year: plans.year, text });
+      setError(new Error(message));
       if (problem) document.getElementById(`${inputs}-${problem.id}-${problem.month ?? 'year'}`)?.focus();
       return;
     }
@@ -97,32 +103,31 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
   return (
     <>
       {blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The plans have unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('The plans have unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
       <ErrorBanner error={error} />
-      <section className="card" aria-label="Plans">
+      <section className="card" aria-label={t('Plans')}>
         <p className="hint">
-          How much each person is to close in a month, in {plans.currency}, the company currency. The plan of a manager covers the whole team: leave it empty, and it is the sum of the
-          plans of the team, shown in grey. An amount typed for the year is spread evenly over the months.
+          {t('How much each person is to close in a month, in {currency}, the company currency. The plan of a manager covers the whole team: leave it empty, and it is the sum of the plans of the team, shown in grey. An amount typed for the year is spread evenly over the months.', { currency: plans.currency })}
         </p>
         <fieldset disabled={busy} className="report-settings">
           <div className="report-table">
             <table className="plain">
               <thead>
                 <tr>
-                  <th>Person</th>
-                  <th className="number">Year</th>
+                  <th>{t('Person')}</th>
+                  <th className="number">{t('Year')}</th>
                   {months.map((month) => (
                     <th key={month} className="number">
-                      {periodLabel(month, 'month').replace(/\s*\d{4}.*$/, '')}
+                      {localDate(month).toLocaleDateString(locale(), { month: 'short' })}
                     </th>
                   ))}
                 </tr>
@@ -143,7 +148,7 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
               </tbody>
               <tfoot>
                 <tr>
-                  <th scope="row">Company</th>
+                  <th scope="row">{t('Company')}</th>
                   {[sumOf(rows.filter((r) => r.depth === 0).flatMap((r) => r.effective)), ...months.map((_, i) => sumOf(rows.filter((r) => r.depth === 0).map((r) => r.effective[i]!)))].map(
                     (value, i) => (
                       <td key={i} className="number">
@@ -158,11 +163,11 @@ function PlansForm({ plans, onSaved }: { plans: SalesPlans; onSaved: (plans: Sal
         </fieldset>
         <div className="form-actions">
           <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
-            {busy ? 'Saving…' : 'Save plans'}
+            {busy ? t('Saving…') : t('Save plans')}
           </button>
           {saved && !changed && (
             <span className="hint" role="status">
-              Saved.
+              {t('Saved.')}
             </span>
           )}
         </div>
@@ -197,13 +202,13 @@ function PlanInputs({ idBase, row, months, texts, year, onYear, onChange }: Inpu
     <tr>
       <th scope="row" style={{ paddingInlineStart: `${10 + row.depth * 20}px` }}>
         {row.name}
-        {!row.active && <span className="tag">Inactive</span>}
+        {!row.active && <span className="tag">{t('Inactive')}</span>}
       </th>
       <td>
         <input
           id={`${idBase}-year`}
           inputMode="decimal"
-          aria-label={`${row.name}: year`}
+          aria-label={t('{name}: year', { name: row.name })}
           aria-invalid={total === undefined}
           value={year ?? (own === null ? '' : planText(own))}
           placeholder={team === null ? '' : planText(team)}

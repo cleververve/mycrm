@@ -1,10 +1,18 @@
 import type { FieldAccess, FieldRole } from '../api';
+import { t } from '../lib/i18n';
 
 const LEVELS: { value: FieldAccess; label: string }[] = [
-  { value: 'none', label: 'Hidden' },
-  { value: 'read', label: 'Read' },
-  { value: 'edit', label: 'Read and edit' },
+  { value: 'none', label: t('Hidden') },
+  { value: 'read', label: t('Read') },
+  { value: 'edit', label: t('Read and edit') },
 ];
+
+/** Имя кнопки «all» целой фразой на каждый уровень. */
+const FOR_ALL: Record<FieldAccess, () => string> = {
+  none: () => t('Hidden for all roles'),
+  read: () => t('Read for all roles'),
+  edit: () => t('Read and edit for all roles'),
+};
 
 interface Props {
   objectLabel: string;
@@ -19,7 +27,7 @@ interface Props {
 /** Что каждой роли видно и доступно в поле: строка — роль, колонка — уровень. */
 export function RoleAccess({ objectLabel, roles, level, readOnly, disabled, onChange }: Props) {
   if (roles.length === 0) {
-    return <p className="hint">No role can read {objectLabel} records yet, so only administrators will see the field.</p>;
+    return <p className="hint">{t('No role can read {object} records yet, so only administrators will see the field.', { object: objectLabel })}</p>;
   }
   const levels = LEVELS.filter((l) => !readOnly || l.value !== 'edit');
   // Право на правку поля роли, которая записей не меняет, ничего не даёт; уже выданное видно.
@@ -28,17 +36,17 @@ export function RoleAccess({ objectLabel, roles, level, readOnly, disabled, onCh
     onChange(Object.fromEntries(roles.map((r) => [r.id, allowed(r, value) ? value : 'read'])));
   return (
     <fieldset className="role-access" disabled={disabled}>
-      <legend className="visually-hidden">Role access</legend>
+      <legend className="visually-hidden">{t('Role access')}</legend>
       <table className="plain">
         <thead>
           <tr>
-            <th scope="col">Role</th>
+            <th scope="col">{t('Role')}</th>
             {levels.map((l) => (
               <th scope="col" key={l.value}>
                 {l.label}{' '}
                 {roles.length > 1 && (
-                  <button type="button" className="link" aria-label={`${l.label} for all roles`} onClick={() => setAll(l.value)}>
-                    all
+                  <button type="button" className="link" aria-label={FOR_ALL[l.value]()} onClick={() => setAll(l.value)}>
+                    {t('all')}
                   </button>
                 )}
               </th>
@@ -66,8 +74,8 @@ export function RoleAccess({ objectLabel, roles, level, readOnly, disabled, onCh
         </tbody>
       </table>
       <p className="hint">
-        {!readOnly && roles.some((r) => !r.edit) && `Roles that cannot change ${objectLabel} records can only read the field. `}
-        Roles that cannot read {objectLabel} records are not listed. Administrators see and change every field.
+        {!readOnly && roles.some((r) => !r.edit) && `${t('Roles that cannot change {object} records can only read the field.', { object: objectLabel })} `}
+        {t('Roles that cannot read {object} records are not listed. Administrators see and change every field.', { object: objectLabel })}
       </p>
     </fieldset>
   );

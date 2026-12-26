@@ -2,6 +2,7 @@ import { useState } from 'react';
 
 import type { FieldMeta, NameMap, ObjectDescribe, RelatedListItem } from '../api';
 import { useObjects } from '../App';
+import { t } from '../lib/i18n';
 import { describeVisibility } from '../lib/layouts';
 import {
   ROW_CHOICES,
@@ -58,28 +59,30 @@ export function RelatedListEditor({ describe, child, item, fields, names, onName
   const rowOptions = ROW_CHOICES.includes(item.rows) ? ROW_CHOICES : [...ROW_CHOICES, item.rows].sort((a, b) => a - b);
   const visibility = describeVisibility(item.visibility, fields, names);
   return (
-    <div className="layout-list" role="group" aria-label={`Related list ${title}`}>
+    <div className="layout-list" role="group" aria-label={t('Related list {title}', { title })}>
       <div className="layout-list-head">
         <input
           type="text"
-          aria-label={`Title of related list ${defaultTitle}`}
+          aria-label={t('Title of related list {title}', { title: defaultTitle })}
           placeholder={defaultTitle}
           value={item.label ?? ''}
           maxLength={80}
           onChange={(e) => patch({ label: e.target.value === '' ? null : e.target.value })}
         />
         <span className="hint">
-          {child.label} records by “{linkLabel}” ({relationship?.type === 'masterdetail' ? 'master-detail' : 'lookup'})
+          {relationship?.type === 'masterdetail'
+            ? t('{object} records by “{field}” (master-detail)', { object: child.label, field: linkLabel })
+            : t('{object} records by “{field}” (lookup)', { object: child.label, field: linkLabel })}
         </span>
       </div>
       <div className="layout-list-row">
-        <span className="layout-list-caption">Columns</span>
+        <span className="layout-list-caption">{t('Columns')}</span>
         {columns.map((column, at) => (
           <span className="layout-chip" key={column.name}>
             <span>{column.label}</span>
             <button
               type="button"
-              aria-label={`Move column ${column.label} of ${title} earlier`}
+              aria-label={t('Move column {column} of {title} earlier', { column: column.label, title })}
               disabled={at === 0}
               onClick={() => patch({ columns: moveColumn(item, child, column.name, -1) })}
             >
@@ -87,7 +90,7 @@ export function RelatedListEditor({ describe, child, item, fields, names, onName
             </button>
             <button
               type="button"
-              aria-label={`Move column ${column.label} of ${title} later`}
+              aria-label={t('Move column {column} of {title} later', { column: column.label, title })}
               disabled={at === columns.length - 1}
               onClick={() => patch({ columns: moveColumn(item, child, column.name, 1) })}
             >
@@ -95,10 +98,10 @@ export function RelatedListEditor({ describe, child, item, fields, names, onName
             </button>
             <button
               type="button"
-              aria-label={`Remove column ${column.label} from ${title}`}
+              aria-label={t('Remove column {column} from {title}', { column: column.label, title })}
               // Name ведёт на карточку записи: без него в список не войти.
               disabled={column.name === 'name'}
-              title={column.name === 'name' ? 'Name opens the record, so it stays' : undefined}
+              title={column.name === 'name' ? t('Name opens the record, so it stays') : undefined}
               onClick={() => patch({ columns: removeColumn(item, child, column.name) })}
             >
               ×
@@ -107,11 +110,11 @@ export function RelatedListEditor({ describe, child, item, fields, names, onName
         ))}
         {addable.length > 0 && (
           <select
-            aria-label={`Add a column to ${title}`}
+            aria-label={t('Add a column to {title}', { title })}
             value=""
             onChange={(e) => e.target.value && patch({ columns: addColumn(item, child, e.target.value) })}
           >
-            <option value="">Add column…</option>
+            <option value="">{t('Add column…')}</option>
             {addable.map((f) => (
               <option key={f.name} value={f.name}>
                 {f.label}
@@ -120,18 +123,18 @@ export function RelatedListEditor({ describe, child, item, fields, names, onName
           </select>
         )}
         {item.columns === null ? (
-          <span className="tag">Standard columns</span>
+          <span className="tag">{t('Standard columns')}</span>
         ) : (
           <button type="button" className="link" onClick={() => patch({ columns: null })}>
-            Back to standard columns
+            {t('Back to standard columns')}
           </button>
         )}
       </div>
       <div className="layout-list-row">
         <label>
-          <span className="layout-list-caption">Sort by</span>
+          <span className="layout-list-caption">{t('Sort by')}</span>
           <select
-            aria-label={`Sort field of ${title}`}
+            aria-label={t('Sort field of {title}', { title })}
             value={sorted}
             onChange={(e) => patch({ sort: sortBy(e.target.value, isDescending(item.sort)) })}
           >
@@ -143,17 +146,17 @@ export function RelatedListEditor({ describe, child, item, fields, names, onName
           </select>
         </label>
         <select
-          aria-label={`Sort direction of ${title}`}
+          aria-label={t('Sort direction of {title}', { title })}
           value={isDescending(item.sort) ? 'desc' : 'asc'}
           onChange={(e) => patch({ sort: sortBy(sorted, e.target.value === 'desc') })}
         >
-          <option value="asc">Ascending</option>
-          <option value="desc">Descending</option>
+          <option value="asc">{t('Ascending')}</option>
+          <option value="desc">{t('Descending')}</option>
         </select>
         <label>
-          <span className="layout-list-caption">Rows</span>
+          <span className="layout-list-caption">{t('Rows')}</span>
           <select
-            aria-label={`Rows of ${title}`}
+            aria-label={t('Rows of {title}', { title })}
             value={item.rows}
             onChange={(e) => patch({ rows: Number(e.target.value) })}
           >
@@ -170,7 +173,7 @@ export function RelatedListEditor({ describe, child, item, fields, names, onName
           type="button"
           className="link"
           aria-expanded={open}
-          aria-label={`Visibility of related list ${title}: ${visibility}`}
+          aria-label={t('Visibility of related list {title}: {visibility}', { title, visibility })}
           onClick={() => setOpen(!open)}
         >
           {visibility}

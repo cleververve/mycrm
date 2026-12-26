@@ -10,6 +10,8 @@ import {
   type GridValidRowModel,
 } from '@cleververve/datagrid';
 
+import { gridLocaleText } from '../lib/gridLocale';
+import { t } from '../lib/i18n';
 import { distinctValues, searchWords, textMatcher } from '../lib/setup';
 import { EnumFilterInput } from './EnumFilterInput';
 
@@ -29,6 +31,9 @@ interface SetupGridProps<R extends GridValidRowModel> {
   columns: SetupColumn<R>[];
   getRowId: (row: R) => string;
   noRowsLabel: string;
+  /** Подпись поля поиска и фраза, когда он ничего не нашёл, — целиком: существительное в них склоняется. */
+  searchLabel: string;
+  noMatchLabel: string;
 }
 
 const NO_ITEMS: GridFilterItem[] = [];
@@ -36,10 +41,10 @@ const NO_ITEMS: GridFilterItem[] = [];
 function textOperator(title: string): GridFilterOperator {
   return {
     value: 'contains',
-    label: 'contains',
+    label: t('contains'),
     hideHeaderFilterMenu: true,
     InputComponent: GridFilterInputValue,
-    InputComponentProps: { placeholder: title, 'aria-label': `Filter ${title}` },
+    InputComponentProps: { placeholder: title, 'aria-label': t('Filter {field}', { field: title }) },
     getApplyFilterFn: (item) => textMatcher(item.value),
   };
 }
@@ -47,7 +52,7 @@ function textOperator(title: string): GridFilterOperator {
 function valuesOperator<R extends GridValidRowModel>(values: (row: R) => string[]): GridFilterOperator {
   return {
     value: 'in',
-    label: 'is any of',
+    label: t('is any of'),
     hideHeaderFilterMenu: true,
     InputComponent: EnumFilterInput,
     getApplyFilterFn: (item) => {
@@ -82,6 +87,8 @@ export function SetupGrid<R extends GridValidRowModel>({
   columns,
   getRowId,
   noRowsLabel,
+  searchLabel,
+  noMatchLabel,
 }: SetupGridProps<R>) {
   const [search, setSearch] = useState('');
   const [items, setItems] = useState(NO_ITEMS);
@@ -90,8 +97,8 @@ export function SetupGrid<R extends GridValidRowModel>({
     [items, search],
   );
   const localeText = useMemo(
-    () => ({ noRowsLabel, noResultsOverlayLabel: `No ${label.toLowerCase()} match the search and the filters.` }),
-    [noRowsLabel, label],
+    () => gridLocaleText({ noRowsLabel, noResultsOverlayLabel: noMatchLabel }),
+    [noRowsLabel, noMatchLabel],
   );
 
   const gridColumns = useMemo(() => columns.map((column) => gridColumn(column, rows)), [columns, rows]);
@@ -101,8 +108,8 @@ export function SetupGrid<R extends GridValidRowModel>({
       <input
         type="search"
         className="search"
-        placeholder="Search…"
-        aria-label={`Search ${label.toLowerCase()}`}
+        placeholder={t('Search…')}
+        aria-label={searchLabel}
         value={search}
         onChange={(e) => setSearch(e.target.value)}
       />

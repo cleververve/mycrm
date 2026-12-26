@@ -1363,7 +1363,7 @@ impl<'a> Trial<'a> {
                 json!({ "unit_price": price.columns["unit_price"], "total_price": price.columns["total_price"], "steps": steps })
             }
             Ok(None) => Value::Null,
-            Err(error) => json!({ "error": error.message }),
+            Err(error) => json!({ "error": error.said() }),
         };
         let total = |lines: &[quotes::Quoted], quote: &str| {
             let own = lines.iter().filter(|line| line.quote_id == quote);

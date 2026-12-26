@@ -36,6 +36,7 @@ import {
 } from '../lib/approvals';
 import { availableListFields, toFormValue } from '../lib/fields';
 import { filterRecordIds } from '../lib/filters';
+import { t } from '../lib/i18n';
 import { moved, priceOperators } from '../lib/priceRules';
 import { relatedFields, relatedObjects } from '../lib/relatedFields';
 import { RECIPIENT_OBJECT } from '../lib/sharing';
@@ -66,9 +67,9 @@ export function ApprovalProcessPage() {
   );
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data || loaded.data.key !== `${object} ${id}`) return <p className="empty">Loading…</p>;
+  if (!loaded.data || loaded.data.key !== `${object} ${id}`) return <p className="empty">{t('Loading…')}</p>;
   const { key, process, ...rest } = loaded.data;
-  if (!process && id !== NEW_PROCESS) return <p className="empty">Approval process not found.</p>;
+  if (!process && id !== NEW_PROCESS) return <p className="empty">{t('Approval process not found.')}</p>;
   return <ProcessForm key={key} loaded={process} {...rest} />;
 }
 
@@ -135,10 +136,10 @@ function ProcessForm({ loaded, draft: initial, describe, fields, names: loadedNa
   const addNames = (more: NameMap) => setNames((current) => ({ ...current, ...more }));
 
   const body = () => {
-    if (unfinished.process != null) throw new Error(`Condition ${unfinished.process} has no usable value: finish it or remove it.`);
+    if (unfinished.process != null) throw new Error(t('Condition {number} has no usable value: finish it or remove it.', { number: unfinished.process }));
     draft.levels.forEach((item, index) => {
       const row = unfinished[item.key];
-      if (row != null) throw new Error(`Condition ${row} of level ${index + 1} has no usable value: finish it or remove it.`);
+      if (row != null) throw new Error(t('Condition {number} of level {level} has no usable value: finish it or remove it.', { number: row, level: index + 1 }));
     });
     return processInput(draft, describe);
   };
@@ -170,7 +171,7 @@ function ProcessForm({ loaded, draft: initial, describe, fields, names: loadedNa
       setDraft(stored);
       setSaved(processKey(stored));
       setTitle(next.label);
-      setStatus('Saved');
+      setStatus(t('Saved'));
     });
   const remove = () =>
     run(async () => {
@@ -185,38 +186,38 @@ function ProcessForm({ loaded, draft: initial, describe, fields, names: loadedNa
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/setup/${object}`}>
-            {describe.label}: approval processes
+            {t('{object}: approval processes', { object: describe.label })}
           </Link>
-          <h1>{title ?? 'New approval process'}</h1>
+          <h1>{title ?? t('New approval process')}</h1>
         </div>
         {loaded && !confirmingDelete && (
           <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
-            Delete…
+            {t('Delete…')}
           </button>
         )}
         {confirmingDelete && (
           <>
-            <span className="hint">Delete this process? Records already submitted keep going through its levels.</span>
+            <span className="hint">{t('Delete this process? Records already submitted keep going through its levels.')}</span>
             <button type="button" className="danger" disabled={busy} onClick={remove}>
-              Delete
+              {t('Delete')}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
-              Cancel
+              {t('Cancel')}
             </button>
           </>
         )}
         <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
-          {busy ? 'Saving…' : 'Save'}
+          {busy ? t('Saving…') : t('Save')}
         </button>
       </header>
       {blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The process has unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('The process has unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
@@ -225,10 +226,10 @@ function ProcessForm({ loaded, draft: initial, describe, fields, names: loadedNa
         {status}
       </p>
 
-      <fieldset className="plain-fieldset" disabled={busy} aria-label="Approval process">
+      <fieldset className="plain-fieldset" disabled={busy} aria-label={t('Approval process')}>
         <section className="card fields">
           <div className="field">
-            <label htmlFor="process-label">Name</label>
+            <label htmlFor="process-label">{t('Name')}</label>
             <input
               id="process-label"
               type="text"
@@ -240,13 +241,13 @@ function ProcessForm({ loaded, draft: initial, describe, fields, names: loadedNa
           </div>
           <div className="field">
             <label>
-              <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> Active
+              <input type="checkbox" checked={draft.active} onChange={(e) => patch({ active: e.target.checked })} /> {t('Active')}
             </label>
-            <div className="hint">An inactive process takes no new records; those already submitted go on.</div>
+            <div className="hint">{t('An inactive process takes no new records; those already submitted go on.')}</div>
           </div>
         </section>
         <section className="card">
-          <h2>Used by records when</h2>
+          <h2>{t('Used by records when')}</h2>
           <ConditionsEditor
             id="process-condition"
             fields={fields}
@@ -258,12 +259,11 @@ function ProcessForm({ loaded, draft: initial, describe, fields, names: loadedNa
               setUnfinished((current) => ({ ...current, process: row }));
               patch({ condition: condition ?? { conditions: [] } });
             }}
-            emptyHint="No conditions: used by every record, and the processes below it by none."
-            unfinishedHint="Without conditions every record uses the process. A condition with a field needs a value."
+            emptyHint={t('No conditions: used by every record, and the processes below it by none.')}
+            unfinishedHint={t('Without conditions every record uses the process. A condition with a field needs a value.')}
           />
           <p className="hint">
-            Say which records need approval, not where they are now: when a field named here or in a level changes, the
-            approval is withdrawn. A condition on the status of a record would withdraw it as soon as the record moves on.
+            {t('Say which records need approval, not where they are now: when a field named here or in a level changes, the approval is withdrawn. A condition on the status of a record would withdraw it as soon as the record moves on.')}
           </p>
         </section>
         {draft.levels.map((item, index) => (
@@ -287,11 +287,11 @@ function ProcessForm({ loaded, draft: initial, describe, fields, names: loadedNa
             disabled={draft.levels.length >= MAX_LEVELS}
             onClick={() => patch({ levels: [...draft.levels, newLevel(newKey())] })}
           >
-            Add a level
+            {t('Add a level')}
           </button>
         </div>
         <section className="card">
-          <h2>Change the record</h2>
+          <h2>{t('Change the record')}</h2>
           {APPROVAL_STEPS.map(({ value: step, label }) => (
             <StepUpdates
               key={step}
@@ -305,7 +305,7 @@ function ProcessForm({ loaded, draft: initial, describe, fields, names: loadedNa
               onChange={(rows) => edit((current) => ({ ...current, updates: { ...current.updates, [step]: rows } }))}
             />
           ))}
-          <p className="hint">An empty value clears the field. Approval Status is set by the process itself.</p>
+          <p className="hint">{t('An empty value clears the field. Approval Status is set by the process itself.')}</p>
         </section>
       </fieldset>
     </div>
@@ -331,24 +331,24 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
   const id = `level-${key}`;
   const labelOf = (name: string) => fields.find((f) => f.name === name)?.label ?? name;
   return (
-    <section className="card" aria-label={`Level ${index + 1}`}>
+    <section className="card" aria-label={t('Level {number}', { number: index + 1 })}>
       <div className="step-header">
-        <h2>Level {index + 1}</h2>
+        <h2>{t('Level {number}', { number: index + 1 })}</h2>
         <div className="form-actions">
-          <button type="button" aria-label={`Move level ${index + 1} up`} aria-disabled={index === 0} onClick={() => index > 0 && onMove(-1)}>
+          <button type="button" aria-label={t('Move level {number} up', { number: index + 1 })} aria-disabled={index === 0} onClick={() => index > 0 && onMove(-1)}>
             ↑
           </button>
-          <button type="button" aria-label={`Move level ${index + 1} down`} aria-disabled={index === count - 1} onClick={() => index < count - 1 && onMove(1)}>
+          <button type="button" aria-label={t('Move level {number} down', { number: index + 1 })} aria-disabled={index === count - 1} onClick={() => index < count - 1 && onMove(1)}>
             ↓
           </button>
-          <button type="button" id={`${id}-remove`} aria-label={`Remove level ${index + 1}`} disabled={count === 1} onClick={onRemove}>
-            Remove
+          <button type="button" id={`${id}-remove`} aria-label={t('Remove level {number}', { number: index + 1 })} disabled={count === 1} onClick={onRemove}>
+            {t('Remove')}
           </button>
         </div>
       </div>
       <div className="fields">
         <div className="field">
-          <label htmlFor={`${id}-label`}>Level name</label>
+          <label htmlFor={`${id}-label`}>{t('Level name')}</label>
           <input
             id={`${id}-label`}
             type="text"
@@ -358,7 +358,7 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
           />
         </div>
         <div className="field">
-          <label htmlFor={`${id}-kind`}>Who approves</label>
+          <label htmlFor={`${id}-kind`}>{t('Who approves')}</label>
           <select
             id={`${id}-kind`}
             value={approver.kind}
@@ -386,14 +386,14 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
         )}
         {approver.kind === 'field' && (
           <div className="field">
-            <label htmlFor={`${id}-field`}>Field</label>
+            <label htmlFor={`${id}-field`}>{t('Field')}</label>
             <select
               id={`${id}-field`}
               value={approver.field}
               onChange={(e) => onChange((old) => ({ ...old, approver: { kind: 'field', field: e.target.value } }))}
             >
               <option value="" disabled>
-                — Field —
+                {t('— Field —')}
               </option>
               {fields
                 .filter((f) => f.references === 'app_user')
@@ -407,19 +407,19 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
         )}
         {(approver.kind === 'role' || approver.kind === 'group') && (
           <div className="field">
-            <label htmlFor={`${id}-everyone`}>Decisions needed</label>
+            <label htmlFor={`${id}-everyone`}>{t('Decisions needed')}</label>
             <select
               id={`${id}-everyone`}
               value={level.everyone ? 'all' : 'one'}
               onChange={(e) => onChange((old) => ({ ...old, everyone: e.target.value === 'all' }))}
             >
-              <option value="one">of any one person</option>
-              <option value="all">of everyone</option>
+              <option value="one">{t('of any one person')}</option>
+              <option value="all">{t('of everyone')}</option>
             </select>
           </div>
         )}
       </div>
-      <h3>Needed when</h3>
+      <h3>{t('Needed when')}</h3>
       <ConditionsEditor
         id={`${id}-condition`}
         fields={fields}
@@ -431,10 +431,10 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
           onUnfinished(row);
           onChange((old) => ({ ...old, condition: condition ?? { conditions: [] } }));
         }}
-        emptyHint="No conditions: always needed."
-        unfinishedHint="Without conditions the level is always needed. A condition with a field needs a value."
+        emptyHint={t('No conditions: always needed.')}
+        unfinishedHint={t('Without conditions the level is always needed. A condition with a field needs a value.')}
       />
-      <h3>Approve again when these change, too</h3>
+      <h3>{t('Approve again when these change, too')}</h3>
       <div className="watched">
         {level.watch.map((name) => (
           <span className="tag" key={name}>
@@ -442,7 +442,7 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
             <button
               type="button"
               className="link"
-              aria-label={`Stop watching ${labelOf(name)}`}
+              aria-label={t('Stop watching {field}', { field: labelOf(name) })}
               onClick={() => onChange((old) => ({ ...old, watch: old.watch.filter((n) => n !== name) }))}
             >
               ×
@@ -450,12 +450,12 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
           </span>
         ))}
         <select
-          aria-label={`Watch a field on level ${index + 1}`}
+          aria-label={t('Watch a field on level {number}', { number: index + 1 })}
           value=""
           onChange={(e) => onChange((old) => ({ ...old, watch: [...old.watch, e.target.value] }))}
         >
           <option value="" disabled>
-            — Add a field —
+            {t('— Add a field —')}
           </option>
           {fields
             .filter((f) => !level.watch.includes(f.name))
@@ -466,7 +466,7 @@ function LevelCard({ item, index, count, fields, names, onNames, onChange, onUnf
             ))}
         </select>
       </div>
-      <p className="hint">Fields in the conditions are watched already. A level needs at least one field in either place.</p>
+      <p className="hint">{t('Fields in the conditions are watched already. A level needs at least one field in either place.')}</p>
     </section>
   );
 }
@@ -495,7 +495,7 @@ function StepUpdates({ step, label, rows, fields, names, onNames, newKey, onChan
         return (
           <div className="condition-row" key={row.key}>
             <select
-              aria-label="Field to set"
+              aria-label={t('Field to set')}
               value={row.field}
               onChange={(e) => {
                 const chosen = fields.find((f) => f.name === e.target.value);
@@ -503,7 +503,7 @@ function StepUpdates({ step, label, rows, fields, names, onNames, newKey, onChan
               }}
             >
               <option value="" disabled>
-                — Field —
+                {t('— Field —')}
               </option>
               {fields
                 .filter((f) => f.name === row.field || !taken.has(f.name))
@@ -522,14 +522,14 @@ function StepUpdates({ step, label, rows, fields, names, onNames, newKey, onChan
                 values={{ [field.name]: row.value }}
                 names={names}
                 invalid={false}
-                label={`${field.label}: new value`}
+                label={t('{field}: new value', { field: field.label })}
                 onChange={(value, name) => {
                   if (name && typeof value === 'string' && value !== '') onNames({ [value]: { name, object: field.references ?? '' } });
                   replace(row, { ...row, value });
                 }}
               />
             )}
-            <button type="button" aria-label={`Do not set ${field?.label ?? 'this field'}`} onClick={() => onChange(rows.filter((r) => r !== row))}>
+            <button type="button" aria-label={field ? t('Do not set {field}', { field: field.label }) : t('Do not set this field')} onClick={() => onChange(rows.filter((r) => r !== row))}>
               ×
             </button>
           </div>
@@ -537,7 +537,7 @@ function StepUpdates({ step, label, rows, fields, names, onNames, newKey, onChan
       })}
       <div className="condition-row">
         <button type="button" onClick={() => onChange([...rows, { key: newKey(), field: '', value: '' }])}>
-          Set a field
+          {t('Set a field')}
         </button>
       </div>
     </div>

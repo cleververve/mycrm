@@ -3,46 +3,49 @@
 import type { FieldMeta, FieldType, ObjectInfo } from '../api';
 import { rollupSummary } from './fields';
 import { rowText } from './filterRow';
+import { t } from './i18n';
 
 export const FIELD_TYPES: { value: FieldType; label: string }[] = [
-  { value: 'text', label: 'Text' },
-  { value: 'textarea', label: 'Text area' },
-  { value: 'integer', label: 'Integer' },
-  { value: 'decimal', label: 'Decimal' },
-  { value: 'checkbox', label: 'Checkbox' },
-  { value: 'date', label: 'Date' },
-  { value: 'datetime', label: 'Date and time' },
-  { value: 'picklist', label: 'Picklist' },
-  { value: 'multipicklist', label: 'Multi-select picklist' },
-  { value: 'lookup', label: 'Lookup' },
-  { value: 'masterdetail', label: 'Master-detail relationship' },
+  { value: 'text', label: t('Text') },
+  { value: 'textarea', label: t('Text area') },
+  { value: 'integer', label: t('Integer') },
+  { value: 'decimal', label: t('Decimal') },
+  { value: 'checkbox', label: t('Checkbox') },
+  { value: 'date', label: t('Date') },
+  { value: 'datetime', label: t('Date and time') },
+  { value: 'picklist', label: t('Picklist') },
+  { value: 'multipicklist', label: t('Multi-select picklist') },
+  { value: 'lookup', label: t('Lookup') },
+  { value: 'masterdetail', label: t('Master-detail relationship') },
 ];
 
 export function fieldTypeLabel(field: FieldMeta): string {
-  if (field.rollup) return `Roll-up summary (${rollupSummary(field.rollup)})`;
+  if (field.rollup) return t('Roll-up summary ({summary})', { summary: rollupSummary(field.rollup) });
+  const plain = FIELD_TYPES.find((option) => option.value === field.type)?.label ?? field.type;
   if (field.formula !== null) {
-    const result = FIELD_TYPES.find((t) => t.value === field.type)?.label ?? field.type;
-    return `Formula (${field.type === 'decimal' ? `${result}, ${field.scale ?? 0}` : result})`;
+    return field.type === 'decimal'
+      ? t('Formula ({type}, {scale})', { type: plain, scale: field.scale ?? 0 })
+      : t('Formula ({type})', { type: plain });
   }
   switch (field.type) {
     case 'text':
-      return field.length ? `Text (${field.length})` : 'Text';
+      return field.length ? t('Text ({length})', { length: field.length }) : t('Text');
     case 'textarea':
-      return field.length ? `Text area (${field.length})` : 'Text area';
+      return field.length ? t('Text area ({length})', { length: field.length }) : t('Text area');
     case 'decimal':
-      return `Decimal (${field.precision ?? '?'}, ${field.scale ?? '?'})`;
+      return t('Decimal ({precision}, {scale})', { precision: field.precision ?? '?', scale: field.scale ?? '?' });
     case 'lookup':
-      return `Lookup (${field.references ?? '?'})`;
+      return t('Lookup ({object})', { object: field.references ?? '?' });
     case 'masterdetail':
-      return `Master-detail (${field.references ?? '?'})`;
+      return t('Master-detail ({object})', { object: field.references ?? '?' });
     case 'autonumber':
-      return 'Auto number';
+      return t('Auto number');
     case 'id':
-      return 'Id';
+      return t('Id');
     case 'attributes':
-      return 'Attributes';
+      return t('Attributes');
     default:
-      return FIELD_TYPES.find((t) => t.value === field.type)?.label ?? field.type;
+      return plain;
   }
 }
 
@@ -54,19 +57,19 @@ export function fieldTypeLabel(field: FieldMeta): string {
  */
 export function fieldTags(field: FieldMeta, onForm: boolean): string[] {
   const tags: string[] = [];
-  if (field.system) tags.push('System');
-  else if (!field.custom) tags.push('Standard');
-  if (!onForm) tags.push('Not on the form');
-  if (field.track_history) tags.push('History');
-  if (field.searchable && !field.system) tags.push('Search');
-  if (field.external_id) tags.push('External ID');
-  if (field.money) tags.push('Money');
+  if (field.system) tags.push(t('System'));
+  else if (!field.custom) tags.push(t('Standard'));
+  if (!onForm) tags.push(t('Not on the form'));
+  if (field.track_history) tags.push(t('History'));
+  if (field.searchable && !field.system) tags.push(t('Search'));
+  if (field.external_id) tags.push(t('External ID'));
+  if (field.money) tags.push(t('Money'));
   return tags;
 }
 
 /** Как получается имя записи объекта. */
 export function objectNameKind(object: Pick<ObjectInfo, 'name_format'>): string {
-  return object.name_format ? `Auto number ${object.name_format}` : 'Text';
+  return object.name_format ? t('Auto number {format}', { format: object.name_format }) : t('Text');
 }
 
 /** Слова поиска над таблицей: строка подходит, если в ней есть каждое. */

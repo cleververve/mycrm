@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { api, type ObjectDescribe, type RevealedField } from '../api';
 import { useAsync, type FormulaCheck } from '../hooks';
 import { FORMULA_FUNCTIONS, insertAt, insertableFields, revealText } from '../lib/formula';
+import { rich, t } from '../lib/i18n';
 
 interface Props {
   object: ObjectDescribe;
@@ -46,7 +47,7 @@ export function FormulaEditor({ object, field, value, error, checked, failed, on
 
   return (
     <div className="field wide formula">
-      <label htmlFor="field-formula">Formula</label>
+      <label htmlFor="field-formula">{t('Formula')}</label>
       <textarea
         ref={area}
         id="field-formula"
@@ -63,14 +64,14 @@ export function FormulaEditor({ object, field, value, error, checked, failed, on
         {error ? (
           <div className="field-error">{error.message}</div>
         ) : checked ? (
-          <div className="hint">The formula is correct.</div>
+          <div className="hint">{t('The formula is correct.')}</div>
         ) : failed ? (
-          <div className="warning">Could not check the formula: {failed.message}. Trying again…</div>
+          <div className="warning">{t('Could not check the formula: {message}. Trying again…', { message: failed.message })}</div>
         ) : null}
       </div>
       <Reveals reveals={checked?.reveals ?? []} object={object.name} />
       <div className="formula-insert">
-        <label htmlFor="formula-link">Fields of</label>
+        <label htmlFor="formula-link">{t('Fields of')}</label>
         <select
           id="formula-link"
           value={link}
@@ -79,16 +80,16 @@ export function FormulaEditor({ object, field, value, error, checked, failed, on
             setChosen('');
           }}
         >
-          <option value="">this record</option>
+          <option value="">{t('this record')}</option>
           {links.map((f) => (
             <option key={f.name} value={f.name}>
               {f.label}
             </option>
           ))}
         </select>
-        <label htmlFor="formula-insert">Field</label>
+        <label htmlFor="formula-insert">{t('Field')}</label>
         <select id="formula-insert" value={chosen} onChange={(e) => setChosen(e.target.value)}>
-          <option value="">— Select —</option>
+          <option value="">{t('— Select —')}</option>
           {insertableFields(fields, target === null ? field : null).map((f) => (
             <option key={f.name} value={f.name}>
               {f.label} ({f.name})
@@ -101,19 +102,22 @@ export function FormulaEditor({ object, field, value, error, checked, failed, on
           disabled={chosen === ''}
           onClick={() => insert(target === null ? chosen : `${link}.${chosen}`)}
         >
-          Insert field
+          {t('Insert field')}
         </button>
       </div>
       {related.error && <div className="field-error">{related.error.message}</div>}
       <div className="hint" id="field-formula-hint">
-        For example: <code>IF(amount &gt; 1000, "Big", "Small")</code>. A field of a related record goes through the
-        lookup: <code>account_id.industry</code>. Text is joined with <code>&amp;</code>. What cannot be calculated, such
-        as division by zero, is left empty.
+        {rich('For example: <code>{example}</code>. A field of a related record goes through the lookup: <code>{path}</code>. Text is joined with <code>{operator}</code>. What cannot be calculated, such as division by zero, is left empty.', {
+          example: 'IF(amount > 1000, "Big", "Small")', // not-translated: пример формулы
+          path: 'account_id.industry',
+          operator: '&',
+          code: (text) => <code>{text}</code>,
+        })}
       </div>
       <details>
-        <summary>Functions</summary>
-        {FORMULA_FUNCTIONS.map(({ group, items }) => (
-          <section key={group}>
+        <summary>{t('Functions')}</summary>
+        {FORMULA_FUNCTIONS.map(({ group, items }, index) => (
+          <section key={index}>
             <h3>{group}</h3>
             <dl>
               {items.map((f) => (
@@ -138,8 +142,7 @@ export function Reveals({ reveals, object }: { reveals: RevealedField[]; object:
   return (
     <div className="warning" data-reveals>
       <p>
-        A role that can read this formula sees its result, even if the fields in it are hidden from the role. The formula
-        uses:
+        {t('A role that can read this formula sees its result, even if the fields in it are hidden from the role. The formula uses:')}
       </p>
       <ul>
         {reveals.map((r) => (

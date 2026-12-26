@@ -653,8 +653,7 @@ impl Run {
                 Ok(changes) => Ok(changes),
                 // Скрипт добрался до внутренностей движка: отказ этого сохранения, а не сервера.
                 Err(_) => {
-                    let message = "the record it returned cannot be read".to_string();
-                    self.settle(trigger, Outcome::Failed(ScriptError { message, line: None }))
+                    self.settle(trigger, Outcome::Failed(ScriptError::ours("the record it returned cannot be read")))
                 }
             },
             Outcome::Rejected { message, field } => {
@@ -663,11 +662,11 @@ impl Run {
                 Err(error)
             }
             Outcome::Failed(error) => {
-                let place = error.line.map(|line| format!(" on line {line}")).unwrap_or_default();
-                let message = format!("trigger \"{}\" failed{place}: {}", trigger.label, error.message);
+                let message = failed(trigger, &error);
                 tracing::warn!("{message}");
+                let foreign = error.foreign.clone();
                 self.note_draft_error(trigger, error);
-                let error = ApiError::bad_request("trigger_failed", message);
+                let error = ApiError { foreign, ..ApiError::bad_request("trigger_failed", message) };
                 // Скрипт остановлен по времени: срок на пачку вышел.
                 if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     self.limit.get_or_insert_with(|| error.clone());
@@ -675,15 +674,14 @@ impl Run {
                 Err(error)
             }
             Outcome::Nested(error) => {
-                let message = error.message.clone();
+                let (message, foreign) = (error.message.clone(), error.foreign.clone());
                 self.note_draft_error(trigger, error);
-                Err(ApiError::bad_request("trigger_failed", message))
+                Err(ApiError { foreign, ..ApiError::bad_request("trigger_failed", message) })
             }
             Outcome::Limit(error) => {
                 // Своё обращение сверх лимита называет этот триггер, вложенное уже названо.
                 let message = if error.message == CALLS_MESSAGE {
-                    let place = error.line.map(|line| format!(" on line {line}")).unwrap_or_default();
-                    format!("trigger \"{}\" failed{place}: {}", trigger.label, error.message)
+                    failed(trigger, &error)
                 } else {
                     error.message.clone()
                 };
@@ -740,7 +738,7 @@ impl Run {
         while let Some((request, reply)) = requests.recv().await {
             let answer = match self.call(conn, trigger, &request).await {
                 Ok(value) => json!({ "value": value }),
-                Err(e) => json!({ "error": { "message": e.message, "code": e.code, "field": e.field, "index": e.index } }),
+                Err(e) => json!({ "error": { "message": e.message, "code": e.code, "field": e.field, "index": e.index, "foreign": e.foreign_text() } }),
             };
             let _ = reply.send(answer.to_string());
         }
@@ -1134,6 +1132,19 @@ fn invalid(message: impl Into<String>, field: &str) -> ApiError {
     ApiError::bad_request("validation_failed", message).with_field(field)
 }
 
+/// Ошибка черновика на языке пользователя; слова движка и триггера — как есть.
+fn shown(error: &ScriptError) -> String {
+    crate::language::but(&error.message, error.foreign.as_deref())
+}
+
+fn failed(trigger: &Trigger, error: &ScriptError) -> String {
+    let (label, message) = (&trigger.label, &error.message);
+    match error.line {
+        Some(line) => format!("trigger \"{label}\" failed on line {line}: {message}"),
+        None => format!("trigger \"{label}\" failed: {message}"),
+    }
+}
+
 /// Негодный скрипт обнаружится при сохранении, а не у пользователя.
 fn check_source(source: &str) -> Result<(), ApiError> {
     if source.chars().count() > 100_000 {
@@ -1141,7 +1152,7 @@ fn check_source(source: &str) -> Result<(), ApiError> {
     }
     script::compile(source)
         .map(|_| ())
-        .map_err(|e| ApiError::bad_request("invalid_script", e.to_string()).with_field("source"))
+        .map_err(|e| ApiError { line: e.line, foreign: e.foreign.clone(), ..ApiError::bad_request("invalid_script", e.to_string()).with_field("source") })
 }
 
 fn check_moment(timing: &str, events: &[String]) -> Result<(), ApiError> {
@@ -1331,7 +1342,7 @@ pub async fn test(
     check_scope(&body.scope)?;
     if let Err(error) = script::compile(&body.source) {
         return Ok(Json(json!({
-            "error": { "message": error.message, "line": error.line, "field": null }, "log": [], "changes": [],
+            "error": { "message": shown(&error), "line": error.line, "field": null }, "log": [], "changes": [],
         })));
     }
     let mut tx = begin_as(&state.db, &user.id).await?;
@@ -1408,7 +1419,7 @@ pub async fn test(
             // Ошибку черновика мог перехватить другой скрипт, а помешало что-то ещё.
             let own = run.draft_error.filter(|own| e.message.ends_with(&own.message));
             let line = own.as_ref().and_then(|own| own.line);
-            let message = own.map_or(e.message, |own| own.message);
+            let message = own.map_or_else(|| e.said(), |own| shown(&own));
             (Vec::new(), json!({ "message": message, "line": line, "field": e.field }))
         }
     };

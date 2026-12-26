@@ -16,11 +16,11 @@ import { CodeEditor } from '../components/CodeEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync, useUnloadWarning } from '../hooks';
+import { t } from '../lib/i18n';
 import {
   NEW_TRIGGER,
   TRIGGER_EVENTS,
   TRIGGER_SCOPES,
-  errorLine,
   eventsFor,
   isChanged,
   newTrigger,
@@ -43,10 +43,10 @@ export default function TriggerPage() {
 
   const error = describe.error ?? triggers.error;
   if (error) return <ErrorBanner error={error} />;
-  if (!describe.data || !triggers.data) return <p className="empty">Loading…</p>;
+  if (!describe.data || !triggers.data) return <p className="empty">{t('Loading…')}</p>;
   const list = triggers.data;
   const trigger = list.find((t) => t.id === id) ?? null;
-  if (!trigger && id !== NEW_TRIGGER) return <p className="empty">Trigger not found.</p>;
+  if (!trigger && id !== NEW_TRIGGER) return <p className="empty">{t('Trigger not found.')}</p>;
 
   return (
     <TriggerForm
@@ -104,7 +104,7 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
       await action();
     } catch (e) {
       setError(asError(e));
-      const line = e instanceof ApiError && e.code === 'invalid_script' ? errorLine(e.message) : null;
+      const line = e instanceof ApiError && e.code === 'invalid_script' ? e.line : null;
       if (line !== null) setCodeError({ line, message: e instanceof Error ? e.message : '' });
     } finally {
       setBusy(false);
@@ -141,35 +141,35 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/setup/${describe.name}`}>
-            {describe.label}: triggers
+            {t('{object}: triggers', { object: describe.label })}
           </Link>
-          <h1>{saved ? saved.label : 'New trigger'}</h1>
+          <h1>{saved ? saved.label : t('New trigger')}</h1>
         </div>
         {saved && !confirmingDelete && (
           <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
-            Delete…
+            {t('Delete…')}
           </button>
         )}
         {confirmingDelete && (
           <>
-            <span className="hint">Delete this trigger?</span>
+            <span className="hint">{t('Delete this trigger?')}</span>
             <button type="button" className="danger" disabled={busy} onClick={remove}>
-              Delete
+              {t('Delete')}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
-              Cancel
+              {t('Cancel')}
             </button>
           </>
         )}
         <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
-          {busy ? 'Saving…' : 'Save'}
+          {busy ? t('Saving…') : t('Save')}
         </button>
       </header>
       <ErrorBanner error={error} />
 
       <section className="card fields">
         <div className="field">
-          <label htmlFor="trigger-label">Name</label>
+          <label htmlFor="trigger-label">{t('Name')}</label>
           <input
             id="trigger-label"
             value={draft.label}
@@ -179,7 +179,7 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
           />
         </div>
         <div className="field">
-          <label htmlFor="trigger-timing">When</label>
+          <label htmlFor="trigger-timing">{t('When')}</label>
           <select
             id="trigger-timing"
             value={draft.timing}
@@ -189,17 +189,17 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
               patch({ timing, events: draft.events.filter((event) => allowed.includes(event)) });
             }}
           >
-            <option value="before">Before the record is saved</option>
-            <option value="after">After the record is saved</option>
+            <option value="before">{t('Before the record is saved')}</option>
+            <option value="after">{t('After the record is saved')}</option>
           </select>
           <div className="hint">
             {draft.timing === 'before'
-              ? 'Can change fields of the record or reject the save.'
-              : 'For changes in other records. An error still cancels everything.'}
+              ? t('Can change fields of the record or reject the save.')
+              : t('For changes in other records. An error still cancels everything.')}
           </div>
         </div>
         <div className="field">
-          <label htmlFor="trigger-scope">Runs</label>
+          <label htmlFor="trigger-scope">{t('Runs')}</label>
           <select
             id="trigger-scope"
             value={draft.scope}
@@ -219,12 +219,12 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
           </select>
           <div className="hint">
             {draft.scope === 'batch'
-              ? 'Gets all records saved together (an import, a batch request) as records; fail(record, …) rejects one of them.'
-              : 'Runs for each record in turn; a form saves one record.'}
+              ? t('Gets all records saved together (an import, a batch request) as records; fail(record, …) rejects one of them.')
+              : t('Runs for each record in turn; a form saves one record.')}
           </div>
         </div>
         <fieldset className="field events" aria-invalid={fieldError === 'events'}>
-          <legend>On</legend>
+          <legend>{t('On', {}, 'event')}</legend>
           {TRIGGER_EVENTS.map(({ value, label }) => (
             <label key={value}>
               <input
@@ -238,7 +238,7 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
           ))}
         </fieldset>
         <div className="field">
-          <label htmlFor="trigger-order">Order</label>
+          <label htmlFor="trigger-order">{t('Order')}</label>
           <input
             id="trigger-order"
             inputMode="numeric"
@@ -250,7 +250,7 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
             }}
             onBlur={() => setOrder(String(draft.order))}
           />
-          <div className="hint">Triggers of one object run from the lowest number to the highest.</div>
+          <div className="hint">{t('Triggers of one object run from the lowest number to the highest.')}</div>
         </div>
         <div className="field">
           <label htmlFor="trigger-active">
@@ -260,13 +260,13 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
               checked={draft.active}
               onChange={(e) => patch({ active: e.target.checked })}
             />{' '}
-            Active
+            {t('Active')}
           </label>
         </div>
       </section>
 
       <section className="card">
-        <h2>Code</h2>
+        <h2>{t('Code', {}, 'source')}</h2>
         <CodeEditor
           key={editorKey}
           initial={draft.source}
@@ -280,7 +280,7 @@ function TriggerForm({ describe, saved, onSaved, onDeleted }: FormProps) {
             if (changed) void save();
           }}
         />
-        <p className="hint">JavaScript or TypeScript; types are not checked. To leave the editor with the keyboard, press Esc, then Tab.</p>
+        <p className="hint">{t('JavaScript or TypeScript; types are not checked. To leave the editor with the keyboard, press Esc, then Tab.')}</p>
         <Reference scope={draft.scope} />
       </section>
 
@@ -339,16 +339,15 @@ function TestPanel({ describe, draft, triggerId, onCodeError }: TestProps) {
 
   return (
     <section className="card">
-      <h2>Test</h2>
+      <h2>{t('Test')}</h2>
       <p className="hint">
-        Runs the code above, saved or not, together with the other active triggers. Nothing is saved: all changes are
-        undone at the end.
+        {t('Runs the code above, saved or not, together with the other active triggers. Nothing is saved: all changes are undone at the end.')}
       </p>
       <ErrorBanner error={error} />
       <form onSubmit={run}>
         <div className="fields">
           <div className="field">
-            <label htmlFor={`${id}-event`}>Event</label>
+            <label htmlFor={`${id}-event`}>{t('Event')}</label>
             <select id={`${id}-event`} value={event ?? ''} onChange={(e) => setChosen(e.target.value as TriggerEvent)}>
               {events.map((e) => (
                 <option key={e.value} value={e.value}>
@@ -358,7 +357,7 @@ function TestPanel({ describe, draft, triggerId, onCodeError }: TestProps) {
             </select>
           </div>
           <div className="field">
-            <label htmlFor={`${id}-record`}>{event === 'insert' ? 'Copy values from (optional)' : 'Record'}</label>
+            <label htmlFor={`${id}-record`}>{event === 'insert' ? t('Copy values from (optional)') : t('Record')}</label>
             <LookupInput
               id={`${id}-record`}
               object={describe.name}
@@ -370,12 +369,12 @@ function TestPanel({ describe, draft, triggerId, onCodeError }: TestProps) {
           </div>
           {withValues && (
             <div className="field">
-              <label htmlFor={`${id}-values`}>{event === 'insert' ? 'Field values, JSON' : 'Changes, JSON'}</label>
+              <label htmlFor={`${id}-values`}>{event === 'insert' ? t('Field values, JSON') : t('Changes, JSON')}</label>
               <textarea
                 id={`${id}-values`}
                 rows={2}
                 spellCheck={false}
-                placeholder='{ "phone": "555" }'
+                placeholder='{ "phone": "555" }' // not-translated: пример кода
                 value={values}
                 onChange={(e) => setValues(e.target.value)}
               />
@@ -384,29 +383,29 @@ function TestPanel({ describe, draft, triggerId, onCodeError }: TestProps) {
         </div>
         <div className="form-actions">
           <button type="submit" disabled={running || !event}>
-            {running ? 'Running…' : 'Run test'}
+            {running ? t('Running…') : t('Run test')}
           </button>
-          {!event && <span className="hint">Choose at least one event above.</span>}
+          {!event && <span className="hint">{t('Choose at least one event above.')}</span>}
         </div>
       </form>
       {result && (
         <div className="test-result" role="status">
           {result.error ? (
             <p className="field-error">
-              {result.error.line !== null && `Line ${result.error.line}: `}
+              {result.error.line !== null && `${t('Line {line}:', { line: result.error.line })} `}
               {result.error.message}
               {result.error.field !== null && ` (${label(result.error.field)})`}
             </p>
           ) : (
-            <p>Completed without errors.</p>
+            <p>{t('Completed without errors.')}</p>
           )}
           {result.changes.length > 0 && (
             <table className="plain">
               <thead>
                 <tr>
-                  <th>Field</th>
-                  <th>Before</th>
-                  <th>After</th>
+                  <th>{t('Field')}</th>
+                  <th>{t('Before')}</th>
+                  <th>{t('After')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -421,7 +420,7 @@ function TestPanel({ describe, draft, triggerId, onCodeError }: TestProps) {
             </table>
           )}
           {result.log.length > 0 && (
-            <pre className="log" aria-label="Log">
+            <pre className="log" aria-label={t('Log')}>
               {result.log.map((entry) => `${entry.trigger}: ${entry.text}`).join('\n')}
             </pre>
           )}
@@ -432,54 +431,56 @@ function TestPanel({ describe, draft, triggerId, onCodeError }: TestProps) {
 }
 
 const RECORD_REFERENCE: { code: string; text: string }[] = [
-  { code: 'record', text: 'The record. Before insert and update its fields can be changed; fields are named by API name.' },
-  { code: 'old', text: 'The values before an update, otherwise null.' },
-  { code: "changed('phone')", text: 'Whether the field differs from its previous value.' },
-  { code: "fail('Message', 'phone')", text: 'Rejects the save and shows the message, next to the field if one is given.' },
+  { code: 'record', text: t('The record. Before insert and update its fields can be changed; fields are named by API name.') },
+  { code: 'old', text: t('The values before an update, otherwise null.') },
+  { code: "changed('phone')", text: t('Whether the field differs from its previous value.') },
+  { code: "fail('Message', 'phone')", text: t('Rejects the save and shows the message, next to the field if one is given.') },
 ];
 
 const BATCH_REFERENCE: { code: string; text: string }[] = [
   {
     code: 'records',
-    text: 'The records saved together, as an array. Before insert and update their fields can be changed; a form saves one record.',
+    text: t('The records saved together, as an array. Before insert and update their fields can be changed; a form saves one record.'),
   },
-  { code: 'old[r.id]', text: 'The values of a record before an update, by its Id; empty on insert.' },
-  { code: "changed(r, 'phone')", text: 'Whether the field of this record differs from its previous value.' },
+  { code: 'old[r.id]', text: t('The values of a record before an update, by its Id; empty on insert.') },
+  { code: "changed(r, 'phone')", text: t('Whether the field of this record differs from its previous value.') },
   {
     code: "fail(r, 'Message', 'phone')",
-    text: 'Rejects this record only, next to the field if one is given; the code goes on with the others.',
+    text: t('Rejects this record only, next to the field if one is given; the code goes on with the others.'),
   },
 ];
 
 const COMMON_REFERENCE: { code: string; text: string }[] = [
-  { code: 'event, user', text: "'insert', 'update', 'delete' or 'undelete'; the user: id, name, username, role, is_admin." },
-  { code: 'today(7)', text: 'A date in the format of date fields, here a week from now (UTC).' },
-  { code: "db.get('contact', id)", text: 'A record or null.' },
+  { code: 'event, user', text: t("'insert', 'update', 'delete' or 'undelete'; the user: id, name, username, role, is_admin.") },
+  { code: 'today(7)', text: t('A date in the format of date fields, here a week from now (UTC).') },
+  { code: "db.get('contact', id)", text: t('A record or null.') },
   {
     code: "db.query('contact', { where: { account_id: record.id }, sort: '-name', limit: 10 })",
-    text: 'Up to 500 records. Other conditions: filter: [{ field, op, value }] and logic: "or". A date can be compared with "today", "this_month", "last_n_days:30" (UTC). Conditions and sort can use a field of a related record: "account_id.industry".',
+    text: t('Up to 500 records. Other conditions: {filter} and logic: "or". A date can be compared with "today", "this_month", "last_n_days:30" (UTC). Conditions and sort can use a field of a related record: "account_id.industry".', {
+      filter: 'filter: [{ field, op, value }]', // not-translated: код
+    }),
   },
-  { code: "db.count('contact', { where: { account_id: record.id } })", text: 'The number of records.' },
+  { code: "db.count('contact', { where: { account_id: record.id } })", text: t('The number of records.') },
   {
     code: "db.insert('contact', values), db.update('contact', id, values), db.delete('contact', id)",
-    text: 'Change other records; their triggers run too.',
+    text: t('Change other records; their triggers run too.'),
   },
   {
     code: "db.insert('contact', [values, …]), db.update('contact', [{ id, …values }, …]), db.delete('contact', [id, …])",
-    text: 'Up to 200 records at once, all or none, as one db call; an error tells the failed one in error.index.',
+    text: t('Up to 200 records at once, all or none, as one db call; an error tells the failed one in error.index.'),
   },
   {
     code: "label('Deal_won', { deal: record.name })",
-    text: 'The text of a custom label in the language of the user; {deal} in it is replaced. Labels are kept on the page Custom labels.',
+    text: t('The text of a custom label in the language of the user; {placeholder} in it is replaced. Labels are kept on the page Custom labels.', { placeholder: '{deal}' }),
   },
-  { code: 'console.log(record)', text: 'Shows a value in the test results and writes it to the server log.' },
+  { code: 'console.log(record)', text: t('Shows a value in the test results and writes it to the server log.') },
 ];
 
 function Reference({ scope }: { scope: TriggerScope }) {
   const items = [...(scope === 'batch' ? BATCH_REFERENCE : RECORD_REFERENCE), ...COMMON_REFERENCE];
   return (
     <details className="reference">
-      <summary>What is available in the code</summary>
+      <summary>{t('What is available in the code')}</summary>
       <dl>
         {items.map(({ code, text }) => (
           <div key={code}>
@@ -491,12 +492,7 @@ function Reference({ scope }: { scope: TriggerScope }) {
         ))}
       </dl>
       <p className="hint">
-        The code sees all records whatever the user may access. If a trigger rejects a record, that record is not
-        saved, and what its triggers did to other records through db is undone: the save is repeated without it. A
-        trigger that only reads leaves the other records as they are. All triggers of one save may take up to 10 seconds and 1000 db calls; when records are
-        saved together, these limits are for all of them. Records deleted along with their master and recalculated
-        roll-ups do not run triggers. There is no access to the network, and async code is not needed: db functions
-        return the result directly.
+        {t('The code sees all records whatever the user may access. If a trigger rejects a record, that record is not saved, and what its triggers did to other records through db is undone: the save is repeated without it. A trigger that only reads leaves the other records as they are. All triggers of one save may take up to 10 seconds and 1000 db calls; when records are saved together, these limits are for all of them. Records deleted along with their master and recalculated roll-ups do not run triggers. There is no access to the network, and async code is not needed: db functions return the result directly.')}
       </p>
     </details>
   );

@@ -15,6 +15,7 @@ import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync, useUnloadWarning } from '../hooks';
 import { filterRecordIds } from '../lib/filters';
+import { t } from '../lib/i18n';
 import { relatedObjects } from '../lib/relatedFields';
 import { NEW_RULE, errorFields, isRuleChanged, newRule, ruleFields, ruleOperatorsOf } from '../lib/rules';
 
@@ -38,10 +39,10 @@ export function RulePage() {
   );
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data || loaded.data.describe.name !== object) return <p className="empty">Loading…</p>;
+  if (!loaded.data || loaded.data.describe.name !== object) return <p className="empty">{t('Loading…')}</p>;
   const { describe, rules, fields, names } = loaded.data;
   const rule = rules.find((r) => r.id === id) ?? null;
-  if (!rule && id !== NEW_RULE) return <p className="empty">Validation rule not found.</p>;
+  if (!rule && id !== NEW_RULE) return <p className="empty">{t('Validation rule not found.')}</p>;
 
   return (
     <RuleForm
@@ -128,35 +129,35 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/setup/${describe.name}`}>
-            {describe.label}: validation rules
+            {t('{object}: validation rules', { object: describe.label })}
           </Link>
-          <h1>{saved ? saved.label : 'New validation rule'}</h1>
+          <h1>{saved ? saved.label : t('New validation rule')}</h1>
         </div>
         {saved && !confirmingDelete && (
           <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
-            Delete…
+            {t('Delete…')}
           </button>
         )}
         {confirmingDelete && (
           <>
-            <span className="hint">Delete this rule?</span>
+            <span className="hint">{t('Delete this rule?')}</span>
             <button type="button" className="danger" disabled={busy} onClick={remove}>
-              Delete
+              {t('Delete')}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
-              Cancel
+              {t('Cancel')}
             </button>
           </>
         )}
         <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
-          {busy ? 'Saving…' : 'Save'}
+          {busy ? t('Saving…') : t('Save')}
         </button>
       </header>
       <ErrorBanner error={error} />
 
       <section className="card fields">
         <div className="field">
-          <label htmlFor="rule-label">Name</label>
+          <label htmlFor="rule-label">{t('Name')}</label>
           <input
             id="rule-label"
             value={draft.label}
@@ -173,11 +174,11 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
               checked={draft.active}
               onChange={(e) => patch({ active: e.target.checked })}
             />{' '}
-            Active
+            {t('Active')}
           </label>
         </div>
         <div className="field wide">
-          <label htmlFor="rule-description">Description *</label>
+          <label htmlFor="rule-description">{t('Description *')}</label>
           <textarea
             id="rule-description"
             rows={4}
@@ -189,14 +190,13 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
             onChange={(e) => patch({ description: e.target.value })}
           />
           <p className="hint" id="rule-description-hint">
-            For someone who did not write this rule: what it protects, what goes wrong without it, and what to do when an
-            exception is needed. Only administrators see it.
+            {t('For someone who did not write this rule: what it protects, what goes wrong without it, and what to do when an exception is needed. Only administrators see it.')}
           </p>
         </div>
       </section>
 
       <section className="card">
-        <h2>The change is refused when</h2>
+        <h2>{t('The change is refused when')}</h2>
         <ConditionsEditor
           id="rule-condition"
           fields={fields}
@@ -205,19 +205,16 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
           onNames={(more) => setNames((current) => ({ ...current, ...more }))}
           onChange={(condition) => patch({ condition: condition ?? { conditions: [] } })}
           operators={operators}
-          emptyHint="Add at least one condition."
+          emptyHint={t('Add at least one condition.')}
         />
         <p className="hint">
-          Checked whenever a record is created or changed: on the form, in an import, through the API and from
-          triggers — after before-triggers, so their changes count. A rule about deleting or restoring needs the condition
-          “Record is being deleted” or “is being restored”. Fields of related records are seen whatever the
-          user’s access.
+          {t('Checked whenever a record is created or changed: on the form, in an import, through the API and from triggers — after before-triggers, so their changes count. A rule about deleting or restoring needs the condition “Record is being deleted” or “is being restored”. Fields of related records are seen whatever the user’s access.')}
         </p>
       </section>
 
       <section className="card fields">
         <div className="field wide">
-          <label htmlFor="rule-message">Error message</label>
+          <label htmlFor="rule-message">{t('Error message')}</label>
           <textarea
             id="rule-message"
             rows={2}
@@ -228,17 +225,17 @@ function RuleForm({ describe, fields, names: loadedNames, saved, onSaved, onDele
           />
         </div>
         <div className="field">
-          <label htmlFor="rule-error-field">Show the message</label>
+          <label htmlFor="rule-error-field">{t('Show the message')}</label>
           <select
             id="rule-error-field"
             value={draft.error_field ?? ''}
             aria-invalid={fieldError === 'error_field'}
             onChange={(e) => patch({ error_field: e.target.value === '' ? null : e.target.value })}
           >
-            <option value="">At the top of the form</option>
+            <option value="">{t('At the top of the form')}</option>
             {errorFields(describe).map((f) => (
               <option key={f.name} value={f.name}>
-                At the field {f.label}
+                {t('At the field {field}', { field: f.label })}
               </option>
             ))}
           </select>

@@ -2,6 +2,7 @@ import { useState } from 'react';
 
 import { api, type FieldMeta, type ObjectDescribe } from '../api';
 import { useAsync } from '../hooks';
+import { t } from '../lib/i18n';
 import { fieldRemovalEffects } from '../lib/schema';
 import { RemovalPanel } from './RemovalPanel';
 
@@ -33,14 +34,15 @@ export function FieldRemoval({ describe, field, onDeleted, onCancel }: FieldRemo
 
   return (
     <RemovalPanel
-      what={`field “${field.label}”`}
+      label={t('Delete field “{name}”', { name: field.label })}
+      question={t('Delete field “{name}”?', { name: field.label })}
       name={field.name}
       loading={!usage.data && !usage.error}
       error={error ?? usage.error}
       blockers={usage.data?.blockers ?? []}
       effects={usage.data ? fieldRemovalEffects(field, describe.label, usage.data) : []}
       mentions={usage.data?.triggers ?? []}
-      mentionHint={`These triggers mention “${field.name}” in their code and will fail if they still use the field — check them:`}
+      mentionHint={t('These triggers mention “{name}” in their code and will fail if they still use the field — check them:', { name: field.name })}
       busy={busy}
       onConfirm={remove}
       onCancel={onCancel}
