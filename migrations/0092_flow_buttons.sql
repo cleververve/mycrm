@@ -33,6 +33,11 @@ ALTER TABLE crm.flow_delivery
     ADD CONSTRAINT flow_delivery_run_check
         CHECK ((run_status IS NULL) = (run_ended_at IS NULL) AND (run_error IS NULL OR run_status IS NOT NULL));
 
+-- Последние запуски записи: у администратора — все, у прочих — нажатия. Первый — тоже с условием: без него `tg_flow_event` на
+-- пустой таблице выбирал его вместо `flow_delivery_record_idx` и читал бы все доставки записи, а не только этой транзакции.
+CREATE INDEX flow_delivery_runs_idx ON crm.flow_delivery (record_id, number) WHERE status <> 'skipped';
+CREATE INDEX flow_delivery_presses_idx ON crm.flow_delivery (record_id, number) WHERE event = 'requested';
+
 COMMENT ON COLUMN crm.flow_delivery.run_error IS 'Почему упал запуск: слова Flowman, только администратору.';
 
 -- ---------------------------------------------------------------------------

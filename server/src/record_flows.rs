@@ -6,7 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
@@ -67,6 +67,8 @@ pub async fn of_record(
 async fn runs(conn: &mut PgConnection, user: &CurrentUser, record: &str) -> Result<Vec<Value>, ApiError> {
     // `id` — порядковый номер, а не номер доставки: тем сообщают о конце запуска, и знать его остальным незачем. От адреса
     // webhook виден один узел, и страницы отдельного запуска, известной по его номеру, у редактора Flowman нет.
+    // Свой запрос у каждого из двух: по условию «администратор или нажатие» индекс нажатий не взять.
+    let seen = if user.is_admin { "true".to_string() } else { format!("d.event = 'requested' AND {VISIBLE}") };
     let mut runs: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT jsonb_build_object(
                     'id', d.number, 'flow', jsonb_build_object('id', s.id, 'label', s.label), 'event', d.event,
@@ -75,7 +77,7 @@ async fn runs(conn: &mut PgConnection, user: &CurrentUser, record: &str) -> Resu
                 || CASE WHEN $2 THEN jsonb_build_object('error', d.error, 'run_error', d.run_error, 'run_id', d.run_id,
                                                         'flowman_url', substring(s.url FROM '^https?://[^/]+/') || 'executions') ELSE '{{}}' END
            FROM crm.flow_delivery d JOIN crm.flow_subscription s ON s.id = d.subscription_id
-          WHERE d.record_id = $3 AND d.status <> 'skipped' AND ($2 OR d.event = 'requested' AND {VISIBLE})
+          WHERE d.record_id = $3 AND d.status <> 'skipped' AND {seen}
           ORDER BY d.number DESC LIMIT $4"
     )))
     .bind(&user.id)
@@ -200,15 +202,15 @@ impl RunError {
 }
 
 /// `POST /api/flow-runs/{delivery}` — запуск этой доставки кончился: 204. Меняет только состояние запуска. Приходит дважды, не
-/// по порядку и раньше ответа на саму доставку, поэтому верно то, у чего `ended_at` позже.
+/// по порядку и раньше ответа на саму доставку. Номера запусков растут, поэтому верно сообщение о большем номере, а об одном
+/// запуске — то, у чего `ended_at` позже.
 pub async fn ended(
     State(state): State<AppState>,
     _program: Program,
     Path(delivery): Path<String>,
     ApiJson(body): ApiJson<Ended>,
 ) -> Result<StatusCode, ApiError> {
-    // База понимает и «infinity» с «tomorrow»: такой конец был бы верен навсегда.
-    if !body.ended_at.starts_with(|c: char| c.is_ascii_digit()) {
+    if !is_time(&state.db, &body.ended_at).await? {
         return Err(ApiError::bad_request("validation_failed", "ended_at must be a date and time").with_field("ended_at"));
     }
     let unknown = || ApiError::not_found("this delivery does not exist: it may be too old");
@@ -217,8 +219,11 @@ pub async fn ended(
     }
     let is_known: bool = sqlx::query_scalar(
         "WITH d AS (SELECT id FROM crm.flow_delivery WHERE id = $1::uuid AND status <> 'skipped'),
-              changed AS (UPDATE crm.flow_delivery x SET run_id = $2, run_status = $3, run_error = $4, run_ended_at = $5::timestamptz
-                            FROM d WHERE x.id = d.id AND (x.run_ended_at IS NULL OR x.run_ended_at < $5::timestamptz))
+              changed AS (UPDATE crm.flow_delivery x SET run_id = $2, run_status = $3, run_ended_at = $5::timestamptz,
+                                                              -- В словах Flowman могут быть данные записи, а её больше нет.
+                                                              run_error = CASE WHEN NOT x.record_gone THEN $4 END
+                            FROM d WHERE x.id = d.id AND (x.run_id IS NULL OR x.run_id < $2 OR
+                                   x.run_id = $2 AND (x.run_ended_at IS NULL OR x.run_ended_at < $5::timestamptz)))
          SELECT EXISTS (SELECT 1 FROM d)",
     )
     .bind(&delivery)
@@ -229,6 +234,14 @@ pub async fn ended(
     .fetch_one(&state.db)
     .await?;
     if is_known { Ok(StatusCode::NO_CONTENT) } else { Err(unknown()) }
+}
+
+/// База понимает и «infinity» с «tomorrow»: такой конец был бы верен навсегда. Поэтому время начинается с цифры.
+async fn is_time(db: &PgPool, text: &str) -> Result<bool, sqlx::Error> {
+    if !text.starts_with(|c: char| c.is_ascii_digit()) || text.contains('\0') {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT pg_input_is_valid($1, 'timestamptz')").bind(text).fetch_one(db).await
 }
 
 /// Похож ли текст на Id доставки: сравнивать `id::text` значило бы читать всю таблицу.

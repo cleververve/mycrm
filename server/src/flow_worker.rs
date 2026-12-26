@@ -339,7 +339,7 @@ async fn finish(db: &PgPool, delivery: &Taken, outcome: Outcome) -> Result<(), s
         "UPDATE crm.flow_delivery d
             SET status = n.status, leased_until = NULL, run_id = coalesce($5, d.run_id),
                 run_status = CASE WHEN $5 IS NULL OR d.run_id = $5 THEN d.run_status END,
-                run_error = CASE WHEN $5 IS NULL OR d.run_id = $5 THEN d.run_error END,
+                run_error = CASE WHEN NOT d.record_gone AND ($5 IS NULL OR d.run_id = $5) THEN d.run_error END,
                 run_ended_at = CASE WHEN $5 IS NULL OR d.run_id = $5 THEN d.run_ended_at END,
                 error = CASE WHEN n.status = 'done' THEN $4 ELSE coalesce($4, d.error, $6) END,
                 payload = CASE WHEN n.status = 'done' OR (n.status = 'failed' AND d.record_gone) THEN '{}' ELSE d.payload END,

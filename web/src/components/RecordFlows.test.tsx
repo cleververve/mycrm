@@ -31,7 +31,7 @@ const looks = () => sent.filter((request) => request.startsWith('GET')).length;
 const presses = () => sent.filter((request) => request.startsWith('POST'));
 
 beforeEach(() => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ now: new Date('2026-12-26T08:00:05Z') });
   card = { buttons: [button()], runs: [] };
   answer = () => json(202, { id: 7 });
   sent = [];
@@ -51,10 +51,11 @@ afterEach(() => {
 
 /** Проходит столько времени, и всё, что за него случилось, показано. */
 const pass = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
-/** Час, по полминуты: таймеры ставит отрисовка, а она бывает только между шагами. */
-const passHour = async () => {
-  for (let i = 0; i < 120; i++) await pass(30_000);
+/** По полминуты: таймеры ставит отрисовка, а она бывает только между шагами. */
+const passMinutes = async (minutes: number) => {
+  for (let i = 0; i < minutes * 2; i++) await pass(30_000);
 };
+const passHour = () => passMinutes(60);
 async function open(isAdmin = false) {
   const view = render(
     <MemoryRouter>
@@ -141,7 +142,7 @@ describe('flows of a record', () => {
     await pass(1000);
     expect(looks()).toBe(3);
     expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull();
-    await passHour();
+    await passMinutes(20);
     expect(looks()).toBe(21);
     theButton('Refresh').focus();
     fireEvent.click(theButton('Refresh'));
@@ -156,7 +157,7 @@ describe('flows of a record', () => {
     card.runs = [run()];
     await open();
     await show('hidden');
-    await passHour();
+    await passMinutes(30);
     expect(looks()).toBe(1);
     // Вернулись — сразу, а не через паузу.
     await show('visible');
@@ -165,6 +166,58 @@ describe('flows of a record', () => {
     expect(looks()).toBe(2);
     await pass(1000);
     expect(looks()).toBe(3);
+    // Пока не смотрели, запуск состарился: показать, чем он кончился, всё равно нужно — один раз.
+    await show('hidden');
+    await passHour();
+    await show('visible');
+    await passMinutes(5);
+    expect(looks()).toBe(4);
+  });
+
+  it('are not waited for when they are old', async () => {
+    // Флоу без onEnd остаётся начатым навсегда; застряла и отправка.
+    const old = { created_date: '2026-12-26T07:00:00Z' };
+    card.runs = [run({ id: 9, ...old }), run({ id: 8, ...old, status: 'sending' }), run({ id: 7, ...old, status: 'done', run_status: 'started' })];
+    await open();
+    await passHour();
+    expect([looks(), cells().length, screen.queryByText(/have not ended yet/), screen.queryByRole('button', { name: 'Refresh' })]).toEqual([1, 3, null, null]);
+    // Чуть моложе часа и «из будущего» (часы сервера спешат) — ждут.
+    for (const created_date of ['2026-12-26T09:00:06Z', '2026-12-26T12:00:00Z']) {
+      cleanup();
+      vi.setSystemTime(new Date('2026-12-26T10:00:05Z'));
+      sent = [];
+      card.runs = [run({ created_date, status: 'done', run_status: 'started' })];
+      await open();
+      await pass(2000);
+      expect(looks(), created_date).toBe(2);
+    }
+  });
+
+  it('are pressed independently of each other', async () => {
+    const [one, two] = [button(false, 'B1', 'One'), button(false, 'B2', 'Two')];
+    card.buttons = [one, two];
+    await open();
+    const busy = () => ['One', 'Two'].map((name) => theButton(name).getAttribute('aria-disabled') === 'true');
+    const waiting: ((answer: Response) => void)[] = [];
+    answer = () => new Promise((resolve) => waiting.push(resolve));
+    fireEvent.click(theButton('One'));
+    fireEvent.click(theButton('Two'));
+    expect([busy(), said()]).toEqual([[true, true], 'Two: Waiting to start']);
+    // Вторая ответила первой и уже кончилась, о первой ещё ничего не известно.
+    card.runs = [run({ id: 8, flow: { id: 'B2', label: 'Two' }, ...COMPLETED })];
+    waiting[1]!(json(202, { id: 8 }));
+    await pass();
+    expect([busy(), said()]).toEqual([[true, false], 'Two: Completed']);
+
+    // Отказ первой не освобождает вторую, нажатую снова, и не стирает того, что о ней сказано.
+    fireEvent.click(theButton('Two'));
+    waiting[0]!(json(409, { error: { code: 'already_requested', message: 'this flow is already requested', field: null } }));
+    await pass();
+    expect([busy(), said(), screen.getByRole('alert').textContent]).toEqual([[false, true], 'Two: Waiting to start', 'this flow is already requested']);
+    waiting[2]!(json(202, { id: 9 }));
+    await pass();
+    expect([busy(), said()]).toEqual([[false, true], 'Two: Waiting to start']);
+    expect(presses()).toHaveLength(3);
   });
 
   it('are asked about again after a lost answer', async () => {

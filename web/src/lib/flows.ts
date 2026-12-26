@@ -47,8 +47,15 @@ export function runLabel(run: Pick<FlowRun, 'status' | 'run_status'>): string {
 }
 
 /** Состояние запуска ещё переменится: доставка в пути или Flowman не сказал, чем он кончился. */
-export const isUnfinished = (run: Pick<FlowRun, 'status' | 'run_status'>) =>
-  run.status === 'pending' || run.status === 'sending' || run.run_status === 'started';
+const isUnfinished = (run: FlowRun) => run.status === 'pending' || run.status === 'sending' || run.run_status === 'started';
+
+const HOUR = 3_600_000;
+
+/**
+ * Ждать ли на карточке конца этого запуска: `at` — когда сервер ответил. Старше часа — нет: флоу без `onEnd` остаётся начатым
+ * навсегда. Начатый «в будущем» — недавний: часы сервера спешат.
+ */
+export const isAwaited = (run: FlowRun, at: number) => isUnfinished(run) && at - Date.parse(run.created_date) < HOUR;
 
 /**
  * Через сколько спросить снова, если уже спрашивали `asked` раз: от двух секунд до минуты. `null` — хватит, прошло около

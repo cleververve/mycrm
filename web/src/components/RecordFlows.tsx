@@ -5,7 +5,7 @@ import { api, ApiError, type FlowButton, type FlowRun } from '../api';
 import { useAsync, useTabVisible } from '../hooks';
 import { ignoreKeyRepeat } from '../lib/assignments';
 import { formatDateTime } from '../lib/fields';
-import { eventLabel, isUnfinished, nextLook, runLabel } from '../lib/flows';
+import { eventLabel, isAwaited, nextLook, runLabel } from '../lib/flows';
 import { t } from '../lib/i18n';
 import { isUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
@@ -17,36 +17,43 @@ interface Props {
   isAdmin: boolean;
 }
 
-/** Нажатие с этой страницы: `run` — его запуск, `null` — сервер ещё не ответил. */
-interface Pressed {
-  button: FlowButton;
-  run: number | null;
-}
+/** Нажатия с этой страницы по Id кнопки: запуск, `null` — сервер ещё не ответил. Отказ стирает своё нажатие. */
+type Presses = Record<string, number | null>;
 
 /** Флоу на карточке (docs/flows.md): кнопки и последние запуски. Нет ни того, ни другого — нет и блока. */
 export function RecordFlows({ object, id, isAdmin }: Props) {
-  const { data, error, loading, reload } = useAsync((signal) => api.recordFlows(object, id, signal), [object, id], { keep: true });
-  const [pressed, setPressed] = useState<Pressed | null>(null);
+  const { data, error, loading, reload } = useAsync(async (signal) => ({ ...(await api.recordFlows(object, id, signal)), at: Date.now() }), [object, id], { keep: true });
+  const [pressed, setPressed] = useState<Presses>({});
+  /** О ней говорят скринридеру. */
+  const [last, setLast] = useState<FlowButton | null>(null);
   const [failed, setFailed] = useState<Error | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const { isTired, restart } = useLook(data?.runs.some(isUnfinished) === true, loading, reload);
+  const { isTired, restart } = useLook(data?.runs.some((run) => isAwaited(run, data.at)) === true, loading, reload);
 
   if (!data) return <LoadError error={error} loading={loading} onRetry={reload} />;
   if (data.buttons.length === 0 && data.runs.length === 0) return null;
 
-  const run = pressed === null ? undefined : data.runs.find((r) => r.id === pressed.run);
   /** Сервер уже принял нажатие, а в перечне его ещё нет — кнопка всё ещё занята. */
-  const isBusy = (button: FlowButton) => button.busy || (pressed?.button.id === button.id && !data.runs.some((r) => pressed.run !== null && r.id >= pressed.run));
+  const isBusy = (button: FlowButton) => {
+    const own = pressed[button.id];
+    return button.busy || (own !== undefined && !data.runs.some((run) => own !== null && run.id >= own));
+  };
+  const said = (button: FlowButton) => {
+    const own = pressed[button.id];
+    return own === undefined ? null : `${button.label}: ${runLabel(data.runs.find((run) => run.id === own) ?? { status: 'pending', run_status: null })}`;
+  };
 
   const press = async (button: FlowButton) => {
     if (isBusy(button)) return;
     setFailed(null);
-    setPressed({ button, run: null });
+    setLast(button);
+    setPressed((all) => ({ ...all, [button.id]: null }));
     try {
-      setPressed({ button, run: (await api.pressFlow(object, id, button.id)).id });
+      const run = (await api.pressFlow(object, id, button.id)).id;
+      setPressed((all) => ({ ...all, [button.id]: run }));
     } catch (e) {
       const why = e instanceof Error ? e : new Error(String(e));
-      setPressed(null);
+      setPressed(({ [button.id]: _, ...others }) => others);
       setFailed(isUncertain(why) ? uncertainError(button.label, t('Check the runs below before you press it again.')) : why);
       if (e instanceof ApiError && e.code === 'unauthorized') return;
     }
@@ -71,7 +78,7 @@ export function RecordFlows({ object, id, isAdmin }: Props) {
         </div>
       )}
       <p className="visually-hidden" role="status">
-        {pressed && `${pressed.button.label}: ${runLabel(run ?? { status: 'pending', run_status: null })}`}
+        {last && said(last)}
       </p>
       {data.runs.length > 0 && <Runs object={object} runs={data.runs} isAdmin={isAdmin} />}
       {isTired && (

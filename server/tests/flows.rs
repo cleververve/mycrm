@@ -1604,7 +1604,7 @@ async fn a_button_is_set_up_with_roles_and_no_events(db: PgPool) {
     }
 }
 
-/// Сообщение о конце приходит дважды, не по порядку и раньше ответа на доставку: верно самое позднее.
+/// Сообщение о конце приходит дважды, не по порядку и раньше ответа на доставку: верно самое позднее о самом новом запуске.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn flowman_tells_how_a_run_ended(db: PgPool) {
     let crm = Crm::new(&db).await;
@@ -1670,12 +1670,19 @@ async fn flowman_tells_how_a_run_ended(db: PgPool) {
     again.accept(51);
     crm.until("SELECT count(*) = 2 FROM crm.flow_delivery WHERE status = 'done'").await;
     assert_eq!(shown("dana").await, is("done", "started", None));
+    // О прежнем сказали ещё раз — новый по-прежнему идёт.
+    assert_eq!(crm.ended(&token, &delivery, end(50, "failed", 35)).await, 204);
+    assert_eq!((shown("dana").await, &crm.card("root", &acme).await["runs"][0]["run_id"]), (is("done", "started", None), &json!(51)));
     // А ответ «такой уже был» номера не называет, и известный конец остаётся.
     assert_eq!(crm.ended(&token, &delivery, end(51, "completed", 31)).await, 204);
     crm.sql("UPDATE crm.flow_delivery SET status = 'pending', finished_date = NULL, next_try_at = now() WHERE run_id = 51; SELECT pg_notify('crm_flows', '')").await;
     flowman.next().await.reply(200, json!({ "status": "duplicate" }).to_string());
     crm.until("SELECT count(*) = 2 FROM crm.flow_delivery WHERE status = 'done'").await;
     assert_eq!((shown("dana").await, &crm.card("root", &acme).await["runs"][0]["run_id"]), (is("done", "completed", Some("31")), &json!(51)));
+    // О новом запуске узнали раньше, чем о нём ответили: он верен, даже если часы Flowman отстали.
+    assert_eq!(crm.ended(&token, &delivery, end(52, "cancelled", 5)).await, 204);
+    assert_eq!(crm.ended(&token, &delivery, end(51, "completed", 59)).await, 204);
+    assert_eq!((shown("dana").await, &crm.card("root", &acme).await["runs"][0]["run_id"]), (is("done", "cancelled", Some("05")), &json!(52)));
 
     // У доставки события — то же самое.
     let events = crm.flow("account", flowman.flow(json!({ "events": ["changed"], "label": "Events" }))).await;
@@ -1718,15 +1725,20 @@ async fn only_a_program_tells_how_a_run_ended(db: PgPool) {
         body[key] = value;
         body
     };
-    for (body, status) in [
-        (but("status", json!("exploded")), 422),
-        (but("execution_id", Value::Null), 422),
-        (but("ended_at", Value::Null), 422),
-        (but("ended_at", json!("infinity")), 400),
-        (but("ended_at", json!("tomorrow")), 400),
-        (but("ended_at", json!("2026-13-45T00:00:00Z")), 400),
+    let (unreadable, no_time) = ((422, json!("invalid_body"), Value::Null), (400, json!("validation_failed"), json!("ended_at")));
+    for (body, expected) in [
+        (but("status", json!("exploded")), &unreadable),
+        (but("execution_id", Value::Null), &unreadable),
+        (but("ended_at", Value::Null), &unreadable),
+        (but("ended_at", json!("infinity")), &no_time),
+        (but("ended_at", json!("tomorrow")), &no_time),
+        (but("ended_at", json!("2026-13-45T00:00:00Z")), &no_time),
+        (but("ended_at", json!("2026-12-26T00:00:00Z\u{0}")), &no_time),
     ] {
-        assert_eq!(crm.ended(&token, &delivery, body.clone()).await, status, "{body}");
+        let (status, answer) = crm.send(("authorization", &token), "POST", &path, Some(body.clone())).await;
+        let error = &answer["error"];
+        assert_eq!(&(status.as_u16(), error["code"].clone(), error["field"].clone()), expected, "{body}: {answer}");
+        assert!(!answer.to_string().contains("timestamp"), "words of the database: {answer}");
     }
     let row = &crm.rows(&flow).await[0];
     assert_eq!((&row["status"], &row["run_status"], &row["run_id"]), (&json!("pending"), &Value::Null, &Value::Null), "nothing of this changed the run");
@@ -1742,4 +1754,36 @@ async fn only_a_program_tells_how_a_run_ended(db: PgPool) {
     crm.sql("UPDATE crm.flow_delivery SET status = 'done', finished_date = now()").await;
     crm.transaction("root", &format!("SELECT crm.purge_record('{acme}')")).await;
     assert_eq!(crm.ended(&token, &delivery, end(1, "completed", 5)).await, 404);
+}
+
+/// Запись удалили насовсем, а запуск ещё шёл: чем он кончился, видно, а слов Flowman — в них могут быть её данные — нет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_deleted_record_leaves_no_words_of_flowman(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    let _worker = Worker::new(&db);
+    let token = crm.token("dana").await;
+    let (button, flow) = crm.button(&flowman, &[&crm.role("Standard User").await], json!({})).await;
+    let acme = crm.account("Acme").await;
+    crm.press("dana", &acme, &button).await;
+    let call = flowman.next().await;
+    let delivery = call.body["id"].as_str().unwrap().to_string();
+    let failed = |minute: u32| {
+        let mut body = end(41, "failed", minute);
+        body["error"] = json!({ "title": "Acme is refused" });
+        body
+    };
+    let shown = async || {
+        let row = crm.rows(&flow).await.remove(0);
+        (row["run_status"].clone(), row["run_ended_at"].as_str().map(|at| at[14..16].to_string()), row["run_error"].clone())
+    };
+    assert_eq!(crm.ended(&token, &delivery, failed(10)).await, 204);
+    assert_eq!(shown().await, (json!("failed"), Some("10".into()), json!("Acme is refused")));
+    crm.ok("dana", "DELETE", &format!("records/account/{acme}"), None).await;
+    crm.transaction("root", &format!("SELECT crm.purge_record('{acme}')")).await;
+    call.accept(41);
+    crm.until("SELECT count(*) = 1 FROM crm.flow_delivery WHERE status = 'done'").await;
+    assert_eq!(shown().await, (json!("failed"), Some("10".into()), Value::Null));
+    assert_eq!(crm.ended(&token, &delivery, failed(20)).await, 204);
+    assert_eq!(shown().await, (json!("failed"), Some("20".into()), Value::Null));
 }
