@@ -2,13 +2,14 @@
 
 import type { QuoteCalculation, RecordData } from '../api';
 import { DECIMAL, equal, inTreeOrder, number, text, withoutLine, type LineDraft } from './quoteLines';
+import { t } from './i18n';
 
 export const QUOTE_GROUP_OBJECT = 'quote_group';
 
 export const CUT_KINDS = [
   { value: 'discount_percent', label: '%' },
-  { value: 'discount_amount', label: 'amount' },
-  { value: 'target_total', label: 'total to reach' },
+  { value: 'discount_amount', label: t('amount') },
+  { value: 'target_total', label: t('total to reach') },
 ] as const;
 export type CutKind = (typeof CUT_KINDS)[number]['value'];
 export type CutSplit = 'Proportionally' | 'Equally';
@@ -46,15 +47,15 @@ export function groupDrafts(answer: QuoteCalculation): GroupDraft[] {
 /** Что не так со скидкой: такую серверу не посылают. */
 export function cutError(cut: CutDraft): string | null {
   const value = number(cut.value);
-  if (value !== null && !DECIMAL.test(value)) return 'The discount must be a number, zero or greater, with at most two decimals';
-  if (value !== null && cut.kind === 'discount_percent' && Number(value) > 100) return 'The discount cannot be more than 100%';
+  if (value !== null && !DECIMAL.test(value)) return t('The discount must be a number, zero or greater, with at most two decimals');
+  if (value !== null && cut.kind === 'discount_percent' && Number(value) > 100) return t('The discount cannot be more than 100%');
   return null;
 }
 
 export function groupError(group: GroupDraft): string | null {
-  if (group.name.trim() === '') return 'Enter the name of the group';
-  if (group.start === '' && group.end !== '') return 'Enter the first day of the group';
-  if (group.start !== '' && group.end !== '' && group.end < group.start) return 'The last day is before the first';
+  if (group.name.trim() === '') return t('Enter the name of the group');
+  if (group.start === '' && group.end !== '') return t('Enter the first day of the group');
+  if (group.start !== '' && group.end !== '' && group.end < group.start) return t('The last day is before the first');
   return cutError(group.cut);
 }
 
@@ -84,11 +85,15 @@ export function groupChanges(group: GroupDraft, loaded: GroupDraft | undefined):
 export const isGroupEdited = (group: GroupDraft, loaded: readonly GroupDraft[]): boolean =>
   group.id === null || Object.keys(groupChanges(group, loaded.find((g) => g.key === group.key))).length > 0;
 
+/** Имя уходит в данные: знаки направления письма, которыми `t` обрамляет подставленное, в нём не нужны. */
+const stored = (name: string): string => name.replace(/[\u2068\u2069]/g, '');
+
 /** Свободное имя вида «Group 2». */
 export function newGroup(key: string, groups: readonly GroupDraft[]): GroupDraft {
   let n = groups.length + 1;
-  while (groups.some((group) => group.name.trim() === `Group ${n}`)) n += 1;
-  return { key, id: null, name: `Group ${n}`, start: '', end: '', cut: cutDraft(null) };
+  const named = () => stored(t('Group {n}', { n }));
+  while (groups.some((group) => group.name.trim() === named())) n += 1;
+  return { key, id: null, name: named(), start: '', end: '', cut: cutDraft(null) };
 }
 
 const DAY = 86_400_000;
@@ -114,7 +119,7 @@ export function nextPeriod(start: string, end: string): { start: string; end: st
 /** «Year 1» — «Year 2»; без номера в конце — «Pilot, next period». */
 export function nextName(name: string): string {
   const numbered = /^(.*?)(\d{1,6})$/.exec(name.trim());
-  return (numbered ? `${numbered[1]}${Number(numbered[2]) + 1}` : `${name.trim()}, next period`).slice(0, 80);
+  return (numbered ? `${numbered[1]}${Number(numbered[2]) + 1}` : stored(t('{name}, next period', { name: name.trim() }))).slice(0, 80);
 }
 
 /**

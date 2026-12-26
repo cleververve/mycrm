@@ -1,5 +1,6 @@
 import type { GroupMember } from '../api';
 import type { RowShape } from './assignments';
+import { t } from './i18n';
 import type { Recipient, RecipientKind } from './sharing';
 
 // Состав группы пользователей (docs/user-groups.md): панель «Members» на карточке группы.
@@ -20,15 +21,18 @@ export const MEMBER_ROWS: RowShape<GroupMember> = {
 };
 
 /** Что показывает панель пустой группы. */
-export const NO_MEMBERS = 'This group has no members.';
+export const NO_MEMBERS = t('This group has no members.');
 
 /** Под составом: кого он означает. */
-export const MEMBERS_HINT =
-  'A role stands for every user who has it, a group for everyone in it. Records shared with this group are open to all of them and to their managers.';
+export const MEMBERS_HINT = t(
+  'A role stands for every user who has it, a group for everyone in it. Records shared with this group are open to all of them and to their managers.',
+);
 
 /** Почему выбранного нельзя добавить: он уже в составе. `null` — можно или никто не выбран. */
 export function memberProblem(kind: RecipientKind, id: string, list: readonly GroupMember[]): string | null {
-  return list.some((m) => memberOf(m).id === id) ? `This ${kind} is already in the group.` : null;
+  if (!list.some((m) => memberOf(m).id === id)) return null;
+  if (kind === 'user') return t('This user is already in the group.');
+  return kind === 'role' ? t('This role is already in the group.') : t('This group is already in the group.');
 }
 
 /**

@@ -5,8 +5,9 @@ import { api, type ListFilter } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync } from '../hooks';
+import { inSentence, t } from '../lib/i18n';
 import { UNCHOSEN } from '../lib/lookup';
-import { QUOTE_OBJECT, money } from '../lib/quoteLines';
+import { QUOTE_OBJECT, money, termName } from '../lib/quoteLines';
 import {
   ACCOUNT_OBJECT,
   ACTIONS,
@@ -67,7 +68,7 @@ export function AccountSubscriptions() {
   const [error, setError] = useState<Error | null>(null);
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data) return <p className="empty">Loading…</p>;
+  if (!loaded.data) return <p className="empty">{t('Loading…')}</p>;
   const { account, list, names, renewed, day } = loaded.data;
   const reason = (row: (typeof list.rows)[number]) => unavailable(row, kind, renewed, day);
   const available = list.rows.filter((row) => reason(row) === null).map((row) => row.id);
@@ -83,7 +84,7 @@ export function AccountSubscriptions() {
     event.preventDefault();
     if (busy || picked.length === 0) return;
     if (typedDeal.trim() !== '') {
-      setError(new Error(`Opportunity: ${UNCHOSEN}`));
+      setError(new Error(t('Opportunity: {problem}', { problem: UNCHOSEN })));
       document.getElementById('subscription-deal')?.focus();
       return;
     }
@@ -108,14 +109,14 @@ export function AccountSubscriptions() {
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/o/${ACCOUNT_OBJECT}/${id}`}>
-            Account {account.name}
+            {t('Account {name}', { name: String(account.name) })}
           </Link>
-          <h1>Subscriptions</h1>
+          <h1>{t('Subscriptions')}</h1>
         </div>
       </header>
       <ErrorBanner error={error} />
       {list.rows.length === 0 ? (
-        <p className="empty">No active subscriptions. An accepted quote creates them.</p>
+        <p className="empty">{t('No active subscriptions. An accepted quote creates them.')}</p>
       ) : (
         <form onSubmit={submit}>
           <section className="card">
@@ -125,18 +126,18 @@ export function AccountSubscriptions() {
                   <th>
                     <input
                       type="checkbox"
-                      aria-label="Choose all"
+                      aria-label={t('Choose all')}
                       checked={available.length > 0 && picked.length === available.length}
                       disabled={available.length === 0}
                       onChange={(e) => toggle(available, e.target.checked)}
                     />
                   </th>
-                  <th>Subscription</th>
-                  <th>Product</th>
-                  <th className="number">Quantity</th>
-                  <th className="number">Net price</th>
-                  <th>From</th>
-                  <th>Last day</th>
+                  <th>{t('Subscription')}</th>
+                  <th>{t('Product')}</th>
+                  <th className="number">{t('Quantity')}</th>
+                  <th className="number">{t('Net price')}</th>
+                  <th>{t('From')}</th>
+                  <th>{t('Last day')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -145,7 +146,7 @@ export function AccountSubscriptions() {
                     <td>
                       <input
                         type="checkbox"
-                        aria-label={`Choose ${row.name}`}
+                        aria-label={t('Choose {name}', { name: String(row.name) })}
                         checked={picked.includes(row.id)}
                         disabled={reason(row) !== null}
                         aria-describedby={reason(row) !== null ? `why-${row.id}` : undefined}
@@ -165,26 +166,26 @@ export function AccountSubscriptions() {
                     <td className="number">
                       {money(row.unit_price, row.currency)}
                       {row.unit_price != null && row.billing_period != null && (
-                        <span className="hint"> per {String(row.billing_period).toLowerCase()}</span>
+                        <span className="hint"> {t('per {period}', { period: inSentence(termName(row.billing_period)) })}</span>
                       )}
                     </td>
                     <td>{String(row.start_date ?? '')}</td>
-                    <td>{row.end_date ? String(row.end_date) : row.selling_model === 'Evergreen' ? 'until cancelled' : ''}</td>
+                    <td>{row.end_date ? String(row.end_date) : row.selling_model === 'Evergreen' ? t('until cancelled') : ''}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
             {list.total > list.shown && (
               <p className="hint">
-                Showing the latest {list.shown} of {list.total}.
+                {t('Showing the latest {shown} of {total}.', { shown: list.shown, total: list.total })}
               </p>
             )}
           </section>
           <section className="card">
-            <h2>Make a quote for the chosen ones</h2>
+            <h2>{t('Make a quote for the chosen ones')}</h2>
             <div className="fields">
               <div className="field">
-                <label htmlFor="subscription-kind">What to do</label>
+                <label htmlFor="subscription-kind">{t('What to do')}</label>
                 <select id="subscription-kind" value={kind} disabled={busy} onChange={(e) => setKind(e.target.value as SubscriptionAction)}>
                   {ACTIONS.map((action) => (
                     <option key={action.value} value={action.value}>
@@ -195,12 +196,12 @@ export function AccountSubscriptions() {
                 <div className="hint">{ACTIONS.find((a) => a.value === kind)?.hint}</div>
               </div>
               <div className="field">
-                <label htmlFor="subscription-start">First day</label>
+                <label htmlFor="subscription-start">{t('First day')}</label>
                 <input id="subscription-start" type="date" value={start} disabled={busy} onChange={(e) => setStart(e.target.value)} />
                 <div className="hint">{ACTIONS.find((a) => a.value === kind)?.start}</div>
               </div>
               <div className="field">
-                <label htmlFor="subscription-deal">Opportunity</label>
+                <label htmlFor="subscription-deal">{t('Opportunity')}</label>
                 <LookupInput
                   id="subscription-deal"
                   object="opportunity"
@@ -211,12 +212,12 @@ export function AccountSubscriptions() {
                   onChange={(chosenId, name) => setDeal({ id: chosenId, name })}
                   onTyped={setTypedDeal}
                 />
-                <div className="hint">Empty: a new one is created.</div>
+                <div className="hint">{t('Empty: a new one is created.')}</div>
               </div>
             </div>
             <div className="form-actions">
               <button type="submit" className="primary" disabled={busy || picked.length === 0}>
-                {busy ? 'Creating…' : `Create the quote (${picked.length})`}
+                {busy ? t('Creating…') : t('Create the quote ({count})', { count: picked.length })}
               </button>
             </div>
           </section>

@@ -19,6 +19,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use crate::access::{Access, Action, Saving, is_admin_object};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::meta::{ObjectMeta, load_object, quote_ident, view_name};
 use crate::records::{access_json, page_bounds_within, record_not_found};
 use crate::{AppState, begin_as};
@@ -248,7 +249,7 @@ impl Timeline {
                     access.can(&k.object, Action::Edit) && k.may_set(access, values, Saving::Existing)
                 });
                 json!({
-                    "key": k.key, "label": k.label, "icon": k.icon, "object": k.object,
+                    "key": k.key, "label": language::setup("activity", &k.key, "label", &k.label), "icon": k.icon, "object": k.object,
                     "date_field": k.date_field, "end_field": k.end_field,
                     "done_field": k.done_field, "done_date_field": k.done_date_field,
                     "link_field": link, "create": creates,

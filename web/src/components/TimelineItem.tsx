@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import type { ActivityKind, NameMap, ObjectDescribe, TimelineRow } from '../api';
 import { useObjects } from '../App';
 import { ignoreKeyRepeat } from '../lib/assignments';
+import { t } from '../lib/i18n';
 import { isOverdue, otherRecords, rowDate, rowFields, rowPhrase, type TimelineSection } from '../lib/timeline';
 import { ActivityIcon } from './ActivityIcon';
 import { FieldValue } from './FieldValue';
@@ -53,7 +54,7 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
         className="timeline-toggle"
         aria-expanded={expanded}
         aria-controls={expanded ? detailsId : undefined}
-        aria-label={`Details of ${record.name}`}
+        aria-label={t('Details of {name}', { name: record.name })}
         onClick={() => onExpand(!expanded)}
       >
         <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
@@ -62,7 +63,7 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
       <div className="timeline-body">
         <div className="timeline-head">
           {section === 'upcoming' && kind.completion !== null && access?.edit === true && (
-            <input type="checkbox" aria-label={`Complete ${record.name}`} checked={completing} disabled={busy} onChange={onComplete} />
+            <input type="checkbox" aria-label={t('Complete {name}', { name: record.name })} checked={completing} disabled={busy} onChange={onComplete} />
           )}
           <Link className="timeline-name" to={`/o/${row.object}/${record.id}`}>
             {record.name}
@@ -73,8 +74,8 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
               name={record.name}
               disabled={busy}
               items={[
-                ...(access.edit ? [{ label: 'Edit', onSelect: onEdit, disabled: editingOther }] : []),
-                ...(access.delete ? [{ label: 'Delete', onSelect: () => setConfirming(true) }] : []),
+                ...(access.edit ? [{ label: t('Edit'), onSelect: onEdit, disabled: editingOther }] : []),
+                ...(access.delete ? [{ label: t('Delete'), onSelect: () => setConfirming(true) }] : []),
               ]}
             />
           )}
@@ -90,9 +91,9 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
         </p>
         {confirming && (
           <div className="form-actions timeline-confirm">
-            <span className="hint">Move to the recycle bin?</span>
+            <span className="hint">{t('Move to the recycle bin?')}</span>
             <button type="button" className="danger" autoFocus disabled={busy} onClick={onDelete} onKeyDown={ignoreKeyRepeat}>
-              Delete
+              {t('Delete')}
             </button>
             <button type="button" disabled={busy}
               onClick={() => {
@@ -100,7 +101,7 @@ export function TimelineItem({ row, kind, describe, section, names, pageRecord, 
                 root.current?.querySelector<HTMLElement>('[aria-haspopup="menu"]')?.focus();
               }}
             >
-              Cancel
+              {t('Cancel')}
             </button>
           </div>
         )}
@@ -163,21 +164,21 @@ function RowMenu({ name, items, disabled }: { name: string; items: { label: stri
         className="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`Actions for ${name}`}
+        aria-label={t('Actions for {name}', { name })}
         disabled={disabled}
         onClick={() => setOpen(!open)}
       >
         <span aria-hidden="true">▾</span>
       </button>
       {open && (
-        <div className="timeline-menu-items" role="menu" aria-label={`Actions for ${name}`}>
+        <div className="timeline-menu-items" role="menu" aria-label={t('Actions for {name}', { name })}>
           {items.map((item) => (
             <button
               type="button"
               role="menuitem"
               key={item.label}
               disabled={item.disabled}
-              title={item.disabled ? 'Save or cancel the open form first' : undefined}
+              title={item.disabled ? t('Save or cancel the open form first') : undefined}
               onClick={() => {
                 setOpen(false);
                 item.onSelect();

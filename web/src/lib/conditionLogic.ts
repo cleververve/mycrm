@@ -4,6 +4,8 @@
 // ним; `AND` и `OR` рядом без скобок — ошибка; каждое условие упомянуто хотя бы раз.
 // Тот же разбор у сервера — `server/src/condition_logic.rs`; общие примеры —
 // `tests/condition_logic.json`.
+import { t } from './i18n';
+
 
 const MAX_LENGTH = 2000;
 const MAX_DEPTH = 20;
@@ -22,29 +24,29 @@ function tokens(text: string): string[] {
   return (text.match(/[()]|[^\s()]+/g) ?? []).map((word) => {
     const token = word.toUpperCase();
     if (/^([()]|AND|OR|NOT|0|[1-9][0-9]*)$/.test(token)) return token;
-    throw new LogicError(`“${word}” is not a condition number, AND, OR, NOT or a parenthesis`);
+    throw new LogicError(t('“{word}” is not a condition number, AND, OR, NOT or a parenthesis', { word }));
   });
 }
 
 function read(text: string, count: number, optional: (number: number) => boolean): LogicTree {
-  if (text.trim() === '') throw new LogicError('enter the logic, like 1 AND (2 OR 3)');
-  if (text.length > MAX_LENGTH) throw new LogicError(`the logic is longer than ${MAX_LENGTH} characters`);
+  if (text.trim() === '') throw new LogicError(t('enter the logic, like 1 AND (2 OR 3)'));
+  if (text.length > MAX_LENGTH) throw new LogicError(t('the logic is longer than {max} characters', { max: MAX_LENGTH }));
   const list = tokens(text);
   let at = 0;
 
   const operand = (depth: number): LogicTree => {
-    if (depth > MAX_DEPTH) throw new LogicError(`more than ${MAX_DEPTH} levels of parentheses and NOT`);
+    if (depth > MAX_DEPTH) throw new LogicError(t('more than {max} levels of parentheses and NOT', { max: MAX_DEPTH }));
     const token = list[at];
     at += 1;
     if (token === 'NOT') return { type: 'not', part: operand(depth + 1) };
     if (token === '(') {
       const inner = group(depth + 1);
-      if (list[at] !== ')') throw new LogicError('a closing parenthesis is missing');
+      if (list[at] !== ')') throw new LogicError(t('a closing parenthesis is missing'));
       at += 1;
       return inner;
     }
     if (token === undefined || !/^\d/.test(token)) {
-      throw new LogicError('a condition number is missing next to AND, OR, NOT or a parenthesis');
+      throw new LogicError(t('a condition number is missing next to AND, OR, NOT or a parenthesis'));
     }
     return { type: 'condition', number: Number(token) };
   };
@@ -54,7 +56,7 @@ function read(text: string, count: number, optional: (number: number) => boolean
     const glue = list[at];
     while (list[at] === 'AND' || list[at] === 'OR') {
       if (list[at] !== glue) {
-        throw new LogicError('put parentheses around AND or OR where both are used, like 1 AND (2 OR 3)');
+        throw new LogicError(t('put parentheses around AND or OR where both are used, like 1 AND (2 OR 3)'));
       }
       at += 1;
       parts.push(operand(depth));
@@ -63,12 +65,12 @@ function read(text: string, count: number, optional: (number: number) => boolean
   };
 
   const tree = group(0);
-  if (list[at] === ')') throw new LogicError('a closing parenthesis has no opening one');
-  if (at < list.length) throw new LogicError('AND or OR is missing between conditions');
+  if (list[at] === ')') throw new LogicError(t('a closing parenthesis has no opening one'));
+  if (at < list.length) throw new LogicError(t('AND or OR is missing between conditions'));
   const used = logicNumbers(tree);
   const unknown = [...used].find((n) => n < 1 || n > count);
-  if (unknown !== undefined) throw new LogicError(`there is no condition ${unknown}`);
-  for (let n = 1; n <= count; n += 1) if (!used.has(n) && !optional(n)) throw new LogicError(`condition ${n} is not used`);
+  if (unknown !== undefined) throw new LogicError(t('there is no condition {number}', { number: unknown }));
+  for (let n = 1; n <= count; n += 1) if (!used.has(n) && !optional(n)) throw new LogicError(t('condition {number} is not used', { number: n }));
   return tree;
 }
 
@@ -110,8 +112,8 @@ export function describeLogic(tree: LogicTree, condition: (number: number) => st
   const nested = (part: LogicTree) =>
     part.type === 'and' || part.type === 'or' ? `(${describeLogic(part, condition)})` : describeLogic(part, condition);
   if (tree.type === 'condition') return condition(tree.number);
-  if (tree.type === 'not') return `not (${describeLogic(tree.part, condition)})`;
-  return tree.parts.map(nested).join(tree.type === 'and' ? ' and ' : ' or ');
+  if (tree.type === 'not') return t('not ({condition})', { condition: describeLogic(tree.part, condition) });
+  return tree.parts.map(nested).join(` ${tree.type === 'and' ? t('and') : t('or')} `);
 }
 
 /**

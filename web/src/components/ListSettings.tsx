@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState, type RefObject } from 'react';
 
 import type { FilterMode } from '../api';
+import { t } from '../lib/i18n';
 
 const MODES: { value: FilterMode; label: string; hint: string }[] = [
-  { value: 'row', label: 'Filter row', hint: 'a filter under each column header' },
-  { value: 'panel', label: 'Filter panel', hint: 'conditions on any field, joined with AND or OR' },
+  { value: 'row', label: t('Filter row'), hint: t('a filter under each column header') },
+  { value: 'panel', label: t('Filter panel'), hint: t('conditions on any field, joined with AND or OR') },
 ];
 
 interface ListSettingsProps {
@@ -43,8 +44,8 @@ export function ListSettings({ mode, onMode, buttonRef }: ListSettingsProps) {
         ref={buttonRef}
         type="button"
         className="icon-button"
-        aria-label="List settings"
-        title="List settings"
+        aria-label={t('List settings')}
+        title={t('List settings')}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
@@ -62,7 +63,7 @@ export function ListSettings({ mode, onMode, buttonRef }: ListSettingsProps) {
           id={menuId}
           className="list-settings-menu"
           role="menu"
-          aria-label="List settings"
+          aria-label={t('List settings')}
           onKeyDown={(event) => {
             if (event.key === 'Escape') close();
             // Tab уходит из меню дальше по странице, меню закрывается.
@@ -78,7 +79,7 @@ export function ListSettings({ mode, onMode, buttonRef }: ListSettingsProps) {
         >
           <div className="list-settings-group" role="group" aria-labelledby={`${menuId}-filter`}>
             <div className="list-settings-legend" id={`${menuId}-filter`}>
-              Filter with
+              {t('Filter with')}
             </div>
             {MODES.map((option) => (
               <button

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { api } from '../api';
 import { useAsync } from '../hooks';
 import { ORDER_OBJECT } from '../lib/orders';
+import { t } from '../lib/i18n';
 
 /** Заказ принятой квоты: ссылка с её карточки. */
 export function QuoteOrder({ quote }: { quote: string }) {
@@ -13,7 +14,7 @@ export function QuoteOrder({ quote }: { quote: string }) {
   const order = data?.records[0];
   return order ? (
     <Link className="button" to={`/o/${ORDER_OBJECT}/${order.id}`}>
-      Order {order.name}
+      {t('Order {name}', { name: String(order.name) })}
     </Link>
   ) : null;
 }

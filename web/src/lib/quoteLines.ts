@@ -3,6 +3,7 @@
 import { ApiError } from '../api';
 import type { CalculateRequest, ListFilter, NameMap, OfferedComponent, OfferedEntry, OfferedProduct, QuoteCalculation, RecordData, RuleMessage } from '../api';
 import { attributeChanges, attributeDraft, rebaseAttributes, sameAttribute, type AttributeDraft } from './attributes';
+import { known, locale, msg, t } from './i18n';
 
 export const QUOTE_OBJECT = 'quote';
 export const QUOTE_LINE_OBJECT = 'quote_line';
@@ -56,6 +57,13 @@ export interface LineDraft {
 const AMENDMENTS = new Set<unknown>(['No change', 'Increase', 'Decrease', 'New terms', 'Cancellation']);
 
 export const text = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
+
+// Значения списков, которые строка хранит кодом, а показывает словом.
+[msg('Month'), msg('Quarter'), msg('Year'), msg('One-time'), msg('Term'), msg('Evergreen')];
+[msg('No change'), msg('Increase'), msg('Decrease'), msg('New terms'), msg('Cancellation'), msg('Renewal'), msg('Changed renewal')];
+
+/** Период, модель продажи или вид изменения словом на языке пользователя. */
+export const termName = (value: unknown): string => known(String(value));
 
 export function lineDraft(line: RecordData, names: NameMap): LineDraft {
   const amount = text(line.discount_amount);
@@ -146,29 +154,29 @@ export function draftError(draft: LineDraft, startShown = true, partShown = true
   const quantity = number(draft.parentKey === null ? draft.quantity : draft.componentQuantity);
   // Новому компоненту количество поставит состав бандла.
   const optional = draft.parentKey !== null && (draft.id === null || !partShown);
-  if (quantity === null && !optional) return 'Enter the quantity';
+  if (quantity === null && !optional) return t('Enter the quantity');
   if (quantity !== null && (!DECIMAL.test(quantity) || (Number(quantity) === 0 && !draft.amendment) || Number(quantity) >= 1e10)) {
-    return draft.amendment
+    return t(draft.amendment
       ? 'The quantity must be a number, zero to cancel, with at most two decimals'
-      : 'The quantity must be a number greater than zero with at most two decimals';
+      : 'The quantity must be a number greater than zero with at most two decimals');
   }
   if (!draft.amendment && !dated && draft.termKind === 'end') {
-    if (draft.end === '' || (startShown && draft.start === '')) return 'Enter the first and the last day';
-    if (draft.end < draft.start) return 'The last day is before the first';
+    if (draft.end === '' || (startShown && draft.start === '')) return t('Enter the first and the last day');
+    if (draft.end < draft.start) return t('The last day is before the first');
   }
   const term = !dated && draft.termKind === 'periods' ? number(draft.term) : null;
   if (term !== null && !isTerm(term)) {
-    return 'The number of periods must be a whole number from 1 to 1200';
+    return t('The number of periods must be a whole number from 1 to 1200');
   }
   const discount = number(draft.discount);
-  if (discount !== null && !DECIMAL.test(discount)) return 'The discount must be a number, zero or greater, with at most two decimals';
-  if (discount !== null && draft.discountKind === 'percent' && Number(discount) > 100) return 'The discount cannot be more than 100%';
+  if (discount !== null && !DECIMAL.test(discount)) return t('The discount must be a number, zero or greater, with at most two decimals');
+  if (discount !== null && draft.discountKind === 'percent' && Number(discount) > 100) return t('The discount cannot be more than 100%');
   for (const field of USAGE_FIELDS) {
     const value = number(draft.usage[field] ?? '');
     if (value === null) continue;
     if (field === 'usage_rollover' || field === 'usage_months') {
-      if (!/^\d{1,4}$/.test(value)) return 'Enter a whole number of usage periods or months';
-    } else if (!/^(\d+(\.\d*)?|\.\d+)$/.test(value)) return 'Usage terms must be numbers, zero or greater';
+      if (!/^\d{1,4}$/.test(value)) return t('Enter a whole number of usage periods or months');
+    } else if (!/^(\d+(\.\d*)?|\.\d+)$/.test(value)) return t('Usage terms must be numbers, zero or greater');
   }
   return null;
 }
@@ -591,13 +599,13 @@ export function describeChange(line: RecordData | undefined): string {
   const kind = text(line?.change_type);
   if (!line || kind === '' || kind === 'New') return '';
   const was = [text(line.prior_quantity) && String(Number(line.prior_quantity)), money(line.prior_price)].filter(Boolean);
-  return was.length > 0 ? `${kind}, was ${was.join(' × ')}` : kind;
+  return was.length > 0 ? t('{kind}, was {was}', { kind: termName(kind), was: was.join(' × ') }) : termName(kind);
 }
 
 /** «20% of 4,500.00» — прайсовая цена производной строки; у остальных пусто. */
 export function derivedHint(line: RecordData | undefined): string {
   if (line?.derived_percent == null || line.derived_base == null) return '';
-  return `${Number(line.derived_percent)}% of ${money(line.derived_base)}`;
+  return t('{percent}% of {base}', { percent: Number(line.derived_percent), base: money(line.derived_base) });
 }
 
 /** Купили больше, а сумма с минусом, или вернули часть, а нужна доплата: новая цена — у всего количества сразу. */
@@ -621,6 +629,6 @@ export function calculatedLines(answer: QuoteCalculation, keys: readonly string[
 /** Деньги и цены: не меньше двух знаков после запятой, а у цены за единицу — сколько есть. */
 export function money(value: unknown, currency?: unknown): string {
   if (value === null || value === undefined || value === '') return '';
-  const shown = Number(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+  const shown = Number(value).toLocaleString(locale() ?? 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
   return typeof currency === 'string' && currency !== '' ? `${shown} ${currency}` : shown;
 }

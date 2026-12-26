@@ -1,6 +1,7 @@
 // Прогноз продаж (MC-49, docs/sales-forecast.md): стадии, отрезки времени страницы, планы. Без React и без сети.
 
 import type { FilterCondition, Forecast, ForecastSpan, ListFilter, PicklistValueInput, SalesPlanChange, SalesPlans, StageOutcome, StageType } from '../api';
+import { t } from './i18n';
 
 export const FORECAST_PATH = '/forecast';
 export const SALES_PLANS_PATH = '/sales-plans';
@@ -8,9 +9,9 @@ export const SALES_PLANS_PATH = '/sales-plans';
 // --- Стадии --------------------------------------------------------------------
 
 export const STAGE_TYPES: { value: StageType; label: string }[] = [
-  { value: 'open', label: 'Open' },
-  { value: 'won', label: 'Closed won' },
-  { value: 'lost', label: 'Closed lost' },
+  { value: 'open', label: t('Open', {}, 'stage') },
+  { value: 'won', label: t('Closed won') },
+  { value: 'lost', label: t('Closed lost') },
 ];
 
 /** Категории, которые бывают у открытой сделки. */
@@ -40,9 +41,9 @@ export const stageInput = ({ type, probability, category }: StageOutcome): NonNu
 // --- Отрезки -------------------------------------------------------------------
 
 export const SPANS: { value: ForecastSpan; label: string }[] = [
-  { value: 'month', label: 'Months' },
-  { value: 'quarter', label: 'Quarters' },
-  { value: 'year', label: 'Years' },
+  { value: 'month', label: t('Months') },
+  { value: 'quarter', label: t('Quarters') },
+  { value: 'year', label: t('Years') },
 ];
 
 /** Что показать для года: его месяцы или кварталы, а по годам — ещё и соседние. */

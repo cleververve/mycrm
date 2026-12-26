@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 
 import { GridColumnsManagement } from '@cleververve/datagrid';
 
+import { t } from '../lib/i18n';
 import type { FieldGroup } from '../lib/relatedFields';
 
 /**
@@ -16,7 +17,7 @@ export function ColumnsManagement({ groups }: { groups: FieldGroup[] }) {
     <>
       {groups.length > 1 && (
         <label className="columns-group">
-          Fields of
+          {t('Fields of')}
           <select value={link} onChange={(e) => setLink(e.target.value)}>
             {groups.map((g) => (
               <option key={g.link} value={g.link}>

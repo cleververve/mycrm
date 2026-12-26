@@ -9,7 +9,9 @@ import { GoalGauge } from '../components/GoalGauge';
 import { PLAN_COLOR, ReportChart } from '../components/ReportChart';
 import { CurrencySelect, MissingRates } from '../components/ReportCurrency';
 import { useAsync } from '../hooks';
+import { chartLocale } from '../lib/chartLocale';
 import { CATEGORY_COLORS, SALES_PLANS_PATH, SPANS, dealsFilter, forecastRange, openPeriod, yearParam } from '../lib/forecast';
+import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 import { formatTotal, noPlanText, periodLabel, recordsPath, reportView, shareOf } from '../lib/reports';
 
@@ -17,11 +19,11 @@ type Amount = 'closed' | 'commit' | 'best_case' | 'pipeline';
 
 /** От верного к возможному. */
 const CATEGORIES: { key: Amount; label: string; color: string }[] = [
-  { key: 'closed', label: 'Closed' },
-  { key: 'commit', label: 'Commit' },
-  { key: 'best_case', label: 'Best Case' },
-  { key: 'pipeline', label: 'Pipeline' },
-].map((c) => ({ ...c, key: c.key as Amount, color: CATEGORY_COLORS[c.label]! }));
+  { key: 'closed', label: t('Closed', {}, 'forecast category'), color: CATEGORY_COLORS.Closed! },
+  { key: 'commit', label: t('Commit', {}, 'forecast category'), color: CATEGORY_COLORS.Commit! },
+  { key: 'best_case', label: t('Best Case', {}, 'forecast category'), color: CATEGORY_COLORS['Best Case']! },
+  { key: 'pipeline', label: t('Pipeline', {}, 'forecast category'), color: CATEGORY_COLORS.Pipeline! },
+];
 
 /** Копейки в прогнозе не читают. */
 const money = (value: string | null) => formatTotal(value, 0);
@@ -60,13 +62,13 @@ export function ForecastPage() {
         <div className="titles">
           {user && (
             <button type="button" className="link crumb" onClick={() => change({ user: null })}>
-              {me?.is_admin ? 'Everyone' : 'All my team'}
+              {me?.is_admin ? t('Everyone') : t('All my team')}
             </button>
           )}
-          <h1>{user && data?.user === user ? `Forecast: ${data.forecast.people[0]?.name ?? 'no deals'}` : 'Forecast'}</h1>
+          <h1>{user && data?.user === user ? personTitle(data.forecast.people[0]?.name) : t('Forecast')}</h1>
         </div>
         <label>
-          Show{' '}
+          {t('Show')}{' '}
           <select value={by} onChange={(e) => change({ by: e.target.value, period: null })}>
             {SPANS.map((s) => (
               <option key={s.value} value={s.value}>
@@ -75,12 +77,12 @@ export function ForecastPage() {
             ))}
           </select>
         </label>
-        <div className="forecast-year" role="group" aria-label="Year">
-          <button type="button" aria-label="Previous year" onClick={() => change({ year: String(year - 1), period: null })}>
+        <div className="forecast-year" role="group" aria-label={t('Year')}>
+          <button type="button" aria-label={t('Previous year')} onClick={() => change({ year: String(year - 1), period: null })}>
             ‹
           </button>
           <strong>{year}</strong>
-          <button type="button" aria-label="Next year" onClick={() => change({ year: String(year + 1), period: null })}>
+          <button type="button" aria-label={t('Next year')} onClick={() => change({ year: String(year + 1), period: null })}>
             ›
           </button>
         </div>
@@ -94,15 +96,15 @@ export function ForecastPage() {
         )}
         {me?.is_admin && (
           <Link className="button" to={SALES_PLANS_PATH}>
-            Sales plans
+            {t('Sales plans')}
           </Link>
         )}
         <button type="button" disabled={loading} onClick={reload}>
-          Refresh
+          {t('Refresh')}
         </button>
       </header>
       <ErrorBanner error={error} />
-      {!data && !error && <p className="empty">Loading…</p>}
+      {!data && !error && <p className="empty">{t('Loading…')}</p>}
       {data && (
         <div aria-busy={loading} className="forecast">
           <LeftOut forecast={data.forecast} />
@@ -118,13 +120,18 @@ export function ForecastPage() {
   );
 }
 
+const personTitle = (name: string | undefined) => (name === undefined ? t('Forecast: no deals') : t('Forecast: {name}', { name }));
+
+const planAndDeals = (by: ForecastSpan) =>
+  ({ month: t('Plan and deals by month'), quarter: t('Plan and deals by quarter'), year: t('Plan and deals by year') })[by];
+
 /** В чём суммы и чего в них нет. */
 function LeftOut({ forecast }: { forecast: Forecast }) {
   const { currency, left_out: deals, plans_without_rate: months } = forecast;
   return (
     <>
-      <p className="hint">All amounts are in {currency}. A deal is converted at the exchange rate of its close date.</p>
-      <MissingRates currency={currency} leftOut={deals} months={months} things={['deal', 'deals']} day="the close date" />
+      <p className="hint">{t('All amounts are in {currency}. A deal is converted at the exchange rate of its close date.', { currency })}</p>
+      <MissingRates currency={currency} leftOut={deals} months={months} deals />
     </>
   );
 }
@@ -152,24 +159,25 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
     const hidden = forecast.left_out.length > 0 || forecast.plans_without_rate.length > 0;
     return (
       <p className="empty">
-        {hidden ? 'Nothing else to forecast in these periods.' : 'Nothing to forecast in these periods: there are no deals and no sales plans.'}
+        {hidden ? t('Nothing else to forecast in these periods.') : t('Nothing to forecast in these periods: there are no deals and no sales plans.')}
       </p>
     );
   }
   return (
     <>
-      <section className="card" aria-label="By period">
-        <h2>Plan and deals by {by}</h2>
+      <section className="card" aria-label={t('By period')}>
+        <h2>{planAndDeals(by)}</h2>
         <ChartsContainer
+          {...chartLocale()}
           className="report-chart"
           colorScheme="auto"
-          title={`Plan and deals by ${by}`}
+          title={planAndDeals(by)}
           height={320}
           xAxis={[{ dataKey: 'name', scaleType: 'band' }]}
           dataset={dataset}
           series={[
             ...CATEGORIES.map(({ key, label, color }) => ({ type: 'bar' as const, id: key, dataKey: key, label, color, stack: 'all', valueFormatter: exact(key) })),
-            { type: 'line' as const, id: 'plan', dataKey: 'plan', label: 'Plan', color: PLAN_COLOR, curve: 'linear' as const, showMark: true, valueFormatter: exact('plan') },
+            { type: 'line' as const, id: 'plan', dataKey: 'plan', label: t('Plan'), color: PLAN_COLOR, curve: 'linear' as const, showMark: true, valueFormatter: exact('plan') },
           ]}
           onAxisClick={(_, { dataIndex }) => {
             const next = periods[dataIndex];
@@ -182,7 +190,7 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
           <LinePlot />
           <ChartsAxes />
         </ChartsContainer>
-        <div className="forecast-periods" role="group" aria-label="Period">
+        <div className="forecast-periods" role="group" aria-label={t('Period')}>
           {periods.map((p, i) => (
             <button key={p.start} type="button" aria-pressed={i === period} onClick={() => onPeriod(p.start)}>
               {names[i]}
@@ -192,10 +200,10 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
       </section>
 
       <div className="forecast-pair">
-        <section className="card" aria-label="Plan">
-          <h2>{names[period]}: closed against the plan</h2>
+        <section className="card" aria-label={t('Plan')}>
+          <h2>{t('{period}: closed against the plan', { period: names[period]! })}</h2>
           {cell.plan !== null && Number(cell.plan) > 0 ? (
-            <GoalGauge value={cell.closed} target={cell.plan} name="the plan" digits={0} targetDigits={0} />
+            <GoalGauge value={cell.closed} target={cell.plan} against="plan" digits={0} targetDigits={0} />
           ) : (
             <p className="report-number">
               <strong>{money(cell.closed)}</strong>
@@ -206,43 +214,43 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
           )}
           <dl className="forecast-facts">
             <div>
-              <dt>Expected</dt>
+              <dt>{t('Expected')}</dt>
               <dd>{money(cell.expected)}</dd>
             </div>
             <div>
-              <dt>Expected, % of plan</dt>
+              <dt>{t('Expected, % of plan')}</dt>
               <dd>{percent(cell.expected, cell.plan)}</dd>
             </div>
             <div>
-              <dt>Open deals</dt>
+              <dt>{t('Open deals')}</dt>
               <dd>{money(openAmount(cell))}</dd>
             </div>
           </dl>
-          <p className="hint">Expected is what is closed plus the amount of every open deal multiplied by its probability.</p>
+          <p className="hint">{t('Expected is what is closed plus the amount of every open deal multiplied by its probability.')}</p>
         </section>
-        <section className="card" aria-label="Funnel">
-          <h2>{names[period]}: deals by stage</h2>
+        <section className="card" aria-label={t('Funnel')}>
+          <h2>{t('{period}: deals by stage', { period: names[period]! })}</h2>
           <StageFunnel forecast={forecast} period={period} user={user} />
         </section>
       </div>
 
-      <section className="card" aria-label="People">
-        <h2>{names[period]}: by person</h2>
+      <section className="card" aria-label={t('People')}>
+        <h2>{t('{period}: by person', { period: names[period]! })}</h2>
         <div className="report-table">
           <table className="plain">
             <thead>
               <tr>
-                <th>Person</th>
-                <th className="number">Plan</th>
+                <th>{t('Person')}</th>
+                <th className="number">{t('Plan')}</th>
                 {CATEGORIES.map(({ key, label }) => (
                   <th key={key} className="number">
                     {label}
                   </th>
                 ))}
-                <th className="number">% of plan</th>
-                <th className="number">Expected</th>
-                <th className="number">Expected, % of plan</th>
-                <th className="number">Deals</th>
+                <th className="number">{t('% of plan')}</th>
+                <th className="number">{t('Expected')}</th>
+                <th className="number">{t('Expected, % of plan')}</th>
+                <th className="number">{t('Deals')}</th>
               </tr>
             </thead>
             <tbody>
@@ -252,13 +260,13 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
             </tbody>
             <tfoot>
               <tr>
-                <th scope="row">Total</th>
+                <th scope="row">{t('Total')}</th>
                 <Cells cell={cell} />
               </tr>
             </tfoot>
           </table>
         </div>
-        <p className="hint">A manager’s row covers the whole team; the manager’s own deals are in the tooltip of the name.</p>
+        <p className="hint">{t('A manager’s row covers the whole team; the manager’s own deals are in the tooltip of the name.')}</p>
       </section>
     </>
   );
@@ -275,7 +283,7 @@ function percent(value: string, plan: string | null): string {
 
 function PersonRow({ person, period, onOpen }: { person: ForecastPerson; period: number; onOpen: (() => void) | null }) {
   const own = person.own?.[period];
-  const hint = own && `Own deals: closed ${money(own.closed)}, open ${money(openAmount(own))}`;
+  const hint = own && t('Own deals: closed {closed}, open {open}', { closed: money(own.closed), open: money(openAmount(own)) });
   return (
     <tr>
       <th scope="row" style={{ paddingLeft: `${10 + person.depth * 20}px` }} title={hint}>
@@ -295,7 +303,7 @@ function PersonRow({ person, period, onOpen }: { person: ForecastPerson; period:
 function Cells({ cell }: { cell: ForecastCell }) {
   return (
     <>
-      <td className="number">{cell.plan_without_rate ? <span className="hint">no rate</span> : money(cell.plan)}</td>
+      <td className="number">{cell.plan_without_rate ? <span className="hint">{t('no rate')}</span> : money(cell.plan)}</td>
       {CATEGORIES.map(({ key }) => (
         <td key={key} className="number">
           {money(cell[key])}
@@ -321,9 +329,9 @@ const FUNNEL: ReportDefinition = {
   order: 'natural',
 };
 const FUNNEL_FIELDS = [
-  { name: 'amount', label: 'Amount', type: 'decimal', scale: 0 },
-  { name: 'expected_revenue', label: 'Expected Revenue', type: 'decimal', scale: 0 },
-  { name: 'stage', label: 'Stage', type: 'picklist', picklist_values: null },
+  { name: 'amount', label: t('Amount'), type: 'decimal', scale: 0 },
+  { name: 'expected_revenue', label: t('Expected Revenue'), type: 'decimal', scale: 0 },
+  { name: 'stage', label: t('Stage'), type: 'picklist', picklist_values: null },
 ] as unknown as Parameters<typeof reportView>[2];
 
 function StageFunnel({ forecast, period, user }: { forecast: Forecast; period: number; user: string | null }) {
@@ -339,7 +347,7 @@ function StageFunnel({ forecast, period, user }: { forecast: Forecast; period: n
     groups: stages.map((s) => ({ key: s.stage, label: s.label, value: s.amount, compare: s.expected, count: s.count, cells: {} })),
     series: [],
   };
-  if (stages.every((s) => isZero(s.amount))) return <p className="empty">No amounts in this period.</p>;
+  if (stages.every((s) => isZero(s.amount))) return <p className="empty">{t('No amounts in this period.')}</p>;
   // Отбор списка умеет одного владельца: команду целиком он не покажет.
   const single = user !== null && people.length === 1 && people[0]!.id === user;
   const everyone = user === null && me?.is_admin === true;

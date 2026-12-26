@@ -72,16 +72,21 @@ pub async fn values_object(conn: &mut PgConnection) -> Result<ObjectMeta, ApiErr
 
 /// Поля `attr.*` для описания объекта — в том же виде, что его собственные.
 pub async fn described(conn: &mut PgConnection) -> Result<Value, ApiError> {
-    let rows: Vec<(String, String, String, Vec<String>)> = sqlx::query_as(
-        "SELECT code, name, type, crm.text_lines(options) FROM crm.attribute WHERE NOT is_deleted ORDER BY lower(name), code",
+    let rows: Vec<(String, String, String, String, Vec<String>)> = sqlx::query_as(
+        "SELECT id::text, code, name, type, crm.text_lines(options) FROM crm.attribute WHERE NOT is_deleted ORDER BY lower(name), code",
     )
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
+    let ids: Vec<String> = rows.iter().map(|(id, ..)| id.clone()).collect();
+    let texts = crate::language::Records::load(conn, crate::language::code().as_deref(), &ids).await?;
     Ok(rows
         .into_iter()
-        .map(|(code, label, kind, options)| {
-            let values: Vec<Value> =
-                options.iter().map(|v| json!({ "value": v, "label": v, "active": true, "default": false })).collect();
+        .map(|(id, code, label, kind, options)| {
+            let label = texts.text(&id, "name", &label);
+            let values: Vec<Value> = options
+                .iter()
+                .map(|v| json!({ "value": v, "label": texts.option(&id, v), "active": true, "default": false }))
+                .collect();
             json!({
                 "name": format!("{ATTR}.{code}"), "label": label, "type": field_type(&kind), "required": false, "read_only": true,
                 "system": false, "custom": false, "track_history": false, "searchable": false, "external_id": false, "money": false,
@@ -273,7 +278,7 @@ pub async fn settle(conn: &mut PgConnection, drafts: &[Draft<'_>]) -> Result<Vec
 /// набор, `{"Id продукта:Id позиции": […]}`. `lines` — продукт и позиция каждой строки.
 pub async fn classes(conn: &mut PgConnection, lines: &[(&str, Option<&str>)]) -> Result<Value, ApiError> {
     let (products, components): (Vec<&str>, Vec<Option<&str>>) = lines.iter().copied().unzip();
-    Ok(sqlx::query_scalar(
+    let mut classes: Value = sqlx::query_scalar(
         "SELECT coalesce(jsonb_object_agg(y.id, y.list), '{}')
            FROM (SELECT concat_ws(':', p.id, p.component) AS id, coalesce(jsonb_agg(jsonb_build_object(
                             'code', a.code, 'label', a.label, 'type', a.type, 'values', a.options, 'default', a.default_value,
@@ -288,8 +293,10 @@ pub async fn classes(conn: &mut PgConnection, lines: &[(&str, Option<&str>)]) ->
     )
     .bind(products)
     .bind(components)
-    .fetch_one(conn)
-    .await?)
+    .fetch_one(&mut *conn)
+    .await?;
+    crate::language::attributes(conn, classes.as_object_mut().into_iter().flat_map(|classes| classes.values_mut())).await?;
+    Ok(classes)
 }
 
 /// `GET /api/products/{id}/attributes` — атрибуты продукта, вместе со скрытыми и с тем, что задано классом.
@@ -301,7 +308,7 @@ pub async fn of_product(State(state): State<AppState>, user: CurrentUser, Path(i
     if access.field_hidden("product", "attribute_overrides") {
         return Err(ApiError::forbidden("your roles do not allow you to see the attributes of products"));
     }
-    let list: Value = sqlx::query_scalar(
+    let mut list: Value = sqlx::query_scalar(
         "SELECT coalesce(jsonb_agg(jsonb_build_object(
                     'code', a.code, 'label', a.label, 'type', a.type, 'values', a.options, 'default', a.default_value,
                     'required', a.required, 'read_only', a.read_only, 'hidden', a.hidden,
@@ -312,6 +319,7 @@ pub async fn of_product(State(state): State<AppState>, user: CurrentUser, Path(i
     .bind(&id)
     .fetch_one(&mut *tx)
     .await?;
+    crate::language::attributes(&mut tx, std::iter::once(&mut list)).await?;
     Ok(Json(json!({ "attributes": list })))
 }
 
@@ -326,7 +334,7 @@ pub async fn of_component(State(state): State<AppState>, user: CurrentUser, Path
     if access.field_hidden(OBJECT, "attribute_overrides") {
         return Err(ApiError::forbidden("your roles do not allow you to see the attributes of bundle components"));
     }
-    let list: Value = sqlx::query_scalar(
+    let mut list: Value = sqlx::query_scalar(
         "SELECT coalesce(jsonb_agg(jsonb_build_object(
                     'code', a.code, 'label', a.label, 'type', a.type, 'values', a.options, 'default', a.default_value,
                     'required', a.required, 'read_only', a.read_only, 'hidden', a.hidden,
@@ -341,6 +349,7 @@ pub async fn of_component(State(state): State<AppState>, user: CurrentUser, Path
     .bind(&id)
     .fetch_one(&mut *tx)
     .await?;
+    crate::language::attributes(&mut tx, std::iter::once(&mut list)).await?;
     Ok(Json(json!({ "attributes": list })))
 }
 

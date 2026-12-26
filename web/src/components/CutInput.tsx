@@ -1,4 +1,5 @@
 import { CUT_KINDS, type CutDraft, type CutKind, type CutSplit } from '../lib/quoteGroups';
+import { t } from '../lib/i18n';
 
 interface Props {
   /** Подпись рядом с полем. */
@@ -30,7 +31,7 @@ export function CutInput({ title, label, cut, fields, disabled, onChange }: Prop
         />
       </label>
       <select
-        aria-label={`${label}: type`}
+        aria-label={t('{label}: type', { label })}
         disabled={kinds.length === 1 || disabled}
         value={cut.kind}
         onChange={(e) => onChange({ ...cut, kind: e.target.value as CutKind })}
@@ -44,13 +45,13 @@ export function CutInput({ title, label, cut, fields, disabled, onChange }: Prop
       {/* Процент у каждой строки один и тот же: делить нечего. */}
       {cut.value.trim() !== '' && cut.kind !== 'discount_percent' && (
         <select
-          aria-label={`${label}: how it is split`}
+          aria-label={t('{label}: how it is split', { label })}
           disabled={!fields.has('discount_split') || disabled}
           value={cut.split}
           onChange={(e) => onChange({ ...cut, split: e.target.value as CutSplit })}
         >
-          <option value="Proportionally">by line totals</option>
-          <option value="Equally">equally between lines</option>
+          <option value="Proportionally">{t('by line totals')}</option>
+          <option value="Equally">{t('equally between lines')}</option>
         </select>
       )}
     </span>

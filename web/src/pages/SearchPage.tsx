@@ -4,6 +4,7 @@ import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync } from '../hooks';
+import { t } from '../lib/i18n';
 import {
   MIN_QUERY_CHARS,
   PAGE_LIMIT,
@@ -28,13 +29,15 @@ export function SearchPage() {
   return (
     <div className="page">
       <header className="page-header">
-        <h1>Search results</h1>
+        <h1>{t('Search results')}</h1>
       </header>
       {isSearchable(q) ? (
         // Новый запрос или повторный Enter с тем же — всё заново: догрузки прежнего отменяются вместе с ним.
         <Results key={`${location.key}:${q}`} q={q} />
       ) : (
-        <p className="hint">Type at least {MIN_QUERY_CHARS} characters in the search box above.</p>
+        <p className="hint">
+          {t('{count, plural, one {Type at least # characters in the search box above.} other {Type at least # characters in the search box above.}}', { count: MIN_QUERY_CHARS })}
+        </p>
       )}
     </div>
   );
@@ -58,8 +61,8 @@ function Results({ q }: { q: string }) {
   }, [q]);
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (!loaded.data) return <p className="hint">Searching…</p>;
-  if (loaded.data.length === 0) return <p className="hint">No records match “{q}”.</p>;
+  if (!loaded.data) return <p className="hint">{t('Searching…')}</p>;
+  if (loaded.data.length === 0) return <p className="hint">{t('No records match “{query}”.', { query: q })}</p>;
 
   const showMore = async (group: ShownGroup) => {
     const object = group.object;
@@ -84,7 +87,7 @@ function Results({ q }: { q: string }) {
 
   return (
     <>
-      <p className="hint">Records matching “{q}”.</p>
+      <p className="hint">{t('Records matching “{query}”.', { query: q })}</p>
       {loaded.data.map((group) => {
         const state = more[group.object];
         return (
@@ -95,8 +98,8 @@ function Results({ q }: { q: string }) {
             <table className="plain">
               <thead>
                 <tr>
-                  <th>Name</th>
-                  <th>Matched field</th>
+                  <th>{t('Name')}</th>
+                  <th>{t('Matched field')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -113,9 +116,9 @@ function Results({ q }: { q: string }) {
             <ErrorBanner error={state?.error ?? null} />
             {hasMoreResults(group) && (
               <p className="hint">
-                Showing {group.records.length} of {group.total}.{' '}
+                {t('Showing {shown} of {total}.', { shown: group.records.length, total: group.total })}{' '}
                 <button type="button" className="link" disabled={state?.busy} onClick={() => void showMore(group)}>
-                  {state?.busy ? 'Loading…' : 'Show more'}
+                  {state?.busy ? t('Loading…') : t('Show more')}
                 </button>
               </p>
             )}

@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { Navigate, Route, RouterProvider, createBrowserRouter, createRoutesFromElements } from 'react-router-dom';
 
 import { AdminOnly, App, PricingOnly } from './App';
+import { t } from './lib/i18n';
 import { AppPage } from './pages/AppPage';
 import { Apps } from './pages/Apps';
 import { ActionPlanTemplatePage } from './pages/ActionPlanTemplatePage';
@@ -50,9 +51,9 @@ import { SetUserPassword } from './pages/SetUserPassword';
 function RouteError() {
   return (
     <div className="page">
-      <h1>Something went wrong</h1>
+      <h1>{t('Something went wrong')}</h1>
       <p>
-        <a href="/">Go to the home page</a>
+        <a href="/">{t('Go to the home page')}</a>
       </p>
     </div>
   );
@@ -98,7 +99,7 @@ const router = createBrowserRouter(
         <Route
           path="setup/:object/triggers/:id"
           element={
-            <Suspense fallback={<p className="empty">Loading…</p>}>
+            <Suspense fallback={<p className="empty">{t('Loading…')}</p>}>
               <TriggerPage />
             </Suspense>
           }
@@ -121,7 +122,7 @@ const router = createBrowserRouter(
       <Route path="recycle-bin" element={<RecycleBin />} />
       <Route path="my-settings" element={<MySettings />} />
       <Route path="password" element={<Navigate to="/my-settings" replace />} />
-      <Route path="*" element={<p className="empty">Page not found.</p>} />
+      <Route path="*" element={<p className="empty">{t('Page not found.')}</p>} />
     </Route>
   ),
 );

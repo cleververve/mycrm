@@ -16,6 +16,7 @@ use sqlx::types::Json as Stored;
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::{AppState, begin_as};
 
 const MAX_APPS: i64 = 30;
@@ -100,7 +101,7 @@ pub async fn list(State(state): State<AppState>, user: CurrentUser) -> Result<Js
             let had_records = tabs.iter().any(|tab| tab.kind == Kind::Object);
             tabs.retain(|tab| tab.kind == Kind::Page || known.contains(&tab.name) && access.can(&tab.name, Action::Read));
             let records = tabs.iter().any(|tab| tab.kind == Kind::Object);
-            (records || !had_records).then(|| json!({ "id": id, "label": label, "tabs": tabs }))
+            (records || !had_records).then(|| json!({ "id": id, "label": language::setup("app", &id, "label", &label), "tabs": tabs }))
         })
         .collect();
     Ok(Json(json!({ "apps": apps })))

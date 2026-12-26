@@ -12,6 +12,7 @@ import type {
 } from '../api';
 import { GROUP_OBJECT, ROLE_OBJECT, USER_OBJECT } from './access';
 import type { RowShape } from './assignments';
+import { t } from './i18n';
 import { isOwnerField } from './schema';
 
 // Ручное расшаривание записи (docs/record-sharing.md): перечень пользователей, ролей и групп, которым
@@ -19,12 +20,12 @@ import { isOwnerField } from './schema';
 
 /** Уровни доступа в выборе панели «Sharing». */
 export const SHARE_ACCESS_OPTIONS: { value: ShareAccess; label: string }[] = [
-  { value: 'read', label: 'Read' },
-  { value: 'edit', label: 'Read and edit' },
+  { value: 'read', label: t('Read') },
+  { value: 'edit', label: t('Read and edit') },
 ];
 
 /** Что показывает панель, когда запись никому не открыта. */
-export const NO_SHARES = 'This record is not shared with anyone.';
+export const NO_SHARES = t('This record is not shared with anyone.');
 
 /** Кому открыта запись: пользователю, роли (всем, у кого она есть) или группе — и их руководителям. */
 export type RecipientKind = 'user' | 'role' | 'group';
@@ -55,9 +56,9 @@ export const SHARE_ROWS: RowShape<RecordShare> = {
 
 /** Вид получателя в строке добавления: выбор перед поиском. */
 export const RECIPIENT_KINDS: { value: RecipientKind; label: string }[] = [
-  { value: 'user', label: 'User' },
-  { value: 'role', label: 'Role' },
-  { value: 'group', label: 'Group' },
+  { value: 'user', label: t('User') },
+  { value: 'role', label: t('Role') },
+  { value: 'group', label: t('Group') },
 ];
 
 /** Подпись вида у названия роли или группы; у пользователя её нет. */
@@ -65,7 +66,10 @@ export const kindLabel = (kind: RecipientKind): string | null =>
   kind === 'user' ? null : (RECIPIENT_KINDS.find((k) => k.value === kind)?.label ?? null);
 
 /** Название для скринридера: одноимённые пользователь, роль и группа различаются по виду. */
-export const recipientLabel = ({ kind, name }: Recipient): string => (kind === 'user' ? name : `${name} (${kind})`);
+export const recipientLabel = ({ kind, name }: Recipient): string => {
+  if (kind === 'user') return name;
+  return kind === 'role' ? t('{name} (role)', { name }) : t('{name} (group)', { name });
+};
 
 /** Объект, среди записей которого ищут получателя, и куда ведёт ссылка строки. */
 export const RECIPIENT_OBJECT: Record<RecipientKind, string> = {
@@ -85,9 +89,10 @@ export function shareProblem(
   ownerId: string | null,
   shares: readonly RecordShare[],
 ): string | null {
-  if (kind === 'user' && id === ownerId) return 'This user owns the record.';
+  if (kind === 'user' && id === ownerId) return t('This user owns the record.');
   if (shares.some((s) => recipientOf(s).id === id)) {
-    return `This ${kind} already has access: change it in the table above.`;
+    if (kind === 'user') return t('This user already has access: change it in the table above.');
+    return kind === 'role' ? t('This role already has access: change it in the table above.') : t('This group already has access: change it in the table above.');
   }
   return null;
 }
@@ -141,7 +146,7 @@ export function effectiveSharing(
  */
 export function readAllHint(sharing: Sharing | 'master', objectLabel: string): string | null {
   return sharing === 'read'
-    ? `Everyone can already read ${objectLabel} records: “Read” access adds nothing while that is so.`
+    ? t('Everyone can already read {object} records: “Read” access adds nothing while that is so.', { object: objectLabel })
     : null;
 }
 
@@ -228,11 +233,12 @@ export function throughOf(s: UserShare): Recipient | null {
 }
 
 /** Что показывает обзор пользователя, когда ему ничего не открыто. */
-export const NO_USER_SHARES = 'No records are shared with this user.';
+export const NO_USER_SHARES = t('No records are shared with this user.');
 
 /** Под обзором пользователя: доступ подчинённых в нём не показан. */
-export const SUBORDINATES_HINT =
-  'Records shared with people who report to this user are open to this user too and are not listed here.';
+export const SUBORDINATES_HINT = t(
+  'Records shared with people who report to this user are open to this user too and are not listed here.',
+);
 
 /**
  * Обзор роли и группы: что он показывает, когда ей ничего не открыто, подсказка под строками и
@@ -240,28 +246,28 @@ export const SUBORDINATES_HINT =
  */
 export const SET_SHARES: Record<'role' | 'group', { empty: string; hint: string; outer: string }> = {
   role: {
-    empty: 'No records are shared with this role.',
-    hint: 'Open to every user with this role and to their managers. Deleting the role permanently removes this access.',
-    outer: 'Records shared with groups that contain this role are open to its users too and are not listed here.',
+    empty: t('No records are shared with this role.'),
+    hint: t('Open to every user with this role and to their managers. Deleting the role permanently removes this access.'),
+    outer: t('Records shared with groups that contain this role are open to its users too and are not listed here.'),
   },
   group: {
-    empty: 'No records are shared with this group.',
-    hint:
-      'Open to everyone in this group, by role and through other groups as well, and to their managers. ' +
-      'Deleting the group permanently removes this access.',
-    outer: 'Records shared with groups that contain this group are open to its members too and are not listed here.',
+    empty: t('No records are shared with this group.'),
+    hint: t(
+      'Open to everyone in this group, by role and through other groups as well, and to their managers. Deleting the group permanently removes this access.',
+    ),
+    outer: t('Records shared with groups that contain this group are open to its members too and are not listed here.'),
   },
 };
 
 /** Что показывает обзор объекта, когда ни одна запись не открыта вручную (`objectLabel` — подпись объекта). */
 export function noObjectShares(objectLabel: string): string {
-  return `No ${objectLabel} records are shared manually.`;
+  return t('No {object} records are shared manually.', { object: objectLabel });
 }
 
 /** Подсказка обзора объекта, когда все и так меняют все записи: ручной доступ ничего не даёт. */
 export function readWriteHint(sharing: Sharing | 'master', objectLabel: string): string | null {
   return sharing === 'read_write'
-    ? `Manual sharing has no effect while every user can edit all ${objectLabel} records.`
+    ? t('Manual sharing has no effect while every user can edit all {object} records.', { object: objectLabel })
     : null;
 }
 

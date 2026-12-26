@@ -9,6 +9,7 @@ import { GridCellEditStopReasons, GridPopup, type GridApi, type GridRenderEditCe
 
 import type { FieldMeta, NameMap, RecordData } from '../api';
 import { fromFormValue, toFormValue, validateValues, type FormValue, type FormValues } from '../lib/fields';
+import { t } from '../lib/i18n';
 import {
   applySummaryText,
   cellError,
@@ -214,7 +215,7 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
         focusMode="panel"
         hideWhenAnchorClipped
         role="dialog"
-        aria-label={`Edit ${field.label}`}
+        aria-label={t('Edit {field}', { field: field.label })}
         className="cell-editor-popup"
         style={{ minWidth: Math.max(params.colDef.computedWidth ?? 0, LONG_TYPES.has(field.type) ? 320 : 240) }}
         onClose={(reason) => {
@@ -241,7 +242,7 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
                   if (editor.current) editor.current.apply = e.target.checked;
                 }}
               />
-              Apply to {offer} selected records
+              {t('{count, plural, one {Apply to # selected records} other {Apply to # selected records}}', { count: offer })}
             </label>
           )}
           {summary && <div className="hint">{applySummaryText(summary)}</div>}
@@ -254,7 +255,7 @@ export function CellEditor({ params, field }: { params: GridRenderEditCellParams
 /** Значение под окном редактора, пока оно открыто: то, что в нём сейчас. */
 function formatShort(field: FieldMeta, form: FormValue): string {
   if (Array.isArray(form)) return form.join('; ');
-  if (typeof form === 'boolean') return form ? 'Yes' : 'No';
+  if (typeof form === 'boolean') return form ? t('Yes') : t('No');
   return field.type === 'lookup' || field.type === 'masterdetail' ? '' : form;
 }
 
@@ -302,7 +303,7 @@ export function CellView({
       type="button"
       className="cell-pencil"
       tabIndex={-1}
-      aria-label={`Edit ${field.label}`}
+      aria-label={t('Edit {field}', { field: field.label })}
       onClick={(event) => {
         event.stopPropagation();
         api.setCellFocus(row.id, field.name);
@@ -331,7 +332,7 @@ export function CellView({
       title={error ?? undefined}
     >
       <span className="cell-edited-value">{children}</span>
-      {changed && <span className="visually-hidden"> (changed)</span>}
+      {changed && <span className="visually-hidden">{` ${t('(changed)')}`}</span>}
       {error !== null && (
         <span id={errorId} hidden>
           {error}
@@ -355,9 +356,9 @@ export function RowMarker({ row }: { row: RecordData }) {
   useCellDescription(ref, messages.length > 0 ? errorId : null);
   if (!edited) return null;
   return (
-    <span ref={ref} className={`row-marker${messages.length > 0 ? ' row-marker-error' : ''}`} title={text || 'Changed'}>
+    <span ref={ref} className={`row-marker${messages.length > 0 ? ' row-marker-error' : ''}`} title={text || t('Changed')}>
       <span aria-hidden="true">{messages.length > 0 ? '!' : '●'}</span>
-      <span className="visually-hidden">{messages.length > 0 ? 'Not saved' : 'Changed'}</span>
+      <span className="visually-hidden">{messages.length > 0 ? t('Not saved') : t('Changed')}</span>
       {messages.length > 0 && (
         <span id={errorId} hidden>
           {text}

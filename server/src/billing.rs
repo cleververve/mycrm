@@ -1,7 +1,9 @@
 //! Счета (MC-50, контракт — `docs/billing.md`). Что и когда причитается, считает база (`crm.invoice_due`); здесь — черновики по
 //! расписанию, кредит-ноты, зачёт, документ и настройка. Выставляет счёт обычная правка его статуса.
 
-use axum::Json;
+use std::collections::HashMap;
+
+use axum::{Extension, Json};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -12,6 +14,7 @@ use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use crate::access::{Access, Action};
 use crate::approvals;
 use crate::auth::CurrentUser;
+use crate::language::{self, Cache};
 use crate::error::{ApiError, ApiJson};
 use crate::meta::load_object;
 use crate::quote_templates::{self, Document, PdfParams};
@@ -287,15 +290,48 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
 /// `GET /api/invoices/{id}/pdf?template=…` — документ счёта, с тем, что видит сам пользователь.
 pub async fn pdf(
     State(state): State<AppState>,
+    Extension(texts): Extension<Cache>,
     user: CurrentUser,
     Path(id): Path<String>,
     Query(params): Query<PdfParams>,
 ) -> Result<Response, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let template = quote_templates::template(&mut tx, Document::Invoice, params.template.as_deref()).await?;
-    let data = document(&mut tx, &user, &id).await?;
+    let mut template = quote_templates::template(&mut tx, Document::Invoice, params.template.as_deref()).await?;
+    let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &id, &mut template).await?;
     tx.commit().await?;
     quote_templates::printed(&state, Document::Invoice, &template, data).await
+}
+
+/// Описание строки — название продукта или вида использования на день, когда её завели, и то, что к нему дописала CRM
+/// (`crm.invoice_due`): узнаётся по тексту. Исправленное человеком остаётся как есть.
+async fn translate_lines(conn: &mut PgConnection, lines: &mut [Value]) -> Result<(), ApiError> {
+    const ENDINGS: [&str; 2] = [" — change", " — minimum charge"];
+    if language::code().is_none() {
+        return Ok(());
+    }
+    let parts = |text: &str| -> (String, &'static str) {
+        let ending = ENDINGS.into_iter().find(|ending| text.ends_with(ending)).unwrap_or_default();
+        (text[..text.len() - ending.len()].to_string(), ending)
+    };
+    let names: Vec<String> = lines.iter().filter_map(|line| line["description"].as_str()).map(|text| parts(text).0).collect();
+    let translated: Vec<(String, String)> = sqlx::query_as(
+        "SELECT n.name, coalesce((SELECT crm.record_text(p.id, 'name', p.name) FROM crm.product p WHERE p.name = n.name ORDER BY p.is_deleted, p.id LIMIT 1),
+                                 (SELECT crm.record_text(y.id, 'name', y.name) FROM crm.usage_type y WHERE y.name = n.name ORDER BY y.is_deleted, y.id LIMIT 1))
+           FROM (SELECT DISTINCT unnest($1::text[])) AS n (name)
+          WHERE EXISTS (SELECT 1 FROM crm.product WHERE name = n.name) OR EXISTS (SELECT 1 FROM crm.usage_type WHERE name = n.name)",
+    )
+    .bind(&names)
+    .fetch_all(conn)
+    .await?;
+    let translated: HashMap<String, String> = translated.into_iter().collect();
+    for line in lines {
+        language::put(line, "description", |text| {
+            let (name, ending) = parts(text);
+            let name = translated.get(&name).cloned().unwrap_or_else(|| language::document_word(&name));
+            format!("{name}{}", if ending.is_empty() { String::new() } else { language::document_word(ending) })
+        });
+    }
+    Ok(())
 }
 
 /// `{"invoice", "lines"}`: у счёта — `account` и `credited`, у строки — `product`; числа — текстом.
@@ -316,7 +352,8 @@ pub async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> 
         .fetch_all(&mut *conn)
         .await?;
     let mut lines = quote_templates::visible(conn, &access, INVOICE_LINE_OBJECT, &ids).await?;
-    let lines: Vec<Value> = ids.iter().filter_map(|id| lines.remove(id)).collect();
+    let mut lines: Vec<Value> = ids.iter().filter_map(|id| lines.remove(id)).collect();
+    translate_lines(conn, &mut lines).await?;
     Ok(json!({ "invoice": invoice, "lines": lines }))
 }
 

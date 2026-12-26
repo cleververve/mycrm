@@ -2,6 +2,7 @@
 
 import type { FieldMeta, FieldType, ObjectDescribe, PicklistValue, RecordData, RecordTotal, RollupFunction, RollupInfo } from '../api';
 import { attributesText } from './attributes';
+import { locale as shownLocale, t } from './i18n';
 
 /** Значение поля в состоянии формы. */
 export type FormValue = string | boolean | string[];
@@ -80,7 +81,18 @@ export function rollupSourceFields(child: ObjectDescribe, fn: RollupFunction): F
 
 /** Что считает сводное поле, одной фразой: «sum of invoice_line.amount». */
 export function rollupSummary(rollup: RollupInfo): string {
-  return rollup.field ? `${rollup.function} of ${rollup.object}.${rollup.field}` : `count of ${rollup.object}`;
+  if (!rollup.field) return t('count of {source}', { source: rollup.object });
+  const source = `${rollup.object}.${rollup.field}`;
+  switch (rollup.function) {
+    case 'sum':
+      return t('sum of {source}', { source });
+    case 'min':
+      return t('min of {source}', { source });
+    case 'max':
+      return t('max of {source}', { source });
+    default:
+      return t('count of {source}', { source });
+  }
 }
 
 const RELATED_COLUMNS = 7;
@@ -178,10 +190,10 @@ export function validateValues(
     const text = typeof value === 'string' ? value.trim() : '';
     if (text === '') continue;
     if (field.type === 'integer' && !INTEGER.test(text)) {
-      return { field: field.name, message: 'Enter a whole number' };
+      return { field: field.name, message: t('Enter a whole number') };
     }
     if (field.type === 'decimal' && !DECIMAL.test(text)) {
-      return { field: field.name, message: 'Enter a number' };
+      return { field: field.name, message: t('Enter a number') };
     }
   }
   return null;
@@ -382,7 +394,7 @@ export function applyChange(
 // --- Отображение -------------------------------------------------------------
 
 /** Момент времени в часовом поясе пользователя. */
-export function formatDateTime(value: unknown, locale?: string): string {
+export function formatDateTime(value: unknown, locale = shownLocale()): string {
   const date = new Date(String(value));
   return Number.isNaN(date.getTime())
     ? String(value)
@@ -390,11 +402,11 @@ export function formatDateTime(value: unknown, locale?: string): string {
 }
 
 /** Текст значения поля для карточки и списка (lookup показывается отдельно). */
-export function formatValue(field: FieldMeta, value: unknown, locale?: string): string {
+export function formatValue(field: FieldMeta, value: unknown, locale = shownLocale()): string {
   if (value === null || value === undefined || value === '') return '';
   switch (field.type) {
     case 'checkbox':
-      return value === true ? 'Yes' : 'No';
+      return value === true ? t('Yes') : t('No');
     case 'date': {
       // Дата без времени: разбирается как местная, чтобы день не съехал из-за пояса.
       const [y, m, d] = String(value).split('-').map(Number);
@@ -459,9 +471,9 @@ export function suggestFieldName(label: string): string {
 /** Почему сводной суммы нет и что сделать, чтобы она появилась; `null` — она посчитана или складывать нечего. */
 export function totalProblem(total: RecordTotal): string | null {
   if (total.reason === null) return null;
-  if (total.reason === 'too_large') return `Not calculated: the total in ${total.currency} does not fit this field.`;
-  if (total.reason === 'totals') return 'Not calculated: one of the totals it is made of is not calculated.';
-  if (total.missing.length === 0) return `Not calculated: an exchange rate to ${total.currency} is missing.`;
-  const rates = total.missing.map((m) => `${m.currency} on ${m.date}`);
-  return `Not calculated: no exchange rate for ${rates.join(', ')}.`;
+  if (total.reason === 'too_large') return t('Not calculated: the total in {currency} does not fit this field.', { currency: total.currency });
+  if (total.reason === 'totals') return t('Not calculated: one of the totals it is made of is not calculated.');
+  if (total.missing.length === 0) return t('Not calculated: an exchange rate to {currency} is missing.', { currency: total.currency });
+  const rates = total.missing.map((m) => t('{currency} on {date}', { currency: m.currency, date: m.date }));
+  return t('Not calculated: no exchange rate for {rates}.', { rates: rates.join(', ') });
 }

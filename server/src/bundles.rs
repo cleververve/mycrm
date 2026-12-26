@@ -499,6 +499,7 @@ pub async fn offers(conn: &mut PgConnection, access: &Access, products: &[&str],
     let shown = |object: &str, alias: &str, fields: &[&str]| -> String {
         let pairs = fields.iter().map(|field| match access.field_hidden(object, field) {
             true => format!("'{field}', NULL"),
+            false if *field == "description" => format!("'{field}', crm.record_text({alias}.id, '{field}', {alias}.{field})"),
             false => format!("'{field}', {alias}.{field}"),
         });
         pairs.collect::<Vec<_>>().join(", ")
@@ -509,15 +510,16 @@ pub async fn offers(conn: &mut PgConnection, access: &Access, products: &[&str],
     let priced = !["unit_price", "derived_percent"].iter().any(|field| access.field_hidden("pricebook_entry", field));
     let grouped = if access.field_hidden(COMPONENTS, "group_id") { "false".to_string() } else { visible(GROUPS, "g.id") };
     let sql = format!(
-        "SELECT coalesce(jsonb_object_agg(b.id, jsonb_build_object('name', b.name,
-                    'groups', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, {group_fields})
+        "SELECT coalesce(jsonb_object_agg(b.id, jsonb_build_object('name', crm.record_text(b.id, 'name', b.name),
+                    'groups', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', g.id, 'name', crm.record_text(g.id, 'name', g.name), {group_fields})
                                           ORDER BY g.sort_order NULLS LAST, g.name, g.id), '[]')
                                  FROM crm.bundle_group g WHERE g.product_id = b.id AND NOT g.is_deleted AND {grouped}),
                     'components', x.list)), '{{}}')
            FROM crm.product b
           CROSS JOIN LATERAL (
                 SELECT jsonb_agg(jsonb_build_object('id', c.id, 'group_id', g.id,
-                           'name', coalesce(CASE WHEN {product_seen} THEN w.name END, CASE WHEN {class_seen} THEN k.name END, 'Component'),
+                           'name', coalesce(CASE WHEN {product_seen} THEN crm.record_text(w.id, 'name', w.name) END,
+                                            CASE WHEN {class_seen} THEN crm.record_text(k.id, 'name', k.name) END, 'Component'),
                            'product_id', c.component_id, {component_fields}, 'products', coalesce(o.list, '[]'))
                            ORDER BY c.sort_order NULLS LAST, c.name) AS list
                   FROM crm.bundle_component c
@@ -525,7 +527,7 @@ pub async fn offers(conn: &mut PgConnection, access: &Access, products: &[&str],
                   LEFT JOIN crm.product w ON w.id = c.component_id
                   LEFT JOIN crm.product_class k ON k.id = c.component_class_id
                  CROSS JOIN LATERAL (
-                       SELECT jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name, 'entries', p.entries, 'is_bundle',
+                       SELECT jsonb_agg(jsonb_build_object('id', p.id, 'name', crm.record_text(p.id, 'name', p.name), 'entries', p.entries, 'is_bundle',
                                   EXISTS (SELECT 1 FROM crm.bundle_component n WHERE n.product_id = p.id AND NOT n.is_deleted))
                                   ORDER BY lower(p.name), p.id) AS list
                          FROM (SELECT t.id, t.name, e.list AS entries

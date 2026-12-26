@@ -1,12 +1,14 @@
 // CSV: чтение файла (кодировка, разделитель, кавычки RFC 4180) и запись (docs/csv-import-export.md).
+import { t } from './i18n';
+
 
 export type CsvEncoding = 'auto' | 'utf-8' | 'windows-1251';
 export type CsvDelimiter = ',' | ';' | '\t';
 
 export const DELIMITERS: { value: CsvDelimiter; label: string }[] = [
-  { value: ',', label: 'Comma' },
-  { value: ';', label: 'Semicolon' },
-  { value: '\t', label: 'Tab' },
+  { value: ',', label: t('Comma') },
+  { value: ';', label: t('Semicolon') },
+  { value: '\t', label: t('Tab', {}, 'delimiter') },
 ];
 
 /**
@@ -102,14 +104,14 @@ export function parseCsv(text: string, delimiter: CsvDelimiter): string[][] {
       endRecord();
       if (char === '\r' && text[i + 1] === '\n') i += 1;
     } else if (wasQuoted) {
-      throw new CsvError(`Row ${records.length + 1}: unexpected text after a closing quote`, records.length + 1);
+      throw new CsvError(t('Row {row}: unexpected text after a closing quote', { row: records.length + 1 }), records.length + 1);
     } else {
       field += char;
     }
     i += 1;
   }
   if (quoted) {
-    throw new CsvError(`Row ${records.length + 1}: a quoted value is not closed`, records.length + 1);
+    throw new CsvError(t('Row {row}: a quoted value is not closed', { row: records.length + 1 }), records.length + 1);
   }
   if (field !== '' || record.length > 0 || wasQuoted) endRecord();
   return records;

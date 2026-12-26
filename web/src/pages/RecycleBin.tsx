@@ -17,6 +17,8 @@ import { EnumFilterInput } from '../components/EnumFilterInput';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync } from '../hooks';
 import { formatDateTime } from '../lib/fields';
+import { t } from '../lib/i18n';
+import { gridLocaleText } from '../lib/gridLocale';
 import {
   BIN_DATE_OPERATORS,
   binFilter,
@@ -44,17 +46,17 @@ const TEXT_DELAY_MS = 250;
 const NAME_OPERATORS: GridFilterOperator[] = [
   {
     value: 'contains',
-    label: 'contains',
+    label: t('contains'),
     hideHeaderFilterMenu: true,
     InputComponent: GridFilterInputValue,
-    InputComponentProps: { placeholder: 'Name', 'aria-label': 'Filter Name' },
+    InputComponentProps: { placeholder: t('Name'), 'aria-label': t('Filter {field}', { field: t('Name') }) },
     getApplyFilterFn: () => null,
   },
 ];
 const LIST_OPERATORS: GridFilterOperator[] = [
   {
     value: 'in',
-    label: 'is any of',
+    label: t('is any of'),
     hideHeaderFilterMenu: true,
     InputComponent: EnumFilterInput,
     getApplyFilterFn: () => null,
@@ -64,7 +66,7 @@ const DELETED_OPERATORS: GridFilterOperator[] = BIN_DATE_OPERATORS.map(({ op, la
   value: op,
   label,
   InputComponent: GridFilterInputDate,
-  InputComponentProps: { 'aria-label': 'Filter Deleted' },
+  InputComponentProps: { 'aria-label': t('Filter {field}', { field: t('Deleted') }) },
   getApplyFilterFn: () => null,
 }));
 
@@ -132,10 +134,10 @@ export function RecycleBin() {
 
   const columns = useMemo<GridColDef<BinRecord>[]>(
     () => [
-      { field: 'name', headerName: 'Name', flex: 1, minWidth: 200, filterOperators: NAME_OPERATORS },
+      { field: 'name', headerName: t('Name'), flex: 1, minWidth: 200, filterOperators: NAME_OPERATORS },
       {
         field: 'object',
-        headerName: 'Object',
+        headerName: t('Object'),
         width: 150,
         valueFormatter: (value: unknown) => objects.find((o) => o.name === value)?.label ?? String(value),
         valueOptions: objectOptions,
@@ -143,7 +145,7 @@ export function RecycleBin() {
       },
       {
         field: 'details',
-        headerName: 'Detail records',
+        headerName: t('Detail records'),
         width: 130,
         type: 'number',
         sortable: false,
@@ -152,7 +154,7 @@ export function RecycleBin() {
       },
       {
         field: 'deleted_by',
-        headerName: 'Deleted by',
+        headerName: t('Deleted by'),
         width: 160,
         valueGetter: (_, row) => row.deleted_by.name,
         valueOptions: deleterOptions,
@@ -160,7 +162,7 @@ export function RecycleBin() {
       },
       {
         field: 'deleted_date',
-        headerName: 'Deleted',
+        headerName: t('Deleted'),
         width: 190,
         valueFormatter: (value: unknown) => formatDateTime(value),
         filterOperators: DELETED_OPERATORS,
@@ -178,7 +180,7 @@ export function RecycleBin() {
   );
   const filtered = Object.keys(filter).length > 0;
   const localeText = useMemo(
-    () => ({ noRowsLabel: filtered ? 'No deleted records match.' : 'The recycle bin is empty.' }),
+    () => gridLocaleText({ noRowsLabel: filtered ? t('No deleted records match.') : t('The recycle bin is empty.') }),
     [filtered],
   );
 
@@ -211,34 +213,34 @@ export function RecycleBin() {
   return (
     <div className="page list-page">
       <header className="page-header">
-        <h1>Recycle Bin</h1>
+        <h1>{t('Recycle Bin')}</h1>
         <button
           type="button"
           className="primary"
           disabled={busy || confirming || chosen.length === 0}
           onClick={() => run('restore')}
         >
-          {running === 'restore' ? 'Restoring…' : `Restore${chosen.length > 0 ? ` (${chosen.length})` : ''}`}
+          {running === 'restore' ? t('Restoring…') : chosen.length > 0 ? t('Restore ({count})', { count: chosen.length }) : t('Restore')}
         </button>
         <button
           type="button"
           disabled={busy || confirming || chosen.length === 0}
           onClick={() => setConfirming(true)}
         >
-          {running === 'purge' ? 'Deleting…' : 'Delete permanently'}
+          {running === 'purge' ? t('Deleting…') : t('Delete permanently')}
         </button>
       </header>
       <div className="view-bar">
-        <span className="hint">Detail records are restored and deleted together with their master record.</span>
+        <span className="hint">{t('Detail records are restored and deleted together with their master record.')}</span>
       </div>
       {confirming && (
-        <div className="form-actions" role="alertdialog" aria-label="Delete permanently">
+        <div className="form-actions" role="alertdialog" aria-label={t('Delete permanently')}>
           <span>{purgeQuestion(chosen)}</span>
           <button type="button" className="danger" disabled={busy} onClick={() => run('purge')}>
-            Delete
+            {t('Delete')}
           </button>
           <button type="button" autoFocus onClick={() => setConfirming(false)}>
-            Cancel
+            {t('Cancel')}
           </button>
         </div>
       )}
@@ -254,7 +256,7 @@ export function RecycleBin() {
       )}
       {result && result.failed.length > 0 && (
         <div className="error-banner" role="alert">
-          Could not {result.action === 'restore' ? 'restore' : 'delete'}:
+          {result.action === 'restore' ? t('Could not restore:') : t('Could not delete:')}
           <ul>
             {result.failed.map(({ record, message }) => (
               <li key={record.id}>

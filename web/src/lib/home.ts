@@ -13,6 +13,7 @@ import type {
   SectionBlock,
 } from '../api';
 import { MAX_ITEMS, parseGoal } from './dashboards';
+import { t } from './i18n';
 import { pageSections, type PageWords } from './page';
 
 export const HOME_SETUP_PATH = '/home/setup';
@@ -26,7 +27,7 @@ export type Goals = Readonly<Record<string, string>>;
 /** Страница, с которой начинает редактор, пока ничего не настроено. */
 export const EMPTY_HOME: RecordPageLayout = {
   template: 'one_column',
-  regions: { main: [{ type: 'section', label: 'Overview', columns: 2, visibility: null, fields: [] }] },
+  regions: { main: [{ type: 'section', label: t('Overview'), columns: 2, visibility: null, fields: [] }] },
 };
 
 const mapRegions = <A, B>(regions: Partial<Record<PageRegion, A[]>>, change: (block: A) => B) =>
@@ -103,11 +104,11 @@ const placed = (page: RecordPageLayout) => pageSections(page).flatMap((s) => s.f
 /** Что, кроме общих проверок страницы, мешает её сохранить. */
 export function homeProblem(page: RecordPageLayout, goals: Goals, labelOf: (id: string) => string): string | null {
   const charts = placed(page);
-  if (charts.length > MAX_ITEMS) return `The page has at most ${MAX_ITEMS} charts`;
+  if (charts.length > MAX_ITEMS) return t('The page has at most {count, plural, one {# chart} other {# charts}}', { count: MAX_ITEMS });
   const wrong = charts.find((id) => parseGoal(goals[id] ?? '') === undefined);
   return wrong === undefined
     ? null
-    : `The goal of “${labelOf(wrong)}” must be a number greater than 0, such as 50000 or 0.5, without commas between thousands`;
+    : t('The goal of “{name}” must be a number greater than 0, such as 50000 or 0.5, without commas between thousands', { name: labelOf(wrong) });
 }
 
 /** Изменились ли цели графиков страницы; `50000` и `50 000` — одна и та же. */

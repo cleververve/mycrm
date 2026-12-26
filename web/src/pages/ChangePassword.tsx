@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 
 import { api, ApiError } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { t } from '../lib/i18n';
 
 const MIN_LENGTH = 8;
 
@@ -18,11 +19,11 @@ export function ChangePassword() {
     event.preventDefault();
     setDone(false);
     if ([...next].length < MIN_LENGTH) {
-      setError({ field: 'new_password', message: `Use at least ${MIN_LENGTH} characters` });
+      setError({ field: 'new_password', message: t('Use at least {count, plural, one {# character} other {# characters}}', { count: MIN_LENGTH }) });
       return;
     }
     if (next !== repeat) {
-      setError({ field: 'repeat', message: 'The passwords do not match' });
+      setError({ field: 'repeat', message: t('The passwords do not match') });
       return;
     }
     setBusy(true);
@@ -70,20 +71,20 @@ export function ChangePassword() {
   );
 
   return (
-      <form className="card" onSubmit={submit} aria-label="Password">
-        <h2>Password</h2>
+      <form className="card" onSubmit={submit} aria-label={t('Password')}>
+        <h2>{t('Password')}</h2>
         {error && error.field === null && <ErrorBanner error={error.message} />}
         {done && (
           <p className="notice" role="status">
-            Password changed. Your other sessions were signed out.
+            {t('Password changed. Your other sessions were signed out.')}
           </p>
         )}
-        {field('password-current', 'current_password', 'Current password', current, setCurrent, 'current-password')}
-        {field('password-new', 'new_password', 'New password', next, setNext, 'new-password')}
-        {field('password-repeat', 'repeat', 'Repeat new password', repeat, setRepeat, 'new-password')}
+        {field('password-current', 'current_password', t('Current password'), current, setCurrent, 'current-password')}
+        {field('password-new', 'new_password', t('New password'), next, setNext, 'new-password')}
+        {field('password-repeat', 'repeat', t('Repeat new password'), repeat, setRepeat, 'new-password')}
         <div className="form-actions">
           <button type="submit" className="primary" disabled={busy}>
-            Change password
+            {t('Change password')}
           </button>
         </div>
       </form>

@@ -5,6 +5,7 @@ import { useAsync } from '../hooks';
 import { alsoAccepts } from '../lib/acceptance';
 import { LEVEL_STATUS, REQUEST_STATUS, currentLevel, peopleNames, useApprovalsChanged } from '../lib/approvals';
 import { formatDateTime } from '../lib/fields';
+import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
@@ -19,12 +20,12 @@ interface Props {
 
 type Action = 'submit' | 'approve' | 'reject' | 'recall' | 'reassign';
 
-const ACTIONS: Record<Action, { button: string; confirm: string; comment: string }> = {
-  submit: { button: 'Submit for approval', confirm: 'Submit', comment: 'Comment for the approvers' },
-  approve: { button: 'Approve', confirm: 'Approve', comment: 'Comment' },
-  reject: { button: 'Reject', confirm: 'Reject', comment: 'Why you reject it' },
-  recall: { button: 'Recall', confirm: 'Recall', comment: 'Comment' },
-  reassign: { button: 'Reassign', confirm: 'Reassign', comment: '' },
+const ACTIONS: Record<Action, { button: string; confirm: string; accepting: string; comment: string }> = {
+  submit: { button: t('Submit for approval'), confirm: t('Submit'), accepting: t('Submit and accept'), comment: t('Comment for the approvers') },
+  approve: { button: t('Approve'), confirm: t('Approve'), accepting: t('Approve and accept'), comment: t('Comment') },
+  reject: { button: t('Reject'), confirm: t('Reject'), accepting: t('Reject and accept'), comment: t('Why you reject it') },
+  recall: { button: t('Recall'), confirm: t('Recall'), accepting: t('Recall and accept'), comment: t('Comment') },
+  reassign: { button: t('Reassign'), confirm: t('Reassign'), accepting: t('Reassign and accept'), comment: '' },
 };
 
 /** Согласование на карточке записи: состояние, действия пользователя и история. */
@@ -86,10 +87,10 @@ export function RecordApproval({ object, record, onChanged }: Props) {
   };
 
   return (
-    <section className="card record-approval" aria-label="Approval">
+    <section className="card record-approval" aria-label={t('Approval')}>
       <div className="related-header">
         <h2 ref={heading} tabIndex={-1}>
-          Approval
+          {t('Approval')}
         </h2>
         {action === null && allowed.length > 0 && (
           <div className="form-actions">
@@ -118,7 +119,7 @@ export function RecordApproval({ object, record, onChanged }: Props) {
       {request && <RequestLevels request={request} />}
       {data.requests.length > 1 && (
         <details>
-          <summary>Earlier requests ({data.requests.length - 1})</summary>
+          <summary>{t('Earlier requests ({count})', { count: data.requests.length - 1 })}</summary>
           {data.requests.slice(1).map((earlier) => (
             <RequestLevels key={earlier.id} request={earlier} titled />
           ))}
@@ -133,13 +134,14 @@ function summary(data: Approval): string {
   const level = currentLevel(data.requests[0]);
   if (data.status === 'Pending') {
     const people = level?.waiting_for ?? [];
-    const waits = people.length === 0 ? 'nobody can decide now: an administrator can reassign it' : `waiting for ${peopleNames(people)}`;
-    return `Submitted: ${waits}. The record cannot be changed until this is finished or recalled.`;
+    return people.length === 0
+      ? t('Submitted: nobody can decide now: an administrator can reassign it. The record cannot be changed until this is finished or recalled.')
+      : t('Submitted: waiting for {people}. The record cannot be changed until this is finished or recalled.', { people: peopleNames(people) });
   }
-  if (data.status === 'Approved') return 'Approved.';
-  if (data.status === 'Rejected' && !data.needed) return 'Rejected.';
-  const before = data.status === 'Rejected' ? 'Rejected. ' : '';
-  return data.needed ? `${before}This record needs approval.` : 'This record does not need approval now.';
+  if (data.status === 'Approved') return t('Approved.');
+  if (data.status === 'Rejected' && !data.needed) return t('Rejected.');
+  if (!data.needed) return t('This record does not need approval now.');
+  return data.status === 'Rejected' ? t('Rejected. This record needs approval.') : t('This record needs approval.');
 }
 
 interface FormProps {
@@ -155,10 +157,10 @@ interface FormProps {
 function ActionForm({ action, busy, question, onKeep, onDone, onCancel }: FormProps) {
   const [text, setText] = useState('');
   const [name, setName] = useState<string | undefined>(undefined);
-  const { confirm, comment } = ACTIONS[action];
+  const { confirm, accepting, comment } = ACTIONS[action];
   const required = action === 'reject' || action === 'reassign';
   const asking = question !== null;
-  useUnsaved(action === 'reassign' ? 'the new approver' : 'the comment', text.trim() !== '');
+  useUnsaved(action === 'reassign' ? t('the new approver') : t('the comment'), text.trim() !== '');
   const form = useRef<HTMLFormElement>(null);
   useEffect(() => form.current?.querySelector<HTMLElement>('textarea, input')?.focus(), []);
   const submit = (event: FormEvent) => {
@@ -168,7 +170,7 @@ function ActionForm({ action, busy, question, onKeep, onDone, onCancel }: FormPr
   return (
     <form ref={form} className="approval-action" onSubmit={submit} aria-label={ACTIONS[action].button}>
       <div className="field">
-        <label htmlFor="approval-text">{action === 'reassign' ? 'Who decides instead' : comment}</label>
+        <label htmlFor="approval-text">{action === 'reassign' ? t('Who decides instead') : comment}</label>
         {action === 'reassign' ? (
           <LookupInput
             id="approval-text"
@@ -192,7 +194,7 @@ function ActionForm({ action, busy, question, onKeep, onDone, onCancel }: FormPr
       {/* Свои кнопки у вопроса: второе нажатие на «Approve» не должно принять квоту. */}
       <div className="form-actions" key={asking ? 'asking' : 'editing'}>
         <button type="submit" className={action === 'reject' ? 'danger' : 'primary'} disabled={busy || (required && text.trim() === '')}>
-          {busy ? 'Saving…' : asking ? `${confirm} and accept` : confirm}
+          {busy ? t('Saving…') : asking ? accepting : confirm}
         </button>
         {asking ? (
           <button
@@ -204,11 +206,11 @@ function ActionForm({ action, busy, question, onKeep, onDone, onCancel }: FormPr
               form.current?.querySelector<HTMLElement>('textarea')?.focus();
             }}
           >
-            Go back
+            {t('Go back')}
           </button>
         ) : (
           <button type="button" disabled={busy} onClick={onCancel}>
-            Cancel
+            {t('Cancel')}
           </button>
         )}
       </div>
@@ -223,17 +225,17 @@ function RequestLevels({ request, titled = false }: { request: ApprovalRequest; 
     <div className="approval-request">
       <p className="hint">
         {titled && <strong>{REQUEST_STATUS[request.status]}. </strong>}
-        {request.process}, submitted by {request.submitted_by?.name ?? 'deleted user'} {formatDateTime(request.submitted_date)}
+        {t('{process}, submitted by {name}', { process: request.process, name: request.submitted_by?.name ?? t('deleted user') })} {formatDateTime(request.submitted_date)}
         {request.comment && `: ${request.comment}`}
       </p>
       {request.levels.length > 0 && (
         <table className="plain">
           <thead>
             <tr>
-              <th>Level</th>
-              <th>Approver</th>
-              <th>Status</th>
-              <th>Decisions</th>
+              <th>{t('Level')}</th>
+              <th>{t('Approver')}</th>
+              <th>{t('Status')}</th>
+              <th>{t('Decisions')}</th>
             </tr>
           </thead>
           <tbody>
@@ -241,14 +243,15 @@ function RequestLevels({ request, titled = false }: { request: ApprovalRequest; 
               <tr key={level.number}>
                 <td>{level.label}</td>
                 <td>
-                  {level.everyone && 'Everyone in '}
-                  {level.approver?.name ?? 'deleted'}
+                  {level.everyone ? t('Everyone in {name}', { name: level.approver?.name ?? t('deleted') }) : (level.approver?.name ?? t('deleted'))}
                 </td>
                 <td>{request.status === 'pending' || (level.status !== 'pending' && level.status !== 'waiting') ? LEVEL_STATUS[level.status] : '—'}</td>
                 <td>
                   {level.decisions.map((decision, i) => (
                     <div key={i}>
-                      {decision.approved ? 'Approved' : 'Rejected'} by {decision.user?.name ?? 'deleted user'}{' '}
+                      {decision.approved
+                        ? t('Approved by {name}', { name: decision.user?.name ?? t('deleted user') })
+                        : t('Rejected by {name}', { name: decision.user?.name ?? t('deleted user') })}{' '}
                       <span className="hint">{formatDateTime(decision.date)}</span>
                       {decision.comment && <div className="approval-comment">{decision.comment}</div>}
                     </div>
@@ -261,8 +264,14 @@ function RequestLevels({ request, titled = false }: { request: ApprovalRequest; 
       )}
       {finished && (
         <p className="hint">
-          {request.status === 'recalled' ? 'Recalled' : 'Withdrawn because the record was changed'}
-          {request.finished_by && ` by ${request.finished_by.name}`} {formatDateTime(request.finished_date)}
+          {request.finished_by
+            ? request.status === 'recalled'
+              ? t('Recalled by {name}', { name: request.finished_by.name })
+              : t('Withdrawn because the record was changed by {name}', { name: request.finished_by.name })
+            : request.status === 'recalled'
+              ? t('Recalled')
+              : t('Withdrawn because the record was changed')}{' '}
+          {formatDateTime(request.finished_date)}
           {request.finish_comment && `: ${request.finish_comment}`}
         </p>
       )}

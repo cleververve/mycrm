@@ -4,6 +4,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import type { LeftOut } from '../api';
 import { useObjects } from '../App';
 import { CURRENCIES_PATH } from '../lib/currencies';
+import { t } from '../lib/i18n';
 import { periodLabel } from '../lib/reports';
 
 const CURRENCY_PARAM = 'currency';
@@ -44,10 +45,10 @@ export function CurrencySelect({ own, company, asked, onChange }: SelectProps) {
   if (!mine || !company || (mine === company && (asked === null || asked === company))) return null;
   return (
     <label>
-      In{' '}
+      {t('In', {}, 'currency')}{' '}
       <select value={asked ?? mine} onChange={(e) => onChange(e.target.value === mine ? null : e.target.value)}>
-        {mine !== company && <option value={mine}>{mine}, my currency</option>}
-        <option value={company}>{company}, company currency</option>
+        {mine !== company && <option value={mine}>{t('{currency}, my currency', { currency: mine })}</option>}
+        <option value={company}>{t('{currency}, company currency', { currency: company })}</option>
         {/* Адрес прислали с другой валютой. */}
         {asked !== null && asked !== mine && asked !== company && <option value={asked}>{asked}</option>}
       </select>
@@ -61,32 +62,39 @@ interface MissingProps {
   leftOut: LeftOut[];
   /** Первые дни месяцев, чьи планы не пересчитать. */
   months: string[];
-  /** Что считали: одно и несколько. */
-  things?: [string, string];
-  /** На какой день нужен курс; без него — на день каждой записи. */
-  day?: string;
+  /** Считали сделки: курс нужен на дату закрытия, а не на день каждой записи. */
+  deals?: boolean;
+}
+
+function notIncluded({ count, currency, first_rate: first }: LeftOut, deals: boolean): string {
+  if (deals) {
+    return first === null
+      ? t('{count, plural, one {# deal is not included: there is no exchange rate of {currency} on the close date.} other {# deals are not included: there is no exchange rate of {currency} on the close date.}}', { count, currency })
+      : t('{count, plural, one {# deal is not included: there is no exchange rate of {currency} on the close date, the first one is from {first}.} other {# deals are not included: there is no exchange rate of {currency} on the close date, the first one is from {first}.}}', { count, currency, first });
+  }
+  return first === null
+    ? t('{count, plural, one {# record is not included: there is no exchange rate of {currency} on its date.} other {# records are not included: there is no exchange rate of {currency} on their dates.}}', { count, currency })
+    : t('{count, plural, one {# record is not included: there is no exchange rate of {currency} on its date, the first one is from {first}.} other {# records are not included: there is no exchange rate of {currency} on their dates, the first one is from {first}.}}', { count, currency, first });
 }
 
 /** Чего нет в суммах из-за курса, которого не ввели. */
-export function MissingRates({ currency, leftOut, months, things = ['record', 'records'], day }: MissingProps) {
+export function MissingRates({ currency, leftOut, months, deals = false }: MissingProps) {
   const { me } = useObjects();
   if (leftOut.length === 0 && months.length === 0) return null;
   return (
     <div className="error-banner" role="status">
       {leftOut.map((d) => (
-        <p key={d.currency}>
-          {d.count === 1 ? `1 ${things[0]} is` : `${d.count} ${things[1]} are`} not included: there is no exchange rate of {d.currency} on{' '}
-          {day ?? (d.count === 1 ? 'its date' : 'their dates')}
-          {d.first_rate === null ? '' : `, the first one is from ${d.first_rate}`}.
-        </p>
+        <p key={d.currency}>{notIncluded(d, deals)}</p>
       ))}
       {months.length > 0 && (
         <p>
-          The plan is not shown where it covers {months.map((m) => periodLabel(m, 'month')).join(', ')}: there is no exchange rate of {currency} yet
-          on the last day of the month.
+          {t('The plan is not shown where it covers {months}: there is no exchange rate of {currency} yet on the last day of the month.', {
+            months: months.map((m) => periodLabel(m, 'month')).join(', '),
+            currency,
+          })}
         </p>
       )}
-      {me?.is_admin && <Link to={CURRENCIES_PATH}>Enter exchange rates</Link>}
+      {me?.is_admin && <Link to={CURRENCIES_PATH}>{t('Enter exchange rates')}</Link>}
     </div>
   );
 }

@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 
 import { api, type SearchResults } from '../api';
 import { useDebounced } from '../hooks';
+import { t } from '../lib/i18n';
 import {
   SUGGEST_DELAY_MS,
   SUGGEST_LIMIT,
@@ -69,7 +70,7 @@ export function GlobalSearch() {
     };
     api.search(asked, { limit: SUGGEST_LIMIT }, controller.signal).then(
       (results) => answered({ for: asked, results, error: null }),
-      () => answered({ for: asked, results: null, error: 'Search failed. Try again.' }),
+      () => answered({ for: asked, results: null, error: t('Search failed. Try again.') }),
     );
     return () => controller.abort();
   }, [open, asked]);
@@ -99,11 +100,11 @@ export function GlobalSearch() {
   };
 
   const status = !fresh
-    ? 'Searching…'
+    ? t('Searching…')
     : fresh.error !== null
       ? fresh.error
       : rows.length === 0
-        ? `No records match “${query}”`
+        ? t('No records match “{query}”', { query })
         : null;
 
   // Номера строк — как в `rows`: записи групп подряд, последней — «Show all results».
@@ -135,13 +136,13 @@ export function GlobalSearch() {
         type="search"
         className="search"
         role="combobox"
-        aria-label="Search records"
+        aria-label={t('Search records')}
         aria-expanded={shown && rows.length > 0}
         aria-controls={shown && rows.length > 0 ? listId : undefined}
         aria-autocomplete="list"
         aria-activedescendant={shown && current !== null ? optionId(current) : undefined}
         autoComplete="off"
-        placeholder="Search records…"
+        placeholder={t('Search records…')}
         value={text}
         onChange={(e) => {
           setText(e.target.value);
@@ -184,7 +185,7 @@ export function GlobalSearch() {
             <p className="global-search-status">{status}</p>
           )}
           {rows.length > 0 && (
-            <div id={listId} role="listbox" aria-label="Search results">
+            <div id={listId} role="listbox" aria-label={t('Search results')}>
               {groups.map((group, g) => (
                 <div key={group.object} role="group" aria-labelledby={groupId(group.object)}>
                   <div className="global-search-group" id={groupId(group.object)}>
@@ -203,7 +204,7 @@ export function GlobalSearch() {
                   )}
                 </div>
               ))}
-              {option(rows.length - 1, 'all', searchPath(text), <>Show all results for “{query}”</>, 'global-search-all')}
+              {option(rows.length - 1, 'all', searchPath(text), <>{t('Show all results for “{query}”', { query })}</>, 'global-search-all')}
             </div>
           )}
         </div>

@@ -17,7 +17,9 @@ import {
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { FieldMeta, ReportDefinition, ReportGroup, ReportResult, ReportSeries } from '../api';
+import { chartLocale } from '../lib/chartLocale';
 import { CATEGORY_COLORS } from '../lib/forecast';
+import { t } from '../lib/i18n';
 import { describeReport, formatTotal, measureLabel, noPlanText, planCurrency, shareOf, totalDigits, type ReportRow, type ReportView } from '../lib/reports';
 
 interface Props {
@@ -65,6 +67,9 @@ const HEIGHT = 380;
 /** План — цель, а не ещё один ряд: свой цвет на всех графиках. */
 export const PLAN_COLOR = 'var(--sales-plan)';
 
+const ofPlan = (share: number | null, plan: string) =>
+  share === null ? t('of the plan {plan}', { plan }) : t('{share} of the plan {plan}', { share: `${share}%`, plan });
+
 /** График отчёта. Точные числа — в таблице под ним: сюда они приходят округлёнными до числа JavaScript. */
 export function ReportChart({ definition, result, view, fields, onOpen, height = HEIGHT }: Props) {
   const { rows, series, rest } = view;
@@ -88,7 +93,9 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
         <strong>{formatTotal(result.total.value, digits)}</strong>
         {definition.plan && (
           <span className="hint">
-            {plan === null ? noPlanText((result.plans_without_rate ?? []).length > 0) : `${share === null ? '' : `${share}% `}of the plan ${formatTotal(plan, digits)}${planIn ? ` ${planIn}` : ''}`}
+            {plan === null
+              ? noPlanText((result.plans_without_rate ?? []).length > 0)
+              : ofPlan(share, `${formatTotal(plan, digits)}${planIn ? ` ${planIn}` : ''}`)}
           </span>
         )}
       </p>
@@ -96,6 +103,7 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
   }
 
   const common = {
+    ...chartLocale(),
     className: 'report-chart',
     colorScheme: 'auto' as const,
     title,
@@ -151,7 +159,7 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
     }
     return (
       <PieChart {...common} series={[{ data, innerRadius: '62%', valueFormatter }]} onItemClick={open}>
-        <PieCenterLabel label="total">{formatTotal(result.total.value, digits)}</PieCenterLabel>
+        <PieCenterLabel label={t('total')}>{formatTotal(result.total.value, digits)}</PieCenterLabel>
       </PieChart>
     );
   }
@@ -173,7 +181,7 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
           ...(color(s.series) ? { color: color(s.series) } : {}),
         }));
   const plan = definition.plan
-    ? [{ id: 'plan', dataKey: 'plan', label: planIn ? `Plan (${planIn})` : 'Plan', valueFormatter: exact((row) => row.plan), color: PLAN_COLOR, curve: 'linear' as const, showMark: true }]
+    ? [{ id: 'plan', dataKey: 'plan', label: planIn ? t('Plan ({currency})', { currency: planIn }) : t('Plan'), valueFormatter: exact((row) => row.plan), color: PLAN_COLOR, curve: 'linear' as const, showMark: true }]
     : [];
   if (byCategory) {
     // Столбик складывается от верного к возможному, как на странице прогноза.

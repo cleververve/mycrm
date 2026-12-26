@@ -23,6 +23,7 @@ import { CurrencySelect, MissingRates, inCurrency, useAskedCurrency } from '../c
 import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
 import { isAdminObject } from '../lib/access';
 import { filterRecordIds } from '../lib/filters';
+import { t } from '../lib/i18n';
 import { loadReportFields } from '../lib/reportFields';
 import {
   CHARTS,
@@ -58,7 +59,7 @@ import {
   withChart,
 } from '../lib/reports';
 
-const unfinishedText = (row: number) => `Condition ${row} has no usable value: finish it or remove it.`;
+const unfinishedText = (row: number) => t('Condition {row} has no usable value: finish it or remove it.', { row });
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
 /** Что набрано к смене объекта: поля у нового объекта другие, а имя остаётся. */
@@ -94,10 +95,10 @@ export function ReportPage() {
   if (choice && !chosen) setChoice(null);
 
   if (error) return <ErrorBanner error={error} />;
-  if (!isNew && !saved) return <p className="empty">Loading…</p>;
+  if (!isNew && !saved) return <p className="empty">{t('Loading…')}</p>;
   if (saved && !saved.definition) return <ClosedReport key={id} report={saved} />;
   const object = chosen?.object ?? saved?.object ?? (objects.find((o) => !isAdminObject(o.name)) ?? objects[0])?.name;
-  if (!object) return <p className="empty">You do not have access to any records yet.</p>;
+  if (!object) return <p className="empty">{t('You do not have access to any records yet.')}</p>;
   return (
     // Другой отчёт или другой объект — другие поля и другое состояние формы.
     <ReportFields key={`${id} ${object}`} object={object} saved={saved} chosen={chosen} onObject={(next) => setChoice({ id, ...next })} onSaved={(report) => {
@@ -129,18 +130,18 @@ function ClosedReport({ report }: { report: Report }) {
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={REPORTS_PATH}>
-            Reports
+            {t('Reports')}
           </Link>
           <h1>{report.label}</h1>
         </div>
         {report.editable && (
           <button type="button" className="danger" disabled={busy} onClick={remove}>
-            Delete this report
+            {t('Delete this report')}
           </button>
         )}
       </header>
       <ErrorBanner error={error} />
-      <p className="empty">“{report.label}” uses data you do not have access to. Ask an administrator.</p>
+      <p className="empty">{t('“{name}” uses data you do not have access to. Ask an administrator.', { name: report.label })}</p>
     </div>
   );
 }
@@ -168,7 +169,7 @@ function ReportFields(props: FieldsProps) {
     [object, objects],
   );
   if (error) return <ErrorBanner error={error} />;
-  if (!data) return <p className="empty">Loading…</p>;
+  if (!data) return <p className="empty">{t('Loading…')}</p>;
   return <ReportForm {...props} fields={data.fields} names={data.names} />;
 }
 
@@ -232,8 +233,10 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
       if (unfinished !== null) throw new Error(unfinishedText(unfinished));
       if (missing) throw new Error(missing);
       const label = draft.label.trim();
+      // Приписка — отдельно от имени: имя сохраняется, и служебным знакам подстановки в нём не место.
+      const mark = t('(copy)');
       const body: ReportInput = {
-        label: copy && label === saved?.label && saved.editable ? `${label.slice(0, 73)} (copy)` : label,
+        label: copy && label === saved?.label && saved.editable ? `${label.slice(0, 79 - mark.length)} ${mark}` : label,
         shared: me?.is_admin === true && draft.shared,
         definition: normalized(definition),
       };
@@ -263,43 +266,43 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={REPORTS_PATH}>
-            Reports
+            {t('Reports')}
           </Link>
-          <h1>{saved ? saved.label : 'New report'}</h1>
+          <h1>{saved ? saved.label : t('New report')}</h1>
         </div>
         {editable && !confirmingDelete && (
           <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
-            Delete…
+            {t('Delete…')}
           </button>
         )}
         {confirmingDelete && (
           <>
-            <span className="hint">{saved?.shared ? 'Delete this report for everyone?' : 'Delete this report?'}</span>
+            <span className="hint">{saved?.shared ? t('Delete this report for everyone?') : t('Delete this report?')}</span>
             <button type="button" className="danger" disabled={busy} onClick={remove}>
-              Delete
+              {t('Delete')}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
-              Cancel
+              {t('Cancel')}
             </button>
           </>
         )}
         {editable && (
           <button type="button" disabled={busy} onClick={() => save(true)}>
-            Save a copy
+            {t('Save a copy')}
           </button>
         )}
         <button type="button" className="primary" disabled={busy || (editable && !changed)} onClick={() => save(!editable)}>
-          {busy ? 'Saving…' : saved && !editable ? 'Save as my report' : 'Save'}
+          {busy ? t('Saving…') : saved && !editable ? t('Save as my report') : t('Save')}
         </button>
       </header>
       {blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The report has unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('The report has unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
@@ -309,9 +312,9 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
 
       {/* Ответ на сохранение заменяет черновик: правка, сделанная за это время, пропала бы. */}
       <fieldset className="report-settings" disabled={busy}>
-        <section className="card fields" aria-label="Settings">
+        <section className="card fields" aria-label={t('Settings')}>
           <div className="field">
-            <label htmlFor="report-label">Name</label>
+            <label htmlFor="report-label">{t('Name')}</label>
             <input
               id="report-label"
               value={draft.label}
@@ -321,7 +324,7 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
             />
           </div>
           <div className="field">
-            <label htmlFor="report-object">Records</label>
+            <label htmlFor="report-object">{t('Records')}</label>
             <select id="report-object" value={object}
               // Форма другого объекта — новая: фокус остаётся там, где его сменили.
               autoFocus={chosen !== null}
@@ -340,7 +343,7 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
             </select>
           </div>
           <div className="field">
-            <label htmlFor="report-chart">Chart</label>
+            <label htmlFor="report-chart">{t('Chart')}</label>
             <select
               id="report-chart"
               value={definition.chart}
@@ -357,7 +360,7 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
             </select>
           </div>
           <div className="field">
-            <label htmlFor="report-function">Show</label>
+            <label htmlFor="report-function">{t('Show')}</label>
             <select
               id="report-function"
               value={definition.measure.function}
@@ -376,7 +379,7 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
           </div>
           {definition.measure.function !== 'count' && (
             <div className="field">
-              <label htmlFor="report-measure">Of</label>
+              <label htmlFor="report-measure">{t('Of', {}, 'measure')}</label>
               <FieldSelect
                 id="report-measure"
                 value={definition.measure.field ?? ''}
@@ -388,7 +391,7 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
           {definition.chart !== 'number' && (
             <GroupingInput
               id="report-group"
-              label="By"
+              label={t('By', {}, 'grouping')}
               value={definition.group}
               fields={grouped}
               onChange={(group) =>
@@ -399,8 +402,8 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
           {canSplit(definition.chart) && (
             <GroupingInput
               id="report-split"
-              label="Split into series by"
-              none="— Do not split —"
+              label={t('Split into series by')}
+              none={t('— Do not split —')}
               value={definition.split}
               fields={groupFields(fields, 'bar').filter((f) => f.name !== definition.group?.field)}
               onChange={(split) => patch({ split })}
@@ -422,14 +425,14 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
             <div className="field">
               <label htmlFor="report-plan">
                 <input id="report-plan" type="checkbox" checked={definition.plan ?? false} onChange={(e) => patch({ plan: e.target.checked })} />{' '}
-                Show the sales plan
+                {t('Show the sales plan')}
               </label>
-              <p className="hint">Each person sees their own plan together with the plans of their team.</p>
+              <p className="hint">{t('Each person sees their own plan together with the plans of their team.')}</p>
             </div>
           )}
           {definition.chart !== 'number' && definition.chart !== 'line' && (
             <div className="field">
-              <label htmlFor="report-order">Order</label>
+              <label htmlFor="report-order">{t('Order')}</label>
               <select
                 id="report-order"
                 value={definition.order}
@@ -445,7 +448,7 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
           )}
           {definition.chart !== 'number' && (
             <div className="field">
-              <label htmlFor="report-limit">At most, groups</label>
+              <label htmlFor="report-limit">{t('At most, groups')}</label>
               <LimitInput
                 value={definition.limit}
                 max={definition.chart === 'pie' ? MAX_SLICES : MAX_GROUPS}
@@ -467,15 +470,15 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
                   checked={draft.shared}
                   onChange={(e) => setDraft((current) => ({ ...current, shared: e.target.checked }))}
                 />{' '}
-                Everyone sees this report
+                {t('Everyone sees this report')}
               </label>
-              <p className="hint">Each person’s numbers cover only the records that person can see.</p>
+              <p className="hint">{t('Each person’s numbers cover only the records that person can see.')}</p>
             </div>
           )}
         </section>
 
         <section className="card">
-          <h2>Only records where</h2>
+          <h2>{t('Only records where')}</h2>
           <ConditionsEditor
             id="report-filter"
             fields={fields}
@@ -486,8 +489,8 @@ function ReportForm({ object, saved, chosen, fields, names: loadedNames, onObjec
               patch({ filter: filter ?? { conditions: [] } });
               setUnfinished(draftRow);
             }}
-            emptyHint="No conditions: all the records you can see."
-            unfinishedHint="A condition without a field or a usable value is not applied yet."
+            emptyHint={t('No conditions: all the records you can see.')}
+            unfinishedHint={t('A condition without a field or a usable value is not applied yet.')}
           />
         </section>
       </fieldset>
@@ -509,7 +512,7 @@ function FieldSelect({ id, value, fields, none, onChange }: {
         <option value="">{none}</option>
       ) : (
         <option value="" disabled>
-          — Field —
+          {t('— Field —')}
         </option>
       )}
       {/* Поле, выбранное через API: среди предложенных его нет, но оно действует. */}
@@ -540,9 +543,9 @@ function CompareInput({ definition, fields, onChange }: {
   const index = compare ? choices.findIndex((choice) => same(compare, choice)) : -1;
   return (
     <div className="field">
-      <label htmlFor="report-compare">Compare with</label>
+      <label htmlFor="report-compare">{t('Compare with')}</label>
       <select id="report-compare" value={index} onChange={(e) => onChange(choices[Number(e.target.value)] ?? null)}>
-        <option value={-1}>— Nothing —</option>
+        <option value={-1}>{t('— Nothing —')}</option>
         {choices.map((choice, i) => (
           <option key={`${choice.function} ${choice.field ?? ''}`} value={i}>
             {measureLabel({ measure: choice }, fields)}
@@ -575,7 +578,7 @@ function GroupingInput({ id, label, none, value, fields, onChange }: {
         />
         {value && (isDate(field) || value.by) && (
           <select
-            aria-label={`${label}: period`}
+            aria-label={t('{label}: period', { label })}
             value={value.by ?? ''}
             onChange={(e) => onChange({ field: value.field, by: PERIODS.find((p) => p.value === e.target.value)!.value })}
           >
@@ -606,7 +609,7 @@ function LimitInput({ value, max, onChange }: { value: number | undefined; max: 
       <input
         id="report-limit"
         inputMode="numeric"
-        placeholder="Automatic"
+        placeholder={t('Automatic')}
         value={text}
         aria-invalid={invalid}
         aria-describedby={invalid ? 'report-limit-hint' : undefined}
@@ -620,7 +623,7 @@ function LimitInput({ value, max, onChange }: { value: number | undefined; max: 
       />
       {invalid && (
         <p className="hint warning" id="report-limit-hint">
-          A whole number from 1 to {max}.
+          {t('A whole number from 1 to {max}.', { max })}
         </p>
       )}
     </>
@@ -655,9 +658,9 @@ function ReportOutput({ definition, fields, missing }: OutputProps) {
     );
   }
   return (
-    <section className="card report-output" aria-label="Report" aria-busy={loading || wanted !== key}>
+    <section className="card report-output" aria-label={t('Report')} aria-busy={loading || wanted !== key}>
       <ErrorBanner error={error} />
-      {!data && !error && <p className="empty">Loading…</p>}
+      {!data && !error && <p className="empty">{t('Loading…')}</p>}
       {data?.result.currency && (
         <CurrencySelect own={data.result.own_currency} company={data.result.company_currency} asked={currency} onChange={setCurrency} />
       )}
@@ -692,7 +695,7 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
     return (
       <>
         {missing}
-        <p className="empty">No records match this report.</p>
+        <p className="empty">{t('No records match this report.')}</p>
       </>
     );
   }
@@ -707,8 +710,7 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
       <h2>{describeReport(definition, fields, result.currency, planIn)}</h2>
       {result.converted && (
         <p className="hint">
-          Each amount is converted at the exchange rate of its date: the close date of an opportunity, the issue date of an invoice. An amount
-          without a date is converted at today’s rate.
+          {t('Each amount is converted at the exchange rate of its date: the close date of an opportunity, the issue date of an invoice. An amount without a date is converted at today’s rate.')}
         </p>
       )}
       {missing}
@@ -722,10 +724,13 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
           if (path) navigate(path);
         }}
       />
-      {view.gaps && <p className="hint">Periods without records are left out: there are too many of them.</p>}
+      {view.gaps && <p className="hint">{t('Periods without records are left out: there are too many of them.')}</p>}
       {hidden > 0 && (
         <p className="hint">
-          Shown: {result.groups.length} of {result.group_count} groups. The table counts the others in one row.
+          {t('Shown: {shown} of {total, plural, one {# group} other {# groups}}. The table counts the others in one row.', {
+            shown: result.groups.length,
+            total: result.group_count,
+          })}
         </p>
       )}
       {definition.group && (
@@ -739,11 +744,11 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
                     {s.name}
                   </th>
                 ))}
-                <th className="number">{view.series.length > 0 ? `All: ${measure}` : measure}</th>
+                <th className="number">{view.series.length > 0 ? t('All: {measure}', { measure }) : measure}</th>
                 {compare && <th className="number">{measureLabel({ measure: compare }, fields, result.currency)}</th>}
-                {definition.plan && <th className="number">{planIn ? `Plan (${planIn})` : 'Plan'}</th>}
-                {definition.plan && <th className="number">% of plan</th>}
-                {!counts && <th className="number">Records</th>}
+                {definition.plan && <th className="number">{planIn ? t('Plan ({currency})', { currency: planIn }) : t('Plan')}</th>}
+                {definition.plan && <th className="number">{t('% of plan')}</th>}
+                {!counts && <th className="number">{t('Records')}</th>}
               </tr>
             </thead>
             <tbody>
@@ -767,7 +772,7 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
             </tbody>
             <tfoot>
               <tr>
-                <th scope="row">All records</th>
+                <th scope="row">{t('All records')}</th>
                 {view.series.length > 0 && <td colSpan={view.series.length} />}
                 <td className="number">{formatTotal(result.total.value, digits)}</td>
                 {compare && <td className="number">{formatTotal(result.total.compare ?? null, totalDigits({ measure: compare }, fields))}</td>}

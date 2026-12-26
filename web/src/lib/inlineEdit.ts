@@ -16,6 +16,7 @@ import {
   withSeen,
   type FormValues,
 } from './fields';
+import { t } from './i18n';
 import { isConvertedLead } from './leads';
 import { UNCHOSEN } from './lookup';
 
@@ -208,8 +209,10 @@ export function applyTargets(
 }
 
 export function applySummaryText(summary: ApplySummary): string {
-  const text = `Applied to ${summary.applied} of ${summary.total} records`;
-  return summary.skipped > 0 ? `${text}; ${summary.skipped} cannot be edited` : text;
+  const { applied, total, skipped } = summary;
+  return skipped > 0
+    ? t('Applied to {applied} of {total, plural, one {# records} other {# records}}; {skipped} cannot be edited', { applied, total, skipped })
+    : t('Applied to {applied} of {total, plural, one {# records} other {# records}}', { applied, total });
 }
 
 /**
@@ -353,7 +356,7 @@ export function rowErrorsFrom(error: { code: string; message: string; field: str
   const several = error.errors ?? [];
   if (several.length === 0) {
     if (error.field === null) row.push(error.message);
-    else cells[error.field] = error.code === 'required_field' ? 'This field is required' : error.message;
+    else cells[error.field] = error.code === 'required_field' ? t('This field is required') : error.message;
     return { cells, row };
   }
   for (const { message, field } of several) {
@@ -387,7 +390,7 @@ export function saveBatches(ctx: EditContext, edits: Edits, size = BATCH_SIZE): 
   return { batches, invalid };
 }
 
-export const NO_ANSWER = 'No answer from the server for this record';
+export const NO_ANSWER = t('No answer from the server for this record');
 
 /**
  * Ответ одной пачки: сохранённые записи перестают быть изменёнными и теряют прежние ошибки,
@@ -487,25 +490,22 @@ export function pickedName(field: FieldMeta, id: string, name: string): NameMap 
 
 // --- Тексты ----------------------------------------------------------------------------
 
-function records(count: number): string {
-  return `${count} ${count === 1 ? 'record' : 'records'}`;
-}
-
 export function changedText(count: number): string {
-  return `${records(count)} changed`;
+  return t('{count, plural, one {# record changed} other {# records changed}}', { count });
 }
 
 export function errorsText(count: number): string {
-  return `${records(count)} ${count === 1 ? 'has' : 'have'} errors`;
+  return t('{count, plural, one {# record has errors} other {# records have errors}}', { count });
 }
 
 export function savedText(saved: number, failed: number): string {
-  const text = `Saved ${records(saved)}`;
-  return failed > 0 ? `${text}; ${failed} ${failed === 1 ? 'has' : 'have'} errors` : text;
+  return failed > 0
+    ? t('{saved, plural, one {Saved # record} other {Saved # records}}; {failed, plural, one {# has errors} other {# have errors}}', { saved, failed })
+    : t('{saved, plural, one {Saved # record} other {Saved # records}}', { saved });
 }
 
 export function discardText(count: number): string {
-  return `${records(count)} ${count === 1 ? 'has' : 'have'} unsaved changes.`;
+  return t('{count, plural, one {# record has unsaved changes.} other {# records have unsaved changes.}}', { count });
 }
 
 // --- Уход со списка -----------------------------------------------------------------------

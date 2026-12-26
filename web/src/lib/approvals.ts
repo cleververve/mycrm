@@ -17,6 +17,7 @@ import type {
 } from '../api';
 import { editableFields, fromFormValue, isReference, toFormValue, type FormValue } from './fields';
 import { conditionsKey } from './filters';
+import { t } from './i18n';
 
 /** На месте id в адресе страницы процесса, которого ещё нет. */
 export const NEW_PROCESS = 'new';
@@ -25,18 +26,18 @@ export const MAX_LEVELS = 20;
 export const APPROVALS_PATH = '/approvals';
 
 export const APPROVER_KINDS: { value: Approver['kind']; label: string }[] = [
-  { value: 'manager', label: 'The manager of whoever submits' },
-  { value: 'user', label: 'User' },
-  { value: 'role', label: 'Role' },
-  { value: 'group', label: 'Group' },
-  { value: 'field', label: 'User in a field of the record' },
+  { value: 'manager', label: t('The manager of whoever submits') },
+  { value: 'user', label: t('User') },
+  { value: 'role', label: t('Role') },
+  { value: 'group', label: t('Group') },
+  { value: 'field', label: t('User in a field of the record') },
 ];
 
 export const APPROVAL_STEPS: { value: ApprovalStep; label: string }[] = [
-  { value: 'submit', label: 'When submitted' },
-  { value: 'approve', label: 'When approved' },
-  { value: 'reject', label: 'When rejected' },
-  { value: 'withdraw', label: 'When recalled or withdrawn by a change' },
+  { value: 'submit', label: t('When submitted') },
+  { value: 'approve', label: t('When approved') },
+  { value: 'reject', label: t('When rejected') },
+  { value: 'withdraw', label: t('When recalled or withdrawn by a change') },
 ];
 
 const NO_CONDITIONS: ListFilter = { conditions: [] };
@@ -115,7 +116,7 @@ export function processInput(draft: ProcessDraft, describe: ObjectDescribe): App
     const values: Record<string, unknown> = {};
     for (const { field, value } of draft.updates[step]) {
       const meta = fields.find((f) => f.name === field);
-      if (!meta) throw new Error(`${label}: choose the field to set or remove the line.`);
+      if (!meta) throw new Error(t('{step}: choose the field to set or remove the line.', { step: label }));
       values[field] = fromFormValue(meta, value);
     }
     if (Object.keys(values).length > 0) updates[step] = values;
@@ -127,7 +128,7 @@ export function processInput(draft: ProcessDraft, describe: ObjectDescribe): App
     levels: draft.levels.map(({ level }, index) => {
       const { approver } = level;
       const chosen = approver.kind === 'manager' || (approver.kind === 'field' ? approver.field : approver.id) !== '';
-      if (!chosen) throw new Error(`Level ${index + 1}: choose who approves.`);
+      if (!chosen) throw new Error(t('Level {number}: choose who approves.', { number: index + 1 }));
       return {
         ...(level.id === undefined ? {} : { id: level.id }),
         label: level.label.trim(),
@@ -166,32 +167,32 @@ export function describeApprover(level: ApprovalLevel, fields: FieldMeta[]): str
   const { approver } = level;
   switch (approver.kind) {
     case 'manager':
-      return 'manager of whoever submits';
+      return t('manager of whoever submits');
     case 'field':
-      return `user in ${fields.find((f) => f.name === approver.field)?.label ?? approver.field}`;
+      return t('user in {field}', { field: fields.find((f) => f.name === approver.field)?.label ?? approver.field });
     case 'user':
-      return approver.name ?? 'deleted user';
+      return approver.name ?? t('deleted user');
     default: {
-      const name = approver.name ?? `deleted ${approver.kind}`;
-      return level.everyone ? `everyone in ${name}` : name;
+      const name = approver.name ?? (approver.kind === 'role' ? t('deleted role') : t('deleted group'));
+      return level.everyone ? t('everyone in {name}', { name }) : name;
     }
   }
 }
 
 export const REQUEST_STATUS: Record<ApprovalRequest['status'], string> = {
-  pending: 'Waiting for approval',
-  approved: 'Approved',
-  rejected: 'Rejected',
-  recalled: 'Recalled',
-  withdrawn: 'Approved, then changed',
+  pending: t('Waiting for approval'),
+  approved: t('Approved'),
+  rejected: t('Rejected'),
+  recalled: t('Recalled'),
+  withdrawn: t('Approved, then changed'),
 };
 
 export const LEVEL_STATUS: Record<ApprovalRequestLevel['status'], string> = {
-  waiting: 'Not started',
-  pending: 'Waiting',
-  approved: 'Approved',
-  rejected: 'Rejected',
-  skipped: 'Approved before',
+  waiting: t('Not started'),
+  pending: t('Waiting'),
+  approved: t('Approved'),
+  rejected: t('Rejected'),
+  skipped: t('Approved before'),
 };
 
 /** Уровень, который ждёт решения; `null` — запрос окончен. */
@@ -202,7 +203,7 @@ export function currentLevel(request: ApprovalRequest | undefined): ApprovalRequ
 
 /** Имена через запятую; удалённый окончательно пользователь — без имени. */
 export function peopleNames(people: (Person | null)[]): string {
-  return people.map((p) => p?.name ?? 'deleted user').join(', ');
+  return people.map((p) => p?.name ?? t('deleted user')).join(', ');
 }
 
 /** Перечитать счётчик в меню: пользователь отправил или решил. Вне приложения (в тестах) — ничего. */

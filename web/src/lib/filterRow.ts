@@ -7,6 +7,7 @@
 import type { FieldMeta, FilterCondition, ListFilter } from '../api';
 import { isReference } from './fields';
 import { filterOperators, toCondition, type FilterItem, type FilterModel, type FilterOperator } from './filters';
+import { t } from './i18n';
 import { toDateChoice } from './periods';
 
 /** Чем ячейка строки задаёт условие. */
@@ -53,7 +54,7 @@ export function rowKind(field: FieldMeta, available: FieldMeta[]): RowKind | nul
   }
 }
 
-const CONTAINS: FilterOperator = { op: 'contains', label: 'contains', input: 'text' };
+const CONTAINS: FilterOperator = { op: 'contains', label: t('contains'), input: 'text' };
 
 /** Операции ячейки: у текста, ссылки, списка и флажка — одна, у чисел и дат — те же, что в панели. */
 export function rowOperators(field: FieldMeta, kind: RowKind): FilterOperator[] {
@@ -62,9 +63,9 @@ export function rowOperators(field: FieldMeta, kind: RowKind): FilterOperator[] 
     case 'reference':
       return [CONTAINS];
     case 'options':
-      return [{ op: 'in', label: 'is any of', input: 'options' }];
+      return [{ op: 'in', label: t('is any of'), input: 'options' }];
     case 'checkbox':
-      return [{ op: 'eq', label: 'is', input: 'boolean' }];
+      return [{ op: 'eq', label: t('is'), input: 'boolean' }];
     case 'number':
     case 'date':
       return filterOperators(field);
@@ -156,7 +157,7 @@ export function joinRow(row: RowFilter, available: FieldMeta[]): ListFilter {
 
 /** Почему фильтр нельзя показать в строке; `null` — можно. */
 export function rowProblem(filter: ListFilter, available: FieldMeta[]): string | null {
-  if (joinedByOr(filter)) return 'its conditions are joined with OR';
+  if (joinedByOr(filter)) return t('its conditions are joined with OR');
   const { rest } = splitForRow(filter, available);
   const [first] = rest;
   if (!first) return null;
@@ -164,12 +165,14 @@ export function rowProblem(filter: ListFilter, available: FieldMeta[]): string |
   const label = field?.label ?? first.field;
   const opLabel = field ? filterOperators(field).find((o) => o.op === first.op)?.label : undefined;
   const taken = filter.conditions.filter((c) => c.field === first.field).length > 1;
-  if (taken) return `“${label}” has more than one condition`;
+  if (taken) return t('“{field}” has more than one condition', { field: label });
   if (first.op === 'contains' && typeof first.value === 'string' && rowText(first.value) !== first.value) {
-    return `“${label}” is searched with * or spaces at the edges, and the row drops them`;
+    return t('“{field}” is searched with * or spaces at the edges, and the row drops them', { field: label });
   }
   if (field && rowKind(field, available) === 'date' && toDateChoice(first.value).period !== '') {
-    return `“${label}” is compared with a period, and the row takes only a date`;
+    return t('“{field}” is compared with a period, and the row takes only a date', { field: label });
   }
-  return `the condition “${label}${opLabel ? ` ${opLabel}` : ''}” has no place in the row`;
+  return opLabel
+    ? t('the condition “{field} {operator}” has no place in the row', { field: label, operator: opLabel })
+    : t('the condition “{field}” has no place in the row', { field: label });
 }

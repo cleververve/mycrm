@@ -9,6 +9,7 @@ import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
 import { CLOSED_DAYS, MAX_CARD_FIELDS, cardFields, columnFields, hiddenText, laneFields } from '../lib/board';
 import { NO_FILTER, filterKey, filterRecordIds, parseFilterParam } from '../lib/filters';
+import { t } from '../lib/i18n';
 import { canSort, isRelated, usableSort } from '../lib/relatedFields';
 import { filterChips } from '../lib/shownFilter';
 import { listQuery, viewIsGone, viewParam, viewWarnings } from '../lib/views';
@@ -108,7 +109,7 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
         onBoard={() => url.setBoard(null)}
       >
         <button type="button" aria-expanded={filtering} onClick={() => setFiltering(!filtering)}>
-          Filters{filter.conditions.length > 0 && ` (${filter.conditions.length})`}
+          {filter.conditions.length > 0 ? t('Filters ({count})', { count: filter.conditions.length }) : t('Filters')}
         </button>
       </ListHeader>
       <ListNotices missing={missing} view={view} />
@@ -128,7 +129,7 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
         </p>
       ))}
       {filtering && (
-        <section className="card" aria-label="Filter">
+        <section className="card" aria-label={t('Filter')}>
           <ConditionsEditor
             key={editor}
             id="board-filter"
@@ -141,17 +142,17 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
               edited.current = filterKey(ready);
               url.setFilter(ready);
             }}
-            emptyHint="No conditions: all the records you can see."
-            unfinishedHint="A condition without a field or a usable value is not applied yet."
+            emptyHint={t('No conditions: all the records you can see.')}
+            unfinishedHint={t('A condition without a field or a usable value is not applied yet.')}
             customLogic={false}
           />
         </section>
       )}
       <FilterChips chips={chips} logic={filter.logic} fields={available} names={names} onRemove={removeChip} />
-      <div className="view-bar" role="group" aria-label="Board settings">
+      <div className="view-bar" role="group" aria-label={t('Board settings')}>
         {columnChoices.length > 1 && (
           <label>
-            Columns{' '}
+            {t('Columns')}{' '}
             <select value={board.column} onChange={(e) => change({ column: e.target.value })}>
               {columnChoices.map((f) => (
                 <option key={f.name} value={f.name}>
@@ -162,9 +163,9 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
           </label>
         )}
         <label>
-          Lanes{' '}
+          {t('Lanes')}{' '}
           <select value={board.lane ?? ''} onChange={(e) => change({ lane: e.target.value || null })}>
-            <option value="">None</option>
+            <option value="">{t('None')}</option>
             {laneFields(describe, board.column).map((f) => (
               <option key={f.name} value={f.name}>
                 {f.label}
@@ -174,30 +175,30 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
         </label>
         {describe.closing && (
           <label>
-            Completed{' '}
+            {t('Completed')}{' '}
             <select value={board.closed_days ?? ''} onChange={(e) => change({ closed_days: e.target.value === '' ? null : Number(e.target.value) })}>
               {[...new Set([...CLOSED_DAYS, ...(board.closed_days === null ? [] : [board.closed_days])])]
                 .sort((a, b) => a - b)
                 .map((days) => (
                   <option key={days} value={days}>
-                    Last {days} days
+                    {t('{days, plural, one {Last # days} other {Last # days}}', { days })}
                   </option>
                 ))}
-              <option value="">All</option>
+              <option value="">{t('All')}</option>
             </select>
           </label>
         )}
         <button type="button" aria-expanded={choosing} onClick={() => setChoosing(!choosing)}>
-          Card fields ({board.fields.length})
+          {t('Card fields ({count})', { count: board.fields.length })}
         </button>
         <button type="button" onClick={() => setVersion((v) => v + 1)}>
-          Refresh
+          {t('Refresh')}
         </button>
         {hidden && <span className="hint">{hidden}</span>}
       </div>
       {choosing && (
         <fieldset className="card board-fields">
-          <legend>Fields on a card, after the name</legend>
+          <legend>{t('Fields on a card, after the name')}</legend>
           <div className="multi">
             {cardFields(describe).map((f) => {
               const at = board.fields.indexOf(f.name);
@@ -214,7 +215,7 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
               );
             })}
           </div>
-          <p className="hint">Up to {MAX_CARD_FIELDS}, shown in the order you choose them. Empty fields take no space, and the field of the lanes is not repeated on the cards. Save the list view to keep the choice.</p>
+          <p className="hint">{t('Up to {max}, shown in the order you choose them. Empty fields take no space, and the field of the lanes is not repeated on the cards. Save the list view to keep the choice.', { max: MAX_CARD_FIELDS })}</p>
         </fieldset>
       )}
       {exported?.notice && (
@@ -223,7 +224,7 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
         </p>
       )}
       <ErrorBanner error={error ?? exported?.error ?? null} />
-      <Suspense fallback={<p className="empty">Loading…</p>}>
+      <Suspense fallback={<p className="empty">{t('Loading…')}</p>}>
         <RecordBoard
           key={`${board.column}/${board.lane}`}
           describe={describe}

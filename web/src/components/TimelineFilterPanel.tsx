@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import type { ActivityKind, TimelineFilter } from '../api';
+import { t } from '../lib/i18n';
 import { DEFAULT_FILTER, RANGES, filterText, isDefaultFilter, toggleKind } from '../lib/timeline';
 import { ErrorBanner } from './ErrorBanner';
 
@@ -60,13 +61,13 @@ export function TimelineFilterPanel({ filter, kinds, saved, onApply, onSave, onR
 
   return (
     <div className="timeline-filter" ref={root}>
-      <span className="hint">Filters: {filterText(filter, kinds)}</span>
+      <span className="hint">{t('Filters: {filters}', { filters: filterText(filter, kinds) })}</span>
       <button
         ref={gear}
         type="button"
         className="button timeline-gear"
-        aria-label="Timeline filters"
-        title="Timeline filters"
+        aria-label={t('Timeline filters')}
+        title={t('Timeline filters')}
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => {
@@ -84,29 +85,29 @@ export function TimelineFilterPanel({ filter, kinds, saved, onApply, onSave, onR
           ref={panel}
           className="timeline-filter-panel"
           role="dialog"
-          aria-label="Timeline filters"
+          aria-label={t('Timeline filters')}
           onKeyDown={(event) => {
             if (event.key === 'Escape') close();
           }}
         >
           <fieldset className="choices">
-            <legend>Date range</legend>
+            <legend>{t('Date range')}</legend>
             {RANGES.map((r) => radio('range', r.label, draft.range === r.value, { range: r.value }))}
           </fieldset>
           <fieldset className="choices">
-            <legend>Activities to show</legend>
-            {radio('mine', 'All activities', !draft.mine, { mine: false })}
-            {radio('mine', 'My activities', draft.mine, { mine: true })}
+            <legend>{t('Activities to show')}</legend>
+            {radio('mine', t('All activities'), !draft.mine, { mine: false })}
+            {radio('mine', t('My activities'), draft.mine, { mine: true })}
           </fieldset>
           <fieldset className="choices">
-            <legend>Activity type</legend>
+            <legend>{t('Activity type')}</legend>
             <label className="choice">
               <input
                 type="checkbox"
                 checked={draft.kinds === null}
                 onChange={(e) => patch({ kinds: e.target.checked ? null : [] })}
               />{' '}
-              All types
+              {t('All types')}
             </label>
             {kinds.map((kind) => (
               <label className="choice" key={kind.key}>
@@ -120,12 +121,12 @@ export function TimelineFilterPanel({ filter, kinds, saved, onApply, onSave, onR
             ))}
           </fieldset>
           <fieldset className="choices">
-            <legend>Sort upcoming &amp; overdue activities</legend>
-            {radio('sort', 'Oldest dates first', draft.sort === 'oldest', { sort: 'oldest' })}
-            {radio('sort', 'Newest dates first', draft.sort === 'newest', { sort: 'newest' })}
+            <legend>{t('Sort upcoming & overdue activities')}</legend>
+            {radio('sort', t('Oldest dates first'), draft.sort === 'oldest', { sort: 'oldest' })}
+            {radio('sort', t('Newest dates first'), draft.sort === 'newest', { sort: 'newest' })}
           </fieldset>
           <ErrorBanner error={error} />
-          {none && <p className="hint">Choose at least one activity type.</p>}
+          {none && <p className="hint">{t('Choose at least one activity type.')}</p>}
           <div className="form-actions">
             <button
               type="button"
@@ -135,10 +136,10 @@ export function TimelineFilterPanel({ filter, kinds, saved, onApply, onSave, onR
                 void run(onRestore);
               }}
             >
-              Restore Defaults
+              {t('Restore Defaults')}
             </button>
             <button type="button" disabled={busy || none} onClick={() => void run(() => onSave(draft))}>
-              Apply &amp; Save
+              {t('Apply & Save')}
             </button>
             <button
               type="button"
@@ -149,7 +150,7 @@ export function TimelineFilterPanel({ filter, kinds, saved, onApply, onSave, onR
                 close();
               }}
             >
-              Apply
+              {t('Apply')}
             </button>
           </div>
         </div>

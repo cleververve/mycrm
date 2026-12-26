@@ -5,6 +5,7 @@ import { useObjects } from '../App';
 import { useAsync } from '../hooks';
 import { lookupIds } from '../lib/fields';
 import { relatedListUrl } from '../lib/filters';
+import { t } from '../lib/i18n';
 import { listColumns, listKey, listTitle, usableSort } from '../lib/relatedLists';
 import { ErrorBanner } from './ErrorBanner';
 import { FieldValue } from './FieldValue';
@@ -64,12 +65,12 @@ export function RelatedList({ item, describe, record, version = 0 }: Props) {
         </h2>
         {canAdd && (
           <Link className="button" to={`/o/${object}/new?${new URLSearchParams({ [field]: parentId })}`}>
-            New
+            {t('New')}
           </Link>
         )}
       </div>
       {list.records.length === 0 ? (
-        <p className="hint">No records.</p>
+        <p className="hint">{t('No records.')}</p>
       ) : (
         <table className="plain">
           <thead>
@@ -98,8 +99,8 @@ export function RelatedList({ item, describe, record, version = 0 }: Props) {
       )}
       {list.total > list.records.length && (
         <p className="hint">
-          Showing the first {list.records.length} of {list.total}.{' '}
-          <Link to={relatedListUrl(object, field, parentId)}>View all</Link>
+          {t('Showing the first {shown} of {total}.', { shown: list.records.length, total: list.total })}{' '}
+          <Link to={relatedListUrl(object, field, parentId)}>{t('View all')}</Link>
         </p>
       )}
     </section>

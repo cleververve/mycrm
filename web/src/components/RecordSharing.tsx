@@ -5,6 +5,7 @@ import { useObjects } from '../App';
 import { api, type RecordShare, type ShareAccess, type Sharing } from '../api';
 import { USER_OBJECT } from '../lib/access';
 import { focusAfterAction, focusAfterRemove, ignoreKeyRepeat, withRow, withoutRow } from '../lib/assignments';
+import { t } from '../lib/i18n';
 import {
   NO_SHARES,
   RECIPIENT_KINDS,
@@ -103,6 +104,9 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
   const adding = pending.has(NEW_ROW);
   const problem = shareProblem(kind, chosenId, ownerId, list);
   const hint = readAllHint(sharing, objectLabel);
+  const legend = kind === 'user' ? t('Share with a user') : kind === 'role' ? t('Share with a role') : t('Share with a group');
+  const searchLabel = kind === 'user' ? t('User to share with') : kind === 'role' ? t('Role to share with') : t('Group to share with');
+  const accessName = kind === 'user' ? t('Access for the new user') : kind === 'role' ? t('Access for the new role') : t('Access for the new group');
 
   return (
     <>
@@ -110,14 +114,14 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
       <section className="card record-sharing" id={id} aria-labelledby={ids.title}>
         <div className="related-header">
           <h2 id={ids.title} ref={headingRef} tabIndex={-1}>
-            Sharing
+            {t('Sharing')}
           </h2>
-          <button type="button" className="button" aria-label="Close sharing" onClick={onClose} onKeyDown={ignoreKeyRepeat}>
-            Close
+          <button type="button" className="button" aria-label={t('Close sharing')} onClick={onClose} onKeyDown={ignoreKeyRepeat}>
+            {t('Close')}
           </button>
         </div>
         <p className="sharing-owner">
-          <span className="hint">Owner</span>{' '}
+          <span className="hint">{t('Owner')}</span>{' '}
           {owner === null ? (
             <span className="hint">—</span>
           ) : owner.name === undefined ? (
@@ -128,17 +132,17 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
           )}
         </p>
         {shares === null ? (
-          !loadError && <p className="hint">Loading…</p>
+          !loadError && <p className="hint">{t('Loading…')}</p>
         ) : (
           <>
             <table className="plain">
               <thead>
                 <tr>
-                  <th>Shared with</th>
-                  <th>Access</th>
-                  <th>Shared by</th>
+                  <th>{t('Shared with')}</th>
+                  <th>{t('Access')}</th>
+                  <th>{t('Shared by')}</th>
                   <th>
-                    <span className="visually-hidden">Actions</span>
+                    <span className="visually-hidden">{t('Actions')}</span>
                   </th>
                 </tr>
               </thead>
@@ -162,7 +166,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                         <td>
                           <select
                             id={ids.access(recipient.id)}
-                            aria-label={`Access for ${label}`}
+                            aria-label={t('Access for {name}', { name: label })}
                             value={expected.get(recipient.id) ?? share.access}
                             disabled={busy}
                             onChange={(e) => change(share, e.target.value as ShareAccess)}
@@ -181,12 +185,12 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                           <button
                             type="button"
                             id={ids.remove(recipient.id)}
-                            aria-label={`Remove ${label}`}
+                            aria-label={t('Remove {name}', { name: label })}
                             disabled={busy}
                             onClick={() => remove(share)}
                             onKeyDown={ignoreKeyRepeat}
                           >
-                            Remove
+                            {t('Remove')}
                           </button>
                         </td>
                       </tr>
@@ -198,9 +202,9 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                 <tr className="sharing-add">
                   <td>
                     <fieldset disabled={adding}>
-                      <legend className="visually-hidden">Share with a {kind}</legend>
+                      <legend className="visually-hidden">{legend}</legend>
                       <select
-                        aria-label="Share with"
+                        aria-label={t('Share with')}
                         value={kind}
                         onChange={(e) => {
                           // Другой вид — другой поиск: выбранный получатель сбрасывается.
@@ -221,7 +225,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                         value={chosenId}
                         displayName={chosenName}
                         invalid={problem !== null}
-                        label={`${RECIPIENT_KINDS.find((k) => k.value === kind)?.label} to share with`}
+                        label={searchLabel}
                         describedBy={problem === null ? undefined : ids.problem}
                         exclude={excludedRecipients(kind, list, ownerId, me?.system_user_id)}
                         onChange={(id, name) => {
@@ -233,7 +237,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                   </td>
                   <td>
                     <select
-                      aria-label={`Access for the new ${kind}`}
+                      aria-label={accessName}
                       value={access}
                       disabled={adding}
                       onChange={(e) => setAccess(e.target.value as ShareAccess)}
@@ -255,7 +259,7 @@ export function RecordSharing({ object, recordId, owner, sharing, objectLabel, o
                       onClick={add}
                       onKeyDown={ignoreKeyRepeat}
                     >
-                      {adding ? 'Sharing…' : 'Share'}
+                      {adding ? t('Sharing…') : t('Share')}
                     </button>
                   </td>
                 </tr>

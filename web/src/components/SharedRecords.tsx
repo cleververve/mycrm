@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 
 import { api, type ObjectShare, type Sharing, type SharesPage, type UserShare } from '../api';
 import { LIST_CHANGED_HINT, ignoreKeyRepeat } from '../lib/assignments';
+import { t } from '../lib/i18n';
 import {
   NO_USER_SHARES,
   SET_SHARES,
@@ -209,7 +210,7 @@ function Frame<T>({
       </div>
       <ErrorBanner error={pages.loadError} />
       {shown === null ? (
-        !pages.loadError && <p className="hint">Loading…</p>
+        !pages.loadError && <p className="hint">{t('Loading…')}</p>
       ) : shown.rows.length === 0 ? (
         <p className="hint">{empty}</p>
       ) : (
@@ -229,7 +230,7 @@ function Frame<T>({
       <ErrorBanner error={pages.moreError} />
       {shown !== null && hasMoreShares(shown) && (
         <p className="hint">
-          Showing {shown.rows.length} of {shown.total}.{' '}
+          {t('Showing {shown} of {total}.', { shown: shown.rows.length, total: shown.total })}{' '}
           <button
             type="button"
             className="link"
@@ -238,7 +239,7 @@ function Frame<T>({
             onClick={pages.showMore}
             onKeyDown={ignoreKeyRepeat}
           >
-            {pages.busy ? 'Loading…' : 'Show more'}
+            {pages.busy ? t('Loading…') : t('Show more')}
           </button>
         </p>
       )}
@@ -262,7 +263,7 @@ function RecordName({ object, share }: { object: string; share: UserShare | Obje
   if (share.record_name === null) return <span className="hint">{share.record_id}</span>;
   return (
     <>
-      {share.record_name} <span className="hint">in recycle bin</span>
+      {share.record_name} <span className="hint">{t('in recycle bin')}</span>
     </>
   );
 }
@@ -277,10 +278,10 @@ function UserShares({ userId }: { userId: string }) {
   return (
     <Frame
       className="user-shares"
-      title="Shared records"
+      title={t('Shared records')}
       pages={pages}
       empty={NO_USER_SHARES}
-      columns={['Record', 'Object', 'Access', 'Through', 'Shared by']}
+      columns={[t('Record'), t('Object'), t('Access'), t('Through'), t('Shared by')]}
       row={(share) => {
         const through = throughOf(share);
         return (
@@ -290,7 +291,7 @@ function UserShares({ userId }: { userId: string }) {
             </td>
             <td>{share.object_label}</td>
             <td>{accessLabel(share.access)}</td>
-            <td>{through === null ? 'Directly' : <RecipientName recipient={through} deleted={false} />}</td>
+            <td>{through === null ? t('Directly') : <RecipientName recipient={through} deleted={false} />}</td>
             <td>
               <SharedBy share={share} />
             </td>
@@ -312,10 +313,10 @@ function SetShares({ kind, id }: { kind: 'role' | 'group'; id: string }) {
   return (
     <Frame
       className={`${kind}-shares`}
-      title="Shared records"
+      title={t('Shared records')}
       pages={pages}
       empty={SET_SHARES[kind].empty}
-      columns={['Record', 'Object', 'Access', 'Shared by']}
+      columns={[t('Record'), t('Object'), t('Access'), t('Shared by')]}
       row={(share) => (
         <tr key={userShareKey(share)}>
           <td>
@@ -351,10 +352,10 @@ function ObjectShares({
   return (
     <Frame
       className="object-shares"
-      title="Manual sharing"
+      title={t('Manual sharing')}
       pages={pages}
       empty={noObjectShares(objectLabel)}
-      columns={['Record', 'Shared with', 'Access', 'Shared by']}
+      columns={[t('Record'), t('Shared with'), t('Access'), t('Shared by')]}
       row={(share) => (
         <tr key={objectShareKey(share)}>
           <td>

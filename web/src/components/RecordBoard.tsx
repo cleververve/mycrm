@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  KANBAN_RU_RU_LOCALE_TEXT,
   Kanban,
   useKanbanApiRef,
   type KanbanCardMoveParams,
@@ -15,10 +16,13 @@ import { useObjects } from '../App';
 import { acceptQuestion, looksAccepted, notAcceptedText, startText, wouldAccept } from '../lib/acceptance';
 import { fitsField, isOverdue, moveChanges, peoplePlaces, picklistPlaces, placeId, placeIdValue, placeValue, type Place } from '../lib/board';
 import { clashingFields, describeFor, formatValue, isReference, lookupIds, withSeen } from '../lib/fields';
+import { t } from '../lib/i18n';
+import { kanbanLocaleText } from '../lib/gridLocale';
 import { localDay } from '../lib/periods';
 import { isUncertain } from '../lib/uncertain';
 import { ActivityIcon } from './ActivityIcon';
 
+const LOCALE_TEXT = kanbanLocaleText(KANBAN_RU_RU_LOCALE_TEXT);
 const PAGE = 50;
 /** Больше названий за один запрос сервер не отдаёт. */
 const NAMES = 500;
@@ -255,7 +259,7 @@ export default function RecordBoard({ describe, board, query, version, sortField
         refocus.current = card.id;
         const yes = await new Promise<boolean>((answer) => setQuestion({ text: acceptQuestion(1) + startText(card.effective_date, localDay(new Date())), answer }));
         setQuestion(null);
-        if (!yes) throw new Cancelled('Nothing is changed.');
+        if (!yes) throw new Cancelled(t('Nothing is changed.'));
       }
       const load = current.current;
       const { last } = saves.current;
@@ -280,9 +284,9 @@ export default function RecordBoard({ describe, board, query, version, sortField
           lanes: gone || lane === null ? without : shifted(without, placeValue(next, lane), 1),
         };
       });
-      if (gone) setNotice(`“${card.name}” is saved. You no longer have access to it.`);
+      if (gone) setNotice(t('“{name}” is saved. You no longer have access to it.', { name: card.name }));
       else if (by in changes && looksAccepted(describe, next)) setNotice(notAcceptedText(next));
-      else if (cleared.length > 0) setNotice(`“${card.name}” is moved. Cleared, because the value does not fit the new one: ${cleared.join(', ')}.`);
+      else if (cleared.length > 0) setNotice(t('“{name}” is moved. Cleared, because the value does not fit the new one: {fields}.', { name: card.name, fields: cleared.join(', ') }));
       // Загрузка, начатая до сохранения, вернула бы карточку на прежнее место, а прошедшая за это время могла её уже сосчитать.
       if (loadingRef.current || load !== current.current) reload();
       return next;
@@ -387,7 +391,8 @@ export default function RecordBoard({ describe, board, query, version, sortField
           onCardMove={onCardMove}
           onProcessCardMoveError={onProcessCardMoveError}
           colorScheme="auto"
-          aria-label={`${describe.label} by ${columnField.label}`}
+          localeText={LOCALE_TEXT}
+          aria-label={t('{object} by {field}', { object: describe.label, field: columnField.label })}
         />
       </div>
       {moving && (
@@ -400,14 +405,14 @@ export default function RecordBoard({ describe, board, query, version, sortField
         />
       )}
       {question && (
-        <Modal label="Accept the quote" onClose={() => question.answer(false)}>
+        <Modal label={t('Accept the quote')} onClose={() => question.answer(false)}>
           <p>{question.text}</p>
           <div className="form-actions">
             <button type="button" className="primary" onClick={() => question.answer(true)}>
-              Accept
+              {t('Accept')}
             </button>
             <button type="button" data-first-focus onClick={() => question.answer(false)}>
-              Cancel
+              {t('Cancel')}
             </button>
           </div>
         </Modal>
@@ -473,31 +478,31 @@ function MoveDialog({ card, column, lane, onMove, onClose }: MoveProps) {
           .filter((place) => placeId(place.value) === axis.now || (!place.inactive && fits(placeId(place.value))))
           .map((place) => (
             <option key={placeId(place.value)} value={placeId(place.value)}>
-              {place.label || 'No value'}
+              {place.label || t('No value')}
             </option>
           ))}
         {/* Дорожка за пределом: её место на доске — «Other». */}
-        {!axis.places.some((place) => placeId(place.value) === axis.now) && <option value={axis.now}>As it is</option>}
+        {!axis.places.some((place) => placeId(place.value) === axis.now) && <option value={axis.now}>{t('As it is')}</option>}
       </select>
     </label>
   );
   return (
-    <Modal label={`Move “${card.name}”`} onClose={onClose}>
+    <Modal label={t('Move “{name}”', { name: card.name })} onClose={onClose}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
           onMove(columnId, laneId === lane?.now ? undefined : laneId);
         }}
       >
-        <h2>Move “{card.name}”</h2>
+        <h2>{t('Move “{name}”', { name: card.name })}</h2>
         {choice(column, columnId, (id) => column.fits(id, laneId), setColumnId)}
         {lane && choice(lane, laneId, (id) => lane.fits(columnId, id), setLaneId)}
         <div className="form-actions">
           <button type="submit" className="primary" disabled={columnId === column.now && laneId === lane?.now}>
-            Move
+            {t('Move')}
           </button>
           <button type="button" onClick={onClose}>
-            Cancel
+            {t('Cancel')}
           </button>
         </div>
       </form>
@@ -513,7 +518,7 @@ function fieldIcon(object: string, field: FieldMeta, value: unknown, closed: boo
   if (object !== 'task' || typeof value !== 'string') return null;
   const label = `${field.label}: ${formatValue(field, value)}`;
   if (field.name === 'type' && (value === 'Task' || value === 'Call')) {
-    const text = closed ? `${label}, completed` : label;
+    const text = closed ? t('{label}, completed', { label }) : label;
     return (
       <span role="img" aria-label={text} title={text}>
         <ActivityIcon icon={value === 'Call' ? 'call' : closed ? 'task' : 'todo'} />
@@ -557,8 +562,8 @@ function CardContent({ describe, card, fields, names, today, onMove }: CardProps
         <div key={field.name} className={overdue ? 'board-overdue' : undefined}>
           <dt>{field.label}</dt>
           <dd>
-            {isReference(field) ? (names[String(value)]?.name ?? 'Not available') : formatValue(field, value)}
-            {overdue && ' (overdue)'}
+            {isReference(field) ? (names[String(value)]?.name ?? t('Not available')) : formatValue(field, value)}
+            {overdue && ` ${t('(overdue)')}`}
           </dd>
         </div>,
       );
@@ -570,7 +575,7 @@ function CardContent({ describe, card, fields, names, today, onMove }: CardProps
         {icons}
         {number !== null && <span className="board-card-number">{number}</span>}
         {onMove && (
-          <button type="button" className="board-card-move" aria-label={`Move “${card.name}” to…`} title="Move to…" aria-haspopup="dialog" onClick={() => onMove(card)}>
+          <button type="button" className="board-card-move" aria-label={t('Move “{name}” to…', { name: card.name })} title={t('Move to…')} aria-haspopup="dialog" onClick={() => onMove(card)}>
             ⋯
           </button>
         )}

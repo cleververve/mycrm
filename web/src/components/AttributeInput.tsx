@@ -1,4 +1,5 @@
 import type { AttributeType } from '../api';
+import { t } from '../lib/i18n';
 
 interface Props {
   id?: string;
@@ -17,9 +18,9 @@ interface Props {
 export function AttributeInput({ id, label, type, values, value, disabled = false, invalid = false, describedBy, onChange }: Props) {
   const common = { id, 'aria-label': label, 'aria-invalid': invalid, 'aria-describedby': describedBy, disabled, value };
   if (type === 'List' || type === 'Checkbox') {
-    const options = type === 'Checkbox' ? [['true', 'Yes'], ['false', 'No']] : (values ?? []).map((v) => [v, v]);
+    const options = type === 'Checkbox' ? [['true', t('Yes')], ['false', t('No')]] : (values ?? []).map((v) => [v, v]);
     // Значение, которое из класса уже убрали или запретило правило, строка сохраняет.
-    if (value !== '' && !options.some(([v]) => v === value)) options.push([value, `${value} (not available)`]);
+    if (value !== '' && !options.some(([v]) => v === value)) options.push([value, t('{value} (not available)', { value })]);
     return (
       <select {...common} onChange={(e) => onChange(e.target.value)}>
         <option value="">—</option>

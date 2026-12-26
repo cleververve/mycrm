@@ -8,6 +8,7 @@ import { ORDER_LINE_OBJECT, editedLine, isOpen, orderTree, shownLine, type LineD
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
+import { t } from '../lib/i18n';
 
 /** Строк за запрос и в одном сохранении: предел сервера. */
 const PAGE = 200;
@@ -50,7 +51,7 @@ export function OrderLines({ id, version, onChanged }: Props) {
   const [status, setStatus] = useState('');
 
   const dirty = Object.keys(drafts).length > 0;
-  useUnsaved('the lines', dirty);
+  useUnsaved(t('the lines'), dirty);
 
   const failed = <LoadError error={loaded.error} loading={loaded.loading} onRetry={loaded.reload} stale={loaded.data !== null} />;
   if (!loaded.data) return failed;
@@ -96,33 +97,36 @@ export function OrderLines({ id, version, onChanged }: Props) {
   };
 
   return (
-    <section className="card order-lines" aria-label="Order lines">
+    <section className="card order-lines" aria-label={t('Order lines')}>
       <div className="related-header">
-        <h2>What to fulfil</h2>
+        <h2>{t('What to fulfil')}</h2>
         {open.length > 0 && !dirty && !asking && (
           <button type="button" className="button" disabled={saving} onClick={() => setAsking(true)}>
-            Complete all…
+            {t('Complete all…')}
           </button>
         )}
       </div>
       {asking && !dirty && open.length > 0 && (
         <div className="form-actions">
           <span>
-            Mark {open.length === 1 ? '1 line' : `${open.length} lines`} as completed in full? What is invoiced when it is fulfilled becomes ready to invoice.
+            {t(
+              '{count, plural, one {Mark # line as completed in full? What is invoiced when it is fulfilled becomes ready to invoice.} other {Mark # lines as completed in full? What is invoiced when it is fulfilled becomes ready to invoice.}}',
+              { count: open.length },
+            )}
           </span>
           <button
             type="button"
             className="primary"
             disabled={saving}
             onClick={async () => {
-              await save(open.map((l) => ({ id: l.id, status: 'Completed' })), 'All lines are completed.');
+              await save(open.map((l) => ({ id: l.id, status: 'Completed' })), t('All lines are completed.'));
               setAsking(false);
             }}
           >
-            Complete all
+            {t('Complete all')}
           </button>
           <button type="button" autoFocus disabled={saving} onClick={() => setAsking(false)}>
-            Cancel
+            {t('Cancel')}
           </button>
         </div>
       )}
@@ -132,18 +136,18 @@ export function OrderLines({ id, version, onChanged }: Props) {
         {status}
       </p>
       {lines.length === 0 ? (
-        <p className="hint">No lines.</p>
+        <p className="hint">{t('No lines.')}</p>
       ) : (
         <table className="plain">
           <thead>
             <tr>
-              <th>Product</th>
-              <th>To do</th>
-              <th className="number">Fulfilled</th>
-              <th className="number">Of</th>
-              <th>Status</th>
-              <th>From</th>
-              <th>Last day</th>
+              <th>{t('Product')}</th>
+              <th>{t('To do')}</th>
+              <th className="number">{t('Fulfilled')}</th>
+              <th className="number">{t('Of')}</th>
+              <th>{t('Status')}</th>
+              <th>{t('From')}</th>
+              <th>{t('Last day')}</th>
             </tr>
           </thead>
           <tbody>
@@ -158,7 +162,7 @@ export function OrderLines({ id, version, onChanged }: Props) {
                     <Link to={`/o/${ORDER_LINE_OBJECT}/${line.id}`}>{product}</Link>
                     {group && <div className="hint">{group}</div>}
                   </td>
-                  <td>{nothing ? 'Nothing: only the price or the term changes' : actionField && formatValue(actionField, line.action)}</td>
+                  <td>{nothing ? t('Nothing: only the price or the term changes') : actionField && formatValue(actionField, line.action)}</td>
                   <td className="number">
                     {!doneField || nothing ? null : editable(line, 'fulfilled_quantity') ? (
                       <input
@@ -166,7 +170,7 @@ export function OrderLines({ id, version, onChanged }: Props) {
                         min={0}
                         max={Number(line.quantity)}
                         step="any"
-                        aria-label={`Fulfilled: ${product}`}
+                        aria-label={t('Fulfilled: {name}', { name: String(product) })}
                         value={now.fulfilled}
                         disabled={saving}
                         onChange={(e) => edit(line, { fulfilled_quantity: e.target.value })}
@@ -178,7 +182,7 @@ export function OrderLines({ id, version, onChanged }: Props) {
                   <td className="number">{!nothing && line.quantity != null && Number(line.quantity)}</td>
                   <td>
                     {!statusField || nothing ? null : editable(line, 'status') ? (
-                      <select aria-label={`Status: ${product}`} value={now.status} disabled={saving} onChange={(e) => edit(line, { status: e.target.value })}>
+                      <select aria-label={t('Status: {name}', { name: String(product) })} value={now.status} disabled={saving} onChange={(e) => edit(line, { status: e.target.value })}>
                         {(statusField.picklist_values ?? [])
                           .filter((v) => v.active || v.value === now.status)
                           .map((v) => (
@@ -205,12 +209,12 @@ export function OrderLines({ id, version, onChanged }: Props) {
             type="button"
             className="primary"
             disabled={saving || Object.values(drafts).some((d) => d.fulfilled_quantity === '')}
-            onClick={() => save(Object.entries(drafts).map(([lineId, draft]) => ({ id: lineId, ...draft })), 'Saved.')}
+            onClick={() => save(Object.entries(drafts).map(([lineId, draft]) => ({ id: lineId, ...draft })), t('Saved.'))}
           >
-            {saving ? 'Saving…' : 'Save'}
+            {saving ? t('Saving…') : t('Save')}
           </button>
           <button type="button" disabled={saving} onClick={() => setDrafts({})}>
-            Cancel
+            {t('Cancel')}
           </button>
         </div>
       )}

@@ -48,6 +48,7 @@ import {
   withSeen,
   type FormValues,
 } from '../lib/fields';
+import { inSentence, t } from '../lib/i18n';
 import { USAGE_RECORD_OBJECT } from '../lib/usage';
 import { INVOICE_LINE_OBJECT, INVOICE_OBJECT } from '../lib/invoices';
 import { formRecord, type ShownSection } from '../lib/layouts';
@@ -122,20 +123,20 @@ export function RecordPage() {
     return (
       <div className="page">
         <ErrorBanner error={loaded.error} />
-        <Link to={`/o/${object}`}>Back to list</Link>
+        <Link to={`/o/${object}`}>{t('Back to list')}</Link>
       </div>
     );
   }
-  if (!loaded.data || loaded.loading) return <p className="empty">Loading…</p>;
+  if (!loaded.data || loaded.loading) return <p className="empty">{t('Loading…')}</p>;
 
   const { describe, page, record, names, preset } = loaded.data;
   if (!record && !describe.permissions.create) {
-    const name = describe.label.toLowerCase();
+    const name = inSentence(describe.label);
     return (
       <p className="empty">
         {isAdminObject(object)
-          ? `Only an administrator can add a ${name}.`
-          : `Your roles do not allow you to create ${describe.label} records.`}
+          ? t('Only an administrator can add a {name}.', { name })
+          : t('Your roles do not allow you to create {object} records.', { object: describe.label })}
       </p>
     );
   }
@@ -218,7 +219,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const seen = useRef(record);
   /** Панели с несохранённым: Edit и Delete его бы потеряли. */
   const { unsaved, panels } = useUnsavedPanels(leaving);
-  const unsavedHint = unsaved.length > 0 ? `Save or cancel ${unsaved[0]} first` : undefined;
+  const unsavedHint = unsaved.length > 0 ? t('Save or cancel {what} first', { what: unsaved[0]! }) : undefined;
   const root = useRef<HTMLDivElement>(null);
   const form = useRef<HTMLFormElement>(null);
   /** Сколько раз не удалось сохранить: после отрисовки фокус уходит к ошибке. */
@@ -267,10 +268,10 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
       );
   if (keptTabs !== visitedTabs) setVisitedTabs(keptTabs);
   const onScreen = (blocks: ShownBlock[]): ShownContent[] =>
-    blocks.flatMap((b) => (b.type === 'tabs' ? (b.tabs.find((t) => t.id === opened(b))?.blocks ?? []) : [b]));
+    blocks.flatMap((b) => (b.type === 'tabs' ? (b.tabs.find((tab) => tab.id === opened(b))?.blocks ?? []) : [b]));
   const sectionsOf = (blocks: ShownBlock[]): ShownSection[] =>
     blocks.flatMap((b) =>
-      b.type === 'tabs' ? sectionsOf(b.tabs.flatMap((t) => t.blocks)) : b.type === 'section' ? [b.section] : [],
+      b.type === 'tabs' ? sectionsOf(b.tabs.flatMap((tab) => tab.blocks)) : b.type === 'section' ? [b.section] : [],
     );
   /** Поля, которые сейчас на экране: в областях и на открытых вкладках. */
   const shownNames = new Set(
@@ -350,8 +351,8 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
         const changedOwner =
           ownerBefore !== undefined && saved.owner_id !== undefined && saved.owner_id !== ownerBefore;
         const notice = changedOwner
-          ? `${saved.name} was saved. It now belongs to another user and is no longer visible to you.`
-          : `${saved.name} was saved. It is no longer available to you.`;
+          ? t('{name} was saved. It now belongs to another user and is no longer visible to you.', { name: saved.name })
+          : t('{name} was saved. It is no longer available to you.', { name: saved.name });
         leaving.current = true;
         navigate(`/o/${object}`, { state: { notice } });
         return;
@@ -390,7 +391,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
       await api.deleteRecord(object, record.id);
       navigate(`/o/${object}`, {
         state: {
-          notice: `“${record.name}” was moved to the recycle bin.`,
+          notice: t('“{name}” was moved to the recycle bin.', { name: record.name }),
           binned: true,
         },
       });
@@ -437,7 +438,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     return subscriptionsUrl(String(record.account_id), record.id);
   })();
 
-  const title = record ? record.name : `New ${describe.label}`;
+  const title = record ? record.name : t('New {object}', { object: describe.label });
   // Ошибку конкретного поля показываем под ним, остальное — над формой.
   const shownErrors = formErrors(
     error,
@@ -556,7 +557,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
       kept={keptTabs}
       onSelect={selectTab}
       errors={errorsByTab}
-      emptyTab={editing ? 'Nothing to fill in on this tab.' : 'Nothing to show on this tab.'}
+      emptyTab={editing ? t('Nothing to fill in on this tab.') : t('Nothing to show on this tab.')}
     >
       {contentView}
     </PageLayout>
@@ -566,7 +567,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     <UnsavedContext value={panels}>
     <div className="page" ref={root}>
       {changed && <LeaveGuard leaving={leaving} />}
-      {unsaved.length > 0 && <LeaveGuard question={`Leave without saving ${unsaved[0]}?`} leaving={leaving} />}
+      {unsaved.length > 0 && <LeaveGuard question={t('Leave without saving {what}?', { what: unsaved[0]! })} leaving={leaving} />}
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/o/${object}`}>
@@ -580,31 +581,31 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
               <>
                 <span className="hint">
                   {details.length > 0
-                    ? `Move to the recycle bin together with its detail records (${details.join(', ')})?`
-                    : 'Move to the recycle bin?'}
+                    ? t('Move to the recycle bin together with its detail records ({names})?', { names: details.join(', ') })
+                    : t('Move to the recycle bin?')}
                 </span>
                 <button type="button" className="danger" disabled={saving || unsaved.length > 0} title={unsavedHint} onClick={remove}>
-                  Delete
+                  {t('Delete')}
                 </button>
                 <button type="button" disabled={saving} onClick={() => setConfirmingDelete(false)}>
-                  Cancel
+                  {t('Cancel')}
                 </button>
               </>
             ) : (
               <>
                 {canEdit && (
                   <button type="button" className="primary" disabled={unsaved.length > 0} title={unsavedHint} onClick={startEdit}>
-                    Edit
+                    {t('Edit')}
                   </button>
                 )}
                 {object === LEAD_OBJECT && canEdit && (
                   <Link className="button" to={`/o/${object}/${record.id}/convert`}>
-                    Convert
+                    {t('Convert')}
                   </Link>
                 )}
                 {object === QUOTE_OBJECT && (
                   <Link className="button" to={`/o/${object}/${record.id}/lines`}>
-                    {canEdit ? 'Edit lines' : 'Lines'}
+                    {canEdit ? t('Edit lines') : t('Lines')}
                   </Link>
                 )}
                 {object === QUOTE_OBJECT && record.accepted_date != null && objects.some((o) => o.name === ORDER_OBJECT) && <QuoteOrder quote={record.id} />}
@@ -612,17 +613,17 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 {object === INVOICE_OBJECT && <DocumentPdf document="invoice" id={record.id} onError={setError} />}
                 {object === QUOTE_OBJECT && canEdit && describe.permissions.create && (
                   <button type="button" disabled={saving} onClick={copyQuote}>
-                    Copy
+                    {t('Copy')}
                   </button>
                 )}
                 {subscriptions && (
                   <Link className="button" to={subscriptions}>
-                    {object === ACCOUNT_OBJECT ? 'Subscriptions' : 'Change or renew'}
+                    {object === ACCOUNT_OBJECT ? t('Subscriptions') : t('Change or renew')}
                   </Link>
                 )}
                 {object === USER_OBJECT && canEdit && (
                   <Link className="button" to={`/o/${object}/${record.id}/password`}>
-                    Set password
+                    {t('Set password')}
                   </Link>
                 )}
                 {canShare && (
@@ -635,7 +636,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                     // Close возвращает фокус сюда: удержанный Enter открыл бы панель снова.
                     onKeyDown={ignoreKeyRepeat}
                   >
-                    Sharing
+                    {t('Sharing')}
                   </button>
                 )}
                 {canDelete && (
@@ -650,7 +651,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                       setSharing(false);
                     }}
                   >
-                    Delete
+                    {t('Delete')}
                   </button>
                 )}
               </>
@@ -667,7 +668,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
           void save();
         }} noValidate>
           {sectionFields.size === 0 ? (
-            <p className="empty">The form of this object has no fields to fill in.</p>
+            <p className="empty">{t('The form of this object has no fields to fill in.')}</p>
           ) : (
             layoutView
           )}
@@ -679,19 +680,19 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                   {startText({ ...record, ...values }.effective_date, today())}
                 </span>
                 <button type="button" className="primary" disabled={saving} onClick={() => void save(true)}>
-                  Accept the quote
+                  {t('Accept the quote')}
                 </button>
                 <button type="button" autoFocus onClick={() => setAsked(null)}>
-                  Keep editing
+                  {t('Keep editing')}
                 </button>
               </Fragment>
             ) : (
               <Fragment key="editing">
                 <button type="submit" className="primary" disabled={saving}>
-                  {saving ? 'Saving…' : 'Save'}
+                  {saving ? t('Saving…') : t('Save')}
                 </button>
                 <button type="button" disabled={saving} onClick={cancel}>
-                  Cancel
+                  {t('Cancel')}
                 </button>
               </Fragment>
             )}
@@ -707,7 +708,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
           <>
             {converted && (
               <p className="notice" role="status">
-                This lead has been converted and can no longer be edited.
+                {t('This lead has been converted and can no longer be edited.')}
               </p>
             )}
             {looksAccepted(describe, record) && (

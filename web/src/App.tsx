@@ -10,6 +10,7 @@ import { retryAfterSignIn, useAsync } from './hooks';
 import { APPROVALS_PATH, ApprovalsChanged } from './lib/approvals';
 import { ALL_ITEMS, appMenu, fullMenu, HOME_PATH, rememberApp, rememberedApp, type MenuItem } from './lib/apps';
 import { backupWarning } from './lib/backups';
+import { t } from './lib/i18n';
 import { binObjects } from './lib/recycleBin';
 import { Login } from './pages/Login';
 
@@ -64,7 +65,7 @@ export function App() {
 
   switch (session.status) {
     case 'loading':
-      return <p className="empty">Loading…</p>;
+      return <p className="empty">{t('Loading…')}</p>;
     case 'error':
       return (
         <div className="login">
@@ -163,20 +164,20 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
     if (arrived === undefined || arrived !== leaving.current) return;
     leaving.current = null;
     // Сессия на сервере осталась: делать вид, что выход удался, нельзя.
-    api.logout().then(onSignedOut, () => setSignOutError('Could not sign out. Try again.'));
+    api.logout().then(onSignedOut, () => setSignOutError(t('Could not sign out. Try again.')));
   }, [arrived, onSignedOut]);
 
   return (
     <ObjectsContext.Provider value={{ objects, me, app: current?.app ?? null, menu, updateMe: onMe, reload }}>
       <div className="shell" inert={asleep}>
-        <nav className="sidebar" aria-label="Objects" data-open={menuOpen || undefined}
+        <nav className="sidebar" aria-label={t('Objects')} data-open={menuOpen || undefined}
           // И когда страница с несохранённым не отпустила: её вопрос под открытым меню не виден.
           onClick={(e) => e.target instanceof Element && e.target.closest('a') && setMenuAt(null)}
         >
           <div className="sidebar-top">
             <div className="brand">mycrm</div>
             <button type="button" className="menu-toggle" aria-expanded={menuOpen} onClick={() => setMenuAt(menuOpen ? null : key)}>
-              Menu
+              {t('Menu')}
             </button>
           </div>
           {apps.length > 0 && (
@@ -194,17 +195,16 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
           </ul>
           <div className="sidebar-footer">
             <NavLink to={APPROVALS_PATH}>
-              My Approvals
+              {t('My Approvals')}
               {waiting !== null && waiting > 0 && <span className="menu-count">{waiting}</span>}
             </NavLink>
-            {binObjects(objects).length > 0 && <NavLink to="/recycle-bin">Recycle Bin</NavLink>}
+            {binObjects(objects).length > 0 && <NavLink to="/recycle-bin">{t('Recycle Bin')}</NavLink>}
             <div className="whoami">
-              Signed in as {me.name}
-              {me.is_admin && ' (administrator)'}
+              {me.is_admin ? t('Signed in as {name} (administrator)', { name: me.name }) : t('Signed in as {name}', { name: me.name })}
             </div>
-            <NavLink to="/my-settings">My settings</NavLink>
+            <NavLink to="/my-settings">{t('My settings')}</NavLink>
             <button type="button" onClick={signOut}>
-              Sign out
+              {t('Sign out')}
             </button>
           </div>
         </nav>
@@ -223,7 +223,7 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
             <ErrorBanner error={signOutError} />
             <ApprovalsChanged.Provider value={recount}>
               <LoadError error={error} loading={loading} onRetry={reload} />
-              {data ? <Outlet /> : !error && <p className="empty">Loading…</p>}
+              {data ? <Outlet /> : !error && <p className="empty">{t('Loading…')}</p>}
             </ApprovalsChanged.Provider>
           </div>
         </main>
@@ -235,11 +235,11 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
 /** Страницы только для администратора; остальным — объяснение вместо страницы. */
 export function AdminOnly() {
   const { me } = useObjects();
-  return me?.is_admin ? <Outlet /> : <p className="empty">Only an administrator can open this page.</p>;
+  return me?.is_admin ? <Outlet /> : <p className="empty">{t('Only an administrator can open this page.')}</p>;
 }
 
 /** Страницы для тех, кто ведёт правила цены. */
 export function PricingOnly() {
   const { me } = useObjects();
-  return me?.manages_pricing ? <Outlet /> : <p className="empty">Your roles do not allow you to manage price rules.</p>;
+  return me?.manages_pricing ? <Outlet /> : <p className="empty">{t('Your roles do not allow you to manage price rules.')}</p>;
 }

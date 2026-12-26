@@ -8,6 +8,7 @@ import { money } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
+import { t } from '../lib/i18n';
 
 const PAGE = 200;
 const EMPTY = { description: '', quantity: '1', unit_price: '' };
@@ -40,7 +41,7 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
     { keep: true },
   );
   const [adding, setAdding] = useState<typeof EMPTY | null>(null);
-  useUnsaved('the new line', adding !== null && JSON.stringify(adding) !== JSON.stringify(EMPTY));
+  useUnsaved(t('the new line'), adding !== null && JSON.stringify(adding) !== JSON.stringify(EMPTY));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 
@@ -65,30 +66,30 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
   };
 
   return (
-    <section className="card invoice-lines" aria-label="Invoice lines">
+    <section className="card invoice-lines" aria-label={t('Invoice lines')}>
       <div className="related-header">
-        <h2>Lines</h2>
+        <h2>{t('Lines')}</h2>
         {canAdd && !adding && (
           <button type="button" className="button" disabled={saving} onClick={() => setAdding(EMPTY)}>
-            Add a line
+            {t('Add a line')}
           </button>
         )}
       </div>
       <ErrorBanner error={error} />
       {failed}
       {lines.length === 0 ? (
-        <p className="hint">No lines.</p>
+        <p className="hint">{t('No lines.')}</p>
       ) : (
         <table className="plain">
           <thead>
             <tr>
-              <th>Description</th>
-              <th>From</th>
-              <th>To</th>
-              <th className="number">Quantity</th>
-              <th className="number">Price</th>
-              <th className="number">Amount</th>
-              {mine && <th aria-label="Actions" />}
+              <th>{t('Description')}</th>
+              <th>{t('From')}</th>
+              <th>{t('To')}</th>
+              <th className="number">{t('Quantity')}</th>
+              <th className="number">{t('Price')}</th>
+              <th className="number">{t('Amount')}</th>
+              {mine && <th aria-label={t('Actions')} />}
             </tr>
           </thead>
           <tbody>
@@ -108,11 +109,11 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
                       <button
                         type="button"
                         className="link"
-                        aria-label={`Delete the line: ${String(line.description)}`}
+                        aria-label={t('Delete the line: {name}', { name: String(line.description) })}
                         disabled={saving}
                         onClick={() => run(() => api.deleteRecord(INVOICE_LINE_OBJECT, line.id))}
                       >
-                        Delete
+                        {t('Delete')}
                       </button>
                     )}
                   </td>
@@ -125,7 +126,7 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
       {adding && (
         <form
           className="inline-form"
-          aria-label="New line"
+          aria-label={t('New line')}
           onSubmit={(e) => {
             e.preventDefault();
             // Форма закрывается, как только строка есть: сбой перечитывания не повод добавить её дважды.
@@ -140,24 +141,24 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
           }}
         >
           <label>
-            Description
+            {t('Description')}
             <input type="text" required autoFocus maxLength={255} value={adding.description} onChange={(e) => setAdding({ ...adding, description: e.target.value })} />
           </label>
           <label>
-            Quantity
+            {t('Quantity')}
             <input type="number" required step="any" value={adding.quantity} onChange={(e) => setAdding({ ...adding, quantity: e.target.value })} />
           </label>
           <label>
-            Price
+            {t('Price')}
             <input type="number" required step="any" value={adding.unit_price} onChange={(e) => setAdding({ ...adding, unit_price: e.target.value })} />
           </label>
           <button type="submit" className="primary" disabled={saving}>
-            Add
+            {t('Add')}
           </button>
           <button type="button" disabled={saving} onClick={() => setAdding(null)}>
-            Cancel
+            {t('Cancel')}
           </button>
-          <p className="hint">A price below 0 is a discount.</p>
+          <p className="hint">{t('A price below 0 is a discount.')}</p>
         </form>
       )}
     </section>

@@ -1,5 +1,6 @@
 import type { FieldMeta, NameMap } from '../api';
 import { picklistOptions, type FormValue, type FormValues } from '../lib/fields';
+import { t } from '../lib/i18n';
 import { LookupInput } from './LookupInput';
 
 interface Props {
@@ -24,7 +25,7 @@ export function FieldInput({ field, values, fields, names, error, onChange, type
       <label htmlFor={id} id={`${id}-label`}>
         {field.label}
         {field.required && (
-          <span className="required" title="Required">
+          <span className="required" title={t('Required')}>
             {' '}
             *
           </span>
@@ -144,7 +145,7 @@ export function FieldControl({ id, field, values, fields, names, invalid, onChan
     case 'picklist':
       control = (
         <select {...a11y} id={id} value={text} aria-invalid={invalid} onChange={(e) => onChange(e.target.value)}>
-          <option value="">— None —</option>
+          <option value="">{t('— None —')}</option>
           {picklistOptions(field, values, fields).map((o) => (
             <option key={o.value} value={o.value}>
               {o.label}
@@ -158,7 +159,7 @@ export function FieldControl({ id, field, values, fields, names, invalid, onChan
       const options = picklistOptions(field, values, fields);
       control =
         options.length === 0 ? (
-          <span className="hint">No values available</span>
+          <span className="hint">{t('No values available')}</span>
         ) : (
           <div
             className="multi"

@@ -19,6 +19,7 @@ import type {
 } from '../api';
 import { isReference, picklistLabel } from './fields';
 import { conditionsKey } from './filters';
+import { locale as shownLocale, t } from './i18n';
 import { localDay } from './periods';
 
 export const NEW_REPORT = 'new';
@@ -30,34 +31,34 @@ export const MAX_SLICES = 8;
 const MAX_PERIODS = 1000;
 
 export const CHARTS: { value: ReportChart; label: string }[] = [
-  { value: 'bar', label: 'Bars' },
-  { value: 'horizontal_bar', label: 'Horizontal bars' },
-  { value: 'line', label: 'Line' },
-  { value: 'pie', label: 'Donut' },
-  { value: 'funnel', label: 'Funnel' },
-  { value: 'number', label: 'Single number' },
+  { value: 'bar', label: t('Bars') },
+  { value: 'horizontal_bar', label: t('Horizontal bars') },
+  { value: 'line', label: t('Line') },
+  { value: 'pie', label: t('Donut') },
+  { value: 'funnel', label: t('Funnel') },
+  { value: 'number', label: t('Single number') },
 ];
 
 export const FUNCTIONS: { value: ReportFunction; label: string }[] = [
-  { value: 'count', label: 'Number of records' },
-  { value: 'sum', label: 'Sum' },
-  { value: 'avg', label: 'Average' },
-  { value: 'min', label: 'Smallest' },
-  { value: 'max', label: 'Largest' },
+  { value: 'count', label: t('Number of records') },
+  { value: 'sum', label: t('Sum') },
+  { value: 'avg', label: t('Average') },
+  { value: 'min', label: t('Smallest') },
+  { value: 'max', label: t('Largest') },
 ];
 
 export const PERIODS: { value: ReportPeriod; label: string }[] = [
-  { value: 'day', label: 'day' },
-  { value: 'week', label: 'week' },
-  { value: 'month', label: 'month' },
-  { value: 'quarter', label: 'quarter' },
-  { value: 'year', label: 'year' },
+  { value: 'day', label: t('day', {}, 'period') },
+  { value: 'week', label: t('week', {}, 'period') },
+  { value: 'month', label: t('month', {}, 'period') },
+  { value: 'quarter', label: t('quarter', {}, 'period') },
+  { value: 'year', label: t('year', {}, 'period') },
 ];
 
 export const ORDERS: { value: ReportOrder; label: string }[] = [
-  { value: 'natural', label: 'As in the field' },
-  { value: 'desc', label: 'Largest first' },
-  { value: 'asc', label: 'Smallest first' },
+  { value: 'natural', label: t('As in the field') },
+  { value: 'desc', label: t('Largest first') },
+  { value: 'asc', label: t('Smallest first') },
 ];
 
 export const isDate = (field: FieldMeta | undefined) => field?.type === 'date' || field?.type === 'datetime';
@@ -133,8 +134,8 @@ function newReportGroups(fields: FieldMeta[], chart: ReportChart): string[] {
 
 /** Чего отчёту не хватает для расчёта; `null` — готов. */
 export function missingPart(definition: ReportDefinition): string | null {
-  if (definition.measure.function !== 'count' && !definition.measure.field) return 'Choose the field to calculate.';
-  if (definition.chart !== 'number' && !definition.group) return 'Choose what to group the records by.';
+  if (definition.measure.function !== 'count' && !definition.measure.field) return t('Choose the field to calculate.');
+  if (definition.chart !== 'number' && !definition.group) return t('Choose what to group the records by.');
   return null;
 }
 
@@ -200,20 +201,35 @@ const labelOf = (name: string, fields: FieldMeta[]) => fields.find((f) => f.name
 
 /** Что считается: «Sum of Amount», а деньги в посчитанном отчёте — «Sum of Amount (EUR)». */
 export function measureLabel({ measure }: Pick<ReportDefinition, 'measure'>, fields: FieldMeta[], currency?: string): string {
-  const name = FUNCTIONS.find((f) => f.value === measure.function)!.label;
-  if (!measure.field) return name;
+  if (!measure.field) return FUNCTIONS.find((f) => f.value === measure.function)!.label;
   const money = currency && fields.find((f) => f.name === measure.field)?.money;
-  return `${name} of ${labelOf(measure.field, fields)}${money ? ` (${currency})` : ''}`;
+  const text = measureOf(measure.function, labelOf(measure.field, fields));
+  return money ? `${text} (${currency})` : text;
+}
+
+function measureOf(name: ReportFunction, field: string): string {
+  switch (name) {
+    case 'count':
+      return t('Number of records of {field}', { field });
+    case 'sum':
+      return t('Sum of {field}', { field });
+    case 'avg':
+      return t('Average of {field}', { field });
+    case 'min':
+      return t('Smallest of {field}', { field });
+    case 'max':
+      return t('Largest of {field}', { field });
+  }
 }
 
 export function groupingLabel(grouping: ReportGrouping, fields: FieldMeta[]): string {
   const label = labelOf(grouping.field, fields);
-  return grouping.by ? `${label} (${grouping.by})` : label;
+  return grouping.by ? `${label} (${PERIODS.find((p) => p.value === grouping.by)?.label ?? grouping.by})` : label;
 }
 
 /** Почему рядом с числом нет плана. */
 export const noPlanText = (withoutRate: boolean): string =>
-  withoutRate ? 'The sales plan is not shown: there is no exchange rate for it.' : 'No sales plan is set for this period.';
+  withoutRate ? t('The sales plan is not shown: there is no exchange rate for it.') : t('No sales plan is set for this period.');
 
 /** Валюта плана, если её не назвать нельзя: первое число — не деньги, и подпись у него без валюты. */
 export function planCurrency({ measure }: Pick<ReportDefinition, 'measure'>, fields: FieldMeta[], result: ReportResult): string | undefined {
@@ -224,15 +240,21 @@ export function planCurrency({ measure }: Pick<ReportDefinition, 'measure'>, fie
 export function describeReport(definition: ReportDefinition, fields: FieldMeta[], currency?: string, planIn?: string): string {
   const parts = [definition.group, definition.split].filter((g) => g !== null).map((g) => groupingLabel(g, fields));
   const measures = [definition.measure, ...(definition.compare ? [definition.compare] : [])].map((measure) => measureLabel({ measure }, fields, currency));
-  if (definition.plan) measures.push(planIn ? `the plan (${planIn})` : 'the plan');
-  const what = measures.length < 3 ? measures.join(' and ') : `${measures.slice(0, -1).join(', ')} and ${measures[measures.length - 1]!}`;
-  return [what, ...(parts.length > 0 ? ['by', parts.join(' and ')] : [])].join(' ');
+  if (definition.plan) measures.push(planIn ? t('the plan ({currency})', { currency: planIn }) : t('the plan'));
+  const what = together(measures);
+  return parts.length > 0 ? t('{what} by {groups}', { what, groups: together(parts) }) : what;
+}
+
+/** «a», «a and b», «a, b and c»: чисел и делений у отчёта не больше трёх. */
+function together([first = '', second, third]: string[]): string {
+  if (second === undefined) return first;
+  return third === undefined ? t('{first} and {second}', { first, second }) : t('{first}, {second} and {third}', { first, second, third });
 }
 
 // --- Числа ---------------------------------------------------------------------
 
 /** Итог для показа: строка базы форматируется без перехода к числу, и длинные суммы не теряют последних цифр. */
-export function formatTotal(value: string | null, digits: number | null = null, locale?: string): string {
+export function formatTotal(value: string | null, digits: number | null = null, locale = shownLocale()): string {
   if (value === null) return '–';
   const scale = /\.(\d+)$/.exec(value)?.[1]?.length ?? 0;
   const format = new Intl.NumberFormat(locale, {
@@ -280,13 +302,13 @@ export function nextPeriod(day: string, by: ReportPeriod): string {
   return localDay(date).padStart(10, '0');
 }
 
-export function periodLabel(day: string, by: ReportPeriod, locale?: string): string {
+export function periodLabel(day: string, by: ReportPeriod, locale = shownLocale()): string {
   const date = localDate(day);
   switch (by) {
     case 'year':
       return String(date.getFullYear());
     case 'quarter':
-      return `Q${Math.floor(date.getMonth() / 3) + 1} ${date.getFullYear()}`;
+      return t('Q{quarter} {year}', { quarter: Math.floor(date.getMonth() / 3) + 1, year: date.getFullYear() });
     case 'month':
       return date.toLocaleDateString(locale, { month: 'short', year: 'numeric' });
     default:
@@ -323,13 +345,13 @@ export function keyLabel(
   fields: FieldMeta[],
   locale?: string,
 ): string {
-  if (key === null) return '(empty)';
+  if (key === null) return t('(empty)');
   if (grouping.by) return periodLabel(key, grouping.by, locale);
   const field = fields.find((f) => f.name === grouping.field);
-  if (field?.type === 'checkbox') return key === 'true' ? 'Yes' : 'No';
+  if (field?.type === 'checkbox') return key === 'true' ? t('Yes') : t('No');
   if (label !== null) return field?.type === 'picklist' ? picklistLabel(field, label) : label;
   // Запись в корзине или закрыта для пользователя: названия сервер не дал.
-  return field && isReference(field) ? 'Unavailable record' : key;
+  return field && isReference(field) ? t('Unavailable record') : key;
 }
 
 export interface ReportRow {
@@ -361,7 +383,7 @@ export function reportView(definition: ReportDefinition, result: ReportResult, f
   const zero = addsUp(definition) ? '0' : null;
   const series = !split
     ? []
-    : result.series.map((s) => ({ id: s.id, name: s.other ? 'Other' : keyLabel(s, split, fields, locale), series: s }));
+    : result.series.map((s) => ({ id: s.id, name: s.other ? t('Other') : keyLabel(s, split, fields, locale), series: s }));
   const plans = typeof result.plan === 'object' && result.plan !== null ? result.plan : {};
   // Самые старые отрезки могли не влезть: их продажи — в «остальных», и ноль рядом с их планом был бы неправдой.
   const oldest = result.groups.reduce<string | null>((min, { key }) => (key !== null && (min === null || key < min) ? key : min), null);
@@ -378,7 +400,7 @@ export function reportView(definition: ReportDefinition, result: ReportResult, f
   }));
   const hidden = result.group_count - result.groups.length;
   const rest = result.rest && {
-    name: `Other (${hidden} ${hidden === 1 ? 'group' : 'groups'})`,
+    name: t('Other ({count, plural, one {# group} other {# groups}})', { count: hidden }),
     group: null,
     plan: null,
     ...result.rest,

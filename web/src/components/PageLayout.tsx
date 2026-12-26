@@ -4,6 +4,7 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 
 import type { PageRegion, PageTemplate } from '../api';
+import { t } from '../lib/i18n';
 import { tabForKey } from '../lib/page';
 
 /** Набор вкладок, готовый к показу: только видимые вкладки. */
@@ -64,14 +65,14 @@ function TabSet<B extends { type: string }>({
 }: Props<B> & { set: TabSetView<B> }) {
   const current = opened(set.index);
   // Панели открытой вкладки и тех, что открывали раньше; остальные не рисуются и не грузятся.
-  const panels = set.tabs.filter((t) => t.id === current || kept.has(t.id));
+  const panels = set.tabs.filter((tab) => tab.id === current || kept.has(tab.id));
 
   /** Стрелки и Home/End открывают вкладку и переводят на неё фокус. */
   const keyDown = (event: KeyboardEvent<HTMLButtonElement>, id: string) => {
     // Alt+← — «назад» браузера, с модификаторами клавиши не наши.
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const next = tabForKey(
-      set.tabs.map((t) => t.id),
+      set.tabs.map((tab) => tab.id),
       id,
       event.key,
     );
@@ -84,31 +85,31 @@ function TabSet<B extends { type: string }>({
   return (
     <div className="record-tabs">
       <div className="tab-strip" role="tablist">
-        {set.tabs.map((t) => {
-          const selected = t.id === current;
-          const errors = selected ? 0 : (errorsByTab?.get(t.id) ?? 0);
+        {set.tabs.map((tab) => {
+          const selected = tab.id === current;
+          const errors = selected ? 0 : (errorsByTab?.get(tab.id) ?? 0);
           return (
             <button
               type="button"
               role="tab"
-              key={t.id}
-              id={tabElementId(t.id)}
+              key={tab.id}
+              id={tabElementId(tab.id)}
               aria-selected={selected}
-              aria-controls={panels.includes(t) ? panelElementId(t.id) : undefined}
+              aria-controls={panels.includes(tab) ? panelElementId(tab.id) : undefined}
               // Фокус в полосе — только у открытой вкладки, по остальным ходят стрелками.
               tabIndex={selected ? 0 : -1}
               className={selected ? 'selected' : undefined}
-              onClick={() => onSelect(set.index, t.id)}
-              onKeyDown={(event) => keyDown(event, t.id)}
+              onClick={() => onSelect(set.index, tab.id)}
+              onKeyDown={(event) => keyDown(event, tab.id)}
             >
-              {t.label}
+              {tab.label}
               {errors > 0 && (
                 <span
                   className="tab-error"
-                  title={errors === 1 ? 'A field here has an error' : `${errors} fields here have errors`}
+                  title={t('{count, plural, one {A field here has an error} other {# fields here have errors}}', { count: errors })}
                 >
                   <span aria-hidden="true">!</span> {errors}
-                  <span className="visually-hidden">{errors === 1 ? ' error' : ' errors'}</span>
+                  <span className="visually-hidden">{` ${t('{count, plural, one {error} other {errors}}', { count: errors })}`}</span>
                 </span>
               )}
             </button>

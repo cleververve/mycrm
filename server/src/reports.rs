@@ -22,6 +22,7 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::currencies::{moneys, shown};
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::filter::{Filter, period_bounds};
 use crate::forecast::{DEAL, Span};
 use crate::meta::{FieldMeta, ObjectMeta, load_object, view_name};
@@ -674,6 +675,10 @@ pub async fn run(
             })
         }
     };
+    let picklists = [("groups", &plan.group), ("series", &plan.split)].map(|(list, dimension)| match dimension.as_ref().map(|d| &d.kind) {
+        Some(Kind::Picklist { object, field }) => Some((list, object.clone(), field.clone())),
+        _ => None,
+    });
     // Отдельной задачей: клиент, который ушёл, расчёта в базе не прерывает, и место в очереди занято, пока он идёт.
     let calculation = tokio::spawn(async move {
         let _place = place;
@@ -682,6 +687,12 @@ pub async fn run(
         Ok::<_, ApiError>(result)
     });
     let mut result = calculation.await.map_err(|e| ApiError::from(sqlx::Error::Protocol(format!("report task: {e}"))))??;
+    for (list, object, field) in picklists.into_iter().flatten() {
+        for group in result[list].as_array_mut().into_iter().flatten() {
+            let key = group["key"].as_str().unwrap_or_default().to_string();
+            language::put(group, "label", |label| language::value(&object, &field, &key, label));
+        }
+    }
     if let Some((mut sales_plan, mut missing, open)) = sales_plan {
         // Период не назван: планы дальше первой и последней сделки растянули бы график на годы.
         if let (true, Some(plans)) = (open, sales_plan.as_object_mut()) {

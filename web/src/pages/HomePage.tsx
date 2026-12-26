@@ -10,6 +10,7 @@ import { PageLayout, type TabSetView } from '../components/PageLayout';
 import { useAsync } from '../hooks';
 import { isAdminObject } from '../lib/access';
 import { APPS_PATH, HOME_PATH } from '../lib/apps';
+import { rich, t } from '../lib/i18n';
 import { homeSetupPath } from '../lib/home';
 import { activeTab, parseTabParam, templateRegions, withOpenedTabs, withTab } from '../lib/page';
 import { REPORTS_PATH } from '../lib/reports';
@@ -48,12 +49,12 @@ function Home() {
       <div className="page">
         <ErrorBanner error={error} />
         <button type="button" className="button" disabled={loading} onClick={reload}>
-          Try again
+          {t('Try again')}
         </button>
       </div>
     );
   }
-  if (!data) return <p className="empty">Loading…</p>;
+  if (!data) return <p className="empty">{t('Loading…')}</p>;
   if (me?.is_admin) return <NoHome />;
   const mine = objects.filter((o) => !isAdminObject(o.name)).map((o) => `/o/${o.name}`);
   // В приложении без записей — другая его вкладка: в чужой список из него не уводим.
@@ -62,7 +63,7 @@ function Home() {
   if (first) return <Navigate to={first} replace />;
   return (
     <p className="empty">
-      You do not have access to any records yet. Ask an administrator to give you a role, then reload the page.
+      {t('You do not have access to any records yet. Ask an administrator to give you a role, then reload the page.')}
     </p>
   );
 }
@@ -73,29 +74,40 @@ function NoHome() {
   return (
     <div className="page">
       <header className="page-header">
-        <h1>Home</h1>
+        <h1>{t('Home')}</h1>
         <Link className="button primary" to={homeSetupPath(app?.id ?? null)}>
-          Set up the home page
+          {t('Set up the home page')}
         </Link>
       </header>
       <section className="card">
-        <h2>There is nothing to show here yet</h2>
-        <p>The home page is made of charts, and a chart is a report everyone can see:</p>
+        <h2>{t('There is nothing to show here yet')}</h2>
+        <p>{t('The home page is made of charts, and a chart is a report everyone can see:')}</p>
         <ol>
           <li>
-            Make a chart in <Link to={REPORTS_PATH}>Reports</Link> and save it as shared.
+            {rich('Make a chart in <link>Reports</link> and save it as shared.', {
+              link: (inside) => <Link to={REPORTS_PATH}>{inside}</Link>,
+            })}
           </li>
           <li>
-            Put it on <Link to={homeSetupPath(app?.id ?? null)}>{app ? `the home page of ${app.label}` : 'the common home page'}</Link>.
+            {app
+              ? rich('Put it on <link>the home page of {app}</link>.', {
+                  app: app.label,
+                  link: (inside) => <Link to={homeSetupPath(app.id)}>{inside}</Link>,
+                })
+              : rich('Put it on <link>the common home page</link>.', {
+                  link: (inside) => <Link to={homeSetupPath(null)}>{inside}</Link>,
+                })}
           </li>
         </ol>
         {app && (
           <p>
-            Or set up <Link to={homeSetupPath(null)}>the common home page</Link>: it is shown in every app without its own. The tabs are chosen in{' '}
-            <Link to={APPS_PATH}>Apps</Link>.
+            {rich('Or set up <common>the common home page</common>: it is shown in every app without its own. The tabs are chosen in <apps>Apps</apps>.', {
+              common: (inside) => <Link to={homeSetupPath(null)}>{inside}</Link>,
+              apps: (inside) => <Link to={APPS_PATH}>{inside}</Link>,
+            })}
           </p>
         )}
-        <p className="hint">Until then people without administrator rights start with the first tab with records.</p>
+        <p className="hint">{t('Until then people without administrator rights start with the first tab with records.')}</p>
       </section>
     </div>
   );
@@ -158,20 +170,20 @@ function HomeView({ page, common, version, error, loading, onRefresh }: ViewProp
   return (
     <div className="page dashboard-page">
       <header className="page-header">
-        <h1>Home</h1>
+        <h1>{t('Home')}</h1>
         <div className="actions">
           <CurrencySelect own={source.own} company={source.company} asked={currency} onChange={setCurrency} />
           <button type="button" disabled={loading} onClick={onRefresh}>
-            Refresh
+            {t('Refresh')}
           </button>
           {me?.is_admin && (
             <Link className="button" to={homeSetupPath(common ? null : (app?.id ?? null))}>
-              {common && app ? 'Edit common page' : 'Edit page'}
+              {common && app ? t('Edit common page') : t('Edit page')}
             </Link>
           )}
           {me?.is_admin && common && app && (
             <Link className="button" to={homeSetupPath(app.id)}>
-              Own page for {app.label}
+              {t('Own page for {app}', { app: app.label })}
             </Link>
           )}
         </div>
@@ -183,7 +195,7 @@ function HomeView({ page, common, version, error, loading, onRefresh }: ViewProp
         opened={opened}
         kept={kept}
         onSelect={select}
-        emptyTab="Nothing to show on this tab."
+        emptyTab={t('Nothing to show on this tab.')}
       >
         {(section) => (
           <section className="home-section" key={section.charts[0]?.report_id} aria-label={section.label}>

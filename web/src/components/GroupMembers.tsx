@@ -11,6 +11,7 @@ import {
   withoutRow,
 } from '../lib/assignments';
 import { MEMBERS_HINT, MEMBER_ROWS, NO_MEMBERS, excludedMembers, memberOf, memberProblem } from '../lib/groups';
+import { t } from '../lib/i18n';
 import { RECIPIENT_KINDS, RECIPIENT_OBJECT, recipientLabel, type RecipientKind } from '../lib/sharing';
 import { NEW_ROW, useAssignmentList } from '../lib/useAssignmentList';
 import { ErrorBanner } from './ErrorBanner';
@@ -59,25 +60,25 @@ export function GroupMembers({ groupId }: { groupId: string }) {
 
   const adding = pending.has(NEW_ROW);
   const problem = memberProblem(kind, chosenId, rows);
-  const kindName = RECIPIENT_KINDS.find((k) => k.value === kind)?.label;
+  const searchLabel = kind === 'user' ? t('User to add') : kind === 'role' ? t('Role to add') : t('Group to add');
 
   return (
     <>
       <ErrorBanner error={loadError ?? error} />
       <section className="card group-members" aria-labelledby={ids.title}>
         <h2 id={ids.title} ref={headingRef} tabIndex={-1}>
-          Members
+          {t('Members')}
         </h2>
         {list === null ? (
-          !loadError && <p className="hint">Loading…</p>
+          !loadError && <p className="hint">{t('Loading…')}</p>
         ) : (
           <table className="plain">
             <thead>
               <tr>
-                <th>Member</th>
-                <th>Added by</th>
+                <th>{t('Member')}</th>
+                <th>{t('Added by')}</th>
                 <th>
-                  <span className="visually-hidden">Actions</span>
+                  <span className="visually-hidden">{t('Actions')}</span>
                 </th>
               </tr>
             </thead>
@@ -104,11 +105,11 @@ export function GroupMembers({ groupId }: { groupId: string }) {
                         <button
                           type="button"
                           id={ids.remove(member.id)}
-                          aria-label={`Remove ${recipientLabel(member)}`}
+                          aria-label={t('Remove {name}', { name: recipientLabel(member) })}
                           disabled={pending.has(member.id)}
                           onClick={() => remove(m)}
                         >
-                          Remove
+                          {t('Remove')}
                         </button>
                       </td>
                     </tr>
@@ -120,9 +121,9 @@ export function GroupMembers({ groupId }: { groupId: string }) {
               <tr>
                 <td colSpan={2}>
                   <fieldset disabled={adding}>
-                    <legend className="visually-hidden">Add a member</legend>
+                    <legend className="visually-hidden">{t('Add a member')}</legend>
                     <select
-                      aria-label="Kind of member"
+                      aria-label={t('Kind of member')}
                       value={kind}
                       onChange={(e) => {
                         // Другой вид — другой поиск: выбранный участник сбрасывается.
@@ -143,7 +144,7 @@ export function GroupMembers({ groupId }: { groupId: string }) {
                       value={chosenId}
                       displayName={chosenName}
                       invalid={problem !== null}
-                      label={`${kindName} to add`}
+                      label={searchLabel}
                       describedBy={problem === null ? undefined : ids.problem}
                       exclude={excludedMembers(groupId, rows, me?.system_user_id)}
                       onChange={(id, name) => {
@@ -162,7 +163,7 @@ export function GroupMembers({ groupId }: { groupId: string }) {
                     onClick={add}
                     onKeyDown={ignoreKeyRepeat}
                   >
-                    {adding ? 'Adding…' : 'Add'}
+                    {adding ? t('Adding…') : t('Add')}
                   </button>
                 </td>
               </tr>
@@ -180,7 +181,7 @@ export function GroupMembers({ groupId }: { groupId: string }) {
         {changed && <p className="hint">{LIST_CHANGED_HINT}</p>}
         {hasMore && (
           <p className="hint">
-            Showing {rows.length} of {total}.{' '}
+            {t('Showing {shown} of {total}.', { shown: rows.length, total })}{' '}
             <button
               type="button"
               className="link"
@@ -189,7 +190,7 @@ export function GroupMembers({ groupId }: { groupId: string }) {
               onClick={showMore}
               onKeyDown={ignoreKeyRepeat}
             >
-              {more.busy ? 'Loading…' : 'Show more'}
+              {more.busy ? t('Loading…') : t('Show more')}
             </button>
           </p>
         )}

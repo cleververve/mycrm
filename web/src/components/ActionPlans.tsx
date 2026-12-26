@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { api, type ActionPlan, type RecordData, type RecordPlans } from '../api';
 import { useAsync } from '../hooks';
 import { PLAN_STATUS, describeRepeat, planDay, planProgress, previewDates, stepState } from '../lib/actionPlans';
+import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 import { isUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
@@ -50,14 +51,14 @@ export function ActionPlans({ object, record, version, onChanged }: Props) {
   };
   const view = (plan: ActionPlan) => <PlanView key={plan.id} plan={plan} onChanged={changed} onGone={() => heading.current?.focus()} />;
   return (
-    <section className="action-plans" aria-label="Action plans">
+    <section className="action-plans" aria-label={t('Action plans')}>
       <div className="related-header">
         <h3 ref={heading} tabIndex={-1}>
-          Action plans
+          {t('Action plans')}
         </h3>
         {data.can_start && !starting && (
           <button type="button" className="button" ref={opener} onClick={() => setStarting(true)}>
-            Start action plan
+            {t('Start action plan')}
           </button>
         )}
       </div>
@@ -72,7 +73,7 @@ export function ActionPlans({ object, record, version, onChanged }: Props) {
           templates={data.templates}
           onStarted={(plan) => {
             close();
-            changed(`“${plan.label}” was started.`);
+            changed(t('“{name}” was started.', { name: plan.label }));
           }}
           onUncertain={onChanged}
           onCancel={close}
@@ -81,7 +82,7 @@ export function ActionPlans({ object, record, version, onChanged }: Props) {
       {running.map(view)}
       {finished.length > 0 && (
         <details>
-          <summary>Finished plans ({finished.length})</summary>
+          <summary>{t('Finished plans ({count})', { count: finished.length })}</summary>
           {finished.map(view)}
         </details>
       )}
@@ -106,7 +107,7 @@ function StartForm({ object, record, templates, onStarted, onUncertain, onCancel
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [uncertain, setUncertain] = useState(false);
-  const template = templates.find((t) => t.id === chosen);
+  const template = templates.find((item) => item.id === chosen);
   const preview = useAsync(
     async (signal) => (chosen !== '' && start !== '' ? { key: `${chosen} ${start}`, steps: await api.previewPlan(object, record.id, chosen, start, signal) } : null),
     [object, record.id, chosen, start],
@@ -116,7 +117,7 @@ function StartForm({ object, record, templates, onStarted, onUncertain, onCancel
   return (
     <form
       className="plan-start"
-      aria-label="Start action plan"
+      aria-label={t('Start action plan')}
       onSubmit={async (e) => {
         e.preventDefault();
         if (busy) return;
@@ -128,7 +129,7 @@ function StartForm({ object, record, templates, onStarted, onUncertain, onCancel
           const reason = failed instanceof Error ? failed : new Error(String(failed));
           const lost = isUncertain(reason);
           setUncertain(lost);
-          setError(lost ? uncertainError('the plan', 'Look for it in the list of plans') : reason);
+          setError(lost ? uncertainError(t('the plan'), t('Look for it in the list of plans')) : reason);
           setBusy(false);
           if (lost) onUncertain();
         }
@@ -137,26 +138,26 @@ function StartForm({ object, record, templates, onStarted, onUncertain, onCancel
       <ErrorBanner error={error ?? preview.error} />
       <div className="fields columns">
         <div className="field">
-          <label htmlFor="plan-template">Template</label>
+          <label htmlFor="plan-template">{t('Template')}</label>
           <select id="plan-template" autoFocus required value={chosen} onChange={(e) => setChosen(e.target.value)}>
             <option value="" disabled>
-              — Choose a template —
+              {t('— Choose a template —')}
             </option>
-            {templates.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.label}
+            {templates.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
               </option>
             ))}
           </select>
           {template?.description && <div className="hint">{template.description}</div>}
         </div>
         <div className="field">
-          <label htmlFor="plan-start">Start date</label>
+          <label htmlFor="plan-start">{t('Start date')}</label>
           <input id="plan-start" type="date" required min={today} value={start} onChange={(e) => setStart(e.target.value)} />
         </div>
       </div>
       {template && (
-        <ol className="plan-steps" aria-label="Tasks of the plan">
+        <ol className="plan-steps" aria-label={t('Tasks of the plan')}>
           {template.tasks.map((task) => (
             <li key={task.id}>
               <span className="plan-step-name">{task.subject}</span>
@@ -168,10 +169,10 @@ function StartForm({ object, record, templates, onStarted, onUncertain, onCancel
       )}
       <div className="form-actions">
         <button type="submit" className="primary" disabled={busy || !template}>
-          {busy ? 'Starting…' : uncertain ? 'Start again' : 'Start'}
+          {busy ? t('Starting…') : uncertain ? t('Start again') : t('Start')}
         </button>
         <button type="button" disabled={busy} onClick={onCancel}>
-          Cancel
+          {t('Cancel')}
         </button>
       </div>
     </form>
@@ -205,28 +206,27 @@ function PlanView({ plan, onChanged, onGone }: { plan: ActionPlan; onChanged: (t
       <div className="plan-head">
         <strong>{plan.label}</strong>
         <span className="hint">
-          {plan.status === 'active' ? planProgress(plan) : PLAN_STATUS[plan.status]} · started {planDay(plan.start_date)}
-          {plan.owner && ` by ${plan.owner.name}`}
+          {plan.status === 'active' ? planProgress(plan) : PLAN_STATUS[plan.status]} ·{' '}
+          {plan.owner ? t('started {date} by {name}', { date: planDay(plan.start_date), name: plan.owner.name }) : t('started {date}', { date: planDay(plan.start_date) })}
         </span>
         {plan.can_retry && failed && (
-          <button type="button" className="link" disabled={busy} onClick={() => void run(() => api.retryPlan(plan.id), `“${plan.label}”: tried again.`)}>
-            Try again
+          <button type="button" className="link" disabled={busy} onClick={() => void run(() => api.retryPlan(plan.id), t('“{name}”: tried again.', { name: plan.label }))}>
+            {t('Try again')}
           </button>
         )}
         {plan.can_stop && !stopping && (
-          <button type="button" className="link" disabled={busy} aria-label={`Stop ${plan.label}`} onClick={() => setStopping(true)}>
-            Stop…
+          <button type="button" className="link" disabled={busy} aria-label={t('Stop {name}', { name: plan.label })} onClick={() => setStopping(true)}>
+            {t('Stop…')}
           </button>
         )}
       </div>
       <ErrorBanner error={error} />
       {stopping && (
-        <div className="plan-stop form-actions" role="group" aria-label={`Stop ${plan.label}?`}>
-          <span>Stop the plan? It will create no more tasks.</span>
+        <div className="plan-stop form-actions" role="group" aria-label={t('Stop {name}?', { name: plan.label })}>
+          <span>{t('Stop the plan? It will create no more tasks.')}</span>
           {open && (
             <label>
-              <input type="checkbox" checked={withTasks} onChange={(e) => setWithTasks(e.target.checked)} /> Move its open tasks to the recycle bin (those you cannot
-              delete stay)
+              <input type="checkbox" checked={withTasks} onChange={(e) => setWithTasks(e.target.checked)} /> {t('Move its open tasks to the recycle bin (those you cannot delete stay)')}
             </label>
           )}
           <button
@@ -234,12 +234,12 @@ function PlanView({ plan, onChanged, onGone }: { plan: ActionPlan; onChanged: (t
             className="danger"
             autoFocus
             disabled={busy}
-            onClick={() => void run(() => api.stopPlan(plan.id, withTasks), `“${plan.label}” was stopped.`)}
+            onClick={() => void run(() => api.stopPlan(plan.id, withTasks), t('“{name}” was stopped.', { name: plan.label }))}
           >
-            Stop the plan
+            {t('Stop the plan')}
           </button>
           <button type="button" disabled={busy} onClick={() => setStopping(false)}>
-            Cancel
+            {t('Cancel')}
           </button>
         </div>
       )}
@@ -249,7 +249,7 @@ function PlanView({ plan, onChanged, onGone }: { plan: ActionPlan; onChanged: (t
             <span className="plan-step-name">{step.record_id ? <Link to={`/o/task/${step.record_id}`}>{step.subject}</Link> : step.subject}</span>
             <span>
               {stepState(step, plan.steps)}
-              {step.state === 'open' && step.due_date && ` · due ${planDay(step.due_date)}`}
+              {step.state === 'open' && step.due_date && ` · ${t('due {date}', { date: planDay(step.due_date) })}`}
             </span>
             {step.repeat && <span className="hint">{describeRepeat(step.repeat)}</span>}
             {step.error && <span className="plan-step-error">{step.error}</span>}

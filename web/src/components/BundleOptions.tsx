@@ -1,5 +1,6 @@
 import type { BundleOffer, OfferedComponent, OfferedEntry, OfferedProduct, RecordData } from '../api';
-import { money, preferredEntry, type LineDraft } from '../lib/quoteLines';
+import { t } from '../lib/i18n';
+import { money, preferredEntry, termName, type LineDraft } from '../lib/quoteLines';
 
 interface Props {
   id: string;
@@ -21,16 +22,19 @@ interface Props {
 }
 
 const priceText = (entry: OfferedEntry): string =>
-  [entry.derived_percent != null ? `${Number(entry.derived_percent)}% of other lines` : money(entry.unit_price), entry.billing_period ? `per ${entry.billing_period}` : entry.selling_model].filter(Boolean).join(' ');
+  [
+    entry.derived_percent != null ? t('{percent}% of other lines', { percent: Number(entry.derived_percent) }) : money(entry.unit_price),
+    entry.billing_period ? t('per {period}', { period: termName(entry.billing_period) }) : termName(entry.selling_model),
+  ].filter(Boolean).join(' ');
 
 /** Купленный компонент убирают нулём: его строка остаётся и отменяет подписку. */
 const isChosen = (part: LineDraft): boolean => !(part.amendment && Number(part.componentQuantity.replace(',', '.')) === 0);
 
 export function countHint(min: number | null, max: number | null): string {
   const [from, to] = [min ?? 0, max];
-  if (to === null) return from > 0 ? `Choose at least ${from}` : '';
-  if (from === to) return `Choose ${to}`;
-  return from > 0 ? `Choose ${from} to ${to}` : `Choose up to ${to}`;
+  if (to === null) return from > 0 ? t('Choose at least {from}', { from }) : '';
+  if (from === to) return t('Choose {to}', { to });
+  return from > 0 ? t('Choose {from} to {to}', { from, to }) : t('Choose up to {to}', { to });
 }
 
 /** Выбор состава бандла: группы, позиции и их цены (docs/bundles.md). Количество и атрибуты правят в строках под бандлом. */
@@ -70,10 +74,10 @@ export function BundleOptions({ id, name, offer, bundle, parts, canAdd, canRemov
           {required && <span className="required"> *</span>}
         </label>
         {component.is_included ? (
-          <span className="hint">Included in the bundle price</span>
+          <span className="hint">{t('Included in the bundle price')}</span>
         ) : current && product.entries.length > 1 && !current.amendment ? (
           <select
-            aria-label={`Price of ${product.name}`}
+            aria-label={t('Price of {name}', { name: product.name })}
             disabled={!(current.id === null ? canAdd : canEdit)}
             value={current.entryId}
             onChange={(e) => {
@@ -81,7 +85,7 @@ export function BundleOptions({ id, name, offer, bundle, parts, canAdd, canRemov
               if (next) onEntry(current, next);
             }}
           >
-            {!product.entries.some((x) => x.id === current.entryId) && <option value={current.entryId}>No longer sold at this price</option>}
+            {!product.entries.some((x) => x.id === current.entryId) && <option value={current.entryId}>{t('No longer sold at this price')}</option>}
             {product.entries.map((x) => (
               <option key={x.id} value={x.id}>
                 {priceText(x)}
@@ -101,16 +105,16 @@ export function BundleOptions({ id, name, offer, bundle, parts, canAdd, canRemov
         ? component.products.map((product) => option(component, product, group))
         : [
             <p key={component.id} className="hint">
-              {component.name}: nothing to choose, no price in the price book of this quote
+              {t('{name}: nothing to choose, no price in the price book of this quote', { name: component.name })}
             </p>,
           ],
     );
 
   return (
-    <div className="bundle-options" role="group" aria-label={`Components of ${name}`}>
+    <div className="bundle-options" role="group" aria-label={t('Components of {name}', { name })}>
       {alone.length > 0 && (
         <fieldset>
-          <legend>Components</legend>
+          <legend>{t('Components')}</legend>
           {options(alone, null)}
         </fieldset>
       )}
@@ -133,7 +137,7 @@ export function BundleOptions({ id, name, offer, bundle, parts, canAdd, canRemov
                   disabled={!chosen.every((p) => (p.amendment ? canCancel : p.id === null || canRemove))}
                   onChange={() => onRemove(chosen)}
                 />
-                <label htmlFor={`${id}-${group.id}-none`}>None</label>
+                <label htmlFor={`${id}-${group.id}-none`}>{t('None')}</label>
               </div>
             )}
             {options(components, group)}

@@ -11,6 +11,7 @@ import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
 import { UsageTermsEditor } from '../components/Usage';
 import { attributeText, sameAttribute } from '../lib/attributes';
 import { describeFor } from '../lib/fields';
+import { t } from '../lib/i18n';
 import {
   QUOTE_GROUP_OBJECT,
   continued,
@@ -53,6 +54,7 @@ import {
   seenLines,
   derivedHint,
   surprising,
+  termName,
   unlistedParts,
   withoutBadTerm, withoutLine,
   type DiscountKind,
@@ -97,11 +99,11 @@ export function QuoteLines() {
     return (
       <div className="page">
         <ErrorBanner error={loaded.error} />
-        <Link to={`/o/${QUOTE_OBJECT}`}>Back to list</Link>
+        <Link to={`/o/${QUOTE_OBJECT}`}>{t('Back to list')}</Link>
       </div>
     );
   }
-  if (!loaded.data) return <p className="empty">Loading…</p>;
+  if (!loaded.data) return <p className="empty">{t('Loading…')}</p>;
   return <Editor key={id} id={id} loaded={loaded.data} onSaved={loaded.setData} />;
 }
 
@@ -118,8 +120,8 @@ function RuleMessages({ messages, busy, onAdd }: { messages: RuleMessage[]; busy
           <li key={index} className={LEVELS[message.level]}>
             {message.text}
             {add && (
-              <button type="button" disabled={busy} aria-label={`Add: ${message.text}`} onClick={add}>
-                Add
+              <button type="button" disabled={busy} aria-label={t('Add: {text}', { text: message.text })} onClick={add}>
+                {t('Add')}
               </button>
             )}
           </li>
@@ -281,7 +283,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       (names) => {
         if (controller.signal.aborted) return;
         // Чего пользователь не видит, остаётся без имени: иначе за ним ходили бы без конца.
-        setEntryNames((now) => new Map([...now, ...asked.map((entry) => [entry, names[entry]?.name ?? 'Hidden product'] as const)]));
+        setEntryNames((now) => new Map([...now, ...asked.map((entry) => [entry, names[entry]?.name ?? t('Hidden product')] as const)]));
       },
       () => {},
     );
@@ -395,9 +397,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       // Прошлый Save мог дойти: прежние строки, возможно, уже неправда.
       setSaving(true);
       try {
-        adopt(await load(id), 'The lines were read from the server again.');
+        adopt(await load(id), t('The lines were read from the server again.'));
       } catch (e) {
-        setStatus(`The lines could not be read: ${failure(e).message}. Try Cancel again.`);
+        setStatus(t('The lines could not be read: {message}. Try Cancel again.', { message: failure(e).message }));
       } finally {
         setSaving(false);
       }
@@ -442,12 +444,14 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           setPreview(null);
           setStatus(
             lost.length > 0
-              ? `Deleted on the server together with your changes: ${lost.join(', ')}. Check the lines${done ? '' : ' and save the rest'}.`
+              ? t(done
+                  ? 'Deleted on the server together with your changes: {names}. Check the lines.'
+                  : 'Deleted on the server together with your changes: {names}. Check the lines and save the rest.', { names: lost.join(', ') })
               : !done
-                ? 'The lines have changed on the server. Your changes are still here: check them and save again.'
+                ? t('The lines have changed on the server. Your changes are still here: check them and save again.')
                 : uncertain
-                  ? 'Saved'
-                  : 'The lines have changed on the server and already match your changes.',
+                  ? t('Saved')
+                  : t('The lines have changed on the server and already match your changes.'),
           );
           setSaving(false);
           return;
@@ -460,11 +464,11 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       return;
     }
     try {
-      adopt(await load(id), 'Saved');
+      adopt(await load(id), t('Saved'));
     } catch (e) {
       // Сохранено, но не перечиталось: повторный Save добавил бы строки ещё раз.
       revert();
-      setStatus(`Saved, but the page could not be refreshed: ${failure(e).message}. Reload it.`);
+      setStatus(t('Saved, but the page could not be refreshed: {message}. Reload it.', { message: failure(e).message }));
     } finally {
       setSaving(false);
     }
@@ -489,7 +493,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   /** Закрытой роли маржи в ответе нет вовсе: это не «себестоимость неизвестна». */
   const marginCell = (record: RecordData | null | undefined, className = 'number') => (
     <td className={className}>
-      {record?.margin == null ? record?.margin === null && <span className="hint">Cost unknown</span> : money(record.margin)}
+      {record?.margin == null ? record?.margin === null && <span className="hint">{t('Cost unknown')}</span> : money(record.margin)}
       {record?.margin_percent != null && <div className="hint">{`${Number(record.margin_percent)}%`}</div>}
     </td>
   );
@@ -499,7 +503,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
     <tr key={line.id} className={stale ? 'stale' : undefined}>
       <td style={line.parent_line_id == null ? undefined : { paddingLeft: 28 }}>
         {(line.parent_line_id != null && offered.get(String(line.product_id))) || (entryNames.get(String(line.pricebook_entry_id)) ?? '…')}
-        {rules?.added[line.id] !== undefined && <div className="hint">Added by the rule “{rules.added[line.id]}” when you save</div>}
+        {rules?.added[line.id] !== undefined && <div className="hint">{t('Added by the rule “{name}” when you save', { name: String(rules.added[line.id]) })}</div>}
         {line.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
         {line.configuration_error != null && <div className="warning">{String(line.configuration_error)}</div>}
         {line.price_error != null && <div className="warning">{String(line.price_error)}</div>}
@@ -507,7 +511,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       </td>
       <td>{String(Number(line.quantity))}</td>
       {showStart && <td>{String(line.start_date ?? '')}</td>}
-      {showTerm && <td className="nowrap">{line.selling_model === 'Term' && (line.end_date ? `until ${String(line.end_date)}` : line.term != null && `${String(line.term)} × ${String(line.billing_period)}`)}</td>}
+      {showTerm && <td className="nowrap">{line.selling_model === 'Term' && (line.end_date ? t('until {date}', { date: String(line.end_date) }) : line.term != null && `${String(line.term)} × ${termName(line.billing_period)}`)}</td>}
       {readable('list_price') && <td className="number">{money(line.list_price)}{derivedHint(line) !== '' && <div className="hint">{derivedHint(line)}</div>}</td>}
       {showDiscount && <td />}
       {readable('unit_price') && <td className="number">{money(line.unit_price)}</td>}
@@ -561,7 +565,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
             <input
               id={`group-${group.key}-name`}
               type="text"
-              aria-label={`Name of the group ${group.name}`}
+              aria-label={t('Name of the group {name}', { name: group.name })}
               aria-invalid={invalid && (error instanceof ApiError ? error.field === 'name' : group.name.trim() === '')}
               aria-describedby={invalid ? errorId : undefined}
               maxLength={80}
@@ -569,13 +573,13 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               value={group.name}
               onChange={(e) => changeGroup(group.key, { name: e.target.value })}
             />
-            {groupDescribe?.fields.some((f) => f.name === 'start_date') && day('start', 'start_date', 'From')}
-            {groupDescribe?.fields.some((f) => f.name === 'end_date') && day('end', 'end_date', 'to')}
+            {groupDescribe?.fields.some((f) => f.name === 'start_date') && day('start', 'start_date', t('From'))}
+            {groupDescribe?.fields.some((f) => f.name === 'end_date') && day('end', 'end_date', t('to'))}
             {groupDescribe?.fields.some((f) => f.name === 'discount_percent') && (
-              <CutInput title="Discount" label={`Discount of ${group.name}`} cut={group.cut} fields={editable} disabled={saving} onChange={(next) => changeGroup(group.key, { cut: next })} />
+              <CutInput title={t('Discount')} label={t('Discount of {name}', { name: group.name })} cut={group.cut} fields={editable} disabled={saving} onChange={(next) => changeGroup(group.key, { cut: next })} />
             )}
           </div>
-          {given(shown) !== '' && <div className="hint">Discount: {given(shown)}</div>}
+          {given(shown) !== '' && <div className="hint">{t('Discount: {amount}', { amount: given(shown) })}</div>}
           {shown?.discount_error != null && <div className="warning">{String(shown.discount_error)}</div>}
           {invalid && (
             <div className="field-error" id={errorId} role="alert">
@@ -583,8 +587,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
             </div>
           )}
           {group.start !== '' && group.end !== '' && canAdd && canGroup && groupRights?.create === true && groupSettable('start_date') && lines.length > 0 && (
-            <button type="button" className="link" disabled={saving || stale} aria-label={`Add the next period after ${group.name}`} onClick={() => continueGroup(group)}>
-              Add the next period
+            <button type="button" className="link" disabled={saving || stale} aria-label={t('Add the next period after {name}', { name: group.name })} onClick={() => continueGroup(group)}>
+              {t('Add the next period')}
             </button>
           )}
         </th>
@@ -592,7 +596,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         {showMargin && <td />}
         <td className="row-actions">
           {removable && (
-            <button type="button" disabled={saving} aria-label={lines.length > 0 ? `Remove ${group.name} with its lines` : `Remove ${group.name}`} onClick={() => removeGroup(group)}>
+            <button type="button" disabled={saving} aria-label={t(lines.length > 0 ? 'Remove {name} with its lines' : 'Remove {name}', { name: group.name })} onClick={() => removeGroup(group)}>
               ×
             </button>
           )}
@@ -606,35 +610,35 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/o/${QUOTE_OBJECT}/${id}`}>
-            Quote {quote.name}
+            {t('Quote {name}', { name: String(quote.name) })}
           </Link>
-          <h1>Quote lines</h1>
+          <h1>{t('Quote lines')}</h1>
         </div>
         {(canEdit || canAdd || canRemove) && (
           <div className="actions">
             {canEdit && (
               <button type="button" disabled={saving || reprice || loaded.drafts.length === 0} onClick={() => setReprice(true)}>
-                Update prices
+                {t('Update prices')}
               </button>
             )}
             <button type="button" disabled={saving || !(dirty || uncertain)} onClick={reset}>
-              Cancel
+              {t('Cancel')}
             </button>
             <button type="button" className="primary" disabled={saving || !dirty || (error !== null && !temporary)} onClick={save}>
-              {saving ? 'Saving…' : 'Save'}
+              {saving ? t('Saving…') : t('Save')}
             </button>
           </div>
         )}
       </header>
 
       {blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>Leave without saving the changes?</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('Leave without saving the changes?')}</span>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Leave
+            {t('Leave')}
           </button>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Keep editing
+            {t('Keep editing')}
           </button>
         </div>
       )}
@@ -642,16 +646,16 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
       {temporary && (
         <div>
           <button type="button" className="button" disabled={saving} onClick={() => setAttempt((n) => n + 1)}>
-            Try again
+            {t('Try again')}
           </button>
         </div>
       )}
       <p className="hint" role="status">
         {status ||
-          (uncertain && !dirty ? 'The last Save may have reached the server. Cancel reads the lines again.' : '') ||
-          (reprice ? 'Prices are taken from the price book again. Save to keep them.' : '') ||
-          (waiting ? 'This quote is waiting for approval: its lines cannot change until the approval is finished or recalled.' : '') ||
-          (accepted ? 'This quote is accepted: its lines cannot change. Make a new quote instead.' : '')}
+          (uncertain && !dirty ? t('The last Save may have reached the server. Cancel reads the lines again.') : '') ||
+          (reprice ? t('Prices are taken from the price book again. Save to keep them.') : '') ||
+          (waiting ? t('This quote is waiting for approval: its lines cannot change until the approval is finished or recalled.') : '') ||
+          (accepted ? t('This quote is accepted: its lines cannot change. Make a new quote instead.') : '')}
       </p>
 
       <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === null)} busy={saving || stale} onAdd={fulfil} />
@@ -660,23 +664,23 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         <table className="plain">
           <thead>
             <tr>
-              <th>Product</th>
-              <th>Quantity</th>
-              {showStart && <th>First day</th>}
-              {showTerm && <th>Term</th>}
-              {readable('list_price') && <th className="number">List price</th>}
-              {showDiscount && <th>Discount</th>}
-              {readable('unit_price') && <th className="number">Net price</th>}
-              <th className="number">Total</th>
-              {showMargin && <th className="number">Margin</th>}
-              <th aria-label="Actions" />
+              <th>{t('Product')}</th>
+              <th>{t('Quantity')}</th>
+              {showStart && <th>{t('First day')}</th>}
+              {showTerm && <th>{t('Term')}</th>}
+              {readable('list_price') && <th className="number">{t('List price')}</th>}
+              {showDiscount && <th>{t('Discount')}</th>}
+              {readable('unit_price') && <th className="number">{t('Net price')}</th>}
+              <th className="number">{t('Total')}</th>
+              {showMargin && <th className="number">{t('Margin')}</th>}
+              <th aria-label={t('Actions')} />
             </tr>
           </thead>
           <tbody>
             {drafts.length === 0 && (
               <tr>
                 <td colSpan={columns} className="hint">
-                  No lines yet. Add a product below.
+                  {t('No lines yet. Add a product below.')}
                 </td>
               </tr>
             )}
@@ -684,7 +688,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               <Fragment key={group?.key ?? 'none'}>
                 {group ? groupRow(group, lines) : groups.length > 0 && lines.length + comingHere.length > 0 && (
                   <tr className="line-group">
-                    <th colSpan={columns} scope="rowgroup">Not in a group</th>
+                    <th colSpan={columns} scope="rowgroup">{t('Not in a group')}</th>
                   </tr>
                 )}
                 {lines.map((draft) => {
@@ -739,30 +743,30 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                   <tr className={stale ? 'stale' : undefined}>
                     <td style={indent}>
                       {draft.entryName}
-                      {line?.is_included === true && <div className="hint">Included in the bundle price</div>}
+                      {line?.is_included === true && <div className="hint">{t('Included in the bundle price')}</div>}
                       {offer && open && (
                         <div>
-                          <button type="button" className="link" aria-expanded={configured === draft.key} aria-label={`Configure ${draft.entryName}`}
+                          <button type="button" className="link" aria-expanded={configured === draft.key} aria-label={t('Configure {name}', { name: draft.entryName })}
                             onClick={() => setConfigured(configured === draft.key ? null : draft.key)}
                           >
-                            Configure
+                            {t('Configure')}
                           </button>
                         </div>
                       )}
                       {line && unlisted.has(line.id) && (
-                        <div className="hint">Comes with {unlisted.get(line.id)} more, shown after saving</div>
+                        <div className="hint">{t('Comes with {count} more, shown after saving', { count: Number(unlisted.get(line.id)) })}</div>
                       )}
                       {line?.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
                       {line?.price_error != null && <div className="warning">{String(line.price_error)}</div>}
-                      {line && rules?.added[line.id] !== undefined && <div className="hint">Added by the rule “{rules.added[line.id]}”</div>}
+                      {line && rules?.added[line.id] !== undefined && <div className="hint">{t('Added by the rule “{name}”', { name: String(rules.added[line.id]) })}</div>}
                       {removed && (
-                        <div className="warning">{draft.id === null ? 'A rule removes this line' : 'No longer in the quote: removed by a rule or by another user'}</div>
+                        <div className="warning">{draft.id === null ? t('A rule removes this line') : t('No longer in the quote: removed by a rule or by another user')}</div>
                       )}
                       {line && <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === line.id)} busy={saving || stale} onAdd={fulfil} />}
                       {parent === undefined && groups.length > 0 && canGroup && (
                         <div>
                           <select
-                            aria-label={`Group, ${draft.entryName}`}
+                            aria-label={t('Group, {name}', { name: draft.entryName })}
                             disabled={saving || (draft.id === null ? !canAdd : !canEdit)}
                             value={draft.groupKey ?? ''}
                             onChange={(e) => {
@@ -771,7 +775,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                               setDrafts((list) => inTreeOrder(list.map((l) => (l.key === draft.key ? { ...l, groupKey } : l))));
                             }}
                           >
-                            <option value="">Not in a group</option>
+                            <option value="">{t('Not in a group')}</option>
                             {groups.map((g) => (
                               <option key={g.key} value={g.key}>
                                 {g.name}
@@ -781,7 +785,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                         </div>
                       )}
                       {describeChange(line) !== '' && <div className="hint">{describeChange(line)}</div>}
-                      {line && answer.withdrawn.includes(line.id) && <div className="hint">No longer sold at this price</div>}
+                      {line && answer.withdrawn.includes(line.id) && <div className="hint">{t('No longer sold at this price')}</div>}
                       {invalid && (
                         <div className="field-error" id={errorId} role="alert">
                           {error?.message}
@@ -791,50 +795,50 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                     <td>
                       {parent === undefined ? (
                         <>
-                          {input('quantity', 'Quantity')}
-                          {!stale && correction(draft.quantity, line?.quantity) && <div className="hint">will be {correction(draft.quantity, line?.quantity)}</div>}
+                          {input('quantity', t('Quantity'))}
+                          {!stale && correction(draft.quantity, line?.quantity) && <div className="hint">{t('will be {value}', { value: correction(draft.quantity, line?.quantity) })}</div>}
                         </>
                       ) : (
                         <>
                           {/* Отказаться можно и от купленного компонента с твёрдым количеством. */}
                           {draft.amendment || component?.is_quantity_editable === true
-                            ? input('componentQuantity', 'Quantity', 'component_quantity')
+                            ? input('componentQuantity', t('Quantity'), 'component_quantity')
                             : (draft.componentQuantity || line?.component_quantity) != null && String(Number(draft.componentQuantity || line?.component_quantity))}
                           {!stale && correction(draft.componentQuantity, line?.component_quantity) && (
-                            <div className="hint">will be {correction(draft.componentQuantity, line?.component_quantity)}</div>
+                            <div className="hint">{t('will be {value}', { value: correction(draft.componentQuantity, line?.component_quantity) })}</div>
                           )}
                           <div className="hint">
-                            {line?.quantity_rule === 'Per order' ? 'per order' : line && `× ${String(Number(bundle?.quantity ?? 0))} = ${String(Number(line.quantity))}`}
+                            {line?.quantity_rule === 'Per order' ? t('per order') : line && `× ${String(Number(bundle?.quantity ?? 0))} = ${String(Number(line.quantity))}`}
                           </div>
                         </>
                       )}
                     </td>
                     {showStart && <td>{line && line.selling_model !== 'One-time' && (follows ? String(line.start_date ?? '') : (
                       <>
-                        {day('start', 'start_date', 'First day')}
-                        {draft.start === '' && !line.subscription_id && typeof quote.effective_date === 'string' && <div className="hint">from {quote.effective_date}</div>}
+                        {day('start', 'start_date', t('First day'))}
+                        {draft.start === '' && !line.subscription_id && typeof quote.effective_date === 'string' && <div className="hint">{t('from {date}', { date: quote.effective_date })}</div>}
                       </>
                     ))}</td>}
                     {showTerm && (
                       <td className="nowrap">
-                        {line?.selling_model === 'Term' && draft.amendment && `until ${String(line.end_date ?? '')}`}
+                        {line?.selling_model === 'Term' && draft.amendment && t('until {date}', { date: String(line.end_date ?? '') })}
                         {line?.selling_model === 'Term' && !draft.amendment && follows &&
-                          (line.end_date ? `until ${String(line.end_date)}` : line.term != null && `${String(line.term)} × ${String(line.billing_period)}`)}
+                          (line.end_date ? t('until {date}', { date: String(line.end_date) }) : line.term != null && `${String(line.term)} × ${termName(line.billing_period)}`)}
                         {line?.selling_model === 'Term' && !draft.amendment && !follows && (
                           <span className="with-unit">
-                            {draft.termKind === 'end' ? day('end', 'end_date', 'Last day') : input('term', 'Periods')}
+                            {draft.termKind === 'end' ? day('end', 'end_date', t('Last day')) : input('term', t('Periods'))}
                             {readable('term') && readable('end_date') && showStart ? (
                               <select
-                                aria-label={`Term type, ${draft.entryName}`}
+                                aria-label={t('Term type, {name}', { name: draft.entryName })}
                                 disabled={!writable('term', draft) || !writable('end_date', draft) || saving}
                                 value={draft.termKind}
                                 onChange={(e) => change(draft.key, { termKind: e.target.value as TermKind })}
                               >
-                                <option value="periods">× {String(line.billing_period)}</option>
-                                <option value="end">last day</option>
+                                <option value="periods">× {termName(line.billing_period)}</option>
+                                <option value="end">{t('last day')}</option>
                               </select>
                             ) : (
-                              draft.termKind === 'periods' && <span className="hint">× {String(line.billing_period)}</span>
+                              draft.termKind === 'periods' && <span className="hint">× {termName(line.billing_period)}</span>
                             )}
                           </span>
                         )}
@@ -844,7 +848,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                       <td className="number">
                         {money(line?.list_price)}
                         {derivedHint(line) !== '' && <div className="hint">{derivedHint(line)}</div>}
-                        {changedPrice && <div className="hint">was {money(old.list_price)}</div>}
+                        {changedPrice && <div className="hint">{t('was {value}', { value: money(old.list_price) })}</div>}
                       </td>
                     )}
                     {showDiscount && (
@@ -854,20 +858,20 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                           <input
                             type="text"
                             inputMode="decimal"
-                            aria-label={`Discount, ${draft.entryName}`}
+                            aria-label={t('Discount, {name}', { name: draft.entryName })}
                             aria-describedby={invalid ? errorId : undefined}
                             disabled={!writable(`discount_${draft.discountKind}`, draft) || saving}
                             value={draft.discount}
                             onChange={(e) => change(draft.key, { discount: e.target.value })}
                           />
                           <select
-                            aria-label={`Discount type, ${draft.entryName}`}
+                            aria-label={t('Discount type, {name}', { name: draft.entryName })}
                             disabled={!writable('discount_percent', draft) || !writable('discount_amount', draft) || saving}
                             value={draft.discountKind}
                             onChange={(e) => change(draft.key, { discountKind: e.target.value as DiscountKind })}
                           >
                             <option value="percent">%</option>
-                            <option value="amount">per unit</option>
+                            <option value="amount">{t('per unit')}</option>
                           </select>
                         </span>}
                       </td>
@@ -879,7 +883,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                             type="button"
                             className="link"
                             aria-expanded={explained === draft.key}
-                            aria-label={`${money(line?.unit_price)}, how it was calculated`}
+                            aria-label={t('{price}, how it was calculated', { price: money(line?.unit_price) })}
                             onClick={() => setExplained(explained === draft.key ? null : draft.key)}
                           >
                             {money(line?.unit_price)}
@@ -888,17 +892,17 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                           money(line?.unit_price)
                         )}
                         {/* Правило цены меняет и строки, которых не правили. */}
-                        {old && line && old.unit_price !== line.unit_price && <div className="hint">was {money(old.unit_price)}</div>}
+                        {old && line && old.unit_price !== line.unit_price && <div className="hint">{t('was {value}', { value: money(old.unit_price) })}</div>}
                       </td>
                     )}
                     <td className="number">
                       {money(line?.total_price)}
-                      {surprising(line) && <div className="hint">The new price applies to every unit</div>}
+                      {surprising(line) && <div className="hint">{t('The new price applies to every unit')}</div>}
                     </td>
                     {showMargin && marginCell(line)}
                     <td className="row-actions">
                       {(canRemove || draft.id === null) && !required && !(parent && draft.amendment) && (
-                        <button type="button" id={`remove-${draft.key}`} disabled={saving} aria-label={`Remove ${draft.entryName}`} onClick={() => remove(draft.key)}>
+                        <button type="button" id={`remove-${draft.key}`} disabled={saving} aria-label={t('Remove {name}', { name: draft.entryName })} onClick={() => remove(draft.key)}>
                           ×
                         </button>
                       )}
@@ -964,7 +968,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                                 />
                                 {/* Своё значение ставит правило. */}
                                 {!stale && line && !sameAttribute(draft.attributes[a.code] ?? saved[a.code], saved[a.code]) && (
-                                  <div className="hint">will be {attributeText(saved[a.code]) || 'empty'}</div>
+                                  <div className="hint">{t('will be {value}', { value: attributeText(saved[a.code]) || t('empty') })}</div>
                                 )}
                               </div>
                             );
@@ -1000,13 +1004,13 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                   {explained === draft.key && steps && (
                     <tr className="explanation">
                       <td colSpan={columns}>
-                        {steps[0]?.procedure && <div className="hint">By the price procedure “{steps[0].procedure}”</div>}
+                        {steps[0]?.procedure && <div className="hint">{t('By the price procedure “{name}”', { name: steps[0].procedure })}</div>}
                         <ol>
                           {steps.map((step, index) => (
                             <li key={index}>
                               {step.label}: {step.before !== null && `${money(step.before)} → `}
                               {money(step.after)}
-                              {step.base != null && ` (${step.percent}% of ${money(step.base)})`}
+                              {step.base != null && ` ${t('({percent}% of {base})', { percent: String(step.percent), base: money(step.base) })}`}
                             </li>
                           ))}
                         </ol>
@@ -1026,7 +1030,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               <tr className={stale ? 'stale' : undefined}>
                 <th colSpan={columns - 2 - Number(showMargin)}>
                   <div className="quote-cut">
-                    <CutInput title="Quote discount" label="Quote discount" cut={cut} fields={cutFields} disabled={saving} onChange={(next) => { setStatus(''); setCut(next); }} />
+                    <CutInput title={t('Quote discount')} label={t('Quote discount')} cut={cut} fields={cutFields} disabled={saving} onChange={(next) => { setStatus(''); setCut(next); }} />
                   </div>
                   {cutTroubles.map((trouble) => (
                     <div key={trouble} className="warning">
@@ -1040,7 +1044,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               </tr>
             )}
             <tr className={stale ? 'stale' : undefined}>
-              <th colSpan={columns - 2 - Number(showMargin)}>Total</th>
+              <th colSpan={columns - 2 - Number(showMargin)}>{t('Total')}</th>
               <td className="number total">{answer.quote?.total === undefined ? '' : money(answer.quote.total ?? 0, currency)}</td>
               {showMargin && marginCell(answer.quote, 'number total')}
               <td />
@@ -1050,7 +1054,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         {open && groupRights?.create === true && canGroup && (
           <div className="form-actions">
             <button type="button" id="add-group" disabled={saving} onClick={addGroup}>
-              Add a group
+              {t('Add a group')}
             </button>
           </div>
         )}
@@ -1058,9 +1062,9 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
           <fieldset className="field add-line" disabled={saving}>
             {groups.length > 0 && settable('quote_group_id') && (
               <>
-                <label htmlFor="add-line-group">Add to the group</label>
+                <label htmlFor="add-line-group">{t('Add to the group')}</label>
                 <select id="add-line-group" value={groups.some((g) => g.key === target) ? target : ''} onChange={(e) => setTarget(e.target.value)}>
-                  <option value="">Not in a group</option>
+                  <option value="">{t('Not in a group')}</option>
                   {groups.map((g) => (
                     <option key={g.key} value={g.key}>
                       {g.name}
@@ -1069,7 +1073,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                 </select>
               </>
             )}
-            <label htmlFor="add-line">Add a product</label>
+            <label htmlFor="add-line">{t('Add a product')}</label>
             <LookupInput
               id="add-line"
               object="pricebook_entry"

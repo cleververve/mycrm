@@ -7,6 +7,7 @@ import { boardParam } from '../lib/board';
 import { downloadCsv } from '../lib/csv';
 import { EXPORT_LIMIT, exportFileName, exportList } from '../lib/csvExport';
 import { NO_FILTER, filterKey, filterParam, type FilterModel } from '../lib/filters';
+import { locale, t } from '../lib/i18n';
 import type { ListFields } from '../lib/relatedFields';
 import { nextShown, shownFilter, shownToFilter, withoutChip, type Chip, type ShownFilter } from '../lib/shownFilter';
 import { columnsFromParam, columnsParam } from '../lib/views';
@@ -128,7 +129,10 @@ export function useCsvExport(object: string) {
       setExported({
         notice:
           result.total > result.exported
-            ? `The list has ${result.total.toLocaleString()} records; the file has the first ${EXPORT_LIMIT.toLocaleString()}.`
+            ? t('{total, plural, one {The list has # records; the file has the first {limit}.} other {The list has # records; the file has the first {limit}.}}', {
+                total: result.total,
+                limit: EXPORT_LIMIT.toLocaleString(locale()),
+              })
             : null,
         error: null,
       });

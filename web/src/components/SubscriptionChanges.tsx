@@ -4,6 +4,7 @@ import { api } from '../api';
 import { useAsync } from '../hooks';
 import { QUOTE_OBJECT, money } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
+import { t } from '../lib/i18n';
 
 /** Какой подписка была после каждой принятой квоты. */
 export function SubscriptionChanges({ id, currency }: { id: string; currency: unknown }) {
@@ -12,16 +13,16 @@ export function SubscriptionChanges({ id, currency }: { id: string; currency: un
   if (!changes) return null;
   return (
     <section className="card subscription-changes">
-      <h2>Changes</h2>
+      <h2>{t('Changes')}</h2>
       <table className="plain">
         <thead>
           <tr>
-            <th>From</th>
-            <th>Quote</th>
-            <th className="number">Quantity</th>
-            <th className="number">Net price</th>
-            <th className="number">Per period</th>
-            <th className="number">Charged by the quote</th>
+            <th>{t('From')}</th>
+            <th>{t('Quote')}</th>
+            <th className="number">{t('Quantity')}</th>
+            <th className="number">{t('Net price')}</th>
+            <th className="number">{t('Per period')}</th>
+            <th className="number">{t('Charged by the quote')}</th>
           </tr>
         </thead>
         <tbody>

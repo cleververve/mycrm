@@ -9,6 +9,7 @@
 //! правами на поля), а пользователю доступны и сама запись, и те, на которые она
 //! ссылается. Скрытых от пользователя полей в ответах нет.
 
+use std::collections::HashMap;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -20,6 +21,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use crate::access::{Access, Action, ROLE_OBJECT, Saving, USER_OBJECT};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::filter::{Filter, Moment};
 use crate::batch::{self, Done, Entry, Options};
 use crate::meta::{ObjectMeta, load_object, quote_ident};
@@ -521,7 +523,13 @@ impl<'a> Selection<'a> {
     fn search(mut self, text: &str) -> Self {
         if !text.is_empty() {
             self.binds.push(text.to_string());
-            self.narrowing.push_str(&format!(" AND position(lower(${}) in lower(t.name)) > 0", self.binds.len()));
+            let within = |name: &str| format!("position(lower(${}) in lower({name})) > 0", self.binds.len());
+            // Продукт находят и по его названию на языке пользователя.
+            let found = match language::renames(&self.obj.name) {
+                true => format!("({} OR {})", within("t.name"), within(language::name_column(&self.obj.name))),
+                false => within("t.name"),
+            };
+            self.narrowing.push_str(&format!(" AND {found}"));
         }
         self
     }
@@ -852,10 +860,30 @@ pub async fn list(
     if params.access == Some(true) {
         selection = selection.with_access(&obj);
     }
-    let records = selection.fetch(&mut tx, limit, offset).await?;
+    let mut records = json!(selection.fetch(&mut tx, limit, offset).await?);
+    if language::renames(&obj.name) {
+        show_names(&mut tx, &obj, &mut records).await?;
+    }
     tx.commit().await?;
 
     Ok(Json(json!({ "records": records, "total": total, "limit": limit, "offset": offset })))
+}
+
+/// `_shown_name` — название на языке пользователя, где оно не то, что в самой записи: в ней название правят, а в подсказках
+/// поиска читают.
+async fn show_names(conn: &mut PgConnection, obj: &ObjectMeta, records: &mut Value) -> Result<(), ApiError> {
+    let ids: Vec<&str> = records.as_array().into_iter().flatten().filter_map(|r| r["id"].as_str()).collect();
+    let sql = format!("SELECT t.id::text, {} FROM {} t WHERE t.id = ANY ($1)", language::name_column(&obj.name), obj.table());
+    let names: HashMap<String, String> =
+        sqlx::query_as::<_, (String, String)>(AssertSqlSafe(sql)).bind(ids).fetch_all(conn).await?.into_iter().collect();
+    for record in records.as_array_mut().into_iter().flatten() {
+        // Закрытого названия нет и в переводе.
+        let Some(name) = record["name"].as_str() else { continue };
+        if let Some(shown) = record["id"].as_str().and_then(|id| names.get(id)).filter(|shown| *shown != name) {
+            record["_shown_name"] = json!(shown);
+        }
+    }
+    Ok(())
 }
 
 /// `GET /api/records/{object}/columns?by=status` — сколько записей в каждой колонке доски; отбор — параметры списка
@@ -981,7 +1009,8 @@ pub async fn names(
     let mut names = serde_json::Map::new();
     for object in access.readable_objects_of(&body.ids) {
         let found: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT t.id::text, t.name FROM crm.{} t WHERE t.id = ANY($1) AND NOT t.is_deleted AND {}",
+            "SELECT t.id::text, {} FROM crm.{} t WHERE t.id = ANY($1) AND NOT t.is_deleted AND {}",
+            language::name_column(object),
             quote_ident(object),
             access.row_condition(object, Action::Read)
         )))

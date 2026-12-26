@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 're
 
 import { api, ApiError, type ListFilter, type RecordData } from '../api';
 import { useDebounced } from '../hooks';
+import { t } from '../lib/i18n';
 import { emptyText, fetchLimit, suggestions, UNCHOSEN } from '../lib/lookup';
 
 interface Props {
@@ -112,7 +113,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
       (error: unknown) => {
         if (controller.signal.aborted) return;
         // Нет прав на объект — об этом стоит сказать прямо, а не «поиск не удался».
-        setFailed(error instanceof ApiError && error.status === 403 ? 'You do not have access to these records' : 'Search failed');
+        setFailed(error instanceof ApiError && error.status === 403 ? t('You do not have access to these records') : t('Search failed'));
       },
     );
     return () => controller.abort();
@@ -158,7 +159,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
         <span>{displayName ?? value}</span>
         <button
           type="button"
-          aria-label="Clear"
+          aria-label={t('Clear')}
           onClick={() => {
             onChange('', '');
             type('');
@@ -200,7 +201,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
         aria-autocomplete="list"
         aria-invalid={invalid || unchosen}
         autoComplete="off"
-        placeholder="Search…"
+        placeholder={t('Search…')}
         value={query}
         onChange={(e) => {
           type(e.target.value);
@@ -241,7 +242,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
       {open && (
         <ul ref={listRef} className="lookup-list" id={`${id}-list`} role="listbox">
           {failed && <li className="lookup-empty">{failed}</li>}
-          {!failed && !fresh && <li className="lookup-empty">Searching…</li>}
+          {!failed && !fresh && <li className="lookup-empty">{t('Searching…')}</li>}
           {!failed && fresh && shown.length === 0 && <li className="lookup-empty">{emptyText(results, limit)}</li>}
           {!failed &&
             shown.map((record, index) => (

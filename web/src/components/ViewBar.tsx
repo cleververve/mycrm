@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 
 import { api, type ListView, type ListViewInput, type ObjectDescribe } from '../api';
 import { useObjects } from '../App';
+import { t } from '../lib/i18n';
 import type { ListFields } from '../lib/relatedFields';
 import { ALL_VIEW, isModified, viewInput, type ListState } from '../lib/views';
 import { ErrorBanner } from './ErrorBanner';
@@ -57,17 +58,16 @@ export function ViewBar({ describe, fields, views, view, state, onSelect, onRese
   return (
     <>
       <div className="view-bar">
-        <select aria-label="List view" value={view.id} onChange={(e) => onSelect(e.target.value)}>
-          <optgroup label="Shared">
+        <select aria-label={t('List view')} value={view.id} onChange={(e) => onSelect(e.target.value)}>
+          <optgroup label={t('Shared')}>
             {[ALL_VIEW, ...shared].map((v) => (
               <option key={v.id} value={v.id}>
-                {v.label}
-                {v.default && ' (default)'}
+                {v.default ? t('{name} (default)', { name: v.label }) : v.label}
               </option>
             ))}
           </optgroup>
           {own.length > 0 && (
-            <optgroup label="Only mine">
+            <optgroup label={t('Only mine')}>
               {own.map((v) => (
                 <option key={v.id} value={v.id}>
                   {v.label}
@@ -78,23 +78,23 @@ export function ViewBar({ describe, fields, views, view, state, onSelect, onRese
         </select>
         {modified && (
           <>
-            <span className="hint">Modified</span>
+            <span className="hint">{t('Modified')}</span>
             {view.editable && (
               <button type="button" disabled={busy} onClick={save}>
-                Save
+                {t('Save')}
               </button>
             )}
             <button type="button" disabled={busy} onClick={onReset}>
-              Reset
+              {t('Reset')}
             </button>
           </>
         )}
         <button type="button" disabled={busy} onClick={() => open('create')}>
-          Save as…
+          {t('Save as…')}
         </button>
         {view.editable && (
           <button type="button" disabled={busy} onClick={() => open('edit')}>
-            Edit view…
+            {t('Edit view…')}
           </button>
         )}
       </div>
@@ -154,10 +154,10 @@ function ViewForm({ view, busy, error, onSubmit, onDelete, onCancel }: FormProps
   };
 
   return (
-    <form className="card view-form" onSubmit={submit} aria-label={view ? 'Edit list view' : 'New list view'}>
+    <form className="card view-form" onSubmit={submit} aria-label={view ? t('Edit list view') : t('New list view')}>
       <ErrorBanner error={error} />
       <div className="field">
-        <label htmlFor="view-label">View name</label>
+        <label htmlFor="view-label">{t('View name')}</label>
         <input
           id="view-label"
           type="text"
@@ -172,37 +172,37 @@ function ViewForm({ view, busy, error, onSubmit, onDelete, onCancel }: FormProps
         <div className="multi">
           <label>
             <input type="checkbox" checked={shared} onChange={(e) => setShared(e.target.checked)} />
-            Visible to everyone
+            {t('Visible to everyone')}
           </label>
           {shared && (
             <label>
               <input type="checkbox" checked={isDefault} onChange={(e) => setIsDefault(e.target.checked)} />
-              Open this view by default
+              {t('Open this view by default')}
             </label>
           )}
         </div>
       )}
       <div className="form-actions">
         <button type="submit" className="primary" disabled={busy || label.trim() === ''}>
-          Save
+          {t('Save')}
         </button>
         <button type="button" disabled={busy} onClick={onCancel}>
-          Cancel
+          {t('Cancel')}
         </button>
         {view &&
           (confirming ? (
             <>
-              <span className="hint">{view.shared ? 'Delete this view for everyone?' : 'Delete this view?'}</span>
+              <span className="hint">{view.shared ? t('Delete this view for everyone?') : t('Delete this view?')}</span>
               <button type="button" className="danger" disabled={busy} onClick={onDelete}>
-                Delete
+                {t('Delete')}
               </button>
               <button type="button" disabled={busy} onClick={() => setConfirming(false)}>
-                Keep
+                {t('Keep')}
               </button>
             </>
           ) : (
             <button type="button" disabled={busy} onClick={() => setConfirming(true)}>
-              Delete view…
+              {t('Delete view…')}
             </button>
           ))}
       </div>

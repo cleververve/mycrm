@@ -162,7 +162,9 @@ fn file(path: &str) -> FileId {
 fn fonts() -> Vec<Font> {
     let own = std::env::var_os(FONTS).and_then(|folder| std::fs::read_dir(folder).ok());
     let own = own.into_iter().flatten().flatten().filter_map(|entry| std::fs::read(entry.path()).ok()).map(Bytes::new);
-    typst_assets::fonts().map(Bytes::new).chain(own).flat_map(Font::iter).collect()
+    // У встроенных шрифтов нет арабских букв.
+    let arabic: [&[u8]; 2] = [include_bytes!("print/fonts/NotoNaskhArabic-Regular.ttf"), include_bytes!("print/fonts/NotoNaskhArabic-Bold.ttf")];
+    typst_assets::fonts().chain(arabic).map(Bytes::new).chain(own).flat_map(Font::iter).collect()
 }
 
 /// Всё, что видит шаблон.

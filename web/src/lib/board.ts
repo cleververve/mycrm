@@ -2,6 +2,7 @@
 
 import type { Board, FieldMeta, ObjectDescribe, RecordData } from '../api';
 import { allowedPicklistValues, describeFor, detailFields, isReference, systemInfoFields, type FormValues } from './fields';
+import { t } from './i18n';
 
 /** Сколько полей помещается на карточку, кроме названия записи; больше не примет сервер. */
 export const MAX_CARD_FIELDS = 10;
@@ -110,10 +111,10 @@ export function picklistPlaces(field: FieldMeta, filled: (value: string | null) 
 
 /** Дорожки людей: сначала смотрящий — даже если записей у него нет, чтобы было куда взять, — затем по имени. */
 export function peoplePlaces(values: readonly (string | null)[], me: { id: string; name: string } | null, nameOf: (id: string) => string | null): Place[] {
-  const others = [...new Set(values)].flatMap((id) => (id === null || id === me?.id ? [] : [{ value: id, label: nameOf(id) ?? 'Unknown user', inactive: false }]));
+  const others = [...new Set(values)].flatMap((id) => (id === null || id === me?.id ? [] : [{ value: id, label: nameOf(id) ?? t('Unknown user'), inactive: false }]));
   others.sort((a, b) => a.label.localeCompare(b.label));
   return [
-    ...(me ? [{ value: me.id, label: `${me.name} (me)`, inactive: false }] : []),
+    ...(me ? [{ value: me.id, label: t('{name} (me)', { name: me.name }), inactive: false }] : []),
     ...others,
     ...(values.includes(null) ? [{ value: null, label: '', inactive: false }] : []),
   ];
@@ -164,6 +165,11 @@ export function moveChanges(describe: ObjectDescribe, record: RecordData, moved:
  */
 export function hiddenText(older: number, days: number | null, dateLabel: string | null = null): string | null {
   if (older === 0 || days === null) return null;
-  const which = dateLabel === null ? 'completed' : `closed with ${dateLabel}`;
-  return `${older === 1 ? '1 record' : `${older.toLocaleString()} records`} ${which} more than ${days} days ago ${older === 1 ? 'is' : 'are'} hidden.`;
+  return dateLabel === null
+    ? t('{count, plural, one {# record completed more than {days} days ago is hidden.} other {# records completed more than {days} days ago are hidden.}}', { count: older, days })
+    : t('{count, plural, one {# record closed with {field} more than {days} days ago is hidden.} other {# records closed with {field} more than {days} days ago are hidden.}}', {
+        count: older,
+        field: dateLabel,
+        days,
+      });
 }

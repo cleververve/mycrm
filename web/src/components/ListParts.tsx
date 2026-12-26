@@ -4,6 +4,7 @@ import { Link, useLocation } from 'react-router-dom';
 import type { FieldMeta, ListFilter, ListView, NameMap, ObjectDescribe } from '../api';
 import { EXPORT_LIMIT } from '../lib/csvExport';
 import { describeCondition } from '../lib/filters';
+import { t } from '../lib/i18n';
 import type { Chip } from '../lib/shownFilter';
 
 interface HeaderProps {
@@ -31,35 +32,37 @@ export function ListHeader({ describe, search, onSearch, exporting, onExport, bo
       <input
         type="search"
         className="search"
-        placeholder="Search by name…"
-        aria-label="Search by name"
+        placeholder={t('Search by name…')}
+        aria-label={t('Search by name')}
         value={search}
         onChange={(e) => onSearch(e.target.value)}
       />
       {onBoard && (
-        <div className="list-kind" role="group" aria-label="Show as">
+        <div className="list-kind" role="group" aria-label={t('Show as')}>
           <button type="button" aria-pressed={!board} onClick={board ? onBoard : undefined}>
-            Table
+            {t('Table')}
           </button>
           <button type="button" aria-pressed={board} onClick={board ? undefined : onBoard}>
-            Board
+            {t('Board')}
           </button>
         </div>
       )}
       {children}
       <button type="button" disabled={exporting !== null} onClick={onExport}>
-        {exporting
-          ? `Exporting${exporting.total > 0 ? ` ${Math.round((exporting.done / Math.min(exporting.total, EXPORT_LIMIT)) * 100)}%` : ''}…`
-          : 'Export'}
+        {!exporting
+          ? t('Export')
+          : exporting.total > 0
+            ? t('Exporting {percent}%…', { percent: Math.round((exporting.done / Math.min(exporting.total, EXPORT_LIMIT)) * 100) })
+            : t('Exporting…')}
       </button>
       {(describe.permissions.create || describe.permissions.edit) && (
         <Link className="button" to={`/o/${object}/import`}>
-          Import
+          {t('Import')}
         </Link>
       )}
       {describe.permissions.create && (
         <Link className="button primary" to={`/o/${object}/new`}>
-          New
+          {t('New')}
         </Link>
       )}
       {settings}
@@ -79,14 +82,14 @@ export function ListNotices({ missing, view }: { missing: boolean; view: ListVie
           {arrival.binned && (
             <>
               {' '}
-              <Link to="/recycle-bin">Open the recycle bin</Link>
+              <Link to="/recycle-bin">{t('Open the recycle bin')}</Link>
             </>
           )}
         </p>
       )}
       {missing && (
         <p className="notice" role="status">
-          This list view was deleted or belongs to another user. Showing “{view.label}” instead.
+          {t('This list view was deleted or belongs to another user. Showing “{name}” instead.', { name: view.label })}
         </p>
       )}
     </>
@@ -105,15 +108,15 @@ interface ChipsProps {
 export function FilterChips({ chips, logic, fields, names, onRemove }: ChipsProps) {
   if (chips.length === 0) return null;
   return (
-    <ul className="filter-chips" aria-label="Active filters">
+    <ul className="filter-chips" aria-label={t('Active filters')}>
       {chips.map((chip, index) => {
         const text = describeCondition(chip.condition, fields, names);
         return (
           <li key={chip.key}>
-            {index > 0 && <span className="filter-logic">{logic ?? 'and'}</span>}
+            {index > 0 && <span className="filter-logic">{logic === 'or' ? t('or') : t('and')}</span>}
             <span className="filter-chip">
               {text}
-              <button type="button" aria-label={`Remove filter: ${text}`} onClick={() => onRemove(chip)}>
+              <button type="button" aria-label={t('Remove filter: {filter}', { filter: text })} onClick={() => onRemove(chip)}>
                 ×
               </button>
             </span>

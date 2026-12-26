@@ -13,6 +13,7 @@ import {
   withMoreHistory,
   type ShownHistory,
 } from '../lib/history';
+import { t } from '../lib/i18n';
 import { ErrorBanner } from './ErrorBanner';
 import { FieldValue } from './FieldValue';
 
@@ -90,16 +91,16 @@ export function HistoryList({ block, describe, record }: Props) {
         </h2>
       </div>
       {shown.rows.length === 0 ? (
-        <p className="hint">No history yet.</p>
+        <p className="hint">{t('No history yet.')}</p>
       ) : (
         <table className="plain">
           <thead>
             <tr>
-              <th>Date</th>
-              <th>Field</th>
-              <th>User</th>
-              <th>Original value</th>
-              <th>New value</th>
+              <th>{t('Date')}</th>
+              <th>{t('Field')}</th>
+              <th>{t('User')}</th>
+              <th>{t('Original value')}</th>
+              <th>{t('New value')}</th>
             </tr>
           </thead>
           <tbody>
@@ -121,9 +122,9 @@ export function HistoryList({ block, describe, record }: Props) {
       <ErrorBanner error={more.error} />
       {hasMoreHistory(shown) && (
         <p className="hint">
-          Showing {shown.rows.length} of {shown.total}.{' '}
+          {t('Showing {shown} of {total}.', { shown: shown.rows.length, total: shown.total })}{' '}
           <button type="button" className="link" disabled={more.busy || loaded.loading} onClick={() => void showMore()}>
-            {more.busy ? 'Loading…' : 'Show more'}
+            {more.busy ? t('Loading…') : t('Show more')}
           </button>
         </p>
       )}

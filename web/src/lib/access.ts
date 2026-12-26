@@ -9,6 +9,7 @@ import type {
   Sharing,
 } from '../api';
 import type { FormValues } from './fields';
+import { t } from './i18n';
 
 /** Объект пользователей. */
 export const USER_OBJECT = 'app_user';
@@ -30,12 +31,12 @@ export function menuObjects(objects: ObjectInfo[], me: CurrentUser | null): Obje
 }
 
 export const PERMISSIONS: { key: keyof Permissions; label: string }[] = [
-  { key: 'read', label: 'Read' },
-  { key: 'create', label: 'Create' },
-  { key: 'edit', label: 'Edit' },
-  { key: 'delete', label: 'Delete' },
-  { key: 'view_all', label: 'View all' },
-  { key: 'modify_all', label: 'Modify all' },
+  { key: 'read', label: t('Read') },
+  { key: 'create', label: t('Create') },
+  { key: 'edit', label: t('Edit') },
+  { key: 'delete', label: t('Delete') },
+  { key: 'view_all', label: t('View all') },
+  { key: 'modify_all', label: t('Modify all') },
 ];
 
 /** Без чего право не имеет смысла; сервер такой набор не примет. */
@@ -93,9 +94,9 @@ export function withFieldAccess(fields: RoleField[], name: string, column: Field
  */
 export function fieldEditHint(row: Pick<Permissions, 'create' | 'edit'>, label: string): string | null {
   if (row.create && row.edit) return null;
-  if (row.create) return `Edit applies to new records only: this role does not edit existing ${label} records.`;
-  if (row.edit) return `Edit applies to existing records only: this role does not create ${label} records.`;
-  return `Edit has no effect: this role neither creates nor edits ${label} records. The setting is kept.`;
+  if (row.create) return t('Edit applies to new records only: this role does not edit existing {object} records.', { object: label });
+  if (row.edit) return t('Edit applies to existing records only: this role does not create {object} records.', { object: label });
+  return t('Edit has no effect: this role neither creates nor edits {object} records. The setting is kept.', { object: label });
 }
 
 /** Поля, к которым относится флажок «все» колонки: Edit — только те, что можно менять. */
@@ -209,19 +210,19 @@ export function rebaseRights<T extends Rights>(fresh: T, loaded: Rights, draft: 
 }
 
 export const SHARING_OPTIONS: { value: Sharing; label: string; hint: string }[] = [
-  { value: 'private', label: 'Private', hint: 'Only the owner and their managers see a record.' },
+  { value: 'private', label: t('Private'), hint: t('Only the owner and their managers see a record.') },
   {
     value: 'related',
-    label: 'Same as related records',
-    hint: 'Whoever sees a record it is linked to sees it too; only the owner and their managers change it.',
+    label: t('Same as related records'),
+    hint: t('Whoever sees a record it is linked to sees it too; only the owner and their managers change it.'),
   },
-  { value: 'read', label: 'Read only', hint: 'Everyone sees all records; only the owner and their managers change them.' },
-  { value: 'read_write', label: 'Read and edit', hint: 'Everyone sees and changes all records.' },
+  { value: 'read', label: t('Read only'), hint: t('Everyone sees all records; only the owner and their managers change them.') },
+  { value: 'read_write', label: t('Read and edit'), hint: t('Everyone sees and changes all records.') },
 ];
 
 export function sharingLabel(object: Pick<ObjectInfo, 'name' | 'sharing'>): string {
-  if (isAdminObject(object.name)) return 'Read only';
-  if (object.sharing === 'master') return 'Same as the master record';
+  if (isAdminObject(object.name)) return t('Read only');
+  if (object.sharing === 'master') return t('Same as the master record');
   return SHARING_OPTIONS.find((o) => o.value === object.sharing)?.label ?? object.sharing;
 }
 

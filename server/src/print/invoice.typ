@@ -1,21 +1,21 @@
 #import "/crm.typ": *
 
-// The words of the document: change them to translate it.
-#let label-invoice = "Invoice"
-#let label-credit = "Credit note"
-#let label-draft = "Draft"
-#let label-to = "Bill to"
-#let label-date = "Date"
-#let label-due = "Due date"
-#let label-reference = "Your reference"
-#let label-for = "Credit for"
-#let label-columns = ("Description", "Quantity", "Price", "Amount")
-#let label-total = "Total"
-#let label-paid = "Paid"
-#let label-balance = "Balance due"
-#let label-used = "Refunded or applied"
-#let label-left = "Left"
-#let label-terms = "Terms"
+// The words of the document. say() gives them in the language of the customer: change the English text to say something else.
+#let label-invoice = say("Invoice")
+#let label-credit = say("Credit note")
+#let label-draft = say("Draft")
+#let label-to = say("Bill to")
+#let label-date = say("Date")
+#let label-due = say("Due date")
+#let label-reference = say("Your reference")
+#let label-for = say("Credit for")
+#let label-columns = ("Description", "Quantity", "Price", "Amount").map(say)
+#let label-total = say("Total")
+#let label-paid = say("Paid")
+#let label-balance = say("Balance due")
+#let label-used = say("Refunded or applied")
+#let label-left = say("Left")
+#let label-terms = say("Terms")
 
 #let accent = rgb("#1f4e79")
 #let quiet = luma(110)
@@ -34,7 +34,7 @@
     #get("name") #h(1fr) #counter(page).display("1 / 1", both: true)
   ],
 )
-#set text(10pt)
+#set text(10pt, lang: language.code.split("-").first(), dir: direction)
 
 // Until the invoice is issued, the address is the one the account has now.
 #let bill-to = if not is-blank(get("bill_to")) { get("bill_to") } else if get("account") != none {
@@ -51,7 +51,7 @@
     #logo(height: 1.6cm)
     #text-lines(data.template.seller)
   ],
-  align(right)[
+  align(end)[
     #text(20pt, fill: accent, weight: "bold", title) \
     #text(12pt, str(invoice.at("name", default: "")))
     #if is-draft [ \ #text(fill: rgb("#b00020"), weight: "bold", label-draft) ]
@@ -95,7 +95,7 @@
 
 #table(
   columns: (1fr, auto, auto, auto),
-  align: (left, right, right, right),
+  align: (start, end, end, end),
   stroke: (x, y) => (bottom: if y == 0 { 1pt + accent } else { 0.4pt + luma(210) }),
   inset: (x: 5pt, y: 6pt),
   table.header(..label-columns.map(name => text(fill: accent, strong(name)))),
@@ -104,7 +104,7 @@
 
 #let paid = get("paid")
 #if not is-blank(get("total")) {
-  align(right, block(breakable: false, inset: 5pt, {
+  align(end, block(breakable: false, inset: 5pt, {
     text(13pt, strong[#label-total: #money(get("total")) #currency])
     if not is-draft and not is-blank(paid) and decimal(paid) != decimal(0) {
       linebreak()

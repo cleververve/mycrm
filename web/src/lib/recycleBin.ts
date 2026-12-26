@@ -3,6 +3,7 @@
 import { ApiError, type BinDeleter, type BinQuery, type BinRecord, type ObjectInfo } from '../api';
 import { rowText } from './filterRow';
 import { DATE_OPERATORS, type FilterItem, type FilterOperator } from './filters';
+import { t } from './i18n';
 
 export type BinAction = 'restore' | 'purge';
 
@@ -65,25 +66,49 @@ export async function runOnAll(
   return result;
 }
 
-function subject(records: BinRecord[]): string {
-  const [only] = records;
-  return only && records.length === 1 ? `“${only.name}”` : `${records.length} records`;
-}
+/** Одна запись называется по имени, несколько — числом. */
+const single = (records: BinRecord[]) => (records.length === 1 ? records[0] : undefined);
 
 export function doneText(action: BinAction, done: BinRecord[]): string {
-  const verb = done.length === 1 ? 'was' : 'were';
-  return `${subject(done)} ${verb} ${action === 'restore' ? 'restored' : 'deleted permanently'}.`;
+  const only = single(done);
+  const count = done.length;
+  if (action === 'restore') {
+    return only
+      ? t('“{name}” was restored.', { name: only.name })
+      : t('{count, plural, one {# record was restored.} other {# records were restored.}}', { count });
+  }
+  return only
+    ? t('“{name}” was deleted permanently.', { name: only.name })
+    : t('{count, plural, one {# record was deleted permanently.} other {# records were deleted permanently.}}', { count });
 }
 
 /** Записи, которых при окончательном удалении в корзине пользователя уже не нашлось. */
 export function goneText(gone: BinRecord[]): string {
-  return `${subject(gone)} ${gone.length === 1 ? 'was' : 'were'} no longer in the recycle bin.`;
+  const only = single(gone);
+  return only
+    ? t('“{name}” was no longer in the recycle bin.', { name: only.name })
+    : t('{count, plural, one {# record was no longer in the recycle bin.} other {# records were no longer in the recycle bin.}}', { count: gone.length });
 }
 
 export function purgeQuestion(records: BinRecord[]): string {
   const details = records.reduce((sum, r) => sum + r.details, 0);
-  const together = details === 0 ? '' : ` together with ${details} detail record${details === 1 ? '' : 's'}`;
-  return `Delete ${subject(records)} permanently${together}? This cannot be undone.`;
+  const only = single(records);
+  const count = records.length;
+  if (details === 0) {
+    return only
+      ? t('Delete “{name}” permanently? This cannot be undone.', { name: only.name })
+      : t('{count, plural, one {Delete # record permanently? This cannot be undone.} other {Delete # records permanently? This cannot be undone.}}', { count });
+  }
+  if (only) {
+    return t(
+      '{details, plural, one {Delete “{name}” permanently together with # detail record? This cannot be undone.} other {Delete “{name}” permanently together with # detail records? This cannot be undone.}}',
+      { name: only.name, details },
+    );
+  }
+  return t(
+    '{details, plural, one {Delete {records} permanently together with # detail record? This cannot be undone.} other {Delete {records} permanently together with # detail records? This cannot be undone.}}',
+    { records: t('{count, plural, one {# record} other {# records}}', { count }), details },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -107,7 +132,7 @@ export function shiftDay(day: string, days: number): string {
   return date.toISOString().slice(0, 10);
 }
 
-const list = (value: unknown): string =>
+const joined = (value: unknown): string =>
   Array.isArray(value) ? value.map(String).filter((v) => v !== '').join(',') : '';
 
 /**
@@ -126,7 +151,7 @@ export function binFilter(items: readonly FilterItem[]): BinFilter {
       }
       case 'object':
       case 'deleted_by': {
-        const values = item.operator === 'in' ? list(item.value) : '';
+        const values = item.operator === 'in' ? joined(item.value) : '';
         if (values !== '') filter[item.field] = values;
         break;
       }
@@ -216,7 +241,7 @@ export function deletedByOptions(
   chosen: readonly string[],
   seen: ReadonlyMap<string, string>,
 ): BinOption[] {
-  const options: BinOption[] = me === null ? [] : [{ value: me, label: 'Me' }];
+  const options: BinOption[] = me === null ? [] : [{ value: me, label: t('Me') }];
   for (const user of users) {
     if (user.id !== me) options.push({ value: user.id, label: user.name });
   }

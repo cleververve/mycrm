@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
 import { api, ApiError, type LineUsage, type UsagePeriod } from '../api';
 import { useAsync } from '../hooks';
+import { rich, t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 import { equal, money, type UsageDraft, type UsageField } from '../lib/quoteLines';
 import { SUBSCRIPTION_OBJECT } from '../lib/subscriptions';
@@ -53,10 +54,10 @@ export function UsageTermsEditor({ id, name, usage, model, draft, saved, shown, 
                   aria-describedby={invalid === field ? describedBy : undefined}
                   disabled={disabled(field)}
                   value={now}
-                  placeholder={tiers ? 'by tiers' : offered}
+                  placeholder={tiers ? t('by tiers') : offered}
                   onChange={(e) => onChange({ ...draft, [field]: e.target.value })}
                 />
-                {changed ? <div className="hint">usually {offered}</div> : tiers && <div className="hint">{offered}</div>}
+                {changed ? <div className="hint">{t('usually {value}', { value: offered })}</div> : tiers && <div className="hint">{offered}</div>}
               </div>
             );
           })}
@@ -84,7 +85,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
   const { data, error, loading, reload } = useAsync((signal) => api.subscriptionUsage(id, signal).catch(unlessClosed), [id, version], { keep: true });
   const rights = useAsync((signal) => (data ? api.describe(USAGE_RECORD_OBJECT, signal) : Promise.resolve(null)), [data !== null]);
   const [adding, setAdding] = useState(EMPTY);
-  useUnsaved('the usage', adding.quantity !== '');
+  useUnsaved(t('the usage'), adding.quantity !== '');
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<Error | null>(null);
   /** Ответа на прошлую запись не было: она могла и пройти. */
@@ -105,7 +106,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
       await api.createRecord(USAGE_RECORD_OBJECT, { account_id: account, subscription_id: id, used_on: adding.used_on || null, quantity: Number(adding.quantity) });
       setAdding(EMPTY);
       setUncertain(false);
-      setSaid('The usage is recorded.');
+      setSaid(t('The usage is recorded.'));
       reload();
     } catch (e) {
       const reason = e instanceof Error ? e : new Error(String(e));
@@ -114,32 +115,34 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
       // Таблица сейчас перечитается: с чем сравнивать, должно остаться на экране.
       const day = adding.used_on || localDay(new Date());
       const before = periods.find((p) => p.period_start <= day && day <= p.period_end);
-      const look = before?.used == null ? 'Check the table' : `Check the table: the period from ${before.period_start} had ${amountOf(before.used)} used`;
-      setFailed(lost ? uncertainError('the usage', look) : reason);
+      const look = before?.used == null
+        ? t('Check the table')
+        : t('Check the table: the period from {date} had {amount} used', { date: before.period_start, amount: amountOf(before.used) });
+      setFailed(lost ? uncertainError(t('the usage'), look) : reason);
       if (lost) reload();
     } finally {
       setSaving(false);
     }
   };
   return (
-    <section className="card usage" aria-label="Usage">
-      <h2>Usage: {name}</h2>
+    <section className="card usage" aria-label={t('Usage')}>
+      <h2>{t('Usage: {name}', { name })}</h2>
       {stale}
       {periods.length === 0 ? (
-        <p className="hint">The first period has not started yet.</p>
+        <p className="hint">{t('The first period has not started yet.')}</p>
       ) : (
         <div className="table-scroll">
           <table className="plain">
             <thead>
               <tr>
-                <th>From</th>
-                <th>To</th>
-                <th className="number">Used</th>
-                {volumes && <th className="number">Included</th>}
-                {carries && <th className="number">Kept from before</th>}
-                {packs && <th className="number">From prepaid</th>}
-                {volumes && <th className="number">Above</th>}
-                {costs && <th className="number">Charge</th>}
+                <th>{t('From')}</th>
+                <th>{t('To')}</th>
+                <th className="number">{t('Used')}</th>
+                {volumes && <th className="number">{t('Included')}</th>}
+                {carries && <th className="number">{t('Kept from before')}</th>}
+                {packs && <th className="number">{t('From prepaid')}</th>}
+                {volumes && <th className="number">{t('Above')}</th>}
+                {costs && <th className="number">{t('Charge')}</th>}
               </tr>
             </thead>
             <tbody>
@@ -148,7 +151,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
                   <td>{p.period_start}</td>
                   <td>
                     {p.period_end}
-                    {!p.is_closed && <span className="hint"> so far</span>}
+                    {!p.is_closed && <span className="hint"> {t('so far')}</span>}
                   </td>
                   <td className="number">{amountOf(p.used)}</td>
                   {volumes && <td className="number">{amountOf(p.included)}</td>}
@@ -158,7 +161,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
                   {costs && (
                     <td className="number">
                       {p.amount !== null && money(p.amount, currency)}
-                      {p.by_minimum && <span className="hint"> minimum</span>}
+                      {p.by_minimum && <span className="hint"> {t('minimum')}</span>}
                     </td>
                   )}
                 </tr>
@@ -167,28 +170,28 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
           </table>
         </div>
       )}
-      <p className="hint">A finished period goes to the next invoice.</p>
+      <p className="hint">{t('A finished period goes to the next invoice.')}</p>
       <ErrorBanner error={failed} />
       <div role="status">{said}</div>
       {rights.data?.permissions.create && periods.length > 0 && (
         <form
           className="inline-form"
-          aria-label="Record usage"
+          aria-label={t('Record usage')}
           onSubmit={(e) => {
             e.preventDefault();
             void add();
           }}
         >
           <label>
-            Date
+            {t('Date')}
             <input type="date" value={adding.used_on} onChange={(e) => setAdding({ ...adding, used_on: e.target.value })} />
           </label>
           <label>
-            {unit ? `Quantity, ${unit}` : 'Quantity'}
+            {unit ? t('Quantity, {unit}', { unit }) : t('Quantity')}
             <input type="number" required step="any" value={adding.quantity} onChange={(e) => setAdding({ ...adding, quantity: e.target.value })} />
           </label>
           <button type="submit" disabled={saving}>
-            {uncertain ? 'Record usage again' : 'Record usage'}
+            {uncertain ? t('Record usage again') : t('Record usage')}
           </button>
           {adding.quantity !== '' && (
             <button type="button" disabled={saving} onClick={() => {
@@ -197,10 +200,10 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
                 setFailed(null);
               }}
             >
-              Cancel
+              {t('Cancel')}
             </button>
           )}
-          <p className="hint">No date means today.</p>
+          <p className="hint">{t('No date means today.')}</p>
         </form>
       )}
     </section>
@@ -213,27 +216,36 @@ export function AccountUsage({ id, version }: { id: string; version: unknown }) 
   if (error) return <ErrorBanner error={error} />;
   if (!data || data.subscriptions.length + data.packs.length === 0) return null;
   return (
-    <section className="card usage" aria-label="Usage">
-      <h2>Usage</h2>
+    <section className="card usage" aria-label={t('Usage')}>
+      <h2>{t('Usage')}</h2>
       <ul>
         {data.subscriptions.map((s) => {
           const limit = free(s);
+          const spent = {
+            name: s.subscription,
+            link: (inside: ReactNode) => <Link to={`/o/${SUBSCRIPTION_OBJECT}/${s.subscription_id}`}>{inside}</Link>,
+            used: amountOf(s.used),
+            unit: String(s.unit ?? s.name),
+            date: String(s.period_end),
+          };
           return (
             <li key={s.subscription_id}>
-              <Link to={`/o/${SUBSCRIPTION_OBJECT}/${s.subscription_id}`}>{s.subscription}</Link>: {amountOf(s.used)}
-              {limit > 0 && ` of ${amountOf(limit)}`} {s.unit ?? s.name} by {s.period_end}
-              {s.amount !== null && Number(s.amount) > 0 && (
-                <>
-                  , <strong>{money(s.amount, s.currency)}</strong> to pay so far{s.by_minimum && ' (minimum)'}
-                </>
-              )}
+              {limit > 0
+                ? rich('<link>{name}</link>: {used} of {limit} {unit} by {date}', { ...spent, limit: amountOf(limit) })
+                : rich('<link>{name}</link>: {used} {unit} by {date}', spent)}
+              {s.amount !== null && Number(s.amount) > 0 &&
+                rich(s.by_minimum ? ', <b>{amount}</b> to pay so far (minimum)' : ', <b>{amount}</b> to pay so far', {
+                  amount: money(s.amount, s.currency),
+                  b: (inside) => <strong>{inside}</strong>,
+                })}
             </li>
           );
         })}
         {data.packs.map((p) => (
           <li key={p.order_line_id}>
-            Prepaid {p.name}: {amountOf(p.left)} of {amountOf(p.quantity)} {p.unit} left{p.starts_on && `, from ${p.starts_on}`}
-            {p.valid_until && `, until ${p.valid_until}`}
+            {t('Prepaid {name}: {left} of {quantity} {unit} left', { name: p.name, left: amountOf(p.left), quantity: amountOf(p.quantity), unit: p.unit ?? '' })}
+            {p.starts_on && t(', from {date}', { date: p.starts_on })}
+            {p.valid_until && t(', until {date}', { date: p.valid_until })}
           </li>
         ))}
       </ul>

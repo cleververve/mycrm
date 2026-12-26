@@ -4,6 +4,7 @@ import { api, type UserRights as Rights } from '../api';
 import { useObjects } from '../App';
 import { useAsync } from '../hooks';
 import { PERMISSIONS } from '../lib/access';
+import { t } from '../lib/i18n';
 import {
   ADMIN_RIGHTS,
   FIELD_RIGHTS,
@@ -48,7 +49,7 @@ export function UserRights({ userId, version }: Props) {
         <table className="plain">
           <thead>
             <tr>
-              <th>Object</th>
+              <th>{t('Object')}</th>
               {PERMISSIONS.map((p) => (
                 <th key={p.key}>{p.label}</th>
               ))}
@@ -66,12 +67,12 @@ export function UserRights({ userId, version }: Props) {
                       <button
                         type="button"
                         className="link"
-                        aria-label={`${object.label} fields`}
+                        aria-label={t('{object} fields', { object: object.label })}
                         aria-expanded={open}
                         aria-controls={open ? fieldsId : undefined}
                         onClick={() => toggle(object.name)}
                       >
-                        Fields
+                        {t('Fields')}
                       </button>
                     </td>
                     {PERMISSIONS.map(({ key }) => {
@@ -99,10 +100,10 @@ export function UserRights({ userId, version }: Props) {
 
   return (
     <section className="card user-rights" aria-labelledby={`${idBase}-title`}>
-      <h2 id={`${idBase}-title`}>Effective permissions</h2>
+      <h2 id={`${idBase}-title`}>{t('Effective permissions')}</h2>
       <ErrorBanner error={error} />
       {rights === null ? (
-        !error && <p className="hint">Loading…</p>
+        !error && <p className="hint">{t('Loading…')}</p>
       ) : rights.is_admin ? (
         <p className="hint">{ADMIN_RIGHTS}</p>
       ) : (
@@ -118,7 +119,7 @@ function GivenBy({ rights, roles }: { rights: Rights; roles: readonly string[] }
   return names === '' ? (
     <span className="hint">
       <span aria-hidden="true">—</span>
-      <span className="visually-hidden">No</span>
+      <span className="visually-hidden">{t('No')}</span>
     </span>
   ) : (
     <>{names}</>
@@ -129,14 +130,14 @@ function GivenBy({ rights, roles }: { rights: Rights; roles: readonly string[] }
 function FieldRights({ userId, object, rights, version }: { userId: string; object: string; rights: Rights; version: number }) {
   const { data: fields, error } = useAsync((signal) => api.userFieldRights(userId, object, signal), [userId, object, version]);
   if (error) return <ErrorBanner error={error} />;
-  if (fields === null) return <p className="hint">Loading…</p>;
+  if (fields === null) return <p className="hint">{t('Loading…')}</p>;
   return (
     <>
       {fields.length > 0 && (
         <table className="plain">
           <thead>
             <tr>
-              <th>Field</th>
+              <th>{t('Field')}</th>
               {FIELD_RIGHTS.map((r) => (
                 <th key={r.key}>{r.label}</th>
               ))}
@@ -149,7 +150,7 @@ function FieldRights({ userId, object, rights, version }: { userId: string; obje
                 {FIELD_RIGHTS.map(({ key }) => (
                   <td key={key}>
                     {key !== 'read' && field.read_only ? (
-                      <span className="hint">read-only for everyone</span>
+                      <span className="hint">{t('read-only for everyone')}</span>
                     ) : (
                       <GivenBy rights={rights} roles={field[key]} />
                     )}

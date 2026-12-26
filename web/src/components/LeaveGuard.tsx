@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useState, type RefObject
 import { useBlocker, type Location } from 'react-router-dom';
 
 import { useUnloadWarning } from '../hooks';
+import { t } from '../lib/i18n';
 
 /** Страница без открытой вкладки формы: её переключение никуда не уводит. */
 function pageOf({ pathname, search }: Location): string {
@@ -61,20 +62,20 @@ interface Props {
  * Ставится, только пока несохранённое есть: роутер слушает одного такого сторожа на страницу — последнего,
  * и сторож, которому нечего беречь, отпустил бы переход за всех.
  */
-export function LeaveGuard({ question = 'Leave without saving?', leaving }: Props) {
+export function LeaveGuard({ question = t('Leave without saving?'), leaving }: Props) {
   useUnloadWarning(true);
   const blocker = useBlocker(
     ({ currentLocation, nextLocation }) => leaving?.current !== true && pageOf(currentLocation) !== pageOf(nextLocation),
   );
   if (blocker.state !== 'blocked') return null;
   return (
-    <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
+    <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
       <span>{question}</span>
       <button type="button" className="danger" onClick={() => blocker.proceed()}>
-        Leave
+        {t('Leave')}
       </button>
       <button type="button" autoFocus onClick={() => blocker.reset()}>
-        Keep editing
+        {t('Keep editing')}
       </button>
     </div>
   );

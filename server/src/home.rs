@@ -19,6 +19,7 @@ use crate::access::Access;
 use crate::auth::CurrentUser;
 use crate::dashboards::{MAX_ITEMS, parse_goal};
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::layouts::{check_default_tab, check_tab_set, invalid, section_label, tab_label, template_regions};
 use crate::{AppState, apps, begin_as, reports};
 
@@ -278,6 +279,8 @@ pub async fn get(State(state): State<AppState>, user: CurrentUser, Query(whose):
         own => own,
     };
     tx.commit().await?;
+    let mut page = json!(page);
+    language::page(if common { "" } else { app.as_deref().unwrap_or_default() }, &mut page);
     Ok(Json(json!({ "page": page, "common": common })))
 }
 

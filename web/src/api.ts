@@ -1,4 +1,6 @@
 // Клиент HTTP API сервера mycrm.
+import { t } from './lib/i18n';
+
 
 export type FieldType =
   | 'id'
@@ -529,7 +531,7 @@ async function answer<T>(response: Response): Promise<T> {
     throw new ApiError(
       response.status,
       error?.code ?? 'http_error',
-      error?.message ?? `Request failed with status ${response.status}`,
+      error?.message ?? t('Request failed with status {status}', { status: response.status }),
       error?.field ?? null,
       Array.isArray(error?.errors) ? error.errors : [],
       error?.line ?? null,

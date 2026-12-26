@@ -9,6 +9,7 @@ import { isUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
+import { rich, t } from '../lib/i18n';
 
 type Step = 'issue' | 'payment' | 'credit' | 'apply';
 
@@ -24,7 +25,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
   const [step, setStep] = useState<Step | null>(null);
   /** В открытой форме что-то набрали. */
   const [touched, setTouched] = useState(false);
-  const page = useUnsaved(step === 'payment' ? 'the payment' : 'the credit note', step !== null && touched);
+  const page = useUnsaved(step === 'payment' ? t('the payment') : t('the credit note'), step !== null && touched);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   /** Ответа на прошлую отправку не было: она могла и записаться. */
@@ -39,7 +40,6 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
 
   const balance = openBalance(invoice);
   const isCredit = isCreditNote(invoice);
-  const word = isCredit ? 'credit note' : 'invoice';
   const payments = useAsync((signal) => api.describe(PAYMENT_OBJECT, signal).catch(() => null), []);
   const canPay = payments.data?.permissions.create === true;
   // Кредит-ноты того же клиента с остатком; чужая валюта не подходит.
@@ -127,7 +127,9 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
         setSaving(false);
         return;
       }
-      setError(uncertainError(what, `Check what is left to pay and the related lists of this ${word}`));
+      setError(uncertainError(what, t(isCredit
+        ? 'Check what is left to pay and the related lists of this credit note'
+        : 'Check what is left to pay and the related lists of this invoice')));
       setUncertain(true);
     }
     await refresh();
@@ -141,32 +143,35 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
         if (e instanceof ApiError && e.code === 'invoice_changed') await onChanged();
         throw e;
       }
-    }, `The ${word} is issued.`);
+    }, t(isCredit ? 'The credit note is issued.' : 'The invoice is issued.'));
   const cancel = (
     <button type="button" disabled={saving} onClick={() => setStep(null)}>
-      Cancel
+      {t('Cancel')}
     </button>
   );
   const left = (
     <span className="hint">
       {isDraft(invoice)
-        ? `This ${word} is a draft: the customer owes nothing yet.`
+        ? t(isCredit ? 'This credit note is a draft: the customer owes nothing yet.' : 'This invoice is a draft: the customer owes nothing yet.')
         : balance === 0
-          ? 'Nothing is left to pay.'
+          ? t('Nothing is left to pay.')
           : isCredit
-            ? `We owe the customer ${money(-balance, invoice.currency)}: refund it or apply it to an invoice.`
-            : `The customer owes ${money(balance, invoice.currency)}.`}
+            ? t('We owe the customer {amount}: refund it or apply it to an invoice.', { amount: money(-balance, invoice.currency) })
+            : t('The customer owes {amount}.', { amount: money(balance, invoice.currency) })}
       {credited.data && (
         <>
           {' '}
-          Credited by <Link to={`/o/${INVOICE_OBJECT}/${credited.data.id}`}>{credited.data.name}</Link>.
+          {rich('Credited by <link>{name}</link>.', {
+            name: String(credited.data.name),
+            link: (inside) => <Link to={`/o/${INVOICE_OBJECT}/${credited.data?.id}`}>{inside}</Link>,
+          })}
         </>
       )}
     </span>
   );
 
   return (
-    <section className="card invoice-actions" aria-label="What to do with it">
+    <section className="card invoice-actions" aria-label={t('What to do with it')}>
       <ErrorBanner error={error} />
       <p className={unread && status ? undefined : 'visually-hidden'} role="status">
         {status}
@@ -177,22 +182,22 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
         <div className="form-actions">
           {isDraft(invoice) && (
             <button type="button" className="primary" onClick={() => open('issue')}>
-              Issue…
+              {t('Issue…')}
             </button>
           )}
           {balance !== 0 && canPay && (
             <button type="button" className="primary" onClick={() => open('payment')}>
-              {isCredit ? 'Record a refund…' : 'Record a payment…'}
+              {isCredit ? t('Record a refund…') : t('Record a payment…')}
             </button>
           )}
           {balance > 0 && canPay && usable.length > 0 && (
             <button type="button" onClick={() => open('apply')}>
-              Apply a credit note…
+              {t('Apply a credit note…')}
             </button>
           )}
           {!isDraft(invoice) && !isCredit && canPay && canCreate && credited.data === null && (
             <button type="button" onClick={() => open('credit')}>
-              Credit this invoice…
+              {t('Credit this invoice…')}
             </button>
           )}
           {left}
@@ -201,8 +206,13 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
       {step === 'issue' && (
         <div className="form-actions">
           <span>
-            The {word}
-            {invoice.total != null && ` for ${money(invoice.total, invoice.currency)}`} gets its number and can no longer be changed. Issue it?
+            {invoice.total == null
+              ? t(isCredit
+                ? 'The credit note gets its number and can no longer be changed. Issue it?'
+                : 'The invoice gets its number and can no longer be changed. Issue it?')
+              : t(isCredit
+                ? 'The credit note for {amount} gets its number and can no longer be changed. Issue it?'
+                : 'The invoice for {amount} gets its number and can no longer be changed. Issue it?', { amount: money(invoice.total, invoice.currency) })}
           </span>
           <button
             type="button"
@@ -211,7 +221,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
             disabled={saving}
             onClick={issue}
           >
-            Issue
+            {t('Issue')}
           </button>
           {cancel}
         </div>
@@ -231,21 +241,21 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
                   method: payment.method || null,
                   reference: payment.reference || null,
                 }),
-              isCredit ? 'The refund is recorded.' : 'The payment is recorded.',
-              isCredit ? 'the refund' : 'the payment',
+              t(isCredit ? 'The refund is recorded.' : 'The payment is recorded.'),
+              t(isCredit ? 'the refund' : 'the payment'),
             );
           }}
         >
           <label>
-            Amount
+            {t('Amount')}
             <input type="number" step="0.01" required autoFocus value={payment.amount} onChange={(e) => setPayment({ ...payment, amount: e.target.value })} />
           </label>
           <label>
-            Date
+            {t('Date')}
             <input type="date" required value={payment.paid_on} onChange={(e) => setPayment({ ...payment, paid_on: e.target.value })} />
           </label>
           <label>
-            Method
+            {t('Method')}
             <select value={payment.method} onChange={(e) => setPayment({ ...payment, method: e.target.value })}>
               <option value="" />
               {(payments.data?.fields.find((f) => f.name === 'method')?.picklist_values ?? [])
@@ -258,14 +268,14 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
             </select>
           </label>
           <label>
-            Reference
+            {t('Reference')}
             <input type="text" maxLength={255} value={payment.reference} onChange={(e) => setPayment({ ...payment, reference: e.target.value })} />
           </label>
           <button type="submit" className="primary" disabled={saving || blind}>
-            {uncertain ? 'Record again' : 'Record'}
+            {uncertain ? t('Record again') : t('Record')}
           </button>
           {cancel}
-          {isCredit && <p className="hint">A refund is entered below 0: money goes back to the customer.</p>}
+          {isCredit && <p className="hint">{t('A refund is entered below 0: money goes back to the customer.')}</p>}
         </form>
       )}
       {step === 'credit' && (
@@ -277,26 +287,26 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
             if (again === null) return;
             void run(async () => {
               const made = await api.creditInvoice(invoice.id, { again, reason: reason.trim() || null });
-              page?.leave('the credit note');
+              page?.leave(t('the credit note'));
               navigate(`/o/${INVOICE_OBJECT}/${made.id}`);
-            }, undefined, 'the credit note');
+            }, undefined, t('the credit note'));
           }}
         >
           <fieldset className="plain-fieldset">
-            <legend>A credit note for the whole invoice is issued at once. What happens to what it was for?</legend>
+            <legend>{t('A credit note for the whole invoice is issued at once. What happens to what it was for?')}</legend>
             <label>
-              <input type="radio" name="again" required checked={again === true} onChange={() => setAgain(true)} /> Invoice it again: this invoice was wrong
+              <input type="radio" name="again" required checked={again === true} onChange={() => setAgain(true)} /> {t('Invoice it again: this invoice was wrong')}
             </label>
             <label>
-              <input type="radio" name="again" required checked={again === false} onChange={() => setAgain(false)} /> Do not invoice it again: the customer does not pay for it
+              <input type="radio" name="again" required checked={again === false} onChange={() => setAgain(false)} /> {t('Do not invoice it again: the customer does not pay for it')}
             </label>
           </fieldset>
           <label>
-            Reason
+            {t('Reason')}
             <input type="text" maxLength={255} value={reason} onChange={(e) => setReason(e.target.value)} />
           </label>
           <button type="submit" className="primary" disabled={saving || blind}>
-            {uncertain ? 'Issue it again' : 'Issue the credit note'}
+            {uncertain ? t('Issue it again') : t('Issue the credit note')}
           </button>
           {cancel}
         </form>
@@ -310,28 +320,28 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
             if (note === '') return;
             void run(
               () => api.applyCredit(invoice.id, { credit_note_id: note, amount: credit.amount === '' ? null : Number(credit.amount) }),
-              'The credit note is applied.',
-              'the credit',
+              t('The credit note is applied.'),
+              t('the credit'),
             );
           }}
         >
           <label>
-            Credit note
+            {t('Credit note')}
             <select autoFocus required value={note} onChange={(e) => setCredit({ ...credit, id: e.target.value })}>
-              {note === '' && <option value="">— Choose —</option>}
+              {note === '' && <option value="">{t('— Choose —')}</option>}
               {usable.map((one) => (
                 <option key={one.id} value={one.id}>
-                  {one.name}: {money(-Number(one.balance), one.currency)} left
+                  {t('{name}: {amount} left', { name: String(one.name), amount: money(-Number(one.balance), one.currency) })}
                 </option>
               ))}
             </select>
           </label>
           <label>
-            Amount
-            <input type="number" min={0} step="0.01" placeholder="As much as possible" value={credit.amount} onChange={(e) => setCredit({ ...credit, amount: e.target.value })} />
+            {t('Amount')}
+            <input type="number" min={0} step="0.01" placeholder={t('As much as possible')} value={credit.amount} onChange={(e) => setCredit({ ...credit, amount: e.target.value })} />
           </label>
           <button type="submit" className="primary" disabled={saving || blind}>
-            {uncertain ? 'Apply again' : 'Apply'}
+            {uncertain ? t('Apply again') : t('Apply')}
           </button>
           {cancel}
         </form>

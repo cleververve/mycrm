@@ -4,6 +4,7 @@ import { api } from '../api';
 import { useObjects } from '../App';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync } from '../hooks';
+import { t } from '../lib/i18n';
 import { ChangePassword } from './ChangePassword';
 
 /** Что пользователь настраивает себе сам (маршрут `/my-settings`). */
@@ -11,7 +12,7 @@ export function MySettings() {
   return (
     <div className="page narrow">
       <header className="page-header">
-        <h1>My settings</h1>
+        <h1>{t('My settings')}</h1>
       </header>
       <OwnCurrency />
       <ChangePassword />
@@ -48,16 +49,16 @@ function OwnCurrency() {
   return (
     <form
       className="card"
-      aria-label="Currency"
+      aria-label={t('Currency')}
       onSubmit={(e) => {
         e.preventDefault();
         void save();
       }}
     >
-      <h2>Currency</h2>
+      <h2>{t('Currency')}</h2>
       <ErrorBanner error={failed ?? error} />
       <div className="field">
-        <label htmlFor="own-currency">My currency</label>
+        <label htmlFor="own-currency">{t('My currency')}</label>
         <select
           id="own-currency"
           value={value}
@@ -67,7 +68,7 @@ function OwnCurrency() {
             setDone(false);
           }}
         >
-          <option value="">{data ? `The company currency, ${data.company}` : 'The company currency'}</option>
+          <option value="">{data ? t('The company currency, {currency}', { currency: data.company }) : t('The company currency')}</option>
           {(data?.currencies ?? []).filter((c) => c.active || c.code === own).map((c) => (
             <option key={c.code} value={c.code}>
               {c.label}
@@ -75,13 +76,13 @@ function OwnCurrency() {
           ))}
         </select>
       </div>
-      <p className="hint">Reports, dashboards and the forecast show their totals in this currency. Records keep their own currency.</p>
+      <p className="hint">{t('Reports, dashboards and the forecast show their totals in this currency. Records keep their own currency.')}</p>
       <div className="form-actions">
         <button type="submit" className="primary" disabled={busy || !data || value === own}>
-          Save
+          {t('Save')}
         </button>
         <span className="hint" role="status">
-          {done && 'Saved.'}
+          {done && t('Saved.')}
         </span>
       </div>
     </form>

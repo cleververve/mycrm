@@ -37,6 +37,12 @@ pub struct FieldError {
     pub authored: bool,
 }
 
+impl FieldError {
+    fn said(&self) -> String {
+        if self.authored { self.message.clone() } else { crate::language::message(&self.message) }
+    }
+}
+
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self { status, code: Cow::Borrowed(code), message: message.into(), field: None, errors: Vec::new(), index: None, authored: false }
@@ -107,11 +113,20 @@ impl ApiError {
     /// Тело ошибки так, как его отдаёт ответ: `{"code", "message", "field", "errors"?}`.
     /// Им же описана ошибка записи в ответе пакетного сохранения.
     pub fn body(&self) -> serde_json::Value {
-        let mut body = json!({ "code": self.code, "message": self.message, "field": self.field });
+        let mut body = json!({ "code": self.code, "message": self.said(), "field": self.field });
         if !self.errors.is_empty() {
-            body["errors"] = json!(self.errors);
+            let errors = self.errors.iter().map(|e| json!({ "message": e.said(), "field": e.field }));
+            body["errors"] = errors.collect();
         }
         body
+    }
+
+    /// Сообщение на языке запроса; слова администратора — какими он их написал (их перевод — уже в них).
+    pub fn said(&self) -> String {
+        if !self.errors.is_empty() {
+            return self.errors.iter().map(FieldError::said).collect::<Vec<_>>().join("; ");
+        }
+        if self.authored { self.message.clone() } else { crate::language::message(&self.message) }
     }
 }
 

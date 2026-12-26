@@ -40,6 +40,7 @@ import {
   type Target,
 } from '../lib/csvImport';
 import { alsoAccepts } from '../lib/acceptance';
+import { locale, t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 import { isUncertain } from '../lib/uncertain';
 
@@ -48,7 +49,7 @@ export function ImportPage() {
   const { object = '' } = useParams();
   const loaded = useAsync((signal) => api.describe(object, signal), [object]);
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
-  if (loaded.data?.name !== object) return <p className="empty">Loading…</p>;
+  if (loaded.data?.name !== object) return <p className="empty">{t('Loading…')}</p>;
   return <ImportWizard key={object} describe={loaded.data} />;
 }
 
@@ -89,7 +90,7 @@ async function untilSettled<T>(send: () => Promise<T>): Promise<T> {
   }
 }
 
-const NOT_SENT = 'Not imported: the import stopped before this row';
+const NOT_SENT = t('Not imported: the import stopped before this row');
 
 /** Строки пачек, до которых не дошло. */
 const unsent = (batches: { rows: number[] }[]): RowOutcome[] =>
@@ -183,7 +184,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
     setSource(null);
     if (!chosen) return;
     if (chosen.size > MAX_FILE_BYTES) {
-      setFileError(`The file is ${(chosen.size / 1024 / 1024).toFixed(1)} MB; at most 10 MB can be imported at once`);
+      setFileError(t('The file is {size} MB; at most 10 MB can be imported at once', { size: (chosen.size / 1024 / 1024).toFixed(1) }));
       return;
     }
     const bytes = await chosen.arrayBuffer();
@@ -222,8 +223,8 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
       // Одна квота бывает в нескольких пачках.
       const dates = [...new Map(accepts.map((quote) => [quote.id, quote.effective_date])).values()];
       // О квотах следующих пачек ещё не известно: согласие — и на них.
-      const saved = state.done > 0 ? `${state.done.toLocaleString()} rows are processed already. ` : '';
-      const rest = state.checking ? '' : ' Your answer covers the rest of the file.';
+      const saved = state.done > 0 ? `${t('{count, plural, one {# row is processed already.} other {# rows are processed already.}}', { count: state.done })} ` : '';
+      const rest = state.checking ? '' : ` ${t('Your answer covers the rest of the file.')}`;
       confirmed = await new Promise<boolean>((answer) => {
         setRun({ ...state, question: { text: saved + alsoAccepts(dates, localDay(new Date())) + rest, answer } });
       });
@@ -240,7 +241,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
           // О квотах столкнувшейся пачки спросит сама загрузка.
           if (!collided(error) && !cancelled.current) {
             setRun(null);
-            setCheckError(`Nothing is imported: ${error instanceof Error ? error.message : String(error)}`);
+            setCheckError(t('Nothing is imported: {reason}', { reason: error instanceof Error ? error.message : String(error) }));
             return;
           }
         }
@@ -260,7 +261,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
       /** Что сказать о строках пачки, если она не прошла. */
       let failed = NOT_SENT;
       if (cancelled.current) {
-        stopped = 'You stopped the import.';
+        stopped = t('You stopped the import.');
       } else {
         try {
           let { results, accepts } = await send(batch.values, confirmed ? {} : { ask: true });
@@ -269,7 +270,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
             ({ results, accepts } = await send(batch.values, {}));
           }
           if (!results) {
-            stopped = 'You stopped the import.';
+            stopped = t('You stopped the import.');
             outcomes.push(...unsent(batches.slice(index)));
             break;
           }
@@ -280,15 +281,15 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
         } catch (error) {
           if (collided(error)) {
             // Известно, что не сохранено ничего: остальному файлу это не мешает.
-            outcomes.push(...batch.rows.map((row) => ({ row, error: { field: '', message: `Not imported: ${error.message}` } })));
+            outcomes.push(...batch.rows.map((row) => ({ row, error: { field: '', message: t('Not imported: {reason}', { reason: error.message }) } })));
             done += batch.rows.length;
             setRun({ done, total, outcomes: [...outcomes], finished: false, stopped });
             continue;
           }
           const reason = error instanceof Error ? error : new Error(String(error));
-          stopped = `The import stopped: ${reason.message}.`;
+          stopped = t('The import stopped: {reason}.', { reason: reason.message });
           // Без ответа сервер мог пачку и сохранить; отказ — это ответ: из неё не сохранено ничего.
-          failed = isUncertain(reason) ? 'Unknown: no answer for this row; check the list before importing it again' : `Not imported: ${reason.message}`;
+          failed = isUncertain(reason) ? t('Unknown: no answer for this row; check the list before importing it again') : t('Not imported: {reason}', { reason: reason.message });
         }
       }
       // Необработанные строки — в отчёт, чтобы их можно было скачать и загрузить снова.
@@ -303,7 +304,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
     return (
       <div className="page narrow">
         <ImportHeader describe={describe} back={back} />
-        <p className="empty">Your roles do not allow you to create or change {describe.label} records.</p>
+        <p className="empty">{t('Your roles do not allow you to create or change {object} records.', { object: describe.label })}</p>
       </div>
     );
   }
@@ -327,7 +328,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
         <>
           <div className="card fields">
             <div className="field wide">
-              <label htmlFor={`${ids}-file`}>CSV file</label>
+              <label htmlFor={`${ids}-file`}>{t('CSV file')}</label>
               <input
                 id={`${ids}-file`}
                 type="file"
@@ -335,10 +336,10 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                 disabled={running}
                 onChange={(e) => void chooseFile(e.target.files?.[0])}
               />
-              <p className="hint">The first row holds column names. Up to 10,000 rows and 10 MB.</p>
+              <p className="hint">{t('The first row holds column names. Up to 10,000 rows and 10 MB.')}</p>
             </div>
             <div className="field">
-              <label htmlFor={`${ids}-encoding`}>Encoding</label>
+              <label htmlFor={`${ids}-encoding`}>{t('Encoding')}</label>
               <select
                 id={`${ids}-encoding`}
                 value={encoding}
@@ -346,14 +347,14 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                 onChange={(e) => setEncoding(e.target.value as CsvEncoding)}
               >
                 <option value="auto">
-                  Auto{parsed && 'file' in parsed ? ` (${parsed.encoding === 'utf-8' ? 'UTF-8' : 'Windows-1251'})` : ''}
+                  {t('Auto')}{parsed && 'file' in parsed ? ` (${parsed.encoding === 'utf-8' ? 'UTF-8' : 'Windows-1251'})` : ''}
                 </option>
-                <option value="utf-8">UTF-8</option>
-                <option value="windows-1251">Windows-1251 (Cyrillic)</option>
+                <option value="utf-8">UTF-8</option>{/* not-translated */}
+                <option value="windows-1251">{t('Windows-1251 (Cyrillic)')}</option>
               </select>
             </div>
             <div className="field">
-              <label htmlFor={`${ids}-delimiter`}>Delimiter</label>
+              <label htmlFor={`${ids}-delimiter`}>{t('Delimiter')}</label>
               <select
                 id={`${ids}-delimiter`}
                 value={delimiter}
@@ -361,7 +362,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                 onChange={(e) => setDelimiter(e.target.value as CsvDelimiter | 'auto')}
               >
                 <option value="auto">
-                  Auto{parsed && 'file' in parsed ? ` (${delimiterLabel(parsed.delimiter)})` : ''}
+                  {t('Auto')}{parsed && 'file' in parsed ? ` (${delimiterLabel(parsed.delimiter)})` : ''}
                 </option>
                 {DELIMITERS.map((d) => (
                   <option key={d.label} value={d.value}>
@@ -371,7 +372,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
               </select>
             </div>
             <fieldset className="field choices wide">
-              <legend>What to do</legend>
+              <legend>{t('What to do')}</legend>
               <label className="choice">
                 <input
                   type="radio"
@@ -380,7 +381,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                   disabled={running || !create}
                   onChange={() => chooseMode('insert')}
                 />
-                Create new records{!create && ' — your roles do not allow it'}
+                {create ? t('Create new records') : t('Create new records — your roles do not allow it')}
               </label>
               <label className="choice">
                 <input
@@ -394,14 +395,14 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
               </label>
               {mode === 'upsert' && keys.length > 0 && (
                 <div className="match-by">
-                  <label htmlFor={`${ids}-match`}>Match by</label>
+                  <label htmlFor={`${ids}-match`}>{t('Match by')}</label>
                   <select
                     id={`${ids}-match`}
                     value={matchBy}
                     disabled={running}
                     onChange={(e) => chooseKey(e.target.value)}
                   >
-                    <option value="">Id</option>
+                    <option value="">Id</option>{/* not-translated */}
                     {keys.map((f) => (
                       <option key={f.name} value={f.name}>
                         {f.label}
@@ -416,47 +417,51 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                 </div>
               )}
               {mode === 'upsert' && (
-                <p className="hint">Empty cells leave the field as it is: an import cannot clear a field.</p>
+                <p className="hint">{t('Empty cells leave the field as it is: an import cannot clear a field.')}</p>
               )}
             </fieldset>
           </div>
           <ErrorBanner error={fileError ?? (parsed && 'error' in parsed ? parsed.error : null)} />
           {file && (
             <>
-              <h2>Columns</h2>
+              <h2>{t('Columns')}</h2>
               <p className="hint">
-                {file.rows.length.toLocaleString()} {file.rows.length === 1 ? 'row' : 'rows'} to import
-                {file.problems.length > 0 && `, ${file.problems.length} with too many values (they will be reported)`}.
-                Columns are matched to fields by name; columns without a field are not imported.
+                {file.problems.length > 0
+                  ? t('{count, plural, one {# row} other {# rows}} to import, {problems} with too many values (they will be reported).', {
+                      count: file.rows.length,
+                      problems: file.problems.length,
+                    })
+                  : t('{count, plural, one {# row} other {# rows}} to import.', { count: file.rows.length })}{' '}
+                {t('Columns are matched to fields by name; columns without a field are not imported.')}
               </p>
               <div className="related-list">
                 <table className="plain import-mapping">
                   <thead>
                     <tr>
-                      <th scope="col">Column in the file</th>
-                      <th scope="col">Field</th>
-                      <th scope="col">First values</th>
+                      <th scope="col">{t('Column in the file')}</th>
+                      <th scope="col">{t('Field')}</th>
+                      <th scope="col">{t('First values')}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {file.headers.map((header, index) => (
                       <tr key={index}>
-                        <th scope="row">{header || <span className="hint">(no name)</span>}</th>
+                        <th scope="row">{header || <span className="hint">{t('(no name)')}</span>}</th>
                         <td>
                           <select
-                            aria-label={`Field for column ${header || index + 1}`}
+                            aria-label={t('Field for column {column}', { column: header || index + 1 })}
                             value={mapping[index] ?? ''}
                             disabled={running}
                             onChange={(e) =>
                               setMapping((current) =>
-                                current.map((t, i) => (i === index ? e.target.value || null : t)),
+                                current.map((old, i) => (i === index ? e.target.value || null : old)),
                               )
                             }
                           >
-                            <option value="">— Don’t import —</option>
-                            {targets.map((t) => (
-                              <option key={t.value} value={t.value}>
-                                {t.label}
+                            <option value="">{t('— Don’t import —')}</option>
+                            {targets.map((target) => (
+                              <option key={target.value} value={target.value}>
+                                {target.label}
                               </option>
                             ))}
                           </select>
@@ -470,14 +475,15 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
               {problem && <p className="field-error">{problem}</p>}
               {dots.map(({ label, example }) => (
                 <p key={label} className="notice" role="status">
-                  {label}: “{example}” will be read as {Number(example)}. If the dot separates thousands, remove it from the file first.
+                  {t('{field}: “{example}” will be read as {number}. If the dot separates thousands, remove it from the file first.', { field: label, example, number: Number(example) })}
                 </p>
               ))}
               {!problem && willCreate && missing.length > 0 && (
                 <p className="notice" role="status">
-                  Required {missing.length === 1 ? 'field' : 'fields'} without a column:{' '}
-                  {missing.map((f) => f.label).join(', ')}. New records fail unless a trigger fills{' '}
-                  {missing.length === 1 ? 'it' : 'them'}.
+                  {t(
+                    '{count, plural, one {Required field without a column: {fields}. New records fail unless a trigger fills it.} other {Required fields without a column: {fields}. New records fail unless a trigger fills them.}}',
+                    { count: missing.length, fields: missing.map((f) => f.label).join(', ') },
+                  )}
                 </p>
               )}
             </>
@@ -487,8 +493,8 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
               <progress max={run.total} value={run.done} />
               <span>
                 {run.checking
-                  ? `Checking which quotes the file accepts: ${run.done.toLocaleString()} of ${run.total.toLocaleString()} rows… Nothing is imported yet.`
-                  : `Imported ${run.done.toLocaleString()} of ${run.total.toLocaleString()} rows… Stay on this page: leaving it stops the import.`}
+                  ? t('Checking which quotes the file accepts: {done} of {total} rows… Nothing is imported yet.', { done: run.done.toLocaleString(locale()), total: run.total.toLocaleString(locale()) })
+                  : t('Imported {done} of {total} rows… Stay on this page: leaving it stops the import.', { done: run.done.toLocaleString(locale()), total: run.total.toLocaleString(locale()) })}
               </span>
             </div>
           )}
@@ -499,10 +505,10 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
               <Fragment key="asking">
                 <span role="alert">{run.question.text}</span>
                 <button type="button" className="primary" onClick={() => run.question?.answer(true)}>
-                  Import and accept
+                  {t('Import and accept')}
                 </button>
                 <button type="button" autoFocus onClick={() => run.question?.answer(false)}>
-                  {run.checking ? 'Go back' : 'Stop the import'}
+                  {run.checking ? t('Go back') : t('Stop the import')}
                 </button>
               </Fragment>
             ) : running ? (
@@ -512,7 +518,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                   cancelled.current = true;
                 }}
               >
-                {run?.checking ? 'Cancel' : 'Stop after this batch'}
+                {run?.checking ? t('Cancel') : t('Stop after this batch')}
               </button>
             ) : (
               <Fragment key="editing">
@@ -522,10 +528,10 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
                   disabled={!file || problem !== null || keyMissing !== null}
                   onClick={() => void start()}
                 >
-                  Import
+                  {t('Import')}
                 </button>
                 <Link className="button" to={back}>
-                  Cancel
+                  {t('Cancel')}
                 </Link>
               </Fragment>
             )}
@@ -543,7 +549,7 @@ function ImportHeader({ describe, back }: { describe: ObjectDescribe; back: stri
         <Link className="crumb" to={back}>
           {describe.label}
         </Link>
-        <h1>Import {describe.label} records</h1>
+        <h1>{t('Import {object} records', { object: describe.label })}</h1>
       </div>
     </header>
   );
@@ -567,10 +573,10 @@ function ImportReport({
   const summary = summarize(run.outcomes);
   const errors = run.outcomes.filter((o) => o.error).sort((a, b) => a.row - b.row);
   const parts = [
-    `${summary.created.toLocaleString()} created`,
-    `${summary.updated.toLocaleString()} updated`,
-    ...(summary.unchanged > 0 ? [`${summary.unchanged.toLocaleString()} unchanged`] : []),
-    `${summary.failed.toLocaleString()} failed`,
+    t('{count, plural, one {# created} other {# created}}', { count: summary.created }),
+    t('{count, plural, one {# updated} other {# updated}}', { count: summary.updated }),
+    ...(summary.unchanged > 0 ? [t('{count, plural, one {# unchanged} other {# unchanged}}', { count: summary.unchanged })] : []),
+    t('{count, plural, one {# failed} other {# failed}}', { count: summary.failed }),
   ];
   return (
     <>
@@ -580,14 +586,14 @@ function ImportReport({
       </p>
       {errors.length > 0 && (
         <>
-          <h2>Rows that were not imported</h2>
+          <h2>{t('Rows that were not imported')}</h2>
           <div className="related-list">
             <table className="plain import-errors">
               <thead>
                 <tr>
-                  <th scope="col">Row</th>
-                  <th scope="col">Field</th>
-                  <th scope="col">Problem</th>
+                  <th scope="col">{t('Row')}</th>
+                  <th scope="col">{t('Field')}</th>
+                  <th scope="col">{t('Problem')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -603,7 +609,7 @@ function ImportReport({
           </div>
           {errors.length > SHOWN_ERRORS && (
             <p className="hint">
-              The first {SHOWN_ERRORS} of {errors.length.toLocaleString()} are shown; the download has them all.
+              {t('The first {shown} of {total} are shown; the download has them all.', { shown: SHOWN_ERRORS, total: errors.length.toLocaleString(locale()) })}
             </p>
           )}
         </>
@@ -617,20 +623,19 @@ function ImportReport({
               downloadCsv(`${sourceName.replace(/\.csv$/i, '')}-failed.csv`, toCsv(failedRows(file, run.outcomes)))
             }
           >
-            Download failed rows
+            {t('Download failed rows')}
           </button>
         )}
         <Link className={errors.length > 0 ? 'button' : 'button primary'} to={back}>
-          Back to the list
+          {t('Back to the list')}
         </Link>
         <button type="button" onClick={onAgain}>
-          Import another file
+          {t('Import another file')}
         </button>
       </div>
       {errors.length > 0 && (
         <p className="hint">
-          The download has the failed rows as they were in the file, plus an Error column with the reason. Fix them
-          and import that file again.
+          {t('The download has the failed rows as they were in the file, plus an Error column with the reason. Fix them and import that file again.')}
         </p>
       )}
     </>

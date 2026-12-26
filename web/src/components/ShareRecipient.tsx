@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom';
 
 import type { RecordShare, UserShare } from '../api';
 import { formatDateTime } from '../lib/fields';
+import { t } from '../lib/i18n';
 import { RECIPIENT_OBJECT, kindLabel, recipientOf, sharedByName, type Recipient } from '../lib/sharing';
 
 // Общее у панели «Sharing» карточки записи, обзоров ручного доступа для администратора
@@ -34,7 +35,7 @@ export function RecipientName({ recipient, deleted, id }: { recipient: Recipient
       {deleted && (
         <>
           {' '}
-          <span className="hint">in recycle bin</span>
+          <span className="hint">{t('in recycle bin')}</span>
         </>
       )}
     </>

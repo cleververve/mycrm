@@ -1,16 +1,16 @@
 #import "/crm.typ": *
 
-// The words of the document: change them to translate it.
-#let label-quote = "Quote"
-#let label-draft = "Draft"
-#let label-to = "Prepared for"
-#let label-by = "Prepared by"
-#let label-date = "Date"
-#let label-valid = "Valid until"
-#let label-columns = ("Product", "Quantity", "Price", "Amount")
-#let label-included = "included"
-#let label-total = "Total"
-#let label-terms = "Terms"
+// The words of the document. say() gives them in the language of the quote: change the English text to say something else.
+#let label-quote = say("Quote")
+#let label-draft = say("Draft")
+#let label-to = say("Prepared for")
+#let label-by = say("Prepared by")
+#let label-date = say("Date")
+#let label-valid = say("Valid until")
+#let label-columns = ("Product", "Quantity", "Price", "Amount").map(say)
+#let label-included = say("included")
+#let label-total = say("Total")
+#let label-terms = say("Terms")
 
 #let accent = rgb("#1f4e79")
 #let quiet = luma(110)
@@ -24,7 +24,7 @@
     #quote.at("name", default: "") #h(1fr) #counter(page).display("1 / 1", both: true)
   ],
 )
-#set text(10pt)
+#set text(10pt, lang: language.code.split("-").first(), dir: direction)
 
 #let account = quote.at("account", default: none)
 #let currency = quote.at("currency", default: none)
@@ -42,7 +42,7 @@
     #logo(height: 1.6cm)
     #text-lines(data.template.seller)
   ],
-  align(right)[
+  align(end)[
     #text(20pt, fill: accent, weight: "bold", label-quote) \
     #text(12pt, str(quote.at("name", default: "")))
     #if quote.at("status", default: none) == "Draft" [ \ #text(fill: rgb("#b00020"), weight: "bold", label-draft) ]
@@ -74,10 +74,10 @@
   let (start, end) = (day(line.at("start_date", default: none)), day(line.at("end_date", default: none)))
   if model == "Term" {
     if start != none and end != none { start + " – " + end } else {
-      (if not is-blank(line.at("term", default: none)) { line.term + " × " + period }, if start != none { "from " + start }).filter(x => x != none).join(", ")
+      (if not is-blank(line.at("term", default: none)) { line.term + " × " + say(period) }, if start != none { say("from {date}", date: start) }).filter(x => x != none).join(", ")
     }
   } else if model == "Evergreen" {
-    (if period != none { "every " + lower(period) }, if start != none { "from " + start }).filter(x => x != none).join(", ")
+    (if period != none { say("every " + lower(period)) }, if start != none { say("from {date}", date: start) }).filter(x => x != none).join(", ")
   }
 }
 
@@ -85,7 +85,7 @@
   let (unit, period) = (line.at("unit_price", default: none), line.at("billing_period", default: none))
   if line.at("is_included", default: false) == true { label-included } else if not is-blank(unit) {
     unit-money(unit)
-    if period != none { text(8pt, fill: quiet, " / " + lower(period)) }
+    if period != none { text(8pt, fill: quiet, " / " + small(period)) }
   }
 }
 
@@ -93,7 +93,7 @@
   let what = line.at("product", default: none)
   let change = line.at("change_type", default: none)
   let details = (
-    if change not in (none, "New") { change },
+    if change not in (none, "New") { say(change) },
     term(line),
     ..line.attributes.map(a => a.label + ": " + a.value),
   ).filter(x => not is-blank(x))
@@ -128,7 +128,7 @@
 
 #table(
   columns: (1fr, auto, auto, auto),
-  align: (left, right, right, right),
+  align: (start, end, end, end),
   stroke: (x, y) => (bottom: if y == 0 { 1pt + accent } else { 0.4pt + luma(210) }),
   inset: (x: 5pt, y: 6pt),
   table.header(..label-columns.map(name => text(fill: accent, strong(name)))),
@@ -137,7 +137,7 @@
 )
 
 #if not is-blank(quote.at("total", default: none)) {
-  align(right, block(breakable: false, inset: 5pt, text(13pt, strong[#label-total: #money(quote.total) #currency])))
+  align(end, block(breakable: false, inset: 5pt, text(13pt, strong[#label-total: #money(quote.total) #currency])))
 }
 
 #if not is-blank(data.template.terms) [

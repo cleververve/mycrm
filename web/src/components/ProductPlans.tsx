@@ -6,11 +6,12 @@ import { useAsync } from '../hooks';
 import { ORDER_LINE_OBJECT } from '../lib/orders';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
+import { rich, t } from '../lib/i18n';
 
 const ACTIONS = [
-  ['add', 'When it is added'],
-  ['change', 'When it is changed'],
-  ['remove', 'When it is removed'],
+  ['add', t('When it is added')],
+  ['change', t('When it is changed')],
+  ['remove', t('When it is removed')],
 ] as const;
 
 /** На карточке продукта: какой план действий начать, когда его продали, изменили или отменили (docs/orders.md). */
@@ -19,11 +20,13 @@ export function ProductPlans({ id, canEdit, isAdmin }: { id: string; canEdit: bo
   if (error) return <ErrorBanner error={error} />;
   if (!data || (data.templates.length === 0 && !isAdmin)) return null;
   return (
-    <section className="card product-plans" aria-label="Tasks of an order">
-      <h2>Tasks of an order</h2>
+    <section className="card product-plans" aria-label={t('Tasks of an order')}>
+      <h2>{t('Tasks of an order')}</h2>
       {data.templates.length === 0 ? (
         <p className="hint">
-          An order can create tasks for this product: add an action plan template in <Link to={`/setup/${ORDER_LINE_OBJECT}`}>the settings of order lines</Link> first.
+          {rich('An order can create tasks for this product: add an action plan template in <link>the settings of order lines</link> first.', {
+            link: (inside) => <Link to={`/setup/${ORDER_LINE_OBJECT}`}>{inside}</Link>,
+          })}
         </p>
       ) : (
         <Choice key={JSON.stringify(data.plans)} id={id} data={data} canEdit={canEdit} onSaved={setData} />
@@ -37,7 +40,7 @@ function Choice({ id, data, canEdit, onSaved }: { id: string; data: OrderPlans; 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const dirty = ACTIONS.some(([key]) => plans[key] !== data.plans[key]);
-  useUnsaved('the tasks of an order', dirty);
+  useUnsaved(t('the tasks of an order'), dirty);
   const save = async () => {
     setSaving(true);
     setError(null);
@@ -61,12 +64,12 @@ function Choice({ id, data, canEdit, onSaved }: { id: string; data: OrderPlans; 
               disabled={!canEdit || saving}
               onChange={(e) => setPlans((all) => ({ ...all, [key]: e.target.value === '' ? null : e.target.value }))}
             >
-              <option value="">No tasks</option>
+              <option value="">{t('No tasks')}</option>
               {data.templates
-                .filter((t) => t.active || t.id === plans[key])
-                .map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.active ? t.label : `${t.label} (inactive: does not start)`}
+                .filter((template) => template.active || template.id === plans[key])
+                .map((template) => (
+                  <option key={template.id} value={template.id}>
+                    {template.active ? template.label : t('{name} (inactive: does not start)', { name: template.label })}
                   </option>
                 ))}
             </select>
@@ -76,10 +79,10 @@ function Choice({ id, data, canEdit, onSaved }: { id: string; data: OrderPlans; 
       {canEdit && dirty && (
         <div className="form-actions">
           <button type="button" className="primary" disabled={saving} onClick={save}>
-            {saving ? 'Saving…' : 'Save tasks'}
+            {saving ? t('Saving…') : t('Save tasks')}
           </button>
           <button type="button" disabled={saving} onClick={() => setPlans(data.plans)}>
-            Cancel
+            {t('Cancel')}
           </button>
         </div>
       )}

@@ -33,6 +33,7 @@ import type {
 } from '../api';
 import { conditionsKey, filterRecordIds } from './filters';
 import { HISTORY_TITLE, newHistoryBlock, storedHistory, tracksHistory } from './history';
+import { t } from './i18n';
 import { defaultLayout, shownSection, type ShownSection } from './layouts';
 import { listKey, standardLists, storedList } from './relatedLists';
 import { TIMELINE_TITLE, newTimelineBlock, onStandardPage, storedTimeline } from './timeline';
@@ -118,7 +119,7 @@ export function standardPage(describe: ObjectDescribe, usersPanel = false): Reco
   const tabs: PageTab[] = [
     {
       id: 'details',
-      label: 'Details',
+      label: t('Details'),
       visibility: null,
       blocks: defaultLayout(describe).sections.map(asSectionBlock),
     },
@@ -130,7 +131,7 @@ export function standardPage(describe: ObjectDescribe, usersPanel = false): Reco
   if (lists.length > 0)
     tabs.push({
       id: 'related',
-      label: 'Related',
+      label: t('Related'),
       visibility: null,
       blocks: [...lists.map(asListBlock), ...history],
     });

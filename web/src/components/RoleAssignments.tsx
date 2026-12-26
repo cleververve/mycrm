@@ -13,6 +13,7 @@ import {
   withoutRow,
 } from '../lib/assignments';
 import { formatDateTime } from '../lib/fields';
+import { t } from '../lib/i18n';
 import {
   MAIN_ROLE_HINT,
   MAIN_ROW_HINT,
@@ -110,12 +111,12 @@ export function RoleAssignments(props: Props) {
         </h2>
         {props.panel === 'user' && (
           <p className="main-role">
-            <span className="hint">Main role</span>{' '}
+            <span className="hint">{t('Main role')}</span>{' '}
             {mainRole === null ? (
-              'None'
+              t('None')
             ) : mainRole.name === undefined ? (
               // Названия нет, если роль лежит в корзине.
-              <span className="hint">{mainRole.id} in recycle bin</span>
+              <span className="hint">{t('{name} in recycle bin', { name: mainRole.id })}</span>
             ) : (
               <Link to={`/o/${ROLE_OBJECT}/${mainRole.id}`}>{mainRole.name}</Link>
             )}{' '}
@@ -123,16 +124,16 @@ export function RoleAssignments(props: Props) {
           </p>
         )}
         {list === null ? (
-          !loadError && <p className="hint">Loading…</p>
+          !loadError && <p className="hint">{t('Loading…')}</p>
         ) : (
           <table className="plain">
             <thead>
               <tr>
                 <th>{texts.column}</th>
-                {panel === 'role' && <th>Assigned</th>}
-                <th>Added by</th>
+                {panel === 'role' && <th>{t('Assigned')}</th>}
+                <th>{t('Added by')}</th>
                 <th>
-                  <span className="visually-hidden">Actions</span>
+                  <span className="visually-hidden">{t('Actions')}</span>
                 </th>
               </tr>
             </thead>
@@ -155,7 +156,7 @@ export function RoleAssignments(props: Props) {
                         {panel === 'user' && a.role_deleted ? (
                           // Ссылка вела бы на «не найдено».
                           <>
-                            {name} <span className="hint">in recycle bin</span>
+                            {name} <span className="hint">{t('in recycle bin')}</span>
                           </>
                         ) : (
                           <Link id={ids.row(key)} to={`/o/${texts.rowObject}/${key}`}>
@@ -180,11 +181,11 @@ export function RoleAssignments(props: Props) {
                           <button
                             type="button"
                             id={ids.remove(key)}
-                            aria-label={`Remove ${name}`}
+                            aria-label={t('Remove {name}', { name })}
                             disabled={busy}
                             onClick={() => remove(a)}
                           >
-                            Remove
+                            {t('Remove')}
                           </button>
                         )}
                       </td>
@@ -197,7 +198,7 @@ export function RoleAssignments(props: Props) {
               <tr className="roles-add">
                 <td colSpan={columns - 1}>
                   <fieldset disabled={adding}>
-                    <legend className="visually-hidden">{panel === 'user' ? 'Add a role' : 'Add a user'}</legend>
+                    <legend className="visually-hidden">{panel === 'user' ? t('Add a role') : t('Add a user')}</legend>
                     <LookupInput
                       id={ids.search}
                       object={texts.rowObject}
@@ -223,7 +224,7 @@ export function RoleAssignments(props: Props) {
                     onClick={add}
                     onKeyDown={ignoreKeyRepeat}
                   >
-                    {adding ? 'Adding…' : 'Add'}
+                    {adding ? t('Adding…') : t('Add')}
                   </button>
                 </td>
               </tr>
@@ -241,7 +242,7 @@ export function RoleAssignments(props: Props) {
         {changed && <p className="hint">{LIST_CHANGED_HINT}</p>}
         {hasMore && (
           <p className="hint">
-            Showing {rows.length} of {total}.{' '}
+            {t('Showing {shown} of {total}.', { shown: rows.length, total })}{' '}
             <button
               type="button"
               className="link"
@@ -250,7 +251,7 @@ export function RoleAssignments(props: Props) {
               onClick={showMore}
               onKeyDown={ignoreKeyRepeat}
             >
-              {more.busy ? 'Loading…' : 'Show more'}
+              {more.busy ? t('Loading…') : t('Show more')}
             </button>
           </p>
         )}

@@ -1,6 +1,7 @@
 // Дашборды (MC-44, docs/dashboards.md): черновик страницы и очередь расчётов. Без React.
 
 import { ApiError, type Dashboard, type DashboardInput, type DashboardItem, type DashboardWidth, type Report, type ReportResult } from '../api';
+import { t } from './i18n';
 
 export const NEW_DASHBOARD = 'new';
 export const DASHBOARDS_PATH = '/dashboards';
@@ -11,9 +12,9 @@ export const AT_ONCE = 2;
 const ATTEMPTS = 3;
 
 export const WIDTHS: { value: DashboardWidth; label: string }[] = [
-  { value: 1, label: 'One third' },
-  { value: 2, label: 'Two thirds' },
-  { value: 3, label: 'Full width' },
+  { value: 1, label: t('One third') },
+  { value: 2, label: t('Two thirds') },
+  { value: 3, label: t('Full width') },
 ];
 
 /** Плитка на экране: `id` не меняется, когда плитки переставляют. */

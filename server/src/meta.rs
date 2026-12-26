@@ -13,6 +13,7 @@ use sqlx::postgres::PgDatabaseError;
 use crate::access::{Access, Action, FieldAccess, Saving, add_owner_field, lock_roles, set_field_access};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::timeline::Timeline;
 use crate::{AppState, action_plans, attributes, begin_as, board, formula, reports};
 
@@ -87,7 +88,7 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
     .await?;
     let name = found.ok_or_else(|| ApiError::not_found(format!("object \"{name}\" not found")))?;
 
-    let fields: Vec<FieldMeta> = sqlx::query_as(
+    let mut fields: Vec<FieldMeta> = sqlx::query_as(
         "SELECT f.column_name AS name, f.label, f.type AS field_type, f.is_read_only AS read_only,
                 f.is_system AS system, f.is_external_id AS external_id, f.is_money AS money, f.scale, rc.relname::text AS \"references\"
            FROM crm.field f
@@ -98,6 +99,10 @@ pub async fn load_object(conn: &mut PgConnection, name: &str) -> Result<ObjectMe
     .fetch_all(&mut *conn)
     .await?;
 
+    // Подписи — только для сообщений; отбирают и сохраняют по именам.
+    for field in &mut fields {
+        field.label = language::field(&name, &field.name, &field.label);
+    }
     Ok(ObjectMeta { name, fields })
 }
 
@@ -307,7 +312,14 @@ pub async fn list_objects(
     tx.commit().await?;
     if let Some(objects) = objects.as_array_mut() {
         objects.retain(|o| o["name"].as_str().is_some_and(|name| access.can(name, Action::Read)));
-        objects.iter_mut().for_each(|o| add_access(o, &access));
+        for object in objects.iter_mut() {
+            add_access(object, &access);
+            let name = object["name"].as_str().unwrap_or_default().to_string();
+            language::put(object, "label", |label| language::object(&name, label));
+        }
+        if language::code().is_some() {
+            objects.sort_by_key(|o| o["label"].as_str().unwrap_or_default().to_lowercase());
+        }
     }
     Ok(Json(serde_json::json!({ "objects": objects })))
 }
@@ -318,8 +330,9 @@ pub async fn describe_object(
     Path(object): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let described = describe(&mut tx, &user, &object).await?;
+    let mut described = describe(&mut tx, &user, &object).await?;
     tx.commit().await?;
+    language::describe(&mut described);
     Ok(Json(described))
 }
 

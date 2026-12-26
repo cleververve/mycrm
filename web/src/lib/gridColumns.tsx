@@ -26,6 +26,7 @@ import { recordFilterInput } from '../components/RecordFilterInput';
 import { formatValue, isReference } from './fields';
 import { rowKind, rowOperators } from './filterRow';
 import { filterOperators, filterOptions, type FilterInputKind, type FilterModel } from './filters';
+import { t } from './i18n';
 import { isRelated } from './relatedFields';
 
 function columnWidth(field: FieldMeta): number {
@@ -101,7 +102,7 @@ function rowFilterOperators(field: FieldMeta, available: FieldMeta[]): GridFilte
       case 'text':
       case 'reference':
         operator.InputComponent = GridFilterInputValue;
-        operator.InputComponentProps = { placeholder: field.label, 'aria-label': `Filter ${field.label}` };
+        operator.InputComponentProps = { placeholder: field.label, 'aria-label': t('Filter {field}', { field: field.label }) };
         break;
       case 'options':
         operator.InputComponent = EnumFilterInput;
@@ -112,7 +113,7 @@ function rowFilterOperators(field: FieldMeta, available: FieldMeta[]): GridFilte
       case 'date':
         // Периоды — в панели: ячейке хватает места только на день.
         operator.InputComponent = input === 'none' ? undefined : GridFilterInputDate;
-        operator.InputComponentProps = { 'aria-label': `Filter ${field.label}` };
+        operator.InputComponentProps = { 'aria-label': t('Filter {field}', { field: field.label }) };
         break;
       default:
         operator.InputComponent = filterInput(input, field);

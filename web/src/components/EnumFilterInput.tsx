@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 
 import type { GridFilterInputValueProps } from '@cleververve/datagrid';
 
+import { t } from '../lib/i18n';
+
 interface Option {
   value: string;
   label: string;
@@ -110,7 +112,7 @@ export function EnumFilterInput(props: GridFilterInputValueProps & { tabIndex?: 
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? popupId : undefined}
-        aria-label={`Filter ${title}${chosen.length > 0 ? `: ${chosen.length} chosen` : ''}`}
+        aria-label={chosen.length > 0 ? t('Filter {field}: {count} chosen', { field: title, count: chosen.length }) : t('Filter {field}', { field: title })}
         onClick={() => (open ? close(false) : setOpen(true))}
         onKeyDown={(event) => {
           if (event.key === 'Escape' && open) {
@@ -131,7 +133,7 @@ export function EnumFilterInput(props: GridFilterInputValueProps & { tabIndex?: 
             id={popupId}
             className="enum-filter-popup"
             role="dialog"
-            aria-label={`Filter ${title}`}
+            aria-label={t('Filter {field}', { field: title })}
             style={{ top: place.top, left: place.left, minWidth: place.minWidth }}
             onKeyDown={(event) => {
               if (event.key === 'Escape') {
@@ -156,7 +158,7 @@ export function EnumFilterInput(props: GridFilterInputValueProps & { tabIndex?: 
               close(false);
             }}
           >
-            {options.length + unknown.length === 0 && <p className="hint">No values.</p>}
+            {options.length + unknown.length === 0 && <p className="hint">{t('No values.')}</p>}
             {[...options, ...unknown].map((option) => (
               <label key={option.value} className="enum-filter-option">
                 <input type="checkbox" checked={chosen.includes(option.value)} onChange={() => toggle(option.value)} />

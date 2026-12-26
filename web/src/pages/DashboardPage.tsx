@@ -22,6 +22,7 @@ import {
   type DashboardDraft,
   type Tile,
 } from '../lib/dashboards';
+import { t } from '../lib/i18n';
 import { REPORTS_PATH } from '../lib/reports';
 
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
@@ -34,7 +35,7 @@ export function DashboardPage() {
   // Страница одна на все дашборды: до ответа в `data` лежит прежний.
   const saved = !isNew && data?.id === id ? data : null;
   if (error) return <ErrorBanner error={error} />;
-  if (!isNew && !saved) return <p className="empty">Loading…</p>;
+  if (!isNew && !saved) return <p className="empty">{t('Loading…')}</p>;
   return <DashboardView key={id} saved={saved} onSaved={setData} />;
 }
 
@@ -99,7 +100,14 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
   const save = () =>
     run(async () => {
       const wrong = draft.tiles.find((tile) => tile.goal !== null && parseGoal(tile.goal) === undefined);
-      if (wrong) throw new Error(`The goal of “${wrong.report?.label ?? 'a report'}” must be a number greater than 0, such as 50000 or 0.5, without commas between thousands.`);
+      if (wrong) {
+        const name = wrong.report?.label;
+        throw new Error(
+          name === undefined
+            ? t('The goal of “a report” must be a number greater than 0, such as 50000 or 0.5, without commas between thousands.')
+            : t('The goal of “{name}” must be a number greater than 0, such as 50000 or 0.5, without commas between thousands.', { name }),
+        );
+      }
       const body = toInput(draft);
       if (!saved) {
         const next = await api.createDashboard(body);
@@ -141,56 +149,56 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={DASHBOARDS_PATH}>
-            Dashboards
+            {t('Dashboards')}
           </Link>
-          <h1>{saved ? saved.label : 'New dashboard'}</h1>
+          <h1>{saved ? saved.label : t('New dashboard')}</h1>
         </div>
         <CurrencySelect own={source.own} company={source.company} asked={currency} onChange={setCurrency} />
         {!editing && (
           <button type="button" disabled={busy} onClick={refresh}>
-            Refresh
+            {t('Refresh')}
           </button>
         )}
         {!editing && saved?.editable && (
           <button type="button" disabled={busy} onClick={() => setEditing(true)}>
-            Edit
+            {t('Edit')}
           </button>
         )}
         {editing && saved && !confirmingDelete && (
           <button type="button" disabled={busy} onClick={() => setConfirmingDelete(true)}>
-            Delete…
+            {t('Delete…')}
           </button>
         )}
         {editing && confirmingDelete && (
           <>
-            <span className="hint">{saved?.shared ? 'Delete this dashboard for everyone?' : 'Delete this dashboard?'}</span>
+            <span className="hint">{saved?.shared ? t('Delete this dashboard for everyone?') : t('Delete this dashboard?')}</span>
             <button type="button" className="danger" disabled={busy} onClick={remove}>
-              Delete
+              {t('Delete')}
             </button>
             <button type="button" disabled={busy} onClick={() => setConfirmingDelete(false)}>
-              Keep
+              {t('Keep')}
             </button>
           </>
         )}
         {editing && (
           <>
             <button type="button" disabled={busy} onClick={cancel}>
-              Cancel
+              {t('Cancel')}
             </button>
             <button type="button" className="primary" disabled={busy || !changed} onClick={save}>
-              {busy ? 'Saving…' : 'Save'}
+              {busy ? t('Saving…') : t('Save')}
             </button>
           </>
         )}
       </header>
       {changed && blocker.state === 'blocked' && (
-        <div className="card leave-question" role="alertdialog" aria-label="Unsaved changes">
-          <span>The dashboard has unsaved changes.</span>
+        <div className="card leave-question" role="alertdialog" aria-label={t('Unsaved changes')}>
+          <span>{t('The dashboard has unsaved changes.')}</span>
           <button type="button" autoFocus onClick={() => blocker.reset()}>
-            Stay
+            {t('Stay')}
           </button>
           <button type="button" className="danger" onClick={() => blocker.proceed()}>
-            Discard them
+            {t('Discard them')}
           </button>
         </div>
       )}
@@ -202,7 +210,7 @@ function DashboardView({ saved, onSaved }: { saved: Dashboard | null; onSaved: (
         </fieldset>
       )}
       {draft.tiles.length === 0 ? (
-        <p className="empty">{editing ? 'Add the first report above.' : 'There are no reports on this dashboard.'}</p>
+        <p className="empty">{editing ? t('Add the first report above.') : t('There are no reports on this dashboard.')}</p>
       ) : (
         <div className="dashboard">
           {draft.tiles.map((tile) => (
@@ -226,37 +234,36 @@ function DashboardSettings({ draft, company, onChange }: SettingsProps) {
   const { data: reports, error } = useAsync((signal) => api.reports(signal), []);
   const { tiles } = draft;
   const setTiles = (next: Tile[]) => onChange({ ...draft, tiles: next });
-  const patch = (index: number, change: Partial<Tile>) => setTiles(tiles.map((t, i) => (i === index ? { ...t, ...change } : t)));
+  const patch = (index: number, change: Partial<Tile>) => setTiles(tiles.map((tile, i) => (i === index ? { ...tile, ...change } : tile)));
   const add = (report: Report | undefined) => report && setTiles([...tiles, tileOf(report)]);
   // На общий дашборд сервер принимает только общие отчёты.
   const offered = (reports ?? []).filter((r) => r.available && (r.shared || !draft.shared));
-  const personal = draft.shared ? tiles.filter((t) => t.report && !t.report.shared) : [];
+  const personal = draft.shared ? tiles.filter((tile) => tile.report && !tile.report.shared) : [];
   const full = tiles.length >= MAX_ITEMS;
 
   return (
-    <section className="card" aria-label="Settings">
+    <section className="card" aria-label={t('Settings')}>
       <ErrorBanner error={error} />
       <div className="fields">
         <div className="field">
-          <label htmlFor="dashboard-label">Name</label>
+          <label htmlFor="dashboard-label">{t('Name')}</label>
           <input id="dashboard-label" value={draft.label} maxLength={80} onChange={(e) => onChange({ ...draft, label: e.target.value })} />
         </div>
         <div className="field">
-          <label htmlFor="dashboard-add">Add a report</label>
+          <label htmlFor="dashboard-add">{t('Add a report')}</label>
           <select id="dashboard-add" value="" disabled={!reports || full} onChange={(e) => add(offered.find((r) => r.id === e.target.value))}>
-            <option value="">— Report —</option>
+            <option value="">{t('— Report —')}</option>
             {offered.map((r) => (
               <option key={r.id} value={r.id}>
-                {r.label}
-                {r.shared ? '' : ' (personal)'}
+                {r.shared ? r.label : t('{name} (personal)', { name: r.label })}
               </option>
             ))}
           </select>
-          {full && <p className="hint">A dashboard has at most {MAX_ITEMS} reports.</p>}
+          {full && <p className="hint">{t('A dashboard has at most {count, plural, one {# report} other {# reports}}.', { count: MAX_ITEMS })}</p>}
           {reports && offered.length === 0 && (
             <p className="hint">
-              {draft.shared ? 'There are no shared reports yet. ' : 'There are no reports yet. '}
-              <Link to={REPORTS_PATH}>Reports</Link>
+              {draft.shared ? t('There are no shared reports yet.') : t('There are no reports yet.')}{' '}
+              <Link to={REPORTS_PATH}>{t('Reports')}</Link>
             </p>
           )}
         </div>
@@ -269,11 +276,11 @@ function DashboardSettings({ draft, company, onChange }: SettingsProps) {
                 checked={draft.shared}
                 onChange={(e) => onChange({ ...draft, shared: e.target.checked })}
               />{' '}
-              Everyone sees this dashboard
+              {t('Everyone sees this dashboard')}
             </label>
             {personal.length > 0 && (
               <p className="hint warning">
-                Personal reports cannot be on it: {personal.map((t) => t.report?.label).join(', ')}. Share them or remove them.
+                {t('Personal reports cannot be on it: {names}. Share them or remove them.', { names: personal.map((tile) => tile.report?.label).join(', ') })}
               </p>
             )}
           </div>
@@ -283,23 +290,23 @@ function DashboardSettings({ draft, company, onChange }: SettingsProps) {
         <table className="plain">
           <thead>
             <tr>
-              <th>Order</th>
-              <th>Report</th>
-              <th>Width</th>
-              <th>Goal</th>
+              <th>{t('Order')}</th>
+              <th>{t('Report')}</th>
+              <th>{t('Width')}</th>
+              <th>{t('Goal')}</th>
               <th />
             </tr>
           </thead>
           <tbody>
             {tiles.map((tile, index) => {
-              const name = tile.report?.label ?? `report ${index + 1}`;
+              const name = tile.report?.label ?? t('report {number}', { number: index + 1 });
               const wrong = tile.goal !== null && parseGoal(tile.goal) === undefined;
               return (
                 <tr key={tile.id}>
                   <td className="rule-order">
                     <button
                       type="button"
-                      aria-label={`Move ${name} up`}
+                      aria-label={t('Move {name} up', { name })}
                       // Не `disabled`: у выключенной кнопки пропал бы фокус, и двигать дальше было бы нечем.
                       aria-disabled={index === 0}
                       onClick={() => index > 0 && setTiles(movedTile(tiles, index, -1))}
@@ -308,17 +315,17 @@ function DashboardSettings({ draft, company, onChange }: SettingsProps) {
                     </button>
                     <button
                       type="button"
-                      aria-label={`Move ${name} down`}
+                      aria-label={t('Move {name} down', { name })}
                       aria-disabled={index === tiles.length - 1}
                       onClick={() => index < tiles.length - 1 && setTiles(movedTile(tiles, index, 1))}
                     >
                       ↓
                     </button>
                   </td>
-                  <td>{tile.report?.label ?? 'Unavailable report'}</td>
+                  <td>{tile.report?.label ?? t('Unavailable report')}</td>
                   <td>
                     <select
-                      aria-label={`Width of ${name}`}
+                      aria-label={t('Width of {name}', { name })}
                       value={tile.width}
                       onChange={(e) => patch(index, { width: WIDTHS.find((w) => String(w.value) === e.target.value)!.value })}
                     >
@@ -332,9 +339,9 @@ function DashboardSettings({ draft, company, onChange }: SettingsProps) {
                   <td>
                     {hasGoal(tile) && (
                       <input
-                        aria-label={`Goal of ${name}`}
+                        aria-label={t('Goal of {name}', { name })}
                         inputMode="decimal"
-                        placeholder="No goal"
+                        placeholder={t('No goal')}
                         value={tile.goal ?? ''}
                         aria-invalid={wrong}
                         onChange={(e) => patch(index, { goal: e.target.value === '' ? null : e.target.value })}
@@ -342,8 +349,8 @@ function DashboardSettings({ draft, company, onChange }: SettingsProps) {
                     )}
                   </td>
                   <td>
-                    <button type="button" aria-label={`Remove ${name}`} onClick={() => setTiles(tiles.filter((_, i) => i !== index))}>
-                      Remove
+                    <button type="button" aria-label={t('Remove {name}', { name })} onClick={() => setTiles(tiles.filter((_, i) => i !== index))}>
+                      {t('Remove')}
                     </button>
                   </td>
                 </tr>
@@ -352,7 +359,7 @@ function DashboardSettings({ draft, company, onChange }: SettingsProps) {
           </tbody>
         </table>
       )}
-      {company && tiles.some(hasGoal) && <p className="hint">The goal of an amount is in {company}, the company currency.</p>}
+      {company && tiles.some(hasGoal) && <p className="hint">{t('The goal of an amount is in {company}, the company currency.', { company })}</p>}
     </section>
   );
 }

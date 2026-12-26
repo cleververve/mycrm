@@ -59,6 +59,7 @@ use crate::condition_logic::Tree;
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::filter::Filter;
 use crate::meta::{ObjectMeta, load_object};
 use crate::source::Source;
@@ -723,6 +724,7 @@ pub async fn get(
     // разрешает, и о скрытых от него полях пользователь не узнаёт.
     if let Some(page) = layout.as_mut().and_then(|l| l.get_mut("page")) {
         hide_unavailable(page, &access, &obj.name, activities);
+        language::page(&obj.name, page);
     }
     Ok(Json(json!({ "layout": layout })))
 }

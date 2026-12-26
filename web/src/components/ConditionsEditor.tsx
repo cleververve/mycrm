@@ -17,6 +17,7 @@ import {
   type FilterOperator,
   type OperatorsOf,
 } from '../lib/filters';
+import { t } from '../lib/i18n';
 import {
   DAY_COUNT_PERIODS,
   MAX_DAYS,
@@ -72,8 +73,8 @@ export function ConditionsEditor({
   onNames,
   onChange,
   operators: operatorsOf = filterOperators,
-  emptyHint = 'No conditions: always shown.',
-  unfinishedHint = 'A condition without a field or a usable value is ignored.',
+  emptyHint = t('No conditions: always shown.'),
+  unfinishedHint = t('A condition without a field or a usable value is ignored.'),
   customLogic = true,
 }: Props) {
   const [model, setModel] = useState<FilterModel>(() => {
@@ -157,10 +158,10 @@ export function ConditionsEditor({
         const operators = field ? operatorsOf(field) : [];
         const operator = operators.find((o) => o.op === item.operator);
         return (
-          <div className="condition-row" key={item.id} role="group" aria-label={`Condition ${index + 1}`}>
+          <div className="condition-row" key={item.id} role="group" aria-label={t('Condition {number}', { number: index + 1 })}>
             <span className="condition-number">{index + 1}</span>
             <select
-              aria-label="Field"
+              aria-label={t('Field')}
               value={item.field}
               onChange={(e) => {
                 const chosen = candidates.find((f) => f.name === e.target.value);
@@ -168,7 +169,7 @@ export function ConditionsEditor({
               }}
             >
               <option value="" disabled>
-                — Field —
+                {t('— Field —')}
               </option>
               {/* Условие, поставленное через API: поля нет среди предложенных, но оно действует. */}
               {item.field !== '' && !field && <option value={item.field}>{item.field}</option>}
@@ -180,7 +181,7 @@ export function ConditionsEditor({
             </select>
             {field && (
               <select
-                aria-label="Operator"
+                aria-label={t('Operator')}
                 value={item.operator}
                 onChange={(e) => replace(item, withOperator(item, field, e.target.value, operatorsOf))}
               >
@@ -208,7 +209,7 @@ export function ConditionsEditor({
                 <button
                   type="button"
                   data-move={item.id}
-                  aria-label={`Move condition ${index + 1} up`}
+                  aria-label={t('Move condition {number} up', { number: index + 1 })}
                   disabled={index === 0}
                   onClick={() => move(index, -1)}
                 >
@@ -217,7 +218,7 @@ export function ConditionsEditor({
                 <button
                   type="button"
                   data-move={item.id}
-                  aria-label={`Move condition ${index + 1} down`}
+                  aria-label={t('Move condition {number} down', { number: index + 1 })}
                   disabled={index === count - 1}
                   onClick={() => move(index, 1)}
                 >
@@ -225,7 +226,7 @@ export function ConditionsEditor({
                 </button>
               </>
             )}
-            <button type="button" aria-label={`Remove condition ${index + 1}`} onClick={() => remove(index)}>
+            <button type="button" aria-label={t('Remove condition {number}', { number: index + 1 })} onClick={() => remove(index)}>
               ×
             </button>
           </div>
@@ -233,24 +234,24 @@ export function ConditionsEditor({
       })}
       <div className="condition-row">
         <button type="button" onClick={add}>
-          Add condition
+          {t('Add condition')}
         </button>
         {(count > 1 || model.expression !== undefined) && (
           <select
-            aria-label="How the conditions combine"
+            aria-label={t('How the conditions combine')}
             value={model.expression === undefined ? (model.logicOperator ?? 'and') : 'custom'}
             onChange={(e) => combine(e.target.value)}
           >
-            <option value="and">All conditions must be met</option>
-            <option value="or">Any condition is enough</option>
-            {customLogic && <option value="custom">Custom logic</option>}
+            <option value="and">{t('All conditions must be met')}</option>
+            <option value="or">{t('Any condition is enough')}</option>
+            {customLogic && <option value="custom">{t('Custom logic')}</option>}
           </select>
         )}
         {model.expression !== undefined && (
           <input
             type="text"
             className="condition-logic"
-            aria-label="Condition logic"
+            aria-label={t('Condition logic')}
             aria-invalid={logicError !== null}
             aria-describedby={`${id}-logic-hint`}
             value={model.expression}
@@ -261,8 +262,8 @@ export function ConditionsEditor({
       {model.expression !== undefined && (
         <p id={`${id}-logic-hint`} className={logicError === null ? 'hint' : 'hint warning'}>
           {logicError === null
-            ? 'Numbers are the conditions above, joined with AND, OR, NOT and parentheses: 1 AND (2 OR 3).'
-            : `Condition logic: ${logicError}.`}
+            ? t('Numbers are the conditions above, joined with AND, OR, NOT and parentheses: 1 AND (2 OR 3).')
+            : t('Condition logic: {error}.', { error: logicError })}
         </p>
       )}
       {model.items.length === 0 ? (
@@ -293,15 +294,15 @@ function ConditionValue({ id, field, operator, item, model, names, onNames, onCh
       return null;
     case 'boolean':
       return (
-        <select aria-label="Value" value={String(item.value) === 'false' ? 'false' : 'true'} onChange={(e) => onChange(e.target.value)}>
-          <option value="true">Yes</option>
-          <option value="false">No</option>
+        <select aria-label={t('Value')} value={String(item.value) === 'false' ? 'false' : 'true'} onChange={(e) => onChange(e.target.value)}>
+          <option value="true">{t('Yes')}</option>
+          <option value="false">{t('No')}</option>
         </select>
       );
     case 'option':
       return (
-        <select aria-label="Value" value={text} onChange={(e) => onChange(e.target.value || undefined)}>
-          <option value="">— Select —</option>
+        <select aria-label={t('Value')} value={text} onChange={(e) => onChange(e.target.value || undefined)}>
+          <option value="">{t('— Select —')}</option>
           {filterOptions(field, model).map((o) => (
             <option key={o.value} value={o.value}>
               {o.label}
@@ -312,9 +313,9 @@ function ConditionValue({ id, field, operator, item, model, names, onNames, onCh
     case 'options': {
       const chosen = Array.isArray(item.value) ? item.value.map(String) : [];
       const options = filterOptions(field, model);
-      if (options.length === 0) return <span className="hint">This picklist has no values yet</span>;
+      if (options.length === 0) return <span className="hint">{t('This picklist has no values yet')}</span>;
       return (
-        <div className="multi" role="group" aria-label="Values">
+        <div className="multi" role="group" aria-label={t('Values')}>
           {options.map((o) => (
             <label key={o.value}>
               <input
@@ -352,7 +353,7 @@ function ConditionValue({ id, field, operator, item, model, names, onNames, onCh
       return (
         <input
           type="text"
-          aria-label="Value"
+          aria-label={t('Value')}
           inputMode={operator.input === 'number' ? 'decimal' : undefined}
           value={text}
           onChange={(e) => onChange(e.target.value)}
@@ -368,11 +369,11 @@ function DateValue({ value, onChange }: { value: unknown; onChange: (value: unkn
   return (
     <>
       <select
-        aria-label="Date or period"
+        aria-label={t('Date or period')}
         value={choice.period}
         onChange={(e) => apply(changePeriod(choice, e.target.value))}
       >
-        <option value="">Exact date</option>
+        <option value="">{t('Exact date')}</option>
         {DAY_COUNT_PERIODS.map((p) => (
           <option key={p.value} value={p.value}>
             {p.label}
@@ -391,7 +392,7 @@ function DateValue({ value, onChange }: { value: unknown; onChange: (value: unkn
       {choice.period === '' && (
         <input
           type="date"
-          aria-label="Date"
+          aria-label={t('Date')}
           value={typeof value === 'string' ? value : ''}
           onChange={(e) => onChange(e.target.value || undefined)}
         />
@@ -405,7 +406,7 @@ function DateValue({ value, onChange }: { value: unknown; onChange: (value: unkn
             value={choice.days}
             onChange={(e) => apply({ ...choice, days: e.target.value })}
           />
-          days incl. today
+          {t('days incl. today')}
         </label>
       )}
     </>

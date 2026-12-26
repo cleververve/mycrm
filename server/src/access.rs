@@ -52,6 +52,7 @@ use sqlx::PgConnection;
 use crate::attributes;
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::meta::{self, ObjectMeta, load_object, quote_ident};
 use crate::{AppState, begin_as};
 
@@ -388,7 +389,7 @@ impl Access {
                     }
                 };
                 let access = ObjectAccess {
-                    label: row.label,
+                    label: language::object(&row.name, &row.label),
                     key_prefix: row.key_prefix,
                     sharing: row.sharing,
                     has_owner: row.has_owner,

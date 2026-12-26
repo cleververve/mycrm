@@ -1,11 +1,13 @@
 // Курсы валют (MC-61, docs/currencies.md). Без React.
 
+import { locale } from './i18n';
+
 export const CURRENCIES_PATH = '/currencies';
 
-const SHOWN = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 8, useGrouping: false });
+const rounded = (rate: number, language: string): string => new Intl.NumberFormat(language, { maximumSignificantDigits: 8, useGrouping: false }).format(rate);
 
 /** Курс для показа: восемь значащих цифр. Хранится он точнее. */
-export const shortRate = (rate: string | number): string => SHOWN.format(Number(rate));
+export const shortRate = (rate: string | number): string => rounded(Number(rate), locale() ?? 'en-US');
 
 /** Набранный курс: `null` — не число больше нуля. Запятая — не десятичный знак: «1,087» прочли бы по-разному. */
 export function parseRate(text: string): string | null {
@@ -16,5 +18,6 @@ export function parseRate(text: string): string | null {
 /** Тот же курс с другой стороны; пусто — набран не курс. */
 export function otherSide(text: string): string {
   const rate = parseRate(text);
-  return rate === null ? '' : shortRate(1 / Number(rate));
+  // Встаёт в поле ввода, а оно принимает только точку.
+  return rate === null ? '' : rounded(1 / Number(rate), 'en-US');
 }

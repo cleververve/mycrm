@@ -12,6 +12,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::language;
 use crate::meta::{load_object, quote_ident, view_name};
 use crate::records::page_bounds_within;
 use crate::{AppState, begin_as};
@@ -90,7 +91,12 @@ async fn search_object(
     offset: i64,
 ) -> Result<Option<Value>, ApiError> {
     let words = 2..patterns.len() + 1;
-    let has = |column: &str, n: usize| format!("t.{} ILIKE ${n}", quote_ident(column));
+    // Продукт находят и по его названию на языке пользователя.
+    let name = language::name_column(&object.name);
+    let has = |column: &str, n: usize| match column == "name" && language::renames(&object.name) {
+        true => format!("(t.name ILIKE ${n} OR {name} ILIKE ${n})"),
+        false => format!("t.{} ILIKE ${n}", quote_ident(column)),
+    };
     // Каждое слово — хотя бы в одном участвующем поле.
     let found = words
         .clone()
@@ -135,7 +141,7 @@ async fn search_object(
               WHERE {condition} AND {found}),
          page AS (SELECT * FROM hits ORDER BY rank, last_modified_date DESC, id LIMIT {limit} OFFSET {offset})
          SELECT (SELECT count(*) FROM hits),
-                coalesce((SELECT jsonb_agg(jsonb_build_array(t.id, t.name, m.i, {match_value})
+                coalesce((SELECT jsonb_agg(jsonb_build_array(t.id, {name}, m.i, {match_value})
                                            ORDER BY p.rank, p.last_modified_date DESC, p.id)
                             FROM page p
                             JOIN {view} t ON t.id = p.id
@@ -207,6 +213,10 @@ pub async fn search(
         object.columns.retain(|_| keep.next().unwrap_or(false));
         let mut keep = shown.iter().copied();
         object.labels.retain(|_| keep.next().unwrap_or(false));
+        object.label = language::object(&object.name, &object.label);
+        for (column, label) in object.columns.iter().zip(&mut object.labels) {
+            *label = language::field(&object.name, column, label);
+        }
         if let Some(group) = search_object(&mut tx, &access, &object, &patterns, limit, offset).await? {
             groups.push(group);
         }

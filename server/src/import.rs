@@ -25,6 +25,7 @@ use crate::attributes;
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::meta::{ObjectMeta, describe_with, load_object, quote_ident};
 use crate::picklists::{self, Picklists};
 use crate::records::{check_own_user, raw_record, require_record};
@@ -363,7 +364,7 @@ fn refers_to(ctx: &Context<'_>, row: &Map<String, Value>, claimed: &HashSet<Stri
 }
 
 fn row_error(error: &ApiError) -> Value {
-    json!({ "error": { "code": error.code, "message": error.message, "field": error.field } })
+    json!({ "error": { "code": error.code, "message": error.said(), "field": error.field } })
 }
 
 /// Чем строка находит свою запись: Id или значение ключа — так, как значения
@@ -619,12 +620,12 @@ async fn convert(conn: &mut PgConnection, ctx: &mut Context<'_>, key: &str, raw:
                     .await?),
             }
         }
-        "picklist" => picklist_value(field, text).map(Value::String),
+        "picklist" => picklist_value(&ctx.obj.name, field, text).map(Value::String),
         attributes::FIELD_TYPE => attributes::parse(&Value::from(text), &field.name).map(Value::Object),
         "multipicklist" => {
             let mut chosen: Vec<String> = Vec::new();
             for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
-                let value = picklist_value(field, part)?;
+                let value = picklist_value(&ctx.obj.name, field, part)?;
                 if !chosen.contains(&value) {
                     chosen.push(value);
                 }
@@ -804,13 +805,15 @@ fn parse_datetime(text: &str) -> Result<(String, Option<String>), ApiError> {
 
 /// Значение пиклиста по API-значению, затем по подписи без учёта регистра;
 /// только активные.
-fn picklist_value(field: &ImportField, text: &str) -> Result<String, ApiError> {
+fn picklist_value(object: &str, field: &ImportField, text: &str) -> Result<String, ApiError> {
     let values: Vec<&PicklistValue> = field.picklist_values.iter().flatten().filter(|v| v.active).collect();
     let lower = text.to_lowercase();
     values
         .iter()
         .find(|v| v.value == text)
         .or_else(|| values.iter().find(|v| v.label.to_lowercase() == lower))
+        // Файл, выгруженный на языке пользователя, загружается им же.
+        .or_else(|| values.iter().find(|v| language::value(object, &field.name, &v.value, &v.label).to_lowercase() == lower))
         .or_else(|| values.iter().find(|v| v.value.to_lowercase() == lower))
         .map(|v| v.value.clone())
         .ok_or_else(|| invalid(format!("\"{text}\" is not a value of this picklist")))

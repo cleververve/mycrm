@@ -1,3 +1,4 @@
+import { t } from '../lib/i18n';
 import { ErrorBanner } from './ErrorBanner';
 
 interface Props {
@@ -14,9 +15,9 @@ export function LoadError({ error, loading, onRetry, stale = false }: Props) {
   return (
     <>
       <ErrorBanner error={error} />
-      {stale && <p className="hint">What is shown here may be out of date.</p>}
+      {stale && <p className="hint">{t('What is shown here may be out of date.')}</p>}
       <button type="button" className="button" disabled={loading} onClick={onRetry}>
-        Try again
+        {t('Try again')}
       </button>
     </>
   );

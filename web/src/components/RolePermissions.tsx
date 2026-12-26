@@ -18,12 +18,13 @@ import {
   withFieldAccess,
   type FieldColumn,
 } from '../lib/access';
+import { t } from '../lib/i18n';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
 
 const FIELD_COLUMNS: { key: FieldColumn; label: string }[] = [
-  { key: 'read', label: 'Read' },
-  { key: 'edit', label: 'Edit' },
+  { key: 'read', label: t('Read') },
+  { key: 'edit', label: t('Edit') },
 ];
 
 const OUTDATED = new Set(['unknown_field', 'validation_failed', 'not_found']);
@@ -48,7 +49,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
   const idBase = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const changed = saved.data !== null && draft !== null && rightsChanged(saved.data, draft);
-  useUnsaved('the permissions', changed);
+  useUnsaved(t('the permissions'), changed);
 
   if (saved.error) return <ErrorBanner error={saved.error} />;
   if (!saved.data) return null;
@@ -81,8 +82,10 @@ export function RolePermissions({ roleId }: { roleId: string }) {
         if (!left) heading.current?.focus();
         setError(
           new Error(
-            `${failure.message}\nThe permissions have changed since this card was opened. They are reloaded ` +
-              (left ? 'with your changes kept: save again.' : 'and none of your changes is left to save.'),
+            `${failure.message}\n` +
+              (left
+                ? t('The permissions have changed since this card was opened. They are reloaded with your changes kept: save again.')
+                : t('The permissions have changed since this card was opened. They are reloaded and none of your changes is left to save.')),
           ),
         );
       } catch {
@@ -107,8 +110,8 @@ export function RolePermissions({ roleId }: { roleId: string }) {
       <table className="plain role-fields">
         <thead>
           <tr>
-            <th>Field</th>
-            <th>API name</th>
+            <th>{t('Field')}</th>
+            <th>{t('API name')}</th>
             {FIELD_COLUMNS.map(({ key, label }) => {
               const state = columnState(fields, key);
               return (
@@ -116,7 +119,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
                   <label>
                     <input
                       type="checkbox"
-                      aria-label={`${object.label}: ${label} for all fields`}
+                      aria-label={t('{object}: {right} for all fields', { object: object.label, right: label })}
                       checked={state === 'all'}
                       ref={(input) => {
                         if (input) input.indeterminate = state === 'some';
@@ -146,7 +149,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
                     checked={fieldChecked(field, key)}
                     // Поле, которое по природе только для чтения, не меняет никто.
                     disabled={saving || (key === 'edit' && field.read_only)}
-                    title={key === 'edit' && field.read_only ? 'This field is read-only for everyone' : undefined}
+                    title={key === 'edit' && field.read_only ? t('This field is read-only for everyone') : undefined}
                     onChange={(e) => setFields(object.name, withFieldAccess(fields, field.name, key, e.target.checked))}
                   />
                 </td>
@@ -156,26 +159,26 @@ export function RolePermissions({ roleId }: { roleId: string }) {
         </tbody>
       </table>
       {editHint !== null && <p className="hint">{editHint}</p>}
-      <p className="hint">Name, required, master-detail, owner and system fields are always available.</p>
+      <p className="hint">{t('Name, required, master-detail, owner and system fields are always available.')}</p>
     </>
   );
 
   return (
     <section className="card role-permissions">
       <h2 ref={heading} tabIndex={-1}>
-        Object permissions
+        {t('Object permissions')}
       </h2>
       <ErrorBanner error={error} />
       <table className="plain">
         <thead>
           <tr>
-            <th>Object</th>
+            <th>{t('Object')}</th>
             {PERMISSIONS.map((p) => (
               <th key={p.key} className="check">
                 {p.label}
               </th>
             ))}
-            <th>Records of other users</th>
+            <th>{t('Records of other users')}</th>
           </tr>
         </thead>
         <tbody>
@@ -200,12 +203,12 @@ export function RolePermissions({ roleId }: { roleId: string }) {
                         <button
                           type="button"
                           className="link"
-                          aria-label={`${object.label} fields: ${opened} of ${total} open`}
+                          aria-label={t('{object} fields: {opened} of {total} open', { object: object.label, opened, total })}
                           aria-expanded={open}
                           aria-controls={open ? fieldsId : undefined}
                           onClick={() => toggleExpanded(object.name)}
                         >
-                          Fields ({opened} of {total} open)
+                          {t('Fields ({opened} of {total} open)', { opened, total })}
                         </button>
                       </>
                     )}
@@ -247,15 +250,13 @@ export function RolePermissions({ roleId }: { roleId: string }) {
         </tbody>
       </table>
       <p className="hint">
-        “View all” and “Modify all” cover records of other users whatever the last column says, except records visible to
-        their owner only. Managers have the owner's access to records of their subordinates unless the object leaves
-        managers out. Details of another object follow their master record. Changes apply to everyone with this role at once.
+        {t('“View all” and “Modify all” cover records of other users whatever the last column says, except records visible to their owner only. Managers have the owner\'s access to records of their subordinates unless the object leaves managers out. Details of another object follow their master record. Changes apply to everyone with this role at once.')}
       </p>
       {(changed || error) && (
         <div className="form-actions">
           {changed && (
             <button type="button" className="primary" disabled={saving} onClick={save}>
-              {saving ? 'Saving…' : 'Save permissions'}
+              {saving ? t('Saving…') : t('Save permissions')}
             </button>
           )}
           <button
@@ -266,7 +267,7 @@ export function RolePermissions({ roleId }: { roleId: string }) {
               setError(null);
             }}
           >
-            {changed ? 'Cancel' : 'Dismiss'}
+            {changed ? t('Cancel') : t('Dismiss')}
           </button>
         </div>
       )}

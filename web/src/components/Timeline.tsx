@@ -15,6 +15,7 @@ import {
 } from '../api';
 import { useAsync } from '../hooks';
 import { lookupIds } from '../lib/fields';
+import { t } from '../lib/i18n';
 import {
   DEFAULT_FILTER,
   MAX_TIMELINE_ROWS,
@@ -237,7 +238,7 @@ function TimelineView({
     return (
       <section className="card timeline" data-timeline>
         <h2>{timelineTitle(block)}</h2>
-        <p className="hint">There are no activity types to show here.</p>
+        <p className="hint">{t('There are no activity types to show here.')}</p>
       </section>
     );
   }
@@ -263,7 +264,8 @@ function TimelineView({
           draft={draft}
           onSaved={(result) => {
             const gone = result._access?.read === false;
-            setNotice({ text: `“${result.name}” was saved.${gone ? ' It is no longer available to you.' : ''}`, visible: gone });
+            const name = result.name;
+            setNotice({ text: gone ? t('“{name}” was saved. It is no longer available to you.', { name }) : t('“{name}” was saved.', { name }), visible: gone });
             moved.current = opener.current;
             closeForm();
             refresh();
@@ -302,10 +304,10 @@ function TimelineView({
           })
         }
         onComplete={() =>
-          void act(row, section, true, () => api.updateRecord(row.object, id, kind.completion ?? {}), `“${name}” was completed.`)
+          void act(row, section, true, () => api.updateRecord(row.object, id, kind.completion ?? {}), t('“{name}” was completed.', { name }))
         }
         onEdit={() => openForm(kind, row)}
-        onDelete={() => void act(row, section, false, () => api.deleteRecord(row.object, id), `“${name}” was moved to the recycle bin.`)}
+        onDelete={() => void act(row, section, false, () => api.deleteRecord(row.object, id), t('“{name}” was moved to the recycle bin.', { name }))}
       />
     );
   };
@@ -314,7 +316,7 @@ function TimelineView({
     shown?.[section].next != null && (
       <p className="hint">
         <button type="button" className="link" disabled={more !== null || loaded.loading} onClick={() => void showMore(section)}>
-          {more === section ? 'Loading…' : section === 'upcoming' ? 'Show more upcoming' : 'Show more history'}
+          {more === section ? t('Loading…') : section === 'upcoming' ? t('Show more upcoming') : t('Show more history')}
         </button>
       </p>
     );
@@ -351,7 +353,7 @@ function TimelineView({
       />
       <p className="hint timeline-links">
         <button type="button" className="link" disabled={loaded.loading} onClick={refresh}>
-          Refresh
+          {t('Refresh')}
         </button>
         {' • '}
         <button
@@ -360,12 +362,12 @@ function TimelineView({
           disabled={all.length === 0}
           onClick={() => setExpanded(new Set(allExpanded ? [] : all))}
         >
-          {allExpanded ? 'Collapse All' : 'Expand All'}
+          {allExpanded ? t('Collapse All') : t('Expand All')}
         </button>
         {!whole && (
           <>
             {' • '}
-            <Link to={`/o/${object}/${record.id}/timeline`}>View All</Link>
+            <Link to={`/o/${object}/${record.id}/timeline`}>{t('View All')}</Link>
           </>
         )}
       </p>
@@ -375,15 +377,16 @@ function TimelineView({
       <ErrorBanner error={error ?? loaded.error} />
       <h3 className="timeline-section">
         <button type="button" ref={upcomingToggle} aria-expanded={!folded} onClick={() => setFolded(!folded)}>
-          <span aria-hidden="true">{folded ? '▸' : '▾'}</span> Upcoming &amp; Overdue
+          <span aria-hidden="true">{folded ? '▸' : '▾'}</span>{' '}
+          {t('Upcoming & Overdue')}
         </button>
       </h3>
       {shown && (
         <div data-section="upcoming" hidden={folded}>
           {shown.upcoming.rows.length === 0 ? (
             <p className="timeline-empty">
-              No activities to show.
-              {creatable.length > 0 && ' Plan a meeting or a task to see it here.'}
+              {t('No activities to show.')}
+              {creatable.length > 0 && ` ${t('Plan a meeting or a task to see it here.')}`}
             </p>
           ) : (
             <ul className="timeline-rows">{shown.upcoming.rows.map(rowView('upcoming'))}</ul>
@@ -392,12 +395,12 @@ function TimelineView({
         </div>
       )}
       <h3 className="timeline-section" ref={pastHeading} tabIndex={-1}>
-        History
+        {t('History')}
       </h3>
       {shown && (
         <div data-section="past">
           {shown.past.rows.length === 0 ? (
-            <p className="timeline-empty">No past activity. Past meetings and completed tasks show up here.</p>
+            <p className="timeline-empty">{t('No past activity. Past meetings and completed tasks show up here.')}</p>
           ) : (
             byMonth(shown.past.rows).map((month) => (
               <div key={month.key} role="group" aria-label={month.label}>
@@ -411,9 +414,9 @@ function TimelineView({
       )}
       {hidesActivities(filter) && (
         <div className="timeline-filtered">
-          <span className="hint">Filters may be hiding some activities.</span>
+          <span className="hint">{t('Filters may be hiding some activities.')}</span>
           <button type="button" className="button" onClick={() => apply({ ...DEFAULT_FILTER, sort: filter.sort })}>
-            Show All Activities
+            {t('Show All Activities')}
           </button>
         </div>
       )}

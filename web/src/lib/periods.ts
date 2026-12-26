@@ -4,26 +4,56 @@
 // дата, а в дни его при каждом запросе превращает сервер (`filter.rs`). Условия
 // видимости полей формы считает клиент, для них то же делает `periodBounds`.
 
-const UNITS = ['week', 'month', 'quarter', 'year'];
-
-const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+import { t } from './i18n';
 
 /** Периоды без числа: значение и подпись, по группам списка выбора. */
 export const PERIOD_GROUPS: { label: string; options: { value: string; label: string }[] }[] = [
-  { label: 'Day', options: ['today', 'yesterday', 'tomorrow'].map((value) => ({ value, label: capitalize(value) })) },
-  ...UNITS.map((unit) => ({
-    label: capitalize(unit),
-    options: ['this', 'last', 'next'].map((which) => ({
-      value: `${which}_${unit}`,
-      label: capitalize(`${which} ${unit}`),
-    })),
-  })),
+  {
+    label: t('Day'),
+    options: [
+      { value: 'today', label: t('Today') },
+      { value: 'yesterday', label: t('Yesterday') },
+      { value: 'tomorrow', label: t('Tomorrow') },
+    ],
+  },
+  {
+    label: t('Week'),
+    options: [
+      { value: 'this_week', label: t('This week') },
+      { value: 'last_week', label: t('Last week') },
+      { value: 'next_week', label: t('Next week') },
+    ],
+  },
+  {
+    label: t('Month'),
+    options: [
+      { value: 'this_month', label: t('This month') },
+      { value: 'last_month', label: t('Last month') },
+      { value: 'next_month', label: t('Next month') },
+    ],
+  },
+  {
+    label: t('Quarter'),
+    options: [
+      { value: 'this_quarter', label: t('This quarter') },
+      { value: 'last_quarter', label: t('Last quarter') },
+      { value: 'next_quarter', label: t('Next quarter') },
+    ],
+  },
+  {
+    label: t('Year'),
+    options: [
+      { value: 'this_year', label: t('This year') },
+      { value: 'last_year', label: t('Last year') },
+      { value: 'next_year', label: t('Next year') },
+    ],
+  },
 ];
 
 /** Периоды, которым нужно число дней. */
 export const DAY_COUNT_PERIODS = [
-  { value: 'last_n_days', label: 'Last … days' },
-  { value: 'next_n_days', label: 'Next … days' },
+  { value: 'last_n_days', label: t('Last … days') },
+  { value: 'next_n_days', label: t('Next … days') },
 ];
 
 const DEFAULT_DAYS = '30';
@@ -67,10 +97,36 @@ export function changePeriod(current: DateChoice, period: string): DateChoice {
 export function describePeriod(value: unknown, within: boolean): string | null {
   const { period, days } = toDateChoice(value);
   if (period === '') return null;
-  if (!needsDays(period)) return period.replaceAll('_', ' ');
-  const which = period === 'last_n_days' ? 'last' : 'next';
-  return `${within ? 'in ' : ''}the ${which} ${days === '1' ? 'day' : `${days} days`}`;
+  if (!needsDays(period)) return PERIOD_WORDS[period] ?? period.replaceAll('_', ' ');
+  const count = Number(days);
+  if (period === 'last_n_days') {
+    return within
+      ? t('in the last {count, plural, =1 {day} one {# day} other {# days}}', { count })
+      : t('the last {count, plural, =1 {day} one {# day} other {# days}}', { count });
+  }
+  return within
+    ? t('in the next {count, plural, =1 {day} one {# day} other {# days}}', { count })
+    : t('the next {count, plural, =1 {day} one {# day} other {# days}}', { count });
 }
+
+/** Периоды без числа посреди фразы. */
+const PERIOD_WORDS: Record<string, string> = {
+  today: t('today'),
+  yesterday: t('yesterday'),
+  tomorrow: t('tomorrow'),
+  this_week: t('this week'),
+  last_week: t('last week'),
+  next_week: t('next week'),
+  this_month: t('this month'),
+  last_month: t('last month'),
+  next_month: t('next month'),
+  this_quarter: t('this quarter'),
+  last_quarter: t('last quarter'),
+  next_quarter: t('next quarter'),
+  this_year: t('this year'),
+  last_year: t('last year'),
+  next_year: t('next year'),
+};
 
 // --- Границы периода ----------------------------------------------------------
 

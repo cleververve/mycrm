@@ -5,6 +5,7 @@ import { api, type DashboardItem, type FieldMeta, type Report, type ReportDefini
 import { useObjects } from '../App';
 import { useAsync } from '../hooks';
 import { AT_ONCE, goalIn, parseGoal, patiently, queue } from '../lib/dashboards';
+import { t } from '../lib/i18n';
 import { loadReportFields } from '../lib/reportFields';
 import { REPORTS_PATH, describeReport, isEmptyResult, normalized, planCurrency, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
 import { ErrorBanner } from './ErrorBanner';
@@ -66,9 +67,9 @@ export function DashboardTile({ tile, source, version }: Props) {
   const style = { '--width': tile.width } as CSSProperties;
   if (!report?.definition) {
     return (
-      <section className="card" style={style} aria-label={report?.label ?? 'Unavailable report'}>
+      <section className="card" style={style} aria-label={report?.label ?? t('Unavailable report')}>
         {report && <h2>{report.label}</h2>}
-        <p className="empty">This report uses data you do not have access to.</p>
+        <p className="empty">{t('This report uses data you do not have access to.')}</p>
       </section>
     );
   }
@@ -105,7 +106,7 @@ function ReportTile({ report, definition, goal, style, source, version }: Report
       </h2>
       {data && <p className="hint">{describeReport(definition, data.fields, data.result.currency)}</p>}
       <ErrorBanner error={error} />
-      {!data && !error && <p className="empty">Loading…</p>}
+      {!data && !error && <p className="empty">{t('Loading…')}</p>}
       {data && <TileResult definition={definition} goal={goal} {...data} />}
       {data?.result.currency && (
         <MissingRates currency={data.result.currency} leftOut={data.result.left_out ?? []} months={data.result.plans_without_rate ?? []} />
@@ -127,17 +128,17 @@ function TileResult({ definition, goal, fields, result }: {
   if (definition.chart === 'number') {
     const digits = totalDigits(definition, fields);
     // Цель плитки важнее плана: её задали именно здесь.
-    if (target !== null) return <GoalGauge value={result.total.value} target={target} name="the goal" digits={digits} />;
+    if (target !== null) return <GoalGauge value={result.total.value} target={target} against="goal" digits={digits} />;
     if (typeof result.plan === 'string' && Number(result.plan) > 0) {
-      return <GoalGauge value={result.total.value} target={result.plan} name="the plan" digits={digits} currency={planCurrency(definition, fields, result)} />;
+      return <GoalGauge value={result.total.value} target={result.plan} against="plan" digits={digits} currency={planCurrency(definition, fields, result)} />;
     }
   }
-  if (isEmptyResult(result) && definition.chart !== 'number') return <p className="empty">No records match this report.</p>;
+  if (isEmptyResult(result) && definition.chart !== 'number') return <p className="empty">{t('No records match this report.')}</p>;
   const hidden = result.group_count - result.groups.length;
   return (
     <>
       {wanted !== null && target === null && definition.chart === 'number' && (
-        <p className="hint">The goal is not shown: there is no exchange rate of {result.currency} for today.</p>
+        <p className="hint">{t('The goal is not shown: there is no exchange rate of {currency} for today.', { currency: result.currency ?? '' })}</p>
       )}
       <ReportChart
         definition={definition}
@@ -150,10 +151,10 @@ function TileResult({ definition, goal, fields, result }: {
           if (filter) navigate(recordsPath(definition.object, filter));
         }}
       />
-      {view.gaps && <p className="hint">Periods without records are left out: there are too many of them.</p>}
+      {view.gaps && <p className="hint">{t('Periods without records are left out: there are too many of them.')}</p>}
       {hidden > 0 && definition.chart !== 'pie' && (
         <p className="hint">
-          Shown: {result.groups.length} of {result.group_count} groups.
+          {t('Shown: {shown} of {total, plural, one {# group} other {# groups}}.', { shown: result.groups.length, total: result.group_count })}
         </p>
       )}
     </>

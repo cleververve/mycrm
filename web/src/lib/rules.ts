@@ -4,6 +4,7 @@
 import { ApiError, type FieldMeta, type ObjectDescribe, type ObjectInfo, type ValidationRuleInput } from '../api';
 import { availableListFields, editableFields } from './fields';
 import { conditionsKey, filterOperators, type FilterOperator } from './filters';
+import { t } from './i18n';
 import { relatedFields } from './relatedFields';
 
 /** На месте id в адресе страницы правила, которого ещё нет. */
@@ -15,7 +16,7 @@ export const RECORD_FIELD = '$record';
 /** «Поле» Record в редакторе условий: создаётся запись или правится. */
 export const RECORD_META: FieldMeta = {
   name: RECORD_FIELD,
-  label: 'Record',
+  label: t('Record'),
   type: 'id',
   required: false,
   read_only: true,
@@ -38,22 +39,22 @@ export const RECORD_META: FieldMeta = {
 };
 
 const RECORD_OPERATORS: FilterOperator[] = [
-  { op: 'new', label: 'is being created', input: 'none' },
-  { op: 'existing', label: 'is being edited', input: 'none' },
-  { op: 'deleted', label: 'is being deleted', input: 'none' },
-  { op: 'restored', label: 'is being restored', input: 'none' },
+  { op: 'new', label: t('is being created'), input: 'none' },
+  { op: 'existing', label: t('is being edited'), input: 'none' },
+  { op: 'deleted', label: t('is being deleted'), input: 'none' },
+  { op: 'restored', label: t('is being restored'), input: 'none' },
 ];
 
-const NEEDS_APPROVAL: FilterOperator = { op: 'needs_approval', label: 'needs approval', input: 'none' };
+const NEEDS_APPROVAL: FilterOperator = { op: 'needs_approval', label: t('needs approval'), input: 'none' };
 
 const ORDER_BILLING: FilterOperator[] = [
-  { op: 'invoiced', label: 'has invoiced one-time items', input: 'none' },
-  { op: 'pack_used', label: 'has a used prepaid pack', input: 'none' },
+  { op: 'invoiced', label: t('has invoiced one-time items'), input: 'none' },
+  { op: 'pack_used', label: t('has a used prepaid pack'), input: 'none' },
 ];
 
 const CHANGE_OPERATORS: FilterOperator[] = [
-  { op: 'changed', label: 'changed', input: 'none' },
-  { op: 'unchanged', label: 'did not change', input: 'none' },
+  { op: 'changed', label: t('changed'), input: 'none' },
+  { op: 'unchanged', label: t('did not change'), input: 'none' },
 ];
 
 /** Операции условия правила; `approvals` — записи объекта согласуют (docs/approvals.md); о счетах спрашивают только у заказа. */
@@ -83,7 +84,7 @@ export function errorFields(describe: ObjectDescribe): FieldMeta[] {
 
 /** Где правило показывает сообщение — словами. */
 export function ruleLocation(rule: Pick<ValidationRuleInput, 'error_field'>, describe: ObjectDescribe): string {
-  if (rule.error_field === null) return 'Top of the form';
+  if (rule.error_field === null) return t('Top of the form');
   return describe.fields.find((f) => f.name === rule.error_field)?.label ?? rule.error_field;
 }
 
@@ -132,7 +133,7 @@ export function formErrors(
     const field = error.field;
     if (field === null) return { byField, banner: error, fields: [] };
     if (!shown.has(field)) return { byField, banner: error, fields: [field] };
-    byField.set(field, error.code === 'required_field' ? 'This field is required' : error.message);
+    byField.set(field, error.code === 'required_field' ? t('This field is required') : error.message);
     return { byField, banner: null, fields: [field] };
   }
   const above: string[] = [];

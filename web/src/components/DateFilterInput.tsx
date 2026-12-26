@@ -2,6 +2,7 @@ import { useId, type Ref } from 'react';
 
 import { GridFilterInputDate, gridClasses, type GridFilterInputValueProps } from '@cleververve/datagrid';
 
+import { t } from '../lib/i18n';
 import {
   DAY_COUNT_PERIODS,
   MAX_DAYS,
@@ -23,12 +24,12 @@ export function DateFilterInput({ focusElementRef, ...props }: GridFilterInputVa
     <div className="date-filter">
       <select
         ref={focusElementRef as Ref<HTMLSelectElement>}
-        aria-label="Date or period"
+        aria-label={t('Date or period')}
         value={choice.period}
         disabled={disabled}
         onChange={(e) => apply(changePeriod(choice, e.target.value))}
       >
-        <option value="">Exact date</option>
+        <option value="">{t('Exact date')}</option>
         {DAY_COUNT_PERIODS.map((p) => (
           <option key={p.value} value={p.value}>
             {p.label}
@@ -57,7 +58,7 @@ export function DateFilterInput({ focusElementRef, ...props }: GridFilterInputVa
             disabled={disabled}
             onChange={(e) => apply({ ...choice, days: e.target.value })}
           />
-          <label htmlFor={daysId}>days incl. today</label>
+          <label htmlFor={daysId}>{t('days incl. today')}</label>
         </div>
       )}
     </div>

@@ -1,20 +1,23 @@
 // Использование: условия в квоте и расход подписок (docs/usage.md). Чистая логика.
 
 import type { LineUsage, UsageTerms } from '../api';
-import { money, type UsageField } from './quoteLines';
+import { inSentence, locale, t } from './i18n';
+import { money, termName, type UsageField } from './quoteLines';
 
 export const USAGE_RECORD_OBJECT = 'usage_record';
 
 /** Количество с разделителями тысяч, без лишних нулей. */
-export const amountOf = (value: unknown): string => Number(value).toLocaleString('en-US', { maximumFractionDigits: 4 });
+export const amountOf = (value: unknown): string => Number(value).toLocaleString(locale() ?? 'en-US', { maximumFractionDigits: 4 });
 
 /** Цена единицы: бывает мельче цента. */
-export const unitPrice = (value: number): string => (Math.round(value * 100) / 100 === value ? money(value) : value.toLocaleString('en-US', { maximumFractionDigits: 6 }));
+export const unitPrice = (value: number): string => (Math.round(value * 100) / 100 === value ? money(value) : value.toLocaleString(locale() ?? 'en-US', { maximumFractionDigits: 6 }));
 
 /** Ступени словами: «0.10, above 10,000 — 0.08». */
 export function tiersText(terms: UsageTerms): string {
-  const steps = (terms.tiers ?? []).map((t) => (t.above === 0 ? unitPrice(t.price) : `above ${amountOf(t.above)} — ${unitPrice(t.price)}`)).join(', ');
-  return terms.tiering === 'Volume' ? `${steps} (one price for all units)` : steps;
+  const steps = (terms.tiers ?? [])
+    .map((tier) => (tier.above === 0 ? unitPrice(tier.price) : t('above {from} — {price}', { from: amountOf(tier.above), price: unitPrice(tier.price) })))
+    .join(', ');
+  return terms.tiering === 'Volume' ? t('{steps} (one price for all units)', { steps }) : steps;
 }
 
 interface TermField {
@@ -29,15 +32,15 @@ export function termFields(usage: LineUsage, model: unknown): TermField[] {
   const plain = (value: number | undefined, none: string) => (value === undefined ? none : amountOf(value));
   if (model === 'One-time') {
     return [
-      { field: 'included_usage', label: `Prepaid${unit ? `, ${unit}` : ''}`, offered: plain(offered.included, 'nothing') },
-      { field: 'usage_months', label: 'Valid for months', offered: plain(offered.months, 'no limit') },
+      { field: 'included_usage', label: unit ? t('Prepaid, {unit}', { unit }) : t('Prepaid'), offered: plain(offered.included, t('nothing')) },
+      { field: 'usage_months', label: t('Valid for months'), offered: plain(offered.months, t('no limit')) },
     ];
   }
-  const every = (usage.terms.period ?? '').toLowerCase();
+  const every = inSentence(termName(usage.terms.period ?? ''));
   return [
-    { field: 'included_usage', label: `Included per ${every}, each`, offered: plain(offered.included, 'nothing') },
-    { field: 'usage_price', label: 'Price above the included', offered: offered.tiers ? tiersText(offered) : offered.price === undefined ? 'no charge' : unitPrice(offered.price) },
-    { field: 'usage_minimum', label: `Minimum per ${every}`, offered: offered.minimum === undefined ? 'none' : money(offered.minimum) },
-    { field: 'usage_rollover', label: 'Unused kept for periods', offered: plain(offered.rollover, 'not kept') },
+    { field: 'included_usage', label: t('Included per {period}, each', { period: every }), offered: plain(offered.included, t('nothing')) },
+    { field: 'usage_price', label: t('Price above the included'), offered: offered.tiers ? tiersText(offered) : offered.price === undefined ? t('no charge') : unitPrice(offered.price) },
+    { field: 'usage_minimum', label: t('Minimum per {period}', { period: every }), offered: offered.minimum === undefined ? t('none') : money(offered.minimum) },
+    { field: 'usage_rollover', label: t('Unused kept for periods'), offered: plain(offered.rollover, t('not kept')) },
   ];
 }

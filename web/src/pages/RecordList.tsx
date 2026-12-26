@@ -32,7 +32,9 @@ import { ViewBar } from '../components/ViewBar';
 import { FilterChips, ListHeader, ListNotices } from '../components/ListParts';
 import { useAsync, useDebounced } from '../hooks';
 import { acceptQuestion, leftUnaccepted, looksAccepted, meansAccepted, startsText, wouldAccept } from '../lib/acceptance';
+import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
+import { gridLocaleText } from '../lib/gridLocale';
 import { defaultBoard, parseBoardParam, usableBoard } from '../lib/board';
 import { clashingFields, describeFor, lookupIds } from '../lib/fields';
 import { rowProblem } from '../lib/filterRow';
@@ -82,7 +84,7 @@ import { BoardList } from './BoardList';
 import { useCsvExport, useFilterModel, useListParams, type ListPageProps } from './listState';
 
 const PAGE_SIZES = [25, 50, 100];
-const LOCALE_TEXT = { filterValueTrue: 'Yes', filterValueFalse: 'No' };
+const LOCALE_TEXT = gridLocaleText({ filterValueTrue: t('Yes'), filterValueFalse: t('No') });
 const SLOTS = { columnsManagement: ColumnsManagement };
 
 export function RecordList() {
@@ -111,7 +113,7 @@ export function RecordList() {
 
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
   // При смене объекта прежнее описание ещё держится, пока грузится новое.
-  if (loaded.data?.describe.name !== object) return <p className="empty">Loading…</p>;
+  if (loaded.data?.describe.name !== object) return <p className="empty">{t('Loading…')}</p>;
 
   const { describe, views, fields } = loaded.data;
   const { view, missing } = chooseView(views, params.get('view'));
@@ -180,7 +182,7 @@ function useRowHidden(): [boolean, (hidden: boolean) => void] {
 const MARKER_FIELD = '__changes';
 const MARKER_COLUMN: GridColDef<RecordData> = {
   field: MARKER_FIELD,
-  headerName: 'Changes',
+  headerName: t('Changes'),
   width: 36,
   minWidth: 36,
   align: 'center',
@@ -193,10 +195,7 @@ const MARKER_COLUMN: GridColDef<RecordData> = {
   renderHeader: () => null,
   renderCell: (params) => <RowMarker row={params.row} />,
 };
-function errorText(count: number): string {
-  return count === 1 ? '1 record with errors is' : `${count} records with errors are`;
-}
-const WAIT_SAVING = 'Saving… wait until it finishes';
+const WAIT_SAVING = t('Saving… wait until it finishes');
 const NO_SELECTION: GridRowSelectionModel = { type: 'include', ids: new Set() };
 
 /** Клавиша, которая начинает правку набором текста. */
@@ -709,7 +708,11 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     const rowIndex = target ? grid?.getRowIndexRelativeToVisibleRows(target.id) ?? -1 : -1;
     if (!grid || !target || rowIndex < 0) {
       // Не молчим: к записи не перейти.
-      setStatus(`${errorText(errorCount)} not on this page; Discard or go back`);
+      setStatus(
+        t('{count, plural, one {# record with errors is not on this page; Discard or go back} other {# records with errors are not on this page; Discard or go back}}', {
+          count: errorCount,
+        }),
+      );
       return;
     }
     const field = target.field ?? MARKER_FIELD;
@@ -754,7 +757,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         settings={<ListSettings mode={mode} onMode={chooseMode} buttonRef={settingsRef} />}
       >
         <button type="button" aria-haspopup="dialog" onClick={() => apiRef.current?.showPreferences('columns')}>
-          Columns
+          {t('Columns')}
         </button>
         {mode === 'row' ? (
           <button
@@ -766,11 +769,11 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
               if (!shown.or) setRowHidden(!rowHidden);
             }}
           >
-            Filters{filter.conditions.length > 0 && ` (${filter.conditions.length})`}
+            {filter.conditions.length > 0 ? t('Filters ({count})', { count: filter.conditions.length }) : t('Filters')}
           </button>
         ) : (
           <button type="button" aria-haspopup="dialog" onClick={() => apiRef.current?.showFilterPanel()}>
-            Filters{filter.conditions.length > 0 && ` (${filter.conditions.length})`}
+            {filter.conditions.length > 0 ? t('Filters ({count})', { count: filter.conditions.length }) : t('Filters')}
           </button>
         )}
       </ListHeader>
@@ -778,14 +781,14 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         <div
           className="form-actions"
           role="alertdialog"
-          aria-label="Switch to the filter row"
+          aria-label={t('Switch to the filter row')}
           aria-describedby={switchTextId}
           onKeyDown={(event) => {
             if (event.key === 'Escape') closeSwitch();
           }}
         >
           <span id={switchTextId}>
-            This filter cannot be shown in the filter row: {switchProblem}. Clear it and switch?
+            {t('This filter cannot be shown in the filter row: {problem}. Clear it and switch?', { problem: switchProblem })}
           </span>
           <button
             type="button"
@@ -795,10 +798,10 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
               guard(() => url.setFilterModeCleared('row'));
             }}
           >
-            Clear and switch
+            {t('Clear and switch')}
           </button>
           <button type="button" autoFocus onClick={closeSwitch}>
-            Cancel
+            {t('Cancel')}
           </button>
         </div>
       )}
@@ -821,7 +824,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
       ))}
       {shown.or && (
         <p className="hint" id={orHintId}>
-          Conditions joined with OR are shown as chips. The filter row returns when one condition is left.
+          {t('Conditions joined with OR are shown as chips. The filter row returns when one condition is left.')}
         </p>
       )}
       <FilterChips chips={chips} logic={filter.logic} fields={available} names={names ?? {}} onRemove={(chip) => guard(() => removeChip(chip))} />
@@ -835,7 +838,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         <div
           className="form-actions"
           role="alertdialog"
-          aria-label="Discard changes?"
+          aria-label={t('Discard changes?')}
           aria-describedby={discardTextId}
           aria-modal="true"
           onKeyDown={(event) => {
@@ -843,12 +846,12 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
             trapTab(event);
           }}
         >
-          <span id={discardTextId}>Discard changes? {discardText(edits.size)}</span>
+          <span id={discardTextId}>{t('Discard changes? {details}', { details: discardText(edits.size) })}</span>
           <button type="button" className="danger" onClick={discardAndGo}>
-            Discard changes
+            {t('Discard changes')}
           </button>
           <button type="button" ref={keepButtonRef} onClick={keepEditing}>
-            Keep editing
+            {t('Keep editing')}
           </button>
         </div>
       )}
@@ -916,7 +919,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
         </InlineEditContext.Provider>
       </div>
       {(dirty || saving) && (
-        <div className="edit-panel form-actions" role="region" aria-label="Unsaved changes">
+        <div className="edit-panel form-actions" role="region" aria-label={t('Unsaved changes')}>
           <span>{changedText(edits.size)}</span>
           {errorCount > 0 && (
             <button type="button" className="link" onClick={focusFirstError}>
@@ -934,7 +937,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
               // Свои ключи и «Keep editing» на месте Save: второе нажатие на Save не должно принять квоту.
               <Fragment key="accepting">
                 <button type="button" className="primary" onClick={() => void save(edits)}>
-                  Accept
+                  {t('Accept')}
                 </button>
                 <button
                   type="button"
@@ -944,16 +947,16 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
                     focusGrid(gridBoxRef.current);
                   }}
                 >
-                  Keep editing
+                  {t('Keep editing')}
                 </button>
               </Fragment>
             ) : (
               <Fragment key="editing">
                 <button type="button" aria-disabled={saving || undefined} onClick={cancelEdits}>
-                  Cancel
+                  {t('Cancel')}
                 </button>
                 <button type="button" className="primary" aria-disabled={saving || undefined} onClick={() => void save()}>
-                  {saving ? 'Saving…' : 'Save'}
+                  {saving ? t('Saving…') : t('Save')}
                 </button>
               </Fragment>
             )}

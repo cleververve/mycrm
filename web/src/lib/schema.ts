@@ -10,6 +10,7 @@ import type {
   ObjectUsage,
 } from '../api';
 import { MAX_TRACKED_FIELDS, canTrackHistory, trackedCount } from './history';
+import { t } from './i18n';
 import { alwaysSearched, canSearch } from './search';
 
 /**
@@ -73,17 +74,24 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
     money,
     note,
   });
-  const what = `its ${listed([
-    'label',
-    ...(history ? ['history tracking'] : []),
-    ...(search ? ['search'] : []),
-    ...(externalId ? ['external ID'] : []),
-  ])}`;
-  if (field.system) return locked(false, `A system field: only ${what} can be changed.`);
-  if (!field.custom) return locked(false, `A standard field: ${what} can be changed, and it cannot be deleted.`);
-  if (field.rollup) return locked(true, `A roll-up summary field is calculated, so only its label${money ? ' and whether it is money' : ''} can be changed.`);
+  const what = listed([
+    t('label'),
+    ...(history ? [t('history tracking')] : []),
+    ...(search ? [t('search')] : []),
+    ...(externalId ? [t('external ID')] : []),
+  ]);
+  if (field.system) return locked(false, t('A system field: only its {properties} can be changed.', { properties: what }));
+  if (!field.custom) return locked(false, t('A standard field: its {properties} can be changed, and it cannot be deleted.', { properties: what }));
+  if (field.rollup) {
+    return locked(
+      true,
+      money
+        ? t('A roll-up summary field is calculated, so only its label and whether it is money can be changed.')
+        : t('A roll-up summary field is calculated, so only its label can be changed.'),
+    );
+  }
   if (field.formula !== null) {
-    return { ...locked(true, 'Calculated when a record is read. Nobody can edit the value.'), formula: true };
+    return { ...locked(true, t('Calculated when a record is read. Nobody can edit the value.')), formula: true };
   }
   return {
     required: field.type !== 'checkbox' && field.type !== 'masterdetail' && !isOwnerField(field),
@@ -97,9 +105,9 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
     money,
     note:
       field.type === 'masterdetail'
-        ? 'A master-detail field is always required.'
+        ? t('A master-detail field is always required.')
         : isOwnerField(field)
-          ? 'A record always has an owner, so the field stays required.'
+          ? t('A record always has an owner, so the field stays required.')
           : null,
   };
 }
@@ -112,10 +120,10 @@ export function fieldAbilities(field: FieldMeta): FieldAbilities {
 export function historyTracking(field: FieldMeta, fields: readonly FieldMeta[]): { hint: string; blocked: string | null } {
   const count = trackedCount(fields);
   return {
-    hint: `${count} of ${MAX_TRACKED_FIELDS} fields track history`,
+    hint: t('{count} of {max} fields track history', { count, max: MAX_TRACKED_FIELDS }),
     blocked:
       !field.track_history && count >= MAX_TRACKED_FIELDS
-        ? `At most ${MAX_TRACKED_FIELDS} fields of an object can track history: switch it off for another field first.`
+        ? t('At most {max} fields of an object can track history: switch it off for another field first.', { max: MAX_TRACKED_FIELDS })
         : null,
   };
 }
@@ -125,18 +133,20 @@ export function historyTracking(field: FieldMeta, fields: readonly FieldMeta[]):
  * не меняется (Name ищется всегда); `hint` — подсказка под ним.
  */
 export function searchOption(field: FieldMeta): { locked: boolean; hint: string } | null {
-  if (alwaysSearched(field)) return { locked: true, hint: 'Name is always searched.' };
+  if (alwaysSearched(field)) return { locked: true, hint: t('Name is always searched.') };
   if (!canSearch(field)) return null;
-  return { locked: false, hint: 'Global search in the header finds records by this field too.' };
+  return { locked: false, hint: t('Global search in the header finds records by this field too.') };
 }
 
 /** Подсказка флажка «External ID» в мастере и на странице поля. */
-export const EXTERNAL_ID_HINT =
-  'Unique, case-insensitive. Import can find records by it, and lookups can refer to records by it.';
+export const EXTERNAL_ID_HINT = t(
+  'Unique, case-insensitive. Import can find records by it, and lookups can refer to records by it.',
+);
 
 /** Подсказка флажка «Money». */
-export const MONEY_HINT =
-  'An amount in the currency of the record, or in the company currency if the record has none. Reports convert it into the currency of the person who looks at them; a roll-up summary converts the amounts it adds up.';
+export const MONEY_HINT = t(
+  'An amount in the currency of the record, or in the company currency if the record has none. Reports convert it into the currency of the person who looks at them; a roll-up summary converts the amounts it adds up.',
+);
 
 /** Состояние формы правки поля: числа — текстом, как их вводят. */
 export interface FieldForm {
@@ -184,7 +194,7 @@ export function fieldChanges(field: FieldMeta, form: FieldForm): { changes: Fiel
   const fail = (problem: string) => ({ changes: {}, problem });
 
   const label = form.label.trim();
-  if (label === '') return fail('Enter a label.');
+  if (label === '') return fail(t('Enter a label.'));
   if (label !== field.label) changes.label = label;
 
   if (abilities.required && form.required !== field.required) changes.required = form.required;
@@ -196,20 +206,20 @@ export function fieldChanges(field: FieldMeta, form: FieldForm): { changes: Fiel
   if (abilities.length) {
     const blank = form.length.trim() === '';
     const length = wholeNumber(form.length);
-    if (blank && field.type === 'text') return fail('Enter a max length from 1 to 255.');
-    if (!blank && (length === null || length < 1)) return fail('Max length must be a whole number, 1 or more.');
+    if (blank && field.type === 'text') return fail(t('Enter a max length from 1 to 255.'));
+    if (!blank && (length === null || length < 1)) return fail(t('Max length must be a whole number, 1 or more.'));
     if (field.type === 'text' && length !== null && length > 255) {
-      return fail('A text field holds up to 255 characters; use a text area for longer text.');
+      return fail(t('A text field holds up to 255 characters; use a text area for longer text.'));
     }
     if (length !== field.length) changes.length = length;
   }
 
   if (abilities.formula) {
-    if (form.formula.trim() === '') return fail('Enter a formula.');
+    if (form.formula.trim() === '') return fail(t('Enter a formula.'));
     if (form.formula !== field.formula) changes.formula = form.formula;
     if (field.type === 'decimal') {
       const scale = wholeNumber(form.scale);
-      if (scale === null || scale > 18) return fail('Decimal places must be from 0 to 18.');
+      if (scale === null || scale > 18) return fail(t('Decimal places must be from 0 to 18.'));
       if (scale !== field.scale) changes.scale = scale;
     }
   }
@@ -217,8 +227,8 @@ export function fieldChanges(field: FieldMeta, form: FieldForm): { changes: Fiel
   if (abilities.digits) {
     const precision = wholeNumber(form.precision);
     const scale = wholeNumber(form.scale);
-    if (precision === null || precision < 1 || precision > 38) return fail('Total digits must be from 1 to 38.');
-    if (scale === null || scale > precision) return fail('Decimal places must be from 0 to the total digits.');
+    if (precision === null || precision < 1 || precision > 38) return fail(t('Total digits must be from 1 to 38.'));
+    if (scale === null || scale > precision) return fail(t('Decimal places must be from 0 to the total digits.'));
     if (precision !== field.precision) changes.precision = precision;
     if (scale !== field.scale) changes.scale = scale;
   }
@@ -239,11 +249,11 @@ export function objectForm(object: ObjectInfo): ObjectForm {
 export function objectChanges(object: ObjectInfo, form: ObjectForm): { changes: ObjectChanges; problem: string | null } {
   const changes: ObjectChanges = {};
   const label = form.label.trim();
-  if (label === '') return { changes, problem: 'Enter a label.' };
+  if (label === '') return { changes, problem: t('Enter a label.') };
   if (label !== object.label) changes.label = label;
   if (object.name_format !== null && form.nameFormat !== object.name_format) {
     if (!/\{0+\}/.test(form.nameFormat)) {
-      return { changes: {}, problem: 'The name format needs a place for the number, such as {0000}.' };
+      return { changes: {}, problem: t('The name format needs a place for the number, such as {example}.', { example: '{0000}' }) };
     }
     changes.name_format = form.nameFormat;
   }
@@ -258,61 +268,68 @@ export function hasChanges(changes: FieldChanges | ObjectChanges): boolean {
   return Object.keys(changes).length > 0;
 }
 
+const COUNTED = {
+  record: (count: number) => t('{count, plural, one {# record} other {# records}}', { count }),
+  field: (count: number) => t('{count, plural, one {# field} other {# fields}}', { count }),
+  'list view': (count: number) => t('{count, plural, one {# list view} other {# list views}}', { count }),
+  trigger: (count: number) => t('{count, plural, one {# trigger} other {# triggers}}', { count }),
+};
+
 /** «1 record», «3 records». */
-export function counted(count: number, noun: string): string {
-  return `${count} ${count === 1 ? noun : `${noun}s`}`;
+export function counted(count: number, noun: keyof typeof COUNTED): string {
+  return COUNTED[noun](count);
 }
 
 /** «a», «a and b», «a, b and c». */
 function listed(parts: string[]): string {
   if (parts.length <= 1) return parts.join('');
-  return `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+  return t('{items} and {last}', { items: parts.slice(0, -1).join(', '), last: parts[parts.length - 1]! });
 }
 
 /** Чем обернётся удаление поля: по строке на каждое последствие. Триггеры показываются отдельно. */
 export function fieldRemovalEffects(field: FieldMeta, objectLabel: string, usage: FieldUsage): string[] {
   const effects: string[] = [];
   if (usage.records === null) {
-    effects.push('The field is calculated, so no entered data is lost.');
+    effects.push(t('The field is calculated, so no entered data is lost.'));
   } else if (usage.records === 0) {
-    effects.push('No record has a value in this field.');
+    effects.push(t('No record has a value in this field.'));
   } else {
     effects.push(
-      `The values in ${counted(usage.records, 'record')} are deleted for good: fields have no recycle bin.`,
+      t('{count, plural, one {The values in # record are deleted for good: fields have no recycle bin.} other {The values in # records are deleted for good: fields have no recycle bin.}}', {
+        count: usage.records,
+      }),
     );
   }
   if (field.type === 'masterdetail') {
     effects.push(
-      `${objectLabel} records stop following their master record: they are no longer deleted with it, and access to them is set on its own.`,
+      t('{object} records stop following their master record: they are no longer deleted with it, and access to them is set on its own.', { object: objectLabel }),
     );
   }
   if (usage.layout?.placed || (usage.layout?.conditions ?? 0) > 0) {
     const conditions = usage.layout?.conditions ?? 0;
     const parts = [
-      ...(usage.layout?.placed ? ['the field itself'] : []),
-      ...(conditions > 0
-        ? [`${counted(conditions, 'visibility condition')} that ${conditions === 1 ? 'uses' : 'use'} it`]
-        : []),
+      ...(usage.layout?.placed ? [t('the field itself')] : []),
+      ...(conditions > 0 ? [t('{count, plural, one {# visibility condition that uses it} other {# visibility conditions that use it}}', { count: conditions })] : []),
     ];
-    effects.push(`The record form loses ${listed(parts)}.`);
+    effects.push(t('The record form loses {parts}.', { parts: listed(parts) }));
   }
   for (const view of usage.views) {
     const parts = [
-      ...(view.filter ? ['its conditions on this field'] : []),
-      ...(view.sort ? ['its sort order'] : []),
-      ...(view.columns ? ['the column'] : []),
-      ...(view.board ? ['this field of its board'] : []),
+      ...(view.filter ? [t('its conditions on this field')] : []),
+      ...(view.sort ? [t('its sort order')] : []),
+      ...(view.columns ? [t('the column')] : []),
+      ...(view.board ? [t('this field of its board')] : []),
     ];
-    effects.push(`List view “${view.label}” of ${view.object_label} loses ${listed(parts)}.`);
+    effects.push(t('List view “{view}” of {object} loses {parts}.', { view: view.label, object: view.object_label, parts: listed(parts) }));
   }
   if (usage.personal_views > 0) {
     effects.push(
-      `${counted(usage.personal_views, 'personal list view')} ${usage.personal_views === 1 ? 'loses' : 'lose'} it the same way.`,
+      t('{count, plural, one {# personal list view loses it the same way.} other {# personal list views lose it the same way.}}', { count: usage.personal_views }),
     );
   }
   for (const list of usage.related_lists) {
-    const parts = [...(list.columns ? ['the column'] : []), ...(list.sort ? ['its sort order'] : [])];
-    effects.push(`The ${objectLabel} related list on the ${list.object_label} record form loses ${listed(parts)}.`);
+    const parts = [...(list.columns ? [t('the column')] : []), ...(list.sort ? [t('its sort order')] : [])];
+    effects.push(t('The {object} related list on the {other} record form loses {parts}.', { object: objectLabel, other: list.object_label, parts: listed(parts) }));
   }
   return effects;
 }
@@ -322,21 +339,25 @@ export function objectRemovalEffects(usage: ObjectUsage): string[] {
   const effects: string[] = [];
   const total = usage.records + usage.deleted_records;
   if (total === 0) {
-    effects.push('The object has no records.');
+    effects.push(t('The object has no records.'));
   } else {
-    const binned = usage.deleted_records > 0 ? `, ${usage.deleted_records} of them in the recycle bin,` : '';
     effects.push(
-      `${counted(total, 'record')}${binned} ${total === 1 ? 'is' : 'are'} deleted for good and cannot be restored.`,
+      usage.deleted_records > 0
+        ? t('{count, plural, one {# record, {binned} of them in the recycle bin, is deleted for good and cannot be restored.} other {# records, {binned} of them in the recycle bin, are deleted for good and cannot be restored.}}', {
+            count: total,
+            binned: usage.deleted_records,
+          })
+        : t('{count, plural, one {# record is deleted for good and cannot be restored.} other {# records are deleted for good and cannot be restored.}}', { count: total }),
     );
   }
   const parts = [
     ...(usage.fields > 0 ? [counted(usage.fields, 'field')] : []),
-    ...(usage.layout ? ['the record form'] : []),
+    ...(usage.layout ? [t('the record form')] : []),
     ...(usage.views > 0 ? [counted(usage.views, 'list view')] : []),
     ...(usage.triggers > 0 ? [counted(usage.triggers, 'trigger')] : []),
-    ...(usage.flows > 0 ? [`${counted(usage.flows, 'flow')} with the waiting deliveries`] : []),
-    ...(usage.roles > 0 ? [`permissions in ${counted(usage.roles, 'role')}`] : []),
+    ...(usage.flows > 0 ? [t('{count, plural, one {# flow with the waiting deliveries} other {# flows with the waiting deliveries}}', { count: usage.flows })] : []),
+    ...(usage.roles > 0 ? [t('{count, plural, one {permissions in # role} other {permissions in # roles}}', { count: usage.roles })] : []),
   ];
-  if (parts.length > 0) effects.push(`Deleted with it: ${listed(parts)}.`);
+  if (parts.length > 0) effects.push(t('Deleted with it: {parts}.', { parts: listed(parts) }));
   return effects;
 }

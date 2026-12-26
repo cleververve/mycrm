@@ -10,6 +10,7 @@ import type { FieldMeta, LayoutSection, ListFilter, NameMap, ObjectDescribe, Rec
 import { describeLogic, parseLogic } from './conditionLogic';
 import { detailFields, editableFields, fromFormValue, systemInfoFields, type FormValues } from './fields';
 import { describeCondition } from './filters';
+import { t } from './i18n';
 import { CONVERSION_FIELDS, LEAD_OBJECT } from './leads';
 import { matchesFilter, type VisibilityContext } from './visibility';
 
@@ -138,13 +139,13 @@ export function formRecord(
 
 /** Условия видимости одной фразой: «Industry is Banking and Converted is Yes». */
 export function describeVisibility(filter: ListFilter | null, fields: FieldMeta[], names: NameMap): string {
-  if (!filter || filter.conditions.length === 0) return 'Always shown';
+  if (!filter || filter.conditions.length === 0) return t('Always shown');
   const texts = filter.conditions.map((c) => describeCondition(c, fields, names));
   if (filter.expression != null) {
     const { tree } = parseLogic(filter.expression, texts.length);
-    return tree ? `Shown when ${describeLogic(tree, (n) => texts[n - 1] ?? '')}` : 'The condition logic has an error';
+    return tree ? t('Shown when {conditions}', { conditions: describeLogic(tree, (n) => texts[n - 1] ?? '') }) : t('The condition logic has an error');
   }
-  return `Shown when ${texts.join(filter.logic === 'or' ? ' or ' : ' and ')}`;
+  return t('Shown when {conditions}', { conditions: texts.join(` ${filter.logic === 'or' ? t('or') : t('and')} `) });
 }
 
 // --- Правка формы ---------------------------------------------------------------

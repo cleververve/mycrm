@@ -5,6 +5,7 @@ import { useObjects } from '../App';
 import { newRecordPreset } from '../lib/access';
 import { applyChange, buildPayload, clashingFields, describeFor, initialFormValues, validateValues, withFixedControlling, withFresh, withSeen, type FormValues } from '../lib/fields';
 import { attentionText, showFailure } from '../lib/formFocus';
+import { inSentence, t } from '../lib/i18n';
 import { UNCHOSEN } from '../lib/lookup';
 import { formErrors, withoutFieldError } from '../lib/rules';
 import { activityFields, createLabel, newActivityValues } from '../lib/timeline';
@@ -62,7 +63,7 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
   const leftover = describe.fields.find((f) => typed[f.name]?.trim());
   const changed = leftover !== undefined || Object.keys(buildPayload(describe, values, initial)).length > 0;
   /** На карточке записи об уходе переспрашивает она: форма может стоять на закрытой вкладке. */
-  const page = useUnsaved('the activity', changed);
+  const page = useUnsaved(t('the activity'), changed);
 
   /** Сколько раз не удалось сохранить: после отрисовки фокус уходит к ошибке. */
   const [failures, setFailures] = useState(0);
@@ -90,7 +91,7 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
     (name) => describe.fields.find((f) => f.name === name)?.label ?? name,
   );
   const choiceValues = withFixedControlling(describe.fields, values, record);
-  const title = record ? `Edit ${kind.label}` : createLabel(kind);
+  const title = record ? t('Edit {activity}', { activity: kind.label }) : createLabel(kind);
 
   const fail = (e: Error) => {
     setError(e);
@@ -143,7 +144,7 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
       }}
     >
       {/* На карточке спрашивает она сама: лента может стоять на закрытой вкладке. */}
-      {changed && !page && <LeaveGuard question={`Leave without saving the ${kind.label.toLowerCase()}?`} />}
+      {changed && !page && <LeaveGuard question={t('Leave without saving the {activity}?', { activity: inSentence(kind.label) })} />}
       <h3>{title}</h3>
       <ErrorBanner error={errors.banner} />
       <div className="fields columns">
@@ -172,14 +173,14 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
       </div>
       <div className="form-actions">
         <button type="submit" className="primary" disabled={saving}>
-          {saving ? 'Saving…' : 'Save'}
+          {saving ? t('Saving…') : t('Save')}
         </button>
         <button type="button" disabled={saving} onClick={onCancel}>
-          Cancel
+          {t('Cancel')}
         </button>
         {fields.more.length > 0 && (
           <button type="button" aria-expanded={more} onClick={() => setMore(!more)}>
-            {more ? 'Fewer fields' : 'More fields'}
+            {more ? t('Fewer fields') : t('More fields')}
           </button>
         )}
         {errors.byField.size > 0 && (

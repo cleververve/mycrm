@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 
 import type { AppInfo } from '../api';
 import { ALL_ITEMS } from '../lib/apps';
+import { t } from '../lib/i18n';
 
 interface Props {
   apps: AppInfo[];
@@ -19,7 +20,7 @@ export function AppSwitch({ apps, current, onOpen }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const menuId = useId();
-  const items = [...apps.map(({ id, label }) => ({ id, label })), { id: ALL_ITEMS, label: 'All items' }];
+  const items = [...apps.map(({ id, label }) => ({ id, label })), { id: ALL_ITEMS, label: t('All items') }];
   const label = items.find((item) => item.id === current)?.label;
 
   useEffect(() => {
@@ -58,14 +59,14 @@ export function AppSwitch({ apps, current, onOpen }: Props) {
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        aria-label={`App: ${label}`}
+        aria-label={t('App: {name}', { name: label ?? '' })}
         onClick={() => setOpen(!open)}
       >
         <span>{label}</span>
         <span aria-hidden="true">▾</span>
       </button>
       {open && (
-        <div id={menuId} role="menu" aria-label="Apps">
+        <div id={menuId} role="menu" aria-label={t('Apps')}>
           {items.map((item) => (
             <button
               type="button"

@@ -7,13 +7,14 @@
 
 import type { FieldMeta, HistoryBlock, HistoryEvent, HistoryPage, HistoryRow } from '../api';
 import { isReference } from './fields';
+import { t } from './i18n';
 import { DEFAULT_ROWS } from './relatedLists';
 
 /** Больше полей одного объекта сервер отслеживать не даст. */
 export const MAX_TRACKED_FIELDS = 20;
 
 /** Заголовок блока без своей подписи. */
-export const HISTORY_TITLE = 'History';
+export const HISTORY_TITLE = t('History');
 
 // --- Поля -------------------------------------------------------------------------
 
@@ -59,9 +60,9 @@ export function storedHistory(block: HistoryBlock): HistoryBlock {
 
 /** Что пишется в колонке Field у событий без поля. */
 export const EVENT_TEXT: Record<Exclude<HistoryEvent, 'changed'>, string> = {
-  created: 'Created.',
-  deleted: 'Deleted.',
-  restored: 'Restored.',
+  created: t('Created.'),
+  deleted: t('Deleted.'),
+  restored: t('Restored.'),
 };
 
 /**

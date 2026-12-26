@@ -1,4 +1,5 @@
 import { ApiError } from '../api';
+import { t } from './i18n';
 
 // Общее у перечней на карточке, которые ведут строку за строкой: ручной доступ к записи (панель
 // «Sharing», docs/record-sharing.md) и дополнительные роли (панели «Roles» и «Users»,
@@ -176,7 +177,7 @@ export function withUpdatedRows<T>(shown: ShownList<T>, rows: T[]): ShownList<T>
 }
 
 /** Перечень изменился, пока его листали: строка могла сдвинуться мимо догрузки. */
-export const LIST_CHANGED_HINT = 'The list has changed since it was opened: reload the page to see all of it.';
+export const LIST_CHANGED_HINT = t('The list has changed since it was opened: reload the page to see all of it.');
 
 /**
  * Менялся ли перечень мимо этой панели с прошлой страницы — по числу строк. Добавленная здесь строка

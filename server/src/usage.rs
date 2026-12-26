@@ -86,7 +86,7 @@ const PERIOD_JSON: &str = "jsonb_build_object('period_start', u.period_start, 'p
 pub async fn of_subscription(State(state): State<AppState>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     let (mut tx, access) = open(&state, &user, SUBSCRIPTION_OBJECT, &id).await?;
     let sql = format!(
-        "SELECT jsonb_build_object('name', y.name, 'unit', y.unit, 'measure', y.measure, 'periods',
+        "SELECT jsonb_build_object('name', crm.record_text(y.id, 'name', y.name), 'unit', crm.record_text(y.id, 'unit', y.unit), 'measure', y.measure, 'periods',
                     (SELECT coalesce(jsonb_agg({PERIOD_JSON} ORDER BY u.period_start DESC), '[]')
                        FROM crm.account_usage(s.account_id, crm.local_date(now())) u WHERE u.subscription_id = s.id))
            FROM crm.subscription s JOIN crm.usage_type y ON y.id = s.usage_type_id WHERE s.id = $1 AND $2"
@@ -109,12 +109,12 @@ pub async fn of_account(State(state): State<AppState>, user: CurrentUser, Path(i
         "WITH usage AS MATERIALIZED (SELECT * FROM crm.account_usage($1, crm.local_date(now())))
          SELECT jsonb_build_object(
             'subscriptions', (SELECT coalesce(jsonb_agg({PERIOD_JSON} || jsonb_build_object(
-                    'subscription_id', t.id, 'subscription', coalesce(p.name, t.name), 'name', y.name, 'unit', y.unit, 'currency', t.currency)
+                    'subscription_id', t.id, 'subscription', coalesce(crm.record_text(p.id, 'name', p.name), t.name), 'name', crm.record_text(y.id, 'name', y.name), 'unit', crm.record_text(y.id, 'unit', y.unit), 'currency', t.currency)
                     ORDER BY u.period_end, t.name), '[]')
                 FROM usage u JOIN crm.subscription t ON t.id = u.subscription_id JOIN crm.usage_type y ON y.id = t.usage_type_id
                 LEFT JOIN crm.product p ON p.id = t.product_id
                WHERE $2 AND NOT u.is_closed AND {}),
-            'packs', (SELECT coalesce(jsonb_agg(jsonb_build_object('order_line_id', k.order_line_id, 'name', y.name, 'unit', y.unit,
+            'packs', (SELECT coalesce(jsonb_agg(jsonb_build_object('order_line_id', k.order_line_id, 'name', crm.record_text(y.id, 'name', y.name), 'unit', crm.record_text(y.id, 'unit', y.unit),
                     'quantity', k.quantity::text, 'valid_until', k.valid_until,
                     'starts_on', CASE WHEN $6 AND k.valid_from > crm.local_date(now()) THEN k.valid_from END, 'left', (k.quantity - n.taken)::text)
                     ORDER BY k.valid_until, k.valid_from, k.order_line_id), '[]')

@@ -37,6 +37,7 @@ pub mod formula;
 pub mod history;
 pub mod home;
 pub mod import;
+pub mod language;
 pub mod layouts;
 pub mod leads;
 pub mod meta;
@@ -92,6 +93,7 @@ pub struct AppState {
 }
 
 pub fn app(state: AppState) -> Router {
+    let texts = language::Cache::default();
     Router::new()
         .route("/api/objects", get(meta::list_objects).post(meta::create_object))
         .route(
@@ -263,6 +265,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/role-assignments", get(role_assignments::list).post(role_assignments::change))
         .route("/api/role-assignments/history", get(role_assignments::history))
         .layer(axum::middleware::from_fn(rules::with_time_zone))
+        .layer(axum::middleware::from_fn_with_state((state.db.clone(), texts.clone()), language::with_language))
+        .layer(axum::Extension(texts))
         .layer(axum::middleware::from_fn_with_state(state.trigger_time, triggers::with_time_limit))
         .layer(axum::middleware::from_fn(auth::reject_cross_site))
         .layer(axum::middleware::from_fn(auth::security_headers))
@@ -277,7 +281,8 @@ fn price_table() -> DefaultBodyLimit {
 
 /// Открывает транзакцию от имени пользователя: триггеры схемы `crm` берут из
 /// настройки `crm.user_id` автора изменений, представления — «чьи» просмотры, а
-/// формулы из `crm.time_zone` — пояс, в котором считать «сегодня».
+/// формулы из `crm.time_zone` — пояс, в котором считать «сегодня», `crm.record_text` из
+/// `crm.language` — язык названий продуктов.
 pub async fn begin_as(
     db: &PgPool,
     user_id: &str,
@@ -285,9 +290,10 @@ pub async fn begin_as(
     let mut tx = db.begin().await?;
     let zone = rules::request_zone();
     let zone = rules::known_zone(&mut tx, &zone).await?;
-    sqlx::query("SELECT set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true)")
+    sqlx::query("SELECT set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true), set_config('crm.language', $3, true)")
         .bind(user_id)
         .bind(zone)
+        .bind(language::code().unwrap_or_default())
         .execute(&mut *tx)
         .await?;
     Ok(tx)

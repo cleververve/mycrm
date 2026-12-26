@@ -4,6 +4,7 @@ import { api } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { Timeline } from '../components/Timeline';
 import { useAsync } from '../hooks';
+import { t } from '../lib/i18n';
 import { pageTimelines } from '../lib/page';
 import { TIMELINE_PAGE_ROWS, newTimelineBlock } from '../lib/timeline';
 
@@ -26,11 +27,11 @@ export function TimelinePage() {
     return (
       <div className="page">
         <ErrorBanner error={error} />
-        <Link to={`/o/${object}`}>Back to list</Link>
+        <Link to={`/o/${object}`}>{t('Back to list')}</Link>
       </div>
     );
   }
-  if (!data || loading) return <p className="empty">Loading…</p>;
+  if (!data || loading) return <p className="empty">{t('Loading…')}</p>;
   const { describe, record, block } = data;
   return (
     <div className="page">
@@ -39,7 +40,7 @@ export function TimelinePage() {
           <Link className="crumb" to={`/o/${object}/${id}`}>
             {record.name}
           </Link>
-          <h1>All activities</h1>
+          <h1>{t('All activities')}</h1>
         </div>
       </header>
       <Timeline key={id} block={block} describe={describe} record={record} whole rows={TIMELINE_PAGE_ROWS} />

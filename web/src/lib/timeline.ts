@@ -19,10 +19,11 @@ import type {
   TimelineRow,
 } from '../api';
 import { detailFields, formFields, formatDateTime, formatValue, isReference, systemInfoFields, toFormValue, toLocalInput, type FormValues } from './fields';
+import { inSentence, locale as shownLocale, t } from './i18n';
 import { localDay } from './periods';
 
 /** Заголовок блока без своей подписи. */
-export const TIMELINE_TITLE = 'Activity';
+export const TIMELINE_TITLE = t('Activity');
 
 /** Сколько активностей раздела показано сразу и догружается по «Show more»: на карточке и на своей странице. */
 export const TIMELINE_ROWS = 20;
@@ -85,10 +86,10 @@ export function requestedChildren(block: Pick<TimelineBlock, 'rollup'>, info: Ti
 export const DEFAULT_FILTER: TimelineFilter = { range: 'all', mine: false, kinds: null, sort: 'newest' };
 
 export const RANGES: { value: TimelineRange; label: string }[] = [
-  { value: 'all', label: 'All time' },
-  { value: 'last_7', label: 'Last 7 days' },
-  { value: 'next_7', label: 'Next 7 days' },
-  { value: 'last_30', label: 'Last 30 days' },
+  { value: 'all', label: t('All time') },
+  { value: 'last_7', label: t('Last 7 days') },
+  { value: 'next_7', label: t('Next 7 days') },
+  { value: 'last_30', label: t('Last 30 days') },
 ];
 
 export const isDefaultFilter = (filter: TimelineFilter) =>
@@ -110,8 +111,8 @@ export function toggleKind(filter: TimelineFilter, kinds: readonly ActivityKind[
 export function filterText(filter: TimelineFilter, kinds: readonly ActivityKind[]): string {
   const range = RANGES.find((r) => r.value === filter.range)?.label ?? filter.range;
   const chosen = filter.kinds;
-  const types = chosen === null ? 'All types' : kinds.filter((k) => chosen.includes(k.key)).map((k) => k.label).join(', ');
-  return [range, filter.mine ? 'My activities' : 'All activities', types].join(' • ');
+  const types = chosen === null ? t('All types') : kinds.filter((k) => chosen.includes(k.key)).map((k) => k.label).join(', ');
+  return [range, filter.mine ? t('My activities') : t('All activities'), types].join(' • ');
 }
 
 // --- Строки ленты -------------------------------------------------------------------
@@ -134,17 +135,24 @@ export function rowDate(row: TimelineRow, kind: ActivityKind, section: TimelineS
   const field = describe.fields.find((f) => f.name === name);
   if (field && name && filled(name)) return formatValue(field, row.record[name]);
   // Выполненная без единой даты стоит в истории по дню создания.
-  return section === 'past' && row.at ? formatDateTime(row.at) : 'No due date';
+  return section === 'past' && row.at ? formatDateTime(row.at) : t('No due date');
 }
 
 const article = (word: string) => (/^[aeiou]/i.test(word) ? 'an' : 'a');
 
 /** «You have an upcoming task», «Ann had a call»; `owner` — `null`, если имя владельца скрыто. */
 export function rowPhrase(kind: ActivityKind, section: TimelineSection, overdue: boolean, owner: { name: string; me: boolean } | null): string {
-  const what = kind.label.toLowerCase();
-  const who = owner === null ? 'Someone' : owner.me ? 'You' : owner.name;
-  if (section === 'past') return `${who} had ${article(what)} ${what}`;
-  return `${who} ${owner?.me ? 'have' : 'has'} an ${overdue ? 'overdue' : 'upcoming'} ${what}`;
+  const activity = inSentence(kind.label);
+  if (section === 'past') {
+    // Артикль — по слову, которое показано.
+    const an = article(activity) === 'an';
+    if (owner === null) return an ? t('Someone had an {activity}', { activity }) : t('Someone had a {activity}', { activity });
+    if (owner.me) return an ? t('You had an {activity}', { activity }) : t('You had a {activity}', { activity });
+    return an ? t('{name} had an {activity}', { name: owner.name, activity }) : t('{name} had a {activity}', { name: owner.name, activity });
+  }
+  if (owner === null) return overdue ? t('Someone has an overdue {activity}', { activity }) : t('Someone has an upcoming {activity}', { activity });
+  if (owner.me) return overdue ? t('You have an overdue {activity}', { activity }) : t('You have an upcoming {activity}', { activity });
+  return overdue ? t('{name} has an overdue {activity}', { name: owner.name, activity }) : t('{name} has an upcoming {activity}', { name: owner.name, activity });
 }
 
 /** Другие записи, к которым относится активность: без самой записи страницы и без людей. */
@@ -173,7 +181,7 @@ export interface TimelineMonth {
 }
 
 /** История по месяцам в поясе пользователя; порядок строк — серверный. */
-export function byMonth(rows: readonly TimelineRow[], locale?: string): TimelineMonth[] {
+export function byMonth(rows: readonly TimelineRow[], locale: string | undefined = shownLocale()): TimelineMonth[] {
   const months: TimelineMonth[] = [];
   for (const row of rows) {
     const date = row.at === null ? null : new Date(row.at);
@@ -200,8 +208,11 @@ export function isLogged(kind: ActivityKind): boolean {
 }
 
 /** «New Event», «Log a Call». */
-export const createLabel = (kind: ActivityKind) =>
-  isLogged(kind) ? `Log ${article(kind.label)} ${kind.label}` : `New ${kind.label}`;
+export const createLabel = (kind: ActivityKind): string => {
+  const activity = kind.label;
+  if (!isLogged(kind)) return t('New {activity}', { activity });
+  return article(activity) === 'an' ? t('Log an {activity}', { activity }) : t('Log a {activity}', { activity });
+};
 
 /** Ближайший целый час и час спустя — для `<input type="datetime-local">`. */
 function nextHour(now: Date, plus: number): string {

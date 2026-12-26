@@ -1,4 +1,5 @@
 import type { RecordData } from '../api';
+import { t } from './i18n';
 
 // Поиск записи в поле-ссылке (components/LookupInput.tsx).
 
@@ -21,7 +22,7 @@ export function fetchLimit(exclude: readonly string[] | undefined): number {
  * просили, — подходящие могут быть дальше: искать уже, а не «ничего нет».
  */
 export function emptyText(records: readonly RecordData[], limit: number): string {
-  return records.length >= limit ? 'Keep typing to narrow the search' : 'No matches';
+  return records.length >= limit ? t('Keep typing to narrow the search') : t('No matches');
 }
 
 /** Подсказки из ответа сервера: без исключённых, не больше `RESULT_LIMIT`. */
@@ -31,4 +32,4 @@ export function suggestions(records: readonly RecordData[], exclude: readonly st
 }
 
 /** Текст набран, а запись не выбрана: в форму он не попал. */
-export const UNCHOSEN = 'Choose a record from the list, or clear this field';
+export const UNCHOSEN = t('Choose a record from the list, or clear this field');

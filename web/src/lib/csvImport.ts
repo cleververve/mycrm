@@ -4,6 +4,7 @@
 
 import type { FieldMeta, ImportMode, ImportResult, ObjectDescribe } from '../api';
 import { detailFields, editableFields } from './fields';
+import { locale, t } from './i18n';
 import { QUOTE_OBJECT } from './quoteLines';
 
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -38,20 +39,20 @@ export interface ImportFile {
 export function readImportFile(records: string[][]): ImportFile {
   const [header = [], ...data] = records;
   const headers = header.map((h) => h.trim());
-  if (headers.every((h) => h === '')) throw new Error('The file has no header row');
+  if (headers.every((h) => h === '')) throw new Error(t('The file has no header row'));
   const rows: FileRow[] = [];
   const problems: ImportFile['problems'] = [];
   data.forEach((cells, index) => {
     const row = index + 2;
     if (cells.every((c) => c.trim() === '')) return;
     if (cells.slice(headers.length).some((c) => c.trim() !== '')) {
-      problems.push({ row, cells, message: `The row has ${cells.length} values, but the header has ${headers.length} columns` });
+      problems.push({ row, cells, message: t('The row has {values, plural, one {# value} other {# values}}, but the header has {columns, plural, one {# column} other {# columns}}', { values: cells.length, columns: headers.length }) });
       return;
     }
     rows.push({ row, cells });
   });
   if (rows.length + problems.length > MAX_ROWS) {
-    throw new Error(`The file has ${rows.length + problems.length} rows; at most ${MAX_ROWS.toLocaleString()} can be imported at once`);
+    throw new Error(t('The file has {count, plural, one {{count} row} other {{count} rows}}; at most {max} can be imported at once', { count: rows.length + problems.length, max: MAX_ROWS.toLocaleString(locale()) }));
   }
   return { headers, rows, problems };
 }
@@ -99,17 +100,17 @@ export function importTargets(
   key: string | null,
 ): { value: string; label: string }[] {
   // Когда строки и создают, и правят, видно, в каких из них поле подействует; ключ только ищет.
-  const place = (f: FieldMeta) =>
+  const placed = (f: FieldMeta) =>
     f.read_only_on === undefined ||
     f.name === key ||
     mode === 'insert' ||
     !(describe.permissions.create && describe.permissions.edit)
-      ? ''
+      ? f.label
       : f.read_only_on === 'create'
-        ? ' (existing records only)'
-        : ' (new records only)';
-  const fields = importFields(describe, mode, key).map((f) => ({ value: f.name, label: `${f.label}${place(f)}` }));
-  return matchesById(mode, key) ? [{ value: ID_TARGET, label: 'Id (record to update)' }, ...fields] : fields;
+        ? t('{field} (existing records only)', { field: f.label })
+        : t('{field} (new records only)', { field: f.label });
+  const fields = importFields(describe, mode, key).map((f) => ({ value: f.name, label: placed(f) }));
+  return matchesById(mode, key) ? [{ value: ID_TARGET, label: t('Id (record to update)') }, ...fields] : fields;
 }
 
 const normalize = (text: string) => text.trim().toLowerCase();
@@ -169,10 +170,10 @@ export function mappingForMode(
       if (column >= 0) adjusted[column] = field.name;
     }
   }
-  if (!matchesById(mode, key)) return adjusted.map((t) => (t === ID_TARGET ? null : t));
+  if (!matchesById(mode, key)) return adjusted.map((one) => (one === ID_TARGET ? null : one));
   if (adjusted.includes(ID_TARGET)) return adjusted;
   const column = headers.findIndex((h, i) => normalize(h) === ID_TARGET && adjusted[i] === null);
-  return column < 0 ? adjusted : adjusted.map((t, i) => (i === column ? ID_TARGET : t));
+  return column < 0 ? adjusted : adjusted.map((one, i) => (i === column ? ID_TARGET : one));
 }
 
 function mappingForReadOnlyKey(
@@ -183,11 +184,11 @@ function mappingForReadOnlyKey(
   key: string | null,
 ): Target[] {
   const allowed = new Set(importFields(describe, mode, key).map((f) => f.name));
-  const kept = mapping.map((t) => (t === null || t === ID_TARGET || allowed.has(t) ? t : null));
+  const kept = mapping.map((one) => (one === null || one === ID_TARGET || allowed.has(one) ? one : null));
   const field = mode === 'upsert' ? readOnlyKey(describe, key) : undefined;
   if (!field || kept.includes(field.name)) return kept;
   const column = headers.findIndex((h, i) => kept[i] === null && headerMatches(field, normalize(h)));
-  return column < 0 ? kept : kept.map((t, i) => (i === column ? field.name : t));
+  return column < 0 ? kept : kept.map((one, i) => (i === column ? field.name : one));
 }
 
 /** Почему загрузку нельзя начать; `null` — можно. */
@@ -197,11 +198,11 @@ export function mappingProblem(mapping: Target[], describe: ObjectDescribe): str
     if (target === null) continue;
     if (seen.has(target)) {
       const label = target === ID_TARGET ? 'Id' : (describe.fields.find((f) => f.name === target)?.label ?? target);
-      return `Two columns are mapped to ${label}`;
+      return t('Two columns are mapped to {field}', { field: label });
     }
     seen.add(target);
   }
-  return seen.size === 0 ? 'Map at least one column to a field' : null;
+  return seen.size === 0 ? t('Map at least one column to a field') : null;
 }
 
 /**
@@ -211,7 +212,7 @@ export function mappingProblem(mapping: Target[], describe: ObjectDescribe): str
 export function keyProblem(mapping: Target[], describe: ObjectDescribe, key: string | null): string | null {
   if (key === null || mapping.includes(key)) return null;
   const label = describe.fields.find((f) => f.name === key)?.label ?? key;
-  return `Map a column to ${label} to match records by it`;
+  return t('Map a column to {field} to match records by it', { field: label });
 }
 
 /**
@@ -222,10 +223,10 @@ export function keyProblem(mapping: Target[], describe: ObjectDescribe, key: str
 export function keyHint(describe: ObjectDescribe, key: string | null): string | null {
   if (key === null) return null;
   const label = describe.fields.find((f) => f.name === key)?.label ?? key;
-  if (!readOnlyKey(describe, key)) return `A row whose ${label} matches a record updates it; other rows create new records.`;
-  return (
-    `A row whose ${label} matches a record updates it. Your roles cannot set ${label}, so a row whose ${label} ` +
-    `matches no record you can edit creates nothing and is reported as an error; a row with an empty ${label} creates a new record.`
+  if (!readOnlyKey(describe, key)) return t('A row whose {field} matches a record updates it; other rows create new records.', { field: label });
+  return t(
+    'A row whose {field} matches a record updates it. Your roles cannot set {field}, so a row whose {field} matches no record you can edit creates nothing and is reported as an error; a row with an empty {field} creates a new record.',
+    { field: label },
   );
 }
 
@@ -330,7 +331,7 @@ export function batchOutcomes(rows: number[], results: ImportResult[], describe:
     const error = result?.error;
     const field = error?.field;
     const label = field === ID_TARGET ? 'Id' : field ? (describe.fields.find((f) => f.name === field)?.label ?? field) : '';
-    return { row, error: { field: label, message: error?.message ?? 'No answer for this row' } };
+    return { row, error: { field: label, message: error?.message ?? t('No answer for this row') } };
   });
 }
 
@@ -370,9 +371,9 @@ export function failedRows(file: ImportFile, outcomes: RowOutcome[]): string[][]
 
 /** Текст варианта «создавать и обновлять»: что происходит со строкой с ключом и без него. */
 export function upsertLabel(describe: ObjectDescribe, key: string | null): string {
-  const head = 'Create and update records: a row with ';
-  if (key === null) return `${head}an Id updates that record, a row without one creates a new record`;
-  const label = describe.fields.find((f) => f.name === key)?.label ?? key;
-  const rest = readOnlyKey(describe, key) ? `a row with an empty ${label} creates` : 'a row without one creates';
-  return `${head}a matching ${label} updates that record, ${rest} a new record`;
+  if (key === null) return t('Create and update records: a row with an Id updates that record, a row without one creates a new record');
+  const field = describe.fields.find((f) => f.name === key)?.label ?? key;
+  return readOnlyKey(describe, key)
+    ? t('Create and update records: a row with a matching {field} updates that record, a row with an empty {field} creates a new record', { field })
+    : t('Create and update records: a row with a matching {field} updates that record, a row without one creates a new record', { field });
 }

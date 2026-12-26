@@ -23,6 +23,7 @@ use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::bundles::{self, Expand, Node};
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::filter::{Filter, Moment};
 use crate::meta::{ObjectMeta, load_object, quote_ident};
 use crate::price_procedures::{self, Action as StepAction, PriceSource, Procedure};
@@ -2073,11 +2074,19 @@ pub fn shown_steps(access: &Access, steps: &Value) -> bool {
     })
 }
 
+/// Что CRM сама записала о неполном и невозможном — на языке пользователя.
+fn problems(record: &mut Value) {
+    for field in ["discount_error", "rule_error", "bundle_error", "configuration_error", "price_error"] {
+        language::put(record, field, |text| text.split("; ").map(language::message).collect::<Vec<_>>().join("; "));
+    }
+}
+
 /// Квота глазами пользователя: шапка, строки по порядку, шаги цен по Id строки.
 pub(crate) async fn read_quote(conn: &mut PgConnection, access: &Access, quote: &ObjectMeta, id: &str) -> Result<Value, ApiError> {
     let sql = format!("SELECT {} FROM {} t WHERE t.id = $1", access.record_json(QUOTE_OBJECT), quote.view());
-    let header: Option<Value> =
+    let mut header: Option<Value> =
         sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(&mut *conn).await?;
+    header.iter_mut().for_each(problems);
     // Шаги показывают прайсовую цену и скидку: кому закрыто хоть одно из этих полей, тому закрыты и они.
     let open = !["list_price", "contracted_price", "unit_price", "discount_percent", "discount_amount"]
         .iter()
@@ -2097,14 +2106,16 @@ pub(crate) async fn read_quote(conn: &mut PgConnection, access: &Access, quote: 
     let mut withdrawn = Vec::new();
     let rows = bundles::in_tree_order(rows, |(_, _, _, id, parent)| (id.clone(), parent.clone()));
     let mut products: Vec<(String, Option<String>)> = Vec::new();
-    for (line, steps, sold, _, _) in rows {
+    for (mut line, steps, sold, _, _) in rows {
+        problems(&mut line);
         products.extend(line["product_id"].as_str().map(|product| {
             (product.to_string(), line[bundles::COMPONENT].as_str().map(str::to_string))
         }));
         if !sold {
             withdrawn.push(line["id"].clone());
         }
-        if let (Some(id), Some(steps)) = (line["id"].as_str(), steps.filter(|steps| shown_steps(access, steps))) {
+        if let (Some(id), Some(mut steps)) = (line["id"].as_str(), steps.filter(|steps| shown_steps(access, steps))) {
+            steps.as_array_mut().into_iter().flatten().for_each(|step| language::put(step, "label", language::message));
             pricing.insert(id.to_string(), steps);
         }
         lines.push(line);

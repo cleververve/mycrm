@@ -1,6 +1,7 @@
 // Конвертация Lead: чистая логика формы, без React и без сети.
 
 import type { ConvertLeadRequest, LeadConversion, ObjectDescribe, ObjectInfo, RecordData } from '../api';
+import { t } from './i18n';
 
 export const LEAD_OBJECT = 'lead';
 
@@ -73,12 +74,12 @@ export function staysOnLead(conversion: LeadConversion, form: ConvertForm): stri
 /** Что мешает отправить форму: поле и сообщение, либо `null`. */
 export function validateConvert(form: ConvertForm): { field: string; message: string } | null {
   if (form.accountMode === 'existing' && form.accountId === '') {
-    return { field: 'account', message: 'Choose an account or create a new one' };
+    return { field: 'account', message: t('Choose an account or create a new one') };
   }
   if (form.contactMode === 'existing' && form.contactId === '') {
-    return { field: 'contact', message: 'Choose a contact or create a new one' };
+    return { field: 'contact', message: t('Choose a contact or create a new one') };
   }
-  if (form.status === '') return { field: 'status', message: 'Choose the converted status' };
+  if (form.status === '') return { field: 'status', message: t('Choose the converted status') };
   return null;
 }
 

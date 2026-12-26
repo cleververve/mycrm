@@ -1,6 +1,7 @@
 import type { NameMap, RecordData, RoleAssignment } from '../api';
 import { ROLE_OBJECT, USER_OBJECT } from './access';
 import type { RowShape } from './assignments';
+import { t } from './i18n';
 
 // Дополнительные роли пользователя (docs/user-roles.md): панель «Roles» на карточке
 // пользователя и панель «Users» на карточке роли. Обе показывают назначения; в первой
@@ -25,28 +26,28 @@ interface PanelTexts {
 
 export const ROLES_PANELS: Record<RolesPanel, PanelTexts> = {
   user: {
-    title: 'Roles',
+    title: t('Roles'),
     className: 'user-roles',
     rowObject: ROLE_OBJECT,
-    column: 'Role',
-    searchLabel: 'Role to add',
-    empty: 'No additional roles.',
+    column: t('Role'),
+    searchLabel: t('Role to add'),
+    empty: t('No additional roles.'),
   },
   role: {
-    title: 'Users',
+    title: t('Users'),
     className: 'role-users',
     rowObject: USER_OBJECT,
-    column: 'User',
-    searchLabel: 'User to add',
-    empty: 'No users have this role.',
+    column: t('User'),
+    searchLabel: t('User to add'),
+    empty: t('No users have this role.'),
   },
 };
 
 /** Подсказка у основной роли на карточке пользователя. */
-export const MAIN_ROLE_HINT = 'Change it by editing the user.';
+export const MAIN_ROLE_HINT = t('Change it by editing the user.');
 
 /** Подсказка вместо Remove у основной роли на карточке роли. */
-export const MAIN_ROW_HINT = 'Change it on the user’s card.';
+export const MAIN_ROW_HINT = t('Change it on the user’s card.');
 
 /** Строка перечня: роль у пользователя, пользователь у роли — по её Id и названию. */
 export const ROLE_ROWS: Record<RolesPanel, RowShape<RoleAssignment>> = {
@@ -82,8 +83,8 @@ export function addProblem(
   mainRoleId: string | null = null,
 ): string | null {
   const row = list.find((r) => rowKey(panel, r) === id);
-  if (id === mainRoleId || row?.main === true) return 'This is the user’s main role.';
-  if (row !== undefined) return 'The user already has this role.';
+  if (id === mainRoleId || row?.main === true) return t('This is the user’s main role.');
+  if (row !== undefined) return t('The user already has this role.');
   return null;
 }
 
@@ -115,7 +116,7 @@ export function excludedFromSearch(
 
 /** Колонка Assigned на карточке роли. */
 export function assignedLabel(a: RoleAssignment): string {
-  return a.main ? 'Main role' : 'Additional';
+  return a.main ? t('Main role') : t('Additional');
 }
 
 /** Кто назначил роль; у основной роли автора нет, а назначившего могло уже не стать — прочерк. */

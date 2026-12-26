@@ -28,6 +28,7 @@ use crate::{AppState, begin_as};
 
 /// Действующее правило объекта.
 pub struct Rule {
+    id: String,
     label: String,
     condition: Filter,
     message: String,
@@ -75,8 +76,8 @@ async fn active_rules(conn: &mut PgConnection, run: &mut Run, obj: &ObjectMeta) 
     if let Some(rules) = run.rules.get(&obj.name) {
         return Ok(rules.clone());
     }
-    let rows: Vec<(String, Value, String, Option<String>)> = sqlx::query_as(
-        "SELECT label, condition, message, error_field FROM crm.validation_rule
+    let rows: Vec<(String, String, Value, String, Option<String>)> = sqlx::query_as(
+        "SELECT id::text, label, condition, message, error_field FROM crm.validation_rule
           WHERE object_rel = $1::regclass AND is_active
           ORDER BY lower(label)",
     )
@@ -84,9 +85,9 @@ async fn active_rules(conn: &mut PgConnection, run: &mut Run, obj: &ObjectMeta) 
     .fetch_all(&mut *conn)
     .await?;
     let mut rules = Vec::with_capacity(rows.len());
-    for (label, condition, message, error_field) in rows {
+    for (id, label, condition, message, error_field) in rows {
         let condition = Filter::conditions_from_json(condition).map_err(|e| blame(&label, e))?;
-        rules.push(Rule { label, condition, message, error_field });
+        rules.push(Rule { id, label, condition, message, error_field });
     }
     let rules = Arc::new(rules);
     run.rules.insert(obj.name.clone(), rules.clone());
@@ -207,7 +208,8 @@ async fn fired(
         let Some(slot) = usize::try_from(n - 1).ok().and_then(|i| found.get_mut(i)) else { continue };
         for index in fired {
             let rule = rules[index as usize];
-            slot.push(FieldError { message: rule.message.clone(), field: rule.error_field.clone(), authored: true });
+            let message = crate::language::setup("rule", &rule.id, "message", &rule.message);
+            slot.push(FieldError { message, field: rule.error_field.clone(), authored: true });
         }
     }
     Ok(found)

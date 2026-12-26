@@ -6,11 +6,12 @@ import { attributeOverrides, attributeText, settingsOf } from '../lib/attributes
 import { AttributeInput } from './AttributeInput';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
+import { t } from '../lib/i18n';
 
 const FLAGS = [
-  ['required', 'Required'],
-  ['read_only', 'Read only'],
-  ['hidden', 'Hidden'],
+  ['required', t('Required')],
+  ['read_only', t('Read only')],
+  ['hidden', t('Hidden')],
 ] as const;
 
 /** Чьи исключения: продукта — от его класса, позиции бандла — от её продукта. */
@@ -29,9 +30,9 @@ export function ProductAttributes({ object = 'product', id, canEdit, onSaved }: 
   if (!data || (object === 'bundle_component' && data.length === 0)) return null;
   return (
     <section className="card product-attributes">
-      <h2>{object === 'product' ? 'Attributes' : 'Attributes in this bundle'}</h2>
+      <h2>{object === 'product' ? t('Attributes') : t('Attributes in this bundle')}</h2>
       {data.length === 0 ? (
-        <p className="hint">The class of this product has no attributes yet.</p>
+        <p className="hint">{t('The class of this product has no attributes yet.')}</p>
       ) : (
         <Exceptions key={JSON.stringify(data)} object={object} id={id} attributes={data} canEdit={canEdit}
           onSaved={async (attributes) => {
@@ -59,7 +60,7 @@ function Exceptions({ object, id, attributes, canEdit, onSaved }: Props) {
   const [saving, setSaving] = useState(false);
   const overrides = attributeOverrides(attributes, settings);
   const dirty = JSON.stringify(overrides) !== JSON.stringify(attributeOverrides(attributes, initial));
-  useUnsaved('the attributes', dirty);
+  useUnsaved(t('the attributes'), dirty);
   const change = (code: string, patch: Partial<AttributeSettings>) =>
     setSettings((all) => {
       const now = all[code];
@@ -85,9 +86,9 @@ function Exceptions({ object, id, attributes, canEdit, onSaved }: Props) {
       <table className="plain">
         <thead>
           <tr>
-            <th>Attribute</th>
-            <th>Values</th>
-            <th>Default</th>
+            <th>{t('Attribute')}</th>
+            <th>{t('Values')}</th>
+            <th>{t('Default')}</th>
             {FLAGS.map(([key, text]) => (
               <th key={key}>{text}</th>
             ))}
@@ -101,7 +102,7 @@ function Exceptions({ object, id, attributes, canEdit, onSaved }: Props) {
               <tr key={a.code}>
                 <td>
                   {a.label}
-                  {overrides[a.code] && <div className="hint">Differs from the {object === 'product' ? 'class' : 'product'}</div>}
+                  {overrides[a.code] && <div className="hint">{object === 'product' ? t('Differs from the class') : t('Differs from the product')}</div>}
                 </td>
                 <td>
                   {(a.class.values ?? []).map((value) => (
@@ -123,7 +124,7 @@ function Exceptions({ object, id, attributes, canEdit, onSaved }: Props) {
                 </td>
                 <td>
                   <AttributeInput
-                    label={`Default of ${a.label}`}
+                    label={t('Default of {label}', { label: a.label })}
                     type={a.type}
                     values={now.values}
                     value={attributeText(now.default)}
@@ -150,10 +151,10 @@ function Exceptions({ object, id, attributes, canEdit, onSaved }: Props) {
       {canEdit && (
         <div className="form-actions">
           <button type="button" className="primary" disabled={!dirty || saving} onClick={save}>
-            {saving ? 'Saving…' : 'Save attributes'}
+            {saving ? t('Saving…') : t('Save attributes')}
           </button>
           <button type="button" disabled={!dirty || saving} onClick={() => setSettings(initial)}>
-            Cancel
+            {t('Cancel')}
           </button>
         </div>
       )}

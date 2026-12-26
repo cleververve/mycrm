@@ -1,4 +1,5 @@
 import type { ObjectDescribe } from '../api';
+import { t } from './i18n';
 import { QUOTE_OBJECT } from './quoteLines';
 
 type Values = Readonly<Record<string, unknown>>;
@@ -26,16 +27,17 @@ export const looksAccepted = (describe: ObjectDescribe, record: Values): boolean
   describe.name === QUOTE_OBJECT && record.accepted_date === null && accepts(describe, record.status);
 
 export const acceptQuestion = (count: number): string =>
-  count === 1
-    ? 'Accept this quote? Its lines become subscriptions and an order, and the quote closes for changes. This cannot be undone.'
-    : `Accept ${count} quotes? Their lines become subscriptions and orders, and the quotes close for changes. This cannot be undone.`;
+  t(
+    '{count, plural, one {Accept this quote? Its lines become subscriptions and an order, and the quote closes for changes. This cannot be undone.} other {Accept # quotes? Their lines become subscriptions and orders, and the quotes close for changes. This cannot be undone.}}',
+    { count },
+  );
 
 /** То же о действии, которое принимает квоты попутно: импорте файла, решении согласующего. */
 export const alsoAccepts = (dates: readonly unknown[], today: string): string =>
-  (dates.length === 1
-    ? 'This also accepts a quote: its lines become subscriptions and an order, and it closes for changes. This cannot be undone.'
-    : `This also accepts ${dates.length.toLocaleString()} quotes: their lines become subscriptions and orders, and they close for changes. This cannot be undone.`) +
-  startsText(dates, today);
+  t(
+    '{count, plural, one {This also accepts a quote: its lines become subscriptions and an order, and it closes for changes. This cannot be undone.} other {This also accepts # quotes: their lines become subscriptions and orders, and they close for changes. This cannot be undone.}}',
+    { count: dates.length },
+  ) + startsText(dates, today);
 
 /**
  * С какого дня пойдут новые подписки квоты — к вопросу о принятии. `date` — Effective Date: `undefined` — роли закрыта, пусто — день
@@ -43,25 +45,32 @@ export const alsoAccepts = (dates: readonly unknown[], today: string): string =>
  */
 export function startText(date: unknown, today: string): string {
   if (date === undefined) return '';
-  if (typeof date !== 'string' || date === '' || date === today) return ' Any new subscription without a date of its own starts today.';
-  const past = date < today ? ', which is in the past: it is invoiced from that day' : '';
-  return ` Any new subscription without a date of its own starts on ${date}${past}.`;
+  if (typeof date !== 'string' || date === '' || date === today) return ` ${t('Any new subscription without a date of its own starts today.')}`;
+  return ` ${t(
+    date < today
+      ? 'Any new subscription without a date of its own starts on {date}, which is in the past: it is invoiced from that day.'
+      : 'Any new subscription without a date of its own starts on {date}.',
+    { date },
+  )}`;
 }
 
 /** То же о нескольких квотах списка: говорит только о тех, у кого день уже прошёл. */
 export function startsText(dates: readonly unknown[], today: string): string {
   if (dates.length === 1) return startText(dates[0], today);
   const past = dates.filter((date) => typeof date === 'string' && date !== '' && date < today).length;
-  return past === 0 ? '' : ` The Effective Date of ${past} of them is in the past: any new subscription without a date of its own is invoiced from that day.`;
+  return past === 0
+    ? ''
+    : ` ${t(
+        '{count, plural, one {The Effective Date of # of them is in the past: any new subscription without a date of its own is invoiced from that day.} other {The Effective Date of # of them is in the past: any new subscription without a date of its own is invoiced from that day.}}',
+        { count: past },
+      )}`;
 }
 
 /** Почему ничего не создано и что сделать. */
 export const notAcceptedText = (record: Values): string =>
-  record.is_primary === false
+  t(record.is_primary === false
     ? 'This quote is not accepted yet: it is not the primary quote of its opportunity, so no subscriptions or order were created. If it has lines, making it primary accepts it.'
-    : 'This quote is not accepted yet: no subscriptions or order were created. Check that it has lines, then save another status and set this one again.';
+    : 'This quote is not accepted yet: no subscriptions or order were created. Check that it has lines, then save another status and set this one again.');
 
 export const leftUnaccepted = (count: number): string =>
-  count === 1
-    ? '1 quote is not accepted: it is not primary or has no lines'
-    : `${count} quotes are not accepted: they are not primary or have no lines`;
+  t('{count, plural, one {# quote is not accepted: it is not primary or has no lines} other {# quotes are not accepted: they are not primary or have no lines}}', { count });

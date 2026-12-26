@@ -21,6 +21,7 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::currencies::{Shown, shown};
 use crate::error::{ApiError, ApiJson};
+use crate::language;
 use crate::filter::is_date;
 use crate::meta::load_object;
 use crate::records::Selection;
@@ -503,7 +504,7 @@ pub async fn get(
         .into_iter()
         .map(|((period, place, value), (amount, expected, count))| {
             let (label, kind) = stages.get(place).map_or((value, "open"), |s| (s.1.as_str(), s.2.as_str()));
-            json!({ "period": period, "stage": value, "label": label, "type": kind,
+            json!({ "period": period, "stage": value, "label": language::value("opportunity", "stage", value, label), "type": kind,
                     "amount": money(amount), "expected": money(expected), "count": count })
         })
         .collect();

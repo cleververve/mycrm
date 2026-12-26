@@ -4,6 +4,7 @@ import type { AppInfo, AppTab, CurrentUser, ObjectInfo } from '../api';
 import { menuObjects } from './access';
 import { CURRENCIES_PATH } from './currencies';
 import { FORECAST_PATH, SALES_PLANS_PATH } from './forecast';
+import { t } from './i18n';
 
 export const APPS_PATH = '/apps';
 export const HOME_PATH = '/';
@@ -28,19 +29,19 @@ const pricing = (me: CurrentUser | null) => me?.manages_pricing === true;
 
 /** Страницы, которые бывают вкладками: те же имена знает сервер (`server/src/apps.rs`). Порядок — как в полном списке. */
 export const APP_PAGES: AppPage[] = [
-  { name: 'home', label: 'Home', path: HOME_PATH, open: everyone },
-  { name: 'forecast', label: 'Forecast', path: FORECAST_PATH, open: (_, objects) => objects.some((o) => o.name === 'opportunity') },
-  { name: 'dashboards', label: 'Dashboards', path: '/dashboards', open: everyone },
-  { name: 'reports', label: 'Reports', path: '/reports', open: everyone },
-  { name: 'price_rules', label: 'Price Rules', path: '/price-rules', open: pricing },
-  { name: 'price_procedures', label: 'Price Procedures', path: '/price-procedures', open: pricing },
-  { name: 'config_rules', label: 'Configuration Rules', path: '/config-rules', open: admin },
-  { name: 'quote_templates', label: 'Document Templates', path: '/quote-templates', open: admin },
-  { name: 'billing_settings', label: 'Billing Settings', path: '/billing-settings', open: admin },
-  { name: 'currencies', label: 'Currencies', path: CURRENCIES_PATH, open: admin },
-  { name: 'sales_plans', label: 'Sales Plans', path: SALES_PLANS_PATH, open: admin },
-  { name: 'object_manager', label: 'Object Manager', path: '/setup', open: admin },
-  { name: 'apps', label: 'Apps', path: APPS_PATH, open: admin },
+  { name: 'home', label: t('Home'), path: HOME_PATH, open: everyone },
+  { name: 'forecast', label: t('Forecast'), path: FORECAST_PATH, open: (_, objects) => objects.some((o) => o.name === 'opportunity') },
+  { name: 'dashboards', label: t('Dashboards'), path: '/dashboards', open: everyone },
+  { name: 'reports', label: t('Reports'), path: '/reports', open: everyone },
+  { name: 'price_rules', label: t('Price Rules'), path: '/price-rules', open: pricing },
+  { name: 'price_procedures', label: t('Price Procedures'), path: '/price-procedures', open: pricing },
+  { name: 'config_rules', label: t('Configuration Rules'), path: '/config-rules', open: admin },
+  { name: 'quote_templates', label: t('Document Templates'), path: '/quote-templates', open: admin },
+  { name: 'billing_settings', label: t('Billing Settings'), path: '/billing-settings', open: admin },
+  { name: 'currencies', label: t('Currencies'), path: CURRENCIES_PATH, open: admin },
+  { name: 'sales_plans', label: t('Sales Plans'), path: SALES_PLANS_PATH, open: admin },
+  { name: 'object_manager', label: t('Object Manager'), path: '/setup', open: admin },
+  { name: 'apps', label: t('Apps'), path: APPS_PATH, open: admin },
 ];
 
 export const tabKey = (tab: AppTab) => `${tab.type}:${tab.name}`;

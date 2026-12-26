@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use axum::Json;
+use axum::{Extension, Json};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -15,6 +15,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson};
+use crate::language::{self, Cache, Records};
 use crate::meta::load_object;
 use crate::print;
 use crate::quotes::{self, LINE_OBJECT, QUOTE_OBJECT};
@@ -254,6 +255,8 @@ pub async fn put_logo(
 /// Чем печатать.
 #[derive(sqlx::FromRow, Default)]
 pub struct Template {
+    /// Нет у несохранённого: переводить его ещё нечему.
+    id: Option<String>,
     seller: String,
     terms: String,
     body: Option<String>,
@@ -262,7 +265,7 @@ pub struct Template {
 
 /// Шаблон `id`, без него — обычный.
 pub async fn template(conn: &mut PgConnection, document: Document, id: Option<&str>) -> Result<Template, ApiError> {
-    let found = sqlx::query_as("SELECT seller, terms, body, logo FROM crm.quote_template WHERE document = $2 AND CASE WHEN $1 IS NULL THEN is_default ELSE id::text = $1 END")
+    let found = sqlx::query_as("SELECT id::text, seller, terms, body, logo FROM crm.quote_template WHERE document = $2 AND CASE WHEN $1 IS NULL THEN is_default ELSE id::text = $1 END")
         .bind(id)
         .bind(document.name())
         .fetch_optional(conn)
@@ -278,16 +281,49 @@ pub struct PdfParams {
 /// `GET /api/quotes/{id}/pdf?template=…` — документ квоты. В нём только то, что видит сам пользователь.
 pub async fn pdf(
     State(state): State<AppState>,
+    Extension(texts): Extension<Cache>,
     user: CurrentUser,
     Path(id): Path<String>,
     Query(params): Query<PdfParams>,
 ) -> Result<Response, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let template = template(&mut tx, Document::Quote, params.template.as_deref()).await?;
-    let data = document(&mut tx, &user, &id).await?;
+    let mut template = template(&mut tx, Document::Quote, params.template.as_deref()).await?;
+    let data = translated(&mut tx, &texts, &user, Document::Quote, &id, &mut template).await?;
     // Соединение с базой печать не держит.
     tx.commit().await?;
     printed(&state, Document::Quote, &template, data).await
+}
+
+/// Данные документа на его языке: у квоты — своём, у обоих — языке клиента, а без него — компании.
+pub async fn translated(
+    conn: &mut PgConnection,
+    texts: &Cache,
+    user: &CurrentUser,
+    kind: Document,
+    id: &str,
+    template: &mut Template,
+) -> Result<Value, ApiError> {
+    // Язык — не сведения о клиенте: документ говорит на нём и у того, кому поле закрыто.
+    let sql = match kind {
+        Document::Quote => "SELECT coalesce(q.language, a.language) FROM crm.quote q LEFT JOIN crm.account a ON a.id = q.account_id WHERE q.id = $1",
+        Document::Invoice => "SELECT a.language FROM crm.invoice i LEFT JOIN crm.account a ON a.id = i.account_id WHERE i.id = $1",
+    };
+    let wanted: Option<Option<String>> = sqlx::query_scalar(sql).bind(id).fetch_optional(&mut *conn).await?;
+    let language = language::document(&mut *conn, texts, wanted.flatten().as_deref()).await?;
+    let mut data = language
+        .read(async {
+            match kind {
+                Document::Quote => document(&mut *conn, user, id).await,
+                Document::Invoice => crate::billing::document(&mut *conn, user, id).await,
+            }
+        })
+        .await?;
+    if let Some(id) = &template.id {
+        template.terms = language.template(id, "terms", &template.terms);
+        template.seller = language.template(id, "seller", &template.seller);
+    }
+    language.describe(conn, &mut data).await?;
+    Ok(data)
 }
 
 #[derive(Deserialize)]
@@ -312,14 +348,15 @@ pub struct PreviewBody {
 /// `POST /api/quote-templates/preview` — документ квоты или счёта по ещё не сохранённому шаблону.
 pub async fn preview(
     State(state): State<AppState>,
+    Extension(texts): Extension<Cache>,
     user: CurrentUser,
     ApiJson(body): ApiJson<PreviewBody>,
 ) -> Result<Response, ApiError> {
     user.require_admin()?;
     let mut tx = begin_as(&state.db, &user.id).await?;
-    let (kind, data) = match (&body.quote_id, &body.invoice_id) {
-        (Some(id), None) => (Document::Quote, document(&mut tx, &user, id).await?),
-        (None, Some(id)) => (Document::Invoice, crate::billing::document(&mut tx, &user, id).await?),
+    let (kind, record) = match (&body.quote_id, &body.invoice_id) {
+        (Some(id), None) => (Document::Quote, id.clone()),
+        (None, Some(id)) => (Document::Invoice, id.clone()),
         _ => return Err(ApiError::bad_request("invalid_body", "name a quote or an invoice")),
     };
     let logo = match &body.id {
@@ -327,7 +364,8 @@ pub async fn preview(
         None => None,
     };
     let PreviewBody { seller, terms, body, .. } = body;
-    let template = Template { seller, terms, body: body.filter(|text| !text.trim().is_empty()), logo };
+    let mut template = Template { id: None, seller, terms, body: body.filter(|text| !text.trim().is_empty()), logo };
+    let data = translated(&mut tx, &texts, &user, kind, &record, &mut template).await?;
     tx.commit().await?;
     printed(&state, kind, &template, data).await
 }
@@ -368,12 +406,16 @@ async fn document(conn: &mut PgConnection, user: &CurrentUser, id: &str) -> Resu
     }
     let ids: Vec<String> = lines.iter().filter_map(|line| text(line, "product_id")).collect();
     let products = visible(conn, &access, "product", &ids).await?;
+    let names = Records::load(conn, language::code().as_deref(), &ids).await?;
     let shown: HashSet<String> = groups.as_array().into_iter().flatten().filter_map(|group| text(group, "id")).collect();
     let included = crate::usage::included_totals(conn, id).await?;
     for line in &mut lines {
         crate::usage::for_document(&usage, line, &included);
         let key = text(line, "product_id").unwrap_or_default();
         line["product"] = products.get(&key).cloned().unwrap_or_default();
+        for column in ["name", "description"] {
+            names.put(&mut line["product"], column, &key, column);
+        }
         line["group"] = json!(text(line, "quote_group_id").filter(|group| shown.contains(group)));
         let class = text(line, crate::bundles::COMPONENT).map(|part| format!("{key}:{part}")).filter(|class| classes.get(class).is_some());
         let hidden = &rules["hidden"][line["id"].as_str().unwrap_or_default()];
@@ -420,7 +462,7 @@ fn attributes(known: &Value, values: &Value, hidden: &Value) -> Value {
             Value::Null => return None,
             Value::Bool(yes) => if *yes { "Yes" } else { "No" }.to_string(),
             Value::String(text) if text.is_empty() => return None,
-            Value::String(text) => text.clone(),
+            Value::String(text) => attribute["value_labels"][text].as_str().unwrap_or(text).to_string(),
             other => plain(other).unwrap_or_else(|| other.to_string()),
         };
         Some(json!({ "label": attribute["label"], "value": value }))

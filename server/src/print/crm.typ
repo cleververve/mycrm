@@ -9,17 +9,37 @@
 
 #let is-blank(x) = x == none or x == ""
 
+// Язык документа: `#set text(lang: language.code, dir: direction)`.
+#let language = data.at("language", default: (code: "en", direction: "ltr"))
+#let direction = if language.direction == "rtl" { rtl } else { ltr }
+// Слово или фраза на языке документа; `{name}` в ней заменяется: `say("from {date}", date: day(x))`. Нет перевода — как написано.
+#let say(phrase, ..values) = {
+  let said = data.at("texts", default: (:)).at(phrase, default: phrase)
+  for (name, value) in values.named() { said = said.replace("{" + name + "}", str(value)) }
+  said
+}
+// Надпись, которую администратор завёл на странице «Custom labels».
+#let label-text(name) = data.at("labels", default: (:)).at(name, default: name)
+// Название периода посреди фразы.
+#let small(word) = if language.code == "en" { lower(word) } else { lower(say(word)) }
+
+// Как пишут числа на языке документа: разделители берутся из перевода образца «1,234.5».
+#let marks = {
+  let found = say("1,234.5").match(regex("^1(.*)234(.+)5$"))
+  if found == none { (",", ".") } else { found.captures }
+}
+
 // 1234.5 → 1,234.5; `digits` — сколько знаков после точки, без него — сколько есть.
 #let number(x, digits: none) = if not is-blank(x) {
   let value = decimal(x)
   if digits != none { value = calc.round(value, digits: digits) }
   let parts = str(calc.abs(value)).split(".")
-  let whole = parts.first().clusters().rev().chunks(3).map(c => c.rev().join()).rev().join(",")
+  let whole = parts.first().clusters().rev().chunks(3).map(c => c.rev().join()).rev().join(marks.at(0))
   let rest = if parts.len() > 1 { parts.at(1) } else { "" }
   if digits != none { while rest.len() < digits { rest += "0" } }
   if value < 0 { "−" }
   whole
-  if rest != "" { "." + rest }
+  if rest != "" { marks.at(1) + rest }
 }
 
 #let money(x) = number(x, digits: 2)
@@ -32,7 +52,8 @@
 // 2027-01-31 → 31 Jan 2027.
 #let day(x) = if not is-blank(x) {
   let (y, m, d) = x.slice(0, 10).split("-").map(int)
-  datetime(year: y, month: m, day: d).display("[day padding:none] [month repr:short] [year]")
+  let month = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec").at(m - 1)
+  str(d) + " " + say(month) + " " + str(y)
 }
 
 // Текст из нескольких строк как он есть.
@@ -43,8 +64,8 @@
 
 // Условия использования строки словами: «API calls: 10,000 included per month, then 0.10; minimum 50.00». Слова — в `words`.
 #let usage-words = (
-  included: "included per", then: "then", above: "above", minimum: "minimum", carries: "unused carries over for", period: "period", periods: "periods",
-  prepaid: "prepaid", valid: "valid for", month: "month", months: "months",
+  included: "included per", then: say("then"), above: say("above"), minimum: say("minimum"), carries: say("unused carries over for"),
+  period: say("period"), periods: say("periods"), prepaid: say("prepaid"), valid: say("valid for"), month: say("month"), months: say("months"),
 )
 #let usage-text(line, words: usage-words) = {
   let terms = line.at("usage", default: none)
@@ -63,7 +84,7 @@
         tiers.map(t => (if t.above != "0" { words.above + " " + number(t.above) + " — " }) + unit-money(t.price)).join(", ")
       } else if not is-blank(get("price")) { unit-money(get("price")) }
       let included = if not is-blank(get("included")) and get("included") != "0" {
-        number(get("included")) + unit + " " + words.included + " " + lower(get("period"))
+        number(get("included")) + unit + " " + say(words.included + " " + lower(get("period")))
       }
       (
         (included, if price != none { (if included != none { words.then + " " }) + price }).filter(x => x != none).join(", "),

@@ -6,6 +6,7 @@
 
 import type { FieldMeta, ObjectDescribe, ObjectInfo } from '../api';
 import { availableListFields, detailFields, isReference, listFields } from './fields';
+import { t } from './i18n';
 
 /**
  * Ссылки, поля которых доступны списку. Без «кто создал и изменил»: иначе
@@ -26,7 +27,7 @@ export function relatedObjects(describe: ObjectDescribe, objects: ObjectInfo[]):
 
 /** Атрибуты продуктов как поля: «Attributes › RAM», имя — `attr.ram`. */
 function attributeFields(describe: ObjectDescribe): FieldMeta[] {
-  return (describe.attributes ?? []).map((f) => ({ ...f, label: `Attributes › ${f.label}` }));
+  return (describe.attributes ?? []).map((f) => ({ ...f, label: t('Attributes › {attribute}', { attribute: f.label }) }));
 }
 
 /** Атрибуты самой записи и поля связанных записей, по порядку ссылок. */
@@ -83,7 +84,7 @@ export function fieldGroups(describe: ObjectDescribe, available: FieldMeta[]): F
     const link = isRelated(name) ? name.slice(0, name.indexOf('.')) : '';
     let group = groups.get(link);
     if (!group) {
-      const label = link === 'attr' ? 'Attributes' : (available.find((f) => f.name === link)?.label ?? link);
+      const label = link === 'attr' ? t('Attributes') : (available.find((f) => f.name === link)?.label ?? link);
       group = { link, label, fields: [] };
       groups.set(link, group);
     }

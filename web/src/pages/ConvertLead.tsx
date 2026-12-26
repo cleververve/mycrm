@@ -7,6 +7,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { LoadError } from '../components/LoadError';
 import { LookupInput } from '../components/LookupInput';
 import { useAsync } from '../hooks';
+import { rich, t } from '../lib/i18n';
 import {
   LEAD_OBJECT,
   convertRequest,
@@ -35,23 +36,23 @@ export function ConvertLead() {
     return (
       <div className="page">
         <ErrorBanner error={loaded.error} />
-        <Link to={`/o/${LEAD_OBJECT}`}>Back to list</Link>
+        <Link to={`/o/${LEAD_OBJECT}`}>{t('Back to list')}</Link>
       </div>
     );
   }
-  if (!loaded.data) return <p className="empty">Loading…</p>;
+  if (!loaded.data) return <p className="empty">{t('Loading…')}</p>;
   const { lead, describe } = loaded.data;
   if (isConvertedLead(LEAD_OBJECT, lead)) {
     return (
       <p className="empty">
-        This lead is already converted. <Link to={back}>Back to {lead.name}</Link>
+        {t('This lead is already converted.')} <Link to={back}>{t('Back to {name}', { name: lead.name })}</Link>
       </p>
     );
   }
   if (lead._access?.edit !== true) {
     return (
       <p className="empty">
-        You cannot change this lead, so you cannot convert it. <Link to={back}>Back to {lead.name}</Link>
+        {t('You cannot change this lead, so you cannot convert it.')} <Link to={back}>{t('Back to {name}', { name: lead.name })}</Link>
       </p>
     );
   }
@@ -105,7 +106,7 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
     setId: (id: string) => void,
   ) => (
     <fieldset className="field choices">
-      <legend>{kind === 'account' ? 'Account' : 'Contact'}</legend>
+      <legend>{kind === 'account' ? t('Account') : t('Contact')}</legend>
       <label className="choice">
         <input
           type="radio"
@@ -115,7 +116,7 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
           disabled={!can[kind]}
           onChange={() => setMode('new')}
         />
-        {can[kind] ? `Create new: ${newLabel}` : `Create new — your roles do not allow it`}
+        {can[kind] ? t('Create new: {name}', { name: newLabel }) : t('Create new — your roles do not allow it')}
       </label>
       <label className="choice">
         <input
@@ -125,7 +126,7 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
           checked={mode === 'existing'}
           onChange={() => setMode('existing')}
         />
-        Use an existing {kind}
+        {kind === 'account' ? t('Use an existing account') : t('Use an existing contact')}
       </label>
       {mode === 'existing' && (
         <LookupInput
@@ -151,7 +152,7 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
           <Link className="crumb" to={back}>
             {lead.name}
           </Link>
-          <h1>Convert lead</h1>
+          <h1>{t('Convert lead')}</h1>
         </div>
       </header>
       <form className="card" onSubmit={submit} noValidate>
@@ -173,10 +174,10 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
           (contactId) => patch({ contactId }),
         )}
         {form.contactMode === 'existing' && (
-          <p className="hint">The contact has to belong to the account the lead is converted into.</p>
+          <p className="hint">{t('The contact has to belong to the account the lead is converted into.')}</p>
         )}
         <fieldset className="field choices">
-          <legend>Opportunity</legend>
+          <legend>{t('Opportunity')}</legend>
           <label className="choice">
             <input
               type="checkbox"
@@ -185,12 +186,12 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
               disabled={!can.opportunity}
               onChange={(e) => patch({ createOpportunity: e.target.checked })}
             />
-            {can.opportunity ? 'Create an opportunity' : 'Create an opportunity — your roles do not allow it'}
+            {can.opportunity ? t('Create an opportunity') : t('Create an opportunity — your roles do not allow it')}
           </label>
           {form.createOpportunity && (
             <input
               id="convert-opportunity-name"
-              aria-label="Opportunity name"
+              aria-label={t('Opportunity name')}
               value={form.opportunityName}
               placeholder={`${company}-`}
               onChange={(e) => patch({ opportunityName: e.target.value })}
@@ -198,14 +199,14 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
           )}
         </fieldset>
         <div className="field">
-          <label htmlFor="convert-status">Converted status</label>
+          <label htmlFor="convert-status">{t('Converted status')}</label>
           <select
             id="convert-status"
             value={form.status}
             aria-invalid={error?.field === 'status' || undefined}
             onChange={(e) => patch({ status: e.target.value })}
           >
-            {form.status === '' && <option value="">— Select —</option>}
+            {form.status === '' && <option value="">{t('— Select —')}</option>}
             {statuses.map((s) => (
               <option key={s.value} value={s.value}>
                 {s.label}
@@ -215,22 +216,21 @@ function ConvertForm({ lead, describe, back }: { lead: RecordData; describe: Obj
           {error?.field === 'status' && <div className="field-error">{error.message}</div>}
         </div>
         <p className="hint">
-          New records get the lead’s owner. Existing records are left as they are. A converted lead stays in the
-          system but can no longer be edited.
+          {t('New records get the lead’s owner. Existing records are left as they are. A converted lead stays in the system but can no longer be edited.')}
         </p>
         <LoadError error={conversion.error} loading={conversion.loading} onRetry={conversion.reload} stale={false} />
         {stays.length > 0 && (
           <div className="hint" role="note">
-            <strong>Stays only on the lead:</strong> {stays.join(', ')}.
-            {me?.is_admin && ' To carry a field over, the new record needs a field with the same API name and type.'}
+            {rich('<b>Stays only on the lead:</b> {fields}.', { fields: stays.join(', '), b: (inside) => <strong>{inside}</strong> })}
+            {me?.is_admin && ` ${t('To carry a field over, the new record needs a field with the same API name and type.')}`}
           </div>
         )}
         <div className="form-actions">
           <button type="submit" className="primary" disabled={busy}>
-            {busy ? 'Converting…' : 'Convert'}
+            {busy ? t('Converting…') : t('Convert')}
           </button>
           <Link className="button" to={back}>
-            Cancel
+            {t('Cancel')}
           </Link>
         </div>
       </form>

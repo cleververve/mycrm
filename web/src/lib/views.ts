@@ -15,12 +15,13 @@ import {
 } from '../api';
 import { boardKey } from './board';
 import { ALL_VIEW_ID, NO_FILTER, filterKey } from './filters';
+import { t } from './i18n';
 import type { ListFields } from './relatedFields';
 
 /** Встроенное представление: есть у каждого объекта, изменить его нельзя. */
 export const ALL_VIEW: ListView = {
   id: ALL_VIEW_ID,
-  label: 'All records',
+  label: t('All records'),
   shared: true,
   default: false,
   editable: false,
@@ -86,8 +87,8 @@ export function listQuery(
 /** Скольких людей затронет предупреждение: роль может быть у того, кому объект открывает другая роль. */
 const affected = (users: number) =>
   users === 0
-    ? 'No active users are affected: their other roles read it, or nobody has these roles.'
-    : `${users} active ${users === 1 ? 'user is' : 'users are'} affected, all their roles considered.`;
+    ? t('No active users are affected: their other roles read it, or nobody has these roles.')
+    : t('{count, plural, one {# active user is affected, all their roles considered.} other {# active users are affected, all their roles considered.}}', { count: users });
 
 /**
  * Предупреждение администратору у общего представления: по строке на объект за ссылкой, который
@@ -101,13 +102,16 @@ export function viewWarnings(view: ListView, fields: FieldMeta[]): string[] {
   if (!view.shared) return [];
   const labels = (paths: string[]) => paths.map((path) => fields.find((f) => f.name === path)?.label ?? path).join(', ');
   return (view.warnings ?? []).map((w) => {
-    const roles = `${w.roles.map((r) => r.name).join(', ')}. ${affected(w.users)}`;
+    const texts = { object: w.label, roles: w.roles.map((r) => r.name).join(', '), affected: affected(w.users) };
     if (w.conditions.length > 0) {
-      return `Roles that do not read ${w.label} cannot open this list view (it filters by ${labels(w.conditions)}): ${roles}`;
+      return t('Roles that do not read {object} cannot open this list view (it filters by {fields}): {roles}. {affected}', {
+        ...texts,
+        fields: labels(w.conditions),
+      });
     }
-    return (
-      `Roles that do not read ${w.label} see this list view without its ${w.label} fields (${labels(w.display)}); ` +
-      `such columns are hidden, and sorting by ${w.label} is replaced by Name: ${roles}`
+    return t(
+      'Roles that do not read {object} see this list view without its {object} fields ({fields}); such columns are hidden, and sorting by {object} is replaced by Name: {roles}. {affected}',
+      { ...texts, fields: labels(w.display) },
     );
   });
 }
