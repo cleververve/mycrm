@@ -14,7 +14,7 @@ vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof i
 vi.mock('../App', () => ({ useObjects: () => ({ objects: [], me: user, reload: () => {} }) }));
 
 const cell = (extra: Partial<ForecastCell> = {}): ForecastCell => ({
-  plan: null, closed: '0.00', commit: '0.00', best_case: '0.00', pipeline: '0.00', expected: '0.00', count: 0, ...extra,
+  plan: null, plan_without_rate: false, closed: '0.00', commit: '0.00', best_case: '0.00', pipeline: '0.00', expected: '0.00', count: 0, ...extra,
 });
 const FIRST = cell({ plan: '1000.00', closed: '250.40', commit: '100.00', pipeline: '50.00', expected: '345.40', count: 3 });
 const SECOND = cell({ pipeline: '70.00', expected: '7.00', count: 1 });
@@ -106,6 +106,19 @@ describe('the forecast', () => {
     expect(router.state.location.search).not.toContain('period');
     click('Next year');
     await waitFor(() => expect(mocks.forecast.mock.lastCall![0]).toMatchObject({ from: '2028-01-01' }));
+  });
+
+  it('hides the plan only of those who have no rate for it', async () => {
+    const blind = cell({ plan_without_rate: true, closed: '250.40' });
+    const people = [
+      { id: 'ann', name: 'Ann', depth: 0, cells: [blind, SECOND] },
+      { id: 'bob', name: 'Bob', depth: 0, cells: [cell({ plan: '400.00' }), SECOND] },
+    ];
+    mocks.forecast.mockResolvedValue({ ...FORECAST, total: [blind, SECOND], people, plans_without_rate: ['2027-01-01'] });
+    open('/forecast');
+    const plan = async (name: string) => (await screen.findByRole('rowheader', { name })).nextElementSibling?.textContent;
+    expect([await plan('Ann'), await plan('Bob'), await plan('Total')]).toEqual(['no rate', '400', 'no rate']);
+    expect(screen.getByText('The sales plan is not shown: there is no exchange rate for it.')).toBeTruthy();
   });
 
   it('is in the currency of the viewer, or of the company, and says what is left out', async () => {

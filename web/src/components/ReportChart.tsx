@@ -18,7 +18,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { FieldMeta, ReportDefinition, ReportGroup, ReportResult, ReportSeries } from '../api';
 import { CATEGORY_COLORS } from '../lib/forecast';
-import { describeReport, formatTotal, measureLabel, noPlanText, shareOf, totalDigits, type ReportRow, type ReportView } from '../lib/reports';
+import { describeReport, formatTotal, measureLabel, noPlanText, planCurrency, shareOf, totalDigits, type ReportRow, type ReportView } from '../lib/reports';
 
 interface Props {
   definition: ReportDefinition;
@@ -74,7 +74,8 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
   );
   const measure = measureLabel(definition, fields, result.currency);
   const digits = totalDigits(definition, fields);
-  const title = describeReport(definition, fields, result.currency);
+  const planIn = planCurrency(definition, fields, result);
+  const title = describeReport(definition, fields, result.currency, planIn);
 
   const { compare } = definition;
   const second = compare && { label: measureLabel({ measure: compare }, fields, result.currency), digits: totalDigits({ measure: compare }, fields) };
@@ -87,7 +88,7 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
         <strong>{formatTotal(result.total.value, digits)}</strong>
         {definition.plan && (
           <span className="hint">
-            {plan === null ? noPlanText((result.plans_without_rate ?? []).length > 0) : `${share === null ? '' : `${share}% `}of the plan ${formatTotal(plan, digits)}`}
+            {plan === null ? noPlanText((result.plans_without_rate ?? []).length > 0) : `${share === null ? '' : `${share}% `}of the plan ${formatTotal(plan, digits)}${planIn ? ` ${planIn}` : ''}`}
           </span>
         )}
       </p>
@@ -172,7 +173,7 @@ export function ReportChart({ definition, result, view, fields, onOpen, height =
           ...(color(s.series) ? { color: color(s.series) } : {}),
         }));
   const plan = definition.plan
-    ? [{ id: 'plan', dataKey: 'plan', label: 'Plan', valueFormatter: exact((row) => row.plan), color: PLAN_COLOR, curve: 'linear' as const, showMark: true }]
+    ? [{ id: 'plan', dataKey: 'plan', label: planIn ? `Plan (${planIn})` : 'Plan', valueFormatter: exact((row) => row.plan), color: PLAN_COLOR, curve: 'linear' as const, showMark: true }]
     : [];
   if (byCategory) {
     // Столбик складывается от верного к возможному, как на странице прогноза.

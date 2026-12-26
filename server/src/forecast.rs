@@ -66,7 +66,13 @@ impl Span {
 }
 
 /// Планы по месяцам: первый день месяца → сумма.
-type Months = BTreeMap<String, Decimal>;
+type Months = BTreeMap<String, Option<Decimal>>;
+
+/// Прибавляет план; с непересчитанным слагаемым нет и суммы: план без части — не план.
+fn add_plan(months: &mut Months, start: String, amount: Option<Decimal>) {
+    let sum = months.entry(start).or_insert(Some(Decimal::ZERO));
+    *sum = sum.zip(amount).map(|(sum, amount)| sum + amount);
+}
 
 fn broken(what: &str) -> ApiError {
     ApiError::from(sqlx::Error::Protocol(format!("forecast: unexpected {what}")))
@@ -153,8 +159,8 @@ impl Team {
     }
 
     /// Планы людей: свой, а где его нет — сумма планов подчинённых. `from`, `to` — границы месяцев, `to` не входит.
-    /// `currency` — в чём их показать: план в валюте компании, пересчитывается по курсу последнего дня месяца. Месяцы, на которые
-    /// курса нет, — вторым ответом.
+    /// `currency` — в чём их показать: план в валюте компании, пересчитывается по курсу последнего дня месяца; нет курса — месяц
+    /// остаётся без суммы (`None`) у тех, у кого на него есть план, и назван во втором ответе.
     async fn plans(
         &self,
         conn: &mut PgConnection,
@@ -180,16 +186,17 @@ impl Team {
         let index: HashMap<&str, usize> = self.people.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
         let mut plans = vec![Months::new(); self.people.len()];
         for (id, month, amount) in &rows {
-            match amount {
-                Some(amount) => drop(plans[index[id.as_str()]].insert(month.clone(), decimal(amount)?)),
-                None => drop(missing.insert(month.clone())),
+            let amount = amount.as_deref().map(decimal).transpose()?;
+            if amount.is_none() {
+                missing.insert(month.clone());
             }
+            plans[index[id.as_str()]].insert(month.clone(), amount);
         }
         for &(i, _) in self.order.iter().rev() {
             let mut team = Months::new();
             for &report in &self.reports[i] {
                 for (month, amount) in &plans[report] {
-                    *team.entry(month.clone()).or_default() += amount;
+                    add_plan(&mut team, month.clone(), *amount);
                 }
             }
             // Своё значение важнее суммы подчинённых.
@@ -203,20 +210,17 @@ impl Team {
     fn total(&self, plans: &[Months]) -> Months {
         let mut total = Months::new();
         for (month, amount) in self.roots.iter().flat_map(|&i| &plans[i]) {
-            *total.entry(month.clone()).or_default() += amount;
+            add_plan(&mut total, month.clone(), *amount);
         }
         total
     }
 }
 
-/// Планы по отрезкам. Отрезка, где хоть на один месяц не хватило курса, нет: план без месяца — не план.
-fn by_span(months: &Months, missing: &BTreeSet<String>, span: Span) -> Months {
+/// Планы по отрезкам; `None` — хоть на один месяц не хватило курса.
+fn by_span(months: &Months, span: Span) -> Months {
     let mut spans = Months::new();
     for (month, amount) in months {
-        *spans.entry(span.start(month)).or_default() += amount;
-    }
-    for month in missing {
-        spans.remove(&span.start(month));
+        add_plan(&mut spans, span.start(month), *amount);
     }
     spans
 }
@@ -232,8 +236,8 @@ pub(crate) async fn plan_by(
 ) -> Result<(serde_json::Map<String, Value>, BTreeSet<String>), ApiError> {
     let team = Team::load(conn, user).await?;
     let (plans, missing) = team.plans(conn, bounds, Some(currency)).await?;
-    let spans = by_span(&team.total(&plans), &missing, span);
-    Ok((spans.into_iter().map(|(start, amount)| (start, Value::from(money(amount)))).collect(), missing))
+    let spans = by_span(&team.total(&plans), span);
+    Ok((spans.into_iter().filter_map(|(start, amount)| Some((start, Value::from(money(amount?))))).collect(), missing))
 }
 
 /// То же одним числом, с месяца `from` до `to`, не считая его; `null` — плана нет или на его месяц нет курса.
@@ -247,13 +251,16 @@ pub(crate) async fn plan_within(
     let team = Team::load(conn, user).await?;
     let (plans, missing) = team.plans(conn, Some((from, to)), Some(currency)).await?;
     let total = team.total(&plans);
-    Ok((if total.is_empty() || !missing.is_empty() { Value::Null } else { money(total.values().sum()).into() }, missing))
+    let sum: Option<Decimal> = total.values().copied().sum();
+    Ok((sum.filter(|_| !total.is_empty()).map(money).into(), missing))
 }
 
 /// Итог за отрезок.
 #[derive(Default, Clone)]
 struct Cell {
     plan: Option<Decimal>,
+    /// План есть, но на какой-то его месяц нет курса.
+    plan_without_rate: bool,
     closed: Decimal,
     commit: Decimal,
     best_case: Decimal,
@@ -276,6 +283,7 @@ impl Cell {
     fn to_json(&self) -> Value {
         json!({
             "plan": self.plan.map(money),
+            "plan_without_rate": self.plan_without_rate,
             "closed": money(self.closed),
             "commit": money(self.commit),
             "best_case": money(self.best_case),
@@ -456,9 +464,11 @@ pub async fn get(
         }
     }
     let set_plans = |cells: &mut [Cell], months: &Months| {
-        let spans = by_span(months, &months_without_rate, query.by);
+        let spans = by_span(months, query.by);
         for (cell, (start, _)) in cells.iter_mut().zip(&periods) {
-            cell.plan = spans.get(start).copied();
+            let plan = spans.get(start).copied();
+            cell.plan = plan.flatten();
+            cell.plan_without_rate = plan == Some(None);
         }
     };
     for (cells, months) in cells.iter_mut().zip(&plans) {
@@ -474,7 +484,7 @@ pub async fn get(
 
     let array = |cells: &[Cell]| cells.iter().map(Cell::to_json).collect::<Vec<_>>();
     // Те, у кого и у чьей команды нет ни плана, ни сделок, продажами не занимаются.
-    let sells = |i: usize| cells[i].iter().any(|c| c.count > 0 || c.plan.is_some());
+    let sells = |i: usize| cells[i].iter().any(|c| c.count > 0 || c.plan.is_some() || c.plan_without_rate);
     let people: Vec<Value> = team
         .order
         .iter()
@@ -678,5 +688,14 @@ mod tests {
         assert_eq!(order(&team()), "bob0 max0 ann1 eve2");
         assert_eq!(order(&team().below("ann").unwrap()), "ann0 eve1");
         assert!(team().below("zed").is_none());
+    }
+
+    #[test]
+    fn a_plan_without_a_part_is_not_a_plan() {
+        let months: Months = [("2027-01-01", None), ("2027-02-01", Some(5)), ("2027-04-01", Some(7)), ("2027-05-01", Some(1))]
+            .map(|(month, amount)| (month.to_string(), amount.map(Decimal::from)))
+            .into();
+        let expected: Months = [("2027-01-01".to_string(), None), ("2027-04-01".to_string(), Some(Decimal::from(8)))].into();
+        assert_eq!(by_span(&months, Span::Quarter), expected);
     }
 }

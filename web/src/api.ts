@@ -984,7 +984,9 @@ export interface ReportResult {
   plan?: Record<string, string> | string | null;
   /** Первые дни месяцев, чьи планы в `currency` не пересчитать. */
   plans_without_rate?: string[];
-  /** Валюта денежных чисел; этого и следующих ключей нет у отчёта не о деньгах. План — в ней же, если деньги — первое число. */
+  /** Валюта плана: `currency`, если первое число — деньги, иначе валюта компании. */
+  plan_currency?: string;
+  /** Валюта денежных чисел; этого и следующих ключей нет у отчёта не о деньгах. */
   currency?: string;
   company_currency?: string;
   /** Валюта смотрящего; `null` — не выбрана, и это валюта компании. */
@@ -1001,8 +1003,10 @@ export type ForecastSpan = 'month' | 'quarter' | 'year';
 
 /** Итог прогноза за отрезок; суммы текстом. */
 export interface ForecastCell {
-  /** `null` — плана нет. */
+  /** `null` — плана нет либо его не пересчитать. */
   plan: string | null;
+  /** План есть, но на какой-то его месяц нет курса. */
+  plan_without_rate: boolean;
   closed: string;
   commit: string;
   best_case: string;

@@ -693,6 +693,7 @@ pub async fn run(
         }
         result["plan"] = sales_plan;
         result["plans_without_rate"] = json!(missing);
+        result["plan_currency"] = plan_currency.as_str().into();
     }
     if money {
         result["company_rate"] = company_rate.into();

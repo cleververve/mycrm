@@ -11,11 +11,13 @@ interface Props {
   digits: number | null;
   /** Знаков после запятой у цели; без него — сколько в ней есть. */
   targetDigits?: number;
+  /** Валюта цели, если иначе её не видно. */
+  currency?: string | undefined;
 }
 
 /** Число на шкале до цели. */
-export function GoalGauge({ value, target, name, digits, targetDigits }: Props) {
-  const goal = formatTotal(target, targetDigits ?? null);
+export function GoalGauge({ value, target, name, digits, targetDigits, currency }: Props) {
+  const goal = `${formatTotal(target, targetDigits ?? null)}${currency ? ` ${currency}` : ''}`;
   const text = formatTotal(value, digits);
   const share = shareOf(value, target);
   return (

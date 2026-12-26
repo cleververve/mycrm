@@ -958,6 +958,51 @@ async fn plans_are_set_by_an_administrator(db: PgPool) {
     assert_eq!(u.refused("ann", "PUT", "sales-plans", one("2027-01-01", "1")).await.0, "forbidden");
 }
 
+/// Месяц без курса убирает план только у того, у кого он на этот месяц есть, и у тех, в чью сумму он входит. План рядом с числом не о
+/// деньгах — в валюте компании, и она названа.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_plan_without_a_rate_hides_no_other(db: PgPool) {
+    let u = Crm::new(&db, &["root", "max", "ann", "bob", "eve"]).await;
+    for who in ["ann", "bob"] {
+        manager(&u, who, "max").await;
+    }
+    let rates = json!([{ "currency": "EUR", "date": "2027-02-01", "rate": "2" }]);
+    u.ok("root", "POST", "exchange-rates", Some(json!({ "action": "set", "rates": rates }))).await;
+    plans(&u, 2027, &[("ann", "2027-01-01", Some("10")), ("ann", "2027-02-01", Some("20")), ("bob", "2027-02-01", Some("30"))]).await;
+    let asked = async |by: &str| u.ok("root", "GET", &format!("forecast?by={by}&from=2027-01-01&count=2&currency=EUR"), None).await;
+    let seen = |answer: &Value| -> Vec<String> {
+        let row = |name: &Value, cells: &Value| {
+            let cells = cells.as_array().unwrap().iter().map(|c| format!("{}{}", c["plan"].as_str().unwrap_or("-"), if c["plan_without_rate"] == true { "!" } else { "" }));
+            format!("{} {}", name.as_str().unwrap(), cells.collect::<Vec<_>>().join(" "))
+        };
+        let people = answer["people"].as_array().unwrap().iter().map(|p| row(&p["name"], &p["cells"]));
+        people.chain([row(&json!("total"), &answer["total"])]).collect()
+    };
+    // Кварталы: второй — пустой, планов на него нет. Eve не продаёт.
+    assert_eq!(seen(&asked("quarter").await), ["max -! -", "ann -! -", "bob 15.00 -", "total -! -"]);
+    let months = asked("month").await;
+    assert_eq!(seen(&months), ["max -! 25.00", "ann -! 10.00", "bob - 15.00", "total -! 25.00"]);
+    assert_eq!(months["plans_without_rate"], json!(["2027-01-01"]));
+    // Свой план руководителя важнее планов команды — и там, где курса нет только на них.
+    plans(&u, 2027, &[("max", "2027-02-01", Some("100"))]).await;
+    assert_eq!(seen(&asked("month").await)[0], "max -! 50.00");
+
+    let field = json!({ "name": "hours", "type": "decimal", "label": "Hours", "precision": 10, "scale": 2 });
+    u.ok("root", "POST", "objects/opportunity/fields", Some(field)).await;
+    for (field, currency, plan) in [("hours", "USD", json!({ "2027-01-01": "10.00", "2027-02-01": "100.00" })), ("amount", "EUR", json!({ "2027-02-01": "50.00" }))] {
+        let report = json!({
+            "object": "opportunity", "chart": "bar", "measure": { "function": "sum", "field": field }, "group": { "field": "close_date", "by": "month" }, "plan": true,
+            "filter": { "conditions": [] },
+        });
+        let deal = json!({ "name": field, "owner_id": u.ids["ann"], "close_date": "2027-01-05", "stage": "Prospecting" });
+        u.create("root", "opportunity", deal).await;
+        let late = json!({ "name": field, "owner_id": u.ids["ann"], "close_date": "2027-02-05", "stage": "Prospecting" });
+        u.create("root", "opportunity", late).await;
+        let answer = u.ok("root", "POST", "reports/run?currency=EUR", Some(report)).await;
+        assert_eq!((&answer["plan_currency"], &answer["plan"]), (&json!(currency), &plan), "{field}");
+    }
+}
+
 /// Сделки — по курсу дня закрытия, планы — по курсу последнего дня месяца; без курса сумма в итог не входит, и об этом сказано.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn the_forecast_is_in_one_currency(db: PgPool) {

@@ -48,6 +48,7 @@ import {
   missingPart,
   newReport,
   normalized,
+  planCurrency,
   recordsFilter,
   recordsPath,
   reportKey,
@@ -697,12 +698,13 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
   }
   const measure = measureLabel(definition, fields, result.currency);
   const { compare } = definition;
+  const planIn = planCurrency(definition, fields, result);
   const digits = totalDigits(definition, fields);
   const counts = definition.measure.function === 'count';
   const hidden = result.group_count - result.groups.length;
   return (
     <>
-      <h2>{describeReport(definition, fields, result.currency)}</h2>
+      <h2>{describeReport(definition, fields, result.currency, planIn)}</h2>
       {result.converted && (
         <p className="hint">
           Each amount is converted at the exchange rate of its date: the close date of an opportunity, the issue date of an invoice. An amount
@@ -739,7 +741,7 @@ function ReportResultView({ definition, result, fields }: { definition: ReportDe
                 ))}
                 <th className="number">{view.series.length > 0 ? `All: ${measure}` : measure}</th>
                 {compare && <th className="number">{measureLabel({ measure: compare }, fields, result.currency)}</th>}
-                {definition.plan && <th className="number">Plan</th>}
+                {definition.plan && <th className="number">{planIn ? `Plan (${planIn})` : 'Plan'}</th>}
                 {definition.plan && <th className="number">% of plan</th>}
                 {!counts && <th className="number">Records</th>}
               </tr>

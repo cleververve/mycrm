@@ -215,11 +215,16 @@ export function groupingLabel(grouping: ReportGrouping, fields: FieldMeta[]): st
 export const noPlanText = (withoutRate: boolean): string =>
   withoutRate ? 'The sales plan is not shown: there is no exchange rate for it.' : 'No sales plan is set for this period.';
 
-/** Отчёт словами: «Sum of Amount (EUR) by Stage and Owner»; `currency` — у отчёта о деньгах. */
-export function describeReport(definition: ReportDefinition, fields: FieldMeta[], currency?: string): string {
+/** Валюта плана, если её не назвать нельзя: первое число — не деньги, и подпись у него без валюты. */
+export function planCurrency({ measure }: Pick<ReportDefinition, 'measure'>, fields: FieldMeta[], result: ReportResult): string | undefined {
+  return fields.find((f) => f.name === measure.field)?.money ? undefined : result.plan_currency;
+}
+
+/** Отчёт словами: «Sum of Amount (EUR) by Stage and Owner»; `currency` — у отчёта о деньгах, `planIn` — `planCurrency`. */
+export function describeReport(definition: ReportDefinition, fields: FieldMeta[], currency?: string, planIn?: string): string {
   const parts = [definition.group, definition.split].filter((g) => g !== null).map((g) => groupingLabel(g, fields));
   const measures = [definition.measure, ...(definition.compare ? [definition.compare] : [])].map((measure) => measureLabel({ measure }, fields, currency));
-  if (definition.plan) measures.push('the plan');
+  if (definition.plan) measures.push(planIn ? `the plan (${planIn})` : 'the plan');
   const what = measures.length < 3 ? measures.join(' and ') : `${measures.slice(0, -1).join(', ')} and ${measures[measures.length - 1]!}`;
   return [what, ...(parts.length > 0 ? ['by', parts.join(' and ')] : [])].join(' ');
 }

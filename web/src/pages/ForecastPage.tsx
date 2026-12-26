@@ -200,7 +200,7 @@ function ForecastView({ by, user, forecast, period, onPeriod, onPerson }: ViewPr
             <p className="report-number">
               <strong>{money(cell.closed)}</strong>
               <span className="hint">
-                {noPlanText(forecast.plans_without_rate.some((m) => m >= periods[period]!.start && m < periods[period]!.end))}
+                {noPlanText(cell.plan_without_rate)}
               </span>
             </p>
           )}
@@ -295,7 +295,7 @@ function PersonRow({ person, period, onOpen }: { person: ForecastPerson; period:
 function Cells({ cell }: { cell: ForecastCell }) {
   return (
     <>
-      <td className="number">{money(cell.plan)}</td>
+      <td className="number">{cell.plan_without_rate ? <span className="hint">no rate</span> : money(cell.plan)}</td>
       {CATEGORIES.map(({ key }) => (
         <td key={key} className="number">
           {money(cell[key])}

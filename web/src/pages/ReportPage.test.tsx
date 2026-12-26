@@ -118,6 +118,29 @@ describe('ReportPage', () => {
     ]);
   });
 
+  it('names the currency of the plan next to a number that is not money', async () => {
+    const deals: ReportDefinition = { ...DEFINITION, object: 'opportunity', group: { field: 'close_date', by: 'quarter' }, filter: { conditions: [] }, plan: true };
+    const answer = {
+      ...RESULT,
+      groups: [{ key: '2027-01-01', label: null, value: '10.50', count: 1, cells: {} }],
+      plan: { '2027-01-01': '21.00' },
+      plan_currency: 'USD',
+    };
+    const shown = async (money: boolean) => {
+      const fields = [...FIELDS.filter((f) => f.name !== 'amount'), testField('amount', 'decimal', { label: 'Amount', money }), testField('close_date', 'date', { label: 'Close Date' })];
+      mocks.describe.mockResolvedValue({ ...testInvoice(fields), name: 'opportunity' });
+      mocks.report.mockResolvedValue(saved({ object: 'opportunity', definition: deals }));
+      mocks.runReport.mockResolvedValue(money ? { ...answer, currency: 'USD', company_currency: 'USD', own_currency: null } : answer);
+      open('/reports/R1');
+      const table = await screen.findByRole('table');
+      const heads = [...table.querySelectorAll('thead th')].map((th) => th.textContent).join('|');
+      cleanup();
+      return heads;
+    };
+    expect(await shown(false)).toBe('Close Date (quarter)|Sum of Amount|Plan (USD)|% of plan|Records');
+    expect(await shown(true)).toBe('Close Date (quarter)|Sum of Amount (USD)|Plan|% of plan|Records');
+  });
+
   it('shows a second number and the sales plan next to the first', async () => {
     const deals: ReportDefinition = { ...DEFINITION, object: 'opportunity', group: { field: 'close_date', by: 'quarter' }, filter: { conditions: [] } };
     const fields = [...FIELDS, testField('expected', 'decimal', { label: 'Expected' }), testField('close_date', 'date', { label: 'Close Date' })];

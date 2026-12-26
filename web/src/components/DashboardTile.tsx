@@ -6,7 +6,7 @@ import { useObjects } from '../App';
 import { useAsync } from '../hooks';
 import { AT_ONCE, goalIn, parseGoal, patiently, queue } from '../lib/dashboards';
 import { loadReportFields } from '../lib/reportFields';
-import { REPORTS_PATH, describeReport, isEmptyResult, normalized, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
+import { REPORTS_PATH, describeReport, isEmptyResult, normalized, planCurrency, recordsFilter, recordsPath, reportView, totalDigits } from '../lib/reports';
 import { ErrorBanner } from './ErrorBanner';
 import { GoalGauge } from './GoalGauge';
 import { ReportChart } from './ReportChart';
@@ -129,7 +129,7 @@ function TileResult({ definition, goal, fields, result }: {
     // Цель плитки важнее плана: её задали именно здесь.
     if (target !== null) return <GoalGauge value={result.total.value} target={target} name="the goal" digits={digits} />;
     if (typeof result.plan === 'string' && Number(result.plan) > 0) {
-      return <GoalGauge value={result.total.value} target={result.plan} name="the plan" digits={digits} />;
+      return <GoalGauge value={result.total.value} target={result.plan} name="the plan" digits={digits} currency={planCurrency(definition, fields, result)} />;
     }
   }
   if (isEmptyResult(result) && definition.chart !== 'number') return <p className="empty">No records match this report.</p>;
