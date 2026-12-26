@@ -1,5 +1,6 @@
 // Клиент HTTP API сервера mycrm.
 import { t } from './lib/i18n';
+import { requestLanguage } from './lib/languages';
 
 
 export type FieldType =
@@ -239,6 +240,8 @@ export interface ObjectDescribe extends ObjectInfo {
   /** Поля `attr.*` — атрибуты продуктов (docs/attributes.md); только у объектов с полем `attributes`. */
   attributes?: FieldMeta[];
   child_relationships: ChildRelationship[];
+  /** Тексты записей переводят (`components/RecordTranslations.tsx`). */
+  translated?: boolean;
   /** Объекты, записи которых показывает лента активностей (docs/activities.md); нет ключа — ленты нет. */
   activities?: string[];
   /** У записей бывают планы действий (docs/action-plans.md). */
@@ -325,6 +328,8 @@ export type RecordData = Record<string, unknown> & {
   _access?: RecordAccess;
   /** Есть у одной записи, если у объекта есть сводные суммы по записям в разных валютах (`docs/currencies.md`). */
   _totals?: Record<string, RecordTotal>;
+  /** Название на языке пользователя, где оно другое: в списках и подсказках. */
+  _shown_name?: string;
 };
 
 /** Сводная сумма, чьи слагаемые приведены к одной валюте. */
@@ -482,8 +487,14 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   onUnauthorized = handler;
 }
 
-async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const headers: Record<string, string> = { 'x-time-zone': timeZone() };
+/** `x-language` — на каком языке отвечать; без него ответ — как в базе: страницам настройки нужны сами названия. */
+function pageHeaders(named = false): Record<string, string> {
+  const language = requestLanguage(named ? '' : undefined);
+  return { 'x-time-zone': timeZone(), ...(language ? { 'x-language': language } : {}) };
+}
+
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, named = false): Promise<T> {
+  const headers = pageHeaders(named);
   if (body !== undefined) headers['content-type'] = 'application/json';
   const response = await fetch(`/api${path}`, {
     method,
@@ -501,7 +512,7 @@ export interface ServerFile {
 }
 
 async function requestFile(method: string, path: string, body?: unknown): Promise<ServerFile> {
-  const headers: Record<string, string> = { 'x-time-zone': timeZone() };
+  const headers = pageHeaders();
   if (body !== undefined) headers['content-type'] = 'application/json';
   const response = await fetch(`/api${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   if (!response.ok) return answer<ServerFile>(response);
@@ -596,6 +607,8 @@ export interface LineAttribute extends Omit<AttributeSettings, 'hidden'> {
   code: string;
   label: string;
   type: AttributeType;
+  /** Значения списка на языке пользователя; нет — перевода нет. */
+  value_labels?: Record<string, string>;
 }
 
 /** Атрибут на карточке продукта: действующие настройки и настройки класса. */
@@ -603,6 +616,7 @@ export interface ProductAttribute extends AttributeSettings {
   code: string;
   label: string;
   type: AttributeType;
+  value_labels?: Record<string, string>;
   class: AttributeSettings;
 }
 
@@ -1767,6 +1781,66 @@ export type ExchangeRateInput = { currency: string; date: string; rate?: string;
 
 export type ExchangeRateResult = { result: 'set' | 'unchanged' | 'deleted' } | { error: { code: string; message: string; field: string | null } };
 
+// --- Языки и переводы (docs/translations.md) ------------------------------------
+
+export interface LanguageInfo {
+  code: string;
+  /** На самом этом языке. */
+  name: string;
+  /** Вид дат и чисел; `null` — как принято у языка. */
+  locale: string | null;
+  direction: 'ltr' | 'rtl';
+  active: boolean;
+}
+
+export interface Languages {
+  company: string;
+  /** Язык вошедшего; `null` — язык компании. */
+  own: string | null;
+  languages: LanguageInfo[];
+}
+
+export type TranslationKind =
+  | 'object' | 'field' | 'value' | 'section' | 'app' | 'activity' | 'rule' | 'template' | 'label' | 'record' | 'interface' | 'message' | 'document';
+export type TranslationState = 'missing' | 'outdated' | 'own';
+
+export interface TranslationItem {
+  kind: TranslationKind;
+  owner: string;
+  part: string;
+  source: string;
+  /** Где этот текст видят. */
+  place: string;
+  /** Перевод администратора. */
+  text: string | null;
+  /** Перевод, который пришёл вместе с CRM. */
+  shipped: string | null;
+  /** Исходный текст с тех пор изменили. */
+  outdated: boolean;
+}
+
+export interface TranslationPage {
+  items: TranslationItem[];
+  total: number;
+  counts: Partial<Record<TranslationKind, { total: number; missing: number; outdated: number }>>;
+}
+
+/** Пустой `text` убирает перевод администратора. */
+export type TranslationChange = Pick<TranslationItem, 'kind' | 'owner' | 'part'> & { text: string };
+
+export interface RecordTranslations {
+  columns: { name: string; label: string; source: string | null }[];
+  languages: { code: string; name: string }[];
+  texts: Record<string, Record<string, { text: string; outdated: boolean }>>;
+}
+
+export interface CustomLabel {
+  name: string;
+  value: string;
+  description: string | null;
+  translations: Record<string, { text: string; outdated: boolean }>;
+}
+
 // --- Правила цены (docs/price-rules.md) ---------------------------------------
 
 export type PriceEffect = 'discount_percent' | 'discount_amount' | 'markup_percent' | 'markup_amount' | 'price';
@@ -2258,8 +2332,9 @@ export const api = {
   changePassword: (currentPassword: string, newPassword: string) =>
     request<void>('POST', '/auth/password', { current_password: currentPassword, new_password: newPassword }),
 
-  listObjects: (signal?: AbortSignal) =>
-    request<{ objects: ObjectInfo[] }>('GET', '/objects', undefined, signal).then((r) => r.objects),
+  /** `named` — с названиями на языке пользователя и там, где остальным нужны исходные: для меню. */
+  listObjects: (signal?: AbortSignal, named = false) =>
+    request<{ objects: ObjectInfo[] }>('GET', '/objects', undefined, signal, named).then((r) => r.objects),
 
   describe: (object: string, signal?: AbortSignal) =>
     request<ObjectDescribe>('GET', `/objects/${enc(object)}`, undefined, signal),
@@ -2395,7 +2470,7 @@ export const api = {
   deleteDashboard: (id: string) => request<void>('DELETE', `/dashboards/${enc(id)}`),
 
   /** Приложения, которые пользователю видны, по порядку. */
-  apps: (signal?: AbortSignal) => request<{ apps: AppInfo[] }>('GET', '/apps', undefined, signal).then((r) => r.apps),
+  apps: (signal?: AbortSignal, named = false) => request<{ apps: AppInfo[] }>('GET', '/apps', undefined, signal, named).then((r) => r.apps),
 
   /** Все приложения с настройками. */
   appsSetup: (signal?: AbortSignal) => request<{ apps: AppSetup[] }>('GET', '/apps/setup', undefined, signal).then((r) => r.apps),
@@ -2855,6 +2930,36 @@ export const api = {
 
   /** `null` — видеть итоги в валюте компании. */
   setOwnCurrency: (currency: string | null) => request<CurrentUser>('PUT', '/me/currency', { currency }),
+
+  languages: (signal?: AbortSignal) => request<Languages>('GET', '/languages', undefined, signal),
+
+  /** `null` — язык компании. */
+  setOwnLanguage: (language: string | null) => request<void>('PUT', '/me/language', { language }),
+
+  setCompanyLanguage: (language: string) => request<Languages>('PUT', '/languages/company', { language }),
+
+  saveLanguage: (code: string, body: Omit<LanguageInfo, 'code'>) => request<Languages>('PUT', `/languages/${enc(code)}`, body),
+
+  /** `limit` 0 — всё сразу. */
+  translations: (code: string, search: { kind: string; state: string; q: string; offset: number; limit: number }, signal?: AbortSignal) => {
+    const params = Object.entries(search).filter(([, value]) => value !== '').map(([name, value]) => [name, String(value)]);
+    return request<TranslationPage>('GET', `/translations/${enc(code)}?${new URLSearchParams(params)}`, undefined, signal);
+  },
+
+  saveTranslations: (code: string, items: TranslationChange[]) => request<{ saved: number; removed: number }>('PUT', `/translations/${enc(code)}`, { items }),
+
+  recordTranslations: (object: string, id: string, signal?: AbortSignal) =>
+    request<RecordTranslations>('GET', `/records/${enc(object)}/${enc(id)}/translations`, undefined, signal),
+
+  saveRecordTranslations: (object: string, id: string, language: string, texts: Record<string, string | null>) =>
+    request<RecordTranslations>('PUT', `/records/${enc(object)}/${enc(id)}/translations`, { language, texts }),
+
+  customLabels: (signal?: AbortSignal) => request<{ labels: CustomLabel[] }>('GET', '/custom-labels', undefined, signal).then((r) => r.labels),
+
+  saveCustomLabel: (name: string, body: { value: string; description: string | null; translations: Record<string, string | null> }) =>
+    request<{ labels: CustomLabel[] }>('PUT', `/custom-labels/${enc(name)}`, body).then((r) => r.labels),
+
+  deleteCustomLabel: (name: string) => request<{ labels: CustomLabel[] }>('DELETE', `/custom-labels/${enc(name)}`).then((r) => r.labels),
 
   /** Курсы валюты, новые сверху; `before` — `next` прошлой страницы. */
   exchangeRates: (currency: string, before: string | null, limit: number, signal?: AbortSignal) =>

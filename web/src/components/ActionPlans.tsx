@@ -129,7 +129,7 @@ function StartForm({ object, record, templates, onStarted, onUncertain, onCancel
           const reason = failed instanceof Error ? failed : new Error(String(failed));
           const lost = isUncertain(reason);
           setUncertain(lost);
-          setError(lost ? uncertainError(t('the plan'), t('Look for it in the list of plans')) : reason);
+          setError(lost ? uncertainError(t('the plan'), t('Look for it in the list of plans before you try again.')) : reason);
           setBusy(false);
           if (lost) onUncertain();
         }

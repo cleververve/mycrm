@@ -460,7 +460,7 @@ fn attributes(known: &Value, values: &Value, hidden: &Value) -> Value {
     let shown = |attribute: &Value| {
         let value = match values.get(attribute["code"].as_str()?)? {
             Value::Null => return None,
-            Value::Bool(yes) => if *yes { "Yes" } else { "No" }.to_string(),
+            Value::Bool(yes) => language::document_word(if *yes { "Yes" } else { "No" }),
             Value::String(text) if text.is_empty() => return None,
             Value::String(text) => attribute["value_labels"][text].as_str().unwrap_or(text).to_string(),
             other => plain(other).unwrap_or_else(|| other.to_string()),

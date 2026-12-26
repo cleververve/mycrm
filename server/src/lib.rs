@@ -60,6 +60,7 @@ pub mod shares;
 pub mod source;
 pub mod subscriptions;
 pub mod timeline;
+pub mod translations;
 pub mod triggers;
 pub mod usage;
 pub mod user_roles;
@@ -243,6 +244,15 @@ pub fn app(state: AppState) -> Router {
         .route("/api/search", get(search::search))
         .route("/api/me", get(auth::me))
         .route("/api/me/currency", put(currencies::set_own))
+        .route("/api/me/language", put(translations::set_own))
+        .route("/api/language", get(translations::mine))
+        .route("/api/languages", get(translations::list))
+        .route("/api/languages/company", put(translations::set_company))
+        .route("/api/languages/{code}", put(translations::save).delete(translations::delete))
+        .route("/api/translations/{code}", get(translations::items).put(translations::change).layer(price_table()))
+        .route("/api/records/{object}/{id}/translations", get(translations::of_record).put(translations::change_record))
+        .route("/api/custom-labels", get(translations::custom_labels))
+        .route("/api/custom-labels/{name}", put(translations::save_label).delete(translations::delete_label))
         .route("/api/currencies", get(currencies::list))
         .route("/api/currencies/company", put(currencies::set_company))
         .route("/api/exchange-rates", get(currencies::rates).post(currencies::change_rates))

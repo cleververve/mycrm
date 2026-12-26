@@ -960,6 +960,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                                   label={`${a.label}, ${draft.entryName}`}
                                   type={a.type}
                                   values={choices[a.code] ?? a.values}
+                                  valueLabels={a.value_labels}
                                   value={value}
                                   disabled={a.read_only || !writable('attributes', draft) || saving}
                                   invalid={wrongValue}
@@ -968,7 +969,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                                 />
                                 {/* Своё значение ставит правило. */}
                                 {!stale && line && !sameAttribute(draft.attributes[a.code] ?? saved[a.code], saved[a.code]) && (
-                                  <div className="hint">{t('will be {value}', { value: attributeText(saved[a.code]) || t('empty') })}</div>
+                                  <div className="hint">{t('will be {value}', { value: a.value_labels?.[attributeText(saved[a.code])] ?? (attributeText(saved[a.code]) || t('empty')) })}</div>
                                 )}
                               </div>
                             );

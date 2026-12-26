@@ -2,7 +2,8 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { known, language, list, parse, rich, shape, t, setTexts, type LanguageState } from './i18n';
+import { known, language, list, rich, t, setTexts, type LanguageState } from './i18n';
+import { parse, shape } from './textShape';
 
 const state = (over: Partial<LanguageState>): LanguageState => ({ code: 'en', locale: null, direction: 'ltr', texts: {}, ...over });
 afterEach(() => setTexts(state({})));

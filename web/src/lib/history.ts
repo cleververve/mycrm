@@ -7,14 +7,14 @@
 
 import type { FieldMeta, HistoryBlock, HistoryEvent, HistoryPage, HistoryRow } from '../api';
 import { isReference } from './fields';
-import { t } from './i18n';
+import { known, msg, t } from './i18n';
 import { DEFAULT_ROWS } from './relatedLists';
 
 /** Больше полей одного объекта сервер отслеживать не даст. */
 export const MAX_TRACKED_FIELDS = 20;
 
 /** Заголовок блока без своей подписи. */
-export const HISTORY_TITLE = t('History');
+export const HISTORY_TITLE = msg('History');
 
 // --- Поля -------------------------------------------------------------------------
 
@@ -44,7 +44,7 @@ export const newHistoryBlock = (): HistoryBlock => ({
   visibility: null,
 });
 
-export const historyTitle = (block: Pick<HistoryBlock, 'label'>) => block.label?.trim() || HISTORY_TITLE;
+export const historyTitle = (block: Pick<HistoryBlock, 'label'>) => block.label?.trim() || known(HISTORY_TITLE);
 
 /** Блок в том виде, в каком его хранит сервер: пустой заголовок и пустые условия — `null`. */
 export function storedHistory(block: HistoryBlock): HistoryBlock {

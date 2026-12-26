@@ -76,7 +76,7 @@ describe('action plans of a record', () => {
     // Ответ не дошёл: планы перечитываются, форма остаётся.
     mocks.startPlan.mockRejectedValueOnce(new TypeError('Failed to fetch'));
     fireEvent.click(form.getByRole('button', { name: 'Start' }));
-    await form.findByText(/the plan may be recorded already/);
+    await form.findByText(/may be recorded already: the plan/);
     expect(changed).toHaveBeenCalledTimes(1);
     changed.mockClear();
     mocks.startPlan.mockResolvedValueOnce(plan());

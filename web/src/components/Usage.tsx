@@ -116,8 +116,8 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
       const day = adding.used_on || localDay(new Date());
       const before = periods.find((p) => p.period_start <= day && day <= p.period_end);
       const look = before?.used == null
-        ? t('Check the table')
-        : t('Check the table: the period from {date} had {amount} used', { date: before.period_start, amount: amountOf(before.used) });
+        ? t('Check the table before you try again.')
+        : t('Check the table before you try again: the period from {date} had {amount} used.', { date: before.period_start, amount: amountOf(before.used) });
       setFailed(lost ? uncertainError(t('the usage'), look) : reason);
       if (lost) reload();
     } finally {

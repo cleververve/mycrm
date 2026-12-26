@@ -180,7 +180,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
   const shown = fresh ? suggestions(results, exclude) : [];
 
   const choose = (record: RecordData) => {
-    onChange(record.id, record.name);
+    onChange(record.id, record._shown_name ?? record.name);
     setOpen(false);
     setUnchosen(false);
     type('');
@@ -258,7 +258,7 @@ export function LookupInput({ id, object, value, displayName, invalid, onChange,
                 }}
                 onMouseEnter={() => setActive(index)}
               >
-                {record.name}
+                {record._shown_name ?? record.name}
               </li>
             ))}
         </ul>

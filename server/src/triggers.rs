@@ -816,6 +816,7 @@ impl Run {
         };
         match call {
             Call::Log { .. } => unreachable!("handled before"),
+            Call::Label { name } => Ok(Value::String(crate::translations::label(conn, &name).await?)),
             Call::Get { object, id } => {
                 let obj = self.object(conn, &object).await?;
                 Ok(records::raw_record(conn, &obj, &id).await?.unwrap_or(Value::Null))
@@ -1010,6 +1011,10 @@ enum Call {
     Log {
         text: String,
     },
+    /// Своя надпись администратора на языке запроса.
+    Label {
+        name: String,
+    },
     Get {
         object: String,
         id: String,
@@ -1053,7 +1058,7 @@ impl Call {
     /// Объект, к которому обращается скрипт.
     fn object(&self) -> Option<&str> {
         match self {
-            Call::Log { .. } => None,
+            Call::Log { .. } | Call::Label { .. } => None,
             Call::Get { object, .. }
             | Call::Query { object, .. }
             | Call::Count { object, .. }

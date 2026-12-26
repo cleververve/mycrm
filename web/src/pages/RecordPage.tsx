@@ -16,6 +16,7 @@ import { OrderLines } from '../components/OrderLines';
 import { PageLayout } from '../components/PageLayout';
 import { ProductAttributes } from '../components/ProductAttributes';
 import { ProductPlans } from '../components/ProductPlans';
+import { RecordTranslations } from '../components/RecordTranslations';
 import { QuoteOrder } from '../components/QuoteOrder';
 import { RecordApproval } from '../components/RecordApproval';
 import { RecordSharing } from '../components/RecordSharing';
@@ -219,7 +220,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
   const seen = useRef(record);
   /** Панели с несохранённым: Edit и Delete его бы потеряли. */
   const { unsaved, panels } = useUnsavedPanels(leaving);
-  const unsavedHint = unsaved.length > 0 ? t('Save or cancel {what} first', { what: unsaved[0]! }) : undefined;
+  const unsavedHint = unsaved.length > 0 ? t('Save or cancel it first: {what}', { what: unsaved[0]! }) : undefined;
   const root = useRef<HTMLDivElement>(null);
   const form = useRef<HTMLFormElement>(null);
   /** Сколько раз не удалось сохранить: после отрисовки фокус уходит к ошибке. */
@@ -567,7 +568,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
     <UnsavedContext value={panels}>
     <div className="page" ref={root}>
       {changed && <LeaveGuard leaving={leaving} />}
-      {unsaved.length > 0 && <LeaveGuard question={t('Leave without saving {what}?', { what: unsaved[0]! })} leaving={leaving} />}
+      {unsaved.length > 0 && <LeaveGuard question={t('Leave without saving? Not saved yet: {what}.', { what: unsaved[0]! })} leaving={leaving} />}
       <header className="page-header">
         <div className="titles">
           <Link className="crumb" to={`/o/${object}`}>
@@ -762,6 +763,7 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 onSaved={reread}
               />
             )}
+            {describe.translated && <RecordTranslations key={record.id} object={object} id={record.id} canEdit={canEdit} version={String(record.system_modstamp ?? record.last_modified_date)} />}
             {object === 'product' && objects.some((o) => o.name === ORDER_LINE_OBJECT) && <ProductPlans id={record.id} canEdit={canEdit} isAdmin={me?.is_admin === true} />}
             {object === 'bundle_component' && describe.fields.some((f) => f.name === 'attribute_overrides') && (
               <ProductAttributes

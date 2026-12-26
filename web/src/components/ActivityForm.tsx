@@ -144,7 +144,7 @@ export function ActivityForm({ kind, describe: described, record, about, names: 
       }}
     >
       {/* На карточке спрашивает она сама: лента может стоять на закрытой вкладке. */}
-      {changed && !page && <LeaveGuard question={t('Leave without saving the {activity}?', { activity: inSentence(kind.label) })} />}
+      {changed && !page && <LeaveGuard question={t('Leave without saving? Not saved yet: {what}.', { what: inSentence(kind.label) })} />}
       <h3>{title}</h3>
       <ErrorBanner error={errors.banner} />
       <div className="fields columns">

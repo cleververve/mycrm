@@ -19,11 +19,11 @@ import type {
   TimelineRow,
 } from '../api';
 import { detailFields, formFields, formatDateTime, formatValue, isReference, systemInfoFields, toFormValue, toLocalInput, type FormValues } from './fields';
-import { inSentence, locale as shownLocale, t } from './i18n';
+import { inSentence, known, locale as shownLocale, msg, t } from './i18n';
 import { localDay } from './periods';
 
 /** Заголовок блока без своей подписи. */
-export const TIMELINE_TITLE = t('Activity');
+export const TIMELINE_TITLE = msg('Activity');
 
 /** Сколько активностей раздела показано сразу и догружается по «Show more»: на карточке и на своей странице. */
 export const TIMELINE_ROWS = 20;
@@ -38,7 +38,7 @@ const STANDARD_OBJECTS = ['lead', 'contact', 'account', 'opportunity', 'sales_or
 
 export const newTimelineBlock = (): TimelineBlock => ({ type: 'timeline', label: null, rollup: null, visibility: null });
 
-export const timelineTitle = (block: Pick<TimelineBlock, 'label'>) => block.label?.trim() || TIMELINE_TITLE;
+export const timelineTitle = (block: Pick<TimelineBlock, 'label'>) => block.label?.trim() || known(TIMELINE_TITLE);
 
 /** Блок в том виде, в каком его хранит сервер: пустой заголовок и пустые условия — `null`. */
 export function storedTimeline(block: TimelineBlock): TimelineBlock {

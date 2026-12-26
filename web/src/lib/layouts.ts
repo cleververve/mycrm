@@ -10,7 +10,8 @@ import type { FieldMeta, LayoutSection, ListFilter, NameMap, ObjectDescribe, Rec
 import { describeLogic, parseLogic } from './conditionLogic';
 import { detailFields, editableFields, fromFormValue, systemInfoFields, type FormValues } from './fields';
 import { describeCondition } from './filters';
-import { t } from './i18n';
+import { msg, t } from './i18n';
+import { standardTitle } from './languages';
 import { CONVERSION_FIELDS, LEAD_OBJECT } from './leads';
 import { matchesFilter, type VisibilityContext } from './visibility';
 
@@ -39,7 +40,7 @@ export function defaultLayout(describe: ObjectDescribe): RecordLayout {
   const converted = describe.name === LEAD_OBJECT ? details.filter((name) => CONVERSION_FIELDS.has(name)) : [];
   const sections: LayoutSection[] = [
     {
-      label: 'Details',
+      label: standardTitle(msg('Details')),
       columns: DEFAULT_COLUMNS,
       visibility: null,
       fields: always(details.filter((name) => !converted.includes(name))),
@@ -47,7 +48,7 @@ export function defaultLayout(describe: ObjectDescribe): RecordLayout {
   ];
   if (converted.length > 0) {
     sections.push({
-      label: 'Conversion',
+      label: standardTitle(msg('Conversion')),
       columns: DEFAULT_COLUMNS,
       visibility: { conditions: [{ field: 'is_converted', op: 'eq', value: true }] },
       fields: always(converted),
@@ -55,7 +56,7 @@ export function defaultLayout(describe: ObjectDescribe): RecordLayout {
   }
   const system = systemInfoFields(describe).map((f) => f.name);
   if (system.length > 0) {
-    sections.push({ label: 'System Information', columns: DEFAULT_COLUMNS, visibility: null, fields: always(system) });
+    sections.push({ label: standardTitle(msg('System Information')), columns: DEFAULT_COLUMNS, visibility: null, fields: always(system) });
   }
   return { sections };
 }

@@ -10,7 +10,8 @@ import { retryAfterSignIn, useAsync } from './hooks';
 import { APPROVALS_PATH, ApprovalsChanged } from './lib/approvals';
 import { ALL_ITEMS, appMenu, fullMenu, HOME_PATH, rememberApp, rememberedApp, type MenuItem } from './lib/apps';
 import { backupWarning } from './lib/backups';
-import { t } from './lib/i18n';
+import { language, t } from './lib/i18n';
+import { requestLanguage, restartInOwnLanguage } from './lib/languages';
 import { binObjects } from './lib/recycleBin';
 import { Login } from './pages/Login';
 
@@ -73,7 +74,14 @@ export function App() {
         </div>
       );
     case 'anonymous':
-      return <Login onSignedIn={(me) => setSession({ status: 'user', me })} />;
+      return (
+        <Login
+          onSignedIn={(me) => {
+            // Вошедший видит CRM на своём языке: вход показан на языке компании.
+            void restartInOwnLanguage().then((restarting) => !restarting && setSession({ status: 'user', me }));
+          }}
+        />
+      );
     case 'user':
       // key: после входа другого пользователя ничего из загруженного прежним не остаётся.
       return (
@@ -96,16 +104,19 @@ export function App() {
 }
 
 function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boolean; onMe: (me: CurrentUser) => void; onSignedOut: () => void }) {
+  const { pathname, state, key } = useLocation();
+  // Настройке нужны сами названия объектов, а меню и там на языке пользователя.
+  const original = language().code !== 'en' && requestLanguage(pathname) === null;
   const { data: fresh, error, loading, reload } = useAsync(async (signal) => {
-    const [objects, apps] = await Promise.all([api.listObjects(signal), api.apps(signal)]);
-    return { objects, apps };
-  }, []);
+    const [named, apps, objects] = await Promise.all([api.listObjects(signal, true), api.apps(signal, true), original ? api.listObjects(signal) : null]);
+    return { named, apps, objects, original };
+  }, [original]);
   // Не удалось перечитать — меню и открытая страница остаются как были.
   const last = useRef(fresh);
   if (fresh) last.current = fresh;
   const data = fresh ?? last.current;
-  const objects = data?.objects ?? [];
-  const { pathname, state, key } = useLocation();
+  const named = data?.named ?? [];
+  const objects = data?.objects ?? named;
   // Приложение меняется вместе с переходом на его первую вкладку: страница с несохранённым может перехода и не отпустить.
   // Оно помнится у каждой записи истории: «Назад» возвращает и страницу, и меню. Адрес мог остаться от другого
   // пользователя — его выбор не в счёт.
@@ -122,8 +133,8 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
     if (here !== null) rememberApp(me.id, here, pushed && asked !== undefined);
   }, [asked, here, key, pushed, me.id]);
   // Приложение, в котором пользователю нечего открыть, ему не предлагается.
-  const apps = (data?.apps ?? []).map((app) => ({ app, menu: appMenu(app, objects, me) })).filter(({ menu }) => menu.length > 0);
-  const full = fullMenu(objects, me);
+  const apps = (data?.apps ?? []).map((app) => ({ app, menu: appMenu(app, named, me) })).filter(({ menu }) => menu.length > 0);
+  const full = fullMenu(named, me);
   // Выбранного уже нет — открывается первое.
   const current = chosen === ALL_ITEMS ? undefined : (apps.find(({ app }) => app.id === chosen) ?? apps[0]);
   const menu = current?.menu ?? full;
@@ -223,7 +234,7 @@ function Shell({ me, asleep, onMe, onSignedOut }: { me: CurrentUser; asleep: boo
             <ErrorBanner error={signOutError} />
             <ApprovalsChanged.Provider value={recount}>
               <LoadError error={error} loading={loading} onRetry={reload} />
-              {data ? <Outlet /> : !error && <p className="empty">{t('Loading…')}</p>}
+              {data?.original === original ? <Outlet /> : !error && <p className="empty">{t('Loading…')}</p>}
             </ApprovalsChanged.Provider>
           </div>
         </main>

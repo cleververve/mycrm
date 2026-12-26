@@ -232,6 +232,7 @@ pub async fn describe_with(conn: &mut PgConnection, access: &Access, name: &str)
             })
         });
     }
+    described["translated"] = json!(!crate::language::record_columns(name).is_empty());
     described["closing"] = board::described(name, |field| access.field_hidden(name, field));
     described["activities"] = json!(Timeline::load(conn, access, name).await?.objects());
     described["action_plans"] = json!(action_plans::is_planned(conn, access, &format!("crm.{}", quote_ident(name))).await?);

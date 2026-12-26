@@ -23,9 +23,9 @@ const MAX_APPS: i64 = 30;
 const MAX_TABS: usize = 40;
 
 /// Страницы, которые бывают вкладками. Куда они ведут и кому открыты, знает клиент (`web/src/lib/apps.ts`).
-const PAGES: [&str; 13] = [
+const PAGES: [&str; 15] = [
     "home", "forecast", "dashboards", "reports", "price_rules", "price_procedures", "config_rules", "object_manager", "apps",
-    "sales_plans", "quote_templates", "billing_settings", "currencies",
+    "sales_plans", "quote_templates", "billing_settings", "currencies", "languages", "custom_labels",
 ];
 
 /// Видно ли приложение `a` пользователю `$1`; `$2` — администратор ли он: ему видны все.

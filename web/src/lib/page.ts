@@ -33,7 +33,8 @@ import type {
 } from '../api';
 import { conditionsKey, filterRecordIds } from './filters';
 import { HISTORY_TITLE, newHistoryBlock, storedHistory, tracksHistory } from './history';
-import { t } from './i18n';
+import { msg } from './i18n';
+import { standardTitle } from './languages';
 import { defaultLayout, shownSection, type ShownSection } from './layouts';
 import { listKey, standardLists, storedList } from './relatedLists';
 import { TIMELINE_TITLE, newTimelineBlock, onStandardPage, storedTimeline } from './timeline';
@@ -119,19 +120,19 @@ export function standardPage(describe: ObjectDescribe, usersPanel = false): Reco
   const tabs: PageTab[] = [
     {
       id: 'details',
-      label: t('Details'),
+      label: standardTitle(msg('Details')),
       visibility: null,
       blocks: defaultLayout(describe).sections.map(asSectionBlock),
     },
   ];
   const timeline = onStandardPage(describe);
-  if (timeline) tabs.push({ id: 'activity', label: TIMELINE_TITLE, visibility: null, blocks: [newTimelineBlock()] });
+  if (timeline) tabs.push({ id: 'activity', label: standardTitle(TIMELINE_TITLE), visibility: null, blocks: [newTimelineBlock()] });
   const lists = standardLists(describe, usersPanel).filter((l) => !timeline || !describe.activities?.includes(l.object));
   const history = tracksHistory(describe.fields) ? [newHistoryBlock()] : [];
   if (lists.length > 0)
     tabs.push({
       id: 'related',
-      label: t('Related'),
+      label: standardTitle(msg('Related')),
       visibility: null,
       blocks: [...lists.map(asListBlock), ...history],
     });

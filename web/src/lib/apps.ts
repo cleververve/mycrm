@@ -5,6 +5,7 @@ import { menuObjects } from './access';
 import { CURRENCIES_PATH } from './currencies';
 import { FORECAST_PATH, SALES_PLANS_PATH } from './forecast';
 import { t } from './i18n';
+import { LABELS_PATH, LANGUAGES_PATH } from './translations';
 
 export const APPS_PATH = '/apps';
 export const HOME_PATH = '/';
@@ -39,6 +40,8 @@ export const APP_PAGES: AppPage[] = [
   { name: 'quote_templates', label: t('Document Templates'), path: '/quote-templates', open: admin },
   { name: 'billing_settings', label: t('Billing Settings'), path: '/billing-settings', open: admin },
   { name: 'currencies', label: t('Currencies'), path: CURRENCIES_PATH, open: admin },
+  { name: 'languages', label: t('Languages'), path: LANGUAGES_PATH, open: admin },
+  { name: 'custom_labels', label: t('Custom labels'), path: LABELS_PATH, open: admin },
   { name: 'sales_plans', label: t('Sales Plans'), path: SALES_PLANS_PATH, open: admin },
   { name: 'object_manager', label: t('Object Manager'), path: '/setup', open: admin },
   { name: 'apps', label: t('Apps'), path: APPS_PATH, open: admin },

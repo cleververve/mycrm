@@ -127,6 +127,7 @@ function Exceptions({ object, id, attributes, canEdit, onSaved }: Props) {
                     label={t('Default of {label}', { label: a.label })}
                     type={a.type}
                     values={now.values}
+                    valueLabels={a.value_labels}
                     value={attributeText(now.default)}
                     disabled={!canEdit || saving}
                     onChange={(value) => change(a.code, { default: value })}

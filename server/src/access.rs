@@ -119,17 +119,6 @@ pub enum Action {
     Delete,
 }
 
-impl Action {
-    fn verb(self) -> &'static str {
-        match self {
-            Action::Read => "view",
-            Action::Create => "create",
-            Action::Edit => "edit",
-            Action::Delete => "delete",
-        }
-    }
-}
-
 /// Уровень доступа роли к полю: `None` — поля для неё нет, `Read` — видит, но не меняет,
 /// `Edit` — видит и меняет (если поле по природе не только для чтения). Что из этого
 /// получит пользователь, зависит и от прав роли на объект — [`Access::field_writable`].
@@ -648,7 +637,13 @@ impl Access {
             return Err(ApiError::forbidden("administrator rights are required"));
         }
         let label = self.label(object);
-        Err(ApiError::forbidden(format!("your roles do not allow you to {} {label} records", action.verb())))
+        // Целыми фразами: иначе их не перевести.
+        Err(ApiError::forbidden(match action {
+            Action::Read => format!("your roles do not allow you to view {label} records"),
+            Action::Create => format!("your roles do not allow you to create {label} records"),
+            Action::Edit => format!("your roles do not allow you to edit {label} records"),
+            Action::Delete => format!("your roles do not allow you to delete {label} records"),
+        }))
     }
 
     /// Условие `WHERE` над записями объекта с псевдонимом `t`: к каким из них

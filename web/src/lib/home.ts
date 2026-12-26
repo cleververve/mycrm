@@ -27,7 +27,7 @@ export type Goals = Readonly<Record<string, string>>;
 /** Страница, с которой начинает редактор, пока ничего не настроено. */
 export const EMPTY_HOME: RecordPageLayout = {
   template: 'one_column',
-  regions: { main: [{ type: 'section', label: t('Overview'), columns: 2, visibility: null, fields: [] }] },
+  regions: { main: [{ type: 'section', label: 'Overview', columns: 2, visibility: null, fields: [] }] },
 };
 
 const mapRegions = <A, B>(regions: Partial<Record<PageRegion, A[]>>, change: (block: A) => B) =>

@@ -6,7 +6,7 @@ export function isUncertain(error: Error): boolean {
   return !(error instanceof ApiError) || error.status >= 500;
 }
 
-/** Запрос, который нельзя повторять не глядя: второй раз он записал бы то же самое ещё раз. */
+/** Запрос, который нельзя повторять не глядя: второй раз он записал бы то же самое ещё раз. `look` — предложение, где проверить. */
 export function uncertainError(what: string, look: string): Error {
-  return new Error(t('The answer did not arrive, so {what} may be recorded already. {look} before you try again.', { what, look }));
+  return new Error(`${t('The answer did not arrive, so this may be recorded already: {what}.', { what })} ${look}`);
 }

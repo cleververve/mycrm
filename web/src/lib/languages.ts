@@ -1,5 +1,5 @@
 // Язык страницы: какой взять, откуда словарь и когда начать заново (docs/translations.md).
-import { language, setTexts, type LanguageState } from './i18n';
+import { known, language, setTexts, type LanguageState } from './i18n';
 
 /** Словари из поставки, по одному на язык: грузится только нужный. */
 const shipped = import.meta.glob<Record<string, string>>('../../../locale/*/interface.json', { import: 'default' });
@@ -14,6 +14,9 @@ const SOURCE_PAGES = /^\/(setup|apps|home\/setup|sales-plans|config-rules|billin
 export function requestLanguage(path = typeof window === 'undefined' ? '' : window.location.pathname): string | null {
   return language().code === 'en' || SOURCE_PAGES.test(path) ? null : language().code;
 }
+
+/** Название из стандартной страницы записи: в редакторе — исходное, чтобы сохранилось оно, а не перевод. Само оно помечено `msg`. */
+export const standardTitle = (source: string) => (requestLanguage() === null ? source : known(source));
 
 /** Язык, который сервер назначил этой странице: выбран пользователем, а до входа — у компании. */
 export async function askLanguage(): Promise<LanguageState | null> {

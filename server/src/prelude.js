@@ -180,11 +180,16 @@
     call({ op: 'log', text: args.map(text).join(' ') });
   };
 
+  /** Надпись со страницы «Custom labels» на языке пользователя; `{name}` в ней заменяется из `values`. */
+  const label = (name, values = {}) =>
+    call({ op: 'label', name }).replace(/\{(\w+)\}/g, (whole, key) => (Object.hasOwn(values, key) ? String(values[key]) : whole));
+
   Object.assign(globalThis, {
     event: input.event,
     user: Object.freeze(input.user),
     db,
     today,
+    label,
     console: Object.freeze({ log, info: log, warn: log, error: log, debug: log }),
   });
   if (batch) {

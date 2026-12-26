@@ -12,6 +12,7 @@ import { ApprovalProcessPage } from './pages/ApprovalProcessPage';
 import { Approvals } from './pages/Approvals';
 import { MySettings } from './pages/MySettings';
 import { ConvertLead } from './pages/ConvertLead';
+import { CustomLabelsPage } from './pages/CustomLabelsPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { Dashboards } from './pages/Dashboards';
 import { FieldPage } from './pages/FieldPage';
@@ -20,6 +21,7 @@ import { ForecastPage } from './pages/ForecastPage';
 import { HomePage } from './pages/HomePage';
 import { HomeSetup } from './pages/HomeSetup';
 import { ImportPage } from './pages/ImportPage';
+import { LanguagesPage } from './pages/LanguagesPage';
 import { LayoutPage } from './pages/LayoutPage';
 import { NewFieldPage } from './pages/NewFieldPage';
 import { AccountSubscriptions } from './pages/AccountSubscriptions';
@@ -41,6 +43,7 @@ import { ReportPage } from './pages/ReportPage';
 import { Reports } from './pages/Reports';
 import { RulePage } from './pages/RulePage';
 import { SearchPage } from './pages/SearchPage';
+import { TranslationsPage } from './pages/TranslationsPage';
 import { TimelinePage } from './pages/TimelinePage';
 import { SalesPlansPage } from './pages/SalesPlansPage';
 import { Setup } from './pages/Setup';
@@ -91,6 +94,9 @@ const router = createBrowserRouter(
         <Route path="config-rules" element={<ConfigRules />} />
         <Route path="billing-settings" element={<BillingSettingsPage />} />
         <Route path="currencies" element={<CurrenciesPage />} />
+        <Route path="languages" element={<LanguagesPage />} />
+        <Route path="languages/:code" element={<TranslationsPage />} />
+        <Route path="custom-labels" element={<CustomLabelsPage />} />
         <Route path="quote-templates" element={<QuoteTemplates />} />
         <Route path="quote-templates/:id" element={<QuoteTemplatePage />} />
         <Route path="config-rules/:id" element={<ConfigRulePage />} />

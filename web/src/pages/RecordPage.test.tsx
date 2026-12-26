@@ -351,7 +351,7 @@ describe('RecordPage: what is typed is not lost', () => {
     fireEvent.change(document.querySelector('.activity-form input')!, { target: { value: 'Call' } });
     expect([warns(), edit()]).toEqual([true, true]);
     await act(() => router.navigate('/o/lead'));
-    expect(question()!.textContent).toContain('Leave without saving the activity?');
+    expect(question()!.textContent).toContain('Leave without saving? Not saved yet: the activity.');
     fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
     // Лента на закрытой вкладке: вопрос всё равно виден.
     fireEvent.click(screen.getByRole('tab', { name: 'Details' }));

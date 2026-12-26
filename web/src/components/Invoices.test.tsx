@@ -246,7 +246,7 @@ it('does not repeat a payment blindly when the answer is lost', async () => {
   type('Amount', '25');
   click('Record');
   // Карточка перечитана, набранное на месте, а кнопка называет вещи своими именами.
-  expect(await screen.findByText(/the payment may be recorded already/)).toBeTruthy();
+  expect(await screen.findByText(/may be recorded already: the payment/)).toBeTruthy();
   expect(onChanged).toHaveBeenCalledTimes(1);
   expect(screen.getByText(/The customer owes 60.00 EUR/)).toBeTruthy();
   expect((screen.getByLabelText('Amount') as HTMLInputElement).value).toBe('25');
