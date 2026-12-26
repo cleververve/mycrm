@@ -30,6 +30,24 @@ export const acceptQuestion = (count: number): string =>
     ? 'Accept this quote? Its lines become subscriptions and an order, and the quote closes for changes. This cannot be undone.'
     : `Accept ${count} quotes? Their lines become subscriptions and orders, and the quotes close for changes. This cannot be undone.`;
 
+/**
+ * С какого дня пойдут новые подписки квоты — к вопросу о принятии. `date` — Effective Date: `undefined` — роли закрыта, пусто — день
+ * принятия; `today` — сегодня у пользователя.
+ */
+export function startText(date: unknown, today: string): string {
+  if (date === undefined) return '';
+  if (typeof date !== 'string' || date === '' || date === today) return ' Any new subscription without a date of its own starts today.';
+  const past = date < today ? ', which is in the past: it is invoiced from that day' : '';
+  return ` Any new subscription without a date of its own starts on ${date}${past}.`;
+}
+
+/** То же о нескольких квотах списка: говорит только о тех, у кого день уже прошёл. */
+export function startsText(dates: readonly unknown[], today: string): string {
+  if (dates.length === 1) return startText(dates[0], today);
+  const past = dates.filter((date) => typeof date === 'string' && date !== '' && date < today).length;
+  return past === 0 ? '' : ` The Effective Date of ${past} of them is in the past: any new subscription without a date of its own is invoiced from that day.`;
+}
+
 /** Почему ничего не создано и что сделать. */
 export const notAcceptedText = (record: Values): string =>
   record.is_primary === false

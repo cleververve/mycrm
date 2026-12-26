@@ -2274,7 +2274,7 @@ pub async fn copy(
     let mut run = Run::new(&user).in_time_zone(&zone);
     // Клиент и прайс-лист — от исходной квоты, даже если их записи пользователю не видны.
     let rules = price_rules::active(&mut tx, &mut run).await?;
-    let mut from_quote = vec!["account_id", "pricebook_id"];
+    let mut from_quote = vec!["account_id", "pricebook_id", "effective_date"];
     from_quote.extend(DISCOUNT_FIELDS);
     from_quote.extend(rules.quote_fields.iter().map(String::as_str));
     let mut from_line = PRICED_BY.to_vec();
@@ -2285,6 +2285,10 @@ pub async fn copy(
     let header = Value::Object(copied(&quote, &source, &["status", "is_primary", "name"], &from_quote));
     let results = batch::save(&mut tx, &mut run, &quote, &options, &[Entry { id: None, body: header }]).await?;
     let made = first_error(results).map_err(|(_, error)| error)?.swap_remove(0);
+    if source["effective_date"].is_null() {
+        // Новой квоте день начала ставит база, а у исходной он — день принятия.
+        sqlx::query("UPDATE crm.quote SET effective_date = NULL WHERE id = $1").bind(&made).execute(&mut *tx).await?;
+    }
     let group = load_object(&mut tx, GROUP_OBJECT).await?;
     let old_groups: Vec<Value> =
         sqlx::query_scalar("SELECT to_jsonb(t) FROM crm.v_quote_group t WHERE t.quote_id = $1 ORDER BY t.sort_order, t.id")

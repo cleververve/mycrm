@@ -12,7 +12,7 @@ import '@cleververve/datagrid/kanban/style.css';
 
 import { ApiError, api, type Board, type BoardCounts, type FieldMeta, type ListQuery, type NameMap, type ObjectDescribe, type RecordData } from '../api';
 import { useObjects } from '../App';
-import { acceptQuestion, looksAccepted, notAcceptedText, wouldAccept } from '../lib/acceptance';
+import { acceptQuestion, looksAccepted, notAcceptedText, startText, wouldAccept } from '../lib/acceptance';
 import { fitsField, isOverdue, moveChanges, peoplePlaces, picklistPlaces, placeId, placeIdValue, placeValue, type Place } from '../lib/board';
 import { clashingFields, describeFor, formatValue, isReference, lookupIds, withSeen } from '../lib/fields';
 import { localDay } from '../lib/periods';
@@ -253,7 +253,7 @@ export default function RecordBoard({ describe, board, query, version, sortField
       });
       if (wouldAccept(describe, card, changes)) {
         refocus.current = card.id;
-        const yes = await new Promise<boolean>((answer) => setQuestion({ text: acceptQuestion(1), answer }));
+        const yes = await new Promise<boolean>((answer) => setQuestion({ text: acceptQuestion(1) + startText(card.effective_date, localDay(new Date())), answer }));
         setQuestion(null);
         if (!yes) throw new Cancelled('Nothing is changed.');
       }

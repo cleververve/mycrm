@@ -23621,7 +23621,8 @@ async fn an_endless_subscription_is_invoiced_as_it_goes(db: PgPool) {
     bill(&db).await;
     assert_eq!(invoice_text(&u, &draft_of(&u).await).await[0], "DRAFT-000001 Invoice Draft 226.03");
     // Действующая: год вперёд виден на карточке клиента.
-    sell(&u, &s.deal, json!({ "pricebook_entry_id": entry, "quantity": 2 })).await;
+    let today = sql_text(&db, "SELECT crm.local_date(now())::text").await;
+    sell(&u, &s.deal, json!({ "pricebook_entry_id": entry, "quantity": 2, "start_date": today })).await;
     let ahead = u.ok("root", "GET", &format!("accounts/{account}/billing"), None).await;
     let upcoming = ahead["upcoming"].as_array().unwrap();
     assert_eq!((upcoming.len(), &upcoming[0]["amount"], &upcoming[0]["currency"]), (12, &json!("60.00"), &json!("EUR")), "{ahead}");
@@ -24348,7 +24349,7 @@ async fn usage_terms_of_every_kind(db: PgPool) {
     assert!(lines.contains(&"Traffic null = 50000.0 2020-01-01–2020-01-31".to_string()), "{lines:?}");
 }
 
-/// Пакет, купленный на второй год, действует с его начала; из группы, которая уже идёт, и вне групп — со дня принятия.
+/// Пакет, купленный на второй год, действует с его начала; вне групп — с Effective Date квоты; раньше дня принятия — никогда.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_prepaid_pack_of_a_period_starts_with_it(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
@@ -24357,6 +24358,7 @@ async fn a_prepaid_pack_of_a_period_starts_with_it(db: PgPool) {
     let pack = measured(&u, &s, "Pack", &calls, json!({ "unit_price": 300, "included_usage": 500, "usage_months": 12 })).await;
     let quote = new_quote(&u, &s.deal, true).await;
     let line = |group: Value| json!({ "pricebook_entry_id": pack, "quantity": 1, "group": group });
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "effective_date": null }))).await;
     calculated(&u, &quote, json!({
         "groups": [{ "key": "now", "name": "Year 1", "start_date": "2020-01-01" }, { "key": "next", "name": "Year 2", "start_date": "2099-01-01" }, { "key": "hq", "name": "Berlin" }],
         "lines": [line(json!("now")), line(json!("next")), line(json!("hq")), line(Value::Null)],
@@ -24370,6 +24372,66 @@ async fn a_prepaid_pack_of_a_period_starts_with_it(db: PgPool) {
     let shown = u.ok("root", "GET", &format!("accounts/{account}/usage"), None).await;
     let starts: Vec<&Value> = shown["packs"].as_array().unwrap().iter().map(|p| &p["starts_on"]).collect();
     assert_eq!(starts, [&Value::Null, &Value::Null, &Value::Null, &json!("2099-01-01")]);
+
+    let day = |line: &Value| [line["usage_from"].as_str().unwrap().to_string(), line["usage_until"].as_str().unwrap().to_string()];
+    let quote = new_quote(&u, &s.deal, true).await;
+    calculated(&u, &quote, json!({
+        "groups": [{ "key": "now", "name": "Year 1", "start_date": "2098-01-01" }],
+        "lines": [line(json!("now")), line(Value::Null)],
+        "quote": { "status": "Accepted", "effective_date": "2098-03-01" },
+    })).await;
+    let lines = order_lines(&u, &order_of(&u, &quote).await).await;
+    assert_eq!([day(&lines[0]), day(&lines[1])], [["2098-01-01", "2098-12-31"], ["2098-03-01", "2099-02-28"]]);
+    // Прошедший день пакету не начало: он забрал бы уже выставленный расход.
+    let quote = new_quote(&u, &s.deal, true).await;
+    calculated(&u, &quote, json!({ "lines": [line(Value::Null)], "quote": { "status": "Accepted", "effective_date": "2020-03-01" } })).await;
+    assert_eq!(day(&order_lines(&u, &order_of(&u, &quote).await).await[0])[0], today);
+}
+
+/// Effective Date квоты: из даты закрытия сделки, если её не назвали и не поставил триггер; с неё начинаются новые подписки без своей даты.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn services_start_on_the_effective_date(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let read = async |quote: &str| u.ok("root", "GET", &format!("records/quote/{quote}"), None).await["effective_date"].clone();
+    let quote = new_quote(&u, &s.deal, true).await;
+    assert_eq!(read(&quote).await, "2027-01-31");
+    // За сделкой не следует; пустая — день принятия.
+    let deal = format!("records/opportunity/{}", s.deal);
+    u.ok("root", "PATCH", &deal, Some(json!({ "close_date": "2027-02-28" }))).await;
+    assert_eq!(read(&quote).await, "2027-01-31");
+    let given = u.create("root", "quote", json!({ "opportunity_id": s.deal, "effective_date": "2027-04-01" })).await;
+    assert_eq!(read(&given).await, "2027-04-01");
+
+    // Копия берёт день исходной, и пустой тоже.
+    let copied = async |quote: &str| u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+    assert_eq!(read(&copied(&given).await).await, "2027-04-01");
+    u.ok("root", "PATCH", &format!("records/quote/{given}"), Some(json!({ "effective_date": null }))).await;
+    assert_eq!(read(&copied(&given).await).await, Value::Null);
+
+    // Своя дата строки важнее.
+    let seat = |start: Value| json!({ "pricebook_entry_id": s.seat, "quantity": 1, "term": 1, "start_date": start });
+    accept_with(&u, &quote, json!([seat(Value::Null), seat(json!("2027-06-15"))])).await;
+    let sold = u.ok("root", "GET", "records/subscription?sort=start_date", None).await["records"].clone();
+    let dates = |i: usize| (sold[i]["start_date"].as_str().unwrap().to_string(), sold[i]["end_date"].as_str().unwrap().to_string());
+    assert_eq!((dates(0).0.as_str(), dates(1).0.as_str()), ("2027-01-31", "2027-06-15"));
+    let change = Some(json!({ "effective_date": "2027-05-01" }));
+    assert_eq!(u.refused("root", "PATCH", &format!("records/quote/{quote}"), change, "quote_accepted").await, "effective_date");
+    // Изменение подписки: дата, которую назвали, — и у новых строк той же квоты.
+    let id = sold[1]["id"].as_str().unwrap();
+    let (amendment, line) = about(&u, id, "change", json!("2027-08-01")).await;
+    assert_eq!((read(&amendment).await, line["start_date"].clone()), (json!("2027-08-01"), json!("2027-08-01")));
+
+    let (renewal, _) = about(&u, id, "renew", Value::Null).await;
+    assert_eq!(read(&renewal).await, "2028-06-15");
+
+    // Своё правило: первое число месяца после закрытия сделки.
+    let source = "if (!record.effective_date) {
+        const [y, m] = db.get('opportunity', record.opportunity_id).close_date.split('-').map(Number);
+        record.effective_date = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, '0')}-01`;
+    }";
+    add_trigger(&u, "quote", "Start of the month", "before insert", source).await;
+    assert_eq!(read(&new_quote(&u, &s.deal, false).await).await, "2027-03-01");
 }
 
 /// Пакеты — на клиента: первым тратится тот, что раньше сгорит; отменённый не даёт ничего.
@@ -24389,6 +24451,7 @@ async fn prepaid_usage_is_shared_by_the_account(db: PgPool) {
     let mut packs = Vec::new();
     for (quantity, months) in [(1, Value::Null), (2, json!(6))] {
         let quote = new_quote(&u, &s.deal, true).await;
+        u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "effective_date": null }))).await;
         accept_with(&u, &quote, json!([{ "pricebook_entry_id": pack, "quantity": quantity, "usage_months": months }])).await;
         packs.push(order_lines(&u, &order_of(&u, &quote).await).await[0].clone());
     }

@@ -54,7 +54,7 @@ import { formRecord, type ShownSection } from '../lib/layouts';
 import { LEAD_OBJECT, isConvertedLead } from '../lib/leads';
 import { QUOTE_OBJECT } from '../lib/quoteLines';
 import { ORDER_LINE_OBJECT, ORDER_OBJECT } from '../lib/orders';
-import { ACCOUNT_OBJECT, SUBSCRIPTION_OBJECT, subscriptionsUrl } from '../lib/subscriptions';
+import { ACCOUNT_OBJECT, SUBSCRIPTION_OBJECT, subscriptionsUrl, today } from '../lib/subscriptions';
 import {
   activeTab,
   parseTabParam,
@@ -68,7 +68,7 @@ import {
   type ShownContent,
   type ShownTabs,
 } from '../lib/page';
-import { acceptQuestion, looksAccepted, notAcceptedText, wouldAccept } from '../lib/acceptance';
+import { acceptQuestion, looksAccepted, notAcceptedText, startText, wouldAccept } from '../lib/acceptance';
 import { attentionText, showFailure } from '../lib/formFocus';
 import { UNCHOSEN } from '../lib/lookup';
 import { listKey } from '../lib/relatedLists';
@@ -674,7 +674,10 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
           <div className="form-actions">
             {accepting ? (
               <Fragment key="accepting">
-                <span role="alert">{acceptQuestion(1)}</span>
+                <span role="alert">
+                  {acceptQuestion(1)}
+                  {startText({ ...record, ...values }.effective_date, today())}
+                </span>
                 <button type="button" className="primary" disabled={saving} onClick={() => void save(true)}>
                   Accept the quote
                 </button>

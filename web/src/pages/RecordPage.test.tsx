@@ -847,6 +847,17 @@ describe('RecordPage: accepting a quote', () => {
     expect(screen.queryByText(/not accepted yet/)).toBeNull();
   });
 
+  it('names the day the subscriptions start', async () => {
+    const day = field('effective_date', 'date', { label: 'Effective Date' });
+    await editRecord({ ...QUOTE, fields: [...QUOTE.fields, day] }, quote({ effective_date: '2099-01-01' }));
+    pick('Accepted');
+    press('Save');
+    expect(asked()?.textContent).toMatch(/starts on 2099-01-01\.$/);
+    fireEvent.change(screen.getByLabelText('Effective Date'), { target: { value: '2020-01-01' } });
+    press('Save');
+    expect(asked()?.textContent).toMatch(/2020-01-01, which is in the past/);
+  });
+
   it('says when the status is set and nothing was created', async () => {
     await editRecord(QUOTE, quote({ is_primary: false }));
     pick('Accepted');

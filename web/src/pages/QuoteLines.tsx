@@ -809,7 +809,12 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                         </>
                       )}
                     </td>
-                    {showStart && <td>{line && line.selling_model !== 'One-time' && (follows ? String(line.start_date ?? '') : day('start', 'start_date', 'First day'))}</td>}
+                    {showStart && <td>{line && line.selling_model !== 'One-time' && (follows ? String(line.start_date ?? '') : (
+                      <>
+                        {day('start', 'start_date', 'First day')}
+                        {draft.start === '' && !line.subscription_id && typeof quote.effective_date === 'string' && <div className="hint">from {quote.effective_date}</div>}
+                      </>
+                    ))}</td>}
                     {showTerm && (
                       <td className="nowrap">
                         {line?.selling_model === 'Term' && draft.amendment && `until ${String(line.end_date ?? '')}`}

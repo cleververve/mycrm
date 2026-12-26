@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 
 import type { ObjectDescribe } from '../api';
-import { looksAccepted, notAcceptedText, wouldAccept } from './acceptance';
+import { looksAccepted, notAcceptedText, startsText, startText, wouldAccept } from './acceptance';
 
 const status = (value: string, accepted: boolean) => ({ value, label: value, active: true, default: false, accepted });
 const quote = { name: 'quote', fields: [{ name: 'status', picklist_values: [status('Draft', false), status('Accepted', true), status('Signed', true)] }] } as unknown as ObjectDescribe;
@@ -32,4 +32,15 @@ it('tells a quote that only looks accepted', () => {
   expect(looksAccepted({ ...quote, name: 'other' }, { ...draft, status: 'Accepted' })).toBe(false);
   expect(notAcceptedText({ is_primary: false })).toContain('not the primary quote');
   expect(notAcceptedText({ is_primary: true })).toContain('has lines');
+});
+
+it('says when the subscriptions start', () => {
+  const text = (date: unknown) => startText(date, '2027-02-10');
+  expect(text(undefined)).toBe('');
+  expect([text(null), text(''), text('2027-02-10')].every((t) => / starts today\.$/.test(t))).toBe(true);
+  expect(text('2027-03-01')).toMatch(/starts on 2027-03-01\.$/);
+  expect(text('2027-01-31')).toMatch(/2027-01-31, which is in the past: it is invoiced from that day\.$/);
+  expect(startsText(['2027-03-01'], '2027-02-10')).toBe(text('2027-03-01'));
+  expect(startsText(['2027-03-01', null, undefined], '2027-02-10')).toBe('');
+  expect(startsText(['2027-01-31', '2027-03-01', '2027-02-09'], '2027-02-10')).toMatch(/of 2 of them is in the past/);
 });

@@ -31,7 +31,8 @@ import { ListSettings } from '../components/ListSettings';
 import { ViewBar } from '../components/ViewBar';
 import { FilterChips, ListHeader, ListNotices } from '../components/ListParts';
 import { useAsync, useDebounced } from '../hooks';
-import { acceptQuestion, leftUnaccepted, looksAccepted, meansAccepted, wouldAccept } from '../lib/acceptance';
+import { acceptQuestion, leftUnaccepted, looksAccepted, meansAccepted, startsText, wouldAccept } from '../lib/acceptance';
+import { localDay } from '../lib/periods';
 import { defaultBoard, parseBoardParam, usableBoard } from '../lib/board';
 import { clashingFields, describeFor, lookupIds } from '../lib/fields';
 import { rowProblem } from '../lib/filterRow';
@@ -287,8 +288,9 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
   const [saveError, setSaveError] = useState<Error | null>(null);
   /** Правки, о которых спросили «принять квоты?»: поправили ещё что-нибудь — вопрос снят. */
   const [asked, setAsked] = useState<Edits | null>(null);
-  const acceptedBy = (all: Edits) => [...all.values()].filter(({ base, values }) => wouldAccept(describe, base, values)).length;
-  const accepting = asked === edits ? acceptedBy(edits) : 0;
+  const acceptedBy = (all: Edits) => [...all.values()].filter(({ base, values }) => wouldAccept(describe, base, values));
+  const acceptingRows = asked === edits ? acceptedBy(edits) : [];
+  const accepting = acceptingRows.length;
   /** Живая область под списком: итог сохранения или «Apply to N». */
   const [status, setStatus] = useState('');
   /** Названия записей, выбранных в ячейках-ссылках: их ещё нет среди названий страницы. */
@@ -617,7 +619,7 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
     finishOpenEditor();
     const start = editsRef.current;
     if (start.size === 0) return;
-    if (start !== confirmed && acceptedBy(start) > 0) {
+    if (start !== confirmed && acceptedBy(start).length > 0) {
       setAsked(start);
       return;
     }
@@ -921,7 +923,12 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
               {errorsText(errorCount)}
             </button>
           )}
-          {accepting > 0 && <span role="alert">{acceptQuestion(accepting)}</span>}
+          {accepting > 0 && (
+            <span role="alert">
+              {acceptQuestion(accepting)}
+              {startsText(acceptingRows.map(({ base, values }) => ({ ...base, ...values }).effective_date), localDay(new Date()))}
+            </span>
+          )}
           <span className="edit-panel-actions">
             {accepting > 0 ? (
               // Свои ключи и «Keep editing» на месте Save: второе нажатие на Save не должно принять квоту.

@@ -69,6 +69,8 @@ struct Bought {
     bundle_component_id: Option<String>,
     /// С какого дня её ещё можно менять.
     changed_on: Option<String>,
+    /// Следующий день после её конца: с него идёт продление.
+    next_day: Option<String>,
     /// Как часто ей выставляют счёт, если не каждый период цены.
     invoice_frequency: Option<String>,
 }
@@ -113,6 +115,7 @@ pub async fn quote(
                 (coalesce($2::date, t.end_date + 1) + (t.end_date - t.start_date))::text AS until,
                 crm.whole_subscription(t) AS parent_id, t.component_quantity::text, t.bundle_component_id::text,
                 greatest(t.changed_on, crm.local_date(now()))::text AS changed_on,
+                (t.end_date + 1)::text AS next_day,
                 CASE WHEN t.invoice_frequency <> t.billing_period THEN t.invoice_frequency END AS invoice_frequency
            FROM crm.subscription t
            JOIN crm.account a ON a.id = t.account_id
@@ -203,12 +206,6 @@ pub async fn quote(
             quotes::first_error(made).map_err(|(_, error)| error)?.swap_remove(0)
         }
     };
-    // Продлённому счета идут как прежде; у подписок по-разному — решает человек.
-    let every = first.invoice_frequency.as_ref().filter(|every| body.kind == Kind::Renew && bought.iter().all(|b| b.invoice_frequency.as_ref() == Some(*every)));
-    let header = json!({ "opportunity_id": deal, "account_id": first.account_id, "pricebook_id": first.pricebook_id, "invoice_frequency": every });
-    let options = Options { given: &["account_id", "pricebook_id", "invoice_frequency"], ..own };
-    let made = batch::save(&mut tx, &mut run, &quote_object, &options, &[Entry { id: None, body: header }]).await?;
-    let quote = quotes::first_error(made).map_err(|(_, error)| error)?.swap_remove(0);
     let places: HashMap<&str, usize> = bought.iter().enumerate().map(|(n, b)| (b.id.as_str(), n)).collect();
     let above = |n: usize| bought[n].parent_id.as_deref().and_then(|id| places.get(id).copied());
     // Без даты всё дерево меняют с одного дня: самого позднего, с которого это можно для каждой его части.
@@ -221,6 +218,19 @@ pub async fn quote(
         let day = part.changed_on.as_deref().unwrap_or_default();
         from.entry(top).and_modify(|latest| *latest = day.max(latest)).or_insert(day);
     }
+    // Услуги квоты начинаются в названный день, а не названный — с первой из её строк.
+    let starts = match (&body.start_date, body.kind) {
+        (Some(day), _) => Some(day.as_str()),
+        (None, Kind::Renew) => bought.iter().filter(|b| b.parent_id.is_none()).filter_map(|b| b.next_day.as_deref()).min(),
+        (None, _) => from.values().copied().min(),
+    };
+    // Продлённому счета идут как прежде; у подписок по-разному — решает человек.
+    let every = first.invoice_frequency.as_ref().filter(|every| body.kind == Kind::Renew && bought.iter().all(|b| b.invoice_frequency.as_ref() == Some(*every)));
+    let header = json!({ "opportunity_id": deal, "account_id": first.account_id, "pricebook_id": first.pricebook_id, "invoice_frequency": every,
+                         "effective_date": starts });
+    let options = Options { given: &["account_id", "pricebook_id", "invoice_frequency", "effective_date"], ..own };
+    let made = batch::save(&mut tx, &mut run, &quote_object, &options, &[Entry { id: None, body: header }]).await?;
+    let quote = quotes::first_error(made).map_err(|(_, error)| error)?.swap_remove(0);
     let nodes: Vec<Node> = bought
         .iter()
         .enumerate()
