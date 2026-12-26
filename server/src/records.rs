@@ -523,12 +523,21 @@ impl<'a> Selection<'a> {
     fn search(mut self, text: &str) -> Self {
         if !text.is_empty() {
             self.binds.push(text.to_string());
-            let within = |name: &str| format!("position(lower(${}) in lower({name})) > 0", self.binds.len());
-            // Продукт находят и по его названию на языке пользователя.
-            let found = match language::renamed(&self.obj.name, within) {
-                Some(renamed) => format!("({} OR {renamed})", within("t.name")),
-                None => within("t.name"),
-            };
+            let within = |n: usize, name: &str| format!("position(lower(${n}) in lower({name})) > 0");
+            let mut found = within(self.binds.len(), "t.name");
+            // Продукт находят и по его названию на языке пользователя: каждое слово — в переводе или в самом названии.
+            if language::renames(&self.obj.name) {
+                let mut words = Vec::new();
+                for word in text.split_whitespace() {
+                    self.binds.push(word.to_string());
+                    let n = self.binds.len();
+                    let renamed = language::renamed(&self.obj.name, |name| within(n, name)).unwrap_or_default();
+                    words.push(format!("({} OR {renamed})", within(n, "t.name")));
+                }
+                if !words.is_empty() {
+                    found = format!("({found} OR {})", words.join(" AND "));
+                }
+            }
             self.narrowing.push_str(&format!(" AND {found}"));
         }
         self

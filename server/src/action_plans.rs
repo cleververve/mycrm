@@ -668,8 +668,11 @@ pub async fn start(
     advance(&mut tx, &mut run, &plan, Failure::Refuse).await.map_err(|mut e| {
         // Задачу создаёт система, и отказ мог бы назвать значение, которого пользователь не видит. Поле ошибки — задачи,
         // а не формы, где выбирают шаблон. Столкновение и предел триггеров значений не называют, а совет у них свой.
-        let text = if user.is_admin || matches!(&*e.code, "conflict" | "trigger_limit") { e.message.clone() } else { e.public_text(NOT_CREATED) };
-        e.message = format!("the plan \"{}\" was not started: {text}", template.label());
+        let open = user.is_admin || matches!(&*e.code, "conflict" | "trigger_limit") || (!e.errors.is_empty() && e.errors.iter().all(|e| e.authored));
+        let text = if open { e.said() } else { crate::language::message(&e.public_text(NOT_CREATED)) };
+        // Ошибки по отдельности ответ не несёт, поэтому на язык пользователя текст переводится уже здесь.
+        e.message = crate::language::around(|text| format!("the plan \"{}\" was not started: {text}", template.label()), &text);
+        e.authored = true;
         e.errors.clear();
         e.without_fields()
     })?;

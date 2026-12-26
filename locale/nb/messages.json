@@ -494,5 +494,6 @@
  "{kind} \"{id}\" not found": "{kind} «{id}» ble ikke funnet",
  "{kind} \"{recipient_id}\" not found": "{kind} «{recipient_id}» ble ikke funnet",
  "{what} is required": "{what} må oppgis",
- "— minimum charge": "— minstebeløp"
+ "— minimum charge": "— minstebeløp",
+ "\"{text}\" is the name of several values of this picklist": "«{text}» er navnet på flere verdier i denne listen"
 }

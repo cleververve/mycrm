@@ -375,6 +375,20 @@ pub fn message(text: &str) -> String {
     REQUEST.try_with(|texts| texts.message(text)).unwrap_or_else(|_| text.to_string())
 }
 
+/// Сообщение переводится, а вставленное в него `text` — уже такое, каким его покажут.
+pub fn around(phrase: impl FnOnce(&str) -> String, text: &str) -> String {
+    const HERE: &str = "\u{FFFC}";
+    message(&phrase(HERE)).replace(HERE, text)
+}
+
+/// Сообщение CRM, в конце которого бывают слова администратора: «… cannot be added: …». Они остаются как есть.
+pub fn composed(text: &str, authored: &[String]) -> String {
+    match authored.iter().filter(|own| text.strip_suffix(own.as_str()).is_some_and(|start| start.ends_with(": "))).max_by_key(|own| own.len()) {
+        Some(own) => around(|end| format!("{}{end}", &text[..text.len() - own.len()]), own),
+        None => message(text),
+    }
+}
+
 /// Что CRM записала сама вперемешку со словами администратора (`authored`), через «; »: переводится только своё.
 pub fn problems(text: &str, authored: &[String]) -> String {
     if code().is_none() {
@@ -387,7 +401,7 @@ pub fn problems(text: &str, authored: &[String]) -> String {
         let ends = |part: &&String| rest.strip_prefix(part.as_str()).is_some_and(|after| after.is_empty() || after.starts_with("; "));
         let own = authored.iter().filter(ends).map(String::len).max();
         let end = own.unwrap_or_else(|| rest.find("; ").unwrap_or(rest.len()));
-        said.push(if own.is_some() { rest[..end].to_string() } else { message(&rest[..end]) });
+        said.push(if own.is_some() { rest[..end].to_string() } else { composed(&rest[..end], authored) });
         match rest[end..].strip_prefix("; ") {
             Some(after) => rest = after,
             None => return said.join("; "),
@@ -643,6 +657,15 @@ mod tests {
         let authored = ["A contract; signed is required".to_string(), "A contract".to_string()];
         let said = REQUEST.scope(Arc::new(texts), async { problems("a date is required; A contract; signed is required; a price is required", &authored) }).await;
         assert_eq!(said, "потрібно вказати: a date; A contract; signed is required; потрібно вказати: a price");
+        let words = messages(&[("{what} is required", "потрібно вказати: {what}"), ("cannot be added: {reason}", "не додати: {reason}")]);
+        let texts = Texts { code: "uk".into(), own: HashMap::new(), shipped: Box::leak(Box::default()), messages: words };
+        let rule = crate::error::FieldError { message: "A contract is required".into(), field: None, authored: true, rule: Some("R1".into()) };
+        let refused = crate::error::ApiError::several("validation_failed", vec![rule]);
+        let refused = crate::error::ApiError { message: format!("cannot be added: {}", refused.message), ..refused };
+        let (own, wrapped) = REQUEST
+            .scope(Arc::new(texts), async { (composed("cannot be added: A contract is required", &["A contract is required".to_string()]), refused.said()) })
+            .await;
+        assert_eq!([own, wrapped], ["не додати: A contract is required", "не додати: A contract is required"]);
         assert_eq!(problems("a date is required", &authored), "a date is required");
     }
 

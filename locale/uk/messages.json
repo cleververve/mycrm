@@ -494,5 +494,6 @@
  "{kind} \"{id}\" not found": "{kind} «{id}» не знайдено",
  "{kind} \"{recipient_id}\" not found": "{kind} «{recipient_id}» не знайдено",
  "{what} is required": "потрібно вказати: {what}",
- "— minimum charge": "— мінімальна плата"
+ "— minimum charge": "— мінімальна плата",
+ "\"{text}\" is the name of several values of this picklist": "«{text}» — назва кількох значень цього списку"
 }

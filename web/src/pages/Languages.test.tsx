@@ -111,7 +111,30 @@ it('keeps the mark of a translation that nobody touched', async () => {
   expect(mocks.saveCustomLabel).toHaveBeenCalledWith('Closed', { value: 'It is shut', description: null, translations: {} });
 });
 
-it('offers only the texts of pages in English and returns to the pages that are left', async () => {
+it('returns to the pages that are left, and keeps the choice made while saving', async () => {
+  let left = 51;
+  mocks.translations.mockImplementation(async (_: string, { offset, state }: { offset: number; state: string }) =>
+    page(offset >= left ? [] : [item(state === 'own' ? 'Own' : offset === 0 ? 'First' : 'Last')], left));
+  open('/languages/da');
+  await screen.findByLabelText('Translation of “First”');
+  fireEvent.click(button('Next'));
+  fireEvent.change(await screen.findByLabelText('Translation of “Last”'), { target: { value: 'Sidste' } });
+  left = 50;
+  fireEvent.click(button('Save 1 translation'));
+  await screen.findByLabelText('Translation of “First”');
+  let finish = () => {};
+  mocks.saveTranslations.mockImplementation(() => new Promise((resolve) => (finish = () => resolve({ saved: 1, removed: 0 }))));
+  fireEvent.change(screen.getByLabelText('Translation of “First”'), { target: { value: 'Første' } });
+  fireEvent.click(button('Save 1 translation'));
+  fireEvent.change(screen.getByLabelText('Which translations'), { target: { value: 'own' } });
+  await screen.findByLabelText('Translation of “Own”');
+  finish();
+  await screen.findByText('Saved.');
+  await screen.findByLabelText('Translation of “Own”');
+  expect(screen.queryByLabelText('Translation of “First”')).toBeNull();
+});
+
+it('offers only the texts of pages in English', async () => {
   mocks.translations.mockImplementation(async (_: string, { offset }: { offset: number }) => page(offset === 0 ? [item('Save')] : [], 1));
   open('/languages/en');
   const kinds = await screen.findByLabelText<HTMLSelectElement>('What to translate');

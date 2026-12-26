@@ -312,7 +312,7 @@
  "Call": "Arama",
  "Mr.": "Bay",
  "Ms.": "Bayan",
- "Mrs.": "Bayan",
+ "Mrs.": "Bayan (Mrs.)",
  "Dr.": "Dr.",
  "Prof.": "Prof.",
  "Month": "Ay",
@@ -417,5 +417,7 @@
  "quote_line.sort_order|Order": "Sıra",
  "opportunity.forecast_category|Closed": "Kapanan",
  "invoice.paid|Paid": "Ödenen",
- "task.number|Number": "Numara"
+ "task.number|Number": "Numara",
+ "contact.name|Name": "Ad Soyad",
+ "lead.name|Name": "Ad Soyad"
 }

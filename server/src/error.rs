@@ -129,10 +129,13 @@ impl ApiError {
 
     /// Сообщение на языке запроса; слова администратора — какими он их написал (их перевод — уже в них).
     pub fn said(&self) -> String {
-        // Вокруг нескольких ошибок бывает и своё начало: «the change makes the rule … : …».
-        let joined = || self.errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
-        if !self.errors.is_empty() && self.message == joined() {
-            return self.errors.iter().map(FieldError::said).collect::<Vec<_>>().join("; ");
+        if !self.errors.is_empty() {
+            let joined = self.errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
+            // Вокруг ошибок бывает и своё начало: «the change makes the rule … : …». Переводится оно, а на место ошибок встают их переводы.
+            if let Some(start) = self.message.strip_suffix(&joined) {
+                let said = self.errors.iter().map(FieldError::said).collect::<Vec<_>>().join("; ");
+                return if start.is_empty() { said } else { crate::language::around(|end| format!("{start}{end}"), &said) };
+            }
         }
         if self.authored { self.message.clone() } else { crate::language::message(&self.message) }
     }

@@ -118,6 +118,12 @@ const normalize = (text: string) => text.trim().toLowerCase();
 const headerMatches = (field: FieldMeta, name: string) =>
   normalize(field.label) === name || field.name === name || (field.source_label !== undefined && normalize(field.source_label) === name);
 
+/** Перевод сделал одинаковыми подписи разных полей, в том числе тех, куда не пишут: поле выбирает человек. */
+const isAmbiguous = (describe: ObjectDescribe, name: string) => {
+  const found = describe.fields.filter((f) => headerMatches(f, name));
+  return found.length > 1 && found.some((f) => f.source_label !== undefined) && !found.some((f) => f.name === name);
+};
+
 /** Колонка сопоставляется полю, чья подпись или API-имя совпадает с её заголовком; каждое поле — одной колонке. */
 export function autoMapping(
   headers: string[],
@@ -131,7 +137,7 @@ export function autoMapping(
     const name = normalize(header);
     let target: string | null = null;
     if (name === ID_TARGET) target = matchesById(mode, key) ? ID_TARGET : null;
-    else target = fields.find((f) => headerMatches(f, name))?.name ?? null;
+    else if (!isAmbiguous(describe, name)) target = fields.find((f) => headerMatches(f, name))?.name ?? null;
     if (target === null || taken.has(target)) return null;
     taken.add(target);
     return target;

@@ -1878,7 +1878,7 @@ pub async fn authored(conn: &mut PgConnection) -> Result<Vec<String>, ApiError> 
     if crate::language::code().is_none() {
         return Ok(Vec::new());
     }
-    Ok(sqlx::query_scalar("SELECT DISTINCT message FROM crm.config_rule WHERE message IS NOT NULL").fetch_all(conn).await?)
+    Ok(sqlx::query_scalar("SELECT message FROM crm.config_rule WHERE message IS NOT NULL UNION SELECT message FROM crm.validation_rule").fetch_all(conn).await?)
 }
 
 /// Итог правил глазами пользователя.
@@ -1928,7 +1928,9 @@ pub async fn shown(conn: &mut PgConnection, access: &Access, quote: &str) -> Res
         }
         let sees = |seen: &HashSet<String>, id: &Value| id.as_str().is_some_and(|id| seen.contains(id));
         let addable = |add: &Value| sees(&entries, &add["pricebook_entry_id"]) && sees(&named, &add["product_id"]);
-        message.text = crate::language::problems(&message.text, &authored);
+        if !authored.contains(&message.text) {
+            message.text = crate::language::composed(&message.text, &authored);
+        }
         message.add = message.add.take().filter(addable);
         message.about = None;
     }

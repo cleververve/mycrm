@@ -27,6 +27,9 @@ function Translations({ code }: { code: string }) {
   const [typed, setTyped] = useState('');
   const q = useDebounced(typed, 300);
   const [offset, setOffset] = useState(0);
+  // Отбор на экране сейчас: пока сохраняли, его могли сменить.
+  const asked = useRef('');
+  asked.current = JSON.stringify([kind, state, q, offset]);
   const { data, error, reload, setData } = useAsync(
     (signal) => api.translations(code, { kind, state, q, offset, limit: PAGE }, signal),
     [code, kind, state, q, offset],
@@ -69,7 +72,10 @@ function Translations({ code }: { code: string }) {
       throw new Error(`${t('Saved before the error: {count}.', { count: saved })} ${asError(e).message}`);
     }
     // Набранное снимут, когда на экране уже сохранённое.
-    setData(await api.translations(code, { kind, state, q, offset, limit: PAGE }).then((page) => (page.items.length > 0 || offset === 0 ? page : (setOffset(0), page))));
+    const page = await api.translations(code, { kind, state, q, offset, limit: PAGE });
+    if (asked.current !== JSON.stringify([kind, state, q, offset])) reload();
+    else if (page.items.length === 0 && offset > 0) setOffset(0);
+    else setData(page);
   };
   const everything = async () => (await api.translations(code, { kind: '', state: '', q: '', offset: 0, limit: 0 })).items;
   const download = () =>

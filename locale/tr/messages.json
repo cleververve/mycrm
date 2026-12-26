@@ -494,5 +494,6 @@
  "{kind} \"{id}\" not found": "{kind} \"{id}\" bulunamadı",
  "{kind} \"{recipient_id}\" not found": "{kind} \"{recipient_id}\" bulunamadı",
  "{what} is required": "zorunlu: {what}",
- "— minimum charge": "— asgari ücret"
+ "— minimum charge": "— asgari ücret",
+ "\"{text}\" is the name of several values of this picklist": "“{text}” bu listedeki birden çok değerin adı"
 }

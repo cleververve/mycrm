@@ -25639,7 +25639,7 @@ async fn products_have_names_in_every_language(db: PgPool) {
     let found = spoken(&u, "root", "eo", "GET", "records/product?q=labor", None).await;
     assert_eq!((&found["total"], &found["records"][0]["name"], &found["records"][0]["_shown_name"]), (&json!(1), &json!("Station"), &json!("Laborejo")), "{found}");
     assert_eq!(u.ok("root", "GET", "records/product?q=labor", None).await["total"], 0);
-    let entries = spoken(&u, "root", "eo", "GET", "records/pricebook_entry?q=laborejo", None).await;
+    let entries = spoken(&u, "root", "eo", "GET", "records/pricebook_entry?q=laborejo%20(ret", None).await;
     assert_eq!(entries["records"][0]["_shown_name"], "Laborejo (Retail, Term, Year)", "{entries}");
     translate(&u, json!([translated("value", "pricebook_entry.selling_model", "Term", "Limtempa")])).await;
     let everywhere = spoken(&u, "root", "eo", "GET", "search?q=laborejo", None).await;

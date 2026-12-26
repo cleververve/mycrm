@@ -91,6 +91,10 @@ describe('mapping', () => {
     const headers = ['ID', 'last name', 'Email', 'EMAIL', 'Account', 'Account › Industry', 'Created Date'];
     expect(autoMapping(headers, DESCRIBE, 'upsert')).toEqual(['id', 'last_name', 'email', null, 'account_id', null, null]);
     expect(autoMapping(headers, DESCRIBE, 'insert')).toEqual([null, 'last_name', 'email', null, 'account_id', null, null]);
+    // Файл с исходными подписями читается и на другом языке, а одинаковый перевод двух полей выбирает человек.
+    const named = (label: string) => (f: (typeof DESCRIBE.fields)[number]) => (f.name === 'last_name' || f.name === 'email' ? { ...f, label, source_label: f.label } : f);
+    const translated = { ...DESCRIBE, fields: DESCRIBE.fields.map(named('Ad')) };
+    expect(autoMapping(['last name', 'Ad', 'email'], translated, 'insert')).toEqual(['last_name', null, 'email']);
     const two = ['Id', 'Email'];
     expect(mappingForMode(['id', 'email'], 'insert', two, null, DESCRIBE)).toEqual([null, 'email']);
     expect(mappingForMode(['id', 'email'], 'upsert', two, null, DESCRIBE)).toEqual(['id', 'email']);

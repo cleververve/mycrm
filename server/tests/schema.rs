@@ -862,4 +862,17 @@ async fn every_standard_name_is_in_the_catalog(db: PgPool) {
     let catalog: BTreeSet<String> = serde_json::from_str(include_str!("../../locale/setup.json")).unwrap();
     let differ = |a: &BTreeSet<String>, b: &BTreeSet<String>| a.difference(b).cloned().collect::<Vec<_>>();
     assert_eq!((differ(&names, &catalog), differ(&catalog, &names)), (vec![], vec![]), "(not in the catalog, no longer in CRM)");
+
+    // Разные поля объекта и значения списка по-разному и называются: иначе их не различить в форме, а импорт — в файле.
+    let sql = format!("SELECT kind, owner, part, source FROM ({}) x WHERE kind IN ('object', 'field', 'value')", mycrm_server::translations::SETUP_ITEMS);
+    let items: Vec<(String, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(&db).await.unwrap();
+    for code in ["uk", "ru", "da", "nb", "pl", "tr"] {
+        let mut named: std::collections::BTreeMap<(&str, &str, String), &str> = Default::default();
+        for (kind, owner, part, source) in &items {
+            let text = mycrm_server::language::shipped_text(code, kind, owner, part, source).unwrap_or_else(|| panic!("{code}: {owner} {source}"));
+            let group = match kind.as_str() { "field" => owner.split('.').next().unwrap(), "value" => owner, _ => "" };
+            let other = named.insert((kind, group, text.to_lowercase()), source).unwrap_or(source);
+            assert_eq!(other, source, "{code}: both are {text} in {owner}");
+        }
+    }
 }

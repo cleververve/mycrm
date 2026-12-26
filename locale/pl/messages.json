@@ -494,5 +494,6 @@
  "{kind} \"{id}\" not found": "nie znaleziono: {kind} „{id}”",
  "{kind} \"{recipient_id}\" not found": "nie znaleziono: {kind} „{recipient_id}”",
  "{what} is required": "wymagane: {what}",
- "— minimum charge": "— opłata minimalna"
+ "— minimum charge": "— opłata minimalna",
+ "\"{text}\" is the name of several values of this picklist": "„{text}” to nazwa kilku wartości tej listy"
 }

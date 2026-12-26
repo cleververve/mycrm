@@ -808,15 +808,20 @@ fn parse_datetime(text: &str) -> Result<(String, Option<String>), ApiError> {
 fn picklist_value(object: &str, field: &ImportField, text: &str) -> Result<String, ApiError> {
     let values: Vec<&PicklistValue> = field.picklist_values.iter().flatten().filter(|v| v.active).collect();
     let lower = text.to_lowercase();
+    // Два значения с одинаковым переводом: какое из них в файле, не узнать, а первое попавшееся испортило бы запись.
+    let translated: Vec<&&PicklistValue> =
+        values.iter().filter(|v| language::value(object, &field.name, &v.value, &v.label).to_lowercase() == lower).collect();
     values
         .iter()
         .find(|v| v.value == text)
         .or_else(|| values.iter().find(|v| v.label.to_lowercase() == lower))
         // Файл, выгруженный на языке пользователя, загружается им же.
-        .or_else(|| values.iter().find(|v| language::value(object, &field.name, &v.value, &v.label).to_lowercase() == lower))
+        .or_else(|| if translated.len() == 1 { Some(translated[0]) } else { None })
         .or_else(|| values.iter().find(|v| v.value.to_lowercase() == lower))
         .map(|v| v.value.clone())
-        .ok_or_else(|| invalid(format!("\"{text}\" is not a value of this picklist")))
+        .ok_or_else(|| {
+            invalid(if translated.len() > 1 { format!("\"{text}\" is the name of several values of this picklist") } else { format!("\"{text}\" is not a value of this picklist") })
+        })
 }
 
 /// Значения зависимых пиклистов должны быть разрешены значением управляющего

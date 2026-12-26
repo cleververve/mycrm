@@ -29,8 +29,8 @@ pub fn list(client: &Client, language: &str, kind: Option<String>, state: Option
     Ok(items)
 }
 
-/// Что изменит файл: `(правки, номера строк без такого текста, номера строк, чей текст с тех пор изменился)`. Пустой перевод ничего не меняет.
-fn changes(text: &str, known: &[Value]) -> Result<(Vec<Value>, Vec<u64>, Vec<u64>), Failure> {
+/// Что изменит файл: `(правки с номерами строк, номера строк без такого текста, номера строк, чей текст с тех пор изменился)`. Пустой перевод ничего не меняет.
+fn changes(text: &str, known: &[Value]) -> Result<(Vec<(u64, Value)>, Vec<u64>, Vec<u64>), Failure> {
     let table = read_table(text, ["kind", "owner", "part", "source", "translation"])?;
     if ![0, 1, 2, 4].iter().all(|n| table.present[*n]) {
         return Err(Failure::local(format!("the file needs the columns kind, owner, part and translation, it has: {}", table.headers)));
@@ -49,7 +49,7 @@ fn changes(text: &str, known: &[Value]) -> Result<(Vec<Value>, Vec<u64>, Vec<u64
             None => unknown.push(*line),
             Some(item) if table.present[3] && plain(unescape(source)) != plain(item["source"].as_str().unwrap_or_default()) => outdated.push(*line),
             Some(item) if translation == plain(item["translation"].as_str().unwrap_or_default()) => {}
-            Some(_) => found.push(json!({ "kind": place[0], "owner": place[1], "part": place[2], "text": translation })),
+            Some(_) => found.push((*line, json!({ "kind": place[0], "owner": place[1], "part": place[2], "text": translation }))),
         }
     }
     Ok((found, unknown, outdated))
@@ -59,10 +59,15 @@ fn changes(text: &str, known: &[Value]) -> Result<(Vec<Value>, Vec<u64>, Vec<u64
 pub fn load(client: &Client, language: &str, text: &str) -> Result<Value, Failure> {
     let (found, unknown, outdated) = changes(text, &list(client, language, None, None)?)?;
     for (n, batch) in found.chunks(BATCH).enumerate() {
-        client.send("PUT", &path(language), Some(&json!({ "items": batch }))).map_err(|failure| match failure {
+        client.send("PUT", &path(language), Some(&json!({ "items": batch.iter().map(|(_, change)| change).collect::<Vec<_>>() }))).map_err(|failure| match failure {
             // Прежние части уже записаны, эта — нет: файл загружают ещё раз, записанное не повторится.
             Failure::Refused { status, mut body } if body["error"].is_object() => {
                 body["error"]["saved_before"] = (n * BATCH).into();
+                // Сервер называет место в пачке, а человеку нужна строка файла.
+                let place = body["error"]["field"].as_str().and_then(|field| field.strip_prefix("items.")?.parse::<usize>().ok());
+                if let Some((line, _)) = place.and_then(|place| batch.get(place)) {
+                    body["error"]["line"] = (*line).into();
+                }
                 Failure::Refused { status, body }
             }
             Failure::Local { message } => Failure::local(format!("{message}; saved before that: {}", n * BATCH)),
@@ -85,7 +90,7 @@ mod tests {
         let read = |rows: &str| changes(&format!("kind,owner,part,where,source,translation\n{rows}"), &known).ok();
         assert_eq!(read("object,account,label,x,Account,Kunde\nmessage,,sign in,,sign in,\n"), Some((vec![], vec![], vec![])));
         let change = json!({ "kind": "message", "owner": "", "part": "sign in", "text": "Log ind" });
-        assert_eq!(read("message,,sign in,,sign in,Log ind\nobject,gone,label,,Gone,Væk\nobject,account,label,,Client,Klient\n"), Some((vec![change], vec![3], vec![4])));
+        assert_eq!(read("message,,sign in,,sign in,Log ind\nobject,gone,label,,Gone,Væk\nobject,account,label,,Client,Klient\n"), Some((vec![(2, change)], vec![3], vec![4])));
         assert!(changes("kind,owner,translation\nobject,account,Kunde\n", &known).is_err());
     }
 }
