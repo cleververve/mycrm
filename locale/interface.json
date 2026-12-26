@@ -1355,6 +1355,7 @@
  "{count, plural, one {# failed} other {# failed}}",
  "{count, plural, one {# field needs attention} other {# fields need attention}}",
  "{count, plural, one {# field} other {# fields}}",
+ "{count, plural, one {# flow with the waiting deliveries} other {# flows with the waiting deliveries}}",
  "{count, plural, one {# list view} other {# list views}}",
  "{count, plural, one {# personal list view loses it the same way.} other {# personal list views lose it the same way.}}",
  "{count, plural, one {# quote is not accepted: it is not primary or has no lines} other {# quotes are not accepted: they are not primary or have no lines}}",

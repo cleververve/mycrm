@@ -1498,5 +1498,6 @@
  "“{name}”: tried again.": "„{name}”: spróbowano ponownie.",
  "“{word}” is not a condition number, AND, OR, NOT or a parenthesis": "„{word}” nie jest numerem warunku, AND, OR, NOT ani nawiasem",
  "length|Term": "Okres",
- "Saved before the error: {count}.": "Zapisano przed błędem: {count}."
+ "Saved before the error: {count}.": "Zapisano przed błędem: {count}.",
+ "{count, plural, one {# flow with the waiting deliveries} other {# flows with the waiting deliveries}}": "{count, plural, one {# przepływ z oczekującymi dostawami} few {# przepływy z oczekującymi dostawami} many {# przepływów z oczekującymi dostawami} other {# przepływu z oczekującymi dostawami}}"
 }

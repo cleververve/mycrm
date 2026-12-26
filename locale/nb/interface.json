@@ -1498,5 +1498,6 @@
  "“{word}” is not a condition number, AND, OR, NOT or a parenthesis": "«{word}» er verken et betingelsesnummer, AND, OR, NOT eller en parentes",
  "verb|Record": "Registrer",
  "length|Term": "Løpetid",
- "Saved before the error: {count}.": "Lagret før feilen: {count}."
+ "Saved before the error: {count}.": "Lagret før feilen: {count}.",
+ "{count, plural, one {# flow with the waiting deliveries} other {# flows with the waiting deliveries}}": "{count, plural, one {# flyt med de ventende leveringene} other {# flyter med de ventende leveringene}}"
 }

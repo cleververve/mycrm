@@ -1498,5 +1498,6 @@
  "“{word}” is not a condition number, AND, OR, NOT or a parenthesis": "«{word}» — не номер условия, не AND, OR, NOT и не скобка",
  "verb|Record": "Внести",
  "length|Term": "Срок",
- "Saved before the error: {count}.": "Сохранено до ошибки: {count}."
+ "Saved before the error: {count}.": "Сохранено до ошибки: {count}.",
+ "{count, plural, one {# flow with the waiting deliveries} other {# flows with the waiting deliveries}}": "{count, plural, one {# флоу с ожидающими доставками} few {# флоу с ожидающими доставками} many {# флоу с ожидающими доставками} other {# флоу с ожидающими доставками}}"
 }

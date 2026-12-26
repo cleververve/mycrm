@@ -1498,5 +1498,6 @@
  "“{word}” is not a condition number, AND, OR, NOT or a parenthesis": "«{word}» — не номер умови, не AND, OR, NOT і не дужка",
  "verb|Record": "Записати",
  "length|Term": "Строк",
- "Saved before the error: {count}.": "Збережено до помилки: {count}."
+ "Saved before the error: {count}.": "Збережено до помилки: {count}.",
+ "{count, plural, one {# flow with the waiting deliveries} other {# flows with the waiting deliveries}}": "{count, plural, one {# флоу з доставками, що очікують} few {# флоу з доставками, що очікують} many {# флоу з доставками, що очікують} other {# флоу з доставками, що очікують}}"
 }

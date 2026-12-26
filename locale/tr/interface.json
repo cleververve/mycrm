@@ -1498,5 +1498,6 @@
  "“{word}” is not a condition number, AND, OR, NOT or a parenthesis": "“{word}” bir koşul numarası, AND, OR, NOT veya parantez değil",
  "verb|Record": "Kaydet",
  "length|Term": "Süre",
- "Saved before the error: {count}.": "Hatadan önce kaydedilen: {count}."
+ "Saved before the error: {count}.": "Hatadan önce kaydedilen: {count}.",
+ "{count, plural, one {# flow with the waiting deliveries} other {# flows with the waiting deliveries}}": "{count, plural, one {bekleyen teslimatlarıyla # akış} other {bekleyen teslimatlarıyla # akış}}"
 }

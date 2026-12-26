@@ -17,7 +17,7 @@ CATALOG = ROOT / "locale/messages.json"
 
 # Модули, чьи сообщения видит только администратор, и то, что людям не показывают.
 SETUP = set(
-    "attempts backups batch web usage_api script_host condition_logic board_setup action_plan_templates approval_processes apps config_rules counts field_removal fields formula groups home language layouts main meta migrate "
+    "attempts backups batch web usage_api script_host condition_logic board_setup action_plan_templates approval_processes apps config_rules counts field_removal fields flow_worker flows formula groups home language layouts main meta migrate "
     "object_removal permissions picklists price_procedures price_rules print quote_templates role_access role_assignments roles rules rule_trial "
     "script setup source translations triggers user_overview user_roles custom_objects describe formats history_setup".split()
 )
@@ -31,7 +31,7 @@ SETUP_SQL = re.compile(
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"', re.S)
 QUERY = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|WHERE|JOIN|FROM|VALUES|EXISTS|NULL|NULLS|BETWEEN|IS|IN|NOT|AND|OR|ANY|CASE|WHEN|THEN|ELSE|END|LEFT|DESC|OVER|AS|ON|jsonb_\w+|coalesce|nullif|position)\b|::|crm\.\w|\$\{?\w|=>|\w\(\w*\{|^\(|\{\} = |\bt\.\w")
 NOISE = re.compile(r"[<>!]=|<>|\w\} = \{|\{\w*\} = |\w\.\w+\(|^SAVEPOINT|SAVEPOINT |HttpOnly|default-src|checked by|\br\.id|request body|unexpected|^unknown key|random generator|password hashing|insert or update|report task|\{[^{}]*\} < ")
-LOGGED = re.compile(r"(?:expect|panic!|println!|eprintln!|(?:tracing::)?(?:error|warn|info|debug)!)\([^;\"]*$")
+LOGGED = re.compile(r"(?:expect|woken|panic!|println!|eprintln!|(?:tracing::)?(?:error|warn|info|debug)!)\([^;\"]*$")
 WORDS = re.compile(r"[A-Za-z]{2,}.* .*[a-z]{2}|[a-z]{2}.* ", re.S)
 
 
