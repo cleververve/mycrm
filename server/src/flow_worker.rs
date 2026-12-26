@@ -26,6 +26,7 @@ const SLOTS: usize = 8;
 const TICK: Duration = Duration::from_secs(15);
 const CLEANING: Duration = Duration::from_secs(3600);
 const AFTER_FAILURE: Duration = Duration::from_secs(5);
+const BLOCKED: Duration = Duration::from_secs(1);
 /// Сколько доставка ждёт работника, который её взял и пропал. У начатой отправки аренду продлевают трижды за это время.
 pub const LEASE: Duration = Duration::from_secs(30);
 /// Сколько остановка сервера ждёт начатых отправок.
@@ -261,7 +262,9 @@ async fn take(db: &PgPool, free: usize, lease: Duration) -> Result<(Vec<Taken>, 
     )
     .fetch_one(db)
     .await?;
-    Ok((taken, soonest.map_or(TICK, |seconds| TICK.min(Duration::from_secs_f64(seconds.max(0.0))))))
+    // Срок вышел, а доставка осталась — её держит чужая транзакция: без передышки цикл крутился бы до её конца.
+    let wait = soonest.map_or(TICK, |seconds| if seconds > 0.0 { TICK.min(Duration::from_secs_f64(seconds)) } else { BLOCKED });
+    Ok((taken, wait))
 }
 
 async fn deliver(db: PgPool, roots: Arc<Vec<Vec<u8>>>, delivery: Taken) {
@@ -294,7 +297,8 @@ async fn send(delivery: &Taken, roots: &[Vec<u8>]) -> Outcome {
     match error {
         Error::Refused { status: 425 | 429, retry_after, .. } => Outcome::Busy { error: text, after: retry_after.unwrap_or_default() },
         // 500 — не здесь: чаще всего это упавший флоу, и ключ его запуска Flowman уже забыл — повтор начал бы флоу заново.
-        Error::NotSent(_) | Error::Uncertain { status: None | Some(408 | 502..=504), .. } => Outcome::Again { error: text },
+        // Удачный код без понятного тела — ответ оборвался, а запуск, скорее всего, начат: повтор это узнает.
+        Error::NotSent(_) | Error::Uncertain { status: None | Some(200..=299 | 408 | 502..=504), .. } => Outcome::Again { error: text },
         _ => Outcome::Failed { error: Some(text) },
     }
 }
@@ -341,14 +345,15 @@ async fn finish(db: &PgPool, delivery: &Taken, outcome: Outcome) -> Result<(), s
 /// Возвращает доставку в очередь, а подписку останавливает: предел у Flowman — на адрес, и следующая получила бы тот же ответ.
 /// Самой доставке это не в счёт — ни в паузу, ни в трое суток.
 async fn pause(db: &PgPool, delivery: &Taken, error: &str, after: Duration) -> Result<(), sqlx::Error> {
-    // Сначала пауза: иначе доставку тут же взяли бы снова. Срок дольше месяца — всё равно «никогда», а интервал в базе не
-    // бесконечен; снимает паузу и сохранение подписки.
+    // Сначала пауза: иначе доставку тут же взяли бы снова. Не дольше часа, что бы ни велел чужой узел: потом спросят ещё раз.
+    // Адрес тем временем сменили — прежний новому не указ.
     sqlx::query(
         "UPDATE crm.flow_subscription s SET paused_until = greatest(s.paused_until, now() + make_interval(secs => $2))
-           FROM crm.flow_delivery d WHERE d.id = $1::uuid AND s.id = d.subscription_id",
+           FROM crm.flow_delivery d WHERE d.id = $1::uuid AND s.id = d.subscription_id AND s.url = $3",
     )
     .bind(&delivery.id)
-    .bind(after.as_secs_f64().clamp(1.0, 30.0 * 86_400.0))
+    .bind(after.as_secs_f64().clamp(1.0, 3600.0))
+    .bind(&delivery.url)
     .execute(db)
     .await?;
     sqlx::query(

@@ -236,15 +236,16 @@ async fn object(conn: &mut PgConnection, name: &str) -> Result<ObjectMeta, ApiEr
 
 async fn set_trigger(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<(), ApiError> {
     let set = sqlx::query("SELECT crm.set_flow_trigger($1::regclass)").bind(obj.table()).execute(conn).await;
-    // lock_not_available: таблицу держит чья-то долгая транзакция.
-    if let Err(sqlx::Error::Database(error)) = &set
-        && error.code().as_deref() == Some("55P03")
-    {
-        let text = format!("records of \"{}\" are being changed by a long operation: try again in a minute", obj.name);
-        return Err(ApiError::conflict("object_busy", text));
+    set.map(drop).map_err(|error| busy(error, obj))
+}
+
+/// lock_not_available: таблицу или подписку держит чья-то долгая транзакция.
+fn busy(error: sqlx::Error, obj: &ObjectMeta) -> ApiError {
+    if error.as_database_error().and_then(|error| error.code()).as_deref() != Some("55P03") {
+        return error.into();
     }
-    set?;
-    Ok(())
+    let text = format!("records of \"{}\" are being changed by a long operation: try again in a minute", obj.name);
+    ApiError::conflict("object_busy", text)
 }
 
 /// `GET /api/objects/{object}/flows`.
@@ -299,7 +300,10 @@ pub async fn delete(
     // Сначала триггер, потом строка: удаляемую ждало бы сохранение, которого ждёт снятие триггера.
     sqlx::query("UPDATE crm.flow_subscription SET is_active = false WHERE id::text = $1").bind(&id).execute(&mut *tx).await?;
     set_trigger(&mut tx, &obj).await?;
-    sqlx::query("DELETE FROM crm.flow_subscription WHERE id::text = $1").bind(&id).execute(&mut *tx).await?;
+    // Её держит каждая транзакция, которая записала событие. Ждут недолго: всё это время стоят и правки формул.
+    sqlx::query("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
+    let deleted = sqlx::query("DELETE FROM crm.flow_subscription WHERE id::text = $1").bind(&id).execute(&mut *tx).await;
+    deleted.map_err(|error| busy(error, &obj))?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -549,11 +549,15 @@ async fn a_delivery_is_repeated_until_it_is_taken(db: PgPool) {
         assert!(seconds.contains(&waits), "{status}: {waits}");
         crm.hurry("next_try_at = now()").await;
     }
+    // Удачный код без конца ответа: запуск начат, а каков он — не узнать.
+    flowman.next().await.reply(200, "{\"status\": \"acc");
+    crm.until("SELECT bool_and(status = 'pending' AND attempts = 6) FROM crm.flow_delivery").await;
+    crm.hurry("next_try_at = now()").await;
     let call = flowman.next().await;
     assert_eq!(call.body["id"], id);
     call.reply(200, "{\"status\": \"duplicate\"}");
     crm.status(&acme, "done").await;
-    assert_eq!(crm.rows(&flow).await[0]["attempts"], 6);
+    assert_eq!(crm.rows(&flow).await[0]["attempts"], 7);
 
     // Никого по адресу — тоже повтор; пауза не длиннее часа.
     let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
@@ -928,6 +932,16 @@ async fn a_long_answer_keeps_its_lease(db: PgPool) {
     let mut other = db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM crm.flow_delivery FOR UPDATE").execute(&mut *other).await.unwrap();
     crm.until("SELECT leased_until < now() FROM crm.flow_delivery").await;
+    // Обходит — но не без остановки.
+    let queries = async || {
+        let count = "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()";
+        sqlx::query_scalar::<_, i64>(count).fetch_one(&db).await.unwrap()
+    };
+    let before = queries().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Статистика запаздывает, и сюда попадает опрос выше — сотни запросов; без остановки их были бы тысячи.
+    let made = queries().await - before;
+    assert!(made < 1000, "{made} queries in three seconds");
     let next = crm.account("Next").await;
     let quick = flowman.next().await;
     assert_eq!(quick.about().0, next);
@@ -1031,6 +1045,24 @@ async fn a_busy_flowman_pauses_the_whole_flow(db: PgPool) {
         crm.status(&acme, "done").await;
     }
 
+    // Дольше часа не ждут.
+    let paused = "SELECT coalesce(max(paused_until) > now() + interval '59 minutes', false) AND max(paused_until) < now() + interval '61 minutes'
+                    FROM crm.flow_subscription";
+    crm.account("Patient").await;
+    flowman.next().await.reply_with(429, "slow down", &[("retry-after", "2000000")]);
+    crm.until(paused).await;
+    // Отказ прежнего адреса нового не останавливает.
+    crm.ok("root", "PUT", &flow, Some(flowman.flow(json!({})))).await;
+    let late = flowman.next().await;
+    let moved = format!("{}/webhook/{HOOK}2", flowman.url);
+    crm.ok("root", "PUT", &flow, Some(flowman.flow(json!({ "url": moved })))).await;
+    late.reply_with(429, "slow down", &[("retry-after", "600")]);
+    let call = flowman.next().await;
+    assert!(call.path.ends_with('2'), "{}", call.path);
+    call.accept(1);
+    crm.ok("root", "PUT", &flow, Some(flowman.flow(json!({})))).await;
+    crm.until("SELECT bool_and(status = 'done') FROM crm.flow_delivery").await;
+
     // По пять в секунду; остальным — 429.
     crm.sql("DELETE FROM crm.flow_delivery").await;
     crm.transaction("dana", "INSERT INTO crm.account (name, owner_id) SELECT 'A' || n, crm.system_user_id() FROM generate_series(1, 30) n").await;
@@ -1109,7 +1141,16 @@ async fn a_long_transaction_does_not_stop_the_object(db: PgPool) {
     crm.account("Collected").await;
     assert_eq!(crm.rows(&flow).await.len(), 1, "the flow is still there and still works");
     held.rollback().await.unwrap();
-    crm.ok("root", "DELETE", &flow, None).await;
+
+    // Триггер нужен другой подписке, и ждать приходится саму строку: событие ещё не записано до конца.
+    let other = crm.flow("account", flowman.flow(json!({ "label": "Other" }))).await;
+    let mut held = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM crm.flow_subscription FOR KEY SHARE").execute(&mut *held).await.unwrap();
+    assert_eq!(soon("the refusal", crm.refused("DELETE", &flow, None)).await.1, "object_busy");
+    held.rollback().await.unwrap();
+    for flow in [flow, other] {
+        crm.ok("root", "DELETE", &flow, None).await;
+    }
 }
 
 /// Чем подписка держит поле, что уходит с объектом и записью и когда уходит триггер.
