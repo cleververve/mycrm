@@ -2717,5 +2717,11 @@
  "verb|Export": "Выгрузить",
  "{count, plural, one {# invoice} other {# invoices}}": "{count, plural, one {# счёт} few {# счёта} many {# счетов} other {# счёта}}",
  "{count, plural, one {# payment} other {# payments}}": "{count, plural, one {# платёж} few {# платежа} many {# платежей} other {# платежа}}",
- "{file} of export {number}": "{file} из выгрузки {number}"
+ "{file} of export {number}": "{file} из выгрузки {number}",
+ "A letter is being sent right now. How that ended is known in five minutes at most.": "Письмо сейчас отправляется. Чем это кончилось, станет известно не позже чем через пять минут.",
+ "Already sent on {date}.": "Уже отправлено {date}.",
+ "Check again": "Проверить ещё раз",
+ "The text is not shown: it names what your roles do not show you.": "Текст не показан: в нём есть то, что ваши роли вам не показывают.",
+ "You do not see the address for invoices of this account. Several addresses are separated by commas.": "Вы не видите адрес этого клиента для счетов. Несколько адресов разделяйте запятыми.",
+ "Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.": "Ваши роли показывают вам не весь счёт, и скрытого не будет в PDF. Сначала посмотрите PDF или попросите коллегу отправить счёт."
 }

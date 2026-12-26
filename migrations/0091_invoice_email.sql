@@ -15,6 +15,9 @@ BEGIN
     IF v_taken IS NOT NULL THEN
         RAISE EXCEPTION 'this version adds fields whose names are already taken by custom ones: %; start the previous version, move their values to fields with other names, delete these, then update again', v_taken;
     END IF;
+    IF EXISTS (SELECT 1 FROM crm.validation_rule WHERE object_rel = 'crm.payment'::regclass AND lower(label) = 'a payment sent to accounting cannot be changed') THEN
+        RAISE EXCEPTION 'this version adds a validation rule of Payment whose name is already taken: "A payment sent to accounting cannot be changed"; start the previous version, rename your rule, then update again';
+    END IF;
 END $$;
 
 -- ---------------------------------------------------------------------------
@@ -107,9 +110,20 @@ INSERT INTO crm.validation_rule (object_rel, label, is_active, condition, messag
     ('crm.payment', 'A payment sent to accounting cannot be changed', true,
      '{"expression": "1 AND (2 OR 3 OR 4 OR 5)", "conditions": [{"field": "accounting_export", "op": "not_empty"}, {"field": "amount", "op": "changed"}, {"field": "paid_on", "op": "changed"}, {"field": "method", "op": "changed"}, {"field": "$record", "op": "deleted"}]}',
      'This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.', NULL,
-     'Keeps payments that have already gone to accounting in an export file. CRM exports every payment once, so accounting would never learn that its amount, date or method changed, or that it was deleted. If a payment must be corrected, make the rule inactive for that time and correct the entry in accounting by hand as well.')
-ON CONFLICT DO NOTHING;
+     'Keeps payments that have already gone to accounting in an export file. CRM exports every payment once, so accounting would never learn that its amount, date or method changed, or that it was deleted. If a payment must be corrected, make the rule inactive for that time and correct the entry in accounting by hand as well.');
 
--- Вкладка — рядом с оплатами, если приложение не переделали под себя.
+-- Две оплаты зачёта — одно событие: дата у них общая. Иначе они ушли бы в разные выгрузки, и удаление невыгруженной уносило бы
+-- в корзину выгруженную.
+CREATE FUNCTION crm.tg_payment_offset_date() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE crm.payment SET paid_on = NEW.paid_on WHERE id = NEW.offset_payment_id AND NOT is_deleted AND paid_on IS DISTINCT FROM NEW.paid_on;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER payment_offset_date AFTER UPDATE ON crm.payment
+    FOR EACH ROW WHEN (NEW.paid_on IS DISTINCT FROM OLD.paid_on AND NEW.offset_payment_id IS NOT NULL) EXECUTE FUNCTION crm.tg_payment_offset_date();
+
+-- Вкладка — последней в приложении Revenue, если в нём остались оплаты.
 UPDATE crm.app SET tabs = tabs || '[{"type": "page", "name": "accounting_export"}]'
  WHERE label = 'Revenue' AND jsonb_array_length(tabs) < 40 AND tabs @> '[{"type": "object", "name": "payment"}]';

@@ -313,6 +313,12 @@ fn price_table() -> DefaultBodyLimit {
     DefaultBodyLimit::max(16 << 20)
 }
 
+/// До конца транзакции пишет сама CRM: «кто и когда изменил» у записей остаётся прежним, и отметку получает даже запись в корзине.
+pub async fn system_update(conn: &mut sqlx::PgConnection) -> Result<(), ApiError> {
+    sqlx::query("SELECT set_config('crm.system_update', 'on', true)").execute(conn).await?;
+    Ok(())
+}
+
 /// Открывает транзакцию от имени пользователя: триггеры схемы `crm` берут из
 /// настройки `crm.user_id` автора изменений, представления — «чьи» просмотры, а
 /// формулы из `crm.time_zone` — пояс, в котором считать «сегодня», `crm.record_text` из

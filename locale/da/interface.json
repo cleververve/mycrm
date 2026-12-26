@@ -2717,5 +2717,11 @@
  "verb|Export": "Eksportér",
  "{count, plural, one {# invoice} other {# invoices}}": "{count, plural, one {# faktura} other {# fakturaer}}",
  "{count, plural, one {# payment} other {# payments}}": "{count, plural, one {# betaling} other {# betalinger}}",
- "{file} of export {number}": "{file} fra eksport {number}"
+ "{file} of export {number}": "{file} fra eksport {number}",
+ "A letter is being sent right now. How that ended is known in five minutes at most.": "Et brev er ved at blive sendt. Resultatet er kendt om højst fem minutter.",
+ "Already sent on {date}.": "Allerede sendt {date}.",
+ "Check again": "Tjek igen",
+ "The text is not shown: it names what your roles do not show you.": "Teksten vises ikke: den nævner noget, som dine roller ikke viser dig.",
+ "You do not see the address for invoices of this account. Several addresses are separated by commas.": "Du kan ikke se kundens adresse til fakturaer. Adskil flere adresser med komma.",
+ "Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.": "Dine roller viser dig ikke hele fakturaen, og det skjulte vil mangle i PDF-filen. Se PDF-filen først, eller bed en kollega om at sende den."
 }

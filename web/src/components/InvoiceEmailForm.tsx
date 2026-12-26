@@ -40,13 +40,14 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
       </>
     );
   }
-  const { to, subject, body } = { ...draft, ...own };
+  const { to, subject, body } = { to: draft.to ?? '', subject: draft.subject, body: draft.body, ...own };
   const field = error instanceof ApiError ? error.field : null;
   const change = (part: typeof own) => {
     setOwn((current) => ({ ...current, ...part }));
     onTouched(true);
   };
   const last = draft.emails[0];
+  const isSending = last?.status === 'sending';
   const sentBefore = draft.emails.find((email) => email.status === 'sent');
 
   const send = async (event: FormEvent) => {
@@ -73,16 +74,29 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
       <ErrorBanner error={error} />
       {loaded.error && <LoadError error={loaded.error} loading={loaded.loading} onRetry={loaded.reload} stale />}
       {draft.from === null && <p className="notice">{t('Email is not set up yet. An administrator sees how to do it in Billing Settings.')}</p>}
+      {draft.is_partial && (
+        <p className="notice">{t('Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.')}</p>
+      )}
       {sentBefore && (
         <p className="notice">
-          {t('Already sent on {date} to {recipients}.', { date: formatDateTime(sentBefore.created_date), recipients: sentBefore.recipients.join(', ') })}
+          {sentBefore.recipients.length > 0
+            ? t('Already sent on {date} to {recipients}.', { date: formatDateTime(sentBefore.created_date), recipients: sentBefore.recipients.join(', ') })
+            : t('Already sent on {date}.', { date: formatDateTime(sentBefore.created_date) })}
+        </p>
+      )}
+      {isSending && (
+        <p className="notice" role="status">
+          {t('A letter is being sent right now. How that ended is known in five minutes at most.')}{' '}
+          <button type="button" disabled={loaded.loading} onClick={loaded.reload}>
+            {t('Check again')}
+          </button>
         </p>
       )}
       <div className="field">
         <label htmlFor="email-to">{t('To', {}, 'email')}</label>
         <input ref={first} id="email-to" type="text" required value={to} aria-invalid={field === 'to'} aria-describedby="email-to-hint" onChange={(e) => change({ to: e.target.value })} />
         <div className="hint" id="email-to-hint">
-          {draft.to === '' ? t('The account has no address for invoices: fill in its field Invoice Email, and it will be here next time.') : t('Several addresses are separated by commas.')}
+          {draft.to === null ? t('You do not see the address for invoices of this account. Several addresses are separated by commas.') : draft.to === '' ? t('The account has no address for invoices: fill in its field Invoice Email, and it will be here next time.') : t('Several addresses are separated by commas.')}
         </div>
         {draft.contacts.length > 0 && (
           <select
@@ -114,7 +128,7 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
         </div>
       </div>
       <div className="form-actions">
-        <button type="submit" className="primary" disabled={busy || loaded.loading || draft.from === null}>
+        <button type="submit" className="primary" disabled={busy || loaded.loading || isSending || draft.from === null}>
           {busy ? t('Sending…') : draft.emails.length > 0 ? t('Send again') : t('Send', {}, 'email')}
         </button>
         <button type="button" disabled={busy} onClick={onCancel}>
@@ -152,8 +166,14 @@ function SentEmail({ email }: { email: InvoiceEmail }) {
           {[formatDateTime(email.created_date), email.sent_by, email.recipients.join(', ')].filter(Boolean).join(' · ')}
         </span>
       </summary>
-      <p>{email.subject}</p>
-      <p className="email-text">{email.body}</p>
+      {email.body === null ? (
+        <p className="hint">{t('The text is not shown: it names what your roles do not show you.')}</p>
+      ) : (
+        <>
+          <p>{email.subject}</p>
+          <p className="email-text">{email.body}</p>
+        </>
+      )}
     </details>
   );
 }

@@ -88,6 +88,12 @@ def main_worktree():
         return here.parents[3]
 
 
+def unquoted(value):
+    """Значение из файла настроек, как его читает systemd: снимается одна пара кавычек вокруг всего значения."""
+    value = value.strip()
+    return value[1:-1] if len(value) > 1 and value[0] == value[-1] and value[0] in '"\'' else value
+
+
 def digest(path):
     with open(path, 'rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest() if hasattr(hashlib, 'file_digest') else hashlib.sha256(f.read()).hexdigest()
@@ -291,7 +297,7 @@ class Release:
             return dict(self.env)
         given = dict(line.split('=', 1) for line in path.read_text().splitlines() if '=' in line and not line.startswith('#'))
         return self.chosen({**{k: v for k, v in self.env.items() if not k.startswith('CRM_') or k == 'CRM_BIND'},
-                            **{k: v.strip('"\'') for k, v in given.items() if k.startswith('CRM_')}})
+                            **{k: unquoted(v) for k, v in given.items() if k.startswith('CRM_')}})
 
     def certificate_changed(self):
         """Сервер читает сертификат при запуске: перевыпущенный начнёт действовать только после перезапуска."""

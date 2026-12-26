@@ -467,7 +467,8 @@ class ReleaseTest(unittest.TestCase):
             busy.bind(('127.0.0.1', 0))
             busy.listen()
             port = busy.getsockname()[1]
-            self.settings(f'# настройки\nDATABASE_URL=postgres://other\nCRM_MIGRATE=false\nCRM_HTTPS=0.0.0.0:{port}\nCRM_HTTPS_CERT=/nowhere\n')
+            self.settings(f'# настройки\nDATABASE_URL=postgres://other\nCRM_MIGRATE=false\nCRM_HTTPS=0.0.0.0:{port}\nCRM_HTTPS_CERT=/nowhere\n'
+                          'CRM_SMTP_FROM="Us, Inc <a@us.test>"\nCRM_SMTP_PASSWORD=\'a"b="\'\nCRM_SMTP_USER=x"\n')
             head = self.head()
             # Порт HTTPS занят — узнать об этом надо до остановки CRM.
             self.assertIn('его надо освободить', self.release('check', 'mc-1', code=0))
@@ -480,6 +481,8 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn(f'CRM_HTTPS=0.0.0.0:{port}', env)
         self.assertIn('DATABASE_URL=postgres://mycrm:pw@127.0.0.1:5432/crm', env)
         self.assertIn('CRM_MIGRATE=true', env)
+        for given in ('CRM_SMTP_FROM=Us, Inc <a@us.test>', 'CRM_SMTP_PASSWORD=a"b="', 'CRM_SMTP_USER=x"'):
+            self.assertIn(given, env)
         self.assertIn('перезапуск не нужен', self.release('deploy', code=0))
 
     # --- Ежедневная копия и восстановление ----------------------------------------

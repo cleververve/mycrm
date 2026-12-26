@@ -13,7 +13,7 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::billing::{ACCOUNT_OBJECT, INVOICE_LINE_OBJECT, INVOICE_OBJECT, PAYMENT_OBJECT};
 use crate::error::{ApiError, ApiJson};
-use crate::{AppState, begin_as};
+use crate::{AppState, begin_as, system_update};
 
 /// Что ещё не выгружено.
 const NEW_INVOICES: &str = "NOT t.is_deleted AND t.status <> 'Draft' AND t.accounting_export IS NULL";
@@ -170,8 +170,10 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, ApiJson(pe
         .bind(&user.id)
         .fetch_one(&mut *tx)
         .await?;
+    // Сначала оплаты, потом счета: в том же порядке их блокирует правка оплаты.
+    system_update(&mut tx).await?;
     let mut marked = [0i64; 2];
-    for (n, (table, day, new)) in [("invoice", "issue_date", NEW_INVOICES), ("payment", "paid_on", NEW_PAYMENTS)].into_iter().enumerate() {
+    for (n, (table, day, new)) in [("payment", "paid_on", NEW_PAYMENTS), ("invoice", "issue_date", NEW_INVOICES)].into_iter().enumerate() {
         let sql = format!("UPDATE crm.{table} t SET accounting_export = $1 WHERE {new} AND t.{day} BETWEEN $2::date AND $3::date");
         marked[n] = sqlx::query(AssertSqlSafe(sql)).bind(number).bind(&period.from).bind(&period.to).execute(&mut *tx).await?.rows_affected() as i64;
     }
@@ -181,7 +183,7 @@ pub async fn create(State(state): State<AppState>, user: CurrentUser, ApiJson(pe
         sqlx::query(AssertSqlSafe(sql)).bind(number).bind(csv).execute(&mut *tx).await?;
     }
     let sql = format!("UPDATE crm.accounting_export e SET invoices = $2, payments = $3 WHERE e.number = $1 RETURNING {EXPORT_JSON}");
-    let made: Value = sqlx::query_scalar(AssertSqlSafe(sql)).bind(number).bind(marked[0]).bind(marked[1]).fetch_one(&mut *tx).await?;
+    let made: Value = sqlx::query_scalar(AssertSqlSafe(sql)).bind(number).bind(marked[1]).bind(marked[0]).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(made)))
 }
@@ -241,7 +243,9 @@ pub async fn take_back(State(state): State<AppState>, user: CurrentUser, Path(nu
     if sqlx::query("DELETE FROM crm.accounting_export WHERE number = $1").bind(number).execute(&mut *tx).await?.rows_affected() == 0 {
         return Err(missing());
     }
-    for table in ["invoice", "payment"] {
+    // И у записей в корзине.
+    system_update(&mut tx).await?;
+    for table in ["payment", "invoice"] {
         let sql = format!("UPDATE crm.{table} SET accounting_export = NULL WHERE accounting_export = $1");
         sqlx::query(AssertSqlSafe(sql)).bind(number).execute(&mut *tx).await?;
     }

@@ -2717,5 +2717,11 @@
  "verb|Export": "Eksportuj",
  "{count, plural, one {# invoice} other {# invoices}}": "{count, plural, one {# faktura} few {# faktury} many {# faktur} other {# faktury}}",
  "{count, plural, one {# payment} other {# payments}}": "{count, plural, one {# płatność} few {# płatności} many {# płatności} other {# płatności}}",
- "{file} of export {number}": "{file} z eksportu {number}"
+ "{file} of export {number}": "{file} z eksportu {number}",
+ "A letter is being sent right now. How that ended is known in five minutes at most.": "Wiadomość jest właśnie wysyłana. Wynik będzie znany najpóźniej za pięć minut.",
+ "Already sent on {date}.": "Już wysłano {date}.",
+ "Check again": "Sprawdź ponownie",
+ "The text is not shown: it names what your roles do not show you.": "Treść nie jest pokazana: zawiera to, czego twoje role ci nie pokazują.",
+ "You do not see the address for invoices of this account. Several addresses are separated by commas.": "Nie widzisz adresu tego klienta do faktur. Kilka adresów oddziel przecinkami.",
+ "Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.": "Twoje role nie pokazują ci całej faktury, a tego, co ukryte, zabraknie w pliku PDF. Najpierw obejrzyj PDF albo poproś o wysłanie kogoś z zespołu."
 }

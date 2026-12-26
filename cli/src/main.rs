@@ -476,7 +476,7 @@ fn accounting(command: AccountingCommand) -> Result<(), Failure> {
             let mut made = client.send("POST", PATH, Some(&json!({ "from": from, "to": to })))?;
             // Выгрузка уже записана: не вышло сохранить файлы — их скачают ещё раз.
             let files = accounting::save(&client, &made["number"], &dir).inspect_err(|_| {
-                eprintln!("{}", json!({ "warning": format!("export {} is made, but its files are not saved: run `mycrm accounting files {}`", made["number"], made["number"]) }));
+                eprintln!("{}", json!({ "warning": format!("export {} is made, but its files are not saved: run `mycrm accounting files {} --dir <folder>`", made["number"], made["number"]) }));
             })?;
             made["files"] = json!(files);
             made

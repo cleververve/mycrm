@@ -601,8 +601,9 @@ export interface InvoiceEmail {
   sent_by: string | null;
   created_date: string;
   recipients: string[];
-  subject: string;
-  body: string;
+  /** `null` — письмо чужое, и в нём есть то, что пользователю закрыто; тогда же и `recipients` может быть пуст. */
+  subject: string | null;
+  body: string | null;
   /** Слова почтового сервера. */
   error: string | null;
 }
@@ -610,7 +611,10 @@ export interface InvoiceEmail {
 export interface InvoiceEmailDraft {
   /** От кого уйдёт письмо; `null` — почта не настроена. */
   from: string | null;
-  to: string;
+  /** Пусто — у клиента нет адреса для счетов; `null` — пользователю он не виден. */
+  to: string | null;
+  /** Часть счёта пользователю закрыта, и в документе её не будет. */
+  is_partial: boolean;
   subject: string;
   body: string;
   file: string;

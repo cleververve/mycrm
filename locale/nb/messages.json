@@ -1128,5 +1128,6 @@
  "there is no such export": "den eksporten finnes ikke",
  "there is nothing new to export for these dates": "det er ingenting nytt å eksportere for disse datoene",
  "this invoice has been emailed since you opened this form: see the letters below before you send it again": "fakturaen er sendt etter at du åpnet skjemaet: se brevene nedenfor før du sender den på nytt",
- "to export for accounting, you need the right to change all invoices and all payments": "for å eksportere til regnskapet må du ha rett til å endre alle fakturaer og alle betalinger"
+ "to export for accounting, you need the right to change all invoices and all payments": "for å eksportere til regnskapet må du ha rett til å endre alle fakturaer og alle betalinger",
+ "this invoice is being emailed right now: wait until it is known how that ended": "fakturaen er i ferd med å bli sendt: vent til resultatet er kjent"
 }

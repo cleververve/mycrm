@@ -2717,5 +2717,11 @@
  "verb|Export": "Вивантажити",
  "{count, plural, one {# invoice} other {# invoices}}": "{count, plural, one {# рахунок} few {# рахунки} many {# рахунків} other {# рахунку}}",
  "{count, plural, one {# payment} other {# payments}}": "{count, plural, one {# платіж} few {# платежі} many {# платежів} other {# платежу}}",
- "{file} of export {number}": "{file} з вивантаження {number}"
+ "{file} of export {number}": "{file} з вивантаження {number}",
+ "A letter is being sent right now. How that ended is known in five minutes at most.": "Лист саме надсилається. Чим це скінчилося, стане відомо щонайбільше за п’ять хвилин.",
+ "Already sent on {date}.": "Уже надіслано {date}.",
+ "Check again": "Перевірити ще раз",
+ "The text is not shown: it names what your roles do not show you.": "Текст не показано: у ньому є те, чого ваші ролі вам не показують.",
+ "You do not see the address for invoices of this account. Several addresses are separated by commas.": "Ви не бачите адреси цього клієнта для рахунків. Кілька адрес розділяйте комами.",
+ "Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.": "Ваші ролі показують вам не весь рахунок, і прихованого не буде в PDF. Спершу перегляньте PDF або попросіть колегу надіслати рахунок."
 }

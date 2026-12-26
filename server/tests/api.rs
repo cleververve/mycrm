@@ -23780,6 +23780,9 @@ async fn invoices_are_paid_and_credited(db: PgPool) {
     let list = u.ok("root", "GET", "records/payment?limit=200", None).await;
     let applied = list["records"].as_array().unwrap().iter().find(|p| p["invoice_id"] == *second).unwrap()["id"].as_str().unwrap().to_string();
     u.refused("root", "PATCH", &format!("records/payment/{applied}"), Some(json!({ "amount": 1 })), "validation_failed").await;
+    // Дата у обеих оплат зачёта общая.
+    u.ok("root", "PATCH", &format!("records/payment/{applied}"), Some(json!({ "paid_on": "2020-02-03" }))).await;
+    assert_eq!(sql_text(&db, "SELECT count(*)::text FROM crm.payment WHERE paid_on = '2020-02-03' AND NOT is_deleted").await, "2");
     u.ok("root", "DELETE", &format!("records/payment/{applied}"), None).await;
     assert_eq!((state(second.clone()).await, state(note.clone()).await), ("INV-000002 Issued 100.0/100.0".into(), "CN-000001 Issued -40.0/-100.0".into()));
     u.refused("root", "POST", &format!("records/payment/{applied}/undelete"), None, "validation_failed").await;
@@ -24165,6 +24168,13 @@ async fn an_invoice_is_emailed(db: PgPool) {
     assert_eq!([&failed["status"], &failed["error"]], ["failed", "550 5.1.1 no such user"]);
     assert_eq!(u.ok("root", "GET", &format!("records/invoice/{id}"), None).await["emailed_date"], Value::Null);
 
+    // Письмо ещё отправляется: второго не будет, даже если первое видно.
+    let sending: i64 = sqlx::query_scalar("INSERT INTO crm.invoice_email (invoice_id, recipients, subject, body) VALUES ($1, '{x@x.test}', 'S', 'B') RETURNING id").bind(&id).fetch_one(&db).await.unwrap();
+    u.refused("root", "POST", &path, Some(letter("a@acme.test", "Hi", json!(sending))), "already_emailed").await;
+    sqlx::query("UPDATE crm.invoice_email SET created_date = now() - interval '6 minutes' WHERE id = $1").bind(sending).execute(&db).await.unwrap();
+    assert_eq!(u.ok("root", "GET", &path, None).await["emails"][0]["status"], "unknown");
+    sqlx::query("DELETE FROM crm.invoice_email WHERE id = $1").bind(sending).execute(&db).await.unwrap();
+
     // Двое нажали кнопку сразу: уходит одно письмо.
     let one = || u.call("root", "POST", &path, Some(letter("pay@acme.test; boss@acme.test", "Рахунок", failed["id"].clone())));
     let (a, b) = tokio::join!(one(), one());
@@ -24187,6 +24197,17 @@ async fn an_invoice_is_emailed(db: PgPool) {
     let (status, answer) = u.call("root", "POST", &path, Some(letter("pay@acme.test", "break", last["id"].clone()))).await;
     assert_eq!((status, error_code(&answer)), (StatusCode::GATEWAY_TIMEOUT, "mail_uncertain"), "{answer}");
     assert_eq!(u.ok("root", "GET", &path, None).await["emails"][0]["status"], "unknown");
+
+    // Чужое письмо не рассказывает того, что читателю закрыто.
+    let clerk = u.give_role("dana", "Clerk", json!({ "account": { "read": true, "view_all": true }, "contact": full(), "invoice": { "read": true, "edit": true, "delete": true, "view_all": true, "modify_all": true }, "invoice_line": full() })).await;
+    let seen = u.ok("dana", "GET", &path, None).await;
+    assert_eq!((&seen["is_partial"], &seen["emails"][0]["subject"], &seen["emails"][0]["recipients"][0]), (&json!(false), &json!("break"), &json!("pay@acme.test")), "{seen}");
+    sqlx::query("DELETE FROM crm.field_permission WHERE role_id = $1 AND column_name IN ('total', 'invoice_email')").bind(&clerk).execute(&db).await.unwrap();
+    let seen = u.ok("dana", "GET", &path, None).await;
+    assert_eq!((&seen["is_partial"], &seen["to"]), (&json!(true), &Value::Null), "{seen}");
+    for email in seen["emails"].as_array().unwrap() {
+        assert_eq!([&email["subject"], &email["body"], &email["recipients"], &email["error"]], [&Value::Null, &Value::Null, &json!([]), &Value::Null]);
+    }
 }
 
 /// CSV без BOM построчно, без колонок Id.
@@ -24260,6 +24281,15 @@ async fn invoices_and_payments_are_exported_once(db: PgPool) {
     assert_eq!(u.ok("root", "GET", &preview, None).await, json!({ "invoices": 1, "payments": 0, "earlier": { "invoices": 0, "payments": 1, "since": "2020-01-05" } }));
     assert_eq!(export_file(&u, "root", &number, "payments.csv").await, payments);
     assert_eq!(u.ok("root", "GET", "accounting-exports", None).await["exports"].as_array().unwrap().len(), 1);
+
+    // Выгруженную оплату удалили, выключив правило, — выгрузку всё равно можно вернуть. Последние правки записей — прежние.
+    sqlx::query("UPDATE crm.validation_rule SET is_active = false WHERE object_rel = 'crm.payment'::regclass").execute(&db).await.unwrap();
+    u.ok("root", "DELETE", &format!("records/payment/{paid}"), None).await;
+    let modified = "SELECT string_agg(name || last_modified_date, ',' ORDER BY id) FROM crm.invoice";
+    let before = sql_text(&db, modified).await;
+    u.ok("root", "DELETE", &format!("accounting-exports/{number}"), None).await;
+    assert_eq!(sql_text(&db, "SELECT count(*)::text FROM crm.payment WHERE accounting_export IS NOT NULL").await, "0");
+    assert_eq!(sql_text(&db, modified).await, before);
 
     // Бухгалтер без прав администратора: нужны оба права и все поля файлов.
     assert_eq!(u.ok("dana", "GET", "me", None).await["exports_accounting"], false);

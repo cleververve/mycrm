@@ -12,7 +12,7 @@ const email = (extra: Partial<InvoiceEmail> = {}): InvoiceEmail => ({
   id: 7, status: 'sent', sent_by: 'Ann', created_date: '2026-12-01T10:00:00Z', recipients: ['pay@acme.test'], subject: 'Invoice INV-1', body: 'Hello', error: null, ...extra,
 });
 const draft = (extra: Partial<InvoiceEmailDraft> = {}): InvoiceEmailDraft => ({
-  from: 'Us <billing@us.test>', to: 'pay@acme.test', subject: 'Invoice INV-1', body: 'Hello', file: 'INV-1.pdf', contacts: [{ name: 'Bob', email: 'bob@acme.test' }], emails: [], ...extra,
+  from: 'Us <billing@us.test>', to: 'pay@acme.test', subject: 'Invoice INV-1', body: 'Hello', is_partial: false, file: 'INV-1.pdf', contacts: [{ name: 'Bob', email: 'bob@acme.test' }], emails: [], ...extra,
 });
 const onSent = vi.fn();
 const onTouched = vi.fn();
@@ -66,6 +66,26 @@ test('without a mail server the letter is shown but not sent; an account without
   expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send' }).disabled).toBe(true);
   expect(screen.getByText(/Email is not set up yet/)).toBeTruthy();
   expect(screen.getByText(/The account has no address for invoices/)).toBeTruthy();
+});
+
+test('while a letter is being sent there is no second one', async () => {
+  mocks.invoiceEmail.mockResolvedValue(draft({ emails: [email({ status: 'sending' })] }));
+  open();
+  await screen.findByText(/A letter is being sent right now/);
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send again' }).disabled).toBe(true);
+  mocks.invoiceEmail.mockResolvedValue(draft({ emails: [email()] }));
+  fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send again' }).disabled).toBe(false));
+});
+
+test('what is hidden from the sender is said', async () => {
+  mocks.invoiceEmail.mockResolvedValue(draft({ to: null, is_partial: true, emails: [email({ subject: null, body: null, recipients: [] })] }));
+  open();
+  expect((await to()).value).toBe('');
+  expect(screen.getByText(/will be missing in the PDF/)).toBeTruthy();
+  expect(screen.getByText(/You do not see the address/)).toBeTruthy();
+  expect(screen.getByText(/^Already sent on [^@]*\.$/)).toBeTruthy();
+  expect(screen.getByText(/The text is not shown/)).toBeTruthy();
 });
 
 test('an answer that did not arrive sends the reader to the list', async () => {

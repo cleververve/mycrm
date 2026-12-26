@@ -2717,5 +2717,11 @@
  "verb|Export": "Aktar",
  "{count, plural, one {# invoice} other {# invoices}}": "{count, plural, one {# fatura} other {# fatura}}",
  "{count, plural, one {# payment} other {# payments}}": "{count, plural, one {# ödeme} other {# ödeme}}",
- "{file} of export {number}": "{number} numaralı aktarım: {file}"
+ "{file} of export {number}": "{number} numaralı aktarım: {file}",
+ "A letter is being sent right now. How that ended is known in five minutes at most.": "Şu anda bir e-posta gönderiliyor. Sonuç en geç beş dakika içinde belli olur.",
+ "Already sent on {date}.": "Daha önce gönderildi: {date}.",
+ "Check again": "Yeniden denetle",
+ "The text is not shown: it names what your roles do not show you.": "Metin gösterilmiyor: rollerinizin size göstermediği bilgiler içeriyor.",
+ "You do not see the address for invoices of this account. Several addresses are separated by commas.": "Bu müşterinin faturalar için adresini göremiyorsunuz. Birden fazla adresi virgülle ayırın.",
+ "Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.": "Rolleriniz size faturanın tamamını göstermiyor ve gizli olanlar PDF’te yer almayacak. Önce PDF’e bakın veya bir iş arkadaşınızdan göndermesini isteyin."
 }

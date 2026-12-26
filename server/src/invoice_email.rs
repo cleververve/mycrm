@@ -17,7 +17,7 @@ use crate::language::{self, Cache};
 use crate::mail::{Failure, Letter, addresses, foreign};
 use crate::meta::load_object;
 use crate::quote_templates::{self, Document, Template};
-use crate::{AppState, begin_as};
+use crate::{AppState, begin_as, system_update};
 
 const CONTACT_OBJECT: &str = "contact";
 const MAX_RECIPIENTS: usize = 20;
@@ -25,14 +25,20 @@ const MAX_RECIPIENTS: usize = 20;
 /// Письма счёта, новые впереди. Отправка, которая началась и за пять минут не кончилась, осталась без сервера: чем она
 /// кончилась, неизвестно.
 const EMAILS: &str = "SELECT coalesce(jsonb_agg(jsonb_build_object(
-        'id', e.id, 'sent_by', u.name, 'created_date', e.created_date, 'recipients', e.recipients, 'subject', e.subject, 'body', e.body,
+        'id', e.id, 'sent_by_id', e.sent_by_id, 'sent_by', u.name, 'created_date', e.created_date, 'recipients', e.recipients, 'subject', e.subject, 'body', e.body,
         'status', CASE WHEN e.status = 'sending' AND e.created_date < now() - interval '5 minutes' THEN 'unknown' ELSE e.status END,
         'error', e.error) ORDER BY e.id DESC), '[]')
    FROM crm.invoice_email e LEFT JOIN crm.app_user u ON u.id = e.sent_by_id WHERE e.invoice_id = $1";
 
+/// Поля, которые CRM подставляет в письмо.
+const TOLD: [&str; 6] = ["account_id", "currency", "total", "balance", "due_date", "reference"];
+/// Без них счёт клиенту неполон.
+const NEEDED: [(&str, &[&str]); 2] =
+    [("invoice", &["account_id", "currency", "total", "issue_date", "due_date"]), ("invoice_line", &["description", "quantity", "unit_price", "amount"])];
+
 /// Письмо можно слать только о выставленном счёте.
 async fn require_issued(conn: &mut PgConnection, id: &str) -> Result<(), ApiError> {
-    let status: String = sqlx::query_scalar("SELECT status FROM crm.invoice WHERE id = $1 FOR UPDATE").bind(id).fetch_one(conn).await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM crm.invoice WHERE id = $1").bind(id).fetch_one(conn).await?;
     if status == "Draft" {
         return Err(ApiError::bad_request("validation_failed", "issue the invoice first: a draft is not sent to the customer"));
     }
@@ -40,7 +46,8 @@ async fn require_issued(conn: &mut PgConnection, id: &str) -> Result<(), ApiErro
 }
 
 /// `GET /api/invoices/{id}/email` → `{"from", "to", "subject", "body", "file", "contacts", "emails"}`: письмо, готовое к
-/// отправке, и прежние. `from` пуст — почта не настроена, `to` — у клиента нет адреса для счетов.
+/// отправке, и прежние. `from` пуст — почта не настроена; `to` пуст — у клиента нет адреса для счетов, `null` — отправителю он не
+/// виден; `is_partial` — отправителю закрыта часть счёта, и в документе её не будет.
 pub async fn draft(
     State(state): State<AppState>,
     Extension(texts): Extension<Cache>,
@@ -55,14 +62,33 @@ pub async fn draft(
     let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &id, &mut template).await?;
     let (subject, body) = letter(&data, &template);
     let account = &data["invoice"]["account"];
+    let sees_account = account["id"].is_string();
+    let sees_address = sees_account && !access.field_hidden("account", "invoice_email");
+    let is_partial = !sees_account
+        || NEEDED.iter().any(|(object, fields)| !access.can(object, Action::Read) || fields.iter().any(|field| access.field_hidden(object, field)));
     let contacts = contacts(&mut tx, &access, account["id"].as_str()).await?;
     let mut emails: Value = sqlx::query_scalar(EMAILS).bind(&id).fetch_one(&mut *tx).await?;
+    // Чужое письмо — без того, что его читателю закрыто в самом счёте и у клиента.
+    let sees_text = account["name"].is_string() && !TOLD.iter().any(|field| access.field_hidden("invoice", field));
+    let sees_recipients = sees_address && access.can(CONTACT_OBJECT, Action::Read) && !access.field_hidden(CONTACT_OBJECT, "email");
     for email in emails.as_array_mut().into_iter().flatten() {
+        if email["sent_by_id"] != user.id.as_str() {
+            if !sees_text {
+                email["subject"] = Value::Null;
+                email["body"] = Value::Null;
+            }
+            if !sees_recipients {
+                email["recipients"] = json!([]);
+                // Отказ почтового сервера обычно называет адрес.
+                email["error"] = Value::Null;
+            }
+        }
         language::put(email, "error", |text| language::but(text, foreign(text).as_deref()));
     }
     Ok(Json(json!({
         "from": state.mail.from(),
-        "to": account["invoice_email"].as_str().unwrap_or_default(),
+        "to": sees_address.then(|| account["invoice_email"].as_str().unwrap_or_default()),
+        "is_partial": is_partial,
         "subject": subject,
         "body": body,
         "file": quote_templates::file_name(Document::Invoice, &data),
@@ -126,8 +152,17 @@ pub async fn send(
 
     // Счёт заблокирован: из двух нажатий кнопки второе увидит письмо первого.
     let mut tx = begin_as(&state.db, &user.id).await?;
+    sqlx::query("SELECT 1 FROM crm.invoice WHERE id = $1 FOR UPDATE").bind(&id).execute(&mut *tx).await?;
     require_issued(&mut tx, &id).await?;
-    let last: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM crm.invoice_email WHERE invoice_id = $1").bind(&id).fetch_one(&mut *tx).await?;
+    let (last, is_sending): (Option<i64>, bool) = sqlx::query_as(
+        "SELECT max(id), coalesce(bool_or(status = 'sending' AND created_date >= now() - interval '5 minutes'), false) FROM crm.invoice_email WHERE invoice_id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if is_sending {
+        return Err(ApiError::conflict("already_emailed", "this invoice is being emailed right now: wait until it is known how that ended"));
+    }
     if last > body.after {
         return Err(ApiError::conflict("already_emailed", "this invoice has been emailed since you opened this form: see the letters below before you send it again"));
     }
@@ -175,6 +210,7 @@ async fn deliver(state: AppState, user: String, id: String, email: i64, letter: 
         }
     }
     let mut tx = begin_as(&state.db, &user).await?;
+    system_update(&mut tx).await?;
     sqlx::query("UPDATE crm.invoice SET emailed_date = now() WHERE id = $1").bind(&id).execute(&mut *tx).await?;
     let emails: Value = sqlx::query_scalar(EMAILS).bind(&id).fetch_one(&mut *tx).await?;
     tx.commit().await?;

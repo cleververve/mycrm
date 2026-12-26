@@ -932,6 +932,7 @@
 "this group is in the recycle bin",
 "this invoice has been emailed since you opened this form: see the letters below before you send it again",
 "this invoice has no lines",
+"this invoice is being emailed right now: wait until it is known how that ended",
 "this invoice is issued and cannot change: credit it instead",
 "this invoice is not issued yet: change or delete it",
 "this is a credit note: enter the refund below 0, and no more than what is left",

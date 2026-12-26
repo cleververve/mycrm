@@ -14,10 +14,15 @@ const FILES: [&str; 3] = ["invoices.csv", "invoice-lines.csv", "payments.csv"];
 /// Кладёт файлы выгрузки `number` в папку `dir` и возвращает их пути. Файл с таким именем уже есть — отказ до первой записи.
 pub fn save(client: &Client, number: &Value, dir: &Path) -> Result<Vec<PathBuf>, Failure> {
     let paths = targets(number, dir)?;
-    for (file, path) in FILES.iter().zip(&paths) {
-        let text = client.file(&format!("{PATH}/{number}/{file}"))?;
-        let named = |e: std::io::Error| Failure::local(format!("{}: {e}", path.display()));
-        OpenOptions::new().write(true).create_new(true).open(path).and_then(|mut out| out.write_all(text.as_bytes())).map_err(named)?;
+    // Сначала получить все три: обрыв связи не оставит в папке половины.
+    let texts = FILES.iter().map(|file| client.file(&format!("{PATH}/{number}/{file}"))).collect::<Result<Vec<_>, _>>()?;
+    for (n, (path, text)) in paths.iter().zip(&texts).enumerate() {
+        let written = OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| (n, e)).and_then(|mut out| out.write_all(text.as_bytes()).map_err(|e| (n + 1, e)));
+        if let Err((ours, e)) = written {
+            // Начатое убрать: с ним повтор отказал бы.
+            paths[..ours].iter().for_each(|path| _ = fs::remove_file(path));
+            return Err(Failure::local(format!("{}: {e}", path.display())));
+        }
     }
     Ok(paths)
 }
