@@ -30,6 +30,7 @@ const MAX_TEMPLATES: i64 = 50;
 
 const TEMPLATE_JSON: &str = "jsonb_build_object(
     'id', t.id, 'label', t.label, 'document', t.document, 'is_default', t.is_default, 'seller', t.seller, 'terms', t.terms, 'body', t.body,
+    'email_subject', t.email_subject, 'email_body', t.email_body,
     'has_logo', t.logo IS NOT NULL, 'last_modified_date', t.last_modified_date,
     'last_modified_by', (SELECT u.name FROM crm.app_user u WHERE u.id = t.last_modified_by_id))";
 
@@ -75,6 +76,11 @@ pub struct TemplateBody {
     /// Нет — стандартный вид.
     #[serde(default)]
     body: Option<String>,
+    /// Письмо со счётом (`docs/invoice-email.md`); пусто — стандартное.
+    #[serde(default)]
+    email_subject: String,
+    #[serde(default)]
+    email_body: String,
 }
 
 /// `GET /api/quote-templates` — шаблоны, первым — тот, которым печатают обычно. Их имена видит каждый, кто печатает квоты,
@@ -119,10 +125,14 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
             return Err(ApiError::bad_request("too_many_templates", format!("there can be at most {MAX_TEMPLATES} document templates")));
         }
     }
-    for (field, value, most) in [("label", Some(&body.label), 80), ("seller", Some(&body.seller), 2000), ("terms", Some(&body.terms), 20_000), ("body", body.body.as_ref(), 100_000)] {
+    for (field, value, most) in [("label", Some(&body.label), 80), ("seller", Some(&body.seller), 2000), ("terms", Some(&body.terms), 20_000), ("body", body.body.as_ref(), 100_000),
+        ("email_subject", Some(&body.email_subject), 200), ("email_body", Some(&body.email_body), 10_000)] {
         if value.is_some_and(|value| value.chars().count() > most) {
             return Err(ApiError::bad_request("invalid_body", format!("at most {most} characters")).with_field(field));
         }
+    }
+    if body.email_subject.contains(['\r', '\n']) {
+        return Err(ApiError::bad_request("invalid_body", "the subject is one line").with_field("email_subject"));
     }
     let label = body.label.trim();
     if label.is_empty() {
@@ -148,12 +158,13 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
     }
     let sql = match id {
         None => {
-            "INSERT INTO crm.quote_template (label, is_default, seller, terms, body, last_modified_by_id, document)
-             VALUES ($1, $2, $3, $4, $5, $6, $8) RETURNING id::text, $7::text"
+            "INSERT INTO crm.quote_template (label, is_default, seller, terms, body, last_modified_by_id, document, email_subject, email_body)
+             VALUES ($1, $2, $3, $4, $5, $6, $8, $9, $10) RETURNING id::text, $7::text"
         }
         Some(_) => {
             "UPDATE crm.quote_template
-                SET label = $1, is_default = $2, seller = $3, terms = $4, body = $5, last_modified_by_id = $6, last_modified_date = now()
+                SET label = $1, is_default = $2, seller = $3, terms = $4, body = $5, last_modified_by_id = $6, last_modified_date = now(),
+                    email_subject = $9, email_body = $10
               WHERE id::text = $7 AND document = $8 RETURNING id::text, $7::text"
         }
     };
@@ -166,6 +177,8 @@ async fn save(conn: &mut PgConnection, user: &CurrentUser, id: Option<&str>, bod
         .bind(&user.id)
         .bind(id)
         .bind(body.document.name())
+        .bind(body.email_subject.trim())
+        .bind(body.email_body.trim())
         .fetch_one(&mut *conn)
         .await?;
     read(conn, &id).await
@@ -261,11 +274,20 @@ pub struct Template {
     terms: String,
     body: Option<String>,
     logo: Option<Vec<u8>>,
+    pub email_subject: String,
+    pub email_body: String,
+}
+
+impl Template {
+    /// Первая строка реквизитов: как себя называет компания.
+    pub fn company(&self) -> &str {
+        self.seller.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default()
+    }
 }
 
 /// Шаблон `id`, без него — обычный.
 pub async fn template(conn: &mut PgConnection, document: Document, id: Option<&str>) -> Result<Template, ApiError> {
-    let found = sqlx::query_as("SELECT id::text, seller, terms, body, logo FROM crm.quote_template WHERE document = $2 AND CASE WHEN $1 IS NULL THEN is_default ELSE id::text = $1 END")
+    let found = sqlx::query_as("SELECT id::text, seller, terms, body, logo, email_subject, email_body FROM crm.quote_template WHERE document = $2 AND CASE WHEN $1 IS NULL THEN is_default ELSE id::text = $1 END")
         .bind(id)
         .bind(document.name())
         .fetch_optional(conn)
@@ -321,6 +343,8 @@ pub async fn translated(
     if let Some(id) = &template.id {
         template.terms = language.template(id, "terms", &template.terms);
         template.seller = language.template(id, "seller", &template.seller);
+        template.email_subject = language.template(id, "email_subject", &template.email_subject);
+        template.email_body = language.template(id, "email_body", &template.email_body);
     }
     language.describe(conn, &mut data).await?;
     Ok(data)
@@ -364,25 +388,34 @@ pub async fn preview(
         None => None,
     };
     let PreviewBody { seller, terms, body, .. } = body;
-    let mut template = Template { id: None, seller, terms, body: body.filter(|text| !text.trim().is_empty()), logo };
+    let mut template = Template { id: None, seller, terms, body: body.filter(|text| !text.trim().is_empty()), logo, ..Template::default() };
     let data = translated(&mut tx, &texts, &user, kind, &record, &mut template).await?;
     tx.commit().await?;
     printed(&state, kind, &template, data).await
 }
 
-pub async fn printed(state: &AppState, document: Document, template: &Template, mut data: Value) -> Result<Response, ApiError> {
+pub async fn printed(state: &AppState, document: Document, template: &Template, data: Value) -> Result<Response, ApiError> {
+    let (name, pdf) = file(state, document, template, data).await?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/pdf".to_string()),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+    ];
+    Ok((headers, pdf).into_response())
+}
+
+/// Документ и имя его файла.
+pub async fn file(state: &AppState, document: Document, template: &Template, mut data: Value) -> Result<(String, Vec<u8>), ApiError> {
     data["template"] = json!({ "seller": template.seller, "terms": template.terms, "logo": template.logo.is_some() });
     let text = template.body.as_deref().unwrap_or(document.standard());
     let pdf = print::print(&state.printer, text, &data, template.logo.as_deref()).await?;
-    // Имя записи — по образцу администратора: в имя файла годится не всё.
+    Ok((file_name(document, &data), pdf))
+}
+
+/// Имя записи — по образцу администратора: в имя файла годится не всё.
+pub fn file_name(document: Document, data: &Value) -> String {
     let name = data[document.name()]["name"].as_str().unwrap_or_default();
     let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
-    let name = if name.trim_matches(['.', '_']).is_empty() { document.name() } else { &name };
-    let headers = [
-        (header::CONTENT_TYPE, "application/pdf".to_string()),
-        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.pdf\"")),
-    ];
-    Ok((headers, pdf).into_response())
+    format!("{}.pdf", if name.trim_matches(['.', '_']).is_empty() { document.name() } else { &name })
 }
 
 /// Данные документа. Закрытых полей и записей в них нет, как и в ответах API; числа — текстом.

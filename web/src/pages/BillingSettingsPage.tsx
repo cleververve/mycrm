@@ -11,8 +11,77 @@ export function BillingSettingsPage() {
   const loaded = useAsync((signal) => api.billingSettings(signal), []);
   if (loaded.error) return <ErrorBanner error={loaded.error} />;
   if (!loaded.data) return <p className="empty">{t('Loading…')}</p>;
-  return <SettingsForm loaded={loaded.data} />;
+  return (
+    <>
+      <SettingsForm loaded={loaded.data} />
+      <MailStatus />
+    </>
+  );
 }
+
+/** Почта, которой уходят счета: настраивают её на сервере, здесь только видно, работает ли она (`docs/invoice-email.md`). */
+function MailStatus() {
+  const loaded = useAsync((signal) => api.mailSettings(signal), []);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const [status, setStatus] = useState('');
+  const mail = loaded.data;
+
+  const check = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setStatus(t('Checking…'));
+    try {
+      await api.checkMail();
+      setStatus(t('The mail server let CRM in.'));
+    } catch (e) {
+      setStatus('');
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="card mail-status" aria-labelledby="mail-title">
+      <h2 id="mail-title">{t('Email for invoices')}</h2>
+      <ErrorBanner error={loaded.error ?? error} />
+      {mail?.configured && (
+        <p>
+          {mail.user
+            ? t('Invoices are sent from {from} through {server}, signed in as {user}.', { from: mail.from ?? '', server: mail.server ?? '', user: mail.user })
+            : t('Invoices are sent from {from} through {server}.', { from: mail.from ?? '', server: mail.server ?? '' })}
+        </p>
+      )}
+      {mail && !mail.configured && (
+        <>
+          <p>{mail.problem ? t('Email is off, its settings have a mistake: {problem}.', { problem: mail.problem }) : t('Email is not set up yet, so invoices cannot be sent from CRM.')}</p>
+          <p className="hint">
+            {t('Whoever looks after the server adds these lines to its settings file and restarts CRM. The password stays in that file.')}
+          </p>
+          <pre className="mail-example">{EXAMPLE}</pre>
+        </>
+      )}
+      {mail?.configured && (
+        <div className="form-actions">
+          {/* Не `disabled`: у выключенной кнопки пропал бы фокус. */}
+          <button type="button" aria-disabled={busy} onClick={check}>
+            {t('Check the connection')}
+          </button>
+          <span className="hint" role="status">
+            {status}
+          </span>
+        </div>
+      )}
+    </section>
+  );
+}
+
+const EXAMPLE = `CRM_SMTP_HOST=smtp.example.com
+CRM_SMTP_PORT=465
+CRM_SMTP_USER=billing@example.com
+CRM_SMTP_PASSWORD=…
+CRM_SMTP_FROM="Example <billing@example.com>"`;
 
 function SettingsForm({ loaded }: { loaded: BillingSettings }) {
   const [saved, setSaved] = useState(loaded);

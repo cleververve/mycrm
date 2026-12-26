@@ -47,7 +47,7 @@ struct Crm {
 
 impl Crm {
     async fn new(db: &PgPool) -> Self {
-        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None });
+        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default() });
         let (mut cookies, mut ids) = (HashMap::new(), HashMap::new());
         for name in ["root", "dana"] {
             let mut tx = db.begin().await.unwrap();

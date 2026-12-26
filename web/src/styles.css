@@ -2460,6 +2460,52 @@ fieldset.events > label {
   overflow-x: auto;
 }
 
+.invoice-email {
+  max-width: 760px;
+}
+
+.invoice-email .field {
+  margin-bottom: 14px;
+}
+
+.invoice-email .field > select {
+  align-self: flex-start;
+  width: auto;
+  max-width: 100%;
+  margin-top: 6px;
+}
+
+.sent-emails {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sent-emails summary {
+  padding: 4px 0;
+  cursor: pointer;
+}
+
+.sent-emails summary > .hint {
+  margin-inline-start: 10px;
+}
+
+.email-problem {
+  color: var(--danger);
+}
+
+.email-text {
+  white-space: pre-wrap;
+}
+
+.mail-status .mail-example {
+  overflow-x: auto;
+}
+
+.export-files > button {
+  margin-inline-end: 12px;
+}
+
 .inline-form {
   display: flex;
   flex-wrap: wrap;

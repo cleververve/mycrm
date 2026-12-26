@@ -424,5 +424,9 @@
  "subscription.status|Active": "Действует",
  "contact.name|Name": "Полное имя",
  "lead.name|Name": "Полное имя",
- "app_user.name|Name": "Полное имя"
+ "app_user.name|Name": "Полное имя",
+ "Invoice Email": "E-mail для счетов",
+ "Emailed On": "Отправлено по почте",
+ "Accounting Export": "Выгрузка для бухгалтерии",
+ "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Этот платёж уже выгружен для бухгалтерии. Спросите администратора, как его исправить, чтобы данные в CRM и бухгалтерии совпадали."
 }

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use mycrm_server::mail::Mail;
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::web::{Client, Https, with_client};
 use mycrm_server::{AppState, MIGRATOR, app, auth, backups, flow_worker, print};
@@ -190,7 +191,7 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let flows = tokio::spawn(flow_worker::keep_going(db.clone(), flowman_roots, flow_worker::LEASE, stop()));
-    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder() });
+    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()) });
     let app = match client {
         Some(client) => with_client(app, client),
         None => app,

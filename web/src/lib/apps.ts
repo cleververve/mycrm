@@ -26,6 +26,7 @@ interface AppPage {
 
 const everyone = () => true;
 const admin = (me: CurrentUser | null) => me?.is_admin === true;
+const accounting = (me: CurrentUser | null) => me?.exports_accounting === true;
 const pricing = (me: CurrentUser | null) => me?.manages_pricing === true;
 
 /** Страницы, которые бывают вкладками: те же имена знает сервер (`server/src/apps.rs`). Порядок — как в полном списке. */
@@ -36,6 +37,7 @@ export const APP_PAGES: AppPage[] = [
   { name: 'reports', label: t('Reports'), path: '/reports', open: everyone },
   { name: 'price_rules', label: t('Price Rules'), path: '/price-rules', open: pricing },
   { name: 'price_procedures', label: t('Price Procedures'), path: '/price-procedures', open: pricing },
+  { name: 'accounting_export', label: t('Accounting Export'), path: '/accounting-export', open: accounting },
   { name: 'config_rules', label: t('Configuration Rules'), path: '/config-rules', open: admin },
   { name: 'quote_templates', label: t('Document Templates'), path: '/quote-templates', open: admin },
   { name: 'billing_settings', label: t('Billing Settings'), path: '/billing-settings', open: admin },

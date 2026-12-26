@@ -60,5 +60,13 @@
  "Usage of {name}": "Kullanım: {name}",
  "Subscription {name}": "Abonelik: {name}",
  "Order line {name}": "Sipariş kalemi: {name}",
- "{day} {month} {year}": "{day} {month} {year}"
+ "{day} {month} {year}": "{day} {month} {year}",
+ "Invoice {number}": "Fatura {number}",
+ "Credit note {number}": "Alacak dekontu {number}",
+ "Hello,": "Merhaba,",
+ "Please find attached invoice {number} for {total}, due on {due_date}.": "{number} numaralı, {total} tutarındaki fatura ektedir. Vade tarihi: {due_date}.",
+ "Please find attached invoice {number} for {total}.": "{number} numaralı, {total} tutarındaki fatura ektedir.",
+ "Please find attached credit note {number} for {total}.": "{number} numaralı, {total} tutarındaki alacak dekontu ektedir.",
+ "Please find {number} attached.": "{number} numaralı belge ektedir.",
+ "Kind regards,": "Saygılarımızla"
 }

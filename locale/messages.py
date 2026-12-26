@@ -31,8 +31,10 @@ NOT_SAID = re.compile(r"^(Use |Restore the master|Records in the recycle|sum wor
 SQL = re.compile(r"\b(SELECT|INSERT|UPDATE|ALTER|CREATE|DELETE|DROP|WHERE|FROM|FUNCTION|TRIGGER|NULL|SET|AND)\b|crm\.\w")
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"', re.S)
 QUERY = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|WHERE|JOIN|FROM|VALUES|EXISTS|NULL|NULLS|BETWEEN|IS|IN|NOT|AND|OR|ANY|CASE|WHEN|THEN|ELSE|END|LEFT|DESC|OVER|AS|ON|jsonb_\w+|coalesce|nullif|position)\b|::|crm\.\w|\$\{?\w|=>|\w\(\w*\{|^\(|\{\} = |\bt\.\w")
-NOISE = re.compile(r"[<>!]=|<>|\w\} = \{|\{\w*\} = |\w\.\w+\(|^SAVEPOINT|SAVEPOINT |HttpOnly|default-src|checked by|\br\.id|^unknown key|^SET LOCAL|^first_try_at|^attachment;|^r\.value|^(zero|one|two|few|many|other) \{|^any secret$|^handled before$|^the body$|^\{+\"id\"|random generator|password hashing|^insert or update$|report task|\.visibility = |^trim_scale\(|^base62: |INHERITS|^forecast: |^a list view path|^(Best Case|Closed - Converted)$|\{[^{}]*\} < ")
+NOISE = re.compile(r"[<>!]=|<>|\w\} = \{|\{\w*\} = |\w\.\w+\(|^SAVEPOINT|SAVEPOINT |HttpOnly|default-src|checked by|\br\.id|^unknown key|^SET LOCAL|^first_try_at|^attachment;|^r\.value|^(zero|one|two|few|many|other) \{|^any secret$|^handled before$|^the body$|^\{+\"id\"|random generator|password hashing|^insert or update$|report task|\.visibility = |^trim_scale\(|^base62: |^text/csv|^did not answer in time$|^(Credit note|Kind regards,)$|INHERITS|^forecast: |^a list view path|^(Best Case|Closed - Converted)$|\{[^{}]*\} < ")
 LOGGED = re.compile(r"(?:expect|woken|panic!|println!|eprintln!|(?:tracing::)?(?:error|warn|info|debug)!)\([^;\"]*$")
+# Заголовок колонки файла для бухгалтерии: он один на всех языках.
+COLUMN = re.compile(r', \((?:[A-Z_]+|"\w+"), "\w+"\), "')
 WORDS = re.compile(r"[A-Za-z]{2,}.* .*[a-z]{2}|[a-z]{2}.* ", re.S)
 
 
@@ -85,7 +87,7 @@ def from_rust() -> dict[str, str]:
         for match in LITERAL.finditer(source):
             text = re.sub(r"\\\n\s*", "", match.group(1)).replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
             before = source[max(0, match.start() - 80) : match.start()]
-            if WORDS.search(re.sub(r"\{[^{}]*\}", "", text)) and not noise(path.stem, text) and not LOGGED.search(before) and not re.search("[а-яё]", text):
+            if WORDS.search(re.sub(r"\{[^{}]*\}", "", text)) and not noise(path.stem, text) and not LOGGED.search(before) and not COLUMN.match(source, match.end()) and not re.search("[а-яё]", text):
                 found.setdefault(named(text).strip(), path.stem)
     return found
 

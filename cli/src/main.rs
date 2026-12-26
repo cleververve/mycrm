@@ -1,6 +1,7 @@
 //! CLI mycrm (`docs/cli.md`): тонкая обёртка над HTTP API для скриптов и агента.
 //! Ответы — JSON в stdout, ошибки — JSON в stderr и код выхода 1.
 
+mod accounting;
 mod bulk;
 mod client;
 mod groups;
@@ -11,6 +12,7 @@ mod roles;
 
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -65,6 +67,38 @@ enum Command {
     /// Translations of CRM into a language: list, load. Languages and custom labels: use `mycrm api`
     #[command(subcommand)]
     Translation(TranslationCommand),
+    /// Invoices and payments for accounting as CSV files: export, list, files, take-back
+    #[command(subcommand)]
+    Accounting(AccountingCommand),
+}
+
+#[derive(Subcommand)]
+enum AccountingCommand {
+    /// Export what has not been exported yet and save its three files
+    Export {
+        /// First day, like 2027-01-01
+        #[arg(long)]
+        from: String,
+        /// Last day, like 2027-01-31
+        #[arg(long)]
+        to: String,
+        /// Folder for the files
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Only show how much would be exported, and what was missed before these dates
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// The last 100 exports, newest first
+    List,
+    /// Save the files of an earlier export again
+    Files {
+        number: u32,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Undo an export whose files were not loaded into accounting: its records can be exported again
+    TakeBack { number: u32 },
 }
 
 #[derive(Subcommand)]
@@ -330,6 +364,7 @@ fn run(command: Command) -> Result<ExitCode, Failure> {
         Command::PriceRule(command) => price_rule(command)?,
         Command::Rate(command) => return rate(command),
         Command::Translation(command) => return translation(command),
+        Command::Accounting(command) => accounting(command)?,
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -429,6 +464,31 @@ fn translation(command: TranslationCommand) -> Result<ExitCode, Failure> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn accounting(command: AccountingCommand) -> Result<(), Failure> {
+    use accounting::PATH;
+    let client = Client::saved()?;
+    let answer = match command {
+        AccountingCommand::Export { from, to, dry_run: true, .. } => client.get(&format!("{PATH}/preview"), &[("from", from), ("to", to)])?,
+        AccountingCommand::Export { from, to, dir, .. } => {
+            accounting::require_dir(&dir)?;
+            let mut made = client.send("POST", PATH, Some(&json!({ "from": from, "to": to })))?;
+            // Выгрузка уже записана: не вышло сохранить файлы — их скачают ещё раз.
+            let files = accounting::save(&client, &made["number"], &dir).inspect_err(|_| {
+                eprintln!("{}", json!({ "warning": format!("export {} is made, but its files are not saved: run `mycrm accounting files {}`", made["number"], made["number"]) }));
+            })?;
+            made["files"] = json!(files);
+            made
+        }
+        AccountingCommand::List => client.get(PATH, &[])?["exports"].take(),
+        AccountingCommand::Files { number, dir } => json!({ "files": accounting::save(&client, &json!(number), &dir)? }),
+        AccountingCommand::TakeBack { number } => {
+            client.send("DELETE", &format!("{PATH}/{number}"), None)?;
+            json!({ "taken_back": number })
+        }
+    };
+    print(&pretty(&answer))
 }
 
 fn rate(command: RateCommand) -> Result<ExitCode, Failure> {
@@ -552,6 +612,10 @@ mod tests {
         assert!(parse("mycrm translation list --language uk --state missing --csv"));
         assert!(parse("mycrm translation load --language uk --file -"));
         assert!(!parse("mycrm translation list --language uk --state new"));
+        assert!(parse("mycrm accounting export --from 2027-01-01 --to 2027-01-31 --dry-run"));
+        assert!(!parse("mycrm accounting export --from 2027-01-01"));
+        assert!(parse("mycrm accounting files 3 --dir /tmp"));
+        assert!(parse("mycrm accounting take-back 3"));
     }
 
     #[test]

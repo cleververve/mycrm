@@ -60,5 +60,13 @@
  "Usage of {name}": "Споживання: {name}",
  "Subscription {name}": "Підписка {name}",
  "Order line {name}": "Рядок замовлення {name}",
- "{day} {month} {year}": "{day} {month} {year}"
+ "{day} {month} {year}": "{day} {month} {year}",
+ "Invoice {number}": "Рахунок {number}",
+ "Credit note {number}": "Кредит-нота {number}",
+ "Hello,": "Добрий день!",
+ "Please find attached invoice {number} for {total}, due on {due_date}.": "Надсилаємо вам рахунок {number} на суму {total}. Термін оплати: {due_date}.",
+ "Please find attached invoice {number} for {total}.": "Надсилаємо вам рахунок {number} на суму {total}.",
+ "Please find attached credit note {number} for {total}.": "Надсилаємо вам кредит-ноту {number} на суму {total}.",
+ "Please find {number} attached.": "Надсилаємо вам документ {number}.",
+ "Kind regards,": "З повагою,"
 }

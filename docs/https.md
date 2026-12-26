@@ -22,7 +22,7 @@ CRM_HTTPS_KEY=/home/<пользователь>/.config/mycrm/https/server.key
 CRM_BACKUPS=/home/<пользователь>/.local/state/mycrm/backups
 ```
 
-`CRM_BACKUPS` — папка ежедневных копий: перестали сниматься — сервер скажет администратору ([backup.md](backup.md)).
+`CRM_BACKUPS` — папка ежедневных копий: перестали сниматься — сервер скажет администратору ([backup.md](backup.md)). Почта для счетов — `CRM_SMTP_…` ([invoice-email.md](invoice-email.md)).
 
 По HTTPS cookie сессии — всегда `Secure`; `CRM_COOKIE_SECURE=false` относится к порту 8080, который снаружи не виден.
 

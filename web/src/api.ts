@@ -593,6 +593,60 @@ export interface BillingSettings {
   time_zone: string | null;
 }
 
+/** Письмо со счётом (docs/invoice-email.md). */
+export interface InvoiceEmail {
+  id: number;
+  /** `unknown` — связь оборвалась, и ушло ли письмо, неизвестно. */
+  status: 'sending' | 'sent' | 'failed' | 'unknown';
+  sent_by: string | null;
+  created_date: string;
+  recipients: string[];
+  subject: string;
+  body: string;
+  /** Слова почтового сервера. */
+  error: string | null;
+}
+
+export interface InvoiceEmailDraft {
+  /** От кого уйдёт письмо; `null` — почта не настроена. */
+  from: string | null;
+  to: string;
+  subject: string;
+  body: string;
+  file: string;
+  contacts: { name: string; email: string }[];
+  /** Новые впереди. */
+  emails: InvoiceEmail[];
+}
+
+export interface MailSettings {
+  configured: boolean;
+  problem?: string;
+  server?: string;
+  user?: string | null;
+  from?: string;
+}
+
+/** Выгрузка для бухгалтерии (docs/accounting-export.md). */
+export interface AccountingExport {
+  number: number;
+  from: string;
+  to: string;
+  invoices: number;
+  payments: number;
+  created_date: string;
+  created_by: string | null;
+}
+
+export interface AccountingPreview {
+  invoices: number;
+  payments: number;
+  /** Не выгружено до начала периода. */
+  earlier: { invoices: number; payments: number; since: string | null };
+}
+
+export type AccountingFile = 'invoices.csv' | 'invoice-lines.csv' | 'payments.csv';
+
 export interface OrderPlans {
   templates: { id: string; label: string; active: boolean }[];
   plans: Record<'add' | 'change' | 'remove', string | null>;
@@ -1740,6 +1794,8 @@ export interface CurrentUser {
   system_user_id?: string;
   /** Ведёт правила цены: администратор или роль с этим правом. Сервер до MC-31 ключа не отдаёт. */
   manages_pricing?: boolean;
+  /** Выгружает счета и оплаты для бухгалтерии. Сервер до MC-70 ключа не отдаёт. */
+  exports_accounting?: boolean;
   /** В какой валюте видит итоги; `null` — в валюте компании. */
   currency?: string | null;
   company_currency?: string;
@@ -2008,6 +2064,9 @@ export interface QuoteTemplateInput {
   terms: string;
   /** Текст Typst; `null` — стандартный вид. */
   body: string | null;
+  /** Письмо со счётом; пусто — стандартное. */
+  email_subject: string;
+  email_body: string;
 }
 
 export interface QuoteTemplate extends QuoteTemplateInput {
@@ -3002,6 +3061,29 @@ export const api = {
 
   /** Зачесть кредит-ноту в счёт; без суммы — сколько можно. */
   applyCredit: (id: string, body: { credit_note_id: string; amount: number | null }) => request<void>('POST', `/invoices/${enc(id)}/apply-credit`, body),
+
+  invoiceEmail: (id: string, signal?: AbortSignal) => request<InvoiceEmailDraft>('GET', `/invoices/${enc(id)}/email`, undefined, signal),
+
+  /** `after` — последнее письмо, которое видел отправитель: появилось новее — `already_emailed`. */
+  sendInvoice: (id: string, body: { to: string; subject: string; body: string; after: number | null }) =>
+    request<InvoiceEmail>('POST', `/invoices/${enc(id)}/email`, body),
+
+  mailSettings: (signal?: AbortSignal) => request<MailSettings>('GET', '/mail', undefined, signal),
+
+  /** Соединиться с почтовым сервером и войти, ничего не отправляя. */
+  checkMail: () => request<void>('POST', '/mail/check'),
+
+  accountingExports: (signal?: AbortSignal) => request<{ exports: AccountingExport[] }>('GET', '/accounting-exports', undefined, signal).then((r) => r.exports),
+
+  accountingPreview: (from: string, to: string, signal?: AbortSignal) =>
+    request<AccountingPreview>('GET', `/accounting-exports/preview?${new URLSearchParams({ from, to })}`, undefined, signal),
+
+  exportAccounting: (from: string, to: string) => request<AccountingExport>('POST', '/accounting-exports', { from, to }),
+
+  accountingFile: (number: number, file: AccountingFile) => requestFile('GET', `/accounting-exports/${number}/${file}`),
+
+  /** Выгрузку не загрузили: её записи снова ждут. */
+  takeBackAccountingExport: (number: number) => request<void>('DELETE', `/accounting-exports/${number}`),
 
   accountBilling: (id: string, signal?: AbortSignal) => request<AccountBilling>('GET', `/accounts/${enc(id)}/billing`, undefined, signal),
 

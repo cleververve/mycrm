@@ -60,5 +60,13 @@
  "Usage of {name}": "Forbruk av {name}",
  "Subscription {name}": "Abonnement {name}",
  "Order line {name}": "Ordrelinje {name}",
- "{day} {month} {year}": "{day}. {month} {year}"
+ "{day} {month} {year}": "{day}. {month} {year}",
+ "Invoice {number}": "Faktura {number}",
+ "Credit note {number}": "Kreditnota {number}",
+ "Hello,": "Hei,",
+ "Please find attached invoice {number} for {total}, due on {due_date}.": "Vedlagt er faktura {number} på {total} med forfall {due_date}.",
+ "Please find attached invoice {number} for {total}.": "Vedlagt er faktura {number} på {total}.",
+ "Please find attached credit note {number} for {total}.": "Vedlagt er kreditnota {number} på {total}.",
+ "Please find {number} attached.": "Vedlagt er {number}.",
+ "Kind regards,": "Med vennlig hilsen"
 }

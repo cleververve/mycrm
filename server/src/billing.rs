@@ -25,8 +25,8 @@ use crate::{AppState, begin_as};
 
 pub const INVOICE_OBJECT: &str = "invoice";
 pub const INVOICE_LINE_OBJECT: &str = "invoice_line";
-const PAYMENT_OBJECT: &str = "payment";
-const ACCOUNT_OBJECT: &str = "account";
+pub const PAYMENT_OBJECT: &str = "payment";
+pub const ACCOUNT_OBJECT: &str = "account";
 const SUBSCRIPTION_OBJECT: &str = "subscription";
 const ORDER_OBJECT: &str = "sales_order";
 
@@ -155,7 +155,7 @@ pub async fn issue(
 }
 
 /// Права на счёт: `action` — его самого; `payments` — ещё и завести оплату.
-async fn require_invoice(conn: &mut PgConnection, access: &Access, id: &str, action: Action, payments: bool) -> Result<(), ApiError> {
+pub async fn require_invoice(conn: &mut PgConnection, access: &Access, id: &str, action: Action, payments: bool) -> Result<(), ApiError> {
     let invoice = load_object(conn, INVOICE_OBJECT).await?;
     if payments {
         access.require(PAYMENT_OBJECT, Action::Create)?;

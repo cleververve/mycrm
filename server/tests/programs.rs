@@ -27,7 +27,7 @@ struct Crm {
 type Headers<'a> = &'a [(&'a str, &'a str)];
 
 fn state(db: &PgPool) -> AppState {
-    AppState { db: db.clone(), secure_cookies: true, trigger_time: TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None }
+    AppState { db: db.clone(), secure_cookies: true, trigger_time: TIME_LIMIT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default() }
 }
 
 /// Только читает: тело ответа — текстом, чтобы искать в нём и то, чего там быть не должно.

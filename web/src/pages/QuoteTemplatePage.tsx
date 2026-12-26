@@ -11,9 +11,10 @@ import { QUOTE_OBJECT } from '../lib/quoteLines';
 
 const NEW = 'new';
 const MAX_LOGO = 1024 * 1024;
-const EMPTY: QuoteTemplateInput = { document: 'quote', label: '', is_default: false, seller: '', terms: '', body: null };
+const EMPTY: QuoteTemplateInput = { document: 'quote', label: '', is_default: false, seller: '', terms: '', body: null, email_subject: '', email_body: '' };
 
-const inputOf = ({ document, label, is_default, seller, terms, body }: QuoteTemplate): QuoteTemplateInput => ({ document, label, is_default, seller, terms, body });
+const inputOf = ({ document, label, is_default, seller, terms, body, email_subject, email_body }: QuoteTemplate): QuoteTemplateInput =>
+  ({ document, label, is_default, seller, terms, body, email_subject, email_body });
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
 /** Шаблон документа квоты или счёта (`docs/quote-pdf.md`). */
@@ -224,6 +225,25 @@ function TemplateForm({ loaded, standard }: FormProps) {
             )}
           </div>
         </section>
+        {draft.document === 'invoice' && (
+          <section className="card fields">
+            <h2>{t('Email')}</h2>
+            <p className="hint">
+              {t('The letter an invoice is sent with; whoever sends it can still change it. Empty: the standard text in the language of the customer. A credit note always has the standard text.')}
+            </p>
+            <div className="field">
+              <label htmlFor="template-email-subject">{t('Subject', {}, 'email')}</label>
+              <input id="template-email-subject" type="text" maxLength={200} value={draft.email_subject} aria-invalid={field === 'email_subject'} onChange={(e) => patch({ email_subject: e.target.value })} />
+            </div>
+            <div className="field">
+              <label htmlFor="template-email-body">{t('Text', {}, 'email')}</label>
+              <textarea id="template-email-body" rows={8} maxLength={10000} value={draft.email_body} onChange={(e) => patch({ email_body: e.target.value })} />
+              <div className="hint">
+                {t('CRM fills in {places}.', { places: '{number}, {total}, {balance}, {due_date}, {account}, {reference}, {company}' })}
+              </div>
+            </div>
+          </section>
+        )}
         <section className="card">
           <h2>{t('Layout')}</h2>
           <div className="field layout-choice">

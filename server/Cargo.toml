@@ -10,6 +10,7 @@ flowman-client = { git = "https://github.com/cleververve/flowman.git", rev = "20
 getrandom = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+lettre = { version = "0.11", default-features = false, features = ["aws-lc-rs", "builder", "rustls-native-certs", "smtp-transport", "tokio1-rustls"] }
 oxc = { version = "0.158", default-features = false, features = ["transformer", "codegen", "semantic"] }
 rpassword = "7"
 rquickjs = { version = "0.15", default-features = false, features = ["std"] }

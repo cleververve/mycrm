@@ -236,7 +236,7 @@ pub const SETUP_ITEMS: &str = "
       FROM crm.validation_rule r JOIN crm.object_type o ON o.rel = r.object_rel
     UNION ALL
     SELECT 'template', t.id::text, p.part, p.source, 'Document template › ' || t.label || ' › ' || p.part, 9, t.label, 0
-      FROM crm.quote_template t CROSS JOIN LATERAL (VALUES ('seller', t.seller), ('terms', t.terms)) AS p (part, source) WHERE btrim(p.source) <> ''
+      FROM crm.quote_template t CROSS JOIN LATERAL (VALUES ('seller', t.seller), ('terms', t.terms), ('email_subject', t.email_subject), ('email_body', t.email_body)) AS p (part, source) WHERE btrim(p.source) <> ''
     UNION ALL
     SELECT 'label', name, 'value', value, coalesce(description, name), 10, name, 0 FROM crm.custom_label";
 

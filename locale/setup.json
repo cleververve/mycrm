@@ -409,5 +409,9 @@
 "This quote needs approval: submit it before you send it.",
 "The total is not the one you asked for: open the lines and change the discount.",
 "A sent quote cannot return to draft: make a copy instead.",
-"Some lines are not complete: open the lines and fill in what is marked."
+"Some lines are not complete: open the lines and fill in what is marked.",
+"Invoice Email",
+"Emailed On",
+"Accounting Export",
+"This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same."
 ]

@@ -444,5 +444,9 @@
  "user_group.is_deleted|Deleted": "Usunięta",
  "sales_order.is_deleted|Deleted": "Usunięte",
  "event.is_deleted|Deleted": "Usunięte",
- "task.is_deleted|Deleted": "Usunięte"
+ "task.is_deleted|Deleted": "Usunięte",
+ "Invoice Email": "E-mail do faktur",
+ "Emailed On": "Wysłano e-mailem",
+ "Accounting Export": "Eksport do księgowości",
+ "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Ta płatność została już wyeksportowana do księgowości. Zapytaj administratora, jak ją poprawić, aby dane w CRM i księgowości były zgodne."
 }

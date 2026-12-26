@@ -27,7 +27,7 @@ const PATIENT: Duration = Duration::from_secs(120);
 
 /// Приложение без сессии: так его видит тот, кто ещё не вошёл.
 fn anonymous_app(db: &PgPool) -> Router {
-    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None })
+    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default() })
 }
 
 /// Выполняет команду с параметром-id пользователя от имени системного пользователя.
@@ -213,7 +213,7 @@ async fn sign_in_and_out(db: PgPool) {
     assert_eq!(
         body,
         json!({ "id": id, "name": "Dana", "username": "Dana", "is_admin": false, "system_user_id": system,
-            "manages_pricing": false, "currency": null, "company_currency": "USD" })
+            "manages_pricing": false, "exports_accounting": false, "currency": null, "company_currency": "USD" })
     );
     let set_cookie = headers[SET_COOKIE].to_str().unwrap();
     for attribute in ["Path=/", "HttpOnly", "SameSite=Strict", "Secure", "Max-Age=2592000"] {
@@ -276,7 +276,7 @@ async fn sign_in_and_out(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn plain_http_cookie_is_opt_in(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
-    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None });
+    let app = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default() });
     let body = json!({ "username": "dana", "password": "correct horse" });
     let (_, headers, _) = call_with(&app, "POST", "/api/auth/login", Some(body), &[]).await;
     let set_cookie = headers[SET_COOKIE].to_str().unwrap();
@@ -4103,7 +4103,7 @@ async fn search_and_names(db: PgPool) {
     assert_eq!(
         me,
         json!({ "id": user, "name": "System", "username": "system", "is_admin": true, "system_user_id": user,
-            "manages_pricing": true, "currency": null, "company_currency": "USD" })
+            "manages_pricing": true, "exports_accounting": true, "currency": null, "company_currency": "USD" })
     );
 
     let (status, body) = call(&app, "POST", "/api/names", Some(json!({ "ids": [] }))).await;
@@ -4139,7 +4139,7 @@ impl Users {
 
     /// Те же пользователи у сервера, который даёт триггерам пачки всего 3 секунды.
     fn hurried(mut self, db: &PgPool) -> Self {
-        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3), printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None });
+        self.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: Duration::from_secs(3), printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default() });
         self
     }
 
@@ -6773,7 +6773,7 @@ async fn fields_used_by_validation_rules_are_kept(db: PgPool) {
     // Объект уходит вместе со своими правилами.
     let (status, _) = u.call("root", "DELETE", "objects/gizmo", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.validation_rule WHERE object_rel NOT IN ('crm.quote'::regclass, 'crm.quote_line'::regclass, 'crm.quote_group'::regclass, 'crm.sales_order'::regclass)")
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.validation_rule WHERE object_rel NOT IN ('crm.quote'::regclass, 'crm.quote_line'::regclass, 'crm.quote_group'::regclass, 'crm.sales_order'::regclass, 'crm.payment'::regclass)")
         .fetch_one(&db)
         .await
         .unwrap();
@@ -24044,6 +24044,233 @@ async fn invoices_have_rights_settings_and_a_document(db: PgPool) {
     u.refused("dana", "GET", &format!("accounts/{account}/billing"), None, "forbidden").await;
 }
 
+/// Почтовый сервер понарошку. Адреса с `nobody` не принимает, а на тему со словом `break` обрывает связь, прочитав письмо.
+/// Ответ — порт и принятые письма.
+async fn fake_mail_server() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let taken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let letters = taken.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let letters = letters.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                write.write_all(b"220 mail.test\r\n").await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let answer = match line.split([' ', ':']).next().unwrap() {
+                        "EHLO" => "250-mail.test\r\n250-8BITMIME\r\n250 AUTH PLAIN\r\n",
+                        "AUTH" if line.ends_with("AHVzZXIAcGFzcw==") => "235 welcome\r\n",
+                        "AUTH" => "535 5.7.8 bad password\r\n",
+                        "RCPT" if line.contains("nobody") => "550 5.1.1 no such user\r\n",
+                        "DATA" => {
+                            write.write_all(b"354 go on\r\n").await.unwrap();
+                            let mut letter = String::new();
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                if line == "." { break; }
+                                letter.push_str(&line);
+                                letter.push('\n');
+                            }
+                            let is_broken = letter.contains("Subject: break");
+                            letters.lock().unwrap().push(letter);
+                            if is_broken { return; }
+                            "250 taken\r\n"
+                        }
+                        "QUIT" => "221 bye\r\n",
+                        _ => "250 ok\r\n",
+                    };
+                    if write.write_all(answer.as_bytes()).await.is_err() { return; }
+                }
+            });
+        }
+    });
+    (port, taken)
+}
+
+/// Приложение с почтой на порту `port`.
+fn with_mail(db: &PgPool, port: u16, password: &str) -> Router {
+    let settings = [("HOST", "127.0.0.1"), ("USER", "user"), ("PASSWORD", password), ("FROM", "Our Company <billing@us.test>")];
+    let mail = mycrm_server::mail::Mail::from_env(|name| match name {
+        "CRM_SMTP_PORT" => Some(port.to_string()),
+        _ => settings.iter().find(|(key, _)| name == format!("CRM_SMTP_{key}")).map(|(_, value)| value.to_string()),
+    });
+    app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail })
+}
+
+/// Выставленный счёт уходит клиенту письмом на его языке; отказ, обрыв и повторное нажатие видны отправителю.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_invoice_is_emailed(db: PgPool) {
+    let mut u = Users::new(&db, &["root", "dana"]).await;
+    let (s, account) = subscriber(&u).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([{ "pricebook_entry_id": s.setup, "quantity": 2 }])).await;
+    bill(&db).await;
+    let id = draft_of(&u).await;
+    let path = format!("invoices/{id}/email");
+    u.refused("root", "GET", &path, None, "validation_failed").await;
+    let issued = issue(&u, &id).await;
+    u.refused("dana", "GET", &path, None, "forbidden").await;
+    u.create("root", "contact", json!({ "last_name": "Ann", "email": "ann@acme.test", "account_id": account })).await;
+    u.create("root", "contact", json!({ "last_name": "Bob", "account_id": account })).await;
+
+    // Почты нет.
+    let draft = u.ok("root", "GET", &path, None).await;
+    assert_eq!((&draft["from"], &draft["to"], &draft["emails"]), (&Value::Null, &json!(""), &json!([])));
+    assert_eq!(draft["contacts"], json!([{ "name": "Ann", "email": "ann@acme.test" }]));
+    let letter = |to: &str, subject: &str, after: Value| json!({ "to": to, "subject": subject, "body": "Text", "after": after });
+    u.refused("root", "POST", &path, Some(letter("a@acme.test", "Hi", Value::Null)), "mail_not_configured").await;
+    assert_eq!(u.ok("root", "GET", "mail", None).await, json!({ "configured": false }));
+
+    let (port, taken) = fake_mail_server().await;
+    u.app = with_mail(&db, port, "wrong");
+    let (_, refused) = u.call("root", "POST", "mail/check", None).await;
+    assert_eq!(refused["error"]["message"], "the mail server cannot be used: 535 5.7.8 bad password", "{refused}");
+    u.app = with_mail(&db, port, "pass");
+    u.ok("root", "POST", "mail/check", None).await;
+    u.refused("dana", "GET", "mail", None, "forbidden").await;
+    let settings = u.ok("root", "GET", "mail", None).await;
+    assert_eq!([&settings["user"], &settings["from"]], ["user", "Our Company <billing@us.test>"]);
+    assert!(!settings.to_string().contains("pass"));
+
+    // Письмо на языке клиента: сначала стандартное, потом своё.
+    u.ok("root", "PATCH", &format!("records/account/{account}"), Some(json!({ "invoice_email": "pay@acme.test, boss@acme.test", "language": "uk" }))).await;
+    let draft = u.ok("root", "GET", &path, None).await;
+    assert_eq!((&draft["to"], &draft["file"]), (&json!("pay@acme.test, boss@acme.test"), &json!("INV-000001.pdf")));
+    let (subject, body) = (draft["subject"].as_str().unwrap(), draft["body"].as_str().unwrap());
+    assert!(subject.contains("INV-000001") && !subject.starts_with("Invoice"), "{subject}");
+    assert!(body.contains("100,00") && !body.contains("attached") && !body.contains('{'), "{body}");
+    let templates = u.ok("root", "GET", "quote-templates", None).await;
+    let mut own = templates["templates"].as_array().unwrap().iter().find(|t| t["document"] == "invoice").unwrap().clone();
+    let template = own["id"].as_str().unwrap().to_string();
+    for key in ["id", "has_logo", "last_modified_date", "last_modified_by"] { own.as_object_mut().unwrap().remove(key); }
+    own["seller"] = json!("\nOur Company\nOslo");
+    own["email_subject"] = json!("{number} from {company}");
+    own["email_body"] = json!("Dear {account}, {total} until {due_date}.");
+    u.ok("root", "PUT", &format!("quote-templates/{template}"), Some(own.clone())).await;
+    own["email_subject"] = json!("two\nlines");
+    assert_eq!(u.refused("root", "PUT", &format!("quote-templates/{template}"), Some(own), "invalid_body").await, "email_subject");
+    let draft = u.ok("root", "GET", &path, None).await;
+    assert_eq!(draft["subject"], "INV-000001 from Our Company");
+    assert!(draft["body"].as_str().unwrap().starts_with("Dear Acme, 100,00 "), "{draft}");
+
+    for (field, wrong) in [("to", letter("Ann", "Hi", Value::Null)), ("to", letter(" ", "Hi", Value::Null)), ("subject", letter("a@x.test", "a\nBcc: b@x.test", Value::Null))] {
+        assert_eq!(u.refused("root", "POST", &path, Some(wrong), "validation_failed").await, field);
+    }
+    let (_, refused) = u.call("root", "POST", &path, Some(letter("pay@acme.test, nobody@acme.test", "Hi", Value::Null))).await;
+    assert_eq!(refused["error"]["message"], "the invoice was not sent: 550 5.1.1 no such user", "{refused}");
+    assert!(taken.lock().unwrap().is_empty());
+    let failed = u.ok("root", "GET", &path, None).await["emails"][0].clone();
+    assert_eq!([&failed["status"], &failed["error"]], ["failed", "550 5.1.1 no such user"]);
+    assert_eq!(u.ok("root", "GET", &format!("records/invoice/{id}"), None).await["emailed_date"], Value::Null);
+
+    // Двое нажали кнопку сразу: уходит одно письмо.
+    let one = || u.call("root", "POST", &path, Some(letter("pay@acme.test; boss@acme.test", "Рахунок", failed["id"].clone())));
+    let (a, b) = tokio::join!(one(), one());
+    let code = |answer: &(StatusCode, Value)| if answer.0.is_success() { String::new() } else { error_code(&answer.1).to_string() };
+    let mut codes = [code(&a), code(&b)];
+    codes.sort();
+    assert_eq!(codes, ["", "already_emailed"], "{a:?} {b:?}");
+    let letters = taken.lock().unwrap().clone();
+    assert_eq!(letters.len(), 1);
+    for part in ["From: \"Our Company\" <billing@us.test>", "To: pay@acme.test, boss@acme.test", "Subject: =?utf-8?", "application/pdf", "filename=\"INV-000001.pdf\"", "@us.test>"] {
+        assert!(letters[0].contains(part), "{part}: {}", &letters[0][..letters[0].len().min(1500)]);
+    }
+    let card = u.ok("root", "GET", &format!("records/invoice/{id}"), None).await;
+    assert!(card["emailed_date"].is_string() && card["total"] == issued["total"], "{card}");
+    u.refused("root", "PATCH", &format!("records/invoice/{id}"), Some(json!({ "emailed_date": null })), "read_only_field").await;
+
+    // Связь оборвалась после письма: ушло ли оно, неизвестно.
+    let last = u.ok("root", "GET", &path, None).await["emails"][0].clone();
+    assert_eq!((&last["status"], &last["sent_by"], &last["recipients"]), (&json!("sent"), &json!("root"), &json!(["pay@acme.test", "boss@acme.test"])));
+    let (status, answer) = u.call("root", "POST", &path, Some(letter("pay@acme.test", "break", last["id"].clone()))).await;
+    assert_eq!((status, error_code(&answer)), (StatusCode::GATEWAY_TIMEOUT, "mail_uncertain"), "{answer}");
+    assert_eq!(u.ok("root", "GET", &path, None).await["emails"][0]["status"], "unknown");
+}
+
+/// CSV без BOM построчно, без колонок Id.
+async fn export_file(u: &Users, who: &str, number: &Value, file: &str) -> Vec<String> {
+    let request = Request::builder().uri(format!("/api/accounting-exports/{number}/{file}")).header("cookie", &u.cookies[who]).body(Body::empty()).unwrap();
+    let response = u.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8(response.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    text.strip_prefix('\u{feff}').unwrap().lines().map(str::to_string).collect()
+}
+
+/// Счета и оплаты уходят в бухгалтерию один раз; выгруженную оплату правило менять не даёт.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn invoices_and_payments_are_exported_once(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let (_, account) = subscriber(&u).await;
+    let today = sql_text(&db, "SELECT crm.local_date(now())::text").await;
+    let own = |what: &'static str, amount: f64| { let (u, account) = (&u, &account); async move {
+        let id = u.create("root", "invoice", json!({ "account_id": account, "currency": "EUR" })).await;
+        u.create("root", "invoice_line", json!({ "invoice_id": id, "description": what, "quantity": 1, "unit_price": amount })).await;
+        id
+    } };
+    let first = own("=Work, \"extra\"", 100.0).await;
+    let draft = own("Later", 5.0).await;
+    issue(&u, &first).await;
+    let old = u.create("root", "payment", json!({ "invoice_id": first, "amount": 30, "paid_on": "2020-01-05", "reference": "+1" })).await;
+    let paid = u.create("root", "payment", json!({ "invoice_id": first, "amount": 20, "paid_on": today, "method": "Cash" })).await;
+
+    let period = |from: &str, to: &str| json!({ "from": from, "to": to });
+    u.refused("dana", "GET", "accounting-exports", None, "forbidden").await;
+    u.refused("dana", "POST", "accounting-exports", Some(period(&today, &today)), "forbidden").await;
+    for (field, from, to) in [("from", "2027-02-30", today.as_str()), ("to", "2027-01-02", "2027-01-01"), ("to", "2027-01-02", "x")] {
+        assert_eq!(u.refused("root", "POST", "accounting-exports", Some(period(from, to)), "validation_failed").await, field);
+    }
+    let preview = format!("accounting-exports/preview?from={today}&to={today}");
+    assert_eq!(u.ok("root", "GET", &preview, None).await, json!({ "invoices": 1, "payments": 1, "earlier": { "invoices": 0, "payments": 1, "since": "2020-01-05" } }));
+
+    let send = || u.call("root", "POST", "accounting-exports", Some(period(&today, &today)));
+    let (a, b) = tokio::join!(send(), send());
+    let code = |answer: &(StatusCode, Value)| if answer.0.is_success() { String::new() } else { error_code(&answer.1).to_string() };
+    let mut codes = [code(&a), code(&b)];
+    codes.sort();
+    assert_eq!(codes, ["", "nothing_to_export"], "{a:?} {b:?}");
+    let made = if a.0.is_success() { a.1 } else { b.1 };
+    let number = made["number"].clone();
+    assert_eq!((&made["invoices"], &made["payments"], &made["created_by"]), (&json!(1), &json!(1), &json!("root")));
+    let invoices = export_file(&u, "root", &number, "invoices.csv").await;
+    assert_eq!(invoices.len(), 2);
+    assert!(invoices[1].starts_with(&format!("INV-000001,Invoice,{today},")) && invoices[1].contains(",Acme,") && invoices[1].contains(",EUR,100.00,,No,"), "{invoices:?}");
+    let lines = export_file(&u, "root", &number, "invoice-lines.csv").await;
+    assert!(lines[1].starts_with("INV-000001,\"'=Work, \"\"extra\"\"\",,1.00,100,100.00,EUR,,,"), "{lines:?}");
+    let payments = export_file(&u, "root", &number, "payments.csv").await;
+    assert!(payments.len() == 2 && payments[1].contains(&format!(",{today},INV-000001,Acme,,20.00,EUR,Cash,,,")), "{payments:?}");
+    u.refused("root", "GET", &format!("accounting-exports/{number}/secrets.csv"), None, "not_found").await;
+
+    // Выгруженное помечено, и правило его бережёт; невыгруженное правят как прежде.
+    assert_eq!(u.ok("root", "GET", &format!("records/payment/{paid}"), None).await["accounting_export"], number);
+    for (method, body) in [("PATCH", Some(json!({ "amount": 10 }))), ("PATCH", Some(json!({ "paid_on": "2020-01-01" }))), ("DELETE", None)] {
+        u.refused("root", method, &format!("records/payment/{paid}"), body, "validation_failed").await;
+    }
+    u.ok("root", "PATCH", &format!("records/payment/{paid}"), Some(json!({ "reference": "ours" }))).await;
+    u.ok("root", "PATCH", &format!("records/payment/{old}"), Some(json!({ "amount": 31 }))).await;
+
+    // Следующая — только новое, прежние даты тоже можно назвать.
+    issue(&u, &draft).await;
+    let next = u.ok("root", "POST", "accounting-exports", Some(period("2020-01-01", &today))).await;
+    assert_eq!((&next["invoices"], &next["payments"]), (&json!(1), &json!(1)));
+    assert!(export_file(&u, "root", &next["number"], "payments.csv").await[1].contains(",31.00,EUR,,'+1,"));
+    // Вернули — ждёт снова; файлы первой выгрузки прежние.
+    u.ok("root", "DELETE", &format!("accounting-exports/{}", next["number"]), None).await;
+    assert_eq!(u.ok("root", "GET", &preview, None).await, json!({ "invoices": 1, "payments": 0, "earlier": { "invoices": 0, "payments": 1, "since": "2020-01-05" } }));
+    assert_eq!(export_file(&u, "root", &number, "payments.csv").await, payments);
+    assert_eq!(u.ok("root", "GET", "accounting-exports", None).await["exports"].as_array().unwrap().len(), 1);
+
+    // Бухгалтер без прав администратора: нужны оба права и все поля файлов.
+    assert_eq!(u.ok("dana", "GET", "me", None).await["exports_accounting"], false);
+    let all = json!({ "read": true, "edit": true, "delete": true, "view_all": true, "modify_all": true });
+    u.give_role("dana", "Accountant", json!({ "account": full(), "invoice": all, "invoice_line": full(), "payment": all, "product": full() })).await;
+    assert_eq!(u.ok("dana", "GET", "me", None).await["exports_accounting"], true);
+    u.ok("dana", "GET", "accounting-exports", None).await;
+    sqlx::query("DELETE FROM crm.field_permission WHERE object_rel = 'crm.payment'::regclass AND column_name = 'reference'").execute(&db).await.unwrap();
+    u.refused("dana", "GET", "accounting-exports", None, "forbidden").await;
+}
+
 /// Прощённое при отмене не возвращают: клиент за него не платил. Ошибочный счёт приходит снова таким же, со своими строками.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn what_was_written_off_is_not_refunded(db: PgPool) {
@@ -24993,7 +25220,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
     // Сервер и клиент знают одни и те же страницы.
     let client = include_str!("../../web/src/lib/apps.ts");
     let pages: Vec<String> = client.split("{ name: '").skip(1).map(|p| format!("/{}", p.split('\'').next().unwrap())).collect();
-    assert_eq!(pages.len(), 15);
+    assert_eq!(pages.len(), 16);
     let names: Vec<&str> = pages.iter().map(String::as_str).collect();
     u.ok("root", "POST", "apps", Some(json!({ "label": "Pages", "audience": "everyone", "tabs": tabs(&names) }))).await;
 }
@@ -25002,7 +25229,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_session_over_https_stays_there(db: PgPool) {
     user_with_password(&db, "dana", "correct horse").await;
-    let plain = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None });
+    let plain = app(AppState { db, secure_cookies: false, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default() });
     let https = plain.clone().layer(axum::Extension(mycrm_server::web::Encrypted));
     for (app, secure) in [(plain, false), (https, true)] {
         let body = json!({ "username": "dana", "password": "correct horse" });
@@ -25022,7 +25249,7 @@ async fn an_administrator_is_told_when_the_backups_stop(db: PgPool) {
 
     let folder = std::env::temp_dir().join(format!("mycrm-backups-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
-    u.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: Some(folder.clone()) });
+    u.app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time: PATIENT, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: Some(folder.clone()), mail: Default::default() });
     let state = async || u.ok("root", "GET", "backups", None).await;
     assert_eq!(state().await, json!({ "problem": "late", "last": null }), "no folder");
     std::fs::create_dir(&folder).unwrap();

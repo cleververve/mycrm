@@ -24,7 +24,7 @@ const download = vi.hoisted(() => vi.fn());
 vi.mock('../lib/csv', () => ({ download }));
 
 const template = (extra: Partial<QuoteTemplate> = {}): QuoteTemplate => ({
-  id: 'T1', document: 'quote', label: 'Standard', is_default: true, seller: 'Us Ltd', terms: '', body: null, has_logo: false,
+  id: 'T1', document: 'quote', label: 'Standard', is_default: true, seller: 'Us Ltd', terms: '', body: null, email_subject: '', email_body: '', has_logo: false,
   last_modified_date: '2026-12-01T10:00:00Z', last_modified_by: 'Ann', ...extra,
 });
 const SHORT = template({ id: 'T2', label: 'Short', is_default: false, body: '= Short', has_logo: true });
@@ -70,7 +70,7 @@ describe('quote templates', () => {
     expect(closingWarns()).toBe(true);
     mocks.replaceQuoteTemplate.mockResolvedValue(template({ body: '= Mine' }));
     click('Save');
-    await waitFor(() => expect(mocks.replaceQuoteTemplate).toHaveBeenCalledWith('T1', { document: 'quote', label: 'Standard', is_default: true, seller: 'Us Ltd', terms: '', body: '= Mine' }));
+    await waitFor(() => expect(mocks.replaceQuoteTemplate).toHaveBeenCalledWith('T1', { document: 'quote', label: 'Standard', is_default: true, seller: 'Us Ltd', terms: '', body: '= Mine', email_subject: '', email_body: '' }));
     expect(await screen.findByText('Saved')).toBeTruthy();
     expect(closingWarns()).toBe(false);
     // Обычный шаблон не удалить и не разжаловать.

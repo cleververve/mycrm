@@ -177,7 +177,19 @@ impl Client {
         self.exchange(method, path, body).map(|(answer, _)| answer)
     }
 
+    /// Файл, который составил сервер.
+    pub fn file(&self, path: &str) -> Result<String, Failure> {
+        self.text("GET", path, None).map(|(text, _)| text)
+    }
+
     fn exchange(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(Value, Vec<String>), Failure> {
+        let (text, cookies) = self.text(method, path, body)?;
+        let answer = if text.is_empty() { Ok(Value::Null) } else { serde_json::from_str(&text) };
+        let answer = answer.map_err(|_| Failure::local(format!("{} answered with something other than JSON: is it mycrm?", self.url)))?;
+        Ok((answer, cookies))
+    }
+
+    fn text(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(String, Vec<String>), Failure> {
         if !path.starts_with("/api/") {
             return Err(Failure::local(format!("the path must start with /api/, not \"{path}\"")));
         }
@@ -202,12 +214,10 @@ impl Client {
             response.headers().get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()).map(String::from).collect();
         // Выгрузки и обзоры бывают больше предела ureq по умолчанию (10 МБ).
         let text = response.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| self.unreachable(e))?;
-        let answer = if text.is_empty() { Ok(Value::Null) } else { serde_json::from_str(&text) };
         if !status.is_success() {
-            return Err(Failure::Refused { status: status.as_u16(), body: answer.unwrap_or(Value::Null) });
+            return Err(Failure::Refused { status: status.as_u16(), body: serde_json::from_str(&text).unwrap_or(Value::Null) });
         }
-        let answer = answer.map_err(|_| Failure::local(format!("{} answered with something other than JSON: is it mycrm?", self.url)))?;
-        Ok((answer, cookies))
+        Ok((text, cookies))
     }
 
     fn unreachable(&self, e: ureq::Error) -> Failure {

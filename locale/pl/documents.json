@@ -60,5 +60,13 @@
  "Usage of {name}": "Zużycie: {name}",
  "Subscription {name}": "Subskrypcja: {name}",
  "Order line {name}": "Pozycja zamówienia: {name}",
- "{day} {month} {year}": "{day} {month} {year}"
+ "{day} {month} {year}": "{day} {month} {year}",
+ "Invoice {number}": "Faktura {number}",
+ "Credit note {number}": "Faktura korygująca {number}",
+ "Hello,": "Dzień dobry,",
+ "Please find attached invoice {number} for {total}, due on {due_date}.": "w załączniku przesyłamy fakturę {number} na kwotę {total}. Termin płatności: {due_date}.",
+ "Please find attached invoice {number} for {total}.": "w załączniku przesyłamy fakturę {number} na kwotę {total}.",
+ "Please find attached credit note {number} for {total}.": "w załączniku przesyłamy fakturę korygującą {number} na kwotę {total}.",
+ "Please find {number} attached.": "w załączniku przesyłamy dokument {number}.",
+ "Kind regards,": "Z poważaniem"
 }

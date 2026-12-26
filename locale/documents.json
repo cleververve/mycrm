@@ -60,5 +60,13 @@
 "Usage of {name}",
 "Subscription {name}",
 "Order line {name}",
-"{day} {month} {year}"
+"{day} {month} {year}",
+"Invoice {number}",
+"Credit note {number}",
+"Hello,",
+"Please find attached invoice {number} for {total}, due on {due_date}.",
+"Please find attached invoice {number} for {total}.",
+"Please find attached credit note {number} for {total}.",
+"Please find {number} attached.",
+"Kind regards,"
 ]

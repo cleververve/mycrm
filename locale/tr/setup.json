@@ -419,5 +419,9 @@
  "invoice.paid|Paid": "Ödenen",
  "task.number|Number": "Numara",
  "contact.name|Name": "Ad Soyad",
- "lead.name|Name": "Ad Soyad"
+ "lead.name|Name": "Ad Soyad",
+ "Invoice Email": "Fatura E-postası",
+ "Emailed On": "E-postayla Gönderilme",
+ "Accounting Export": "Muhasebe Aktarımı",
+ "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Bu ödeme muhasebe için zaten aktarıldı. CRM ile muhasebenin aynı kalması için nasıl düzeltileceğini bir yöneticiye sorun."
 }

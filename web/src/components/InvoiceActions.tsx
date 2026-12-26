@@ -7,11 +7,12 @@ import { INVOICE_OBJECT, PAYMENT_OBJECT, isCreditNote, isDraft, localToday, open
 import { money } from '../lib/quoteLines';
 import { isUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
+import { InvoiceEmailForm } from './InvoiceEmailForm';
 import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
 import { rich, t } from '../lib/i18n';
 
-type Step = 'issue' | 'payment' | 'credit' | 'apply';
+type Step = 'issue' | 'payment' | 'credit' | 'apply' | 'email';
 
 interface Props {
   invoice: RecordData;
@@ -25,7 +26,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
   const [step, setStep] = useState<Step | null>(null);
   /** В открытой форме что-то набрали. */
   const [touched, setTouched] = useState(false);
-  const page = useUnsaved(step === 'payment' ? t('the payment') : t('the credit note'), step !== null && touched);
+  const page = useUnsaved(step === 'payment' ? t('the payment') : step === 'email' ? t('the letter') : t('the credit note'), step !== null && touched);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   /** Ответа на прошлую отправку не было: она могла и записаться. */
@@ -195,6 +196,11 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
               {t('Apply a credit note…')}
             </button>
           )}
+          {!isDraft(invoice) && (
+            <button type="button" onClick={() => open('email')}>
+              {t('Email…')}
+            </button>
+          )}
           {!isDraft(invoice) && !isCredit && canPay && canCreate && credited.data === null && (
             <button type="button" onClick={() => open('credit')}>
               {t('Credit this invoice…')}
@@ -225,6 +231,18 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
           </button>
           {cancel}
         </div>
+      )}
+      {step === 'email' && (
+        <InvoiceEmailForm
+          invoice={invoice}
+          onTouched={setTouched}
+          onSent={() => {
+            setStep(null);
+            setStatus(t(isCredit ? 'The credit note is on its way to the customer.' : 'The invoice is on its way to the customer.'));
+            void refresh();
+          }}
+          onCancel={() => setStep(null)}
+        />
       )}
       {step === 'payment' && (
         <form

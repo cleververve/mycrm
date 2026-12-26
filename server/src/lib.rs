@@ -7,6 +7,7 @@
 //! объекты и записи — модуль [`access`]; база их не проверяет.
 
 pub mod access;
+pub mod accounting;
 pub mod action_plan_templates;
 pub mod action_plans;
 pub mod activities;
@@ -38,9 +39,11 @@ pub mod formula;
 pub mod history;
 pub mod home;
 pub mod import;
+pub mod invoice_email;
 pub mod language;
 pub mod layouts;
 pub mod leads;
+pub mod mail;
 pub mod meta;
 pub mod orders;
 pub mod picklists;
@@ -94,6 +97,8 @@ pub struct AppState {
     pub printer: std::path::PathBuf,
     /// Папка ежедневных копий базы; `None` — за ними не следят ([`backups`]).
     pub backups: Option<std::path::PathBuf>,
+    /// Почтовый сервер, через который уходят счета.
+    pub mail: mail::Mail,
 }
 
 pub fn app(state: AppState) -> Router {
@@ -221,6 +226,13 @@ pub fn app(state: AppState) -> Router {
         .route("/api/invoices/{id}/issue", post(billing::issue))
         .route("/api/invoices/{id}/credit", post(billing::credit))
         .route("/api/invoices/{id}/apply-credit", post(billing::apply_credit))
+        .route("/api/invoices/{id}/email", get(invoice_email::draft).post(invoice_email::send))
+        .route("/api/mail", get(mail::settings))
+        .route("/api/mail/check", post(mail::check))
+        .route("/api/accounting-exports", get(accounting::list).post(accounting::create))
+        .route("/api/accounting-exports/preview", get(accounting::preview))
+        .route("/api/accounting-exports/{number}", delete(accounting::take_back))
+        .route("/api/accounting-exports/{number}/{file}", get(accounting::file))
         .route("/api/billing-settings", get(billing::settings).put(billing::save_settings))
         .route("/api/products/{id}/order-plans", get(orders::plans).put(orders::set_plans))
         .route("/api/subscriptions/quote", post(subscriptions::quote))

@@ -60,5 +60,13 @@
  "Usage of {name}": "Потребление: {name}",
  "Subscription {name}": "Подписка: {name}",
  "Order line {name}": "Строка заказа: {name}",
- "{day} {month} {year}": "{day} {month} {year}"
+ "{day} {month} {year}": "{day} {month} {year}",
+ "Invoice {number}": "Счёт {number}",
+ "Credit note {number}": "Кредит-нота {number}",
+ "Hello,": "Здравствуйте!",
+ "Please find attached invoice {number} for {total}, due on {due_date}.": "Направляем вам счёт {number} на сумму {total}. Срок оплаты: {due_date}.",
+ "Please find attached invoice {number} for {total}.": "Направляем вам счёт {number} на сумму {total}.",
+ "Please find attached credit note {number} for {total}.": "Направляем вам кредит-ноту {number} на сумму {total}.",
+ "Please find {number} attached.": "Направляем вам документ {number}.",
+ "Kind regards,": "С уважением,"
 }

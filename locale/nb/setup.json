@@ -416,5 +416,9 @@
  "quote_group.sort_order|Order": "Rekkefølge",
  "quote_line.sort_order|Order": "Rekkefølge",
  "task.number|Number": "Nummer",
- "subscription.status|Cancelled": "Oppsagt"
+ "subscription.status|Cancelled": "Oppsagt",
+ "Invoice Email": "E-post for fakturaer",
+ "Emailed On": "Sendt på e-post",
+ "Accounting Export": "Regnskapseksport",
+ "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Betalingen er allerede eksportert til regnskapet. Spør en administrator om hvordan den rettes, slik at CRM og regnskapet stemmer overens."
 }

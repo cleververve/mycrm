@@ -423,5 +423,9 @@
  "bundle_group.sort_order|Order": "Порядок",
  "class_attribute.sort_order|Order": "Порядок",
  "quote_group.sort_order|Order": "Порядок",
- "quote_line.sort_order|Order": "Порядок"
+ "quote_line.sort_order|Order": "Порядок",
+ "Invoice Email": "E-mail для рахунків",
+ "Emailed On": "Надіслано поштою",
+ "Accounting Export": "Вивантаження для бухгалтерії",
+ "This payment is already exported for accounting. Ask an administrator how to correct it, so that CRM and accounting stay the same.": "Цей платіж уже вивантажено для бухгалтерії. Запитайте адміністратора, як його виправити, щоб дані в CRM і бухгалтерії збігалися."
 }

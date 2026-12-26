@@ -24,6 +24,10 @@ const mocks = vi.hoisted(() => ({
   accountBilling: vi.fn(),
   billingSettings: vi.fn(),
   saveBillingSettings: vi.fn(),
+  mailSettings: vi.fn(),
+  checkMail: vi.fn(),
+  invoiceEmail: vi.fn(),
+  sendInvoice: vi.fn(),
 }));
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 
@@ -45,6 +49,7 @@ beforeEach(() => {
   const method = { name: 'method', picklist_values: ['Card', 'Credit note'].map((value) => ({ value, label: value, active: true, default: false })) };
   mocks.describe.mockResolvedValue({ permissions: { create: true, delete: true }, fields: [method] });
   mocks.listRecords.mockResolvedValue({ records: [], total: 0 });
+  mocks.mailSettings.mockResolvedValue({ configured: false });
   onChanged.mockResolvedValue(undefined);
 });
 afterEach(() => {
@@ -196,6 +201,39 @@ it('saves the settings and shows which one is wrong', async () => {
   click('Save');
   expect(await screen.findByText('Saved')).toBeTruthy();
   expect(mocks.saveBillingSettings).toHaveBeenLastCalledWith({ ...settings, next_invoice: 9 });
+});
+
+it('says how invoices are emailed and checks the mail server', async () => {
+  mocks.billingSettings.mockResolvedValue({ invoice_format: '', credit_format: '', next_invoice: 1, next_credit: 1, payment_days: 30, time_zone: null });
+  show(<BillingSettingsPage />);
+  await screen.findByText(/^CRM_SMTP_HOST=/);
+  expect(screen.queryByRole('button', { name: 'Check the connection' })).toBeNull();
+  cleanup();
+  mocks.mailSettings.mockResolvedValue({ configured: true, server: 'smtp.us.test:465', user: 'billing', from: 'billing@us.test' });
+  show(<BillingSettingsPage />);
+  await screen.findByText('Invoices are sent from billing@us.test through smtp.us.test:465, signed in as billing.');
+  mocks.checkMail.mockRejectedValueOnce(new ApiError(400, 'mail_failed', 'the mail server cannot be used: 535 bad password', null));
+  click('Check the connection');
+  await screen.findByText(/535 bad password/);
+  mocks.checkMail.mockResolvedValue(undefined);
+  click('Check the connection');
+  await screen.findByText('The mail server let CRM in.');
+});
+
+it('sends an issued invoice by email, and a draft not', async () => {
+  actions({ status: 'Draft', balance: 0 });
+  await screen.findByRole('button', { name: 'Issue…' });
+  expect(screen.queryByRole('button', { name: 'Email…' })).toBeNull();
+  cleanup();
+  mocks.invoiceEmail.mockResolvedValue({ from: 'us@us.test', to: 'pay@acme.test', subject: 'S', body: 'B', file: 'INV-1.pdf', contacts: [], emails: [] });
+  mocks.sendInvoice.mockResolvedValue({ status: 'sent' });
+  actions();
+  fireEvent.click(await screen.findByRole('button', { name: 'Email…' }));
+  fireEvent.change(await screen.findByLabelText('To'), { target: { value: 'a@acme.test' } });
+  expect(screen.getByTestId('unsaved').textContent).toBe('the letter');
+  click('Send');
+  await screen.findByText('The invoice is on its way to the customer.');
+  expect(onChanged).toHaveBeenCalled();
 });
 
 it('still asks about the other panels when a credit note is issued', async () => {

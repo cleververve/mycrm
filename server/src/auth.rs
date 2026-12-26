@@ -306,7 +306,7 @@ pub(crate) async fn user_json(db: &PgPool, user_id: &str) -> Result<Value, ApiEr
         "SELECT jsonb_build_object('id', id, 'name', name, 'username', username, 'is_admin', is_admin,
                                   'system_user_id', crm.system_user_id(), 'currency', currency,
                                   'company_currency', (SELECT company_currency FROM crm.currency_settings),
-                                  'manages_pricing', crm.manages_pricing(id))
+                                  'manages_pricing', crm.manages_pricing(id), 'exports_accounting', crm.exports_accounting(id))
            FROM crm.app_user WHERE id = $1",
     )
     .bind(user_id)

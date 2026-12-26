@@ -8,6 +8,7 @@ import { t } from './lib/i18n';
 import { AppPage } from './pages/AppPage';
 import { Apps } from './pages/Apps';
 import { ActionPlanTemplatePage } from './pages/ActionPlanTemplatePage';
+import { AccountingExportPage } from './pages/AccountingExportPage';
 import { ApprovalProcessPage } from './pages/ApprovalProcessPage';
 import { Approvals } from './pages/Approvals';
 import { MySettings } from './pages/MySettings';
@@ -85,6 +86,7 @@ const router = createBrowserRouter(
         <Route path="price-procedures" element={<PriceProcedures />} />
         <Route path="price-procedures/:id" element={<PriceProcedurePage />} />
       </Route>
+      <Route path="accounting-export" element={<AccountingExportPage />} />
       <Route element={<AdminOnly />}>
         <Route path="setup" element={<Setup />} />
         <Route path="sales-plans" element={<SalesPlansPage />} />
