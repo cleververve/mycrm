@@ -5,6 +5,7 @@ import { api, type LanguageInfo, type Languages } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync } from '../hooks';
 import { t } from '../lib/i18n';
+import { restartInOwnLanguage } from '../lib/languages';
 import { LABELS_PATH, languagePath } from '../lib/translations';
 
 const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
@@ -36,7 +37,12 @@ export function LanguagesPage() {
         <Link to={LABELS_PATH}>{t('Custom labels')}</Link>
       </header>
       <ErrorBanner error={failed ?? error} />
-      <CompanyLanguage key={data.company} data={data} busy={busy} onSave={(code) => change(() => api.setCompanyLanguage(code))} />
+      <CompanyLanguage key={data.company} data={data} busy={busy} onSave={async (code) => {
+        const saved = await change(() => api.setCompanyLanguage(code));
+        // Без своего языка у администратора — язык компании.
+        if (saved) await restartInOwnLanguage();
+        return saved;
+      }} />
       <section className="card">
         <h2>{t('Translations')}</h2>
         <p className="hint">

@@ -1873,6 +1873,14 @@ fn renamed(value: Value, ids: &HashMap<&str, &str>) -> Value {
     }
 }
 
+/// Сообщения, которые написал администратор: переводу не подлежат. Без языка запроса не нужны.
+pub async fn authored(conn: &mut PgConnection) -> Result<Vec<String>, ApiError> {
+    if crate::language::code().is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar("SELECT DISTINCT message FROM crm.config_rule WHERE message IS NOT NULL").fetch_all(conn).await?)
+}
+
 /// Итог правил глазами пользователя.
 pub async fn shown(conn: &mut PgConnection, access: &Access, quote: &str) -> Result<Value, ApiError> {
     let mut result: Value = sqlx::query_scalar(
@@ -1904,6 +1912,7 @@ pub async fn shown(conn: &mut PgConnection, access: &Access, quote: &str) -> Res
     let named: Vec<&str> = named.chain(adds().filter_map(|add| add["product_id"].as_str())).collect();
     let entries = visible(conn, access, "pricebook_entry", &entries).await?;
     let named = visible(conn, access, "product", &named).await?;
+    let authored = authored(conn).await?;
     for message in &mut messages {
         let known = match &message.about {
             None => true,
@@ -1919,6 +1928,7 @@ pub async fn shown(conn: &mut PgConnection, access: &Access, quote: &str) -> Res
         }
         let sees = |seen: &HashSet<String>, id: &Value| id.as_str().is_some_and(|id| seen.contains(id));
         let addable = |add: &Value| sees(&entries, &add["pricebook_entry_id"]) && sees(&named, &add["product_id"]);
+        message.text = crate::language::problems(&message.text, &authored);
         message.add = message.add.take().filter(addable);
         message.about = None;
     }

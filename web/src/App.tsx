@@ -94,6 +94,8 @@ export function App() {
                 onSignedIn={(me) => {
                   setSession({ status: 'user', me });
                   if (me.id === session.me.id) retryAfterSignIn();
+                  // Прежнему пользователю страницу заново не открываем: его несохранённое ещё на ней.
+                  else void restartInOwnLanguage();
                 }}
               />
             </div>

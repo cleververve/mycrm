@@ -3,7 +3,14 @@
 DO $$
 DECLARE
     v_object text;
+    v_taken  text;
 BEGIN
+    SELECT string_agg(n, ', ') INTO v_taken
+      FROM unnest(ARRAY['language', 'language_settings', 'translation', 'custom_label', 'text_version']) n
+     WHERE to_regclass('crm.' || n) IS NOT NULL;
+    IF v_taken IS NOT NULL THEN
+        RAISE EXCEPTION 'translations need names that are already taken: %; delete or recreate them under other names, then update', v_taken;
+    END IF;
     SELECT string_agg(o.label, ' and ' ORDER BY o.label) INTO v_object
       FROM crm.field f JOIN crm.object_type o ON o.rel = f.object_rel
      WHERE f.object_rel IN ('crm.app_user'::regclass, 'crm.account'::regclass, 'crm.quote'::regclass) AND f.column_name = 'language';
@@ -20,7 +27,7 @@ CREATE TABLE crm.language (
     code       text    PRIMARY KEY CHECK (code ~ '^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$' AND char_length(code) <= 20),
     -- На нём самом: так его узнает тот, кто его ищет.
     name       text    NOT NULL CHECK (btrim(name) = name AND char_length(name) BETWEEN 1 AND 60),
-    -- Правила записи чисел и дат, как у Intl; пусто — по настройкам браузера.
+    -- Правила записи чисел и дат, как у Intl; пусто — как принято у языка, а у английского — по настройкам браузера.
     locale     text    CHECK (locale ~ '^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$' AND char_length(locale) <= 60),
     direction  text    NOT NULL DEFAULT 'ltr' CHECK (direction IN ('ltr', 'rtl')),
     is_active  boolean NOT NULL DEFAULT true,
@@ -152,11 +159,11 @@ SELECT role_id, object_rel, 'language', can_edit FROM crm.field_permission
  WHERE (object_rel, column_name) IN (('crm.account'::regclass, 'billing_country'), ('crm.quote'::regclass, 'valid_until'))
 ON CONFLICT DO NOTHING;
 
--- Значения трёх полей следуют за списком языков.
-CREATE FUNCTION crm.tg_language_values() RETURNS trigger
+-- До правки, а не после: внешний ключ иначе откажет раньше и непонятно.
+CREATE FUNCTION crm.tg_language_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF TG_OP <> 'INSERT' AND (TG_OP = 'DELETE' OR NOT NEW.is_active)
+    IF (TG_OP = 'DELETE' OR NOT NEW.is_active)
        AND EXISTS (SELECT 1 FROM crm.language_settings WHERE company_language = OLD.code) THEN
         RAISE EXCEPTION '"%" is the language of the company: choose another one first', OLD.name USING COLUMN = 'code', HINT = 'validation_failed';
     END IF;
@@ -167,6 +174,18 @@ BEGIN
            OR EXISTS (SELECT 1 FROM crm.quote WHERE language = OLD.code) THEN
             RAISE EXCEPTION '"%" is chosen for users, accounts or quotes: make it inactive instead of deleting it', OLD.name USING HINT = 'validation_failed';
         END IF;
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER language_guard BEFORE UPDATE OR DELETE ON crm.language FOR EACH ROW EXECUTE FUNCTION crm.tg_language_guard();
+
+-- Значения трёх полей следуют за списком языков.
+CREATE FUNCTION crm.tg_language_values() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
         DELETE FROM crm.picklist_value
          WHERE object_rel IN ('crm.app_user'::regclass, 'crm.account'::regclass, 'crm.quote'::regclass) AND column_name = 'language' AND value = OLD.code;
         RETURN NULL;

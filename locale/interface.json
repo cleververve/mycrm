@@ -810,6 +810,7 @@
  "Save the translations typed below first",
  "Save translation",
  "Saved",
+ "Saved before the error: {count}.",
  "Saved, but the page could not be refreshed: {message}. Reload it.",
  "Saved.",
  "Saving…",

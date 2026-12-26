@@ -42,7 +42,7 @@ export function RecordTranslations({ object, id, canEdit, version }: Props) {
           ))}
         </select>
       </div>
-      <Editor key={current.code + version} language={current.code} data={data} canEdit={canEdit} onDirty={setDirty} onSave={async (texts) => setData(await api.saveRecordTranslations(object, id, current.code, texts))} />
+      <Editor key={current.code} language={current.code} data={data} canEdit={canEdit} onDirty={setDirty} onSave={async (texts) => setData(await api.saveRecordTranslations(object, id, current.code, texts))} />
     </section>
   );
 }
@@ -99,11 +99,20 @@ function Editor({ language, data, canEdit, onDirty, onSave }: EditorProps) {
                 onChange={(e) => {
                   setStatus('');
                   const { [name]: _, ...rest } = drafts;
-                  type(e.target.value === saved(name) ? rest : { ...rest, [name]: e.target.value });
+                  type(e.target.value === saved(name) && !data.texts[language]?.[name]?.outdated ? rest : { ...rest, [name]: e.target.value });
                 }}
               />
               <p className="hint translation-source">{source}</p>
-              {data.texts[language]?.[name]?.outdated && <p className="hint">{t('The text has changed since it was translated.')}</p>}
+              {data.texts[language]?.[name]?.outdated && (
+                <p className="hint">
+                  {t('The text has changed since it was translated.')}{' '}
+                  {canEdit && drafts[name] === undefined && (
+                    <button type="button" className="link" disabled={busy} onClick={() => type({ ...drafts, [name]: saved(name) })}>
+                      {t('The translation is still right')}
+                    </button>
+                  )}
+                </p>
+              )}
             </div>
           ))}
       </div>

@@ -21,7 +21,7 @@ export const standardTitle = (source: string) => (requestLanguage() === null ? s
 /** Язык, который сервер назначил этой странице: выбран пользователем, а до входа — у компании. */
 export async function askLanguage(): Promise<LanguageState | null> {
   try {
-    const response = await fetch('/api/language');
+    const response = await fetch('/api/language', { signal: AbortSignal.timeout(10_000) });
     return response.ok ? ((await response.json()) as LanguageState) : null;
   } catch {
     return null;

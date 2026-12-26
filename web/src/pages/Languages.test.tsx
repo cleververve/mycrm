@@ -110,3 +110,23 @@ it('keeps the mark of a translation that nobody touched', async () => {
   await screen.findByText('Saved.');
   expect(mocks.saveCustomLabel).toHaveBeenCalledWith('Closed', { value: 'It is shut', description: null, translations: {} });
 });
+
+it('offers only the texts of pages in English and returns to the pages that are left', async () => {
+  mocks.translations.mockImplementation(async (_: string, { offset }: { offset: number }) => page(offset === 0 ? [item('Save')] : [], 1));
+  open('/languages/en');
+  const kinds = await screen.findByLabelText<HTMLSelectElement>('What to translate');
+  expect([...kinds.options].map((o) => o.value)).toEqual(['', 'interface']);
+});
+
+it('says how many translations of a file are saved when the rest is refused', async () => {
+  const many = Array.from({ length: 5001 }, (_, n) => item(`Text ${n}`));
+  mocks.translations.mockResolvedValue(page(many.slice(0, 1)));
+  open('/languages/da');
+  const file = await screen.findByLabelText('CSV file with translations');
+  mocks.translations.mockResolvedValue(page(many));
+  mocks.saveTranslations.mockResolvedValueOnce({ saved: 5000, removed: 0 }).mockRejectedValueOnce(new Error('No luck'));
+  const text = ['kind,owner,part,where,source,translation', ...many.map((m) => `interface,,${m.part},,${m.part},x`)].join('\n');
+  mocks.translations.mockResolvedValueOnce(page(many)).mockResolvedValue(page(many.slice(0, 1)));
+  fireEvent.change(file, { target: { files: [new File([text], 'da.csv')] } });
+  await screen.findByText('Saved before the error: 5000. No luck');
+});

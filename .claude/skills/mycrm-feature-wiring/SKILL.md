@@ -67,6 +67,15 @@ description: Куда и как встраивать новую функцию m
   `withoutFieldError` (`web/src/lib/rules.ts`), баннер многострочный (`white-space: pre-line`).
 - Ошибка без поля для чужой формы (конвертация лида): `error.without_fields()`.
 
+### Сообщения и языки (MC-67)
+
+- Сообщение переводится при выдаче (`ApiError::said`, `language::message`) по образцу из `locale/messages.json`: новое — `python3 locale/messages.py`, затем
+  перевод во все `locale/*/messages.json`. Собирать целой фразой: кусок, вставленный в чужую фразу, не переведётся.
+- В базу, журнал и историю пишется исходный текст, а не перевод; у текста администратора — признак `authored`, у правила — его Id (`FieldError::rule`):
+  образцы на чужие слова не накладывать (`language::problems`).
+- Новое название в миграции — в `locale/setup.json` и словари (ловит `every_standard_name_is_in_the_catalog`), слово документа — `say("…")` и `locale/documents.json`.
+- Поиск по названию продукта — `language::renamed`; `crm.entry_text` вычислять только для показанных строк: на всём прайс-листе это секунды.
+
 ## Условия в формате фильтра (server/src/filter.rs)
 
 - Числа и даты уходят в SQL текстом и приводятся (`$n::text::numeric`, `::date`) только при выполнении.

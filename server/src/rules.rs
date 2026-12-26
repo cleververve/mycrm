@@ -208,8 +208,7 @@ async fn fired(
         let Some(slot) = usize::try_from(n - 1).ok().and_then(|i| found.get_mut(i)) else { continue };
         for index in fired {
             let rule = rules[index as usize];
-            let message = crate::language::setup("rule", &rule.id, "message", &rule.message);
-            slot.push(FieldError { message, field: rule.error_field.clone(), authored: true });
+            slot.push(FieldError { message: rule.message.clone(), field: rule.error_field.clone(), authored: true, rule: Some(rule.id.clone()) });
         }
     }
     Ok(found)

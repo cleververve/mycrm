@@ -547,6 +547,7 @@ impl Run {
                         message: m["message"].as_str()?.to_string(),
                         field: m["field"].as_str().map(str::to_string),
                         authored: true,
+                        rule: None,
                     })
                 })
                 .collect();

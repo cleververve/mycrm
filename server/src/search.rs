@@ -93,9 +93,12 @@ async fn search_object(
     let words = 2..patterns.len() + 1;
     // Продукт находят и по его названию на языке пользователя.
     let name = language::name_column(&object.name);
-    let has = |column: &str, n: usize| match column == "name" && language::renames(&object.name) {
-        true => format!("(t.name ILIKE ${n} OR {name} ILIKE ${n})"),
-        false => format!("t.{} ILIKE ${n}", quote_ident(column)),
+    let has = |column: &str, n: usize| {
+        let own = format!("t.{} ILIKE ${n}", quote_ident(column));
+        match if column == "name" { language::renamed(&object.name, |text| format!("{text} ILIKE ${n}")) } else { None } {
+            Some(renamed) => format!("({own} OR {renamed})"),
+            None => own,
+        }
     };
     // Каждое слово — хотя бы в одном участвующем поле.
     let found = words

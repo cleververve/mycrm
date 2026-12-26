@@ -581,7 +581,7 @@ pub(crate) struct RowErrors(Vec<(usize, FieldError)>);
 
 impl RowErrors {
     pub(crate) fn fail(&mut self, row: usize, message: String) {
-        let error = FieldError { message: format!("row {}: {message}", row + 1), field: Some("rows".into()), authored: false };
+        let error = FieldError { message: format!("row {}: {message}", row + 1), field: Some("rows".into()), authored: false, rule: None };
         self.0.push((row, error));
     }
 
@@ -595,7 +595,7 @@ impl RowErrors {
         let more = errors.len().saturating_sub(MAX_ROW_ERRORS);
         errors.truncate(MAX_ROW_ERRORS);
         if more > 0 {
-            errors.push(FieldError { message: format!("and {more} more"), field: Some("rows".into()), authored: false });
+            errors.push(FieldError { message: format!("and {more} more"), field: Some("rows".into()), authored: false, rule: None });
         }
         Err(ApiError::several("validation_failed", errors))
     }

@@ -91,7 +91,9 @@ def from_sql() -> dict[str, str]:
 
 
 def main() -> int:
-    found = {**from_sql(), **from_rust()}
+    # Слова документов переводятся своим словарём.
+    documents = set(json.loads((ROOT / "locale/documents.json").read_text()))
+    found = {text: place for text, place in {**from_sql(), **from_rust()}.items() if "{" not in text or text not in documents}
     if "--where" in sys.argv:
         for text, place in found.items():
             print(place, "|", text)

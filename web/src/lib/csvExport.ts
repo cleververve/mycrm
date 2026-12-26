@@ -81,6 +81,7 @@ export async function exportList(
     if (page.records.length === 0) break;
   } while (records.length < Math.min(total, EXPORT_LIMIT));
   const kept = records.slice(0, EXPORT_LIMIT);
-  const names = await api.names(lookupIds(columns, kept), signal);
+  // Названия — исходные, а не перевод: по ним импорт найдёт записи.
+  const names = await api.names(lookupIds(columns, kept), signal, 'source');
   return { csv: toCsv(exportRows(columns, kept, names)), total, exported: kept.length };
 }

@@ -35,10 +35,16 @@ pub struct FieldError {
     /// Текст написал администратор, см. [`ApiError::authored`]. В ответ API не попадает.
     #[serde(skip)]
     pub authored: bool,
+    /// Id правила проверки, чей это текст: его перевод подставляют в ответ, а сохраняют и пишут в журнал исходный.
+    #[serde(skip)]
+    pub rule: Option<String>,
 }
 
 impl FieldError {
     fn said(&self) -> String {
+        if let Some(rule) = &self.rule {
+            return crate::language::setup("rule", rule, "message", &self.message);
+        }
         if self.authored { self.message.clone() } else { crate::language::message(&self.message) }
     }
 }

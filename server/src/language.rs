@@ -57,7 +57,7 @@ pub fn shipped_text(language: &str, kind: &str, owner: &str, part: &str, source:
     match kind {
         "message" => shipped.messages.words.get(source),
         "document" => shipped.documents.get(source),
-        "interface" => shipped.interface.get(source),
+        "interface" => shipped.interface.get(part).or_else(|| shipped.interface.get(source)),
         "label" | "record" | "template" => None,
         _ => setup_word(&shipped.setup, &place(kind, owner, part), source),
     }
@@ -150,8 +150,9 @@ impl Messages {
                 (!names.is_empty()).then(|| Pattern { fixed, names, text: text.clone() })
             })
             .collect();
-        // Более подробный образец — раньше: «record {id} not found» не должен достаться «{message}».
-        patterns.sort_by_key(|p| std::cmp::Reverse(p.fixed.iter().map(String::len).sum::<usize>()));
+        // Сначала те, что начинаются со слов: «line {name}: {message}» раньше «{what} is required». Среди них более подробный —
+        // раньше; при равной длине порядок тоже постоянный.
+        patterns.sort_by_cached_key(|p| (p.fixed[0].is_empty(), std::cmp::Reverse(p.fixed.iter().map(String::len).sum::<usize>()), p.fixed.clone()));
         Messages { words, patterns }
     }
 
@@ -187,7 +188,9 @@ impl Pattern {
             values.push(&rest[..at]);
             rest = &rest[at + fixed.len()..];
         }
-        values.iter().all(|value| !value.is_empty()).then_some(values)
+        // Подстановка в начале — имя, а не начало другого сообщения.
+        let whole = self.fixed[0].is_empty() && self.fixed[1] != ": " && values[0].contains(": ");
+        (!whole && values.iter().all(|value| !value.is_empty())).then_some(values)
     }
 }
 
@@ -372,16 +375,29 @@ pub fn message(text: &str) -> String {
     REQUEST.try_with(|texts| texts.message(text)).unwrap_or_else(|_| text.to_string())
 }
 
-/// Слово документа, пока его собирают ([`Document::read`]); с подстановкой — по образцу: `Usage of {name}`.
+/// Что CRM записала сама вперемешку со словами администратора (`authored`), через «; »: переводится только своё.
+pub fn problems(text: &str, authored: &[String]) -> String {
+    if code().is_none() {
+        return text.to_string();
+    }
+    let mut said = Vec::new();
+    let mut rest = text;
+    loop {
+        // Слова администратора бывают и с точкой с запятой внутри.
+        let ends = |part: &&String| rest.strip_prefix(part.as_str()).is_some_and(|after| after.is_empty() || after.starts_with("; "));
+        let own = authored.iter().filter(ends).map(String::len).max();
+        let end = own.unwrap_or_else(|| rest.find("; ").unwrap_or(rest.len()));
+        said.push(if own.is_some() { rest[..end].to_string() } else { message(&rest[..end]) });
+        match rest[end..].strip_prefix("; ") {
+            Some(after) => rest = after,
+            None => return said.join("; "),
+        }
+    }
+}
+
+/// Слово или фраза документа, пока его собирают ([`Document::read`]); подстановки остаются на месте.
 pub fn document_word(text: &str) -> String {
-    REQUEST
-        .try_with(|texts| {
-            let words: Words = texts.document().into_iter().map(|(source, text)| (source.to_string(), text.to_string())).collect();
-            Messages::new(words).translate(text, |_| None)
-        })
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| text.to_string())
+    REQUEST.try_with(|texts| texts.document().get(text).map(|word| word.to_string())).ok().flatten().unwrap_or_else(|| text.to_string())
 }
 
 /// Своя надпись администратора на языке запроса.
@@ -413,7 +429,12 @@ pub fn describe(described: &mut Value) {
 /// Поле с его значениями — `{"name", "label", "picklist_values"}` — на языке запроса.
 pub fn describe_field(object: &str, described: &mut Value) {
     let column = described["name"].as_str().unwrap_or_default().to_string();
+    let source = described["label"].as_str().unwrap_or_default().to_string();
     put(described, "label", |label| field(object, &column, label));
+    // Импорт узнаёт колонку файла и по исходной подписи.
+    if described["label"] != source.as_str() {
+        described["source_label"] = source.into();
+    }
     for option in each(described, "picklist_values") {
         let stored = option["value"].as_str().unwrap_or_default().to_string();
         put(option, "label", |label| value(object, &column, &stored, label));
@@ -463,6 +484,18 @@ pub fn name_column(object: &str) -> &'static str {
         _ if record_columns(object).contains(&"name") => "crm.record_text(t.id, 'name', t.name)",
         _ => "t.name",
     }
+}
+
+/// Условие «название записи `t` на языке запроса подходит»; `text` — условие на колонку с названием. `None` — названия у объекта одни.
+/// Ищет по переводам, а не по собранному названию: собирать его для каждой строки прайс-листа дорого.
+pub fn renamed(object: &str, text: impl Fn(&str) -> String) -> Option<String> {
+    let id = if object == "pricebook_entry" { "product_id" } else { "id" };
+    renames(object).then(|| {
+        format!(
+            "t.{id} IN (SELECT n.owner::crm.record_id FROM crm.translation n WHERE n.language = current_setting('crm.language') AND n.kind = 'record' AND n.part = 'name' AND {})",
+            text("n.text")
+        )
+    })
 }
 
 /// Есть ли у записей объекта название на языке запроса, отличное от исходного.
@@ -562,6 +595,7 @@ mod tests {
                 ("line {line}: {message}", "рядок {line}: {message}"),
                 ("record {n} has the same id as record {m}", "запис {m} — той самий, що {n}"),
                 ("{a}{b}", "never"),
+                ("{what} is required", "потрібно вказати: {what}"),
             ]),
         };
         for (said, wanted) in [
@@ -569,8 +603,11 @@ mod tests {
             ("field \"Qty\" needs a whole number", "полю «Qty» потрібно ціле число"),
             ("line 3: field \"Qty\" is required", "рядок 3: поле «Qty» обов'язкове"),
             ("record 1 has the same id as record 2", "запис 2 — той самий, що 1"),
+            ("line Q-1: field \"Qty\" is required", "рядок Q-1: поле «Qty» обов'язкове"),
+            ("a date is required", "потрібно вказати: a date"),
+            ("Acme: a date is required", "Acme: a date is required"),
             ("nothing like it", "nothing like it"),
-            ("field \"\" is required", "field \"\" is required"),
+            ("record  has the same id as record 2", "record  has the same id as record 2"),
         ] {
             assert_eq!(texts.message(said), wanted);
         }
@@ -598,6 +635,21 @@ mod tests {
                 assert!(catalog.iter().any(|known| if composed { known.starts_with(word) } else { known == word }), "say(\"{word}\")");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_words_of_the_administrator_stay_as_they_are() {
+        let texts = Texts { code: "uk".into(), own: HashMap::new(), shipped: Box::leak(Box::default()), messages: messages(&[("{what} is required", "потрібно вказати: {what}")]) };
+        let authored = ["A contract; signed is required".to_string(), "A contract".to_string()];
+        let said = REQUEST.scope(Arc::new(texts), async { problems("a date is required; A contract; signed is required; a price is required", &authored) }).await;
+        assert_eq!(said, "потрібно вказати: a date; A contract; signed is required; потрібно вказати: a price");
+        assert_eq!(problems("a date is required", &authored), "a date is required");
+    }
+
+    #[test]
+    fn a_word_with_a_context_is_known_by_both() {
+        assert_eq!(shipped_text("uk", "interface", "", "length|Term", "Term"), Some("Строк"));
+        assert_ne!(shipped_text("uk", "interface", "", "Term", "Term"), Some("Строк"));
     }
 
     /// Каталог сообщений собран по нынешнему коду.

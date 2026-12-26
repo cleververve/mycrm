@@ -1353,6 +1353,7 @@ async fn check_seen(conn: &mut PgConnection, obj: &ObjectMeta, seen: &Value, bod
                 message: format!("{} has changed since you opened it{value}: save again to replace it, or cancel", field.label),
                 field: Some(field.name.clone()),
                 authored: false,
+                rule: None,
             })
         })
         .collect();

@@ -37,9 +37,9 @@ export function language(): LanguageState {
   return current;
 }
 
-/** Локаль для `Intl` и `toLocale…`; `undefined` — как в браузере. */
+/** Локаль для `Intl` и `toLocale…`: своя у языка, без неё — принятая у него; `undefined` — как в браузере, у исходного английского. */
 export function locale(): string | undefined {
-  return supported(current.locale) ?? undefined;
+  return supported(current.locale ?? (current.code === 'en' ? null : current.code)) ?? undefined;
 }
 
 /** Незнакомая браузеру локаль не должна ронять страницу. */

@@ -174,7 +174,7 @@ it('says what the account owes, and nothing when invoices are closed', async () 
   };
   mocks.accountBilling.mockResolvedValue(billing);
   show(<AccountBilling id="A1" version="1" />);
-  expect((await screen.findByLabelText('Billing')).textContent).toMatch(/on hold.*Owes.*100.*40.*overdue.*150.*once fulfilled.*Next invoice: 2027-01-01/);
+  expect((await screen.findByLabelText('Billing')).textContent).toMatch(/on hold.*Owes.*100.*40.*overdue.*150.*once fulfilled.*Next invoice: 1\/1\/2027/);
   cleanup();
   mocks.accountBilling.mockRejectedValue(new ApiError(403, 'forbidden', 'no', null));
   show(<AccountBilling id="A1" version="1" />);

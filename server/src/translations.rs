@@ -217,7 +217,8 @@ pub const SETUP_ITEMS: &str = "
       FROM crm.picklist_value v JOIN crm.field f ON f.object_rel = v.object_rel AND f.column_name = v.column_name
       JOIN crm.object_type o ON o.rel = v.object_rel JOIN pg_class c ON c.oid = o.rel
      -- Язык и валюта называют себя сами.
-     WHERE v.column_name NOT IN ('language', 'currency', 'cost_currency')
+     WHERE NOT (v.column_name = 'language' AND c.relname IN ('app_user', 'account', 'quote')
+                OR v.column_name IN ('currency', 'cost_currency') AND v.label = v.value AND v.value ~ '^[A-Z]{3}$')
     UNION ALL
     SELECT DISTINCT 'section', c.relname::text, s.label #>> '{}', s.label #>> '{}', o.label || ' › form', 4, o.label, 0
       FROM crm.record_layout l JOIN crm.object_type o ON o.rel = l.object_rel JOIN pg_class c ON c.oid = o.rel
@@ -320,7 +321,10 @@ pub async fn items(
     let mut tx = begin_as(&state.db, &user.id).await?;
     require_language(&mut tx, &code).await?;
     let kinds: HashSet<&str> = search.kind.split(',').filter(|kind| !kind.is_empty()).collect();
-    let all = inventory(&mut tx, &HashSet::new()).await?;
+    let mut all = inventory(&mut tx, &HashSet::new()).await?;
+    if code == ENGLISH {
+        all.retain(|item| item.kind == "interface");
+    }
     let own = own(&mut tx, &code).await?;
     drop(tx);
     let q = search.q.trim().to_lowercase();
@@ -329,7 +333,7 @@ pub async fn items(
     for item in all {
         let mine = own.get(&(item.kind.clone(), item.owner.clone(), item.part.clone()));
         let shipped = language::shipped_text(&code, &item.kind, &item.owner, &item.part, &item.source);
-        let missing = mine.is_none() && shipped.is_none();
+        let missing = code != ENGLISH && mine.is_none() && shipped.is_none();
         let outdated = mine.is_some_and(|(source, _)| *source != item.source);
         let count = counts.entry(item.kind.clone()).or_default();
         count[0] += 1;
@@ -453,6 +457,9 @@ pub async fn change(
         let wrong = |text: String| ApiError::bad_request("validation_failed", format!("translation {}: {text}", n + 1)).with_field(format!("items.{n}"));
         let text = change.text.as_deref().map(str::trim).unwrap_or_default().to_string();
         let key = (change.kind, change.owner, change.part);
+        if code == ENGLISH && key.0 != "interface" {
+            return Err(wrong("in English only the texts of pages can be changed here".to_string()));
+        }
         if text.is_empty() {
             removed.push(key);
             continue;
@@ -674,6 +681,9 @@ pub async fn save_label(
         let field = format!("translations.{code}");
         if text.chars().count() > 5000 {
             return Err(invalid("the text must have 1 to 5000 characters", &field));
+        }
+        if !text.is_empty() {
+            check_text(value, &text, "value").map_err(|reason| invalid(reason, &field))?;
         }
         let (saved, removed) = if text.is_empty() { (vec![], vec![key]) } else { (vec![(key, value.to_string(), text)], vec![]) };
         store(&mut tx, &user, &code, saved, removed).await?;

@@ -27,7 +27,7 @@ function Translations({ code }: { code: string }) {
   const [typed, setTyped] = useState('');
   const q = useDebounced(typed, 300);
   const [offset, setOffset] = useState(0);
-  const { data, error, reload } = useAsync(
+  const { data, error, reload, setData } = useAsync(
     (signal) => api.translations(code, { kind, state, q, offset, limit: PAGE }, signal),
     [code, kind, state, q, offset],
     { keep: true },
@@ -60,8 +60,16 @@ function Translations({ code }: { code: string }) {
     }
   };
   const save = async (changes: TranslationChange[]) => {
-    for (let from = 0; from < changes.length; from += BATCH) await api.saveTranslations(code, changes.slice(from, from + BATCH));
-    reload();
+    let saved = 0;
+    try {
+      for (; saved < changes.length; saved += BATCH) await api.saveTranslations(code, changes.slice(saved, saved + BATCH));
+    } catch (e) {
+      if (saved === 0) throw e;
+      reload();
+      throw new Error(`${t('Saved before the error: {count}.', { count: saved })} ${asError(e).message}`);
+    }
+    // Набранное снимут, когда на экране уже сохранённое.
+    setData(await api.translations(code, { kind, state, q, offset, limit: PAGE }).then((page) => (page.items.length > 0 || offset === 0 ? page : (setOffset(0), page))));
   };
   const everything = async () => (await api.translations(code, { kind: '', state: '', q: '', offset: 0, limit: 0 })).items;
   const download = () =>
@@ -99,13 +107,14 @@ function Translations({ code }: { code: string }) {
         {status ||
           (data &&
             (missing + outdated === 0
-              ? t('Everything is translated.')
+              ? code !== 'en' && t('Everything is translated.')
               : t('Not translated: {missing}. Translated from a text that has changed since: {outdated}.', { missing, outdated })))}
       </p>
       <div className="inline-form">
         <select aria-label={t('What to translate')} value={kind} onChange={(e) => narrow(() => setKind(e.target.value as TranslationKind | ''))}>
           <option value="">{t('Everything')}</option>
-          {KINDS.map(({ value, label }) => {
+          {/* На английском меняют только тексты страниц: названия правят там, где завели. */}
+          {KINDS.filter(({ value }) => code !== 'en' || value === 'interface').map(({ value, label }) => {
             const left = data?.counts[value]?.missing ?? 0;
             return (
               <option key={value} value={value}>

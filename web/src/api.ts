@@ -60,6 +60,8 @@ export interface RollupInfo {
 export interface FieldMeta {
   name: string;
   label: string;
+  /** Подпись до перевода, когда показан перевод. */
+  source_label?: string;
   type: FieldType;
   required: boolean;
   /** Поле не меняют ни в новых, ни в существующих записях: по природе или по правам ролей. */
@@ -488,12 +490,14 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 }
 
 /** `x-language` — на каком языке отвечать; без него ответ — как в базе: страницам настройки нужны сами названия. */
-function pageHeaders(named = false): Record<string, string> {
-  const language = requestLanguage(named ? '' : undefined);
+type Named = boolean | 'source';
+/** `named` — на языке пользователя и на странице настройки; `'source'` — исходные названия на любой. */
+function pageHeaders(named: Named = false): Record<string, string> {
+  const language = named === 'source' ? null : requestLanguage(named ? '' : undefined);
   return { 'x-time-zone': timeZone(), ...(language ? { 'x-language': language } : {}) };
 }
 
-async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, named = false): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, named: Named = false): Promise<T> {
   const headers = pageHeaders(named);
   if (body !== undefined) headers['content-type'] = 'application/json';
   const response = await fetch(`/api${path}`, {
@@ -2988,10 +2992,10 @@ export const api = {
     ),
 
   /** Названия записей по Id; удалённые, недоступные и неизвестные Id в ответ не попадают. */
-  names: async (ids: string[], signal?: AbortSignal): Promise<NameMap> => {
+  names: async (ids: string[], signal?: AbortSignal, named?: Named): Promise<NameMap> => {
     const requests: Promise<{ names: NameMap }>[] = [];
     for (let i = 0; i < ids.length; i += MAX_NAMES) {
-      requests.push(request('POST', '/names', { ids: ids.slice(i, i + MAX_NAMES) }, signal));
+      requests.push(request('POST', '/names', { ids: ids.slice(i, i + MAX_NAMES) }, signal, named));
     }
     const parts = await Promise.all(requests);
     return Object.assign({}, ...parts.map((part) => part.names)) as NameMap;

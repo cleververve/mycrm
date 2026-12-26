@@ -1497,5 +1497,6 @@
  "“{name}”: tried again.": "«{name}»: спробовано ще раз.",
  "“{word}” is not a condition number, AND, OR, NOT or a parenthesis": "«{word}» — не номер умови, не AND, OR, NOT і не дужка",
  "verb|Record": "Записати",
- "length|Term": "Строк"
+ "length|Term": "Строк",
+ "Saved before the error: {count}.": "Збережено до помилки: {count}."
 }

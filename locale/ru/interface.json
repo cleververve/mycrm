@@ -1497,5 +1497,6 @@
  "“{name}”: tried again.": "«{name}»: повторная попытка.",
  "“{word}” is not a condition number, AND, OR, NOT or a parenthesis": "«{word}» — не номер условия, не AND, OR, NOT и не скобка",
  "verb|Record": "Внести",
- "length|Term": "Срок"
+ "length|Term": "Срок",
+ "Saved before the error: {count}.": "Сохранено до ошибки: {count}."
 }

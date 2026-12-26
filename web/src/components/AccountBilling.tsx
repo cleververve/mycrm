@@ -39,7 +39,7 @@ export function AccountBilling({ id, version }: { id: string; version: unknown }
       {upcoming.length > 0 && (
         <details>
           <summary>
-            {t('Next invoice: {date}, {amount}', { date: String(upcoming[0]?.date), amount: money(upcoming[0]?.amount, upcoming[0]?.currency) })}
+            {t('Next invoice: {date}, {amount}', { date: formatDate(upcoming[0]?.date), amount: money(upcoming[0]?.amount, upcoming[0]?.currency) })}
           </summary>
           <table className="plain">
             <thead>

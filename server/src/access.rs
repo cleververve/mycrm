@@ -986,8 +986,8 @@ mod tests {
         let error = ApiError::several(
             "validation_failed",
             vec![
-                crate::error::FieldError { message: "a".into(), field: Some("industry".into()), authored: false },
-                crate::error::FieldError { message: "b".into(), field: Some("fax".into()), authored: true },
+                crate::error::FieldError { message: "a".into(), field: Some("industry".into()), authored: false, rule: None },
+                crate::error::FieldError { message: "b".into(), field: Some("fax".into()), authored: true, rule: None },
             ],
         );
         let error = access.without_hidden_fields("account", error);
@@ -1000,7 +1000,7 @@ mod tests {
     }
 
     fn field_error(message: &str, field: &str, authored: bool) -> crate::error::FieldError {
-        crate::error::FieldError { message: message.into(), field: Some(field.into()), authored }
+        crate::error::FieldError { message: message.into(), field: Some(field.into()), authored, rule: None }
     }
 
     fn several(errors: Vec<crate::error::FieldError>) -> ApiError {

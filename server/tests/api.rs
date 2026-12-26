@@ -25537,9 +25537,9 @@ async fn everyone_reads_crm_in_their_language(db: PgPool) {
     let off = json!({ "name": "Esperanto", "active": false });
     let (status, answer) = u.call("root", "PUT", "languages/eo", Some(off)).await;
     assert!(status.is_client_error(), "{answer}");
-    for code in ["eo", "en"] {
+    for (code, reason) in [("eo", "is the language of the company"), ("en", "cannot be deleted")] {
         let (status, answer) = u.call("root", "DELETE", &format!("languages/{code}"), None).await;
-        assert!(status.is_client_error(), "{code}: {answer}");
+        assert!(status.is_client_error() && answer["error"]["message"].as_str().unwrap().contains(reason), "{code}: {answer}");
     }
     for code in ["EO", "e", "eo-", "e%2Fo"] {
         let (status, answer) = u.call("root", "PUT", &format!("languages/{code}"), Some(json!({ "name": "X", "active": false }))).await;
@@ -25582,6 +25582,14 @@ async fn names_are_translated_and_grow_old(db: PgPool) {
     assert_eq!(field(&spoken(&u, "dana", "eo", "GET", "objects/account", None).await, "industry")["label"], "Branĉo");
     translate(&u, json!([translated("field", "account.industry", "label", "Fako")])).await;
     assert_eq!(old().await["total"], 0);
+
+    // Исходную подпись видно рядом с переводом; на английском меняют только тексты страниц.
+    let industry = field(&spoken(&u, "dana", "eo", "GET", "objects/account", None).await, "industry").clone();
+    assert_eq!((&industry["label"], &industry["source_label"]), (&json!("Fako"), &json!("Branch")));
+    let english = u.ok("root", "GET", "translations/en?limit=1", None).await;
+    assert_eq!((english["counts"].as_object().unwrap().len(), &english["counts"]["interface"]["missing"]), (1, &json!(0)));
+    let body = json!({ "items": [translated("object", "account", "label", "Client")] });
+    u.refused("root", "PUT", "translations/en", Some(body), "validation_failed").await;
 
     // Отбор: что не переведено, поиск, страницы.
     let page = u.ok("root", "GET", "translations/eo?kind=value&state=missing&q=banking&limit=1", None).await;
@@ -25634,6 +25642,8 @@ async fn products_have_names_in_every_language(db: PgPool) {
     let entries = spoken(&u, "root", "eo", "GET", "records/pricebook_entry?q=laborejo", None).await;
     assert_eq!(entries["records"][0]["_shown_name"], "Laborejo (Retail, Term, Year)", "{entries}");
     translate(&u, json!([translated("value", "pricebook_entry.selling_model", "Term", "Limtempa")])).await;
+    let everywhere = spoken(&u, "root", "eo", "GET", "search?q=laborejo", None).await;
+    assert!(everywhere.to_string().contains("Laborejo (Retail"), "{everywhere}");
     let names = spoken(&u, "root", "eo", "POST", "names", Some(json!({ "ids": [station, s.entries["Station"]] }))).await;
     assert_eq!([&names["names"][station]["name"], &names["names"][&s.entries["Station"]]["name"]], ["Laborejo", "Laborejo (Retail, Limtempa, Year)"]);
     let record = spoken(&u, "root", "eo", "GET", &format!("records/product/{station}"), None).await;
@@ -25716,6 +25726,8 @@ async fn a_trigger_speaks_with_custom_labels(db: PgPool) {
     let label = json!({ "value": "{name} is closed", "description": "Trigger on accounts", "translations": { "eo": "{name} estas fermita" } });
     u.refused("dana", "PUT", "custom-labels/Closed", Some(label.clone()), "forbidden").await;
     u.refused("root", "PUT", "custom-labels/9lives", Some(label.clone()), "validation_failed").await;
+    let lost = json!({ "value": "{name} is closed", "translations": { "eo": "Fermita" } });
+    assert_eq!(u.refused("root", "PUT", "custom-labels/Closed", Some(lost), "validation_failed").await, "translations.eo");
     let list = u.ok("root", "PUT", "custom-labels/Closed", Some(label)).await;
     assert_eq!(list["labels"][0]["translations"], json!({ "eo": { "text": "{name} estas fermita", "outdated": false } }));
     add_trigger(&u, "account", "Closed", "before insert", "if (record.name !== 'Ok') fail(label('Closed', { name: record.name }), 'name');").await;

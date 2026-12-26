@@ -114,8 +114,9 @@ export function importTargets(
 }
 
 const normalize = (text: string) => text.trim().toLowerCase();
-/** Заголовок колонки (уже `normalize`) называет поле: его подпись или API-имя. */
-const headerMatches = (field: FieldMeta, name: string) => normalize(field.label) === name || field.name === name;
+/** Заголовок колонки (уже `normalize`) называет поле: его подпись, она же до перевода или API-имя. */
+const headerMatches = (field: FieldMeta, name: string) =>
+  normalize(field.label) === name || field.name === name || (field.source_label !== undefined && normalize(field.source_label) === name);
 
 /** Колонка сопоставляется полю, чья подпись или API-имя совпадает с её заголовком; каждое поле — одной колонке. */
 export function autoMapping(

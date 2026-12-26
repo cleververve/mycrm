@@ -1497,5 +1497,6 @@
  "“{name}” was stopped.": "Zatrzymano „{name}”.",
  "“{name}”: tried again.": "„{name}”: spróbowano ponownie.",
  "“{word}” is not a condition number, AND, OR, NOT or a parenthesis": "„{word}” nie jest numerem warunku, AND, OR, NOT ani nawiasem",
- "length|Term": "Okres"
+ "length|Term": "Okres",
+ "Saved before the error: {count}.": "Zapisano przed błędem: {count}."
 }

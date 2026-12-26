@@ -302,18 +302,35 @@ pub async fn pdf(
     quote_templates::printed(&state, Document::Invoice, &template, data).await
 }
 
-/// Описание строки — название продукта или вида использования на день, когда её завели, и то, что к нему дописала CRM
-/// (`crm.invoice_due`): узнаётся по тексту. Исправленное человеком остаётся как есть.
-async fn translate_lines(conn: &mut PgConnection, lines: &mut [Value]) -> Result<(), ApiError> {
+/// Из чего CRM сложила описание строки (`crm.invoice_due`): название и то, что к нему дописано.
+fn description_parts(text: &str) -> (&str, &'static str) {
     const ENDINGS: [&str; 2] = [" — change", " — minimum charge"];
+    let ending = ENDINGS.into_iter().find(|ending| text.ends_with(ending)).unwrap_or_default();
+    (&text[..text.len() - ending.len()], ending)
+}
+
+/// Описание на языке документа; `names` — переведённые названия продуктов и видов использования. Написанное человеком — как есть.
+fn translated_description(text: &str, names: &HashMap<String, String>, word: impl Fn(&str) -> String) -> String {
+    // Продукта у строки нет: CRM назвала саму подписку или строку заказа, «Subscription SUB-000012».
+    const PHRASES: [&str; 3] = ["Usage of {name}", "Subscription {name}", "Order line {name}"];
+    let (name, ending) = description_parts(text);
+    let number = |name: &&str| name.contains('-') && name.ends_with(|c: char| c.is_ascii_digit()) && !name.contains(char::is_whitespace);
+    let phrase = || {
+        PHRASES.into_iter().find_map(|phrase| {
+            let name = name.strip_prefix(phrase.trim_end_matches("{name}")).filter(number)?;
+            Some(word(phrase).replace("{name}", name))
+        })
+    };
+    let name = names.get(name).cloned().or_else(phrase).unwrap_or_else(|| name.to_string());
+    if ending.is_empty() { name } else { format!("{name} {}", word(ending.trim_start())) }
+}
+
+/// Описание строки — название продукта или вида использования на день, когда её завели: узнаётся по тексту.
+async fn translate_lines(conn: &mut PgConnection, lines: &mut [Value]) -> Result<(), ApiError> {
     if language::code().is_none() {
         return Ok(());
     }
-    let parts = |text: &str| -> (String, &'static str) {
-        let ending = ENDINGS.into_iter().find(|ending| text.ends_with(ending)).unwrap_or_default();
-        (text[..text.len() - ending.len()].to_string(), ending)
-    };
-    let names: Vec<String> = lines.iter().filter_map(|line| line["description"].as_str()).map(|text| parts(text).0).collect();
+    let names: Vec<&str> = lines.iter().filter_map(|line| line["description"].as_str()).map(|text| description_parts(text).0).collect();
     let translated: Vec<(String, String)> = sqlx::query_as(
         "SELECT n.name, coalesce((SELECT crm.record_text(p.id, 'name', p.name) FROM crm.product p WHERE p.name = n.name ORDER BY p.is_deleted, p.id LIMIT 1),
                                  (SELECT crm.record_text(y.id, 'name', y.name) FROM crm.usage_type y WHERE y.name = n.name ORDER BY y.is_deleted, y.id LIMIT 1))
@@ -325,11 +342,7 @@ async fn translate_lines(conn: &mut PgConnection, lines: &mut [Value]) -> Result
     .await?;
     let translated: HashMap<String, String> = translated.into_iter().collect();
     for line in lines {
-        language::put(line, "description", |text| {
-            let (name, ending) = parts(text);
-            let name = translated.get(&name).cloned().unwrap_or_else(|| language::document_word(&name));
-            format!("{name}{}", if ending.is_empty() { String::new() } else { language::document_word(ending) })
-        });
+        language::put(line, "description", |text| translated_description(text, &translated, language::document_word));
     }
     Ok(())
 }
@@ -431,4 +444,29 @@ pub async fn save_settings(State(state): State<AppState>, user: CurrentUser, Api
     let saved = sqlx::query_scalar(SETTINGS).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(saved))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_crm_wrote_in_a_line_is_translated() {
+        let names = HashMap::from([("Seat".to_string(), "Sæde".to_string())]);
+        let word = |text: &str| match text {
+            "Subscription {name}" => "Abonnement {name}".to_string(),
+            "— change" => "— ændring".to_string(),
+            "{day} {month} {year}" => panic!("a phrase is not looked for by its pattern"),
+            other => other.to_string(),
+        };
+        for (text, wanted) in [
+            ("Seat", "Sæde"),
+            ("Seat — change", "Sæde — ændring"),
+            ("Subscription SUB-000012 — change", "Abonnement SUB-000012 — ændring"),
+            ("Subscription to the portal", "Subscription to the portal"),
+            ("Premium support plan", "Premium support plan"),
+        ] {
+            assert_eq!(translated_description(text, &names, word), wanted);
+        }
+    }
 }

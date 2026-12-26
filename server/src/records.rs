@@ -525,9 +525,9 @@ impl<'a> Selection<'a> {
             self.binds.push(text.to_string());
             let within = |name: &str| format!("position(lower(${}) in lower({name})) > 0", self.binds.len());
             // Продукт находят и по его названию на языке пользователя.
-            let found = match language::renames(&self.obj.name) {
-                true => format!("({} OR {})", within("t.name"), within(language::name_column(&self.obj.name))),
-                false => within("t.name"),
+            let found = match language::renamed(&self.obj.name, within) {
+                Some(renamed) => format!("({} OR {renamed})", within("t.name")),
+                None => within("t.name"),
             };
             self.narrowing.push_str(&format!(" AND {found}"));
         }

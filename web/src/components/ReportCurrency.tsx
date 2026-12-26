@@ -5,6 +5,7 @@ import type { LeftOut } from '../api';
 import { useObjects } from '../App';
 import { CURRENCIES_PATH } from '../lib/currencies';
 import { t } from '../lib/i18n';
+import { formatDate } from '../lib/fields';
 import { periodLabel } from '../lib/reports';
 
 const CURRENCY_PARAM = 'currency';
@@ -70,11 +71,11 @@ function notIncluded({ count, currency, first_rate: first }: LeftOut, deals: boo
   if (deals) {
     return first === null
       ? t('{count, plural, one {# deal is not included: there is no exchange rate of {currency} on the close date.} other {# deals are not included: there is no exchange rate of {currency} on the close date.}}', { count, currency })
-      : t('{count, plural, one {# deal is not included: there is no exchange rate of {currency} on the close date, the first one is from {first}.} other {# deals are not included: there is no exchange rate of {currency} on the close date, the first one is from {first}.}}', { count, currency, first });
+      : t('{count, plural, one {# deal is not included: there is no exchange rate of {currency} on the close date, the first one is from {first}.} other {# deals are not included: there is no exchange rate of {currency} on the close date, the first one is from {first}.}}', { count, currency, first: formatDate(first) });
   }
   return first === null
     ? t('{count, plural, one {# record is not included: there is no exchange rate of {currency} on its date.} other {# records are not included: there is no exchange rate of {currency} on their dates.}}', { count, currency })
-    : t('{count, plural, one {# record is not included: there is no exchange rate of {currency} on its date, the first one is from {first}.} other {# records are not included: there is no exchange rate of {currency} on their dates, the first one is from {first}.}}', { count, currency, first });
+    : t('{count, plural, one {# record is not included: there is no exchange rate of {currency} on its date, the first one is from {first}.} other {# records are not included: there is no exchange rate of {currency} on their dates, the first one is from {first}.}}', { count, currency, first: formatDate(first) });
 }
 
 /** Чего нет в суммах из-за курса, которого не ввели. */

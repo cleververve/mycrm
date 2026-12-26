@@ -2075,9 +2075,9 @@ pub fn shown_steps(access: &Access, steps: &Value) -> bool {
 }
 
 /// Что CRM сама записала о неполном и невозможном — на языке пользователя.
-fn problems(record: &mut Value) {
+fn problems(record: &mut Value, authored: &[String]) {
     for field in ["discount_error", "rule_error", "bundle_error", "configuration_error", "price_error"] {
-        language::put(record, field, |text| text.split("; ").map(language::message).collect::<Vec<_>>().join("; "));
+        language::put(record, field, |text| language::problems(text, authored));
     }
 }
 
@@ -2086,7 +2086,8 @@ pub(crate) async fn read_quote(conn: &mut PgConnection, access: &Access, quote: 
     let sql = format!("SELECT {} FROM {} t WHERE t.id = $1", access.record_json(QUOTE_OBJECT), quote.view());
     let mut header: Option<Value> =
         sqlx::query_scalar(AssertSqlSafe(sql)).persistent(false).bind(id).fetch_optional(&mut *conn).await?;
-    header.iter_mut().for_each(problems);
+    let authored = configurator::authored(conn).await?;
+    header.iter_mut().for_each(|header| problems(header, &authored));
     // Шаги показывают прайсовую цену и скидку: кому закрыто хоть одно из этих полей, тому закрыты и они.
     let open = !["list_price", "contracted_price", "unit_price", "discount_percent", "discount_amount"]
         .iter()
@@ -2107,7 +2108,7 @@ pub(crate) async fn read_quote(conn: &mut PgConnection, access: &Access, quote: 
     let rows = bundles::in_tree_order(rows, |(_, _, _, id, parent)| (id.clone(), parent.clone()));
     let mut products: Vec<(String, Option<String>)> = Vec::new();
     for (mut line, steps, sold, _, _) in rows {
-        problems(&mut line);
+        problems(&mut line, &authored);
         products.extend(line["product_id"].as_str().map(|product| {
             (product.to_string(), line[bundles::COMPONENT].as_str().map(str::to_string))
         }));
@@ -2131,7 +2132,7 @@ pub(crate) async fn read_quote(conn: &mut PgConnection, access: &Access, quote: 
     let offers = bundles::offers(conn, access, &sold, pricebook.as_deref()).await?;
     let rules = configurator::shown(conn, access, id).await?;
     let usage = crate::usage::of_quote(conn, access, id).await?;
-    let groups: Vec<Value> = if access.can(GROUP_OBJECT, Action::Read) {
+    let mut groups: Vec<Value> = if access.can(GROUP_OBJECT, Action::Read) {
         let sql = format!(
             "SELECT {} FROM crm.v_quote_group t WHERE t.quote_id = $1 ORDER BY t.sort_order, t.id",
             access.record_json(GROUP_OBJECT)
@@ -2140,6 +2141,7 @@ pub(crate) async fn read_quote(conn: &mut PgConnection, access: &Access, quote: 
     } else {
         Vec::new()
     };
+    groups.iter_mut().for_each(|group| problems(group, &authored));
     Ok(json!({ "quote": header, "groups": groups, "lines": lines, "pricing": pricing, "withdrawn": withdrawn, "classes": classes, "bundles": offers, "rules": rules, "usage": usage }))
 }
 

@@ -892,7 +892,7 @@ p.hint {
 /* Поверх всей страницы (`useListPlace`): место у поля задаёт скрипт. */
 .lookup-list:popover-open {
   position: fixed;
-  inset-inline-end: auto;
+  inset-inline: auto;
   color: inherit;
 }
 

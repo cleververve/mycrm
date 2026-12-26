@@ -124,8 +124,8 @@ mycrm api GET /api/activity-kinds   # виды активностей, docs/acti
 - `mycrm translation load --language uk --file <файл.csv>` — колонки `kind`, `owner`, `part`, `translation`, лучше и `source`: по ней видно, что
   текст в CRM с тех пор изменился. Пустая `translation` ничего не меняет.
 
-Итог загрузки: `saved`, `unknown` (в CRM такого текста нет), `outdated` (текст уже другой). Файл пишется пачками по 5000: ошибка в пачке
-отклоняет её целиком.
+Итог загрузки: `saved`, `skipped_unknown` и `skipped_outdated` — номера строк файла, которых нет в CRM и чей текст уже другой. Файл пишется
+пачками по 5000: ошибка отклоняет пачку целиком, `saved_before` в ней — сколько записано раньше.
 
 ## Чего нет
 

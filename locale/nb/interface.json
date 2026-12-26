@@ -1497,5 +1497,6 @@
  "“{name}”: tried again.": "«{name}»: prøvd igjen.",
  "“{word}” is not a condition number, AND, OR, NOT or a parenthesis": "«{word}» er verken et betingelsesnummer, AND, OR, NOT eller en parentes",
  "verb|Record": "Registrer",
- "length|Term": "Løpetid"
+ "length|Term": "Løpetid",
+ "Saved before the error: {count}.": "Lagret før feilen: {count}."
 }

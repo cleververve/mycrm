@@ -129,7 +129,7 @@ describe('DashboardPage', () => {
     const router = open('/dashboards/D1');
     await screen.findByText('Sum of Amount (EUR) by Stage');
     await screen.findByText('50% of the goal 100.00');
-    expect(tile('Stages').getByRole('status').textContent).toBe('2 records are not included: there is no exchange rate of GBP on their dates, the first one is from 2026-01-01.');
+    expect(tile('Stages').getByRole('status').textContent).toBe('2 records are not included: there is no exchange rate of GBP on their dates, the first one is from 1/1/2026.');
     change('In', 'USD');
     await screen.findByText('Sum of Amount (USD) by Stage');
     await screen.findByText('25% of the goal 200');
