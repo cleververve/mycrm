@@ -206,7 +206,7 @@ struct Item {
     place: String,
 }
 
-const SETUP_ITEMS: &str = "
+pub const SETUP_ITEMS: &str = "
     SELECT 'object' AS kind, c.relname::text AS owner, 'label' AS part, o.label AS source, o.label AS place, 1 AS n, o.label AS a, 0 AS b
       FROM crm.object_type o JOIN pg_class c ON c.oid = o.rel
     UNION ALL

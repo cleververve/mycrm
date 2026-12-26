@@ -393,6 +393,14 @@ export function applyChange(
 
 // --- Отображение -------------------------------------------------------------
 
+/** День `ГГГГ-ММ-ДД` так, как пишут на языке пользователя; пусто — пусто. */
+export function formatDate(value: unknown, locale = shownLocale()): string {
+  if (value === null || value === undefined) return '';
+  // Дата без времени: разбирается как местная, чтобы день не съехал из-за пояса.
+  const [y, m, d] = String(value).split('-').map(Number);
+  return !y || !m || !d ? String(value) : new Date(y, m - 1, d).toLocaleDateString(locale);
+}
+
 /** Момент времени в часовом поясе пользователя. */
 export function formatDateTime(value: unknown, locale = shownLocale()): string {
   const date = new Date(String(value));
@@ -407,12 +415,8 @@ export function formatValue(field: FieldMeta, value: unknown, locale = shownLoca
   switch (field.type) {
     case 'checkbox':
       return value === true ? t('Yes') : t('No');
-    case 'date': {
-      // Дата без времени: разбирается как местная, чтобы день не съехал из-за пояса.
-      const [y, m, d] = String(value).split('-').map(Number);
-      if (!y || !m || !d) return String(value);
-      return new Date(y, m - 1, d).toLocaleDateString(locale);
-    }
+    case 'date':
+      return formatDate(value, locale);
     case 'datetime':
       return formatDateTime(value, locale);
     case 'integer':
@@ -474,6 +478,6 @@ export function totalProblem(total: RecordTotal): string | null {
   if (total.reason === 'too_large') return t('Not calculated: the total in {currency} does not fit this field.', { currency: total.currency });
   if (total.reason === 'totals') return t('Not calculated: one of the totals it is made of is not calculated.');
   if (total.missing.length === 0) return t('Not calculated: an exchange rate to {currency} is missing.', { currency: total.currency });
-  const rates = total.missing.map((m) => t('{currency} on {date}', { currency: m.currency, date: m.date }));
+  const rates = total.missing.map((m) => t('{currency} on {date}', { currency: m.currency, date: formatDate(m.date) }));
   return t('Not calculated: no exchange rate for {rates}.', { rates: rates.join(', ') });
 }

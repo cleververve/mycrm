@@ -98,7 +98,7 @@ code {
   flex: 0 0 200px;
   padding: 12px 8px;
   background: var(--surface);
-  border-right: 1px solid var(--border);
+  border-inline-end: 1px solid var(--border);
   overflow-y: auto;
 }
 
@@ -139,15 +139,15 @@ code {
   color: var(--text);
   font: inherit;
   font-weight: 600;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 
 .app-switch > [role='menu'] {
   position: absolute;
   top: calc(100% + 4px);
-  right: 0;
-  left: 0;
+  inset-inline-end: 0;
+  inset-inline-start: 0;
   z-index: 1400;
   padding: 4px;
   border: 1px solid var(--border);
@@ -165,7 +165,7 @@ code {
   background: transparent;
   color: inherit;
   font: inherit;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 
@@ -251,7 +251,7 @@ code {
   background: none;
   color: var(--text);
   font: inherit;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 
@@ -341,8 +341,8 @@ code {
 .global-search-popup {
   position: absolute;
   top: calc(100% + 4px);
-  right: 0;
-  left: 0;
+  inset-inline-end: 0;
+  inset-inline-start: 0;
   max-height: min(480px, 70vh);
   padding: 4px;
   overflow-y: auto;
@@ -658,7 +658,7 @@ table.plain .check {
   margin: 6px 0 0;
 }
 
-:is(.field, .inline-form, table.plain) :is(input[type='text'], input[type='number'], input[type='password'], input[type='date'], input[type='datetime-local'], input:not([type]), select, textarea),
+:is(.field, .inline-form, table.plain) :is(input[type='text'], input[type='search'], input[type='number'], input[type='password'], input[type='date'], input[type='datetime-local'], input:not([type]), select, textarea),
 .search {
   width: 100%;
   padding: 6px 9px;
@@ -805,7 +805,7 @@ p.hint {
 
 .error-banner ul {
   margin: 4px 0 0;
-  padding-left: 20px;
+  padding-inline-start: 20px;
 }
 
 .error-banner p {
@@ -876,8 +876,8 @@ p.hint {
   position: absolute;
   z-index: 10;
   top: calc(100% + 2px);
-  right: 0;
-  left: 0;
+  inset-inline-end: 0;
+  inset-inline-start: 0;
   max-height: 260px;
   margin: 0;
   padding: 4px;
@@ -892,7 +892,7 @@ p.hint {
 /* Поверх всей страницы (`useListPlace`): место у поля задаёт скрипт. */
 .lookup-list:popover-open {
   position: fixed;
-  right: auto;
+  inset-inline-end: auto;
   color: inherit;
 }
 
@@ -1097,7 +1097,7 @@ table.plain th,
 table.plain td {
   padding: 7px 10px;
   border-bottom: 1px solid var(--border);
-  text-align: left;
+  text-align: start;
   vertical-align: middle;
 }
 
@@ -1116,7 +1116,7 @@ table.plain tbody tr:last-child td {
 }
 
 table.plain .row-actions button {
-  margin-left: 4px;
+  margin-inline-start: 4px;
   padding: 2px 8px;
 }
 
@@ -1127,7 +1127,7 @@ table.plain .row-actions button {
 
   .sidebar {
     flex: none;
-    border-right: 0;
+    border-inline-end: 0;
     border-bottom: 1px solid var(--border);
     max-height: 100%;
   }
@@ -1250,11 +1250,11 @@ fieldset.events > label {
 }
 
 .code-editor .cm-cursor {
-  border-left-color: var(--text);
+  border-inline-start-color: var(--text);
 }
 
 .code-editor .cm-gutters {
-  border-right: 1px solid var(--border);
+  border-inline-end: 1px solid var(--border);
   background: var(--bg);
   color: var(--text-muted);
 }
@@ -1338,7 +1338,7 @@ fieldset.events > label {
   background: none;
   color: var(--accent);
   font-size: 13px;
-  text-align: left;
+  text-align: start;
   overflow-wrap: anywhere;
 }
 
@@ -1367,7 +1367,7 @@ fieldset.events > label {
   display: inline-flex;
   flex: none;
   gap: 4px;
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 
 .layout-moves button {
@@ -1448,7 +1448,7 @@ fieldset.events > label {
 .condition-number {
   min-width: 1.5em;
   color: var(--text-muted);
-  text-align: right;
+  text-align: end;
 }
 
 .condition-row > input[type='text'].condition-logic {
@@ -1546,7 +1546,7 @@ fieldset.events > label {
 }
 
 .layout-chip span {
-  margin-right: 4px;
+  margin-inline-end: 4px;
 }
 
 .layout-region .layout-chip button {
@@ -1803,7 +1803,7 @@ fieldset.events > label {
 
 /* Теги и действия в строке поля не слипаются. */
 .setup-grid .tag + .tag {
-  margin-left: 6px;
+  margin-inline-start: 6px;
 }
 
 .removal {
@@ -1826,7 +1826,7 @@ fieldset.events > label {
 
 .removal ul {
   margin: 0 0 10px;
-  padding-left: 20px;
+  padding-inline-start: 20px;
 }
 
 .removal li {
@@ -1850,7 +1850,7 @@ fieldset.events > label {
   background: transparent;
   color: inherit;
   font: inherit;
-  text-align: left;
+  text-align: start;
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: pointer;
@@ -1907,7 +1907,7 @@ fieldset.events > label {
 .list-settings-menu {
   position: absolute;
   top: calc(100% + 4px);
-  right: 0;
+  inset-inline-end: 0;
   z-index: 1400;
   width: max-content;
   max-width: 360px;
@@ -1936,7 +1936,7 @@ fieldset.events > label {
   background: transparent;
   color: inherit;
   font: inherit;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 
@@ -2093,7 +2093,7 @@ fieldset.events > label {
 
 .cell-pencil {
   flex-shrink: 0;
-  margin-left: auto;
+  margin-inline-start: auto;
   padding: 0 2px 0 4px;
   border: 0;
   background: transparent;
@@ -2169,7 +2169,7 @@ fieldset.events > label {
 }
 
 .cell-editor input[type='checkbox'] {
-  margin-left: var(--dg-cell-padding-x);
+  margin-inline-start: var(--dg-cell-padding-x);
 }
 
 .cell-editor [aria-invalid='true'] {
@@ -2247,7 +2247,7 @@ fieldset.events > label {
 .edit-panel-actions {
   display: flex;
   gap: 8px;
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 
 .edit-panel button[aria-disabled='true'] {
@@ -2413,7 +2413,7 @@ fieldset.events > label {
 }
 
 :is(.quote-lines, .price-rule, .account-subscriptions, .subscription-changes, .order-lines, .invoice-lines, .account-billing) :is(td, th).number {
-  text-align: right;
+  text-align: end;
   font-variant-numeric: tabular-nums;
 }
 
@@ -2462,7 +2462,7 @@ fieldset.events > label {
 /* Поле исполненного — по ширине числа. */
 .order-lines td.number input {
   width: 6em;
-  text-align: right;
+  text-align: end;
 }
 
 .quote-lines td input:not([type='date']) {
@@ -2528,11 +2528,11 @@ fieldset.events > label {
 }
 
 .bundle-options .bundle-option > :last-child:not(label) {
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 
 .quote-lines .line-group th {
-  text-align: left;
+  text-align: start;
   font-weight: 600;
   padding-top: 16px;
 }
@@ -2586,13 +2586,13 @@ fieldset.events > label {
 }
 
 .quote-lines .rule-messages button {
-  margin-left: 8px;
+  margin-inline-start: 8px;
   padding: 2px 8px;
 }
 
 .quote-lines .explanation ol {
   margin: 0;
-  padding-left: 20px;
+  padding-inline-start: 20px;
 }
 
 .quote-lines td :is(input, select)[aria-invalid='true'] {
@@ -2620,7 +2620,7 @@ fieldset.events > label {
 }
 
 .usage :is(td, th).number {
-  text-align: right;
+  text-align: end;
   font-variant-numeric: tabular-nums;
 }
 
@@ -2643,7 +2643,7 @@ fieldset.events > label {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  margin-right: 12px;
+  margin-inline-end: 12px;
 }
 
 .product-attributes .choice input {
@@ -2730,7 +2730,7 @@ fieldset.events > label {
 
 .procedure-steps {
   margin: 0;
-  padding-left: 20px;
+  padding-inline-start: 20px;
 }
 
 .price-procedure .step-header {
@@ -2777,7 +2777,7 @@ fieldset.events > label {
 /* --- Согласование --------------------------------------------------------- */
 
 .menu-count {
-  margin-left: 6px;
+  margin-inline-start: 6px;
   padding: 1px 7px;
   border-radius: 10px;
   background: var(--accent);
@@ -2858,8 +2858,8 @@ fieldset.events > label {
 }
 
 .report-output > label {
-  float: right;
-  margin-left: 16px;
+  float: inline-end;
+  margin-inline-start: 16px;
 }
 
 .report-output .hint {
@@ -2888,7 +2888,7 @@ fieldset.events > label {
 }
 
 .report-table .number {
-  text-align: right;
+  text-align: end;
   font-variant-numeric: tabular-nums;
 }
 
@@ -2928,7 +2928,7 @@ fieldset.events > label {
   display: inline-block;
   width: 22px;
   height: 5px;
-  margin-right: 4px;
+  margin-inline-end: 4px;
   border-radius: 2px;
   background: var(--forecast-1);
   vertical-align: middle;
@@ -3017,7 +3017,7 @@ fieldset.events > label {
 .sales-plans tbody th,
 .sales-plans tfoot th {
   position: sticky;
-  left: 0;
+  inset-inline-start: 0;
   z-index: 1;
   background: var(--surface);
   white-space: nowrap;
@@ -3026,7 +3026,7 @@ fieldset.events > label {
 .sales-plans td input {
   width: 100%;
   min-width: 84px;
-  text-align: right;
+  text-align: end;
   font-variant-numeric: tabular-nums;
 }
 
@@ -3114,7 +3114,7 @@ fieldset.events > label {
 .timeline-filter-panel {
   position: absolute;
   top: calc(100% + 4px);
-  right: 0;
+  inset-inline-end: 0;
   z-index: 20;
   width: min(420px, 100%);
   padding: 14px 16px;
@@ -3132,7 +3132,7 @@ fieldset.events > label {
 
 .timeline .timeline-links {
   margin: 6px 0 12px;
-  text-align: right;
+  text-align: end;
 }
 
 .timeline-section {
@@ -3151,7 +3151,7 @@ fieldset.events > label {
   background: none;
   color: inherit;
   font: inherit;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 
@@ -3249,7 +3249,7 @@ fieldset.events > label {
 .timeline-menu-items {
   position: absolute;
   top: calc(100% + 4px);
-  right: 0;
+  inset-inline-end: 0;
   z-index: 15;
   min-width: 120px;
   padding: 4px;
@@ -3268,7 +3268,7 @@ fieldset.events > label {
   background: none;
   color: inherit;
   font: inherit;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
 }
 
@@ -3443,7 +3443,7 @@ fieldset.events > label {
 
 .plan-steps {
   margin: 8px 0 0;
-  padding-left: 22px;
+  padding-inline-start: 22px;
 }
 
 .plan-steps li {
@@ -3451,7 +3451,7 @@ fieldset.events > label {
 }
 
 .plan-steps li > span {
-  margin-right: 12px;
+  margin-inline-end: 12px;
 }
 
 .plan-step-name {
@@ -3519,7 +3519,7 @@ fieldset.events > label {
 }
 
 .list-kind button:last-child {
-  margin-left: -1px;
+  margin-inline-start: -1px;
   border-radius: 0 var(--radius) var(--radius) 0;
 }
 
@@ -3558,7 +3558,7 @@ fieldset.events > label {
 }
 
 .board-card-move {
-  margin-left: auto;
+  margin-inline-start: auto;
   padding: 0 8px;
   border: 0;
   border-radius: var(--radius);
@@ -3632,4 +3632,65 @@ fieldset.events > label {
     min-width: 44px;
     min-height: 36px;
   }
+}
+
+/* --- Языки и переводы (docs/translations.md) --- */
+.translation-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.translation-table td {
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.translation-table .hint {
+  display: block;
+}
+
+.translation-table textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font: inherit;
+}
+
+.translation-source {
+  white-space: pre-line;
+}
+
+.custom-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 16px;
+}
+
+.custom-label-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.custom-label-text p {
+  margin: 4px 0 0;
+  white-space: pre-line;
+}
+
+/* Отборы и действия — одной строкой, а не каждый во всю ширину. */
+.translations .inline-form :is(select, input[type='search']) {
+  width: auto;
+  flex: 0 1 260px;
+}
+
+/* --- Письмо справа налево --- */
+
+/* Таблица и доска ставят колонки по отступу слева: сами они остаются слева направо, а текст в них читается по-своему. */
+[dir='rtl'] :is(.dg-root, .dg-kanban) {
+  direction: ltr;
+}
+
+/* Введённое на другом языке стоит в поле так, как читается. */
+[dir='rtl'] :is(input, textarea, .dg-cell, .dg-columnHeaderTitle) {
+  unicode-bidi: plaintext;
 }

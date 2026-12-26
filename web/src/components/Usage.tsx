@@ -12,6 +12,7 @@ import { amountOf, termFields, USAGE_RECORD_OBJECT } from '../lib/usage';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
+import { formatDate } from '../lib/fields';
 
 interface TermsProps {
   id: string;
@@ -117,7 +118,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
       const before = periods.find((p) => p.period_start <= day && day <= p.period_end);
       const look = before?.used == null
         ? t('Check the table before you try again.')
-        : t('Check the table before you try again: the period from {date} had {amount} used.', { date: before.period_start, amount: amountOf(before.used) });
+        : t('Check the table before you try again: the period from {date} had {amount} used.', { date: formatDate(before.period_start), amount: amountOf(before.used) });
       setFailed(lost ? uncertainError(t('the usage'), look) : reason);
       if (lost) reload();
     } finally {
@@ -148,9 +149,9 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
             <tbody>
               {periods.map((p) => (
                 <tr key={p.period_start}>
-                  <td>{p.period_start}</td>
+                  <td>{formatDate(p.period_start)}</td>
                   <td>
-                    {p.period_end}
+                    {formatDate(p.period_end)}
                     {!p.is_closed && <span className="hint"> {t('so far')}</span>}
                   </td>
                   <td className="number">{amountOf(p.used)}</td>
@@ -226,7 +227,7 @@ export function AccountUsage({ id, version }: { id: string; version: unknown }) 
             link: (inside: ReactNode) => <Link to={`/o/${SUBSCRIPTION_OBJECT}/${s.subscription_id}`}>{inside}</Link>,
             used: amountOf(s.used),
             unit: String(s.unit ?? s.name),
-            date: String(s.period_end),
+            date: formatDate(s.period_end),
           };
           return (
             <li key={s.subscription_id}>
@@ -244,8 +245,8 @@ export function AccountUsage({ id, version }: { id: string; version: unknown }) 
         {data.packs.map((p) => (
           <li key={p.order_line_id}>
             {t('Prepaid {name}: {left} of {quantity} {unit} left', { name: p.name, left: amountOf(p.left), quantity: amountOf(p.quantity), unit: p.unit ?? '' })}
-            {p.starts_on && t(', from {date}', { date: p.starts_on })}
-            {p.valid_until && t(', until {date}', { date: p.valid_until })}
+            {p.starts_on && t(', from {date}', { date: formatDate(p.starts_on) })}
+            {p.valid_until && t(', until {date}', { date: formatDate(p.valid_until) })}
           </li>
         ))}
       </ul>

@@ -852,3 +852,14 @@ async fn migration_0086_converts_the_rollups_that_were_there(db: PgPool) {
     migrate(&db, 86..=86).await;
     assert_eq!(sums().await, ("300.00".to_string(), plain, amounts));
 }
+
+/// Каждое название из поставки есть в `locale/setup.json`: оттуда его берут переводчики (docs/translations.md). Названия новой миграции
+/// добавить в файл и перевести.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn every_standard_name_is_in_the_catalog(db: PgPool) {
+    let sql = format!("SELECT DISTINCT source FROM ({}) x", mycrm_server::translations::SETUP_ITEMS);
+    let names: BTreeSet<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).fetch_all(&db).await.unwrap().into_iter().collect();
+    let catalog: BTreeSet<String> = serde_json::from_str(include_str!("../../locale/setup.json")).unwrap();
+    let differ = |a: &BTreeSet<String>, b: &BTreeSet<String>| a.difference(b).cloned().collect::<Vec<_>>();
+    assert_eq!((differ(&names, &catalog), differ(&catalog, &names)), (vec![], vec![]), "(not in the catalog, no longer in CRM)");
+}

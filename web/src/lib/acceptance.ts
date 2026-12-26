@@ -1,6 +1,7 @@
 import type { ObjectDescribe } from '../api';
 import { t } from './i18n';
 import { QUOTE_OBJECT } from './quoteLines';
+import { formatDate } from './fields';
 
 type Values = Readonly<Record<string, unknown>>;
 
@@ -50,7 +51,7 @@ export function startText(date: unknown, today: string): string {
     date < today
       ? 'Any new subscription without a date of its own starts on {date}, which is in the past: it is invoiced from that day.'
       : 'Any new subscription without a date of its own starts on {date}.',
-    { date },
+    { date: formatDate(date) },
   )}`;
 }
 

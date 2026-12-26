@@ -292,7 +292,7 @@ fn price_table() -> DefaultBodyLimit {
 /// Открывает транзакцию от имени пользователя: триггеры схемы `crm` берут из
 /// настройки `crm.user_id` автора изменений, представления — «чьи» просмотры, а
 /// формулы из `crm.time_zone` — пояс, в котором считать «сегодня», `crm.record_text` из
-/// `crm.language` — язык названий продуктов.
+/// `crm.language` — язык названий продуктов, `crm.entry_text` из `crm.entry_words` — слова названий записей прайс-листа.
 pub async fn begin_as(
     db: &PgPool,
     user_id: &str,
@@ -300,10 +300,12 @@ pub async fn begin_as(
     let mut tx = db.begin().await?;
     let zone = rules::request_zone();
     let zone = rules::known_zone(&mut tx, &zone).await?;
-    sqlx::query("SELECT set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true), set_config('crm.language', $3, true)")
+    sqlx::query("SELECT set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true), set_config('crm.language', $3, true),
+                 set_config('crm.entry_words', $4, true)")
         .bind(user_id)
         .bind(zone)
         .bind(language::code().unwrap_or_default())
+        .bind(language::entry_words())
         .execute(&mut *tx)
         .await?;
     Ok(tx)

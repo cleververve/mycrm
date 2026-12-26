@@ -852,10 +852,10 @@ describe('RecordPage: accepting a quote', () => {
     await editRecord({ ...QUOTE, fields: [...QUOTE.fields, day] }, quote({ effective_date: '2099-01-01' }));
     pick('Accepted');
     press('Save');
-    expect(asked()?.textContent).toMatch(/starts on 2099-01-01\.$/);
+    expect(asked()?.textContent).toMatch(/starts on 1\/1\/2099\.$/);
     fireEvent.change(screen.getByLabelText('Effective Date'), { target: { value: '2020-01-01' } });
     press('Save');
-    expect(asked()?.textContent).toMatch(/2020-01-01, which is in the past/);
+    expect(asked()?.textContent).toMatch(/1\/1\/2020, which is in the past/);
   });
 
   it('says when the status is set and nothing was created', async () => {
@@ -887,7 +887,7 @@ describe('RecordPage: totals in different currencies', () => {
     render(<RouterProvider router={router} />);
     const shown = async (label: string) => (await screen.findByText(label)).nextElementSibling?.textContent;
     expect(await shown('total')).toMatch(/USD$/);
-    expect(await shown('largest')).toBe('Not calculated: no exchange rate for EUR on 2025-12-30.');
+    expect(await shown('largest')).toBe('Not calculated: no exchange rate for EUR on 12/30/2025.');
     expect(await shown('hours')).toMatch(/^3/);
     expect(await shown('hours')).not.toMatch(/USD/);
   });

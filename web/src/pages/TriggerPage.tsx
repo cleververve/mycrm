@@ -468,6 +468,10 @@ const COMMON_REFERENCE: { code: string; text: string }[] = [
     code: "db.insert('contact', [values, …]), db.update('contact', [{ id, …values }, …]), db.delete('contact', [id, …])",
     text: 'Up to 200 records at once, all or none, as one db call; an error tells the failed one in error.index.',
   },
+  {
+    code: "label('Deal_won', { deal: record.name })",
+    text: 'The text of a custom label in the language of the user; {deal} in it is replaced. Labels are kept on the page Custom labels.',
+  },
   { code: 'console.log(record)', text: 'Shows a value in the test results and writes it to the server log.' },
 ];
 

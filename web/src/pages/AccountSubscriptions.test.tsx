@@ -129,7 +129,7 @@ describe('subscriptions of an account', () => {
     const router = createMemoryRouter([{ path: '/', element: <SubscriptionChanges id="1" currency="EUR" /> }]);
     render(<RouterProvider router={router} />);
     const rows = (await screen.findAllByRole('row')).slice(1).map((r) => [...r.querySelectorAll('td')].map((cell) => cell.textContent));
-    expect(rows).toEqual([['2027-08-08', 'Q-2', '10', '', '', ''], ['2027-01-01', '', '9', '900.00', '8,100.00', '8,100.00 EUR']]);
+    expect(rows).toEqual([['8/8/2027', 'Q-2', '10', '', '', ''], ['1/1/2027', '', '9', '900.00', '8,100.00', '8,100.00 EUR']]);
   });
 
   it('knows today by the clock of the user', () => {

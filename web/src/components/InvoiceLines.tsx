@@ -9,6 +9,7 @@ import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
 import { LoadError } from './LoadError';
 import { t } from '../lib/i18n';
+import { formatDate } from '../lib/fields';
 
 const PAGE = 200;
 const EMPTY = { description: '', quantity: '1', unit_price: '' };
@@ -98,8 +99,8 @@ export function InvoiceLines({ invoice, canEdit, onChanged }: Props) {
                 <td>
                   <Link to={`/o/${INVOICE_LINE_OBJECT}/${line.id}`}>{String(line.description ?? line.name)}</Link>
                 </td>
-                <td>{String(line.period_start ?? '')}</td>
-                <td>{String(line.period_end ?? '')}</td>
+                <td>{formatDate(line.period_start)}</td>
+                <td>{formatDate(line.period_end)}</td>
                 <td className="number">{line.quantity != null && Number(line.quantity)}</td>
                 <td className="number">{line.unit_price != null && money(line.unit_price)}</td>
                 <td className="number">{line.amount != null && money(line.amount)}</td>

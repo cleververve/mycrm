@@ -210,7 +210,7 @@ describe('quote lines', () => {
     await screen.findByText('No change, was 9 × 900.00');
     // У изменения подписки свой конец: срока у него не выбирают.
     expect(screen.queryByLabelText('Periods, Seat')).toBeNull();
-    screen.getByText('until 2027-12-31');
+    screen.getByText('until 12/31/2027');
     fireEvent.change(screen.getByLabelText('Quantity, Seat'), { target: { value: '10' } });
     fireEvent.change(screen.getByLabelText('Term type, Desk'), { target: { value: 'end' } });
     await screen.findByText('Enter the first and the last day');

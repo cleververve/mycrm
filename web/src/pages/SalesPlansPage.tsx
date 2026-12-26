@@ -195,7 +195,7 @@ function PlanInputs({ idBase, row, months, texts, year, onYear, onChange }: Inpu
   const team = sumOf(row.team);
   return (
     <tr>
-      <th scope="row" style={{ paddingLeft: `${10 + row.depth * 20}px` }}>
+      <th scope="row" style={{ paddingInlineStart: `${10 + row.depth * 20}px` }}>
         {row.name}
         {!row.active && <span className="tag">Inactive</span>}
       </th>

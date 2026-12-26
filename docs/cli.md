@@ -116,6 +116,17 @@ mycrm api GET /api/activity-kinds   # виды активностей, docs/acti
 
 Итог — как у ролей: `set` или `deleted`, `unchanged`, `failed`, `errors`, `not_confirmed`, `stopped_by`.
 
+## Переводы
+
+Что переводится и чей перевод важнее — `docs/translations.md`. Меняет только администратор.
+
+- `mycrm translation list --language uk [--kind field] [--state missing|outdated|own] [--csv]` — тексты CRM и их переводы.
+- `mycrm translation load --language uk --file <файл.csv>` — колонки `kind`, `owner`, `part`, `translation`, лучше и `source`: по ней видно, что
+  текст в CRM с тех пор изменился. Пустая `translation` ничего не меняет.
+
+Итог загрузки: `saved`, `unknown` (в CRM такого текста нет), `outdated` (текст уже другой). Файл пишется пачками по 5000: ошибка в пачке
+отклоняет её целиком.
+
 ## Чего нет
 
 - Отдельных токенов API с урезанными правами: у CLI права вошедшего пользователя. Агенту, которому хватит

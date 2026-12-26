@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::{env, fs};
 
-/// Словари из поставки: `locale/<язык>/{setup,messages,documents}.json`. Новый язык — новая папка, перечня в коде нет.
+/// Словари из поставки: `locale/<язык>/{setup,messages,documents,interface}.json`. Новый язык — новая папка, перечня в коде нет.
 fn main() {
     println!("cargo:rerun-if-changed=../migrations");
     println!("cargo:rerun-if-changed=../locale");
@@ -17,7 +17,7 @@ fn main() {
             let path = folder.path().join(file);
             if path.exists() { format!("include_str!({:?})", path.canonicalize().unwrap()) } else { "\"{}\"".to_string() }
         };
-        writeln!(code, "({name:?}, [{}, {}, {}]),", file("setup.json"), file("messages.json"), file("documents.json")).unwrap();
+        writeln!(code, "({name:?}, [{}, {}, {}, {}]),", file("setup.json"), file("messages.json"), file("documents.json"), file("interface.json")).unwrap();
     }
     code.push(']');
     fs::write(Path::new(&env::var("OUT_DIR").unwrap()).join("locales.rs"), code).unwrap();

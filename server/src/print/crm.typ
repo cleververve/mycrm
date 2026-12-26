@@ -53,7 +53,7 @@
 #let day(x) = if not is-blank(x) {
   let (y, m, d) = x.slice(0, 10).split("-").map(int)
   let month = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec").at(m - 1)
-  str(d) + " " + say(month) + " " + str(y)
+  say("{day} {month} {year}", day: d, month: say(month), year: y)
 }
 
 // Текст из нескольких строк как он есть.

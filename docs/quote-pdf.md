@@ -38,7 +38,8 @@
 Шаблону доступны `#import "/crm.typ": *` и из него:
 
 - `quote` (в нём `account` и `opportunity` записями), `lines`, `groups`, `data` — всё вместе, ещё `data.today`, `data.user`,
-  `data.template`. Числа и даты — текстом. Закрытого поля в записи нет вовсе, поэтому читают их через
+  `data.template`, `data.texts` (слова на языке документа: `say("Total")`), `data.labels` (свои надписи: `label-text("Name")`), `data.language`
+  (`docs/translations.md`). Числа и даты — текстом. Закрытого поля в записи нет вовсе, поэтому читают их через
   `quote.at("total", default: none)`.
 - в шаблоне счёта вместо `quote` и `groups` — `invoice` (в нём `account` и `credited` — счёт, к которому кредит-нота) и `lines`;
 - `usage-text(line)` — условия использования строки словами; пусто, если их нет (`docs/usage.md`);

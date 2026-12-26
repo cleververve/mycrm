@@ -118,7 +118,7 @@ function Exceptions({ object, id, attributes, canEdit, onSaved }: Props) {
                           change(a.code, { values, default: lost ? null : now.default });
                         }}
                       />{' '}
-                      {value}
+                      {a.value_labels?.[value] ?? value}
                     </label>
                   ))}
                 </td>

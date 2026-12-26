@@ -526,7 +526,7 @@ describe('totalProblem', () => {
       { currency: 'UAH', date: '2026-01-02', records: 1 },
     ];
     expect(totalProblem({ currency: 'USD', reason: null, missing: [] })).toBeNull();
-    expect(totalProblem({ currency: 'USD', reason: 'rates', missing })).toBe('Not calculated: no exchange rate for EUR on 2025-12-30, UAH on 2026-01-02.');
+    expect(totalProblem({ currency: 'USD', reason: 'rates', missing })).toBe('Not calculated: no exchange rate for EUR on 12/30/2025, UAH on 1/2/2026.');
     expect(totalProblem({ currency: 'USD', reason: 'rates', missing: [] })).toBe('Not calculated: an exchange rate to USD is missing.');
     expect(totalProblem({ currency: 'USD', reason: 'too_large', missing: [] })).toMatch(/does not fit/);
     expect(totalProblem({ currency: 'USD', reason: 'totals', missing: [] })).toMatch(/one of the totals/);

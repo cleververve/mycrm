@@ -38,8 +38,8 @@ it('says when the subscriptions start', () => {
   const text = (date: unknown) => startText(date, '2027-02-10');
   expect(text(undefined)).toBe('');
   expect([text(null), text(''), text('2027-02-10')].every((t) => / starts today\.$/.test(t))).toBe(true);
-  expect(text('2027-03-01')).toMatch(/starts on 2027-03-01\.$/);
-  expect(text('2027-01-31')).toMatch(/2027-01-31, which is in the past: it is invoiced from that day\.$/);
+  expect(text('2027-03-01')).toMatch(/starts on 3\/1\/2027\.$/);
+  expect(text('2027-01-31')).toMatch(/1\/31\/2027, which is in the past: it is invoiced from that day\.$/);
   expect(startsText(['2027-03-01'], '2027-02-10')).toBe(text('2027-03-01'));
   expect(startsText(['2027-03-01', null, undefined], '2027-02-10')).toBe('');
   expect(startsText(['2027-01-31', '2027-03-01', '2027-02-09'], '2027-02-10')).toMatch(/of 2 of them is in the past/);

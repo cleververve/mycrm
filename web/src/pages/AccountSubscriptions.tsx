@@ -17,6 +17,7 @@ import {
   unavailable,
   type SubscriptionAction,
 } from '../lib/subscriptions';
+import { formatDate } from '../lib/fields';
 
 /** Подписок на экране не больше. */
 const LIMIT = 200;
@@ -169,8 +170,8 @@ export function AccountSubscriptions() {
                         <span className="hint"> {t('per {period}', { period: inSentence(termName(row.billing_period)) })}</span>
                       )}
                     </td>
-                    <td>{String(row.start_date ?? '')}</td>
-                    <td>{row.end_date ? String(row.end_date) : row.selling_model === 'Evergreen' ? t('until cancelled') : ''}</td>
+                    <td>{formatDate(row.start_date)}</td>
+                    <td>{row.end_date ? formatDate(row.end_date) : row.selling_model === 'Evergreen' ? t('until cancelled') : ''}</td>
                   </tr>
                 ))}
               </tbody>

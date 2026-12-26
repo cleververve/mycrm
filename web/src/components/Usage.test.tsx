@@ -70,7 +70,7 @@ it('shows what a subscription has used and records more', async () => {
   render(<SubscriptionUsage id="S1" account="A1" currency="EUR" version="1" />);
   expect(await screen.findByRole('columnheader', { name: 'Kept from before' })).toBeTruthy();
   expect(screen.queryByRole('columnheader', { name: 'From prepaid' })).toBeNull();
-  expect(screen.getAllByRole('row').map((r) => r.textContent)).toContain('2026-01-012026-01-31 so far12,50010,00002,500250.00 EUR');
+  expect(screen.getAllByRole('row').map((r) => r.textContent)).toContain('1/1/20261/31/2026 so far12,50010,00002,500250.00 EUR');
   fireEvent.change(await screen.findByLabelText('Quantity, calls'), { target: { value: '40' } });
   fireEvent.click(screen.getByRole('button', { name: 'Record usage' }));
   expect(await screen.findByText(/was not active/)).toBeTruthy();
@@ -94,9 +94,9 @@ it('sums up the account and is silent without rights', async () => {
     packs: [{ order_line_id: 'O1', name: 'API calls', unit: 'calls', quantity: '1000', left: '500.0000', valid_until: '2026-12-31', starts_on: null }, { order_line_id: 'O2', name: 'API calls', unit: 'calls', quantity: '900', left: '900', valid_until: '2028-12-31', starts_on: '2028-01-01' }],
   });
   render(<AccountUsage id="A1" version="1" />, { wrapper: MemoryRouter });
-  expect(await screen.findByText(/500 of 1,000 calls left, until 2026-12-31/)).toBeTruthy();
-  expect(screen.getByText(/900 calls left, from 2028-01-01, until 2028-12-31/)).toBeTruthy();
-  expect(screen.getAllByRole('listitem')[0]!.textContent).toBe('Platform: 12,500 of 10,500 calls by 2026-01-31, 250.00 EUR to pay so far');
+  expect(await screen.findByText(/500 of 1,000 calls left, until 12\/31\/2026/)).toBeTruthy();
+  expect(screen.getByText(/900 calls left, from 1\/1\/2028, until 12\/31\/2028/)).toBeTruthy();
+  expect(screen.getAllByRole('listitem')[0]!.textContent).toBe('Platform: 12,500 of 10,500 calls by 1/31/2026, 250.00 EUR to pay so far');
   cleanup();
   // Объёмы закрыты: видно только израсходованное.
   const closed = { included: null, carried: null, from_carried: null, from_packs: null, billed: null, amount: null };

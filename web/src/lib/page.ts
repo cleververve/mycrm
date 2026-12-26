@@ -451,16 +451,16 @@ export function selectedTabParam(
  * Какую вкладку открыть клавишей `key` в полосе вкладок (шаблон WAI-ARIA Tabs):
  * ←/→ — соседнюю по кругу, Home/End — первую/последнюю. `ids` — видимые вкладки
  * набора по порядку, `current` — вкладка, на которой фокус. `null` — клавиша не
- * про вкладки (или вкладок нет).
+ * про вкладки (или вкладок нет). `rtl` — вкладки идут справа налево.
  */
-export function tabForKey(ids: readonly string[], current: string, key: string): string | null {
+export function tabForKey(ids: readonly string[], current: string, key: string, rtl = false): string | null {
   const count = ids.length;
   if (count === 0) return null;
   const at = ids.indexOf(current);
   switch (key) {
-    case 'ArrowRight':
+    case rtl ? 'ArrowLeft' : 'ArrowRight':
       return ids[at < 0 ? 0 : (at + 1) % count] ?? null;
-    case 'ArrowLeft':
+    case rtl ? 'ArrowRight' : 'ArrowLeft':
       return ids[at < 0 ? count - 1 : (at - 1 + count) % count] ?? null;
     case 'Home':
       return ids[0] ?? null;

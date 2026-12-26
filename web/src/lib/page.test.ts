@@ -469,6 +469,8 @@ describe('the tab strip from the keyboard', () => {
   it('opens the next or the previous tab with the arrows, round the ends', () => {
     expect(tabForKey(ids, 'a', 'ArrowRight')).toBe('b');
     expect(tabForKey(ids, 'c', 'ArrowRight')).toBe('a');
+    // Справа налево соседняя вкладка — слева.
+    expect([tabForKey(ids, 'a', 'ArrowLeft', true), tabForKey(ids, 'b', 'ArrowRight', true)]).toEqual(['b', 'a']);
     expect(tabForKey(ids, 'b', 'ArrowLeft')).toBe('a');
     expect(tabForKey(ids, 'a', 'ArrowLeft')).toBe('c');
     expect(tabForKey(['a'], 'a', 'ArrowRight')).toBe('a');

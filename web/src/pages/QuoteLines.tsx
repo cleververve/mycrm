@@ -10,7 +10,7 @@ import { LookupInput } from '../components/LookupInput';
 import { useAsync, useDebounced, useUnloadWarning } from '../hooks';
 import { UsageTermsEditor } from '../components/Usage';
 import { attributeText, sameAttribute } from '../lib/attributes';
-import { describeFor } from '../lib/fields';
+import { formatDate, describeFor } from '../lib/fields';
 import { t } from '../lib/i18n';
 import {
   QUOTE_GROUP_OBJECT,
@@ -501,7 +501,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   /** Строка правила, которой в базе ещё нет: править её можно после сохранения. */
   const comingRow = (line: RecordData) => (
     <tr key={line.id} className={stale ? 'stale' : undefined}>
-      <td style={line.parent_line_id == null ? undefined : { paddingLeft: 28 }}>
+      <td style={line.parent_line_id == null ? undefined : { paddingInlineStart: 28 }}>
         {(line.parent_line_id != null && offered.get(String(line.product_id))) || (entryNames.get(String(line.pricebook_entry_id)) ?? '…')}
         {rules?.added[line.id] !== undefined && <div className="hint">{t('Added by the rule “{name}” when you save', { name: String(rules.added[line.id]) })}</div>}
         {line.bundle_error != null && <div className="warning">{String(line.bundle_error)}</div>}
@@ -510,8 +510,8 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
         <RuleMessages messages={(rules?.messages ?? []).filter((m) => m.line_id === line.id)} busy={saving || stale} onAdd={fulfil} />
       </td>
       <td>{String(Number(line.quantity))}</td>
-      {showStart && <td>{String(line.start_date ?? '')}</td>}
-      {showTerm && <td className="nowrap">{line.selling_model === 'Term' && (line.end_date ? t('until {date}', { date: String(line.end_date) }) : line.term != null && `${String(line.term)} × ${termName(line.billing_period)}`)}</td>}
+      {showStart && <td>{formatDate(line.start_date)}</td>}
+      {showTerm && <td className="nowrap">{line.selling_model === 'Term' && (line.end_date ? t('until {date}', { date: formatDate(line.end_date) }) : line.term != null && `${String(line.term)} × ${termName(line.billing_period)}`)}</td>}
       {readable('list_price') && <td className="number">{money(line.list_price)}{derivedHint(line) !== '' && <div className="hint">{derivedHint(line)}</div>}</td>}
       {showDiscount && <td />}
       {readable('unit_price') && <td className="number">{money(line.unit_price)}</td>}
@@ -667,7 +667,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               <th>{t('Product')}</th>
               <th>{t('Quantity')}</th>
               {showStart && <th>{t('First day')}</th>}
-              {showTerm && <th>{t('Term')}</th>}
+              {showTerm && <th>{t('Term', {}, 'length')}</th>}
               {readable('list_price') && <th className="number">{t('List price')}</th>}
               {showDiscount && <th>{t('Discount')}</th>}
               {readable('unit_price') && <th className="number">{t('Net price')}</th>}
@@ -711,7 +711,7 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
               const offer = offerOf(draft.key);
               let level = 0;
               for (let up = parent; up; up = up.parentKey === null ? undefined : byKey.get(up.parentKey)) level += 1;
-              const indent = level > 0 ? { paddingLeft: 8 + level * 20 } : undefined;
+              const indent = level > 0 ? { paddingInlineStart: 8 + level * 20 } : undefined;
               const required = component?.is_required === true && component.product_id !== null;
               const saved = (line?.attributes ?? {}) as Record<string, unknown>;
               const errorId = `error-${draft.key}`;
@@ -813,17 +813,17 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
                         </>
                       )}
                     </td>
-                    {showStart && <td>{line && line.selling_model !== 'One-time' && (follows ? String(line.start_date ?? '') : (
+                    {showStart && <td>{line && line.selling_model !== 'One-time' && (follows ? formatDate(line.start_date) : (
                       <>
                         {day('start', 'start_date', t('First day'))}
-                        {draft.start === '' && !line.subscription_id && typeof quote.effective_date === 'string' && <div className="hint">{t('from {date}', { date: quote.effective_date })}</div>}
+                        {draft.start === '' && !line.subscription_id && typeof quote.effective_date === 'string' && <div className="hint">{t('from {date}', { date: formatDate(quote.effective_date) })}</div>}
                       </>
                     ))}</td>}
                     {showTerm && (
                       <td className="nowrap">
-                        {line?.selling_model === 'Term' && draft.amendment && t('until {date}', { date: String(line.end_date ?? '') })}
+                        {line?.selling_model === 'Term' && draft.amendment && t('until {date}', { date: formatDate(line.end_date) })}
                         {line?.selling_model === 'Term' && !draft.amendment && follows &&
-                          (line.end_date ? t('until {date}', { date: String(line.end_date) }) : line.term != null && `${String(line.term)} × ${termName(line.billing_period)}`)}
+                          (line.end_date ? t('until {date}', { date: formatDate(line.end_date) }) : line.term != null && `${String(line.term)} × ${termName(line.billing_period)}`)}
                         {line?.selling_model === 'Term' && !draft.amendment && !follows && (
                           <span className="with-unit">
                             {draft.termKind === 'end' ? day('end', 'end_date', t('Last day')) : input('term', t('Periods'))}

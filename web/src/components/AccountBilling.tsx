@@ -3,6 +3,7 @@ import { useAsync } from '../hooks';
 import { money } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
 import { t } from '../lib/i18n';
+import { formatDate } from '../lib/fields';
 
 /** Клиент: сколько должен и какие счета впереди. */
 export function AccountBilling({ id, version }: { id: string; version: unknown }) {
@@ -50,7 +51,7 @@ export function AccountBilling({ id, version }: { id: string; version: unknown }
             <tbody>
               {upcoming.map((u) => (
                 <tr key={`${u.date} ${u.currency}`}>
-                  <td>{u.date}</td>
+                  <td>{formatDate(u.date)}</td>
                   <td className="number">{money(u.amount, u.currency)}</td>
                 </tr>
               ))}

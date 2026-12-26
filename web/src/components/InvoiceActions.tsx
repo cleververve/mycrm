@@ -272,7 +272,7 @@ export function InvoiceActions({ invoice, canCreate, onChanged }: Props) {
             <input type="text" maxLength={255} value={payment.reference} onChange={(e) => setPayment({ ...payment, reference: e.target.value })} />
           </label>
           <button type="submit" className="primary" disabled={saving || blind}>
-            {uncertain ? t('Record again') : t('Record')}
+            {uncertain ? t('Record again') : t('Record', {}, 'verb')}
           </button>
           {cancel}
           {isCredit && <p className="hint">{t('A refund is entered below 0: money goes back to the customer.')}</p>}

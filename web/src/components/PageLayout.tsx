@@ -4,7 +4,7 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 
 import type { PageRegion, PageTemplate } from '../api';
-import { t } from '../lib/i18n';
+import { language, t } from '../lib/i18n';
 import { tabForKey } from '../lib/page';
 
 /** Набор вкладок, готовый к показу: только видимые вкладки. */
@@ -75,6 +75,7 @@ function TabSet<B extends { type: string }>({
       set.tabs.map((tab) => tab.id),
       id,
       event.key,
+      language().direction === 'rtl',
     );
     if (next === null) return;
     event.preventDefault();

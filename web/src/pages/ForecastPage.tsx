@@ -286,7 +286,7 @@ function PersonRow({ person, period, onOpen }: { person: ForecastPerson; period:
   const hint = own && t('Own deals: closed {closed}, open {open}', { closed: money(own.closed), open: money(openAmount(own)) });
   return (
     <tr>
-      <th scope="row" style={{ paddingLeft: `${10 + person.depth * 20}px` }} title={hint}>
+      <th scope="row" style={{ paddingInlineStart: `${10 + person.depth * 20}px` }} title={hint}>
         {onOpen ? (
           <button type="button" className="link" onClick={onOpen}>
             {person.name}

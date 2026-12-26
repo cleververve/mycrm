@@ -123,7 +123,9 @@ impl ApiError {
 
     /// Сообщение на языке запроса; слова администратора — какими он их написал (их перевод — уже в них).
     pub fn said(&self) -> String {
-        if !self.errors.is_empty() {
+        // Вокруг нескольких ошибок бывает и своё начало: «the change makes the rule … : …».
+        let joined = || self.errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("; ");
+        if !self.errors.is_empty() && self.message == joined() {
             return self.errors.iter().map(FieldError::said).collect::<Vec<_>>().join("; ");
         }
         if self.authored { self.message.clone() } else { crate::language::message(&self.message) }

@@ -218,10 +218,27 @@ LANGUAGE sql STABLE AS $$
                                 WHERE language = current_setting('crm.language', true) AND kind = 'record' AND owner = p_id AND part = p_column), p_source) END
 $$;
 
--- Название строки прайс-листа — «Продукт (Прайс-лист)»: переводится только продукт.
+-- Название записи прайс-листа — «Seat (Retail, Term, Year, from 2027-01-01)»: переводятся продукт и слова (`crm.entry_words` ставит `begin_as`).
 CREATE FUNCTION crm.entry_text(p_product text, p_name text) RETURNS text
-LANGUAGE sql STABLE AS $$
-    SELECT CASE WHEN coalesce(current_setting('crm.language', true), '') = '' THEN p_name
-                ELSE coalesce((SELECT crm.record_text(p.id, 'name', p.name) || substr(p_name, char_length(p.name) + 1)
-                                 FROM crm.product p WHERE p.id = p_product AND starts_with(p_name, p.name)), p_name) END
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    v_words jsonb := nullif(current_setting('crm.entry_words', true), '')::jsonb;
+    v_name  text;
+    v_rest  text;
+    v_parts text[];
+BEGIN
+    IF coalesce(current_setting('crm.language', true), '') = '' THEN
+        RETURN p_name;
+    END IF;
+    SELECT crm.record_text(p.id, 'name', p.name), substr(p_name, char_length(p.name) + 1) INTO v_name, v_rest
+      FROM crm.product p WHERE p.id = p_product AND starts_with(p_name, p.name);
+    IF v_name IS NULL THEN
+        RETURN p_name;
+    END IF;
+    v_parts := regexp_match(v_rest, '^(.*?)(?:, (Term|Evergreen))?(?:, (Month|Quarter|Year))?(?:, from (\d{4}-\d\d-\d\d))?\)$');
+    IF v_words IS NOT NULL AND v_parts IS NOT NULL THEN
+        v_rest := concat_ws(', ', v_parts[1], v_words ->> v_parts[2], v_words ->> v_parts[3], replace(v_words ->> 'from {date}', '{date}', v_parts[4])) || ')';
+    END IF;
+    RETURN v_name || v_rest;
+END;
 $$;

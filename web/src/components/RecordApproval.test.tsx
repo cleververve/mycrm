@@ -140,7 +140,7 @@ describe('approval of a record', () => {
     await screen.findByText(/waiting for Kim/);
     click('Approve');
     click('Approve');
-    expect((await screen.findByRole('alert')).textContent).toMatch(/also accepts a quote.*2020-01-01, which is in the past/);
+    expect((await screen.findByRole('alert')).textContent).toMatch(/also accepts a quote.*1\/1\/2020, which is in the past/);
     expect(document.activeElement?.textContent).toBe('Go back');
     expect([onChanged.mock.calls.length, recount.mock.calls.length]).toEqual([0, 0]);
     // Поправили комментарий — вопрос снят и сам не возвращается.

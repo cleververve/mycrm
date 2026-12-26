@@ -27,9 +27,11 @@ struct Shipped {
     setup: Words,
     messages: Messages,
     documents: Words,
+    /// Страница читает свой словарь сама; здесь он — чтобы показать администратору, что уже переведено.
+    interface: Words,
 }
 
-const FILES: &[(&str, [&str; 3])] = include!(concat!(env!("OUT_DIR"), "/locales.rs"));
+const FILES: &[(&str, [&str; 4])] = include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
 fn shipped(language: &str) -> &'static Shipped {
     static ALL: OnceLock<HashMap<&'static str, Shipped>> = OnceLock::new();
@@ -40,8 +42,8 @@ fn shipped(language: &str) -> &'static Shipped {
         words
     };
     ALL.get_or_init(|| {
-        let files = FILES.iter().map(|(code, [setup, messages, documents])| {
-            (*code, Shipped { setup: read(setup), messages: Messages::new(read(messages)), documents: read(documents) })
+        let files = FILES.iter().map(|(code, [setup, messages, documents, interface])| {
+            (*code, Shipped { setup: read(setup), messages: Messages::new(read(messages)), documents: read(documents), interface: read(interface) })
         });
         files.collect()
     })
@@ -55,7 +57,8 @@ pub fn shipped_text(language: &str, kind: &str, owner: &str, part: &str, source:
     match kind {
         "message" => shipped.messages.words.get(source),
         "document" => shipped.documents.get(source),
-        "interface" | "label" | "record" | "template" => None,
+        "interface" => shipped.interface.get(source),
+        "label" | "record" | "template" => None,
         _ => setup_word(&shipped.setup, &place(kind, owner, part), source),
     }
     .map(String::as_str)
@@ -271,7 +274,7 @@ pub async fn document(conn: &mut PgConnection, cache: &Cache, wanted: Option<&st
     let texts = if code == ENGLISH { None } else { cache.texts(&mut *conn, &code).await? };
     let texts = texts.unwrap_or_else(|| Arc::new(Texts::english()));
     let setting = if texts.code == ENGLISH { "" } else { texts.code.as_str() };
-    sqlx::query("SELECT set_config('crm.language', $1, true)").bind(setting).execute(conn).await?;
+    sqlx::query("SELECT set_config('crm.language', $1, true), set_config('crm.entry_words', '', true)").bind(setting).execute(conn).await?;
     Ok(Document { texts, direction })
 }
 
@@ -347,6 +350,21 @@ pub fn field(object: &str, column: &str, source: &str) -> String {
 
 pub fn value(object: &str, column: &str, value: &str, source: &str) -> String {
     setup("value", &format!("{object}.{column}"), value, source)
+}
+
+/// Слова в названии записи прайс-листа («Seat (Retail, Term, Year, from 2027-01-01)») для `crm.entry_text`; исходный язык — пусто.
+pub fn entry_words() -> String {
+    if code().is_none() {
+        return String::new();
+    }
+    let mut words = serde_json::Map::new();
+    for (column, values) in [("selling_model", ["One-time", "Term", "Evergreen"]), ("billing_period", ["Month", "Quarter", "Year"])] {
+        for word in values {
+            words.insert(word.to_string(), value("pricebook_entry", column, word, word).into());
+        }
+    }
+    words.insert("from {date}".to_string(), document_word("from {date}").into());
+    Value::Object(words).to_string()
 }
 
 /// Сообщение сервера на языке запроса.
@@ -569,11 +587,32 @@ mod tests {
         assert_eq!([records.option("1", "Blue"), records.option("1", "Green"), records.option("2", "Red")], ["Синій", "Green", "Red"]);
     }
 
+    /// Каждое слово, которое просит печать, есть в каталоге: иначе его нечем перевести.
+    #[test]
+    fn the_words_of_documents_are_in_the_catalog() {
+        let catalog: Vec<String> = serde_json::from_str(include_str!("../../locale/documents.json")).unwrap();
+        for file in [include_str!("print/crm.typ"), include_str!("print/quote.typ"), include_str!("print/invoice.typ")] {
+            for (word, rest) in file.split("say(\"").skip(1).map(|rest| rest.split_once('"').unwrap()) {
+                // Фразу собирают из начала и периода: в каталоге — все варианты целиком.
+                let composed = rest.starts_with(" + ");
+                assert!(catalog.iter().any(|known| if composed { known.starts_with(word) } else { known == word }), "say(\"{word}\")");
+            }
+        }
+    }
+
+    /// Каталог сообщений собран по нынешнему коду.
+    #[test]
+    fn the_catalog_of_messages_is_fresh() {
+        let check = std::process::Command::new("python3").args(["-B", "../locale/messages.py", "--check"]).output().unwrap();
+        assert!(check.status.success(), "python3 locale/messages.py: {}{}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+    }
+
     /// У перевода те же подстановки, что у исходного: иначе сообщение потеряет имя поля.
     #[test]
     fn the_shipped_dictionaries_keep_the_names() {
         for (code, files) in FILES {
-            for file in files {
+            // Тексты страниц с их формами числа проверяет клиент (`web/scripts/check-texts.mjs`).
+            for file in &files[..3] {
                 let words: Words = serde_json::from_str(file).unwrap_or_else(|e| panic!("{code}: {e}"));
                 for (source, text) in words.iter().filter(|(_, text)| !text.is_empty()) {
                     assert_eq!(names_in(source), names_in(text), "{code}: {source}");

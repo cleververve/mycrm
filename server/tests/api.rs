@@ -24991,7 +24991,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
     // Сервер и клиент знают одни и те же страницы.
     let client = include_str!("../../web/src/lib/apps.ts");
     let pages: Vec<String> = client.split("{ name: '").skip(1).map(|p| format!("/{}", p.split('\'').next().unwrap())).collect();
-    assert_eq!(pages.len(), 13);
+    assert_eq!(pages.len(), 15);
     let names: Vec<&str> = pages.iter().map(String::as_str).collect();
     u.ok("root", "POST", "apps", Some(json!({ "label": "Pages", "audience": "everyone", "tabs": tabs(&names) }))).await;
 }
@@ -25482,4 +25482,253 @@ async fn rates_change_under_an_issued_invoice(db: PgPool) {
     let after = read().await;
     assert_eq!((&after["spent"], &after["amount"], &after["last_modified_date"]), (&json!(2.5), &before["amount"], &before["last_modified_date"]));
     u.refused("root", "PATCH", &format!("records/invoice_line/{line}"), Some(json!({ "amount": "1" })), "invoice_issued").await;
+}
+
+// --- Языки и переводы (MC-67, docs/translations.md) ---
+
+/// Ответ на языке `language` — как странице, показанной на нём.
+async fn spoken(u: &Users, who: &str, language: &str, method: &str, path: &str, body: Option<Value>) -> Value {
+    call_with(&u.app, method, &format!("/api/{path}"), body, &[("cookie", &u.cookies[who]), ("x-language", language)]).await.2
+}
+
+/// Язык без словаря в поставке: видно только то, что перевёл администратор.
+async fn esperanto(u: &Users) {
+    u.ok("root", "PUT", "languages/eo", Some(json!({ "name": "Esperanto", "active": true }))).await;
+}
+
+async fn translate(u: &Users, items: Value) -> Value {
+    u.ok("root", "PUT", "translations/eo", Some(json!({ "items": items }))).await
+}
+
+fn translated(kind: &str, owner: &str, part: &str, text: &str) -> Value {
+    json!({ "kind": kind, "owner": owner, "part": part, "text": text })
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn everyone_reads_crm_in_their_language(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    // До входа — язык компании.
+    let shown = async || call(&u.app, "GET", "/api/language", None).await.1;
+    assert_eq!(shown().await, json!({ "code": "en", "locale": null, "direction": "ltr", "texts": {} }));
+    u.refused("dana", "PUT", "languages/eo", Some(json!({ "name": "Esperanto", "active": true })), "forbidden").await;
+    u.ok("root", "PUT", "languages/eo", Some(json!({ "name": "Esperanto", "active": false }))).await;
+    let own = json!({ "language": "eo" });
+    assert_eq!(u.refused("dana", "PUT", "me/language", Some(own.clone()), "validation_failed").await, "language", "inactive");
+    assert_eq!(u.refused("root", "PUT", "languages/company", Some(own.clone()), "validation_failed").await, "language", "inactive");
+    esperanto(&u).await;
+    translate(&u, json!([translated("interface", "", "Save", "Konservi"), translated("object", "account", "label", "Kliento")])).await;
+    u.ok("dana", "PUT", "me/language", Some(own.clone())).await;
+    let hers = u.ok("dana", "GET", "language", None).await;
+    assert_eq!((&hers["code"], &hers["texts"]), (&json!("eo"), &json!({ "Save": "Konservi" })));
+    assert_eq!(u.ok("root", "GET", "language", None).await["code"], "en");
+    u.ok("root", "PUT", "languages/company", Some(own)).await;
+    // Тексты администратора — только вошедшему.
+    assert_eq!((&shown().await["code"], &shown().await["texts"]), (&json!("eo"), &json!({})));
+
+    let label = |objects: &Value| objects["objects"].as_array().unwrap().iter().find(|o| o["name"] == "account").unwrap()["label"].clone();
+    assert_eq!(label(&spoken(&u, "dana", "eo", "GET", "objects", None).await), "Kliento");
+    // Странице настройки и CLI — само название: иначе перевод сохранили бы вместо него.
+    assert_eq!(label(&u.ok("dana", "GET", "objects", None).await), "Account");
+    assert_eq!(spoken(&u, "dana", "eo", "GET", "objects/account", None).await["label"], "Kliento");
+    // Языка нет или он выключен — исходные названия, а не отказ.
+    assert_eq!(label(&spoken(&u, "dana", "xx", "GET", "objects", None).await), "Account");
+
+    // Язык компании и английский не выключить и не удалить.
+    let off = json!({ "name": "Esperanto", "active": false });
+    let (status, answer) = u.call("root", "PUT", "languages/eo", Some(off)).await;
+    assert!(status.is_client_error(), "{answer}");
+    for code in ["eo", "en"] {
+        let (status, answer) = u.call("root", "DELETE", &format!("languages/{code}"), None).await;
+        assert!(status.is_client_error(), "{code}: {answer}");
+    }
+    for code in ["EO", "e", "eo-", "e%2Fo"] {
+        let (status, answer) = u.call("root", "PUT", &format!("languages/{code}"), Some(json!({ "name": "X", "active": false }))).await;
+        assert!(status.is_client_error(), "{code}: {answer}");
+    }
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn names_are_translated_and_grow_old(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    esperanto(&u).await;
+    u.refused("dana", "GET", "translations/eo", None, "forbidden").await;
+    u.refused("root", "GET", "translations/xx", None, "not_found").await;
+    let rule = add_rule(&u, "account", "Named", json!([{ "field": "name", "op": "eq", "value": "Bad" }]), "This name is not allowed", Some("name")).await;
+    let items = json!([
+        translated("field", "account.industry", "label", "Branĉo"),
+        translated("value", "account.industry", "Banking", "Bankoj"),
+        translated("rule", &rule, "message", "Ĉi tiu nomo ne eblas"),
+        translated("message", "", "field \"{column}\" is required", "mankas kampo «{column}»"),
+    ]);
+    assert_eq!(translate(&u, items.clone()).await, json!({ "saved": 4, "removed": 0 }));
+    assert_eq!(translate(&u, items).await, json!({ "saved": 0, "removed": 0 }), "nothing has changed");
+
+    let described = spoken(&u, "dana", "eo", "GET", "objects/account", None).await;
+    let industry = field(&described, "industry");
+    let banking = industry["picklist_values"].as_array().unwrap().iter().find(|v| v["value"] == "Banking").unwrap().clone();
+    assert_eq!((&industry["label"], &banking["label"]), (&json!("Branĉo"), &json!("Bankoj")));
+    let refused = spoken(&u, "root", "eo", "POST", "records/account", Some(json!({ "name": "Bad" }))).await;
+    assert_eq!(rule_errors(&refused), ["Ĉi tiu nomo ne eblas @name"]);
+    let empty = spoken(&u, "root", "eo", "POST", "records/account", Some(json!({}))).await;
+    assert!(empty["error"]["message"].as_str().unwrap().starts_with("mankas kampo «"), "{empty}");
+    assert_eq!(empty["error"]["code"], "required_field");
+
+    // Переименовали — перевод остаётся, но помечен; переведённый заново — снова свежий.
+    u.ok("root", "PATCH", "objects/account/fields/industry", Some(json!({ "label": "Branch" }))).await;
+    let old = async || u.ok("root", "GET", "translations/eo?state=outdated", None).await;
+    let found = old().await;
+    assert_eq!((&found["total"], &found["items"][0]["text"], &found["items"][0]["source"]), (&json!(1), &json!("Branĉo"), &json!("Branch")));
+    assert_eq!(found["counts"]["field"]["outdated"], 1);
+    assert_eq!(field(&spoken(&u, "dana", "eo", "GET", "objects/account", None).await, "industry")["label"], "Branĉo");
+    translate(&u, json!([translated("field", "account.industry", "label", "Fako")])).await;
+    assert_eq!(old().await["total"], 0);
+
+    // Отбор: что не переведено, поиск, страницы.
+    let page = u.ok("root", "GET", "translations/eo?kind=value&state=missing&q=banking&limit=1", None).await;
+    assert_eq!((&page["total"], &page["items"][0]["owner"], page["items"].as_array().unwrap().len()), (&json!(1), &json!("lead.industry"), 1), "{page}");
+    let all = u.ok("root", "GET", "translations/eo?kind=object&limit=0", None).await;
+    assert_eq!(all["items"].as_array().unwrap().len() as u64, all["total"].as_u64().unwrap());
+
+    // Плохой перевод не портит остальных: пачка — всё или ничего.
+    for (part, text, reason) in [
+        ("field \"{column}\" is required", "mankas", "lost {column}"),
+        ("sign in to continue", "ensalutu, {name}", "names {name}"),
+        ("no such message", "x", "there is no text"),
+    ] {
+        let body = json!({ "items": [translated("object", "account", "label", "Klientoj"), translated("message", "", part, text)] });
+        let said = refusal(&u, "root", "PUT", "translations/eo", Some(body), "validation_failed").await;
+        assert!(said.contains(reason) && said.contains("translation 2"), "{said}");
+    }
+    assert_eq!(u.ok("root", "GET", "translations/eo?kind=object&state=own", None).await["total"], 0);
+    // Пустой перевод убирает свой; удалённое поле уносит переводы с собой.
+    assert_eq!(translate(&u, json!([translated("field", "account.industry", "label", " ")])).await, json!({ "saved": 0, "removed": 1 }));
+    u.ok("root", "DELETE", &format!("objects/account/rules/{rule}"), None).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.translation WHERE kind = 'rule'").fetch_one(&db).await.unwrap();
+    assert_eq!(left, 0);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn products_have_names_in_every_language(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let s = station(&u).await;
+    esperanto(&u).await;
+    let station = &s.products["Station"];
+    let path = format!("records/product/{station}/translations");
+    let shown = u.ok("root", "GET", &path, None).await;
+    let columns: Vec<&str> = shown["columns"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!((columns, &shown["texts"]), (vec!["name", "description"], &json!({})));
+    let saved = u.ok("root", "PUT", &path, Some(json!({ "language": "eo", "texts": { "name": "Laborejo" } }))).await;
+    assert_eq!(saved["texts"]["eo"]["name"], json!({ "text": "Laborejo", "outdated": false }));
+    for (body, field) in [
+        (json!({ "language": "eo", "texts": { "description": "Io" } }), "description"),
+        (json!({ "language": "eo", "texts": { "code": "Io" } }), "code"),
+        (json!({ "language": "en", "texts": { "name": "Io" } }), "language"),
+    ] {
+        assert_eq!(u.refused("root", "PUT", &path, Some(body), "validation_failed").await, field);
+    }
+
+    // Название — в подсказках, поиске и именах; в самой записи — исходное: его правят.
+    let found = spoken(&u, "root", "eo", "GET", "records/product?q=labor", None).await;
+    assert_eq!((&found["total"], &found["records"][0]["name"], &found["records"][0]["_shown_name"]), (&json!(1), &json!("Station"), &json!("Laborejo")), "{found}");
+    assert_eq!(u.ok("root", "GET", "records/product?q=labor", None).await["total"], 0);
+    let entries = spoken(&u, "root", "eo", "GET", "records/pricebook_entry?q=laborejo", None).await;
+    assert_eq!(entries["records"][0]["_shown_name"], "Laborejo (Retail, Term, Year)", "{entries}");
+    translate(&u, json!([translated("value", "pricebook_entry.selling_model", "Term", "Limtempa")])).await;
+    let names = spoken(&u, "root", "eo", "POST", "names", Some(json!({ "ids": [station, s.entries["Station"]] }))).await;
+    assert_eq!([&names["names"][station]["name"], &names["names"][&s.entries["Station"]]["name"]], ["Laborejo", "Laborejo (Retail, Limtempa, Year)"]);
+    let record = spoken(&u, "root", "eo", "GET", &format!("records/product/{station}"), None).await;
+    assert_eq!(record["name"], "Station");
+
+    // Права — как на саму запись и её поля.
+    let view = json!({ "read": true });
+    let role = u.give_role("dana", "Reader", json!({ "product": view })).await;
+    assert_eq!(u.ok("dana", "GET", &path, None).await["texts"]["eo"]["name"]["text"], "Laborejo");
+    let change = json!({ "language": "eo", "texts": { "name": "Tablo" } });
+    u.refused("dana", "PUT", &path, Some(change.clone()), "forbidden").await;
+    set_rights(&u, &role, json!({ "product": { "read": true, "edit": true } })).await;
+    set_fields(&u, &role, "product", json!({ "description": "none" })).await;
+    let hers = u.ok("dana", "PUT", &path, Some(change)).await;
+    assert_eq!((hers["columns"].as_array().unwrap().len(), &hers["texts"]["eo"]["name"]["text"]), (1, &json!("Tablo")), "{hers}");
+
+    // Переименовали — помечен; удалили насовсем — переводов не осталось.
+    u.ok("root", "PATCH", &format!("records/product/{station}"), Some(json!({ "name": "Workstation" }))).await;
+    assert_eq!(u.ok("root", "GET", &path, None).await["texts"]["eo"]["name"]["outdated"], true);
+    let spare = u.create("root", "product", json!({ "name": "Spare" })).await;
+    u.ok("root", "PUT", &format!("records/product/{spare}/translations"), Some(json!({ "language": "eo", "texts": { "name": "Rezerva" } }))).await;
+    u.ok("root", "DELETE", &format!("records/product/{spare}"), None).await;
+    let count = async || -> i64 { sqlx::query_scalar("SELECT count(*) FROM crm.translation WHERE owner = $1").bind(&spare).fetch_one(&db).await.unwrap() };
+    assert_eq!(count().await, 1, "it may still be restored");
+    u.ok("root", "DELETE", &format!("records/product/{spare}?permanent=true"), None).await;
+    assert_eq!(count().await, 0);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_document_speaks_the_language_of_the_customer(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let s = station(&u).await;
+    esperanto(&u).await;
+    let account = u.ok("root", "GET", "records/account", None).await["records"][0]["id"].as_str().unwrap().to_string();
+    u.ok("root", "PATCH", &format!("records/account/{account}"), Some(json!({ "language": "eo" }))).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    // Квота берёт язык клиента, и на ней его можно сменить.
+    assert_eq!(u.ok("root", "GET", &format!("records/quote/{quote}"), None).await["language"], "eo");
+    calculated(&u, &quote, json!({ "lines": [s.line("Dock", 1)] })).await;
+    let dock = &s.products["Dock"];
+    u.ok("root", "PUT", &format!("records/product/{dock}/translations"), Some(json!({ "language": "eo", "texts": { "name": "Doko" } }))).await;
+    let spill = u.ok("root", "POST", "quote-templates", Some(json!({ "label": "Spill", "terms": "Net 30", "body": SPILL }))).await["id"].as_str().unwrap().to_string();
+    u.ok("root", "PUT", "custom-labels/Greeting", Some(json!({ "value": "Hello", "translations": { "eo": "Saluton" } }))).await;
+    translate(&u, json!([
+        translated("document", "", "Total", "Sume"),
+        translated("template", &spill, "terms", "30 tagoj"),
+        translated("value", "pricebook_entry.billing_period", "Year", "Jaro"),
+    ])).await;
+    let printed = async || spilled(&u.call("root", "GET", &format!("quotes/{quote}/pdf?template={spill}"), None).await.1);
+    let data = printed().await;
+    assert_eq!(data["language"], json!({ "code": "eo", "direction": "ltr" }));
+    assert_eq!([&data["texts"]["Total"], &data["texts"]["Year"], &data["texts"]["Month"]], ["Sume", "Jaro", "Month"]);
+    assert_eq!([&data["labels"]["Greeting"], &data["template"]["terms"], &data["lines"][0]["product"]["name"]], ["Saluton", "30 tagoj", "Doko"], "{data}");
+    let (status, _) = u.call("root", "GET", &format!("quotes/{quote}/pdf"), None).await;
+    assert_eq!(status, StatusCode::OK, "the standard document");
+
+    // Язык документа — не язык того, кто печатает.
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "language": "en" }))).await;
+    let english = spilled(&spoken(&u, "root", "eo", "GET", &format!("quotes/{quote}/pdf?template={spill}"), None).await);
+    assert_eq!([&english["labels"]["Greeting"], &english["lines"][0]["product"]["name"], &english["language"]["code"]], ["Hello", "Dock", "en"]);
+    // Пусто и у квоты, и у клиента — язык компании.
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "language": null }))).await;
+    u.ok("root", "PATCH", &format!("records/account/{account}"), Some(json!({ "language": null }))).await;
+    assert_eq!(printed().await["language"]["code"], "en");
+    u.ok("root", "PUT", "languages/company", Some(json!({ "language": "eo" }))).await;
+    assert_eq!(printed().await["language"]["code"], "eo");
+
+    // Справа налево — и шрифт, и направление: стандартный вид печатается.
+    u.ok("root", "PUT", "languages/ar", Some(json!({ "name": "العربية", "direction": "rtl", "active": true }))).await;
+    u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "language": "ar" }))).await;
+    assert_eq!(printed().await["language"], json!({ "code": "ar", "direction": "rtl" }));
+    let (status, _) = u.call("root", "GET", &format!("quotes/{quote}/pdf"), None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_trigger_speaks_with_custom_labels(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    esperanto(&u).await;
+    let label = json!({ "value": "{name} is closed", "description": "Trigger on accounts", "translations": { "eo": "{name} estas fermita" } });
+    u.refused("dana", "PUT", "custom-labels/Closed", Some(label.clone()), "forbidden").await;
+    u.refused("root", "PUT", "custom-labels/9lives", Some(label.clone()), "validation_failed").await;
+    let list = u.ok("root", "PUT", "custom-labels/Closed", Some(label)).await;
+    assert_eq!(list["labels"][0]["translations"], json!({ "eo": { "text": "{name} estas fermita", "outdated": false } }));
+    add_trigger(&u, "account", "Closed", "before insert", "if (record.name !== 'Ok') fail(label('Closed', { name: record.name }), 'name');").await;
+    let body = || Some(json!({ "name": "Acme" }));
+    assert_eq!(u.call("root", "POST", "records/account", body()).await.1["error"]["message"], "Acme is closed");
+    assert_eq!(spoken(&u, "root", "eo", "POST", "records/account", body()).await["error"]["message"], "Acme estas fermita");
+
+    // Текст сменили — перевод помечен, а не потерян; без перевода — исходный.
+    let list = u.ok("root", "PUT", "custom-labels/Closed", Some(json!({ "value": "{name} is shut" }))).await;
+    assert_eq!(list["labels"][0]["translations"]["eo"]["outdated"], true);
+    u.ok("root", "PUT", "custom-labels/Closed", Some(json!({ "value": "{name} is shut", "translations": { "eo": null } }))).await;
+    assert_eq!(spoken(&u, "root", "eo", "POST", "records/account", body()).await["error"]["message"], "Acme is shut");
+    u.ok("root", "DELETE", "custom-labels/Closed", None).await;
+    let (_, gone) = u.call("root", "POST", "records/account", body()).await;
+    assert!(gone["error"]["message"].as_str().unwrap().contains("there is no custom label \"Closed\""), "{gone}");
 }

@@ -59,5 +59,6 @@
 " — minimum charge",
 "Usage of {name}",
 "Subscription {name}",
-"Order line {name}"
+"Order line {name}",
+"{day} {month} {year}"
 ]

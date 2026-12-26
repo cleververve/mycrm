@@ -5,6 +5,7 @@ import { useAsync } from '../hooks';
 import { QUOTE_OBJECT, money } from '../lib/quoteLines';
 import { ErrorBanner } from './ErrorBanner';
 import { t } from '../lib/i18n';
+import { formatDate } from '../lib/fields';
 
 /** Какой подписка была после каждой принятой квоты. */
 export function SubscriptionChanges({ id, currency }: { id: string; currency: unknown }) {
@@ -28,7 +29,7 @@ export function SubscriptionChanges({ id, currency }: { id: string; currency: un
         <tbody>
           {changes.map((change) => (
             <tr key={change.version}>
-              <td>{change.changed_on}</td>
+              <td>{formatDate(change.changed_on)}</td>
               <td>{change.quote_id && <Link to={`/o/${QUOTE_OBJECT}/${change.quote_id}`}>{change.quote}</Link>}</td>
               <td className="number">{change.quantity !== null && Number(change.quantity)}</td>
               <td className="number">{money(change.unit_price)}</td>

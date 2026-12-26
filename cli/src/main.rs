@@ -6,6 +6,7 @@ mod client;
 mod groups;
 mod prices;
 mod rates;
+mod translations;
 mod roles;
 
 use std::fs;
@@ -61,6 +62,37 @@ enum Command {
     /// Exchange rates by date: list, set, delete
     #[command(subcommand)]
     Rate(RateCommand),
+    /// Translations of CRM into a language: list, load. Languages and custom labels: use `mycrm api`
+    #[command(subcommand)]
+    Translation(TranslationCommand),
+}
+
+#[derive(Subcommand)]
+enum TranslationCommand {
+    /// Every text with its translation
+    List {
+        /// Code of the language, like uk
+        #[arg(long)]
+        language: String,
+        /// missing - not translated, outdated - the text has changed since, own - changed by you
+        #[arg(long, value_parser = ["missing", "outdated", "own"])]
+        state: Option<String>,
+        /// Kinds, separated by commas: object, field, value, section, app, activity, rule, template, label, record, interface,
+        /// message, document
+        #[arg(long)]
+        kind: Option<String>,
+        /// CSV instead of JSON; `translation load` reads it back
+        #[arg(long)]
+        csv: bool,
+    },
+    /// Load translations from a file. An empty translation changes nothing; a row whose text has changed in CRM is skipped
+    Load {
+        #[arg(long)]
+        language: String,
+        /// CSV file (- for stdin) with the columns of `translation list --csv`
+        #[arg(long)]
+        file: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -297,6 +329,7 @@ fn run(command: Command) -> Result<ExitCode, Failure> {
         Command::Group(command) => return group(command),
         Command::PriceRule(command) => price_rule(command)?,
         Command::Rate(command) => return rate(command),
+        Command::Translation(command) => return translation(command),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -381,6 +414,19 @@ fn price_rule(command: PriceRuleCommand) -> Result<(), Failure> {
             let path = format!("{PATH}/{}", rule["id"].as_str().unwrap_or_default());
             let saved = client.send("PUT", &path, Some(&body))?;
             print(&pretty(&json!({ "rule": saved["label"], "rows": saved["row_count"], "replaced": rule["row_count"] })))
+        }
+    }
+}
+
+fn translation(command: TranslationCommand) -> Result<ExitCode, Failure> {
+    let client = Client::saved()?;
+    match command {
+        TranslationCommand::List { language, state, kind, csv } => {
+            print_rows(translations::list(&client, &language, kind, state)?, csv.then_some(translations::COLUMNS))
+        }
+        TranslationCommand::Load { language, file } => {
+            print(&pretty(&translations::load(&client, &language, &read_text(&file)?)?))?;
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -503,6 +549,9 @@ mod tests {
         assert!(!parse("mycrm rate set --currency EUR --date 2027-01-01"));
         assert!(!parse("mycrm rate set --file rates.csv --rate 1.08"));
         assert!(!parse("mycrm rate delete --currency EUR"));
+        assert!(parse("mycrm translation list --language uk --state missing --csv"));
+        assert!(parse("mycrm translation load --language uk --file -"));
+        assert!(!parse("mycrm translation list --language uk --state new"));
     }
 
     #[test]

@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 
 import { api, type RecordData } from '../api';
 import { useAsync } from '../hooks';
-import { formatValue, lookupIds } from '../lib/fields';
+import { formatDate, formatValue, lookupIds } from '../lib/fields';
 import { ORDER_LINE_OBJECT, editedLine, isOpen, orderTree, shownLine, type LineDraft } from '../lib/orders';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
@@ -158,7 +158,7 @@ export function OrderLines({ id, version, onChanged }: Props) {
               const group = names[String(line.quote_group_id)]?.name;
               return (
                 <tr key={line.id}>
-                  <td style={{ paddingLeft: `calc(${depth} * 1.5em + 8px)` }}>
+                  <td style={{ paddingInlineStart: `calc(${depth} * 1.5em + 8px)` }}>
                     <Link to={`/o/${ORDER_LINE_OBJECT}/${line.id}`}>{product}</Link>
                     {group && <div className="hint">{group}</div>}
                   </td>
@@ -195,8 +195,8 @@ export function OrderLines({ id, version, onChanged }: Props) {
                       formatValue(statusField, now.status)
                     )}
                   </td>
-                  <td>{String(line.start_date ?? '')}</td>
-                  <td>{String(line.end_date ?? '')}</td>
+                  <td>{formatDate(line.start_date)}</td>
+                  <td>{formatDate(line.end_date)}</td>
                 </tr>
               );
             })}

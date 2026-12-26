@@ -842,6 +842,17 @@ master-detail, сводные поля, стандартные объекты п
   `changed` вместо `restored`. Среди стандартных объектов такой пары нет; не проверялось.
 - [ ] Следующие этапы: запуск флоу из карточки и ответ флоу в CRM.
 
+## MC-67 — переводы CRM
+
+Решения пользователя: украинский, русский, датский, норвежский, польский, турецкий и готовность к арабскому, список языков не зашит; сначала
+рабочие экраны; документ — на языке клиента; продукты — сразу. Контракт — `docs/translations.md`.
+
+- [x] Язык компании и свой, переводы полей, значений, объектов, приложений, правил, активностей; свои надписи; переводы записей продукта;
+  файл CSV на странице и `mycrm translation` (миграция 0089).
+- [x] Рабочие экраны, сообщения сервера о них и документы на шести языках; письмо справа налево.
+- [ ] Страницы настройки и сообщения о ней — пока на английском (`web/src/lib/setupFiles.json`, `SETUP` в `locale/messages.py`).
+- [ ] Арабский словарь: язык заведён, но выключен.
+
 ## Review 2026-12-24 — all — deep
 
 Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (`server/`, axum + sqlx, PostgreSQL 16) exposes `/api/*`; metadata, DDL and much domain logic (quotes, subscriptions, orders, billing, usage) live in PL/pgSQL migrations 0001-0077 that run at server start. Record writes made through the API go through `batch.rs`, rights are enforced by the server only (`access.rs`), administrator-written JS/TS triggers run in QuickJS, PDFs are printed by Typst in a child process, and one background worker drives action plans and invoice drafts. The client (`web/`) is a React 19 + Vite SPA linked to the sibling repositories `datagrid` and `charts`; `cli/` is a small Rust client. There is no CI; releases are made by `.claude/skills/mycrm-local-release`, which runs a debug build next to a Vite dev server.
@@ -929,6 +940,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: M
 
 ### [R20261224-09] Give evergreen subscriptions sold before MC-50 a way to start being invoiced
+- Status: checked 2026-12-26: the working database has no such subscriptions
 - Severity: P2
 - Area: functional
 - Location: migrations/0076_billing.sql:790-805; migrations/0046_subscriptions.sql:202-220; migrations/0077_usage.sql:636-670; docs/billing.md:106; docs/usage.md:22-23
@@ -1206,6 +1218,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: M
 
 ### [R20261224-42] Connect an accepted quote with the stage of its opportunity
+- Status: won't do, decision of the owner 2026-12-26: such automation is made with a trigger for each company
 - Severity: P3
 - Area: functional
 - Location: server/src/quotes.rs (`accept`, `accept_one`); docs/sales-forecast.md
