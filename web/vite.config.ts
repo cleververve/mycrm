@@ -44,7 +44,8 @@ export default defineConfig({
       'Referrer-Policy': 'same-origin',
       'X-Content-Type-Options': 'nosniff',
     },
-    fs: { allow: ['.', ...packages] },
+    // Словари лежат в корне проекта: ими пользуется и сервер.
+    fs: { allow: ['.', '../locale', ...packages] },
   },
   test: { environment: 'node', setupFiles: ['./src/test/setup.ts'], testTimeout: 15000 },
 });

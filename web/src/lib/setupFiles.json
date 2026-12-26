@@ -1,0 +1,15 @@
+[
+  "pages/Setup.tsx", "pages/SetupObject.tsx", "pages/FieldPage.tsx", "pages/NewFieldPage.tsx", "pages/LayoutPage.tsx", "pages/RulePage.tsx",
+  "pages/ApprovalProcessPage.tsx", "pages/ActionPlanTemplatePage.tsx", "pages/TriggerPage.tsx", "pages/Apps.tsx", "pages/AppPage.tsx",
+  "pages/HomeSetup.tsx", "pages/ConfigRules.tsx", "pages/ConfigRulePage.tsx", "pages/BillingSettingsPage.tsx", "pages/CurrenciesPage.tsx",
+  "pages/QuoteTemplates.tsx", "pages/QuoteTemplatePage.tsx", "pages/SalesPlansPage.tsx", "pages/SetUserPassword.tsx", "pages/PriceRules.tsx",
+  "pages/PriceRulePage.tsx", "pages/PriceProcedures.tsx", "pages/PriceProcedurePage.tsx",
+  "components/ActionPlanTemplateList.tsx", "components/ApprovalProcessList.tsx", "components/CodeEditor.tsx", "components/ConfigActionEditor.tsx",
+  "components/CountsEditor.tsx", "components/FieldProperties.tsx", "components/FieldRemoval.tsx", "components/FormulaEditor.tsx",
+  "components/HistoryEditor.tsx", "components/KeyColumns.tsx", "components/LayoutDrag.tsx", "components/NumberInput.tsx",
+  "components/ObjectSettings.tsx", "components/PageEditor.tsx", "components/PicklistEditor.tsx", "components/PriceRows.tsx",
+  "components/PriceTrial.tsx", "components/RelatedListEditor.tsx", "components/RemovalPanel.tsx", "components/RepeatEditor.tsx",
+  "components/RoleAccess.tsx", "components/SetupGrid.tsx", "components/TimelineEditor.tsx",
+  "lib/configRules.ts", "lib/fieldWizard.ts", "lib/formula.ts", "lib/layoutDrag.ts", "lib/priceProcedures.ts", "lib/priceRules.ts",
+  "lib/setup.ts", "lib/triggers.ts"
+]
