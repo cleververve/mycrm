@@ -24481,6 +24481,69 @@ async fn prepaid_usage_is_shared_by_the_account(db: PgPool) {
     assert_eq!(usage_of(&db, &two).await[0], "01-01: 600 / 0 + 0 + 400 > 200 = 200.00");
 }
 
+/// Импорт и согласование, которые приняли бы квоту, сначала спрашивают: до ответа не сохраняется ничего.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn import_and_approval_ask_before_a_quote_is_accepted(db: PgPool) {
+    let u = Users::new(&db, &["root", "max"]).await;
+    let (s, _) = subscriber(&u).await;
+    let quote = async || {
+        let quote = new_quote(&u, &s.deal, true).await;
+        calculated(&u, &quote, json!({ "lines": [year(&s.seat, 1)] })).await;
+        quote
+    };
+    let sold = async || u.ok("root", "GET", "records/subscription", None).await["records"].as_array().unwrap().len();
+
+    // Импорт: подпись «Accepted», строка с ошибкой и квота без строк — не в счёт.
+    let (one, empty) = (quote().await, new_quote(&u, &s.deal, false).await);
+    let rows = json!([{ "id": one, "status": "Accepted" }, { "id": empty, "status": "Accepted" }, { "id": one, "status": "Nope" }]);
+    let send = |preview: bool| json!({ "mode": "upsert", "preview": preview, "rows": rows });
+    let asked = u.ok("root", "POST", "records/quote/import", Some(send(true))).await;
+    assert_eq!(asked["accepts"], json!([{ "id": one, "effective_date": "2027-01-31" }]), "{asked}");
+    assert_eq!((asked["results"][0]["action"].as_str(), asked["results"][2]["error"].is_object()), (Some("updated"), true));
+    let kept = u.ok("root", "GET", &format!("records/quote/{one}"), None).await;
+    assert_eq!((&kept["status"], &kept["accepted_date"], sold().await), (&json!("Draft"), &Value::Null, 0));
+    let made = u.ok("root", "POST", "records/quote/import", Some(send(false))).await;
+    assert_eq!((&made["accepts"], sold().await), (&Value::Null, 1));
+
+    // Согласование, которое ставит «принята».
+    let any = json!([{ "field": "total", "op": "gt", "value": 0 }]);
+    let process = add_process(&u, "quote", "Deals", json!({
+        "levels": [level("Max", any, &[], user(&u, "max"))], "updates": { "approve": { "status": "Accepted" } },
+    })).await;
+    let two = quote().await;
+    let path = format!("records/quote/{two}/approval");
+    assert_eq!(u.ok("root", "POST", &path, Some(json!({ "ask": true }))).await, json!({ "status": "Pending" }));
+    let waiting = u.ok("max", "GET", "approvals", None).await["approvals"][0].clone();
+    let decision = format!("approvals/{}/decision", waiting["request"].as_str().unwrap());
+    let body = |ask: bool| Some(json!({ "level": waiting["level"], "approve": true, "ask": ask }));
+    assert_eq!(u.ok("max", "POST", &decision, body(true)).await, json!({ "accepts": [{ "id": two, "effective_date": "2027-01-31" }] }));
+    let kept = u.ok("root", "GET", &format!("records/quote/{two}"), None).await;
+    assert_eq!((&kept["approval_status"], waits(&u, "max").await, sold().await), (&json!("Pending"), 1, 1));
+    assert_eq!(u.ok("max", "POST", &decision, body(false)).await, json!({ "status": "Approved" }));
+    assert_eq!(sold().await, 2);
+
+    // Смотреть некому: согласует и принимает сама отправка.
+    u.ok("root", "DELETE", &format!("objects/quote/approval-processes/{}", process["id"].as_str().unwrap()), None).await;
+    let over = json!([{ "field": "total", "op": "gt", "value": 1e9 }]);
+    add_process(&u, "quote", "Big", json!({
+        "levels": [level("Max", over, &[], user(&u, "max"))], "updates": { "approve": { "status": "Accepted" } },
+    })).await;
+    let path = format!("records/quote/{}/approval", quote().await);
+    assert_eq!(u.ok("root", "POST", &path, Some(json!({ "ask": true }))).await["accepts"].as_array().unwrap().len(), 1);
+    assert_eq!(u.ok("root", "POST", &path, Some(json!({}))).await["status"], "Approved");
+    assert_eq!(sold().await, 3);
+
+    // Импорт сделок, чей триггер принимает квоту: пачка спрашивает и ничего не сохраняет.
+    let four = quote().await;
+    add_trigger(&u, "opportunity", "Close", "after update", "if (record.name === 'Won') db.update('quote', db.query('quote', { where: { opportunity_id: record.id, is_primary: true } }).map((q) => ({ id: q.id, status: 'Accepted' })));").await;
+    let send = |ask: bool| json!({ "mode": "upsert", "ask": ask, "rows": [{ "id": s.deal, "name": "Won" }] });
+    let asked = u.ok("root", "POST", "records/opportunity/import", Some(send(true))).await;
+    assert_eq!(asked, json!({ "accepts": [{ "id": four, "effective_date": "2027-01-31" }] }));
+    assert_ne!(u.ok("root", "GET", &format!("records/opportunity/{}", s.deal), None).await["name"], "Won");
+    let made = u.ok("root", "POST", "records/opportunity/import", Some(send(false))).await;
+    assert_eq!((made["results"][0]["action"].as_str(), sold().await), (Some("updated"), 4), "{made}");
+}
+
 /// Условия приходят из прайс-листа, меняются в квоте и закрепляются в подписке; без её ведома их не сбросит никто.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn usage_terms_are_agreed_in_the_quote(db: PgPool) {

@@ -30,6 +30,13 @@ export const acceptQuestion = (count: number): string =>
     ? 'Accept this quote? Its lines become subscriptions and an order, and the quote closes for changes. This cannot be undone.'
     : `Accept ${count} quotes? Their lines become subscriptions and orders, and the quotes close for changes. This cannot be undone.`;
 
+/** То же о действии, которое принимает квоты попутно: импорте файла, решении согласующего. */
+export const alsoAccepts = (dates: readonly unknown[], today: string): string =>
+  (dates.length === 1
+    ? 'This also accepts a quote: its lines become subscriptions and an order, and it closes for changes. This cannot be undone.'
+    : `This also accepts ${dates.length.toLocaleString()} quotes: their lines become subscriptions and orders, and they close for changes. This cannot be undone.`) +
+  startsText(dates, today);
+
 /**
  * С какого дня пойдут новые подписки квоты — к вопросу о принятии. `date` — Effective Date: `undefined` — роли закрыта, пусто — день
  * принятия; `today` — сегодня у пользователя.

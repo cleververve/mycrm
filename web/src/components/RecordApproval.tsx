@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 
-import { api, ApiError, type ApprovalRequest, type RecordApproval as Approval, type RecordData } from '../api';
+import { api, ApiError, type ApprovalAnswer, type ApprovalRequest, type RecordApproval as Approval, type RecordData } from '../api';
 import { useAsync } from '../hooks';
+import { alsoAccepts } from '../lib/acceptance';
 import { LEVEL_STATUS, REQUEST_STATUS, currentLevel, peopleNames, useApprovalsChanged } from '../lib/approvals';
 import { formatDateTime } from '../lib/fields';
+import { localDay } from '../lib/periods';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
 import { LookupInput } from './LookupInput';
@@ -31,6 +33,8 @@ export function RecordApproval({ object, record, onChanged }: Props) {
   const { data, error, reload } = useAsync((signal) => api.recordApproval(object, record.id, signal), [object, record]);
   const approvalsChanged = useApprovalsChanged();
   const [action, setAction] = useState<Action | null>(null);
+  /** Действие примет квоту: о чём спросить. Поправили комментарий — вопрос снят. */
+  const [question, setQuestion] = useState<string | null>(null);
   const [failed, setFailed] = useState<Error | null>(null);
   const [busy, setBusy] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -48,15 +52,22 @@ export function RecordApproval({ object, record, onChanged }: Props) {
   const request = data.requests[0];
   const level = currentLevel(request);
 
-  const act = async (text: string) => {
+  const act = async (text: string, confirmed: boolean) => {
     if (busy || action === null) return;
     setBusy(true);
     setFailed(null);
     try {
-      if (action === 'submit') await api.submitForApproval(object, record.id, text);
-      else if (request && action === 'recall') await api.recallApproval(request.id, text);
+      const ask = !confirmed;
+      let answer: ApprovalAnswer | void = undefined;
+      if (action === 'submit') answer = await api.submitForApproval(object, record.id, text, ask);
+      else if (request && action === 'recall') answer = await api.recallApproval(request.id, text, ask);
       else if (request && level && action === 'reassign') await api.reassignApproval(request.id, { level: level.number, user_id: text });
-      else if (request && level) await api.decideApproval(request.id, { level: level.number, approve: action === 'approve', comment: text });
+      else if (request && level) answer = await api.decideApproval(request.id, { level: level.number, approve: action === 'approve', comment: text, ask });
+      if (answer?.accepts) {
+        setQuestion(alsoAccepts(answer.accepts.map((quote) => quote.effective_date), localDay(new Date())));
+        return;
+      }
+      setQuestion(null);
       setAction(null);
       approvalsChanged();
       heading.current?.focus();
@@ -89,6 +100,7 @@ export function RecordApproval({ object, record, onChanged }: Props) {
                 className={(name === 'submit' && data.needed) || name === 'approve' ? 'primary' : undefined}
                 onClick={() => {
                   setFailed(null);
+                  setQuestion(null);
                   setAction(name);
                 }}
               >
@@ -101,7 +113,7 @@ export function RecordApproval({ object, record, onChanged }: Props) {
       <ErrorBanner error={failed} />
       <p role="status">{summary(data)}</p>
       {action !== null && allowed.includes(action) && (
-        <ActionForm key={action} action={action} busy={busy} onDone={act} onCancel={() => setAction(null)} />
+        <ActionForm key={action} action={action} busy={busy} question={question} onKeep={() => setQuestion(null)} onDone={act} onCancel={() => setAction(null)} />
       )}
       {request && <RequestLevels request={request} />}
       {data.requests.length > 1 && (
@@ -130,17 +142,28 @@ function summary(data: Approval): string {
   return data.needed ? `${before}This record needs approval.` : 'This record does not need approval now.';
 }
 
-function ActionForm({ action, busy, onDone, onCancel }: { action: Action; busy: boolean; onDone: (text: string) => void; onCancel: () => void }) {
+interface FormProps {
+  action: Action;
+  busy: boolean;
+  question: string | null;
+  /** Вопрос снят: комментарий ещё правят. */
+  onKeep: () => void;
+  onDone: (text: string, confirmed: boolean) => void;
+  onCancel: () => void;
+}
+
+function ActionForm({ action, busy, question, onKeep, onDone, onCancel }: FormProps) {
   const [text, setText] = useState('');
   const [name, setName] = useState<string | undefined>(undefined);
   const { confirm, comment } = ACTIONS[action];
   const required = action === 'reject' || action === 'reassign';
+  const asking = question !== null;
   useUnsaved(action === 'reassign' ? 'the new approver' : 'the comment', text.trim() !== '');
   const form = useRef<HTMLFormElement>(null);
   useEffect(() => form.current?.querySelector<HTMLElement>('textarea, input')?.focus(), []);
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!required || text.trim() !== '') onDone(text.trim());
+    if (!required || text.trim() !== '') onDone(text.trim(), asking);
   };
   return (
     <form ref={form} className="approval-action" onSubmit={submit} aria-label={ACTIONS[action].button}>
@@ -159,16 +182,35 @@ function ActionForm({ action, busy, onDone, onCancel }: { action: Action; busy: 
             }}
           />
         ) : (
-          <textarea id="approval-text" rows={2} maxLength={2000} value={text} onChange={(e) => setText(e.target.value)} />
+          <textarea id="approval-text" rows={2} maxLength={2000} value={text} readOnly={busy} onChange={(e) => {
+            setText(e.target.value);
+            onKeep();
+          }} />
         )}
       </div>
-      <div className="form-actions">
+      {asking && <p role="alert">{question}</p>}
+      {/* Свои кнопки у вопроса: второе нажатие на «Approve» не должно принять квоту. */}
+      <div className="form-actions" key={asking ? 'asking' : 'editing'}>
         <button type="submit" className={action === 'reject' ? 'danger' : 'primary'} disabled={busy || (required && text.trim() === '')}>
-          {busy ? 'Saving…' : confirm}
+          {busy ? 'Saving…' : asking ? `${confirm} and accept` : confirm}
         </button>
-        <button type="button" disabled={busy} onClick={onCancel}>
-          Cancel
-        </button>
+        {asking ? (
+          <button
+            type="button"
+            autoFocus
+            disabled={busy}
+            onClick={() => {
+              onKeep();
+              form.current?.querySelector<HTMLElement>('textarea')?.focus();
+            }}
+          >
+            Go back
+          </button>
+        ) : (
+          <button type="button" disabled={busy} onClick={onCancel}>
+            Cancel
+          </button>
+        )}
       </div>
     </form>
   );

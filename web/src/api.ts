@@ -394,7 +394,23 @@ export interface ImportRequest {
   time_zone: string;
   /** Где-то в файле дробная часть отделена запятой: «12.500» тогда неоднозначно. */
   decimal_comma?: true;
+  /** Ничего не сохранять, а ответить, что получилось бы. */
+  preview?: true;
+  /** Не сохранять пачку, которая приняла бы квоту, а спросить о ней. */
+  ask?: true;
   rows: Record<string, string>[];
+}
+
+/** Квота, которую приняло бы действие; без ключа — роль поля не видит. */
+export interface AcceptedQuote {
+  id: string;
+  effective_date?: string | null;
+}
+
+/** Без `results` — пачка не сохранена: с `ask` она сначала спрашивает о квотах, которые примет. */
+export interface ImportAnswer {
+  results?: ImportResult[];
+  accepts?: AcceptedQuote[];
 }
 
 /** Итог строки импорта. */
@@ -2018,6 +2034,9 @@ export interface RecordPlans {
 
 // --- Согласование (docs/approvals.md) ------------------------------------------
 
+/** Действие сделано — новое состояние; `accepts` — не сделано: с `ask` оно сначала спрашивает о квотах, которые примет. */
+export type ApprovalAnswer = { status: string | null; accepts?: undefined } | { accepts: AcceptedQuote[] };
+
 /** Кто решает на уровне: `manager` — руководитель отправителя, `field` — пользователь из поля записи. */
 export type Approver =
   | { kind: 'user' | 'role' | 'group'; id: string; name?: string | null }
@@ -2445,15 +2464,15 @@ export const api = {
   recordApproval: (object: string, id: string, signal?: AbortSignal) =>
     request<RecordApproval>('GET', `/records/${enc(object)}/${enc(id)}/approval`, undefined, signal),
 
-  submitForApproval: (object: string, id: string, comment: string) =>
-    request<void>('POST', `/records/${enc(object)}/${enc(id)}/approval`, { comment }),
+  submitForApproval: (object: string, id: string, comment: string, ask: boolean) =>
+    request<ApprovalAnswer>('POST', `/records/${enc(object)}/${enc(id)}/approval`, { comment, ask }),
 
   /** `level` — номер уровня, который видел решающий: запрос мог уйти дальше. */
-  decideApproval: (request_id: string, body: { level: number; approve: boolean; comment: string }) =>
-    request<void>('POST', `/approvals/${enc(request_id)}/decision`, body),
+  decideApproval: (request_id: string, body: { level: number; approve: boolean; comment: string; ask: boolean }) =>
+    request<ApprovalAnswer>('POST', `/approvals/${enc(request_id)}/decision`, body),
 
-  recallApproval: (request_id: string, comment: string) =>
-    request<void>('POST', `/approvals/${enc(request_id)}/recall`, { comment }),
+  recallApproval: (request_id: string, comment: string, ask: boolean) =>
+    request<ApprovalAnswer>('POST', `/approvals/${enc(request_id)}/recall`, { comment, ask }),
 
   reassignApproval: (request_id: string, body: { level: number; user_id: string }) =>
     request<void>('POST', `/approvals/${enc(request_id)}/reassign`, body),
@@ -2546,7 +2565,7 @@ export const api = {
 
   /** Пачка строк импорта CSV: по итогу на строку, в том же порядке. */
   importRecords: (object: string, body: ImportRequest, signal?: AbortSignal) =>
-    request<{ results: ImportResult[] }>('POST', `/records/${enc(object)}/import`, body, signal),
+    request<ImportAnswer>('POST', `/records/${enc(object)}/import`, body, signal),
 
   /** Пакетное сохранение: по итогу на запись, в том же порядке. */
   saveRecords: (object: string, body: BatchRequest) =>

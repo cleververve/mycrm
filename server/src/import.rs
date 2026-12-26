@@ -30,7 +30,7 @@ use crate::picklists::{self, Picklists};
 use crate::records::{check_own_user, raw_record, require_record};
 use crate::triggers::Run;
 use crate::values::{date_parts, is_record_id};
-use crate::{AppState, begin_as};
+use crate::{AppState, begin_as, quotes};
 
 /// Сколько строк принимает один запрос: клиент шлёт файл пачками.
 pub const MAX_ROWS: usize = 200;
@@ -48,6 +48,12 @@ pub struct ImportRequest {
     /// Где-то в файле дробная часть отделена запятой: пачка видит только свои строки.
     #[serde(default)]
     decimal_comma: bool,
+    /// Только узнать, что получится: ничего не сохраняется, а ответ называет квоты, которые импорт принял бы.
+    #[serde(default)]
+    preview: bool,
+    /// Сохранить, но если пачка приняла бы квоту — не сохранять, а спросить: ответ — только `accepts`.
+    #[serde(default)]
+    ask: bool,
     rows: Vec<Map<String, Value>>,
 }
 
@@ -174,7 +180,11 @@ pub async fn import(
     check_columns(&body.rows, &obj, &fields, mode, read_only_key, denied.is_some())?;
     if let Some(error) = denied {
         let results = vec![row_error(&error); body.rows.len()];
-        return Ok(Json(json!({ "results": results })));
+        let mut answer = json!({ "results": results });
+        if body.preview {
+            answer["accepts"] = json!([]);
+        }
+        return Ok(Json(answer));
     }
     let read_only_key = read_only_key.is_some();
 
@@ -268,6 +278,16 @@ pub async fn import(
             ctx.names.retain(|(object, _), _| *object != obj.name);
         }
         start = end;
+    }
+    if body.preview || body.ask {
+        let accepts = quotes::accepted_here(&mut tx, &access, None).await?;
+        if body.preview {
+            tx.rollback().await?;
+            return Ok(Json(json!({ "results": results, "accepts": accepts })));
+        } else if !accepts.is_empty() {
+            tx.rollback().await?;
+            return Ok(Json(json!({ "accepts": accepts })));
+        }
     }
     tx.commit().await?;
     Ok(Json(json!({ "results": results })))

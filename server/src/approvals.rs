@@ -12,7 +12,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::{AssertSqlSafe, PgConnection, Postgres, Transaction};
 
 use crate::access::{Access, Action};
 use crate::approval_processes::{Approver, LevelBody};
@@ -595,6 +595,28 @@ fn moved() -> ApiError {
 pub struct CommentBody {
     #[serde(default)]
     comment: Option<String>,
+    #[serde(default)]
+    ask: bool,
+}
+
+/// Завершает действие. Принимает ли оно квоту, видно только сейчас: с `ask` такое действие отменяется, а ответ вместо
+/// нового состояния называет эти квоты — человек подтвердит и повторит запрос без `ask`.
+async fn answer(
+    mut tx: Transaction<'_, Postgres>,
+    access: &Access,
+    ask: bool,
+    record: &str,
+    status: Value,
+) -> Result<Json<Value>, ApiError> {
+    if ask {
+        let accepts = quotes::accepted_here(&mut tx, access, Some(record)).await?;
+        if !accepts.is_empty() {
+            tx.rollback().await?;
+            return Ok(Json(json!({ "accepts": accepts })));
+        }
+    }
+    tx.commit().await?;
+    Ok(Json(json!({ "status": status })))
 }
 
 /// Блокирует сделку записи, если она есть, и саму запись — в том же порядке, что сохранение.
@@ -693,8 +715,7 @@ pub async fn submit(
         save(conn, &mut run, &access, &obj, &id, &request, Some(APPROVED), &process.updates["approve"]).await?;
         APPROVED
     };
-    tx.commit().await?;
-    Ok(Json(json!({ "status": status })))
+    answer(tx, &access, body.ask, &id, json!(status)).await
 }
 
 /// Кто решает на уровне: колонка и Id. Отправитель себе не согласует; если больше некому, решает его руководитель.
@@ -828,6 +849,8 @@ pub struct DecisionBody {
     approve: bool,
     #[serde(default)]
     comment: Option<String>,
+    #[serde(default)]
+    ask: bool,
 }
 
 /// `POST /api/approvals/{request}/decision`.
@@ -900,8 +923,7 @@ pub async fn decide(
             status = APPROVED;
         }
     }
-    tx.commit().await?;
-    Ok(Json(json!({ "status": status })))
+    answer(tx, &access, body.ask, record, json!(status)).await
 }
 
 /// `POST /api/approvals/{request}/recall` — отправитель или администратор забирает запрос.
@@ -924,8 +946,7 @@ pub async fn recall(
     request.close_level(conn, "waiting").await?;
     finish(conn, &run, &id, "recalled", comment).await?;
     save(conn, &mut run, &access, &request.obj, &request.record, &id, None, &request.updates["withdraw"]).await?;
-    tx.commit().await?;
-    Ok(Json(json!({ "status": null })))
+    answer(tx, &access, body.ask, &request.record, Value::Null).await
 }
 
 #[derive(Deserialize)]

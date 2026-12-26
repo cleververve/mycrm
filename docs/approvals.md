@@ -120,9 +120,13 @@
 - `GET /api/records/{object}/{id}/approval` → `{"status", "can_submit", "can_recall", "can_decide", "can_reassign", "needed",
   "requests": […]}`: `needed` — ждёт ли запись согласования; `can_submit` —
   подходит процесс и нет действующего запроса, даже если смотреть некому: тогда запись согласуется сразу; запросы с уровнями и решениями, новые сверху.
-- `POST /api/records/{object}/{id}/approval` `{"comment"}` — отправить.
-- `POST /api/approvals/{request}/decision` `{"level", "approve", "comment"}`; `…/recall` `{"comment"}`; `…/reassign`
+- `POST /api/records/{object}/{id}/approval` `{"comment", "ask"?}` — отправить.
+- `POST /api/approvals/{request}/decision` `{"level", "approve", "comment", "ask"?}`; `…/recall` `{"comment", "ask"?}`; `…/reassign`
   `{"level", "user_id"}`. `level` — номер уровня, который видел решающий: ушёл дальше — `409 approval_moved`.
+- `ask: true` — отправка, решение или отзыв, которые попутно приняли бы квоту (`updates` или триггер ставят такой статус), не
+  сохраняются, а ответ вместо `{"status"}` — `{"accepts": [{"id", "effective_date"}]}`. Человек подтвердил — тот же запрос без
+  `ask`. Так спрашивает карточка записи; дня, которого пользователь не видит, в ответе нет. Номера записей,
+  занятые отменённым действием, пропускаются.
 - `GET /api/approvals` → запросы, которые ждут пользователя, старые сверху; `GET /api/approvals/count` → `{"count"}`.
 
 Описание объекта (`GET /api/objects/{object}`) несёт `approvals` — записи согласуют.

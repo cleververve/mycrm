@@ -88,10 +88,10 @@ describe('ImportPage: a key the role can only read', () => {
 });
 
 /** Страница мастера открыта. */
-async function openWizard() {
-  mocks.describe.mockResolvedValue(CONTACT);
+async function openWizard(describe = CONTACT) {
+  mocks.describe.mockResolvedValue(describe);
   const router = createMemoryRouter([{ path: '/o/:object/import', element: <ImportPage /> }], {
-    initialEntries: ['/o/contact/import'],
+    initialEntries: [`/o/${describe.name}/import`],
   });
   render(<RouterProvider router={router} />);
   await screen.findByLabelText(/^Create and update records:/);
@@ -229,4 +229,64 @@ describe('ImportPage: a field the roles open in existing records only', () => {
     mode(INSERT);
     expect(within(column('Industry')).queryByRole('option', { name: /^Industry/ })).toBeNull();
   });
+});
+
+describe('ImportPage: a file that accepts quotes', () => {
+  const QUOTE: ObjectDescribe = { ...CONTACT, name: 'quote', label: 'Quotes', fields: [...CONTACT.fields.slice(0, 2), field('status', 'text')] };
+  const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  const sent = () => mocks.importRecords.mock.calls.map(([, body]) => (body.preview ? 'preview' : body.ask ? 'ask' : 'save'));
+  type Body = { preview?: true; ask?: true; rows: Record<string, string>[] };
+  const saved = (body: Body) => ({ results: body.rows.map((r) => ({ id: r.id, action: 'updated' })) });
+
+  it('asks first, and imports only after the answer', async () => {
+    await openWizard(QUOTE);
+    mode(UPSERT);
+    await chooseCsv(`Id,status\n${Array.from({ length: 401 }, (_, n) => `Q${n},Accepted`).join('\n')}\n`);
+    // Q0 — в каждой пачке: считается один раз.
+    mocks.importRecords.mockImplementation((_, body: Body) =>
+      Promise.resolve({ ...saved(body), ...(body.preview && { accepts: ['Q0', body.rows[0]!.id].map((id) => ({ id, effective_date: '2020-01-01' })) }) }),
+    );
+    press('Import');
+    expect((await screen.findByRole('alert')).textContent).toMatch(/^This also accepts 3 quotes.*The Effective Date of 3 of them is in the past/);
+    expect([sent(), document.activeElement?.textContent]).toEqual([['preview', 'preview', 'preview'], 'Go back']);
+    press('Go back');
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    press('Import');
+    await screen.findByRole('alert');
+    press('Import and accept');
+    await screen.findByText(/401 updated/);
+    expect(sent().slice(6)).toEqual(['save', 'save', 'save']);
+  });
+
+  it('imports nothing when the check fails', async () => {
+    await openWizard(QUOTE);
+    mode(UPSERT);
+    await chooseCsv('Id,status\nQ1,Sent\n');
+    mocks.importRecords.mockRejectedValueOnce(new ApiError(500, 'internal_error', 'no luck', null));
+    press('Import');
+    await screen.findByText('Nothing is imported: no luck');
+    mocks.importRecords.mockImplementation((_, body: Body) => Promise.resolve({ ...saved(body), ...(body.preview && { accepts: [] }) }));
+    press('Import');
+    await screen.findByText(/1 updated/);
+    expect(sent()).toEqual(['preview', 'preview', 'ask']);
+  });
+
+  // Квоту принимает триггер: заранее об этом не узнать.
+  it.each([['Import and accept', /401 updated, 0 failed/, ['ask', 'ask', 'save', 'save']], ['Stop the import', /200 updated, 201 failed/, ['ask', 'ask']]])(
+    'asks when a batch turns out to accept a quote: %s',
+    async (button, report, calls) => {
+      await openWizard();
+      mode(UPSERT);
+      await chooseCsv(`Id,Name\n${Array.from({ length: 401 }, (_, n) => `C${n},N`).join('\n')}\n`);
+      mocks.importRecords.mockImplementation((_, body: Body) =>
+        Promise.resolve(body.ask && body.rows[0]!.id !== 'C0' ? { accepts: [{ id: 'Q1', effective_date: '2020-01-01' }] } : saved(body)),
+      );
+      press('Import');
+      expect((await screen.findByRole('alert')).textContent).toMatch(/^200 rows are processed already\. This also accepts a quote.*Your answer covers the rest of the file\.$/);
+      expect(document.activeElement?.textContent).toBe('Stop the import');
+      press(button);
+      await screen.findByText(report);
+      expect(sent()).toEqual(calls);
+    },
+  );
 });

@@ -80,7 +80,7 @@ describe('approval of a record', () => {
     type('Comment for the approvers', ' Please ');
     click('Submit');
     await waitFor(() => expect(onChanged).toHaveBeenCalled());
-    expect(mocks.submitForApproval).toHaveBeenCalledWith('quote', 'R1', 'Please');
+    expect(mocks.submitForApproval).toHaveBeenCalledWith('quote', 'R1', 'Please', true);
     expect(recount).toHaveBeenCalled();
   });
 
@@ -94,7 +94,7 @@ describe('approval of a record', () => {
     expect((screen.getByRole('button', { name: 'Reject' }) as HTMLButtonElement).disabled).toBe(true);
     type('Why you reject it', 'Too much');
     click('Reject');
-    await waitFor(() => expect(mocks.decideApproval).toHaveBeenCalledWith('Q1', { level: 2, approve: false, comment: 'Too much' }));
+    await waitFor(() => expect(mocks.decideApproval).toHaveBeenCalledWith('Q1', { level: 2, approve: false, comment: 'Too much', ask: true }));
   });
 
   it('says that the request has moved on and reads the record again', async () => {
@@ -116,7 +116,7 @@ describe('approval of a record', () => {
     await screen.findByText('This record does not need approval now.');
     click('Submit for approval');
     click('Submit');
-    await waitFor(() => expect(mocks.submitForApproval).toHaveBeenCalledWith('quote', 'R1', ''));
+    await waitFor(() => expect(mocks.submitForApproval).toHaveBeenCalledWith('quote', 'R1', '', true));
   });
 
   // 409 бывает и о другом: форма закрывается, только если запрос ушёл дальше.
@@ -131,6 +131,33 @@ describe('approval of a record', () => {
     await screen.findByText('a rule says no');
     expect((screen.getByLabelText('Comment') as HTMLTextAreaElement).value).toBe('Mistake');
     expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it('asks before a decision accepts a quote', async () => {
+    mocks.recordApproval.mockResolvedValue(approval({ can_decide: true }));
+    mocks.decideApproval.mockResolvedValueOnce({ accepts: [{ id: 'R1', effective_date: '2020-01-01' }] }).mockResolvedValueOnce({ accepts: [{ id: 'R1' }] }).mockResolvedValue({ status: 'Approved' });
+    show();
+    await screen.findByText(/waiting for Kim/);
+    click('Approve');
+    click('Approve');
+    expect((await screen.findByRole('alert')).textContent).toMatch(/also accepts a quote.*2020-01-01, which is in the past/);
+    expect(document.activeElement?.textContent).toBe('Go back');
+    expect([onChanged.mock.calls.length, recount.mock.calls.length]).toEqual([0, 0]);
+    // Поправили комментарий — вопрос снят и сам не возвращается.
+    type('Comment', 'Fine');
+    type('Comment', '');
+    expect(screen.queryByRole('alert')).toBeNull();
+    type('Comment', 'Fine');
+    click('Approve');
+    await screen.findByRole('alert');
+    click('Go back');
+    expect([screen.queryByRole('alert'), (document.activeElement as HTMLTextAreaElement).value]).toEqual([null, 'Fine']);
+    mocks.decideApproval.mockResolvedValueOnce({ accepts: [{ id: 'R1' }] });
+    click('Approve');
+    await screen.findByRole('alert');
+    click('Approve and accept');
+    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+    expect(mocks.decideApproval.mock.calls.map(([, body]) => [body.comment, body.ask])).toEqual([['', true], ['Fine', true], ['Fine', true], ['Fine', false]]);
   });
 
   it('tells a withdrawn approval from a rejected one', async () => {

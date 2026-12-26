@@ -4,6 +4,7 @@
 
 import type { FieldMeta, ImportMode, ImportResult, ObjectDescribe } from '../api';
 import { detailFields, editableFields } from './fields';
+import { QUOTE_OBJECT } from './quoteLines';
 
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_ROWS = 10_000;
@@ -305,6 +306,13 @@ export function makeBatches(rows: FileRow[], mapping: Target[]): { rows: number[
   if (current.rows.length > 0) batches.push(current);
   return batches;
 }
+
+/**
+ * Стоит ли до загрузки пробовать, сколько квот примет файл: он сам правит у них статус или признак «основная». Квоту, которую примет
+ * триггер, покажет сама загрузка (`ask`).
+ */
+export const mayAccept = (object: string, mode: ImportMode, mapping: Target[]): boolean =>
+  object === QUOTE_OBJECT && mode === 'upsert' && mapping.some((target) => target === 'status' || target === 'is_primary');
 
 /** Итог строки файла. */
 export interface RowOutcome {

@@ -1504,6 +1504,21 @@ pub async fn accept(
     Ok(refused)
 }
 
+/// Квоты, принятые этой транзакцией, — о них спрашивают человека, пока её ещё можно откатить: `[{"id", "effective_date"}]`.
+/// День — только у той квоты, которую пользователь видит; `seen` он видел до действия, а после мог и перестать.
+pub async fn accepted_here(conn: &mut PgConnection, access: &Access, seen: Option<&str>) -> Result<Vec<Value>, ApiError> {
+    // `accepted_date` ставит `crm.accept_quote`: время начала транзакции.
+    let sql = format!(
+        "SELECT t.id::text, t.effective_date::text, coalesce(t.id = $1, false) OR {} FROM crm.quote t WHERE t.accepted_date = now() ORDER BY t.id",
+        Access::flag(&access.row_condition(QUOTE_OBJECT, Action::Read))
+    );
+    let rows: Vec<(String, Option<String>, bool)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql)).persistent(false).bind(seen).fetch_all(conn).await?;
+    let hidden = access.field_hidden(QUOTE_OBJECT, "effective_date");
+    let one = |(id, day, visible)| if visible && !hidden { json!({ "id": id, "effective_date": day }) } else { json!({ "id": id }) };
+    Ok(rows.into_iter().map(one).collect())
+}
+
 /// Принимает одну квоту. Подписки меняет база, мимо пачки, поэтому их согласование проверяется здесь: закрытую не
 /// меняет никто, а у согласованной правка его снимает. То же с клиентом, которому подписки принадлежат.
 async fn accept_one(conn: &mut PgConnection, run: &mut Run, quote: &str) -> Result<(), ApiError> {
