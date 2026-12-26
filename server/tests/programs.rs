@@ -249,7 +249,7 @@ fn routes() -> Vec<(&'static str, String)> {
 
 /// Договор (`docs/program-access.md`), а не список сервера: разойдутся — тест упадёт.
 fn is_for_programs(method: &str, path: &str) -> bool {
-    path.starts_with("/api/records/")
+    path.starts_with("/api/records/") && path != "/api/records/{object}/{id}/translations"
         || matches!((method, path), ("GET", "/api/objects" | "/api/objects/{object}" | "/api/me" | "/api/search") | ("POST", "/api/names"))
 }
 
@@ -283,6 +283,86 @@ async fn a_token_opens_only_the_records(db: PgPool) {
     crm.ok("root", "GET", "me", None).await;
     // `HEAD` — тот же `GET`.
     assert_eq!(crm.program(&token, "HEAD", "me", None).await.0, StatusCode::OK);
+}
+
+/// Отказ токену — на языке запроса, как прочие отказы; язык самого пользователя для программы ничего не значит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_token_is_refused_in_the_language_of_the_request(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let (token, _) = crm.token("dana").await;
+    crm.ok("dana", "PUT", "me/language", Some(json!({ "language": "uk" }))).await;
+    let cases = [
+        (bearer("mcrm_made_up"), 401, "this API token is not accepted: ask an administrator for a new one", "цей токен API не приймається: попросіть в адміністратора новий"),
+        (
+            bearer(&token),
+            403,
+            "an API token works only with records and descriptions of objects: sign in to the CRM to do this",
+            "токен API діє лише для записів і описів об’єктів: щоб зробити це, увійдіть у CRM",
+        ),
+    ];
+    for (token, status, english, ukrainian) in &cases {
+        for (headers, expected) in [(vec![("authorization", token.as_str())], english), (vec![("authorization", token.as_str()), ("x-language", "uk")], ukrainian)] {
+            let (got, text) = send(&crm.app, "GET", "/api/languages", &headers, None).await;
+            assert_eq!((got.as_u16(), &parsed(&text)["error"]["message"]), (*status, &json!(expected)), "{headers:?}");
+        }
+    }
+}
+
+/// Программа, которая о языке молчит, получает одно и то же, какой бы язык ни был у её пользователя и у компании: названия — исходные.
+/// С `X-Language` переводятся подписи и сообщения, а имена полей, значения и коды — нет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn the_language_of_the_user_does_not_change_the_answers(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let (token, _) = crm.token("root").await;
+    let product = crm.ok("root", "POST", "records/product", Some(json!({ "name": "Dock" }))).await["id"].as_str().unwrap().to_string();
+    crm.ok("root", "PUT", &format!("records/product/{product}/translations"), Some(json!({ "language": "uk", "texts": { "name": "Док" } }))).await;
+    crm.ok("root", "POST", "records/lead", Some(json!({ "last_name": "Roe", "company": "Acme", "status": "New" }))).await;
+
+    let answers = async |language: Option<&str>| {
+        let mut said = Vec::new();
+        for (method, path, body) in [
+            ("GET", "objects".to_string(), None),
+            ("GET", "objects/lead".to_string(), None),
+            ("GET", "records/lead".to_string(), None),
+            ("GET", "records/product".to_string(), None),
+            ("GET", format!("records/product/{product}"), None),
+            ("GET", "search?q=Dock".to_string(), None),
+            ("POST", "names".to_string(), Some(json!({ "ids": [product] }))),
+            ("POST", "records/lead".to_string(), Some(json!({}))),
+        ] {
+            let bearer = bearer(&token);
+            let mut headers = vec![("authorization", bearer.as_str())];
+            headers.extend(language.map(|code| ("x-language", code)));
+            let (status, text) = send(&crm.app, method, &format!("/api/{path}"), &headers, body).await;
+            let is_refusal = (method, path.as_str()) == ("POST", "records/lead");
+            assert_eq!(status, if is_refusal { StatusCode::BAD_REQUEST } else { StatusCode::OK }, "{method} {path}: {text}");
+            said.push((path, status, parsed(&text)));
+        }
+        said
+    };
+    let before = answers(None).await;
+    crm.ok("root", "PUT", "me/language", Some(json!({ "language": "uk" }))).await;
+    crm.ok("root", "PUT", "languages/company", Some(json!({ "language": "uk" }))).await;
+    let after = answers(None).await;
+    assert_eq!(before, after);
+
+    let spoken = answers(Some("uk")).await;
+    let of = |answers: &[(String, StatusCode, Value)], path: &str| answers.iter().find(|(asked, ..)| asked == path).unwrap().2.clone();
+    let field = |answers: &[(String, StatusCode, Value)]| {
+        of(answers, "objects/lead")["fields"].as_array().unwrap().iter().find(|f| f["name"] == "status").unwrap().clone()
+    };
+    let (source, shown) = (field(&before), field(&spoken));
+    assert_ne!(source["label"], shown["label"]);
+    let values = |field: &Value| field["picklist_values"].as_array().unwrap().iter().map(|v| v["value"].clone()).collect::<Vec<_>>();
+    assert_eq!(values(&source), values(&shown));
+    assert_eq!(of(&before, "records/lead")["records"][0]["status"], of(&spoken, "records/lead")["records"][0]["status"]);
+    assert_eq!(of(&spoken, &format!("records/product/{product}"))["name"], "Dock");
+    // Имена связанных записей — на языке запроса, хотя в самой записи имя осталось исходным.
+    assert_eq!([&of(&before, "names")["names"][&product]["name"], &of(&spoken, "names")["names"][&product]["name"]], ["Dock", "Док"]);
+    let refused = |answers: &[(String, StatusCode, Value)]| answers.last().unwrap().2["error"].clone();
+    let (source, shown) = (refused(&before), refused(&spoken));
+    assert_eq!((&source["code"], &source["field"]), (&shown["code"], &shown["field"]));
+    assert_ne!(source["message"], shown["message"]);
 }
 
 /// Забытая проверка не пускает: без неё пользователя у запроса с токеном нет, и cookie его не заменяет.

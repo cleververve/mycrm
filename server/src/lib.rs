@@ -281,10 +281,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/role-assignments", get(role_assignments::list).post(role_assignments::change))
         .route("/api/role-assignments/history", get(role_assignments::history))
         .layer(axum::middleware::from_fn(rules::with_time_zone))
+        // Внутри языка запроса: отказы токену переводятся, как и прочие.
+        .layer(axum::middleware::from_fn_with_state(state.db.clone(), tokens::admit))
         .layer(axum::middleware::from_fn_with_state((state.db.clone(), texts.clone()), language::with_language))
         .layer(axum::Extension(texts))
         .layer(axum::middleware::from_fn_with_state(state.trigger_time, triggers::with_time_limit))
-        .layer(axum::middleware::from_fn_with_state(state.db.clone(), tokens::admit))
         .layer(axum::middleware::from_fn(auth::reject_cross_site))
         .layer(axum::middleware::from_fn(auth::security_headers))
         .layer(axum::Extension(attempts::Attempts::default()))

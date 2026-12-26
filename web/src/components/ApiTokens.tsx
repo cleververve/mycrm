@@ -19,6 +19,7 @@ import {
   lastUsedLabel,
 } from '../lib/apiTokens';
 import { ignoreKeyRepeat } from '../lib/assignments';
+import { t } from '../lib/i18n';
 import { Copyable } from './Copyable';
 import { ErrorBanner } from './ErrorBanner';
 import { LoadError } from './LoadError';
@@ -89,10 +90,10 @@ export function ApiTokens({ userId, isActive }: Props) {
         // Его уже отозвали в другом месте.
         if (!(e instanceof ApiError && e.status === 404)) throw e;
       });
-      setData((tokens ?? []).filter((t) => t.id !== token.id));
+      setData((tokens ?? []).filter((other) => other.id !== token.id));
       setRevoking(null);
       if (made?.id === token.id) setMade(null);
-      setDone(`The token “${token.name}” is revoked.`);
+      setDone(t('The token “{name}” is revoked.', { name: token.name }));
       focusOn.current = ids.title;
     });
 
@@ -103,7 +104,7 @@ export function ApiTokens({ userId, isActive }: Props) {
   return (
     <section className="card api-tokens" aria-labelledby={ids.title} aria-busy={loading || busy}>
       <h2 id={ids.title} ref={heading} tabIndex={-1}>
-        API tokens
+        {t('API tokens')}
       </h2>
       <p className="hint">{TOKENS_HINT}</p>
       <LoadError error={loadError} loading={loading} onRetry={reload} stale={tokens !== null} />
@@ -111,10 +112,10 @@ export function ApiTokens({ userId, isActive }: Props) {
       {made && (
         <div className="notice new-token" role="group" aria-labelledby={`${id}-made`}>
           <h3 id={`${id}-made`} tabIndex={-1}>
-            Token “{made.name}” is created
+            {t('Token “{name}” is created', { name: made.name })}
           </h3>
           <p>{COPY_NOW}</p>
-          <Copyable label="API token" text={made.token} button="Copy token" />
+          <Copyable label={t('API token')} text={made.token} button={t('Copy token')} />
           <div className="form-actions">
             <button
               type="button"
@@ -123,7 +124,7 @@ export function ApiTokens({ userId, isActive }: Props) {
                 focusOn.current = ids.name;
               }}
             >
-              I have copied it
+              {t('I have copied it')}
             </button>
           </div>
         </div>
@@ -132,7 +133,7 @@ export function ApiTokens({ userId, isActive }: Props) {
         {done}
       </p>
       {tokens === null
-        ? !loadError && <p className="hint">Loading…</p>
+        ? !loadError && <p className="hint">{t('Loading…')}</p>
         : tokens.length === 0
           ? <p className="hint">{NO_TOKENS}</p>
           : (
@@ -140,12 +141,12 @@ export function ApiTokens({ userId, isActive }: Props) {
               <table className="plain" aria-labelledby={ids.title}>
                 <thead>
                   <tr>
-                    <th>Name</th>
-                    <th>Token</th>
-                    <th>Expires</th>
-                    <th>Last used</th>
+                    <th>{t('Name')}</th>
+                    <th>{t('Token')}</th>
+                    <th>{t('Expires')}</th>
+                    <th>{t('Last used')}</th>
                     <th>
-                      <span className="visually-hidden">Actions</span>
+                      <span className="visually-hidden">{t('Actions')}</span>
                     </th>
                   </tr>
                 </thead>
@@ -160,10 +161,10 @@ export function ApiTokens({ userId, isActive }: Props) {
                       <td>{lastUsedLabel(token)}</td>
                       <td>
                         {revoking === token.id ? (
-                          <div className="form-actions" role="group" aria-label={`Revoke ${token.name}?`}>
+                          <div className="form-actions" role="group" aria-label={t('Revoke {name}?', { name: token.name })}>
                             <span id={`${id}-question`}>{REVOKE_QUESTION}</span>
                             <button type="button" className="danger" aria-describedby={`${id}-question`} aria-disabled={busy} onClick={() => void revoke(token)} onKeyDown={ignoreKeyRepeat}>
-                              Revoke token
+                              {t('Revoke token')}
                             </button>
                             <button
                               type="button"
@@ -175,14 +176,14 @@ export function ApiTokens({ userId, isActive }: Props) {
                               // Иначе удержанный на Revoke Enter тут же закрыл бы вопрос.
                               onKeyDown={ignoreKeyRepeat}
                             >
-                              Cancel
+                              {t('Cancel')}
                             </button>
                           </div>
                         ) : (
                           <button
                             type="button"
                             id={ids.revoke(token.id)}
-                            aria-label={`Revoke ${token.name}`}
+                            aria-label={t('Revoke {name}', { name: token.name })}
                             onClick={() => {
                               setRevoking(token.id);
                               // Не на красной: удержанный Enter отозвал бы токен без вопроса.
@@ -190,7 +191,7 @@ export function ApiTokens({ userId, isActive }: Props) {
                             }}
                             onKeyDown={ignoreKeyRepeat}
                           >
-                            Revoke
+                            {t('Revoke')}
                           </button>
                         )}
                       </td>
@@ -205,9 +206,9 @@ export function ApiTokens({ userId, isActive }: Props) {
       ) : (
         // Пока новый токен на экране, второго не создать: он убрал бы первый, возможно ещё не скопированный.
         tokens !== null && !made && (
-          <form className="inline-form" aria-label="New API token" onSubmit={create}>
+          <form className="inline-form" aria-label={t('New API token')} onSubmit={create}>
             <label>
-              Name
+              {t('Name')}
               <input
                 id={ids.name}
                 value={name}
@@ -223,7 +224,7 @@ export function ApiTokens({ userId, isActive }: Props) {
               />
             </label>
             <label>
-              Expires
+              {t('Expires')}
               <select value={expiry} onChange={(e) => setExpiry(e.target.value)}>
                 {EXPIRY_OPTIONS.map((o) => (
                   <option key={o.value} value={o.value}>
@@ -234,7 +235,7 @@ export function ApiTokens({ userId, isActive }: Props) {
             </label>
             {/* Не `disabled`: у выключенной кнопки пропал бы фокус. */}
             <button type="submit" aria-disabled={busy}>
-              Create token
+              {t('Create token')}
             </button>
             {expiry === '' && <p className="hint">{NO_END_HINT}</p>}
             {nameProblem !== null && (
