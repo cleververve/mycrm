@@ -83,7 +83,8 @@ describe('ApiTokens', () => {
     expect(within(shown).getByText(/will not be shown again/)).toBeTruthy();
     expect(document.activeElement?.textContent).toBe('Token “Flowman” is created');
     expect(names()).toEqual(['Flowman', 'Nightly']);
-    expect(nameInput().value).toBe('');
+    // Второй токен убрал бы первый с экрана нескопированным.
+    expect(screen.queryByRole('form', { name: 'New API token' })).toBeNull();
 
     fireEvent.click(button('Copy token'));
     expect(await screen.findByText('Copied.')).toBeTruthy();
@@ -92,6 +93,7 @@ describe('ApiTokens', () => {
     fireEvent.click(button('I have copied it'));
     expect(screen.queryByText(MADE_UP)).toBeNull();
     expect(document.activeElement).toBe(nameInput());
+    expect(nameInput().value).toBe('');
     expect(names()).toEqual(['Flowman', 'Nightly']);
   });
 
@@ -103,6 +105,7 @@ describe('ApiTokens', () => {
     create('A', '30');
     await waitFor(() => expect(mocks.createToken).toHaveBeenLastCalledWith(USER, 'A', 30));
     await screen.findByText(MADE_UP);
+    fireEvent.click(button('I have copied it'));
     expect(screen.queryByText(/until you revoke it/)).toBeNull();
     fireEvent.change(screen.getByRole('combobox', { name: 'Expires' }), { target: { value: '' } });
     expect(screen.getByText(/until you revoke it/)).toBeTruthy();

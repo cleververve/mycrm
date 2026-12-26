@@ -26040,3 +26040,38 @@ async fn a_put_does_not_change_a_record_that_lost_its_key(db: PgPool) {
     let kept = u.ok("root", "GET", &format!("records/account/{renamed}"), None).await;
     assert_eq!((&kept["name"], &kept["account_number"]), (&json!("Renamed"), &json!("K-2")));
 }
+
+/// Проиграны обе гонки: пока запрос ждал строку, её ключ сменили, а пока вставлял свою — запись с этим ключом создал другой.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_put_that_loses_twice_changes_the_record(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    external_id(&u, "account", "account_number", true).await;
+    let renamed = u.create("root", "account", json!({ "name": "Renamed", "account_number": "K-1" })).await;
+    let mut rename = lock_record(&db, &u, "root", "account", &renamed).await;
+    sqlx::query("UPDATE crm.account SET account_number = 'K-2' WHERE id = $1").bind(&renamed).execute(&mut *rename).await.unwrap();
+    let (app, cookie) = (u.app.clone(), u.cookies["root"].clone());
+    let put = tokio::spawn(async move {
+        call_with(&app, "PUT", "/api/records/account/by/account_number/K-1", Some(json!({ "name": "Put" })), &[("cookie", &cookie)]).await
+    });
+    wait_for_lock(&db, &put).await;
+    // Встаёт в индекс за сменой ключа и занимает его, едва та закончится.
+    let mut insert = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&u.ids["root"]).execute(&mut *insert).await.unwrap();
+    let root = u.ids["root"].clone();
+    let other = tokio::spawn(async move {
+        let sql = "INSERT INTO crm.account (name, account_number, owner_id) VALUES ('Other', 'K-1', $1) RETURNING id::text";
+        let id: String = sqlx::query_scalar(sql).bind(root).fetch_one(&mut *insert).await.unwrap();
+        (insert, id)
+    });
+    let waiting = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while sqlx::query_scalar::<_, i64>(waiting).fetch_one(&db).await.unwrap() < 2 {
+        assert!(!other.is_finished() && !put.is_finished());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    rename.commit().await.unwrap();
+    let (insert, other) = other.await.unwrap();
+    wait_for_lock(&db, &put).await;
+    insert.commit().await.unwrap();
+    let (status, _, saved) = put.await.unwrap();
+    assert_eq!((status, &saved["id"], &saved["name"]), (StatusCode::OK, &json!(other), &json!("Put")), "{saved}");
+}

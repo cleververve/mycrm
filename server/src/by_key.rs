@@ -105,6 +105,9 @@ pub(crate) async fn find(
 // PUT /api/records/{object}/by/{field}/{value}
 // ---------------------------------------------------------------------------
 
+/// Две гонки подряд — смена ключа и вставка с ним же — ещё не отказ.
+const MAX_ATTEMPTS: u32 = 3;
+
 #[derive(Deserialize)]
 pub struct Address {
     object: String,
@@ -199,8 +202,9 @@ pub async fn put(
     let created = Value::Object(created);
     let mut entry = Entry { id: None, body: Value::Object(body) };
 
-    let mut retried = false;
+    let mut attempt = 0;
     let (status, record) = loop {
+        attempt += 1;
         let mut run = Run::new(&user).in_time_zone(&zone);
         entry.id = find(&mut tx, &access, &obj, field, &value).await?;
         let collision = if entry.id.is_some() {
@@ -216,10 +220,9 @@ pub async fn put(
                 Err(error) => return Err(error),
             }
         };
-        if retried {
+        if attempt == MAX_ATTEMPTS {
             return Err(collision);
         }
-        retried = true;
     };
     tx.commit().await?;
     Ok((status, Json(record)))

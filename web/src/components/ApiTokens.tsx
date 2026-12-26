@@ -203,7 +203,8 @@ export function ApiTokens({ userId, isActive }: Props) {
       {closed !== null ? (
         <p className="hint">{closed}</p>
       ) : (
-        tokens !== null && (
+        // Пока новый токен на экране, второго не создать: он убрал бы первый, возможно ещё не скопированный.
+        tokens !== null && !made && (
           <form className="inline-form" aria-label="New API token" onSubmit={create}>
             <label>
               Name
