@@ -1605,6 +1605,8 @@ export interface ObjectUsage {
   fields: number;
   views: number;
   triggers: number;
+  /** Флоу, которые запускают события его записей. */
+  flows: number;
   /** Роли с правами на объект. */
   roles: number;
   /** Настроена ли форма записи. */
@@ -2032,6 +2034,60 @@ export interface RecordPlans {
   plans: ActionPlan[];
 }
 
+// --- События записей запускают флоу (docs/flows.md) ----------------------------
+
+export type FlowEvent = 'created' | 'changed' | 'deleted' | 'restored';
+
+export interface FlowInput {
+  label: string;
+  is_active: boolean;
+  events: FlowEvent[];
+  /** Для `changed`: важны только эти поля; пусто — любое изменение. */
+  watched_fields: string[];
+  sent_fields: string[];
+  ignored_user_id: string | null;
+  /** Адрес и секрет сервер не показывает; при правке нет ключа — останутся прежние. */
+  url?: string;
+  secret?: string;
+}
+
+export interface Flow {
+  id: string;
+  label: string;
+  is_active: boolean;
+  events: FlowEvent[];
+  watched_fields: string[];
+  sent_fields: string[];
+  ignored_user: { id: string; name: string } | null;
+  /** Узел сохранённого адреса. */
+  host: string;
+  counts: { pending: number; failed: number };
+  last_done_at: string | null;
+}
+
+export type DeliveryStatus = 'pending' | 'sending' | 'done' | 'failed';
+
+export interface FlowDelivery {
+  id: string;
+  event: FlowEvent;
+  record_id: string;
+  /** `null` — карточки нет. */
+  record_name: string | null;
+  status: DeliveryStatus;
+  attempts: number;
+  next_try_at: string | null;
+  error: string | null;
+  /** Номер запуска во Flowman, если он его назвал. */
+  run_id: string | number | null;
+  created_date: string;
+  finished_date: string | null;
+}
+
+export interface FlowDeliveries {
+  total: number;
+  rows: FlowDelivery[];
+}
+
 // --- Согласование (docs/approvals.md) ------------------------------------------
 
 /** Действие сделано — новое состояние; `accepts` — не сделано: с `ask` оно сначала спрашивает о квотах, которые примет. */
@@ -2422,6 +2478,27 @@ export const api = {
 
   previewPlanTemplate: (object: string, template: PlanTemplateInput) =>
     request<{ steps: PlanDates }>('POST', `/objects/${enc(object)}/action-plan-templates/preview`, { template }).then((r) => r.steps),
+
+  listFlows: (object: string, signal?: AbortSignal) =>
+    request<{ flows: Flow[] }>('GET', `/objects/${enc(object)}/flows`, undefined, signal).then((r) => r.flows),
+
+  createFlow: (object: string, body: FlowInput) => request<Flow>('POST', `/objects/${enc(object)}/flows`, body),
+
+  replaceFlow: (object: string, id: string, body: FlowInput) => request<Flow>('PUT', `/objects/${enc(object)}/flows/${enc(id)}`, body),
+
+  deleteFlow: (object: string, id: string) => request<void>('DELETE', `/objects/${enc(object)}/flows/${enc(id)}`),
+
+  flowDeliveries: (object: string, id: string, query: { status: DeliveryStatus | null; offset: number; limit: number }, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ offset: String(query.offset), limit: String(query.limit) });
+    if (query.status) params.set('status', query.status);
+    return request<FlowDeliveries>('GET', `/objects/${enc(object)}/flows/${enc(id)}/deliveries?${params}`, undefined, signal);
+  },
+
+  retryDelivery: (object: string, id: string, delivery: string) =>
+    request<void>('POST', `/objects/${enc(object)}/flows/${enc(id)}/deliveries/${enc(delivery)}/retry`),
+
+  retryFailedDeliveries: (object: string, id: string) =>
+    request<{ retried: number }>('POST', `/objects/${enc(object)}/flows/${enc(id)}/retry-failed`).then((r) => r.retried),
 
   recordPlans: (object: string, id: string, signal?: AbortSignal) =>
     request<RecordPlans>('GET', `/records/${enc(object)}/${enc(id)}/action-plans`, undefined, signal),

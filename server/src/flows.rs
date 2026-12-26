@@ -1,0 +1,415 @@
+//! Флоу Flowman, которые запускают события записей (MC-64, контракт — `docs/flows.md`): подписки объекта и их доставки.
+//! Событие пишет триггер базы `_a_flow_event` (миграция `0088`), отправляет [`crate::flow_worker`].
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
+use axum::response::IntoResponse;
+use flowman_client::{Client, Error, Settings, Webhook};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, PgConnection};
+use url::Url;
+
+use crate::access::is_admin_object;
+use crate::auth::CurrentUser;
+use crate::error::{ApiError, ApiJson};
+use crate::meta::{ObjectMeta, load_object};
+use crate::records::page_bounds_within;
+use crate::{AppState, begin_as, formula};
+
+const MAX_FLOWS: i64 = 20;
+const MAX_SENT: usize = 100;
+const EVENTS: [&str; 4] = ["created", "changed", "deleted", "restored"];
+
+/// Адрес webhook или секрет подписи. Ни `Debug`, ни значения в ошибке разбора: и то, и другое — право на вызов флоу.
+pub struct Hidden(String);
+
+impl<'de> Deserialize<'de> for Hidden {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::String(text) => Ok(Self(text)),
+            _ => Err(D::Error::custom("url and secret must be text")),
+        }
+    }
+}
+
+/// Подписка целиком: чего в запросе нет, о том не догадываются. Не прислать можно лишь `url` и `secret` — останутся прежние.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowBody {
+    label: String,
+    is_active: bool,
+    events: Vec<String>,
+    watched_fields: Vec<String>,
+    sent_fields: Vec<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    ignored_user_id: Option<String>,
+    #[serde(default)]
+    url: Option<Hidden>,
+    #[serde(default)]
+    secret: Option<Hidden>,
+}
+
+fn invalid(message: impl Into<String>, field: &str) -> ApiError {
+    ApiError::bad_request("validation_failed", message).with_field(field)
+}
+
+/// Webhook по его адресу. Этим же путём адрес проверяют при сохранении, поэтому принятый всегда годится для отправки.
+pub fn webhook(url: &str, secret: &str, settings: Settings) -> Result<Webhook, Error> {
+    let invalid = |why: &str| Error::Invalid(why.to_string());
+    let mut base = Url::parse(url).map_err(|_| invalid("the webhook address"))?;
+    let id = base.path().strip_prefix("/webhook/").ok_or_else(|| invalid("the path of the webhook address"))?.to_string();
+    base.set_path("");
+    Client::new(base.as_str(), settings)?.webhook(&id)?.signed("X-Hub-Signature-256", secret)
+}
+
+impl FlowBody {
+    /// Проверяет и приводит к виду, в котором подписка хранится. `is_new` — адрес и секрет обязательны.
+    async fn check(&mut self, conn: &mut PgConnection, obj: &ObjectMeta, is_new: bool) -> Result<(), ApiError> {
+        self.label = self.label.trim().to_string();
+        if self.label.is_empty() || self.label.chars().count() > 80 {
+            return Err(invalid("the name must have 1 to 80 characters", "label"));
+        }
+        if let Some(event) = self.events.iter().find(|e| !EVENTS.contains(&e.as_str())) {
+            return Err(invalid(format!("\"{event}\" is not an event: use {}", EVENTS.join(", ")), "events"));
+        }
+        let chosen: Vec<String> = EVENTS.iter().filter(|e| self.events.iter().any(|c| c == *e)).map(|e| e.to_string()).collect();
+        self.events = chosen;
+        if self.events.is_empty() {
+            return Err(invalid("choose at least one event", "events"));
+        }
+
+        // Формулы здесь нет: колонки у неё нет. Нет и отметок просмотра.
+        let columns: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT f.column_name, f.is_system AND f.column_name <> 'name'
+               FROM crm.field f JOIN pg_attribute a ON a.attrelid = f.object_rel AND a.attname = f.column_name AND NOT a.attisdropped
+              WHERE f.object_rel = $1::regclass",
+        )
+        .bind(obj.table())
+        .fetch_all(&mut *conn)
+        .await?;
+        for (fields, name) in [(&mut self.watched_fields, "watched_fields"), (&mut self.sent_fields, "sent_fields")] {
+            let mut seen = std::collections::HashSet::new();
+            fields.retain(|field| seen.insert(field.clone()));
+            for field in fields.iter() {
+                let Some((_, is_system)) = columns.iter().find(|(column, _)| column == field) else {
+                    let text = match obj.field(field) {
+                        Some(_) => format!("field \"{field}\" is calculated when it is read: a flow cannot use it"),
+                        None => format!("\"{}\" has no field \"{field}\"", obj.name),
+                    };
+                    return Err(invalid(text, name));
+                };
+                if *is_system && name == "watched_fields" {
+                    return Err(invalid(format!("field \"{field}\" is set by the system: it cannot be watched"), name));
+                }
+            }
+        }
+        if self.sent_fields.len() > MAX_SENT {
+            return Err(invalid(format!("at most {MAX_SENT} fields can be sent"), "sent_fields"));
+        }
+
+        if let Some(user) = &self.ignored_user_id {
+            // И пользователь из корзины: уйдя туда, он не мешает менять остальное.
+            let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM crm.app_user WHERE id = $1::text)").bind(user).fetch_one(conn).await?;
+            if !known {
+                return Err(invalid("this user does not exist", "ignored_user_id"));
+            }
+        }
+
+        for (given, name) in [(&mut self.url, "url"), (&mut self.secret, "secret")] {
+            given.take_if(|value| value.0.trim().is_empty());
+            if is_new && given.is_none() {
+                return Err(invalid(format!("the {name} is required"), name));
+            }
+        }
+        if let Some(secret) = &self.secret
+            && !(16..=200).contains(&secret.0.chars().count())
+        {
+            return Err(invalid("the secret must have 16 to 200 characters", "secret"));
+        }
+        if let Some(url) = &mut self.url {
+            if url.0.chars().count() > 2000 || webhook(&url.0, "any secret", Settings::default()).is_err() {
+                let text = "the address must look like https://<server>/webhook/<id>, with nothing after the id and no user name";
+                return Err(invalid(text, "url"));
+            }
+            // Каким его понял разбор: без пробелов по краям и со строчным узлом.
+            url.0 = Url::parse(&url.0).map(String::from).unwrap_or_default();
+        }
+        Ok(())
+    }
+}
+
+/// Подписка в ответе. От адреса — один узел, секрета нет совсем.
+const FLOW_JSON: &str = "jsonb_build_object(
+    'id', s.id, 'label', s.label, 'is_active', s.is_active, 'events', s.events, 'watched_fields', s.watched_fields,
+    'sent_fields', s.sent_fields, 'host', substring(s.url FROM '://([^/]+)/'),
+    'ignored_user', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = s.ignored_user_id),
+    'counts', jsonb_build_object(
+        'pending', (SELECT count(*) FROM crm.flow_delivery d WHERE d.subscription_id = s.id AND d.status = 'pending'),
+        'failed', (SELECT count(*) FROM crm.flow_delivery d WHERE d.subscription_id = s.id AND d.status = 'failed')),
+    'last_done_at', (SELECT max(d.finished_date) FROM crm.flow_delivery d WHERE d.subscription_id = s.id AND d.status = 'done'))";
+
+async fn read(conn: &mut PgConnection, obj: &ObjectMeta, id: Option<&str>) -> Result<Vec<Value>, ApiError> {
+    Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT {FLOW_JSON} FROM crm.flow_subscription s
+          WHERE s.object_rel = $1::regclass AND ($2::text IS NULL OR s.id::text = $2) ORDER BY lower(s.label), s.id"
+    )))
+    .bind(obj.table())
+    .bind(id)
+    .fetch_all(conn)
+    .await?)
+}
+
+async fn read_one(conn: &mut PgConnection, obj: &ObjectMeta, id: &str) -> Result<Value, ApiError> {
+    read(conn, obj, Some(id)).await?.pop().ok_or_else(|| ApiError::not_found(format!("flow \"{id}\" not found")))
+}
+
+/// Правки подписок объекта идут по очереди: по всем считаются предел и нужен ли триггер. С удалением поля — тоже.
+async fn lock(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<(), ApiError> {
+    formula::lock(conn).await?;
+    sqlx::query("SELECT 1 FROM crm.object_type WHERE rel = $1::regclass FOR NO KEY UPDATE").bind(obj.table()).execute(conn).await?;
+    Ok(())
+}
+
+/// `id` нет — новая подписка.
+async fn save(
+    conn: &mut PgConnection,
+    user: &CurrentUser,
+    obj: &ObjectMeta,
+    id: Option<&str>,
+    mut body: FlowBody,
+) -> Result<Value, ApiError> {
+    lock(conn, obj).await?;
+    let sql = match id {
+        Some(id) => {
+            read_one(conn, obj, id).await?;
+            "UPDATE crm.flow_subscription
+                SET label = $3, is_active = $4, events = $5, watched_fields = $6, sent_fields = $7, ignored_user_id = $8, paused_until = NULL,
+                    url = coalesce($9, url), secret = coalesce($10, secret), last_modified_by_id = $11, last_modified_date = now()
+              WHERE object_rel = $1::regclass AND id::text = $2 RETURNING id::text"
+        }
+        None => {
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM crm.flow_subscription WHERE object_rel = $1::regclass")
+                .bind(obj.table())
+                .fetch_one(&mut *conn)
+                .await?;
+            if count >= MAX_FLOWS {
+                return Err(ApiError::bad_request("too_many_flows", format!("an object can have at most {MAX_FLOWS} flows")));
+            }
+            "INSERT INTO crm.flow_subscription
+                    (object_rel, label, is_active, events, watched_fields, sent_fields, ignored_user_id, url, secret, created_by_id, last_modified_by_id)
+             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11 WHERE $2::text IS NULL RETURNING id::text"
+        }
+    };
+    body.check(conn, obj, id.is_none()).await?;
+    let id: String = sqlx::query_scalar(sql)
+        .bind(obj.table())
+        .bind(id)
+        .bind(&body.label)
+        .bind(body.is_active)
+        .bind(&body.events)
+        .bind(&body.watched_fields)
+        .bind(&body.sent_fields)
+        .bind(&body.ignored_user_id)
+        .bind(body.url.map(|url| url.0))
+        .bind(body.secret.map(|secret| secret.0))
+        .bind(&user.id)
+        .fetch_one(&mut *conn)
+        .await?;
+    set_trigger(conn, obj).await?;
+    // Пауза снята, и ждать нечего.
+    wake(conn).await?;
+    read_one(conn, obj, &id).await
+}
+
+/// Объект, за записями которого следят. Пользователей, роли и группы ведёт администратор, и это не данные для флоу.
+async fn object(conn: &mut PgConnection, name: &str) -> Result<ObjectMeta, ApiError> {
+    let obj = load_object(conn, name).await?;
+    if is_admin_object(&obj.name) {
+        return Err(ApiError::bad_request("validation_failed", "only administrators change these records: they start no flows"));
+    }
+    Ok(obj)
+}
+
+async fn set_trigger(conn: &mut PgConnection, obj: &ObjectMeta) -> Result<(), ApiError> {
+    let set = sqlx::query("SELECT crm.set_flow_trigger($1::regclass)").bind(obj.table()).execute(conn).await;
+    // lock_not_available: таблицу держит чья-то долгая транзакция.
+    if let Err(sqlx::Error::Database(error)) = &set
+        && error.code().as_deref() == Some("55P03")
+    {
+        let text = format!("records of \"{}\" are being changed by a long operation: try again in a minute", obj.name);
+        return Err(ApiError::conflict("object_busy", text));
+    }
+    set?;
+    Ok(())
+}
+
+/// `GET /api/objects/{object}/flows`.
+pub async fn list(State(state): State<AppState>, user: CurrentUser, Path(name): Path<String>) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &name).await?;
+    Ok(Json(json!({ "flows": read(&mut tx, &obj, None).await? })))
+}
+
+/// `POST /api/objects/{object}/flows`.
+pub async fn create(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(name): Path<String>,
+    ApiJson(body): ApiJson<FlowBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = object(&mut tx, &name).await?;
+    let saved = save(&mut tx, &user, &obj, None, body).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+/// `PUT /api/objects/{object}/flows/{id}` — подписка целиком; без `url` и `secret` остаются прежние.
+pub async fn replace(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((name, id)): Path<(String, String)>,
+    ApiJson(body): ApiJson<FlowBody>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = object(&mut tx, &name).await?;
+    let saved = save(&mut tx, &user, &obj, Some(&id), body).await?;
+    tx.commit().await?;
+    Ok(Json(saved))
+}
+
+/// `DELETE /api/objects/{object}/flows/{id}` — вместе с доставками.
+pub async fn delete(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &name).await?;
+    lock(&mut tx, &obj).await?;
+    read_one(&mut tx, &obj, &id).await?;
+    // Сначала триггер, потом строка: удаляемую ждало бы сохранение, которого ждёт снятие триггера.
+    sqlx::query("UPDATE crm.flow_subscription SET is_active = false WHERE id::text = $1").bind(&id).execute(&mut *tx).await?;
+    set_trigger(&mut tx, &obj).await?;
+    sqlx::query("DELETE FROM crm.flow_subscription WHERE id::text = $1").bind(&id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct DeliveryParams {
+    status: Option<String>,
+    offset: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// `GET /api/objects/{object}/flows/{id}/deliveries?status&offset&limit` — новые сверху. У записи из корзины названия нет:
+/// открыть её нельзя.
+pub async fn deliveries(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((name, id)): Path<(String, String)>,
+    Query(params): Query<DeliveryParams>,
+) -> Result<impl IntoResponse, ApiError> {
+    user.require_admin()?;
+    let (limit, offset) = page_bounds_within(params.limit, params.offset, 50, 200)?;
+    if params.status.as_ref().is_some_and(|s| !["pending", "sending", "done", "failed"].contains(&s.as_str())) {
+        return Err(ApiError::bad_request("invalid_parameter", "status must be pending, sending, done or failed"));
+    }
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &name).await?;
+    read_one(&mut tx, &obj, &id).await?;
+    let page: String = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT jsonb_build_object(
+            'total', (SELECT count(*) FROM crm.flow_delivery WHERE subscription_id = $1::uuid AND status <> 'skipped' AND ($2::text IS NULL OR status = $2)),
+            'rows', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                                'id', d.id, 'event', d.event, 'record_id', d.record_id, 'record_name', t.name, 'status', d.status,
+                                'attempts', d.attempts, 'next_try_at', CASE WHEN d.status = 'pending' THEN greatest(d.next_try_at, (SELECT paused_until FROM crm.flow_subscription WHERE id = $1::uuid)) END,
+                                'error', d.error, 'run_id', d.run_id, 'created_date', d.created_date, 'finished_date', d.finished_date)
+                                ORDER BY d.number DESC), '[]')
+                       FROM (SELECT * FROM crm.flow_delivery
+                              WHERE subscription_id = $1::uuid AND status <> 'skipped' AND ($2::text IS NULL OR status = $2)
+                              ORDER BY number DESC LIMIT $3 OFFSET $4) d
+                       LEFT JOIN {} t ON t.id = d.record_id AND NOT t.is_deleted))::text",
+        obj.table()
+    )))
+    .bind(&id)
+    .bind(&params.status)
+    .bind(limit)
+    .bind(offset)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(([(CONTENT_TYPE, "application/json")], page))
+}
+
+/// Что меняет Retry: очередь, паузы и трое суток — заново, счёт попыток — дальше.
+const REQUEUE: &str = "status = 'pending', finished_date = NULL, next_try_at = now(), pause = DEFAULT, series_from = NULL";
+/// Дольше Flowman мог забыть ключ повтора, и флоу начался бы второй раз.
+const TOO_OLD: &str = "first_try_at < now() - interval '6 days'";
+
+/// `POST /api/objects/{object}/flows/{id}/deliveries/{delivery}/retry`.
+pub async fn retry(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((name, id, delivery)): Path<(String, String, String)>,
+) -> Result<StatusCode, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &name).await?;
+    read_one(&mut tx, &obj, &id).await?;
+    let found: Option<(bool, bool, bool)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT status = 'failed', record_gone, coalesce({TOO_OLD}, false) FROM crm.flow_delivery
+          WHERE id::text = $1 AND subscription_id = $2::uuid AND status <> 'skipped' FOR UPDATE"
+    )))
+    .bind(&delivery)
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match found {
+        None => return Err(ApiError::not_found(format!("delivery \"{delivery}\" not found"))),
+        Some((false, ..)) => return Err(ApiError::conflict("not_failed", "only a failed delivery can be retried")),
+        Some((_, true, _)) => {
+            let text = "the record was deleted for good, and its values are not kept: this delivery cannot be retried";
+            return Err(ApiError::conflict("record_gone", text));
+        }
+        Some((.., true)) => {
+            let text = "this delivery is older than six days: the flow could run twice, so it cannot be retried";
+            return Err(ApiError::conflict("too_old", text));
+        }
+        Some(_) => {}
+    }
+    sqlx::query(AssertSqlSafe(format!("UPDATE crm.flow_delivery SET {REQUEUE} WHERE id = $1::uuid"))).bind(&delivery).execute(&mut *tx).await?;
+    wake(&mut tx).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/objects/{object}/flows/{id}/retry-failed`.
+pub async fn retry_failed(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    user.require_admin()?;
+    let mut tx = begin_as(&state.db, &user.id).await?;
+    let obj = load_object(&mut tx, &name).await?;
+    read_one(&mut tx, &obj, &id).await?;
+    let sql = format!("UPDATE crm.flow_delivery SET {REQUEUE} WHERE subscription_id = $1::uuid AND status = 'failed' AND NOT record_gone AND NOT {TOO_OLD}");
+    let retried = sqlx::query(AssertSqlSafe(sql)).bind(&id).execute(&mut *tx).await?.rows_affected();
+    wake(&mut tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "retried": retried })))
+}
+
+async fn wake(conn: &mut PgConnection) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_notify($1, '')").bind(crate::flow_worker::CHANNEL).execute(conn).await?;
+    Ok(())
+}

@@ -450,21 +450,21 @@ async fn tick_one(db: &PgPool, plan: &str, user: &str, zone: &str) -> Result<boo
     Ok(free.is_some())
 }
 
-/// Ждёт, пока база скажет, что планам есть что делать: приняли квоту или отменили строку заказа.
-async fn woken(listener: &mut Option<PgListener>) {
+/// Ждёт, пока база скажет, что работнику `who` есть что делать: приняли квоту, отменили строку заказа, изменили запись.
+pub(crate) async fn woken(who: &str, listener: &mut Option<PgListener>) {
     if let Some(open) = listener {
         match open.recv().await {
             Ok(_) => return,
-            Err(error) => tracing::error!("action plans: {error}"),
+            Err(error) => tracing::error!("{who}: {error}"),
         }
         *listener = None;
     }
     std::future::pending().await
 }
 
-async fn listen(db: &PgPool) -> Result<PgListener, sqlx::Error> {
+pub(crate) async fn listen(db: &PgPool, channels: &[&str]) -> Result<PgListener, sqlx::Error> {
     let mut listener = PgListener::connect_with(db).await?;
-    listener.listen_all(["crm_action_plans", "crm_billing"]).await?;
+    listener.listen_all(channels.iter().copied()).await?;
     Ok(listener)
 }
 
@@ -475,11 +475,11 @@ pub async fn keep_going(db: PgPool) {
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if listener.is_none() {
-            listener = listen(&db).await.inspect_err(|error| tracing::error!("action plans: {error}")).ok();
+            listener = listen(&db, &["crm_action_plans", "crm_billing"]).await.inspect_err(|error| tracing::error!("action plans: {error}")).ok();
         }
         tokio::select! {
             _ = timer.tick() => {}
-            () = woken(&mut listener) => {}
+            () = woken("action plans", &mut listener) => {}
         }
         let plans = db.clone();
         if let Err(error) = guarded(async move { tick(&plans).await }).await {

@@ -17,6 +17,7 @@ import { ConvertLead } from './pages/ConvertLead';
 import { DashboardPage } from './pages/DashboardPage';
 import { Dashboards } from './pages/Dashboards';
 import { FieldPage } from './pages/FieldPage';
+import { FlowPage } from './pages/FlowPage';
 import { ForecastPage } from './pages/ForecastPage';
 import { HomePage } from './pages/HomePage';
 import { HomeSetup } from './pages/HomeSetup';
@@ -108,6 +109,7 @@ const router = createBrowserRouter(
         <Route path="setup/:object/rules/:id" element={<RulePage />} />
         <Route path="setup/:object/approvals/:id" element={<ApprovalProcessPage />} />
         <Route path="setup/:object/action-plans/:id" element={<ActionPlanTemplatePage />} />
+        <Route path="setup/:object/flows/:id" element={<FlowPage />} />
         <Route path="setup/:object/new-field" element={<NewFieldPage />} />
         <Route path="setup/:object/fields/:field" element={<FieldPage />} />
         <Route path="o/app_user/:id/password" element={<SetUserPassword />} />

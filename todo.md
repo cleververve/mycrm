@@ -825,6 +825,21 @@ master-detail, сводные поля, стандартные объекты п
 - [x] Мастер импорта пробует файл и называет число квот; согласование отменяет решение, пока его не подтвердят. О прошедшей
   Effective Date предупреждают оба (`docs/csv-import-export.md`, `docs/approvals.md`).
 
+## MC-64 — События записей запускают флоу
+
+Запись создали, изменили, удалили или вернули — CRM вызывает флоу во Flowman (`docs/flows.md`). Первый этап связи.
+
+- [x] Подписки объекта и журнал доставок: событие пишет триггер базы в транзакции записи, поэтому видны и заказы, подписки и счета,
+  которые база заводит сама (миграция 0088, `-45` в части журнала).
+- [x] Работник отправляет доставки: события одной записи по очереди, повторы с тем же ключом, аренда на случай падения сервера; при
+  обычной остановке начатое возвращается в очередь, а на 429 ждёт вся подписка.
+- [x] API настройки, повтор неудачных, запрет удалить названное поле; число подписок видно до удаления объекта.
+- [x] Страницы администратора: менеджер объектов → объект → Flows.
+- [ ] Зависимость `flowman-client` взята по коммиту, которого ещё нет в открытом репозитории: до его отправки сборка требует локальной
+  подмены адреса.
+- [ ] `Retry-After` у ответов 503 не соблюдается: клиент Flowman его не передаёт, пауза — своя (у 429 и 425 соблюдается).
+- [ ] Следующие этапы: запуск флоу из карточки и ответ флоу в CRM.
+
 ## Review 2026-12-24 — all — deep
 
 Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (`server/`, axum + sqlx, PostgreSQL 16) exposes `/api/*`; metadata, DDL and much domain logic (quotes, subscriptions, orders, billing, usage) live in PL/pgSQL migrations 0001-0077 that run at server start. Record writes made through the API go through `batch.rs`, rights are enforced by the server only (`access.rs`), administrator-written JS/TS triggers run in QuickJS, PDFs are printed by Typst in a child process, and one background worker drives action plans and invoice drafts. The client (`web/`) is a React 19 + Vite SPA linked to the sibling repositories `datagrid` and `charts`; `cli/` is a small Rust client. There is no CI; releases are made by `.claude/skills/mycrm-local-release`, which runs a debug build next to a Vite dev server.
@@ -1216,7 +1231,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Create a table of blocker sources (one function per feature) that `field_blockers` loops over, do the same for `tg_before_delete`, and move the reports check there.
 - Effort: M
 
-### [R20261224-45] Add a record-change outbox before building email or integrations
+### [R20261224-45] Add a record-change outbox before building email or integrations [RESOLVED as of 2026-12-26, the outbox]
+- Status: done, MC-64: `crm.flow_delivery` is filled by a database trigger and sent by a worker (`docs/flows.md`); email is not built yet
 - Severity: P3
 - Area: architecture
 - Location: architectural: server/src/batch.rs, the SQL functions `accept_and_bill`, `prepare_invoices`, `credit_invoice`, `apply_credit`, `sync_deal_products`

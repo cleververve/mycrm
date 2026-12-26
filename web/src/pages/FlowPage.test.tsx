@@ -1,0 +1,448 @@
+// @vitest-environment jsdom
+// Подписки на события записей (docs/flows.md, MC-64). Подменён `fetch`: видно, что уходит серверу.
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createMemoryRouter, Link, Outlet, RouterProvider } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { Flow, FlowDelivery } from '../api';
+import { FlowList } from '../components/FlowList';
+import { testField, testInvoice } from '../test/describe';
+import { closingWarns } from '../test/dom';
+import { FlowPage } from './FlowPage';
+
+const SECRET = 'not-a-real-secret-0123';
+const flow = (extra: Partial<Flow> = {}): Flow => ({
+  id: 'F1',
+  label: 'Send to billing',
+  is_active: true,
+  events: ['created', 'changed'],
+  watched_fields: ['amount'],
+  sent_fields: ['name', 'amount'],
+  ignored_user: { id: 'U7', name: 'Robot' },
+  host: 'flows.example.com',
+  counts: { pending: 3, failed: 1 },
+  last_done_at: null,
+  ...extra,
+});
+const delivery = (extra: Partial<FlowDelivery> = {}): FlowDelivery => ({
+  id: 'D1',
+  event: 'changed',
+  record_id: 'a01000001',
+  record_name: 'INV-7',
+  status: 'failed',
+  attempts: 4,
+  next_try_at: null,
+  error: 'answered 404',
+  run_id: null,
+  created_date: '2026-12-26T08:00:00Z',
+  finished_date: '2026-12-26T08:01:00Z',
+  ...extra,
+});
+
+type Answer = [status: number, payload?: unknown];
+type Handler = (body: unknown, url: URL) => Answer | Promise<Answer>;
+/** Ответы сервера: «метод путь» → ответ; запрос без ответа роняет тест. */
+let routes: Record<string, Handler>;
+let sent: { method: string; path: string; body: unknown }[];
+const FLOWS = '/api/objects/invoice/flows';
+const refused = (status: number, code: string, message: string, field: string | null = null): [number, unknown] => [status, { error: { code, message, field } }];
+const requests = (method: string, path: string) => sent.filter((r) => r.method === method && r.path.split('?')[0] === path);
+
+beforeEach(() => {
+  sent = [];
+  routes = {
+    'GET /api/objects/invoice': () => [
+      200,
+      testInvoice([
+        testField('id', 'id', { system: true, label: 'Record ID' }),
+        testField('name', 'text', { system: true, label: 'Number' }),
+        testField('amount', 'decimal', { label: 'Amount' }),
+        testField('stage', 'picklist', { label: 'Stage' }),
+        testField('margin', 'decimal', { label: 'Margin', formula: 'amount * 2' }),
+        testField('last_modified_date', 'datetime', { system: true, label: 'Last Modified Date' }),
+      ]),
+    ],
+    [`GET ${FLOWS}`]: () => [200, { flows: [flow()] }],
+    [`GET ${FLOWS}/F1/deliveries`]: () => [200, { total: 0, rows: [] }],
+  };
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    const url = new URL(path, 'http://crm');
+    const body = init.body === undefined ? undefined : JSON.parse(String(init.body));
+    sent.push({ method: init.method!, path, body });
+    const handler = routes[`${init.method} ${url.pathname}`];
+    if (!handler) throw new Error(`Unexpected request: ${init.method} ${path}`);
+    const [status, payload] = await handler(body, url);
+    return new Response(status === 204 ? null : JSON.stringify(payload), { status });
+  });
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+function open(id?: string) {
+  const router = createMemoryRouter(
+    [
+      {
+        element: (
+          <>
+            <Link to="/elsewhere">Elsewhere</Link>
+            <Outlet />
+          </>
+        ),
+        children: [
+          { path: '/setup/:object', element: <FlowList object="invoice" /> },
+          { path: '/setup/:object/flows/:id', element: <FlowPage /> },
+          { path: '/elsewhere', element: <p>Another page</p> },
+        ],
+      },
+    ],
+    { initialEntries: [id === undefined ? '/setup/invoice' : `/setup/invoice/flows/${id}`] },
+  );
+  render(<RouterProvider router={router} />);
+  return router;
+}
+const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const input = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
+const group = (name: string) => within(screen.getByRole('group', { name }));
+const names = (name: string) => group(name).getAllByRole('checkbox').map((box) => box.closest('label')!.textContent);
+
+describe('the flows of an object', () => {
+  it('are listed with what waits and what failed', async () => {
+    routes[`GET ${FLOWS}`] = () => [200, { flows: [flow(), flow({ id: 'F2', label: 'Paused', is_active: false, last_done_at: '2026-12-26T08:00:00Z' })] }];
+    open();
+    expect((await screen.findByRole('link', { name: 'Send to billing' })).getAttribute('href')).toBe('/setup/invoice/flows/F1');
+    const [, first, second] = screen.getAllByRole('row').map((row) => [...row.querySelectorAll('td')].slice(0, 7).map((cell) => cell.textContent));
+    expect(first).toEqual(['Send to billing', 'Created, Changed', 'flows.example.com', 'Yes', '3', '1', '–']);
+    expect(second!.slice(3, 6)).toEqual(['No', '3', '1']);
+    expect(second![6]).toContain('2026');
+    expect(screen.getByRole('link', { name: 'New flow' }).getAttribute('href')).toBe('/setup/invoice/flows/new');
+  });
+
+  it('may be none', async () => {
+    routes[`GET ${FLOWS}`] = () => [200, { flows: [] }];
+    open();
+    await screen.findByRole('link', { name: 'New flow' });
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  it('are deleted after a warning about waiting deliveries', async () => {
+    routes[`DELETE ${FLOWS}/F1`] = () => [204];
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete Send to billing…' }));
+    screen.getByText('3 waiting deliveries will not be sent.');
+    expect(document.activeElement?.textContent).toBe('Keep it');
+    click('Keep it');
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Delete Send to billing…' }));
+    expect(requests('DELETE', `${FLOWS}/F1`)).toEqual([]);
+    click('Delete Send to billing…');
+    click('Delete Send to billing');
+    await waitFor(() => expect(screen.queryByRole('link', { name: 'Send to billing' })).toBeNull());
+    expect(requests('DELETE', `${FLOWS}/F1`)).toHaveLength(1);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Flows' }));
+  });
+
+  it('stops offering a new one at the limit', async () => {
+    routes[`GET ${FLOWS}`] = () => [200, { flows: Array.from({ length: 20 }, (_, i) => flow({ id: `F${i}`, label: `Flow ${i}` })) }];
+    open();
+    await screen.findByText('An object can have up to 20 flows.');
+    expect(screen.queryByRole('link', { name: 'New flow' })).toBeNull();
+  });
+});
+
+describe('a flow', () => {
+  it('is created with everything the server needs', async () => {
+    routes[`POST ${FLOWS}`] = () => [201, flow({ id: 'F9', label: 'Billing' })];
+    routes[`GET ${FLOWS}/F9/deliveries`] = () => [200, { total: 0, rows: [] }];
+    routes['GET /api/records/app_user'] = () => [200, { records: [{ id: 'U7', name: 'Robot' }], total: 1, limit: 8, offset: 0 }];
+    const router = open('new');
+    await screen.findByLabelText('Name');
+    // Доставок у несохранённой ещё нет.
+    expect(screen.queryByRole('region', { name: 'Deliveries' })).toBeNull();
+    type('Name', ' Billing ');
+    click('Save');
+    // Чего не хватает — у полей, фокус — в первом из них; серверу ничего не ушло.
+    screen.getByText('Choose at least one event.');
+    screen.getByText('Enter the webhook address of the flow.');
+    screen.getByText('Enter or generate the signing secret.');
+    expect(document.activeElement).toBe(input('Created'));
+    expect(requests('POST', FLOWS)).toEqual([]);
+
+    fireEvent.click(input('Changed'));
+    expect(screen.queryByText('Choose at least one event.')).toBeNull();
+    fireEvent.click(input('Created'));
+    fireEvent.click(group('Changed fields to watch').getByLabelText('Stage'));
+    fireEvent.click(group('Record fields to send').getByLabelText('Last Modified Date'));
+    fireEvent.click(group('Record fields to send').getByLabelText('Number'));
+    fireEvent.focus(input('Ignore changes made by'));
+    fireEvent.mouseDown(await screen.findByRole('option', { name: 'Robot' }));
+    type('Webhook URL', 'https://flows.example.com/webhook/abc');
+    type('Signing secret', 'short');
+    click('Save');
+    screen.getByText('The secret must be 16 to 200 characters long.');
+    type('Signing secret', SECRET);
+    click('Save');
+    await waitFor(() => expect(router.state.location.pathname).toBe('/setup/invoice/flows/F9'));
+    expect(requests('POST', FLOWS).map((r) => r.body)).toEqual([
+      {
+        label: 'Billing',
+        is_active: true,
+        events: ['created', 'changed'],
+        watched_fields: ['stage'],
+        sent_fields: ['name', 'last_modified_date'],
+        ignored_user_id: 'U7',
+        url: 'https://flows.example.com/webhook/abc',
+        secret: SECRET,
+      },
+    ]);
+  });
+
+  it('keeps the saved address and secret unless new ones are typed', async () => {
+    routes[`PUT ${FLOWS}/F1`] = (body) => [200, flow({ label: (body as { label: string }).label, host: 'other.example.com' })];
+    open('F1');
+    await screen.findByLabelText('Name');
+    expect([input('Webhook URL').value, input('Signing secret').value]).toEqual(['', '']);
+    screen.getByText('An address on flows.example.com is saved; leave blank to keep.');
+    screen.getByText('Saved; leave blank to keep.');
+    expect([input('Signing secret').type, input('Signing secret').autocomplete]).toEqual(['password', 'off']);
+    type('Name', 'Renamed');
+    click('Save');
+    await screen.findByText('Saved.');
+    expect(requests('PUT', `${FLOWS}/F1`)[0]!.body).toEqual({
+      label: 'Renamed',
+      is_active: true,
+      events: ['created', 'changed'],
+      watched_fields: ['amount'],
+      sent_fields: ['name', 'amount'],
+      ignored_user_id: 'U7',
+    });
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Renamed' }));
+
+    type('Webhook URL', 'http://other.example.com/webhook/x');
+    type('Signing secret', SECRET);
+    click('Save');
+    await waitFor(() => expect(requests('PUT', `${FLOWS}/F1`)).toHaveLength(2));
+    expect(requests('PUT', `${FLOWS}/F1`)[1]!.body).toMatchObject({ url: 'http://other.example.com/webhook/x', secret: SECRET });
+    // Сохранённое со страницы уходит.
+    await waitFor(() => expect([input('Webhook URL').value, input('Signing secret').value]).toEqual(['', '']));
+    screen.getByText('An address on other.example.com is saved; leave blank to keep.');
+  });
+
+  it('watches fields only for the changed event', async () => {
+    routes[`PUT ${FLOWS}/F1`] = () => [200, flow({ events: ['created'], watched_fields: [] })];
+    open('F1');
+    await screen.findByLabelText('Name');
+    // Формул нет ни здесь, ни там; за «кто и когда изменил» не следят, но отправить его можно.
+    expect(names('Changed fields to watch')).toEqual(['Number', 'Amount', 'Stage']);
+    expect(names('Record fields to send')).toEqual(['Number', 'Amount', 'Stage', 'Last Modified Date']);
+    screen.getByText('Other changes do not start the flow.');
+    fireEvent.click(group('Changed fields to watch').getByLabelText('Amount'));
+    screen.getByText('None chosen: any change starts the flow.');
+    fireEvent.click(group('Changed fields to watch').getByLabelText('Amount'));
+    fireEvent.click(input('Changed'));
+    expect(screen.queryByRole('group', { name: 'Changed fields to watch' })).toBeNull();
+    click('Save');
+    await screen.findByText('Saved.');
+    expect(requests('PUT', `${FLOWS}/F1`)[0]!.body).toMatchObject({ events: ['created'], watched_fields: [] });
+  });
+
+  it('shows a refusal at its field, and one about no field above the form', async () => {
+    routes[`PUT ${FLOWS}/F1`] = () => refused(422, 'validation_failed', 'the address must end with /webhook/<id>', 'url');
+    open('F1');
+    await screen.findByLabelText('Name');
+    type('Webhook URL', 'https://flows.example.com/');
+    click('Save');
+    const message = await screen.findByText('the address must end with /webhook/<id>');
+    const url = input('Webhook URL');
+    expect([url.getAttribute('aria-invalid'), url.getAttribute('aria-describedby')]).toEqual(['true', message.id]);
+    expect(document.activeElement).toBe(url);
+    expect(screen.queryByRole('alert')).toBeNull();
+    // Набранное осталось; исправляют — ошибка уходит.
+    expect(url.value).toBe('https://flows.example.com/');
+    type('Webhook URL', 'https://flows.example.com/webhook/a');
+    expect(screen.queryByText('the address must end with /webhook/<id>')).toBeNull();
+
+    routes[`PUT ${FLOWS}/F1`] = () => refused(409, 'conflict', 'someone else is saving it');
+    click('Save');
+    expect((await screen.findByRole('alert')).textContent).toBe('someone else is saving it');
+  });
+
+  it('generates a secret, shows it until it is saved and never puts it into the YAML', async () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    vi.stubGlobal('navigator', Object.create(navigator, { clipboard: { value: { writeText } } }));
+    routes[`PUT ${FLOWS}/F1`] = () => [200, flow()];
+    open('F1');
+    await screen.findByLabelText('Name');
+    click('Generate');
+    const secret = screen.getByLabelText('Generated secret').textContent!;
+    expect(secret).toMatch(/^[0-9a-f]{64}$/);
+    expect(input('Signing secret').value).toBe(secret);
+    click('Copy secret');
+    await screen.findByText('Copied.');
+    expect(writeText).toHaveBeenLastCalledWith(secret);
+    click('Copy YAML');
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    expect(writeText).toHaveBeenLastCalledWith(
+      'schedule:\n  webhook:\n    respond: accepted\n    dedupe:\n      key: ".payload.id"\n    hmac:\n      credential: crm-invoice\n',
+    );
+    click('Save');
+    await screen.findByText('Saved.');
+    expect(requests('PUT', `${FLOWS}/F1`)[0]!.body).toMatchObject({ secret });
+    expect(screen.queryByLabelText('Generated secret')).toBeNull();
+  });
+
+  it('asks before leaving a draft', async () => {
+    const router = open('F1');
+    await screen.findByLabelText('Name');
+    expect(closingWarns()).toBe(false);
+    type('Signing secret', SECRET);
+    expect(closingWarns()).toBe(true);
+    fireEvent.click(screen.getByRole('link', { name: 'Elsewhere' }));
+    await screen.findByRole('alertdialog');
+    click('Keep editing');
+    expect(router.state.location.pathname).toBe('/setup/invoice/flows/F1');
+    expect(input('Signing secret').value).toBe(SECRET);
+    fireEvent.click(screen.getByRole('link', { name: 'Elsewhere' }));
+    await screen.findByRole('alertdialog');
+    click('Leave');
+    await screen.findByText('Another page');
+  });
+
+  it('does not call back someone who left before it was created', async () => {
+    let answer!: (created: Answer) => void;
+    routes[`POST ${FLOWS}`] = () => new Promise<Answer>((resolve) => (answer = resolve));
+    const router = open('new');
+    await screen.findByLabelText('Name');
+    type('Name', 'Billing');
+    fireEvent.click(input('Created'));
+    type('Webhook URL', 'https://flows.example.com/webhook/abc');
+    type('Signing secret', SECRET);
+    click('Save');
+    await waitFor(() => expect(requests('POST', FLOWS)).toHaveLength(1));
+    fireEvent.click(screen.getByRole('link', { name: 'Elsewhere' }));
+    await screen.findByRole('alertdialog');
+    click('Leave');
+    await screen.findByText('Another page');
+    answer([201, flow({ id: 'F9' })]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(router.state.location.pathname).toBe('/elsewhere');
+  });
+
+  it('may not exist', async () => {
+    open('F404');
+    await screen.findByText('Flow not found.');
+  });
+});
+
+describe('deliveries of a flow', () => {
+  const DELIVERIES = `${FLOWS}/F1/deliveries`;
+  const cells = () => screen.getAllByRole('row').slice(1).map((row) => [...row.querySelectorAll('td')].map((cell) => cell.textContent));
+
+  it('say what happened to each event', async () => {
+    const rows = [
+      delivery(),
+      delivery({ id: 'D2', event: 'deleted', record_id: 'a01000002', record_name: null, status: 'pending', attempts: 1, next_try_at: '2027-03-04T08:00:00Z', error: 'no connection', finished_date: null }),
+      delivery({ id: 'D3', event: 'created', status: 'done', attempts: 1, error: null, run_id: '481' }),
+      // Доставлено, но флоу настроен не так: предупреждение видно и здесь.
+      delivery({ id: 'D4', event: 'created', status: 'done', attempts: 1, error: 'the flow answers with its output: set respond: accepted', run_id: null }),
+    ];
+    routes[`GET ${DELIVERIES}`] = () => [200, { total: 4, rows }];
+    open('F1');
+    expect((await screen.findAllByRole('link', { name: 'INV-7' }))[0]!.getAttribute('href')).toBe('/o/invoice/a01000001');
+    const [failed, waiting, done, warned] = cells();
+    expect(failed!.slice(0, 7)).toEqual(['Failed', 'Changed', 'INV-7', '4', '–', 'answered 404', '–']);
+    expect(waiting!.slice(0, 4)).toEqual(['Waiting', 'Deleted', 'a01000002', '1']);
+    expect(waiting![4]).toContain('2027');
+    expect(waiting![8]).toBe('–');
+    // Карточки нет — нет и ссылки.
+    expect(screen.queryByRole('link', { name: 'a01000002' })).toBeNull();
+    expect(done!.slice(0, 7)).toEqual(['Delivered', 'Created', 'INV-7', '1', '–', '', '481']);
+    expect(warned!.slice(0, 7)).toEqual(['Delivered', 'Created', 'INV-7', '1', '–', 'the flow answers with its output: set respond: accepted', '–']);
+    expect(screen.getAllByRole('button', { name: /^Retry (?!all)/ })).toHaveLength(1);
+  });
+
+  it('are retried one by one, and a refusal is explained', async () => {
+    let row = delivery();
+    routes[`GET ${DELIVERIES}`] = () => [200, { total: 1, rows: [row] }];
+    routes[`POST ${DELIVERIES}/D1/retry`] = () => refused(409, 'too_old', 'too old');
+    open('F1');
+    const button = await screen.findByRole('button', { name: 'Retry Changed of INV-7' });
+    fireEvent.click(button);
+    await screen.findByText(/^This delivery is more than six days old/);
+
+    routes[`POST ${DELIVERIES}/D1/retry`] = () => {
+      row = delivery({ status: 'pending' });
+      return [204];
+    };
+    await waitFor(() => expect(requests('GET', DELIVERIES)).toHaveLength(2));
+    screen.getByRole('button', { name: 'Retry Changed of INV-7' }).focus();
+    click('Retry Changed of INV-7');
+    await screen.findByText('The delivery is waiting to be sent again.');
+    await screen.findByRole('cell', { name: 'Waiting' });
+    expect(screen.queryByText(/six days old/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry Changed of INV-7' })).toBeNull();
+    // Кнопки больше нет: фокус — у заголовка, а не потерян.
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Deliveries' }));
+  });
+
+  it('say so when someone else has already retried one', async () => {
+    let row = delivery();
+    routes[`GET ${DELIVERIES}`] = () => [200, { total: 1, rows: [row] }];
+    routes[`POST ${DELIVERIES}/D1/retry`] = () => {
+      row = delivery({ status: 'done' });
+      return refused(409, 'not_failed', 'not failed');
+    };
+    open('F1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry Changed of INV-7' }));
+    await screen.findByText('This delivery is no longer failed: it has already been retried.');
+    await screen.findByRole('cell', { name: 'Delivered' });
+  });
+
+  it('are all retried at once', async () => {
+    routes[`GET ${DELIVERIES}`] = () => [200, { total: 1, rows: [delivery()] }];
+    routes[`POST ${FLOWS}/F1/retry-failed`] = () => [200, { retried: 2 }];
+    open('F1');
+    await screen.findByRole('cell', { name: 'Failed' });
+    click('Retry all failed');
+    await screen.findByText('2 deliveries are waiting to be sent again.');
+    await waitFor(() => expect(requests('GET', DELIVERIES)).toHaveLength(2));
+  });
+
+  it('are shown by status and by page', async () => {
+    let total = 120;
+    routes[`GET ${DELIVERIES}`] = (_body, url) => {
+      const offset = Number(url.searchParams.get('offset'));
+      const count = Math.max(0, Math.min(Number(url.searchParams.get('limit')), total - offset));
+      return [200, { total, rows: Array.from({ length: count }, (_, i) => delivery({ id: `D${offset + i}` })) }];
+    };
+    open('F1');
+    await screen.findByText('1–50 of 120');
+    click('Next');
+    await screen.findByText('51–100 of 120');
+    click('Next');
+    await screen.findByText('101–120 of 120');
+    click('Next');
+    // Строк стало меньше — открывается последняя страница, а не пустая.
+    total = 60;
+    click('Refresh');
+    await screen.findByText('51–60 of 60');
+    type('Status', 'failed');
+    await screen.findByText('1–50 of 60');
+    expect(requests('GET', DELIVERIES).map((r) => r.path.split('?')[1])).toEqual([
+      'offset=0&limit=50',
+      'offset=50&limit=50',
+      'offset=100&limit=50',
+      'offset=100&limit=50',
+      'offset=50&limit=50',
+      'offset=0&limit=50&status=failed',
+    ]);
+  });
+
+  it('may be none', async () => {
+    open('F1');
+    await screen.findByText('Nothing has been sent yet.');
+    type('Status', 'failed');
+    await screen.findByText('No deliveries with this status.');
+  });
+});

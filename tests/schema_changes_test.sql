@@ -421,7 +421,7 @@ BEGIN
     v_usage := crm.object_usage('crm.t_task');
     ASSERT v_usage - 'mentions' = '{"records": 2, "deleted_records": 1, "blockers":
                ["roll-up summary field \"Tasks\" of Initiative is calculated from its records"],
-               "fields": 2, "views": 1, "triggers": 2, "roles": 1, "layout": false}'::jsonb, v_usage::text;
+               "fields": 2, "views": 1, "triggers": 2, "flows": 0, "roles": 1, "layout": false}'::jsonb, v_usage::text;
     ASSERT v_usage -> 'mentions' = '[]', v_usage::text;
     v_usage := crm.object_usage('crm.t_proj');
     ASSERT (v_usage ->> 'layout')::boolean AND pg_temp.labels(v_usage -> 'mentions') = 'T17 far', v_usage::text;

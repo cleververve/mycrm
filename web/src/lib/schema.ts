@@ -334,6 +334,7 @@ export function objectRemovalEffects(usage: ObjectUsage): string[] {
     ...(usage.layout ? ['the record form'] : []),
     ...(usage.views > 0 ? [counted(usage.views, 'list view')] : []),
     ...(usage.triggers > 0 ? [counted(usage.triggers, 'trigger')] : []),
+    ...(usage.flows > 0 ? [`${counted(usage.flows, 'flow')} with the waiting deliveries`] : []),
     ...(usage.roles > 0 ? [`permissions in ${counted(usage.roles, 'role')}`] : []),
   ];
   if (parts.length > 0) effects.push(`Deleted with it: ${listed(parts)}.`);

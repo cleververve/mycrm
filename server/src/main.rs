@@ -3,12 +3,15 @@ use std::io::{self, BufRead, IsTerminal};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::web::{Client, Https, with_client};
-use mycrm_server::{AppState, MIGRATOR, app, auth, backups, print};
+use mycrm_server::{AppState, MIGRATOR, app, auth, backups, flow_worker, print};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 
 const USAGE: &str = "usage:
   mycrm-server                                 run the API server
@@ -30,6 +33,7 @@ The password is asked on the terminal, or read from the first line of stdin.";
 ///                        (для разработки); по умолчанию cookie только для HTTPS;
 ///   CRM_FONTS          — каталог своих шрифтов для документов, в дополнение к встроенным;
 ///   CRM_BACKUPS        — папка ежедневных копий базы: перестали сниматься — скажет администратору (docs/backup.md);
+///   CRM_FLOWMAN_CA     — файл PEM со своим центром сертификации серверов Flowman, в дополнение к общеизвестным (docs/flows.md);
 ///   CRM_MIGRATE        — `true` разрешает применить к базе новые миграции; без него сборка,
 ///                        которой они нужны, отказывается работать с базой.
 fn main() -> ExitCode {
@@ -53,7 +57,10 @@ fn start() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run()) {
+    let done = runtime.block_on(run());
+    // Не ждать скриптов и подсчётов, которых не дождалась и остановка сервера.
+    runtime.shutdown_background();
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -161,24 +168,57 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(_) => None,
     };
+    let flowman_roots = match env::var_os("CRM_FLOWMAN_CA") {
+        Some(file) => flow_worker::roots(file.as_ref()).map_err(|e| format!("CRM_FLOWMAN_CA: {e}"))?,
+        None => Vec::new(),
+    };
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tokio::spawn(mycrm_server::action_plans::keep_going(db.clone()));
+    let (stopping, stopped) = watch::channel(false);
+    let mut terminated = signal(SignalKind::terminate())?;
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminated.recv() => {}
+        }
+        stopping.send_replace(true);
+    });
+    let stop = || {
+        let mut stopped = stopped.clone();
+        async move {
+            let _ = stopped.wait_for(|stopped| *stopped).await;
+        }
+    };
+    let flows = tokio::spawn(flow_worker::keep_going(db.clone(), flowman_roots, flow_worker::LEASE, stop()));
     let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder() });
     let app = match client {
         Some(client) => with_client(app, client),
         None => app,
     };
-    let stop = async || {
-        let _ = tokio::signal::ctrl_c().await;
-    };
     // Порт HTTP открывается последним: по его ответу выкатка судит, что сервер поднялся.
     tracing::info!("listening on http://{}", listener.local_addr()?);
     let plain = axum::serve(listener, app.clone().into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop());
-    let Some(https) = https else { return Ok(plain.await?) };
-    tracing::info!("listening on https://{}", https.address());
-    let (plain, ()) = tokio::join!(plain.into_future(), https.serve(app, stop()));
-    Ok(plain?)
+    let https = https.map(|https| {
+        tracing::info!("listening on https://{}", https.address());
+        https.serve(app, stop())
+    });
+    let secure = async {
+        if let Some(https) = https {
+            https.await;
+        }
+    };
+    tokio::select! {
+        (plain, (), _) = async { tokio::join!(plain.into_future(), secure, flows) } => Ok(plain?),
+        // Долгий запрос выкатку не держит: его транзакция откатится.
+        () = async { stop().await; tokio::time::sleep(LAST_REQUESTS).await } => {
+            tracing::warn!("stopped without waiting for the last requests");
+            Ok(())
+        }
+    }
 }
+
+/// Сколько остановка ждёт начатых запросов: дольше, чем отправки флоу — своих.
+const LAST_REQUESTS: Duration = Duration::from_secs(flow_worker::GRACE.as_secs() + 2);
 
 /// Пароль с терминала (дважды, без показа на экране) либо первой строкой stdin.
 fn read_password() -> Result<String, Box<dyn std::error::Error>> {

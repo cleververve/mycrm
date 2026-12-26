@@ -287,6 +287,7 @@ describe('what deleting an object does', () => {
     fields: 0,
     views: 0,
     triggers: 0,
+    flows: 0,
     roles: 0,
     layout: false,
     mentions: [],
@@ -307,8 +308,10 @@ describe('what deleting an object does', () => {
 
   it('lists what goes with the object', () => {
     expect(
-      objectRemovalEffects({ ...EMPTY, fields: 4, views: 1, triggers: 2, roles: 3, layout: true })[1],
-    ).toBe('Deleted with it: 4 fields, the record form, 1 list view, 2 triggers and permissions in 3 roles.');
+      objectRemovalEffects({ ...EMPTY, fields: 4, views: 1, triggers: 2, flows: 1, roles: 3, layout: true })[1],
+    ).toBe(
+      'Deleted with it: 4 fields, the record form, 1 list view, 2 triggers, 1 flow with the waiting deliveries and permissions in 3 roles.',
+    );
     expect(objectRemovalEffects({ ...EMPTY, fields: 1 })[1]).toBe('Deleted with it: 1 field.');
   });
 

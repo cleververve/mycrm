@@ -30,6 +30,8 @@ pub mod dashboards;
 pub mod error;
 pub mod groups;
 pub mod filter;
+pub mod flow_worker;
+pub mod flows;
 pub mod forecast;
 pub mod formula;
 pub mod history;
@@ -137,6 +139,11 @@ pub fn app(state: AppState) -> Router {
             "/api/objects/{object}/approval-processes/{id}",
             put(approval_processes::replace).delete(approval_processes::delete),
         )
+        .route("/api/objects/{object}/flows", get(flows::list).post(flows::create))
+        .route("/api/objects/{object}/flows/{id}", put(flows::replace).delete(flows::delete))
+        .route("/api/objects/{object}/flows/{id}/deliveries", get(flows::deliveries))
+        .route("/api/objects/{object}/flows/{id}/deliveries/{delivery}/retry", post(flows::retry))
+        .route("/api/objects/{object}/flows/{id}/retry-failed", post(flows::retry_failed))
         .route("/api/objects/{object}/views", get(views::list).post(views::create))
         .route("/api/objects/{object}/views/{id}", put(views::replace).delete(views::delete))
         .route("/api/records/{object}", get(records::list).post(records::create))

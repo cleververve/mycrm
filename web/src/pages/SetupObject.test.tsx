@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   listRules: vi.fn(),
   listApprovalProcesses: vi.fn(),
   listPlanTemplates: vi.fn(),
+  listFlows: vi.fn(),
   listObjectShares: vi.fn(),
   setSharing: vi.fn(),
 }));
@@ -31,6 +32,7 @@ vi.mock('../api', async (importOriginal) => ({
     listRules: mocks.listRules,
     listApprovalProcesses: mocks.listApprovalProcesses,
     listPlanTemplates: mocks.listPlanTemplates,
+    listFlows: mocks.listFlows,
     listObjectShares: mocks.listObjectShares,
     setSharing: mocks.setSharing,
   },
@@ -92,6 +94,7 @@ async function open(describe: ObjectDescribe) {
   mocks.listRules.mockResolvedValue([]);
   mocks.listApprovalProcesses.mockResolvedValue([]);
   mocks.listPlanTemplates.mockResolvedValue({ available: true, templates: [] });
+  mocks.listFlows.mockResolvedValue([]);
   mocks.listObjectShares.mockResolvedValue({ shares: [], total: 0 });
   const router = createMemoryRouter([{ path: '/setup/:object', element: <SetupObject /> }], {
     initialEntries: [`/setup/${describe.name}`],
@@ -192,5 +195,20 @@ describe('SetupObject: the fields', () => {
     expect((await section.findByRole('link', { name: 'Owner' })).getAttribute('href')).toBe('/setup/invoice/fields/owner_id');
     expect(section.queryByRole('button', { name: /Edit field|Values/ })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Add field' })).toBeNull();
+  });
+});
+
+describe('SetupObject: the flows', () => {
+  it('are shown for an object with records of its own, not for users', async () => {
+    await open(invoice('private'));
+    screen.getByRole('heading', { name: 'Flows' });
+    expect(mocks.listFlows).toHaveBeenCalledWith('invoice', expect.any(AbortSignal));
+    cleanup();
+    mocks.listFlows.mockClear();
+    mocks.describe.mockResolvedValue({ ...invoice('private'), name: 'app_user', label: 'User' });
+    render(<RouterProvider router={createMemoryRouter([{ path: '/setup/:object', element: <SetupObject /> }], { initialEntries: ['/setup/app_user'] })} />);
+    await screen.findByRole('heading', { name: 'Validation rules' });
+    expect(screen.queryByRole('heading', { name: 'Flows' })).toBeNull();
+    expect(mocks.listFlows).not.toHaveBeenCalled();
   });
 });

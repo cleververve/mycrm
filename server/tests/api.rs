@@ -3986,7 +3986,7 @@ async fn schema_changes(db: PgPool) {
     assert_eq!(
         usage,
         json!({ "records": 1, "deleted_records": 1, "blockers": [], "fields": 2, "views": 1, "triggers": 1,
-                "roles": 1, "layout": false, "mentions": [] })
+                "flows": 0, "roles": 1, "layout": false, "mentions": [] })
     );
     assert_eq!(binned(&u, "dana", "").await.len(), 1);
     let (status, _) = u.call("root", "DELETE", "objects/part", None).await;
@@ -23224,6 +23224,23 @@ async fn a_plan_counts_days_in_the_zone_of_its_starter(db: PgPool) {
            FROM crm.action_plan p JOIN crm.action_plan_step s ON s.plan_id = p.id AND s.number = 2 ORDER BY 1",
     ).fetch_all(&db).await.unwrap();
     assert_eq!(steps, [("Pacific/Kiritimati".into(), true), ("Pacific/Pago_Pago".into(), true)]);
+}
+
+/// Заказ при принятии квоты заводит база, мимо пути записи: флоу всё равно о нём узнаёт (MC-64, docs/flows.md).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_order_made_by_the_database_starts_a_flow(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (s, _) = subscriber(&u).await;
+    let flow = json!({ "label": "Orders", "is_active": true, "events": ["created", "changed"], "watched_fields": [], "sent_fields": ["quote_id", "total"],
+        "ignored_user_id": null, "url": "https://flows.example/webhook/made-up", "secret": "made-up secret for the tests" });
+    u.ok("root", "POST", "objects/sales_order/flows", Some(flow)).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([year(&s.seat, 10)])).await;
+    let order = order_of(&u, &quote).await;
+    let made: Vec<(String, String, String, Value)> =
+        sqlx::query_as("SELECT event, record_id::text, user_id::text, payload FROM crm.flow_delivery").fetch_all(&db).await.unwrap();
+    let sent = json!({ "quote_id": quote, "total": order["total"] });
+    assert_eq!(made, [("created".to_string(), order["id"].as_str().unwrap().to_string(), u.ids["root"].clone(), sent)], "one event with the final values");
 }
 
 // ---------------------------------------------------------------------------

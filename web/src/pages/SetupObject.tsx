@@ -13,6 +13,7 @@ import { useObjects } from '../App';
 import { ActionPlanTemplateList } from '../components/ActionPlanTemplateList';
 import { ApprovalProcessList } from '../components/ApprovalProcessList';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { FlowList } from '../components/FlowList';
 import { ObjectSettings } from '../components/ObjectSettings';
 import { SetupGrid, type SetupColumn } from '../components/SetupGrid';
 import { SharedRecords } from '../components/SharedRecords';
@@ -27,7 +28,7 @@ import { fieldPath, isOwnerField } from '../lib/schema';
 import { effectiveSharing, hasObjectShares } from '../lib/sharing';
 import { NEW_TRIGGER, triggerMoment } from '../lib/triggers';
 
-/** Настройка объекта: он сам, список полей, форма записи, триггеры, правила и доступ. Поле — своя страница. */
+/** Настройка объекта: он сам, список полей, форма записи, триггеры, правила, флоу и доступ. Поле — своя страница. */
 export function SetupObject() {
   const { object = '' } = useParams();
   const describe = useAsync((signal) => api.describe(object, signal), [object]);
@@ -75,6 +76,7 @@ export function SetupObject() {
       <RuleList key={`rules-${data.name}`} describe={data} />
       {!isAdminObject(data.name) && <ApprovalProcessList key={`approvals-${data.name}`} describe={data} />}
       {!isAdminObject(data.name) && <ActionPlanTemplateList key={`action-plans-${data.name}`} object={data.name} />}
+      {!isAdminObject(data.name) && <FlowList key={`flows-${data.name}`} object={data.name} />}
 
       {!isAdminObject(data.name) && <SharingForm describe={data} onSaved={describe.setData} />}
       {!isAdminObject(data.name) && hasObjectShares(data) && (
