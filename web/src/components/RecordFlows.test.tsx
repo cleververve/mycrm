@@ -15,6 +15,7 @@ const run = (extra: Partial<FlowRun> = {}): FlowRun => ({
   event: 'requested',
   user: { id: 'U1', name: 'Dana' },
   created_date: '2026-12-26T08:00:00Z',
+  is_recent: true,
   status: 'pending',
   run_status: null,
   run_ended_at: null,
@@ -169,27 +170,53 @@ describe('flows of a record', () => {
     // Пока не смотрели, запуск состарился: показать, чем он кончился, всё равно нужно — один раз.
     await show('hidden');
     await passHour();
+    card.runs = [run({ is_recent: false })];
     await show('visible');
     await passMinutes(5);
     expect(looks()).toBe(4);
   });
 
   it('are not waited for when they are old', async () => {
-    // Флоу без onEnd остаётся начатым навсегда; застряла и отправка.
-    const old = { created_date: '2026-12-26T07:00:00Z' };
-    card.runs = [run({ id: 9, ...old }), run({ id: 8, ...old, status: 'sending' }), run({ id: 7, ...old, status: 'done', run_status: 'started' })];
+    // Флоу без onEnd остаётся начатым навсегда.
+    card.runs = [run({ is_recent: false, status: 'done', run_status: 'started' })];
     await open();
     await passHour();
-    expect([looks(), cells().length, screen.queryByText(/have not ended yet/), screen.queryByRole('button', { name: 'Refresh' })]).toEqual([1, 3, null, null]);
-    // Чуть моложе часа и «из будущего» (часы сервера спешат) — ждут.
-    for (const created_date of ['2026-12-26T09:00:06Z', '2026-12-26T12:00:00Z']) {
+    expect([looks(), cells().length, screen.queryByText(/have not ended yet/), screen.queryByRole('button', { name: 'Refresh' })]).toEqual([1, 1, null, null]);
+  });
+
+  it('are waited for whatever the clock of this computer says', async () => {
+    for (const now of ['2026-12-26T14:00:00Z', '2026-12-26T02:00:00Z']) {
       cleanup();
-      vi.setSystemTime(new Date('2026-12-26T10:00:05Z'));
+      vi.setSystemTime(new Date(now));
       sent = [];
-      card.runs = [run({ created_date, status: 'done', run_status: 'started' })];
+      card = { buttons: [button()], runs: [] };
       await open();
+      card = { buttons: [button(true)], runs: [run()] };
+      fireEvent.click(theButton());
+      await pass();
+      expect([looks(), isBusy()], now).toEqual([2, true]);
+      card = { buttons: [button()], runs: [run(COMPLETED)] };
       await pass(2000);
-      expect(looks(), created_date).toBe(2);
+      expect([looks(), isBusy(), said()], now).toEqual([3, false, 'Send to billing: Completed']);
+    }
+  });
+
+  it('can be looked at again by hand while Flowman is away', async () => {
+    for (const status of ['pending', 'sending'] as const) {
+      cleanup();
+      sent = [];
+      card = { buttons: [button(true)], runs: [run({ is_recent: false, status })] };
+      await open();
+      await passHour();
+      expect([looks(), isBusy()], status).toEqual([1, true]);
+      theButton('Refresh').focus();
+      fireEvent.click(theButton('Refresh'));
+      await pass();
+      expect([looks(), document.activeElement], status).toEqual([2, theButton('Refresh')]);
+      card = { buttons: [button()], runs: [run({ is_recent: false, ...COMPLETED })] };
+      fireEvent.click(theButton('Refresh'));
+      await pass();
+      expect([isBusy(), screen.queryByRole('button', { name: 'Refresh' })], status).toEqual([false, null]);
     }
   });
 

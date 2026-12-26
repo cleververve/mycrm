@@ -5,7 +5,7 @@ import { api, ApiError, type FlowButton, type FlowRun } from '../api';
 import { useAsync, useTabVisible } from '../hooks';
 import { ignoreKeyRepeat } from '../lib/assignments';
 import { formatDateTime } from '../lib/fields';
-import { eventLabel, isAwaited, nextLook, runLabel } from '../lib/flows';
+import { eventLabel, isAwaited, isStuck, nextLook, runLabel } from '../lib/flows';
 import { t } from '../lib/i18n';
 import { isUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
@@ -22,17 +22,18 @@ type Presses = Record<string, number | null>;
 
 /** Флоу на карточке (docs/flows.md): кнопки и последние запуски. Нет ни того, ни другого — нет и блока. */
 export function RecordFlows({ object, id, isAdmin }: Props) {
-  const { data, error, loading, reload } = useAsync(async (signal) => ({ ...(await api.recordFlows(object, id, signal)), at: Date.now() }), [object, id], { keep: true });
+  const { data, error, loading, reload } = useAsync((signal) => api.recordFlows(object, id, signal), [object, id], { keep: true });
   const [pressed, setPressed] = useState<Presses>({});
   /** О ней говорят скринридеру. */
   const [last, setLast] = useState<FlowButton | null>(null);
   const [failed, setFailed] = useState<Error | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const { isTired, restart } = useLook(data?.runs.some((run) => isAwaited(run, data.at)) === true, loading, reload);
+  const { isTired, restart } = useLook(data?.runs.some(isAwaited) === true, loading, reload);
 
   if (!data) return <LoadError error={error} loading={loading} onRetry={reload} />;
   if (data.buttons.length === 0 && data.runs.length === 0) return null;
 
+  const hasStuck = data.runs.some(isStuck);
   /** Сервер уже принял нажатие, а в перечне его ещё нет — кнопка всё ещё занята. */
   const isBusy = (button: FlowButton) => {
     const own = pressed[button.id];
@@ -81,14 +82,14 @@ export function RecordFlows({ object, id, isAdmin }: Props) {
         {last && said(last)}
       </p>
       {data.runs.length > 0 && <Runs object={object} runs={data.runs} isAdmin={isAdmin} />}
-      {isTired && (
+      {(isTired || hasStuck) && (
         <div className="form-actions">
           <button
             type="button"
             onClick={() => {
               restart();
               // Кнопка сейчас уйдёт.
-              heading.current?.focus();
+              if (!hasStuck) heading.current?.focus();
             }}
           >
             {t('Refresh')}

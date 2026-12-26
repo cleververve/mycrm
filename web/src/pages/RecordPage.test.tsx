@@ -891,7 +891,7 @@ describe('RecordPage: accepting a quote', () => {
 });
 
 describe('RecordPage: flows', () => {
-  const card = { buttons: [{ id: 'B1', label: 'Send to billing', busy: false }], runs: [{ id: 1, flow: { id: 'B1', label: 'Send to billing' }, event: 'requested', user: null, created_date: '2026-12-26T08:00:00Z', status: 'done', run_status: 'completed', run_ended_at: null }] };
+  const card = { buttons: [{ id: 'B1', label: 'Send to billing', busy: false }], runs: [{ id: 1, flow: { id: 'B1', label: 'Send to billing' }, event: 'requested', user: null, created_date: '2026-12-26T08:00:00Z', is_recent: true, status: 'done', run_status: 'completed', run_ended_at: null }] };
   const show = (described: ObjectDescribe) => {
     mocks.describe.mockResolvedValue(described);
     mocks.getLayout.mockResolvedValue(null);

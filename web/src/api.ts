@@ -2199,6 +2199,8 @@ export interface FlowRun {
   event: FlowDelivery['event'];
   user: { id: string; name: string } | null;
   created_date: string;
+  /** Моложе часа по часам сервера: часы этого компьютера могут врать. */
+  is_recent: boolean;
   status: DeliveryStatus;
   run_status: FlowRunStatus | null;
   run_ended_at: string | null;

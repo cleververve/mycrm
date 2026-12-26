@@ -73,7 +73,8 @@ async fn runs(conn: &mut PgConnection, user: &CurrentUser, record: &str) -> Resu
         "SELECT jsonb_build_object(
                     'id', d.number, 'flow', jsonb_build_object('id', s.id, 'label', s.label), 'event', d.event,
                     'user', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = d.user_id),
-                    'created_date', d.created_date, 'status', d.status, 'run_status', {RUN_STATUS}, 'run_ended_at', d.run_ended_at)
+                    'created_date', d.created_date, 'is_recent', d.created_date > now() - interval '1 hour',
+                    'status', d.status, 'run_status', {RUN_STATUS}, 'run_ended_at', d.run_ended_at)
                 || CASE WHEN $2 THEN jsonb_build_object('error', d.error, 'run_error', d.run_error, 'run_id', d.run_id,
                                                         'flowman_url', substring(s.url FROM '^https?://[^/]+/') || 'executions') ELSE '{{}}' END
            FROM crm.flow_delivery d JOIN crm.flow_subscription s ON s.id = d.subscription_id

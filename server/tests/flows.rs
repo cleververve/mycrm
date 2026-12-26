@@ -1421,9 +1421,13 @@ async fn a_button_sends_the_record_as_it_is_now(db: PgPool) {
     assert_eq!(
         run,
         &json!({ "id": id, "flow": { "id": button, "label": "Send to billing" }, "event": "requested", "user": { "id": crm.ids["dana"], "name": "dana" },
-            "created_date": run["created_date"], "status": "done", "run_status": "started", "run_ended_at": null })
+            "created_date": run["created_date"], "is_recent": true, "status": "done", "run_status": "started", "run_ended_at": null })
     );
     assert_ne!(run["created_date"], Value::Null);
+    for (age, is_recent) in [("59 minutes", true), ("61 minutes", false)] {
+        crm.sql(&format!("UPDATE crm.flow_delivery SET created_date = now() - interval '{age}'")).await;
+        assert_eq!(crm.card("dana", &acme).await["runs"][0]["is_recent"], is_recent, "{age}");
+    }
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
