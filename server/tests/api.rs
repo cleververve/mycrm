@@ -25803,3 +25803,240 @@ async fn a_trigger_speaks_with_custom_labels(db: PgPool) {
     let (_, gone) = u.call("root", "POST", "records/account", body()).await;
     assert!(gone["error"]["message"].as_str().unwrap().contains("there is no custom label \"Closed\""), "{gone}");
 }
+
+// ---------------------------------------------------------------------------
+// Запись по своему ключу (MC-69, docs/program-access.md)
+// ---------------------------------------------------------------------------
+
+/// Отказ целиком: (HTTP-статус, код, поле).
+async fn refused_put(u: &Users, who: &str, path: &str, body: Value) -> (u16, String, Value) {
+    let (status, answer) = u.call(who, "PUT", path, Some(body)).await;
+    (status.as_u16(), error_code(&answer).to_string(), answer["error"]["field"].clone())
+}
+
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_record_is_put_by_its_key(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    external_id(&u, "gizmo", "code", true).await;
+    external_id(&u, "gizmo", "qty", true).await;
+
+    // Нет записи — создаётся с ключом из адреса, ответ — как у POST; значения — JSON, а не ячейки файла.
+    let (status, made) = u.call("root", "PUT", "records/gizmo/by/code/Ab-1", Some(json!({ "name": "One", "price": 1.5, "tags": ["a", "b"] }))).await;
+    assert_eq!((status, &made["code"], &made["price"], &made["tags"]), (StatusCode::CREATED, &json!("Ab-1"), &json!(1.5), &json!(["a", "b"])), "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(made, u.ok("root", "GET", &format!("records/gizmo/{id}"), None).await);
+
+    // Есть — меняется: регистр и пробелы по краям не важны, сам ключ остаётся каким был.
+    let changes = [
+        ("aB-1", json!({ "price": 2 })),
+        ("%20AB-1%20", json!({ "price": 2, "code": "ab-1 " })),
+        // Повтор запроса, которому менять нечего.
+        ("ab-1", json!({})),
+        ("ab-1", json!({ "code": "Ab-1" })),
+    ];
+    for (key, body) in changes {
+        let (status, saved) = u.call("root", "PUT", &format!("records/gizmo/by/code/{key}"), Some(body.clone())).await;
+        assert_eq!((status, &saved["id"], &saved["code"], &saved["name"]), (StatusCode::OK, &json!(id), &json!("Ab-1"), &json!("One")), "{key} {body}: {saved}");
+        assert_eq!((&saved["price"], &saved["_access"]["edit"]), (&json!(2.0), &json!(true)), "{key} {body}");
+    }
+
+    // Целое сравнивается числом.
+    let (status, seven) = u.call("root", "PUT", "records/gizmo/by/qty/7", Some(json!({ "name": "Seven" }))).await;
+    assert_eq!((status, &seven["qty"]), (StatusCode::CREATED, &json!(7)), "{seven}");
+    for (key, body) in [("007", json!({ "name": "Seven!" })), ("%207", json!({ "name": "Seven!", "qty": 7 })), ("+7", json!({ "name": "Seven!", "qty": "07" }))] {
+        let (status, saved) = u.call("root", "PUT", &format!("records/gizmo/by/qty/{key}"), Some(body)).await;
+        assert_eq!((status, &saved["id"], &saved["name"]), (StatusCode::OK, &seven["id"], &json!("Seven!")), "{key}: {saved}");
+    }
+
+    // Ключ — ровно то, что в адресе: апостроф не снимается, как в файле, косая черта — часть значения.
+    for key in ["'=1", "a/b", "by", "ф"] {
+        let path = format!("records/gizmo/by/code/{}", percent_encode(key));
+        assert_eq!(u.ok("root", "PUT", &path, Some(json!({ "name": key }))).await["code"], key);
+        assert_eq!(u.call("root", "PUT", &path, Some(json!({ "name": key }))).await.0, StatusCode::OK, "{key}");
+    }
+    let before = u.listed("root", "gizmo").await;
+
+    let bad = |code: &str, field: Value| (400, code.to_string(), field);
+    for (path, body, expected) in [
+        // Не ключ.
+        ("price/1", json!({ "name": "x" }), bad("invalid_key", json!("price"))),
+        ("nope/1", json!({ "name": "x" }), bad("invalid_key", json!("nope"))),
+        ("id/1", json!({ "name": "x" }), bad("invalid_key", json!("id"))),
+        // Пустой ключ новой записи не создаёт: у программы пропало значение.
+        ("code/", json!({ "name": "x" }), bad("invalid_value", json!("code"))),
+        ("code/%20%20", json!({ "name": "x" }), bad("invalid_value", json!("code"))),
+        ("qty/", json!({ "name": "x" }), bad("invalid_value", json!("qty"))),
+        // Не приводится к типу поля.
+        ("qty/abc", json!({ "name": "x" }), bad("invalid_value", json!("qty"))),
+        ("qty/1.5", json!({ "name": "x" }), bad("invalid_value", json!("qty"))),
+        ("qty/1%20000", json!({ "name": "x" }), bad("invalid_value", json!("qty"))),
+        ("qty/99999999999999999999", json!({ "name": "x" }), bad("invalid_value", json!("qty"))),
+        // В теле другой ключ — неясно, какой верен.
+        ("code/Ab-1", json!({ "code": "Ab-2" }), bad("key_mismatch", json!("code"))),
+        ("code/Ab-1", json!({ "code": null }), bad("key_mismatch", json!("code"))),
+        ("code/new", json!({ "name": "x", "code": "" }), bad("key_mismatch", json!("code"))),
+        ("qty/7", json!({ "qty": 8 }), bad("key_mismatch", json!("qty"))),
+        ("qty/7", json!({ "qty": "seven" }), bad("invalid_value", json!("qty"))),
+        // Тело проверяется, как у POST и PATCH.
+        ("code/Ab-1", json!([]), bad("invalid_body", Value::Null)),
+        ("code/Ab-1", json!({ "nope": 1 }), bad("unknown_field", json!("nope"))),
+        ("code/Ab-1", json!({ "price": "1,5" }), bad("invalid_value", Value::Null)),
+        ("code/new", json!({}), bad("required_field", json!("name"))),
+    ] {
+        assert_eq!(refused_put(&u, "root", &format!("records/gizmo/by/{path}"), body.clone()).await, expected, "{path} {body}");
+    }
+    // Длиннее поля — отказ, как у POST; символа NUL в тексте не бывает.
+    for (key, code) in [("too-long", "validation_failed"), ("a%00b", "invalid_value")] {
+        let (status, got, _) = refused_put(&u, "root", &format!("records/gizmo/by/code/{key}"), json!({ "name": "x" })).await;
+        assert_eq!((status, got.as_str()), (400, code), "{key}");
+    }
+    assert_eq!(u.call("root", "PUT", "records/nope/by/code/1", Some(json!({}))).await.0, StatusCode::NOT_FOUND);
+    // Чужой второй ключ — не гонка за этот: отказ как есть.
+    assert_eq!(refused_put(&u, "root", "records/gizmo/by/code/new", json!({ "name": "x", "qty": 7 })).await, (409, "duplicate_value".into(), json!("qty")));
+    assert_eq!(u.listed("root", "gizmo").await, before);
+}
+
+/// Кому о записи с этим ключом говорят, а кому нет, — как у импорта (`docs/import-by-key.md`).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_put_by_key_follows_record_and_field_rights(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    external_id(&u, "account", "account_number", true).await;
+    let role = u.give_role("dana", "Limited", json!({ "account": full() })).await;
+    for (who, live, binned) in [("root", "R-1", "R-2"), ("dana", "D-1", "D-2")] {
+        u.create(who, "account", json!({ "name": live, "account_number": live })).await;
+        let id = u.create(who, "account", json!({ "name": binned, "account_number": binned })).await;
+        u.ok(who, "DELETE", &format!("records/account/{id}"), None).await;
+    }
+    let path = |key: &str| format!("records/account/by/account_number/{key}");
+    let put = async |key: &str| {
+        let (status, answer) = u.call("dana", "PUT", &path(key), Some(json!({ "fax": "1" }))).await;
+        (status.as_u16(), answer["error"].clone())
+    };
+    // Невидимая, затем видимая без правки: запись есть, но не для него; о корзине — только хозяину.
+    for sharing in ["private", "read"] {
+        u.share("account", sharing).await;
+        let foreign = put("r-1").await;
+        assert_eq!((foreign.0, &foreign.1["code"], &foreign.1["field"]), (403, &json!("forbidden"), &json!("account_number")), "{sharing}");
+        assert_eq!(foreign.1["message"], "a record with this Account Number exists, but you cannot edit it");
+        assert_eq!(put("R-2").await, foreign, "{sharing}");
+        let binned = put("D-2").await;
+        assert_eq!((binned.0, &binned.1["code"]), (409, &json!("deleted_record")), "{sharing}");
+        assert_eq!(put("d-1").await.0, 200, "{sharing}");
+    }
+
+    // Права на поля — как у PATCH и POST.
+    set_fields(&u, &role, "account", json!({ "industry": "none", "phone": "read" })).await;
+    for key in ["D-1", "D-3"] {
+        let body = json!({ "name": "x", "industry": "Mining" });
+        assert_eq!(refused_put(&u, "dana", &path(key), body).await, (400, "unknown_field".into(), json!("industry")), "{key}");
+        assert_eq!(refused_put(&u, "dana", &path(key), json!({ "name": "x", "phone": "1" })).await.1, "read_only_field", "{key}");
+    }
+
+    // Ключ, который роль только читает: своя запись находится, остальные случаи неотличимы.
+    set_fields(&u, &role, "account", json!({ "account_number": "read" })).await;
+    let (status, own) = u.call("dana", "PUT", &path("d-1"), Some(json!({ "fax": "2", "account_number": "D-1" }))).await;
+    assert_eq!((status, &own["fax"], &own["account_number"]), (StatusCode::OK, &json!("2"), &json!("D-1")), "{own}");
+    let none = put("N-1").await;
+    assert_eq!((none.0, &none.1["code"], &none.1["field"]), (400, &json!("read_only_field"), &json!("account_number")));
+    for sharing in ["private", "read"] {
+        u.share("account", sharing).await;
+        for key in ["R-1", "R-2", "D-2"] {
+            assert_eq!(put(key).await, none, "{sharing} {key}");
+        }
+    }
+
+    // Скрытый ключ — не ключ, как поле, которого нет.
+    set_fields(&u, &role, "account", json!({ "account_number": "none" })).await;
+    assert_eq!(refused_put(&u, "dana", &path("D-1"), json!({ "fax": "3" })).await, (400, "invalid_key".into(), json!("account_number")));
+
+    // Без права создавать или править — отказ, что бы ни лежало по ключу.
+    set_fields(&u, &role, "account", json!({ "account_number": "edit" })).await;
+    set_rights(&u, &role, json!({ "account": { "read": true, "edit": true } })).await;
+    assert_eq!((put("D-1").await.0, put("N-1").await.0), (200, 403));
+    set_rights(&u, &role, json!({ "account": { "read": true, "create": true } })).await;
+    assert_eq!(put("D-1").await.0, 403);
+    set_rights(&u, &role, json!({ "account": { "read": true } })).await;
+    assert_eq!(put("D-1").await, put("N-1").await);
+    assert_eq!(put("D-1").await.0, 403);
+
+    // Свою учётку администратор не запирает и так.
+    u.ok("root", "POST", "objects/app_user/fields", Some(json!({ "name": "badge", "type": "text", "label": "Badge", "length": 9 }))).await;
+    external_id(&u, "app_user", "badge", true).await;
+    u.ok("root", "PATCH", &format!("records/app_user/{}", u.ids["root"]), Some(json!({ "badge": "B-1" }))).await;
+    let own = refused_put(&u, "root", "records/app_user/by/badge/b-1", json!({ "is_active": false })).await;
+    assert_eq!(own, (403, "forbidden".into(), json!("is_active")));
+}
+
+/// Гонка: ключ занимает другой запрос, пока этот создаёт запись, — запрос находит её и правит.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_put_that_loses_the_race_changes_the_record(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    external_id(&u, "account", "account_number", true).await;
+    // Попытка, проигравшая гонку, откатывается вместе с тем, что сделал её триггер.
+    add_trigger(&u, "account", "Trace", "before insert", "if (record.name !== 'Trace') db.insert('contact', { last_name: record.name });").await;
+
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&u.ids["root"]).execute(&mut *tx).await.unwrap();
+    let first: String = sqlx::query_scalar("INSERT INTO crm.account (name, account_number, owner_id) VALUES ('First', 'K-1', $1) RETURNING id::text")
+        .bind(&u.ids["root"])
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let (app, cookie) = (u.app.clone(), u.cookies["root"].clone());
+    let put = tokio::spawn(async move {
+        let body = json!({ "name": "Second", "fax": "2" });
+        call_with(&app, "PUT", "/api/records/account/by/account_number/k-1", Some(body), &[("cookie", &cookie)]).await
+    });
+    wait_for_lock(&db, &put).await;
+    tx.commit().await.unwrap();
+    let (status, _, saved) = put.await.unwrap();
+    assert_eq!((status, &saved["id"], &saved["name"], &saved["fax"], &saved["account_number"]),
+        (StatusCode::OK, &json!(first), &json!("Second"), &json!("2"), &json!("K-1")), "{saved}");
+    assert_eq!(u.listed("root", "account").await, ["Second"]);
+    assert_eq!(u.listed("root", "contact").await, Vec::<String>::new());
+}
+
+/// Разом: одна запись, один `201`, остальные — правки, и ни одной ошибки.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn puts_of_one_new_key_make_one_record(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    external_id(&u, "account", "account_number", true).await;
+    for round in 0..5 {
+        let mut puts = tokio::task::JoinSet::new();
+        for n in 0..6 {
+            let (app, cookie) = (u.app.clone(), u.cookies["root"].clone());
+            puts.spawn(async move {
+                let uri = format!("/api/records/account/by/account_number/K-{round}");
+                let (status, _, saved) = call_with(&app, "PUT", &uri, Some(json!({ "name": format!("From {n}") })), &[("cookie", &cookie)]).await;
+                (status.as_u16(), saved["id"].clone())
+            });
+        }
+        let mut answers = puts.join_all().await;
+        answers.sort_by_key(|(status, _)| *status);
+        let statuses: Vec<u16> = answers.iter().map(|(status, _)| *status).collect();
+        assert_eq!(statuses, [200, 200, 200, 200, 200, 201]);
+        assert!(answers.iter().all(|(_, id)| *id == answers[0].1), "{answers:?}");
+    }
+    assert_eq!(u.listed("root", "account").await.len(), 5);
+}
+
+/// Пока запрос ждал строку, её ключ сменили: это уже не та запись, и правка в неё не попадает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_put_does_not_change_a_record_that_lost_its_key(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    external_id(&u, "account", "account_number", true).await;
+    let renamed = u.create("root", "account", json!({ "name": "Renamed", "account_number": "K-1" })).await;
+    let mut tx = lock_record(&db, &u, "root", "account", &renamed).await;
+    sqlx::query("UPDATE crm.account SET account_number = 'K-2' WHERE id = $1").bind(&renamed).execute(&mut *tx).await.unwrap();
+    let (app, cookie) = (u.app.clone(), u.cookies["root"].clone());
+    let put = tokio::spawn(async move {
+        call_with(&app, "PUT", "/api/records/account/by/account_number/K-1", Some(json!({ "name": "New" })), &[("cookie", &cookie)]).await
+    });
+    wait_for_lock(&db, &put).await;
+    tx.commit().await.unwrap();
+    let (status, _, saved) = put.await.unwrap();
+    assert_eq!((status, &saved["name"], &saved["account_number"]), (StatusCode::CREATED, &json!("New"), &json!("K-1")), "{saved}");
+    let kept = u.ok("root", "GET", &format!("records/account/{renamed}"), None).await;
+    assert_eq!((&kept["name"], &kept["account_number"]), (&json!("Renamed"), &json!("K-2")));
+}

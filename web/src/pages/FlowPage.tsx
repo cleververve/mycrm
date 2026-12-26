@@ -1,7 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import { api, type FieldMeta, type Flow, type ObjectDescribe } from '../api';
+import { Copyable } from '../components/Copyable';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FlowDeliveries } from '../components/FlowDeliveries';
 import { LeaveGuard } from '../components/LeaveGuard';
@@ -348,36 +349,6 @@ function Checkboxes<T extends string>({ label, options, chosen, max = Infinity, 
         })}
       </div>
       {chosen.length >= max && <div className="hint">{t('{count, plural, one {No more than # field.} other {No more than # fields.}}', { count: max })}</div>}
-    </>
-  );
-}
-
-/** Готовый текст и его копирование; без буфера обмена (страница открыта по http) текст выделяют сами. */
-function Copyable({ label, text, button, children }: { label: string; text: string; button: string; children?: ReactNode }) {
-  const [result, setResult] = useState('');
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setResult(t('Copied.'));
-    } catch {
-      setResult(t('Could not copy: select the text and copy it yourself.'));
-    }
-  };
-  useEffect(() => setResult(''), [text]);
-  return (
-    <>
-      <pre className="log" aria-label={label}>
-        {text}
-      </pre>
-      {children && <p className="hint">{children}</p>}
-      <div className="form-actions">
-        <button type="button" onClick={() => void copy()}>
-          {button}
-        </button>
-        <span className="hint" role="status">
-          {result}
-        </span>
-      </div>
     </>
   );
 }

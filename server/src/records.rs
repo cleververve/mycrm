@@ -121,7 +121,7 @@ async fn fetch_record(
 /// момент ответа: операция могла лишить пользователя доступа (передача записи, смена
 /// владельца триггером, снятие доступа, пока правка ждала блокировки), и тогда в нём
 /// `read: false`, как ответит и следующий запрос. Права ролей — на начало запроса.
-async fn saved_record(
+pub(crate) async fn saved_record(
     conn: &mut PgConnection,
     access: &Access,
     obj: &ObjectMeta,

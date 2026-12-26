@@ -24,6 +24,7 @@ use crate::access::{Access, Action, Saving, USER_OBJECT, is_admin_object};
 use crate::attributes;
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
+use crate::by_key;
 use crate::error::{ApiError, ApiJson};
 use crate::language;
 use crate::meta::{ObjectMeta, describe_with, load_object, quote_ident};
@@ -59,7 +60,7 @@ pub struct ImportRequest {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub(crate) enum Mode {
     Insert,
     Upsert,
 }
@@ -114,8 +115,6 @@ struct Context<'a> {
     decimal_comma: bool,
     /// Поле-ключ, по которому ищется запись строки (`upsert` с `key`).
     key: Option<String>,
-    /// Ключ в новой записи роли задать не дают: строка, чей ключ не нашёл записи, её не создаёт.
-    read_only_key: bool,
     /// Найденные по ключу или названию записи: (объект, текст в нижнем регистре) → Id.
     names: HashMap<(String, String), String>,
     /// Ключи объектов, на которые ссылаются поля: объект → (колонка, тип).
@@ -157,15 +156,8 @@ pub async fn import(
     let time_zone = body.time_zone.filter(|z| !z.is_empty()).unwrap_or_else(|| "UTC".to_string());
 
     let fields: HashMap<String, ImportField> = fields.into_iter().map(|f| (f.name.clone(), f)).collect();
-    // Ключ, скрытый от пользователя, для него не ключ: такого поля у него нет.
-    if let Some(key) = &body.key
-        && !obj.field(key).is_some_and(|f| f.external_id && !access.field_hidden(&obj.name, key))
-    {
-        return Err(ApiError::bad_request(
-            "invalid_key",
-            format!("\"{key}\" is not an external ID of {}", access.label(&obj.name)),
-        )
-        .with_field("key"));
+    if let Some(key) = &body.key {
+        by_key::key_field(&access, &obj, key).map_err(|e| e.with_field("key"))?;
     }
     // Ни одна строка не может быть сохранена по правам ролей на объект: отказ — каждой строке,
     // а не колонкам, которые из-за тех же прав стали только для чтения.
@@ -174,10 +166,7 @@ pub async fn import(
     // колонка запросу не отказывает, но строка, не нашедшая записи, её не создаёт (`prepare_row`).
     // У пользователя без права Create, который ключ правит, такую строку останавливает само это
     // право. Поле только для чтения по природе ключом не бывает (`field_external_id_check`, 0027).
-    let read_only_key = body.key.as_deref().filter(|key| {
-        let writable = |saving| fields.get(*key).is_some_and(|f| f.writable(saving));
-        !writable(Saving::New) && (access.can(&obj.name, Action::Create) || !writable(Saving::Existing))
-    });
+    let read_only_key = body.key.as_deref().filter(|key| by_key::only_finds(&access, &obj, key));
     check_columns(&body.rows, &obj, &fields, mode, read_only_key, denied.is_some())?;
     if let Some(error) = denied {
         let results = vec![row_error(&error); body.rows.len()];
@@ -187,7 +176,6 @@ pub async fn import(
         }
         return Ok(Json(answer));
     }
-    let read_only_key = read_only_key.is_some();
 
     // Смены руководителей идут под одной блокировкой; импорт берёт её заранее, до блокировок строк.
     if object == "app_user" && body.rows.iter().any(|r| r.contains_key("manager_id")) {
@@ -209,7 +197,6 @@ pub async fn import(
         time_zone,
         decimal_comma,
         key: body.key,
-        read_only_key,
         names: HashMap::new(),
         keys: HashMap::new(),
     };
@@ -310,7 +297,7 @@ fn count_collision(collided: &mut bool, error: &ApiError) -> Result<(), ApiError
 /// Отказ всем строкам импорта, если роли не дают нужных прав на объект: создавать — в
 /// режиме `insert`, ни создавать, ни править — в `upsert`. `None` — часть строк сохранить
 /// можно, и права проверяются у каждой.
-fn denied_rows(access: &Access, object: &str, mode: Mode) -> Option<ApiError> {
+pub(crate) fn denied_rows(access: &Access, object: &str, mode: Mode) -> Option<ApiError> {
     let error = access.require(object, Action::Create).err()?;
     if mode == Mode::Insert {
         return Some(error);
@@ -470,12 +457,9 @@ async fn prepare_row(conn: &mut PgConnection, ctx: &mut Context<'_>, row: &Map<S
     if let Some(key) = ctx.key.clone() {
         // Пустой ключ, как и пустой Id, — новая запись.
         let Some(value) = values.get(&key).cloned() else { return create_row(ctx, values) };
-        let Some(id) = find_by_key(conn, ctx, &key, &value).await? else {
-            if ctx.read_only_key {
-                return Err(unsettable_key(ctx, &key));
-            }
-            return create_row(ctx, values);
-        };
+        let field = by_key::key_field(ctx.access, ctx.obj, &key)?;
+        let text = value.as_str().map_or_else(|| value.to_string(), str::to_string);
+        let Some(id) = by_key::find(conn, ctx.access, ctx.obj, field, &text).await? else { return create_row(ctx, values) };
         // Ключ не пишется: регистр и пробелы из файла не меняют хранимое значение.
         values.remove(&key);
         return update_row(conn, ctx, &id, values, &key).await;
@@ -524,70 +508,6 @@ fn create_row(ctx: &Context<'_>, values: Map<String, Value>) -> Result<Prepared,
     ctx.picklists.add_defaults(&mut body, candidates, |name| ctx.fields.contains_key(name));
     check_dependencies(ctx, &body, None)?;
     Ok(Prepared::Save(Entry { id: None, body }))
-}
-
-/// Сравнение колонки-ключа `t.<column>` с параметром `$<n>`; как видит индекс — `records::key_equals`.
-fn key_matches(column: &str, field_type: &str, n: usize) -> String {
-    let cast = if field_type == "text" { "text" } else { "bigint" };
-    crate::records::key_equals(field_type, &format!("t.{}", quote_ident(column)), &format!("${n}::{cast}"))
-}
-
-/// Ошибка строки при поиске по ключу, который роли не дают задать новой записи: записи, которую она вправе
-/// править, нет, а создать запись с ключом она не может. Одна и та же для записи, которой нет,
-/// которую роли не видно, которую она не вправе править и которая в корзине: иначе ответ
-/// раскрыл бы, есть ли запись с таким ключом (создать её роль не может, довод про уникальный
-/// индекс к ней не относится).
-fn unsettable_key(ctx: &Context<'_>, key: &str) -> ApiError {
-    let label = ctx.obj.field(key).map_or(key, |f| f.label.as_str());
-    ApiError::bad_request(
-        "read_only_field",
-        format!("no record that you can edit has this {label}, and you cannot set the {label} of a new record"),
-    )
-    .with_field(key)
-}
-
-/// Запись строки по значению ключа `key`, уже приведённому к типу поля. Ищется без
-/// условия доступа и с корзиной: ключ уникален по всей таблице, поэтому запись,
-/// которую нельзя менять или которая в корзине, — ошибка строки, а не новая запись.
-async fn find_by_key(conn: &mut PgConnection, ctx: &Context<'_>, key: &str, value: &Value) -> Result<Option<String>, ApiError> {
-    let (obj, access) = (ctx.obj, ctx.access);
-    let field = obj.field(key).ok_or_else(|| ApiError::bad_request("invalid_key", "unknown key").with_field("key"))?;
-    let text = match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
-    let readable = access.row_condition(&obj.name, Action::Read);
-    let sql = format!(
-        "SELECT t.id::text, t.is_deleted, coalesce(({readable}) AND CASE
-                    WHEN t.is_deleted THEN {} AND NOT EXISTS (SELECT 1 FROM crm.cascade_delete x WHERE x.record_id = t.id)
-                    ELSE {} END, false)
-           FROM {} t WHERE {} LIMIT 1",
-        // Как в самой корзине (`recycle_bin.rs`): записи, которые пользователь вправе удалить,
-        // кроме ушедших вслед за главной — их по отдельности ни видно, ни вернуть.
-        access.row_condition(&obj.name, Action::Delete),
-        access.row_condition(&obj.name, Action::Edit),
-        obj.table(),
-        key_matches(key, &field.field_type, 1)
-    );
-    let found: Option<(String, bool, bool)> =
-        sqlx::query_as(AssertSqlSafe(sql)).persistent(false).bind(&text).fetch_optional(&mut *conn).await?;
-    match found {
-        None => Ok(None),
-        Some((_, true, _) | (_, false, false)) if ctx.read_only_key => Err(unsettable_key(ctx, key)),
-        // О корзине — только тому, кому запись в ней видна (MC-20): остальным удалённая и
-        // недоступная запись неразличимы.
-        Some((_, true, true)) => Err(ApiError::conflict(
-            "deleted_record",
-            format!("the record with this {} is in the Recycle Bin; restore it or change the key", field.label),
-        )
-        .with_field(key)),
-        Some((_, _, false)) => Err(ApiError::forbidden(format!(
-            "a record with this {} exists, but you cannot edit it",
-            field.label
-        ))
-        .with_field(key)),
-        Some((id, false, true)) => Ok(Some(id)),
-    }
 }
 
 fn invalid(message: impl Into<String>) -> ApiError {
@@ -927,7 +847,7 @@ async fn resolve_reference(
         .iter()
         .map(|(column, field_type)| {
             let n = if field_type == "text" { 1 } else { binds.len() };
-            key_matches(column, field_type, n)
+            by_key::key_matches(column, field_type, n)
         })
         .collect();
     if !matches.is_empty() {

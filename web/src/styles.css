@@ -599,9 +599,32 @@ table.plain .check {
 
 /* Панели с заголовком, который получает фокус: «Roles» карточки пользователя и «Users» карточки роли,
    права роли, обзор ручного доступа (в нём — если в последней догруженной порции нет ссылок). */
-:is(.user-roles, .role-users, .group-members, .role-permissions, .user-shares, .role-shares, .group-shares, .object-shares) h2:focus-visible {
+:is(.user-roles, .api-tokens, .role-users, .group-members, .role-permissions, .user-shares, .role-shares, .group-shares, .object-shares) h2:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+/* Узкому экрану — прокрутка таблицы, а не страницы. */
+.api-tokens .tokens-table {
+  overflow-x: auto;
+}
+
+.api-tokens td code {
+  white-space: nowrap;
+}
+
+.api-tokens td.token-name {
+  min-width: 9em;
+  overflow-wrap: anywhere;
+}
+
+.api-tokens .new-token {
+  margin: 12px 0;
+}
+
+.api-tokens .new-token pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .user-roles .main-role {

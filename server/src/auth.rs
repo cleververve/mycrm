@@ -3,7 +3,8 @@
 //! Пароль хранится как хэш argon2id (`crm.user_password`). После входа браузер
 //! получает случайный токен в cookie `HttpOnly; SameSite=Strict`; в базе лежит
 //! только SHA-256 токена (`crm.session`). Свой пароль меняет сам пользователь,
-//! чужой задаёт администратор либо командная строка сервера (`set-password`).
+//! чужой задаёт администратор либо командная строка сервера (`set-password`). Программы входят
+//! по токену — [`crate::tokens`].
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -26,6 +27,7 @@ use tokio::sync::Semaphore;
 use crate::AppState;
 use crate::attempts::{Address, Attempts, Key};
 use crate::error::{ApiError, ApiJson};
+use crate::tokens::{self, Program};
 use crate::web::Encrypted;
 
 pub const SESSION_COOKIE: &str = "mycrm_session";
@@ -39,7 +41,8 @@ pub const MIN_PASSWORD_CHARS: usize = 8;
 pub const MAX_PASSWORD_BYTES: usize = 1024;
 
 /// Пользователь (`crm.app_user`), от имени которого выполняется запрос.
-/// Берётся из сессии; без действующей сессии API отвечает 401.
+/// Берётся из сессии либо из токена программы ([`crate::tokens`]); без них API отвечает 401.
+#[derive(Clone)]
 pub struct CurrentUser {
     pub id: String,
     /// Признак читается из базы на каждый запрос: выдача и отзыв прав
@@ -62,6 +65,13 @@ impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(Program(user)) = parts.extensions.get() {
+            return Ok(user.clone());
+        }
+        // Токен, которого никто не проверил, сессией не подменяют.
+        if tokens::bearer(&parts.headers).is_some() {
+            return Err(tokens::refused());
+        }
         let token = session_token(&parts.headers)
             .ok_or_else(|| ApiError::unauthorized("sign in to continue"))?;
         // Время последнего запроса обновляется не чаще раза в пять минут,
@@ -104,7 +114,7 @@ fn session_token(headers: &HeaderMap) -> Option<&str> {
         .find(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn token_hash(token: &str) -> Vec<u8> {
+pub(crate) fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
@@ -115,11 +125,16 @@ fn session_cookie(token: &str, max_age: i64, secure: bool) -> HeaderValue {
     HeaderValue::from_str(&cookie).expect("cookie is ASCII")
 }
 
-/// Открывает сессию пользователя и возвращает её токен — значение cookie.
-pub async fn create_session(db: &PgPool, user_id: &str) -> Result<String, ApiError> {
+/// 64 случайных шестнадцатеричных знака.
+pub(crate) fn random_token() -> Result<String, ApiError> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| internal("random generator", e))?;
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Открывает сессию пользователя и возвращает её токен — значение cookie.
+pub async fn create_session(db: &PgPool, user_id: &str) -> Result<String, ApiError> {
+    let token = random_token()?;
     sqlx::query(
         "INSERT INTO crm.session (token_hash, user_id, expires_at)
          VALUES ($1, $2, now() + make_interval(secs => $3))",

@@ -21,6 +21,7 @@ pub mod batch;
 pub mod billing;
 pub mod board;
 pub mod bundles;
+pub mod by_key;
 pub mod condition_logic;
 pub mod config_rules;
 pub mod configurator;
@@ -60,6 +61,7 @@ pub mod shares;
 pub mod source;
 pub mod subscriptions;
 pub mod timeline;
+pub mod tokens;
 pub mod translations;
 pub mod triggers;
 pub mod usage;
@@ -70,7 +72,7 @@ pub mod web;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use sqlx::migrate::Migrator;
 use sqlx::{PgPool, Postgres, Transaction};
 
@@ -158,6 +160,8 @@ pub fn app(state: AppState) -> Router {
             "/api/records/{object}/{id}",
             get(records::get_one).patch(records::update).delete(records::delete),
         )
+        .route("/api/records/{object}/by/{field}/{value}", put(by_key::put))
+        .route("/api/records/{object}/by/{field}/", put(by_key::put))
         .route("/api/records/{object}/{id}/undelete", post(records::undelete))
         .route("/api/records/{object}/{id}/history", get(history::list))
         .route("/api/records/{object}/{id}/timeline", get(timeline::list))
@@ -260,6 +264,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/password", post(auth::change_password))
         .route("/api/users/{id}/password", put(auth::set_user_password))
+        .route("/api/users/{id}/tokens", get(tokens::list).post(tokens::create))
+        .route("/api/users/{id}/tokens/{token_id}", delete(tokens::revoke))
         .route("/api/users/{id}/roles", get(user_roles::list_roles))
         .route("/api/users/{id}/access", get(user_roles::object_rights))
         .route("/api/users/{id}/access/{object}", get(user_roles::field_rights))
@@ -278,6 +284,7 @@ pub fn app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state((state.db.clone(), texts.clone()), language::with_language))
         .layer(axum::Extension(texts))
         .layer(axum::middleware::from_fn_with_state(state.trigger_time, triggers::with_time_limit))
+        .layer(axum::middleware::from_fn_with_state(state.db.clone(), tokens::admit))
         .layer(axum::middleware::from_fn(auth::reject_cross_site))
         .layer(axum::middleware::from_fn(auth::security_headers))
         .layer(axum::Extension(attempts::Attempts::default()))

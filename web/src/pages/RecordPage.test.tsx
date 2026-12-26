@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   names: vi.fn(),
   listShares: vi.fn(),
   listUserRoles: vi.fn(),
+  listTokens: vi.fn(),
   listUserShares: vi.fn(),
   listRoleShares: vi.fn(),
   listGroupShares: vi.fn(),
@@ -48,6 +49,7 @@ vi.mock('../api', async (importOriginal) => ({
     names: mocks.names,
     listShares: mocks.listShares,
     listUserRoles: mocks.listUserRoles,
+    listTokens: mocks.listTokens,
     listUserShares: mocks.listUserShares,
     listRoleShares: mocks.listRoleShares,
     listGroupShares: mocks.listGroupShares,
@@ -163,6 +165,7 @@ beforeEach(() => {
   mocks.names.mockResolvedValue({});
   mocks.listQuoteTemplates.mockResolvedValue([]);
   mocks.userRights.mockResolvedValue({ is_admin: false, roles: [], objects: {} });
+  mocks.listTokens.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -452,10 +455,10 @@ describe('RecordPage: the Shared records overview', () => {
   const USER_ID = '005000000000009AAA';
 
   /** Карточка записи `id` объекта `object` (у пользователя — `app_user`), открытая на просмотр. */
-  async function open(object: string, id: string) {
+  async function open(object: string, id: string, more: Partial<RecordData> = {}) {
     mocks.describe.mockResolvedValue({ ...item(false), name: object, label: object === 'app_user' ? 'User' : 'Item' });
     mocks.getLayout.mockResolvedValue(null);
-    mocks.getRecord.mockResolvedValue({ ...RECORD, id, name: 'Eve' });
+    mocks.getRecord.mockResolvedValue({ ...RECORD, id, name: 'Eve', ...more });
     mocks.listUserRoles.mockResolvedValue([]);
     mocks.listUserShares.mockResolvedValue({ shares: [], total: 0 });
     const router = createMemoryRouter([{ path: '/o/:object/:id', element: <RecordPage /> }], {
@@ -511,8 +514,24 @@ describe('RecordPage: the Shared records overview', () => {
     expect(mocks.listGroupShares).not.toHaveBeenCalled();
   });
 
+  it('is followed by the API tokens of the user', async () => {
+    ME.is_admin = true;
+    await open('app_user', USER_ID);
+    const section = (await screen.findByRole('heading', { name: 'API tokens' })).closest('section')!;
+    expect(section.previousElementSibling?.classList.contains('user-shares')).toBe(true);
+    expect(mocks.listTokens).toHaveBeenCalledWith(USER_ID, expect.any(AbortSignal));
+    // У этой записи нет признака `is_active`: новых токенов ей не заводят.
+    expect(await within(section).findByText(/^This user is not active/)).toBeTruthy();
+    cleanup();
+
+    await open('app_user', USER_ID, { is_active: true });
+    expect(await screen.findByRole('button', { name: 'Create token' })).toBeTruthy();
+  });
+
   it('is not shown to a user who is not an administrator', async () => {
     await open('app_user', USER_ID);
+    expect(screen.queryByRole('heading', { name: 'API tokens' })).toBeNull();
+    expect(mocks.listTokens).not.toHaveBeenCalled();
     expect(screen.getByRole('heading', { name: 'Eve' })).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'Shared records' })).toBeNull();
     expect(mocks.listUserShares).not.toHaveBeenCalled();

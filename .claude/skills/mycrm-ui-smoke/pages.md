@@ -28,6 +28,8 @@
   «все» — `input[aria-label="Account: Read for all fields"]`; сохранение — кнопка «Save permissions» (не «Save»);
   проверка — `GET /api/roles/<id>/permissions` → `fields.<объект>[{name, access}]`. Роль и пользователь — обычные
   записи (`POST /api/records/role`, `/records/app_user` с `role_id`), пароль — `PUT /api/users/<id>/password`.
+- Токены программ (MC-69): карточка пользователя, `.api-tokens` — форма `.inline-form`, новый токен `.new-token pre` (виден один раз), вопрос при
+  отзыве — в той же строке таблицы. Запрос от имени программы — `curl -H "Authorization: Bearer $(cat <файл>)"`.
 - Панели ролей (MC-16, только администратору, в режиме просмотра): на карточке пользователя — `.user-roles`
   (строка «Main role», поиск `input[aria-label="Role to add"]`), на карточке роли — `.role-users`
   (`input[aria-label="User to add"]`); строки — `<панель> tbody tr`, кнопки «Add» и

@@ -2170,6 +2170,25 @@ export interface FlowDeliveries {
   rows: FlowDelivery[];
 }
 
+// --- Вход для программ (docs/program-access.md) ---------------------------------
+
+export interface ApiToken {
+  id: string;
+  name: string;
+  /** Последние четыре знака токена: самого его сервер больше не покажет. */
+  hint: string;
+  /** `null` — бессрочный. */
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+  created_by: { id: string; name: string } | null;
+}
+
+/** Ответ на создание — единственный, в котором есть сам токен. */
+export interface NewApiToken extends ApiToken {
+  token: string;
+}
+
 // --- Согласование (docs/approvals.md) ------------------------------------------
 
 /** Действие сделано — новое состояние; `accepts` — не сделано: с `ask` оно сначала спрашивает о квотах, которые примет. */
@@ -2411,6 +2430,16 @@ export const api = {
     request<{ users: RoleAssignment[]; total: number }>('GET', `/roles/${enc(role)}/users?${pageParams(query)}`, undefined, signal).then(
       (r) => ({ rows: r.users, total: r.total }),
     ),
+
+  /** Токены программ, которые действуют от имени пользователя; новые сверху (только администратору). */
+  listTokens: (user: string, signal?: AbortSignal) =>
+    request<{ tokens: ApiToken[] }>('GET', `/users/${enc(user)}/tokens`, undefined, signal).then((r) => r.tokens),
+
+  /** `days: null` — бессрочный. */
+  createToken: (user: string, name: string, days: number | null) =>
+    request<NewApiToken>('POST', `/users/${enc(user)}/tokens`, { name, expires_in_days: days }),
+
+  revokeToken: (user: string, token: string) => request<void>('DELETE', `/users/${enc(user)}/tokens/${enc(token)}`),
 
   /** Что дают пользователю его роли (только администратору). */
   userRights: (user: string, signal?: AbortSignal) =>

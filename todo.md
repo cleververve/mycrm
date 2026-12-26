@@ -861,6 +861,15 @@ master-detail, сводные поля, стандартные объекты п
 - [x] По ревью: ошибки формул и логики условий, окружения триггера; слова движка JavaScript и `throw` триггера, имена и данные записей не переводятся.
 - [ ] Кнопки редактора кода («Unfold line») — на английском: их пишет сам редактор.
 
+## MC-69 — Флоу читает и пишет записи CRM
+
+Программа входит с токеном пользователя, с его правами, и пишет запись по ключу без дублей (`docs/program-access.md`). Второй этап связи.
+
+- [x] Токены пользователя: срок, отзыв, последнее использование (миграция 0090); действуют только на записях и описаниях объектов.
+- [x] `PUT /api/records/{object}/by/{field}/{value}`: запись с этим ключом меняется или создаётся, повтор безопасен.
+- [x] Блок API tokens на карточке пользователя.
+- [ ] Во Flowman: вид учётных данных «mycrm» (адрес и токен) и пример флоу — в его репозитории.
+
 ## Review 2026-12-24 — all — deep
 
 Self-hosted CRM modelled on crmsf, reviewed at `main` @ 8045a09. A Rust server (`server/`, axum + sqlx, PostgreSQL 16) exposes `/api/*`; metadata, DDL and much domain logic (quotes, subscriptions, orders, billing, usage) live in PL/pgSQL migrations 0001-0077 that run at server start. Record writes made through the API go through `batch.rs`, rights are enforced by the server only (`access.rs`), administrator-written JS/TS triggers run in QuickJS, PDFs are printed by Typst in a child process, and one background worker drives action plans and invoice drafts. The client (`web/`) is a React 19 + Vite SPA linked to the sibling repositories `datagrid` and `charts`; `cli/` is a small Rust client. There is no CI; releases are made by `.claude/skills/mycrm-local-release`, which runs a debug build next to a Vite dev server.

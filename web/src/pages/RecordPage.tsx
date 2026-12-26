@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api, ApiError, type NameMap, type ObjectDescribe, type RecordData, type RecordPageLayout, type TimelineFilter } from '../api';
 import { useObjects } from '../App';
 import { AccountBilling } from '../components/AccountBilling';
+import { ApiTokens } from '../components/ApiTokens';
 import { DocumentPdf } from '../components/DocumentPdf';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { GroupMembers } from '../components/GroupMembers';
@@ -747,6 +748,8 @@ function RecordView({ describe, page, record, names: loadedNames, preset, onSave
                 <UserRights userId={record.id} version={rolesVersion} />
                 {/* Что открыто пользователю вручную — только чтение (MC-18). */}
                 <SharedRecords panel="user" userId={record.id} />
+                {/* Чем от его имени входят программы (MC-69). */}
+                <ApiTokens userId={record.id} isActive={record.is_active === true} />
               </>
             )}
             {object === ORDER_OBJECT && objects.some((o) => o.name === ORDER_LINE_OBJECT) && <OrderLines id={record.id} version={activityVersion} onChanged={reread} />}
