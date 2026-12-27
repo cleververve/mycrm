@@ -26117,7 +26117,7 @@ async fn a_wrong_app_is_refused(db: PgPool) {
     // Сервер и клиент знают одни и те же страницы.
     let client = include_str!("../../web/src/lib/apps.ts");
     let pages: Vec<String> = client.split("{ name: '").skip(1).map(|p| format!("/{}", p.split('\'').next().unwrap())).collect();
-    assert_eq!(pages.len(), 19);
+    assert_eq!(pages.len(), 20);
     let names: Vec<&str> = pages.iter().map(String::as_str).collect();
     u.ok("root", "POST", "apps", Some(json!({ "label": "Pages", "audience": "everyone", "tabs": tabs(&names) }))).await;
 }
