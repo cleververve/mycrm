@@ -55,8 +55,8 @@ describe('the query', () => {
   });
 
   it('is suggested while typing from three letters or digits in a row', () => {
-    for (const text of ['acm', 'ac acm', 'Ірм', 'x-123']) expect(canSuggest(text)).toBe(true);
-    for (const text of ['', 'ac', 'ac me', 'a-b', '...', '😀😀😀']) expect(canSuggest(text)).toBe(false);
+    for (const text of ['acm', 'ac acm', 'Ірм', 'x-123', 'हिन्दी', 'И\u0306од', '東京都']) expect(canSuggest(text)).toBe(true);
+    for (const text of ['', 'ac', 'ac me', 'a-b', '...', '😀😀😀', 'e\u0301a\u0301', '東京']) expect(canSuggest(text)).toBe(false);
   });
 
   it('builds the links of the results page and of a record', () => {

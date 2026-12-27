@@ -41,9 +41,9 @@ export function isSearchable(text: string): boolean {
 
 /**
  * Стоит ли искать на лету: три буквы или цифры подряд — столько нужно индексу поиска. Короче пришлось бы перебирать все
- * записи на каждую паузу в наборе; такой запрос ищет только Enter.
+ * записи на каждую паузу в наборе; такой запрос ищет только Enter. Знаки при буквах (огласовки, ударения) слова не рвут.
  */
-export const canSuggest = (text: string) => /[\p{L}\p{N}]{3}/u.test(text);
+export const canSuggest = (text: string) => /[\p{L}\p{N}](\p{M}*[\p{L}\p{N}]){2}/u.test(text);
 
 /** Запрос, который уходит на сервер: без пробелов по краям. */
 export const searchText = (text: string) => text.trim();
