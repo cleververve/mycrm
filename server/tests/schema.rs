@@ -390,6 +390,42 @@ async fn migration_0063_adds_steps_to_procedures(db: PgPool) {
     ]);
 }
 
+/// 0102 даёт вид записанным шагам цены — и у принятых квот, которые больше не пересчитают; остальное в шаге прежнее.
+#[sqlx::test(migrations = false)]
+async fn migration_0102_names_the_kinds_of_price_steps(db: PgPool) {
+    migrate(&db, 1..=101).await;
+    run(&db, r#"
+        BEGIN;
+        SELECT set_config('crm.user_id', crm.system_user_id(), true);
+        INSERT INTO crm.pricebook (name) VALUES ('Retail');
+        INSERT INTO crm.product (name) VALUES ('Seat');
+        INSERT INTO crm.pricebook_entry (pricebook_id, product_id, unit_price) SELECT b.id, p.id, 100 FROM crm.pricebook b, crm.product p WHERE b.name = 'Retail';
+        INSERT INTO crm.account (name) VALUES ('Acme');
+        INSERT INTO crm.opportunity (name, account_id, close_date, stage, pricebook_id)
+        SELECT 'Deal', a.id, current_date, 'Prospecting', b.id FROM crm.pricebook b, crm.account a WHERE b.name = 'Retail';
+        INSERT INTO crm.quote (opportunity_id, is_primary) SELECT id, true FROM crm.opportunity;
+        INSERT INTO crm.quote_line (quote_id, pricebook_entry_id, quantity, list_price, unit_price, total_price)
+        SELECT q.id, e.id, n, 100, 90, 90 * n FROM crm.quote q, crm.pricebook_entry e, generate_series(1, 2) n;
+        INSERT INTO crm.quote_line_pricing (line_id, steps)
+        SELECT id, CASE quantity WHEN 1 THEN '[]' ELSE '[
+            {"label": "List price", "before": null, "after": "1", "percent": "20", "base": "5"}, {"label": "Contracted price"}, {"label": "Subscription price"},
+            {"label": "First purchase price"}, {"label": "Indexation"}, {"label": "Manual discount"}, {"label": "Quote discount"},
+            {"label": "Group discount"}, {"label": "Lowest price"}, {"label": "Added units only"}, {"label": "Included in the bundle price"}]'::jsonb END
+          FROM crm.quote_line;
+        UPDATE crm.quote SET status = 'Accepted';
+        SELECT crm.accept_quote(id) FROM crm.quote;
+        COMMIT;"#).await;
+    migrate(&db, 102..=102).await;
+    let (kinds, first, empty): (String, serde_json::Value, i64) = sqlx::query_as(
+        "SELECT (SELECT string_agg(s ->> 'kind', ' ' ORDER BY n) FROM jsonb_array_elements(p.steps) WITH ORDINALITY u (s, n)), p.steps -> 0,
+                (SELECT count(*) FROM crm.quote_line_pricing WHERE steps = '[]')
+           FROM crm.quote_line_pricing p WHERE steps <> '[]'",
+    ).fetch_one(&db).await.unwrap();
+    assert_eq!(kinds, "list contracted subscription first_purchase rule manual_discount quote_discount group_discount floor added_units included");
+    assert_eq!(first, serde_json::json!({ "kind": "list", "label": "List price", "before": null, "after": "1", "percent": "20", "base": "5" }));
+    assert_eq!(empty, 1);
+}
+
 /// Формулы, заведённые миграциями (0042, 0076, 0101): их SQL — тот же, что собрал бы сервер.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn formulas_of_migrations_are_what_the_server_compiles(db: PgPool) {

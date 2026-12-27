@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -37,7 +37,7 @@ use crate::flowman::{FLOWS_BUSY, Flowman};
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::{self, Selection};
 use crate::rules::ClientTimeZone;
-use crate::script::{self, Outcome, ScriptError};
+use crate::script::{self, Compiled, Outcome, ScriptError};
 use crate::{AppState, before_flows, begin_as};
 
 /// Время на все триггеры одной пачки, вместе с их обращениями к базе, у работающего сервера. Действует предел из
@@ -97,6 +97,9 @@ struct Trigger {
     source: String,
     /// Пакетный: вызывается один раз на всю пачку.
     batch: bool,
+    /// Разобранный `source`, см. [`Trigger::compiled`].
+    #[sqlx(skip)]
+    compiled: OnceLock<Result<Arc<Compiled>, ScriptError>>,
 }
 
 /// Запись пачки, как её видят триггеры.
@@ -745,7 +748,7 @@ impl Run {
         trigger: &Trigger,
         input: Value,
     ) -> Result<Outcome, ApiError> {
-        let compiled = match script::compile(&trigger.source) {
+        let compiled = match trigger.compiled() {
             Ok(compiled) => compiled,
             Err(error) => return Ok(Outcome::Failed(error)),
         };
@@ -1032,6 +1035,11 @@ struct Moment<'a> {
 }
 
 impl Trigger {
+    /// Скрипт, готовый к выполнению: разбирается при первом вызове, один раз на всё сохранение ([`Run::triggers`]).
+    fn compiled(&self) -> Result<Arc<Compiled>, ScriptError> {
+        self.compiled.get_or_init(|| script::compile(&self.source).map(Arc::new)).clone()
+    }
+
     fn fires(&self, timing: Timing, event: Event) -> bool {
         self.timing == timing.name() && self.events.iter().any(|e| e == event.name())
     }
@@ -1408,6 +1416,7 @@ pub async fn test(
         events: vec![body.event.clone()],
         source: body.source,
         batch: body.scope == "batch",
+        compiled: OnceLock::new(),
     };
     run.draft = Some((obj.name.clone(), draft));
     let mut values = body.values;

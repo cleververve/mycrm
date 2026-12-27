@@ -13,7 +13,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use rust_decimal::{Decimal, RoundingStrategy};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
@@ -46,16 +46,6 @@ pub const MAX_LINES: usize = 1000;
 const MAX_GROUPS: usize = 100;
 /// Знаков у цены за единицу (`quote_line.unit_price`): округляется хранимая цена, но не сумма.
 const PRICE_PLACES: u32 = 6;
-/// Цена компонента, который входит в цену бандла, в объяснении.
-const INCLUDED: &str = "Included in the bundle price";
-/// Прайсовая цена в объяснении.
-const LIST_PRICE: &str = "List price";
-const CONTRACTED_PRICE: &str = "Contracted price";
-const SUBSCRIPTION_PRICE: &str = "Subscription price";
-const FIRST_PRICE: &str = "First purchase price";
-const FLOOR_PRICE: &str = "Lowest price";
-const QUOTE_DISCOUNT: &str = "Quote discount";
-const GROUP_DISCOUNT: &str = "Group discount";
 /// Скидки шапки и группы: действует одна из первых трёх.
 const DISCOUNT_FIELDS: [&str; 4] = ["discount_percent", "discount_amount", "target_total", "discount_split"];
 /// Поля строки, от которых цена зависит всегда; к ним — те, что читают правила цены
@@ -64,6 +54,43 @@ pub const PRICED_BY: [&str; 12] = [
     "pricebook_entry_id", "quantity", "term", "start_date", "end_date", "discount_percent", "discount_amount", "subscription_id",
     "is_renewal", "attributes", bundles::QUANTITY, "quote_group_id",
 ];
+
+/// Вид шага в объяснении цены: по нему решают, кому шаг показать ([`shown_steps`]). Он записан вместе с шагом, и имя вида не меняют.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum StepKind {
+    List,
+    Contracted,
+    Subscription,
+    FirstPurchase,
+    /// Правило цены: подпись у него своя.
+    Rule,
+    ManualDiscount,
+    QuoteDiscount,
+    GroupDiscount,
+    Floor,
+    AddedUnits,
+    /// Компонент, который входит в цену бандла.
+    Included,
+}
+
+impl StepKind {
+    fn label(self) -> &'static str {
+        match self {
+            StepKind::List => "List price",
+            StepKind::Contracted => "Contracted price",
+            StepKind::Subscription => "Subscription price",
+            StepKind::FirstPurchase => "First purchase price",
+            StepKind::Rule => "",
+            StepKind::ManualDiscount => "Manual discount",
+            StepKind::QuoteDiscount => "Quote discount",
+            StepKind::GroupDiscount => "Group discount",
+            StepKind::Floor => "Lowest price",
+            StepKind::AddedUnits => "Added units only",
+            StepKind::Included => "Included in the bundle price",
+        }
+    }
+}
 
 /// Что ядру нужно знать о строке квоты. Порог по сроку считается в месяцах.
 const LINE_FIELDS: LineFields = LineFields {
@@ -105,7 +132,7 @@ pub struct Room {
 /// Доля строки в скидке группы или квоты.
 #[derive(Clone, Copy)]
 struct Cut {
-    label: &'static str,
+    kind: StepKind,
     /// С единицы: процент либо сумма.
     percent: bool,
     value: Decimal,
@@ -636,9 +663,9 @@ impl Discount {
             (None, Some(target)) => Some(before - target),
             (None, None) => amount,
         };
-        let label = if self.group_id.is_some() { GROUP_DISCOUNT } else { QUOTE_DISCOUNT };
+        let kind = if self.group_id.is_some() { StepKind::GroupDiscount } else { StepKind::QuoteDiscount };
         let cuts: Vec<(usize, Cut, Option<Decimal>)> = match (percent, wanted) {
-            (Some(value), _) => rooms.iter().map(|(i, _)| (*i, Cut { label, percent: true, value }, None)).collect(),
+            (Some(value), _) => rooms.iter().map(|(i, _)| (*i, Cut { kind, percent: true, value }, None)).collect(),
             (None, Some(wanted)) if wanted > Decimal::ZERO => {
                 let shares: Vec<(Decimal, Decimal)> = rooms.iter().map(|(_, room)| room.share(self.equally)).collect::<Option<_>>().ok_or_else(
                     || ApiError::bad_request("price_overflow", "the total price is too large"),
@@ -646,7 +673,7 @@ impl Discount {
                 let mut cuts = Vec::new();
                 for ((i, room), share) in rooms.iter().zip(split(wanted, &shares)) {
                     if let (false, Ok(Some(price))) = (share.is_zero(), &prices[*i]) {
-                        cuts.push((*i, Cut { label, percent: false, value: share / room.units }, Some(price.total()? - share)));
+                        cuts.push((*i, Cut { kind, percent: false, value: share / room.units }, Some(price.total()? - share)));
                     }
                 }
                 cuts
@@ -1023,11 +1050,12 @@ impl Line {
             };
         }
         let (Some(list), Some(quantity)) = (number(&self.list_price)?, number(&self.quantity)?) else { return Ok(None) };
-        let step = |label: &str, before: Option<Decimal>, after: Decimal| {
-            json!({ "label": label, "before": before.map(|n| n.normalize().to_string()), "after": after.normalize().to_string() })
+        let named = |kind: StepKind, label: &str, before: Option<Decimal>, after: Decimal| {
+            json!({ "kind": kind, "label": label, "before": before.map(|n| n.normalize().to_string()), "after": after.normalize().to_string() })
         };
+        let step = |kind: StepKind, before: Option<Decimal>, after: Decimal| named(kind, kind.label(), before, after);
         let listed = |before: Option<Decimal>| {
-            let mut step = step(LIST_PRICE, before, list);
+            let mut step = step(StepKind::List, before, list);
             if self.derived {
                 step["percent"] = json!(number(&self.derived_percent).ok().flatten().map(|n| n.normalize().to_string()));
                 step["base"] = json!(self.derived_base);
@@ -1058,7 +1086,7 @@ impl Line {
         // Отменяют и оставляют как есть по цене подписки: пересчитывать нечего.
         let untouched = matches!(self.change_type.as_deref(), Some("No change" | "Cancellation"));
         if let (true, Some((_, prior, _))) = (untouched, kept) {
-            steps.push(step(SUBSCRIPTION_PRICE, None, prior));
+            steps.push(step(StepKind::Subscription, None, prior));
             price = prior;
         }
         for part in &procedure.steps {
@@ -1073,13 +1101,13 @@ impl Line {
                     if untouched => {}
                 StepAction::Price(sources) => {
                     let starting = sources.iter().find_map(|source| self.starting(*source, list).transpose()).transpose()?;
-                    if let Some((label, found)) = starting {
+                    if let Some((kind, found)) = starting {
                         // Прайс виден и тогда, когда считают не от него.
-                        if steps.is_empty() && label != LIST_PRICE {
+                        if steps.is_empty() && kind != StepKind::List {
                             steps.push(listed(None));
                         }
                         let before = (!steps.is_empty()).then_some(price);
-                        steps.push(if label == LIST_PRICE { listed(before) } else { step(label, before, found) });
+                        steps.push(if kind == StepKind::List { listed(before) } else { step(kind, before, found) });
                         price = found;
                     }
                     starting_price = price;
@@ -1087,12 +1115,12 @@ impl Line {
                 StepAction::Rules(members) => {
                     let own: Vec<Applied> = applied.iter().filter(|a| members.contains(&a.rule)).cloned().collect();
                     let ruled = pricing::price_from(list, price, rules, &own)?;
-                    steps.extend(ruled.steps.iter().map(|s| step(&rules[s.rule].label, Some(s.before), s.after)));
+                    steps.extend(ruled.steps.iter().map(|s| named(StepKind::Rule, &rules[s.rule].label, Some(s.before), s.after)));
                     price = ruled.unit_price;
                 }
                 StepAction::ManualDiscount => {
                     if let Some(discounted) = self.discounted(price)? {
-                        steps.push(step("Manual discount", Some(price), discounted));
+                        steps.push(step(StepKind::ManualDiscount, Some(price), discounted));
                         price = discounted;
                     }
                 }
@@ -1105,7 +1133,7 @@ impl Line {
                             price.checked_sub(cut.value).map(|rest| rest.max(Decimal::ZERO))
                         };
                         let after = after.ok_or_else(|| ApiError::bad_request("price_overflow", "the number is too large to price"))?;
-                        steps.push(step(cut.label, Some(price), after));
+                        steps.push(step(cut.kind, Some(price), after));
                         price = after;
                     }
                     open = Some(price);
@@ -1114,7 +1142,7 @@ impl Line {
                     // О цене ниже границы договорились с клиентом заранее: ниже неё — уже нет.
                     let lowest = number(&self.floor_price)?.unwrap_or_default().min(starting_price);
                     if price < lowest {
-                        steps.push(step(FLOOR_PRICE, Some(price), lowest));
+                        steps.push(step(StepKind::Floor, Some(price), lowest));
                         price = lowest;
                     }
                     if open.is_some() {
@@ -1141,7 +1169,7 @@ impl Line {
             };
         }
         if self.included {
-            steps = vec![step(INCLUDED, None, Decimal::ZERO)];
+            steps = vec![step(StepKind::Included, None, Decimal::ZERO)];
             price = Decimal::ZERO;
         }
         // Стандартную не называем: про неё и так все знают.
@@ -1162,7 +1190,7 @@ impl Line {
             .ok_or_else(too_large)?;
             let average = if quantity == prior_quantity { prior } else { sum.checked_div(quantity).ok_or_else(too_large)? };
             exact = Some(sum);
-            steps.push(step("Added units only", Some(price), average));
+            steps.push(step(StepKind::AddedUnits, Some(price), average));
             price = average;
         }
         let period_total = exact.or_else(|| quantity.checked_mul(price)).ok_or_else(too_large)?;
@@ -1216,13 +1244,13 @@ impl Line {
         Ok(Some(LinePrice { columns, steps: Value::Array(steps), period_total: period_total.to_string(), sources: self.sources.clone(), room, touched: None }))
     }
 
-    /// Исходная цена и её название в объяснении; `None` — в этом источнике цены для строки нет.
-    fn starting(&self, source: PriceSource, list: Decimal) -> Result<Option<(&'static str, Decimal)>, ApiError> {
+    /// Исходная цена и её вид в объяснении; `None` — в этом источнике цены для строки нет.
+    fn starting(&self, source: PriceSource, list: Decimal) -> Result<Option<(StepKind, Decimal)>, ApiError> {
         Ok(match source {
-            PriceSource::List => Some((LIST_PRICE, list)),
-            PriceSource::Subscription => number(&self.prior_price)?.map(|price| (SUBSCRIPTION_PRICE, price)),
-            PriceSource::FirstPurchase => number(&self.first_price)?.map(|price| (FIRST_PRICE, price)),
-            PriceSource::Contracted => self.agreed()?.map(|price| (CONTRACTED_PRICE, price)),
+            PriceSource::List => Some((StepKind::List, list)),
+            PriceSource::Subscription => number(&self.prior_price)?.map(|price| (StepKind::Subscription, price)),
+            PriceSource::FirstPurchase => number(&self.first_price)?.map(|price| (StepKind::FirstPurchase, price)),
+            PriceSource::Contracted => self.agreed()?.map(|price| (StepKind::Contracted, price)),
         })
     }
 
@@ -1239,7 +1267,7 @@ impl Line {
         }
         let rule = Rule {
             id: String::new(),
-            label: "Manual discount".to_string(),
+            label: StepKind::ManualDiscount.label().to_string(),
             condition: Filter::default(),
             counts: Vec::new(),
             effect,
@@ -2063,24 +2091,25 @@ pub fn first_error(results: Vec<Result<batch::Done, ApiError>>) -> Result<Vec<St
     other.map_or(Ok(ids), Err)
 }
 
-/// Шаги объяснения, если пользователю открыты поля, чьи цены они называют; прайсовую и чистую цену и скидку
-/// вызывающий проверяет сам.
+/// Открыты ли пользователю поля, чьи цены называют шаги объяснения; прайсовую и чистую цену и скидку вызывающий проверяет
+/// сам. Шаг незнакомого вида закрывает объяснение: что он называет, неизвестно.
 pub fn shown_steps(access: &Access, steps: &Value) -> bool {
     let derived = ["derived_percent", "derived_base"].iter().any(|field| access.field_hidden(LINE_OBJECT, field));
     let given = |object: &str| {
         access.can(object, Action::Read) && !DISCOUNT_FIELDS.iter().chain(&["discount_given"]).any(|field| access.field_hidden(object, field))
     };
-    steps.as_array().into_iter().flatten().all(|step| match step["label"].as_str() {
+    steps.as_array().into_iter().flatten().all(|step| match StepKind::deserialize(&step["kind"]) {
         _ if derived && step.get("base").is_some() => false,
-        Some(QUOTE_DISCOUNT) => given(QUOTE_OBJECT),
-        Some(GROUP_DISCOUNT) => given(GROUP_OBJECT),
-        Some(FLOOR_PRICE) => !access.field_hidden(LINE_OBJECT, "floor_price"),
-        Some(CONTRACTED_PRICE) => !access.field_hidden(LINE_OBJECT, "contracted_price"),
-        Some(SUBSCRIPTION_PRICE) => !access.field_hidden(LINE_OBJECT, "prior_price"),
-        Some(FIRST_PRICE) => {
+        Err(_) => false,
+        Ok(StepKind::QuoteDiscount) => given(QUOTE_OBJECT),
+        Ok(StepKind::GroupDiscount) => given(GROUP_OBJECT),
+        Ok(StepKind::Floor) => !access.field_hidden(LINE_OBJECT, "floor_price"),
+        Ok(StepKind::Contracted) => !access.field_hidden(LINE_OBJECT, "contracted_price"),
+        Ok(StepKind::Subscription) => !access.field_hidden(LINE_OBJECT, "prior_price"),
+        Ok(StepKind::FirstPurchase) => {
             access.can(SUBSCRIPTION_OBJECT, Action::Read) && !access.field_hidden(SUBSCRIPTION_OBJECT, "list_price")
         }
-        _ => true,
+        Ok(StepKind::List | StepKind::Rule | StepKind::ManualDiscount | StepKind::AddedUnits | StepKind::Included) => true,
     })
 }
 

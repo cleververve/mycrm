@@ -1179,5 +1179,6 @@
  "to see who is late with payment, you need to see the account, the amounts and the due date of invoices": "щоб бачити, хто прострочив оплату, вам мають бути видні клієнт, суми й термін оплати рахунків",
  "enter three numbers of days from 1 to 365, each greater than the one before": "введіть три числа днів від 1 до 365, кожне більше за попереднє",
  "another user has signed in since this page was opened, so nothing more is sent: reload the page": "відколи відкрито цю сторінку, увійшов інший користувач, тому більше нічого не надсилається: оновіть сторінку",
- "this invoice is marked Do Not Email": "цей рахунок позначено «Не надсилати поштою»"
+ "this invoice is marked Do Not Email": "цей рахунок позначено «Не надсилати поштою»",
+ "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "значення after дано для списку, впорядкованого за «{was}», а не за «{sort}»: почніть знову з порожнім after"
 }

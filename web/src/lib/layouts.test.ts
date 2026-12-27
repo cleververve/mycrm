@@ -210,7 +210,11 @@ describe('what a form shows', () => {
       // Нередактируемое поле остаётся как в записи.
       total: 7,
     });
-    expect(formRecord(DEAL, null, { name: 'New' })).toEqual({ name: 'New' });
+    // Флажок, которого в форме новой записи нет, база поставит сама: «равно ложь» верно и до сохранения.
+    const flagged = (checked: boolean) => ({ ...DEAL, fields: [...DEAL.fields, field('flag', 'checkbox', { read_only: true, default_checked: checked })] });
+    expect(formRecord(flagged(false), null, { name: 'New' })).toEqual({ name: 'New', is_deleted: false, flag: false });
+    expect(formRecord(flagged(true), null, {})).toEqual({ is_deleted: false, flag: true });
+    expect(formRecord(flagged(true), { id: 'a00' }, {})).toEqual({ id: 'a00' });
     const layout = setFieldVisibility(FORM, 'reason', LOST);
     expect(shown(layout, formRecord(DEAL, record, values))).toBe('0 Main/2: name, stage, reason');
     expect(shown(layout, formRecord(DEAL, record, { ...values, stage: 'Won' }))).toBe('0 Main/2: name, stage');

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -66,40 +68,20 @@ describe('period bounds', () => {
   /** День перед `day`. */
   const before = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
 
-  // Та же таблица, что в серверном тесте `period_bounds`: клиент и сервер считают одинаково.
-  it.each([
-    ['2026-03-31', 'today', '2026-03-31', '2026-03-31'],
-    ['2026-03-01', 'yesterday', '2026-02-28', '2026-02-28'],
-    ['2026-12-31', 'tomorrow', '2027-01-01', '2027-01-01'],
-    // 2026-03-01 — воскресенье, последний день недели.
-    ['2026-03-01', 'this_week', '2026-02-23', '2026-03-01'],
-    ['2026-03-02', 'this_week', '2026-03-02', '2026-03-08'],
-    ['2026-03-01', 'last_week', '2026-02-16', '2026-02-22'],
-    ['2026-03-01', 'next_week', '2026-03-02', '2026-03-08'],
-    ['2026-03-31', 'this_month', '2026-03-01', '2026-03-31'],
-    ['2026-03-31', 'last_month', '2026-02-01', '2026-02-28'],
-    ['2028-01-31', 'next_month', '2028-02-01', '2028-02-29'],
-    ['2026-05-31', 'this_quarter', '2026-04-01', '2026-06-30'],
-    ['2026-01-01', 'last_quarter', '2025-10-01', '2025-12-31'],
-    ['2026-12-31', 'next_quarter', '2027-01-01', '2027-03-31'],
-    ['2026-12-31', 'this_year', '2026-01-01', '2026-12-31'],
-    ['2026-01-01', 'last_year', '2025-01-01', '2025-12-31'],
-    ['2026-01-01', 'next_year', '2027-01-01', '2027-12-31'],
-    // Сегодняшний день — один из названного числа дней.
-    ['2026-03-07', 'last_n_days:7', '2026-03-01', '2026-03-07'],
-    ['2026-03-07', 'last_n_days:1', '2026-03-07', '2026-03-07'],
-    ['2026-12-31', 'next_n_days:2', '2026-12-31', '2027-01-01'],
-    ['2026-12-31', 'next_n_days:9999', '2026-12-31', '2054-05-16'],
-  ])('on %s, %s is %s … %s', (today, period, first, last) => {
+  // Те же примеры проверяет сервер (`period_bounds` в `server/tests/api.rs`).
+  const SHARED = JSON.parse(readFileSync('../tests/filter_conditions.json', 'utf8')) as {
+    periods: { today: string; period: string; first: string; last: string }[];
+    not_periods: string[];
+  };
+
+  it.each(SHARED.periods)('on $today, $period is $first … $last', ({ today, period, first, last }) => {
     const bounds = periodBounds(period, today);
     expect(bounds && [bounds[0], before(bounds[1])]).toEqual([first, last]);
   });
 
   it('knows no other periods', () => {
-    for (const period of ['', 'this_decade', 'previous_month', 'last_n_days', 'last_n_days:0', 'last_n_days:10000',
-      'next_n_days:x', 'some_n_days:3', 'this_month:3']) {
-      expect(periodBounds(period, '2026-03-07'), period).toBeNull();
-    }
+    expect(SHARED.not_periods.length).toBeGreaterThan(10);
+    for (const period of SHARED.not_periods) expect(periodBounds(period, '2026-03-07'), period).toBeNull();
     expect(periodBounds('today', 'soon')).toBeNull();
   });
 

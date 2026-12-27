@@ -928,7 +928,7 @@ master-detail, сводные поля, стандартные объекты п
 - [x] Выгрузка CSV считает записи один раз и идёт от последней прочитанной (`after`, `total=false` у списка).
 - [x] Карточки, списки и PDF показывают у иены два знака: там знаки задаёт поле, а не валюта — MC-88.
 - [x] Количества в строках квоты, заказа и счёта — без разделителей тысяч — MC-88.
-- [ ] `next` списка не помнит, для какой он сортировки: с другой `sort` придёт список с произвольного места, а не отказ.
+- [x] 2026-12-28, MC-87. `next` списка помнит свою сортировку: с другой `sort` — отказ, а не список с произвольного места.
 
 ## MC-85 — Счета и напоминания нескольким клиентам
 
@@ -963,6 +963,21 @@ master-detail, сводные поля, стандартные объекты п
 - [x] Формула **In Effect Today** у подписки: продлённая подписка в отчёте считается один раз, отменённая — до дня отмены (миграция 0101).
 - [ ] Количество и цена «на сегодня», когда изменение вступит позже: у подписки они сразу новые, прежние — только в истории изменений.
 
+## MC-87 — Долги сервера
+
+Остаток ревью: R20261224-18, -25, -60, -61, -63 и `next` списка из MC-83.
+
+- [x] Скрипт триггера компилируется один раз на сохранение, а не на каждую запись. 200 записей и три
+  триггера по 75 строк: процессора на 0,1 с меньше; время ответа (0,8 с) отличается меньше, чем от прогона к прогону.
+- [x] Подтверждение удаления объекта называет и отчёты, правила проверки, согласования, шаблоны и идущие планы действий, виды активностей, свои
+  переводы, а отдельно — сколько приложений, дашбордов, домашних страниц и чужих форм потеряют его часть (миграция 0102). Новая таблица,
+  которую уносит объект, роняет `schema_changes_test`, пока её не разберут.
+- [x] Шаги цены хранят вид (`kind`), и кому их показать, решает он, а не английская подпись; незнакомый вид закрывает объяснение (миграция 0102).
+- [x] Операторы и периоды фильтра — на общих примерах `tests/filter_conditions.json`: их проверяют и сервер, и страница. Пустой флажок
+  больше не «равно ложь» и на странице.
+- [x] Одновременные вставки под одним родителем со сводным полем — в `cargo test`, без ожиданий на глаз.
+- [x] `next` списка действует только в своей сортировке; выданные до выпуска недействительны.
+
 ## MC-75 — Панель над списком записей
 
 Просьба пользователя (2026-12-27): кнопок над списком много, и **New** стоит далеко от поиска.
@@ -989,7 +1004,7 @@ master-detail, сводные поля, стандартные объекты п
   клиент (`-12`).
 - [ ] Завести секрет `CRM_PACKAGES_TOKEN` — пользователь, по шагам из `docs/ci.md`: до этого сервер и клиент на GitHub пропускаются с предупреждением.
 - [ ] `clippy` в проверки не входит: у сервера больше 180 замечаний, почти все — `result_large_err` о размере `ApiError`; у CLI одно.
-- [ ] `tests/rollup_concurrency_test.sh` по-прежнему запускают руками.
+- [x] 2026-12-28, MC-87. Проверка сводного поля при одновременных вставках — в `cargo test`; скрипта `tests/rollup_concurrency_test.sh` больше нет.
 - [x] Терминал закрыли, пока CRM остановлена выкаткой, — она поднимается.
 - [ ] Скрипт выкатки убит SIGKILL посреди сборки — cargo или npm дорабатывают сами; CRM это не вредит.
 - [ ] Ошибка сборки внутри макроса закрытой зависимости показана без места в своём коде (`server_tests.py`, `rendered`).
@@ -1158,7 +1173,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: M
 
 ### [R20261224-12] Add a first CI pipeline
-- Status: partly, MC-79: `.github/workflows/ci.yml` is written; the server and client jobs are skipped until the secret `CRM_PACKAGES_TOKEN` exists; clippy and `tests/rollup_concurrency_test.sh` are not in it
+- Status: partly, MC-79: `.github/workflows/ci.yml` is written; the server and client jobs are skipped until the secret `CRM_PACKAGES_TOKEN` exists; clippy is not in it
 - Severity: P2
 - Area: devops
 - Location: architectural: whole repository (no CI configuration is tracked)
@@ -1197,7 +1212,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add a `require_visible` variant without the lock clause and use it in the GET handlers; keep the lock in write paths and `quotes::copy`.
 - Effort: S
 
-### [R20261224-18] Compile each trigger once per save instead of once per record
+### [R20261224-18] Compile each trigger once per save instead of once per record [RESOLVED as of 2026-12-28]
+- Status: done, MC-87: compiled once per save (`Trigger::compiled`), a fresh runtime per record as before
 - Severity: P3
 - Area: performance
 - Location: server/src/triggers.rs:443-457, 706; server/src/script.rs:70-175
@@ -1264,7 +1280,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: With `p_again`, refuse if any line refers to a deleted subscription or order, and name it.
 - Effort: S
 
-### [R20261224-25] List everything that is deleted together with a custom object
+### [R20261224-25] List everything that is deleted together with a custom object [RESOLVED as of 2026-12-28]
+- Status: done, MC-87: `crm.object_usage` (0102) and `objectRemovalEffects`
 - Severity: P3
 - Area: functional
 - Location: migrations/0017_alter_and_drop.sql:876; web/src/lib/schema.ts:308-328; migrations/0047_approvals.sql:382; migrations/0070_reports.sql:9; migrations/0022_validation_rules.sql:8
@@ -1566,7 +1583,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Use `color: var(--accent-text)`, which gives 7.42:1 in dark mode.
 - Effort: S
 
-### [R20261224-60] Decide price-step visibility by a code, not the English label
+### [R20261224-60] Decide price-step visibility by a code, not the English label [RESOLVED as of 2026-12-28]
+- Status: done, MC-87: `StepKind`; stored steps are filled by migration 0102
 - Severity: P4
 - Area: architecture
 - Location: server/src/quotes.rs:48-58 and `shown_steps`
@@ -1575,7 +1593,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Store a `kind` in each step, hide unknown kinds, and fill `kind` for stored steps from the current labels.
 - Effort: S
 
-### [R20261224-61] Extend the shared condition fixture to operators and periods
+### [R20261224-61] Extend the shared condition fixture to operators and periods [RESOLVED as of 2026-12-28]
+- Status: done, MC-87: `tests/filter_conditions.json`
 - Severity: P4
 - Area: architecture
 - Location: web/src/lib/visibility.ts; web/src/lib/periods.ts; server/src/filter.rs; tests/condition_logic.json
@@ -1593,7 +1612,8 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Suggested fix: Add `rust-toolchain.toml`, `engines`, ESLint with the hooks plugin, and a short README covering prerequisites, siblings, database, first administrator and tests.
 - Effort: S
 
-### [R20261224-63] Move the rollup concurrency check into `cargo test`
+### [R20261224-63] Move the rollup concurrency check into `cargo test` [RESOLVED as of 2026-12-28]
+- Status: done, MC-87: `a_rollup_counts_both_of_two_simultaneous_children`
 - Severity: P4
 - Area: devops
 - Location: tests/rollup_concurrency_test.sh:33-36; migrations/0009_rollup_summary.sql:52-75

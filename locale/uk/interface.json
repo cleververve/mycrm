@@ -2909,5 +2909,17 @@
  "Paid": "Сплачено",
  "Send every invoice that is neither paid nor cancelled": "Надіслати всі рахунки, крім сплачених і скасованих",
  "The address of this customer has changed since this page was loaded: look at the row again.": "Відколи відкрито сторінку, адреса цього клієнта змінилася: перегляньте рядок ще раз.",
- "This invoice has been paid or cancelled since this page was loaded: look at the row again.": "Відколи відкрито сторінку, цей рахунок сплатили або скасували: перегляньте рядок ще раз."
+ "This invoice has been paid or cancelled since this page was loaded: look at the row again.": "Відколи відкрито сторінку, цей рахунок сплатили або скасували: перегляньте рядок ще раз.",
+ "Its tab, reports or related list also disappear from other places: {parts}.": "Його вкладка, звіти або пов’язаний список зникнуть і з інших місць: {parts}.",
+ "{count, plural, one {# action plan template} other {# action plan templates}}": "{count, plural, one {# шаблон плану дій} few {# шаблони планів дій} many {# шаблонів планів дій} other {# шаблону плану дій}}",
+ "{count, plural, one {# activity type} other {# activity types}}": "{count, plural, one {# вид активностей} few {# види активностей} many {# видів активностей} other {# виду активностей}}",
+ "{count, plural, one {# approval process} other {# approval processes}}": "{count, plural, one {# процес погодження} few {# процеси погодження} many {# процесів погодження} other {# процесу погодження}}",
+ "{count, plural, one {# app} other {# apps}}": "{count, plural, one {# застосунок} few {# застосунки} many {# застосунків} other {# застосунку}}",
+ "{count, plural, one {# dashboard} other {# dashboards}}": "{count, plural, one {# дашборд} few {# дашборди} many {# дашбордів} other {# дашборду}}",
+ "{count, plural, one {# home page} other {# home pages}}": "{count, plural, one {# головна сторінка} few {# головні сторінки} many {# головних сторінок} other {# головної сторінки}}",
+ "{count, plural, one {# record form} other {# record forms}}": "{count, plural, one {# форма запису} few {# форми запису} many {# форм запису} other {# форми запису}}",
+ "{count, plural, one {# report} other {# reports}}": "{count, plural, one {# звіт} few {# звіти} many {# звітів} other {# звіту}}",
+ "{count, plural, one {# running action plan} other {# running action plans}}": "{count, plural, one {# незавершений план дій} few {# незавершені плани дій} many {# незавершених планів дій} other {# незавершеного плану дій}}",
+ "{count, plural, one {# translation} other {# translations}}": "{count, plural, one {# переклад} few {# переклади} many {# перекладів} other {# перекладу}}",
+ "{count, plural, one {# validation rule} other {# validation rules}}": "{count, plural, one {# правило перевірки} few {# правила перевірки} many {# правил перевірки} other {# правила перевірки}}"
 }

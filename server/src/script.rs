@@ -77,6 +77,8 @@ fn line_at(source: &str, offset: u32) -> usize {
 /// Разбирает скрипт и вырезает типы. Тело триггера — просто команды: `return` на
 /// верхнем уровне завершает его раньше.
 pub fn compile(source: &str) -> Result<Compiled, ScriptError> {
+    // По этому событию тесты считают компиляции.
+    tracing::debug!("compiling a script");
     let error = |message: &str, offset: Option<u32>| ScriptError {
         message: message.to_string(),
         line: offset.map(|o| line_at(source, o)),

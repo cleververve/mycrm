@@ -147,7 +147,8 @@ const SHIFTS: Record<string, number> = { last: -1, this: 0, next: 1 };
 /**
  * Границы периода: первый день и день после последнего, `YYYY-MM-DD`; `null` —
  * такого периода нет. `today` — сегодняшний день в том же виде. Считается так
- * же, как на сервере: неделя с понедельника, «N дней» — вместе с сегодняшним.
+ * же, как на сервере (общие примеры — `tests/filter_conditions.json`): неделя с
+ * понедельника, «N дней» — вместе с сегодняшним.
  */
 export function periodBounds(period: string, today: string): [string, string] | null {
   const [y, m, d] = today.split('-').map(Number);
@@ -162,15 +163,16 @@ export function periodBounds(period: string, today: string): [string, string] | 
     case 'tomorrow':
       return days(1, 2);
   }
-  if (period.includes(':')) {
-    const [name, text = ''] = period.split(':');
-    const count = /^\d+$/.test(text) ? Number(text) : 0;
+  const colon = period.indexOf(':');
+  if (colon >= 0) {
+    const [name, text] = [period.slice(0, colon), period.slice(colon + 1)];
+    const count = /^\+?\d+$/.test(text) ? Number(text) : 0;
     if (count < 1 || count > MAX_DAYS) return null;
     if (name === 'last_n_days') return days(1 - count, 1);
     if (name === 'next_n_days') return days(0, count);
     return null;
   }
-  const [which = '', unit = ''] = period.split('_');
+  const [, which = '', unit = ''] = /^([^_]*)_(.*)$/.exec(period) ?? [];
   const shift = SHIFTS[which];
   if (shift === undefined) return null;
   if (unit === 'week') {

@@ -752,11 +752,11 @@ impl<'a> Selection<'a> {
 
     /// Забирает у записей `_key` и называет место, после которого идёт следующая страница; `None` — эта последняя или ключ длиннее
     /// [`MAX_KEY`].
-    fn next_place(&self, records: &mut [Value], limit: i64) -> Option<String> {
+    fn next_place(&self, sort: &str, records: &mut [Value], limit: i64) -> Option<String> {
         let mut last = None;
         for record in records.iter_mut() {
             let key = record.as_object_mut()?.remove("_key")?.as_str().map(str::to_string);
-            last = Some(Place { id: record["id"].as_str()?.to_string(), key, many: !self.sorted });
+            last = Some(Place { id: record["id"].as_str()?.to_string(), key, sort: sort.to_string(), many: !self.sorted });
         }
         last.filter(|place| records.len() as i64 == limit && place.key.as_ref().is_none_or(|key| key.len() <= MAX_KEY))
             .map(|place| json!(place).to_string())
@@ -840,6 +840,8 @@ struct Place {
     id: String,
     /// Значение, по которому список упорядочен; `null` — пустое.
     key: Option<String>,
+    /// Порядок списка: в другом у этой записи другое место.
+    sort: String,
     /// Отобранного много, и порядок по названию читают с индекса ([`Selection::sorted`]).
     many: bool,
 }
@@ -934,6 +936,10 @@ pub async fn list(
         Some(place) => Some(serde_json::from_str(place).map_err(|e| ApiError::bad_request("invalid_parameter", format!("invalid after: {e}")))?),
         None => None,
     };
+    if let Some(Place { sort: was, .. }) = place.as_ref().filter(|place| place.sort != sort) {
+        let error = format!("after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after");
+        return Err(ApiError::bad_request("invalid_parameter", error).with_field("after"));
+    }
 
     let mut tx = begin_as(&state.db, &user.id).await?;
     let obj = load_object(&mut tx, &object).await?;
@@ -958,7 +964,7 @@ pub async fn list(
         selection = selection.in_sequence(sort, place)?;
     }
     let mut records = selection.fetch(&mut tx, limit, offset).await?;
-    let next = selection.next_place(&mut records, limit);
+    let next = selection.next_place(sort, &mut records, limit);
     let mut records = json!(records);
     if language::renames(&obj.name) {
         show_names(&mut tx, &obj, &mut records).await?;

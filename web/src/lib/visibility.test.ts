@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'vitest';
 
 import type { FieldMeta, FieldType, FilterCondition, FilterOp } from '../api';
@@ -55,6 +57,51 @@ function test(name: string, value: unknown, op: FilterOp, sought?: FilterConditi
   expect(filterOperators(meta).map((o) => o.op), `${name} ${op}`).toContain(op);
   return matchesCondition({ field: name, op, value: sought }, meta, value, CONTEXT);
 }
+
+interface Condition {
+  type: string;
+  op: FilterOp;
+  value?: FilterCondition['value'];
+}
+// Те же примеры проверяет сервер (`conditions_match_the_examples_shared_with_the_client` в `server/tests/api.rs`).
+const SHARED = JSON.parse(readFileSync('../tests/filter_conditions.json', 'utf8')) as {
+  conditions: (Condition & { yes: unknown[]; no: unknown[] })[];
+  refused: Condition[];
+};
+
+describe('the examples shared with the server', () => {
+  /** `@0`, `@-1T10:00:00Z` — день от сегодняшнего, `@me`, `@a` — Id. */
+  const real = (type: string, value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map((v) => real(type, v));
+    if (typeof value !== 'string' || !value.startsWith('@')) return value;
+    if (value === '@me') return ME;
+    const [, days, time = ''] = /^@([+-]?\d+)(T.*)?$/.exec(value) ?? [];
+    if (days === undefined) return `001${value.slice(1)}`;
+    return new Date(Date.parse(`${CONTEXT.today}T00:00:00Z`) + Number(days) * 86_400_000).toISOString().slice(0, 10) + time;
+  };
+  const matches = ({ type, op, value }: Condition, record: unknown) => {
+    const meta = type === 'user' ? field('x', 'lookup', { references: 'app_user' }) : field('x', type as FieldType);
+    return matchesCondition({ field: 'x', op, value: real(type, value) as FilterCondition['value'] }, meta, real(type, record), CONTEXT);
+  };
+
+  it('answers the same about every condition', () => {
+    expect(SHARED.conditions.length).toBeGreaterThan(50);
+    for (const condition of SHARED.conditions) {
+      const said = [...condition.yes, ...condition.no].map((v) => [v, matches(condition, v)]);
+      const expected = [...condition.yes.map((v) => [v, true]), ...condition.no.map((v) => [v, false])];
+      expect(said, JSON.stringify(condition)).toEqual(expected);
+    }
+  });
+
+  it('never meets a condition the server refuses', () => {
+    const values = new Map<string, unknown[]>();
+    for (const c of SHARED.conditions) values.set(c.type, [...(values.get(c.type) ?? []), ...c.yes, ...c.no]);
+    for (const condition of SHARED.refused) {
+      const met = values.get(condition.type)!.filter((v) => matches(condition, v));
+      expect(met, JSON.stringify(condition)).toEqual([]);
+    }
+  });
+});
 
 describe('visibility conditions', () => {
   it('compares text without regard to case', () => {
@@ -165,11 +212,7 @@ describe('visibility conditions', () => {
     expect(test('active', true, 'eq', true)).toBe(true);
     expect(test('active', false, 'eq', true)).toBe(false);
     expect(test('active', false, 'eq', false)).toBe(true);
-    // Пустой флажок — снятый.
-    expect(test('active', null, 'eq', false)).toBe(true);
-    // Панель условий отдаёт выбор строкой.
-    expect(test('active', true, 'eq', 'true')).toBe(true);
-    expect(test('active', true, 'eq', 'false')).toBe(false);
+    expect(test('active', true, 'eq', false)).toBe(false);
   });
 
   it('compares picklists exactly', () => {

@@ -12,7 +12,7 @@
   `every_standard_decimal_is_known_to_be_money_or_not`.
 - Последние версии переопределяемых функций (тело `CREATE OR REPLACE` — копия ПОСЛЕДНЕЙ + своё; проверять
   `grep -ln "FUNCTION crm.<имя>\b" migrations/*.sql`): `drop_field`, `alter_field`,
-  `refresh_object_view` — 0039, `field_usage` — 0085, `set_sharing` — 0060, `field_blockers`, `tg_before_delete`, `object_usage` — 0088, `drop_object` — 0047 (сначала блокирует строку объекта: порядок тот же, что у
+  `refresh_object_view` — 0039, `field_usage` — 0085, `set_sharing` — 0060, `field_blockers`, `tg_before_delete` — 0088, `object_usage` — 0102, `drop_object` — 0047 (сначала блокирует строку объекта: порядок тот же, что у
   сохранения прав, — объект, затем поля; создание поля берёт роли (`lock_roles`) ПОСЛЕ таблицы объекта, MC-25: до неё —
   взаимоблокировка с выдачей доступа к записи),
   `tg_field_not_required` — 0032,
@@ -60,7 +60,8 @@
   `CREATE OR REPLACE FUNCTION crm.field_blockers` в новой миграции, тело — копия ПОСЛЕДНЕЙ версии
   (`grep -n "FUNCTION crm.field_blockers" migrations/*.sql`, сейчас 0088) плюс своё условие через
   `crm.field_paths` / `crm.path_matches` (они покрывают своё поле, путь через ссылку и поле чужого объекта).
-- Таблица с `object_rel … REFERENCES crm.object_type (rel) ON DELETE CASCADE` уходит вместе с объектом.
+- Таблица с `object_rel … REFERENCES crm.object_type (rel) ON DELETE CASCADE` уходит вместе с объектом. То, что в ней создаёт человек, —
+  счётом в `crm.object_usage` и строкой в `objectRemovalEffects` (`web/src/lib/schema.ts`): без этого падает `schema_changes_test`.
 - Новое поле объекта в миграции: `crm.add_field` прав ролям не даёт, и поле видит только администратор. Там же — `INSERT INTO
   crm.field_permission`; поле, вычисленное из других, открывать лишь тем, кому открыты все исходные (0075: `expected_revenue`).
 - Значение, которое следует из другого поля записи, считает BEFORE-триггер базы, а не пачка: сумму сделки меняют и мимо пачки — сводное

@@ -2909,5 +2909,17 @@
  "Paid": "Betalt",
  "Send every invoice that is neither paid nor cancelled": "Send alle fakturaer unntatt betalte og annullerte",
  "The address of this customer has changed since this page was loaded: look at the row again.": "Adressen til kunden er endret etter at siden ble lastet: se på raden igjen.",
- "This invoice has been paid or cancelled since this page was loaded: look at the row again.": "Denne fakturaen er betalt eller annullert etter at siden ble lastet: se på raden igjen."
+ "This invoice has been paid or cancelled since this page was loaded: look at the row again.": "Denne fakturaen er betalt eller annullert etter at siden ble lastet: se på raden igjen.",
+ "Its tab, reports or related list also disappear from other places: {parts}.": "Fanen, rapportene eller den relaterte listen forsvinner også fra andre steder: {parts}.",
+ "{count, plural, one {# action plan template} other {# action plan templates}}": "{count, plural, one {# mal for handlingsplan} other {# maler for handlingsplaner}}",
+ "{count, plural, one {# activity type} other {# activity types}}": "{count, plural, one {# aktivitetstype} other {# aktivitetstyper}}",
+ "{count, plural, one {# approval process} other {# approval processes}}": "{count, plural, one {# godkjenningsprosess} other {# godkjenningsprosesser}}",
+ "{count, plural, one {# app} other {# apps}}": "{count, plural, one {# app} other {# apper}}",
+ "{count, plural, one {# dashboard} other {# dashboards}}": "{count, plural, one {# dashbord} other {# dashbord}}",
+ "{count, plural, one {# home page} other {# home pages}}": "{count, plural, one {# startside} other {# startsider}}",
+ "{count, plural, one {# record form} other {# record forms}}": "{count, plural, one {# postskjema} other {# postskjemaer}}",
+ "{count, plural, one {# report} other {# reports}}": "{count, plural, one {# rapport} other {# rapporter}}",
+ "{count, plural, one {# running action plan} other {# running action plans}}": "{count, plural, one {# pågående handlingsplan} other {# pågående handlingsplaner}}",
+ "{count, plural, one {# translation} other {# translations}}": "{count, plural, one {# oversettelse} other {# oversettelser}}",
+ "{count, plural, one {# validation rule} other {# validation rules}}": "{count, plural, one {# valideringsregel} other {# valideringsregler}}"
 }

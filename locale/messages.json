@@ -244,6 +244,7 @@
 "administrator rights are required",
 "after is not a place in the timeline",
 "after the arguments of {1}",
+"after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after",
 "all at once",
 "an API token works only with records and descriptions of objects: sign in to the CRM to do this",
 "an action plan template named \"{1}\" already exists",

@@ -273,6 +273,17 @@ const COUNTED = {
   field: (count: number) => t('{count, plural, one {# field} other {# fields}}', { count }),
   'list view': (count: number) => t('{count, plural, one {# list view} other {# list views}}', { count }),
   trigger: (count: number) => t('{count, plural, one {# trigger} other {# triggers}}', { count }),
+  report: (count: number) => t('{count, plural, one {# report} other {# reports}}', { count }),
+  'validation rule': (count: number) => t('{count, plural, one {# validation rule} other {# validation rules}}', { count }),
+  'approval process': (count: number) => t('{count, plural, one {# approval process} other {# approval processes}}', { count }),
+  'plan template': (count: number) => t('{count, plural, one {# action plan template} other {# action plan templates}}', { count }),
+  'action plan': (count: number) => t('{count, plural, one {# running action plan} other {# running action plans}}', { count }),
+  'activity type': (count: number) => t('{count, plural, one {# activity type} other {# activity types}}', { count }),
+  translation: (count: number) => t('{count, plural, one {# translation} other {# translations}}', { count }),
+  app: (count: number) => t('{count, plural, one {# app} other {# apps}}', { count }),
+  dashboard: (count: number) => t('{count, plural, one {# dashboard} other {# dashboards}}', { count }),
+  'home page': (count: number) => t('{count, plural, one {# home page} other {# home pages}}', { count }),
+  'record form': (count: number) => t('{count, plural, one {# record form} other {# record forms}}', { count }),
 };
 
 /** «1 record», «3 records». */
@@ -350,14 +361,29 @@ export function objectRemovalEffects(usage: ObjectUsage): string[] {
         : t('{count, plural, one {# record is deleted for good and cannot be restored.} other {# records are deleted for good and cannot be restored.}}', { count: total }),
     );
   }
+  const some = (count: number, noun: keyof typeof COUNTED) => (count > 0 ? [counted(count, noun)] : []);
   const parts = [
-    ...(usage.fields > 0 ? [counted(usage.fields, 'field')] : []),
+    ...some(usage.fields, 'field'),
     ...(usage.layout ? [t('the record form')] : []),
-    ...(usage.views > 0 ? [counted(usage.views, 'list view')] : []),
-    ...(usage.triggers > 0 ? [counted(usage.triggers, 'trigger')] : []),
+    ...some(usage.views, 'list view'),
+    ...some(usage.reports, 'report'),
+    ...some(usage.validation_rules, 'validation rule'),
+    ...some(usage.approval_processes, 'approval process'),
+    ...some(usage.action_plan_templates, 'plan template'),
+    ...some(usage.action_plans, 'action plan'),
+    ...some(usage.activity_kinds, 'activity type'),
+    ...some(usage.triggers, 'trigger'),
     ...(usage.flows > 0 ? [t('{count, plural, one {# flow with the waiting deliveries} other {# flows with the waiting deliveries}}', { count: usage.flows })] : []),
+    ...some(usage.translations, 'translation'),
     ...(usage.roles > 0 ? [t('{count, plural, one {permissions in # role} other {permissions in # roles}}', { count: usage.roles })] : []),
   ];
   if (parts.length > 0) effects.push(t('Deleted with it: {parts}.', { parts: listed(parts) }));
+  const losing = [
+    ...some(usage.apps, 'app'),
+    ...some(usage.dashboards, 'dashboard'),
+    ...some(usage.home_pages, 'home page'),
+    ...some(usage.related_forms, 'record form'),
+  ];
+  if (losing.length > 0) effects.push(t('Its tab, reports or related list also disappear from other places: {parts}.', { parts: listed(losing) }));
   return effects;
 }

@@ -4,7 +4,9 @@
 // не сервер, а клиент — по одной записи, в том числе по ещё не сохранённой.
 // Смысл операций тот же, что в `server/src/filter.rs`: текст сравнивается без
 // учёта регистра, отрицания подходят и пустому полю, дата со временем — по дню
-// в часовом поясе пользователя.
+// в часовом поясе пользователя. Одинаково ли считают сервер и клиент, проверяют общие
+// примеры `tests/filter_conditions.json`. Условие, которое сервер не принял бы
+// (без значения, с чужой операцией), не выполняется никогда.
 
 import type { FieldMeta, FilterCondition, ListFilter } from '../api';
 import { evaluateLogic, parseLogic } from './conditionLogic';
@@ -27,6 +29,28 @@ function toNumber(value: unknown): number | null {
   if (typeof value !== 'string' || value.trim() === '') return null;
   const number = Number(value.trim().replace(',', '.'));
   return Number.isFinite(number) ? number : null;
+}
+
+/** Одиночное значение условия текстом; `null` — такого сервер не примет. */
+function soughtText(value: unknown): string | null {
+  if (typeof value === 'number') return String(value);
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+/** Список значений условия; `null` — он пуст или негоден. */
+function soughtList(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const list = value.map(soughtText);
+  return list.every((v) => v !== null) ? list : null;
+}
+
+/** Число так, как его понимает сервер: без запятой и порядка. */
+const NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)$/;
+
+/** Существующий день `YYYY-MM-DD`. */
+function isDay(text: string): boolean {
+  const date = new Date(`${text}T00:00:00Z`);
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) && !Number.isNaN(date.getTime()) && date.toISOString().startsWith(text);
 }
 
 /** День значения: у даты — она сама, у даты со временем — день по часам пользователя. */
@@ -57,10 +81,10 @@ function compare<T extends number | string>(op: string, left: T | null, right: T
 }
 
 function matchesDate(condition: FilterCondition, day: string | null, today: string): boolean {
-  const value = typeof condition.value === 'string' ? condition.value : '';
-  if (value === '') return false;
+  const value = soughtText(condition.value);
+  if (value === null) return false;
   // Дата начинается с цифры, период — с буквы.
-  if (!/^[a-z]/i.test(value)) return compare(condition.op, day, value);
+  if (!/^[a-z]/i.test(value)) return isDay(value) && compare(condition.op, day, value);
   const bounds = periodBounds(value, today);
   if (!bounds) return false;
   const [start, end] = bounds;
@@ -85,7 +109,8 @@ function matchesDate(condition: FilterCondition, day: string | null, today: stri
 
 function matchesText(condition: FilterCondition, value: unknown): boolean {
   const text = isBlank(value) ? null : String(value).toLowerCase();
-  const sought = isBlank(condition.value) ? '' : String(condition.value).toLowerCase();
+  const sought = soughtText(condition.value)?.toLowerCase();
+  if (sought === undefined) return false;
   switch (condition.op) {
     case 'contains':
       return text !== null && text.includes(sought);
@@ -112,26 +137,28 @@ export function matchesCondition(
   context: VisibilityContext,
 ): boolean {
   const { op } = condition;
-  if (op === 'empty' || op === 'not_empty') {
+  // Флажок пустым не бывает: такой операции у него нет.
+  if ((op === 'empty' || op === 'not_empty') && field.type !== 'checkbox') {
     const empty = field.type === 'multipicklist' ? !Array.isArray(value) || value.length === 0 : isBlank(value);
     return op === 'empty' ? empty : !empty;
   }
   if (op === 'me') return context.userId !== null && value === context.userId;
   if (TEXT_TYPES.has(field.type)) return matchesText(condition, value);
 
-  const list = Array.isArray(condition.value) ? condition.value.map(String) : [];
   switch (field.type) {
     case 'integer':
     case 'decimal': {
-      const sought = toNumber(condition.value);
-      return sought !== null && compare(op, toNumber(value), sought);
+      const sought = soughtText(condition.value);
+      return sought !== null && NUMBER.test(sought) && compare(op, toNumber(value), Number(sought));
     }
     case 'date':
     case 'datetime':
       return matchesDate(condition, toDay(field, value), context.today ?? localDay(new Date()));
     case 'checkbox':
-      return op === 'eq' && (value === true) === (condition.value === true || condition.value === 'true');
+      return op === 'eq' && typeof condition.value === 'boolean' && value === condition.value;
     case 'multipicklist': {
+      const list = soughtList(condition.value);
+      if (!list) return false;
       const chosen = Array.isArray(value) ? value.map(String) : [];
       const any = chosen.some((v) => list.includes(v));
       return op === 'in' ? any : op === 'not_in' ? !any : false;
@@ -141,11 +168,14 @@ export function matchesCondition(
     case 'masterdetail':
     case 'id': {
       if (op === 'in' || op === 'not_in') {
+        const list = soughtList(condition.value);
+        if (!list) return false;
         const any = !isBlank(value) && list.includes(String(value));
         return op === 'in' ? any : !any;
       }
-      if (isBlank(condition.value) || Array.isArray(condition.value)) return false;
-      const same = !isBlank(value) && String(value) === String(condition.value);
+      const sought = soughtText(condition.value);
+      if (sought === null) return false;
+      const same = !isBlank(value) && String(value) === sought;
       return op === 'eq' ? same : op === 'ne' ? !same : false;
     }
     default:

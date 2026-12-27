@@ -2909,5 +2909,17 @@
  "Paid": "Opłacona",
  "Send every invoice that is neither paid nor cancelled": "Wyślij wszystkie faktury oprócz opłaconych i anulowanych",
  "The address of this customer has changed since this page was loaded: look at the row again.": "Od wczytania strony adres tego klienta się zmienił: spójrz na wiersz ponownie.",
- "This invoice has been paid or cancelled since this page was loaded: look at the row again.": "Od wczytania strony tę fakturę opłacono lub anulowano: spójrz na wiersz ponownie."
+ "This invoice has been paid or cancelled since this page was loaded: look at the row again.": "Od wczytania strony tę fakturę opłacono lub anulowano: spójrz na wiersz ponownie.",
+ "Its tab, reports or related list also disappear from other places: {parts}.": "Jego karta, raporty lub lista powiązana znikną też z innych miejsc: {parts}.",
+ "{count, plural, one {# action plan template} other {# action plan templates}}": "{count, plural, one {# szablon planu działań} few {# szablony planów działań} many {# szablonów planów działań} other {# szablonu planu działań}}",
+ "{count, plural, one {# activity type} other {# activity types}}": "{count, plural, one {# typ aktywności} few {# typy aktywności} many {# typów aktywności} other {# typu aktywności}}",
+ "{count, plural, one {# approval process} other {# approval processes}}": "{count, plural, one {# proces zatwierdzania} few {# procesy zatwierdzania} many {# procesów zatwierdzania} other {# procesu zatwierdzania}}",
+ "{count, plural, one {# app} other {# apps}}": "{count, plural, one {# aplikacja} few {# aplikacje} many {# aplikacji} other {# aplikacji}}",
+ "{count, plural, one {# dashboard} other {# dashboards}}": "{count, plural, one {# pulpit} few {# pulpity} many {# pulpitów} other {# pulpitu}}",
+ "{count, plural, one {# home page} other {# home pages}}": "{count, plural, one {# strona główna} few {# strony główne} many {# stron głównych} other {# strony głównej}}",
+ "{count, plural, one {# record form} other {# record forms}}": "{count, plural, one {# formularz rekordu} few {# formularze rekordu} many {# formularzy rekordu} other {# formularza rekordu}}",
+ "{count, plural, one {# report} other {# reports}}": "{count, plural, one {# raport} few {# raporty} many {# raportów} other {# raportu}}",
+ "{count, plural, one {# running action plan} other {# running action plans}}": "{count, plural, one {# trwający plan działań} few {# trwające plany działań} many {# trwających planów działań} other {# trwającego planu działań}}",
+ "{count, plural, one {# translation} other {# translations}}": "{count, plural, one {# tłumaczenie} few {# tłumaczenia} many {# tłumaczeń} other {# tłumaczenia}}",
+ "{count, plural, one {# validation rule} other {# validation rules}}": "{count, plural, one {# reguła walidacji} few {# reguły walidacji} many {# reguł walidacji} other {# reguły walidacji}}"
 }

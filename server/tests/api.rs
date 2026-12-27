@@ -1747,30 +1747,9 @@ async fn list_filters(db: PgPool) {
 /// Границы периодов на датах, где легко ошибиться: концы месяца, квартала и года, воскресенье.
 #[sqlx::test(migrations = false)]
 async fn period_bounds(db: PgPool) {
-    for (today, period, first, last) in [
-        ("2026-03-31", "today", "2026-03-31", "2026-03-31"),
-        ("2026-03-01", "yesterday", "2026-02-28", "2026-02-28"),
-        ("2026-12-31", "tomorrow", "2027-01-01", "2027-01-01"),
-        // 2026-03-01 — воскресенье, последний день недели.
-        ("2026-03-01", "this_week", "2026-02-23", "2026-03-01"),
-        ("2026-03-02", "this_week", "2026-03-02", "2026-03-08"),
-        ("2026-03-01", "last_week", "2026-02-16", "2026-02-22"),
-        ("2026-03-01", "next_week", "2026-03-02", "2026-03-08"),
-        ("2026-03-31", "this_month", "2026-03-01", "2026-03-31"),
-        ("2026-03-31", "last_month", "2026-02-01", "2026-02-28"),
-        ("2028-01-31", "next_month", "2028-02-01", "2028-02-29"),
-        ("2026-05-31", "this_quarter", "2026-04-01", "2026-06-30"),
-        ("2026-01-01", "last_quarter", "2025-10-01", "2025-12-31"),
-        ("2026-12-31", "next_quarter", "2027-01-01", "2027-03-31"),
-        ("2026-12-31", "this_year", "2026-01-01", "2026-12-31"),
-        ("2026-01-01", "last_year", "2025-01-01", "2025-12-31"),
-        ("2026-01-01", "next_year", "2027-01-01", "2027-12-31"),
-        // Сегодняшний день — один из названного числа дней.
-        ("2026-03-07", "last_n_days:7", "2026-03-01", "2026-03-07"),
-        ("2026-03-07", "last_n_days:1", "2026-03-07", "2026-03-07"),
-        ("2026-12-31", "next_n_days:2", "2026-12-31", "2027-01-01"),
-        ("2026-12-31", "next_n_days:9999", "2026-12-31", "2054-05-16"),
-    ] {
+    let shared = shared_conditions();
+    for case in shared["periods"].as_array().unwrap() {
+        let [today, period, first, last] = ["today", "period", "first", "last"].map(|key| case[key].as_str().unwrap());
         let (start, end) = mycrm_server::filter::period_bounds(period, &format!("DATE '{today}'")).unwrap();
         let found: (String, String) =
             sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT ({start})::text, ({end} - 1)::text")))
@@ -1778,6 +1757,103 @@ async fn period_bounds(db: PgPool) {
                 .await
                 .unwrap();
         assert_eq!((found.0.as_str(), found.1.as_str()), (first, last), "{period} on {today}");
+    }
+    for period in shared["not_periods"].as_array().unwrap() {
+        assert_eq!(mycrm_server::filter::period_bounds(period.as_str().unwrap(), "DATE '2026-03-07'"), None, "{period}");
+    }
+}
+
+/// Условия фильтра и периоды, на которых сервер и клиент обязаны отвечать одинаково: их же проверяют
+/// `web/src/lib/visibility.test.ts` и `periods.test.ts`.
+fn shared_conditions() -> Value {
+    serde_json::from_str(include_str!("../../tests/filter_conditions.json")).unwrap()
+}
+
+/// Каждое условие из общих примеров — фильтром списка над записями со всеми значениями этого типа.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn conditions_match_the_examples_shared_with_the_client(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    u.ok("root", "POST", "objects", Some(json!({ "name": "probe", "label": "Probe" }))).await;
+    let fields = [
+        ("text", json!({ "type": "text" })), ("textarea", json!({ "type": "textarea" })), ("integer", json!({ "type": "integer" })),
+        ("decimal", json!({ "type": "decimal", "precision": 8, "scale": 2 })), ("date", json!({ "type": "date" })), ("datetime", json!({ "type": "datetime" })),
+        ("picklist", json!({ "type": "picklist" })), ("multipicklist", json!({ "type": "multipicklist" })), ("flag", json!({ "type": "checkbox" })),
+        ("lookup", json!({ "type": "lookup", "references": "account" })), ("user", json!({ "type": "lookup", "references": "app_user" })),
+        ("parent_id", json!({ "type": "lookup", "references": "probe" })),
+    ];
+    for (name, mut field) in fields {
+        field["name"] = json!(format!("p_{name}"));
+        field["label"] = json!(name);
+        u.ok("root", "POST", "objects/probe/fields", Some(field)).await;
+    }
+    for kind in ["picklist", "multipicklist"] {
+        let values = json!([{ "value": "r", "label": "r" }, { "value": "g", "label": "g" }, { "value": "R", "label": "Big R" }]);
+        u.ok("root", "PUT", &format!("objects/probe/fields/p_{kind}/picklist-values"), Some(values)).await;
+    }
+    let today: String = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date::text").fetch_one(&db).await.unwrap();
+    let mut known = std::collections::HashMap::from([("@me".to_string(), json!(u.ids["root"])), ("@other".to_string(), json!(u.ids["dana"]))]);
+    for name in ["a", "b", "c"] {
+        known.insert(format!("@{name}"), json!(u.create("root", "account", json!({ "name": name })).await));
+    }
+    // Пустой флажок бывает только у связанной записи, которой нет: свой — всегда «да» или «нет».
+    for flag in [true, false] {
+        known.insert(flag.to_string(), json!(u.create("root", "probe", json!({ "name": "Parent", "p_flag": flag })).await));
+    }
+    for days in -2..=2 {
+        let day: String = sqlx::query_scalar("SELECT ($1::date + $2)::text").bind(&today).bind(days).fetch_one(&db).await.unwrap();
+        known.insert(if days == 0 { "@0".to_string() } else { format!("@{days:+}") }, json!(day));
+    }
+    let real = |value: &Value| -> Value {
+        let one = |value: &Value| match value.as_str().filter(|text| text.starts_with('@')) {
+            Some(text) => {
+                let (name, time) = text.split_at(text.find('T').unwrap_or(text.len()));
+                json!(format!("{}{time}", known[name].as_str().unwrap()))
+            }
+            None => value.clone(),
+        };
+        value.as_array().map_or_else(|| one(value), |list| list.iter().map(one).collect())
+    };
+    let condition = |case: &Value| {
+        let kind = case["type"].as_str().unwrap();
+        let field = if kind == "checkbox" { "p_parent_id.p_flag".to_string() } else { format!("p_{kind}") };
+        let mut condition = json!({ "field": field, "op": case["op"] });
+        if let Some(value) = case.get("value") {
+            condition["value"] = real(value);
+        }
+        format!("records/probe?limit=500&{}", filter_param(json!([condition])))
+    };
+
+    let shared = shared_conditions();
+    let mut records = std::collections::HashMap::new();
+    let cases = shared["conditions"].as_array().unwrap();
+    for case in cases {
+        let kind = case["type"].as_str().unwrap();
+        for value in case["yes"].as_array().unwrap().iter().chain(case["no"].as_array().unwrap()) {
+            let key = format!("{kind} {value}");
+            if !records.contains_key(&key) {
+                let mut body = json!({ "name": key });
+                match kind {
+                    "checkbox" => body["p_parent_id"] = known.get(&value.to_string()).cloned().unwrap_or(Value::Null),
+                    _ => body[format!("p_{kind}")] = real(value),
+                }
+                records.insert(key, u.create("root", "probe", body).await);
+            }
+        }
+    }
+    for case in cases {
+        let kind = case["type"].as_str().unwrap();
+        let found = u.ok("root", "GET", &condition(case), None).await;
+        let found: Vec<&str> = found["records"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        for (list, expected) in [("yes", true), ("no", false)] {
+            for value in case[list].as_array().unwrap() {
+                let id = records[&format!("{kind} {value}")].as_str();
+                assert_eq!(found.contains(&id), expected, "{case}: {value}");
+            }
+        }
+    }
+    for case in shared["refused"].as_array().unwrap() {
+        let (status, answer) = u.call("root", "GET", &condition(case), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {answer}");
     }
 }
 
@@ -4002,7 +4078,9 @@ async fn schema_changes(db: PgPool) {
     assert_eq!(
         usage,
         json!({ "records": 1, "deleted_records": 1, "blockers": [], "fields": 2, "views": 1, "triggers": 1,
-                "flows": 0, "roles": 1, "layout": false, "mentions": [] })
+                "flows": 0, "roles": 1, "layout": false, "mentions": [], "reports": 0, "validation_rules": 0, "approval_processes": 0,
+                "action_plan_templates": 0, "action_plans": 0, "activity_kinds": 0, "translations": 0, "apps": 0, "dashboards": 0,
+                "home_pages": 0, "related_forms": 0 })
     );
     assert_eq!(binned(&u, "dana", "").await.len(), 1);
     let (status, _) = u.call("root", "DELETE", "objects/part", None).await;
@@ -13420,12 +13498,27 @@ async fn a_list_is_read_in_sequence_by_the_last_record(db: PgPool) {
     let rest = u.ok("root", "GET", &sequence("gizmo", "name", 9, first["next"].as_str().unwrap()), None).await;
     assert_eq!((ids(&rest), &rest["next"]), (all[4..].to_vec(), &Value::Null));
 
+    // Место действует в том порядке, для которого дано; выданное прежней версией порядка не знает.
+    let next = first["next"].as_str().unwrap();
+    for sort in ["-name", "qty", ""] {
+        let path = sequence("gizmo", sort, 3, next);
+        if sort.is_empty() {
+            u.ok("root", "GET", &path, None).await;
+            continue;
+        }
+        let message = refusal(&u, "root", "GET", &path, None, "invalid_parameter").await;
+        assert_eq!(message, format!("after was given for a list sorted by \"name\", not by \"{sort}\": start again with an empty after"));
+    }
+    let mut old: Value = serde_json::from_str(next).unwrap();
+    old.as_object_mut().unwrap().remove("sort").unwrap();
+    u.refused("root", "GET", &sequence("gizmo", "name", 3, &old.to_string()), None, "invalid_parameter").await;
+
     // Длинное значение в адрес не поместится: дальше — по `offset`.
     u.ok("root", "PATCH", &format!("records/gizmo/{}", all[4]), Some(json!({ "note": "0".repeat(1001) }))).await;
     let page = u.ok("root", "GET", &sequence("gizmo", "note", 1, ""), None).await;
     assert_eq!((ids(&page), &page["next"]), (vec![all[4].clone()], &Value::Null));
 
-    let bad = [r#"{"id":"a","key":"x","many":false}"#, "x", r#"{"id":"a"}"#];
+    let bad = [r#"{"id":"a","key":"x","sort":"qty","many":false}"#, "x", r#"{"id":"a"}"#];
     for (after, code) in bad.iter().zip(["invalid_value", "invalid_parameter", "invalid_parameter"]) {
         u.refused("root", "GET", &sequence("gizmo", "qty", 1, after), None, code).await;
     }
@@ -14818,30 +14911,33 @@ async fn defaults_follow_a_chain_of_dependent_picklists(db: PgPool) {
     assert_eq!(chosen(created["id"].clone()).await, ["t", "m", "l"]);
 }
 
+thread_local!(static EVENTS: std::cell::RefCell<std::collections::HashMap<&'static str, usize>> = Default::default());
+
+/// Начинает считать записи журнала по источникам — каждому потоку свои: тест целиком идёт в одном (`sqlx::test`). Подписчик
+/// общий на процесс: действующий в одном потоке терял события, когда рядом шли другие тесты.
+fn count_events() {
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    struct Counter;
+    impl<S: tracing::Subscriber> Layer<S> for Counter {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            EVENTS.with_borrow_mut(|events| *events.entry(event.metadata().target()).or_default() += 1);
+        }
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Counter)).unwrap());
+}
+
+/// Сколько записей журнала от этого источника было в этом потоке.
+fn events(target: &str) -> usize {
+    EVENTS.with_borrow(|events| events.get(target).copied().unwrap_or_default())
+}
+
 /// Подсказки считаются на все представления разом (MC-20): число запросов не зависит от того,
 /// сколько в перечне общих представлений.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn view_warnings_take_the_same_number_of_queries(db: PgPool) {
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
-    thread_local!(static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
-    thread_local!(static SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
-
-    /// Считает запросы, о которых пишет в журнал sqlx, — каждому потоку свои: тест целиком идёт
-    /// в одном (`sqlx::test`). Подписчик общий на процесс: действующий в одном потоке терял
-    /// события, когда рядом шли другие тесты.
-    struct Queries;
-    impl<S: tracing::Subscriber> Layer<S> for Queries {
-        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-            if event.metadata().target() == "sqlx::query" {
-                QUERIES.set(QUERIES.get() + 1);
-            }
-            if event.metadata().target() == "mycrm_server::source" {
-                SKIPPED.set(SKIPPED.get() + 1);
-            }
-        }
-    }
-    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Queries)).unwrap();
+    count_events();
 
     let u = Users::new(&db, &["root", "ann"]).await;
     u.give_role("ann", "Sales", json!({ "contact": { "read": true } })).await;
@@ -14856,10 +14952,10 @@ async fn view_warnings_take_the_same_number_of_queries(db: PgPool) {
     let queries = || {
         let u = &u;
         async move {
-            QUERIES.set(0);
+            let before = events("sqlx::query");
             let views = u.ok("root", "GET", "objects/contact/views", None).await["views"].clone();
             let warned = views.as_array().unwrap().iter().filter(|v| v["warnings"][0]["users"] == 1).count();
-            (warned, QUERIES.get())
+            (warned, events("sqlx::query") - before)
         }
     };
     add("One".into()).await;
@@ -14875,7 +14971,7 @@ async fn view_warnings_take_the_same_number_of_queries(db: PgPool) {
 
     // Путь, который больше не подключить, предупреждений не даёт, но остаётся в журнале:
     // условие, колонки (за пропавшей ссылкой и без неё) и сортировка — по записи на каждый.
-    assert_eq!(SKIPPED.get(), 0);
+    assert_eq!(events("mycrm_server::source"), 0);
     sqlx::query(
         r#"UPDATE crm.list_view SET sort = '-gone_id.name', columns = '{name,gone,account_id.gone}',
                   filter = '{"conditions": [{"field": "gone_id.name", "op": "not_empty"}]}' WHERE label = 'One'"#,
@@ -14884,7 +14980,7 @@ async fn view_warnings_take_the_same_number_of_queries(db: PgPool) {
     .await
     .unwrap();
     queries().await;
-    assert_eq!(SKIPPED.get(), 4);
+    assert_eq!(events("mycrm_server::source"), 4);
 }
 
 /// Массовое назначение (`POST /api/role-assignments`) от root: исход каждой строки —
@@ -16599,8 +16695,8 @@ async fn a_quote_is_calculated_and_drives_its_deal(db: PgPool) {
     assert_eq!(saved["quote"]["total"], shown["quote"]["total"]);
     let (seat, setup) = (saved["line_ids"][0].as_str().unwrap(), saved["line_ids"][1].as_str().unwrap());
     assert_eq!(saved["pricing"][seat], json!([
-        { "label": "List price", "before": null, "after": "1000" },
-        { "label": "Manual discount", "before": "1000", "after": "875" },
+        { "kind": "list", "label": "List price", "before": null, "after": "1000" },
+        { "kind": "manual_discount", "label": "Manual discount", "before": "1000", "after": "875" },
     ]));
     assert_eq!(saved["lines"][1]["term"], Value::Null, "периодов у разовой продажи нет");
     assert_eq!(deal_amount(&u, &s.deal).await, 13223.9);
@@ -19807,7 +19903,7 @@ async fn a_bundle_brings_its_components(db: PgPool) {
     assert_eq!((&made["lines"][0]["bundle_error"], &made["quote"]["configuration_problems"]), (&json!("Screens: choose at least 1"), &json!(1)));
     u.refused("root", "POST", &path, Some(json!({ "quote": { "status": "Sent" } })), "validation_failed").await;
     let keyboard = line_of(&made, &s.entries["Keyboard"]);
-    assert_eq!(made["pricing"][keyboard["id"].as_str().unwrap()], json!([{ "label": "Included in the bundle price", "before": null, "after": "0" }]));
+    assert_eq!(made["pricing"][keyboard["id"].as_str().unwrap()], json!([{ "kind": "included", "label": "Included in the bundle price", "before": null, "after": "0" }]));
     let offer = &made["bundles"][&s.products["Station"]];
     let offered: Vec<&str> = offer["components"][3]["products"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
     assert_eq!((offered, &offer["groups"][0]["max_count"]), (vec!["M24", "M27"], &json!(2)));
@@ -21458,7 +21554,7 @@ async fn a_derived_price_is_a_percent_of_other_lines(db: PgPool) {
     assert_eq!((prices(&shown), prices(&made)), (expected.map(str::to_string).to_vec(), expected.map(str::to_string).to_vec()));
     let line = &made["lines"][0];
     assert_eq!([&line["list_price"], &line["derived_percent"], &line["derived_base"]], [&json!(900.0), &json!(20.0), &json!(4500.0)]);
-    assert_eq!(made["pricing"][line["id"].as_str().unwrap()], json!([{ "label": "List price", "before": null, "after": "900", "percent": "20", "base": "4500" }]));
+    assert_eq!(made["pricing"][line["id"].as_str().unwrap()], json!([{ "kind": "list", "label": "List price", "before": null, "after": "900", "percent": "20", "base": "4500" }]));
     assert_eq!(made["quote"]["total"], json!(10901.0));
     // Повтор ничего не меняет, копия дословна.
     assert_eq!(prices(&calculated(&u, &quote, json!({})).await), expected);
@@ -22091,7 +22187,7 @@ async fn a_price_stops_at_its_floor(db: PgPool) {
     let made = calculated(&u, &quote, json!({ "lines": [{ "pricebook_entry_id": s.seat, "quantity": 2, "term": 1, "discount_percent": 50 }, { "pricebook_entry_id": s.setup, "quantity": 10 }] })).await;
     assert_eq!(prices(&made), ["2.0 x 900.0 = 1800.0", "10.0 x 50.0 = 500.0"]);
     let seat = made["lines"][0]["id"].as_str().unwrap();
-    assert_eq!(made["pricing"][seat].as_array().unwrap().last().unwrap(), &json!({ "label": "Lowest price", "before": "500", "after": "900" }));
+    assert_eq!(made["pricing"][seat].as_array().unwrap().last().unwrap(), &json!({ "kind": "floor", "label": "Lowest price", "before": "500", "after": "900" }));
     // Скидку квоты берут те, кому есть куда опускаться.
     let cut = calculated(&u, &quote, json!({ "quote": { "discount_amount": 200 } })).await;
     assert_eq!((prices(&cut), outcome(&cut)), (vec!["2.0 x 900.0 = 1800.0".to_string(), "10.0 x 30.0 = 300.0".to_string()], (2100.0, Some(200.0), String::new())));
@@ -27622,7 +27718,7 @@ async fn names_are_read_from_their_indexes(db: PgPool) {
         pool.close().await;
         answer
     };
-    let next = |sort: &str, id: &str| format!("/api/{}", sequence("gizmo", sort, 2, &json!({ "id": id, "key": "b%x", "many": true }).to_string()));
+    let next = |sort: &str, id: &str| format!("/api/{}", sequence("gizmo", sort, 2, &json!({ "id": id, "key": "b%x", "sort": sort, "many": true }).to_string()));
     for (method, path, body, (index, settings), names) in [
         ("GET", "/api/records/gizmo?limit=3", None, order, json!(["a_X", "b%x", "C\\x"])),
         ("GET", "/api/records/gizmo?limit=1&sort=-name", None, order, json!(["Zoe"])),
@@ -27974,4 +28070,112 @@ async fn a_stopping_server_finishes_the_save(db: PgPool) {
     let answer = save.await.unwrap();
     assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("150s 1min"), "{answer}");
     assert!(tokio::task::spawn_blocking(move || server.wait().unwrap()).await.unwrap().success());
+}
+
+/// Скрипт триггера разбирается один раз на сохранение, сколько бы записей в нём ни было (MC-87); ошибка у каждой — со своей строкой.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_trigger_is_compiled_once_per_save(db: PgPool) {
+    count_events();
+    let u = Users::new(&db, &["root"]).await;
+    add_trigger(&u, "account", "Mark", "before insert", "record.phone = `${record.name}!`;").await;
+    add_trigger(&u, "account", "Contacts", "after insert", "db.insert('contact', { last_name: record.name, account_id: record.id });").await;
+    add_trigger(&u, "contact", "Nested", "before insert", "record.title = 'made';").await;
+    let compiled = || events("mycrm_server::script");
+    for size in [1, 20] {
+        let before = compiled();
+        let records: Vec<Value> = (0..size).map(|i| json!({ "name": format!("{size}-{i}") })).collect();
+        let answer = u.ok("root", "POST", "records/account/batch", Some(json!({ "records": records }))).await;
+        assert!(answer["results"].as_array().unwrap().iter().all(|r| r["action"] == "created"), "{answer}");
+        assert_eq!(compiled() - before, 3, "{size} records");
+    }
+    let made = u.ok("root", "GET", "records/contact?limit=100", None).await;
+    assert_eq!((&made["total"], &made["records"][0]["title"]), (&json!(21), &json!("made")));
+    assert!(u.ok("root", "GET", "records/account?limit=100", None).await["records"].as_array().unwrap().iter()
+        .all(|r| r["phone"] == format!("{}!", r["name"].as_str().unwrap())));
+
+    // Негодный код, попавший в базу мимо проверки: разобран один раз, а отказ с той же строкой — у каждой записи.
+    sqlx::query("UPDATE crm.record_trigger SET source = E'let a = 1;\nlet b = ;' WHERE label = 'Mark'").execute(&db).await.unwrap();
+    let before = compiled();
+    let answer = u.ok("root", "POST", "records/account/batch", Some(json!({ "records": [{ "name": "x" }, { "name": "y" }, { "name": "z" }] }))).await;
+    for result in answer["results"].as_array().unwrap() {
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("trigger \"Mark\" failed on line 2: Unexpected token"), "{message}");
+    }
+    assert_eq!(compiled() - before, 1);
+}
+
+/// Две транзакции одновременно добавляют дочерние записи одному родителю: вторая ждёт первую и считает итог с её строкой.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rollup_counts_both_of_two_simultaneous_children(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    for name in ["bill", "bill_line"] {
+        u.ok("root", "POST", "objects", Some(json!({ "name": name, "label": name }))).await;
+    }
+    for field in [
+        json!({ "name": "bill_id", "type": "masterdetail", "label": "Bill", "references": "bill" }),
+        json!({ "name": "amount", "type": "integer", "label": "Amount" }),
+    ] {
+        u.ok("root", "POST", "objects/bill_line/fields", Some(field)).await;
+    }
+    let total = json!({ "name": "total", "type": "rollup", "label": "Total", "rollup": { "object": "bill_line", "function": "sum", "field": "amount" } });
+    u.ok("root", "POST", "objects/bill/fields", Some(total)).await;
+    let bill = u.create("root", "bill", json!({ "name": "B" })).await;
+
+    // Обе — прямо в базе: сервер мог бы занять родителя раньше, и порядок внутри пересчёта остался бы непроверенным.
+    async fn add_line(conn: &mut sqlx::PgConnection, bill: &str, amount: i32) {
+        sqlx::query("INSERT INTO crm.bill_line (name, bill_id, amount) VALUES ('L', $1, $2)").bind(bill).bind(amount).execute(conn).await.unwrap();
+    }
+    let mut first = lock_record(&db, &u, "root", "bill", &bill).await;
+    add_line(&mut first, &bill, 1).await;
+    let second = tokio::spawn({
+        let (db, bill, user) = (db.clone(), bill.clone(), u.ids["root"].clone());
+        async move {
+            let mut tx = db.begin().await.unwrap();
+            sqlx::query("SELECT set_config('crm.user_id', $1, true)").bind(&user).execute(&mut *tx).await.unwrap();
+            add_line(&mut tx, &bill, 10).await;
+            tx.commit().await.unwrap();
+        }
+    });
+    wait_for_lock(&db, &second).await;
+    first.commit().await.unwrap();
+    second.await.unwrap();
+    assert_eq!(u.ok("root", "GET", &format!("records/bill/{bill}"), None).await["total"], 11);
+}
+
+/// Кому показать шаги цены, решает код вида, а не подпись: переименованный шаг границы закрыт по-прежнему, а незнакомый не виден никому (MC-87).
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn price_steps_are_shown_by_their_kind(db: PgPool) {
+    let u = Users::new(&db, &["root", "dana"]).await;
+    let s = shop(&u).await;
+    u.ok("root", "PATCH", &format!("records/pricebook_entry/{}", s.seat), Some(json!({ "floor_price": 900 }))).await;
+    let quote = new_quote(&u, &s.deal, false).await;
+    let made = calculated(&u, &quote, json!({ "lines": [{ "pricebook_entry_id": s.seat, "quantity": 1, "discount_percent": 50 }] })).await;
+    let line = made["lines"][0]["id"].as_str().unwrap().to_string();
+    let all = json!({ "read": true, "create": true, "edit": true, "delete": true, "view_all": true });
+    let rights = json!({ "opportunity": all, "quote": all, "quote_line": all, "product": { "read": true }, "pricebook": { "read": true, "view_all": true }, "pricebook_entry": { "read": true } });
+    let role = u.give_role("dana", "Clerk", rights).await;
+    let path = format!("quotes/{quote}/lines");
+    let explained = |who: &'static str| {
+        let (u, path, line) = (&u, &path, &line);
+        async move { u.ok(who, "GET", path, None).await["pricing"].get(line).cloned() }
+    };
+    let change = |what: &'static str| {
+        let db = &db;
+        async move { sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE crm.quote_line_pricing SET steps = {what}"))).execute(db).await.unwrap() }
+    };
+    let kinds = |steps: Option<Value>| steps.map(|steps| steps.as_array().unwrap().iter().map(|s| s["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+    assert_eq!(kinds(explained("dana").await).unwrap(), ["list", "manual_discount", "floor"]);
+
+    change("replace(steps::text, 'Lowest price', 'Minimum')::jsonb").await;
+    assert_eq!(explained("dana").await.unwrap()[2]["label"], "Minimum");
+    set_fields(&u, &role, "quote_line", json!({ "floor_price": "none" })).await;
+    assert_eq!(explained("dana").await, None);
+    assert!(explained("root").await.is_some());
+    set_fields(&u, &role, "quote_line", json!({ "floor_price": "read" })).await;
+    assert!(explained("dana").await.is_some());
+
+    change("jsonb_set(steps, '{2,kind}', '\"margin\"')").await;
+    assert_eq!((explained("dana").await, explained("root").await), (None, None));
+    change("steps #- '{2,kind}'").await;
+    assert_eq!(explained("root").await, None);
 }

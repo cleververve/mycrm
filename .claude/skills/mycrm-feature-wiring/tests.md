@@ -40,8 +40,7 @@
   удалит через `drop_field`, при создании — `p_custom => true`.
 - `tests/*.sql` входят в `cargo test` с MC-20: `server/tests/schema.rs` гоняет каждый на своей базе (новый файл
   обязательно вписать в `sql_tests!` — за этим следит тест). Заполнение данных миграцией проверяется там же:
-  `#[sqlx::test(migrations = false)]`, `migrate(&db, 1..=N)`, данные, `migrate(&db, N+1..=N+1)`. Вне остаётся только
-  `tests/rollup_concurrency_test.sh`. Два одновременных `cargo test` против
+  `#[sqlx::test(migrations = false)]`, `migrate(&db, 1..=N)`, данные, `migrate(&db, N+1..=N+1)`. Два одновременных `cargo test` против
   одного Postgres дают ложные падения (имя тестовой базы sqlx зависит только от имени теста). Копии дерева свой Postgres
   заводит `server_tests.py` (ниже); голому `cargo test` второго прогона — руками: `docker run -d --name <имя> -e
   POSTGRES_USER=mycrm -e POSTGRES_PASSWORD=mycrm -e POSTGRES_DB=mycrm -p 127.0.0.1:5433:5432

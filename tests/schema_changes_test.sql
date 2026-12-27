@@ -421,7 +421,9 @@ BEGIN
     v_usage := crm.object_usage('crm.t_task');
     ASSERT v_usage - 'mentions' = '{"records": 2, "deleted_records": 1, "blockers":
                ["roll-up summary field \"Tasks\" of Initiative is calculated from its records"],
-               "fields": 2, "views": 1, "triggers": 2, "flows": 0, "roles": 1, "layout": false}'::jsonb, v_usage::text;
+               "fields": 2, "views": 1, "triggers": 2, "flows": 0, "roles": 1, "layout": false,
+               "reports": 0, "validation_rules": 0, "approval_processes": 0, "action_plan_templates": 0, "action_plans": 0,
+               "activity_kinds": 0, "translations": 0, "apps": 0, "dashboards": 0, "home_pages": 0, "related_forms": 1}'::jsonb, v_usage::text;
     ASSERT v_usage -> 'mentions' = '[]', v_usage::text;
     v_usage := crm.object_usage('crm.t_proj');
     ASSERT (v_usage ->> 'layout')::boolean AND pg_temp.labels(v_usage -> 'mentions') = 'T17 far', v_usage::text;
@@ -464,6 +466,76 @@ BEGIN
     ASSERT NOT EXISTS (SELECT 1 FROM crm.cascade_delete WHERE record_id = v_link), 'the bin forgot its records';
     PERFORM crm.drop_object('crm.t_tag');
     ASSERT to_regclass('crm.t_tag') IS NULL AND to_regclass('crm.t_link') IS NULL, 'both are gone';
+END;
+$$;
+
+-- Подтверждение удаления называет всё, что создавал человек (MC-87).
+DO $$
+DECLARE
+    v_usage     jsonb;
+    v_report    uuid;
+    v_dashboard uuid;
+    v_rule      uuid;
+    v_expected  jsonb := '{"fields": 3, "views": 1, "reports": 2, "validation_rules": 1, "approval_processes": 1, "action_plan_templates": 1,
+                           "action_plans": 1, "activity_kinds": 1, "translations": 6, "apps": 1, "dashboards": 1, "home_pages": 1,
+                           "related_forms": 1}';
+BEGIN
+    INSERT INTO crm.record_layout (object_rel, page) VALUES ('crm.account',
+        '{"template": "one_column", "regions": {"main": [{"type": "section", "label": "Main", "columns": 2, "visibility": null, "fields": []}]}}')
+        ON CONFLICT (object_rel) DO NOTHING;
+    PERFORM crm.create_object('t_case', 'Case');
+    PERFORM crm.create_object('t_case_2', 'Neighbour');
+    PERFORM crm.add_field('crm.t_case', 'owner_id', 'lookup', 'Owner', p_parent => 'crm.app_user', p_custom => true);
+    PERFORM crm.add_field('crm.t_case', 'account_id', 'lookup', 'Account', p_parent => 'crm.account', p_custom => true);
+    PERFORM crm.add_field('crm.t_case', 'due', 'date', 'Due', p_custom => true);
+    PERFORM crm.add_field('crm.t_case_2', 'due', 'date', 'Due', p_custom => true);
+    v_usage := crm.object_usage('crm.t_case');
+    ASSERT (v_usage ->> 'related_forms')::int = 1, v_usage::text;
+
+    INSERT INTO crm.list_view (object_rel, label) VALUES ('crm.t_case', 'T87');
+    INSERT INTO crm.report (object_rel, label, definition) VALUES ('crm.t_case', 'T87 shared', '{}') RETURNING id INTO v_report;
+    INSERT INTO crm.report (object_rel, label, owner_id, definition) VALUES ('crm.t_case', 'T87 own', crm.system_user_id(), '{}');
+    -- Две плитки одного дашборда — один дашборд.
+    INSERT INTO crm.dashboard (label) VALUES ('T87') RETURNING id INTO v_dashboard;
+    INSERT INTO crm.dashboard_item (dashboard_id, position, report_id, width) VALUES (v_dashboard, 1, v_report, 1), (v_dashboard, 2, v_report, 1);
+    INSERT INTO crm.home_page (app_id, page)
+    SELECT id, jsonb_build_object('regions', jsonb_build_object('main', jsonb_build_array(jsonb_build_object('charts',
+               jsonb_build_array(jsonb_build_object('report_id', v_report))))))
+      FROM crm.app ORDER BY position LIMIT 1
+        ON CONFLICT (app_id) DO UPDATE SET page = excluded.page;
+    INSERT INTO crm.validation_rule (object_rel, label, condition, message)
+    VALUES ('crm.t_case', 'T87', '{"conditions": [{"field": "due", "op": "empty"}]}', 'No date') RETURNING id INTO v_rule;
+    INSERT INTO crm.approval_process (object_rel, label, position, levels) VALUES ('crm.t_case', 'T87', 1, '[{}]');
+    INSERT INTO crm.action_plan_template (object_rel, label, tasks) VALUES ('crm.t_case', 'T87', '[{}]');
+    INSERT INTO crm.action_plan (object_rel, record_id, label, skip_weekends, tasks, status, start_date, time_zone, finished_date) VALUES
+        ('crm.t_case', crm.system_user_id(), 'Running', false, '[]', 'active', current_date, 'UTC', NULL),
+        ('crm.t_case', crm.system_user_id(), 'Over', false, '[]', 'completed', current_date, 'UTC', now());
+    INSERT INTO crm.activity_kind (key, label, object_rel, date_field) VALUES ('t87', 'Case', 'crm.t_case', 'due');
+    INSERT INTO crm.translation (language, kind, owner, part, source, text) VALUES
+        ('uk', 'object', 't_case', 'label', 'Case', 'Справа'), ('uk', 'section', 't_case', 'Main', 'Main', 'Головне'),
+        ('uk', 'field', 't_case.due', 'label', 'Due', 'Строк'), ('ru', 'field', 't_case.due', 'label', 'Due', 'Срок'),
+        ('uk', 'rule', v_rule::text, 'message', 'No date', 'Немає дати'), ('uk', 'activity', 't87', 'label', 'Case', 'Справа'),
+        ('uk', 'object', 't_case_2', 'label', 'Neighbour', 'Сусід'), ('uk', 'field', 't_case_2.due', 'label', 'Due', 'Строк');
+    UPDATE crm.app SET tabs = tabs || '[{"type": "object", "name": "t_case"}]' WHERE label = 'Sales';
+    UPDATE crm.app SET tabs = tabs || '[{"type": "object", "name": "t_case_2"}, {"type": "page", "name": "t_case"}]' WHERE label = 'Revenue';
+
+    v_usage := crm.object_usage('crm.t_case');
+    ASSERT v_usage @> v_expected, v_usage::text;
+    v_usage := crm.object_usage('crm.t_case_2');
+    ASSERT v_usage @> '{"translations": 2, "apps": 1, "reports": 0, "related_forms": 0}', v_usage::text;
+
+    PERFORM crm.drop_object('crm.t_case');
+    ASSERT NOT EXISTS (SELECT 1 FROM crm.report WHERE label LIKE 'T87%') AND NOT EXISTS (SELECT 1 FROM crm.dashboard_item WHERE dashboard_id = v_dashboard)
+           AND NOT EXISTS (SELECT 1 FROM crm.validation_rule WHERE label = 'T87') AND NOT EXISTS (SELECT 1 FROM crm.approval_process WHERE label = 'T87')
+           AND NOT EXISTS (SELECT 1 FROM crm.action_plan_template WHERE label = 'T87') AND NOT EXISTS (SELECT 1 FROM crm.activity_kind WHERE key = 't87')
+           AND (SELECT count(*) FROM crm.translation WHERE text IN ('Справа', 'Головне', 'Строк', 'Срок', 'Немає дати')) = 1, 'all of it is really gone';
+
+    -- Новая таблица, которую уносит объект: то, что в ней создаёт человек, посчитать в crm.object_usage и назвать в подтверждении.
+    ASSERT (SELECT string_agg(DISTINCT conrelid::regclass::text, ' ' ORDER BY conrelid::regclass::text) FROM pg_constraint
+             WHERE contype = 'f' AND confrelid = 'crm.object_type'::regclass)
+           = 'crm.action_plan crm.action_plan_template crm.activity_kind crm.approval_process crm.approval_request crm.field crm.field_history '
+             'crm.flow_subscription crm.list_view crm.object_permission crm.record_layout crm.record_share crm.record_trigger crm.relationship '
+             'crm.report crm.timeline_filter crm.validation_rule', 'a new table goes with the object: count it in crm.object_usage, then name it here';
 END;
 $$;
 

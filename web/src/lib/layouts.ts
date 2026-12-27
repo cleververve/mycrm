@@ -129,6 +129,10 @@ export function formRecord(
   values: FormValues,
 ): Record<string, unknown> {
   const next: Record<string, unknown> = { ...record };
+  // Флажок, которого в форме новой записи нет, поставит база: пустым он не бывает.
+  for (const field of record ? [] : describe.fields.filter((f) => f.type === 'checkbox')) {
+    next[field.name] = field.default_checked === true;
+  }
   for (const field of editableFields(describe)) {
     const value = values[field.name];
     if (value !== undefined) next[field.name] = fromFormValue(field, value);

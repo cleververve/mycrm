@@ -571,6 +571,8 @@ async function answer<T>(response: Response): Promise<T> {
 export interface PriceStep {
   /** Процедура, которая считала цену, — у первого шага, если это не стандартная. */
   procedure?: string;
+  /** Вид шага (docs/quotes.md): по нему сервер решает, показать ли его. */
+  kind?: string;
   label: string;
   before: string | null;
   after: string;
@@ -1826,6 +1828,23 @@ export interface ObjectUsage {
   triggers: number;
   /** Флоу, которые запускают события его записей. */
   flows: number;
+  /** Отчёты по его записям, личные тоже. */
+  reports: number;
+  validation_rules: number;
+  approval_processes: number;
+  action_plan_templates: number;
+  /** Идущие планы его записей. */
+  action_plans: number;
+  activity_kinds: number;
+  /** Свои переводы его названий, полей, значений и сообщений правил. */
+  translations: number;
+  /** Приложения с его вкладкой. */
+  apps: number;
+  /** Дашборды и домашние страницы с его отчётами. */
+  dashboards: number;
+  home_pages: number;
+  /** Формы других объектов с его связанным списком. */
+  related_forms: number;
   /** Роли с правами на объект. */
   roles: number;
   /** Настроена ли форма записи. */
