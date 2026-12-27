@@ -182,13 +182,13 @@ describe('quote lines', () => {
   });
 
   it('tells where a derived price comes from, what is wrong with it and what is earned', async () => {
-    const derived = { derived_percent: 20, derived_base: 4500, list_price: 900, unit_price: 900, total_price: 900 };
-    const lines = [line('L1', 1, { ...derived, margin: 450, margin_percent: 50 }), line('L2', 1, { price_error: 'Nothing to take a percent of.', total_price: 0, margin: null })];
+    const derived = { derived_percent: 1020.5, derived_base: 4500, list_price: 900, unit_price: 900, total_price: 900 };
+    const lines = [line('L1', 1, { ...derived, margin: 450, margin_percent: 1050.5 }), line('L2', 1, { price_error: 'Nothing to take a percent of.', total_price: 0, margin: null })];
     mocks.quoteLines.mockResolvedValue(answer(lines));
     open(true, RIGHTS, {}, [...FIELDS, 'margin']);
-    expect((await screen.findByText('20% of 4,500.00')).closest('td')!.textContent).toContain('900.00');
+    expect((await screen.findByText('1,020.5% of 4,500.00')).closest('td')!.textContent).toContain('900.00');
     expect(screen.getByText('Nothing to take a percent of.')).toBeTruthy();
-    expect(screen.getByText('50%').closest('td')!.textContent).toBe('450.0050%');
+    expect(screen.getByText('1,050.5%').closest('td')!.textContent).toBe('450.001,050.5%');
     // У строки — неизвестна; маржа самой квоты роли закрыта, и про неё ничего не сказано.
     expect(screen.getAllByText('Cost unknown')).toHaveLength(1);
     cleanup();
@@ -662,6 +662,7 @@ describe('configuration rules', () => {
   it.each([
     ['quantity', { quantity: 1200 }, 'will be 1,200'],
     ['attribute', { quantity: 3, attributes: { color: 'Blue' } }, 'will be Blue'],
+    ['number', { quantity: 3, attributes: { color: 1200.5 } }, 'will be 1,200.5'],
   ])('says what a rule makes of the line, if only its %s, until the next edit', async (_, made, text) => {
     mocks.quoteLines.mockResolvedValue(withRules([chair()], {}));
     mocks.calculateQuote.mockResolvedValue(withRules([chair(made)], {}, ['L1']));

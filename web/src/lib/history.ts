@@ -8,6 +8,7 @@
 import type { FieldMeta, HistoryBlock, HistoryEvent, HistoryPage, HistoryRow } from '../api';
 import { isReference } from './fields';
 import { known, msg, t } from './i18n';
+import { numberText } from './numbers';
 import { DEFAULT_ROWS } from './relatedLists';
 
 /** Больше полей одного объекта сервер отслеживать не даст. */
@@ -81,13 +82,13 @@ export function historyField(
   return { label: meta?.label ?? row.field, meta };
 }
 
-/** Значение поля, которого у объекта уже нет: как пришло, текстом; список — через «; ». */
+/** Значение поля, которого у объекта уже нет: как пришло, текстом, число — на языке пользователя; список — через «; ». */
 export function plainValue(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'string') return value;
   if (Array.isArray(value)) return value.map(plainValue).join('; ');
   if (typeof value === 'object') return JSON.stringify(value);
-  return String(value);
+  return typeof value === 'number' ? numberText(value) : String(value);
 }
 
 /** Id записей в значениях ссылок: их названия запрашиваются у `/api/names`. */

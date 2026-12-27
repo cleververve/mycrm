@@ -8,10 +8,16 @@ import type { FieldMeta, ObjectDescribe } from '../api';
 import { FieldInput } from '../components/FieldInput';
 import { RecordList } from '../pages/RecordList';
 import { installDomStubs, restoreDomStubs } from '../test/dom';
+import { attributesText } from './attributes';
+import { describeAction } from './configRules';
 import { shortRate } from './currencies';
 import { formatValue, validateValues } from './fields';
+import { describeCondition } from './filters';
+import { plainValue } from './history';
 import { setTexts } from './i18n';
+import { numberText } from './numbers';
 import { pastedNumber, watchNumberPaste } from './pastedNumber';
+import { describePrice } from './priceRules';
 import { money, quantityText } from './quoteLines';
 import { ALL_VIEW } from './views';
 
@@ -30,11 +36,22 @@ function Form({ start = '', type }: { start?: string; type?: string }) {
 }
 const input = () => screen.getByLabelText<HTMLInputElement>('Price');
 /** Вставка, как в браузере: не перехваченную он вставляет сам. */
-const paste = (target: HTMLInputElement, text: string) => {
-  const event = createEvent.paste(target, { clipboardData: { getData: () => text } });
+const paste = (target: HTMLInputElement, copied: string | Map<string, string>) => {
+  const buffer = typeof copied === 'string' ? new Map([['text/plain', copied]]) : copied;
+  const text = buffer.get('text/plain') ?? '';
+  const event = createEvent.paste(target, { clipboardData: { getData: (type: string) => buffer.get(type) ?? '' } });
   fireEvent(target, event);
   if (!event.defaultPrevented) fireEvent.change(target, { target: { value: target.value.slice(0, target.selectionStart ?? 0) + text + target.value.slice(target.selectionEnd ?? target.value.length) } });
   return event.defaultPrevented;
+};
+
+/** Копия или вырезка: что легло в буфер; пусто — копирует сам браузер. */
+const take = (kind: 'copy' | 'cut', target: HTMLElement) => {
+  const buffer = new Map<string, string>();
+  const event = createEvent[kind](target, { clipboardData: { setData: (type: string, text: string) => buffer.set(type, text) } });
+  fireEvent(target, event);
+  expect(event.defaultPrevented).toBe(buffer.size > 0);
+  return buffer;
 };
 
 let stop = () => {};
@@ -105,20 +122,81 @@ it('works in a field that the browser cleans up itself', () => {
   expect(input().value).toBe('1200.5');
 });
 
-it('leaves alone text fields, closed fields, and what is copied from a field', () => {
+it('leaves alone text fields and closed fields', () => {
   speak('da');
   render(<><Form type="text" /><input aria-label="Closed" inputMode="decimal" readOnly value="1.125" /></>);
-  expect([paste(input(), '1.200'), paste(screen.getByLabelText('Closed'), '1.200')]).toEqual([false, false]);
-  cleanup();
+  const closed = screen.getByLabelText<HTMLInputElement>('Closed');
+  expect([paste(input(), '1.200'), paste(closed, '1.200')]).toEqual([false, false]);
+  expect([take('copy', document.body).size, take('copy', input()).size]).toEqual([0, 0]);
+  closed.setSelectionRange(0, 5);
+  expect([take('cut', closed).size, closed.value, take('copy', closed).get('text/plain')]).toEqual([0, '1.125', '1.125']);
+});
+
+it('what is copied from a field is the same number in another tab', () => {
+  speak('da');
   render(<Form start="1.125" />);
+  // Ничего не выделено — буфер не трогают.
+  input().setSelectionRange(2, 2);
+  expect(take('copy', input()).size).toBe(0);
   input().setSelectionRange(0, 5);
-  fireEvent.copy(input());
-  expect(paste(input(), '1.125')).toBe(false);
-  // Скопировали со страницы то же самое — это уже показанное число.
-  fireEvent.copy(document.body);
+  const copied = take('copy', input());
+  expect(copied.get('text/plain')).toBe('1.125');
+  cleanup();
+  stop();
+  stop = watchNumberPaste();
+  render(<Form />);
+  paste(input(), copied);
+  expect(input().value).toBe('1.125');
+  // Тот же текст со страницы — уже показанное число.
   input().setSelectionRange(0, 5);
-  expect(paste(input(), '1.125')).toBe(true);
+  paste(input(), '1.125');
   expect(input().value).toBe('1125');
+  input().setSelectionRange(1, 3);
+  expect(take('cut', input()).get('text/plain')).toBe('12');
+  expect(input().value).toBe('15');
+});
+
+it('copies a number from a field that shows it its own way', () => {
+  speak('da');
+  render(<Form type="number" start="1.125" />);
+  const seen = vi.spyOn(document, 'getSelection').mockReturnValue({ toString: () => '1,125' } as Selection);
+  const copied = take('cut', input());
+  expect([[...copied.values()], input().value]).toEqual([['1,125', '1.125'], '']);
+  paste(input(), copied);
+  expect(input().value).toBe('1.125');
+  // Часть числа: какая она на самом деле, браузер не говорит.
+  seen.mockReturnValue({ toString: () => '1,1' } as Selection);
+  expect(take('copy', input()).size).toBe(0);
+  seen.mockRestore();
+});
+
+const FIELD = { ...field, scale: 2, money: false };
+const LINE = { fields: [], attributes: [{ ...FIELD, name: 'attr.volume' }, { ...FIELD, name: 'attr.version', type: 'text' }] } as unknown as ObjectDescribe;
+const set = (name: string, value: string) => describeAction({ action: { kind: 'set', field: name, value: { kind: 'value', value }, suggest: false }, names: {}, row_count: 0 }, LINE);
+
+it.each(['da', 'en', 'tr'])('a number inside a phrase is pasted as the same number: %s', (code) => {
+  speak(code);
+  render(<Form />);
+  for (const value of [1.125, 1200, 1234567.5, 0.125, 1200.125]) {
+    const phrases = {
+      attribute: attributesText({ volume: value }).replace('volume: ', ''),
+      filter: describeCondition({ field: 'price', op: 'gt', value }, [FIELD], {}).replace(/^Price \S+ /, ''),
+      'filter, typed': describeCondition({ field: 'price', op: 'gt', value: String(value) }, [FIELD], {}).replace(/^Price \S+ /, ''),
+      discount: describePrice({ effect: 'discount_percent', value: { kind: 'number', value: String(value) }, row_count: 0 }).replace('% off', ''),
+      price: describePrice({ effect: 'price', value: { kind: 'number', value: String(value) }, row_count: 0 }).replace(' per unit', ''),
+      quantity: set('quantity', String(value)).replace('Sets quantity: ', ''),
+      'set attribute': set('attr.volume', String(value)).replace('Sets attr.volume: ', ''),
+      history: plainValue(value),
+    };
+    for (const [from, shown] of Object.entries(phrases)) {
+      input().setSelectionRange(0, input().value.length);
+      paste(input(), shown);
+      expect([from, shown, Number(input().value)]).toEqual([from, shown, value]);
+    }
+  }
+  // Текст, похожий на число, остаётся текстом.
+  expect([attributesText({ version: '1.10' }), set('attr.version', '1.10')]).toEqual(['version: 1.10', 'Sets attr.version: 1.10']);
+  expect(describeCondition({ field: 'price', op: 'in', value: ['1200', '2.5'] }, [FIELD], {})).toContain(`${numberText(1200)}; ${numberText(2.5)}`);
 });
 
 it('a rate has no thousands', () => {

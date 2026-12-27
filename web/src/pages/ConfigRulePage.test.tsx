@@ -173,6 +173,8 @@ describe('ConfigRulePage', () => {
     expect(mocks.replaceConfigRule).not.toHaveBeenCalled();
     type('Value from', 'value');
     type('Value', '2,5');
+    // По нему вставку узнаёт `lib/pastedNumber.ts`.
+    expect(screen.getByLabelText('Value').getAttribute('inputmode')).toBe('decimal');
     mocks.replaceConfigRule.mockImplementation(async (_id: string, body: ConfigRule) => rule(body));
     click('Save');
     await screen.findByText('Saved');
@@ -189,6 +191,19 @@ describe('ConfigRulePage', () => {
     await screen.findByText('offline');
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Renamed');
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows the number a rule sets as a number, and a word as it is', async () => {
+    const sets = (id: string, name: string, value: string) => rule({ id, label: id, action: { kind: 'set', field: name, value: { kind: 'value', value }, suggest: false } });
+    mocks.listConfigRules.mockResolvedValue([sets('R1', 'attr.ports', '1200.5'), sets('R2', 'attr.color', '1200.5')]);
+    open('/config-rules');
+    await screen.findByText('Sets attr.ports: 1,200.5');
+    expect(screen.getByText('Sets attr.color: 1200.5')).toBeTruthy();
+    cleanup();
+    mocks.describe.mockRejectedValue(new Error('offline'));
+    open('/config-rules');
+    await screen.findByText('Sets attr.ports: 1200.5');
+    expect(screen.queryByText('offline')).toBeNull();
   });
 
   it('lists the rules in order and moves them', async () => {

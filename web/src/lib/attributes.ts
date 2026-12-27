@@ -1,6 +1,7 @@
 // Атрибуты продуктов: чистая логика, без React и без сети (docs/attributes.md).
 
 import type { AttributeSettings, ProductAttribute } from '../api';
+import { numberText } from './numbers';
 
 /**
  * Значения атрибутов в редакторе: набранное — текстом, число с сервера остаётся числом; флажок — «true», «false» или пусто,
@@ -8,7 +9,11 @@ import type { AttributeSettings, ProductAttribute } from '../api';
  */
 export type AttributeDraft = Record<string, string | number>;
 
+/** Значение, как его правят в поле. */
 export const attributeText = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
+
+/** Значение для показа: число — на языке пользователя, а текст «1.10» — не число. */
+export const shownAttribute = (value: unknown): string => (typeof value === 'number' ? numberText(value) : attributeText(value));
 
 export function attributeDraft(values: unknown): AttributeDraft {
   if (typeof values !== 'object' || values === null) return {};
@@ -45,7 +50,7 @@ export function rebaseAttributes(mine: AttributeDraft, old: AttributeDraft, fres
 export function attributesText(values: unknown): string {
   if (typeof values !== 'object' || values === null) return '';
   return Object.entries(values)
-    .map(([code, value]) => (typeof value === 'object' ? code : `${code}: ${attributeText(value)}`))
+    .map(([code, value]) => (typeof value === 'object' ? code : `${code}: ${shownAttribute(value)}`))
     .join('; ');
 }
 

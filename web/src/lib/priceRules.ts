@@ -18,6 +18,7 @@ import { detectDelimiter, escapeFormula, parseCsv, toCsv } from './csv';
 import { availableListFields } from './fields';
 import { conditionsKey, filterOperators, filterRecordIds, type OperatorsOf } from './filters';
 import { t } from './i18n';
+import { numberText } from './numbers';
 import { relatedFields, relatedObjects } from './relatedFields';
 
 export const LINE_OBJECT = 'quote_line';
@@ -222,7 +223,7 @@ export function describePrice(rule: Pick<PriceRule, 'effect' | 'value' | 'row_co
   const unit = effect?.unit ?? rule.effect;
   const { value } = rule;
   if (value === null) return unit;
-  if (value.kind === 'number') return effect ? effect.of(String(value.value)) : `${value.value} ${unit}`;
+  if (value.kind === 'number') return effect ? effect.of(numberText(value.value)) : `${numberText(value.value)} ${unit}`;
   if (value.kind === 'formula') return t('Formula: {unit}', { unit });
   return t('Table of {count, plural, one {# row} other {# rows}}: {unit}', { count: rule.row_count, unit });
 }

@@ -312,8 +312,8 @@ describe('conditions in words', () => {
     );
     expect(describeVisibility({ conditions: twice, expression: '1 OR' }, fields, {})).toBe('The condition logic has an error');
     const both: ListFilter = { conditions: [...LOST.conditions, ...BIG.conditions] };
-    expect(describeVisibility(both, fields, {})).toBe('Shown when Stage is Lost and Amount ≥ 1000');
-    expect(describeVisibility({ ...both, logic: 'or' }, fields, {})).toBe('Shown when Stage is Lost or Amount ≥ 1000');
+    expect(describeVisibility(both, fields, {})).toBe('Shown when Stage is Lost and Amount ≥ 1,000');
+    expect(describeVisibility({ ...both, logic: 'or' }, fields, {})).toBe('Shown when Stage is Lost or Amount ≥ 1,000');
   });
 
   it('names the records chosen in conditions', () => {

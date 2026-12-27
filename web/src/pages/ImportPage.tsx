@@ -41,6 +41,7 @@ import {
 } from '../lib/csvImport';
 import { alsoAccepts } from '../lib/acceptance';
 import { locale, t } from '../lib/i18n';
+import { numberText } from '../lib/numbers';
 import { localDay } from '../lib/periods';
 import { isUncertain } from '../lib/uncertain';
 
@@ -192,7 +193,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
     setSource(null);
     if (!chosen) return;
     if (chosen.size > MAX_FILE_BYTES) {
-      setFileError(t('The file is {size} MB; at most 10 MB can be imported at once', { size: (chosen.size / 1024 / 1024).toFixed(1) }));
+      setFileError(t('The file is {size} MB; at most 10 MB can be imported at once', { size: numberText(Number((chosen.size / 1024 / 1024).toFixed(1))) }));
       return;
     }
     const bytes = await chosen.arrayBuffer();
@@ -484,7 +485,7 @@ function ImportWizard({ describe }: { describe: ObjectDescribe }) {
               {problem && <p className="field-error">{problem}</p>}
               {dots.map(({ label, example }) => (
                 <p key={label} className="notice" role="status">
-                  {t('{field}: “{example}” will be read as {number}. If the dot separates thousands, remove it from the file first.', { field: label, example, number: Number(example) })}
+                  {t('{field}: “{example}” will be read as {number}. If the dot separates thousands, remove it from the file first.', { field: label, example, number: numberText(Number(example)) })}
                 </p>
               ))}
               {!problem && willCreate && missing.length > 0 && (

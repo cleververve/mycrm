@@ -40,7 +40,7 @@
   записи — с `leaving`; черновик из ответа строить, сохраняя `id` прежних строк, иначе всё монтируется и запрашивается заново.
 - Тексты и языки (MC-67, `docs/translations.md`): текст страницы — `t('Delete {name}?', { name })` целой фразой, константа модуля из `lib/` — `msg` и
   `known` при показе; дата — `formatDate`, сумма — `money` или `amount` с валютой,
-  количество — `quantityText` (`lib/quoteLines.ts`), значение поля — `formatValue` с валютой записи (`lib/currencies.ts`), число — с `locale()`; отступы — `margin-inline-start`, а не `margin-left`. После правки: из `web/` `node scripts/texts.mjs`,
+  количество — `quantityText` (`lib/quoteLines.ts`), значение поля — `formatValue` с валютой записи (`lib/currencies.ts`), число внутри фразы — `numberText` (`lib/numbers.ts`), а не `String`; отступы — `margin-inline-start`, а не `margin-left`. После правки: из `web/` `node scripts/texts.mjs`,
   перевод во все `locale/*/interface.json`, `node scripts/check-texts.mjs`; иначе красный `lib/texts.test.ts`.
 - Числовое поле — с `inputMode="decimal"` (`"numeric"`): по нему вставку «1.200,5» узнаёт `lib/pastedNumber.ts`, свой `onPaste` не нужен.
 - Переведённое — только на показ. Сохранять, сравнивать, выгружать и искать по имени — по исходному: `value`, а не `label`; `standardTitle` на форме;

@@ -6,11 +6,13 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { useAsync } from '../hooks';
 import { describeAction } from '../lib/configRules';
 import { locale, t } from '../lib/i18n';
-import { describeDates, moved } from '../lib/priceRules';
+import { describeDates, LINE_OBJECT, moved } from '../lib/priceRules';
 
 /** Правила состава в том порядке, в каком они применяются к квоте. */
 export function ConfigRules() {
   const { data: rules, error, setData, reload } = useAsync((signal) => api.listConfigRules(signal), []);
+  // Не ответит — правила видны и без него.
+  const { data: line } = useAsync((signal) => api.describe(LINE_OBJECT, signal), []);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<Error | null>(null);
   const [status, setStatus] = useState('');
@@ -88,7 +90,7 @@ export function ConfigRules() {
                   <td>{rule.active ? t('Yes') : t('No')}</td>
                   <td>{rule.scope === 'line' ? t('Each line') : t('The whole quote')}</td>
                   <td>
-                    {describeAction(rule)}
+                    {describeAction(rule, line)}
                     {rule.message && <div className="hint">{rule.message}</div>}
                   </td>
                   <td>{describeDates(rule)}</td>

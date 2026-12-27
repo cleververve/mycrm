@@ -1,9 +1,10 @@
 import { memo, type CSSProperties, type ReactNode } from 'react';
 
 import { ApiError, type LineAttribute, type LineUsage, type PriceStep, type RecordData } from '../api';
-import { attributeText, sameAttribute } from '../lib/attributes';
+import { attributeText, sameAttribute, shownAttribute } from '../lib/attributes';
 import { formatDate } from '../lib/fields';
 import { t } from '../lib/i18n';
+import { numberText } from '../lib/numbers';
 import { amount, correction, derivedHint, describeChange, quantityText, surprising, termName, type DiscountKind, type LineDraft, type TermKind } from '../lib/quoteLines';
 import { AttributeInput } from './AttributeInput';
 import { UsageTermsEditor } from './Usage';
@@ -85,7 +86,7 @@ export function MarginCell({ record, currency, className = 'number' }: { record:
   return (
     <td className={className}>
       {record?.margin == null ? record?.margin === null && <span className="hint">{t('Cost unknown')}</span> : amount(record.margin, currency)}
-      {record?.margin_percent != null && <div className="hint">{`${Number(record.margin_percent)}%`}</div>}
+      {record?.margin_percent != null && <div className="hint">{`${numberText(record.margin_percent)}%`}</div>}
     </td>
   );
 }
@@ -332,7 +333,7 @@ export const QuoteLineRow = memo(function QuoteLineRow(props: Props) {
                     />
                     {/* Своё значение ставит правило. */}
                     {corrected && !sameAttribute(draft.attributes[a.code] ?? saved[a.code], saved[a.code]) && (
-                      <div className="hint">{t('will be {value}', { value: a.value_labels?.[attributeText(saved[a.code])] ?? (attributeText(saved[a.code]) || t('empty')) })}</div>
+                      <div className="hint">{t('will be {value}', { value: a.value_labels?.[attributeText(saved[a.code])] ?? (shownAttribute(saved[a.code]) || t('empty')) })}</div>
                     )}
                   </div>
                 );
@@ -375,7 +376,7 @@ export const QuoteLineRow = memo(function QuoteLineRow(props: Props) {
                 <li key={index}>
                   {step.label}: {step.before !== null && `${price(step.before)} → `}
                   {price(step.after)}
-                  {step.base != null && ` ${t('({percent}% of {base})', { percent: String(step.percent), base: price(step.base) })}`}
+                  {step.base != null && ` ${t('({percent}% of {base})', { percent: numberText(step.percent), base: price(step.base) })}`}
                 </li>
               ))}
             </ol>

@@ -4,6 +4,7 @@ import type { FieldMeta, FieldType, ObjectDescribe, PicklistValue, RecordData, R
 import { attributesText } from './attributes';
 import { currencyDigits } from './currencies';
 import { locale as shownLocale, t } from './i18n';
+import { numberText } from './numbers';
 
 /** Значение поля в состоянии формы. */
 export type FormValue = string | boolean | string[];
@@ -446,13 +447,6 @@ export function formatDateTime(value: unknown, locale = shownLocale()): string {
   return Number.isNaN(date.getTime())
     ? String(value)
     : date.toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' });
-}
-
-/** Число текстом — ещё не сохранённая правка ячейки или длинное из истории: на языке пользователя и оно, а набранные знаки видны все. */
-function numberText(value: unknown, locale: string | undefined, least: number, most: number): string {
-  if (typeof value === 'number') return value.toLocaleString(locale, { minimumFractionDigits: least, maximumFractionDigits: most });
-  if (!/^-?\d+(\.\d+)?$/.test(String(value))) return String(value);
-  return new Intl.NumberFormat(locale, { minimumFractionDigits: least, maximumFractionDigits: 20 }).format(value as number);
 }
 
 /**

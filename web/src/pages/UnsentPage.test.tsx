@@ -320,7 +320,7 @@ test('what cannot be sent can be marked together with the rest, and no letter go
   await waitFor(() => expect(mocks.saveRecords).toHaveBeenLastCalledWith('invoice', { records: ['I3', 'I4', 'I5'].map((id) => ({ id, skip_email: true })) }));
 });
 
-test('after “only those” nothing new is marked until the boxes are used again', async () => {
+test('after “only those” nothing new is marked until everything is chosen', async () => {
   mocks.saveRecords.mockResolvedValue([{ id: 'I9', action: 'updated' }]);
   mocks.unsentInvoices.mockResolvedValueOnce(list([invoice(1), invoice(2, { to: '' }), invoice(9, { to: '' })]));
   const again = later<UnsentList>();
@@ -335,12 +335,36 @@ test('after “only those” nothing new is marked until the boxes are used agai
   await again.give(list([invoice(1), invoice(2, { to: '' }), invoice(3)]));
   expect([(await check('Send INV-1')).checked, (await checkAside('INV-2')).checked, (await check('Send INV-3')).checked]).toEqual([false, true, false]);
   expect(button('Send letters (0)').disabled).toBe(true);
-  // Чужой флажок не отмечает того, что уже видели неотмеченным, а новое дальше отмечается само.
+  // Свой флажок этого не меняет: новое по-прежнему не отмечается само.
   fireEvent.click(await check('Send INV-1'));
   expect([(await check('Send INV-3')).checked, button('Send letters (1)').disabled]).toEqual([false, false]);
   mocks.unsentInvoices.mockResolvedValueOnce(list([invoice(1), invoice(3), invoice(4)]));
   fireEvent.click(button('Undo'));
-  expect([(await check('Send INV-4')).checked, (await check('Send INV-3')).checked]).toEqual([true, false]);
+  expect([(await check('Send INV-4')).checked, (await check('Send INV-1')).checked]).toEqual([false, true]);
+  // Выбрали всё — новое снова отмечается.
+  const head = await check('Send every invoice that is neither paid nor cancelled');
+  fireEvent.click(head);
+  fireEvent.click(head);
+  expect(button('Send letters (3)')).toBeTruthy();
+});
+
+test('after everything is cleared nothing new is marked, and after one box it is', async () => {
+  mocks.saveRecords.mockResolvedValue([{ id: 'I9', action: 'updated' }]);
+  const reread = async (invoices: UnsentInvoice[]) => {
+    mocks.unsentInvoices.mockResolvedValueOnce(list(invoices));
+    fireEvent.click(await screen.findByRole('button', { name: 'Do not email INV-9' }));
+  };
+  const nine = invoice(9, { to: '' });
+  mocks.unsentInvoices.mockResolvedValueOnce(list([invoice(1), invoice(2), nine]));
+  open();
+  fireEvent.click(await check('Send INV-1'));
+  await reread([invoice(1), invoice(2), invoice(3), nine]);
+  expect([(await check('Send INV-3')).checked, (await check('Send INV-1')).checked]).toEqual([true, false]);
+  await waitFor(() => expect(button('Do not email INV-9').hasAttribute('disabled')).toBe(false));
+  fireEvent.click(await check('Send every invoice that is neither paid nor cancelled'));
+  await reread([invoice(1), invoice(2), invoice(3), invoice(4), nine]);
+  expect((await check('Send INV-4')).checked).toBe(false);
+  expect(button('Send letters (0)')).toBeTruthy();
 });
 
 test('a mark for Do Not Email never becomes consent to a letter', async () => {

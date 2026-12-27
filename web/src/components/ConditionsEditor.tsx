@@ -19,6 +19,7 @@ import {
   type OperatorsOf,
 } from '../lib/filters';
 import { t } from '../lib/i18n';
+import { numberText } from '../lib/numbers';
 import {
   DAY_COUNT_PERIODS,
   MAX_DAYS,
@@ -211,7 +212,7 @@ export function ConditionsEditor({
                 onChange={(next) => replace(item, { ...item, value: next })}
               />
             )}
-            {item.field !== '' && !operator && <span className="condition-saved">{savedValue(item, names)}</span>}
+            {item.field !== '' && !operator && <span className="condition-saved">{savedValue(item, field, names)}</span>}
             {count > 1 && (
               <>
                 <button
@@ -283,8 +284,11 @@ export function ConditionsEditor({
   );
 }
 
-/** Значение условия, которого здесь не изменить: Id — названиями записей, если они известны. */
-const savedValue = (item: FilterItem, names: NameMap) => [item.value ?? []].flat().map((v) => names[String(v)]?.name ?? String(v)).join(', ');
+/** Значение условия, которого здесь не изменить: Id — названиями записей, если они известны, число — на языке пользователя. */
+function savedValue(item: FilterItem, field: FieldMeta | undefined, names: NameMap): string {
+  const isNumeric = field?.type === 'integer' || field?.type === 'decimal';
+  return [item.value ?? []].flat().map((v) => names[String(v)]?.name ?? (isNumeric ? numberText(v) : String(v))).join(isNumeric ? '; ' : ', ');
+}
 
 /** Чем дописать первую недописанную строку: значение, а пока поле не выбрано — поле. */
 export function unfinishedControl(root: HTMLElement | null): HTMLElement | null {

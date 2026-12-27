@@ -5,6 +5,7 @@ import type { CalculateRequest, ListFilter, NameMap, OfferedComponent, OfferedEn
 import { attributeChanges, attributeDraft, rebaseAttributes, sameAttribute, type AttributeDraft } from './attributes';
 import { currencyDigits } from './currencies';
 import { known, locale, msg, t } from './i18n';
+import { numberText } from './numbers';
 
 export const QUOTE_OBJECT = 'quote';
 export const QUOTE_LINE_OBJECT = 'quote_line';
@@ -608,7 +609,7 @@ export function describeChange(line: RecordData | undefined, currency?: unknown)
 /** «20% of 4,500.00» — прайсовая цена производной строки; у остальных пусто. */
 export function derivedHint(line: RecordData | undefined, currency?: unknown): string {
   if (line?.derived_percent == null || line.derived_base == null) return '';
-  return t('{percent}% of {base}', { percent: Number(line.derived_percent), base: amount(line.derived_base, currency) });
+  return t('{percent}% of {base}', { percent: numberText(line.derived_percent), base: amount(line.derived_base, currency) });
 }
 
 /** Купили больше, а сумма с минусом, или вернули часть, а нужна доплата: новая цена — у всего количества сразу. */

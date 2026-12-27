@@ -1,5 +1,6 @@
 import type { BundleOffer, OfferedComponent, OfferedEntry, OfferedProduct, RecordData } from '../api';
 import { t } from '../lib/i18n';
+import { numberText } from '../lib/numbers';
 import { amount, preferredEntry, termName, type LineDraft } from '../lib/quoteLines';
 
 interface Props {
@@ -24,7 +25,7 @@ interface Props {
 
 const priceText = (entry: OfferedEntry, currency: unknown): string =>
   [
-    entry.derived_percent != null ? t('{percent}% of other lines', { percent: Number(entry.derived_percent) }) : amount(entry.unit_price, currency),
+    entry.derived_percent != null ? t('{percent}% of other lines', { percent: numberText(entry.derived_percent) }) : amount(entry.unit_price, currency),
     entry.billing_period ? t('per {period}', { period: termName(entry.billing_period) }) : termName(entry.selling_model),
   ].filter(Boolean).join(' ');
 

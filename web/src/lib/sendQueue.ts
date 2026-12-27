@@ -144,9 +144,9 @@ export interface Choice<T> {
   keyOf: (row: T) => string;
   isChosen: (row: T) => boolean;
   toggle: (row: T, on: boolean) => void;
-  /** Выбрать всё, что предложено, или ничего. */
+  /** Выбрать всё, что предложено, или ничего: тогда и новая сама не отметится. */
   toggleAll: (on: boolean) => void;
-  /** Выбрать только эти. Появится в списке новая — сама не отметится, пока пользователь не тронет флажки. */
+  /** Выбрать только эти. Появится в списке новая — сама не отметится, пока не выберут всё. */
   only: (rows: readonly T[]) => void;
   /** Забыть, что отметил пользователь: письмо ушло, и второе по прежней отметке уходить не должно. */
   forget: (ids: readonly string[]) => void;
@@ -176,12 +176,7 @@ export function useChoice<T extends { id: string }>(rows: readonly T[], offer: (
     offer,
     keyOf,
     isChosen,
-    toggle: (row, on) => {
-      // Что само не отметилось, не отметится и от чужого флажка.
-      const kept = closed ? rows.filter((one) => !own.has(one.id)).map((one) => [one.id, null] as const) : [];
-      setOwn((now) => new Map([...now, ...kept]).set(row.id, on ? markOf(row) : null));
-      setClosed(false);
-    },
+    toggle: (row, on) => setOwn((now) => new Map(now).set(row.id, on ? markOf(row) : null)),
     only: (wanted) => {
       setOwn(new Map(rows.map((row) => [row.id, wanted.includes(row) ? markOf(row) : null])));
       setClosed(true);
@@ -190,7 +185,7 @@ export function useChoice<T extends { id: string }>(rows: readonly T[], offer: (
     // «Все» — все предложенные: их и так выбрали бы, отдельная отметка им не нужна.
     toggleAll: (on) => {
       setOwn(new Map(on ? [] : rows.map((row) => [row.id, null])));
-      setClosed(false);
+      setClosed(!on);
     },
   };
 }

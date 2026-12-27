@@ -27,32 +27,52 @@ export function pastedNumber(text: string, grouped = true): string | null {
 const numeric = (target: EventTarget | null): HTMLInputElement | null =>
   target instanceof HTMLInputElement && (target.type === 'number' || /^(decimal|numeric)$/.test(target.getAttribute('inputmode') ?? '')) ? target : null;
 
-/** Ставит текст вместо выделенного, как если бы его вставили: с событием `input` и, где браузер умеет, с отменой по Ctrl+Z. */
+/** Ставит текст вместо выделенного — пустой убирает, — как сделал бы браузер: с событием `input` и, где он умеет, с отменой по Ctrl+Z. */
 function insert(input: HTMLInputElement, text: string): void {
-  if (typeof document.execCommand === 'function' && document.execCommand('insertText', false, text)) return;
+  const done = typeof document.execCommand === 'function' && (text === '' ? document.execCommand('delete') : document.execCommand('insertText', false, text));
+  if (done) return;
   // У `type="number"` места курсора не узнать: заменяется всё.
   if (input.selectionStart === null) Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, text);
   else input.setRangeText(text, input.selectionStart, input.selectionEnd ?? input.selectionStart, 'end');
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+/** Число из поля лежит в буфере и само, рядом с текстом: в поле оно уже с точкой, и «1.125» оттуда — не тысяча и по-датски, и в другой вкладке. */
+const TYPE = 'application/x-crm-number';
+
+/** Выделенное в поле: каким его видно и каким его понимают поля. У `type="number"` браузер отдаёт только всё сразу, а показывает по-своему: «1,125». */
+function selected(input: HTMLInputElement): { text: string; number: string } | null {
+  if (input.selectionStart !== null) {
+    const text = input.value.slice(input.selectionStart, input.selectionEnd ?? undefined);
+    return text === '' ? null : { text, number: text };
+  }
+  const text = document.getSelection()?.toString() ?? '';
+  return text !== '' && text.replace(',', '.') === input.value ? { text, number: input.value } : null;
+}
+
+function onCopy(event: ClipboardEvent): void {
+  const input = numeric(event.target);
+  if (!input || event.defaultPrevented || !event.clipboardData || (event.type === 'cut' && input.readOnly)) return;
+  const found = selected(input);
+  if (!found) return;
+  event.preventDefault();
+  event.clipboardData.setData('text/plain', found.text);
+  event.clipboardData.setData(TYPE, found.number);
+  if (event.type === 'cut') insert(input, '');
+}
+
+function onPaste(event: ClipboardEvent): void {
+  const input = numeric(event.target);
+  if (!input || input.readOnly || input.disabled || event.defaultPrevented || !event.clipboardData) return;
+  const text = event.clipboardData.getData('text/plain');
+  const number = event.clipboardData.getData(TYPE) || pastedNumber(text, input.dataset.ungrouped === undefined);
+  if (number === null || number === text) return;
+  event.preventDefault();
+  insert(input, number);
+}
+
 /** Следит за вставкой во все числовые поля страницы, и в редактор ячейки, и в фильтры таблицы. */
 export function watchNumberPaste(): () => void {
-  /** Скопировано из числового поля: там число уже в виде, который поля понимают, и «1.125» — не тысяча и по-датски. */
-  let typed: string | null = null;
-  const onCopy = ({ target }: Event) => {
-    const input = numeric(target);
-    typed = input && (input.selectionStart === null ? input.value : input.value.slice(input.selectionStart, input.selectionEnd ?? undefined));
-  };
-  const onPaste = (event: ClipboardEvent) => {
-    const input = numeric(event.target);
-    if (!input || input.readOnly || input.disabled || event.defaultPrevented) return;
-    const text = event.clipboardData?.getData('text/plain') ?? '';
-    const number = text.trim() === typed ? typed : pastedNumber(text, input.dataset.ungrouped === undefined);
-    if (number === null || number === text) return;
-    event.preventDefault();
-    insert(input, number);
-  };
   document.addEventListener('copy', onCopy);
   document.addEventListener('cut', onCopy);
   document.addEventListener('paste', onPaste);

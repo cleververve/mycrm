@@ -9,6 +9,7 @@ import { USER_OBJECT } from './access';
 import { keepInLogic } from './conditionLogic';
 import { formatValue, isReference, picklistLabel } from './fields';
 import { t } from './i18n';
+import { numberText } from './numbers';
 import { describePeriod } from './periods';
 
 /** Чем вводится значение условия. */
@@ -281,6 +282,8 @@ export function filterRecordIds(filter: ListFilter, fields: FieldMeta[]): string
   return filter.conditions.flatMap((c) => (references.has(c.field) ? [c.value ?? []].flat().filter((v) => typeof v === 'string') : []));
 }
 
+const isNumeric = (field: FieldMeta) => field.type === 'integer' || field.type === 'decimal';
+
 /** Условие словами: «Converted is No», «Industry is any of Banking, Retail». */
 export function describeCondition(condition: FilterCondition, fields: FieldMeta[], names: NameMap): string {
   const field = fields.find((f) => f.name === condition.field);
@@ -298,10 +301,10 @@ export function describeCondition(condition: FilterCondition, fields: FieldMeta[
     // Условие по дате со временем задаёт день.
     if (field.type === 'datetime') return formatValue({ ...field, type: 'date' }, v);
     // Число показывается так, как его ввели, без округления до точности поля.
-    if (field.type === 'integer' || field.type === 'decimal') return String(v);
+    if (isNumeric(field)) return numberText(v);
     return formatValue(field, v);
   };
-  const text = value === undefined ? '' : Array.isArray(value) ? value.map(one).join(', ') : one(value);
+  const text = value === undefined ? '' : Array.isArray(value) ? value.map(one).join(isNumeric(field) ? '; ' : ', ') : one(value);
   return t('{field} {operator} {value}', { field: field.label, operator: label, value: text }).trim();
 }
 

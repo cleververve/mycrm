@@ -237,6 +237,7 @@ export function KeyInput({ field, label, value, disabled, empty = t('Any', {}, '
   return (
     <input
       type="text"
+      inputMode={field?.type === 'integer' || field?.type === 'decimal' ? 'decimal' : undefined}
       aria-label={label}
       placeholder={empty !== '' && field && isReference(field) ? t('{empty} (name or id)', { empty }) : empty}
       disabled={disabled}

@@ -81,11 +81,11 @@ it('understands a number pasted the way the page shows it', async () => {
   await screen.findByText('A page');
   const input = Object.assign(document.createElement('input'), { type: 'number' });
   document.body.append(input);
-  fireEvent.paste(input, { clipboardData: { getData: () => '1,200' } });
+  fireEvent.paste(input, { clipboardData: { getData: (type: string) => (type === 'text/plain' ? '1,200' : '') } });
   expect(input.value).toBe('1200');
   // Приложение закрыли — следить больше некому.
   cleanup();
-  fireEvent.paste(input, { clipboardData: { getData: () => '1,300' } });
+  fireEvent.paste(input, { clipboardData: { getData: (type: string) => (type === 'text/plain' ? '1,300' : '') } });
   expect(input.value).toBe('1200');
   input.remove();
 });

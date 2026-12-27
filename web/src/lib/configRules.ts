@@ -15,8 +15,8 @@ import type {
 import { availableListFields } from './fields';
 import { conditionsKey, filterRecordIds } from './filters';
 import { t } from './i18n';
+import { numberText } from './numbers';
 import { countRecordIds, countsKey, isBlankRow, plainNumber, priceFields, withKeys } from './priceRules';
-import { quantityText } from './quoteLines';
 import { relatedFields } from './relatedFields';
 
 export const NEW_CONFIG_RULE = 'new';
@@ -239,12 +239,12 @@ const REQUIRED: Record<'add' | 'must' | 'suggest', Record<RequiredPlace, (produc
   },
 };
 
-/** Что делает правило, одной фразой: «Adds 2 × Dock for each unit». */
-export function describeAction(rule: Pick<ConfigRule, 'action' | 'names' | 'row_count'>): string {
+/** Что делает правило, одной фразой: «Adds 2 × Dock for each unit». `line` — строка квоты: по ней видно, числовой ли атрибут, который ставит правило. */
+export function describeAction(rule: Pick<ConfigRule, 'action' | 'names' | 'row_count'>, line?: ObjectDescribe | null): string {
   const { action, names } = rule;
   switch (action.kind) {
     case 'require': {
-      const product = `${quantityText(action.quantity)} × ${names[action.product_id] ?? action.product_id}`;
+      const product = `${numberText(action.quantity)} × ${names[action.product_id] ?? action.product_id}`;
       const verb = action.add ? 'add' : action.must ? 'must' : 'suggest';
       return REQUIRED[verb][action.place === 'bundle' ? 'bundle' : action.per](product);
     }
@@ -270,7 +270,9 @@ export function describeAction(rule: Pick<ConfigRule, 'action' | 'names' | 'row_
       switch (value.kind) {
         case 'value':
         case 'path': {
-          const params = { field, from: value.kind === 'value' ? value.value : value.path };
+          const type = [...(line?.fields ?? []), ...(line?.attributes ?? [])].find((f) => f.name === field)?.type;
+          const isNumeric = field === 'quantity' || type === 'integer' || type === 'decimal';
+          const params = { field, from: value.kind === 'path' ? value.path : isNumeric ? numberText(value.value) : value.value };
           return suggest ? t('Suggests {field}: {from}', params) : t('Sets {field}: {from}', params);
         }
         case 'table': {
