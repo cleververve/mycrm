@@ -75,10 +75,15 @@ elif a[0] == 'exec':
         elif sql == 'SELECT 1': hang('ready'); print(1)
         else: f.write_text(sys.stdin.read())
 '''
-CARGO = '#!/bin/sh\n[ -e "$CRM_FAKE_DIR/fail-build" ] && { echo "error: does not compile" >&2; exit 101; }\nmkdir -p target/debug\nexec rustc -C debuginfo=0 -C strip=symbols --remap-path-prefix "$PWD"=/s src/main.rs -o target/debug/mycrm-server\n'
+# Сборка, чей потомок не слушает сигналов родителя и пишет в папку, пока жив.
+BUSY = '''#!/bin/sh
+(while [ -e "$CRM_FAKE_DIR/hang-$1" ]; do i=$((i + 1)); mkdir -p "busy/$((i % 50))"; : > "busy/$((i % 50))/$i"; [ $i -gt 50 ] && echo x > "$CRM_FAKE_DIR/hanging"; done) &
+echo $! > "$CRM_FAKE_DIR/busy-pid"; wait
+'''
+CARGO = '#!/bin/sh\n[ -e "$CRM_FAKE_DIR/hang-cargo" ] && { mkdir -p target; cd target; sh "$CRM_FAKE_DIR/../bin/busy" cargo; exit 1; }\n[ -e "$CRM_FAKE_DIR/fail-build" ] && { echo "error: does not compile" >&2; exit 101; }\nmkdir -p target/debug\nexec rustc -C debuginfo=0 -C strip=symbols --remap-path-prefix "$PWD"=/s src/main.rs -o target/debug/mycrm-server\n'
 # Сборка без --outDir — соседнего пакета: его dist делается из src. Страница несёт в себе то, что нашлось в node_modules.
 NPM = '''#!/bin/sh
-[ "$1 $2 $4" != 'run build ' ] || { [ ! -e "$CRM_FAKE_DIR/fail-package" ] || { echo 'the package does not build' >&2; exit 2; }; mkdir dist && cp src dist/index.js; exit; }
+[ "$1 $2 $4" != 'run build ' ] || { [ ! -e "$CRM_FAKE_DIR/fail-package" ] || { echo 'the package does not build' >&2; exit 2; }; [ ! -e "$CRM_FAKE_DIR/hang-package" ] || sh "$CRM_FAKE_DIR/../bin/busy" package; mkdir dist && cp src dist/index.js; exit; }
 case "$1 $2" in
   'run build') [ -e "$CRM_FAKE_DIR/fail-client" ] && { echo 'TS2322: a type error' >&2; exit 2; }; echo "$PWD $*" >> "$CRM_FAKE_DIR/npm-build"; [ -e "$CRM_FAKE_DIR/no-page" ] || cat package.json page node_modules/@x/*/dist/index.js node_modules/react/index.js > "$5/index.html" 2> /dev/null || true
   [ ! -e "$CRM_FAKE_DIR/stale-gz" ] || echo old | gzip > "$5/index.html.gz";;
@@ -154,7 +159,7 @@ class ReleaseTest(unittest.TestCase):
             (self.dir / d).mkdir(parents=True)
         (self.fake / 'containers/db').write_text('5432\n')
         (self.fake / '5432/crm').write_text('crm.account 3\nmig 60\n')
-        for name, text in (('docker', DOCKER), ('cargo', CARGO), ('npm', NPM)):
+        for name, text in (('docker', DOCKER), ('cargo', CARGO), ('npm', NPM), ('busy', BUSY)):
             (self.dir / 'bin' / name).write_text(text)
             (self.dir / 'bin' / name).chmod(0o755)
         with socket.socket() as s:
@@ -428,6 +433,31 @@ class ReleaseTest(unittest.TestCase):
         self.untouched(head)
         (self.dir / 'grid').rename(self.dir / 'moved')
         self.assertIn('нет закреплённого коммита', self.release('deploy', 'mc-1', code=1))
+
+    def test_a_sibling_that_is_behind_is_not_advised(self):
+        first, second = self.grid('one'), self.grid('two')
+        self.pin(second)
+        folder = self.dir / 'grid'
+        self.git(folder, 'switch', '-qc', 'older', first)
+        out = self.release('check', 'mc-1', code=0)
+        self.assertIn(f'grid в соседней папке на {first[:7]}, а страница собирается с закреплённым {second[:7]}: соседняя папка отстаёт, в ней нет закреплённых коммитов: 1', out)
+        self.grid('other')  # разошлись: новое есть, но закреплённого в нём нет
+        for out in (out, self.release('check', 'mc-1', code=0)):
+            self.assertIn('соседняя папка отстаёт', out)
+            self.assertNotIn('вписать', out)
+
+    def test_an_interrupted_build_ends_with_all_it_started(self):
+        self.pin(self.grid('one'))
+        head = self.head()
+        for point in ('package', 'cargo'):
+            out = self.interrupt(point, signal.SIGTERM, 1)
+            self.assertIn('прервано сигналом SIGTERM', out)
+            self.assertFalse(Path('/proc', (self.fake / 'busy-pid').read_text().strip()).exists())
+            self.assertEqual(list((self.dir / 'state').glob('release-*-*')), [])
+            self.untouched(head)
+            shutil.rmtree(self.tree / 'server/target', ignore_errors=True)
+        self.release('deploy', 'mc-1', code=0)
+        self.assertRegex(self.page(), '<one><react>$')
 
     def test_old_packages_do_not_pile_up(self):
         made = [self.grid(str(n)) for n in range(4)]

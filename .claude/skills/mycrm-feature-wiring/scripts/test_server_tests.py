@@ -46,6 +46,8 @@ CARGO = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 D = Path(os.environ['FAKE'])
+if (D / 'messages').exists():
+    print((D / 'messages').read_text()); sys.exit((D / 'stderr').read_text() if (D / 'stderr').exists() else 101)
 if (D / 'broken').exists():
     print(json.dumps({'reason': 'compiler-message', 'message': {'level': 'error', 'rendered': 'error[E0425]: cannot find value `x`'}})); sys.exit(101)
 print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'serde', 'kind': ['lib']}, 'profile': {'test': False}, 'executable': None}))
@@ -215,6 +217,34 @@ class ServerTests(unittest.TestCase):
         (self.fake / 'broken').touch()
         self.assertIn('error[E0425]', self.go(code=2))
         self.assertEqual(self.ran(), [])
+
+    def test_the_source_of_a_closed_dependency_is_not_shown(self):
+        # Журнал CI публичный, а rustc цитирует и исходник закрытой git-зависимости: в самом месте, в примечании, в раскрытом макросе.
+        theirs = {'file_name': '/home/x/.cargo/git/checkouts/flowman-1/29fe74d/src/lib.rs', 'line_start': 7, 'column_start': 1, 'expansion': None}
+        ours = {'file_name': 'src/flows.rs', 'line_start': 12, 'column_start': 5, 'expansion': None}
+
+        def said(spans, children=(), package='path+file:///x/server#mycrm-server@0.1.0'):
+            message = {'level': 'error', 'code': {'code': 'E0308'}, 'message': 'mismatched types', 'spans': spans, 'children': list(children), 'rendered': 'error: mismatched types\n7 | fn secret()\n'}
+            (self.fake / 'messages').write_text(json.dumps({'reason': 'compiler-message', 'package_id': package, 'message': message}))
+            return self.go(code=2)
+        self.assertIn('fn secret()', said([ours]))  # свой код показывается, как был
+        note = {'level': 'note', 'message': 'defined here', 'code': None, 'children': [], 'rendered': None}
+        for spans, children in (([ours, theirs], []), ([ours], [{**note, 'spans': [theirs]}]), ([ours], [{**note, 'spans': [], 'children': [{**note, 'spans': [theirs]}]}]),
+                                ([{**ours, 'expansion': {'span': ours, 'def_site_span': theirs, 'macro_decl_name': 'm!'}}], [])):
+            out = said(spans, children)
+            self.assertNotIn('secret', out)
+            self.assertIn('error[E0308]: mismatched types\n  --> src/flows.rs:12:5\n', out)
+            self.assertNotIn('lib.rs', out)
+        self.assertNotIn('secret', said([ours], package='git+https://example.com/closed.git?rev=1#closed@0.1.0'))
+        # То, что cargo пишет мимо сообщений rustc.
+        (self.fake / 'messages').write_text('')
+        for text, shown in (('error: failed to parse manifest at `/home/x/.cargo/git/checkouts/flowman-1/29fe74d/Cargo.toml`\n7 | secret = 1', False),
+                            ('error: failed to run custom build command for `closed v0.1.0 (https://example.com/closed.git?rev=1#1)`\n--- stderr\nsecret', False),
+                            ('error: linking failed\nsecret', True)):
+            (self.fake / 'stderr').write_text(text)
+            out = self.go(code=2)
+            self.assertIn(text.split('\n')[0], out)
+            self.assertEqual('secret' in out, shown)
 
     def test_the_template_follows_the_migrations(self):
         self.go(code=0)

@@ -69,12 +69,31 @@ def say(text):
 
 def run(*args, cwd=None, stdin=None, stdout=subprocess.PIPE, env=None, what=None):
     # Ctrl-C приходит всей группе терминала, а docker от него выходит с кодом 0 и пустым ответом, хотя команда в контейнере
-    # идёт дальше. Своя сессия: сигнал получает только скрипт.
-    done = subprocess.run([str(a) for a in args], cwd=cwd, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, env=env, start_new_session=args[0] == 'docker')
-    if done.returncode:
-        tail = done.stderr.decode(errors='replace').strip().splitlines()[-15:]
-        raise Refused(f'{what or " ".join(str(a) for a in args[:4])}: код {done.returncode}\n' + '\n'.join(tail))
-    return (done.stdout or b'').decode().strip()
+    # идёт дальше. Своя сессия: сигнал получает только скрипт. Сборке она нужна, чтобы прерванная завершилась вся: npm и cargo
+    # запускают других, и те писали бы дальше.
+    own = args[0] in ('docker', 'nice', 'npm')
+    with subprocess.Popen([str(a) for a in args], cwd=cwd, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, env=env, start_new_session=own) as process:
+        try:
+            out, error = process.communicate()
+        except BaseException:
+            end_group(process) if own else process.kill()
+            raise
+    if process.returncode:
+        tail = error.decode(errors='replace').strip().splitlines()[-15:]
+        raise Refused(f'{what or " ".join(str(a) for a in args[:4])}: код {process.returncode}\n' + '\n'.join(tail))
+    return (out or b'').decode().strip()
+
+
+def end_group(process):
+    """Завершает процесс со всеми, кого он запустил, и ждёт, пока их не станет."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        for _ in range(100):
+            os.killpg(process.pid, 0)
+            time.sleep(0.05)
+    except ProcessLookupError:
+        pass
 
 
 def git(tree, *args):
@@ -335,14 +354,18 @@ class Release:
         if subprocess.run(['git', '-C', sibling, 'cat-file', '-e', f'{sha}^{{commit}}'], capture_output=True).returncode:
             raise Refused(f'в {sibling} нет закреплённого коммита {sha} (web/{PINNED}); забрать его: git -C {sibling} fetch')
         if (head := git(sibling, 'rev-parse', 'HEAD')) != sha:
-            ahead = git(sibling, 'rev-list', '--count', f'{sha}..{head}')
-            say(f'Внимание: {sibling.name} в соседней папке на {head[:7]} (новых коммитов: {ahead}), а страница собирается с закреплённым {sha[:7]}. '
-                f'Чтобы взять новый, вписать в web/{PINNED} и закоммитить {head}')
+            count = lambda commits: git(sibling, 'rev-list', '--count', commits)
+            where = f'Внимание: {sibling.name} в соседней папке на {head[:7]}'
+            if behind := int(count(f'{head}..{sha}')):
+                say(f'{where}, а страница собирается с закреплённым {sha[:7]}: соседняя папка отстаёт, в ней нет закреплённых коммитов: {behind}')
+            else:
+                say(f'{where} (новых коммитов: {count(f"{sha}..{head}")}), а страница собирается с закреплённым {sha[:7]}. '
+                    f'Чтобы взять новый, вписать в web/{PINNED} и закоммитить {head}')
         kept = self.state.resolve() / 'packages'
         ready = kept / f'{sibling.name}-{sha}'
         if not ready.is_dir():
             say(f'Сборка {sibling.name} {sha[:7]}')
-            with tempfile.TemporaryDirectory(dir=self.state, prefix='release-package-') as out:
+            with tempfile.TemporaryDirectory(dir=self.state, prefix='release-package-', ignore_cleanup_errors=True) as out:
                 unpack(sibling, sha, Path(out))
                 run('npm', 'ci', '--no-audit', '--no-fund', cwd=out, what=f'зависимости {sibling.name}')
                 run('nice', '-n', '10', 'npm', 'run', 'build', cwd=out, what=f'сборка {sibling.name}')
@@ -376,8 +399,8 @@ class Release:
         if not installed.is_dir():
             raise Refused(f'{tree}/web: зависимости клиента не установлены (npm ci)')
         for left in [*self.state.glob('release-web-*'), *self.state.glob('release-package-*')]:
-            shutil.rmtree(left)  # от убитого запуска; блокировка у нас, чужого здесь нет
-        with tempfile.TemporaryDirectory(dir=self.state, prefix='release-web-') as work:
+            shutil.rmtree(left, ignore_errors=True)  # от убитого запуска; блокировка у нас, чужого здесь нет
+        with tempfile.TemporaryDirectory(dir=self.state, prefix='release-web-', ignore_cleanup_errors=True) as work:
             # Сборка — в стороне: в дереве ветки пакеты ведут в рабочие папки соседей.
             web, out = Path(work) / '1/2/3/web', Path(work) / 'out'
             unpack(tree, sha, web.parent)

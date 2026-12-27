@@ -72,6 +72,14 @@ class CheckMigrationsTest(unittest.TestCase):
         self.assertIn('migrations/0004_b.sql: номер уже занят: migrations/0004_a.sql', out)
         self.assertIn('migrations/5-c.sql: имя не вида', out)
 
+    def test_a_name_that_git_would_quote(self):
+        self.write('0004_счета', 'four')
+        base = self.commit()
+        self.assertIn('Миграций: 3, новых: 0', self.check(0, base=base))
+        self.write('0004_счета', 'changed')
+        self.commit()
+        self.assertIn('migrations/0004_счета.sql: изменена', self.check(1, base=base))
+
     def test_nothing_to_compare_with_is_not_a_success(self):
         self.assertIn('сравнить не с чем', self.check(2, base='0' * 40))
 

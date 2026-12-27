@@ -14,11 +14,11 @@ import sys
 
 def migrations(commit):
     """Файл миграции → его содержимое (идентификатор blob)."""
-    done = subprocess.run(['git', 'ls-tree', '-r', '--full-tree', commit, '--', 'migrations/'], capture_output=True, text=True)
+    done = subprocess.run(['git', 'ls-tree', '-r', '-z', '--full-tree', commit, '--', 'migrations/'], capture_output=True, text=True)
     if done.returncode:
-        print(f'::error::Коммита {commit} нет в этой копии репозитория: миграции сравнить не с чем. {done.stderr.strip()}')
+        print(f'::error::Коммита {commit} нет в этой копии репозитория: миграции сравнить не с чем, сверить их руками (docs/ci.md). {done.stderr.strip()}')
         sys.exit(2)
-    return {path: about.split()[2] for about, path in (line.split('\t') for line in done.stdout.splitlines()) if path.endswith('.sql')}
+    return {path: about.split()[2] for about, path in (entry.split('\t', 1) for entry in done.stdout.split('\0') if entry) if path.endswith('.sql')}
 
 
 def number(path):

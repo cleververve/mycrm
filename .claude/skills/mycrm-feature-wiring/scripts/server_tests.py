@@ -66,6 +66,33 @@ def run(*command, what, **more):
     return done.stdout
 
 
+CLOSED = '/git/checkouts/'  # исходники git-зависимостей у cargo: репозиторий flowman закрытый, а журнал CI виден всем
+
+
+def closed(node):
+    """Ведёт ли хоть одно место сообщения rustc — с примечаниями и раскрытыми макросами — в закрытый исходник."""
+    if isinstance(node, dict):
+        return CLOSED in str(node.get('file_name')) or any(closed(value) for value in node.values())
+    return isinstance(node, list) and any(closed(value) for value in node)
+
+
+def rendered(message):
+    """Ошибка сборки, как её показать: rustc цитирует и чужой исходник, поэтому тогда — только текст и место в своём коде."""
+    said = message['message']
+    if not closed(said) and not message.get('package_id', '').startswith('git+'):
+        return said['rendered']
+    code = f"[{said['code']['code']}]" if said.get('code') else ''
+    places = [f"  --> {s['file_name']}:{s['line_start']}:{s['column_start']}" for s in said['spans'] if CLOSED not in s['file_name']]
+    return '\n'.join([f"error{code}: {said['message']}", *places, '  (исходник закрытой зависимости не показан: полностью — cargo build на своём компьютере)\n'])
+
+
+def build_log(text):
+    """Конец журнала cargo; его ошибка в закрытой зависимости — без подробностей: в них бывают строки её файлов."""
+    if CLOSED not in text and not re.search(r'build command for `[^`]*\(https?:', text):
+        return text
+    return '\n'.join(line for line in text.splitlines() if line.startswith('error'))
+
+
 class Postgres:
     """Контейнер этого дерева: `api` — с миграциями в template1, `plain` — обычный."""
 
@@ -194,8 +221,8 @@ class Tests:
             CHILDREN.discard(done)
         messages = [json.loads(line) for line in said.splitlines() if line.startswith('{')]
         if done.returncode:
-            errors = [m['message']['rendered'] for m in messages if m['reason'] == 'compiler-message' and m['message']['level'] == 'error']
-            raise Refused('не собирается:\n' + ('\n'.join(errors) or (self.out / 'build.log').read_text())[:4000])
+            errors = [rendered(m) for m in messages if m['reason'] == 'compiler-message' and m['message']['level'] == 'error']
+            raise Refused('не собирается:\n' + ('\n'.join(errors) or build_log((self.out / 'build.log').read_text()))[:4000])
         config = self.tree / '.cargo/config.toml'
         extra = tomllib.loads(config.read_text()).get('env', {}) if config.exists() else {}
         env = {**os.environ, **{name: str(value['value'] if isinstance(value, dict) else value) for name, value in extra.items()}}  # мимо cargo эти переменные не приходят

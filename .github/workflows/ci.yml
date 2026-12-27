@@ -40,6 +40,8 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             python3 -B .github/scripts/check_migrations.py HEAD^1  # HEAD — пробное слияние, его первый родитель — main
           else
+            # После принудительной отправки прежнего main в копии нет. Не отдаст его и GitHub — об этом скажет сама сверка.
+            git cat-file -e "$BEFORE^{commit}" 2> /dev/null || git fetch -q --no-tags origin "$BEFORE" || true
             python3 -B .github/scripts/check_migrations.py "$BEFORE" --merged
           fi
 
@@ -153,7 +155,8 @@ jobs:
         working-directory: server
         env:
           CRM_PACKAGES_TOKEN: ${{ secrets.CRM_PACKAGES_TOKEN }}
-        run: ../.github/scripts/with_token.sh cargo fetch --locked
+        # Об ошибке в Cargo.toml зависимости cargo говорит строками самого файла: они убираются.
+        run: ../.github/scripts/with_token.sh cargo fetch --locked 2>&1 | sed -E '/^ *[0-9]* *\|/d'
       # Сам собирает и поднимает два PostgreSQL той же версии, что в compose.yaml. Сеть cargo уже не нужна.
       - name: Тесты
         env:
@@ -205,9 +208,15 @@ jobs:
       - name: Зависимости
         working-directory: mycrm/web
         run: npm ci --no-audit --no-fund
-      - name: tsc и сборка
+      # Vitest и Vite цитируют код с ошибкой, а журнал виден всем: из закрытых пакетов в него ничего попадать не должно.
+      - name: Закреплённые пакеты — на место ссылок
+        run: mycrm/.github/scripts/packages.sh place
+      - name: tsc
         working-directory: mycrm/web
-        run: npm run build
+        run: npm run typecheck -- --pretty false
+      - name: Сборка
+        working-directory: mycrm/web
+        run: ../.github/scripts/build_page.sh
       - name: Словари
         working-directory: mycrm/web
         run: node scripts/check-texts.mjs
