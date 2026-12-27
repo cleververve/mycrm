@@ -1159,6 +1159,7 @@
  "the name of the flow must have 1 to 500 characters": "akışın adı 1 ile 500 karakter arasında olmalı",
  "the server is another one: enter its access token": "bu başka bir sunucu: onun erişim belirtecini girin",
  "the token must have 16 to 500 characters, without spaces": "belirteç 16 ile 500 karakter arasında olmalı, boşluk içermemeli",
+ "too many saves are waiting for each other: try again in a few seconds": "çok fazla kaydetme işlemi birbirini bekliyor: birkaç saniye sonra yeniden deneyin",
  "too many saves are waiting for flows: try again in a few seconds": "çok fazla kaydetme işlemi akışları bekliyor: birkaç saniye sonra yeniden deneyin",
  "url, secret and token must be text": "url, secret ve token metin olmalı",
  "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "bir ileti en çok {MAX_INVOICES} fatura için hatırlatma yapar: kalanlar için bir ileti daha gönderin",

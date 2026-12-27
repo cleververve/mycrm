@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use mycrm_server::flow_worker::{LEASE, keep_going, roots};
-use mycrm_server::seats::CONNECTIONS;
+use mycrm_server::seats::{CONNECTIONS, ONE_PROGRAM, PEOPLE, PROGRAMS, Seats};
 use mycrm_server::triggers::TIME_LIMIT;
 use mycrm_server::web::Https;
 use mycrm_server::{AppState, app, auth};
@@ -41,6 +41,31 @@ async fn soon<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(LONGEST, future).await.unwrap_or_else(|_| panic!("it takes too long: {what}"))
 }
 
+/// Журнал сервера, пока тест слушает: он и сервер — в одном потоке.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(text)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn listen(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish())
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
 /// `root` — администратор, остальные — с ролью «Standard User».
 struct Crm {
     app: Router,
@@ -56,9 +81,19 @@ impl Crm {
         Self::hurried(db, TIME_LIMIT).await
     }
 
+    /// Как работающий сервер: столько же соединений, и места ждут столько. Сам тест смотрит на базу мимо них.
+    async fn served(db: &PgPool, seats: Seats) -> Self {
+        let own = PgPoolOptions::new().max_connections(CONNECTIONS).connect_with((*db.connect_options()).clone()).await.unwrap();
+        Crm { db: db.clone(), ..Self::with(&own, TIME_LIMIT, seats).await }
+    }
+
     /// С этим сроком триггеров и флоу до сохранения.
     async fn hurried(db: &PgPool, trigger_time: Duration) -> Self {
-        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default() });
+        Self::with(db, trigger_time, Seats::default()).await
+    }
+
+    async fn with(db: &PgPool, trigger_time: Duration, seats: Seats) -> Self {
+        let app = app(AppState { db: db.clone(), secure_cookies: true, trigger_time, printer: env!("CARGO_BIN_EXE_mycrm-server").into(), backups: None, mail: Default::default(), flowman: Default::default(), seats });
         let (mut cookies, mut ids) = (HashMap::new(), HashMap::new());
         for name in ["root", "dana"] {
             let mut tx = db.begin().await.unwrap();
@@ -3003,11 +3038,6 @@ async fn a_lease_starts_when_the_call_is_taken(db: PgPool) {
     assert!(full, "the lease is shorter than it should be");
 }
 
-/// Столько соединений, сколько у сервера.
-async fn as_server(db: &PgPool) -> PgPool {
-    PgPoolOptions::new().max_connections(CONNECTIONS).connect_with((*db.connect_options()).clone()).await.unwrap()
-}
-
 /// Соединения с базой: сохранения стоят в очереди к записи, которую держит флоу.
 impl Crm {
     /// Сохранения одной записи: больше, чем у сервера соединений.
@@ -3015,59 +3045,80 @@ impl Crm {
         (0..CONNECTIONS as usize + 5).map(|n| tokio::spawn(self.request(entry, "PATCH", path, Some(body(n))))).collect()
     }
 
-    /// Стоящих в очереди к замку — столько.
-    async fn waiting(&self, count: usize) {
-        self.until(&format!("SELECT count(*) >= {count} FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).await;
+    async fn queue(&self) -> i64 {
+        let waiting = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        sqlx::query_scalar(waiting).fetch_one(&self.db).await.unwrap()
     }
 
-    /// Флоу читает и пишет CRM своим шагом, а люди открывают страницы.
+    /// К замку встали столько — и больше не встаёт никто.
+    async fn queued(&self, count: usize) {
+        soon("the queue", async {
+            while self.queue().await < count as i64 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        for _ in 0..10 {
+            assert_eq!(self.queue().await, count as i64, "saves that wait for a lock");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Флоу читает и пишет CRM своим шагом, а люди открывают страницы. Не успеет он — откажут сохранению, которое его ждёт.
     async fn works(&self, token: &str, contact: &str) {
         let contact = format!("records/contact/{contact}");
-        let started = Instant::now();
-        for n in 0..10 {
-            let (status, answer) = self.send(("authorization", token), "GET", "records/account?limit=5", None).await;
-            assert_eq!(status, StatusCode::OK, "{answer}");
-            let (status, answer) = self.send(("authorization", token), "PATCH", &contact, Some(json!({ "phone": n.to_string() }))).await;
-            assert_eq!(status, StatusCode::OK, "{answer}");
-            self.ok("dana", "GET", "records/account?limit=5", None).await;
-            self.ok("dana", "POST", "names", Some(json!({ "ids": [] }))).await;
-        }
-        assert!(started.elapsed() < Duration::from_secs(4), "the flow would not have answered in time: {:?}", started.elapsed());
+        let (status, answer) = self.send(("authorization", token), "GET", "records/account?limit=5", None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let (status, answer) = self.send(("authorization", token), "PATCH", &contact, Some(json!({ "phone": "1" }))).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        self.ok("dana", "GET", "records/account?limit=5", None).await;
+        self.ok("dana", "POST", "names", Some(json!({ "ids": [] }))).await;
     }
 
     async fn contact(&self) -> String {
         self.ok("dana", "POST", "records/contact", Some(json!({ "last_name": "Ann" }))).await["id"].as_str().unwrap().to_string()
+    }
+
+    /// Держит запись, как долгое сохранение.
+    async fn held(&self, account: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = self.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM crm.account WHERE id = $1 FOR UPDATE").bind(account).execute(&mut *tx).await.unwrap();
+        tx
+    }
+}
+
+/// Все сохранены.
+async fn all_saved(saving: Vec<tokio::task::JoinHandle<(StatusCode, Value)>>) {
+    for saving in saving {
+        let (status, answer) = soon("a save", saving).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{answer}");
     }
 }
 
 /// Одну запись сохраняют толпой, а флоу до сохранения ходит в CRM: ни он, ни читатели не стоят, и сохраняются все по очереди.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn saves_of_one_record_leave_connections_to_others(db: PgPool) {
-    let crm = Crm::new(&as_server(&db).await).await;
+    let crm = Crm::served(&db, Seats::default()).await;
     let mut flowman = Flowman::new().await;
     let (token, contact, acme) = (crm.token("dana").await, crm.contact().await, crm.account("Acme").await);
     crm.connect(&flowman.url).await;
     crm.before(&flowman, json!({ "events": ["changed"] })).await;
     let saving = crm.crowd(("cookie", &crm.cookies["dana"]), &format!("records/account/{acme}"), |n| json!({ "phone": format!("+{n}") }));
-    let count = saving.len();
     let first = flowman.next().await;
-    crm.waiting(5).await;
+    crm.queued(PEOPLE - 1).await;
     crm.works(&token, &contact).await;
     first.decide(json!([]));
-    for _ in 1..count {
+    for _ in 1..saving.len() {
         flowman.next().await.decide(json!([]));
     }
-    for saving in saving {
-        let (status, answer) = saving.await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{answer}");
-    }
+    all_saved(saving).await;
     assert!(flowman.is_quiet());
 }
 
 /// Сделку держит её флоу, а у квот своего флоу нет: в очереди к сделке стоят их сохранения.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn saves_of_a_locked_deal_leave_connections_to_others(db: PgPool) {
-    let crm = Crm::new(&as_server(&db).await).await;
+    let crm = Crm::served(&db, Seats::default()).await;
     let mut flowman = Flowman::new().await;
     let (token, contact, acme) = (crm.token("dana").await, crm.contact().await, crm.account("Acme").await);
     let made = async |object: &str, body: Value| crm.ok("root", "POST", &format!("records/{object}"), Some(body)).await["id"].as_str().unwrap().to_string();
@@ -3079,64 +3130,111 @@ async fn saves_of_a_locked_deal_leave_connections_to_others(db: PgPool) {
     let root = ("cookie", crm.cookies["root"].as_str());
     let held = tokio::spawn(crm.request(root, "PATCH", &format!("records/opportunity/{deal}"), Some(json!({ "name": "Won" }))));
     let call = flowman.next().await;
-    let saving = crm.crowd(root, &format!("records/quote/{quote}"), |n| json!({ "description": format!("Quote {n}") }));
-    crm.waiting(5).await;
+    let mut saving = crm.crowd(root, &format!("records/quote/{quote}"), |n| json!({ "description": format!("Quote {n}") }));
+    crm.queued(PEOPLE - 1).await;
     crm.works(&token, &contact).await;
     call.decide(json!([]));
-    for saving in saving.into_iter().chain([held]) {
-        let (status, answer) = saving.await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{answer}");
-    }
+    saving.push(held);
+    all_saved(saving).await;
     assert!(flowman.is_quiet());
 }
 
-/// Записи толпой сохраняет программа — тоже токеном, как и сам флоу: место, чтобы писать, ему остаётся, а лишним отказывают сразу.
+/// Запись толпой сохраняет программа: её флоу пишет в CRM своим токеном, а люди сохраняют другие записи с тем же флоу.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
-async fn saves_of_programs_leave_a_place_to_the_flow(db: PgPool) {
-    let crm = Crm::new(&as_server(&db).await).await;
+async fn saves_of_one_program_leave_places_to_the_flow_and_to_people(db: PgPool) {
+    let crm = Crm::served(&db, Seats::default()).await;
     let mut flowman = Flowman::new().await;
-    let (token, contact, acme) = (crm.token("dana").await, crm.contact().await, crm.account("Acme").await);
+    // Токены одного пользователя: предел — на токен.
+    let (program, token) = (crm.token("dana").await, crm.token("dana").await);
+    let (contact, acme, other) = (crm.contact().await, crm.account("Acme").await, crm.account("Other").await);
     crm.connect(&flowman.url).await;
     crm.before(&flowman, json!({ "events": ["changed"] })).await;
-    let saving = crm.crowd(("authorization", &token), &format!("records/account/{acme}"), |n| json!({ "phone": format!("+{n}") }));
+    let saving = crm.crowd(("authorization", &program), &format!("records/account/{acme}"), |n| json!({ "phone": format!("+{n}") }));
     let first = flowman.next().await;
-    crm.waiting(3).await;
+    crm.queued(ONE_PROGRAM - 1).await;
     crm.works(&token, &contact).await;
+    let person = crm.start("PATCH", &format!("records/account/{other}"), Some(json!({ "phone": "+7" })));
+    flowman.next().await.decide(json!([]));
+    all_saved(vec![person]).await;
     first.decide(json!([]));
-    let count = saving.len();
-    let answers = async {
-        let mut saved = 0;
-        for saving in saving {
-            let (status, answer) = saving.await.unwrap();
-            if status == StatusCode::OK {
-                saved += 1;
-            } else {
-                assert_eq!((status, problem(&answer).0), (StatusCode::SERVICE_UNAVAILABLE, "flows_busy"), "{answer}");
-            }
-        }
-        saved
-    };
-    let saved = tokio::select! {
-        saved = answers => saved,
-        () = async { loop { flowman.next().await.decide(json!([])) } } => unreachable!(),
-    };
-    assert!((4..count).contains(&saved), "{saved} of {count}");
+    for _ in 1..saving.len() {
+        flowman.next().await.decide(json!([]));
+    }
+    all_saved(saving).await;
+    assert!(flowman.is_quiet());
+}
+
+/// Места не дождались — `conflict`: ничего не сохранено, и можно повторить. Кто успел занять место, сохраняется.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_save_does_not_wait_for_a_place_without_end(db: PgPool) {
+    let crm = Crm::served(&db, Seats::waited_for(Duration::from_millis(1500))).await;
+    let acme = crm.account("Acme").await;
+    let (one, two) = (crm.token("dana").await, crm.token("dana").await);
+    let path = format!("records/account/{acme}");
+    let log = Log::default();
+    let _log = log.listen();
+    let held = crm.held(&acme).await;
+    let entries = [(("cookie", crm.cookies["dana"].as_str()), PEOPLE), (("authorization", &one), ONE_PROGRAM), (("authorization", &two), PROGRAMS - ONE_PROGRAM)];
+    let mut saving = Vec::new();
+    let mut late = Vec::new();
+    for (entry, places) in entries {
+        saving.extend((0..places).map(|_| tokio::spawn(crm.request(entry, "PATCH", &path, Some(json!({ "phone": "+1" }))))));
+    }
+    crm.queued(PEOPLE + PROGRAMS).await;
+    // Предпросмотр шаблона записей не запирает.
+    let (status, answer) = crm.call("root", "POST", "quote-templates/preview", Some(json!({ "body": "= Hi" }))).await;
+    assert_ne!(status, StatusCode::CONFLICT, "{answer}");
+    for (entry, _) in entries {
+        late.push(tokio::spawn(crm.request(entry, "PATCH", &path, Some(json!({ "phone": "+79991234567" })))));
+    }
+    for late in late {
+        let (status, answer) = soon("a refusal", late).await.unwrap();
+        let expected = "too many saves are waiting for each other: try again in a few seconds";
+        assert_eq!((status, problem(&answer)), (StatusCode::CONFLICT, ("conflict", None, expected)));
+    }
+    held.commit().await.unwrap();
+    all_saved(saving).await;
+    assert_eq!(crm.count("phone = '+1'").await, 1);
+    let log = log.text();
+    assert_eq!((log.matches("a save of a person is refused").count(), log.matches("a save of a program is refused").count()), (1, 2), "{log}");
+    assert!(!log.contains("+79991234567") && !log.contains(&acme), "{log}");
+}
+
+/// Клиент оборвал сохранение, которое ждёт замка: соединение ещё занято, и место тоже.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn an_abandoned_save_keeps_its_place_while_it_holds_a_connection(db: PgPool) {
+    let crm = Crm::served(&db, Seats::default()).await;
+    let acme = crm.account("Acme").await;
+    let path = format!("records/account/{acme}");
+    let held = crm.held(&acme).await;
+    let dana = ("cookie", crm.cookies["dana"].as_str());
+    for _ in 0..3 {
+        let saving = crm.crowd(dana, &path, |n| json!({ "phone": format!("+{n}") }));
+        crm.queued(PEOPLE).await;
+        saving.iter().for_each(|saving| saving.abort());
+    }
+    crm.queued(PEOPLE).await;
+    crm.ok("dana", "GET", "records/account?limit=5", None).await;
+    held.commit().await.unwrap();
+    // Соединения вернулись, а с ними и места: ничего из оборванного не сохранено.
+    all_saved((0..PEOPLE * 2).map(|_| tokio::spawn(crm.request(dana, "PATCH", &path, Some(json!({ "website": "x" }))))).collect()).await;
+    assert_eq!(crm.count("phone IS NULL AND website = 'x'").await, 1);
 }
 
 /// Флоу до сохранения сам создаёт записи с таким же флоу: цепочка кончается отказом, а не ждёт саму себя.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_chain_of_flows_before_saves_ends(db: PgPool) {
-    let crm = Crm::new(&as_server(&db).await).await;
+    let crm = Crm::served(&db, Seats::default()).await;
     let mut flowman = Flowman::new().await;
     let token = crm.token("dana").await;
     crm.connect(&flowman.url).await;
     crm.before(&flowman, json!({})).await;
-    let started = Instant::now();
+    let program = |n: usize| tokio::spawn(crm.request(("authorization", &token), "POST", "records/account", Some(json!({ "name": format!("A{n}") }))));
     let mut chain = vec![crm.start("POST", "records/account", Some(json!({ "name": "A0" })))];
     let mut calls = Vec::new();
     for n in 1..=4 {
         calls.push(flowman.next().await);
-        chain.push(tokio::spawn(crm.request(("authorization", &token), "POST", "records/account", Some(json!({ "name": format!("A{n}") })))));
+        chain.push(program(n));
     }
     let (status, answer) = chain.pop().unwrap().await.unwrap();
     assert_eq!((status, problem(&answer).0), (StatusCode::SERVICE_UNAVAILABLE, "flows_busy"));
@@ -3145,8 +3243,21 @@ async fn a_chain_of_flows_before_saves_ends(db: PgPool) {
         call.decide(json!([]));
         assert_eq!(saving.await.unwrap().0, StatusCode::CREATED);
     }
-    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     assert!(flowman.is_quiet());
+
+    // Начала программа с токеном самого флоу: пятому сохранению нет места, и флоу не дожидаются его — до своего срока.
+    let mut chain = vec![program(5)];
+    for n in 6..=9 {
+        calls.push(flowman.next().await);
+        chain.push(program(n));
+    }
+    let last = chain.pop().unwrap();
+    for saving in chain {
+        assert_eq!(problem(&soon("the end of the chain", saving).await.unwrap().1).0, "flow_unavailable");
+    }
+    // Места освободились — дошло и до последнего.
+    flowman.next().await.decide(json!([]));
+    assert_eq!(soon("the last save", last).await.unwrap().0, StatusCode::CREATED);
 }
 
 /// Флоу не ответил сохранению из скрипта: причина названа та же, без имени скрипта, а скрипту виден её код.

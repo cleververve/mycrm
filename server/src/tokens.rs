@@ -52,7 +52,11 @@ const FOR_PROGRAMS: &[(&str, &[Method])] = &[
 
 /// Пользователь, от имени которого пришла программа; кладёт в запрос только [`admit`].
 #[derive(Clone)]
-pub struct Program(pub CurrentUser);
+pub struct Program {
+    pub user: CurrentUser,
+    /// Id токена.
+    pub token: String,
+}
 
 /// Для маршрутов, где человеку делать нечего.
 impl FromRequestParts<AppState> for Program {
@@ -93,26 +97,26 @@ fn is_for_programs(request: &Request) -> bool {
 /// закрывает и те, которые пользователя не спрашивают (вход, выход). Запрос без токена не меняет.
 pub async fn admit(State(db): State<PgPool>, mut request: Request, next: Next) -> Response {
     let Some(token) = bearer(request.headers()) else { return next.run(request).await };
-    let user = match owner(&db, token).await {
-        Ok(user) => user,
+    let program = match owner(&db, token).await {
+        Ok(program) => program,
         Err(error) => return error.into_response(),
     };
     if !is_for_programs(&request) {
         let message = "an API token works only with records and descriptions of objects: sign in to the CRM to do this";
         return ApiError::new(StatusCode::FORBIDDEN, "not_for_programs", message).into_response();
     }
-    request.extensions_mut().insert(Program(user));
+    request.extensions_mut().insert(program);
     next.run(request).await
 }
 
 /// Чей токен. Читается из базы на каждый запрос: отзыв, срок и выключение пользователя действуют сразу.
-async fn owner(db: &PgPool, token: &str) -> Result<CurrentUser, ApiError> {
+async fn owner(db: &PgPool, token: &str) -> Result<Program, ApiError> {
     let secret = token.strip_prefix(PREFIX).unwrap_or_default();
     if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(refused());
     }
     // Время использования — не чаще раза в пять минут, как у сессии.
-    let user: Option<(String, bool)> = sqlx::query_as(
+    let found: Option<(String, String, bool)> = sqlx::query_as(
         "WITH k AS (
              SELECT t.id, t.user_id, t.last_used_at, u.is_admin
                FROM crm.api_token t
@@ -126,13 +130,13 @@ async fn owner(db: &PgPool, token: &str) -> Result<CurrentUser, ApiError> {
               WHERE t.id = k.id
                 AND (k.last_used_at IS NULL OR k.last_used_at < now() - interval '5 minutes')
          )
-         SELECT user_id::text, is_admin FROM k",
+         SELECT id::text, user_id::text, is_admin FROM k",
     )
     .bind(token_hash(token))
     .fetch_optional(db)
     .await?;
-    let (id, is_admin) = user.ok_or_else(refused)?;
-    Ok(CurrentUser { id, is_admin })
+    let (token, id, is_admin) = found.ok_or_else(refused)?;
+    Ok(Program { user: CurrentUser { id, is_admin }, token })
 }
 
 // ---------------------------------------------------------------------------

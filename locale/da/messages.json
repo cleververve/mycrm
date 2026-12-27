@@ -1159,6 +1159,7 @@
  "the name of the flow must have 1 to 500 characters": "flowets navn skal have 1 til 500 tegn",
  "the server is another one: enter its access token": "det er en anden server: angiv dens adgangstoken",
  "the token must have 16 to 500 characters, without spaces": "tokenet skal have 16 til 500 tegn uden mellemrum",
+ "too many saves are waiting for each other: try again in a few seconds": "for mange lagringer venter på hinanden: prøv igen om et par sekunder",
  "too many saves are waiting for flows: try again in a few seconds": "for mange lagringer venter på flows: prøv igen om et par sekunder",
  "url, secret and token must be text": "url, secret og token skal være tekst",
  "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "en mail kan højst påminde om {MAX_INVOICES} fakturaer: send en til om resten",

@@ -1159,6 +1159,7 @@
  "the name of the flow must have 1 to 500 characters": "назва флоу має містити від 1 до 500 символів",
  "the server is another one: enter its access token": "це інший сервер: введіть його токен доступу",
  "the token must have 16 to 500 characters, without spaces": "токен має містити від 16 до 500 символів, без пробілів",
+ "too many saves are waiting for each other: try again in a few seconds": "забагато збережень чекають одне на одне: спробуйте за кілька секунд",
  "too many saves are waiting for flows: try again in a few seconds": "забагато збережень чекають на флоу: спробуйте за кілька секунд",
  "url, secret and token must be text": "url, secret і token мають бути текстом",
  "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "лист нагадує не більше ніж про таку кількість рахунків: {MAX_INVOICES}. Про решту надішліть ще один",

@@ -2,37 +2,45 @@
 //!
 //! Сохранение ждёт чужого замка, не отпуская соединения, а флоу до сохранения держит замок секундами: десяток сохранений той же записи
 //! забирал весь пул, и стояли даже те, кто только читает, и шаги самого флоу. Поэтому запросы, которые пишут, берут место раньше
-//! соединения, а мест меньше, чем соединений. У программ места свои: флоу пишет в CRM и тогда, когда его ждут люди.
+//! соединения, а мест меньше, чем соединений. У программ места свои, и один токен всех не займёт: флоу пишет в CRM и тогда, когда его
+//! ждут люди и другие программы.
 
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use axum::extract::{FromRequestParts, MatchedPath, RawPathParams, Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 
 use crate::error::ApiError;
-use crate::flowman::{self, Flowman};
-use crate::{before_flows, tokens};
+use crate::tokens::Program;
 
 /// Соединений с базой у сервера.
 pub const CONNECTIONS: u32 = 20;
-const PEOPLE: usize = 8;
-const PROGRAMS: usize = 5;
+pub const PEOPLE: usize = 8;
+pub const PROGRAMS: usize = 7;
+/// Из них одному токену.
+pub const ONE_PROGRAM: usize = 4;
+/// Сколько ждут места. Долго: стоящие впереди сохраняются по очереди, и каждое может ждать своего флоу.
+const PATIENCE: Duration = Duration::from_secs(30);
 
-// Флоу ждут самое большее столько сохранений, и у программ остаётся место для того, что пишет сам флоу.
-const _: () = assert!(PROGRAMS > flowman::PLACES);
+const _: () = assert!(ONE_PROGRAM < PROGRAMS);
 // Прочие соединения — читателям и работе самого сервера.
-const _: () = assert!(PEOPLE + PROGRAMS + 5 < CONNECTIONS as usize);
+const _: () = assert!(PEOPLE + PROGRAMS + 5 <= CONNECTIONS as usize);
 
 /// Не GET, но записей не запирают: очередь не для них.
-const READERS: [&str; 7] = [
+const READERS: [&str; 9] = [
     "/api/names",
     "/api/reports/run",
     "/api/objects/{object}/formula-check",
+    "/api/objects/{object}/action-plan-templates/preview",
+    "/api/quote-templates/preview",
     "/api/flow-runs/{call}",
     "/api/auth/login",
     "/api/auth/logout",
@@ -41,25 +49,64 @@ const READERS: [&str; 7] = [
 
 /// Места людей и программ.
 #[derive(Clone)]
-pub(crate) struct Seats {
+pub struct Seats {
     people: Arc<Semaphore>,
     programs: Arc<Semaphore>,
+    /// Места токенов, которыми сейчас пишут, по их Id.
+    by_token: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    patience: Duration,
 }
 
 impl Default for Seats {
     fn default() -> Self {
-        Self { people: Arc::new(Semaphore::new(PEOPLE)), programs: Arc::new(Semaphore::new(PROGRAMS)) }
+        Self::waited_for(PATIENCE)
+    }
+}
+
+/// Место запроса: общее, а у программы — и среди мест её токена.
+struct Seat {
+    _own: Option<OwnedSemaphorePermit>,
+    _common: Option<OwnedSemaphorePermit>,
+}
+
+impl Seats {
+    /// Места, которых ждут самое большее столько.
+    pub fn waited_for(patience: Duration) -> Self {
+        Self { people: Arc::new(Semaphore::new(PEOPLE)), programs: Arc::new(Semaphore::new(PROGRAMS)), by_token: Arc::default(), patience }
+    }
+
+    fn of_token(&self, token: &str) -> Arc<Semaphore> {
+        let mut tokens = self.by_token.lock().unwrap_or_else(PoisonError::into_inner);
+        // Кто пишет или ждёт, держит свои места и сам: прочие записи не нужны.
+        tokens.retain(|_, seats| Arc::strong_count(seats) > 1);
+        tokens.entry(token.to_string()).or_insert_with(|| Arc::new(Semaphore::new(ONE_PROGRAM))).clone()
+    }
+
+    async fn take(&self, token: Option<&str>) -> Result<Seat, ApiError> {
+        let seat = async {
+            // Сначала среди своих: в общей очереди один токен не должен стоять весь.
+            let own = match token {
+                Some(token) => self.of_token(token).acquire_owned().await.ok(),
+                None => None,
+            };
+            let common = if token.is_some() { &self.programs } else { &self.people };
+            Seat { _own: own, _common: common.clone().acquire_owned().await.ok() }
+        };
+        timeout(self.patience, seat).await.map_err(|_| {
+            let who = if token.is_some() { "a program" } else { "a person" };
+            tracing::warn!("a save of {who} is refused: it has waited {} s for the saves before it", self.patience.as_secs());
+            // Тот же код, что у столкновения: ничего не сохранено, и повторить можно.
+            ApiError::conflict("conflict", "too many saves are waiting for each other: try again in a few seconds")
+        })
     }
 }
 
 /// Запрос, который пишет.
 #[derive(Clone)]
 struct Saving {
-    seats: Arc<Semaphore>,
-    /// Объект, записи которого сохраняет программа.
-    object: Option<String>,
-    /// Место среди ждущих флоу, взятое заранее, — до конца запроса.
-    place: Arc<OnceCell<OwnedSemaphorePermit>>,
+    seats: Seats,
+    /// Токен программы; нет — пишет человек.
+    token: Option<String>,
 }
 
 tokio::task_local! {
@@ -68,66 +115,58 @@ tokio::task_local! {
 
 /// Помнит, что запрос пишет, до его конца; само место возьмёт [`begin`]: тело запроса к тому времени уже получено.
 pub(crate) async fn with_seats(State(seats): State<Seats>, request: Request, next: Next) -> Response {
-    let path = request.extensions().get::<MatchedPath>().cloned();
-    let path = path.as_ref().map_or("", MatchedPath::as_str);
+    let path = request.extensions().get::<MatchedPath>().map_or("", MatchedPath::as_str);
     if [Method::GET, Method::HEAD].contains(request.method()) || READERS.contains(&path) {
         return next.run(request).await;
     }
-    let is_program = request.extensions().get::<tokens::Program>().is_some();
-    let (mut parts, body) = request.into_parts();
-    let params = if is_program && path.starts_with("/api/records/") { RawPathParams::from_request_parts(&mut parts, &()).await.ok() } else { None };
-    let object = params.as_ref().and_then(|params| params.iter().find(|(name, _)| *name == "object"));
-    let saving = Saving {
-        seats: if is_program { seats.programs } else { seats.people },
-        object: object.map(|(_, object)| object.to_string()),
-        place: Arc::default(),
-    };
-    SAVING.scope(saving, next.run(Request::from_parts(parts, body))).await
-}
-
-/// Взял ли запрос место среди ждущих флоу заранее.
-pub(crate) fn has_place() -> bool {
-    SAVING.try_with(|saving| saving.place.initialized()).unwrap_or(false)
+    let token = request.extensions().get::<Program>().map(|program| program.token.clone());
+    SAVING.scope(Saving { seats, token }, next.run(request)).await
 }
 
 /// Транзакция запроса и его место.
 pub struct Tx {
-    tx: Transaction<'static, Postgres>,
-    /// Освобождается после транзакции.
-    _seat: Option<OwnedSemaphorePermit>,
+    /// Пусто — уже закончена.
+    tx: Option<Transaction<'static, Postgres>>,
+    seat: Option<Seat>,
 }
 
 /// Начинает транзакцию; запрос, который пишет, сначала дождётся места. Вне запроса мест нет: сервер сам себя не ждёт.
-pub(crate) async fn begin(db: &PgPool, user_id: &str) -> Result<Tx, ApiError> {
+pub(crate) async fn begin(db: &PgPool) -> Result<Tx, ApiError> {
     let seat = match SAVING.try_with(Saving::clone) {
-        Ok(saving) => saving.seat(db, user_id).await?,
+        Ok(saving) => Some(saving.seats.take(saving.token.as_deref()).await?),
         Err(_) => None,
     };
-    Ok(Tx { tx: db.begin().await?, _seat: seat })
-}
-
-impl Saving {
-    /// Сохранения программ, у чьих объектов есть флоу до сохранения, — ещё и в пределе ждущих флоу: иначе они заняли бы все места
-    /// программ в очереди к одной записи, а флоу, который её держит, свою запись не сохранил бы. Людям это не нужно: места у них свои.
-    async fn seat(self, db: &PgPool, user_id: &str) -> Result<Option<OwnedSemaphorePermit>, ApiError> {
-        if let Some(object) = &self.object
-            && !self.place.initialized()
-            && before_flows::listen_to(db, object, user_id).await?
-        {
-            let flowman = Flowman::current();
-            self.place.get_or_try_init(|| flowman.place()).await?;
-        }
-        Ok(self.seats.acquire_owned().await.ok())
-    }
+    Ok(Tx { tx: Some(db.begin().await?), seat })
 }
 
 impl Tx {
-    pub async fn commit(self) -> Result<(), sqlx::Error> {
-        self.tx.commit().await
+    pub async fn commit(mut self) -> Result<(), sqlx::Error> {
+        match self.tx.take() {
+            Some(tx) => tx.commit().await,
+            None => Ok(()),
+        }
     }
 
-    pub async fn rollback(self) -> Result<(), sqlx::Error> {
-        self.tx.rollback().await
+    pub async fn rollback(mut self) -> Result<(), sqlx::Error> {
+        match self.tx.take() {
+            Some(tx) => tx.rollback().await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// Клиент ушёл, а запрос ждёт замка: соединение вернётся в пул, лишь когда база его дождётся. Место занято столько же, иначе
+/// оборванные сохранения забрали бы все соединения.
+impl Drop for Tx {
+    fn drop(&mut self) {
+        let (Some(tx), Some(seat)) = (self.tx.take(), self.seat.take()) else { return };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                // Не вышло — соединение потеряно, и держать больше нечего.
+                let _ = tx.rollback().await;
+                drop(seat);
+            });
+        }
     }
 }
 
@@ -135,12 +174,15 @@ impl Deref for Tx {
     type Target = PgConnection;
 
     fn deref(&self) -> &PgConnection {
-        &self.tx
+        // Забирают её только `commit` и `rollback`, а с ними и саму `Tx`.
+        let Some(tx) = &self.tx else { unreachable!() };
+        tx
     }
 }
 
 impl DerefMut for Tx {
     fn deref_mut(&mut self) -> &mut PgConnection {
-        &mut self.tx
+        let Some(tx) = &mut self.tx else { unreachable!() };
+        tx
     }
 }

@@ -1159,6 +1159,7 @@
  "the name of the flow must have 1 to 500 characters": "nazwa przepływu musi mieć od 1 do 500 znaków",
  "the server is another one: enter its access token": "to inny serwer: podaj jego token dostępu",
  "the token must have 16 to 500 characters, without spaces": "token musi mieć od 16 do 500 znaków, bez spacji",
+ "too many saves are waiting for each other: try again in a few seconds": "zbyt wiele zapisów czeka na siebie nawzajem: spróbuj ponownie za kilka sekund",
  "too many saves are waiting for flows: try again in a few seconds": "zbyt wiele zapisów czeka na przepływy: spróbuj ponownie za kilka sekund",
  "url, secret and token must be text": "url, secret i token muszą być tekstem",
  "a letter reminds of at most {MAX_INVOICES} invoices: send another one about the rest": "jedna wiadomość może przypominać najwyżej o tylu fakturach: {MAX_INVOICES}. O pozostałych wyślij kolejną",

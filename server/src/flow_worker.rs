@@ -168,7 +168,7 @@ async fn keep_clean(db: &PgPool) {
 
 async fn send_all(db: &PgPool, roots: Vec<Vec<u8>>, lease: Duration, stop: impl Future<Output = ()>) {
     let roots = Arc::new(roots);
-    // Слушает своим соединением: у пула их десять на всех.
+    // Слушает своим соединением: соединения пула — запросам.
     let own = PgPoolOptions::new().max_connections(1).max_lifetime(None).idle_timeout(None).connect_lazy_with((*db.connect_options()).clone());
     let mut listener = None;
     let mut sending = JoinSet::new();
@@ -421,17 +421,19 @@ async fn sift(conn: &mut PgConnection, lead: &Lead, checks: &mut usize) -> Resul
             let check = async |conn: &mut PgConnection, rows: Range<usize>| {
                 check(conn, lead, &object, condition, zone.as_deref(), &records[rows.clone()], &old[rows]).await
             };
-            match check(conn, 0..ids.len()).await? {
-                Ok(matching) => verdicts = matching.into_iter().map(Some).collect(),
-                // Дело в значениях одной из записей: прочие из-за неё не пропадут.
-                Err(error) if error.code == "invalid_value" && ids.len() > 1 => {
-                    // Долго: другим работникам — очередь после этого.
-                    *checks = 0;
-                    for (n, verdict) in verdicts.iter_mut().enumerate() {
-                        *verdict = check(conn, n..n + 1).await?.ok().map(|matching| matching[0]);
+            let mut unsure = vec![0..ids.len()];
+            while let Some(rows) = unsure.pop() {
+                match check(conn, rows.clone()).await? {
+                    Ok(matching) => verdicts[rows].iter_mut().zip(matching).for_each(|(verdict, matches)| *verdict = Some(matches)),
+                    // Дело в значениях какой-то из записей: прочие из-за неё не пропадут. Ищем её делением пополам.
+                    Err(error) if error.code == "invalid_value" && rows.len() > 1 => {
+                        // Долго: другим работникам — очередь после этого.
+                        *checks = 0;
+                        let middle = rows.start + rows.len() / 2;
+                        unsure.extend([middle..rows.end, rows.start..middle]);
                     }
+                    Err(_) => verdicts[rows].fill(None),
                 }
-                Err(_) => verdicts.fill(None),
             }
         }
         let with = |verdict: Option<bool>| ids.iter().zip(&verdicts).filter(|(_, found)| **found == verdict).map(|(id, _)| id.as_str()).collect::<Vec<_>>();

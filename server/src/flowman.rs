@@ -32,7 +32,7 @@ pub struct Flowman {
 }
 
 /// Ожидающее сохранение держит соединение с базой и замки записей; предел обрывает и цепочку, в которой флоу зовут друг друга.
-pub(crate) const PLACES: usize = 4;
+const PLACES: usize = 4;
 /// Код отказа, когда места среди ждущих флоу нет.
 pub(crate) const FLOWS_BUSY: &str = "flows_busy";
 const LONGEST_QUEUE: Duration = Duration::from_secs(1);

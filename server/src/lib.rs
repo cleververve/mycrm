@@ -106,6 +106,8 @@ pub struct AppState {
     /// Почтовый сервер, через который уходят счета.
     pub mail: mail::Mail,
     pub flowman: flowman::Flowman,
+    /// Сколько запросов пишут разом ([`seats`]).
+    pub seats: seats::Seats,
 }
 
 pub fn app(state: AppState) -> Router {
@@ -309,7 +311,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/role-assignments/history", get(role_assignments::history))
         .layer(axum::middleware::from_fn(rules::with_time_zone))
         // Внутри входа программ: места у них свои.
-        .layer(axum::middleware::from_fn_with_state(seats::Seats::default(), seats::with_seats))
+        .layer(axum::middleware::from_fn_with_state(state.seats.clone(), seats::with_seats))
         // Внутри языка запроса: отказы токену переводятся, как и прочие.
         .layer(axum::middleware::from_fn_with_state(state.db.clone(), tokens::admit))
         .layer(axum::middleware::from_fn_with_state((state.db.clone(), texts.clone()), language::with_language))
@@ -348,7 +350,7 @@ pub async fn begin_as(
     db: &PgPool,
     user_id: &str,
 ) -> Result<Tx, ApiError> {
-    let mut tx = seats::begin(db, user_id).await?;
+    let mut tx = seats::begin(db).await?;
     let zone = rules::request_zone();
     let zone = rules::known_zone(&mut tx, &zone).await?;
     sqlx::query("SELECT set_config('crm.user_id', $1, true), set_config('crm.time_zone', $2, true), set_config('crm.language', $3, true),

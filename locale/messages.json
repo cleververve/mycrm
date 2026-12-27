@@ -1019,6 +1019,7 @@
 "too many failed attempts, try again in a few minutes",
 "too many people are signing in: try again in a minute",
 "too many reports are being calculated: try again in a minute",
+"too many saves are waiting for each other: try again in a few seconds",
 "too many saves are waiting for flows: try again in a few seconds",
 "translation {1}: {text}",
 "trigger \"{1}\" crashed",

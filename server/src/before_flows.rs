@@ -11,7 +11,7 @@ use flowman_client::{Called, Error, Note};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
-use sqlx::{Acquire, PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection};
 use tokio::time::timeout;
 
 use crate::batch::same_value;
@@ -22,7 +22,6 @@ use crate::flowman::Link;
 use crate::meta::ObjectMeta;
 use crate::records::check_references;
 use crate::rules::known_zone;
-use crate::seats;
 use crate::triggers::{Event, Run, Subject, rejected};
 
 /// Записей в одном вызове.
@@ -100,15 +99,6 @@ async fn load(run: &mut Run, conn: &mut PgConnection, obj: &ObjectMeta) -> Resul
     };
     run.before_flows.insert(obj.name.clone(), flows.clone());
     Ok(flows)
-}
-
-/// Ждут ли сохранения этого пользователя флоу хоть при одном событии объекта — ещё до транзакции ([`seats`]).
-pub(crate) async fn listen_to(db: &PgPool, object: &str, user_id: &str) -> Result<bool, ApiError> {
-    let found = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM crm.flow_subscription WHERE object_rel = to_regclass('crm.' || quote_ident($1)) AND kind = 'before' AND is_active
-                           AND ignored_user_id IS DISTINCT FROM $2)",
-    );
-    Ok(found.bind(object).bind(user_id).fetch_one(db).await?)
 }
 
 /// Есть ли у объекта флоу до этого события. При проверке черновика триггера флоу не вызывают.
@@ -204,7 +194,7 @@ pub(crate) async fn fire(
         let matching = watched.into_iter().zip(matching).filter(|(_, matches)| *matches);
         let records = matching.map(|((i, changed), _)| (i, flow.payload(event, &subjects[i], &changed))).collect();
         for part in parts(records) {
-            if place.is_none() && !seats::has_place() {
+            if place.is_none() {
                 // Место — на всю очередь флоу: начатую не бросают на полпути.
                 place = Some(run.flowman.place().await?);
             }

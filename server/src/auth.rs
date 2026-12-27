@@ -65,7 +65,7 @@ impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        if let Some(Program(user)) = parts.extensions.get() {
+        if let Some(Program { user, .. }) = parts.extensions.get() {
             return Ok(user.clone());
         }
         // Токен, которого никто не проверил, сессией не подменяют.
