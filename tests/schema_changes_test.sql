@@ -508,7 +508,7 @@ BEGIN
     INSERT INTO crm.approval_process (object_rel, label, position, levels) VALUES ('crm.t_case', 'T87', 1, '[{}]');
     INSERT INTO crm.approval_request (object_rel, record_id, label, updates, status, watched, finished_date) VALUES
         ('crm.t_case', crm.system_user_id(), 'Waiting', '{}', 'pending', '{}', NULL),
-        ('crm.t_case', crm.system_user_id(), 'Over', '{}', 'approved', '{}', now());
+        ('crm.t_case', crm.system_user_id(), 'Over', '{}', 'rejected', '{}', now());
     INSERT INTO crm.action_plan_template (object_rel, label, tasks) VALUES ('crm.t_case', 'T87', '[{}]');
     INSERT INTO crm.action_plan (object_rel, record_id, label, skip_weekends, tasks, status, start_date, time_zone, finished_date) VALUES
         ('crm.t_case', crm.system_user_id(), 'Running', false, '[]', 'active', current_date, 'UTC', NULL),
