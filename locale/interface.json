@@ -2210,7 +2210,7 @@
  "Your roles do not allow you to create or change {object} records.",
  "Your roles do not allow you to create {object} records.",
  "Your roles do not allow you to manage price rules.",
- "Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.",
+ "Your roles do not show you all of this invoice, and the customer would get it without what is hidden. Ask a colleague who sees all of it to send it.",
  "Your session has ended. Sign in as {name} to go on where you stopped: what you have not saved is still there.",
  "Zeros in braces are the number itself: {format} makes {number}.",
  "a closing parenthesis has no opening one",

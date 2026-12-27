@@ -2723,5 +2723,5 @@
  "Check again": "Sjekk igjen",
  "The text is not shown: it names what your roles do not show you.": "Teksten vises ikke: den nevner noe rollene dine ikke viser deg.",
  "You do not see the address for invoices of this account. Several addresses are separated by commas.": "Du ser ikke kundens adresse for fakturaer. Skill flere adresser med komma.",
- "Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.": "Rollene dine viser deg ikke hele fakturaen, og det som er skjult, vil mangle i PDF-en. Se på PDF-en først, eller be en kollega om å sende den."
+ "Your roles do not show you all of this invoice, and the customer would get it without what is hidden. Ask a colleague who sees all of it to send it.": "Rollene dine viser deg ikke hele fakturaen, og kunden ville fått den uten det som er skjult. Be en kollega som ser hele fakturaen, om å sende den."
 }

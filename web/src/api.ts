@@ -613,7 +613,7 @@ export interface InvoiceEmailDraft {
   from: string | null;
   /** Пусто — у клиента нет адреса для счетов; `null` — пользователю он не виден. */
   to: string | null;
-  /** Часть счёта пользователю закрыта, и в документе её не будет. */
+  /** Часть счёта пользователю закрыта: отправить его он не может. */
   is_partial: boolean;
   subject: string;
   body: string;

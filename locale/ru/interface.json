@@ -2723,5 +2723,5 @@
  "Check again": "Проверить ещё раз",
  "The text is not shown: it names what your roles do not show you.": "Текст не показан: в нём есть то, что ваши роли вам не показывают.",
  "You do not see the address for invoices of this account. Several addresses are separated by commas.": "Вы не видите адрес этого клиента для счетов. Несколько адресов разделяйте запятыми.",
- "Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.": "Ваши роли показывают вам не весь счёт, и скрытого не будет в PDF. Сначала посмотрите PDF или попросите коллегу отправить счёт."
+ "Your roles do not show you all of this invoice, and the customer would get it without what is hidden. Ask a colleague who sees all of it to send it.": "Ваши роли показывают вам не весь счёт, и клиент получил бы его без скрытого. Попросите отправить его коллегу, который видит счёт целиком."
 }

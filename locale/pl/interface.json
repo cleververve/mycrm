@@ -2723,5 +2723,5 @@
  "Check again": "Sprawdź ponownie",
  "The text is not shown: it names what your roles do not show you.": "Treść nie jest pokazana: zawiera to, czego twoje role ci nie pokazują.",
  "You do not see the address for invoices of this account. Several addresses are separated by commas.": "Nie widzisz adresu tego klienta do faktur. Kilka adresów oddziel przecinkami.",
- "Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.": "Twoje role nie pokazują ci całej faktury, a tego, co ukryte, zabraknie w pliku PDF. Najpierw obejrzyj PDF albo poproś o wysłanie kogoś z zespołu."
+ "Your roles do not show you all of this invoice, and the customer would get it without what is hidden. Ask a colleague who sees all of it to send it.": "Twoje role nie pokazują ci całej faktury, a klient dostałby ją bez tego, co ukryte. Poproś o wysłanie osobę, która widzi całą fakturę."
 }

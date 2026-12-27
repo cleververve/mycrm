@@ -1067,6 +1067,7 @@
 "your roles do not allow you to see the attributes of bundle components",
 "your roles do not allow you to see the attributes of products",
 "your roles do not allow you to view {label} records",
+"your roles do not show you all of this invoice, and the customer would get it without what is hidden: ask a colleague who sees all of it to send it",
 "{1} \"{name}\" is in the recycle bin; restore it first",
 "{1} access needs an owner field: without it nobody would see the records",
 "{1} belongs to another account or has another currency",

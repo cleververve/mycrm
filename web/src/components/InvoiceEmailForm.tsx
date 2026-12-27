@@ -75,7 +75,7 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
       {loaded.error && <LoadError error={loaded.error} loading={loaded.loading} onRetry={loaded.reload} stale />}
       {draft.from === null && <p className="notice">{t('Email is not set up yet. An administrator sees how to do it in Billing Settings.')}</p>}
       {draft.is_partial && (
-        <p className="notice">{t('Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.')}</p>
+        <p className="notice">{t('Your roles do not show you all of this invoice, and the customer would get it without what is hidden. Ask a colleague who sees all of it to send it.')}</p>
       )}
       {sentBefore && (
         <p className="notice">
@@ -128,7 +128,7 @@ export function InvoiceEmailForm({ invoice, onTouched, onSent, onCancel }: Props
         </div>
       </div>
       <div className="form-actions">
-        <button type="submit" className="primary" disabled={busy || loaded.loading || isSending || draft.from === null}>
+        <button type="submit" className="primary" disabled={busy || loaded.loading || isSending || draft.is_partial || draft.from === null}>
           {busy ? t('Sending…') : draft.emails.length > 0 ? t('Send again') : t('Send', {}, 'email')}
         </button>
         <button type="button" disabled={busy} onClick={onCancel}>

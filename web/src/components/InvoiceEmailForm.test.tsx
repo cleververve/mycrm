@@ -82,7 +82,8 @@ test('what is hidden from the sender is said', async () => {
   mocks.invoiceEmail.mockResolvedValue(draft({ to: null, is_partial: true, emails: [email({ subject: null, body: null, recipients: [] })] }));
   open();
   expect((await to()).value).toBe('');
-  expect(screen.getByText(/will be missing in the PDF/)).toBeTruthy();
+  expect(screen.getByText(/the customer would get it without what is hidden/)).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send again' }).disabled).toBe(true);
   expect(screen.getByText(/You do not see the address/)).toBeTruthy();
   expect(screen.getByText(/^Already sent on [^@]*\.$/)).toBeTruthy();
   expect(screen.getByText(/The text is not shown/)).toBeTruthy();

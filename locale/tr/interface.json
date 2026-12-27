@@ -2723,5 +2723,5 @@
  "Check again": "Yeniden denetle",
  "The text is not shown: it names what your roles do not show you.": "Metin gösterilmiyor: rollerinizin size göstermediği bilgiler içeriyor.",
  "You do not see the address for invoices of this account. Several addresses are separated by commas.": "Bu müşterinin faturalar için adresini göremiyorsunuz. Birden fazla adresi virgülle ayırın.",
- "Your roles do not show you all of this invoice, and what is hidden will be missing in the PDF. Look at the PDF first, or ask a colleague to send it.": "Rolleriniz size faturanın tamamını göstermiyor ve gizli olanlar PDF’te yer almayacak. Önce PDF’e bakın veya bir iş arkadaşınızdan göndermesini isteyin."
+ "Your roles do not show you all of this invoice, and the customer would get it without what is hidden. Ask a colleague who sees all of it to send it.": "Rolleriniz size faturanın tamamını göstermiyor; müşteri faturayı gizli bilgiler olmadan alırdı. Göndermesini faturanın tamamını gören bir iş arkadaşınızdan isteyin."
 }

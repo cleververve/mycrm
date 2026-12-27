@@ -24205,6 +24205,10 @@ async fn an_invoice_is_emailed(db: PgPool) {
     sqlx::query("DELETE FROM crm.field_permission WHERE role_id = $1 AND column_name IN ('total', 'invoice_email')").bind(&clerk).execute(&db).await.unwrap();
     let seen = u.ok("dana", "GET", &path, None).await;
     assert_eq!((&seen["is_partial"], &seen["to"]), (&json!(true), &Value::Null), "{seen}");
+    // Счёта без сумм клиент не получит.
+    let last = seen["emails"][0]["id"].clone();
+    u.refused("dana", "POST", &path, Some(letter("pay@acme.test", "Hi", last)), "forbidden").await;
+    assert_eq!(u.ok("dana", "GET", &path, None).await["emails"].as_array().unwrap().len(), seen["emails"].as_array().unwrap().len());
     for email in seen["emails"].as_array().unwrap() {
         assert_eq!([&email["subject"], &email["body"], &email["recipients"], &email["error"]], [&Value::Null, &Value::Null, &json!([]), &Value::Null]);
     }

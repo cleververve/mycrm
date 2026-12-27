@@ -1129,5 +1129,6 @@
  "there is nothing new to export for these dates": "bu tarihler için aktarılacak yeni bir şey yok",
  "this invoice has been emailed since you opened this form: see the letters below before you send it again": "siz bu formu açtıktan sonra fatura e-postayla gönderildi: yeniden göndermeden önce aşağıdaki e-postalara bakın",
  "to export for accounting, you need the right to change all invoices and all payments": "muhasebe için aktarım yapmak üzere tüm faturaları ve tüm ödemeleri değiştirme hakkınız olmalı",
- "this invoice is being emailed right now: wait until it is known how that ended": "bu fatura şu anda gönderiliyor: sonucun belli olmasını bekleyin"
+ "this invoice is being emailed right now: wait until it is known how that ended": "bu fatura şu anda gönderiliyor: sonucun belli olmasını bekleyin",
+ "your roles do not show you all of this invoice, and the customer would get it without what is hidden: ask a colleague who sees all of it to send it": "rolleriniz size faturanın tamamını göstermiyor; müşteri faturayı gizli bilgiler olmadan alırdı: göndermesini faturanın tamamını gören bir iş arkadaşınızdan isteyin"
 }

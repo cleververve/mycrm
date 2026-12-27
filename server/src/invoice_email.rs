@@ -36,6 +36,12 @@ const TOLD: [&str; 6] = ["account_id", "currency", "total", "balance", "due_date
 const NEEDED: [(&str, &[&str]); 2] =
     [("invoice", &["account_id", "currency", "total", "issue_date", "due_date"]), ("invoice_line", &["description", "quantity", "unit_price", "amount"])];
 
+/// Закрыта ли пользователю часть счёта: в документ, который собирают его правами, она не попадёт.
+fn is_partial(access: &Access, data: &Value) -> bool {
+    !data["invoice"]["account"]["id"].is_string()
+        || NEEDED.iter().any(|(object, fields)| !access.can(object, Action::Read) || fields.iter().any(|field| access.field_hidden(object, field)))
+}
+
 /// Письмо можно слать только о выставленном счёте.
 async fn require_issued(conn: &mut PgConnection, id: &str) -> Result<(), ApiError> {
     let status: String = sqlx::query_scalar("SELECT status FROM crm.invoice WHERE id = $1").bind(id).fetch_one(conn).await?;
@@ -47,7 +53,7 @@ async fn require_issued(conn: &mut PgConnection, id: &str) -> Result<(), ApiErro
 
 /// `GET /api/invoices/{id}/email` → `{"from", "to", "subject", "body", "file", "contacts", "emails"}`: письмо, готовое к
 /// отправке, и прежние. `from` пуст — почта не настроена; `to` пуст — у клиента нет адреса для счетов, `null` — отправителю он не
-/// виден; `is_partial` — отправителю закрыта часть счёта, и в документе её не будет.
+/// виден; `is_partial` — ему закрыта часть счёта, и отправить он его не сможет.
 pub async fn draft(
     State(state): State<AppState>,
     Extension(texts): Extension<Cache>,
@@ -64,8 +70,6 @@ pub async fn draft(
     let account = &data["invoice"]["account"];
     let sees_account = account["id"].is_string();
     let sees_address = sees_account && !access.field_hidden("account", "invoice_email");
-    let is_partial = !sees_account
-        || NEEDED.iter().any(|(object, fields)| !access.can(object, Action::Read) || fields.iter().any(|field| access.field_hidden(object, field)));
     let contacts = contacts(&mut tx, &access, account["id"].as_str()).await?;
     let mut emails: Value = sqlx::query_scalar(EMAILS).bind(&id).fetch_one(&mut *tx).await?;
     // Чужое письмо — без того, что его читателю закрыто в самом счёте и у клиента.
@@ -88,7 +92,7 @@ pub async fn draft(
     Ok(Json(json!({
         "from": state.mail.from(),
         "to": sees_address.then(|| account["invoice_email"].as_str().unwrap_or_default()),
-        "is_partial": is_partial,
+        "is_partial": is_partial(&access, &data),
         "subject": subject,
         "body": body,
         "file": quote_templates::file_name(Document::Invoice, &data),
@@ -147,6 +151,9 @@ pub async fn send(
     require_issued(&mut tx, &id).await?;
     let mut template = quote_templates::template(&mut tx, Document::Invoice, None).await?;
     let data = quote_templates::translated(&mut tx, &texts, &user, Document::Invoice, &id, &mut template).await?;
+    if is_partial(&access, &data) {
+        return Err(ApiError::forbidden("your roles do not show you all of this invoice, and the customer would get it without what is hidden: ask a colleague who sees all of it to send it"));
+    }
     tx.commit().await?;
     let file = quote_templates::file(&state, Document::Invoice, &template, data).await?;
 
