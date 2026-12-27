@@ -448,15 +448,22 @@ export function formatDateTime(value: unknown, locale = shownLocale()): string {
     : date.toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
+/** Число текстом — ещё не сохранённая правка ячейки или длинное из истории: на языке пользователя и оно, а набранные знаки видны все. */
+function numberText(value: unknown, locale: string | undefined, least: number, most: number): string {
+  if (typeof value === 'number') return value.toLocaleString(locale, { minimumFractionDigits: least, maximumFractionDigits: most });
+  if (!/^-?\d+(\.\d+)?$/.test(String(value))) return String(value);
+  return new Intl.NumberFormat(locale, { minimumFractionDigits: least, maximumFractionDigits: 20 }).format(value as number);
+}
+
 /**
  * Текст значения поля для карточки и списка (lookup показывается отдельно). `currency` — валюта денежного поля: знаков — сколько принято
  * у неё, а не у поля, и больше, если они значащие. Неизвестна — как задано полем.
  */
 export function formatValue(field: FieldMeta, value: unknown, locale = shownLocale(), currency?: unknown): string {
   if (value === null || value === undefined || value === '') return '';
-  if (field.money && typeof value === 'number' && typeof currency === 'string' && currency !== '') {
+  if (field.money && typeof currency === 'string' && currency !== '') {
     const digits = currencyDigits(currency);
-    return value.toLocaleString(locale, { minimumFractionDigits: digits, maximumFractionDigits: Math.max(digits, field.scale ?? 20) });
+    return numberText(value, locale, digits, Math.max(digits, field.scale ?? 20));
   }
   switch (field.type) {
     case 'checkbox':
@@ -466,14 +473,9 @@ export function formatValue(field: FieldMeta, value: unknown, locale = shownLoca
     case 'datetime':
       return formatDateTime(value, locale);
     case 'integer':
-      return typeof value === 'number' ? value.toLocaleString(locale) : String(value);
+      return numberText(value, locale, 0, 3);
     case 'decimal':
-      return typeof value === 'number'
-        ? value.toLocaleString(locale, {
-            minimumFractionDigits: field.scale ?? 0,
-            maximumFractionDigits: field.scale ?? 20,
-          })
-        : String(value);
+      return numberText(value, locale, field.scale ?? 0, field.scale ?? 20);
     case 'picklist':
       return picklistLabel(field, String(value));
     case 'multipicklist':

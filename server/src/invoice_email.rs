@@ -6,7 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use lettre::Address;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -470,10 +470,12 @@ pub(crate) fn filled(text: &str, values: &[(&str, Option<String>)]) -> String {
 }
 
 /// Сумма, как её пишут на языке документа: разделители — из перевода образца «1,234.5», как и в самом документе. Знака нет: у
-/// кредит-ноты минус понятен и так. Знаков — сколько принято у валюты, и больше, если они значащие.
+/// кредит-ноты минус понятен и так. Знаков — сколько принято у валюты, но сотые, если они есть, видны и у иены:
+/// как `money` в документе.
 pub(crate) fn money(amount: &str, currency: &str, sample: &str) -> Option<String> {
-    let amount = amount.parse::<Decimal>().ok()?.abs().normalize();
-    let text = format!("{amount:.*}", digits(currency).max(amount.scale()) as usize);
+    let least = digits(currency);
+    let amount = amount.parse::<Decimal>().ok()?.abs().round_dp_with_strategy(least.max(2), RoundingStrategy::MidpointAwayFromZero).normalize();
+    let text = format!("{amount:.*}", least.max(amount.scale()) as usize);
     let (whole, cents) = text.split_once('.').unwrap_or((&text, ""));
     let marks = sample.strip_prefix('1').and_then(|rest| rest.strip_suffix('5')).and_then(|rest| rest.split_once("234"));
     let (thousands, point) = marks.unwrap_or((",", "."));
@@ -518,7 +520,7 @@ mod tests {
         data["invoice"]["total"] = json!("-5");
         let (subject, body) = letter(&data, &template);
         assert!(subject == "Credit note INV-1" && body.contains("credit note INV-1 for 5,00 EUR."), "{subject} {body}");
-        for (total, currency, said) in [("-1200", "JPY", "for 1 200 JPY."), ("1200.5", "JPY", "for 1 200,5 JPY."), ("1200.5", "KWD", "for 1 200,500 KWD."), ("7", "Points", "for 7,00 Points."), ("7", "", "for 7,00.")] {
+        for (total, currency, said) in [("-1200", "JPY", "for 1 200 JPY."), ("1200.5", "JPY", "for 1 200,5 JPY."), ("1200.5", "KWD", "for 1 200,500 KWD."), ("1200.456", "EUR", "for 1 200,46 EUR."), ("7", "Points", "for 7,00 Points."), ("7", "", "for 7,00.")] {
             data["invoice"]["total"] = json!(total);
             data["invoice"]["currency"] = json!(currency);
             assert!(letter(&data, &template).1.contains(said), "{total} {currency}");

@@ -100,23 +100,36 @@ test('each customer gets the letter CRM prepared, and the list learns of it', as
 });
 
 test('why a reminder was not sent is said once', async () => {
-  const before = [account('Acme', { last: last('sent') }), account('Globex', { last: last('sent') }), account('Third', { last: last('failed') })];
+  const before = [account('Acme', { last: last('sent') }), account('Globex', { last: last('sent') }), account('Late', { last: last('sent') }), account('Third', { last: last('failed') })];
   show(before);
   open();
   await check('Acme');
   mocks.sendReminder.mockRejectedValueOnce(new ApiError(400, 'mail_failed', 'the reminder was not sent: 550 no such user', null));
   mocks.reminder.mockImplementation(async (id: string) => {
+    if (id === 'Late') throw new ApiError(409, 'already_reminded', 'see below', null);
     if (id === 'Third') throw new TypeError('Failed to fetch');
     return draft({ to: `pay@${id}.test`, is_due: id !== 'Globex' });
   });
-  // Последнее у первого — это письмо, у второго — письмо коллеги, у третьего — прежнее.
-  show(before.map((one, n) => ({ ...one, last: { ...last('failed'), id: n === 2 ? 7 : 8 } })));
-  await send(3);
-  await screen.findByText('Sent 0 of 3. 3 letters were not sent.');
+  // Последнее у первого — это письмо, у третьего — прежнее, у остальных — письма коллеги.
+  show(before.map((one, n) => ({ ...one, last: { ...last('failed'), id: n === 3 ? 7 : 8 } })));
+  await send(4);
+  await screen.findByText('Sent 0 of 4. 4 letters were not sent.');
   await waitFor(() => expect(row('Globex')).toMatch(/Not sent.*Not sent: What this customer owes has changed/));
   expect(row('Acme')).toContain('the reminder was not sent: 550 no such user');
   expect(row('Acme').match(/not sent/gi)).toHaveLength(1);
+  expect(row('Late')).toMatch(/Not sent.*Another letter has been sent/);
   expect(row('Third')).toMatch(/Not sent.*The server did not answer, and the letter was not sent\./);
+});
+
+test('a letter whose end is unknown is told about once, unless it is a colleague’s', async () => {
+  show([account('Acme'), account('Initech')]);
+  open();
+  mocks.sendReminder.mockRejectedValueOnce(new ApiError(409, 'already_reminded', 'see below', null)).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+  await check('Acme');
+  show([account('Acme', { last: last('unknown') }), account('Initech', { last: last('unknown') })]);
+  await send(2);
+  await waitFor(() => expect(row('Acme')).toMatch(/Not known whether it was sent.*Another letter has been sent/));
+  expect(row('Initech').match(/Not known whether it was sent/g)).toHaveLength(1);
 });
 
 test('a letter that is no longer the one that was agreed to is not sent', async () => {

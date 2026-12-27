@@ -22711,10 +22711,9 @@ async fn quote_templates_are_kept_by_administrators(db: PgPool) {
     assert_eq!(spilled(&preview(json!({ "body": SPILL })).await.1)["template"]["logo"], false);
     assert_eq!(sent(&u, "root", &logo, vec![]).await.1["has_logo"], false);
     // Цена за единицу мельче копейки печатается целиком.
-    let shown = "#import \"/crm.typ\": *\n#panic(repr((unit-money(\"0.0045\"), unit-money(\"1100\"), money(\"-1234567.891\"))))";
+    let shown = "#import \"/crm.typ\": *\n#panic((unit-money(\"0.0045\"), unit-money(\"1100\"), money(\"-1234567.891\"), money(decimal(\"1234.57\") * decimal(\"0.21\"))).join(\" | \"))";
     let (_, answer) = preview(json!({ "body": shown })).await;
-    let message = answer["error"]["message"].as_str().unwrap();
-    assert!(["0.0045", "1,100.00", "1,234,567.89"].iter().all(|text| message.contains(text)), "{message}");
+    assert_eq!(answer["error"]["message"], "line 2: panicked with: 0.0045 | 1,100.00 | −1,234,567.89 | 259.26");
 
     // Ошибка называет строку шаблона; файлы сервера и чужие пакеты закрыты.
     for (body, said) in [

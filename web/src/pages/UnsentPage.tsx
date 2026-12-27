@@ -30,7 +30,6 @@ async function prepare(invoice: UnsentInvoice, sender: string | undefined) {
   return () => api.sendInvoice(invoice.id, { to: invoice.to ?? '', subject, body, after: invoice.last?.id ?? null, unless_skipped: true, sender });
 }
 
-const isOpen = (invoice: UnsentInvoice) => invoice.last?.status === 'unknown' || invoice.last?.status === 'sending';
 
 /** Выставленные счета, которые клиентам ещё не отправляли (docs/invoice-email.md). */
 export function UnsentPage() {
@@ -41,20 +40,23 @@ export function UnsentPage() {
     reload();
   });
   const invoices = data?.invoices ?? [];
+  const isUnknown = (invoice: UnsentInvoice) => invoice.last?.status === 'unknown' || queue.outcomes.get(invoice.id)?.state === 'unknown';
   const choice = useChoice(
     invoices,
     (invoice): Offer => {
       const outcome = queue.outcomes.get(invoice.id)?.state;
-      if (!invoice.may_send || outcome === 'sent') return 'never';
+      // Пока письмо отправляется, оно ещё может не уйти: снятый счёт из списка пропал бы.
+      if (!invoice.may_send || outcome === 'sent' || invoice.last?.status === 'sending') return 'never';
       // Письма не будет, но снять со страницы можно: на бумаге отдают чаще всего тем, у кого адреса нет.
-      if (!invoice.to || isOpen(invoice) || outcome === 'unknown') return data?.may_skip ? 'aside' : 'never';
+      if (!invoice.to || isUnknown(invoice)) return data?.may_skip ? 'aside' : 'never';
       return isSettled(invoice) ? 'no' : 'yes';
     },
     (invoice) => JSON.stringify([invoice.last?.id, invoice.last?.status, invoice.to, standingOf(invoice)]),
   );
   const isSending = queue.run?.isRunning === true;
   const picked = invoices.filter(choice.isChosen);
-  const aside = invoices.filter((invoice) => choice.offer(invoice) === 'aside').length;
+  // Адрес, который лишь скрыт от пользователя, у клиента есть: такие — только по одному.
+  const unsendable = invoices.filter((invoice) => choice.offer(invoice) === 'aside' && (invoice.to === '' || isUnknown(invoice)));
 
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<Error | null>(null);
@@ -128,9 +130,9 @@ export function UnsentPage() {
               {t('Do not email ({count})', { count: picked.length })}
             </button>
           )}
-          {aside > 0 && (
-            <button type="button" disabled={busy} onClick={choice.asideOnly}>
-              {t('Select only those that cannot be sent ({count})', { count: aside })}
+          {unsendable.length > 0 && (
+            <button type="button" disabled={busy || loading} onClick={() => choice.only(unsendable)}>
+              {t('Select only those that cannot be sent ({count})', { count: unsendable.length })}
             </button>
           )}
           <p role="status" className={choice.aside.length > 0 ? 'hint' : 'visually-hidden'}>

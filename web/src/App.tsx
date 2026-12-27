@@ -12,6 +12,7 @@ import { ALL_ITEMS, appMenu, fullMenu, HOME_PATH, isOutside, rememberApp, rememb
 import { backupWarning } from './lib/backups';
 import { language, t } from './lib/i18n';
 import { requestLanguage, restartInOwnLanguage } from './lib/languages';
+import { watchNumberPaste } from './lib/pastedNumber';
 import { binObjects } from './lib/recycleBin';
 import { Login } from './pages/Login';
 
@@ -46,6 +47,7 @@ type Session =
 /** Решает, что показать: вход или приложение вошедшего пользователя. */
 export function App() {
   const [session, setSession] = useState<Session>({ status: 'loading' });
+  useEffect(watchNumberPaste, []);
 
   useEffect(() => {
     // Любой запрос, на который сервер ответил «сессии нет», просит войти.

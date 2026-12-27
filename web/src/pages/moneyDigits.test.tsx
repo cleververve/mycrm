@@ -18,7 +18,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../api', async (importOriginal) => ({ ...(await importOriginal<typeof import('../api')>()), api: mocks }));
 
 const PERMISSIONS = { read: true, create: false, edit: false, delete: false, view_all: false, modify_all: false };
-const OBJECTS = ['gizmo', 'payment', 'invoice', 'contracted_price', 'pricebook_entry', 'pricebook'].map((name) => ({ name, label: name, permissions: PERMISSIONS }));
+const OBJECTS = ['gizmo', 'payment', 'invoice', 'contracted_price', 'pricebook_entry', 'pricebook', 'order_line', 'note'].map((name) => ({ name, label: name, permissions: PERMISSIONS }));
 vi.mock('../App', () => ({ useObjects: () => ({ objects: OBJECTS, me: { id: 'U1', name: 'Ann', username: 'ann', is_admin: false }, reload: () => {} }) }));
 
 const field = (name: string, type = 'text', extra: object = {}) =>
@@ -30,8 +30,9 @@ const FIELDS: Record<string, FieldMeta[]> = {
   contracted_price: [{ ...money('unit_price'), track_history: true }, field('currency')],
   pricebook_entry: [money('unit_price'), field('pricebook_id', 'masterdetail', { references: 'pricebook' }), field('gizmo_id', 'lookup', { references: 'gizmo' })],
   pricebook: [field('currency')],
+  order_line: [field('status'), field('note_id', 'lookup', { references: 'note' })],
 };
-const related: Record<string, string> = { pricebook: 'pricebook_entry.pricebook_id', gizmo: 'pricebook_entry.gizmo_id' };
+const related: Record<string, string> = { pricebook: 'pricebook_entry.pricebook_id', gizmo: 'pricebook_entry.gizmo_id', note: 'order_line.note_id' };
 const show = (path: string) => {
   const routes = [{ path: '/o/:object', element: <RecordList /> }, { path: '/o/:object/:id', element: <RecordPage /> }];
   render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [path] })} />);
@@ -118,6 +119,20 @@ test('a related list whose rows have currencies of their own', async () => {
   });
   show('/o/gizmo/X1?tab=related');
   await screen.findByText('1,200.00');
+  expect(mocks.listRecords.mock.calls.filter(([, { include }]) => include)).toHaveLength(2);
+  cleanup();
+  // Второй раз закрытое не спрашивают.
+  show('/o/gizmo/X1?tab=related');
+  await screen.findByText('1,200.00');
+  expect(mocks.listRecords.mock.calls.filter(([, { include }]) => include)).toHaveLength(2);
+});
+
+test('a related list without amounts does not ask for the currency', async () => {
+  mocks.getRecord.mockResolvedValue({ id: 'I1', name: 'Mixed' });
+  mocks.listRecords.mockResolvedValue(listed({ status: 'Open' }));
+  show('/o/note/I1?tab=related');
+  await screen.findByText('Row 0');
+  expect(mocks.listRecords.mock.calls.map(([object, { include }]) => [object, include])).toEqual([['order_line', undefined]]);
 });
 
 test('a list asks for the currency of the document together with the amounts', async () => {

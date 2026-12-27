@@ -130,7 +130,7 @@ describe('quote lines', () => {
     setTexts({ code: 'en', locale: null, direction: 'ltr', texts: {} });
   });
 
-  it('writes money the way the record page does, with the decimals of the currency', () => {
+  it('writes money the way the record page does, with the decimals of the currency', async () => {
     expect([money(1234, 'JPY'), money(1234.5, 'JPY'), money(1.5, 'Points')]).toEqual(['1,234 JPY', '1,234.5 JPY', '1.50 Points']);
     const field = { type: 'decimal', scale: 2 } as FieldMeta;
     for (const code of ['uk', 'da', 'tr', 'en']) {
@@ -138,13 +138,15 @@ describe('quote lines', () => {
       expect(amount(1234567.5, 'EUR')).toBe(formatValue(field, 1234567.5));
     }
     // Английский — исходный язык: вид чисел у него — как в браузере, а не всегда американский.
+    // Форматы запоминаются: у свежего модуля их ещё нет, что бы ни просили до этого теста.
+    vi.resetModules();
+    const fresh = await import('./quoteLines');
     const Format = Intl.NumberFormat;
     const made = vi.spyOn(Intl, 'NumberFormat').mockImplementation(function (...args) {
       return new Format(...args);
     });
-    // Форматы запоминаются по числу знаков: три до сих пор не просили.
-    amount(1, 'TND');
-    expect(made).toHaveBeenLastCalledWith(undefined, { minimumFractionDigits: 3, maximumFractionDigits: 6 });
+    fresh.amount(1, 'EUR');
+    expect(made).toHaveBeenLastCalledWith(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 });
     made.mockRestore();
   });
 

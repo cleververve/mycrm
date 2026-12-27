@@ -16,6 +16,7 @@ import { availableListFields } from './fields';
 import { conditionsKey, filterRecordIds } from './filters';
 import { t } from './i18n';
 import { countRecordIds, countsKey, isBlankRow, plainNumber, priceFields, withKeys } from './priceRules';
+import { quantityText } from './quoteLines';
 import { relatedFields } from './relatedFields';
 
 export const NEW_CONFIG_RULE = 'new';
@@ -243,7 +244,7 @@ export function describeAction(rule: Pick<ConfigRule, 'action' | 'names' | 'row_
   const { action, names } = rule;
   switch (action.kind) {
     case 'require': {
-      const product = `${action.quantity} × ${names[action.product_id] ?? action.product_id}`;
+      const product = `${quantityText(action.quantity)} × ${names[action.product_id] ?? action.product_id}`;
       const verb = action.add ? 'add' : action.must ? 'must' : 'suggest';
       return REQUIRED[verb][action.place === 'bundle' ? 'bundle' : action.per](product);
     }

@@ -261,23 +261,23 @@ mod tests {
     #[test]
     fn money_has_as_many_digits_as_its_currency() {
         let shown = |data: Value| {
-            let text = "#import \"/crm.typ\": *\n#panic((\"1200\", \"1200.5\", \"1200.500\", \"0.0045\").map(money).join(\" \"), unit-money(\"7\"), number(\"1200.50\"), number(\"2.345\", digits: 2))";
+            let text = "#import \"/crm.typ\": *\n#panic((\"1200\", \"1200.500\", decimal(\"1234.57\") * decimal(\"0.21\"), \"0.0045\").map(money).join(\" \"), (\"7\", \"0.00450\").map(unit-money).join(\" \"), number(\"1200.50\"), number(\"2.345\", digits: 2))";
             let job = serde_json::from_value(serde_json::json!({ "text": text, "data": data })).unwrap();
             typeset(job, Vec::new()).err().unwrap().message
         };
         let of = |currency: Value| serde_json::json!({ "lines": [], "invoice": { "currency": currency } });
         for (data, money, unit) in [
-            (of("JPY".into()), "1,200 1,200.5 1,200.5 0.0045", "7"),
-            (of("KWD".into()), "1,200.000 1,200.500 1,200.500 0.0045", "7.000"),
-            (of("EUR".into()), "1,200.00 1,200.50 1,200.50 0.0045", "7.00"),
-            (of("Points".into()), "1,200.00 1,200.50 1,200.50 0.0045", "7.00"),
+            (of("JPY".into()), "1,200 1,200.5 259.26 0", "7 0.0045"),
+            (of("KWD".into()), "1,200.000 1,200.500 259.260 0.005", "7.000 0.0045"),
+            (of("EUR".into()), "1,200.00 1,200.50 259.26 0.00", "7.00 0.0045"),
+            (of("Points".into()), "1,200.00 1,200.50 259.26 0.00", "7.00 0.0045"),
             // Валюта закрыта печатающему: её нет в записи вовсе.
-            (of(Value::Null), "1,200.00 1,200.50 1,200.50 0.0045", "7.00"),
-            (serde_json::json!({ "lines": [], "quote": {} }), "1,200.00 1,200.50 1,200.50 0.0045", "7.00"),
-            (serde_json::json!({ "lines": [], "quote": { "currency": "JPY" } }), "1,200 1,200.5 1,200.5 0.0045", "7"),
+            (of(Value::Null), "1,200.00 1,200.50 259.26 0.00", "7.00 0.0045"),
+            (serde_json::json!({ "lines": [], "quote": {} }), "1,200.00 1,200.50 259.26 0.00", "7.00 0.0045"),
+            (serde_json::json!({ "lines": [], "quote": { "currency": "JPY" } }), "1,200 1,200.5 259.26 0", "7 0.0045"),
         ] {
             let said = shown(data.clone());
-            assert_eq!(said, format!("panicked with: {money}, {unit}, 1,200.5, 2.35"), "{data}");
+            assert_eq!(said, format!("panicked with: {money}, {unit}, 1,200.50, 2.35"), "{data}");
         }
     }
 

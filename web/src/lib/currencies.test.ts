@@ -22,7 +22,7 @@ const field = (name: string, extra: Partial<FieldMeta> = {}) => ({ name, label: 
 
 describe('the decimals of a currency', () => {
   it('are known for those that do not have two', () => {
-    expect(['JPY', 'KWD', 'EUR', 'HUF', 'Points', ''].map(currencyDigits)).toEqual([0, 3, 2, 2, 2, 2]);
+    expect(['JPY', 'KWD', 'CLF', 'EUR', 'HUF', 'Points', ''].map(currencyDigits)).toEqual([0, 3, 4, 2, 2, 2, 2]);
   });
 
   it('replace those of a money field and hide no digit', () => {
@@ -31,7 +31,8 @@ describe('the decimals of a currency', () => {
     expect([shown(0.0045, 'JPY', { scale: 6 }), shown(7, 'EUR', { scale: 6 }), shown(7, 'KWD', { type: 'integer', scale: null })]).toEqual(['0.0045', '7.00', '7.000']);
     // Валюта неизвестна или закрыта, число — не деньги: как задано полем.
     expect([shown(7), shown(7, null), shown(7, ''), shown(7, 'JPY', { money: false })]).toEqual(['7.00', '7.00', '7.00', '7.00']);
-    expect([shown(null, 'JPY'), shown('12.50', 'JPY')]).toEqual(['', '12.50']);
+    // Несохранённая правка — текстом: вид у неё тот же, а набранное видно всё.
+    expect([shown(null, 'JPY'), shown('1200.50', 'JPY'), shown('1200.567', 'EUR'), shown('1200'), shown('abc', 'JPY')]).toEqual(['', '1,200.5', '1,200.567', '1,200.00', 'abc']);
   });
 });
 

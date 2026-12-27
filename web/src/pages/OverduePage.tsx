@@ -102,11 +102,10 @@ interface AccountsProps {
 
 function Accounts({ accounts, mayRemind, sending }: AccountsProps) {
   const isSending = sending?.queue.run?.isRunning === true;
-  /** Последнее письмо — из этой отправки: чем оно кончилось, говорит соседний столбец. */
+  /** Чем кончилось письмо, уже сказано итогом этой отправки в соседнем столбце. Об обогнавшем её письме коллеги там не сказано. */
   const isTold = ({ id, last }: OverdueAccount) => {
-    const before = sending?.queue.run?.items.find((one) => one.id === id);
     const outcome = sending?.queue.outcomes.get(id);
-    return before !== undefined && before.last?.id !== last?.id && (outcome?.state === 'unknown' || (outcome?.state === 'refused' && outcome.says === true));
+    return last?.status === 'failed' ? outcome?.state === 'refused' && outcome.code === 'mail_failed' : outcome?.state === 'unknown';
   };
   return (
     <table className="plain">

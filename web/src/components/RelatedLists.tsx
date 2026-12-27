@@ -11,6 +11,9 @@ import { listColumns, listKey, listTitle, usableSort } from '../lib/relatedLists
 import { ErrorBanner } from './ErrorBanner';
 import { FieldValue } from './FieldValue';
 
+/** Кому и у какого объекта валюта документа закрыта ролью: второй раз её не спрашивают. */
+const refused = new Set<string>();
+
 interface Props {
   /** Список страницы, который виден у этой записи (`shownPage`). */
   item: RelatedListItem;
@@ -27,7 +30,7 @@ export function RelatedList({ item, describe, record, currency, version = 0 }: P
   const parentId = record.id;
   const parentEditable = record._access?.edit === true;
   const { object, field } = item;
-  const { objects } = useObjects();
+  const { objects, me } = useObjects();
   const { pathname, search } = useLocation();
   // Валюта строк, чей документ — не эта карточка: её присылают вместе со строками.
   const own = currencyLink(object) === field;
@@ -37,21 +40,24 @@ export function RelatedList({ item, describe, record, currency, version = 0 }: P
     async (signal) => {
       const query = { filter: { conditions: [{ field, op: 'eq' as const, value: parentId }] }, limit: item.rows };
       const plain = (sort: string) => api.listRecords(object, { ...query, sort }, signal);
-      const ask = (sort: string) =>
-        far === null
-          ? plain(sort)
-          : api.listRecords(object, { ...query, sort, include: [far] }, signal).catch((e: unknown) => {
-              // Валюта закрыта ролью: список нужен и без неё.
-              if (e instanceof ApiError && e.status < 500) return plain(sort);
-              throw e;
-            });
+      const key = `${me?.id} ${object}`;
+      const asks = far !== null && !refused.has(key);
       // Вместе с описанием: порядок почти всегда годен. Не годен — скажет описание, и ответ на него не нужен.
-      const early = ask(item.sort);
-      early.catch(() => {});
+      const early = asks ? null : plain(item.sort);
+      early?.catch(() => {});
       const child = await api.describe(object, signal);
       const sort = usableSort(item.sort, child, objects);
-      const list = await (sort === item.sort ? early : ask(sort));
       const columns = listColumns(item, child);
+      const list =
+        asks && columns.some((column) => column.money)
+          ? await api.listRecords(object, { ...query, sort, include: [far] }, signal).catch(async (e: unknown) => {
+              if (!(e instanceof ApiError) || e.status >= 500) throw e;
+              // Валюта закрыта ролью: список нужен и без неё.
+              const found = await plain(sort);
+              refused.add(key);
+              return found;
+            })
+          : await (early && sort === item.sort ? early : plain(sort));
       const names = await api.names(lookupIds(columns, list.records), signal);
       return { child, list, columns, names };
     },

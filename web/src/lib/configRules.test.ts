@@ -9,6 +9,7 @@ describe('configuration rules', () => {
   it('are described in words', () => {
     const need = { ...newAction('require'), product_id: 'P1', quantity: '2' } as Extract<ConfigAction, { kind: 'require' }>;
     expect(said(need)).toBe('Adds 2 × Dock');
+    expect(said({ ...need, quantity: '1200.50' })).toBe('Adds 1,200.5 × Dock');
     expect(said({ ...need, per: 'unit', add: false })).toBe('Suggests 2 × Dock for each unit');
     expect(said({ ...need, place: 'bundle', add: false, must: true })).toBe('Requires 2 × Dock to the bundle');
     expect(said(newAction('forbid'))).toBe('Forbids the line');

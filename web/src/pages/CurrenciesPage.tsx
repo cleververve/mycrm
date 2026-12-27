@@ -183,6 +183,7 @@ function CurrencyRates({ currency, company, onChanged, onTyping }: RatesProps) {
       1 {inverse ? company : code} ={' '}
       <input
         inputMode="decimal"
+        data-ungrouped
         aria-label={inverse ? t('{currency} for 1 {other}', { currency: code, other: company }) : t('{currency} for 1 {other}', { currency: company, other: code })}
         value={typed.inverse === inverse ? typed.text : otherSide(typed.text)}
         disabled={busy}

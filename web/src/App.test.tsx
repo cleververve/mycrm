@@ -76,6 +76,20 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+it('understands a number pasted the way the page shows it', async () => {
+  open();
+  await screen.findByText('A page');
+  const input = Object.assign(document.createElement('input'), { type: 'number' });
+  document.body.append(input);
+  fireEvent.paste(input, { clipboardData: { getData: () => '1,200' } });
+  expect(input.value).toBe('1200');
+  // Приложение закрыли — следить больше некому.
+  cleanup();
+  fireEvent.paste(input, { clipboardData: { getData: () => '1,300' } });
+  expect(input.value).toBe('1200');
+  input.remove();
+});
+
 it('tells only an administrator that the backups stopped', async () => {
   const last = new Date(2026, 11, 20, 12).getTime() / 1000;
   mocks.backups.mockResolvedValue({ problem: 'late', last });

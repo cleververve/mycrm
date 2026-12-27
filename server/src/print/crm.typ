@@ -29,15 +29,16 @@
   if found == none { (",", ".") } else { found.captures }
 }
 
-// 1234.5 → 1,234.5; `digits` — сколько знаков после точки, без него — сколько есть, но не меньше `least`.
-#let number(x, digits: none, least: 0) = if not is-blank(x) {
+// 1234.5 → 1,234.5; `digits` — сколько знаков после точки, без него — сколько есть; с `least` лишние нули убраны, но не дальше его.
+#let number(x, digits: none, least: none) = if not is-blank(x) {
   let value = decimal(x)
   if digits != none { value = calc.round(value, digits: digits) }
   let parts = str(calc.abs(value)).split(".")
   let whole = parts.first().clusters().rev().chunks(3).map(c => c.rev().join()).rev().join(marks.at(0))
   let rest = if parts.len() > 1 { parts.at(1) } else { "" }
-  if digits == none { rest = rest.trim("0", at: end) }
-  while rest.len() < if digits == none { least } else { digits } { rest += "0" }
+  if least != none { rest = rest.trim("0", at: end) }
+  let shortest = if least != none { least } else if digits != none { digits } else { 0 }
+  while rest.len() < shortest { rest += "0" }
   if value < 0 { "−" }
   whole
   if rest != "" { marks.at(1) + rest }
@@ -49,10 +50,10 @@
   if currency == none { 2 } else { json("/currency_digits.json").at(currency, default: 2) }
 }
 
-// Сумма: знаков — сколько принято у валюты, и больше, если они значащие.
-#let money(x) = number(x, least: money-digits)
-// Цена за единицу: бывает мельче копейки.
-#let unit-money = money
+// Сумма: знаков — сколько принято у валюты, но сотые, если они есть, видны и у иены.
+#let money(x) = number(x, digits: calc.max(money-digits, 2), least: money-digits)
+// Цена за единицу бывает мельче копейки, а количество, умноженное на неё, даёт сумму: не округляется.
+#let unit-money(x) = number(x, least: money-digits)
 
 // 2027-01-31 → 31 Jan 2027.
 #let day(x) = if not is-blank(x) {

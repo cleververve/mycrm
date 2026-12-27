@@ -63,10 +63,10 @@ test('what can be sent is chosen, and the rest says why not', async () => {
   open();
   const states = [];
   for (let n = 1; n <= 7; n++) {
-    const box = await ([1, 5, 7].includes(n) ? check(`Send INV-${n}`) : checkAside(`INV-${n}`));
+    const box = await ([1, 4, 5, 7].includes(n) ? check(`Send INV-${n}`) : checkAside(`INV-${n}`));
     states.push(`${box.checked} ${box.disabled}`);
   }
-  expect(states).toEqual(['true false', 'false false', 'false false', 'false false', 'false true', 'false false', 'true false']);
+  expect(states).toEqual(['true false', 'false false', 'false false', 'false true', 'false true', 'false false', 'true false']);
   expect(row('INV-1').textContent).toContain('Not sent: 550 no such user');
   expect(within(row('INV-2')).getByRole('link', { name: 'add Invoice Email' }).getAttribute('href')).toBe('/o/account/A1');
   expect(row('INV-3').textContent).toContain('Not known whether an earlier letter was sent');
@@ -308,13 +308,39 @@ test('what cannot be sent can be marked together with the rest, and no letter go
   expect(mocks.sendInvoice.mock.calls.map(([id]) => id)).toEqual(['I1', 'I2']);
   // Отмеченные остались отмеченными: их ещё снимать.
   expect([(await checkAside('INV-3')).checked, (await checkAside('INV-5')).checked]).toEqual([true, true]);
-  await waitFor(() => expect(button('Select only those that cannot be sent (3)').disabled).toBe(false));
-  fireEvent.click(button('Select only those that cannot be sent (3)'));
+  // Адрес INV-4 лишь скрыт от пользователя: вместе с остальными он не отмечается.
+  await waitFor(() => expect(button('Select only those that cannot be sent (2)').disabled).toBe(false));
+  fireEvent.click(button('Select only those that cannot be sent (2)'));
+  expect((await checkAside('INV-4')).checked).toBe(false);
+  fireEvent.click(await checkAside('INV-4'));
   expect(button('Send letters (0)').disabled).toBe(true);
   expect(note()).toContain('Selected: 3. Can be sent: 0.');
   await waitFor(() => expect(button('Do not email (3)').disabled).toBe(false));
   fireEvent.click(button('Do not email (3)'));
   await waitFor(() => expect(mocks.saveRecords).toHaveBeenLastCalledWith('invoice', { records: ['I3', 'I4', 'I5'].map((id) => ({ id, skip_email: true })) }));
+});
+
+test('after “only those” nothing new is marked until the boxes are used again', async () => {
+  mocks.saveRecords.mockResolvedValue([{ id: 'I9', action: 'updated' }]);
+  mocks.unsentInvoices.mockResolvedValueOnce(list([invoice(1), invoice(2, { to: '' }), invoice(9, { to: '' })]));
+  const again = later<UnsentList>();
+  mocks.unsentInvoices.mockReturnValueOnce(again.promise);
+  open();
+  await check('Send INV-1');
+  fireEvent.click(button('Select only those that cannot be sent (2)'));
+  fireEvent.click(button('Do not email INV-9'));
+  await screen.findByText(/is marked Do Not Email and is no longer here/);
+  // Список перечитывается: чего ещё нельзя отправить, пока неизвестно.
+  expect(button('Select only those that cannot be sent (2)').disabled).toBe(true);
+  await again.give(list([invoice(1), invoice(2, { to: '' }), invoice(3)]));
+  expect([(await check('Send INV-1')).checked, (await checkAside('INV-2')).checked, (await check('Send INV-3')).checked]).toEqual([false, true, false]);
+  expect(button('Send letters (0)').disabled).toBe(true);
+  // Чужой флажок не отмечает того, что уже видели неотмеченным, а новое дальше отмечается само.
+  fireEvent.click(await check('Send INV-1'));
+  expect([(await check('Send INV-3')).checked, button('Send letters (1)').disabled]).toEqual([false, false]);
+  mocks.unsentInvoices.mockResolvedValueOnce(list([invoice(1), invoice(3), invoice(4)]));
+  fireEvent.click(button('Undo'));
+  expect([(await check('Send INV-4')).checked, (await check('Send INV-3')).checked]).toEqual([true, false]);
 });
 
 test('a mark for Do Not Email never becomes consent to a letter', async () => {
