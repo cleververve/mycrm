@@ -112,6 +112,21 @@ describe('ConditionsEditor', () => {
     expect(sent()).toBeNull();
   });
 
+  it('shows a condition it does not offer, and keeps it until another operation is chosen', () => {
+    const saved: ListFilter = { conditions: [{ field: 'c', op: 'matches' as never, value: 'x.*' }, { field: 'gone', op: 'in', value: ['1', '2'] }, is('a')] };
+    const sent = open(saved);
+    const [first, second] = screen.getAllByLabelText<HTMLSelectElement>('Operator');
+    expect([first!.selectedOptions[0]!.textContent, second!.selectedOptions[0]!.textContent]).toEqual(['matches', 'is any of']);
+    screen.getByText('x.*');
+    screen.getByText('1, 2');
+    // Правка соседней строки их не трогает.
+    fireEvent.change(screen.getByLabelText('Value'), { target: { value: 'b' } });
+    expect(sent()).toEqual({ conditions: [saved.conditions[0], saved.conditions[1], is('a', 'b')] });
+    fireEvent.change(first!, { target: { value: 'eq' } });
+    expect(screen.queryByText('x.*')).toBeNull();
+    expect([...first!.options].map((o) => o.value)).not.toContain('matches');
+  });
+
   it('names the error and never sends a broken expression as a good one', () => {
     const sent = open({ conditions: ABC, expression: '1 AND (2 OR 3)' });
     fireEvent.change(logic(), { target: { value: '1 AND 2 OR 3' } });

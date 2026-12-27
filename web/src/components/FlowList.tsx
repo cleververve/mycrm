@@ -5,7 +5,7 @@ import { api, type Flow } from '../api';
 import { useAsync } from '../hooks';
 import { formatDateTime } from '../lib/fields';
 import { t } from '../lib/i18n';
-import { MAX_FLOWS, NEW_FLOW, eventLabel } from '../lib/flows';
+import { MAX_FLOWS, NEW_FLOW, eventLabel, hasDeliveries } from '../lib/flows';
 import { LoadError } from './LoadError';
 import { ErrorBanner } from './ErrorBanner';
 
@@ -18,11 +18,12 @@ function startedBy(flow: Flow): string {
 }
 
 /** Чего не станет вместе с подпиской. */
-function leftBehind(flow: Flow): string {
-  if (flow.kind === 'before') return t('Records will be saved without it.');
-  return flow.counts.pending > 0
-    ? t('{count, plural, one {# waiting delivery will not be sent.} other {# waiting deliveries will not be sent.}}', { count: flow.counts.pending })
-    : t('Deliveries still waiting will not be sent.');
+function leftBehind({ kind, counts }: Flow): string {
+  const waiting = t('{count, plural, one {# waiting delivery will not be sent.} other {# waiting deliveries will not be sent.}}', { count: counts.pending });
+  if (kind !== 'before') return counts.pending > 0 ? waiting : t('Deliveries still waiting will not be sent.');
+  // Доставки остались от прежнего вида.
+  const failed = t('{count, plural, one {# failed delivery cannot be retried any more.} other {# failed deliveries cannot be retried any more.}}', { count: counts.failed });
+  return [t('Records will be saved without it.'), ...(counts.pending > 0 ? [waiting] : []), ...(counts.failed > 0 ? [failed] : [])].join(' ');
 }
 
 /** Подписки объекта: какие сохранения записей и кнопки карточки запускают флоу во Flowman (docs/flows.md). */
@@ -98,9 +99,9 @@ export function FlowList({ object }: { object: string }) {
                 </td>
                 <td>{flow.flow_name ?? flow.host}</td>
                 <td>{flow.is_active ? t('Yes') : t('No')}</td>
-                {/* У флоу до сохранения доставок нет: ноль ничего бы не значил. */}
-                <td>{flow.kind === 'before' ? '–' : flow.counts.pending}</td>
-                <td>{flow.kind === 'before' ? '–' : flow.counts.failed}</td>
+                {/* У флоу до сохранения доставок обычно нет: ноль ничего бы не значил. */}
+                <td>{hasDeliveries(flow) ? flow.counts.pending : '–'}</td>
+                <td>{hasDeliveries(flow) ? flow.counts.failed : '–'}</td>
                 <td>{flow.last_done_at === null ? '–' : formatDateTime(flow.last_done_at)}</td>
                 <td>
                   {asking === flow.id ? (

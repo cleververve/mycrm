@@ -6,6 +6,7 @@ import {
   NO_FILTER,
   filterOperators,
   filterOptions,
+  savedOperatorLabel,
   toCondition,
   toFilter,
   toModel,
@@ -158,7 +159,7 @@ export function ConditionsEditor({
         const operators = field ? operatorsOf(field) : [];
         const operator = operators.find((o) => o.op === item.operator);
         return (
-          <div className="condition-row" key={item.id} role="group" aria-label={t('Condition {number}', { number: index + 1 })}>
+          <div className="condition-row" key={item.id} role="group" aria-label={t('Condition {number}', { number: index + 1 })} data-lacks={!isDraft(index + 1) ? undefined : item.field === '' ? 'field' : 'value'}>
             <span className="condition-number">{index + 1}</span>
             <select
               aria-label={t('Field')}
@@ -179,12 +180,14 @@ export function ConditionsEditor({
                 </option>
               ))}
             </select>
-            {field && (
+            {item.field !== '' && (
               <select
                 aria-label={t('Operator')}
                 value={item.operator}
-                onChange={(e) => replace(item, withOperator(item, field, e.target.value, operatorsOf))}
+                onChange={(e) => field && replace(item, withOperator(item, field, e.target.value, operatorsOf))}
               >
+                {/* То же с операцией: например, `in` у ссылки. */}
+                {!operator && <option value={item.operator}>{savedOperatorLabel(item.operator)}</option>}
                 {operators.map((o) => (
                   <option key={o.op} value={o.op}>
                     {o.label}
@@ -204,6 +207,7 @@ export function ConditionsEditor({
                 onChange={(next) => replace(item, { ...item, value: next })}
               />
             )}
+            {item.field !== '' && !operator && <span className="condition-saved">{savedValue(item, names)}</span>}
             {count > 1 && (
               <>
                 <button
@@ -273,6 +277,16 @@ export function ConditionsEditor({
       )}
     </div>
   );
+}
+
+/** Значение условия, которого здесь не изменить: Id — названиями записей, если они известны. */
+const savedValue = (item: FilterItem, names: NameMap) => [item.value ?? []].flat().map((v) => names[String(v)]?.name ?? String(v)).join(', ');
+
+/** Чем дописать первую недописанную строку: значение, а пока поле не выбрано — поле. */
+export function unfinishedControl(root: HTMLElement | null): HTMLElement | null {
+  const row = root?.querySelector('[data-lacks="value"]') ?? root?.querySelector('[data-lacks]');
+  const [field, , value] = row?.querySelectorAll<HTMLElement>('select, input') ?? [];
+  return value ?? field ?? null;
 }
 
 interface ValueProps {

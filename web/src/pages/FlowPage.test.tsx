@@ -191,6 +191,18 @@ describe('the flows of an object', () => {
     expect(screen.queryByText(/will not be sent/)).toBeNull();
   });
 
+  it.each([
+    [{ pending: 2, failed: 1 }, 'Records will be saved without it. 2 waiting deliveries will not be sent. 1 failed delivery cannot be retried any more.'],
+    [{ pending: 0, failed: 4 }, 'Records will be saved without it. 4 failed deliveries cannot be retried any more.'],
+  ])('count what is left from the time before the kind was switched: %j', async (counts, question) => {
+    routes[`GET ${FLOWS}`] = () => [200, { flows: [before({ counts })] }];
+    open();
+    await screen.findByRole('link', { name: 'Discounts' });
+    expect([...screen.getAllByRole('row')[1]!.querySelectorAll('td')].slice(4, 6).map((cell) => cell.textContent)).toEqual([String(counts.pending), String(counts.failed)]);
+    click('Delete Discounts…');
+    screen.getByText(question);
+  });
+
   it('may be none', async () => {
     routes[`GET ${FLOWS}`] = () => [200, { flows: [] }];
     open();
@@ -276,7 +288,7 @@ describe('a flow', () => {
     expect([input('Webhook URL').value, input('Signing secret').value]).toEqual(['', '']);
     screen.getByText('An address on flows.example.com is saved; leave blank to keep.');
     screen.getByText('Saved; leave blank to keep.');
-    expect([input('Signing secret').type, input('Signing secret').autocomplete]).toEqual(['password', 'off']);
+    expect([input('Signing secret').type, input('Signing secret').autocomplete]).toEqual(['password', 'new-password']);
     type('Name', 'Renamed');
     click('Save');
     await screen.findByText('Saved.');
@@ -574,6 +586,109 @@ describe('the moment, the flow and the records', () => {
     });
   });
 
+  it('are sent back as they were when only another condition is touched', async () => {
+    connect();
+    routes['GET /api/objects/invoice'] = () => [
+      200,
+      testInvoice([
+        testField('id', 'id', { system: true, label: 'Record ID' }), testField('name', 'text', { system: true, label: 'Number' }), testField('amount', 'decimal', { label: 'Amount' }),
+        testField('owner_id', 'lookup', { label: 'Owner', references: 'app_user' }), testField('account_id', 'lookup', { label: 'Account', references: 'account' }),
+        testField('due', 'date', { label: 'Due' }), testField('paid', 'checkbox', { label: 'Paid' }),
+      ]),
+    ];
+    routes['POST /api/names'] = (body) => [200, { names: Object.fromEntries((body as { ids: string[] }).ids.filter((id) => id !== 'A2').map((id) => [id, { name: `Name of ${id}`, object: 'account' }])) }];
+    const condition: Flow['condition'] = {
+      conditions: [
+        { field: 'account_id', op: 'in', value: ['A1', 'A2'] },
+        { field: 'id', op: 'not_in', value: ['a01000001', 'a01000002'] },
+        { field: 'owner_id', op: 'me' },
+        { field: 'due', op: 'gte', value: 'last_n_days:30' },
+        { field: 'paid', op: 'eq', value: false },
+      ],
+    };
+    await openSaved(before({ is_active: false, condition }));
+    const row = (number: number) => screen.getByRole('group', { name: `Condition ${number}` });
+    const chosen = (number: number) => within(row(number)).getByRole<HTMLSelectElement>('combobox', { name: 'Operator' }).selectedOptions[0]!.textContent;
+    expect([chosen(1), chosen(2), chosen(3)]).toEqual(['is any of', 'is none of', 'is me']);
+    within(row(1)).getByText('Name of A1, A2');
+    within(row(2)).getByText('a01000001, a01000002');
+    expect(within(row(5)).getByRole<HTMLSelectElement>('combobox', { name: 'Value' }).selectedOptions[0]!.textContent).toBe('No');
+    click('Add condition');
+    click('Remove condition 6');
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save' }).disabled).toBe(true);
+    await renamed();
+    expect(saved()).toEqual([
+      {
+        kind: 'before', on_failure: 'skip', label: 'Renamed', is_active: false, events: ['created', 'changed'], watched_fields: ['amount'], sent_fields: ['name', 'amount'], ignored_user_id: 'U7',
+        flow_id: 7, flow_name: 'Check the discount', condition,
+      },
+    ]);
+  });
+
+  it('are created once, however many times they are sent', async () => {
+    connect();
+    let answer!: (created: Answer) => void;
+    routes[`POST ${FLOWS}`] = () => new Promise<Answer>((resolve) => (answer = resolve));
+    routes[`GET ${FLOWS}/F9/deliveries`] = () => [200, { total: 0, rows: [] }];
+    const router = open('new');
+    fireEvent.click(await screen.findByRole('radio', { name: 'Send to billing' }));
+    type('Name', 'Billing');
+    fireEvent.click(input('Created'));
+    const form = input('Name').closest('form')!;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    await waitFor(() => expect(requests('POST', FLOWS)).toHaveLength(1));
+    fireEvent.submit(form);
+    routes[`GET ${FLOWS}`] = () => [200, { flows: [flow({ id: 'F9' })] }];
+    answer([201, flow({ id: 'F9' })]);
+    await waitFor(() => expect(router.state.location.pathname).toBe('/setup/invoice/flows/F9'));
+    expect(requests('POST', FLOWS)).toHaveLength(1);
+  });
+
+  it('take the reader to what has to be finished', async () => {
+    connect();
+    await openSaved(before({ condition: null }));
+    fireEvent.click(input('Only records that meet conditions'));
+    click('Save');
+    const row = within(screen.getByRole('group', { name: 'Condition 1' }));
+    expect(document.activeElement).toBe(row.getByRole('combobox', { name: 'Field' }));
+    fireEvent.change(row.getByRole('combobox', { name: 'Field' }), { target: { value: 'amount' } });
+    click('Save');
+    expect(document.activeElement).toBe(row.getByRole('textbox', { name: 'Value' }));
+    fireEvent.change(row.getByRole('textbox', { name: 'Value' }), { target: { value: '5' } });
+    // Отказ о дописанном условии — на выбранном переключателе: пробел на другом снял бы условие.
+    routes[`PUT ${FLOWS}/F1`] = () => refused(400, 'invalid_filter', 'filter by "amount": not a number', 'amount');
+    click('Save');
+    await screen.findByText('filter by "amount": not a number');
+    expect(document.activeElement).toBe(input('Only records that meet conditions'));
+  });
+
+  it('take the reader to an unfinished condition, not to an empty row above it', async () => {
+    connect();
+    await openSaved(before({ condition: null }));
+    fireEvent.click(input('Only records that meet conditions'));
+    click('Add condition');
+    const second = within(screen.getByRole('group', { name: 'Condition 2' }));
+    fireEvent.change(second.getByRole('combobox', { name: 'Field' }), { target: { value: 'amount' } });
+    click('Save');
+    screen.getByText('Condition 2 has no usable value: finish it or remove it.');
+    expect(document.activeElement).toBe(second.getByRole('textbox', { name: 'Value' }));
+  });
+
+  it('say that a flow before a save sees only the chosen fields', async () => {
+    connect();
+    await openSaved(before({ sent_fields: [] }));
+    const NOTHING = /^No fields are chosen: the flow does not see any values/;
+    screen.getByText(NOTHING);
+    screen.getByText(/^Replace the fields of the example with your own/);
+    fireEvent.click(group('Record fields to send').getByLabelText('Amount'));
+    expect(screen.queryByText(NOTHING)).toBeNull();
+    fireEvent.click(group('Record fields to send').getByLabelText('Amount'));
+    // После сохранения хватает и номера записи.
+    fireEvent.click(input('After the record is saved'));
+    expect(screen.queryByText(NOTHING)).toBeNull();
+  });
+
   it('leave the conditions and the events behind when a button starts the flow', async () => {
     connect();
     routes['GET /api/records/role'] = () => [200, { records: [{ id: 'R1', name: 'Sales' }], total: 1, limit: 8, offset: 0 }];
@@ -707,6 +822,11 @@ describe('the moment, the flow and the records', () => {
     fireEvent.click(input('Before the record is saved'));
     expect(screen.getByRole('link', { name: 'Connect Flowman' }).getAttribute('href')).toBe('/flowman');
     expect(requests('GET', '/api/flowman/flows')).toEqual([]);
+    type('Name', 'Discounts');
+    fireEvent.click(input('Created'));
+    click('Save');
+    screen.getByText('Choose a flow.');
+    expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Connect Flowman' }));
   });
 
   it('remind of the user the flow writes as, and what a flow before a save may do', async () => {
@@ -742,6 +862,18 @@ describe('the moment, the flow and the records', () => {
 });
 
 describe('deliveries of a flow', () => {
+  it('stay in sight while some are left after the switch to before a save', async () => {
+    connect();
+    routes[`GET ${FLOWS}/F1/deliveries`] = () => [200, { total: 1, rows: [delivery()] }];
+    await openSaved(before({ kind: 'events', on_failure: null, counts: { pending: 0, failed: 1 } }));
+    routes[`PUT ${FLOWS}/F1`] = () => [200, before({ counts: { pending: 0, failed: 1 } })];
+    fireEvent.click(input('Before the record is saved'));
+    click('Save');
+    await screen.findByText(/The deliveries below are left from the time/);
+    screen.getByRole('link', { name: 'Open Executions in Flowman' });
+    await screen.findByRole('button', { name: 'Retry Changed of INV-7' });
+  });
+
   const DELIVERIES = `${FLOWS}/F1/deliveries`;
   const cells = () => screen.getAllByRole('row').slice(1).map((row) => [...row.querySelectorAll('td')].map((cell) => cell.textContent));
 

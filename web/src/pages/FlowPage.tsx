@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 
 import { useObjects } from '../App';
 import { api, type FieldMeta, type Flow, type FlowmanConnection, type NameMap, type ObjectDescribe } from '../api';
-import { ConditionsEditor } from '../components/ConditionsEditor';
+import { ConditionsEditor, unfinishedControl } from '../components/ConditionsEditor';
 import { Copyable } from '../components/Copyable';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FlowDeliveries } from '../components/FlowDeliveries';
@@ -33,6 +33,7 @@ import {
   flowSource,
   generateSecret,
   hasAddress,
+  hasDeliveries,
   recordsYaml,
   refusedField,
   sendableFields,
@@ -71,19 +72,21 @@ export function FlowPage() {
   return (
     <div className="page" key={key}>
       <FlowForm loaded={flow} describe={data.describe} fields={data.fields} names={data.names} connection={connection} onSaved={(next) => setData({ ...data, flow: next })} />
-      {flow?.kind === 'before' && <RunsInFlowman connection={connection} />}
-      {flow && flow.kind !== 'before' && <FlowDeliveries object={object} flow={flow.id} />}
+      {flow?.kind === 'before' && <RunsInFlowman connection={connection} hasDeliveries={hasDeliveries(flow)} />}
+      {flow && hasDeliveries(flow) && <FlowDeliveries object={object} flow={flow.id} />}
     </div>
   );
 }
 
-/** Флоу до сохранения сервер не доставляет, а спрашивает: журнала у него нет. */
-function RunsInFlowman({ connection }: { connection: FlowmanConnection | null }) {
+/** Флоу до сохранения сервер не доставляет, а спрашивает: в журнале у него только то, что осталось от прежнего вида. */
+function RunsInFlowman({ connection, hasDeliveries }: { connection: FlowmanConnection | null; hasDeliveries: boolean }) {
   return (
     <section className="card" aria-label={t('Runs', {}, 'noun')}>
       <h2>{t('Runs', {}, 'noun')}</h2>
       <p className="hint">
-        {t('A save waits for the answer of this flow, so there is no list of deliveries. If the flow fails, the person sees why when saving. Look for its runs in Flowman, under Executions.')}
+        {hasDeliveries
+          ? t('A save waits for the answer of this flow. If the flow fails, the person sees why when saving. Look for its runs in Flowman, under Executions. The deliveries below are left from the time when it did not run before the save.')
+          : t('A save waits for the answer of this flow, so there is no list of deliveries. If the flow fails, the person sees why when saving. Look for its runs in Flowman, under Executions.')}
       </p>
       {connection && (
         <a href={new URL('/executions', connection.url).href} target="_blank" rel="noreferrer">
@@ -128,6 +131,7 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
 
   const form = useRef<HTMLFormElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
+  const whichRecords = useRef<HTMLElement>(null);
   const leaving = useRef(false);
   /** Со страницы не ушли: поздний ответ никуда не ведёт. */
   const shown = useRef(true);
@@ -143,7 +147,10 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
     const how = finished.current;
     finished.current = null;
     if (how === 'saved') title.current?.focus();
-    if (how === 'failed') showFailure(form.current);
+    if (how !== 'failed') return;
+    showFailure(form.current);
+    // Ошибка условия — в его строке, а не в переключателе над ней.
+    if (whichRecords.current?.contains(document.activeElement)) unfinishedControl(whichRecords.current)?.focus();
   });
 
   const patch = (field: FlowField, change: Partial<FlowDraft>) => {
@@ -319,7 +326,7 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
         </section>
 
         {/* Скрыто, а не убрано: набранные условия ждут возврата к прежнему виду. */}
-        <section className="card" hidden={isButton}>
+        <section ref={whichRecords} className="card" hidden={isButton}>
           <h2>{t('Which records')}</h2>
           <div className="field">
             <RadioOptions
@@ -393,7 +400,8 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
                     <input
                       id="flow-secret"
                       type="password"
-                      autoComplete="off"
+                      // Не `off`: поле пароля с ним Chrome заполняет сохранённым паролем самой CRM, а поле перед ним — логином.
+                      autoComplete="new-password"
                       value={draft.secret}
                       {...a11y('secret')}
                       onChange={(e) => {
@@ -438,6 +446,9 @@ function FlowForm({ loaded, describe, fields, names: loadedNames, connection, on
               a11y={a11y('sent_fields')}
               onChange={(sent_fields) => patch('sent_fields', { sent_fields })}
             />
+            {draft.kind === 'before' && draft.sent_fields.length === 0 && (
+              <div className="hint">{t('No fields are chosen: the flow does not see any values of the record.')}</div>
+            )}
             <div className="hint">
               {isButton
                 ? t('The record ID and who pressed the button are always sent. The fields are sent as they are saved, even if the user who pressed the button cannot see them.')
@@ -484,7 +495,9 @@ function FlowmanSetup({ object, isListed, kind }: { object: string; isListed: bo
               <p className="hint">
                 {rich('The output of the flow is its answer: <code>set</code> writes the fields of a record, <code>reject</code> refuses it, and a record that is not named is saved as it is. Any other output is a mistake.', { code })}
               </p>
-              <Copyable label={t('Example of an answer')} text={ANSWER_YAML} button={t('Copy the example')} />
+              <Copyable label={t('Example of an answer')} text={ANSWER_YAML} button={t('Copy the example')}>
+                {t('Replace the fields of the example with your own. The flow sees only the fields chosen in “What to send”.')}
+              </Copyable>
             </>
           )}
         </>

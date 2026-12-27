@@ -165,6 +165,9 @@ export const watchesFields = (draft: FlowDraft) => draftEvents(draft).includes('
 /** Есть ли у подписки сохранённый адрес: пустые поля тогда значат «прежний». */
 export const hasAddress = (flow: Flow | null) => flow !== null && flow.flow_id === null;
 
+/** Есть ли у подписки журнал: у флоу до сохранения — лишь пока не разошлись доставки прежнего вида. */
+export const hasDeliveries = (flow: Flow) => flow.kind !== 'before' || flow.counts.pending + flow.counts.failed > 0;
+
 /** Тело запроса: только то, что бывает у выбранного вида и источника; пустые адрес и секрет не шлются. */
 export function flowInput(draft: FlowDraft): FlowInput {
   const { kind, chosen, url, secret } = draft;

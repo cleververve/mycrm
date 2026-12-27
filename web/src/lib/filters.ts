@@ -268,12 +268,17 @@ export function relatedListUrl(object: string, field: string, id: string): strin
   return `/o/${object}?${new URLSearchParams({ view: ALL_VIEW_ID, filter: param })}`;
 }
 
+/** Подпись операции, которой у поля в редакторе нет: условие поставили через API, и оно действует. */
+export function savedOperatorLabel(op: string): string {
+  if (op === 'in') return t('is any of');
+  if (op === 'not_in') return t('is none of');
+  return op;
+}
+
 /** Id записей из условий по ссылкам: их названия нужны, чтобы показать условие словами. */
 export function filterRecordIds(filter: ListFilter, fields: FieldMeta[]): string[] {
   const references = new Set(fields.filter(isReference).map((f) => f.name));
-  return filter.conditions.flatMap((c) =>
-    references.has(c.field) && typeof c.value === 'string' ? [c.value] : [],
-  );
+  return filter.conditions.flatMap((c) => (references.has(c.field) ? [c.value ?? []].flat().filter((v) => typeof v === 'string') : []));
 }
 
 /** Условие словами: «Converted is No», «Industry is any of Banking, Retail». */

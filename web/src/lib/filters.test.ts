@@ -220,6 +220,7 @@ describe('filter inputs', () => {
       ],
     };
     expect(filterRecordIds(filter, FIELDS)).toEqual(['001A']);
+    expect(filterRecordIds({ conditions: [{ field: 'maker_id', op: 'in', value: ['001A', '001B'] }] }, FIELDS)).toEqual(['001A', '001B']);
   });
 
   it('offers "is me" only for references to users', () => {

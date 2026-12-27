@@ -1,8 +1,8 @@
-import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 
 import { useObjects } from '../App';
-import { api, ApiError, type Flow, type FlowmanConnection, type ObjectInfo } from '../api';
+import { api, ApiError, type Flow, type FlowmanConnection, type FlowmanFlow, type ObjectInfo } from '../api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LeaveGuard } from '../components/LeaveGuard';
 import { LoadError } from '../components/LoadError';
@@ -32,13 +32,15 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
   const [saved, setSaved] = useState(loaded);
   const [url, setUrl] = useState(loaded?.url ?? '');
   const [token, setToken] = useState('');
-  const [busy, setBusy] = useState(false);
+  /** Что сейчас делает сервер. */
+  const [action, setAction] = useState<'saving' | 'disconnecting' | null>(null);
+  const busy = action !== null;
   const [asking, setAsking] = useState(false);
   const [problems, setProblems] = useState<Problems>({});
   const [error, setError] = useState<Error | null>(null);
   const [status, setStatus] = useState('');
   const [check, setCheck] = useState<Check | null>(null);
-  /** Адрес сменили: перечень подписок, у которых флоу выбирают заново, остаётся на экране. */
+  /** Адрес сменили, а список нового Flowman ещё не пришёл: какие подписки разошлись с ним, неизвестно. */
   const [moved, setMoved] = useState(false);
   /** Отключить не дали: флоу из списка ещё нужны. */
   const [inUse, setInUse] = useState(false);
@@ -63,12 +65,19 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
     const asked = ++checks.current;
     setCheck({ state: 'asking' });
     const result = await api.flowmanFlows().then(
-      (flows): Check => ({ state: 'connected', count: flows.length }),
+      (flows): Check => ({ state: 'connected', flows }),
       (e: unknown): Check => ({ state: 'failed', error: asError(e) }),
     );
     // Подключение за это время могли сменить: ответ уже не о нём.
     if (checks.current === asked) setCheck(result);
   };
+  useEffect(() => {
+    if (loaded) void runCheck();
+    return () => {
+      checks.current++;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
@@ -84,7 +93,7 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
       next.current = 'failed';
       return;
     }
-    setBusy(true);
+    setAction('saving');
     try {
       const connection = await api.connectFlowman({ url: url.trim(), ...(token.trim() !== '' && { token: token.trim() }) });
       setMoved(isMoving);
@@ -101,12 +110,12 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
       else setError(asError(e));
       next.current = 'failed';
     } finally {
-      setBusy(false);
+      setAction(null);
     }
   };
 
   const disconnect = async () => {
-    setBusy(true);
+    setAction('disconnecting');
     setError(null);
     setStatus('');
     try {
@@ -126,7 +135,7 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
       else setError(asError(e));
       next.current = 'disconnect';
     } finally {
-      setBusy(false);
+      setAction(null);
       setAsking(false);
     }
   };
@@ -154,7 +163,7 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
           {t('Flowman')}
         </h1>
         <button type="submit" className="primary" disabled={busy || !changed}>
-          {busy ? t('Saving…') : t('Save')}
+          {action === 'saving' ? t('Saving…') : t('Save')}
         </button>
       </header>
       {changed && <LeaveGuard question={t('The settings have unsaved changes. Leave without saving?')} />}
@@ -196,7 +205,8 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
             <input
               id="flowman-token"
               type="password"
-              autoComplete="off"
+              // Не `off`: поле пароля с ним Chrome заполняет сохранённым паролем самой CRM, а поле перед ним — логином.
+              autoComplete="new-password"
               value={token}
               {...a11y('token')}
               onChange={(e) => {
@@ -212,13 +222,15 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
             {problem('token')}
           </div>
         </fieldset>
-        {(isMoving || moved) && <Affected why="moved" />}
+        <div role="status">
+          {isMoving || (moved && check?.state !== 'connected') ? <Affected why="moved" /> : saved && check?.state === 'connected' && <Strayed listed={check.flows} />}
+        </div>
       </section>
       {saved && (
         <section className="card" aria-label={t('Connection')}>
           <h2>{t('Connection')}</h2>
           <ErrorBanner error={check?.state === 'failed' ? check.error : null} />
-          {inUse && <Affected why="in_use" />}
+          <div role="status">{inUse && <Affected why="in_use" />}</div>
           <div className="form-actions">
             {/* Не `disabled`: у выключенной кнопки пропал бы фокус. */}
             <button type="button" aria-disabled={check?.state === 'asking'} onClick={() => check?.state !== 'asking' && void runCheck()}>
@@ -250,7 +262,7 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
             <span className="hint" role="status">
               {check?.state === 'asking' && t('Checking…')}
               {check?.state === 'connected' &&
-                (check.count === 0 ? t('Connected, no flows for records yet') : t('{count, plural, one {Connected, # flow} other {Connected, # flows}}', { count: check.count }))}
+                (check.flows.length === 0 ? t('Connected, no flows for records yet') : t('{count, plural, one {Connected, # flow} other {Connected, # flows}}', { count: check.flows.length }))}
             </span>
           </div>
         </section>
@@ -259,7 +271,7 @@ function ConnectionForm({ loaded }: { loaded: FlowmanConnection | null }) {
   );
 }
 
-type Check = { state: 'asking' } | { state: 'connected'; count: number } | { state: 'failed'; error: Error };
+type Check = { state: 'asking' } | { state: 'connected'; flows: FlowmanFlow[] } | { state: 'failed'; error: Error };
 
 /** Подписки объектов, у которых флоу выбран из списка. */
 async function chosenFlows(objects: ObjectInfo[], signal: AbortSignal): Promise<{ object: ObjectInfo; flow: Flow }[]> {
@@ -278,7 +290,7 @@ function Affected({ why }: { why: 'moved' | 'in_use' }) {
   // Выбранных нет — и предупреждать не о чем. Отказ сервера говорит, что есть.
   if (why === 'moved' && error === null && !flows?.length) return null;
   return (
-    <div className="notice" role="status">
+    <div className="notice">
       <p>
         {why === 'moved'
           ? t('The flows chosen from the list keep their numbers, and in another Flowman the same numbers belong to other flows. If this is not the same Flowman, choose the flow again here:')
@@ -287,10 +299,41 @@ function Affected({ why }: { why: 'moved' | 'in_use' }) {
       <ul>
         {flows?.map(({ object, flow }) => (
           <li key={flow.id}>
-            {object.label}: <Link to={`/setup/${object.name}/flows/${flow.id}`}>{flow.label}</Link>
+            <FlowLink object={object} flow={flow} />
           </li>
         ))}
       </ul>
     </div>
   );
 }
+
+/** Подписки, чей флоу в списке Flowman называется иначе или пропал: так видно и другой Flowman, и когда бы его ни подключили. */
+function Strayed({ listed }: { listed: FlowmanFlow[] }) {
+  const { objects } = useObjects();
+  const { data } = useAsync((signal) => chosenFlows(objects, signal), [objects]);
+  const strayed = (data ?? [])
+    .map((one) => ({ ...one, now: listed.find((flow) => flow.id === one.flow.flow_id)?.name.trim() }))
+    .filter(({ flow, now }) => now !== flow.flow_name);
+  if (strayed.length === 0) return null;
+  return (
+    <div className="notice">
+      <p>{t('These flows are not the ones that were chosen: they are renamed or gone in Flowman, or this is another Flowman. Choose the flow again:')}</p>
+      <ul>
+        {strayed.map(({ object, flow, now }) => (
+          <li key={flow.id}>
+            <FlowLink object={object} flow={flow} />{' '}
+            {now === undefined
+              ? t('“{name}” is not in the list', { name: flow.flow_name ?? '' })
+              : t('“{name}” is now “{now}”', { name: flow.flow_name ?? '', now })}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+const FlowLink = ({ object, flow }: { object: ObjectInfo; flow: Flow }) => (
+  <>
+    {object.label}: <Link to={`/setup/${object.name}/flows/${flow.id}`}>{flow.label}</Link>
+  </>
+);
