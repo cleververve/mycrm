@@ -5,12 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::Response;
 use flowman_client::{Client, Error, RecordFlows, Settings};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 use url::Url;
 
 use crate::auth::CurrentUser;
@@ -18,16 +22,55 @@ use crate::error::{ApiError, ApiJson};
 use crate::flows::{Hidden, invalid, wake};
 use crate::{AppState, begin_as};
 
-/// Как сервер связывается с Flowman. Копия дешёвая.
-#[derive(Clone, Default)]
+/// Как сервер связывается с Flowman. Копия дешёвая, и места у копий общие.
+#[derive(Clone)]
 pub struct Flowman {
     /// Свои корневые сертификаты (`CRM_FLOWMAN_CA`).
     roots: Arc<Vec<Vec<u8>>>,
+    /// Сколько пачек сразу ждут флоу до сохранения.
+    places: Arc<Semaphore>,
+}
+
+/// Ожидающее сохранение держит соединение с базой, а их у сервера десять, и шагам флоу они тоже нужны.
+const PLACES: usize = 4;
+const LONGEST_QUEUE: Duration = Duration::from_secs(1);
+
+tokio::task_local! {
+    static CURRENT: Flowman;
+}
+
+/// Помнит Flowman сервера, пока обрабатывается запрос: сохраняют записи многие обработчики.
+pub(crate) async fn with_flowman(State(flowman): State<Flowman>, request: Request, next: Next) -> Response {
+    flowman.during(next.run(request)).await
+}
+
+impl Default for Flowman {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
 }
 
 impl Flowman {
     pub fn new(roots: Vec<Vec<u8>>) -> Self {
-        Self { roots: Arc::new(roots) }
+        Self { roots: Arc::new(roots), places: Arc::new(Semaphore::new(PLACES)) }
+    }
+
+    /// Выполняет `work` с этим Flowman: его возьмёт каждое сохранение в ней. Своей задаче (`tokio::spawn`) он не достаётся.
+    pub async fn during<T>(self, work: impl Future<Output = T>) -> T {
+        CURRENT.scope(self, work).await
+    }
+
+    pub(crate) fn current() -> Self {
+        CURRENT.try_with(Self::clone).unwrap_or_default()
+    }
+
+    /// Место для сохранения, которое ждёт флоу. Нет свободного — отказ всей пачке, что бы ни говорила настройка флоу.
+    pub(crate) async fn place(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        let place = timeout(LONGEST_QUEUE, Arc::clone(&self.places).acquire_owned()).await;
+        place.ok().and_then(Result::ok).ok_or_else(|| {
+            let text = "too many saves are waiting for flows: try again in a few seconds";
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "flows_busy", text)
+        })
     }
 
     /// Флоу по подключению; `timeout` — на весь ответ, соединения ждут не дольше.

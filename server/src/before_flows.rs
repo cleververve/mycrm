@@ -1,0 +1,477 @@
+//! Флоу до сохранения (MC-74, контракт — `docs/flows.md`): вся группа пачки — один вызов, и сохранение ждёт ответа. Флоу
+//! меняет поля записей или отклоняет их, как before-триггер, и идёт раньше триггеров: [`Run::fire_all`].
+//!
+//! Сбой вызова — отказ записям либо, по настройке, сохранение без флоу; отказ самого флоу действует всегда. В журнал и в
+//! текст ошибки не идут ни слова Flowman, ни адрес, ни данные.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use flowman_client::{Called, Error, Note};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value, json};
+use sqlx::{Acquire, PgConnection};
+use tokio::time::timeout;
+
+use crate::batch::same_value;
+use crate::error::{ApiError, FieldError};
+use crate::flowman::Link;
+use crate::meta::ObjectMeta;
+use crate::records::check_references;
+use crate::triggers::{Event, Run, Subject, rejected};
+
+/// Записей в одном вызове.
+const MAX_RECORDS: usize = 200;
+/// Байт в записях одного вызова; запись больше этого идёт одна.
+const MAX_BYTES: usize = 4 << 20;
+/// Сколько ждут одного ответа; и не больше половины срока пачки: сохранению без флоу тоже нужно время.
+const LONGEST_CALL: Duration = Duration::from_secs(5);
+const LONGEST_REASON: usize = 1000;
+/// Уход в корзину и возврат — свои события, а метки времени меняются всегда.
+const NOT_A_CHANGE: [&str; 4] = ["is_deleted", "last_modified_by_id", "last_modified_date", "system_modstamp"];
+
+#[derive(sqlx::FromRow)]
+struct Flow {
+    id: String,
+    label: String,
+    events: Vec<String>,
+    watched_fields: Vec<String>,
+    sent_fields: Vec<String>,
+    flow_id: i64,
+    /// Сбой вызова сохранению не мешает.
+    is_optional: bool,
+}
+
+/// Флоу объекта до сохранения, по названию.
+pub(crate) struct Flows {
+    list: Vec<Flow>,
+    link: Link,
+    /// Колонки таблицы: у формул и отметок просмотра правки не ищут.
+    columns: Vec<String>,
+    /// Время транзакции.
+    at: String,
+}
+
+fn event_name(event: Event) -> Option<&'static str> {
+    match event {
+        Event::Insert => Some("created"),
+        Event::Update => Some("changed"),
+        Event::Delete => Some("deleted"),
+        // Возврат из корзины before-триггеров не вызывает.
+        Event::Undelete => None,
+    }
+}
+
+/// `None` — таких флоу у объекта нет.
+async fn load(run: &mut Run, conn: &mut PgConnection, obj: &ObjectMeta) -> Result<Option<Arc<Flows>>, ApiError> {
+    if let Some(flows) = run.before_flows.get(&obj.name) {
+        return Ok(flows.clone());
+    }
+    let list: Vec<Flow> = sqlx::query_as(
+        "SELECT id::text, label, events, watched_fields, sent_fields, flow_id, on_failure = 'skip' AS is_optional FROM crm.flow_subscription
+          WHERE object_rel = $1::regclass AND kind = 'before' AND is_active AND ignored_user_id IS DISTINCT FROM $2
+          ORDER BY lower(label), id",
+    )
+    .bind(obj.table())
+    .bind(run.user_id())
+    .fetch_all(&mut *conn)
+    .await?;
+    let flows = if list.is_empty() {
+        None
+    } else {
+        let (url, token, columns, at) = sqlx::query_as(
+            r#"SELECT url, token,
+                      ARRAY(SELECT attname::text FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped),
+                      to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                 FROM crm.flowman_connection"#,
+        )
+        .bind(obj.table())
+        .fetch_one(conn)
+        .await?;
+        Some(Arc::new(Flows { list, link: Link { url, token }, columns, at }))
+    };
+    run.before_flows.insert(obj.name.clone(), flows.clone());
+    Ok(flows)
+}
+
+/// Есть ли у объекта флоу до этого события. При проверке черновика триггера флоу не вызывают.
+pub(crate) async fn any(run: &mut Run, conn: &mut PgConnection, obj: &ObjectMeta, event: Event) -> Result<bool, ApiError> {
+    if run.is_draft() {
+        return Ok(false);
+    }
+    let flows = load(run, conn, obj).await?;
+    Ok(flows.is_some_and(|flows| flows.list.iter().any(|flow| flow.starts_on(event))))
+}
+
+impl Flow {
+    fn starts_on(&self, event: Event) -> bool {
+        event_name(event).is_some_and(|name| self.events.iter().any(|event| event == name))
+    }
+
+    /// Что изменили из полей, за которыми следят; не названы — из любых.
+    fn changed<'a>(&'a self, columns: &'a [String], subject: &Subject) -> Vec<&'a str> {
+        let Some(old) = &subject.old else { return Vec::new() };
+        let fields = if self.watched_fields.is_empty() { columns } else { &self.watched_fields };
+        let fields = fields.iter().map(String::as_str).filter(|field| !NOT_A_CHANGE.contains(field));
+        fields.filter(|field| !same_value(&old[*field], &subject.record[*field])).collect()
+    }
+
+    /// Запись вызова, без номера.
+    fn payload(&self, event: Event, subject: &Subject, changed: &[&str]) -> Value {
+        let values = |record: &Value| self.sent_fields.iter().map(|field| (field.clone(), record[field].clone())).collect::<Map<_, _>>();
+        let old = subject.old.as_ref().filter(|_| event == Event::Update).map(values);
+        json!({ "record_id": subject.record["id"], "changed": changed, "record": values(&subject.record), "old": old })
+    }
+}
+
+/// Вызывает флоу объекта по очереди: каждый следующий видит поля, которые поставил прежний. Останавливается, как
+/// [`Run::fire_all`]: после первого отказа, если `stop_at_error`, и когда срок пачки вышел.
+pub(crate) async fn fire(
+    run: &mut Run,
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    event: Event,
+    subjects: &mut [Subject],
+    stop_at_error: bool,
+) -> Result<(), ApiError> {
+    if !any(run, conn, obj, event).await? {
+        return Ok(());
+    }
+    let Some(flows) = load(run, conn, obj).await? else { return Ok(()) };
+    let mut place = None;
+    for flow in flows.list.iter().filter(|flow| flow.starts_on(event)) {
+        let mut records = Vec::new();
+        for (i, subject) in subjects.iter().enumerate().filter(|(_, subject)| subject.error.is_none()) {
+            let changed = if event == Event::Update { flow.changed(&flows.columns, subject) } else { Vec::new() };
+            if event != Event::Update || !changed.is_empty() {
+                records.push((i, flow.payload(event, subject, &changed)));
+            }
+        }
+        for part in parts(records) {
+            if place.is_none() {
+                // Место — на всю очередь флоу: начатую не бросают на полпути.
+                place = Some(run.flowman.place().await?);
+            }
+            call(run, conn, obj, &flows, flow, event, subjects, part).await?;
+            if run.limit().is_some() || stop_at_error && subjects.iter().any(|subject| subject.error.is_some()) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Делит записи на вызовы по [`MAX_RECORDS`] и [`MAX_BYTES`].
+fn parts(records: Vec<(usize, Value)>) -> Vec<Vec<(usize, Value)>> {
+    let mut parts: Vec<Vec<(usize, Value)>> = Vec::new();
+    let mut size = 0;
+    for record in records {
+        let own = record.1.to_string().len();
+        size += own;
+        match parts.last_mut() {
+            Some(part) if part.len() < MAX_RECORDS && size <= MAX_BYTES => part.push(record),
+            _ => {
+                size = own;
+                parts.push(vec![record]);
+            }
+        }
+    }
+    parts
+}
+
+/// Один вызов и его ответ. Отказы записей ложатся в них самих.
+#[allow(clippy::too_many_arguments)]
+async fn call(
+    run: &mut Run,
+    conn: &mut PgConnection,
+    obj: &ObjectMeta,
+    flows: &Flows,
+    flow: &Flow,
+    event: Event,
+    subjects: &mut [Subject],
+    part: Vec<(usize, Value)>,
+) -> Result<(), ApiError> {
+    let (sent, mut records): (Vec<usize>, Vec<Value>) = part.into_iter().unzip();
+    for (index, record) in records.iter_mut().enumerate() {
+        record["index"] = index.into();
+    }
+    let body = json!({
+        "object": obj.name, "event": event_name(event), "moment": "before", "user_id": run.user_id(), "at": flows.at, "records": records,
+    });
+    let deadline = run.start_deadline(conn).await?;
+    let limit = deadline.saturating_duration_since(Instant::now()).min(LONGEST_CALL).min(run.time_limit() / 2);
+    let answered = match ask(run, &flows.link, flow.flow_id, &body, limit).await {
+        Ok(output) => decisions(output, sent.len()),
+        Err(problem) => Err(problem),
+    };
+    let changes = match answered {
+        Ok(changes) => changes,
+        Err(problem) => {
+            tracing::warn!("flow {} before a save: {problem:?}", flow.id);
+            let error = problem.error(&flow.label);
+            if Instant::now() >= deadline {
+                run.exceed(error.clone());
+            } else if flow.is_optional {
+                return Ok(());
+            }
+            for &i in &sent {
+                subjects[i].error = Some(error.clone());
+            }
+            return Ok(());
+        }
+    };
+    for change in changes {
+        let subject = &mut subjects[sent[change.index]];
+        if let Some(errors) = change.reject {
+            subject.error = Some(rejected(errors.into_iter().map(|error| error.of(obj)).collect()));
+            continue;
+        }
+        let applied = apply(run, conn, obj, event, &subject.record, change.set.unwrap_or_default()).await;
+        match applied {
+            Ok(record) => subject.record = record,
+            Err(Unapplied::Wrong(error)) if error.status.is_server_error() => return Err(error),
+            Err(unapplied) => {
+                let error = match unapplied {
+                    Unapplied::Problem(problem) => problem.error(&flow.label),
+                    Unapplied::Wrong(error) => ApiError { message: format!("flow \"{}\": {}", flow.label, error.message), ..error },
+                };
+                tracing::warn!("flow {} before a save: a record cannot take its values ({})", flow.id, error.code);
+                if !flow.is_optional {
+                    subject.error = Some(error);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Выход флоу. Запрос брошен — Flowman запуск отменит.
+async fn ask(run: &Run, link: &Link, flow: i64, body: &Value, limit: Duration) -> Result<Value, Problem> {
+    let asked = async { run.flowman.flows(link, limit)?.decide(flow, body).await };
+    match timeout(limit, asked).await {
+        Err(_) => Err(Problem::Silent),
+        Ok(Ok(Called::Output(output))) => Ok(output),
+        Ok(Ok(Called::Note(Note::Suspended { .. }))) => Err(Problem::Unfinished),
+        Ok(Ok(Called::Note(_))) => Err(Problem::Unreadable),
+        Ok(Err(error)) => Err(match error {
+            Error::NotSent(_) | Error::Refused { status: 425 | 429, .. } | Error::Uncertain { status: Some(408 | 502..=504), .. } => Problem::Unavailable,
+            Error::Refused { status, .. } | Error::Uncertain { status: Some(status @ 400..=499), .. } => Problem::Refused(status),
+            Error::Uncertain { status: None, .. } => Problem::Silent,
+            Error::Uncertain { status: Some(200..=299), .. } => Problem::Unreadable,
+            _ => Problem::Failed,
+        }),
+    }
+}
+
+/// Почему от вызова нет толку.
+#[derive(Debug, PartialEq)]
+enum Problem {
+    Silent,
+    Unavailable,
+    Refused(#[allow(dead_code, reason = "код ответа — для журнала")] u16),
+    Failed,
+    Unfinished,
+    Unreadable,
+    /// Ответ о записи, которой в вызове не было, или два об одной.
+    WrongRecord,
+    WrongField,
+    /// Поля у удаляемой записи.
+    Deleted,
+}
+
+impl Problem {
+    fn error(&self, label: &str) -> ApiError {
+        let text = match self {
+            Self::Silent => format!("flow \"{label}\" did not answer in time"),
+            Self::Unavailable => format!("flow \"{label}\" did not run: Flowman is busy or not available"),
+            Self::Refused(_) => format!("flow \"{label}\" did not run: Flowman refused the call"),
+            Self::Failed => format!("flow \"{label}\" failed"),
+            Self::Unfinished => format!("flow \"{label}\" stopped to wait: a flow before a save must finish at once"),
+            Self::Unreadable => format!("flow \"{label}\" gave an unclear answer: it must return a list of changes or nothing"),
+            Self::WrongRecord => format!("flow \"{label}\" gave an answer for a record it did not get, or two answers for one record"),
+            Self::WrongField => format!("flow \"{label}\" set a field that does not exist or cannot be changed"),
+            Self::Deleted => format!("flow \"{label}\" tried to change a record that is being deleted"),
+        };
+        ApiError::bad_request("trigger_failed", text)
+    }
+}
+
+/// Только объект JSON: сам serde прочёл бы и список — по порядку полей.
+struct Object<T>(T);
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let object = Map::deserialize(deserializer)?;
+        T::deserialize(Value::Object(object)).map(Self).map_err(D::Error::custom)
+    }
+}
+
+/// Ответ флоу: `{"changes": […]}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decisions {
+    changes: Vec<Object<Decision>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    index: usize,
+    #[serde(default)]
+    set: Option<Map<String, Value>>,
+    #[serde(default)]
+    reject: Option<Reject>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Reject {
+    Text(String),
+    One(Object<Reason>),
+    Many(Vec<Object<Reason>>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reason {
+    message: String,
+    #[serde(default)]
+    field: Option<String>,
+}
+
+impl Reason {
+    /// Слова автора флоу. Поля, которого нет, не называют: сообщение встанет над формой.
+    fn of(self, obj: &ObjectMeta) -> FieldError {
+        FieldError {
+            message: self.message.chars().take(LONGEST_REASON).collect(),
+            field: self.field.filter(|field| obj.field(field).is_some()),
+            authored: true,
+            rule: None,
+        }
+    }
+}
+
+struct Change {
+    index: usize,
+    set: Option<Map<String, Value>>,
+    reject: Option<Vec<Reason>>,
+}
+
+/// Разбирает выход флоу на `count` записей: ничего (`null`, `{}`) или список изменений. Остальное — ошибка, а не согласие: иначе
+/// забытый последний шаг выглядел бы разрешением.
+fn decisions(output: Value, count: usize) -> Result<Vec<Change>, Problem> {
+    if output.is_null() || output.as_object().is_some_and(Map::is_empty) {
+        return Ok(Vec::new());
+    }
+    let Object(answer): Object<Decisions> = serde_json::from_value(output).map_err(|_| Problem::Unreadable)?;
+    let mut seen = vec![false; count];
+    let mut changes = Vec::with_capacity(answer.changes.len());
+    for Object(Decision { index, set, reject }) in answer.changes {
+        let reject = reject.map(|reject| match reject {
+            Reject::Text(message) => vec![Reason { message, field: None }],
+            Reject::One(Object(reason)) => vec![reason],
+            Reject::Many(reasons) => reasons.into_iter().map(|Object(reason)| reason).collect(),
+        });
+        let is_empty = reject.as_ref().is_some_and(|reasons| reasons.is_empty() || reasons.iter().any(|reason| reason.message.trim().is_empty()));
+        if is_empty || set.is_none() && reject.is_none() {
+            return Err(Problem::Unreadable);
+        }
+        match seen.get_mut(index) {
+            Some(seen) if !*seen => *seen = true,
+            _ => return Err(Problem::WrongRecord),
+        }
+        changes.push(Change { index, set, reject });
+    }
+    Ok(changes)
+}
+
+/// Запись не приняла полей от флоу.
+enum Unapplied {
+    Problem(Problem),
+    Wrong(ApiError),
+}
+
+impl From<ApiError> for Unapplied {
+    fn from(error: ApiError) -> Self {
+        Self::Wrong(error)
+    }
+}
+
+impl From<sqlx::Error> for Unapplied {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Wrong(error.into())
+    }
+}
+
+/// Запись с полями, которые поставил флоу, — тем же путём, что у before-триггера. Ссылки проверяются сразу: потом уже не узнать,
+/// кто их поставил.
+async fn apply(run: &mut Run, conn: &mut PgConnection, obj: &ObjectMeta, event: Event, record: &Value, set: Map<String, Value>) -> Result<Value, Unapplied> {
+    if event == Event::Delete {
+        return Err(Unapplied::Problem(Problem::Deleted));
+    }
+    if set.keys().any(|name| obj.field(name).is_none_or(|field| field.read_only)) {
+        return Err(Unapplied::Problem(Problem::WrongField));
+    }
+    let (mut record, set) = (record.clone(), Value::Object(set));
+    run.apply(conn, obj, &mut record, &set).await?;
+    let system = run.system_access(conn).await?;
+    let mut savepoint = conn.begin().await?;
+    match check_references(&mut savepoint, &system, obj, &set, None).await {
+        Ok(()) => savepoint.commit().await?,
+        Err(error) => {
+            savepoint.rollback().await?;
+            return Err(error.into());
+        }
+    }
+    Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_are_split_by_number_and_size() {
+        let sizes = |lengths: &[usize]| {
+            let records = lengths.iter().enumerate().map(|(i, length)| (i, json!("x".repeat(length - 2)))).collect();
+            parts(records).iter().map(Vec::len).collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(&[10; 401]), [200, 200, 1]);
+        assert_eq!(sizes(&[MAX_BYTES / 2, MAX_BYTES / 2, 10, MAX_BYTES + 1, 10, 10]), [2, 1, 1, 2]);
+        assert_eq!(sizes(&[]), [0; 0]);
+    }
+
+    #[test]
+    fn only_a_clear_answer_is_a_decision() {
+        let read = |output: Value| {
+            decisions(output, 3).map(|changes| {
+                let count = |change: &Change| (change.index, change.set.as_ref().map(Map::len), change.reject.as_ref().map(Vec::len));
+                changes.iter().map(count).collect::<Vec<_>>()
+            })
+        };
+        for nothing in [json!(null), json!({}), json!({ "changes": [] })] {
+            assert_eq!(read(nothing.clone()), Ok(vec![]), "{nothing}");
+        }
+        let all = json!({ "changes": [
+            { "index": 2, "reject": "No" },
+            { "index": 0, "set": { "phone": null, "name": "x" }, "reject": null },
+            { "index": 1, "set": {}, "reject": [{ "message": "a", "field": "phone" }, { "message": "b" }] }] });
+        assert_eq!(read(all), Ok(vec![(2, None, Some(1)), (0, Some(2), None), (1, Some(0), Some(2))]));
+        for unclear in [
+            json!("ok"), json!([]), json!(true), json!({ "status": "ok" }), json!({ "changes": null }), json!({ "changes": {} }),
+            json!({ "changes": [], "more": 1 }), json!({ "changes": [{ "index": 0 }] }), json!({ "changes": [{ "set": {} }] }),
+            json!({ "changes": [{ "index": "0", "set": {} }] }), json!({ "changes": [{ "index": -1, "set": {} }] }),
+            json!({ "changes": [{ "index": 0, "set": [] }] }), json!({ "changes": [{ "index": 0, "set": {}, "rejct": "x" }] }),
+            json!({ "changes": [{ "index": 0, "reject": "" }] }), json!({ "changes": [{ "index": 0, "reject": " " }] }),
+            json!({ "changes": [{ "index": 0, "reject": [] }] }), json!({ "changes": [{ "index": 0, "reject": ["x"] }] }),
+            json!({ "changes": [{ "index": 0, "reject": { "field": "phone" } }] }), json!({ "changes": [{ "index": 0, "reject": false }] }),
+            json!([[]]), json!({ "changes": [[0, {}]] }),
+        ] {
+            assert_eq!(read(unclear.clone()), Err(Problem::Unreadable), "{unclear}");
+        }
+        for wrong in [json!([{ "index": 3, "set": {} }]), json!([{ "index": 1, "set": {} }, { "index": 1, "reject": "x" }])] {
+            assert_eq!(read(json!({ "changes": wrong })), Err(Problem::WrongRecord), "{wrong}");
+        }
+    }
+}

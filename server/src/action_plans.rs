@@ -20,6 +20,7 @@ use crate::action_plan_templates::{Assignee, DaysFrom, TaskBody, TemplateBody};
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::error::{ApiError, ApiJson};
+use crate::flowman::Flowman;
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::{record_not_found, require_record};
 use crate::rules::ClientTimeZone;
@@ -428,7 +429,7 @@ pub async fn tick(db: &PgPool) -> Result<usize, ApiError> {
 pub(crate) async fn guarded<T: Send + 'static>(
     work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
 ) -> Result<T, ApiError> {
-    tokio::spawn(work).await.unwrap_or_else(|error| {
+    tokio::spawn(Flowman::current().during(work)).await.unwrap_or_else(|error| {
         Err(ApiError::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal_error", format!("it was cut short: {error}")))
     })
 }

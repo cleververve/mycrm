@@ -33,11 +33,12 @@ use crate::auth::CurrentUser;
 use crate::batch::{self, Entry};
 use crate::error::{ApiError, ApiJson, FieldError};
 use crate::filter::Filter;
+use crate::flowman::Flowman;
 use crate::meta::{ObjectMeta, load_object};
 use crate::records::{self, Selection};
 use crate::rules::ClientTimeZone;
 use crate::script::{self, Outcome, ScriptError};
-use crate::{AppState, begin_as};
+use crate::{AppState, before_flows, begin_as};
 
 /// Время на все триггеры одной пачки, вместе с их обращениями к базе, у работающего сервера. Действует предел из
 /// [`AppState::trigger_time`]: тесты числа обращений не должны зависеть от загрузки машины.
@@ -139,6 +140,9 @@ pub struct Run {
     limit: Option<ApiError>,
     /// Записи пачек, которые сейчас обрабатывают before-триггеры.
     saving: Vec<String>,
+    /// Флоу объектов до сохранения, см. [`crate::before_flows`].
+    pub(crate) before_flows: HashMap<String, Option<Arc<crate::before_flows::Flows>>>,
+    pub(crate) flowman: Flowman,
     /// Проверяемый черновик: его объект и сам триггер.
     draft: Option<(String, Trigger)>,
     /// Что скрипты написали в консоль: (триггер, текст).
@@ -197,6 +201,8 @@ impl Run {
             depth: 0,
             limit: None,
             saving: Vec::new(),
+            before_flows: HashMap::new(),
+            flowman: Flowman::current(),
             draft: None,
             log: Vec::new(),
             draft_error: None,
@@ -252,6 +258,30 @@ impl Run {
     /// Превышенный лимит, если он был.
     pub(crate) fn limit(&self) -> Option<&ApiError> {
         self.limit.as_ref()
+    }
+
+    /// Отмечает лимит превышенным: попытка сохранить пачку падает целиком.
+    pub(crate) fn exceed(&mut self, error: ApiError) {
+        self.limit.get_or_insert(error);
+    }
+
+    pub(crate) fn time_limit(&self) -> Duration {
+        self.time_limit
+    }
+
+    /// Проверяют ли черновик триггера.
+    pub(crate) fn is_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// Срок триггеров и флоу пачки; пошёл он с первого из них.
+    pub(crate) async fn start_deadline(&mut self, conn: &mut PgConnection) -> Result<Instant, ApiError> {
+        if let Some(deadline) = self.deadline {
+            return Ok(deadline);
+        }
+        // Запрос к базе из скрипта тоже не должен длиться дольше.
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)").bind(self.time_limit.as_millis().to_string()).execute(conn).await?;
+        Ok(*self.deadline.insert(Instant::now() + self.time_limit))
     }
 
     /// Отмечает записи пачки как сохраняемые, пока идут её before-триггеры: менять их
@@ -376,7 +406,7 @@ impl Run {
         Ok(triggers)
     }
 
-    /// Есть ли у объекта триггеры на это событие.
+    /// Есть ли у объекта триггеры на это событие или флоу до него.
     pub async fn has(
         &mut self,
         conn: &mut PgConnection,
@@ -384,7 +414,8 @@ impl Run {
         timing: Timing,
         event: Event,
     ) -> Result<bool, ApiError> {
-        Ok(self.triggers(conn, obj).await?.iter().any(|t| t.fires(timing, event)))
+        let has_triggers = self.triggers(conn, obj).await?.iter().any(|t| t.fires(timing, event));
+        Ok(has_triggers || timing == Timing::Before && before_flows::any(self, conn, obj, event).await?)
     }
 
     /// Выполняет триггеры объекта на событие для одной записи: восстановление. `record` — запись после операции, `old` — до неё. Отказ — ошибка.
@@ -410,7 +441,7 @@ impl Run {
     /// Выполняет триггеры объекта на событие для записей пачки в общем порядке
     /// `order`: построчный — для каждой ещё не отклонённой записи, пакетный — один раз
     /// со всеми. Отказ записи ложится в её `error`, и следующие триггеры её не видят;
-    /// before-триггеры вставки и обновления меняют поля `record`.
+    /// before-триггеры вставки и обновления меняют поля `record`. Раньше before-триггеров — флоу до сохранения.
     ///
     /// Останавливается после первого отказа, если `stop_at_error`, и после
     /// превышения лимита ([`Run::limit`]). `Err` — только ошибка сервера.
@@ -423,11 +454,18 @@ impl Run {
         subjects: &mut [Subject],
         stop_at_error: bool,
     ) -> Result<(), ApiError> {
+        if timing == Timing::Before && self.limit.is_none() {
+            // `Box` — чтобы будущее рекурсивных сохранений не росло в стеке.
+            Box::pin(before_flows::fire(self, conn, obj, event, subjects, stop_at_error)).await?;
+        }
         let triggers = self.triggers(conn, obj).await?;
         let editable = timing == Timing::Before && event != Event::Delete;
         let stop = |run: &Run, subjects: &[Subject]| {
             run.limit.is_some() || stop_at_error && subjects.iter().any(|s| s.error.is_some())
         };
+        if stop(self, subjects) {
+            return Ok(());
+        }
         for trigger in triggers.iter().filter(|t| t.fires(timing, event)) {
             let live: Vec<usize> = (0..subjects.len()).filter(|&i| subjects[i].error.is_none()).collect();
             if live.is_empty() {
@@ -511,7 +549,7 @@ impl Run {
         let outcome = self.run_script(conn, trigger, input).await?;
         let changes = self.settle(trigger, outcome)?;
         if moment.editable {
-            self.apply(conn, moment, &mut subject.record, &changes).await?;
+            self.apply(conn, moment.obj, &mut subject.record, &changes).await.map_err(|error| trigger.blame(error))?;
         }
         Ok(())
     }
@@ -538,7 +576,7 @@ impl Run {
         for rejection in report["rejected"].as_array().into_iter().flatten() {
             let Some(&i) = rejection["index"].as_u64().and_then(|k| live.get(k as usize)) else { continue };
             // У каждого сообщения своё поле: у сообщения без поля чужого нет.
-            let mut errors: Vec<FieldError> = rejection["messages"]
+            let errors: Vec<FieldError> = rejection["messages"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -551,13 +589,7 @@ impl Run {
                     })
                 })
                 .collect();
-            let error = if errors.len() == 1 {
-                let FieldError { message, field, .. } = errors.remove(0);
-                ApiError { field, ..ApiError::bad_request("trigger_rejected", message).authored() }
-            } else {
-                ApiError::several("trigger_rejected", errors)
-            };
-            subjects[i].error = Some(error);
+            subjects[i].error = Some(rejected(errors));
         }
         if moment.editable {
             for (k, &i) in live.iter().enumerate() {
@@ -566,7 +598,7 @@ impl Run {
                 }
                 let changes = &report["changes"][k];
                 let mut record = std::mem::take(&mut subjects[i].record);
-                let applied = self.apply(conn, moment, &mut record, changes).await;
+                let applied = self.apply(conn, moment.obj, &mut record, changes).await.map_err(|error| moment.trigger.blame(error));
                 subjects[i].record = record;
                 match applied {
                     Ok(()) => {}
@@ -611,14 +643,14 @@ impl Run {
         outcome
     }
 
-    /// Ставит в запись поля, которые изменил before-триггер, — такими, какими их
+    /// Ставит в запись поля, которые изменил before-триггер или флоу, — такими, какими их
     /// сохранит база: следующий триггер получит число, а не строку. Негодное значение
-    /// — ошибка триггера; точка сохранения оставляет транзакцию годной для остальных
+    /// — его ошибка; точка сохранения оставляет транзакцию годной для остальных
     /// записей пачки.
-    async fn apply(
+    pub(crate) async fn apply(
         &mut self,
         conn: &mut PgConnection,
-        moment: &Moment<'_>,
+        obj: &ObjectMeta,
         record: &mut Value,
         changes: &Value,
     ) -> Result<(), ApiError> {
@@ -626,7 +658,7 @@ impl Run {
             return Ok(());
         }
         let mut savepoint = conn.begin().await?;
-        match records::typed(&mut savepoint, moment.obj, changes).await {
+        match records::typed(&mut savepoint, obj, changes).await {
             Ok(typed) => {
                 savepoint.commit().await?;
                 for (name, value) in typed {
@@ -638,9 +670,9 @@ impl Run {
                 savepoint.rollback().await?;
                 let mut error = error;
                 if error.field.is_none() && !self.is_admin && !error.status.is_server_error() {
-                    error.field = Box::pin(self.hidden_failing_field(conn, moment.obj, changes)).await?;
+                    error.field = Box::pin(self.hidden_failing_field(conn, obj, changes)).await?;
                 }
-                Err(moment.trigger.blame(error))
+                Err(error)
             }
         }
     }
@@ -713,17 +745,7 @@ impl Run {
             Ok(compiled) => compiled,
             Err(error) => return Ok(Outcome::Failed(error)),
         };
-        let deadline = match self.deadline {
-            Some(deadline) => deadline,
-            None => {
-                // Запрос к базе из скрипта тоже не должен длиться дольше.
-                sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-                    .bind(self.time_limit.as_millis().to_string())
-                    .execute(&mut *conn)
-                    .await?;
-                *self.deadline.insert(Instant::now() + self.time_limit)
-            }
-        };
+        let deadline = self.start_deadline(conn).await?;
         let time_limit = self.time_limit;
         let (sender, mut requests) = mpsc::unbounded_channel::<(String, oneshot::Sender<String>)>();
         let running = tokio::task::spawn_blocking(move || {
@@ -971,6 +993,15 @@ impl Run {
             self.log.push((trigger.to_string(), text));
         }
     }
+}
+
+/// Отказ записи словами администратора; у каждого сообщения — своё поле.
+pub(crate) fn rejected(mut errors: Vec<FieldError>) -> ApiError {
+    if errors.len() != 1 {
+        return ApiError::several("trigger_rejected", errors);
+    }
+    let FieldError { message, field, .. } = errors.remove(0);
+    ApiError { field, ..ApiError::bad_request("trigger_rejected", message).authored() }
 }
 
 /// Ключ `_access` — для клиента, скрипту он не нужен.

@@ -125,3 +125,25 @@ ALTER TABLE crm.flow_subscription
 
 COMMENT ON COLUMN crm.flow_subscription.flow_id IS 'Флоу из списка Flowman; NULL — вписан адрес webhook.';
 COMMENT ON COLUMN crm.flow_subscription.flow_name IS 'Как он назывался, когда его выбрали.';
+
+-- ---------------------------------------------------------------------------
+-- Флоу до сохранения: их зовёт сервер (server/src/before_flows.rs), доставок у них нет.
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE crm.flow_subscription
+    DROP CONSTRAINT flow_subscription_kind_check,
+    DROP CONSTRAINT flow_subscription_events_check,
+    DROP CONSTRAINT flow_subscription_button_check,
+    ADD COLUMN on_failure text
+        CONSTRAINT flow_subscription_on_failure_check CHECK (on_failure IN ('refuse', 'skip')),
+    ADD CONSTRAINT flow_subscription_kind_check CHECK (kind IN ('events', 'before', 'button')),
+    ADD CONSTRAINT flow_subscription_events_check
+        CHECK (events <@ '{created,changed,deleted,restored}'::text[] AND (cardinality(events) > 0) = (kind <> 'button')),
+    ADD CONSTRAINT flow_subscription_button_check
+        CHECK (kind <> 'button' OR (watched_fields = '{}' AND ignored_user_id IS NULL)),
+    ADD CONSTRAINT flow_subscription_before_check
+        CHECK (CASE WHEN kind = 'before' THEN flow_id IS NOT NULL AND on_failure IS NOT NULL AND 'restored' <> ALL (events) ELSE on_failure IS NULL END);
+
+COMMENT ON COLUMN crm.flow_subscription.kind IS
+    'events — флоу запускают события записей, before — его ответа ждёт само сохранение, button — кнопка на карточке.';
+COMMENT ON COLUMN crm.flow_subscription.on_failure IS 'Флоу до сохранения не ответил или ответил не то: refuse — не сохранять, skip — сохранить без него.';

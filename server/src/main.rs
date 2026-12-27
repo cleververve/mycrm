@@ -175,7 +175,8 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
         None => Vec::new(),
     };
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tokio::spawn(mycrm_server::action_plans::keep_going(db.clone()));
+    let flowman = Flowman::new(flowman_roots.clone());
+    tokio::spawn(flowman.clone().during(mycrm_server::action_plans::keep_going(db.clone())));
     let (stopping, stopped) = watch::channel(false);
     let mut terminated = signal(SignalKind::terminate())?;
     tokio::spawn(async move {
@@ -191,8 +192,8 @@ async fn serve(db: PgPool) -> Result<(), Box<dyn std::error::Error>> {
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
     };
-    let flows = tokio::spawn(flow_worker::keep_going(db.clone(), flowman_roots.clone(), flow_worker::LEASE, stop()));
-    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()), flowman: Flowman::new(flowman_roots) });
+    let flows = tokio::spawn(flow_worker::keep_going(db.clone(), flowman_roots, flow_worker::LEASE, stop()));
+    let app = app(AppState { db, secure_cookies, trigger_time: TIME_LIMIT, printer: env::current_exe()?, backups: backups::folder(), mail: Mail::from_env(|name| env::var(name).ok()), flowman });
     let app = match client {
         Some(client) => with_client(app, client),
         None => app,

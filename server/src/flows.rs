@@ -46,12 +46,34 @@ enum Kind {
     /// События записей объекта.
     #[default]
     Events,
+    /// Сохранение записи: оно ждёт ответа флоу.
+    Before,
     /// Кнопка на карточке записи.
     Button,
 }
 
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::Before => "before",
+            Self::Button => "button",
+        }
+    }
+}
+
+/// Что делать с записью, когда флоу до сохранения не ответил, упал или ответил не то.
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OnFailure {
+    /// Не сохранять.
+    Refuse,
+    /// Сохранить без него.
+    Skip,
+}
+
 /// Подписка целиком: чего в запросе нет, о том не догадываются. Не прислать можно `url` и `secret` — останутся прежние — и то,
-/// что есть не у каждой: `kind`, `roles`, `flow_id` и `flow_name`.
+/// что есть не у каждой: `kind`, `roles`, `on_failure`, `flow_id` и `flow_name`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlowBody {
@@ -64,6 +86,9 @@ pub struct FlowBody {
     sent_fields: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     ignored_user_id: Option<String>,
+    /// Только у флоу до сохранения; по умолчанию — `refuse`.
+    #[serde(default)]
+    on_failure: Option<OnFailure>,
     /// Id ролей, которым видна кнопка.
     #[serde(default)]
     roles: Vec<String>,
@@ -92,9 +117,20 @@ pub fn webhook(url: &str, secret: &str, settings: Settings) -> Result<Webhook, E
 }
 
 impl FlowBody {
-    /// У кнопки — только роли, у подписки на события их нет.
-    async fn check_kind(&self, conn: &mut PgConnection) -> Result<(), ApiError> {
-        if self.kind == Kind::Events {
+    /// Чего у подписки этого вида быть не может. Роли — только у кнопки, а событий у неё нет.
+    async fn check_kind(&mut self, conn: &mut PgConnection) -> Result<(), ApiError> {
+        if self.kind == Kind::Before {
+            if self.flow_id.is_none() {
+                return Err(invalid("a flow before a save is chosen from the list", "flow_id"));
+            }
+            if self.events.iter().any(|event| event == "restored") {
+                return Err(invalid("a flow before a save cannot start when a record is restored", "events"));
+            }
+            self.on_failure.get_or_insert(OnFailure::Refuse);
+        } else if self.on_failure.is_some() {
+            return Err(invalid("only a flow before a save has this choice", "on_failure"));
+        }
+        if self.kind != Kind::Button {
             return if self.roles.is_empty() { Ok(()) } else { Err(invalid("only a button has roles", "roles")) };
         }
         let set = [(!self.events.is_empty(), "events"), (!self.watched_fields.is_empty(), "watched_fields"), (self.ignored_user_id.is_some(), "ignored_user_id")];
@@ -126,7 +162,7 @@ impl FlowBody {
         }
         let chosen: Vec<String> = EVENTS.iter().filter(|e| self.events.iter().any(|c| c == *e)).map(|e| e.to_string()).collect();
         self.events = chosen;
-        if self.kind == Kind::Events && self.events.is_empty() {
+        if self.kind != Kind::Button && self.events.is_empty() {
             return Err(invalid("choose at least one event", "events"));
         }
 
@@ -221,7 +257,7 @@ impl FlowBody {
 /// Подписка в ответе. От адреса — один узел, секрета нет совсем.
 const FLOW_JSON: &str = "jsonb_build_object(
     'id', s.id, 'kind', s.kind, 'label', s.label, 'is_active', s.is_active, 'events', s.events, 'watched_fields', s.watched_fields,
-    'sent_fields', s.sent_fields, 'flow_id', s.flow_id, 'flow_name', s.flow_name,
+    'sent_fields', s.sent_fields, 'flow_id', s.flow_id, 'flow_name', s.flow_name, 'on_failure', s.on_failure,
     'host', substring(coalesce(s.url, (SELECT url FROM crm.flowman_connection)) FROM '://([^/]+)/'),
     'ignored_user', (SELECT jsonb_build_object('id', u.id, 'name', u.name) FROM crm.app_user u WHERE u.id = s.ignored_user_id),
     'roles', (SELECT coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'name', r.name) ORDER BY lower(r.name), r.id), '[]')
@@ -269,7 +305,7 @@ async fn save(
             "UPDATE crm.flow_subscription
                 SET label = $3, is_active = $4, events = $5, watched_fields = $6, sent_fields = $7, ignored_user_id = $8, paused_until = NULL,
                     url = CASE WHEN $13::bigint IS NULL THEN coalesce($9, url) END, secret = CASE WHEN $13::bigint IS NULL THEN coalesce($10, secret) END,
-                    last_modified_by_id = $11, last_modified_date = now(), kind = $12, flow_id = $13, flow_name = $14
+                    last_modified_by_id = $11, last_modified_date = now(), kind = $12, flow_id = $13, flow_name = $14, on_failure = $15
               WHERE object_rel = $1::regclass AND id::text = $2 RETURNING id::text"
         }
         None => {
@@ -282,8 +318,8 @@ async fn save(
             }
             "INSERT INTO crm.flow_subscription
                     (object_rel, label, is_active, events, watched_fields, sent_fields, ignored_user_id, url, secret, created_by_id, last_modified_by_id, kind,
-                     flow_id, flow_name)
-             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14 WHERE $2::text IS NULL RETURNING id::text"
+                     flow_id, flow_name, on_failure)
+             SELECT $1::regclass, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $14, $15 WHERE $2::text IS NULL RETURNING id::text"
         }
     };
     body.check(conn, obj, !had_address).await?;
@@ -299,9 +335,10 @@ async fn save(
         .bind(body.url.map(|url| url.0))
         .bind(body.secret.map(|secret| secret.0))
         .bind(&user.id)
-        .bind(if body.kind == Kind::Button { "button" } else { "events" })
+        .bind(body.kind.name())
         .bind(body.flow_id)
         .bind(&body.flow_name)
+        .bind(body.on_failure.map(|choice| if choice == OnFailure::Skip { "skip" } else { "refuse" }))
         .fetch_one(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM crm.flow_subscription_role WHERE subscription_id = $1::uuid").bind(&id).execute(&mut *conn).await?;

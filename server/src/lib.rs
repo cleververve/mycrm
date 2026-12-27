@@ -19,6 +19,7 @@ pub mod attributes;
 pub mod auth;
 pub mod backups;
 pub mod batch;
+mod before_flows;
 pub mod billing;
 pub mod board;
 pub mod bundles;
@@ -306,6 +307,7 @@ pub fn app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state((state.db.clone(), texts.clone()), language::with_language))
         .layer(axum::Extension(texts))
         .layer(axum::middleware::from_fn_with_state(state.trigger_time, triggers::with_time_limit))
+        .layer(axum::middleware::from_fn_with_state(state.flowman.clone(), flowman::with_flowman))
         .layer(axum::middleware::from_fn(auth::reject_cross_site))
         .layer(axum::middleware::from_fn(auth::security_headers))
         .layer(axum::Extension(attempts::Attempts::default()))
