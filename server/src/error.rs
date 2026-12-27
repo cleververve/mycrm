@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use axum::Json;
 use axum::extract::{FromRequest, Request};
-use axum::http::{Method, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
@@ -226,8 +226,8 @@ impl From<sqlx::Error> for ApiError {
                 "40P01" | "40001" => {
                     return ApiError::conflict("conflict", "the save collided with another one; try again");
                 }
-                // query_canceled: сработал statement_timeout; у сохранения это срок триггеров на пачку.
-                "57014" if is_reading() => {
+                // query_canceled: сработал statement_timeout; у сохранения, и пробного тоже, это срок триггеров на пачку.
+                "57014" if work() == Work::Reads => {
                     let message = "the answer takes too long: narrow it down with conditions, or try again later";
                     return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "too_slow", message);
                 }
@@ -258,39 +258,65 @@ impl From<sqlx::Error> for ApiError {
                 c if c.starts_with("22") => {
                     return ApiError::bad_request("invalid_value", message);
                 }
-                // База останавливается, ещё не поднялась или не даёт соединений.
-                "57P01" | "57P02" | "57P03" | "53300" => return unavailable(&err),
+                // База ещё не поднялась или не даёт соединений; остановилась посреди работы.
+                "57P03" | "53300" => return unavailable(&err),
+                "57P01" | "57P02" => return broken_off(&err),
                 _ => {}
             }
         }
-        if matches!(err, sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_)) {
-            return unavailable(&err);
+        match err {
+            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => return unavailable(&err),
+            sqlx::Error::Io(_) => return broken_off(&err),
+            _ => {}
         }
         tracing::error!(error = %err, "database error");
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "internal server error")
     }
 }
 
-/// С базой сейчас не поговорить: её нет или все соединения заняты.
+/// Соединения с базой не досталось: её нет или все заняты. Не сделано ничего.
 fn unavailable(err: &sqlx::Error) -> ApiError {
     tracing::error!(error = %err, "the database is unavailable");
     let message = "the server is overloaded or cannot reach its database: try again in a minute";
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", message)
 }
 
+/// Соединение оборвалось на полпути. Мог потеряться и ответ на `COMMIT`: запись тогда сохранена, и совет просто повторить завёл бы вторую.
+fn broken_off(err: &sqlx::Error) -> ApiError {
+    if work() != Work::Writes {
+        return unavailable(err);
+    }
+    tracing::error!(error = %err, "the connection to the database broke off");
+    let message = "the connection to the database broke off: check whether this was saved before you try again";
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "connection_lost", message)
+}
+
+/// Что делает запрос: истёкший срок и обрыв связи у каждого называют по-своему.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Work {
+    Reads,
+    /// Сохраняет, но откатит: пробный прогон импорта.
+    Rehearses,
+    Writes,
+}
+
 tokio::task_local! {
-    /// Запрос только читает: см. [`with_method`].
-    static READING: bool;
+    static WORK: Work;
 }
 
-/// Помнит до конца запроса, читает он или пишет: истёкший срок у них называют по-разному.
-pub(crate) async fn with_method(request: Request, next: Next) -> Response {
-    let reading = matches!(*request.method(), Method::GET | Method::HEAD);
-    READING.scope(reading, next.run(request)).await
+fn work() -> Work {
+    WORK.try_with(|work| *work).unwrap_or(Work::Writes)
 }
 
-fn is_reading() -> bool {
-    READING.try_with(|reading| *reading).unwrap_or(false)
+/// Помнит до конца запроса, читает он или пишет.
+pub(crate) async fn with_work(request: Request, next: Next) -> Response {
+    let work = if crate::seats::is_reader(&request) { Work::Reads } else { Work::Writes };
+    working(work, next.run(request)).await
+}
+
+/// То же для части запроса — или для его отдельной задачи: внутрь `tokio::spawn` это само не переходит.
+pub(crate) fn working<F: Future>(work: Work, part: F) -> impl Future<Output = F::Output> {
+    WORK.scope(work, part)
 }
 
 /// Код ошибки в HINT: строчные латинские буквы и подчёркивания, без пробелов.

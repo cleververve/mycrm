@@ -312,10 +312,11 @@ pub fn app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(rules::with_time_zone))
         // Внутри входа программ: места у них свои.
         .layer(axum::middleware::from_fn_with_state(state.seats.clone(), seats::with_seats))
-        .layer(axum::middleware::from_fn(error::with_method))
         // Внутри языка запроса: отказы токену переводятся, как и прочие.
         .layer(axum::middleware::from_fn_with_state(state.db.clone(), tokens::admit))
         .layer(axum::middleware::from_fn_with_state((state.db.clone(), texts.clone()), language::with_language))
+        // Снаружи обоих: базу спрашивают и они.
+        .layer(axum::middleware::from_fn(error::with_work))
         .layer(axum::Extension(texts))
         .layer(axum::middleware::from_fn_with_state(state.trigger_time, triggers::with_time_limit))
         .layer(axum::middleware::from_fn_with_state(state.flowman.clone(), flowman::with_flowman))

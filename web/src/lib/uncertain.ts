@@ -1,10 +1,12 @@
 import { ApiError } from '../api';
 import { t } from './i18n';
 
+/** Отказы до записи: флоу до сохранения заняты; соединения с базой не досталось. Обрыв посреди работы — другой код, `connection_lost`. */
+const NOT_STARTED = ['flows_busy', 'unavailable'];
+
 /** Неизвестно, выполнил ли сервер запрос: ответ не дошёл. */
 export function isUncertain(error: Error): boolean {
-  // `flows_busy` — отказ до записи: флоу до сохранения заняты.
-  return !(error instanceof ApiError) || (error.status >= 500 && error.code !== 'flows_busy');
+  return !(error instanceof ApiError) || (error.status >= 500 && !NOT_STARTED.includes(error.code));
 }
 
 /** Запрос, который нельзя повторять не глядя: второй раз он записал бы то же самое ещё раз. `look` — предложение, где проверить. */

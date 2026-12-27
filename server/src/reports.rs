@@ -21,7 +21,7 @@ use tokio::sync::Semaphore;
 use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::currencies::{moneys, shown};
-use crate::error::{ApiError, ApiJson};
+use crate::error::{ApiError, ApiJson, Work, working};
 use crate::language;
 use crate::filter::{Filter, period_bounds};
 use crate::forecast::{DEAL, Span};
@@ -680,12 +680,12 @@ pub async fn run(
         _ => None,
     });
     // Отдельной задачей: клиент, который ушёл, расчёта в базе не прерывает, и место в очереди занято, пока он идёт.
-    let calculation = tokio::spawn(async move {
+    let calculation = tokio::spawn(working(Work::Reads, async move {
         let _place = place;
         let result = calculate(&mut tx, &access, &definition, plan).await?;
         tx.commit().await?;
         Ok::<_, ApiError>(result)
-    });
+    }));
     let mut result = calculation.await.map_err(|e| ApiError::from(sqlx::Error::Protocol(format!("report task: {e}"))))??;
     for (list, object, field) in picklists.into_iter().flatten() {
         for group in result[list].as_array_mut().into_iter().flatten() {

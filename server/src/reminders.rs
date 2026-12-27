@@ -15,7 +15,7 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::billing::{ACCOUNT_OBJECT, INVOICE_LINE_OBJECT, INVOICE_OBJECT};
 use crate::error::{ApiError, ApiJson};
-use crate::invoice_email::{contacts, day, failed, filled, is_partial, money, outcome, partial, recipients, without_hidden, words};
+use crate::invoice_email::{contacts, day, failed, filled, is_partial, money, outcome, partial, recipients, unrecorded, without_hidden, words};
 use crate::language::Cache;
 use crate::mail::Letter;
 use crate::meta::load_object;
@@ -343,8 +343,9 @@ pub async fn send(
 async fn deliver(state: AppState, user: String, reminder: i64, invoices: Vec<String>, letter: Letter) -> Result<(StatusCode, Json<Value>), ApiError> {
     let sent = state.mail.send(letter).await;
     let (status, error) = outcome(&sent);
-    sqlx::query("UPDATE crm.payment_reminder SET status = $2, error = $3 WHERE id = $1").bind(reminder).bind(status).bind(error).execute(&state.db).await?;
+    let noted = sqlx::query("UPDATE crm.payment_reminder SET status = $2, error = $3 WHERE id = $1").bind(reminder).bind(status).bind(error).execute(&state.db).await;
     sent.map_err(|failure| failed(failure, |problem| format!("the reminder was not sent: {problem}")))?;
+    noted.map_err(|error| unrecorded(error.into()))?;
     // Письмо ушло: не записалась отметка на счетах — отправителю это не отказ, журнал писем верен и без неё.
     if let Err(error) = mark(&state, &user, &invoices).await {
         tracing::error!("reminder {reminder} is sent, but its invoices are not marked: {error:?}");

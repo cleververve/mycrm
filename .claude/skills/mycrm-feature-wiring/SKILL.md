@@ -66,6 +66,8 @@ description: Куда и как встраивать новую функцию m
   `message` через `; `, `field` первой. Клиент: `ApiError.errors`, раскладка по форме — `formErrors` /
   `withoutFieldError` (`web/src/lib/rules.ts`), баннер многострочный (`white-space: pre-line`).
 - Ошибка без поля для чужой формы (конвертация лида): `error.without_fields()`.
+- Обрыв связи с базой (MC-77): `unavailable` — не сделано ничего, `connection_lost` — могло и сохраниться (`error.rs`). Новый POST, который только
+  читает, — в `READERS` (`seats.rs`); чтение в своей задаче (`tokio::spawn`) — в `error::working`. Клиент спрашивает `isUncertain` (`uncertain.ts`).
 
 ### Сообщения и языки (MC-67)
 

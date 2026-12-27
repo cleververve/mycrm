@@ -244,6 +244,8 @@ describe('ImportPage: a batch that fails', () => {
   it('is unknown only without an answer', async () => {
     for (const [error, said] of [
       [new ApiError(403, 'forbidden', 'your roles changed', null), 'Not imported: your roles changed'],
+      [new ApiError(503, 'unavailable', 'try again in a minute', null), 'Not imported: try again in a minute'],
+      [new ApiError(503, 'connection_lost', 'the connection broke off', null), 'Unknown: no answer for this row; check the list before importing it again'],
       [new TypeError('Failed to fetch'), 'Unknown: no answer for this row; check the list before importing it again'],
     ] as const) {
       await openWizard();
@@ -254,7 +256,7 @@ describe('ImportPage: a batch that fails', () => {
       expect(mocks.importRecords.mock.lastCall![1]).not.toHaveProperty('decimal_comma');
       cleanup();
     }
-  }, 15_000);
+  }, 30_000);
 });
 
 describe('ImportPage: a field the roles open in existing records only', () => {

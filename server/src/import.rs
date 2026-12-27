@@ -25,7 +25,7 @@ use crate::attributes;
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::by_key;
-use crate::error::{ApiError, ApiJson};
+use crate::error::{ApiError, ApiJson, Work, working};
 use crate::language;
 use crate::meta::{ObjectMeta, describe_with, load_object, quote_ident};
 use crate::picklists::{self, Picklists};
@@ -145,6 +145,13 @@ pub async fn import(
         ));
     }
 
+    if body.preview {
+        return working(Work::Rehearses, import_rows(state, user, object, body, mode)).await;
+    }
+    import_rows(state, user, object, body, mode).await
+}
+
+async fn import_rows(state: AppState, user: CurrentUser, object: String, body: ImportRequest, mode: Mode) -> Result<Json<Value>, ApiError> {
     let mut tx = begin_as(&state.db, &user.id).await?;
     let access = Access::load(&mut tx, &user).await?;
     let described = describe_with(&mut tx, &access, &object).await?;

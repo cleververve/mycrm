@@ -26574,8 +26574,6 @@ async fn readers_do_not_wait_for_a_save(db: PgPool) {
     saving.rollback().await.unwrap();
 }
 
-/// Сколько раз база прочла индекс: счёт она пополняет, когда соединение закрыто.
-async fn index_reads(db: &PgPool, index: &str) -> i64 {
 /// А страницу квоты собирают восемь запросов: она ждёт, чтобы не смешать прежние строки с новым итогом.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn the_page_of_a_quote_shows_one_save(db: PgPool) {
@@ -26592,6 +26590,8 @@ async fn the_page_of_a_quote_shows_one_save(db: PgPool) {
     assert_eq!((status, &answer["quote"]["description"]), (StatusCode::OK, &json!("Saved")), "{answer}");
 }
 
+/// Сколько раз база прочла индекс: счёт она пополняет, когда соединение закрыто.
+async fn index_reads(db: &PgPool, index: &str) -> i64 {
     sqlx::query_scalar("SELECT coalesce(sum(idx_scan), 0)::bigint FROM pg_stat_user_indexes WHERE schemaname = 'crm' AND indexrelname = $1")
         .bind(index)
         .fetch_one(db)
@@ -26661,8 +26661,6 @@ async fn names_are_read_from_their_indexes(db: PgPool) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(index_reads(&db, "gizmo_2_lower").await, ordered, "the list walks the whole index of names");
-}
-
 
     // Найденного много, но в порядке названий оно может стоять в самом конце: сортируют и его, даже когда базе велено обойтись без этого.
     let found = index_reads(&db, "gizmo_2_trgm").await;
@@ -26675,6 +26673,8 @@ async fn names_are_read_from_their_indexes(db: PgPool) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(index_reads(&db, "gizmo_2_lower").await, ordered, "the search walks the whole index of names");
+}
+
 /// База недоступна или занята — это 503, а истёкший срок и чужая блокировка называют себя сами.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_busy_database_is_not_an_internal_error(db: PgPool) {
@@ -26724,6 +26724,133 @@ async fn a_busy_database_is_not_an_internal_error(db: PgPool) {
     }
     tx.rollback().await.unwrap();
     pool.close().await;
+}
+
+/// База за ненадёжной связью: она обрывается, когда ответ на запрос со словами `lost` база уже дала, а сервер ещё не получил.
+async fn weak_link(db: &PgPool, lost: &'static str) -> PgPool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let options = (*db.connect_options()).clone();
+    let base = format!("{}:{}", options.get_host(), options.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut server, _)) = listener.accept().await {
+            let mut base = tokio::net::TcpStream::connect(&base).await.unwrap();
+            tokio::spawn(async move {
+                let (mut asked, mut answer) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+                let mut is_lost = false;
+                loop {
+                    let sent = tokio::select! {
+                        read = server.read(&mut asked) => match read {
+                            Ok(n) if n > 0 => {
+                                is_lost |= asked[..n].windows(lost.len()).any(|part| part == lost.as_bytes());
+                                base.write_all(&asked[..n]).await
+                            }
+                            _ => return,
+                        },
+                        read = base.read(&mut answer) => match read {
+                            Ok(n) if n > 0 && !is_lost => server.write_all(&answer[..n]).await,
+                            _ => return,
+                        },
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    sqlx::postgres::PgPoolOptions::new().connect_with(options.host("127.0.0.1").port(port)).await.unwrap()
+}
+
+/// Ответ на `COMMIT` потерялся: запись сохранена, и совет просто повторить завёл бы вторую. Кто только читал, тому проверять нечего.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_save_whose_answer_is_lost_may_be_there(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let cookie = [("cookie", u.cookies["root"].as_str())];
+    let refusal = async |app: &Router, method: &str, path: &str, body: Option<Value>| {
+        let (status, _, answer) = call_with(app, method, path, body, &cookie).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}: {answer}");
+        (error_code(&answer).to_string(), answer["error"]["message"].as_str().unwrap().to_string())
+    };
+    let pool = weak_link(&db, "COMMIT").await;
+    let app = anonymous_app(&pool);
+    for (path, body) in [
+        ("/api/records/account", json!({ "name": "A" })),
+        ("/api/records/account/batch", json!({ "records": [{ "name": "B" }, { "name": "C" }] })),
+        ("/api/records/account/import", json!({ "mode": "insert", "rows": [{ "name": "D" }] })),
+    ] {
+        let (code, message) = refusal(&app, "POST", path, Some(body)).await;
+        assert!(code == "connection_lost" && message.contains("check whether this was saved"), "{path}: {code} {message}");
+    }
+    // Сохранено — и сам сервер ничего не повторил.
+    let mut names = u.listed("root", "account").await;
+    names.sort();
+    assert_eq!(names, ["A", "B", "C", "D"]);
+    let count = json!({ "object": "account", "chart": "bar", "group": { "field": "name" }, "measure": { "function": "count" } });
+    for (method, path, body) in [("GET", "/api/records/account", None), ("POST", "/api/names", Some(json!({ "ids": [] }))), ("POST", "/api/reports/run", Some(count))] {
+        let (code, message) = refusal(&app, method, path, body).await;
+        assert!(code == "unavailable" && message.contains("try again in a minute"), "{path}: {code} {message}");
+    }
+    pool.close().await;
+    // Пробный прогон кончается откатом.
+    let pool = weak_link(&db, "ROLLBACK").await;
+    let trial = json!({ "mode": "insert", "preview": true, "rows": [{ "name": "E" }] });
+    assert_eq!(refusal(&anonymous_app(&pool), "POST", "/api/records/account/import", Some(trial)).await.0, "unavailable");
+    pool.close().await;
+
+    // Базу останавливают (57P01), пока сохранение ждёт.
+    let id: String = sqlx::query_scalar("SELECT id::text FROM crm.account WHERE name = 'A'").fetch_one(&db).await.unwrap();
+    let other = lock_record(&db, &u, "root", "account", &id).await;
+    let (app, token) = (u.app.clone(), u.cookies["root"].clone());
+    let save = tokio::spawn(async move {
+        call_with(&app, "PATCH", &format!("/api/records/account/{id}"), Some(json!({ "phone": "2" })), &[("cookie", &token)]).await
+    });
+    wait_for_lock(&db, &save).await;
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").execute(&db).await.unwrap();
+    let (status, _, answer) = save.await.unwrap();
+    assert_eq!((status, error_code(&answer)), (StatusCode::SERVICE_UNAVAILABLE, "connection_lost"), "{answer}");
+    other.rollback().await.unwrap();
+}
+
+/// База пропала, когда письмо уже ушло: отправителю не советуют отправить ещё одно. Не ушло — это по-прежнему отказ.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_letter_that_is_not_recorded_is_not_sent_again(db: PgPool) {
+    let mut u = Users::new(&db, &["root"]).await;
+    let (_, account) = subscriber(&u).await;
+    let id = u.create("root", "invoice", json!({ "account_id": account, "currency": "EUR" })).await;
+    u.create("root", "invoice_line", json!({ "invoice_id": id, "description": "Work", "quantity": 1, "unit_price": 100.0 })).await;
+    issue(&u, &id).await;
+    let due = sql_text(&db, "SELECT (crm.local_date(now()) - 30)::text").await;
+    u.ok("root", "PATCH", &format!("records/invoice/{id}"), Some(json!({ "due_date": due }))).await;
+    let (port, taken) = fake_mail_server().await;
+    let (invoice, reminder) = (format!("invoices/{id}/email"), format!("accounts/{account}/reminder"));
+    let letter = json!({ "to": "pay@acme.test", "subject": "Hi", "body": "Text", "after": null });
+    let mut again = letter.clone();
+    again.as_object_mut().unwrap().extend([("step".to_string(), json!(1)), ("invoices".to_string(), json!([{ "id": id, "balance": "100" }]))]);
+    let mut nobody = letter.clone();
+    nobody["to"] = json!("nobody@acme.test");
+    for (lost, path, body, sent) in [
+        ("UPDATE crm.invoice_email", &invoice, &nobody, false),
+        ("UPDATE crm.invoice_email", &invoice, &letter, true),
+        ("UPDATE crm.invoice SET emailed_date", &invoice, &letter, true),
+        ("UPDATE crm.payment_reminder", &reminder, &again, true),
+    ] {
+        sqlx::query("DELETE FROM crm.invoice_email").execute(&db).await.unwrap();
+        let before = taken.lock().unwrap().len();
+        let pool = weak_link(&db, lost).await;
+        u.app = with_mail(&pool, port, "pass");
+        let (status, answer) = u.call("root", "POST", path, Some(body.clone())).await;
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert_eq!(taken.lock().unwrap().len() - before, usize::from(sent), "{lost}");
+        if sent {
+            assert_eq!((status, error_code(&answer)), (StatusCode::GATEWAY_TIMEOUT, "mail_uncertain"), "{lost}: {answer}");
+            assert!(message.contains("was sent") && message.contains("before you send it again"), "{lost}: {message}");
+        } else {
+            assert_eq!(error_code(&answer), "mail_failed", "{answer}");
+        }
+        pool.close().await;
+    }
 }
 
 /// Остановка (SIGTERM — её посылает выкатка) дожидается начатого сохранения.

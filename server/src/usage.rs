@@ -11,8 +11,8 @@ use crate::access::{Access, Action};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::meta::load_object;
-use crate::seats::Tx;
 use crate::records::require_visible;
+use crate::seats::Tx;
 use crate::{AppState, begin_as};
 
 const TYPE_OBJECT: &str = "usage_type";

@@ -1061,7 +1061,7 @@ Method: seven read-only area passes over a fixed snapshot, then merged; the serv
 - Effort: M
 
 ### [R20261224-15] Set default statement and lock timeouts, and answer 503 when the database is unavailable
-- Status: in part, MC-77: недоступная база и исчерпанный пул — 503 `unavailable`, истёкший срок чтения — 503 `too_slow`, `lock_timeout` — 409 `conflict` со своим текстом; сроки по умолчанию, ожидание соединения и размер пула ждут MC-74, которая меняет соединения
+- Status: in part, MC-77: недоступная база и исчерпанный пул — 503 `unavailable`, обрыв посреди сохранения — 503 `connection_lost` (запись могла сохраниться), истёкший срок чтения — 503 `too_slow`, `lock_timeout` — 409 `conflict` со своим текстом; соединений 20, и сохранения ждут своих мест (MC-74); сроков запросов по умолчанию и короткого ожидания соединения нет
 - Severity: P3
 - Area: reliability
 - Location: server/src/main.rs:60; server/src/lib.rs:253-266; server/src/records.rs:699-742; server/src/error.rs:191, 215-216

@@ -34,18 +34,26 @@ const _: () = assert!(ONE_PROGRAM < PROGRAMS);
 // Прочие соединения — читателям и работе самого сервера.
 const _: () = assert!(PEOPLE + PROGRAMS + 5 <= CONNECTIONS as usize);
 
-/// Не GET, но записей не запирают: очередь не для них.
-const READERS: [&str; 9] = [
+/// Не GET, но только читают.
+const READERS: [&str; 5] = [
     "/api/names",
     "/api/reports/run",
     "/api/objects/{object}/formula-check",
     "/api/objects/{object}/action-plan-templates/preview",
     "/api/quote-templates/preview",
-    "/api/flow-runs/{call}",
-    "/api/auth/login",
-    "/api/auth/logout",
-    "/api/auth/password",
 ];
+
+/// Пишут, но записей не запирают: очередь не для них.
+const UNQUEUED: [&str; 4] = ["/api/flow-runs/{call}", "/api/auth/login", "/api/auth/logout", "/api/auth/password"];
+
+fn path(request: &Request) -> &str {
+    request.extensions().get::<MatchedPath>().map_or("", MatchedPath::as_str)
+}
+
+/// Запрос только читает.
+pub(crate) fn is_reader(request: &Request) -> bool {
+    [Method::GET, Method::HEAD].contains(request.method()) || READERS.contains(&path(request))
+}
 
 /// Места людей и программ.
 #[derive(Clone)]
@@ -115,8 +123,7 @@ tokio::task_local! {
 
 /// Помнит, что запрос пишет, до его конца; само место возьмёт [`begin`]: тело запроса к тому времени уже получено.
 pub(crate) async fn with_seats(State(seats): State<Seats>, request: Request, next: Next) -> Response {
-    let path = request.extensions().get::<MatchedPath>().map_or("", MatchedPath::as_str);
-    if [Method::GET, Method::HEAD].contains(request.method()) || READERS.contains(&path) {
+    if is_reader(&request) || UNQUEUED.contains(&path(&request)) {
         return next.run(request).await;
     }
     let token = request.extensions().get::<Program>().map(|program| program.token.clone());

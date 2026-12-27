@@ -198,15 +198,27 @@ pub async fn send(
 async fn deliver(state: AppState, user: String, id: String, email: i64, letter: Letter) -> Result<(StatusCode, Json<Value>), ApiError> {
     let sent = state.mail.send(letter).await;
     let (status, error) = outcome(&sent);
-    sqlx::query("UPDATE crm.invoice_email SET status = $2, error = $3 WHERE id = $1").bind(email).bind(status).bind(error).execute(&state.db).await?;
+    let noted = sqlx::query("UPDATE crm.invoice_email SET status = $2, error = $3 WHERE id = $1").bind(email).bind(status).bind(error).execute(&state.db).await;
     sent.map_err(|failure| failed(failure, |problem| format!("the invoice was not sent: {problem}")))?;
-    let mut tx = begin_as(&state.db, &user).await?;
-    system_update(&mut tx).await?;
-    sqlx::query("UPDATE crm.invoice SET emailed_date = now() WHERE id = $1").bind(&id).execute(&mut *tx).await?;
-    let emails: Value = sqlx::query_scalar(EMAILS).bind(&id).fetch_one(&mut *tx).await?;
-    tx.commit().await?;
+    let marked = async {
+        noted?;
+        let mut tx = begin_as(&state.db, &user).await?;
+        system_update(&mut tx).await?;
+        sqlx::query("UPDATE crm.invoice SET emailed_date = now() WHERE id = $1").bind(&id).execute(&mut *tx).await?;
+        let emails: Value = sqlx::query_scalar(EMAILS).bind(&id).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(emails)
+    };
+    let emails = marked.await.map_err(unrecorded)?;
     let made = emails.as_array().into_iter().flatten().find(|one| one["id"] == email).cloned().unwrap_or_default();
     Ok((StatusCode::CREATED, Json(made)))
+}
+
+/// Письмо ушло, а записать это не вышло. Ошибка базы посоветовала бы повторить, и клиент получил бы второе.
+pub(crate) fn unrecorded(error: ApiError) -> ApiError {
+    tracing::error!("a letter is sent, but it is not recorded: {} ({})", error.message, error.code);
+    let message = "the letter was sent, but this could not be recorded: ask the customer or look in your mailbox before you send it again";
+    ApiError::new(StatusCode::GATEWAY_TIMEOUT, "mail_uncertain", message)
 }
 
 /// Чем кончилась отправка — для журнала писем.
