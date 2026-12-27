@@ -6559,6 +6559,145 @@ async fn validation_rules_follow_triggers_and_related_records(db: PgPool) {
     assert!(!u.listed("root", "account").await.contains(&"Nested".to_string()));
 }
 
+/// Запись, которую правило и так отклонит, before-триггеров не запускает: исправить её они уже не могут.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn validation_rules_go_before_triggers_too(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    gizmo(&u).await;
+    let double = json!({ "name": "double", "type": "formula", "label": "Double", "formula": { "expression": "qty * 2", "result": "decimal" } });
+    u.ok("root", "POST", "objects/gizmo/fields", Some(double)).await;
+    let bank = u.create("root", "account", json!({ "name": "Bank", "industry": "Banking" })).await;
+    let rule = |label: &'static str, field: &'static str, op: &'static str, value: Value| {
+        let u = &u;
+        async move { add_rule(u, "gizmo", label, json!([{ "field": field, "op": op, "value": value }]), label, None).await }
+    };
+    rule("Qty", "qty", "gt", json!(10)).await;
+    rule("Double", "double", "gt", json!(16)).await;
+    rule("Bank", "account_id.industry", "eq", json!("Banking")).await;
+    let gone = json!([{ "field": "$record", "op": "deleted" }, { "field": "code", "op": "eq", "value": "keep" }]);
+    add_rule(&u, "gizmo", "Kept", gone, "Kept", None).await;
+    add_trigger(&u, "gizmo", "Repair", "before insert,update", "record.qty = 1; record.account_id = null;").await;
+    add_trigger(&u, "gizmo", "Refuse", "before delete", "fail('the trigger');").await;
+
+    let records = json!([{ "name": "a", "qty": 11 }, { "name": "b", "qty": 9 }, { "name": "c", "account_id": bank }, { "name": "d", "qty": 8, "code": "keep" }]);
+    let answer = u.ok("root", "POST", "records/gizmo/batch", Some(json!({ "records": records }))).await;
+    let results = answer["results"].as_array().unwrap();
+    assert_eq!(rule_errors(&results[0]), ["Double", "Qty"]);
+    assert_eq!(rule_errors(&results[1]), ["Double"]);
+    assert_eq!(rule_errors(&results[2]), ["Bank"]);
+    let path = format!("records/gizmo/{}", results[3]["id"].as_str().unwrap_or_else(|| panic!("{answer}")));
+    assert_eq!(u.ok("root", "GET", &path, None).await["qty"], 1);
+    let (_, answer) = u.call("root", "PATCH", &path, Some(json!({ "qty": 9 }))).await;
+    assert_eq!(rule_errors(&answer), ["Double"]);
+    let (_, answer) = u.call("root", "DELETE", &path, None).await;
+    assert_eq!(rule_errors(&answer), ["Kept"]);
+    u.ok("root", "PATCH", &path, Some(json!({ "code": "go" }))).await;
+    let (_, answer) = u.call("root", "DELETE", &path, None).await;
+    assert_eq!(answer["error"]["message"], "the trigger", "{answer}");
+}
+
+/// Пока система не поставила своих полей, правило о них не отказывает.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_about_a_calculated_field_waits_for_it(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let formula = json!({ "name": "greeting", "type": "formula", "label": "Greeting", "formula": { "expression": "UPPER(name)", "result": "text" } });
+    u.ok("root", "POST", "objects/contact/fields", Some(formula)).await;
+    for (object, field) in [("contact", "name"), ("contact", "greeting"), ("contact", "created_date"), ("opportunity", "probability")] {
+        add_rule(&u, object, &format!("No {field}"), json!([{ "field": field, "op": "empty" }]), field, None).await;
+    }
+    for object in ["contact", "opportunity"] {
+        add_trigger(&u, object, "Nothing", "before insert,update", "").await;
+    }
+    let contact = u.create("root", "contact", json!({ "last_name": "Ann" })).await;
+    u.ok("root", "PATCH", &format!("records/contact/{contact}"), Some(json!({ "last_name": "Bob" }))).await;
+    // Дата создания у новой записи ещё неизвестна, а у прежней уже не изменится — и в одной пачке тоже.
+    let old = json!([{ "field": "created_date", "op": "not_empty" }, { "field": "phone", "op": "eq", "value": "666" }]);
+    add_rule(&u, "contact", "Old", old, "Not this phone", None).await;
+    add_trigger(&u, "contact", "Loud", "before update", "if (record.phone === '666') fail('the trigger ran');").await;
+    let results = batch(&u, "root", "contact", false, json!([{ "last_name": "Eve" }, { "id": contact, "phone": "666" }])).await;
+    assert_eq!((&results[0]["action"], rule_errors(&results[1])), (&json!("created"), vec!["Not this phone".into()]));
+    let account = u.create("root", "account", json!({ "name": "Acme" })).await;
+    u.create("root", "opportunity", json!({ "name": "Deal", "account_id": account, "stage": "Prospecting", "close_date": "2027-01-31" })).await;
+}
+
+/// Поля, которые само сохранение поменяет у этой записи и у других, раннего отказа не дают: пустой before-триггер ничего не меняет.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_waits_for_what_the_save_itself_changes(db: PgPool) {
+    let u = Users::new(&db, &["root", "bob"]).await;
+    let idle = |object: &'static str| {
+        let u = &u;
+        async move { add_trigger(u, object, "Nothing", "before insert,update", "").await }
+    };
+    let is = |field: &str, value: &str| json!({ "field": field, "op": "eq", "value": value });
+
+    // Правка снимает согласование, а процесс возвращает этап — и своей записи, и главной.
+    plan(&u).await;
+    add_process(&u, "plan", "Plans", json!({ "levels": [level("Bob", json!([]), &["note", "cost"], user(&u, "bob"))],
+        "updates": { "approve": { "stage": "Ready" }, "withdraw": { "stage": "Open" } } })).await;
+    u.give_role("bob", "Checker", json!({ "plan": { "read": true }, "step": { "read": true } })).await;
+    let plan = u.create("root", "plan", json!({ "name": "P", "note": "a" })).await;
+    let step = u.create("root", "step", json!({ "name": "S", "plan_id": plan, "price": 1 })).await;
+    let (plan, step) = (format!("records/plan/{plan}"), format!("records/step/{step}"));
+    add_rule(&u, "plan", "Note", json!([is("stage", "Ready"), { "field": "note", "op": "changed" }]), "Keep the note", None).await;
+    add_rule(&u, "step", "Price", json!([is("plan_id.stage", "Ready"), { "field": "price", "op": "changed" }]), "Keep the price", None).await;
+    idle("plan").await;
+    idle("step").await;
+    for (path, change) in [(&plan, json!({ "note": "b" })), (&step, json!({ "price": 2 }))] {
+        u.ok("root", "POST", &format!("{plan}/approval"), Some(json!({}))).await;
+        assert_eq!(decide(&u, "bob", true).await, "Approved");
+        u.ok("root", "PATCH", path, Some(change)).await;
+        assert_eq!(u.ok("root", "GET", &plan, None).await["stage"], "Open");
+    }
+    // Без согласования те же правила отказывают сразу.
+    u.ok("root", "PATCH", &plan, Some(json!({ "stage": "Ready" }))).await;
+    add_trigger(&u, "step", "Loud", "before update", "fail('the trigger ran');").await;
+    let (_, answer) = u.call("root", "PATCH", &step, Some(json!({ "price": 3 }))).await;
+    assert_eq!(rule_errors(&answer), ["Keep the price"]);
+    // Ждёт ли запись согласования, видно только после записи: «не ждёт» до неё — не ответ.
+    let settled = json!({ "conditions": [{ "field": "$record", "op": "needs_approval" }, is("stage", "Quiet")], "expression": "2 AND NOT 1" });
+    let settled = json!({ "label": "Settled", "description": "Why", "condition": settled, "message": "Settled", "error_field": null });
+    u.ok("root", "POST", "objects/plan/rules", Some(settled)).await;
+    u.ok("root", "PATCH", &plan, Some(json!({ "stage": "Quiet" }))).await;
+    u.ok("root", "PATCH", &plan, Some(json!({ "stage": "Ready" }))).await;
+    add_trigger(&u, "plan", "Loud", "before update", "fail('the trigger ran');").await;
+    let (_, answer) = u.call("root", "PATCH", &plan, Some(json!({ "note": "c" }))).await;
+    assert_eq!(rule_errors(&answer), ["Keep the note"]);
+
+    // Начальник из той же пачки и формула клиента о самом контакте.
+    let main = json!({ "name": "main_contact_id", "type": "lookup", "label": "Main", "references": "contact" });
+    u.ok("root", "POST", "objects/account/fields", Some(main)).await;
+    let email = json!({ "name": "main_email", "type": "formula", "label": "Main email", "formula": { "expression": "main_contact_id.email", "result": "text" } });
+    u.ok("root", "POST", "objects/account/fields", Some(email)).await;
+    let boss = u.create("root", "contact", json!({ "last_name": "Boss" })).await;
+    let acme = u.create("root", "account", json!({ "name": "Acme", "main_contact_id": boss })).await;
+    let ann = u.create("root", "contact", json!({ "last_name": "Ann", "reports_to_id": boss })).await;
+    let named = json!({ "field": "reports_to_id", "op": "not_empty" });
+    add_rule(&u, "contact", "Boss", json!([named, { "field": "reports_to_id.department", "op": "empty" }]), "Boss", None).await;
+    let linked = json!({ "field": "account_id", "op": "not_empty" });
+    add_rule(&u, "contact", "Email", json!([linked, { "field": "account_id.main_email", "op": "empty" }]), "Email", None).await;
+    idle("contact").await;
+    let records = json!([{ "id": boss, "department": "IT" }, { "id": ann, "phone": "1" }]);
+    let results = batch(&u, "root", "contact", false, records).await;
+    assert!(results.iter().all(|result| result["error"].is_null()), "{results:?}");
+    u.ok("root", "PATCH", &format!("records/contact/{boss}"), Some(json!({ "account_id": acme, "email": "b@example.com" }))).await;
+}
+
+/// Полная оплата делает счёт оплаченным: правило о счёте судит о нём таком.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_about_an_invoice_sees_it_after_the_payment(db: PgPool) {
+    let u = Users::new(&db, &["root"]).await;
+    let (_, account) = subscriber(&u).await;
+    let invoice = u.create("root", "invoice", json!({ "account_id": account, "currency": "EUR" })).await;
+    u.create("root", "invoice_line", json!({ "invoice_id": invoice, "description": "Fee", "amount": 5 })).await;
+    issue(&u, &invoice).await;
+    add_rule(&u, "payment", "Whole", json!([{ "field": "invoice_id.status", "op": "ne", "value": "Paid" }]), "Pay it all", None).await;
+    add_trigger(&u, "payment", "Nothing", "before insert", "").await;
+    let pay = |amount: i64| Some(json!({ "invoice_id": invoice, "amount": amount }));
+    let (_, answer) = u.call("root", "POST", "records/payment", pay(4)).await;
+    assert_eq!(rule_errors(&answer), ["Pay it all"]);
+    u.ok("root", "POST", "records/payment", pay(5)).await;
+}
+
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn validation_rules_count_days_in_the_client_time_zone(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
@@ -8572,17 +8711,19 @@ async fn batch_retries_after_failures_after_the_write(db: PgPool) {
     let u = Users::new(&db, &["root"]).await;
     gizmo(&u).await;
     ticker(&u).await;
-    add_trigger(&u, "gizmo", "Before", "before insert", "db.insert('tick', {}); if (record.qty === 1) fail('before', 'qty');")
+    add_trigger(&u, "gizmo", "Before", "before insert",
+                "db.insert('tick', {}); if (record.qty === 1) fail('before', 'qty'); if (record.qty === 4) record.qty = 3;")
         .await;
     add_trigger(&u, "gizmo", "After", "after insert", "if (record.qty === 2) fail('after', 'qty');").await;
     add_rule(&u, "gizmo", "Three", json!([{ "field": "qty", "op": "eq", "value": 3 }]), "rule", Some("qty")).await;
     let row = |name: &str, qty: i64| json!({ "name": name, "qty": qty });
 
     // Отказ до записи и правило падают вместе с after-отказом в одной попытке: повтор
-    // без упавших, с before-триггерами заново — 5 вызовов в первой попытке и 2 во второй.
+    // без упавших, с before-триггерами заново — 4 вызова в первой попытке (запись, которую отклонило правило, триггеров не
+    // запускает) и 2 во второй.
     let start = ticks(&u).await;
     let results = batch(&u, "root", "gizmo", false, json!([row("A", 0), row("B", 1), row("C", 2), row("D", 3), row("E", 0)])).await;
-    assert_eq!(ticks(&u).await - start - 1, 7);
+    assert_eq!(ticks(&u).await - start - 1, 6);
     assert_eq!(results[0]["action"], "created", "{:?}", results[0]);
     assert_eq!(record_error(&results[1]), ("trigger_rejected", "qty"));
     assert_eq!(results[1]["error"]["message"], "before");
@@ -8597,8 +8738,13 @@ async fn batch_retries_after_failures_after_the_write(db: PgPool) {
     // Before-триггер делает db.insert, поэтому выпавшая по правилу запись откатывает попытку:
     // повтор без неё — 2 вызова и ещё 1.
     let start = ticks(&u).await;
-    let results = batch(&u, "root", "gizmo", false, json!([row("F", 0), row("G", 3)])).await;
+    let results = batch(&u, "root", "gizmo", false, json!([row("F", 0), row("G", 4)])).await;
     assert_eq!(ticks(&u).await - start - 1, 3);
+    assert_eq!((&results[0]["action"], record_error(&results[1]).0), (&json!("created"), "validation_failed"));
+    // Правило сработало до триггеров: следов у записи нет, и повторять незачем.
+    let start = ticks(&u).await;
+    let results = batch(&u, "root", "gizmo", false, json!([row("E2", 0), row("G", 3)])).await;
+    assert_eq!(ticks(&u).await - start - 1, 1);
     assert_eq!((&results[0]["action"], record_error(&results[1]).0), (&json!("created"), "validation_failed"));
     // Отказ before-триггера после db.insert — тоже повтор; без db.* повтора нет
     // (`dropped_records_without_db_calls_are_not_retried`).
@@ -8625,7 +8771,7 @@ async fn batch_retries_after_failures_after_the_write(db: PgPool) {
     }
     assert_eq!(results[3]["error"], json!({ "code": "batch_failed", "field": null,
         "message": "not saved: the batch failed three times; save this record again" }));
-    assert_eq!(u.listed("root", "gizmo").await, ["A", "E", "F", "J"]);
+    assert_eq!(u.listed("root", "gizmo").await, ["A", "E", "E2", "F", "J"]);
 }
 
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
@@ -9788,7 +9934,8 @@ async fn errors_do_not_name_hidden_fields(db: PgPool) {
     set_fields(&u, &role, "account", json!({ "industry": "none", "account_number": "none", "phone": "read" })).await;
     add_rule(&u, "account", "A: no mining", json!([{ "field": "industry", "op": "eq", "value": "Mining" }]),
              "No mining", Some("industry")).await;
-    add_rule(&u, "account", "B: no mines", json!([{ "field": "name", "op": "eq", "value": "Mine" }]),
+    // Оба правила срабатывают после триггера: до него отрасли ещё нет.
+    add_rule(&u, "account", "B: no mines", json!([{ "field": "name", "op": "eq", "value": "Mine" }, { "field": "industry", "op": "eq", "value": "Mining" }]),
              "No mines", Some("phone")).await;
     add_trigger(&u, "account", "Mining", "before insert", "if (record.name === 'Mine') record.industry = 'Mining';").await;
 
@@ -23456,6 +23603,10 @@ async fn an_order_starts_the_plans_of_its_products(db: PgPool) {
     assert_eq!((&task["owner_id"], &task["account_id"], &task["sales_order_id"]), (&json!(u.ids["dana"]), &json!(account), &order["id"]));
     let state = || async { u.ok("root", "GET", &line, None).await["status"].as_str().unwrap().to_string() };
     assert_eq!(state().await, "Not started");
+    // Закрытие задачи само двигает строку: правило о строке до записи не отказывает.
+    let early = json!([{ "field": "status", "op": "eq", "value": "Completed" }, { "field": "order_line_id.status", "op": "eq", "value": "Not started" }]);
+    add_rule(&u, "task", "Started", early, "Start the line", None).await;
+    add_trigger(&u, "task", "Nothing", "before insert,update", "").await;
     close_step(&u, "dana", &card, "Ship").await;
     assert_eq!(state().await, "In progress");
     let last = close_step(&u, "dana", &card, "Train").await;

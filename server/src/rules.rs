@@ -5,6 +5,9 @@
 //! до after-триггеров, одним запросом на все записанные записи: сработало правило —
 //! запись получает ошибку, её запись откатывается, остальные пишутся заново. Поля
 //! связанных записей правило видит независимо от прав пользователя.
+//!
+//! Если у объекта есть флоу или триггеры до сохранения, правила проверяются и перед ними ([`failures_before`]): незачем
+//! запускать их ради записи, которую правило и так отклонит.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,13 +18,16 @@ use axum::http::StatusCode;
 use axum::http::request::Parts;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use crate::access::Access;
+use crate::approvals::{self, Place};
 use crate::auth::CurrentUser;
 use crate::error::{ApiError, ApiJson, FieldError};
-use crate::filter::{Filter, Moment, Saving};
+use crate::filter::{Filter, Moment, RECORD, Saving};
+use crate::flow_condition;
 use crate::meta::{ObjectMeta, load_object};
+use crate::quotes::is_everyones;
 use crate::source::Source;
 use crate::triggers::Run;
 use crate::{AppState, begin_as};
@@ -43,6 +49,10 @@ fn blame(label: &str, error: ApiError) -> ApiError {
 impl Rule {
     fn blame(&self, error: ApiError) -> ApiError {
         blame(&self.label, error)
+    }
+
+    fn failure(&self) -> FieldError {
+        FieldError { message: self.message.clone(), field: self.error_field.clone(), authored: true, rule: Some(self.id.clone()) }
     }
 }
 
@@ -208,10 +218,193 @@ async fn fired(
         let Some(slot) = usize::try_from(n - 1).ok().and_then(|i| found.get_mut(i)) else { continue };
         for index in fired {
             let rule = rules[index as usize];
-            slot.push(FieldError { message: rule.message.clone(), field: rule.error_field.clone(), authored: true, rule: Some(rule.id.clone()) });
+            slot.push(rule.failure());
         }
     }
     Ok(found)
+}
+
+/// Обычные поля, которые при записи может поставить или поправить сама система: BEFORE-триггеры таблиц и расчёт строк квоты.
+/// До записи о них судить рано.
+const FILLED: [(&str, &[&str]); 15] = [
+    ("bundle_component", &["quantity", "quantity_rule"]),
+    ("contracted_price", &["quantity_from"]),
+    ("invoice", &["bill_to", "currency", "due_date", "owner_id", "status"]),
+    ("invoice_line", &["amount", "description", "sort_order"]),
+    ("opportunity", &["forecast_category", "probability"]),
+    ("opportunity_product", &["unit_price"]),
+    ("order_line", &["fulfilled_quantity", "status"]),
+    ("payment", &["paid_on"]),
+    ("pricebook_entry", &["derived_scope", "unit_price"]),
+    ("product", &["attribute_overrides"]),
+    ("quote", &["account_id", "effective_date", "is_primary", "language", "pricebook_id"]),
+    ("quote_group", &["sort_order"]),
+    // Триггеры — и компоненты бандлов, и умолчания атрибутов.
+    (
+        "quote_line",
+        &[
+            "attributes", "end_date", "included_usage", "pricebook_entry_id", "quantity", "quote_group_id", "sort_order", "start_date", "term",
+            "usage_minimum", "usage_months", "usage_price", "usage_rollover",
+        ],
+    ),
+    ("task", &["completed_at"]),
+    ("usage_record", &["account_id", "subscription_id", "usage_type_id", "used_on"]),
+];
+
+/// Что из полей только для чтения у записанной записи уже не меняется.
+const LASTING: [&str; 4] = ["id", "name", "created_date", "created_by_id"];
+
+/// Продукты сделки переписывает строка основной квоты: чужими глазами о них не судить вовсе.
+const SYNCED: &str = "opportunity_product";
+
+/// Правило, исход которого виден до записи: номер среди действующих и поля — (объект, поле), — от которых он зависит.
+pub(crate) struct EarlyRule {
+    index: usize,
+    used: Vec<(String, String)>,
+}
+
+/// Поле, от которого зависит правило: своё или записи за ссылкой, у формулы — каждое, что она читает.
+#[derive(sqlx::FromRow)]
+struct Used {
+    rule: i32,
+    object: String,
+    name: String,
+    read_only: bool,
+    /// Формула может читать по этой ссылке другую запись того же объекта, что сохраняется.
+    to_own: bool,
+}
+
+impl Used {
+    /// Будет ли его значение после записи таким же, каким его видно до неё.
+    fn is_known(&self, obj: &ObjectMeta, is_new: bool) -> bool {
+        let is_own = self.object == obj.name;
+        if self.to_own || !is_own && self.object == SYNCED {
+            return false;
+        }
+        if self.read_only {
+            // Имя своей записи пересчитывается из её полей.
+            return LASTING.contains(&self.name.as_str()) && !(is_own && (is_new || self.name == "name"));
+        }
+        !FILLED.iter().any(|(object, names)| *object == self.object && names.contains(&self.name.as_str()))
+    }
+}
+
+/// Правила о сохранении, исход которых виден до записи. Прочие ждут её: пока система не поставила своих полей, они
+/// отказывали бы зря.
+async fn early_rules(conn: &mut PgConnection, run: &mut Run, obj: &ObjectMeta, is_new: bool) -> Result<Arc<Vec<EarlyRule>>, ApiError> {
+    let key = (obj.name.clone(), is_new);
+    if let Some(known) = run.early_rules.get(&key) {
+        return Ok(known.clone());
+    }
+    let rules = active_rules(conn, run, obj).await?;
+    let (mut asked, mut objects, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    let mut early = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        if !rule.condition.applies_to(Moment::Save) || rule.condition.asks(&flow_condition::RULES_ONLY) {
+            continue;
+        }
+        let Some(fields) = named_fields(obj, &rule.condition) else { continue };
+        early.push(EarlyRule { index, used: Vec::new() });
+        for (object, name) in fields {
+            asked.push(index as i32);
+            objects.push(object);
+            names.push(name);
+        }
+    }
+    let used: Vec<Used> = sqlx::query_as(
+        "WITH RECURSIVE used AS (
+            SELECT u.rule, ('crm.' || quote_ident(u.object))::regclass AS rel, u.name, false AS in_formula
+              FROM unnest($1::int[], $2::text[], $3::text[]) AS u (rule, object, name)
+            UNION
+            SELECT u.rule, r.used_rel, r.used_column, true
+              FROM used u JOIN crm.formula_reference r ON r.object_rel = u.rel AND r.column_name = u.name)
+         SELECT u.rule, c.relname::text AS object, u.name, coalesce(f.is_read_only, true) AS read_only,
+                u.in_formula AND coalesce(f.references_rel = $4::regclass, false) AS to_own
+           FROM used u JOIN pg_class c ON c.oid = u.rel
+           LEFT JOIN crm.field f ON f.object_rel = u.rel AND f.column_name = u.name
+          WHERE NOT EXISTS (SELECT 1 FROM crm.formula x WHERE x.object_rel = u.rel AND x.column_name = u.name)",
+    )
+    .bind(asked)
+    .bind(objects)
+    .bind(names)
+    .bind(obj.table())
+    .fetch_all(conn)
+    .await?;
+    let of = |rule: &EarlyRule| used.iter().filter(move |field| field.rule as usize == rule.index).collect::<Vec<_>>();
+    early.retain(|rule| of(rule).iter().all(|field| field.is_known(obj, is_new)));
+    for rule in &mut early {
+        rule.used = of(rule).into_iter().map(|field| (field.object.clone(), field.name.clone())).collect();
+    }
+    let early = Arc::new(early);
+    run.early_rules.insert(key, early.clone());
+    Ok(early)
+}
+
+/// Поля, которые называет условие, — (объект, поле). `None` — судить рано: путь длиннее одной ссылки или ведёт к записи того же
+/// объекта, а её может менять та же пачка.
+fn named_fields(obj: &ObjectMeta, condition: &Filter) -> Option<Vec<(String, String)>> {
+    let mut named = Vec::new();
+    for path in condition.fields().filter(|path| *path != RECORD) {
+        let (first, rest) = path.split_once('.').map_or((path, None), |(first, rest)| (first, Some(rest)));
+        let field = obj.field(first)?;
+        named.push((obj.name.clone(), first.to_string()));
+        if let Some(name) = rest {
+            let target = field.references.as_ref().filter(|target| **target != obj.name && !name.contains('.'))?;
+            named.push((target.clone(), name.to_string()));
+        }
+    }
+    Some(named)
+}
+
+/// Какие правила сработали бы у записей, которые вот-вот сохранятся: по значениям до флоу и before-триггеров. `records` —
+/// запись и её прежние значения. Проверку после записи не заменяет: флоу и триггеры меняют поля, а часть правил
+/// ([`early_rules`]) здесь пропущена. Не посчиталось само условие — решит та проверка.
+pub async fn failures_before(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    records: &[(&Value, Option<&Value>)],
+) -> Result<Vec<Vec<FieldError>>, ApiError> {
+    let nothing = vec![Vec::new(); records.len()];
+    let Some((_, old)) = records.first() else { return Ok(nothing) };
+    let rules = active_rules(conn, run, obj).await?;
+    if rules.is_empty() {
+        return Ok(nothing);
+    }
+    let early = early_rules(conn, run, obj, old.is_none()).await?;
+    if early.is_empty() {
+        return Ok(nothing);
+    }
+    let conditions: Vec<&Filter> = early.iter().map(|rule| &rules[rule.index].condition).collect();
+    let access = run.system_access(conn).await?;
+    let zone = known_zone(conn, &run.time_zone).await?;
+    let news = Value::from_iter(records.iter().map(|(record, _)| (*record).clone())).to_string();
+    let olds = Value::from_iter(records.iter().map(|(_, old)| old.cloned().unwrap_or_default())).to_string();
+    let mut savepoint = conn.begin().await?;
+    let fired = match flow_condition::fulfilled(&mut savepoint, &access, obj, &conditions, Moment::Save, zone, news, olds).await {
+        Ok(fired) => fired,
+        Err(error) => {
+            savepoint.rollback().await?;
+            return if is_everyones(&error) { Err(error) } else { Ok(nothing) };
+        }
+    };
+    savepoint.commit().await?;
+    if fired.iter().all(Vec::is_empty) {
+        return Ok(nothing);
+    }
+    let places: Vec<Place> = records
+        .iter()
+        .map(|(record, old)| Place {
+            id: old.and_then(|old| old["id"].as_str()),
+            values: std::iter::once(*record).chain(*old).collect(),
+        })
+        .collect();
+    let withdrawn = approvals::withdrawn_fields(conn, run, obj, &places).await?;
+    let failures = fired.iter().zip(&withdrawn).map(|(fired, withdrawn)| {
+        let sure = fired.iter().map(|&n| &early[n as usize]).filter(|rule| !rule.used.iter().any(|field| withdrawn.contains(field)));
+        sure.map(|rule| rules[rule.index].failure()).collect()
+    });
+    Ok(failures.collect())
 }
 
 /// Значения записей до правки для [`failures`]: Id → JSON строки из базы как есть.
@@ -498,4 +691,42 @@ pub async fn delete(
         .rows_affected();
     tx.commit().await?;
     if deleted == 0 { Err(rule_not_found(&id)) } else { Ok(StatusCode::NO_CONTENT) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Новая миграция научила BEFORE-триггер ставить обычное поле — его надо назвать в [`FILLED`], иначе правило о нём
+    /// откажет раньше, чем поле заполнится.
+    #[sqlx::test(migrator = "crate::MIGRATOR")]
+    async fn fields_the_database_fills_are_named(db: sqlx::PgPool) {
+        let filled: Vec<(String, String)> = sqlx::query_as(
+            "SELECT DISTINCT c.relname::text, f.column_name
+               FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid
+               JOIN crm.field f ON f.object_rel = t.tgrelid AND NOT f.is_read_only
+              WHERE NOT t.tgisinternal AND t.tgtype & 2 = 2 AND p.proname <> 'tg_system_fields'
+                AND (p.prosrc ~* ('NEW\\.' || f.column_name || '\\s*:=')
+                     OR EXISTS (SELECT 1 FROM regexp_matches(p.prosrc, 'INTO\\s+(?:STRICT\\s+)?((?:[\\w.\\[\\]]+\\s*,\\s*)*[\\w.\\[\\]]+)', 'gi') m
+                                 WHERE m[1] ~* ('NEW\\.' || f.column_name || '\\M')))
+              ORDER BY 1, 2",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert!(filled.len() > 10, "{filled:?}");
+        let is_named = |object: &str, name: &str| FILLED.iter().any(|(o, names)| *o == object && names.contains(&name));
+        let missing: Vec<_> = filled.iter().filter(|(object, name)| !is_named(object, name)).collect();
+        assert!(missing.is_empty(), "{missing:?}");
+        // Присвоения, которых запрос выше не видит: NEW целиком, поле в кавычках или через «=».
+        let unseen: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT p.proname::text FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid JOIN crm.object_type o ON o.rel = t.tgrelid
+              WHERE NOT t.tgisinternal AND t.tgtype & 2 = 2 AND p.proname <> 'tg_system_fields'
+                AND p.prosrc ~* '(\\mNEW\\s*:=|\\mNEW\\.\"|(;|\\mBEGIN|\\mTHEN|\\mELSE)\\s*NEW\\.\\w+\\s*=|INTO\\s+(STRICT\\s+)?NEW\\M(?!\\.)|RETURN\\s+jsonb_populate_record)'",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert!(unseen.is_empty(), "{unseen:?}");
+    }
 }

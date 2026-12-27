@@ -2364,6 +2364,33 @@ async fn a_flow_decides_on_the_whole_batch_before_it_is_saved(db: PgPool) {
     assert!(flowman.is_quiet());
 }
 
+/// Запись, которую правило проверки и так отклонит, флоу не запускает; то, что поставил флоу, правила проверяют после записи.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn rules_go_before_the_flow_and_after_it(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.connect(&flowman.url).await;
+    crm.before(&flowman, json!({})).await;
+    let rule = json!({ "label": "No spam", "description": "Why", "message": "Not this phone", "error_field": "phone",
+                       "condition": { "conditions": [{ "field": "phone", "op": "eq", "value": "666" }] } });
+    crm.ok("root", "POST", "objects/account/rules", Some(rule)).await;
+
+    let (_, answer) = crm.start("POST", "records/account", Some(json!({ "name": "A", "phone": "666" }))).await.unwrap();
+    assert_eq!(problem(&answer), ("validation_failed", Some("phone"), "Not this phone"));
+    assert!(flowman.is_quiet());
+
+    let records = vec![json!({ "name": "B", "phone": "666" }), json!({ "name": "C" }), json!({ "name": "D" })];
+    let saving = crm.start_batch(records, false);
+    let call = flowman.next().await;
+    let names: Vec<&Value> = call.body["records"].as_array().unwrap().iter().map(|record| &record["record"]["name"]).collect();
+    assert_eq!(names, ["C", "D"]);
+    call.decide(json!([{ "index": 0, "set": { "phone": "666" } }, { "index": 1, "set": { "phone": "1" } }]));
+    let (_, answer) = saving.await.unwrap();
+    assert_eq!((problem(&answer["results"][0]).0, problem(&answer["results"][1]).2), ("validation_failed", "Not this phone"));
+    assert_eq!((crm.count("true").await, crm.count("name = 'D' AND phone = '1'").await), (1, 1));
+    assert!(flowman.is_quiet());
+}
+
 /// Флоу идут по названию, раньше триггеров, и каждый видит поля от прежнего.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn flows_go_before_triggers_and_see_each_other(db: PgPool) {

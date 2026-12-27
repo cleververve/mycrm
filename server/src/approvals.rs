@@ -406,6 +406,32 @@ pub async fn guard(
     Ok(refusals.collect())
 }
 
+/// Поля — (объект, поле), — которые у каждой записи и её главных поменяет само сохранение, если снимет согласование.
+pub async fn withdrawn_fields(
+    conn: &mut PgConnection,
+    run: &mut Run,
+    obj: &ObjectMeta,
+    places: &[Place<'_>],
+) -> Result<Vec<HashSet<(String, String)>>, ApiError> {
+    let families = families(conn, run, obj, places).await?;
+    let ids: BTreeSet<&str> = families.iter().flatten().map(|(_, id)| id.as_str()).collect();
+    if ids.is_empty() {
+        return Ok(vec![HashSet::new(); places.len()]);
+    }
+    let fields: Vec<(String, String)> = sqlx::query_as(
+        "SELECT q.record_id::text, k.name
+           FROM crm.approval_request q CROSS JOIN LATERAL jsonb_object_keys(coalesce(q.updates -> 'withdraw', '{}')) AS k (name)
+          WHERE q.record_id = ANY ($1) AND q.status = 'approved'",
+    )
+    .bind(ids.into_iter().collect::<Vec<_>>())
+    .fetch_all(conn)
+    .await?;
+    let of = |(object, id): &(String, String)| {
+        fields.iter().filter(|(record, _)| record == id).map(|(_, name)| (object.clone(), name.clone())).collect::<Vec<_>>()
+    };
+    Ok(families.iter().map(|family| family.iter().flat_map(of).collect()).collect())
+}
+
 /// Согласованные записи, на которые смотрел процесс и у которых теперь другие значения, больше не согласованы.
 /// `own` — запись, которую сохраняет само согласование: свои правки его не снимают, см. [`carry`].
 pub async fn withdraw(

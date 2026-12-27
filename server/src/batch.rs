@@ -347,6 +347,8 @@ struct Attempt<'o, 'a> {
 enum Stage {
     /// Этап 1 или разбор значений до триггеров.
     Prepare,
+    /// Правило проверки до флоу и триггеров: для записи ещё ничего не запускали, и следов она не оставила.
+    Ruled,
     /// Этапы 2–4: before-триггер, правило проверки, отказ базы.
     Early,
     /// Этап 5: after-триггер.
@@ -392,6 +394,7 @@ impl Attempt<'_, '_> {
         let error = match stage {
             // Ошибки первого этапа — о теле, которое прислал сам пользователь.
             Stage::Prepare => error,
+            Stage::Ruled => self.options.access.without_hidden_fields(self.object, error),
             // Дальше ошибку дают правила проверки, база и триггеры: поле, скрытое от
             // того, кто сохраняет, она не называет. У системного доступа (вызовы `db.*`)
             // скрытых полей нет — там ошибка как есть.
@@ -721,6 +724,10 @@ impl Attempt<'_, '_> {
             }
         }
         self.check(run)?;
+        let (kept, mut subjects) = self.allowed(conn, run, obj, event, kept, subjects).await?;
+        if subjects.is_empty() {
+            return Ok(());
+        }
         let originals: Vec<Value> = subjects.iter().map(|s| s.record.clone()).collect();
         run.fire_all(conn, obj, Timing::Before, event, &mut subjects, self.all_or_none).await?;
         let mut survivors = Vec::with_capacity(kept.len());
@@ -740,6 +747,63 @@ impl Attempt<'_, '_> {
             }
         }
         self.check(run)
+    }
+
+    /// Правила проверки — до флоу и триггеров: запись, которую правило и так отклонит, их не запускает. После записи
+    /// правила проверяются снова, уже с тем, что флоу и триггеры поставили.
+    async fn allowed(
+        &mut self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        event: Event,
+        items: Vec<Item>,
+        subjects: Vec<Subject>,
+    ) -> Result<(Vec<Item>, Vec<Subject>), Halt> {
+        if self.options.conversion {
+            return Ok((items, subjects));
+        }
+        let fired = if event == Event::Delete {
+            match self.forbidden(conn, run, obj, &items).await {
+                Ok(fired) => fired,
+                Err(error) if quotes::is_everyones(&error) => return Err(error.into()),
+                // Не выполнилось само условие: откажет проверка после триггеров.
+                Err(_) => vec![Vec::new(); items.len()],
+            }
+        } else {
+            let records: Vec<(&Value, Option<&Value>)> = subjects.iter().map(|s| (&s.record, s.old.as_ref())).collect();
+            rules::failures_before(conn, run, obj, &records).await?
+        };
+        let (mut kept, mut left) = (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
+        for ((item, subject), errors) in items.into_iter().zip(subjects).zip(fired) {
+            if errors.is_empty() {
+                kept.push(item);
+                left.push(subject);
+            } else {
+                self.fail(item.index, ApiError::several("validation_failed", errors), Stage::Ruled)?;
+            }
+        }
+        self.check(run)?;
+        Ok((kept, left))
+    }
+
+    /// Какие правила запрещают удалить эти записи. Условие не выполнилось — ошибка, её точка сохранения откачена.
+    async fn forbidden(
+        &self,
+        conn: &mut PgConnection,
+        run: &mut Run,
+        obj: &ObjectMeta,
+        items: &[Item],
+    ) -> Result<Vec<Vec<FieldError>>, ApiError> {
+        let ids = items.iter().filter_map(|item| item.id.as_deref());
+        let list: Vec<Saved> = ids.map(|id| Saved { id, old: None, approving: false }).collect();
+        let mut savepoint = conn.begin().await?;
+        let fired = rules::failures(&mut savepoint, run, obj, &list, Moment::Delete).await;
+        match &fired {
+            Ok(_) => savepoint.commit().await?,
+            Err(_) => savepoint.rollback().await?,
+        }
+        fired
     }
 
     /// Этапы 3 и 4: запись и правила проверки. Возвращает записанные записи с их Id.
@@ -1160,17 +1224,10 @@ impl Attempt<'_, '_> {
         items: Vec<Item>,
     ) -> Result<Vec<Item>, Halt> {
         let items = self.detached(conn, run, obj, items).await?;
-        let list: Vec<Saved> =
-            items.iter().filter_map(|item| item.id.as_deref()).map(|id| Saved { id, old: None, approving: false }).collect();
-        let mut savepoint = conn.begin().await?;
-        let fired = match rules::failures(&mut savepoint, run, obj, &list, Moment::Delete).await {
-            Ok(fired) => {
-                savepoint.commit().await?;
-                fired
-            }
+        let fired = match self.forbidden(conn, run, obj, &items).await {
+            Ok(fired) => fired,
             Err(error) => {
                 // Не выполнилось само условие правила: ни одна запись не удаляется.
-                savepoint.rollback().await?;
                 for item in items {
                     self.fail(item.index, error.clone(), Stage::Early)?;
                 }

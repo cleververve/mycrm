@@ -153,6 +153,8 @@ pub struct Run {
     pub(crate) time_zone: String,
     /// Действующие правила проверки объектов, см. [`crate::rules`].
     pub(crate) rules: HashMap<String, Arc<Vec<crate::rules::Rule>>>,
+    /// Те из них, что проверяют и до записи: у объекта — для новых записей и для правки.
+    pub(crate) early_rules: HashMap<(String, bool), Arc<Vec<crate::rules::EarlyRule>>>,
     /// Действующие правила цены, см. [`crate::price_rules`].
     pub(crate) price_rules: Option<crate::price_rules::Cached>,
     /// Действующие правила состава, см. [`crate::config_rules`].
@@ -209,6 +211,7 @@ impl Run {
             draft_error: None,
             time_zone: "UTC".to_string(),
             rules: HashMap::new(),
+            early_rules: HashMap::new(),
             price_rules: None,
             config_rules: None,
             held_rules: 0,
