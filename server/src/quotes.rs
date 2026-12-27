@@ -2321,7 +2321,23 @@ pub async fn copy(
     from_line.extend(crate::usage::TERMS.map(|(field, _)| field));
     from_line.extend(rules.line_fields.iter().map(String::as_str));
     let options = Options { user: Some(&user), given: &from_quote, ..Options::all_or_none(&access) };
-    let header = Value::Object(copied(&quote, &source, &["status", "is_primary", "name"], &from_quote));
+    let mut header = copied(&quote, &source, &["status", "is_primary", "name"], &from_quote);
+    // Прошедший срок сделал бы и новую квоту просроченной. Поле, от которого зависит цена, остаётся каким было.
+    if !from_quote.contains(&"valid_until") {
+        // Обязательное поле пустым не оставить.
+        let passed: Option<bool> = sqlx::query_scalar(
+            "SELECT valid_until < crm.local_date(now())
+                    AND NOT (SELECT is_required FROM crm.field WHERE object_rel = 'crm.quote'::regclass AND column_name = 'valid_until')
+               FROM crm.quote WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if passed == Some(true) {
+            header.remove("valid_until");
+        }
+    }
+    let header = Value::Object(header);
     let results = batch::save(&mut tx, &mut run, &quote, &options, &[Entry { id: None, body: header }]).await?;
     let made = first_error(results).map_err(|(_, error)| error)?.swap_remove(0);
     if source["effective_date"].is_null() {

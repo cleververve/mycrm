@@ -135,6 +135,21 @@ describe('quote lines', () => {
     expect(document.activeElement).toBe(first);
   });
 
+  it('does not draw the lines again while a discount of their group is typed', async () => {
+    const group = { id: 'G1', name: 'Year 1', start_date: null, end_date: null, total: 2000, last_modified_date: 'before' } as RecordData;
+    const priced = { ...answer([line('L1', 2, { quote_group_id: 'G1' })]), groups: [group] };
+    mocks.quoteLines.mockResolvedValue(priced);
+    mocks.calculateQuote.mockResolvedValue(priced);
+    open(true, RIGHTS, {}, [...FIELDS, 'quote_group_id']);
+    const name = await screen.findByLabelText<HTMLInputElement>('Name of the group Year 1');
+    drawn.length = 0;
+    fireEvent.change(screen.getByLabelText('Discount of Year 1', { selector: 'input' }), { target: { value: '5' } });
+    await waitFor(() => expect(bodies()).toHaveLength(1));
+    expect(drawn).toEqual([]);
+    fireEvent.change(name, { target: { value: 'Year one' } });
+    expect(screen.getAllByRole('option', { name: 'Year one' })[0]!.closest('tbody')).toBeTruthy();
+  });
+
   it('shows amounts with the decimals of the currency of the quote', async () => {
     const yen = answer([line('L1', 2, { margin: 300, derived_percent: 20, derived_base: 5000 })]);
     yen.quote = { ...yen.quote!, currency: 'JPY', margin: 600 };

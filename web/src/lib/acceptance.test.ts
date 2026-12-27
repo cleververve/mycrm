@@ -51,7 +51,7 @@ it('tells an expired quote until it is accepted', () => {
   expect(expired({})).toBe(true);
   // Последний день — ещё не просрочена.
   expect([today, '2027-02-11', '', null, undefined].map((valid_until) => expired({ valid_until }))).toEqual([false, false, false, false, false]);
-  expect([expired({ accepted_date: '2027-02-10' }), expired({ accepted_date: undefined })]).toEqual([false, false]);
+  expect([{ accepted_date: '2027-02-10' }, { accepted_date: undefined }, { status: 'Rejected' }].map(expired)).toEqual([false, false, false]);
   expect(isExpired({ ...quote, name: 'other' }, { ...draft, valid_until: '2027-02-09' }, today)).toBe(false);
 });
 

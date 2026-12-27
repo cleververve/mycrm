@@ -44,9 +44,9 @@ export const alsoAccepts = (quotes: readonly QuoteDays[], today: string): string
 
 const isPast = (day: unknown, today: string): boolean => typeof day === 'string' && day !== '' && day < today;
 
-/** Предложение просрочено: последний его день прошёл, а квоту ещё не приняли. `today` — сегодня у пользователя. */
+/** Предложение просрочено: последний его день прошёл, а клиент ещё не ответил. `today` — сегодня у пользователя. */
 export const isExpired = (describe: ObjectDescribe, record: Values, today: string): boolean =>
-  describe.name === QUOTE_OBJECT && record.accepted_date === null && isPast(record.valid_until, today);
+  describe.name === QUOTE_OBJECT && record.accepted_date === null && record.status !== 'Rejected' && isPast(record.valid_until, today);
 
 export const expiredNotice = (record: Values): string =>
   t('This quote has expired: it was valid until {date}. Check its prices and set a later Valid Until date, or make a new quote.', { date: formatDate(record.valid_until) });

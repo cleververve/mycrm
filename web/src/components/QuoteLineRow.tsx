@@ -4,7 +4,6 @@ import { ApiError, type LineAttribute, type LineUsage, type PriceStep, type Reco
 import { attributeText, sameAttribute } from '../lib/attributes';
 import { formatDate } from '../lib/fields';
 import { t } from '../lib/i18n';
-import type { GroupDraft } from '../lib/quoteGroups';
 import { amount, correction, derivedHint, describeChange, surprising, termName, type DiscountKind, type LineDraft, type TermKind } from '../lib/quoteLines';
 import { AttributeInput } from './AttributeInput';
 import { UsageTermsEditor } from './Usage';
@@ -19,7 +18,8 @@ export interface Sheet {
   canGroup: boolean;
   /** Поля строки, открытые роли: можно ли их менять. */
   fields: ReadonlyMap<string, boolean>;
-  groups: readonly GroupDraft[];
+  /** Ключ и название каждой группы: прочие её поля строк не касаются. */
+  groups: readonly (readonly [string, string])[];
   showStart: boolean;
   showTerm: boolean;
   showDiscount: boolean;
@@ -173,9 +173,9 @@ export const QuoteLineRow = memo(function QuoteLineRow(props: Props) {
                 onChange={(e) => actions.regroup(draft.key, e.target.value || null)}
               >
                 <option value="">{t('Not in a group')}</option>
-                {sheet.groups.map((g) => (
-                  <option key={g.key} value={g.key}>
-                    {g.name}
+                {sheet.groups.map(([key, name]) => (
+                  <option key={key} value={key}>
+                    {name}
                   </option>
                 ))}
               </select>

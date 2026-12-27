@@ -315,7 +315,7 @@ describe('RecordPage: what is typed is not lost', () => {
     );
     save();
     expect((await screen.findByRole('alert')).textContent).toBe('2 fields need attention');
-    expect(document.activeElement).toBe(screen.getByLabelText('Country'));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText('Country')));
     expect(document.getElementById(document.activeElement!.getAttribute('aria-describedby')!)!.textContent).toBe('Wrong country');
     change('Country', 'ua');
     expect(screen.getByRole('alert').textContent).toBe('1 field needs attention');

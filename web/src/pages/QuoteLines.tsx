@@ -505,12 +505,15 @@ function Editor({ id, loaded, onSaved }: { id: string; loaded: Loaded; onSaved: 
   const showDiscount = readable('discount_percent') || readable('discount_amount');
   const columns = 4 + Number(showStart) + Number(showTerm) + Number(readable('list_price')) + Number(showDiscount) + Number(readable('unit_price')) + Number(showMargin);
 
+  // Одной строкой: прежние названия — прежний список, что бы в группе ни набирали.
+  const named = JSON.stringify(groups.map((group) => [group.key, group.name]));
+  const groupNames = useMemo(() => JSON.parse(named) as [string, string][], [named]);
   const sheet = useMemo<Sheet>(
     () => ({
-      open, saving, canAdd, canEdit, canRemove, canGroup, fields, groups, showStart, showTerm, showDiscount, showMargin, columns, currency,
+      open, saving, canAdd, canEdit, canRemove, canGroup, fields, groups: groupNames, showStart, showTerm, showDiscount, showMargin, columns, currency,
       effectiveDate: quote.effective_date,
     }),
-    [open, saving, canAdd, canEdit, canRemove, canGroup, fields, groups, showStart, showTerm, showDiscount, showMargin, columns, currency, quote.effective_date],
+    [open, saving, canAdd, canEdit, canRemove, canGroup, fields, groupNames, showStart, showTerm, showDiscount, showMargin, columns, currency, quote.effective_date],
   );
   const price = (value: unknown) => amount(value, currency);
 

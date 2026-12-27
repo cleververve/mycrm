@@ -16827,6 +16827,15 @@ async fn a_quote_copy_keeps_its_prices(db: PgPool) {
     let fresh = u.ok("root", "POST", &format!("quotes/{copy}/calculate"), Some(json!({ "reprice": true }))).await;
     assert_eq!(priced(&fresh["lines"][1]), "5.0 x 990.0 = 14850.0");
     assert_eq!(deal_amount(&u, &s.deal).await, 13590.0, "основной осталась прежняя");
+
+    // Срок предложения копируется, пока он не прошёл.
+    for (days, kept) in [(0, true), (-1, false)] {
+        let day = sql_text(&db, &format!("SELECT (crm.local_date(now()) + {days})::text")).await;
+        u.ok("root", "PATCH", &format!("records/quote/{quote}"), Some(json!({ "valid_until": day }))).await;
+        let copy = u.ok("root", "POST", &format!("quotes/{quote}/copy"), None).await["id"].as_str().unwrap().to_string();
+        let copied = u.ok("root", "GET", &format!("records/quote/{copy}"), None).await["valid_until"].clone();
+        assert_eq!(copied, if kept { json!(day) } else { Value::Null });
+    }
 }
 
 /// Продукт, который вводят, пока сделке назначают основную квоту, ждёт её и получает отказ.
