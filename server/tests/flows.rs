@@ -2116,7 +2116,7 @@ async fn flowman_is_connected_once(db: PgPool) {
         (401, format!("the token {TOKEN} is unknown"), "flowman_refused"),
         (403, "no".into(), "flowman_refused"),
         (404, "no".into(), "flowman_unavailable"),
-        (500, format!("{TOKEN}"), "flowman_unavailable"),
+        (500, TOKEN.to_string(), "flowman_unavailable"),
         (200, "<html>".into(), "flowman_unavailable"),
     ] {
         let (answered, answer) = ask(status, body).await;
@@ -2353,7 +2353,7 @@ async fn flows_go_before_triggers_and_see_each_other(db: PgPool) {
     // Отклонил первый — остальных не зовут.
     let saving = crm.start("PATCH", &format!("records/account/{acme}"), Some(json!({ "phone": "13" })));
     let call = flowman.next().await;
-    assert_eq!(call.records(), [acme.clone()]);
+    assert_eq!(call.records(), [acme.as_str()]);
     call.decide(json!([{ "index": 0, "reject": { "message": "Closed", "field": "phone" } }]));
     let (status, answer) = saving.await.unwrap();
     assert_eq!((status, problem(&answer)), (StatusCode::BAD_REQUEST, ("trigger_rejected", Some("phone"), "Closed")));
@@ -2451,8 +2451,9 @@ async fn a_failed_flow_refuses_or_is_skipped(db: PgPool) {
     let failures: Vec<(Option<(u16, String)>, &str)> = vec![
         (None, "did not answer in time"),
         (Some((500, format!("secret words {TOKEN}"))), "failed"),
-        (Some((502, "bad gateway".into())), "did not run: Flowman is busy or not available"),
-        (Some((503, "no room".into())), "did not run: Flowman is busy or not available"),
+        (Some((502, "bad gateway".into())), "did not finish: Flowman is busy or not available"),
+        (Some((503, "no room".into())), "did not finish: Flowman is busy or not available"),
+        (Some((202, r#"{"status":"accepted","executionId":7}"#.into())), "did not finish: Flowman is busy or not available"),
         (Some((401, format!("{TOKEN} is revoked"))), "did not run: Flowman refused the call"),
         (Some((404, "no such flow".into())), "did not run: Flowman refused the call"),
         (Some((200, "<html>".into())), unclear),
@@ -2507,7 +2508,7 @@ async fn a_failed_flow_refuses_or_is_skipped(db: PgPool) {
     crm.account("Without Flowman").await;
     crm.ok("root", "PUT", &flow, Some(flowman.chosen(json!({ "kind": "before", "events": ["created"], "label": "Check it" })))).await;
     let (_, answer) = crm.call("dana", "POST", "records/account", Some(json!({ "name": "x" }))).await;
-    assert_eq!(problem(&answer).2, "flow \"Check it\" did not run: Flowman is busy or not available");
+    assert_eq!(problem(&answer).2, "flow \"Check it\" did not finish: Flowman is busy or not available");
 }
 
 /// Флоу молчит: `refuse` отказывает, `skip` сохраняет, пока срок пачки не вышел; Flowman узнаёт, что его не ждут.
@@ -2833,4 +2834,26 @@ async fn a_condition_is_set_up_like_a_rule(db: PgPool) {
     crm.sql(named).await;
     let users: Vec<String> = sqlx::query_scalar("SELECT crm.attribute_users('color')").fetch_one(&db).await.unwrap();
     assert_eq!(users, ["flow \"Red\""]);
+}
+
+/// Всё, что пришло флоу одним вызовом, он может записать обратно одной пачкой.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_flow_writes_back_all_it_got(db: PgPool) {
+    let crm = Crm::new(&db).await;
+    let mut flowman = Flowman::new().await;
+    crm.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "story", "type": "textarea", "label": "Story" }))).await;
+    crm.flow("account", flowman.flow(json!({ "events": ["created"], "sent_fields": ["story"] }))).await;
+    let _worker = Worker::new(&db);
+    let made = "INSERT INTO crm.account (name, story, owner_id) SELECT 'A' || n, repeat('x', 20000), crm.system_user_id() FROM generate_series(1, 200) n";
+    crm.transaction("dana", made).await;
+    let call = flowman.next().await;
+    let records: Vec<Value> = call.body["records"].as_array().unwrap().iter()
+        .map(|record| json!({ "id": record["record_id"], "story": record["record"]["story"] })).collect();
+    assert_eq!(records.len(), 200);
+    assert!(call.text.len() > 3_900_000, "{}", call.text.len());
+    call.accept(1);
+    let saved = crm.ok("root", "POST", "records/account/batch", Some(json!({ "all_or_none": true, "records": records }))).await;
+    assert_eq!(saved["results"].as_array().unwrap().iter().filter(|result| result["action"] == "updated").count(), 200);
+    let (status, _) = crm.call("root", "POST", "records/account/batch", Some(json!({ "records": [{ "name": "x".repeat(5 << 20) }] }))).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }

@@ -164,7 +164,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/records/{object}", get(records::list).post(records::create))
         .route("/api/records/{object}/columns", get(records::columns))
         .route("/api/records/{object}/import", post(import::import))
-        .route("/api/records/{object}/batch", post(batch::save_records))
+        .route("/api/records/{object}/batch", post(batch::save_records).layer(record_batch()))
         .route("/api/records/{object}/batch-delete", post(batch::delete_records))
         .route(
             "/api/records/{object}/{id}",
@@ -318,6 +318,11 @@ pub fn app(state: AppState) -> Router {
 /// Правило цены приходит со всей своей таблицей: двадцать тысяч строк не влезают в обычные 2 МБ.
 fn price_table() -> DefaultBodyLimit {
     DefaultBodyLimit::max(16 << 20)
+}
+
+/// Флоу получает до 4 МБ записей одним вызовом и пишет их обратно одной пачкой; мегабайт — на обёртку и прочие поля.
+fn record_batch() -> DefaultBodyLimit {
+    DefaultBodyLimit::max(5 << 20)
 }
 
 /// До конца транзакции пишет сама CRM: «кто и когда изменил» у записей остаётся прежним, и отметку получает даже запись в корзине.

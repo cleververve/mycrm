@@ -1140,7 +1140,7 @@
  "choose a flow from the list": "velg en flyt fra listen",
  "flow \"{1}\": {2}": "flyten «{1}»: {2}",
  "flow \"{label}\" did not answer in time": "flyten «{label}» svarte ikke i tide",
- "flow \"{label}\" did not run: Flowman is busy or not available": "flyten «{label}» kjørte ikke: Flowman er opptatt eller ikke tilgjengelig",
+ "flow \"{label}\" did not finish: Flowman is busy or not available": "flyten «{label}» ble ikke ferdig: Flowman er opptatt eller ikke tilgjengelig",
  "flow \"{label}\" did not run: Flowman refused the call": "flyten «{label}» kjørte ikke: Flowman avviste kallet",
  "flow \"{label}\" failed": "flyten «{label}» mislyktes",
  "flow \"{label}\" gave an answer for a record it did not get, or two answers for one record": "flyten «{label}» svarte om en post den ikke fikk, eller to ganger om samme post",

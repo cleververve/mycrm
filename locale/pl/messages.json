@@ -1140,7 +1140,7 @@
  "choose a flow from the list": "wybierz przepływ z listy",
  "flow \"{1}\": {2}": "przepływ „{1}”: {2}",
  "flow \"{label}\" did not answer in time": "przepływ „{label}” nie odpowiedział na czas",
- "flow \"{label}\" did not run: Flowman is busy or not available": "przepływ „{label}” nie został uruchomiony: Flowman jest zajęty lub niedostępny",
+ "flow \"{label}\" did not finish: Flowman is busy or not available": "przepływ „{label}” nie zakończył się: Flowman jest zajęty lub niedostępny",
  "flow \"{label}\" did not run: Flowman refused the call": "przepływ „{label}” nie został uruchomiony: Flowman odrzucił wywołanie",
  "flow \"{label}\" failed": "przepływ „{label}” zakończył się błędem",
  "flow \"{label}\" gave an answer for a record it did not get, or two answers for one record": "przepływ „{label}” odpowiedział o rekordzie, którego nie otrzymał, albo dwa razy o jednym rekordzie",

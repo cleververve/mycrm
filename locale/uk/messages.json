@@ -1140,7 +1140,7 @@
  "choose a flow from the list": "оберіть флоу зі списку",
  "flow \"{1}\": {2}": "флоу «{1}»: {2}",
  "flow \"{label}\" did not answer in time": "флоу «{label}» не відповів вчасно",
- "flow \"{label}\" did not run: Flowman is busy or not available": "флоу «{label}» не запущено: Flowman зайнятий або недоступний",
+ "flow \"{label}\" did not finish: Flowman is busy or not available": "флоу «{label}» не завершився: Flowman зайнятий або недоступний",
  "flow \"{label}\" did not run: Flowman refused the call": "флоу «{label}» не запущено: Flowman відхилив виклик",
  "flow \"{label}\" failed": "флоу «{label}» завершився помилкою",
  "flow \"{label}\" gave an answer for a record it did not get, or two answers for one record": "флоу «{label}» відповів про запис, якого не отримував, або двічі про один запис",

@@ -297,6 +297,8 @@ async fn ask(run: &Run, link: &Link, flow: i64, body: &Value, limit: Duration) -
         Err(_) => Err(Problem::Silent),
         Ok(Ok(Called::Output(output))) => Ok(output),
         Ok(Ok(Called::Note(Note::Suspended { .. }))) => Err(Problem::Unfinished),
+        // Flowman останавливается: запуск он записал, но решения сейчас не даст.
+        Ok(Ok(Called::Note(Note::Accepted { .. }))) => Err(Problem::Unavailable),
         Ok(Ok(Called::Note(_))) => Err(Problem::Unreadable),
         Ok(Err(error)) => Err(match error {
             Error::NotSent(_) | Error::Refused { status: 425 | 429, .. } | Error::Uncertain { status: Some(408 | 502..=504), .. } => Problem::Unavailable,
@@ -328,7 +330,7 @@ impl Problem {
     fn error(&self, label: &str) -> ApiError {
         let text = match self {
             Self::Silent => format!("flow \"{label}\" did not answer in time"),
-            Self::Unavailable => format!("flow \"{label}\" did not run: Flowman is busy or not available"),
+            Self::Unavailable => format!("flow \"{label}\" did not finish: Flowman is busy or not available"),
             Self::Refused(_) => format!("flow \"{label}\" did not run: Flowman refused the call"),
             Self::Failed => format!("flow \"{label}\" failed"),
             Self::Unfinished => format!("flow \"{label}\" stopped to wait: a flow before a save must finish at once"),

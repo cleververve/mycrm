@@ -1140,7 +1140,7 @@
  "choose a flow from the list": "listeden bir akış seçin",
  "flow \"{1}\": {2}": "\"{1}\" akışı: {2}",
  "flow \"{label}\" did not answer in time": "\"{label}\" akışı zamanında yanıt vermedi",
- "flow \"{label}\" did not run: Flowman is busy or not available": "\"{label}\" akışı çalışmadı: Flowman meşgul veya erişilemiyor",
+ "flow \"{label}\" did not finish: Flowman is busy or not available": "\"{label}\" akışı tamamlanmadı: Flowman meşgul veya erişilemiyor",
  "flow \"{label}\" did not run: Flowman refused the call": "\"{label}\" akışı çalışmadı: Flowman çağrıyı reddetti",
  "flow \"{label}\" failed": "\"{label}\" akışı başarısız oldu",
  "flow \"{label}\" gave an answer for a record it did not get, or two answers for one record": "\"{label}\" akışı almadığı bir kayıt için ya da aynı kayıt için iki kez yanıt verdi",

@@ -91,11 +91,11 @@ impl Target {
         }
     }
 
-    async fn call(&self, body: &Box<RawValue>, settings: Settings) -> Result<Called, Error> {
+    async fn call(&self, body: &RawValue, settings: Settings) -> Result<Called, Error> {
         match self {
             // `call`, а не `deliver`: ключ повтора в теле уже есть, а `deliver` пропускает тело через `serde_json::Value`.
-            Self::Webhook { url, secret } => webhook(url, secret, settings)?.call(body).await,
-            Self::Flow { link, id } => link.flows(settings)?.start(*id, body).await.map(Called::Note),
+            Self::Webhook { url, secret } => webhook(url, secret, settings)?.call(&body).await,
+            Self::Flow { link, id } => link.flows(settings)?.start(*id, &body).await.map(Called::Note),
         }
     }
 }

@@ -438,7 +438,7 @@
 "flow \"{1}\": {2}",
 "flow \"{id}\" not found",
 "flow \"{label}\" did not answer in time",
-"flow \"{label}\" did not run: Flowman is busy or not available",
+"flow \"{label}\" did not finish: Flowman is busy or not available",
 "flow \"{label}\" did not run: Flowman refused the call",
 "flow \"{label}\" failed",
 "flow \"{label}\" gave an answer for a record it did not get, or two answers for one record",

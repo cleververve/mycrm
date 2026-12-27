@@ -39,6 +39,7 @@ pub async fn check(conn: &mut PgConnection, access: &Access, obj: &ObjectMeta, c
 
 /// Каким из записей подходит условие, в том же порядке. `records` и `old` — массивы JSON одной длины: все колонки таблицы и
 /// прежние значения или `null`. Ошибка базы обрывает транзакцию: звать в точке сохранения.
+#[allow(clippy::too_many_arguments)]
 pub async fn matching(
     conn: &mut PgConnection,
     access: &Access,
