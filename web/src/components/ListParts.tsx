@@ -6,6 +6,10 @@ import { EXPORT_LIMIT } from '../lib/csvExport';
 import { describeCondition } from '../lib/filters';
 import { t } from '../lib/i18n';
 import type { Chip } from '../lib/shownFilter';
+import { IconMenu } from './IconMenu';
+
+/** Стрелки вверх и вниз: из CRM и в CRM. */
+const ARROWS = <path d="M8 20V4M4 8l4-4 4 4M16 4v16M12 16l4 4 4-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />;
 
 interface HeaderProps {
   describe: ObjectDescribe;
@@ -14,17 +18,13 @@ interface HeaderProps {
   /** Выгрузка идёт: сколько записей получено из скольких. */
   exporting: { done: number; total: number } | null;
   onExport: () => void;
-  /** На экране доска. */
-  board: boolean;
-  /** Перейти к доске или обратно к таблице; `null` — раскладывать записи не по чему. */
-  onBoard: (() => void) | null;
   /** Кнопки отбора этой страницы. */
   children: ReactNode;
-  settings?: ReactNode;
+  settings: ReactNode;
 }
 
-/** Заголовок списка: название, поиск, «таблица или доска», действия. Общий у таблицы и доски. */
-export function ListHeader({ describe, search, onSearch, exporting, onExport, board, onBoard, children, settings }: HeaderProps) {
+/** Заголовок списка: название, поиск, действия. Общий у таблицы и доски. */
+export function ListHeader({ describe, search, onSearch, exporting, onExport, children, settings }: HeaderProps) {
   const object = describe.name;
   return (
     <header className="page-header">
@@ -37,35 +37,47 @@ export function ListHeader({ describe, search, onSearch, exporting, onExport, bo
         value={search}
         onChange={(e) => onSearch(e.target.value)}
       />
-      {onBoard && (
-        <div className="list-kind" role="group" aria-label={t('Show as')}>
-          <button type="button" aria-pressed={!board} onClick={board ? onBoard : undefined}>
-            {t('Table')}
-          </button>
-          <button type="button" aria-pressed={board} onClick={board ? undefined : onBoard}>
-            {t('Board')}
-          </button>
-        </div>
-      )}
-      {children}
-      <button type="button" disabled={exporting !== null} onClick={onExport}>
-        {!exporting
-          ? t('Export')
-          : exporting.total > 0
-            ? t('Exporting {percent}%…', { percent: Math.round((exporting.done / Math.min(exporting.total, EXPORT_LIMIT)) * 100) })
-            : t('Exporting…')}
-      </button>
-      {(describe.permissions.create || describe.permissions.edit) && (
-        <Link className="button" to={`/o/${object}/import`}>
-          {t('Import')}
-        </Link>
-      )}
       {describe.permissions.create && (
         <Link className="button primary" to={`/o/${object}/new`}>
           {t('New')}
         </Link>
       )}
-      {settings}
+      {children}
+      <div className="icon-menus">
+        <IconMenu
+          label={t('Export and import')}
+          icon={ARROWS}
+          busy={
+            !exporting
+              ? null
+              : exporting.total > 0
+                ? t('Exporting {percent}%…', { percent: Math.round((exporting.done / Math.min(exporting.total, EXPORT_LIMIT)) * 100) })
+                : t('Exporting…')
+          }
+        >
+          {(close) => (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="icon-menu-item"
+                onClick={() => {
+                  close();
+                  onExport();
+                }}
+              >
+                {t('Export')}
+              </button>
+              {(describe.permissions.create || describe.permissions.edit) && (
+                <Link role="menuitem" className="icon-menu-item" to={`/o/${object}/import`}>
+                  {t('Import')}
+                </Link>
+              )}
+            </>
+          )}
+        </IconMenu>
+        {settings}
+      </div>
     </header>
   );
 }

@@ -2828,5 +2828,6 @@
  "{count, plural, one {# of them on pause until {date}} other {# of them on pause, until {date} the first}}": "{count, plural, one {heraf # på pause indtil {date}} other {heraf # på pause, den første indtil {date}}}",
  "{count, plural, one {# of them on pause} other {# of them on pause}}": "{count, plural, one {heraf # på pause} other {heraf # på pause}}",
  "{count, plural, one {The PDF of # invoice is attached.} other {The PDFs of # invoices are attached.}}": "{count, plural, one {PDF af # faktura er vedhæftet.} other {PDF af # fakturaer er vedhæftet.}}",
- "{step} (next)": "{step} (næste)"
+ "{step} (next)": "{step} (næste)",
+ "Export and import": "Eksport og import"
 }

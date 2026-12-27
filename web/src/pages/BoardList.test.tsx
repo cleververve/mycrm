@@ -191,7 +191,8 @@ it('догружает колонку, поиск и срок уходят в з
   await waitFor(() => expect(mocks.countColumns).toHaveBeenLastCalledWith('task', expect.anything(), expect.objectContaining({ q: 'x' }), expect.anything()));
   choose('Completed', '');
   await waitFor(() => expect(mocks.countColumns).toHaveBeenLastCalledWith('task', expect.objectContaining({ closed_days: null }), expect.objectContaining({ q: 'x' }), expect.anything()));
-  click('Table');
+  click('List settings');
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Table' }));
   await waitFor(() => expect(mocks.listRecords).toHaveBeenCalled());
   expect(new URLSearchParams(router.state.location.search).get('board')).toBe('off');
   expect(screen.getByLabelText<HTMLInputElement>('Search by name').value).toBe('x');
@@ -223,7 +224,9 @@ it('условия ставят редактором, снимают плашк�
 it('из таблицы доска открывается по статусу', async () => {
   mocks.listViews.mockResolvedValue([view(null)]);
   await show();
-  fireEvent.click(await screen.findByRole('button', { name: 'Board' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'List settings' }));
+  expect(screen.getByRole('menuitemradio', { name: 'Table' }).getAttribute('aria-checked')).toBe('true');
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Board' }));
   await screen.findByText('Task 1');
   expect(mocks.countColumns).toHaveBeenCalledWith('task', { column: 'status', lane: null, closed_days: 14 }, expect.anything(), expect.anything());
 });

@@ -752,9 +752,14 @@ function RecordTable({ describe, fields, views, view: saved, missing, onOpenView
             () => void exportCsv(listQuery(listed), visible.flatMap((name) => available.find((f) => f.name === name) ?? []), page.data?.list.total ?? 0),
           )
         }
-        board={false}
-        onBoard={firstBoard && (() => guard(() => url.setBoard(firstBoard)))}
-        settings={<ListSettings mode={mode} onMode={chooseMode} buttonRef={settingsRef} />}
+        settings={
+          <ListSettings
+            board={false}
+            onBoard={firstBoard && (() => guard(() => url.setBoard(firstBoard)))}
+            filter={{ mode, onMode: chooseMode }}
+            buttonRef={settingsRef}
+          />
+        }
       >
         <button type="button" aria-haspopup="dialog" onClick={() => apiRef.current?.showPreferences('columns')}>
           {t('Columns')}

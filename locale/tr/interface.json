@@ -2828,5 +2828,6 @@
  "{count, plural, one {# of them on pause until {date}} other {# of them on pause, until {date} the first}}": "{count, plural, one {bunlardan # tanesi {date} tarihine kadar duraklatıldı} other {bunlardan # tanesi duraklatıldı, ilki {date} tarihine kadar}}",
  "{count, plural, one {# of them on pause} other {# of them on pause}}": "{count, plural, one {bunlardan # tanesi duraklatıldı} other {bunlardan # tanesi duraklatıldı}}",
  "{count, plural, one {The PDF of # invoice is attached.} other {The PDFs of # invoices are attached.}}": "{count, plural, one {# faturanın PDF dosyası ektedir.} other {# faturanın PDF dosyaları ektedir.}}",
- "{step} (next)": "{step} (sıradaki)"
+ "{step} (next)": "{step} (sıradaki)",
+ "Export and import": "Dışa ve içe aktarma"
 }

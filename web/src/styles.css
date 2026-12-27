@@ -430,6 +430,11 @@ code {
   min-width: 0;
 }
 
+/* Не хватает места — кнопки уходят на новую строку, а название не ломается по буквам. */
+.list-page .page-header h1 {
+  flex-basis: auto;
+}
+
 .crumb {
   font-size: 13px;
 }
@@ -1960,25 +1965,32 @@ fieldset.events > label {
   background: var(--bg);
 }
 
-/* Шестерёнка списка — правее New. */
-.list-settings {
+/* Кнопки-иконки с меню: выгрузка и загрузка, настройки списка. Всегда у правого края: меню раскрываются влево. */
+.icon-menus {
+  display: flex;
+  gap: 12px;
+  margin-inline-start: auto;
+}
+
+.icon-menu {
   position: relative;
 }
 
-.page-header .list-settings .icon-button {
+.page-header .icon-menu .icon-button {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   justify-content: center;
   padding: 6px 8px;
 }
 
-.list-settings-menu {
+.icon-menu-items {
   position: absolute;
   top: calc(100% + 4px);
   inset-inline-end: 0;
   z-index: 1400;
   width: max-content;
-  max-width: 360px;
+  max-width: min(360px, calc(100vw - 48px));
   padding: 10px 14px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1986,14 +1998,18 @@ fieldset.events > label {
   box-shadow: 0 6px 18px rgb(0 0 0 / 25%);
 }
 
-.list-settings-legend {
+.icon-menu-group + .icon-menu-group {
+  margin-top: 10px;
+}
+
+.icon-menu-legend {
   margin-bottom: 6px;
   color: var(--text-muted);
   font-size: 13px;
   font-weight: 600;
 }
 
-.list-settings-menu .list-settings-item {
+.icon-menu-items .icon-menu-item {
   display: flex;
   align-items: baseline;
   gap: 8px;
@@ -2005,14 +2021,15 @@ fieldset.events > label {
   color: inherit;
   font: inherit;
   text-align: start;
+  text-decoration: none;
   cursor: pointer;
 }
 
-.list-settings-menu .list-settings-item:is(:hover, :focus-visible) {
+.icon-menu-items .icon-menu-item:is(:hover, :focus-visible) {
   background: var(--bg);
 }
 
-.list-settings-mark {
+.icon-menu-mark {
   color: var(--accent);
 }
 
@@ -3668,25 +3685,6 @@ fieldset.events > label {
 }
 
 /* --- Доска списка (docs/board.md) ---------------------------------------- */
-
-.list-kind {
-  display: flex;
-}
-
-.list-kind button:first-child {
-  border-radius: var(--radius) 0 0 var(--radius);
-}
-
-.list-kind button:last-child {
-  margin-inline-start: -1px;
-  border-radius: 0 var(--radius) var(--radius) 0;
-}
-
-.list-kind [aria-pressed='true'] {
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
 
 .board-box {
   flex: 1;

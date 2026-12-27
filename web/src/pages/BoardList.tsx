@@ -5,6 +5,7 @@ import { useObjects } from '../App';
 import { ConditionsEditor } from '../components/ConditionsEditor';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { FilterChips, ListHeader, ListNotices } from '../components/ListParts';
+import { ListSettings } from '../components/ListSettings';
 import { ViewBar } from '../components/ViewBar';
 import { useAsync, useDebounced } from '../hooks';
 import { CLOSED_DAYS, MAX_CARD_FIELDS, cardFields, columnFields, hiddenText, laneFields } from '../lib/board';
@@ -105,8 +106,7 @@ export function BoardList({ describe, fields, views, view: saved, missing, onOpe
         onSearch={onSearch}
         exporting={exporting}
         onExport={() => void exportCsv(listQuery({ view, sort, q: search.trim(), filter, include: url.columns.filter(isRelated) }), url.columns.flatMap((name) => available.find((f) => f.name === name) ?? []), total)}
-        board
-        onBoard={() => url.setBoard(null)}
+        settings={<ListSettings board onBoard={() => url.setBoard(null)} />}
       >
         <button type="button" aria-expanded={filtering} onClick={() => setFiltering(!filtering)}>
           {filter.conditions.length > 0 ? t('Filters ({count})', { count: filter.conditions.length }) : t('Filters')}

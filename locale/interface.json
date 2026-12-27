@@ -717,6 +717,7 @@
  "Expired {date}",
  "Expires",
  "Export",
+ "Export and import",
  "Export {number} is ready: download its files below.",
  "Export {number} is taken back: what was in it can be exported again.",
  "Exporting {percent}%…",

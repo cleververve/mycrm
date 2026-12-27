@@ -158,7 +158,8 @@ async function listShown() {
 }
 
 async function exportCsv() {
-  fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Export and import' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Export' }));
   await waitFor(() => expect(mocks.downloadCsv).toHaveBeenCalledTimes(1));
 }
 
@@ -188,6 +189,26 @@ describe('RecordList: the saved view is named in list requests', () => {
     open('/o/contact', views);
     await listShown();
     expect(pageQueries()).toEqual([expect.objectContaining({ view: 'V2' })]);
+  });
+
+  it('keeps the menu closed while an export runs', async () => {
+    let finish = (_: RecordListData) => {};
+    open('/o/contact', []);
+    await listShown();
+    mocks.listRecords.mockReturnValueOnce(new Promise<RecordListData>((resolve) => (finish = resolve)));
+    const button = screen.getByRole('button', { name: 'Export and import' });
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Export' }));
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Import' }));
+    expect(document.activeElement!.getAttribute('href')).toBe('/o/contact/import');
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Export' }));
+    expect(button.textContent).toMatch(/^Exporting/);
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    expect(screen.queryByRole('menu')).toBeNull();
+    finish(RECORDS);
+    await screen.findByRole('button', { name: 'Export and import' });
   });
 
   it('exports the view chosen in the address', async () => {
