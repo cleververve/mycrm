@@ -6682,6 +6682,47 @@ async fn a_rule_waits_for_what_the_save_itself_changes(db: PgPool) {
     u.ok("root", "PATCH", &format!("records/contact/{boss}"), Some(json!({ "account_id": acme, "email": "b@example.com" }))).await;
 }
 
+/// Правило состава ставит количество, продукт переименовывает свои цены, принятая квота снимает согласование клиента.
+#[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
+async fn a_rule_waits_for_what_a_sale_changes(db: PgPool) {
+    let u = Users::new(&db, &["root", "bob"]).await;
+    let s = station(&u).await;
+    for object in ["quote_line", "product", "quote"] {
+        add_trigger(&u, object, "Nothing", "before insert,update", "").await;
+    }
+    let quote = new_quote(&u, &s.deal, true).await;
+    let made = u.ok("root", "POST", &format!("quotes/{quote}/calculate"), Some(json!({ "lines": [s.line("Station", 1)] }))).await;
+    let support = format!("records/quote_line/{}", line_of(&made, &s.entries["Support"])["id"].as_str().unwrap());
+    let two = json!({ "kind": "set", "field": "quantity", "value": { "kind": "value", "value": 2 } });
+    add_config_rule(&u, "Two", "line", two, of_product(&s.products["Support"])).await;
+    add_rule(&u, "quote_line", "Few", json!([{ "field": "component_quantity", "op": "lt", "value": 2 }]), "At least two", None).await;
+    assert_eq!(u.ok("root", "PATCH", &support, Some(json!({ "component_quantity": 1 }))).await["component_quantity"], 2.0);
+
+    let entry = json!({ "name": "entry_id", "type": "lookup", "label": "Entry", "references": "pricebook_entry" });
+    u.ok("root", "POST", "objects/product/fields", Some(entry)).await;
+    let dock = format!("records/product/{}", s.products["Dock"]);
+    u.ok("root", "PATCH", &dock, Some(json!({ "entry_id": s.entries["Dock"] }))).await;
+    add_rule(&u, "product", "Old", json!([{ "field": "name", "op": "changed" }, { "field": "entry_id.name", "op": "contains", "value": "Dock" }]), "Old price name", None).await;
+    u.ok("root", "PATCH", &dock, Some(json!({ "name": "Pier" }))).await;
+
+    let count = json!({ "object": "subscription", "function": "count", "relationship": "account_id" });
+    u.ok("root", "POST", "objects/account/fields", Some(json!({ "name": "sold", "type": "rollup", "label": "Sold", "rollup": count }))).await;
+    let about = json!({ "name": "about", "type": "formula", "label": "About", "formula": { "expression": "account_id.phone", "result": "text" } });
+    u.ok("root", "POST", "objects/opportunity/fields", Some(about)).await;
+    add_process(&u, "account", "Clients", json!({ "levels": [level("Bob", json!([]), &["sold"], user(&u, "bob"))],
+        "updates": { "approve": { "phone": "kept" }, "withdraw": { "phone": "open" } } })).await;
+    u.give_role("bob", "Checker", json!({ "account": { "read": true } })).await;
+    let deal = u.ok("root", "GET", &format!("records/opportunity/{}", s.deal), None).await;
+    let client = format!("records/account/{}", deal["account_id"].as_str().unwrap());
+    u.ok("root", "POST", &format!("{client}/approval"), Some(json!({}))).await;
+    assert_eq!(decide(&u, "bob", true).await, "Approved");
+    let kept = json!([{ "field": "status", "op": "eq", "value": "Accepted" }, { "field": "opportunity_id.about", "op": "eq", "value": "kept" }]);
+    add_rule(&u, "quote", "Kept", kept, "The client is settled", None).await;
+    let quote = new_quote(&u, &s.deal, true).await;
+    accept_with(&u, &quote, json!([year(&s.entries["Support"], 1)])).await;
+    assert_eq!(u.ok("root", "GET", &client, None).await["phone"], "open");
+}
+
 /// Полная оплата делает счёт оплаченным: правило о счёте судит о нём таком.
 #[sqlx::test(migrator = "mycrm_server::MIGRATOR")]
 async fn a_rule_about_an_invoice_sees_it_after_the_payment(db: PgPool) {

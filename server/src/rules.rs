@@ -27,7 +27,7 @@ use crate::error::{ApiError, ApiJson, FieldError};
 use crate::filter::{Filter, Moment, RECORD, Saving};
 use crate::flow_condition;
 use crate::meta::{ObjectMeta, load_object};
-use crate::quotes::is_everyones;
+use crate::quotes::{QUOTE_OBJECT, is_everyones};
 use crate::source::Source;
 use crate::triggers::Run;
 use crate::{AppState, begin_as};
@@ -224,8 +224,8 @@ async fn fired(
     Ok(found)
 }
 
-/// Обычные поля, которые при записи может поставить или поправить сама система: BEFORE-триггеры таблиц и расчёт строк квоты.
-/// До записи о них судить рано.
+/// Обычные поля, которые при записи может поставить или поправить сама система: BEFORE-триггеры таблиц, расчёт строк квоты и правила
+/// состава. До записи о них судить рано. Полноту сверяет тест, но видит он только триггеры: то, что ставит сервер, добавлять руками.
 const FILLED: [(&str, &[&str]); 15] = [
     ("bundle_component", &["quantity", "quantity_rule"]),
     ("contracted_price", &["quantity_from"]),
@@ -243,7 +243,7 @@ const FILLED: [(&str, &[&str]); 15] = [
     (
         "quote_line",
         &[
-            "attributes", "end_date", "included_usage", "pricebook_entry_id", "quantity", "quote_group_id", "sort_order", "start_date", "term",
+            "attributes", "component_quantity", "end_date", "included_usage", "pricebook_entry_id", "quantity", "quote_group_id", "sort_order", "start_date", "term",
             "usage_minimum", "usage_months", "usage_price", "usage_rollover",
         ],
     ),
@@ -251,11 +251,14 @@ const FILLED: [(&str, &[&str]); 15] = [
     ("usage_record", &["account_id", "subscription_id", "usage_type_id", "used_on"]),
 ];
 
-/// Что из полей только для чтения у записанной записи уже не меняется.
-const LASTING: [&str; 4] = ["id", "name", "created_date", "created_by_id"];
+/// Что из полей только для чтения у записанной записи уже не меняется. Имя, которое составляет система, меняется вместе со своими частями.
+const LASTING: [&str; 3] = ["id", "created_date", "created_by_id"];
 
-/// Продукты сделки переписывает строка основной квоты: чужими глазами о них не судить вовсе.
-const SYNCED: &str = "opportunity_product";
+/// Чужие записи, у которых сохранение меняет любые поля: продукты сделки переписывает строка основной квоты, а принятая квота может снять
+/// согласование клиента.
+fn is_rewritten(object: &str, saved: &str) -> bool {
+    object == "opportunity_product" || object == "account" && saved == QUOTE_OBJECT
+}
 
 /// Правило, исход которого виден до записи: номер среди действующих и поля — (объект, поле), — от которых он зависит.
 pub(crate) struct EarlyRule {
@@ -278,12 +281,11 @@ impl Used {
     /// Будет ли его значение после записи таким же, каким его видно до неё.
     fn is_known(&self, obj: &ObjectMeta, is_new: bool) -> bool {
         let is_own = self.object == obj.name;
-        if self.to_own || !is_own && self.object == SYNCED {
+        if self.to_own || !is_own && is_rewritten(&self.object, &obj.name) {
             return false;
         }
         if self.read_only {
-            // Имя своей записи пересчитывается из её полей.
-            return LASTING.contains(&self.name.as_str()) && !(is_own && (is_new || self.name == "name"));
+            return LASTING.contains(&self.name.as_str()) && !(is_own && is_new);
         }
         !FILLED.iter().any(|(object, names)| *object == self.object && names.contains(&self.name.as_str()))
     }
