@@ -63,7 +63,7 @@ class Interrupted(BaseException):
 def say(text):
     try:
         print(text, flush=True)
-    except BrokenPipeError:  # читатель ушёл (`| head`), а выкатка идёт дальше
+    except OSError:  # читатель ушёл (`| head`) или закрыли терминал, а выкатка идёт дальше
         os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
 
 

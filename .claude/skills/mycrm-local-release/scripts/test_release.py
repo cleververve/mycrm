@@ -3,6 +3,7 @@
 Подставные docker, cargo, npm лежат первыми в PATH; «база» — папка с файлами «таблица число»; «сервер» — маленькая
 программа на Rust, которая при запуске применяет свои миграции к такому файлу и отвечает 401.
 """
+import fcntl
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 import urllib.request
@@ -786,6 +788,25 @@ class ReleaseTest(unittest.TestCase):
         # Имена не вернулись: CRM на чужих данных не поднимается, а настоящая база названа.
         self.assertIsNone(self.listening())
         self.assertRegex(out, r'настоящая база — crm_before_\d{8}_\d{6}')
+
+    def test_a_closed_terminal_does_not_leave_the_crm_down(self):
+        self.commit(self.tree, NEW)
+        (self.fake / 'hang-migration').touch()
+        master, slave = os.openpty()
+        ours = subprocess.Popen(self.command('deploy', 'mc-1'), env=self.env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                                preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        self.addCleanup(ours.wait)
+        self.addCleanup(ours.kill)
+        os.close(slave)
+        self.wait((self.fake / 'hanging').exists)
+        self.assertNotEqual(self.listening(), self.old.pid)
+        # Терминал закрыт: ядро шлёт SIGHUP, а печатать больше некуда.
+        os.close(master)
+        time.sleep(1.5)
+        (self.fake / 'hang-migration').unlink()
+        self.assertEqual(ours.wait(90), 2)
+        self.old.poll()
+        self.assertIsNotNone(self.listening())
 
     def test_ctrl_c_in_a_terminal_does_not_reach_docker(self):
         # Ctrl-C получает вся группа. Настоящий docker на это выходит с кодом 0 и пустым ответом — подставной здесь тоже.
