@@ -885,7 +885,7 @@ dependencies = [
 [[package]]
 name = "flowman-client"
 version = "0.1.0"
-source = "git+https://github.com/cleververve/flowman.git?rev=20a7050850e09f6eb5c7381d09073db96c06d9b6#20a7050850e09f6eb5c7381d09073db96c06d9b6"
+source = "git+https://github.com/cleververve/flowman.git?rev=29fe74d2f0ab0e13d1fe555b8989148bfb31129c#29fe74d2f0ab0e13d1fe555b8989148bfb31129c"
 dependencies = [
  "hmac",
  "http-body-util",

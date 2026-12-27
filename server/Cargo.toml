@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 argon2 = "0.6"
 axum = "0.8"
-flowman-client = { git = "https://github.com/cleververve/flowman.git", rev = "20a7050850e09f6eb5c7381d09073db96c06d9b6" }
+flowman-client = { git = "https://github.com/cleververve/flowman.git", rev = "29fe74d2f0ab0e13d1fe555b8989148bfb31129c" }
 getrandom = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
