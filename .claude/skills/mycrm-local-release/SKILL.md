@@ -15,6 +15,8 @@ description: Слить готовую ветку mycrm в локальный ma
 сверку строк; коды: 0 — готово, 1 — отказ, 2 — сбой после начала; последняя строка говорит, какая сборка работает. На GitHub не
 отправляет, память не пишет. На загруженной машине `check` идёт до 10 минут: запускать в фоне.
 `check` и `deploy` собирают и клиент ветки (`npm run build`, готовое — в `~/.local/state/mycrm/web/`): в её `web/` нужны `node_modules`.
+`datagrid` и `charts` берутся не из соседних папок, а из коммитов `web/pinned-packages.json`; «Внимание: datagrid в соседней папке на …» — новая
+версия пакета в CRM не попадёт, пока её SHA не вписан и не закоммичен (`docs/ci.md`).
 Сервер читает страницу при запуске: изменился только клиент — CRM всё равно перезапускается.
 **Копия и возврат базы → `release.py backup`, `release.py restore <файл>` (проба), `… --swap` (после отдельного «да»)**; таймер, второе
 место и новый компьютер — `docs/backup.md`.
@@ -76,7 +78,7 @@ docker exec <c> psql -qU mycrm -c 'DROP DATABASE copy'
    `SELECT table_schema||'.'||table_name||' '||(xpath('/row/c/text()', query_to_xml(format('select count(*) c from %I.%I',
    table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_type = 'BASE TABLE'
    AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1`.
-5. Страница: `npm run build -- --outDir ~/.local/state/mycrm/web/<имя>` в `web/` и `ln -sfn <имя> ~/.local/state/mycrm/web/current`.
+5. Страница (так — с пакетами из соседних папок, а не с закреплёнными): `npm run build -- --outDir ~/.local/state/mycrm/web/<имя>` в `web/` и `ln -sfn <имя> ~/.local/state/mycrm/web/current`.
    `DATABASE_URL` взять из `/proc/<pid>/environ` прежнего сервера (не печатая), `CRM_COOKIE_SECURE=false`, `CRM_MIGRATE=true` (без неё сборка с новой миграцией откажется); `kill <pid>`,
    дождаться выхода, добавить переменные `CRM_*` из `server.env`, из `server/`: `setsid nohup ./target/debug/mycrm-server >> ~/.local/state/mycrm/server.log 2>&1 < /dev/null &`.
 6. Проверить: `/api/me` отвечает 401 на 8080 и по `https://127.0.0.1:5173` (`curl -k`), новая версия в списке `select version from _sqlx_migrations where version >= 60 order by 1` (не `max(version)`), хвост журнала, число строк.

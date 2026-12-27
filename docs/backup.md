@@ -44,12 +44,11 @@ CRM во время копии работает; остановленная CRM 
 
 ### На новом компьютере
 
-Папка и имя пользователя любые: скрипт сам находит основное дерево, которому принадлежит. Рядом с ним нужны папки `datagrid` и
-`charts`. Из основного дерева, открытого на `main`:
+Папка и имя пользователя любые: скрипт сам находит основное дерево, которому принадлежит. Рядом с ним нужны репозитории `datagrid` и
+`charts`: страница собирается из их закреплённых коммитов ([ci.md](ci.md)). Из основного дерева, открытого на `main`:
 
 ```
 docker compose up -d                      # пустая база
-for d in ../datagrid ../charts; do (cd $d && npm ci && npm run build); done
 (cd web && npm ci) && (cd server && cargo build)
 export DATABASE_URL=postgres://mycrm:mycrm@127.0.0.1:5432/mycrm CRM_COOKIE_SECURE=false
 python3 $R restore <файл> --swap          # CRM запускается на базе из копии

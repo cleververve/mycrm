@@ -3,6 +3,7 @@
 Подставные docker, cargo, npm лежат первыми в PATH; «база» — папка с файлами «таблица число»; «сервер» — маленькая
 программа на Rust, которая при запуске применяет свои миграции к такому файлу и отвечает 401.
 """
+import json
 import os
 import re
 import shutil
@@ -75,11 +76,14 @@ elif a[0] == 'exec':
         else: f.write_text(sys.stdin.read())
 '''
 CARGO = '#!/bin/sh\n[ -e "$CRM_FAKE_DIR/fail-build" ] && { echo "error: does not compile" >&2; exit 101; }\nmkdir -p target/debug\nexec rustc -C debuginfo=0 -C strip=symbols --remap-path-prefix "$PWD"=/s src/main.rs -o target/debug/mycrm-server\n'
+# Сборка без --outDir — соседнего пакета: его dist делается из src. Страница несёт в себе то, что нашлось в node_modules.
 NPM = '''#!/bin/sh
+[ "$1 $2 $4" != 'run build ' ] || { [ ! -e "$CRM_FAKE_DIR/fail-package" ] || { echo 'the package does not build' >&2; exit 2; }; mkdir dist && cp src dist/index.js; exit; }
 case "$1 $2" in
-  'run build') [ -e "$CRM_FAKE_DIR/fail-client" ] && { echo 'TS2322: a type error' >&2; exit 2; }; echo "$PWD $*" >> "$CRM_FAKE_DIR/npm-build"; [ -e "$CRM_FAKE_DIR/no-page" ] || cat package.json page > "$5/index.html" 2> /dev/null || true
+  'run build') [ -e "$CRM_FAKE_DIR/fail-client" ] && { echo 'TS2322: a type error' >&2; exit 2; }; echo "$PWD $*" >> "$CRM_FAKE_DIR/npm-build"; [ -e "$CRM_FAKE_DIR/no-page" ] || cat package.json page node_modules/@x/*/dist/index.js node_modules/react/index.js > "$5/index.html" 2> /dev/null || true
   [ ! -e "$CRM_FAKE_DIR/stale-gz" ] || echo old | gzip > "$5/index.html.gz";;
-  'ci --dry-run') [ ! -e "$CRM_FAKE_DIR/fail-lock" ] || { echo 'lock file is not in sync' >&2; exit 1; };;
+  'ci --no-audit') ;;
+  'ci --dry-run') cat ../../*/package.json > "$CRM_FAKE_DIR/npm-linked" 2> /dev/null; [ ! -e "$CRM_FAKE_DIR/fail-lock" ] || { echo 'lock file is not in sync' >&2; exit 1; };;
   'install --no-save') touch "$CRM_FAKE_DIR/npm";;
   *) exit 9;;
 esac
@@ -210,6 +214,9 @@ class ReleaseTest(unittest.TestCase):
         self.fail('не дождались')
 
     def command(self, *args):
+        # Имя копии — с точностью до секунды, и вторая выкатка в ту же секунду отказалась бы.
+        while any(time.strftime('%Y-%m-%d-%H%M%S') in p.name for p in self.backups()):
+            time.sleep(0.05)
         return [sys.executable, HERE / 'release.py', '--repo', self.repo, '--container', 'db', '--port', str(self.port), '--settings', self.dir / 'server.env',
                 '--state', self.dir / 'state', '--backups', self.dir / 'home', '--daily', self.dir / 'daily', '--wait', '5', *args]
 
@@ -345,10 +352,93 @@ class ReleaseTest(unittest.TestCase):
         (self.tree / 'web/node_modules').mkdir()
         self.untouched(head)
         self.assertIn('Клиент собран', self.release('check', 'mc-1', code=0))
-        # Собрано из ветки и не в её папку.
+        # Собрано из ветки, но не в её папке.
         built = (self.fake / 'npm-build').read_text()
-        self.assertRegex(built, rf'^{self.tree}/web run build -- --outDir {self.dir}/state/release-web-\S+ --emptyOutDir\n$')
-        self.assertEqual(list((self.dir / 'state').glob('release-web-*')), [])
+        self.assertRegex(built, rf'^({self.dir}/state/release-web-[^/]+)/\S+/web run build -- --outDir \1/out --emptyOutDir\n$')
+        self.assertEqual((self.dir / 'state/web' / self.pages()[0] / 'index.html').read_text(), '{}x')
+        self.assertEqual(self.git(self.tree, 'status', '--porcelain', '--ignored', 'web'), '')
+        self.assertEqual(list((self.dir / 'state').glob('release-*-*')), [])
+
+    # --- Закреплённые пакеты -----------------------------------------------------
+
+    def grid(self, text):
+        """Коммит соседнего пакета `grid`; его SHA."""
+        folder = self.dir / 'grid'
+        if not folder.exists():
+            folder.mkdir()
+            self.git(folder, 'init', '-qb', 'main')
+            (folder / '.gitignore').write_text('dist\n')
+        (folder / 'package.json').write_text(f'{{"package":"{text}"}}')
+        (folder / 'src').write_text(f'<{text}>')
+        self.git(folder, 'add', '-A')
+        self.git(folder, 'commit', '-qm', text)
+        return self.git(folder, 'rev-parse', 'HEAD')
+
+    def pin(self, sha):
+        """Страница ветки пользуется пакетом; в node_modules — ссылка на рабочую папку соседа, как после npm ci."""
+        (self.tree / 'web/package.json').write_text('{"dependencies":{"@x/grid":"file:../../grid","react":"1"}}')
+        (self.tree / 'web/pinned-packages.json').write_text(json.dumps(sha if isinstance(sha, dict) else {'@x/grid': sha}))
+        for modules in (self.tree / 'web/node_modules', self.repo / 'web/node_modules'):
+            (modules / '@x').mkdir(exist_ok=True)
+            (modules / 'react').mkdir(exist_ok=True)
+            (modules / 'react/index.js').write_text('<react>')
+            if not (modules / '@x/grid').is_symlink():
+                (modules / '@x/grid').symlink_to(self.dir / 'grid')
+        self.commit(self.tree, OLD)
+
+    def kept(self):
+        return {p.name for p in (self.dir / 'state/packages').iterdir()}
+
+    def test_the_page_takes_the_pinned_packages(self):
+        first, second = self.grid('one'), self.grid('two')
+        self.pin(first)
+        folder = self.dir / 'grid'
+        (folder / 'dist').mkdir()
+        (folder / 'dist/index.js').write_text('<working>')
+        (folder / 'src').write_text('<unsaved>')
+        state = lambda: sorted((str(p), p.stat().st_mtime_ns) for p in folder.rglob('*'))
+        before = state()
+        self.assertIn(f'Сборка grid {first[:7]}', self.release('check', 'mc-1', code=0))
+        out = self.release('deploy', 'mc-1', code=0)
+        # Сосед ушёл вперёд: страница прежняя, а как взять новую — сказано.
+        self.assertRegex(self.page(), '<one><react>$')
+        self.assertIn(f'(новых коммитов: 1), а страница собирается с закреплённым {first[:7]}', out)
+        self.assertIn(f'вписать в web/pinned-packages.json и закоммитить {second}', out)
+        self.assertEqual((self.fake / 'npm-linked').read_text(), '{"package":"one"}')  # и сверка package-lock.json — с ним же
+        self.assertNotIn('Сборка grid', out)  # готовое взято с пробы
+        self.pin(second)
+        out = self.release('deploy', 'mc-1', code=0)
+        self.assertRegex(self.page(), '<two><react>$')
+        self.assertIn(f'Сборка grid {second[:7]}', out)
+        self.assertNotIn('Внимание: grid', out)
+        self.assertEqual(state(), before)  # у соседа ничего не собрано и не переключено
+        self.assertEqual(self.kept(), {f'grid-{first}', f'grid-{second}'})
+
+    def test_a_package_that_cannot_be_pinned_is_a_refusal(self):
+        sha, head = self.grid('one'), self.head()
+        for pins, text in (({}, 'web/pinned-packages.json: нужен полный SHA'), ({'@x/grid': sha[:7]}, 'нужен полный SHA'), ({'@x/grid': 'main'}, 'нужен полный SHA'),
+                           ({'@x/grid': sha, '@x/more': sha}, '@x/more'), ({'@x/grid': 'a' * 40}, f'нет закреплённого коммита {"a" * 40}')):
+            self.pin(pins)
+            self.assertIn(text, self.release('deploy', 'mc-1', code=1))
+        self.pin(sha)
+        (self.fake / 'fail-package').touch()
+        self.assertIn('the package does not build', self.release('deploy', 'mc-1', code=1))
+        (self.fake / 'fail-package').unlink()
+        self.assertEqual(self.kept() if (self.dir / 'state/packages').exists() else set(), set())
+        self.untouched(head)
+        (self.dir / 'grid').rename(self.dir / 'moved')
+        self.assertIn('нет закреплённого коммита', self.release('deploy', 'mc-1', code=1))
+
+    def test_old_packages_do_not_pile_up(self):
+        made = [self.grid(str(n)) for n in range(4)]
+        killed = self.dir / 'state/release-package-killed'
+        killed.mkdir()
+        # Последней нужна была первая: убирается та, что не нужна дольше всех, а не самая старая.
+        for sha in (*made[:3], made[0], made[3]):
+            self.pin(sha)
+            self.release('check', 'mc-1', code=0)
+        self.assertEqual(self.kept(), {f'grid-{made[n]}' for n in (0, 2, 3)})
+        self.assertFalse(killed.exists())
 
     def settings(self, text):
         (self.dir / 'server.env').write_text(f'CRM_FAKE_DIR={self.fake}\n{text}')

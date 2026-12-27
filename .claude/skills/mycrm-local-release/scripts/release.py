@@ -48,6 +48,8 @@ PATIENCE = 10
 DAILY = 'mycrm-daily'
 FAILED = 'mycrm-daily.failed'  # отметка о неудачной копии: её видит и сервер (server/src/backups.rs)
 LATE = 2 * 86400  # с какого возраста последней ежедневной копии о ней пора говорить, с
+PINNED = 'pinned-packages.json'  # в web/: коммиты соседних пакетов, из которых собирается страница (docs/ci.md)
+PACKAGES_KEPT = 3  # сколько собранных версий каждого пакета хранить: ветка и main могут закреплять разные
 
 
 class Refused(Exception):
@@ -77,6 +79,15 @@ def run(*args, cwd=None, stdin=None, stdout=subprocess.PIPE, env=None, what=None
 
 def git(tree, *args):
     return run('git', '-C', tree, *args)
+
+
+def unpack(repo, sha, folder):
+    """Исходники коммита в стороне: незакоммиченного в них нет, а в самом репозитории ничего не меняется."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile() as tar:
+        run('git', '-C', repo, 'archive', '--format=tar', sha, stdout=tar, what=f'git archive {repo} {sha[:7]}')
+        tar.seek(0)
+        run('tar', '-x', '-C', folder, stdin=tar, what=f'исходники {repo} {sha[:7]}')
 
 
 def main_worktree():
@@ -311,29 +322,79 @@ class Release:
 
     # --- Сборка и проба --------------------------------------------------------
 
-    def build_client(self, tree):
+    def packages(self, web):
+        """Соседние пакеты страницы, собранные из закреплённых коммитов: имя → папка. Рабочие папки соседей в сборку не входят."""
+        linked = {n: v[5:] for n, v in json.loads((web / 'package.json').read_text()).get('dependencies', {}).items() if v.startswith('file:')}
+        pinned = json.loads((web / PINNED).read_text()) if (web / PINNED).exists() else {}
+        if wrong := sorted({*linked} ^ {*pinned}) or [n for n, sha in pinned.items() if not re.fullmatch('[0-9a-f]{40}', str(sha))]:
+            raise Refused(f'web/{PINNED}: нужен полный SHA для каждой file:-зависимости web/package.json и ни для чего больше: {", ".join(wrong)}')
+        return {name: self.package(Path(os.path.normpath(self.repo / 'web' / path)), pinned[name]) for name, path in linked.items()}
+
+    def package(self, sibling, sha):
+        """Готовый пакет — package.json и dist; собирается один раз на коммит."""
+        if subprocess.run(['git', '-C', sibling, 'cat-file', '-e', f'{sha}^{{commit}}'], capture_output=True).returncode:
+            raise Refused(f'в {sibling} нет закреплённого коммита {sha} (web/{PINNED}); забрать его: git -C {sibling} fetch')
+        if (head := git(sibling, 'rev-parse', 'HEAD')) != sha:
+            ahead = git(sibling, 'rev-list', '--count', f'{sha}..{head}')
+            say(f'Внимание: {sibling.name} в соседней папке на {head[:7]} (новых коммитов: {ahead}), а страница собирается с закреплённым {sha[:7]}. '
+                f'Чтобы взять новый, вписать в web/{PINNED} и закоммитить {head}')
+        kept = self.state.resolve() / 'packages'
+        ready = kept / f'{sibling.name}-{sha}'
+        if not ready.is_dir():
+            say(f'Сборка {sibling.name} {sha[:7]}')
+            with tempfile.TemporaryDirectory(dir=self.state, prefix='release-package-') as out:
+                unpack(sibling, sha, Path(out))
+                run('npm', 'ci', '--no-audit', '--no-fund', cwd=out, what=f'зависимости {sibling.name}')
+                run('nice', '-n', '10', 'npm', 'run', 'build', cwd=out, what=f'сборка {sibling.name}')
+                if not (Path(out) / 'dist').is_dir():
+                    raise Refused(f'сборка {sibling.name} не дала dist')
+                partial = kept / f'{ready.name}.partial'
+                shutil.rmtree(partial, ignore_errors=True)
+                shutil.copytree(Path(out) / 'dist', partial / 'dist')
+                shutil.copy(Path(out) / 'package.json', partial)
+                partial.rename(ready)
+        os.utime(ready)  # хранятся те, что нужны были последними
+        versions = [p for p in kept.iterdir() if re.fullmatch(re.escape(sibling.name) + '-[0-9a-f]{40}', p.name)]
+        for old in sorted(versions, key=lambda p: p.stat().st_mtime_ns)[:-PACKAGES_KEPT]:
+            shutil.rmtree(old)
+        return ready
+
+    @staticmethod
+    def link_modules(installed, modules, packages):
+        """Установленное — ссылками, закреплённые пакеты — папками, как из реестра: React им достаётся тот же, что у страницы."""
+        for source in [*installed.glob('[!.@]*'), *installed.glob('@*/*'), installed / '.bin']:
+            name = source.relative_to(installed)
+            if str(name) not in packages and source.exists():
+                (modules / name).parent.mkdir(parents=True, exist_ok=True)
+                (modules / name).symlink_to(source.resolve())
+        for name, ready in packages.items():
+            shutil.copytree(ready, modules / name)
+
+    def build_client(self, tree, sha):
         """Страница новой сборки: папка в `self.pages`, названная по содержимому. Собирается всегда: CRM могла остаться на прежней."""
-        web = tree / 'web'
-        if not (web / 'node_modules').is_dir():
-            raise Refused(f'{web}: зависимости клиента не установлены (npm ci)')
-        with tempfile.TemporaryDirectory(dir=self.state, prefix='release-web-') as out:
-            # Сверка package.json с package-lock.json — в стороне: даже пробная установка переписывает node_modules дерева.
-            aside = Path(out) / '1/2/3/web'
-            aside.mkdir(parents=True)
-            for name in ('package.json', 'package-lock.json'):
-                if (web / name).exists():
-                    shutil.copy(web / name, aside)
-            for path in json.loads((web / 'package.json').read_text()).get('dependencies', {}).values():
-                if path.startswith('file:'):
-                    link = Path(os.path.normpath(aside / path[5:]))
+        installed = tree / 'web/node_modules'
+        if not installed.is_dir():
+            raise Refused(f'{tree}/web: зависимости клиента не установлены (npm ci)')
+        for left in [*self.state.glob('release-web-*'), *self.state.glob('release-package-*')]:
+            shutil.rmtree(left)  # от убитого запуска; блокировка у нас, чужого здесь нет
+        with tempfile.TemporaryDirectory(dir=self.state, prefix='release-web-') as work:
+            # Сборка — в стороне: в дереве ветки пакеты ведут в рабочие папки соседей.
+            web, out = Path(work) / '1/2/3/web', Path(work) / 'out'
+            unpack(tree, sha, web.parent)
+            packages = self.packages(web)
+            for name, path in json.loads((web / 'package.json').read_text()).get('dependencies', {}).items():
+                if name in packages:
+                    link = Path(os.path.normpath(web / path[5:]))
                     link.parent.mkdir(parents=True, exist_ok=True)
-                    link.symlink_to((web / path[5:]).resolve())
-            run('npm', 'ci', '--dry-run', '--no-audit', '--no-fund', cwd=aside, what='package-lock.json клиента')
-        with tempfile.TemporaryDirectory(dir=self.state, prefix='release-web-') as out:
+                    link.symlink_to(packages[name])
+            # Сверка package.json с package-lock.json — до node_modules: даже пробная установка их переписывает.
+            run('npm', 'ci', '--dry-run', '--no-audit', '--no-fund', cwd=web, what='package-lock.json клиента')
+            self.link_modules(installed, web / 'node_modules', packages)
+            out.mkdir()
             run('nice', '-n', '10', 'npm', 'run', 'build', '--', '--outDir', out, '--emptyOutDir', cwd=web, what='сборка клиента')
-            if not (Path(out) / 'index.html').is_file():
+            if not (out / 'index.html').is_file():
                 raise Refused('сборка клиента не дала index.html')
-            files = sorted(p for p in Path(out).rglob('*') if p.is_file())
+            files = sorted(p for p in out.rglob('*') if p.is_file())
             # Браузеру уходят сжатые: разошлись с обычными — страница сломана, а по обычным этого не увидеть.
             if stale := [p.name for p in files if p.suffix == '.gz' and gzip.decompress(p.read_bytes()) != p.with_suffix('').read_bytes()]:
                 raise Refused(f'сжатые файлы клиента не совпадают с обычными: {", ".join(stale)}')
@@ -345,7 +406,7 @@ class Release:
                 shutil.rmtree(partial, ignore_errors=True)
                 shutil.copytree(out, partial)
                 partial.rename(page)
-        say(f'Клиент собран: {page.name}')
+        say(f'Клиент собран: {page.name}' + ''.join(f', {ready.name[:-33]}' for ready in packages.values()))
         return str(page)
 
     def keep_page(self):
@@ -758,7 +819,7 @@ class Release:
         if self.args.command == 'deploy' and sha == self.main and self.npm_due.exists():
             self.started = True
             self.client()
-        self.next['CRM_WEB'] = self.build_client(tree)
+        self.next['CRM_WEB'] = self.build_client(tree, sha)
         same = self.next == self.env and not (self.pid and self.certificate_changed())
         if same and sha == self.main and self.pid and digest(built) == digest(f'/proc/{self.pid}/exe'):
             if self.args.command == 'deploy':
