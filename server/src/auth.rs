@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use tokio::sync::Semaphore;
 
 use crate::AppState;
@@ -301,7 +301,7 @@ fn too_many_attempts() -> ApiError {
     )
 }
 
-pub(crate) async fn user_json(db: &PgPool, user_id: &str) -> Result<Value, ApiError> {
+pub(crate) async fn user_json(db: impl PgExecutor<'_>, user_id: &str) -> Result<Value, ApiError> {
     let user: Option<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id', id, 'name', name, 'username', username, 'is_admin', is_admin,
                                   'system_user_id', crm.system_user_id(), 'currency', currency,
@@ -344,8 +344,8 @@ pub async fn login(
     .execute(&state.db)
     .await?;
 
-    let token = create_session(&state.db, &user_id).await?;
     let user = user_json(&state.db, &user_id).await?;
+    let token = create_session(&state.db, &user_id).await?;
     let cookie = session_cookie(&token, SESSION_MAX_AGE_SECS, state.secure_cookies || encrypted.is_some());
     Ok(([(SET_COOKIE, cookie)], Json(user)).into_response())
 }
@@ -414,12 +414,13 @@ pub async fn set_user_password(
     let Some(username) = username else {
         return Err(ApiError::not_found(format!("user \"{id}\" not found")));
     };
-    // Сессия администратора остаётся, даже если пароль он задаёт самому себе.
-    set_password(&state.db, &id, &body.password, session_token(&headers)).await?;
+    // До смены: не ответит база здесь — ничего не изменилось.
     let name = match username {
         Some(username) => Some(name_key(&state.db, &username).await?),
         None => None,
     };
+    // Сессия администратора остаётся, даже если пароль он задаёт самому себе.
+    set_password(&state.db, &id, &body.password, session_token(&headers)).await?;
     attempts.forget(&id, name);
     Ok(StatusCode::NO_CONTENT)
 }

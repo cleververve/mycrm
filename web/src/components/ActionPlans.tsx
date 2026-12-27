@@ -6,7 +6,7 @@ import { useAsync } from '../hooks';
 import { PLAN_STATUS, describeRepeat, planDay, planProgress, previewDates, stepState } from '../lib/actionPlans';
 import { t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
-import { isUncertain, uncertainError } from '../lib/uncertain';
+import { staysUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
 import { LoadError } from './LoadError';
 
@@ -127,8 +127,8 @@ function StartForm({ object, record, templates, onStarted, onUncertain, onCancel
           onStarted(await api.startPlan(object, record.id, { template_id: chosen, start_date: start }));
         } catch (failed) {
           const reason = failed instanceof Error ? failed : new Error(String(failed));
-          const lost = isUncertain(reason);
-          setUncertain(lost);
+          const lost = staysUncertain(uncertain, reason);
+          if (lost) setUncertain(true);
           setError(lost ? uncertainError(t('the plan'), t('Look for it in the list of plans before you try again.')) : reason);
           setBusy(false);
           if (lost) onUncertain();

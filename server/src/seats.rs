@@ -18,7 +18,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, Work, working};
 use crate::tokens::Program;
 
 /// Соединений с базой у сервера.
@@ -43,6 +43,10 @@ const READERS: [&str; 5] = [
     "/api/quote-templates/preview",
 ];
 
+/// Записывают и откатывают, проверяют почту или вход: сохранённого после них искать нечего. Места им нужны, как всем.
+const REHEARSALS: [&str; 5] =
+    ["/api/objects/{object}/triggers/test", "/api/price-rules/try", "/api/price-procedures/try", "/api/mail/check", "/api/auth/login"];
+
 /// Пишут, но записей не запирают: очередь не для них.
 const UNQUEUED: [&str; 4] = ["/api/flow-runs/{call}", "/api/auth/login", "/api/auth/logout", "/api/auth/password"];
 
@@ -53,6 +57,15 @@ fn path(request: &Request) -> &str {
 /// Запрос только читает.
 pub(crate) fn is_reader(request: &Request) -> bool {
     [Method::GET, Method::HEAD].contains(request.method()) || READERS.contains(&path(request))
+}
+
+/// Что делает запрос. Пробный прогон, который просят в самом запросе (`preview`), называет себя сам.
+pub(crate) fn work_of(request: &Request) -> Work {
+    match () {
+        () if is_reader(request) => Work::Reads,
+        () if REHEARSALS.contains(&path(request)) => Work::Rehearses,
+        () => Work::Writes,
+    }
 }
 
 /// Места людей и программ.
@@ -143,7 +156,9 @@ pub(crate) async fn begin(db: &PgPool) -> Result<Tx, ApiError> {
         Ok(saving) => Some(saving.seats.take(saving.token.as_deref()).await?),
         Err(_) => None,
     };
-    Ok(Tx { tx: Some(db.begin().await?), seat })
+    // Связь оборвалась раньше первой записи: проверять, сохранилось ли, нечего.
+    let tx = working(Work::Rehearses, async { Ok::<_, ApiError>(db.begin().await?) }).await?;
+    Ok(Tx { tx: Some(tx), seat })
 }
 
 impl Tx {

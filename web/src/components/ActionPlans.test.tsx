@@ -78,6 +78,10 @@ describe('action plans of a record', () => {
     fireEvent.click(form.getByRole('button', { name: 'Start' }));
     await form.findByText(/may be recorded already: the plan/);
     expect(changed).toHaveBeenCalledTimes(1);
+    mocks.startPlan.mockRejectedValueOnce(new ApiError(503, 'unavailable', 'try again in a minute', null));
+    fireEvent.click(form.getByRole('button', { name: 'Start again' }));
+    await waitFor(() => expect(changed).toHaveBeenCalledTimes(2));
+    await form.findByText(/may be recorded already: the plan/);
     changed.mockClear();
     mocks.startPlan.mockResolvedValueOnce(plan());
     fireEvent.click(form.getByRole('button', { name: 'Start again' }));

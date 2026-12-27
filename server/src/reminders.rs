@@ -344,6 +344,9 @@ async fn deliver(state: AppState, user: String, reminder: i64, invoices: Vec<Str
     let sent = state.mail.send(letter).await;
     let (status, error) = outcome(&sent);
     let noted = sqlx::query("UPDATE crm.payment_reminder SET status = $2, error = $3 WHERE id = $1").bind(reminder).bind(status).bind(error).execute(&state.db).await;
+    if let Err(error) = &noted {
+        tracing::error!("how the reminder {reminder} ended is not recorded ({status}): {error}");
+    }
     sent.map_err(|failure| failed(failure, |problem| format!("the reminder was not sent: {problem}")))?;
     noted.map_err(|error| unrecorded(error.into()))?;
     // Письмо ушло: не записалась отметка на счетах — отправителю это не отказ, журнал писем верен и без неё.

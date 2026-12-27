@@ -295,7 +295,7 @@ fn broken_off(err: &sqlx::Error) -> ApiError {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Work {
     Reads,
-    /// Сохраняет, но откатит: пробный прогон импорта.
+    /// Сохраняет, но откатит: пробный прогон.
     Rehearses,
     Writes,
 }
@@ -310,8 +310,7 @@ fn work() -> Work {
 
 /// Помнит до конца запроса, читает он или пишет.
 pub(crate) async fn with_work(request: Request, next: Next) -> Response {
-    let work = if crate::seats::is_reader(&request) { Work::Reads } else { Work::Writes };
-    working(work, next.run(request)).await
+    working(crate::seats::work_of(&request), next.run(request)).await
 }
 
 /// То же для части запроса — или для его отдельной задачи: внутрь `tokio::spawn` это само не переходит.

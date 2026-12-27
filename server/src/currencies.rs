@@ -247,8 +247,9 @@ pub async fn set_own(State(state): State<AppState>, user: CurrentUser, ApiJson(b
         .bind(&body.currency)
         .execute(&mut *tx)
         .await?;
+    let answer = crate::auth::user_json(&mut *tx, &user.id).await?;
     tx.commit().await?;
-    crate::auth::user_json(&state.db, &user.id).await.map(Json)
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]

@@ -22,7 +22,7 @@ use crate::approvals::{self, Place};
 use crate::auth::CurrentUser;
 use crate::batch::{self, Entry, Options};
 use crate::bundles::{self, Expand, Node};
-use crate::error::{ApiError, ApiJson};
+use crate::error::{ApiError, ApiJson, Work, working};
 use crate::language;
 use crate::filter::{Filter, Moment};
 use crate::meta::{ObjectMeta, load_object, quote_ident};
@@ -1692,11 +1692,12 @@ pub async fn calculate(
         preview: body.preview,
         seen: body.seen,
     };
-    let mut result = run_changes(&state, &user, &zone, &id, &changes).await;
+    let work = if changes.preview { Work::Rehearses } else { Work::Writes };
+    let mut result = working(work, run_changes(&state, &user, &zone, &id, &changes)).await;
     // Столкновение с другим запросом откатило всё: второй раз соперник обычно уже закончил.
     if matches!(&result, Err(refusal) if refusal.error.code == "conflict") {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        result = run_changes(&state, &user, &zone, &id, &changes).await;
+        result = working(work, run_changes(&state, &user, &zone, &id, &changes)).await;
     }
     match result {
         Ok(answer) => Ok(Json(answer).into_response()),

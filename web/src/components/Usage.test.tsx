@@ -112,12 +112,16 @@ it('sums up the account and is silent without rights', async () => {
 
 it('asks to look before the usage is recorded again when the answer is lost', async () => {
   mocks.subscriptionUsage.mockResolvedValue({ name: 'API calls', unit: 'calls', measure: 'Sum', periods: [period({ is_closed: false })] });
-  mocks.createRecord.mockRejectedValueOnce(new ApiError(502, 'http_error', 'bad gateway', null)).mockResolvedValue({ id: 'U1' });
+  mocks.createRecord.mockRejectedValueOnce(new ApiError(502, 'http_error', 'bad gateway', null)).mockRejectedValueOnce(new ApiError(503, 'unavailable', 'try again in a minute', null)).mockResolvedValue({ id: 'U1' });
   render(<SubscriptionUsage id="S1" account="A1" currency="EUR" version="1" />);
   fireEvent.change(await screen.findByLabelText('Quantity, calls'), { target: { value: '40' } });
   fireEvent.click(screen.getByRole('button', { name: 'Record usage' }));
   expect(await screen.findByText(/may be recorded already: the usage. Check the table/)).toBeTruthy();
   await waitFor(() => expect(mocks.subscriptionUsage).toHaveBeenCalledTimes(2));
+  // Сервер ещё занят: о первой записи это ничего не говорит.
+  fireEvent.click(await screen.findByRole('button', { name: 'Record usage again' }));
+  await waitFor(() => expect(mocks.subscriptionUsage).toHaveBeenCalledTimes(3));
+  expect(screen.getByRole('alert').textContent).toMatch(/may be recorded already: the usage/);
   fireEvent.click(await screen.findByRole('button', { name: 'Record usage again' }));
   expect(await screen.findByText('The usage is recorded.')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Record usage' })).toBeTruthy();

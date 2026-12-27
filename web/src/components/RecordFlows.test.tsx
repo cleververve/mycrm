@@ -276,6 +276,10 @@ describe('flows of a record', () => {
     await pass();
     expect(screen.getByRole('alert').textContent).toMatch(/may be recorded already: Send to billing\. Check the runs below/);
     expect(isBusy()).toBe(false);
+    answer = () => json(503, { error: { code: 'unavailable', message: 'try again in a minute', field: null } });
+    fireEvent.click(theButton());
+    await pass();
+    expect(screen.getByRole('alert').textContent).toMatch(/may be recorded already/);
   });
 
   it('say what became of each run, and to an administrator — why', async () => {

@@ -7,7 +7,7 @@ import { ignoreKeyRepeat } from '../lib/assignments';
 import { formatDateTime } from '../lib/fields';
 import { eventLabel, isAwaited, isStuck, nextLook, runLabel } from '../lib/flows';
 import { t } from '../lib/i18n';
-import { isUncertain, uncertainError } from '../lib/uncertain';
+import { staysUncertain, uncertainError } from '../lib/uncertain';
 import { ErrorBanner } from './ErrorBanner';
 import { LoadError } from './LoadError';
 
@@ -27,6 +27,8 @@ export function RecordFlows({ object, id, isAdmin }: Props) {
   /** О ней говорят скринридеру. */
   const [last, setLast] = useState<FlowButton | null>(null);
   const [failed, setFailed] = useState<Error | null>(null);
+  /** Кнопки, о прошлом нажатии которых так и не узнали. */
+  const lost = useRef(new Set<string>());
   const heading = useRef<HTMLHeadingElement>(null);
   const { isTired, restart } = useLook(data?.runs.some(isAwaited) === true, loading, reload);
 
@@ -52,10 +54,13 @@ export function RecordFlows({ object, id, isAdmin }: Props) {
     try {
       const run = (await api.pressFlow(object, id, button.id)).id;
       setPressed((all) => ({ ...all, [button.id]: run }));
+      lost.current.delete(button.id);
     } catch (e) {
       const why = e instanceof Error ? e : new Error(String(e));
       setPressed(({ [button.id]: _, ...others }) => others);
-      setFailed(isUncertain(why) ? uncertainError(button.label, t('Check the runs below before you press it again.')) : why);
+      const isLost = staysUncertain(lost.current.has(button.id), why);
+      if (isLost) lost.current.add(button.id);
+      setFailed(isLost ? uncertainError(button.label, t('Check the runs below before you press it again.')) : why);
       if (e instanceof ApiError && e.code === 'unauthorized') return;
     }
     restart();

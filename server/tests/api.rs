@@ -26798,6 +26798,21 @@ async fn a_save_whose_answer_is_lost_may_be_there(db: PgPool) {
     let trial = json!({ "mode": "insert", "preview": true, "rows": [{ "name": "E" }] });
     assert_eq!(refusal(&anonymous_app(&pool), "POST", "/api/records/account/import", Some(trial)).await.0, "unavailable");
     pool.close().await;
+    // Обрыв посреди транзакции: у пробного прогона проверять нечего. Не ответила она на само начало — ничего не записано и сохранением.
+    let pool = weak_link(&db, "crm.entry_words").await;
+    let app = anonymous_app(&pool);
+    for (path, body, code) in [
+        ("/api/records/account", json!({ "name": "F" }), "connection_lost"),
+        ("/api/quotes/1/calculate", json!({}), "connection_lost"),
+        ("/api/quotes/1/calculate", json!({ "preview": true }), "unavailable"),
+        ("/api/price-procedures/try", json!({ "quotes": ["1"], "procedure": { "label": "P", "steps": [] } }), "unavailable"),
+    ] {
+        assert_eq!(refusal(&app, "POST", path, Some(body)).await.0, code, "{path}");
+    }
+    pool.close().await;
+    let pool = weak_link(&db, "BEGIN").await;
+    assert_eq!(refusal(&anonymous_app(&pool), "POST", "/api/records/account", Some(json!({ "name": "G" }))).await.0, "unavailable");
+    pool.close().await;
 
     // Базу останавливают (57P01), пока сохранение ждёт.
     let id: String = sqlx::query_scalar("SELECT id::text FROM crm.account WHERE name = 'A'").fetch_one(&db).await.unwrap();
@@ -26831,20 +26846,23 @@ async fn a_letter_that_is_not_recorded_is_not_sent_again(db: PgPool) {
     let mut nobody = letter.clone();
     nobody["to"] = json!("nobody@acme.test");
     for (lost, path, body, sent) in [
-        ("UPDATE crm.invoice_email", &invoice, &nobody, false),
-        ("UPDATE crm.invoice_email", &invoice, &letter, true),
-        ("UPDATE crm.invoice SET emailed_date", &invoice, &letter, true),
-        ("UPDATE crm.payment_reminder", &reminder, &again, true),
+        ("UPDATE crm.invoice_email", &invoice, &nobody, None),
+        ("UPDATE crm.invoice_email", &invoice, &letter, Some(StatusCode::GATEWAY_TIMEOUT)),
+        // Письмо записано, не вышла только отметка на счёте.
+        ("UPDATE crm.invoice SET emailed_date", &invoice, &letter, Some(StatusCode::CREATED)),
+        ("UPDATE crm.payment_reminder", &reminder, &again, Some(StatusCode::GATEWAY_TIMEOUT)),
     ] {
         sqlx::query("DELETE FROM crm.invoice_email").execute(&db).await.unwrap();
         let before = taken.lock().unwrap().len();
         let pool = weak_link(&db, lost).await;
         u.app = with_mail(&pool, port, "pass");
         let (status, answer) = u.call("root", "POST", path, Some(body.clone())).await;
-        let message = answer["error"]["message"].as_str().unwrap();
-        assert_eq!(taken.lock().unwrap().len() - before, usize::from(sent), "{lost}");
-        if sent {
-            assert_eq!((status, error_code(&answer)), (StatusCode::GATEWAY_TIMEOUT, "mail_uncertain"), "{lost}: {answer}");
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        assert_eq!(taken.lock().unwrap().len() - before, usize::from(sent.is_some()), "{lost}");
+        if sent == Some(StatusCode::CREATED) {
+            assert_eq!((status, &answer["status"]), (StatusCode::CREATED, &json!("sent")), "{lost}: {answer}");
+        } else if let Some(expected) = sent {
+            assert_eq!((status, error_code(&answer)), (expected, "mail_uncertain"), "{lost}: {answer}");
             assert!(message.contains("was sent") && message.contains("before you send it again"), "{lost}: {message}");
         } else {
             assert_eq!(error_code(&answer), "mail_failed", "{answer}");

@@ -199,19 +199,28 @@ async fn deliver(state: AppState, user: String, id: String, email: i64, letter: 
     let sent = state.mail.send(letter).await;
     let (status, error) = outcome(&sent);
     let noted = sqlx::query("UPDATE crm.invoice_email SET status = $2, error = $3 WHERE id = $1").bind(email).bind(status).bind(error).execute(&state.db).await;
+    if let Err(error) = &noted {
+        tracing::error!("how the letter {email} of an invoice ended is not recorded ({status}): {error}");
+    }
     sent.map_err(|failure| failed(failure, |problem| format!("the invoice was not sent: {problem}")))?;
+    noted.map_err(|error| unrecorded(error.into()))?;
     let marked = async {
-        noted?;
         let mut tx = begin_as(&state.db, &user).await?;
         system_update(&mut tx).await?;
         sqlx::query("UPDATE crm.invoice SET emailed_date = now() WHERE id = $1").bind(&id).execute(&mut *tx).await?;
         let emails: Value = sqlx::query_scalar(EMAILS).bind(&id).fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        Ok(emails)
+        Ok::<_, ApiError>(emails)
     };
-    let emails = marked.await.map_err(unrecorded)?;
-    let made = emails.as_array().into_iter().flatten().find(|one| one["id"] == email).cloned().unwrap_or_default();
-    Ok((StatusCode::CREATED, Json(made)))
+    // Письмо ушло и записано: не вышла отметка на счёте — отправителю это не отказ.
+    let made = match marked.await {
+        Ok(emails) => emails.as_array().into_iter().flatten().find(|one| one["id"] == email).cloned(),
+        Err(error) => {
+            tracing::error!("the invoice {id} is sent, but not marked: {error:?}");
+            None
+        }
+    };
+    Ok((StatusCode::CREATED, Json(made.unwrap_or_else(|| json!({ "id": email, "status": "sent" })))))
 }
 
 /// Письмо ушло, а записать это не вышло. Ошибка базы посоветовала бы повторить, и клиент получил бы второе.

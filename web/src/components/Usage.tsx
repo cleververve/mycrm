@@ -7,7 +7,7 @@ import { rich, t } from '../lib/i18n';
 import { localDay } from '../lib/periods';
 import { equal, money, type UsageDraft, type UsageField } from '../lib/quoteLines';
 import { SUBSCRIPTION_OBJECT } from '../lib/subscriptions';
-import { isUncertain, uncertainError } from '../lib/uncertain';
+import { staysUncertain, uncertainError } from '../lib/uncertain';
 import { amountOf, termFields, USAGE_RECORD_OBJECT } from '../lib/usage';
 import { ErrorBanner } from './ErrorBanner';
 import { useUnsaved } from './LeaveGuard';
@@ -89,7 +89,7 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
   useUnsaved(t('the usage'), adding.quantity !== '');
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<Error | null>(null);
-  /** Ответа на прошлую запись не было: она могла и пройти. */
+  /** Ответа на прошлую запись не было: она могла и пройти — пока запись не удастся. */
   const [uncertain, setUncertain] = useState(false);
   const [said, setSaid] = useState('');
   const stale = <LoadError error={error} loading={loading} onRetry={reload} stale={data !== null} />;
@@ -111,8 +111,8 @@ export function SubscriptionUsage({ id, account, currency, version }: { id: stri
       reload();
     } catch (e) {
       const reason = e instanceof Error ? e : new Error(String(e));
-      const lost = isUncertain(reason);
-      setUncertain(lost);
+      const lost = staysUncertain(uncertain, reason);
+      if (lost) setUncertain(true);
       // Таблица сейчас перечитается: с чем сравнивать, должно остаться на экране.
       const day = adding.used_on || localDay(new Date());
       const before = periods.find((p) => p.period_start <= day && day <= p.period_end);
