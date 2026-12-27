@@ -756,7 +756,7 @@ impl<'a> Selection<'a> {
         let mut last = None;
         for record in records.iter_mut() {
             let key = record.as_object_mut()?.remove("_key")?.as_str().map(str::to_string);
-            last = Some(Place { id: record["id"].as_str()?.to_string(), key, sort: sort.to_string(), many: !self.sorted });
+            last = Some(Place { id: record["id"].as_str()?.to_string(), key, sort: Some(sort.to_string()), many: !self.sorted });
         }
         last.filter(|place| records.len() as i64 == limit && place.key.as_ref().is_none_or(|key| key.len() <= MAX_KEY))
             .map(|place| json!(place).to_string())
@@ -840,8 +840,9 @@ struct Place {
     id: String,
     /// Значение, по которому список упорядочен; `null` — пустое.
     key: Option<String>,
-    /// Порядок списка: в другом у этой записи другое место.
-    sort: String,
+    /// Порядок списка: в другом у этой записи другое место. Нет его только у места, выданного до MC-87.
+    #[serde(default)]
+    sort: Option<String>,
     /// Отобранного много, и порядок по названию читают с индекса ([`Selection::sorted`]).
     many: bool,
 }
@@ -936,8 +937,11 @@ pub async fn list(
         Some(place) => Some(serde_json::from_str(place).map_err(|e| ApiError::bad_request("invalid_parameter", format!("invalid after: {e}")))?),
         None => None,
     };
-    if let Some(Place { sort: was, .. }) = place.as_ref().filter(|place| place.sort != sort) {
-        let error = format!("after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after");
+    if let Some(Place { sort: was, .. }) = place.as_ref().filter(|place| place.sort.as_deref() != Some(sort)) {
+        let error = match was {
+            Some(was) => format!("after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after"),
+            None => "after was given by an earlier version of the CRM: start again with an empty after".to_string(),
+        };
         return Err(ApiError::bad_request("invalid_parameter", error).with_field("after"));
     }
 

@@ -422,7 +422,7 @@ BEGIN
     ASSERT v_usage - 'mentions' = '{"records": 2, "deleted_records": 1, "blockers":
                ["roll-up summary field \"Tasks\" of Initiative is calculated from its records"],
                "fields": 2, "views": 1, "triggers": 2, "flows": 0, "roles": 1, "layout": false,
-               "reports": 0, "validation_rules": 0, "approval_processes": 0, "action_plan_templates": 0, "action_plans": 0,
+               "reports": 0, "validation_rules": 0, "approval_processes": 0, "approval_requests": 0, "action_plan_templates": 0, "action_plans": 0,
                "activity_kinds": 0, "translations": 0, "apps": 0, "dashboards": 0, "home_pages": 0, "related_forms": 1}'::jsonb, v_usage::text;
     ASSERT v_usage -> 'mentions' = '[]', v_usage::text;
     v_usage := crm.object_usage('crm.t_proj');
@@ -476,7 +476,7 @@ DECLARE
     v_report    uuid;
     v_dashboard uuid;
     v_rule      uuid;
-    v_expected  jsonb := '{"fields": 3, "views": 1, "reports": 2, "validation_rules": 1, "approval_processes": 1, "action_plan_templates": 1,
+    v_expected  jsonb := '{"fields": 3, "views": 1, "reports": 2, "validation_rules": 1, "approval_processes": 1, "approval_requests": 1, "action_plan_templates": 1,
                            "action_plans": 1, "activity_kinds": 1, "translations": 6, "apps": 1, "dashboards": 1, "home_pages": 1,
                            "related_forms": 1}';
 BEGIN
@@ -506,6 +506,9 @@ BEGIN
     INSERT INTO crm.validation_rule (object_rel, label, condition, message)
     VALUES ('crm.t_case', 'T87', '{"conditions": [{"field": "due", "op": "empty"}]}', 'No date') RETURNING id INTO v_rule;
     INSERT INTO crm.approval_process (object_rel, label, position, levels) VALUES ('crm.t_case', 'T87', 1, '[{}]');
+    INSERT INTO crm.approval_request (object_rel, record_id, label, updates, status, watched, finished_date) VALUES
+        ('crm.t_case', crm.system_user_id(), 'Waiting', '{}', 'pending', '{}', NULL),
+        ('crm.t_case', crm.system_user_id(), 'Over', '{}', 'approved', '{}', now());
     INSERT INTO crm.action_plan_template (object_rel, label, tasks) VALUES ('crm.t_case', 'T87', '[{}]');
     INSERT INTO crm.action_plan (object_rel, record_id, label, skip_weekends, tasks, status, start_date, time_zone, finished_date) VALUES
         ('crm.t_case', crm.system_user_id(), 'Running', false, '[]', 'active', current_date, 'UTC', NULL),

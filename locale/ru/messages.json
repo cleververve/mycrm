@@ -1180,5 +1180,6 @@
  "enter three numbers of days from 1 to 365, each greater than the one before": "введите три числа дней от 1 до 365, каждое больше предыдущего",
  "another user has signed in since this page was opened, so nothing more is sent: reload the page": "с тех пор как открыта эта страница, вошёл другой пользователь, поэтому больше ничего не отправляется: обновите страницу",
  "this invoice is marked Do Not Email": "этот счёт отмечен «Не отправлять по почте»",
- "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "значение after дано для списка, упорядоченного по «{was}», а не по «{sort}»: начните заново с пустым after"
+ "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "значение after дано для списка, упорядоченного по «{was}», а не по «{sort}»: начните заново с пустым after",
+ "after was given by an earlier version of the CRM: start again with an empty after": "значение after выдано прежней версией CRM: начните заново с пустым after"
 }

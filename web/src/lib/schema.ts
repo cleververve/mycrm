@@ -276,6 +276,7 @@ const COUNTED = {
   report: (count: number) => t('{count, plural, one {# report} other {# reports}}', { count }),
   'validation rule': (count: number) => t('{count, plural, one {# validation rule} other {# validation rules}}', { count }),
   'approval process': (count: number) => t('{count, plural, one {# approval process} other {# approval processes}}', { count }),
+  'approval request': (count: number) => t('{count, plural, one {# pending approval} other {# pending approvals}}', { count }),
   'plan template': (count: number) => t('{count, plural, one {# action plan template} other {# action plan templates}}', { count }),
   'action plan': (count: number) => t('{count, plural, one {# running action plan} other {# running action plans}}', { count }),
   'activity type': (count: number) => t('{count, plural, one {# activity type} other {# activity types}}', { count }),
@@ -369,6 +370,7 @@ export function objectRemovalEffects(usage: ObjectUsage): string[] {
     ...some(usage.reports, 'report'),
     ...some(usage.validation_rules, 'validation rule'),
     ...some(usage.approval_processes, 'approval process'),
+    ...some(usage.approval_requests, 'approval request'),
     ...some(usage.action_plan_templates, 'plan template'),
     ...some(usage.action_plans, 'action plan'),
     ...some(usage.activity_kinds, 'activity type'),
@@ -384,6 +386,6 @@ export function objectRemovalEffects(usage: ObjectUsage): string[] {
     ...some(usage.home_pages, 'home page'),
     ...some(usage.related_forms, 'record form'),
   ];
-  if (losing.length > 0) effects.push(t('Its tab, reports or related list also disappear from other places: {parts}.', { parts: listed(losing) }));
+  if (losing.length > 0) effects.push(t('Its tab, reports, related list or activities also disappear from other places: {parts}.', { parts: listed(losing) }));
   return effects;
 }

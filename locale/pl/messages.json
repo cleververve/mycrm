@@ -1180,5 +1180,6 @@
  "enter three numbers of days from 1 to 365, each greater than the one before": "podaj trzy liczby dni od 1 do 365, każda większa od poprzedniej",
  "another user has signed in since this page was opened, so nothing more is sent: reload the page": "od otwarcia tej strony zalogował się inny użytkownik, więc nic więcej nie zostanie wysłane: odśwież stronę",
  "this invoice is marked Do Not Email": "ta faktura jest oznaczona „Nie wysyłaj e-mailem”",
- "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "wartość after pochodzi z listy posortowanej według „{was}”, a nie „{sort}”: zacznij od nowa z pustym after"
+ "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "wartość after pochodzi z listy posortowanej według „{was}”, a nie „{sort}”: zacznij od nowa z pustym after",
+ "after was given by an earlier version of the CRM: start again with an empty after": "wartość after pochodzi z wcześniejszej wersji CRM: zacznij od nowa z pustym after"
 }

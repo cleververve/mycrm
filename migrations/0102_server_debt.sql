@@ -27,6 +27,7 @@ BEGIN
         'reports', (SELECT count(*) FROM crm.report WHERE object_rel = p_object),
         'validation_rules', (SELECT count(*) FROM crm.validation_rule WHERE object_rel = p_object),
         'approval_processes', (SELECT count(*) FROM crm.approval_process WHERE object_rel = p_object),
+        'approval_requests', (SELECT count(*) FROM crm.approval_request WHERE object_rel = p_object AND status = 'pending'),
         'action_plan_templates', (SELECT count(*) FROM crm.action_plan_template WHERE object_rel = p_object),
         'action_plans', (SELECT count(*) FROM crm.action_plan WHERE object_rel = p_object AND status = 'active'),
         'activity_kinds', (SELECT count(*) FROM crm.activity_kind WHERE object_rel = p_object),

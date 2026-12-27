@@ -1180,5 +1180,6 @@
  "enter three numbers of days from 1 to 365, each greater than the one before": "angiv tre antal dage fra 1 til 365, hvert større end det forrige",
  "another user has signed in since this page was opened, so nothing more is sent: reload the page": "en anden bruger er logget ind, siden denne side blev åbnet, så der sendes ikke mere: genindlæs siden",
  "this invoice is marked Do Not Email": "denne faktura er markeret «Send ikke på e-mail»",
- "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "after hører til en liste sorteret efter \"{was}\", ikke efter \"{sort}\": begynd forfra med et tomt after"
+ "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "after hører til en liste sorteret efter \"{was}\", ikke efter \"{sort}\": begynd forfra med et tomt after",
+ "after was given by an earlier version of the CRM: start again with an empty after": "after er fra en tidligere version af CRM: begynd forfra med et tomt after"
 }

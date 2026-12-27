@@ -1180,5 +1180,6 @@
  "enter three numbers of days from 1 to 365, each greater than the one before": "1 ile 365 arasında üç gün sayısı girin, her biri öncekinden büyük olsun",
  "another user has signed in since this page was opened, so nothing more is sent: reload the page": "bu sayfa açıldığından beri başka bir kullanıcı oturum açtı, bu yüzden artık hiçbir şey gönderilmiyor: sayfayı yenileyin",
  "this invoice is marked Do Not Email": "bu fatura “E-postayla gönderme” olarak işaretli",
- "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "after değeri \"{sort}\" değil, \"{was}\" alanına göre sıralanmış bir listeye ait: boş after ile yeniden başlayın"
+ "after was given for a list sorted by \"{was}\", not by \"{sort}\": start again with an empty after": "after değeri \"{sort}\" değil, \"{was}\" alanına göre sıralanmış bir listeye ait: boş after ile yeniden başlayın",
+ "after was given by an earlier version of the CRM: start again with an empty after": "after değeri CRM'in önceki bir sürümünden: boş after ile yeniden başlayın"
 }

@@ -319,6 +319,7 @@ fn check_visibility(source: &Source, visibility: Option<&Value>) -> Result<Value
     }
     // Неизвестное поле или негодная операция обнаружатся сейчас, а не в карточке.
     filter.to_sql(source, "UTC", &mut Vec::new())?;
+    filter.check_values(source)?;
     Ok(value.clone())
 }
 

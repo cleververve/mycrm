@@ -291,6 +291,7 @@ describe('what deleting an object does', () => {
     reports: 0,
     validation_rules: 0,
     approval_processes: 0,
+    approval_requests: 0,
     action_plan_templates: 0,
     action_plans: 0,
     activity_kinds: 0,
@@ -324,15 +325,15 @@ describe('what deleting an object does', () => {
       'Deleted with it: 4 fields, the record form, 1 list view, 2 triggers, 1 flow with the waiting deliveries and permissions in 3 roles.',
     );
     expect(objectRemovalEffects({ ...EMPTY, fields: 1 })[1]).toBe('Deleted with it: 1 field.');
-    const settings = { reports: 3, validation_rules: 1, approval_processes: 2, action_plan_templates: 1, action_plans: 4, activity_kinds: 1, translations: 12 };
+    const settings = { reports: 3, validation_rules: 1, approval_processes: 2, approval_requests: 1, action_plan_templates: 1, action_plans: 4, activity_kinds: 1, translations: 12 };
     expect(objectRemovalEffects({ ...EMPTY, ...settings }).slice(1)).toEqual([
-      'Deleted with it: 3 reports, 1 validation rule, 2 approval processes, 1 action plan template, 4 running action plans, 1 activity type and 12 translations.',
+      'Deleted with it: 3 reports, 1 validation rule, 2 approval processes, 1 pending approval, 1 action plan template, 4 running action plans, 1 activity type and 12 translations.',
     ]);
   });
 
   it('names the pages that lose a part of themselves', () => {
     expect(objectRemovalEffects({ ...EMPTY, apps: 2, dashboards: 1, home_pages: 1, related_forms: 3 }).slice(1)).toEqual([
-      'Its tab, reports or related list also disappear from other places: 2 apps, 1 dashboard, 1 home page and 3 record forms.',
+      'Its tab, reports, related list or activities also disappear from other places: 2 apps, 1 dashboard, 1 home page and 3 record forms.',
     ]);
   });
 

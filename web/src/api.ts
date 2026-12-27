@@ -1832,6 +1832,8 @@ export interface ObjectUsage {
   reports: number;
   validation_rules: number;
   approval_processes: number;
+  /** Согласования его записей, по которым ещё ждут решения. */
+  approval_requests: number;
   action_plan_templates: number;
   /** Идущие планы его записей. */
   action_plans: number;
@@ -1843,7 +1845,7 @@ export interface ObjectUsage {
   /** Дашборды и домашние страницы с его отчётами. */
   dashboards: number;
   home_pages: number;
-  /** Формы других объектов с его связанным списком. */
+  /** Формы других объектов с его связанным списком или активностями в ленте. */
   related_forms: number;
   /** Роли с правами на объект. */
   roles: number;

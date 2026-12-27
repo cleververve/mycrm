@@ -1790,6 +1790,16 @@ async fn conditions_match_the_examples_shared_with_the_client(db: PgPool) {
         let values = json!([{ "value": "r", "label": "r" }, { "value": "g", "label": "g" }, { "value": "R", "label": "Big R" }]);
         u.ok("root", "PUT", &format!("objects/probe/fields/p_{kind}/picklist-values"), Some(values)).await;
     }
+    // Примеры считают дни от сегодняшнего, и сервер — тоже, в каждом запросе заново: незадолго до полуночи её пережидают.
+    let left: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day' - (now() AT TIME ZONE 'UTC'))::float8",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    if left < 60.0 {
+        tokio::time::sleep(std::time::Duration::from_secs_f64(left + 1.0)).await;
+    }
     let today: String = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date::text").fetch_one(&db).await.unwrap();
     let mut known = std::collections::HashMap::from([("@me".to_string(), json!(u.ids["root"])), ("@other".to_string(), json!(u.ids["dana"]))]);
     for name in ["a", "b", "c"] {
@@ -2854,6 +2864,17 @@ async fn record_layouts(db: PgPool) {
         (
             section(json!({ "fields": [{ "field": "name", "visibility": {
                 "conditions": [{ "field": "created_date", "op": "eq", "value": "this_decade" }] } }] })),
+            "invalid_filter",
+            json!("created_date"),
+        ),
+        // Значение, которое страница не разберёт, — тоже отказ: иначе секция молча не показалась бы никогда.
+        (
+            section(json!({ "visibility": { "conditions": [{ "field": "annual_revenue", "op": "gt", "value": "1,5" }] } })),
+            "invalid_filter",
+            json!("annual_revenue"),
+        ),
+        (
+            section(json!({ "visibility": { "conditions": [{ "field": "created_date", "op": "lt", "value": "2026-02-30" }] } })),
             "invalid_filter",
             json!("created_date"),
         ),
@@ -4078,7 +4099,7 @@ async fn schema_changes(db: PgPool) {
     assert_eq!(
         usage,
         json!({ "records": 1, "deleted_records": 1, "blockers": [], "fields": 2, "views": 1, "triggers": 1,
-                "flows": 0, "roles": 1, "layout": false, "mentions": [], "reports": 0, "validation_rules": 0, "approval_processes": 0,
+                "flows": 0, "roles": 1, "layout": false, "mentions": [], "reports": 0, "validation_rules": 0, "approval_processes": 0, "approval_requests": 0,
                 "action_plan_templates": 0, "action_plans": 0, "activity_kinds": 0, "translations": 0, "apps": 0, "dashboards": 0,
                 "home_pages": 0, "related_forms": 0 })
     );
@@ -13511,7 +13532,9 @@ async fn a_list_is_read_in_sequence_by_the_last_record(db: PgPool) {
     }
     let mut old: Value = serde_json::from_str(next).unwrap();
     old.as_object_mut().unwrap().remove("sort").unwrap();
-    u.refused("root", "GET", &sequence("gizmo", "name", 3, &old.to_string()), None, "invalid_parameter").await;
+    let (status, answer) = u.call("root", "GET", &sequence("gizmo", "name", 3, &old.to_string()), None).await;
+    assert_eq!((status, &answer["error"]["field"]), (StatusCode::BAD_REQUEST, &json!("after")), "{answer}");
+    assert_eq!(answer["error"]["message"], "after was given by an earlier version of the CRM: start again with an empty after");
 
     // Длинное значение в адрес не поместится: дальше — по `offset`.
     u.ok("root", "PATCH", &format!("records/gizmo/{}", all[4]), Some(json!({ "note": "0".repeat(1001) }))).await;
